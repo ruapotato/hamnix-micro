@@ -22,13 +22,25 @@
 #                                 server ends (the default is the console's:
 #                                 30 s; 0 = no limit).  A client that died is
 #                                 thus forgotten without a reset.
+#     exportfs /dev/mux/export [DIR]
+#                                 serve DIR to the host tool that shares
+#                                 the console line (tools/hmterm.py; the
+#                                 shell keeps its console).  The server
+#                                 ends when the host tool leaves; when the
+#                                 line fails and the tool attaches again,
+#                                 it forgets the old connection and goes on.
 #
 # DIR defaults to /.  What the client sees is what this process sees: its
 # namespace, so `ns { bind ... ; exportfs ... }` serves a tailored tree.
 #
-# One request at a time, sixteen fids, no authentication (Tauth is refused,
-# as 9P allows), no wstat.  A directory is read as 9P wants it: whole stat
-# records, in order, from offset 0 or from where the last read ended.
+# One request at a time, 32 fids, no authentication (Tauth is refused, as
+# 9P allows).  A directory is read as 9P wants it: whole stat records, in
+# order, from offset 0 or from where the last read ended; a read at any
+# other offset at which a record starts is found by counting from the
+# start.  Twstat renames within a directory and cuts a file shorter; a
+# change of mode or times is accepted and has no effect (the files here
+# have neither), and a wstat that changes nothing is the client's "sync".
+# What Linux's 9P client sends with version=9p2000 is served (docs/9p.md).
 # The server ends when its connection is closed.
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -41,6 +53,7 @@ extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
 extern def sys_mkdir(path: Ptr[uint8]) -> int32
 extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_rename(oldpath: Ptr[uint8], newpath: Ptr[uint8]) -> int32
 extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 extern def sys_socketpair(domain: int32, type: int32, protocol: int32, sv: Ptr[int32]) -> int32
 extern def sys_srv_post(name: Ptr[uint8], srvfd: int32) -> int32
@@ -50,7 +63,7 @@ DEV_MSIZE: uint32 = 280             # ... over a device: a whole request must fi
                                     # driver's receive buffer before the sender is held off
                                     # (the console's is 1024 bytes, throttled at 512)
 IOHDR: uint32 = 24
-NFID: uint32 = 16
+NFID: uint32 = 32
 PATHMAX: uint32 = 128
 DLIST: uint32 = 2048                # a directory's names, as the kernel lists them
 
@@ -62,13 +75,13 @@ tmp: Array[160, uint8]
 root: Array[128, uint8]
 sv: Array[2, int32]
 
-f_used: Array[16, uint32]
-f_fid: Array[16, uint32]
-f_fd: Array[16, int32]              # -1: not open
-f_dir: Array[16, uint32]
-f_doff: Array[16, uint64]           # where the next directory read must start
-f_dent: Array[16, uint32]           # ... and which entry that is
-f_path: Array[2048, uint8]          # 16 x 128
+f_used: Array[32, uint32]
+f_fid: Array[32, uint32]
+f_fd: Array[32, int32]              # -1: not open
+f_dir: Array[32, uint32]
+f_doff: Array[32, uint64]           # where the next directory read must start
+f_dent: Array[32, uint32]           # ... and which entry that is
+f_path: Array[4096, uint8]          # 32 x 128
 
 rfd: int32 = 0
 wfd: int32 = 1
@@ -76,6 +89,9 @@ msize: uint32 = 4120
 served: uint64 = 0
 max_msize: uint32 = 4120
 wire: int32 = -1                    # /dev/consctl, when the console is the transport
+muxdev: uint32 = 0                  # the transport is /dev/mux/export
+last_read: int64 = 1                # what the last read of the transport returned
+wfail: uint32 = 0                   # a reply could not be written
 
 
 def slen(s: Ptr[uint8]) -> uint32:
@@ -124,6 +140,7 @@ def read_exact(buf: Ptr[uint8], n: uint32) -> int32:
     got: uint32 = 0
     while got < n:
         r: int64 = sys_read(rfd, cast[Ptr[uint8]](cast[uint64](buf) + cast[uint64](got)), cast[uint64](n - got))
+        last_read = r
         if r <= 0:
             return -1
         got = got + cast[uint32](r)
@@ -140,6 +157,7 @@ def reply(t: uint32, end: uint32) -> int32:
     while done < end:
         w: int64 = sys_write(wfd, &tx[done], cast[uint64](end - done))
         if w <= 0:
+            wfail = 1
             return -1
         done = done + cast[uint32](w)
     return 0
@@ -232,6 +250,23 @@ def t_version() -> int32:
         return rerror("msize too small")
     if m > max_msize:
         m = max_msize
+    # "9P2000", or something that starts so (9P2000.u, 9P2000.L): this
+    # server's answer is plain 9P2000, and the client decides whether that
+    # will do.  Anything else is not a version of this protocol.
+    vl: uint32 = g16(&rx[0], 11)
+    vq: Ptr[uint8] = "9P2000"
+    vk: uint32 = 0
+    while vk < 6 and vl >= 6 and rx[13 + vk] == vq[vk]:
+        vk = vk + 1
+    if vk != 6:
+        o0: uint32 = p32(7, m)
+        o0 = p16(o0, 7)
+        uq: Ptr[uint8] = "unknown"
+        vk = 0
+        while vk < 7:
+            tx[o0 + vk] = uq[vk]
+            vk = vk + 1
+        return reply(101, o0 + 7)
     msize = m
     i: uint32 = 0
     while i < NFID:
@@ -403,11 +438,16 @@ def t_create(size: uint32) -> int32:
 
 # A directory read: stat records of entries f_dent.., as many as fit.
 def read_dir(u: uint32, off: uint64, count: uint32) -> int32:
+    seek: uint32 = 0
     if off == 0:
         f_doff[u] = 0
         f_dent[u] = 0
     elif off != f_doff[u]:
-        return rerror("a directory is read from its start or from where the last read ended")
+        # not where the last read ended (a client that reads a piece
+        # again): count the records from the start up to that offset
+        seek = 1
+        f_doff[u] = 0
+        f_dent[u] = 0
     sys_lseek(f_fd[u], 0, 0)
     ln: int64 = sys_read(f_fd[u], &dlist[0], cast[uint64](DLIST))
     if ln < 0:
@@ -435,7 +475,13 @@ def read_dir(u: uint32, off: uint64, count: uint32) -> int32:
                     k = k + 1
                 tmp[tl + nl] = 0
                 sn: int32 = stat_of(&tmp[0])
-                if sn > 0:
+                if sn > 0 and seek != 0 and f_doff[u] < off:
+                    f_doff[u] = f_doff[u] + cast[uint64](sn)
+                    sn = 0
+                elif sn > 0:
+                    if seek != 0 and f_doff[u] != off:
+                        return rerror("a directory read must start where a record starts")
+                    seek = 0
                     if o + cast[uint32](sn) > 11 + count:
                         break
                     k = 0
@@ -445,6 +491,8 @@ def read_dir(u: uint32, off: uint64, count: uint32) -> int32:
                     o = o + cast[uint32](sn)
             f_dent[u] = f_dent[u] + 1
         ent = ent + 1
+    if seek != 0 and f_doff[u] != off:
+        return rerror("a directory read must start where a record starts")
     f_doff[u] = f_doff[u] + cast[uint64](o - 11)
     p32(7, o - 11)
     return reply(117, o)
@@ -525,6 +573,80 @@ def t_stat() -> int32:
     return reply(125, o + cast[uint32](n))
 
 
+# Twstat.  The stat record starts at rx[13]: size[2] type[2] dev[4] qid[13]
+# mode[4] atime[4] mtime[4] length[8] name[s] uid[s] gid[s] muid[s]; a field
+# of all ones (an empty string) means "leave it".
+def t_wstat(size: uint32) -> int32:
+    i: int32 = fid_find(g32(&rx[0], 7))
+    if i < 0:
+        return rerror("unknown fid")
+    u: uint32 = cast[uint32](i)
+    if size < 56:
+        return rerror("bad wstat")
+    nl: uint32 = g16(&rx[0], 54)
+    if 56 + nl > size:
+        return rerror("bad wstat")
+    if stat_of(path_of(u)) < 0:
+        return rerror_sys()
+    lo: uint32 = g32(&rx[0], 46)
+    hi: uint32 = g32(&rx[0], 50)
+    cur: uint32 = g32(&sbuf[0], 33)
+    if (lo != 0xFFFFFFFF or hi != 0xFFFFFFFF) and (hi != 0 or lo != cur):
+        if is_dir() != 0:
+            return rerror("wstat: a directory has no length to set")
+        if hi != 0 or lo > cur:
+            return rerror("wstat: a file is not made longer this way")
+        if lo > MSIZE - 16:
+            return rerror("wstat: a file can be cut to nothing or to less than one message")
+        fd: int32 = 0
+        if lo != 0:
+            fd = sys_open_mode(path_of(u), 0)
+            if fd < 0:
+                return rerror_sys()
+            got: int64 = sys_read(fd, &tx[16], cast[uint64](lo))
+            sys_close(fd)
+            if got != cast[int64](lo):
+                return rerror("wstat: cannot read the part to keep")
+        fd = sys_open_mode(path_of(u), 1 | 16)
+        if fd < 0:
+            return rerror_sys()
+        if lo != 0 and sys_write(fd, &tx[16], cast[uint64](lo)) != cast[int64](lo):
+            sys_close(fd)
+            return rerror_sys()
+        sys_close(fd)
+    if nl != 0:
+        # a new name in the same directory
+        copy(&tmp[0], path_of(u))
+        tl: uint32 = slen(&tmp[0])
+        if str_eq(&tmp[0], &root[0]) != 0:
+            return rerror("wstat: the root cannot be renamed")
+        b: uint32 = tl
+        while b > 0 and tmp[b - 1] != 47:
+            b = b - 1
+        same: uint32 = cast[uint32](tl - b == nl)
+        k: uint32 = 0
+        while k < nl:
+            if rx[56 + k] == 47:
+                return rerror("wstat: a name has no slash")
+            if same != 0 and tmp[b + k] != rx[56 + k]:
+                same = 0
+            k = k + 1
+        if same == 0:
+            if b + nl + 1 > PATHMAX:
+                return rerror("path too long")
+            k = 0
+            while k < nl:
+                tmp[b + k] = rx[56 + k]
+                k = k + 1
+            tmp[b + nl] = 0
+            if stat_of(&tmp[0]) >= 0:
+                return rerror("file exists")
+            if sys_rename(path_of(u), &tmp[0]) < 0:
+                return rerror_sys()
+            copy(path_of(u), &tmp[0])
+    return reply(127, 7)
+
+
 # One request and its reply.  1, 0 at the end of the connection, -1 on a
 # broken message.
 def serve_one() -> int32:
@@ -563,7 +685,7 @@ def serve_one() -> int32:
     elif t == 102:
         rc = rerror("authentication is not required")
     elif t == 126:
-        rc = rerror("wstat is not supported")
+        rc = t_wstat(size)
     else:
         rc = rerror("not a 9P2000 request")
     if rc < 0:
@@ -617,7 +739,10 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             return 1
         rfd = fd
         wfd = fd
-        max_msize = DEV_MSIZE
+        if str_eq(a1, "/dev/mux/export") != 0:
+            muxdev = 1                  # flow-controlled by the frames' windows: any message size
+        else:
+            max_msize = DEV_MSIZE
         if str_eq(a1, "/dev/console") != 0:
             wire = sys_open_mode("/dev/consctl", 1)
             if wire < 0:
@@ -637,12 +762,37 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if idle != cast[Ptr[uint8]](0):
             copy(&tmp[0], "wireon ")
             copy(&tmp[7], idle)
-            sys_write(wire, &tmp[0], cast[uint64](slen(&tmp[0])))
-        else:
-            sys_write(wire, "wireon", 6)
+            if sys_write(wire, &tmp[0], cast[uint64](slen(&tmp[0]))) < 0:
+                wire = -2
+        elif sys_write(wire, "wireon", 6) < 0:
+            wire = -2
+        if wire == -2:
+            say("exportfs: the console line is shared with a host tool: serve /dev/mux/export instead\n")
+            return 1
     r: int32 = 1
     while r > 0:
         r = serve_one()
+        if r == 0 and muxdev != 0 and (last_read == 0 or wfail != 0):
+            # the line failed (a read says so with 0; a reply that was on
+            # its way is refused) and the host tool is expected back: what
+            # the old connection had open is closed, and the next request
+            # is a new client's Tversion.  If the host does not come back,
+            # the next read fails and this server ends.
+            wfail = 0
+            fi: uint32 = 0
+            while fi < NFID:
+                if f_used[fi] != 0:
+                    fid_drop(fi)
+                fi = fi + 1
+            r = 1
+    if muxdev != 0 and r == 0:
+        if served == 0 and last_read < 0:
+            say("exportfs: no host tool is attached to the console line (tools/hmterm.py)\n")
+            return 1
+        if last_read == -4:
+            say("exportfs: interrupted\n")
+            return 1
+        return 0                        # the host tool left
     if wire >= 0:
         sys_write(wire, "wireoff", 7)
         say("exportfs: the console is a console again\n")

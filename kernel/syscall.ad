@@ -26,6 +26,7 @@ from kernel.rt import rt_memcpy
 from mm.slab import user_arena_start, user_arena_end, umalloc_aligned, ufree
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
 from drivers.tty.console import console_write
+from fs.svcfs import svc_ctl, svc_publish
 from kernel.exit import hmicro_exit
 from kernel.power import power_suspend
 
@@ -76,7 +77,8 @@ SYS_FDSLOT_KIND: uint32 = 287       # (pid, fdnum)
 SYS_GETUID: uint32 = 288
 SYS_GETGID: uint32 = 289
 SYS_SETUID: uint32 = 290            # accepted for the current uid only
-SYS_SVC_CTL: uint32 = 296           # verb 0 (poll): nothing pending; else ENOSYS
+SYS_SVC_PUBLISH: uint32 = 291       # (name, payload): the supervisor's record of a service, for /proc/svc
+SYS_SVC_CTL: uint32 = 296           # (verb, name, cap): the supervisor's mailbox (fs/svcfs.ad)
 SYS_SETPGID: uint32 = 297           # a process's group
 SYS_TCSETPGRP: uint32 = 298         # the group Ctrl-C at the console ends
 SYS_WAITPID_JC: uint32 = 299        # (pid, status*): never waits
@@ -343,10 +345,19 @@ def _sys_p9(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint
         tty_fg_pgid = cast[uint32](a0)
         return 0
     if nr == SYS_SVC_CTL:
-        if a0 == 0:
-            return 0
-        set_current_errstr("svc: no service supervisor")
-        return cast[int64](ENOSYS)
+        # the shell's service supervisor and its mailbox (fs/svcfs.ad)
+        sv: int32 = cast[int32](cast[uint32](a0))
+        if sv == 7:
+            if a2 == 0 or a2 > 4096 or uok(a1, a2, 1) == 0:
+                return _bad()
+        elif sv != 0:
+            if ustr(a1) == 0:
+                return _bad()
+        return svc_ctl(sv, cast[Ptr[uint8]](a1), a2)
+    if nr == SYS_SVC_PUBLISH:
+        if ustr(a0) == 0 or (a1 != 0 and uok(a1, 400, 0) == 0):
+            return _bad()
+        return cast[int64](svc_publish(cast[Ptr[uint8]](a0), cast[Ptr[uint8]](a1)))
     if nr == SYS_NOTIFY:
         if note_notify(cast[uint32](a0)) < 0:
             set_current_errstr("notify: only a process has notes")
@@ -498,6 +509,10 @@ def _stack_args_slow(nr: uint32) -> uint32:
         return 4
     if nr == SYS_SOCKETPAIR:
         return 3
+    if nr == SYS_SVC_CTL:
+        return 2
+    if nr == SYS_SVC_PUBLISH:
+        return 1
     if nr == SYS_WAITPID or nr == SYS_WAITPID_JC or nr == SYS_SPAWN or nr == SYS_OPENCHAN or nr == SYS_SRV_POST or nr == SYS_OPEN_MODE or nr == SYS_FDSLOT_KIND or nr == SYS_FDSLOT_ARG or nr == SYS_SETPGID or nr == SYS_SUSPEND:
         return 1
     if nr == SYS_EXECVE:

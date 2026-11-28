@@ -66,6 +66,7 @@ from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_nam
 from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUNT
 from kernel.pipe import pipe_readers, pipe_writers
 from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, dt_count
+from fs.svcfs import svc_lookup, svc_render, svc_listdir, svc_ctl_text
 from fs.procfs import proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_REALTIME, PROC_POWER, PROC_KEYS
 from kernel.power import power_ctl
 from kernel.pipe import pipe_init, pipe_alloc_chan, pipe_valid, pipe_owner, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_release_unbound
@@ -543,13 +544,16 @@ def _proc_open(rel0: Ptr[uint8], wants_write: uint32) -> int32:
             return _install(OF_PROCW, -2, OWRITE, 0, 0)
         if which == PROC_KEYS:
             return _install(OF_PROCW, -3, OWRITE, 0, 0)
-        if rel[0] == 0 or proc_pid_dir(rel) != 0:
+        if _seq(rel, "svc/ctl") != 0:
+            return _install(OF_PROCW, -4, OWRITE, 0, 0)
+        if rel[0] == 0 or proc_pid_dir(rel) != 0 or _seq(rel, "svc") != 0:
             return _err(EISDIR, "is a directory")
         return _err(EROFS, "read-only file")
     nspid: uint32 = proc_ns_pid(rel)
-    if rel[0] == 0 or proc_pid_dir(rel) != 0:
+    if rel[0] == 0 or proc_pid_dir(rel) != 0 or _seq(rel, "svc") != 0:
         return _err(EISDIR, "is a directory")
-    if which == 0 and nspid == 0:
+    svi: uint32 = svc_lookup(rel)
+    if which == 0 and nspid == 0 and svi == 0:
         return _err(ENOENT, "file does not exist")
     pb: uint64 = kmalloc(PROC_BUF)
     if pb == 0:
@@ -559,6 +563,8 @@ def _proc_open(rel0: Ptr[uint8], wants_write: uint32) -> int32:
         nt: Ptr[Thread] = thread_by_tid(nspid)
         if nt != cast[Ptr[Thread]](0):
             pn = ns_render(nt[0].nsg, cast[Ptr[uint8]](pb), PROC_BUF)
+    elif svi != 0:
+        pn = svc_render(svi, cast[Ptr[uint8]](pb), PROC_BUF)
     else:
         pn = proc_render(which, cast[Ptr[uint8]](pb), PROC_BUF)
     pfd: int32 = _install(OF_DIR, 0, OREAD, pb, pn)
@@ -675,8 +681,10 @@ def _key_kind(key: Ptr[uint8]) -> uint32:
         return r
     if kind == FS_KIND_PROC:
         prel: Ptr[uint8] = _proc_rel(rel)
-        if prel[0] == 0 or proc_pid_dir(prel) != 0:
+        if prel[0] == 0 or proc_pid_dir(prel) != 0 or _seq(prel, "svc") != 0:
             return 2
+        if svc_lookup(prel) != 0 or _seq(prel, "svc/ctl") != 0:
+            return 1
         if proc_lookup(prel) != 0 or proc_note_pid(prel) != 0 or proc_ctl_pid(prel) != 0 or proc_ns_pid(prel) != 0:
             return 1
         return 0
@@ -832,6 +840,8 @@ def _list_key(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uin
         prel: Ptr[uint8] = _proc_rel(rel)
         if prel[0] == 0:
             end = off + proc_listdir(at, cap - off)
+        elif _seq(prel, "svc") != 0:
+            end = off + svc_listdir(at, cap - off)
         else:
             end = _list_add(buf, cap, end, "note")
             end = _list_add(buf, cap, end, "ctl")
@@ -1862,6 +1872,13 @@ def vfs_write(fd: int32, buf: Ptr[uint8], n: uint64) -> int64:
         pslot: int32 = f[0].slot
         mutex_unlock(&fs_lock)
         prc: int32 = 0
+        if pslot == -4:
+            prc = svc_ctl_text(buf, n)
+            if prc == -11:
+                return cast[int64](_err(EBUSY, "svc: the supervisor's mailbox is full"))
+            if prc < 0:
+                return cast[int64](_err(EINVAL, "svc/ctl: start NAME, stop NAME, restart NAME, enable NAME, disable NAME, runlevel N"))
+            return cast[int64](n)
         if pslot == -3:
             prc = proc_keys(buf, n)
             if prc == -19:
@@ -2210,8 +2227,10 @@ def _stat_key(canon: Ptr[uint8], name: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64
         prel: Ptr[uint8] = _proc_rel(cast[Ptr[uint8]](vfs_fs_rel(_pc(canon))))
         if prel[0] == 0:
             return _stat_encode(buf, nbuf, name, QTDIR, 0x5000, DMDIR | 0x16D, 0, 0)
-        if proc_pid_dir(prel) != 0:
+        if proc_pid_dir(prel) != 0 or _seq(prel, "svc") != 0:
             return _stat_encode(buf, nbuf, name, QTDIR, 0x5100, DMDIR | 0x16D, 0, 0)
+        if svc_lookup(prel) != 0 or _seq(prel, "svc/ctl") != 0:
+            return _stat_encode(buf, nbuf, name, 0, 0x5200 + cast[uint64](svc_lookup(prel)), 0x1B6, 0, 0)
         if proc_lookup(prel) == 0 and proc_note_pid(prel) == 0 and proc_ctl_pid(prel) == 0 and proc_ns_pid(prel) == 0:
             return cast[int64](_err(ENOENT, "file does not exist"))
         return _stat_encode(buf, nbuf, name, 0, 0x5001 + cast[uint64](proc_lookup(prel)), 0x124, 0, 0)

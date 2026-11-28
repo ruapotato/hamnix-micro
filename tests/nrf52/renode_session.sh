@@ -137,6 +137,8 @@ expect "notes: echo TEXT > /proc/PID/note from the shell reaches the handler" $S
 nd="$(grep -cE '^\[[0-9]+\][+-]? +Done notetest catch$' $S)"
 [ "$nd" = 2 ] && ok "notes: the job with the handler ends by itself after its note; echo kill > /proc/PID/note ends a stopped one that has a handler (2 jobs done)" || bad "notes: $nd of 2 'notetest catch' jobs reported done"
 expect "ctl: echo stop > /proc/PID/ctl: ps shows the process stopped" $S '^ +[0-9]+ +[0-9]+ stop +[0-9]+ proc .* notetest$'
+expect "svc: svc start NAME: the kernel's copy of the supervisor's record in /proc/svc/NAME" $S '^tick  state=running  ns=init  pid=[0-9]+  restart=on-failure  restarts=0  uptime=[0-9]+s  exec=/bin/sleep 100$'
+seq_is svc-stopped 1 "svc-stopped tick  state=stopped  ns=init  pid=0  restart=never  restarts=0  exec=/bin/sleep 100 " "svc: echo \"stop tick\" > /proc/svc/ctl: the supervisor takes the request from its mailbox and stops the service"
 expect "devices: the I2C bus has no device (and no controller driver) here: nack" $S '^nack$'
 expect "devices: /dev/power/ctl" $S '^tickless: +1$'
 expect "vi: scripted keystrokes, left with :wq" $S '^vi-status 0$'

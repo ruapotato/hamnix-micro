@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- /proc/svc: what the shell's service supervisor needs from
+# the kernel.
+#
+# Hamnix's shell has a supervisor built in (`svc start NAME`, `svc status`,
+# `svc stop NAME`, `service NAME start`; definitions in
+# /etc/services.d/NAME.svc; restart policies).  It runs services as its own
+# children and needs nothing from the kernel for that.  Two things it asks
+# the kernel for, both as Hamnix defines them:
+#
+#   svc_publish(name, payload)   system call 291: the supervisor's record of
+#                     one service, so that any process can read it:
+#                         /proc/svc/NAME   one line, the text `svc status`
+#                                          prints
+#                         /proc/svc        lists the published names and ctl
+#                     payload 0 removes the record.  The payload is Hamnix's
+#                     400-byte block (user/hamsh.ad, _svc_publish_to_kernel).
+#   svc_ctl(verb, name, cap)     system call 296: a mailbox.  Any process
+#                     leaves a request (verbs 1..6: start, stop, restart,
+#                     enable, disable, runlevel); the supervisor polls
+#                     (verb 0: the next request's verb, 0 = none) at its
+#                     prompt and fetches the name (verb 7).  The file
+#                         /proc/svc/ctl    takes the same as text: "start
+#                                          NAME", "stop NAME", "restart NAME"
+#                     so `echo "restart blink" > /proc/svc/ctl` works from
+#                     any process.
+#
+# This file is new (Hamnix keeps 13 KB of static tables for it in its
+# fs/procfs.ad).  Here a record is 136 bytes of kernel heap while it is
+# published, eight at most, and the mailbox is four requests.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import sched_now, set_current_errstr
+from mm.slab import kmalloc, kfree
+
+SVCP_MAX: uint32 = 8
+SVCP_EXEC: uint32 = 64
+SVCQ_MAX: uint32 = 4
+
+
+class SvcRec:
+    name: Array[32, uint8]
+    ns: Array[16, uint8]
+    exe: Array[64, uint8]
+    state: int32
+    pid: int32
+    pol: int32
+    restarts: int32
+    start_j: uint64
+
+
+svcp: Array[8, uint64]              # Ptr[SvcRec], 0 = free
+svcq_verb: Array[4, int32]
+svcq_name: Array[128, uint8]        # 4 x 32
+svcq_head: uint32 = 0
+svcq_n: uint32 = 0
+svcq_out: Array[32, uint8]          # the name of the request last polled
+svc_requests: uint64 = 0            # statistics
+svc_requests_lost: uint64 = 0
+
+
+def _rec(i: uint32) -> Ptr[SvcRec]:
+    return cast[Ptr[SvcRec]](svcp[i])
+
+
+def _eq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    return cast[uint32](a[i] == b[i])
+
+
+def _cp(dst: Ptr[uint8], src: Ptr[uint8], cap: uint32):
+    i: uint32 = 0
+    while i + 1 < cap and src[i] != 0:
+        dst[i] = src[i]
+        i = i + 1
+    dst[i] = 0
+
+
+def _find(name: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while i < SVCP_MAX:
+        if svcp[i] != 0 and _eq(&_rec(i)[0].name[0], name) != 0:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def _le32(p: Ptr[uint8], off: uint32) -> uint32:
+    return cast[uint32](p[off]) | (cast[uint32](p[off + 1]) << 8) | (cast[uint32](p[off + 2]) << 16) | (cast[uint32](p[off + 3]) << 24)
+
+
+# svc_publish.  `name` and `payload` have been checked by the caller (a
+# string; 400 readable bytes, or 0).  0, or -1.
+def svc_publish(name: Ptr[uint8], payload: Ptr[uint8]) -> int32:
+    i: int32 = _find(name)
+    if payload == cast[Ptr[uint8]](0):
+        if i < 0:
+            return -1
+        kfree(svcp[i])
+        svcp[i] = 0
+        return 0
+    if i < 0:
+        k: uint32 = 0
+        while k < SVCP_MAX and svcp[k] != 0:
+            k = k + 1
+        if k == SVCP_MAX:
+            set_current_errstr("svc: too many published services")
+            return -1
+        m: uint64 = kmalloc(sizeof(SvcRec))
+        if m == 0:
+            set_current_errstr("svc: out of memory")
+            return -1
+        svcp[k] = m
+        i = cast[int32](k)
+        _cp(&_rec(k)[0].name[0], name, 32)
+    r: Ptr[SvcRec] = _rec(cast[uint32](i))
+    r[0].state = cast[int32](_le32(payload, 0))
+    r[0].pid = cast[int32](_le32(payload, 4))
+    r[0].pol = cast[int32](_le32(payload, 8))
+    r[0].restarts = cast[int32](_le32(payload, 12))
+    r[0].start_j = cast[uint64](_le32(payload, 24)) | (cast[uint64](_le32(payload, 28)) << 32)
+    _cp(&r[0].ns[0], cast[Ptr[uint8]](cast[uint64](payload) + 32), 16)
+    _cp(&r[0].exe[0], cast[Ptr[uint8]](cast[uint64](payload) + 48), SVCP_EXEC)
+    return 0
+
+
+class SBuf:
+    p: Ptr[uint8]
+    n: uint64
+    cap: uint64
+
+
+def _c(b: Ptr[SBuf], c: uint32):
+    if b[0].n < b[0].cap:
+        b[0].p[b[0].n] = cast[uint8](c)
+        b[0].n = b[0].n + 1
+
+
+def _s(b: Ptr[SBuf], s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        _c(b, cast[uint32](s[i]))
+        i = i + 1
+
+
+def _u(b: Ptr[SBuf], v: uint64):
+    d: Array[24, uint8]
+    n: uint32 = 0
+    if v == 0:
+        d[0] = 48
+        n = 1
+    while v != 0:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        _c(b, cast[uint32](d[n]))
+
+
+# "svc/NAME" (the path below /proc) of a published service -> its index + 1.
+def svc_lookup(rel: Ptr[uint8]) -> uint32:
+    if rel[0] != 115 or rel[1] != 118 or rel[2] != 99 or rel[3] != 47:
+        return 0
+    i: int32 = _find(cast[Ptr[uint8]](cast[uint64](rel) + 4))
+    if i < 0:
+        return 0
+    return cast[uint32](i) + 1
+
+
+# The text of /proc/svc/NAME: the line Hamnix's `svc status NAME` prints.
+def svc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
+    sb: SBuf
+    sb.p = buf
+    sb.n = 0
+    sb.cap = cap
+    b: Ptr[SBuf] = &sb
+    if which == 0 or which > SVCP_MAX or svcp[which - 1] == 0:
+        return 0
+    r: Ptr[SvcRec] = _rec(which - 1)
+    _s(b, &r[0].name[0])
+    _s(b, "  state=")
+    if r[0].state == 1:
+        _s(b, "running")
+    elif r[0].state == 2:
+        _s(b, "failed")
+    elif r[0].state == 3:
+        _s(b, "restarting")
+    else:
+        _s(b, "stopped")
+    _s(b, "  ns=")
+    _s(b, &r[0].ns[0])
+    _s(b, "  pid=")
+    if r[0].pid > 0:
+        _u(b, cast[uint64](r[0].pid))
+    else:
+        _c(b, 48)
+    _s(b, "  restart=")
+    if r[0].pol == 2:
+        _s(b, "always")
+    elif r[0].pol == 1:
+        _s(b, "on-failure")
+    else:
+        _s(b, "never")
+    _s(b, "  restarts=")
+    if r[0].restarts > 0:
+        _u(b, cast[uint64](r[0].restarts))
+    else:
+        _c(b, 48)
+    now: uint64 = sched_now() / 10
+    if r[0].state == 1 and r[0].start_j != 0 and now >= r[0].start_j:
+        _s(b, "  uptime=")
+        _u(b, (now - r[0].start_j) / 100)
+        _c(b, 115)
+    _s(b, "  exec=")
+    _s(b, &r[0].exe[0])
+    _c(b, 10)
+    return sb.n
+
+
+# The listing of /proc/svc.
+def svc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
+    sb: SBuf
+    sb.p = buf
+    sb.n = 0
+    sb.cap = cap
+    _s(&sb, "ctl\n")
+    i: uint32 = 0
+    while i < SVCP_MAX:
+        if svcp[i] != 0:
+            _s(&sb, &_rec(i)[0].name[0])
+            _c(&sb, 10)
+        i = i + 1
+    return sb.n
+
+
+def _enqueue(verb: int32, name: Ptr[uint8]) -> int32:
+    irq: uint32 = cpu_irq_save()
+    svc_requests = svc_requests + 1
+    if svcq_n == SVCQ_MAX:
+        svc_requests_lost = svc_requests_lost + 1
+        cpu_irq_restore(irq)
+        set_current_errstr("svc: the supervisor's mailbox is full")
+        return -1
+    slot: uint32 = (svcq_head + svcq_n) % SVCQ_MAX
+    svcq_verb[slot] = verb
+    _cp(&svcq_name[slot * 32], name, 32)
+    svcq_n = svcq_n + 1
+    cpu_irq_restore(irq)
+    return 0
+
+
+def _word(msg: Ptr[uint8], n: uint64, w: Ptr[uint8]) -> uint64:
+    i: uint64 = 0
+    while w[i] != 0:
+        if i >= n or msg[i] != w[i]:
+            return 0
+        i = i + 1
+    if i < n and msg[i] != 32:
+        return 0
+    return i
+
+
+# A line written to /proc/svc/ctl: "start NAME", "stop NAME", "restart
+# NAME", "enable NAME", "disable NAME", "runlevel N".  0, or -22.
+def svc_ctl_text(msg: Ptr[uint8], n: uint64) -> int32:
+    verb: int32 = 0
+    k: uint64 = _word(msg, n, "start")
+    if k != 0:
+        verb = 1
+    if verb == 0:
+        k = _word(msg, n, "stop")
+        if k != 0:
+            verb = 2
+    if verb == 0:
+        k = _word(msg, n, "restart")
+        if k != 0:
+            verb = 3
+    if verb == 0:
+        k = _word(msg, n, "enable")
+        if k != 0:
+            verb = 4
+    if verb == 0:
+        k = _word(msg, n, "disable")
+        if k != 0:
+            verb = 5
+    if verb == 0:
+        k = _word(msg, n, "runlevel")
+        if k != 0:
+            verb = 6
+    if verb == 0:
+        return -22
+    while k < n and msg[k] == 32:
+        k = k + 1
+    name: Array[32, uint8]
+    j: uint32 = 0
+    while k < n and j < 31 and msg[k] > 32:
+        name[j] = msg[k]
+        j = j + 1
+        k = k + 1
+    name[j] = 0
+    if j == 0:
+        return -22
+    if _enqueue(verb, &name[0]) < 0:
+        return -11
+    return 0
+
+
+# svc_ctl.  verb 0: the next request's verb (its name is kept for verb 7),
+# 0 when there is none.  verb 7: the name of the request last polled, into
+# `name` (`cap` bytes, checked by the caller).  verbs 1..6: leave a request.
+def svc_ctl(verb: int32, name: Ptr[uint8], cap: uint64) -> int64:
+    if verb == 0:
+        irq: uint32 = cpu_irq_save()
+        if svcq_n == 0:
+            cpu_irq_restore(irq)
+            return 0
+        v: int32 = svcq_verb[svcq_head]
+        _cp(&svcq_out[0], &svcq_name[svcq_head * 32], 32)
+        svcq_head = (svcq_head + 1) % SVCQ_MAX
+        svcq_n = svcq_n - 1
+        cpu_irq_restore(irq)
+        return cast[int64](v)
+    if verb == 7:
+        if name == cast[Ptr[uint8]](0) or cap == 0:
+            return -22
+        c: uint32 = 32
+        if cap < 32:
+            c = cast[uint32](cap)
+        _cp(name, &svcq_out[0], c)
+        return 0
+    if verb >= 1 and verb <= 6:
+        if name == cast[Ptr[uint8]](0):
+            return -22
+        return cast[int64](_enqueue(verb, name))
+    return -22

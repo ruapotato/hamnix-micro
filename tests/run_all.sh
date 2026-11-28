@@ -752,6 +752,33 @@ if wait_for "hamsh\$ "; then
     sh "echo kill > /proc/${npid:-0}/note"
     sleep 0.5
     sh 'echo kill-jobs ; jobs ; echo kill-jobs-end'
+    # ---- milestone 6: services (the shell's supervisor, /proc/svc) ----
+    sh 'mkdir /etc/services.d'
+    sh 'echo "name: tick" > /etc/services.d/tick.svc'
+    sh 'echo "ns: init" >> /etc/services.d/tick.svc'
+    sh 'echo "exec: /bin/sleep 100" >> /etc/services.d/tick.svc'
+    sh 'echo "restart: on-failure" >> /etc/services.d/tick.svc'
+    sh 'svc start tick'
+    sh 'svc status'
+    sh 'echo svc-list ; ls /proc/svc ; cat /proc/svc/tick'
+    # a request from "any process" through the supervisor's mailbox
+    sh 'echo "stop tick" > /proc/svc/ctl'
+    sleep 1.5
+    sh 'echo svc-stopped ; cat /proc/svc/tick'
+    # a service that ends is started again (restart: always), and its
+    # output goes to /var/log/svc/NAME.log when that directory exists
+    sh 'mkdir /var ; mkdir /var/log ; mkdir /var/log/svc'
+    sh 'echo "name: again" > /etc/services.d/again.svc'
+    sh 'echo "ns: init" >> /etc/services.d/again.svc'
+    sh 'echo "exec: /bin/echo said by a service" >> /etc/services.d/again.svc'
+    sh 'echo "restart: always" >> /etc/services.d/again.svc'
+    sh 'echo "backoff_ms: 500" >> /etc/services.d/again.svc'
+    sh 'svc start again'
+    sleep 4
+    sh 'svc status again'
+    sh 'svc stop again'
+    sh 'grep -c said < /var/log/svc/again.log'
+    sh 'echo svc-end ; svc status'
     # power: how often the processor wakes while the system idles at the
     # prompt of a sleeping command, tickless and with the periodic tick;
     # then suspend, ended by a key and by its timer
@@ -961,6 +988,14 @@ nd="$(grep -cE '^\[[0-9]+\][+-]? +Done notetest catch$' $S)"
 [ "$nd" = 2 ] && ok "notes: the job with the handler ends by itself after its note; echo kill > /proc/PID/note ends a stopped one that has a handler (2 jobs done)" || bad "notes: $nd of 2 'notetest catch' jobs reported done"
 expect "ctl: echo stop > /proc/PID/ctl: ps shows the process stopped" $S '^ +[0-9]+ +[0-9]+ stop +[0-9]+ proc .* notetest$'
 expect "ctl: /proc/PID lists note, ctl and ns" $S '^ctl$'
+# milestone 6: services
+expect "svc: svc start NAME (Hamnix's supervisor in the shell, /etc/services.d/NAME.svc): svc status shows it running" $S '^tick  state=running  ns=init  pid=[0-9]+  restart=on-failure  restarts=0  uptime=[0-9]+s  exec=/bin/sleep 100$'
+seq_is svc-list 3 "ctl tick tick  state=running  ns=init  pid=$(sed -n 's/^tick  state=running  ns=init  pid=\([0-9]*\) .*/\1/p' $S | head -1)  restart=on-failure  restarts=0  uptime=0s  exec=/bin/sleep 100 " "svc: the kernel's copy (svc_publish): ls /proc/svc lists ctl and the service, cat /proc/svc/tick is the same line"
+seq_is svc-stopped 1 "tick  state=stopped  ns=init  pid=0  restart=never  restarts=0  exec=/bin/sleep 100 " "svc: echo \"stop tick\" > /proc/svc/ctl: the supervisor takes the request from its mailbox (svc_ctl) and stops the service"
+expect "svc: restart: always: a service that ends is started again" $S '^again  state=(running|restarting)  ns=init  pid=[0-9]+  restart=always  restarts=[1-9]'
+nsaid="$(grep -A1 -m1 'grep -c said' $S >/dev/null; sed -n '/^svc-end$/q;p' $S | grep -E '^[0-9]+$' | tail -1)"
+[ "${nsaid:-0}" -ge 2 ] && ok "svc: its output is in /var/log/svc/again.log, once per start ($nsaid lines)" || bad "svc: /var/log/svc/again.log has '${nsaid}' lines of the service's output"
+[ "$(after svc-end 2 | grep -o 'state=stopped' | wc -l)" = 2 ] && ok "svc: svc stop: both services stopped, as svc status shows" || bad "svc: after svc stop: $(after svc-end 2)"
 seq_is p9-replayed 1 "exported-one " "ns: a namespace text with a mount line, replayed in ns clean { } by a second shell: the file behind the mount is read there"
 nsm="$(sed -n '/^p9-ns-saved$/,/^p9-ns-saved-end$/p' $S | grep -v '^p9-ns')"; nsr="$(sed -n '/^p9-ns-replayed$/,/^p9-ns-replayed-end$/p' $S | grep -v '^p9-ns')"
 [ -n "$nsm" ] && [ "$nsm" = "$nsr" ] && echo "$nsm" | grep -q '^mount /srv/ex /n/ex$' && ok "ns: ... and its /proc/self/ns is the same $(echo "$nsm" | grep -c .) lines, the mount among them" || bad "ns: replayed namespace differs: saved '$nsm' replayed '$nsr'"

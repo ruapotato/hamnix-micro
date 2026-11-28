@@ -17,7 +17,7 @@
 # `halt`, and at "sync" written to /dev/flashctl.
 
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
-from kernel.sched.core import set_current_errstr
+from kernel.sched.core import set_current_errstr, thread_killed
 from drivers.rtc.cmos import rtc_read_unix_time, rtc_is_set
 from fs.norfs import nf_mount, nf_unmount, nf_format, nf_open, nf_close, nf_read, nf_write, nf_size, nf_stat, nf_list, nf_mkdir, nf_unlink, nf_rename, nf_sync, nf_mounted, nf_time, nf_why, NfRec, NF_WR, NF_CREATE, NF_TRUNC, T_DIR
 
@@ -138,28 +138,55 @@ def nv_close(h: int32) -> int32:
     return 0
 
 
+# A read or write is done a piece at a time (NV_PIECE bytes: about a block,
+# some 30 ms on the Feather's chip).  Between pieces the lock is released,
+# so another process's flash operation gets its turn, and a caller that
+# has been asked to end (Ctrl-C) stops: it returns what it has done, or
+# "interrupted".
+NV_PIECE: uint64 = 4096
+
+
 def nv_read(h: int32, pos: uint64, buf: Ptr[uint8], n: uint64) -> int64:
-    if pos > 0x7FFFFFFF:
-        return 0
-    if n > 0x100000:
-        n = 0x100000
-    nv_enter()
-    r: int32 = nf_read(h, cast[uint32](pos), buf, cast[uint32](n))
-    nv_leave()
-    if r < 0:
-        return cast[int64](nv_err(r))
-    return cast[int64](r)
+    done: uint64 = 0
+    while done < n and pos + done <= 0x7FFFFFFF:
+        c: uint64 = n - done
+        if c > NV_PIECE:
+            c = NV_PIECE
+        nv_enter()
+        r: int32 = nf_read(h, cast[uint32](pos + done), cast[Ptr[uint8]](cast[uint64](buf) + done), cast[uint32](c))
+        nv_leave()
+        if r < 0:
+            if done != 0:
+                break
+            return cast[int64](nv_err(r))
+        done = done + cast[uint64](r)
+        if cast[uint64](r) < c:
+            break
+        if done < n and thread_killed() != 0:
+            break
+    return cast[int64](done)
 
 
 def nv_write(h: int32, pos: uint64, buf: Ptr[uint8], n: uint64) -> int64:
     if pos > 0x7FFFFFFF or n > 0x7FFFFFFF:
         return cast[int64](nv_err(-27))
-    nv_enter()
-    r: int32 = nf_write(h, cast[uint32](pos), buf, cast[uint32](n))
-    nv_leave()
-    if r < 0:
-        return cast[int64](nv_err(r))
-    return cast[int64](r)
+    done: uint64 = 0
+    while done < n:
+        c: uint64 = n - done
+        if c > NV_PIECE:
+            c = NV_PIECE
+        nv_enter()
+        r: int32 = nf_write(h, cast[uint32](pos + done), cast[Ptr[uint8]](cast[uint64](buf) + done), cast[uint32](c))
+        nv_leave()
+        if r < 0:
+            return cast[int64](nv_err(r))        # the handle commits nothing any more (fs/norfs.ad)
+        done = done + cast[uint64](r)
+        if done < n and thread_killed() != 0:
+            if done == 0:
+                set_current_errstr("interrupted")
+                return -4
+            break
+    return cast[int64](done)
 
 
 def nv_size(h: int32) -> uint64:

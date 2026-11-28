@@ -122,6 +122,11 @@ that begins on a sector boundary erases that sector first, so an image
 written from offset 0 in order arrives as it is (`hm9p put backup.img
 /dev/flash`).
 
+A read or write of a file is done a block at a time (about 30 ms on the
+Feather's chip) with the flash's lock released in between: a second
+process's flash operation gets its turn, and Ctrl-C ends a long `cat` or
+`cp` at the next block. `mkflashfs` and a mount are not interruptible.
+
 **The PC tool**: `tools/norfs.py ls|cat|extract|check IMAGE` reads an image
 (a backup, or the emulator's chip file); `tools/norfs.py build DIR IMAGE
 [--size BYTES]` makes one from a directory.
@@ -399,9 +404,11 @@ block is read twice the first time a reader comes to it (once for its
 checksum). Writing appends; a close writes one record. Mount reads every
 sector header (48 bytes each) and every record header once.
 
-On the Feather's driver (five data bytes per SPI transfer at 8 MHz; not
-measured, the chip has not run it) expect on the order of 200 KB/s read and
-20 KB/s written, a mount in a fraction of a second, a sector erase 45 ms
+On the Feather's driver (five data bytes per SPI transfer at 8 MHz):
+measured on the board (2026-11-28), `check` read the whole chip (2 MB, in
+128-byte pieces) in under 15 s, so at least 140 KB/s read; a file is read
+at half of that the first time (each block once more for its checksum).
+Writing was not timed; expect on the order of 20 KB/s, a mount in a fraction of a second, a sector erase 45 ms
 (the data sheet's typical; 300 ms maximum), and the full read of the chip
 that `mkflashfs` and `check` do about ten seconds.
 
@@ -433,7 +440,7 @@ bootloader's limit (0xAD000); the kernel's part ends 62,560 bytes before
   remove, reuse; 300 small files; one file as large as the device takes;
   the wear run; a flipped bit in a small file, a block list and a data
   block.
-* **`tests/flash/session.py`** (58 checks): the running system. The chip
+* **`tests/flash/session.py`** (59 checks): the running system. The chip
   model's memory is saved from the emulator after `halt` and loaded into
   the next emulator: a blank chip, `mkflashfs`, redirections, `cp`, a
   program run from the flash, `vi`, `mv`, `rm`, a pipeline, `df`, 9P
@@ -539,6 +546,9 @@ In this order. Steps 1 to 4 write nothing to the chip.
 5. **Only now something is written**: `mkflashfs` on a blank chip, or
    `mkflashfs -f` to erase what is there (a non-blank 2 MB chip: 512
    erases, half a minute to a few minutes).
+   (Hamnix's `wc`, `head` and `od` read their standard input only, also
+   for a file in RAM: `wc /n/flash/f` waits for the console until Ctrl-C.
+   Write `wc < /n/flash/f` and `cat /n/flash/f | head -3`.)
 6. `echo hello > /n/flash/hello ; cat /n/flash/hello ; cat /dev/flashctl`
    (`errors 0`), then `halt`, and after the reset `cat /n/flash/hello`.
    Then a power cycle instead of `halt`.

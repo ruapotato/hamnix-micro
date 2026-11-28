@@ -72,7 +72,8 @@ With both unless noted:
 * `sleep 2`, and `sleep 5 &` going from Running to Done in `jobs` (so
   the RTC compare fix and the start-up changes of milestone 6 hold);
 * `/dev/gpio` lists `red`, `blue`, `button` and the 21 pins; a write to
-  `blue` reads back. **Whether the LED lights was not confirmed by eye**;
+  `blue` reads back (whether the LED lights was not confirmed by eye in
+  this session; it was in the later one, below);
 * `bind /proc /tmp`, `ls /tmp`, `unmount /tmp` (one-byte image);
 * 9P over the console line with `tools/hm9p.py --tty /dev/ttyUSB0`:
   `ls`, `cat`, `write` to a GPIO file, `put` and `get` of a 4 KB text
@@ -81,7 +82,23 @@ With both unless noted:
   12,290 bytes in, `uart_overruns 0`, `uart_bytes_lost 0`,
   `uart_resyncs 0`, `dropped 0`.
 
-The record of the 0.7 run does not include pipelines or the fault test
+**Version 0.7, a later session the same day.** Reported by the session
+that ran it; no transcript is in this page yet, so this is a list of
+what was confirmed, not a record:
+
+* `notetest`: 10 of 10 checks; `/proc/N/ctl` `stop`, `start`, `kill`; a
+  note written to `/proc/N/note`;
+* the console's wire-mode timeout (`exportfs -t 3`);
+* out of memory: a write refused, recovery with `rm`; 14 background jobs
+  refused cleanly;
+* two users of one 9P mount;
+* the blue LED and the user button as `/dev/gpio` files, **confirmed by
+  eye**.
+
+Not confirmed in that session: starting a real service; `rfork` with a
+private namespace.
+
+The record of the first 0.7 run does not include pipelines or the fault test
 (`ptest peek 20000000`); those were seen with the milestone-3 image only.
 
 ## What does not work, and what has not been tried
@@ -94,20 +111,16 @@ in. (Whether a newer bootloader behaves differently is not known here.)
 
 **Not yet run on the board** (all emulator-tested in Renode):
 
-* notes and `/proc/<pid>/ctl`; services;
-* a 9P server mounted on the device (`exportfs -s`, `mount /srv/...`);
-  two users of one mount;
-* unions, `ns { }`, `ns clean`, `/proc/<pid>/ns`;
-* the out-of-memory tests (fill `/tmp` until `cp` says "no space", then
-  `rm`; a burst of background jobs);
-* the wire-mode timeout (kill `hm9p.py` in mid-session and wait 30 s);
+* starting a service (`svc start`);
+* `rfork` with a private namespace: `ns { }`, `ns clean`; unions;
+  `/proc/<pid>/ns`;
+* a client killed in mid-session with the default 30 s timeout;
 * Ctrl-C; a pasted block of text, with and without `picocom --flow x`;
   RTS flow control;
 * `suspend`, `idlestat`; any measurement of current;
 * `vi`;
 * timing against a wall clock (`sleep`, `date`: the RC oscillator);
-* the LEDs by eye, `button` while the switch is held, a header pin with
-  a meter;
+* the red LED's hand-over by eye; a header pin with a meter;
 * `cat /proc/stacks` after a session (the `-Oz` build's stacks have only
   been measured in Renode);
 * anything on a Feather nRF52840 Sense, or with a newer bootloader.
@@ -227,7 +240,9 @@ FILE` fails with ENOMEM; use `source FILE`); `cp` or `ptest` alongside
 `grep` in one pipeline. Sixteen threads and processes in all. The shell's
 own tables are small here (512-byte input lines, 128 tokens, 8
 environment variables, 16 functions, a 2-line history): long or complex
-scripts can hit "arena exhausted".
+scripts can hit "arena exhausted". Known and being worked on elsewhere:
+the 2-line history is being fixed, and the shell's 112 KB (103 KB of it
+fixed tables) is to go on a diet.
 
 `cat /proc/meminfo` and `cat /proc/stacks` show the state on a running
 system; `halt` prints a memory report. How these sizes were arrived at,

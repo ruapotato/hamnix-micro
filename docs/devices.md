@@ -4,8 +4,9 @@
 
 Status (version 0.7): emulator-tested. On the real Feather nRF52840
 (2026-11-28) `/dev/gpio` listed its files and a write to `blue` read
-back, and a GPIO file was written from a PC over 9P; whether the LED lit
-was not confirmed by eye, and no other pin has been checked. Everything else
+back, and a GPIO file was written from a PC over 9P; the blue LED and
+the user button were then confirmed by eye. No header pin has been
+checked. Everything else
 here drives emulated devices. See also [`handbook.md`](handbook.md),
 section 8, and [`tour.md`](tour.md), step 5.
 
@@ -78,8 +79,8 @@ paragraph at the top says.
 
 On the Feather nRF52840 the files under `/dev/gpio` are the chip's GPIO
 registers (`boards/feather_nrf52840/devices.ad`; in the tests, Renode's
-model of them; the comments below say what each line should do, which on
-the real board has been checked for the read-back of `blue` only):
+model of them; the comments below say what each line should do; on the real board
+the blue LED and the button have been confirmed by eye):
 
 ```
 hamsh$ echo 1 > /dev/gpio/blue        # the blue LED on

@@ -31,10 +31,11 @@ What has been seen on the real Feather is listed in
 [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md). Of what this
 tour does, that is: files, pipes and `/proc/version` as in step 1; a
 faulting program as in step 3 (with the milestone-3 image); `bind` and
-`unmount`; the `/dev/gpio` listing and a write to `blue`; and
+`unmount`; the blue LED and the button of step 5, by eye; notes and
+`ctl` as in step 6; a 9P server mounted on the device as in step 8; and
 `hm9p.py`'s `ls`, `cat`, `write`, `put` and `get` of step 9. The exact
-commands of this page have not been typed there, and steps 6 to 8
-(notes, services, a 9P server on the device) have run in emulators only.
+commands of this page have not been typed there. Not confirmed on the
+board: `ns { }` (step 4) and starting a service (step 7).
 
 ## 0. Getting a prompt
 
@@ -350,8 +351,7 @@ On the board: `echo 1 > /dev/gpio/blue` should light the blue LED; `button` shou
 (in Renode nobody holds it); and the red LED, which blinks once a second
 as the board's sign of life, stops blinking and stays on at the first
 write to `red`: from then on it belongs to whoever writes. (On the real
-board the write to `blue` has been seen to read back as `1`; that the
-LED lights has not been confirmed by eye yet.) The numbers are header
+board the blue LED and the button have been confirmed by eye.) The numbers are header
 pins by nRF pin number; [`devices.md`](devices.md) has the table.
 
 Because `/dev` is a directory like any other, the pins can be given a

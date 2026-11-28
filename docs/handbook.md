@@ -8,6 +8,11 @@ the tree to look. The other documents go deeper into one subject each and
 are linked where they apply. For a session to type, see
 [`tour.md`](tour.md).
 
+**The design goal is a very memory-efficient microcontroller operating
+system with as many Unix and Plan 9 features as possible.** Hamnix Micro
+is its own system: a fork of Hamnix, which was the proof of concept on
+x86, sharing its language (Adder).
+
 The reader is assumed to know C-level embedded programming, the Cortex-M
 exception model and Unix. Plan 9 terms are explained when they first
 appear.
@@ -48,11 +53,14 @@ protection unit (MPU) but no memory management unit: there are no page
 tables, every address is a physical address, and nothing can be mapped,
 copied on write or paged.
 
-It is the small sibling of [Hamnix](https://github.com/HamnixOS/Hamnix), a
-Plan 9-flavoured system for PCs written in the Adder language. Hamnix Micro
-has its own kernel, written for a machine without an MMU, and runs Hamnix's
-shell (`hamsh`), its RAM file system, its FAT code, its libraries and 26
-of its programs on top, mostly from unmodified source.
+It is a fork of [Hamnix](https://github.com/HamnixOS/Hamnix), a Plan
+9-flavoured system for x86 PCs written in the Adder language, which
+served as the proof of concept. Hamnix Micro is an operating system of
+its own that shares that language. It has its own kernel, written for a
+machine without an MMU. Its shell (`hamsh`), RAM file system, FAT code,
+libraries and 26 of its programs began as Hamnix's source. Staying
+identical to Hamnix is not a goal: that code is to be changed wherever
+memory can be saved.
 
 What "Plan 9-flavoured" means here, concretely:
 
@@ -95,7 +103,15 @@ the QEMU Cortex-M7 machine stands in for it.
 
 ## 2. Where the code comes from
 
-Three kinds of source, kept apart on purpose.
+This section describes the tree **as it is built today**. It still
+treats the files that came from Hamnix as checked copies. **That scheme
+is being retired**: Hamnix Micro is a fork, and the formerly-Hamnix files
+(the shell, tmpfs, FAT, the libraries, the programs) will become
+ordinary source of this repository, edited directly, with their origin
+kept as provenance only. That change to the code and to `make test` has
+not happened yet at this commit.
+
+Three kinds of source today.
 
 **Copied from Hamnix, unchanged.** 35 files: `fs/vfs_mount.ad` (the table
 that routes a name to a file system), `fs/fat.ad`, `lib/p9dir.ad`,
@@ -115,9 +131,10 @@ found" when a command could not be started for lack of memory.
 [`fs/HAMNIX_ORIGIN`](../fs/HAMNIX_ORIGIN) records the Hamnix commit and the
 sha256 of every original. `make test` (part 2 of `tests/run_all.sh`) strips
 the header from each copy, reverse-applies the patch if there is one, and
-requires the hash to match. So the difference between this tree and Hamnix
-is always exactly the patch files, and a fix in Hamnix can be taken by
-copying the new file and re-applying the patch.
+requires the hash to match. So today the difference between these files
+and their Hamnix originals is exactly the patch files. When the scheme
+is retired the hash check and the `.patch` files go, and
+`fs/HAMNIX_ORIGIN` remains as a record of where the code came from.
 
 **Per-board size patches** are a second, separate mechanism:
 `boards/<board>/patches/<path>.patch`. They are applied only in that
@@ -142,12 +159,13 @@ that in Hamnix depends on page tables or on its task structure:
 | `user/rt/` | `user/runtime.S` | supplies the `sys_*` names Hamnix programs declare, over this kernel's system-call instruction |
 | `lib/hamui.ad`, `lib/hamsdl*.ad` | its GUI libraries | stand-ins: the shell imports them |
 
-The interfaces follow Hamnix wherever the two systems have the same thing:
+The interfaces came from Hamnix wherever the two systems have the same thing:
 system-call numbers, the `rfork` flags, `bind`'s flags and search order,
 the `/fd` names the shell builds pipelines from, 9P stat records, negative
-errno values with a per-thread error string. That is what lets the shell
-and the programs compile unmodified. The differences are listed in each
-subject's document under "Differences from Hamnix".
+errno values with a per-thread error string. That is how the shell and
+the programs could be brought over without rewriting them. It is a
+starting point, not a constraint: the differences so far are listed in
+each subject's document under "Differences from Hamnix".
 
 The kernel is Adder. Assembly is five files (`arch/armv7m/startup.S`,
 `switch.S`, `cpu.S`, `aeabi.S`, `user/rt/crt.S`): the reset stub, exception
@@ -548,7 +566,8 @@ data, the reserve and the counts of refused allocations.
 Emulator-tested on all three emulated boards (fill `/` until refusal, a
 program still starts, `rm`, a burst of background jobs), and in the kernel
 tests by making every kernel allocation fail in turn under a set of
-operations. Not run on the real Feather.
+operations. On the real Feather the refusal, the recovery with `rm` and
+14 background jobs refused cleanly have been seen.
 
 ## 6. Threads, processes and the scheduler
 
@@ -725,8 +744,7 @@ window for reading. Anything else is `-EFAULT`.
 
 **Numbering.** Calls that Hamnix also has carry Hamnix's native numbers
 (below 256 its classic calls, from 256 its Plan 9-style ones); Hamnix
-Micro's own start at 512. A program written against Hamnix's `sys_*`
-names keeps its meaning. A number the kernel does not know returns
+Micro's own start at 512. A number the kernel does not know returns
 `-ENOSYS`. Results are zero or positive on success and a negative Linux
 errno on failure, with an error string per thread (`errstr`, 265).
 
@@ -1039,8 +1057,9 @@ mailbox that `/proc/svc/ctl` writes into and the shell polls at its
 prompt (`fs/svcfs.ad`; system calls 291 and 296). The supervisor is the
 interactive shell; there is no init system. [`services.md`](services.md).
 
-Both are emulator-tested on all three emulated boards. Neither has run on
-the real Feather.
+Both are emulator-tested on all three emulated boards. Notes and `ctl`
+have also run on the real Feather (`notetest`, 10 of 10 checks); starting
+a real service has not been confirmed there.
 
 ## 12. The console and the serial path
 
@@ -1272,22 +1291,22 @@ this board. Words instead of a letter say what the situation is.
 | Boot to the shell prompt | E | E | builds; never run | E, **H** (0.7, both UART drivers) |
 | Programs from `/bin`, pipelines, redirections | E | E | E in QEMU with the Teensy's memory sizes; never on the board | E, **H** (milestone-3 image) |
 | MPU isolation, a faulting process ended (139) | E | E | same MPU code; never on the board | E, **H** (milestone-3 image only) |
-| Ctrl-C | E | E | untested | E; not run on the board |
+| Ctrl-C | E | E | untested | E; not recorded as run on the board |
 | Timers: `sleep`, background jobs | E | E | untested | E, **H** (0.7) |
 | Tickless idle | E | E | not used (periodic tick) | E; on by default in the image that ran, not measured there |
 | `suspend` | E (time-keeping only) | E | not implemented | E; not run on the board |
 | Files in `/` (tmpfs) | E | E | E in QEMU with its sizes | E, **H** |
 | FAT at `/sd` | E (RAM disk) | E | M (QEMU's own SD models); never a real card | – |
 | `/proc` | E | E | untested | E, **H** (`version`, `console`) |
-| GPIO as files | E (emulated pins) | E | – | E, **H** (files listed, a write to `blue` reads back; the LED was not confirmed by eye) |
+| GPIO as files | E (emulated pins) | E | – | E, **H** (files listed; the blue LED and the user button confirmed by eye) |
 | Namespaces: `bind`, `unmount` | E | E | untested | E, **H** (`bind /proc /tmp`, `ls`, `unmount`; one-byte image) |
-| Namespaces: unions, `ns { }`, `rfork` flags, `/proc/<pid>/ns` | E | E | untested | E; not run on the board |
-| 9P: a server on the device (`exportfs -s`, `mount /srv/...`) | E | E | untested | E; not run on the board |
-| 9P: the device's tree from a PC over the console (`hm9p.py`) | E | E | untested | E, **H** (`ls`, `cat`, `write`, `put`, `get`; both UART drivers) |
+| Namespaces: unions, `ns { }`, `rfork` with a private namespace, `/proc/<pid>/ns` | E | E | untested | E; **not confirmed on the board** |
+| 9P: a server on the device (`exportfs -s`, `mount /srv/...`) | E | E | untested | E, **H** (two users of one mount) |
+| 9P: the device's tree from a PC over the console (`hm9p.py`) | E | E | untested | E, **H** (`ls`, `cat`, `write`, `put`, `get`; both UART drivers; the `exportfs -t 3` silence timeout) |
 | 9P: a PC directory mounted on the device (`hm9pd.py`) | E | E | – (no second serial file) | – (no second serial file) |
-| Notes, `/proc/<pid>/ctl` | E | E | untested | E; not run on the board |
-| Services | E | E | untested | E; not run on the board |
-| Out-of-memory reserve | E | E | untested | E; not run on the board |
+| Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
+| Services | E | E | untested | E; **starting a service not confirmed on the board** |
+| Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |
 | The editor (`vi`) | E | E | untested | E; not run on the board |
 | Display and keyboard stacks | E (fake panel, chip model) | E | – | – |
 | SHT4x sensor as files | E (emulated sensor) | E | – | – |
@@ -1301,8 +1320,11 @@ passes on the QEMU boards, the Teensy image is built from it, and nothing
 has checked it in that image. The Teensy 4.1 has never been powered with
 this system.
 
-For the Feather, "H" entries are from the dated lists in
-[`boards/feather-nrf52840.md`](boards/feather-nrf52840.md). Where an
+For the Feather, "H" entries are from the lists in
+[`boards/feather-nrf52840.md`](boards/feather-nrf52840.md). Notes, `ctl`,
+the timeout, out of memory, two users of a mount and the LED and button
+by eye were confirmed in a later session the same day and are recorded
+there as reported, without a transcript. Where an
 entry says "milestone-3 image", the feature was seen on the board with
 that earlier image and has not been typed again with 0.7.
 
@@ -1316,6 +1338,9 @@ These follow from the design above; the README has the full list.
   block is readable, writable and executable throughout.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot.
+* **The shell is the largest user of RAM**: about 112 KB on the Feather,
+  103 KB of it fixed tables, with a history of 2 lines there. Against the
+  design goal this is the first thing to shrink; a diet is planned.
 * **All interrupts have one priority**, console output is polled, and a
   few critical sections are long (`make irqoff` measures them).
 * **9P**: one request at a time per connection, no `Tflush`, no

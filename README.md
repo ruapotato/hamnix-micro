@@ -3,16 +3,26 @@
 # Hamnix Micro
 
 A Plan 9-flavoured operating system for microcontrollers: ARM Cortex-M,
-a memory protection unit, no MMU. It boots to a shell on a serial
+a memory protection unit, no MMU.
+
+**The goal: a very memory-efficient microcontroller operating system
+with as many Unix and Plan 9 features as possible.**
+
+It boots to a shell on a serial
 console and runs programs as isolated processes. Each process has its
 own namespace that `bind` and `mount` rearrange; drivers and kernel state
 are files; 9P connects the device's programs to each other and the
 device to a PC over its serial cable.
 
-The kernel is new and written in [Adder](https://github.com/HamnixOS/adder),
-the language of the [Hamnix](https://github.com/HamnixOS/Hamnix)
-operating system. The shell (`hamsh`), the RAM file system, the FAT
-code, the libraries and 26 programs are Hamnix's own source, reused. It was started for the HackerSlide hack pad (an NXP i.MX RT117x
+Hamnix Micro is its own operating system. It is a fork of
+[Hamnix](https://github.com/HamnixOS/Hamnix), which was the proof of
+concept on x86, and shares its language,
+[Adder](https://github.com/HamnixOS/adder). The kernel is new. The shell
+(`hamsh`), the RAM file system, the FAT code, the libraries and 26
+programs began as Hamnix's source and are being taken over as ordinary
+source of this repository, free to change for small memory (today the
+build still checks them against their recorded originals; the handbook,
+section 2, says how, and that this is being retired). It was started for the HackerSlide hack pad (an NXP i.MX RT117x
 handheld that does not exist yet) and runs today on two QEMU machines
 and an Adafruit Feather nRF52840; a Teensy 4.1 port is built but has
 never been on a board.
@@ -52,9 +62,10 @@ session to type.
 | | QEMU Cortex-M7 | QEMU Cortex-M4F | Feather nRF52840 | Teensy 4.1 |
 |--|--|--|--|--|
 | Shell, programs, pipes, MPU isolation | emulator-tested | emulator-tested | emulator-tested; **run on the real board** | built; never run |
-| Namespaces, `/proc`, device files | emulator-tested | emulator-tested | emulator-tested; `bind`, `/proc`, GPIO files **run on the real board** | never run |
+| Namespaces, `/proc`, device files | emulator-tested | emulator-tested | emulator-tested; `bind`, `/proc`, GPIO files (blue LED and button seen by eye) **run on the real board**; a private namespace through `rfork` not yet | never run |
 | 9P: device's files from a PC over the console | emulator-tested | emulator-tested | emulator-tested; **run on the real board** | never run |
-| 9P between programs, notes, services, out-of-memory handling, `vi` | emulator-tested | emulator-tested | emulator-tested (Renode) only | never run |
+| 9P between programs, notes, out-of-memory handling | emulator-tested | emulator-tested | emulator-tested; **run on the real board** | never run |
+| Services, `vi`, Ctrl-C | emulator-tested | emulator-tested | emulator-tested (Renode) only | never run |
 | Tickless idle, `suspend` | emulator-tested | emulator-tested | emulator-tested only; no current measured | not implemented |
 | FAT, display, keyboard, sensor | emulated devices | emulated devices | none on this board | SD driver against QEMU's models only |
 
@@ -329,10 +340,10 @@ linked. A C file works the same way (`user/progs/crel.c`).
 
 ## Known shortcomings
 
-- **Little of it has run on hardware.** One board, a Feather nRF52840, on
-  one day; the board page lists what was typed there. Notes, services, a
-  9P server mounted on the device, unions and `ns { }`, the out-of-memory
-  handling, `suspend`, the editor and Ctrl-C have run in emulators only,
+- **Hardware experience is thin.** One board, a Feather nRF52840, on
+  one day; the board page lists what was typed there. Starting a
+  service, a private namespace through `rfork` (`ns { }`), unions,
+  `suspend`, the editor and Ctrl-C have run in emulators only,
   and no current has been measured. The Feather page also lists what a
   real nRF52840 may do differently from the emulators (its "hazard
   audit"). The Teensy 4.1 port has never run. The QEMU board's tables are
@@ -380,7 +391,10 @@ linked. A C file works the same way (`user/progs/crel.c`).
   (`cat << EOF` is `cat` on the console); a word ending in `:` starts a
   block, so `cut -d:` must be written `cut -d ":"`; `kill %1` does not
   parse, `kill PID` does; a number such as `01` is printed as `1`.
-- The shell is large: a 400 KB file and a 2 MB block per running instance.
+- The shell is large: a 400 KB file and a 2 MB block per running instance
+  on the QEMU boards; on the Feather about 112 KB of RAM, 103 KB of it
+  fixed tables, and a history of only 2 lines. A diet for the shell is
+  planned and the history is being fixed.
 - FAT: FAT32 only, new names 8.3 only, no `mkdir`, no rename, no redirection
   to a file on it, one volume.
 - A thread that faults while it holds a kernel lock no longer blocks the

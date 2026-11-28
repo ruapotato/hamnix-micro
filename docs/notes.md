@@ -4,8 +4,10 @@
 
 Notes are Plan 9's signals: a short text posted to a process. Hamnix Micro
 has them as Hamnix defines them (`notify` 270, `noted` 271), delivered the
-Plan 9 way, through files. **Emulators only** (QEMU Cortex-M7 and M4F, the
-Feather image in Renode); nothing here has run on a board. Where notes
+Plan 9 way, through files. Emulator-tested (QEMU Cortex-M7 and M4F, the
+Feather image in Renode), and run on the real Feather nRF52840
+(2026-11-28: `notetest` 10 of 10, `ctl` stop/start/kill, a note written
+to `/proc/N/note`). Where notes
 sit in the system: [`handbook.md`](handbook.md), section 11; a session:
 [`tour.md`](tour.md), step 6.
 

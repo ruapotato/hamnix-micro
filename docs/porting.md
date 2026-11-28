@@ -155,8 +155,10 @@ matter, with the Feather's values:
 | `fs/ns.ad` | bytes of one namespace's mount table (it grows by 64 as binds are made; docs/namespaces.md) | 4 / 4 / 1 KB |
 | `fs/p9c.ad`, `user/progs/exportfs.ad` | one 9P message: the kernel's buffer per mounted server, exportfs's two buffers | 4120 / 4120 / 1048 bytes |
 | `init/main.ad` | init thread stack | 16 / 16 / 3 KB (2 KB above its guard) |
-| `user/hamnix/hamsh.ad` (`shell.ad`) | the shell's static buffers; its arenas are a heap with start sizes and limits per board ([`shell-memory.md`](shell-memory.md)) | 215 KB / see `shell.ad` / 33 KB static, 7 KB of heap at the prompt |
+| `user/hamnix/hamsh.ad` (`shell.ad`) | the shell's static buffers; its arenas are a heap with start sizes and limits per board ([`shell-memory.md`](shell-memory.md)) | 215 KB / see `shell.ad` / 10 KB static, 6 KB of heap at the prompt |
 | `board.mk` | `GROW_hamsh`: the largest block the shell may grow to | 2 MB / 448 KB / 128 KB |
+| `board.mk` | `GROW_sort`, `GROW_vi`, `GROW_cp`, `GROW_ls`, `GROW_exportfs`: the largest block of the programs whose memory is their input's (`hmicro_heap`, [`shell-memory.md`](shell-memory.md) section 7) | 2 MB, 6 MB, 128, 128, 64 KB / 256, 256, 64, 64, 64 KB / 32, 32, 16, 8, 16 KB |
+| `shell.ad` | `SH_SB_EMERG_WORDS`: the one static scratch buffer of the shell, as large as its largest line buffer | 16 KB / 16 KB / 1 KB |
 | `lib/regex.ad`, `user/hamnix/grep.ad`, `ls.ad`, `lib/passwd/passwd.ad` | grep's tables, ls's listing, the passwd table | the boards' `progs.ad` |
 | `board.mk` | `STACK_<prog>`, `STACK_DEFAULT_BOARD` | 64 / 32 / 8 KB for the shell |
 

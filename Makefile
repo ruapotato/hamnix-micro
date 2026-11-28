@@ -76,6 +76,7 @@ PROGS_SKIP    :=
 BOARD_COBJS   :=
 BOARD_SHT4X   := 0
 BOARD_SWAPS   :=
+BOARD_IMAGE_MK :=
 include boards/$(BOARD_DIR)/board.mk
 ifeq ($(BOARD_SHT4X),1)
 COBJS_hmicro = $(COBJS_SHT4X)
@@ -306,11 +307,18 @@ $(B)/sd.img: tests/sd/readme.txt $(B)/user/hello | $(B)
 
 # Flash image for the Teensy loader (Intel HEX at the flash addresses) and
 # the raw image from 0x60000000 (what tests/imxrt/check_boot.py reads).
+# A board whose image is more than the linked ELF (the nRF52840: a stage-0
+# in front, a CRC in the image; boot/nrf52/stage0.mk) names its own rules
+# for the two in BOARD_IMAGE_MK.
+ifneq ($(BOARD_IMAGE_MK),)
+include $(BOARD_IMAGE_MK)
+else
 $(B)/hmicro.hex: $(B)/hmicro.elf
 	$(OBJCOPY) -O ihex $< $@
 
 $(B)/hmicro.bin: $(B)/hmicro.elf
 	$(OBJCOPY) -O binary $< $@
+endif
 
 # UF2 for the Adafruit nRF52 bootloader's drag-and-drop drive
 # (scripts/mkuf2.py; tests/nrf52/check_uf2.py checks the result).

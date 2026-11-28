@@ -45,3 +45,22 @@ hmicro_vectors:
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors
+
+/* The firmware update's image table (boot/nrf52/fwimage.h, FW_HDR_*;
+ * docs/update.md), directly behind the vector table (link.ld keeps it at
+ * +0x100).  The length is the linker's; scripts/mkfwimage.py fills in the
+ * CRC; stage-0 checks both at every reset before it starts this image.
+ * State 0 = confirmed: an image that arrives through the bootloader's
+ * drive starts without a trial (tools/hmflash.py sends 0xFFFFFFFF).      */
+        .section .fwhdr, "a", %progbits
+        .balign 4
+        .global hmicro_fwhdr
+        .type hmicro_fwhdr, %object
+hmicro_fwhdr:
+        .word   0x57464D48              /* FW_HDR_MAGIC "HMFW"            */
+        .word   1                       /* FW_HDR_VERSION                 */
+        .word   __fw_image_len          /* bytes from the vector table    */
+        .word   0                       /* CRC-32 (mkfwimage.py)          */
+        .word   0                       /* state: FW_STATE_CONFIRMED      */
+        .word   0, 0, 0
+        .size hmicro_fwhdr, . - hmicro_fwhdr

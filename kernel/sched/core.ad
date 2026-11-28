@@ -32,7 +32,7 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, cpu_ipsr, cpu_wfi, cpu_irq_disable, cpu_irq_enable, mmio_read32, mmio_write32
 from kernel.rt import rt_memset
-from mm.slab import kmalloc_aligned, kfree, umalloc_aligned, ufree, pfree
+from mm.slab import kmalloc, kmalloc_aligned, kfree, umalloc_aligned, ufree, pfree
 from kernel.mpu import mpu_switch, mpu_ctx_set, MpuCtx
 from board.board import board_tick_start, board_tick_stop_for, board_tick_resume
 from board.config import THREAD_MAX, KSTACK_DEFAULT, REAPER_STACK
@@ -82,6 +82,24 @@ WAIT_FOREVER: uint64 = 0xFFFFFFFFFFFFFFFF
 class WaitQueue:
     head: uint64                    # Ptr[Thread], FIFO
     tail: uint64
+
+
+# What a thread has that only the file system looks at: 512 bytes, which
+# were part of Thread, so that the table of THREAD_MAX threads held them for
+# every slot, used or not (8 KiB of the Feather's 256 for 16 slots).  A slot
+# gets one from the kernel heap when it is claimed (_thread_slot) and gives
+# it back when it is released (_slot_release): `px` is valid exactly while
+# state != T_UNUSED.  Whoever looks at ANOTHER thread's keeps interrupts
+# off from the test of its state to the last use (fs/hvfs.ad, _slot_is_open),
+# or is its parent while it is being made.
+class ProcExt:
+    # /fd names (fs/hvfs.ad): what /fd/N means for this process
+    fdn_kind: Array[16, int32]
+    fdn_arg: Array[16, int32]
+    fdn_pos: Array[16, uint64]
+    fd: Array[16, int32]            # open-file table indices, -1 = closed (fs/hvfs.ad)
+    cwd: Array[128, uint8]
+    errstr: Array[64, uint8]
 
 
 class Thread:
@@ -143,12 +161,9 @@ class Thread:
     stack_top: uint32               # end of the stack area = start of the image
     vf_wq: WaitQueue                # waits here for its rfork child to exec or end
     hold_wq: WaitQueue              # PF_HELD: waits here for its parent
-    # /fd names (fs/hvfs.ad): what /fd/N means for this process
-    fdn_kind: Array[16, int32]
-    fdn_arg: Array[16, int32]
-    fdn_pos: Array[16, uint64]
     # ---- per-thread kernel state used by other subsystems ----
-    fd: Array[16, int32]            # open-file table indices, -1 = closed (fs/hvfs.ad)
+    px: Ptr[ProcExt]                # its files, directory and error string (below); never
+                                    # null while the slot is in use
     # ---- notes (Plan 9's signals; see "notes" below) ----
     note_handler: uint32            # notify(handler): the function a note is handed to; 0 = none
     note_pending: uint32            # a note waits for delivery
@@ -157,8 +172,6 @@ class Thread:
     note_exc: uint32                # ... and the EXC_RETURN that context resumes with
     note_msg: Array[32, uint8]      # the note's text
     nsg: uint32                     # namespace group (fs/ns.ad); 0 = the boot namespace
-    cwd: Array[128, uint8]
-    errstr: Array[64, uint8]
     name: Array[16, uint8]
 
 
@@ -1010,18 +1023,35 @@ def _free_stacks(t: uint64):
         thr(t)[0].ustack_base = 0
 
 
+# Release a slot: T_UNUSED, and its ProcExt back to the kernel heap.
+def _slot_release(t: Ptr[Thread]):
+    irq: uint32 = cpu_irq_save()
+    pxm: uint64 = cast[uint64](t[0].px)
+    t[0].px = cast[Ptr[ProcExt]](0)
+    t[0].state = T_UNUSED
+    cpu_irq_restore(irq)
+    if pxm != 0:
+        kfree(pxm)
+
+
 # Claim a slot of the thread table: zeroed, state T_BLOCKED (not runnable),
 # a fresh id.  Null when the table is full.
 def _thread_slot() -> Ptr[Thread]:
+    pxm: uint64 = kmalloc(sizeof(ProcExt))
+    if pxm == 0:
+        return cast[Ptr[Thread]](0)
+    rt_memset(pxm, 0, sizeof(ProcExt))
     irq: uint32 = cpu_irq_save()
     slot: uint32 = 0
     while slot < THREAD_MAX and threads[slot].state != T_UNUSED:
         slot = slot + 1
     if slot == THREAD_MAX:
         cpu_irq_restore(irq)
+        kfree(pxm)
         return cast[Ptr[Thread]](0)
     t: Ptr[Thread] = &threads[slot]
     rt_memset(cast[uint64](t), 0, sizeof(Thread))
+    t[0].px = cast[Ptr[ProcExt]](pxm)
     t[0].state = T_BLOCKED          # claimed; not yet runnable
     t[0].tid = sched_next_tid
     sched_next_tid = sched_next_tid + 1
@@ -1054,10 +1084,10 @@ def _thread_common(t: Ptr[Thread], name: Ptr[uint8], prio: uint32, flags: uint32
     _copy_name(&t[0].name[0], name, 16)
     i: uint32 = 0
     while i < 16:
-        t[0].fd[i] = -1
+        t[0].px[0].fd[i] = -1
         i = i + 1
-    t[0].cwd[0] = 47
-    t[0].cwd[1] = 0
+    t[0].px[0].cwd[0] = 47
+    t[0].px[0].cwd[1] = 0
     if sched_spawn_hook_set != 0 and sched_current != 0:
         sched_spawn_hook(cast[uint64](t), sched_current)
 
@@ -1084,7 +1114,7 @@ def thread_create(name: Ptr[uint8], entry: uint64, arg: uint64, prio: uint32, st
         t[0].ustack_size = cast[uint64](ssz)
     if _thread_kstack(t, ksz) != 0 or ((flags & TF_USER) != 0 and t[0].ustack_base == 0):
         _free_stacks(cast[uint64](t))
-        t[0].state = T_UNUSED
+        _slot_release(t)
         return cast[Ptr[Thread]](0)
     mpu_ctx_set(&t[0].mpu, t[0].ustack_base, t[0].kstack_base, flags & TF_USER)
     i: uint32 = 0
@@ -1133,7 +1163,7 @@ def thread_create_proc(name: Ptr[uint8], prio: uint32, flags: uint32) -> Ptr[Thr
     if t == cast[Ptr[Thread]](0):
         return t
     if _thread_kstack(t, KSTACK_DEFAULT) != 0:
-        t[0].state = T_UNUSED
+        _slot_release(t)
         return cast[Ptr[Thread]](0)
     mpu_ctx_set(&t[0].mpu, 0, t[0].kstack_base, 2)
     t[0].exc_return = 0xFFFFFFFD
@@ -1318,7 +1348,7 @@ def _reap(t: Ptr[Thread]):
     if (t[0].flags & TF_PROC) != 0 and reap_stack_used > reap_kstack_max:
         reap_kstack_max = reap_stack_used
     _free_stacks(cast[uint64](t))
-    t[0].state = T_UNUSED
+    _slot_release(t)
 
 
 # Wait for thread `tid` to end, store its exit code and release it.  With
@@ -1413,7 +1443,7 @@ def thread_ustack_used(t: Ptr[Thread]) -> uint64:
 def set_current_errstr(s: Ptr[uint8]):
     if sched_current == 0:
         return
-    _copy_name(&thr(sched_current)[0].errstr[0], s, 64)
+    _copy_name(&thr(sched_current)[0].px[0].errstr[0], s, 64)
 
 
 def current_task_uid() -> uint32:

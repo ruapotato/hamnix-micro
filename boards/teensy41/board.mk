@@ -21,3 +21,4 @@ GROW_sort := 262144
 GROW_vi := 262144
 GROW_cp := 65536
 GROW_ls := 65536
+GROW_exportfs := 65536

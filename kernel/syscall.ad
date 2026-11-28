@@ -135,7 +135,7 @@ def _sys_thread_spawn(entry: uint64, arg: uint64, prio: uint64, stack: uint64) -
 def _sys_errstr(buf: uint64, n: uint64) -> int64:
     if n == 0:
         return 0
-    es: Ptr[uint8] = &current_thread()[0].errstr[0]
+    es: Ptr[uint8] = &current_thread()[0].px[0].errstr[0]
     out: Ptr[uint8] = cast[Ptr[uint8]](buf)
     i: uint64 = 0
     while i + 1 < n and es[i] != 0:
@@ -354,7 +354,7 @@ def _sys_p9(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint
         if rf > 0:
             _told(PF_TOLD_NOPROC, 0)
         elif (rf == -12 or rf == -11) and _told(PF_TOLD_NOPROC, 1) == 0:
-            _tell("out of memory: no new process (", &current_thread()[0].errstr[0])
+            _tell("out of memory: no new process (", &current_thread()[0].px[0].errstr[0])
         return cast[int64](rf)
     if nr == SYS_WAITPID_JC:
         if a1 != 0 and uok(a1, 8, 1) == 0:

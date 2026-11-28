@@ -626,6 +626,18 @@ if wait_for "hamsh\$ "; then
     sh 'sleep 1'
     sh 'mount /srv/ex /n/ex'
     sh 'echo p9-list ; ls /n/ex'
+    # milestone 6: /proc/self/ns with a mount line in it, replayed in a
+    # clean namespace by a second shell (the server is still posted)
+    sh 'cat /proc/self/ns > /tmp/ns.m'
+    sh "echo 'ns clean {' > /tmp/r9.hsh"
+    sh 'cat /tmp/ns.m >> /tmp/r9.hsh'
+    sh "echo 'cat /proc/self/ns > /tmp/ns.r' >> /tmp/r9.hsh"
+    sh "echo 'echo p9-replayed ; cat /n/ex/a' >> /tmp/r9.hsh"
+    sh "echo '}' >> /tmp/r9.hsh"
+    sh "echo 'exit 0' >> /tmp/r9.hsh"
+    shn 'hamsh /tmp/r9.hsh'
+    sh 'echo p9-ns-saved ; cat /tmp/ns.m ; echo p9-ns-saved-end'
+    sh 'echo p9-ns-replayed ; cat /tmp/ns.r ; echo p9-ns-replayed-end'
     sh 'cat /n/ex/a /n/ex/sub/d'
     sh 'echo through-the-mount > /n/ex/new'       # a built-in's redirection: open with create
     sh 'echo appended >> /n/ex/new'
@@ -649,6 +661,21 @@ if wait_for "hamsh\$ "; then
     sh 'mount -a /srv/ex /tmp/u9'
     sh 'echo p9-union ; ls /tmp/u9 | wc ; cat /tmp/u9/lfile /tmp/u9/sub/d'
     sh 'cat /proc/self/ns | grep u9'
+    # milestone 6: one mount, several processes at the same moment: three
+    # background copies of a 59 KB file and one in the foreground, then two
+    # writers at once
+    sh 'seq 11000 > /tmp/ex/big'
+    sh 'cat /n/ex/big > /tmp/c1 &'
+    sh 'cat /n/ex/big > /tmp/c2 &'
+    sh 'cat /n/ex/big | wc > /tmp/c3 &'
+    sh 'cat /n/ex/big > /tmp/c4'
+    sh 'sleep 2'
+    sh 'echo p9-four ; wc < /tmp/c1 ; wc < /tmp/c2 ; cat /tmp/c3 ; wc < /tmp/c4'
+    sh 'seq 3000 > /n/ex/w1 &'
+    sh 'seq 4000 > /n/ex/w2'
+    sh 'sleep 1'
+    sh 'echo p9-two ; wc < /tmp/ex/w1 ; wc < /tmp/ex/w2'
+    sh 'rm /tmp/ex/big /tmp/ex/w1 /tmp/ex/w2 /tmp/c1 /tmp/c2 /tmp/c4'
     sh 'unmount /tmp/u9'
     sh 'ns { mount /srv/ex /n/inner ; cat /n/inner/sub/d | tr a-z A-Z }'
     sh 'cat /n/inner/sub/d'
@@ -679,6 +706,19 @@ if wait_for "hamsh\$ "; then
     sh 'cp /bin/hello /n/pc/hello'
     sh '/n/pc/hello ran-from-the-pc'
     sh 'cat /proc/self/ns | grep /n/pc'
+    # milestone 6: a server that does not answer.  The PC's file is a FIFO
+    # nobody writes to, so hm9pd.py hangs in its open.  Ctrl-C ends the cat
+    # that waits; a second user of the mount is held up by the same request
+    # and can be interrupted as well; when the PC answers at last, the old
+    # reply is read away, the fid the first cat could not clunk is clunked,
+    # and the mount works.
+    mkfifo $PCDIR/slow
+    shn 'cat /n/pc/slow'; sleep 1; say '\x03'
+    sh 'echo p9-int $status'
+    shn 'cat /n/pc/sub/d'; sleep 1; say '\x03'
+    sh 'echo p9-int2 $status'
+    ( echo late > $PCDIR/slow ) & sleep 1
+    sh 'echo p9-recovered ; cat /n/pc/sub/d ; cat /n/pc/readme'
     sh 'rm /n/pc/readme'
     sh 'unmount /n/pc'
     sh 'cat /n/pc/sub/d'
@@ -921,6 +961,16 @@ nd="$(grep -cE '^\[[0-9]+\][+-]? +Done notetest catch$' $S)"
 [ "$nd" = 2 ] && ok "notes: the job with the handler ends by itself after its note; echo kill > /proc/PID/note ends a stopped one that has a handler (2 jobs done)" || bad "notes: $nd of 2 'notetest catch' jobs reported done"
 expect "ctl: echo stop > /proc/PID/ctl: ps shows the process stopped" $S '^ +[0-9]+ +[0-9]+ stop +[0-9]+ proc .* notetest$'
 expect "ctl: /proc/PID lists note, ctl and ns" $S '^ctl$'
+seq_is p9-replayed 1 "exported-one " "ns: a namespace text with a mount line, replayed in ns clean { } by a second shell: the file behind the mount is read there"
+nsm="$(sed -n '/^p9-ns-saved$/,/^p9-ns-saved-end$/p' $S | grep -v '^p9-ns')"; nsr="$(sed -n '/^p9-ns-replayed$/,/^p9-ns-replayed-end$/p' $S | grep -v '^p9-ns')"
+[ -n "$nsm" ] && [ "$nsm" = "$nsr" ] && echo "$nsm" | grep -q '^mount /srv/ex /n/ex$' && ok "ns: ... and its /proc/self/ns is the same $(echo "$nsm" | grep -c .) lines, the mount among them" || bad "ns: replayed namespace differs: saved '$nsm' replayed '$nsr'"
+# milestone 6: 9P under several users and under Ctrl-C
+BIG="$(seq 11000 | wc | tr -s ' ' | sed 's/^ //')"
+seq_is p9-four 4 "$BIG $BIG $BIG $BIG " "9p: four processes read one 59 KB file through one mount at the same moment: each gets all of it"
+seq_is p9-two 2 "$(seq 3000 | wc | tr -s ' ' | sed 's/^ //') $(seq 4000 | wc | tr -s ' ' | sed 's/^ //') " "9p: two processes write through one mount at the same moment: both files complete on the server"
+expect "9p serial: Ctrl-C ends a program that waits for a server that does not answer" $S '^p9-int 130$'
+expect "9p serial: ... and a second user of the mount, held up by the same request" $S '^p9-int2 130$'
+seq_is p9-recovered 2 "pc-deep a file on the PC " "9p serial: when the server answers at last the old reply is read away and the mount works (the connection was not given up)"
 # the same session as the fake e-paper panel showed it
 P=$B/panel-shell.txt
 python3 -I tests/display/panel2png.py $B/panel-shell.bin $B/panel-shell --font third_party/font8x8/font8x8_basic.h --yscale 2 --keep 3 > $P 2>&1; prc=$?

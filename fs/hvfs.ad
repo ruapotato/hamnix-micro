@@ -52,7 +52,7 @@
 
 from board.board import board_storage_init
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
+from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
 from kernel.rt import rt_memcpy, rt_memset
 from mm.slab import kmalloc, kfree
@@ -941,10 +941,10 @@ def _p9_finish(tok: uint64, tell: uint32):
     if tok == 0:
         return
     conn: uint32 = cast[uint32](tok >> 32) - 1
-    if tell != 0:
+    if tell != 0 and thread_dying() == 0:
         p9c_clunk(conn, cast[uint32](tok))
     else:
-        p9c_forget(conn, cast[uint32](tok))
+        p9c_forget(conn, cast[uint32](tok))     # clunked before the next request on that connection
     p9c_put(cast[uint64](conn))
 
 

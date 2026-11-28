@@ -187,11 +187,17 @@ def pipe_read(slot: int32, dst: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
         if nonblock != 0:
             cpu_irq_restore(irq)
             return 0
+        # A caller that has already been told to give up (it is being
+        # ended, or a note waits for it) must not start a wait that only
+        # the other side of the pipe can end.
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
         wq_wait(&p[0].rd_wq, WAIT_FOREVER)
         if p[0].used == 0:
             cpu_irq_restore(irq)
             return 0
-        if thread_killed() != 0:
+        if thread_killed() != 0 and p[0].count == 0:
             cpu_irq_restore(irq)
             return -4
     got: uint64 = 0
@@ -241,9 +247,12 @@ def pipe_write(slot: int32, src: Ptr[uint8], n: uint64, noblock: uint32) -> int6
                 if done > 0:
                     return cast[int64](done)
                 return cast[int64](EAGAIN)
-            wq_wait(&p[0].wr_wq, WAIT_FOREVER)
-            if thread_killed() != 0:
+            if thread_killed() == 0:
+                wq_wait(&p[0].wr_wq, WAIT_FOREVER)
+            if thread_killed() != 0 and p[0].count == PIPE_CAP:
                 cpu_irq_restore(irq)
+                if done > 0:
+                    return cast[int64](done)    # what did go in: the caller must know
                 return -4
             continue
         tail: uint32 = (p[0].head + p[0].count) & (PIPE_CAP - 1)

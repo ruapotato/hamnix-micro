@@ -24,10 +24,33 @@
 # how the server learns that it can stop.  Fids: 0 is the root of the
 # attach, 1..31 are handed out here.
 #
-# A request whose caller is ended (Ctrl-C) while it waits for the reply
-# leaves the reply on the wire; the next request on the connection reads it
-# away first.  A server that goes away makes every later request fail with
-# P9C_EIO ("9P: the server has gone").
+# A request whose caller is interrupted (Ctrl-C, a note) while it waits for
+# the reply leaves the reply on the wire; the next request on the
+# connection reads it away first.  Every point at which the wait can be
+# interrupted is one from which the connection gets back into step: before
+# anything of the request was sent (nothing is owed), after all of it was
+# sent (one reply is owed; a size field read in part is kept in `hdr`), or
+# in the middle of reading a reply (`rx_left` bytes are still to come).
+# Only a request that was sent in part cannot be recovered from.  A caller
+# that is itself interrupted while it reads such replies away fails with
+# "interrupted" and leaves the connection as it found it.
+#
+# A fid whose owner could not tell the server that it is done with it (the
+# owner was ended while a server did not answer, or a fault ended it) is
+# not forgotten: its number stays taken and it is clunked before the next
+# request anybody makes on the connection (`unclunked`).
+#
+# Why there is no Tflush.  Tflush lets a client tell the server to abandon
+# a request.  The servers at the other end here (exportfs, hm9pd.py,
+# Hamnix's p9srv_demo) take one request at a time: one that is blocked in a
+# request does not read the Tflush until that request is over, at which
+# point it answers the old request first.  For such a server "read the old
+# reply away" is exactly as good, and it needs no second tag.  A server
+# that does not answer for good holds up every user of its mount; each of
+# them can be interrupted, and the mount can be unmounted.
+#
+# A server that goes away makes every later request fail with P9C_EIO ("9P:
+# the server has gone").
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
@@ -78,6 +101,11 @@ class P9Conn:
     dead: uint32
     owed: uint32                    # replies still on the wire that nobody waits for
     rx_left: uint32                 # ... and what is left of one that was half read
+    hdr_n: uint32                   # bytes of an owed reply's size field read so far
+    hdr: Array[4, uint8]            # ... and those bytes
+    sent: uint32                    # the request of the _rpc under way (or last made) was sent
+    unclunked: uint32               # bit n: fid n must be clunked before the next request
+    interrupted: uint64             # requests whose caller did not wait for the reply (statistics)
     buf: uint64                     # msize bytes: the request, then its reply
     calls: uint64                   # requests sent (statistics)
     lock: Mutex
@@ -150,6 +178,8 @@ def _tx(c: Ptr[P9Conn], p: Ptr[uint8], n: uint32) -> int32:
             r = pipe_write(c[0].wp, at, cast[uint64](n - done), 0)
         else:
             r = devtree_write(cast[uint32](c[0].rp), at, cast[uint64](n - done), 0)
+        if r == -4 and done == 0:
+            return P9C_EINTR            # interrupted before a byte went out: nothing is owed
         if r <= 0:
             c[0].dead = 1               # half a request is on the wire, or nobody reads
             return P9C_EIO
@@ -157,8 +187,8 @@ def _tx(c: Ptr[P9Conn], p: Ptr[uint8], n: uint32) -> int32:
     return 0
 
 
-# Read n bytes.  0; P9C_EINTR when the caller was ended (the rest stays on the
-# wire, counted in rx_left by the caller); P9C_EIO when the server has gone.
+# Read n bytes.  0; P9C_EINTR when the caller was interrupted (got[0] says
+# how much had arrived); P9C_EIO when the server has gone.
 def _rx(c: Ptr[P9Conn], p: Ptr[uint8], n: uint32, got: Ptr[uint32]) -> int32:
     got[0] = 0
     while got[0] < n:
@@ -177,17 +207,24 @@ def _rx(c: Ptr[P9Conn], p: Ptr[uint8], n: uint32, got: Ptr[uint32]) -> int32:
     return 0
 
 
-# Read replies away that an ended caller left behind.
+# Read replies away that an interrupted caller left behind.  0;
+# P9C_EINTR when this caller is interrupted too (the connection stays in
+# step: what was read of a size field is in hdr, of a body in rx_left).
 def _drain(c: Ptr[P9Conn]) -> int32:
     junk: Array[64, uint8]
     got: uint32 = 0
     while c[0].owed != 0 or c[0].rx_left != 0:
         if c[0].rx_left == 0:
-            rc: int32 = _rx(c, &junk[0], 4, &got)
+            rc: int32 = _rx(c, &c[0].hdr[c[0].hdr_n], 4 - c[0].hdr_n, &got)
+            c[0].hdr_n = c[0].hdr_n + got
             if rc != 0:
-                c[0].dead = 1           # not even a whole size field: no way back into step
+                return rc
+            c[0].hdr_n = 0
+            sz: uint32 = _g32(&c[0].hdr[0], 0)
+            if sz < 7 or sz > c[0].msize:
+                c[0].dead = 1           # not a 9P message: no way back into step
                 return P9C_EIO
-            c[0].rx_left = _g32(&junk[0], 0) - 4
+            c[0].rx_left = sz - 4
             c[0].owed = c[0].owed - 1
         while c[0].rx_left != 0:
             k: uint32 = c[0].rx_left
@@ -195,10 +232,40 @@ def _drain(c: Ptr[P9Conn]) -> int32:
                 k = 64
             rc2: int32 = _rx(c, &junk[0], k, &got)
             c[0].rx_left = c[0].rx_left - got
-            if rc2 == P9C_EINTR:
-                return P9C_EINTR
             if rc2 != 0:
-                return P9C_EIO
+                return rc2
+    return 0
+
+
+# Clunk the fids whose owners could not (see the top).  The requests go out
+# from a buffer of their own, because the caller's request is in the
+# connection's; each reply is owed and read away.  The connection's lock is
+# held.  0, or what stopped it.
+def _clunk_left(c: Ptr[P9Conn]) -> int32:
+    m: Array[12, uint8]
+    while c[0].unclunked != 0:
+        fid: uint32 = 1
+        while fid < 32 and (c[0].unclunked & (cast[uint32](1) << fid)) == 0:
+            fid = fid + 1
+        if fid == 32:
+            c[0].unclunked = 0
+            break
+        _p32(&m[0], 0, 11)
+        m[4] = cast[uint8](P9C_TCLUNK)
+        _p16(&m[0], 5, 1)
+        _p32(&m[0], 7, fid)
+        rc: int32 = _tx(c, &m[0], 11)
+        if rc != 0:
+            return rc
+        c[0].calls = c[0].calls + 1
+        irq: uint32 = cpu_irq_save()
+        c[0].unclunked = c[0].unclunked & (0xFFFFFFFF ^ (cast[uint32](1) << fid))
+        c[0].fids = c[0].fids & (0xFFFFFFFF ^ (cast[uint32](1) << fid))
+        cpu_irq_restore(irq)
+        c[0].owed = c[0].owed + 1
+        rc = _drain(c)
+        if rc != 0:
+            return rc
     return 0
 
 
@@ -226,7 +293,10 @@ def _rpc(c: Ptr[P9Conn], n: uint32) -> int32:
         set_current_errstr("9P: the server has gone")
         return P9C_EIO
     want: uint32 = cast[uint32](b[4]) + 1
+    c[0].sent = 0
     rc: int32 = _drain(c)
+    if rc == 0:
+        rc = _clunk_left(c)
     if rc == 0:
         _p32(b, 0, n)
         rc = _tx(c, b, n)
@@ -236,10 +306,18 @@ def _rpc(c: Ptr[P9Conn], n: uint32) -> int32:
         else:
             set_current_errstr("9P: the server has gone")
         return rc
+    c[0].sent = 1
     c[0].calls = c[0].calls + 1
     rc = _rx(c, b, 4, &got)
-    if rc == P9C_EINTR and got == 0:
+    if rc == P9C_EINTR:
+        # the reply is owed; what has come of its size field is kept
         c[0].owed = c[0].owed + 1
+        c[0].interrupted = c[0].interrupted + 1
+        c[0].hdr_n = got
+        hk: uint32 = 0
+        while hk < got:
+            c[0].hdr[hk] = b[hk]
+            hk = hk + 1
         set_current_errstr("interrupted")
         return P9C_EINTR
     size: uint32 = 0
@@ -252,6 +330,7 @@ def _rpc(c: Ptr[P9Conn], n: uint32) -> int32:
         rc = _rx(c, cast[Ptr[uint8]](cast[uint64](b) + 4), size - 4, &got)
         if rc == P9C_EINTR:
             c[0].rx_left = size - 4 - got
+            c[0].interrupted = c[0].interrupted + 1
             set_current_errstr("interrupted")
             return P9C_EINTR
     if rc != 0:
@@ -388,6 +467,10 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     c[0].dead = 0
     c[0].owed = 0
     c[0].rx_left = 0
+    c[0].hdr_n = 0
+    c[0].sent = 0
+    c[0].unclunked = 0
+    c[0].interrupted = 0
     c[0].refs = 0
     c[0].calls = 0
     i: uint32 = 0
@@ -439,6 +522,14 @@ def _fid_new(c: Ptr[P9Conn]) -> int32:
             return cast[int32](f)
         f = f + 1
     return -1
+
+
+def _fid_later(c: Ptr[P9Conn], fid: uint32):
+    if fid == 0 or fid >= 32:
+        return
+    irq: uint32 = cpu_irq_save()
+    c[0].unclunked = c[0].unclunked | (cast[uint32](1) << fid)
+    cpu_irq_restore(irq)
 
 
 def _fid_free(c: Ptr[P9Conn], fid: uint32):
@@ -497,7 +588,13 @@ def p9c_walk(n: uint32, rel: Ptr[uint8], skip_last: uint32, last: Ptr[uint32], q
         else:
             qt[0] = cast[uint32](b[9 + (nq - 1) * 13])
     if r < 0:
-        _fid_free(c, cast[uint32](fid))
+        if r == P9C_EINTR and c[0].sent != 0:
+            # the caller did not wait for the answer: the server may have
+            # made the fid.  It is clunked before the next request (an
+            # error from the server, if it did not, is read away).
+            _fid_later(c, cast[uint32](fid))
+        else:
+            _fid_free(c, cast[uint32](fid))
         mutex_unlock(&c[0].lock)
         return r
     mutex_unlock(&c[0].lock)
@@ -590,10 +687,16 @@ def _fid_op(n: uint32, fid: uint32, t: uint32, release: uint32) -> int32:
     c: Ptr[P9Conn] = _conn(n)
     mutex_lock(&c[0].lock)
     r: int32 = 0
+    c[0].sent = 0
     if c[0].dead == 0:
         r = _rpc(c, _head(c, t, fid))
     if release != 0:
-        _fid_free(c, fid)
+        if r < 0 and c[0].sent == 0 and c[0].dead == 0:
+            # the server never heard of it (the caller was interrupted
+            # first): the fid is still the server's, to be clunked later
+            _fid_later(c, fid)
+        else:
+            _fid_free(c, fid)
     mutex_unlock(&c[0].lock)
     if r < 0:
         return r
@@ -605,12 +708,12 @@ def p9c_clunk(n: uint32, fid: uint32) -> int32:
     return _fid_op(n, fid, P9C_TCLUNK, 1)
 
 
-# Forget a fid without telling the server (the caller cannot wait for it).
+# Give up a fid without telling the server now: the caller cannot wait for
+# it (it is being ended, or it is the reaper cleaning up after a fault).
+# Takes no lock, so it cannot be held up by a server that does not answer.
+# The fid is clunked before the next request on the connection.
 def p9c_forget(n: uint32, fid: uint32):
-    c: Ptr[P9Conn] = _conn(n)
-    mutex_lock(&c[0].lock)
-    _fid_free(c, fid)
-    mutex_unlock(&c[0].lock)
+    _fid_later(_conn(n), fid)
 
 
 # Tremove: removes the file and clunks the fid.
@@ -642,3 +745,7 @@ def p9c_stat(n: uint32, fid: uint32, buf: Ptr[uint8], nbuf: uint64) -> int64:
 # Figures for /proc and the tests.
 def p9c_calls(n: uint32) -> uint64:
     return p9_conns[n].calls
+
+
+def p9c_interrupted(n: uint32) -> uint64:
+    return p9_conns[n].interrupted

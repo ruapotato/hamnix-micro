@@ -57,6 +57,10 @@ endif
 NRF_APP_START ?= 0x26000
 UF2_FAMILY := 0xADA52840
 LDFLAGS_BOARD := --defsym=__app_start=$(NRF_APP_START)
+# Firmware self-update (docs/update.md): the first 8 KB of the application
+# area are stage-0 (boot/nrf52/), the system image is linked behind it
+# (link.ld) and hmicro.bin/.hex/.uf2 hold both.
+BOARD_IMAGE_MK := boot/nrf52/stage0.mk
 # Stacks (bytes; the rest of a program's block is its data).  A program's
 # stack also holds its arguments and environment (up to 1 KiB here).  The
 # numbers are what each program used at most in the Renode sessions (the

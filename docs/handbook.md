@@ -281,6 +281,13 @@ call 518) prints `[hmicro] exit status N` and requests a system reset
 `-no-reboot` ends its run there, which is the whole protocol between an
 image and the test harness.
 
+On the Feather there is one more step in front of step 1 since the
+firmware self-update: the bootloader starts **stage-0**, 8 KB at the start
+of the application area, which checks the system image's CRC and starts
+it, or stays and waits on the console UART for `tools/hmflash.py`. `halt
+fwupdate` hands the running system to the same code. [`update.md`](update.md)
+describes it. Emulator-tested only.
+
 On the Feather the red LED shows three stages without a console: on at
 step 3, blinking at 1 Hz once the scheduler and its tick run, and N short
 flashes repeated after a fatal error with code N.
@@ -321,11 +328,12 @@ Flash (1 MB)
 0x000F4000  Adafruit's bootloader                         never written
 0x000EA000  the bootloader layout's application-data area never written
 0x000AD000  __uf2_limit: bootloader 0.2.6 writes nothing at or above this
-0x000A65B8  end of the image (27,208 bytes below the limit)
-0x000A5B70  initial values of .data                2,632 bytes
-0x00060000  /bin: 38 programs, run in place      285,552 bytes
-0x0004B448  end of kernel code and constants; unused up to 0x60000
-0x00026000  vector table, kernel                 152,648 bytes
+0x000A76E0  end of the image (22,816 bytes below the limit)
+0x000A6AB8  initial values of .data                3,112 bytes
+0x00060000  /bin: 39 programs, run in place      289,464 bytes
+0x00055258  end of kernel code and constants; unused up to 0x60000
+0x00028000  vector table, image table, kernel    184,920 bytes
+0x00026000  stage-0 of the firmware update (update.md)  8,192 bytes
 0x00001000  SoftDevice S140 (not used; left as it is)
 0x00000000  MBR
 ```

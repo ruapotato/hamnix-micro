@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- nRF52840 firmware self-update, the kernel's side: hand the
+# machine to the flasher that stage-0 carries (boot/nrf52/, docs/update.md).
+# NEVER RUN ON THE CHIP as of this commit.
+#
+# Nothing of the update is in the kernel: the flasher is a blob in stage-0's
+# flash pages, described by a table at __app_start + 0x40 (FW_S0_* in
+# boot/nrf52/fwimage.h).  fw_enter copies it to the RAM address it was
+# linked for (the top 16 KB of RAM: the end of the program arena, which no
+# longer matters because nothing returns from here) and calls it.  The
+# caller has interrupts off and the console drained (kernel/exit.ad,
+# board_halt).  RAM is not executable under the kernel's MPU plan, so the
+# MPU is switched off first.
+
+from kernel.cpu import mmio_read32, mmio_write32
+from kernel.print import kputs, kput_u64, kput_hex32
+
+extern def __app_start()
+
+FW_S0_OFF: uint64 = 0x40             # unchecked: boot/nrf52/fwimage.h (tests/nrf52/check_image.py compares)
+FW_S0_MAGIC: uint32 = 0x30534D48     # unchecked: same, "HMS0"
+FW_HDR_OFF: uint64 = 0x100           # unchecked: same
+FW_MODE_UPDATE: uint32 = 1           # unchecked: same
+FW_MODE_CONFIRM: uint32 = 2          # unchecked: same
+FW_HDR_W_CONFIRMED: uint64 = 5      # unchecked: same (the word that is 0 once the image is confirmed)
+FW_HALT_UPDATE: uint32 = 70          # unchecked: policy -- `halt fwupdate` (user/progs/halt.ad)
+FW_HALT_CONFIRM: uint32 = 71         # unchecked: policy -- `halt fwconfirm`
+FW_MPU_CTRL: uint64 = 0xE000ED94     # unchecked: ARMv7-M architecture (MPU_CTRL)
+FW_WDT_BASE: uint64 = 0x40010000     # hdr: NRF_WDT_BASE
+FW_WDT_RUNSTATUS: uint64 = 0x400     # hdr: NRF_WDT_Type.RUNSTATUS
+
+# The registers the flasher uses (boot/nrf52/flasher.c and hw_nrf52.h are C
+# and carry their own copies).  They are listed here, unused by the kernel,
+# so that tests/nrf52/check_regs.py checks them against Nordic's header;
+# tests/nrf52/check_image.py then compares the C files' numbers with these
+# and with soc/nrf52840/soc.ad, soc/nrf52/uarte_onebyte.ad and gpio.ad.
+FW_NVMC_BASE: uint64 = 0x4001E000    # hdr: NRF_NVMC_BASE
+FW_NVMC_READY: uint64 = 0x400        # hdr: NRF_NVMC_Type.READY
+FW_NVMC_CONFIG: uint64 = 0x504       # hdr: NRF_NVMC_Type.CONFIG
+FW_NVMC_ERASEPAGE: uint64 = 0x508    # hdr: NRF_NVMC_Type.ERASEPAGE
+FW_NVMC_ICACHECNF: uint64 = 0x540    # hdr: NRF_NVMC_Type.ICACHECNF
+FW_NVMC_REN: uint32 = 0              # hdr: NVMC_CONFIG_WEN_Ren
+FW_NVMC_WEN: uint32 = 1              # hdr: NVMC_CONFIG_WEN_Wen
+FW_NVMC_EEN: uint32 = 2              # hdr: NVMC_CONFIG_WEN_Een
+FW_WDT_TASKS_START: uint64 = 0x000   # hdr: NRF_WDT_Type.TASKS_START
+FW_WDT_CRV: uint64 = 0x504           # hdr: NRF_WDT_Type.CRV
+FW_WDT_CONFIG: uint64 = 0x50C        # hdr: NRF_WDT_Type.CONFIG
+FW_WDT_RR0: uint64 = 0x600           # hdr: NRF_WDT_Type.RR[0]
+FW_WDT_RELOAD: uint32 = 0x6E524635   # hdr: WDT_RR_RR_Reload
+FW_WDT_CONFIG_SLEEP_RUN: uint32 = 1  # hdr: WDT_CONFIG_SLEEP_Msk
+FW_UARTE_TASKS_STOPTX: uint64 = 0x00C        # hdr: NRF_UARTE_Type.TASKS_STOPTX
+FW_UARTE_EVENTS_TXSTOPPED: uint64 = 0x158    # hdr: NRF_UARTE_Type.EVENTS_TXSTOPPED
+
+
+def _s0(word: uint64) -> uint32:
+    return mmio_read32(cast[uint64](&__app_start) + FW_S0_OFF + word * 4)
+
+
+# 1 when this image was started by a stage-0 (and so can update itself).
+def fw_have_stage0() -> uint32:
+    if _s0(0) == FW_S0_MAGIC:
+        return 1
+    return 0
+
+
+# One line of the boot report.
+def fw_report():
+    if fw_have_stage0() == 0:
+        kputs("firmware: no stage-0 in front of this image: no self-update\n")
+        return
+    hdr: uint64 = cast[uint64](&__app_start) + cast[uint64](_s0(7)) + FW_HDR_OFF
+    kputs("firmware: stage-0 v")
+    kput_u64(cast[uint64](_s0(1)))
+    kputs(", image CRC ")
+    kput_hex32(mmio_read32(hdr + 12))
+    if mmio_read32(hdr + FW_HDR_W_CONFIRMED * 4) == 0:
+        kputs(", confirmed")
+    else:
+        kputs(", ON TRIAL: `halt fwconfirm` within ")
+        kput_u64(cast[uint64](_s0(9)))
+        kputs(" s of the start keeps it")
+    if (mmio_read32(FW_WDT_BASE + FW_WDT_RUNSTATUS) & 1) != 0:
+        kputs("; watchdog running")
+    kputs("\n")
+
+
+# Does not return when there is a stage-0.
+def fw_enter(mode: uint32):
+    if fw_have_stage0() == 0:
+        kputs("firmware: no stage-0 in front of this image (docs/update.md): restarting instead\n")
+        return
+    src: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](_s0(3)))
+    dst: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](_s0(5)))
+    n: uint64 = cast[uint64](_s0(4)) >> 2
+    entry: uint64 = cast[uint64](_s0(6))
+    mmio_write32(FW_MPU_CTRL, 0)
+    i: uint64 = 0
+    while i < n:
+        dst[i] = src[i]
+        i = i + 1
+    f: Fn[int32, uint32] = cast[Fn[int32, uint32]](entry)
+    f(mode)

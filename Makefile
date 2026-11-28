@@ -77,6 +77,7 @@ PROGS_SKIP    :=
 BOARD_COBJS   :=
 BOARD_SHT4X   := 0
 BOARD_SWAPS   :=
+BOARD_IMAGE_MK :=
 include boards/$(BOARD_DIR)/board.mk
 # SHMEM_STAT=1: the shell built with its memory measurement (lib/shmemstat_on.ad
 # in the place of the empty lib/shmemstat.ad) and a kernel that prints what
@@ -322,11 +323,18 @@ $(B)/sd.img: tests/sd/readme.txt $(B)/user/hello | $(B)
 
 # Flash image for the Teensy loader (Intel HEX at the flash addresses) and
 # the raw image from 0x60000000 (what tests/imxrt/check_boot.py reads).
+# A board whose image is more than the linked ELF (the nRF52840: a stage-0
+# in front, a CRC in the image; boot/nrf52/stage0.mk) names its own rules
+# for the two in BOARD_IMAGE_MK.
+ifneq ($(BOARD_IMAGE_MK),)
+include $(BOARD_IMAGE_MK)
+else
 $(B)/hmicro.hex: $(B)/hmicro.elf
 	$(OBJCOPY) -O ihex $< $@
 
 $(B)/hmicro.bin: $(B)/hmicro.elf
 	$(OBJCOPY) -O binary $< $@
+endif
 
 # UF2 for the Adafruit nRF52 bootloader's drag-and-drop drive
 # (scripts/mkuf2.py; tests/nrf52/check_uf2.py checks the result).
@@ -337,7 +345,7 @@ $(B)/hmicro.uf2: $(B)/hmicro.hex scripts/mkuf2.py
 # (tests/nrf52/run_all.sh).
 test-nrf52:
 	$(MAKE) BOARD=feather-nrf52840 ADDER=$(ADDER)
-	$(MAKE) BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte B=build/feather-onebyte ADDER=$(ADDER) build/feather-onebyte/hmicro.elf
+	$(MAKE) BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte B=build/feather-onebyte ADDER=$(ADDER) build/feather-onebyte/hmicro.elf build/feather-onebyte/hmicro.bin
 	$(MAKE) ADDER=$(ADDER) build/startup.o build/aeabi.o
 	ADDER=$(ADDER) bash tests/nrf52/run_all.sh
 

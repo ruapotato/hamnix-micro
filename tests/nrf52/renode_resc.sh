@@ -2,24 +2,45 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # renode_resc.sh ELF PORT [REPL]: the Renode script the nRF52 sessions start
-# from (stdout): the platform, the image started the way Adafruit's
-# bootloader starts it (MSP and PC from the vector table at 0x26000), the
-# console UART on a TCP server socket.  Run from the firmware root.
+# from (stdout): the platform, the flash as the bootloader's drive leaves
+# it after hmicro.uf2 was copied (everything erased, then the .bin that
+# lies beside the ELF -- stage-0 and the system image -- at the application
+# start), a stand-in for the bootloader at address 0 that starts the
+# application at every reset (tests/nrf52/fakeboot.S), the console UART on
+# a TCP server socket.  Run from the firmware root.
 # XONXOFF=1 (the default): the UARTE model plays a terminal that honours
 # XON/XOFF, as `picocom --flow x` does; XONXOFF=0 for a 9P session, where
 # 0x13 is data.  IRQ_DELAY_US=N: every UARTE interrupt reaches the
-# processor N microseconds late.
+# processor N microseconds late.  FW_IMAGE=FILE: that .bin instead;
+# FW_IMAGE=none: the application area stays erased.  MONITOR_ONLY=1: do not
+# start (the caller's script goes on).  NVMC_STRICT=true: every access of
+# the processor to flash goes through the NVMC model (a write without WEN
+# is refused and counted; slower: the firmware-update tests set it).
 REPL="${3:-tests/nrf52/feather_nrf52840.repl}"
 X=true; [ "${XONXOFF:-1}" = 0 ] && X=false
+APP="${NRF_APP_START:-0x26000}"
+BIN="${FW_IMAGE:-${1%.elf}.bin}"
+D="$(dirname "$1")"
+clang --target=thumbv7em-none-eabi -mcpu=cortex-m4 -mthumb -DAPP_START=$APP -c tests/nrf52/fakeboot.S -o "$D/fakeboot.o" \
+    && llvm-objcopy -O binary "$D/fakeboot.o" "$D/fakeboot.bin" || exit 1
 cat <<RESC
 include @$(pwd)/tests/nrf52/renode/HmNrfUarte.cs
+include @$(pwd)/tests/nrf52/renode/HmNrfNvmc.cs
 mach create "feather"
 machine LoadPlatformDescription @$(pwd)/$REPL
 sysbus.uart0 XonXoff $X
 sysbus.uart0 IrqDelayMicroseconds ${IRQ_DELAY_US:-0}
-sysbus LoadELF @$(pwd)/$1
-cpu VectorTableOffset 0x26000
+sysbus.nvmc Strict ${NVMC_STRICT:-false}
+sysbus.nvmc Blank
+sysbus.nvmc Factory true
+sysbus LoadBinary @$(pwd)/$D/fakeboot.bin 0x0
+RESC
+[ "$BIN" = none ] || echo "sysbus LoadBinary @$(pwd)/$BIN $APP"
+cat <<RESC
+sysbus.nvmc Factory false
+sysbus LoadSymbolsFrom @$(pwd)/$1
+cpu VectorTableOffset 0x0
 emulation CreateServerSocketTerminal $2 "term" false
 connector Connect sysbus.uart0 term
-start
 RESC
+[ "${MONITOR_ONLY:-0}" = 1 ] || echo start

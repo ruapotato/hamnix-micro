@@ -36,6 +36,7 @@ from soc.nrf52.uarte import uarte_init, uarte_putc, uarte_flush, uarte_rx_irq_en
 from soc.nrf52.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, PULL_UP, DRIVE_S0S1
 from soc.nrf52.rtc import rtc_tick_start, rtc_tick_ack, rtc_tick_stop_for, rtc_tick_resume, rtc_suspend, rtc_stops
 from soc.nrf52.delay import delay_init, delay_us
+from soc.nrf52.fwupdate import fw_enter, fw_report, FW_HALT_UPDATE, FW_HALT_CONFIRM, FW_MODE_UPDATE, FW_MODE_CONFIRM
 
 extern def __xbss_start()
 extern def __xbss_end()
@@ -412,6 +413,7 @@ def board_late_init():
     kputs(", MPU window ")
     kput_u64(cast[uint64](_xip_size() / 1024))
     kputs(" KB\n")
+    fw_report()
     thread_create("led", cast[uint64](&_led_main), 0, 6, 1024, TF_DETACHED)    # detached: its stack is freed when a program takes the LED
     kputs("memory: kernel heap ")
     kput_u64(cast[uint64](kheap.used_bytes))
@@ -500,6 +502,14 @@ def board_halt(code: uint32):
     _mem_report()
     uarte_flush(UARTE0_BASE)
     if code == 0:
+        return
+    # `halt fwupdate`, `halt fwconfirm`: the firmware update's flasher takes
+    # the machine (soc/nrf52/fwupdate.ad, docs/update.md); no return.
+    if code == FW_HALT_UPDATE:
+        fw_enter(FW_MODE_UPDATE)
+        return
+    if code == FW_HALT_CONFIRM:
+        fw_enter(FW_MODE_CONFIRM)
         return
     if code == 87:
         # `halt uf2`: POWER.GPREGRET = DFU_MAGIC_UF2_RESET (0x57, Adafruit

@@ -9,7 +9,11 @@
  *   0x00000000  MBR (4 KB)                      never written by a UF2 copy
  *   0x00001000  SoftDevice S140 6.1.1           kept: Hamnix Micro does not use it,
  *                                               the bootloader's BLE DFU does
- *   0x00026000  APPLICATION = this image        __app_start (board.mk)
+ *   0x00026000  APPLICATION                     __app_start (board.mk):
+ *               stage-0, 8 KB (boot/nrf52/: the reset stub and the flasher
+ *               of the firmware self-update, docs/update.md); NOT linked
+ *               here, scripts/mkfwimage.py puts it in front
+ *   0x00028000  this image: __app_start + __stage0_size
  *   0x000AD000  __uf2_limit: Adafruit's bootloader 0.2.6 (2018, shipped on
  *               early boards) SILENTLY DROPS UF2 blocks at or above this
  *               address.  Found on the first real board: the image then
@@ -20,8 +24,9 @@
  *   0x000EA000  application data (40 KB, CircuitPython/Arduino file system;
  *               USER_FLASH_END of later bootloaders)
  *   0x000F4000  bootloader, 0x000FE000 MBR parameters, 0x000FF000 settings
- * In the application area:
- *   __app_start  vector table, kernel code and constants
+ * In this image:
+ *   0x00028000   vector table, the update's image table (.fwhdr, at
+ *                +0x100: boot/nrf52/fwimage.h), kernel code and constants
  *   0x00060000   /bin: the ROM file table, on a 128 KB boundary
  *                (programs' code runs from here in place, so the MPU opens
  *                this window, and only this, read-only to processes;
@@ -48,10 +53,11 @@ ENTRY(Reset_Handler)
 
 MEMORY
 {
-    FLASH (rx) : ORIGIN = 0x00026000, LENGTH = 0x000EA000 - 0x00026000
+    FLASH (rx) : ORIGIN = 0x00028000, LENGTH = 0x000EA000 - 0x00028000
     RAM  (rwx) : ORIGIN = 0x20000000, LENGTH = 256K
 }
 
+__stage0_size = 0x2000;               /* = FW_STAGE0_SIZE (boot/nrf52/fwimage.h) */
 __romfs_window = 0x00060000;
 __uf2_limit = 0x000AD000;             /* bootloader 0.2.6 drops UF2 blocks from here on */
 __prog_start = 0x20018000;
@@ -79,6 +85,7 @@ SECTIONS
     {
         __vectors_start = .;
         KEEP(*(.vectors))
+        KEEP(*(.fwhdr))
         *(.text .text.*)
         *(EXCLUDE_FILE(*romfs.o) .rodata EXCLUDE_FILE(*romfs.o) .rodata.*)
         . = ALIGN(8);
@@ -137,6 +144,7 @@ SECTIONS
     } > RAM :ram
 
     __flash_end = LOADADDR(.data) + SIZEOF(.data);
+    __fw_image_len = __flash_end - ORIGIN(FLASH);
     __ram_end = ORIGIN(RAM) + LENGTH(RAM);
 
     __user_end = __prog_start;
@@ -149,8 +157,10 @@ SECTIONS
     __ramdisk_start = 0;
     __ramdisk_size = 0;
 
-    ASSERT(__app_start == ORIGIN(FLASH), "NRF_APP_START (board.mk) and the FLASH origin differ")
-    ASSERT(ADDR(.text) == ORIGIN(FLASH) && __vectors_start == ORIGIN(FLASH), "the vector table must be the first word of the application")
+    ASSERT(__app_start + __stage0_size == ORIGIN(FLASH), "NRF_APP_START (board.mk) + stage-0's 8 KB and the FLASH origin differ")
+    ASSERT(ADDR(.text) == ORIGIN(FLASH) && __vectors_start == ORIGIN(FLASH), "the vector table must be the first word of the image")
+    ASSERT(hmicro_fwhdr == ORIGIN(FLASH) + 0x100, "the update's image table must be at +0x100 (FW_HDR_OFF)")
+    ASSERT(__fw_image_len % 4 == 0, "the image's length must be a multiple of 4")
     ASSERT(__vectors_start % 256 == 0, "the vector table must be 256-byte aligned")
     ASSERT(__text_end <= __romfs_window, "kernel code runs into the /bin window (__romfs_window)")
     ASSERT(__flash_end <= __uf2_limit, "image ends at or above 0xAD000: Adafruit bootloader 0.2.6 would silently not write the rest (see the comment at the top)")

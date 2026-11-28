@@ -34,13 +34,13 @@ and is even less tested than the Express: it has never run on a Sense.
 | | |
 |--|--|
 | Build | `make BOARD=feather-nrf52840 ADDER=../adder` → `build/feather-nrf52840/hmicro.uf2` (and `.hex`, `.bin`, `.elf`) |
-| Flash | double-tap reset, copy the `.uf2` to the `FTHR840BOOT` drive (section 3) |
+| Flash | double-tap reset, copy the `.uf2` to the `FTHR840BOOT` drive (section 3). Once an image with a stage-0 is on the board: `tools/hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2` over the console cable, no button ([`../update.md`](../update.md); emulator-tested only) |
 | Console | UARTE0 on the header pins: **GND**, board **RX = P0.24**, board **TX = P0.25**; 115200 baud, 8N1, 3.3 V (section 2). No USB console |
 | Flow control | XON/XOFF sent by default (`picocom --flow x`); an RTS line is optional ("Build options") |
 | LEDs, button | red P1.15 (`/dev/gpio/red`; the heartbeat until something writes to it), blue P1.10 (`/dev/gpio/blue`), user switch P1.02 (`/dev/gpio/button`) |
 | Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
-| Programs | `/bin` runs in place from flash (RWPI); 38 programs |
-| Image | 0x26000..0xA7588; must end below **0xAD000** ("Layout and the size limit") |
+| Programs | `/bin` runs in place from flash (RWPI); 39 programs |
+| Image | stage-0 at 0x26000 (8 KB), the system at 0x28000..0xA76E0; must end below **0xAD000** ("Layout and the size limit") |
 | RAM | kernel heap 57 KB, program arena 160 KB |
 | Checks without the board | `make test-nrf52 ADDER=../adder` (section 6) |
 | Storage | none: no card socket; the 2 MB QSPI flash is not used |
@@ -249,11 +249,12 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`):
 | | address | bytes |
 |--|--|--|
 | MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
-| vector table, kernel code and constants (flash storage included) | 0x26000..0x52F18 | 184,088 |
-| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x52F18..0x60000 | 53,480 |
-| `/bin`: 39 programs, run in place | 0x60000..0xA69A8 | 289,192 |
-| `.data` initial values | 0xA69A8..0xA7588 | 3,040 |
-| **spare below 0xAD000** | 0xA7588..0xAD000 | **23,160** |
+| stage-0 of the firmware self-update: reset stub and flasher, 4,900 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
+| vector table, image table, kernel code and constants (flash storage included) | 0x28000..0x55258 | 184,920 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x55258..0x60000 | 44,456 |
+| `/bin`: 39 programs, run in place | 0x60000..0xA6AB8 | 289,464 |
+| `.data` initial values | 0xA6AB8..0xA76E0 | 3,112 |
+| **spare below 0xAD000** | 0xA76E0..0xAD000 | **22,816** |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
 
 RAM, at this commit:
@@ -421,14 +422,22 @@ Feather from USB. On the Pi:
    the file manager at that moment is normal.
 
 What the UF2 file touches: only 0x26000 up to the end of the image
-(0xA7588 at this commit; it must stay below 0xAD000, see "Layout and the
+(0xA76E0 at this commit; it must stay below 0xAD000, see "Layout and the
 size limit"). The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
 40 KB application-data area at 0xEA000, the bootloader at 0xF4000 and its
 settings stay as they were (`tests/nrf52/check_image.py` checks every
 block's address). To go back to Arduino or CircuitPython, double-tap reset
 and copy their UF2 in the same way.
 
-Each later flash needs a double-tap, and the copy has to be made within
+**Since the firmware self-update** ([`../update.md`](../update.md)) the
+`.uf2` holds two things: stage-0 (8 KB at 0x26000: a reset stub and a
+flasher) and behind it the system image at 0x28000, with a CRC that
+stage-0 checks at every start. Once such an image is on the board, later
+ones can be installed over the console cable with `tools/hmflash.py`, with
+a trial start and a watchdog behind it. That has run in the emulator only;
+the drive above stays the way that is known to work, and the last resort.
+
+Each later flash through the drive needs a double-tap, and the copy has to be made within
 five minutes of it (bootloader 0.2.6 closes the drive after 300 s; "What
 does not work"). A single tap of reset restarts Hamnix Micro.
 The `halt` program (`halt 0` at the prompt) also restarts it, through the

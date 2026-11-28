@@ -25,6 +25,11 @@ Several commands can be given in one session, separated by a lone `--`.
                input and output (an emulator whose serial port is on stdio)
 --tcp HOST:PORT        instead of --tty: a TCP socket that carries the serial
                line (an emulator's, or a serial-to-network bridge)
+--bridge PATH | tcp:PORT
+               instead of --tty: the 9P socket of a running tools/hmterm.py
+               (`hmterm.py --tty ... --9p PATH`), which shares the console
+               line between its terminal and this: nothing is typed, the
+               shell there is not disturbed.
 --no-start     exportfs is already serving (do not type the command)
 --idle N       seconds this program may stay silent before the device takes
                its console back (exportfs -t N; the device's default is 30,
@@ -166,6 +171,7 @@ class Client:
         self.tr = tr
         self.nextfid = 1
         self.calls = 0
+        self.iounit = 0                 # of the last open or create (0: msize - 24)
         r = self._rpc(TVERSION, struct.pack("<I", msize) + _s(b"9P2000"), tag=0xFFFF)
         self.msize, = struct.unpack_from("<I", r, 0)
         vl, = struct.unpack_from("<H", r, 4)
@@ -203,10 +209,17 @@ class Client:
     def clunk(self, fid):
         self._rpc(TCLUNK, struct.pack("<I", fid))
 
-    def _read_fid(self, fid):
+    def _io(self, r):
+        """The most one read or write may move: the I/O unit the open (or create) reply `r` gave, if it gave one."""
+        u, = struct.unpack_from("<I", r, 13)
+        self.iounit = min(u, self.msize - 24) if u else self.msize - 24
+        return self.iounit
+
+    def _read_fid(self, fid, unit=None):
         out = b""
+        unit = unit or self.msize - 24
         while True:
-            r = self._rpc(TREAD, struct.pack("<IQI", fid, len(out), self.msize - 24))
+            r = self._rpc(TREAD, struct.pack("<IQI", fid, len(out), unit))
             n, = struct.unpack_from("<I", r, 0)
             if n == 0:
                 return out
@@ -215,8 +228,7 @@ class Client:
     def read(self, path):
         fid, qt = self.walk(path)
         try:
-            self._rpc(TOPEN, struct.pack("<IB", fid, 0))
-            return self._read_fid(fid)
+            return self._read_fid(fid, self._io(self._rpc(TOPEN, struct.pack("<IB", fid, 0))))
         finally:
             self.clunk(fid)
 
@@ -250,17 +262,17 @@ class Client:
         """Replace the contents of `path` (created if missing)."""
         try:
             fid, _ = self.walk(path)
-            self._rpc(TOPEN, struct.pack("<IB", fid, 1 | 0x10))
+            unit = self._io(self._rpc(TOPEN, struct.pack("<IB", fid, 1 | 0x10)))
         except P9Error:
             if not create:
                 raise
             d, _, name = path.rstrip("/").rpartition("/")
             fid, _ = self.walk(d)
-            self._rpc(TCREATE, struct.pack("<I", fid) + _s(name.encode()) + struct.pack("<IB", 0o644, 1))
+            unit = self._io(self._rpc(TCREATE, struct.pack("<I", fid) + _s(name.encode()) + struct.pack("<IB", 0o644, 1)))
         try:
             off = 0
             while off < len(data):
-                chunk = data[off:off + self.msize - 24]
+                chunk = data[off:off + unit]
                 r = self._rpc(TWRITE, struct.pack("<IQI", fid, off, len(chunk)) + chunk)
                 n, = struct.unpack_from("<I", r, 0)
                 if n == 0:
@@ -357,7 +369,7 @@ def run_commands(c, words, out=sys.stdout):
 
 
 def main(argv):
-    tty = cmd = tcp = None
+    tty = cmd = tcp = unix = None
     baud, root, start, idle = 115200, "/", True, None
     i = 0
     while i < len(argv) and argv[i].startswith("--") and argv[i] != "--":
@@ -373,6 +385,9 @@ def main(argv):
         elif argv[i] == "--tcp":
             tcp = argv[i + 1]
             i += 2
+        elif argv[i] == "--bridge":
+            unix = argv[i + 1]
+            i += 2
         elif argv[i] == "--root":
             root = argv[i + 1]
             i += 2
@@ -384,8 +399,25 @@ def main(argv):
             i += 2
         else:
             raise SystemExit(__doc__)
-    if [tty, cmd, tcp].count(None) != 2 or i >= len(argv):
+    if [tty, cmd, tcp, unix].count(None) != 3 or i >= len(argv):
         raise SystemExit(__doc__)
+    if unix:
+        # a 9P server is at the other end already (hmterm.py's socket)
+        try:
+            if not unix.startswith("tcp:"):
+                import socket
+                sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sk.connect(unix)
+                tr = Transport(sk.fileno(), sk.fileno())
+                tr.sock = sk
+            else:
+                tr = Transport.tcp("127.0.0.1:" + unix[4:])
+            run_commands(Client(tr), argv[i:])
+            tr.close()
+            return 0
+        except (OSError, P9Error) as e:
+            sys.stderr.write("hm9p: %s\n" % e)
+            return 1
     try:
         tr = Transport.tty(tty, baud) if tty else Transport.command(cmd) if cmd else Transport.tcp(tcp)
     except (OSError, P9Error) as e:

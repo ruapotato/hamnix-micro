@@ -210,10 +210,32 @@ class Server:
         s = self._stat(self.fids[fid].path)
         return struct.pack("<H", len(s)) + s
 
-    def serve(self):
-        """Until the line closes.  Returns the number of requests served."""
+    def handle(self, t, tag, body):
+        """One request; returns the whole reply message."""
         table = {100: self.t_version, 104: self.t_attach, 110: self.t_walk, 112: self.t_open, 114: self.t_create,
                  116: self.t_read, 118: self.t_write, 120: self.t_clunk, 122: self.t_remove, 124: self.t_stat}
+        self.requests += 1
+        try:
+            if t == 108:
+                rt, rb = 109, b""           # Tflush: nothing is ever pending
+            elif t in table:
+                rt, rb = t + 1, table[t](body)
+            else:
+                raise OSError("not supported" if t in (102, 126) else "not a 9P2000 request")
+        except KeyError:
+            rt, rb = 107, _s(b"unknown fid")
+        except FileExistsError:
+            rt, rb = 107, _s(b"file exists")
+        except FileNotFoundError:
+            rt, rb = 107, _s(b"file does not exist")
+        except PermissionError:
+            rt, rb = 107, _s(b"permission denied")
+        except (OSError, struct.error) as e:
+            rt, rb = 107, _s(str(e.args[-1] if e.args else e).encode()[:120])
+        return struct.pack("<IBH", 7 + len(rb), rt, tag) + rb
+
+    def serve(self):
+        """Until the line closes.  Returns the number of requests served."""
         while True:
             try:
                 size, t, tag = struct.unpack("<IBH", self.tr.read_exact(7, 1e9))
@@ -222,25 +244,7 @@ class Server:
                 body = self.tr.read_exact(size - 7, 30)
             except hm9p.P9Error:
                 return self.requests
-            self.requests += 1
-            try:
-                if t == 108:
-                    rt, rb = 109, b""           # Tflush: nothing is ever pending
-                elif t in table:
-                    rt, rb = t + 1, table[t](body)
-                else:
-                    raise OSError("not supported" if t in (102, 126) else "not a 9P2000 request")
-            except KeyError:
-                rt, rb = 107, _s(b"unknown fid")
-            except FileExistsError:
-                rt, rb = 107, _s(b"file exists")
-            except FileNotFoundError:
-                rt, rb = 107, _s(b"file does not exist")
-            except PermissionError:
-                rt, rb = 107, _s(b"permission denied")
-            except (OSError, struct.error) as e:
-                rt, rb = 107, _s(str(e.args[-1] if e.args else e).encode()[:120])
-            self.tr.write(struct.pack("<IBH", 7 + len(rb), rt, tag) + rb)
+            self.tr.write(self.handle(t, tag, body))
 
 
 def unix_transport(path):

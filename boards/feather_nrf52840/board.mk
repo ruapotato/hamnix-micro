@@ -59,5 +59,8 @@ LDFLAGS_BOARD := --defsym=__app_start=$(NRF_APP_START)
 # Stacks (bytes; the rest of a program's block is its data).  Measured
 # needs: docs/boards/feather-nrf52840.md, memory.
 STACK_hamsh := 8192
+# The shell's block may grow to this (its arenas grow and shrink:
+# docs/shell-memory.md): a 128 KiB MPU region at 0x20020000, to the end of RAM.
+GROW_hamsh := 131072
 STACK_DEFAULT_BOARD := 4096
 STACK_grep := 8192

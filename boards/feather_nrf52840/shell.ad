@@ -1,22 +1,37 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro: sizes of the shell's arenas, tables and buffers on the Feather nRF52840
-# (user/hamnix/hamsh.ad imports them as `board.shell`).  All of it is static
-# data of the shell process: RAM it holds for as long as it runs.
+# Hamnix Micro: the shell's memory on the Feather nRF52840
+# (user/hamnix/hamsh.ad imports these as `board.shell`; docs/shell-memory.md
+# says where the numbers come from).
 #
-# 256 KiB of RAM for everything.  With these sizes the shell's data is about
-# 100 KiB (docs/boards/feather-nrf52840.md).  History keeps the last 48
-# lines, or as many as fit HIST_BYTES.
+# 256 KiB of RAM for everything.  The shell starts with about 9 KiB of
+# arenas and its block may grow to 128 KiB (GROW_hamsh in board.mk) while
+# nothing else has the memory behind it.
 
+# ---- arenas: a heap that grows and shrinks -------------------------------------
+# Each starts at its _INIT size, grows by half when full, and is cut back
+# after a collection.  _LIMIT only stops a runaway script; the memory the
+# system has free is what usually decides.
+SH_STR_INIT: uint64 = 1024        # strings: bytes at the start ...
+SH_STR_LIMIT: uint64 = 65536      # ... and at most
+SH_NODE_INIT: uint64 = 64         # syntax nodes (37 bytes each)
+SH_NODE_LIMIT: uint64 = 4096
+SH_KID_INIT: uint64 = 64          # child links of the nodes (8 bytes each)
+SH_KID_LIMIT: uint64 = 8192
+SH_VAL_INIT: uint64 = 64          # values (25 bytes each)
+SH_VAL_LIMIT: uint64 = 4096
+SH_ELEM_INIT: uint64 = 32         # elements of lists and dictionaries (4 bytes each)
+SH_ELEM_LIMIT: uint64 = 4096
+SH_SCOPE_INIT: uint64 = 32        # variables (12 bytes each)
+SH_SCOPE_LIMIT: uint64 = 1024
+SH_COMP_INIT: uint64 = 32         # entries of a list being built (16 bytes each)
+SH_COMP_LIMIT: uint64 = 4096
+SH_TOK_INIT: uint64 = 48          # tokens of one input: a line, or a whole sourced script (31 bytes each)
+SH_TOK_LIMIT: uint64 = 4096
+
+# ---- tables and buffers of fixed size (static data of the shell) ----------------
 LINE_MAX: uint64 = 512                  # one logical input line (multi-line)
-TOK_MAX: uint64 = 128                   # tokens per logical input
-NODE_MAX: uint64 = 256                  # AST node arena (session-lifetime)
-STR_ARENA_MAX: uint64 = 4096            # interned string bytes (session)
-VAL_MAX: uint64 = 256                   # value cells (session-lifetime)
-SCOPE_MAX: uint64 = 256                 # variable bindings (one flat table)
 ARGV_MAX: uint64 = 64                   # argv slots for an external command
-LISTELEM_MAX: uint64 = 256              # list/dict element slots (shared pool)
-COMP_MAX: uint64 = 256
 ENV_MAX: uint64 = 8
 FN_MAX: uint64 = 16
 ALIAS_MAX: uint64 = 32
@@ -26,17 +41,12 @@ SVC_MAX: uint64 = 2
 SVC_SPAWN_ARGV_BYTES: uint64 = 256
 SVC_DEF_BUF_MAX: uint64 = 512
 GLOB_LIST_MAX: uint64 = 1024
-GC_STR_STAGE_MAX: uint64 = 4096
 ED_LINE_MAX: uint64 = 511               # < LINE_MAX (2048) so the '\n' always fits
 HIST_FILE_MAX: uint64 = 1072            # read cap == HIST_MAX * HIST_WID
-KID_MAX: uint64 = 512                   # AST kid-list slots
 SRC_BUF_MAX: uint64 = 1024              # a script read by `source` / `hamsh FILE`
 CAPTURE_MAX: uint64 = 1024              # the output of one $(...)
 SVC_DEFS_LIST_MAX: uint64 = 512         # the listing of /etc/services.d
 CMP_BUF_MAX: uint64 = 512               # tab completion: candidates, and a directory listing
 RC_BUF_MAX: uint64 = 1024               # the rc file read at start
-RECYCLE_HEADROOM: uint64 = 64           # arenas are recycled only when this many nodes, values and elements are free ...
-RECYCLE_STR_HEADROOM: uint64 = 2048     # ... this many string bytes ...
-RECYCLE_KID_HEADROOM: uint64 = 128      # ... and this many kid slots
 HIST_WID: uint64 = 511                  # bytes per stored history line (== ED_LINE_MAX)
 HIST_BYTES: uint64 = 1024               # the history ring: packed lines, the oldest go when a new one needs room

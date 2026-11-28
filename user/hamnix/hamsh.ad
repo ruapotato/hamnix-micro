@@ -35,7 +35,14 @@
 
 # --- syscalls -------------------------------------------------------
 # Sizes of the shell's arenas, tables and buffers: boards/<board>/shell.ad.
-from board.shell import (LINE_MAX, TOK_MAX, NODE_MAX, STR_ARENA_MAX, VAL_MAX, SCOPE_MAX, ARGV_MAX, LISTELEM_MAX, COMP_MAX, ENV_MAX, FN_MAX, ALIAS_MAX, NEWSHELL_BUF_MAX, JOBS_MAX, SVC_MAX, SVC_SPAWN_ARGV_BYTES, SVC_DEF_BUF_MAX, GLOB_LIST_MAX, GC_STR_STAGE_MAX, ED_LINE_MAX, HIST_FILE_MAX, KID_MAX, SRC_BUF_MAX, CAPTURE_MAX, SVC_DEFS_LIST_MAX, CMP_BUF_MAX, RC_BUF_MAX, RECYCLE_HEADROOM, RECYCLE_STR_HEADROOM, RECYCLE_KID_HEADROOM, HIST_WID, HIST_BYTES)
+from board.shell import (
+    LINE_MAX, ARGV_MAX, ENV_MAX, FN_MAX, ALIAS_MAX, NEWSHELL_BUF_MAX, JOBS_MAX, SVC_MAX,
+    SVC_SPAWN_ARGV_BYTES, SVC_DEF_BUF_MAX, GLOB_LIST_MAX, ED_LINE_MAX, HIST_FILE_MAX, SRC_BUF_MAX,
+    CAPTURE_MAX, SVC_DEFS_LIST_MAX, CMP_BUF_MAX, RC_BUF_MAX, HIST_WID, HIST_BYTES, SH_STR_INIT,
+    SH_STR_LIMIT, SH_NODE_INIT, SH_NODE_LIMIT, SH_KID_INIT, SH_KID_LIMIT, SH_VAL_INIT,
+    SH_VAL_LIMIT, SH_ELEM_INIT, SH_ELEM_LIMIT, SH_SCOPE_INIT, SH_SCOPE_LIMIT, SH_COMP_INIT,
+    SH_COMP_LIMIT, SH_TOK_INIT, SH_TOK_LIMIT,
+)
 
 # Memory measurement (empty functions unless built with SHMEM_STAT=1).
 from lib.shmemstat import ms_line, ms_begin, ms_n, ms_cmd
@@ -263,13 +270,414 @@ MRDONLY_FLAG: int32 = 16
 
 
 # ====================================================================
+# Hamnix Micro: the arenas are a heap that grows and shrinks
+# ====================================================================
+# In Hamnix every arena below is a static array sized for a PC.  Here they
+# are slices of one heap: the memory between the end of the shell's .bss and
+# the end of its block, which the shell moves with hmicro_brk (user/rt/
+# rt.ad; kernel/proc.ad, proc_brk).  A shell at its prompt is then as large
+# as what it holds, and a long script takes what it needs while it runs.
+#
+#   block:  | stack | .data .bss | strings | nodes ... tokens |  free  |
+#                                ^shm_base                    ^shm_top ^shm_end
+#
+# The heap holds SHM_NA arrays in SHM_NG groups (the parallel arrays of one
+# arena have one capacity).  They lie one after the other, each on an
+# 8-byte boundary.  Changing a capacity slides the arrays behind it
+# (_shm_layout), which is allowed because nothing keeps an ADDRESS inside
+# them: nodes, values, elements, variables and tokens are known by index
+# everywhere in this file.  Strings are the exception -- str_ptr() hands out
+# addresses, and argv_ptr[] keeps them -- so the string arena is first: it
+# grows where it lies and never moves.  Never put an array that is reached
+# by address anywhere but first.
+#
+# When an arena is full it grows by half (shm_grow).  When the system has no
+# more memory behind the block the allocation fails with "out of memory",
+# through the same paths that reported a full arena before.  At the top of a
+# command line, after the collector has run, the arenas are cut back to what
+# is live plus room to work and the block's end is moved down (shm_trim).
+# The collector's own tables are borrowed above shm_top for the length of a
+# collection (shm_tmp).
+#
+# The capacities NODE_MAX, VAL_MAX, ... keep their Hamnix names; they are
+# variables now.  How small an arena starts and how large it may get is the
+# board's: SH_*_INIT and SH_*_LIMIT in boards/<board>/shell.ad.
+extern def hmicro_brk(end: uint64) -> int64
+extern def hmicro_heap_lo() -> uint64
+extern def rt_memmove(dst: uint64, src: uint64, n: uint64) -> uint64
+extern def rt_memset(dst: uint64, c: uint64, n: uint64) -> uint64
+
+G_STR:   uint64 = 0       # str_arena
+G_NODE:  uint64 = 1       # nd_kind .. nd_kn
+G_KID:   uint64 = 2       # nd_kid, nd_kid_next
+G_VAL:   uint64 = 3       # val_type .. val_ec
+G_ELEM:  uint64 = 4       # val_elem
+G_SCOPE: uint64 = 5       # sc_name, sc_val, sc_frame
+G_COMP:  uint64 = 6       # comp_out, comp_key, comp_val, sort_key
+G_TOK:   uint64 = 7       # tok_*, tok_save_*
+SHM_NG:  uint64 = 8
+SHM_NA:  uint64 = 33
+
+# Current capacities, in elements (bytes for the strings).
+STR_ARENA_MAX: uint64 = 0
+NODE_MAX:      uint64 = 0
+KID_MAX:       uint64 = 0
+VAL_MAX:       uint64 = 0
+LISTELEM_MAX:  uint64 = 0
+SCOPE_MAX:     uint64 = 0
+COMP_MAX:      uint64 = 0
+TOK_MAX:       uint64 = 0
+
+shm_arr_g:   Array[33, uint8]     # each array's group
+shm_arr_esz: Array[33, uint8]     # ... and element size
+shm_addr:    Array[33, uint64]    # where each array is
+shm_naddr:   Array[33, uint64]    # ... and is going (_shm_layout)
+shm_cap:     Array[8, uint64]     # each group's capacity
+shm_ncap:    Array[8, uint64]
+shm_base:    uint64 = 0           # the heap: the end of .bss
+shm_top:     uint64 = 0           # the end of the last array
+shm_end:     uint64 = 0           # the end of the block
+shm_grew:    int32 = 0            # an arena grew since the last collection
+shm_limited: int32 = 0            # the last shm_grow failed at its limit, not for memory
+shm_grows:   uint64 = 0           # times an arena grew
+shm_nomem:   uint64 = 0           # times the system had no memory for it
+shm_peak:    uint64 = 0           # the most heap the session used (bytes)
+
+
+def _shm_def(a: uint64, g: uint64, esz: uint64):
+    shm_arr_g[a] = cast[uint8](g)
+    shm_arr_esz[a] = cast[uint8](esz)
+
+
+def _shm_bytes(a: uint64, cap: uint64) -> uint64:
+    return (cast[uint64](shm_arr_esz[a]) * cap + 7) & 0xFFFFFFFFFFFFFFF8
+
+
+def _shm_bind():
+    # The typed names of the arrays, and the capacities under the names the
+    # rest of the shell tests them by.  Order = the order in the heap.
+    str_arena     = cast[Ptr[uint8]](shm_addr[0])
+    nd_kind       = cast[Ptr[uint8]](shm_addr[1])
+    nd_a          = cast[Ptr[int32]](shm_addr[2])
+    nd_b          = cast[Ptr[int32]](shm_addr[3])
+    nd_c          = cast[Ptr[int32]](shm_addr[4])
+    nd_i          = cast[Ptr[int64]](shm_addr[5])
+    nd_str        = cast[Ptr[uint32]](shm_addr[6])
+    nd_ks         = cast[Ptr[int32]](shm_addr[7])
+    nd_ke         = cast[Ptr[int32]](shm_addr[8])
+    nd_kn         = cast[Ptr[uint32]](shm_addr[9])
+    nd_kid        = cast[Ptr[int32]](shm_addr[10])
+    nd_kid_next   = cast[Ptr[int32]](shm_addr[11])
+    val_type      = cast[Ptr[uint8]](shm_addr[12])
+    val_pay       = cast[Ptr[int64]](shm_addr[13])
+    val_aux       = cast[Ptr[int64]](shm_addr[14])
+    val_f         = cast[Ptr[float64]](shm_addr[14])     # one column, two readings (see val_f)
+    val_es        = cast[Ptr[uint32]](shm_addr[15])
+    val_ec        = cast[Ptr[uint32]](shm_addr[16])
+    val_elem      = cast[Ptr[int32]](shm_addr[17])
+    sc_name       = cast[Ptr[uint32]](shm_addr[18])
+    sc_val        = cast[Ptr[int32]](shm_addr[19])
+    sc_frame      = cast[Ptr[int32]](shm_addr[20])
+    comp_out      = cast[Ptr[int32]](shm_addr[21])
+    comp_key      = cast[Ptr[int32]](shm_addr[22])
+    comp_val      = cast[Ptr[int32]](shm_addr[23])
+    sort_key      = cast[Ptr[int32]](shm_addr[24])
+    tok_kind      = cast[Ptr[uint8]](shm_addr[25])
+    tok_str       = cast[Ptr[uint32]](shm_addr[26])
+    tok_int       = cast[Ptr[int64]](shm_addr[27])
+    tok_glued     = cast[Ptr[uint8]](shm_addr[28])
+    tok_line      = cast[Ptr[int32]](shm_addr[29])
+    tok_save_kind = cast[Ptr[uint8]](shm_addr[30])
+    tok_save_str  = cast[Ptr[uint32]](shm_addr[31])
+    tok_save_int  = cast[Ptr[int64]](shm_addr[32])
+    STR_ARENA_MAX = shm_cap[G_STR]
+    NODE_MAX      = shm_cap[G_NODE]
+    KID_MAX       = shm_cap[G_KID]
+    VAL_MAX       = shm_cap[G_VAL]
+    LISTELEM_MAX  = shm_cap[G_ELEM]
+    SCOPE_MAX     = shm_cap[G_SCOPE]
+    COMP_MAX      = shm_cap[G_COMP]
+    TOK_MAX       = shm_cap[G_TOK]
+
+
+def _shm_layout() -> int32:
+    # Give every group the capacity in shm_ncap.  1, or 0 with nothing
+    # changed when the block cannot be made large enough.
+    at: uint64 = shm_base
+    a: uint64 = 0
+    while a < SHM_NA:
+        shm_naddr[a] = at
+        at = at + _shm_bytes(a, shm_ncap[cast[uint64](shm_arr_g[a])])
+        a = a + 1
+    if at > shm_end:
+        r: int64 = hmicro_brk(at)
+        if r < cast[int64](at):
+            shm_nomem = shm_nomem + 1
+            return 0
+        shm_end = cast[uint64](r)
+    # Arrays that move down first, lowest first; then those that move up,
+    # highest first.  Each copies what both its old and its new size hold;
+    # neither pass writes over bytes that are still to be moved.
+    a = 0
+    while a < SHM_NA:
+        g: uint64 = cast[uint64](shm_arr_g[a])
+        if shm_naddr[a] < shm_addr[a]:
+            n: uint64 = _shm_bytes(a, shm_cap[g])
+            if _shm_bytes(a, shm_ncap[g]) < n:
+                n = _shm_bytes(a, shm_ncap[g])
+            rt_memmove(shm_naddr[a], shm_addr[a], n)
+        a = a + 1
+    a = SHM_NA
+    while a > 0:
+        a = a - 1
+        g2: uint64 = cast[uint64](shm_arr_g[a])
+        if shm_naddr[a] > shm_addr[a]:
+            n2: uint64 = _shm_bytes(a, shm_cap[g2])
+            if _shm_bytes(a, shm_ncap[g2]) < n2:
+                n2 = _shm_bytes(a, shm_ncap[g2])
+            rt_memmove(shm_naddr[a], shm_addr[a], n2)
+    # What an array gained reads as zeros, like the static arrays did.
+    a = 0
+    while a < SHM_NA:
+        g3: uint64 = cast[uint64](shm_arr_g[a])
+        ob: uint64 = _shm_bytes(a, shm_cap[g3])
+        nb: uint64 = _shm_bytes(a, shm_ncap[g3])
+        if nb > ob:
+            rt_memset(shm_naddr[a] + ob, 0, nb - ob)
+        shm_addr[a] = shm_naddr[a]
+        a = a + 1
+    gi: uint64 = 0
+    while gi < SHM_NG:
+        shm_cap[gi] = shm_ncap[gi]
+        gi = gi + 1
+    shm_top = at
+    if at - shm_base > shm_peak:
+        shm_peak = at - shm_base
+    _shm_bind()
+    # Hand back what lies behind (the system keeps a block in steps of an
+    # eighth of its MPU region; inside a step this changes nothing).
+    back: int64 = hmicro_brk(at)
+    if back >= cast[int64](at):
+        shm_end = cast[uint64](back)
+    return 1
+
+
+def _shm_limit(g: uint64) -> uint64:
+    if g == G_STR:
+        return SH_STR_LIMIT
+    if g == G_NODE:
+        return SH_NODE_LIMIT
+    if g == G_KID:
+        return SH_KID_LIMIT
+    if g == G_VAL:
+        return SH_VAL_LIMIT
+    if g == G_ELEM:
+        return SH_ELEM_LIMIT
+    if g == G_SCOPE:
+        return SH_SCOPE_LIMIT
+    if g == G_COMP:
+        return SH_COMP_LIMIT
+    return SH_TOK_LIMIT
+
+
+def _shm_initial(g: uint64) -> uint64:
+    if g == G_STR:
+        return SH_STR_INIT
+    if g == G_NODE:
+        return SH_NODE_INIT
+    if g == G_KID:
+        return SH_KID_INIT
+    if g == G_VAL:
+        return SH_VAL_INIT
+    if g == G_ELEM:
+        return SH_ELEM_INIT
+    if g == G_SCOPE:
+        return SH_SCOPE_INIT
+    if g == G_COMP:
+        return SH_COMP_INIT
+    return SH_TOK_INIT
+
+
+def _shm_caps_now():
+    gi: uint64 = 0
+    while gi < SHM_NG:
+        shm_ncap[gi] = shm_cap[gi]
+        gi = gi + 1
+
+
+def shm_grow(g: uint64, need: uint64) -> int32:
+    # Make group g hold at least `need` elements.  1, or 0: at its limit
+    # (shm_limited = 1) or the system has no memory (shm_limited = 0).
+    # The arrays of every group but the strings may move: keep no address
+    # into them across a call that can allocate.
+    if need <= shm_cap[g]:
+        return 1
+    shm_limited = 0
+    lim: uint64 = _shm_limit(g)
+    if need > lim:
+        shm_limited = 1
+        return 0
+    n: uint64 = shm_cap[g] + shm_cap[g] / 2
+    if n < need:
+        n = need
+    n = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if n > lim:
+        n = lim
+    _shm_caps_now()
+    shm_ncap[g] = n
+    if _shm_layout() == 0:
+        # not by half, then: by what is asked for
+        shm_ncap[g] = need
+        if n == need or _shm_layout() == 0:
+            return 0
+    shm_grew = 1
+    shm_grows = shm_grows + 1
+    return 1
+
+
+def shm_msg(nomem: Ptr[uint8], limit: Ptr[uint8]) -> Ptr[uint8]:
+    # What to say after shm_grow returned 0.
+    if shm_limited != 0:
+        return limit
+    return nomem
+
+
+def shm_tmp(n: uint64) -> uint64:
+    # n bytes above the arrays, until the next shm_grow or shm_trim: the
+    # collector's tables.  0 when the system has no memory for them.
+    need: uint64 = shm_top + ((n + 7) & 0xFFFFFFFFFFFFFFF8)
+    if need > shm_end:
+        r: int64 = hmicro_brk(need)
+        if r < cast[int64](need):
+            shm_nomem = shm_nomem + 1
+            return 0
+        shm_end = cast[uint64](r)
+    if need - shm_base > shm_peak:
+        shm_peak = need - shm_base
+    return shm_top
+
+
+def _shm_used(g: uint64) -> uint64:
+    # What a group holds at the top of a command line (the stacks of a
+    # comprehension and the tokens of the last line are not needed there).
+    if g == G_STR:
+        return str_cursor
+    if g == G_NODE:
+        return nd_count
+    if g == G_KID:
+        return nd_kid_cursor
+    if g == G_VAL:
+        return val_count
+    if g == G_ELEM:
+        return val_elem_cursor
+    if g == G_SCOPE:
+        return sc_count
+    if g == G_COMP:
+        if comp_dn > comp_out_n:
+            return comp_dn
+        return comp_out_n
+    return 0
+
+
+def shm_trim():
+    # At the top of a command line, after a collection: each arena back to
+    # half again what it holds (not below its initial size), and the block's
+    # end moved down to match.  An arena that would shrink by less than a
+    # quarter is left alone.
+    shm_grew = 0
+    tok_count = 0                       # the last line's tokens are not looked at again
+    ps_pos = 0
+    _shm_caps_now()
+    gi: uint64 = 0
+    while gi < SHM_NG:
+        used: uint64 = _shm_used(gi)
+        want: uint64 = (used + used / 2 + 15) & 0xFFFFFFFFFFFFFFF0
+        if want < _shm_initial(gi):
+            want = _shm_initial(gi)
+        if want < shm_cap[gi] - shm_cap[gi] / 4:
+            shm_ncap[gi] = want
+        gi = gi + 1
+    _shm_layout()
+
+
+def shm_init() -> int32:
+    # The arenas at their initial sizes.  0: no memory even for those.
+    a: uint64 = 0
+    _shm_def(0, G_STR, 1)
+    _shm_def(1, G_NODE, 1)
+    _shm_def(2, G_NODE, 4)
+    _shm_def(3, G_NODE, 4)
+    _shm_def(4, G_NODE, 4)
+    _shm_def(5, G_NODE, 8)
+    _shm_def(6, G_NODE, 4)
+    _shm_def(7, G_NODE, 4)
+    _shm_def(8, G_NODE, 4)
+    _shm_def(9, G_NODE, 4)
+    _shm_def(10, G_KID, 4)
+    _shm_def(11, G_KID, 4)
+    _shm_def(12, G_VAL, 1)
+    _shm_def(13, G_VAL, 8)
+    _shm_def(14, G_VAL, 8)
+    _shm_def(15, G_VAL, 4)
+    _shm_def(16, G_VAL, 4)
+    _shm_def(17, G_ELEM, 4)
+    _shm_def(18, G_SCOPE, 4)
+    _shm_def(19, G_SCOPE, 4)
+    _shm_def(20, G_SCOPE, 4)
+    _shm_def(21, G_COMP, 4)
+    _shm_def(22, G_COMP, 4)
+    _shm_def(23, G_COMP, 4)
+    _shm_def(24, G_COMP, 4)
+    _shm_def(25, G_TOK, 1)
+    _shm_def(26, G_TOK, 4)
+    _shm_def(27, G_TOK, 8)
+    _shm_def(28, G_TOK, 1)
+    _shm_def(29, G_TOK, 4)
+    _shm_def(30, G_TOK, 1)
+    _shm_def(31, G_TOK, 4)
+    _shm_def(32, G_TOK, 8)
+    vf_slot_i = cast[Ptr[int64]](&vf_slot[0])
+    shm_base = (hmicro_heap_lo() + 7) & 0xFFFFFFFFFFFFFFF8
+    e: int64 = hmicro_brk(0)
+    if e < cast[int64](shm_base):
+        return 0
+    shm_end = cast[uint64](e)
+    shm_top = shm_base
+    while a < SHM_NA:
+        shm_addr[a] = shm_base
+        a = a + 1
+    gi: uint64 = 0
+    while gi < SHM_NG:
+        shm_cap[gi] = 0
+        shm_ncap[gi] = _shm_initial(gi)
+        gi = gi + 1
+    return _shm_layout()
+
+
+def _elems_need(n: uint64):
+    # Room for n more list/dict elements behind val_elem_cursor, if it can
+    # be had; the caller's own test reports it when not.
+    if val_elem_cursor + n >= LISTELEM_MAX:
+        shm_grow(G_ELEM, val_elem_cursor + n + 1)
+
+
+def _comp_need():
+    # Room for one more entry on the comprehension stacks.
+    top: uint64 = comp_out_n
+    if comp_dn > top:
+        top = comp_dn
+    if top + 1 >= COMP_MAX:
+        shm_grow(G_COMP, top + 2)
+
+
+# ====================================================================
 # String arena
 # ====================================================================
 # hamsh strings are NUL-terminated byte runs interned into one arena.
 # A "string ref" is the byte offset of the first char. Offset 0 is the
 # empty string (a single NUL planted at init).
 
-str_arena:  Array[STR_ARENA_MAX, uint8]
+str_arena:  Ptr[uint8]
 str_cursor: uint64 = 1            # 0 reserved for ""
 
 
@@ -291,8 +699,11 @@ def str_intern_n(src: Ptr[uint8], n: uint64) -> uint64:
     # lexer interns before the evaluator exists; rt_raise only sets a
     # latch + writes stderr, so it is safe from anywhere.)
     if str_cursor + n + 1 >= STR_ARENA_MAX:
-        rt_raise("string arena exhausted (STR_ARENA_MAX live bytes)")
-        return 0
+        # Hamnix Micro: the arena grows where it lies (it is the first thing
+        # in the heap), so `src` may point into it.
+        if shm_grow(G_STR, str_cursor + n + 2) == 0:
+            rt_raise(shm_msg("out of memory (strings)", "too many strings (SH_STR_LIMIT bytes)"))
+            return 0
     off: uint64 = str_cursor
     i: uint64 = 0
     while i < n:
@@ -502,17 +913,17 @@ OP_POW:      int32 = 37   # **  (power / exponentiation)
 OP_TILDE:    int32 = 38   # ~   (integer bitwise NOT, unary)
 
 # Parallel token arrays. tok_kind drives, the other two carry payload.
-tok_kind: Array[TOK_MAX, int32]
-tok_str:  Array[TOK_MAX, uint64]   # str-arena offset for WORD/STR/DOLLAR
-tok_int:  Array[TOK_MAX, int64]    # int literal / op code / sub-span end
+tok_kind: Ptr[uint8]
+tok_str:  Ptr[uint32]   # str-arena offset for WORD/STR/DOLLAR
+tok_int:  Ptr[int64]    # int literal / op code / sub-span end
 # QA-N20: tok_glued[i]=1 iff token i abuts the PREVIOUS token with NO
 # whitespace/separator between them (`Kpre$s`, `$s.txt`, `p/$a/$b`).
 # The parser fuses a run of glued word-continuation tokens into ONE
 # argv word (ND_ARGCAT) — the `$`-adjacency analog of QA-N7 `=`-fusion.
-tok_glued: Array[TOK_MAX, int32]
+tok_glued: Ptr[uint8]
 # tok_line[i] = the 1-based source line number token i was lexed on.
 # Fuels line-numbered parse errors (ps_set_err reads tok_line[ps_pos]).
-tok_line:  Array[TOK_MAX, int32]
+tok_line:  Ptr[int32]
 tok_count: uint64 = 0
 
 # --- significant-indentation lexer state ----------------------------
@@ -606,6 +1017,8 @@ def _prev_tok_is_value() -> int32:
 
 
 def _emit_tok(kind: int32, sref: uint64, ival: int64):
+    if tok_count >= TOK_MAX:
+        shm_grow(G_TOK, tok_count + 2)
     if tok_count >= TOK_MAX:
         # Overflow: flag a clean lexical error rather than SILENTLY
         # dropping the tail of the input (which used to truncate the
@@ -1470,18 +1883,18 @@ WITH_BIND:   int64 = 1
 WITH_MOUNT:  int64 = 2
 WITH_ENTER:  int64 = 3
 
-nd_kind: Array[NODE_MAX, int32]
-nd_a:    Array[NODE_MAX, int32]
-nd_b:    Array[NODE_MAX, int32]
-nd_c:    Array[NODE_MAX, int32]
-nd_i:    Array[NODE_MAX, int64]
+nd_kind: Ptr[uint8]
+nd_a:    Ptr[int32]
+nd_b:    Ptr[int32]
+nd_c:    Ptr[int32]
+nd_i:    Ptr[int64]
 # nd_str / nd_ks / nd_ke / nd_kn are indexed by node id, so they MUST
 # be sized to NODE_MAX (16384) — a 512-slot array would let nd_new
 # write past the end the moment the session creates its 513th node.
-nd_str:  Array[NODE_MAX, uint64]
-nd_ks:   Array[NODE_MAX, int32]   # head slot of the kid linked-list (0 = empty)
-nd_ke:   Array[NODE_MAX, int32]   # tail slot of the kid linked-list (O(1) append)
-nd_kn:   Array[NODE_MAX, uint64]  # kid count
+nd_str:  Ptr[uint32]
+nd_ks:   Ptr[int32]   # head slot of the kid linked-list (0 = empty)
+nd_ke:   Ptr[int32]   # tail slot of the kid linked-list (O(1) append)
+nd_kn:   Ptr[uint32]  # kid count
 nd_count: uint64 = 1          # node 0 reserved as null
 
 # Kid storage is a LINKED LIST, not a contiguous run. The previous
@@ -1491,8 +1904,8 @@ nd_count: uint64 = 1          # node 0 reserved as null
 # the NEXT statement pushes that statement's OWN word-kids into the
 # pool in between, scattering the block's kid run. A per-slot `next`
 # pointer makes append correct regardless of interleaving.
-nd_kid:      Array[KID_MAX, int32]   # the kid node id at this slot
-nd_kid_next: Array[KID_MAX, int32]   # next slot in the owner's list (0 = end)
+nd_kid:      Ptr[int32]   # the kid node id at this slot
+nd_kid_next: Ptr[int32]   # next slot in the owner's list (0 = end)
 nd_kid_cursor: uint64 = 1          # slot 0 reserved as the list terminator
 
 # Parser cursor + error.
@@ -1538,8 +1951,9 @@ def nd_new(kind: int32) -> int32:
         # — gc_collect already ran at the top of this line. The old
         # message ("node arena full") was the sole symptom of the
         # 83-minute desktop death, so name the limit and the cause.
-        ps_set_err("node arena full: live ASTs exceed NODE_MAX")
-        return 0
+        if shm_grow(G_NODE, nd_count + 1) == 0:
+            ps_set_err(shm_msg("out of memory (syntax nodes)", "input too large (SH_NODE_LIMIT nodes)"))
+            return 0
     n: uint64 = nd_count
     nd_count = nd_count + 1
     nd_kind[n] = kind
@@ -1562,8 +1976,9 @@ def nd_kid_push(node: int32, kid: int32):
     # got pushed between two block-level pushes).
     nu: uint64 = cast[uint64](node)
     if nd_kid_cursor >= KID_MAX:
-        ps_set_err("AST kid pool full: live ASTs exceed KID_MAX slots")
-        return
+        if shm_grow(G_KID, nd_kid_cursor + 1) == 0:
+            ps_set_err(shm_msg("out of memory (syntax nodes)", "input too large (SH_KID_LIMIT slots)"))
+            return
     slot: uint64 = nd_kid_cursor
     nd_kid_cursor = nd_kid_cursor + 1
     nd_kid[slot] = kid
@@ -3672,24 +4087,41 @@ VT_SET:    int32 = 11     # §Set: a Python set. Elements live SINGLE-per-slot
                           # `|`/`&`/`-` are union/intersection/difference and
                           # `x in s` / len(s) / `for x in s` all work.
 
-val_type:  Array[VAL_MAX, int32]
-val_pay:   Array[VAL_MAX, int64]    # int / bool / str ref / pid / nsid
+val_type:  Ptr[uint8]
+val_pay:   Ptr[int64]    # int / bool / str ref / pid / nsid
 # §Float: a SECOND, float-typed payload column, indexed by cell id like
 # val_pay. VT_FLOAT stores its IEEE-754 double here (val_pay unused).
 # A parallel column — rather than bit-punning val_pay — keeps float
 # handling exact and sidesteps any int<->float reinterpret-cast idiom.
-val_f:     Array[VAL_MAX, float64]
+# Hamnix Micro: val_f and val_aux are ONE column of 8-byte slots under two
+# names and types (_shm_bind).  A cell is a float or carries a second
+# payload word, never both: VT_FLOAT reads it as val_f; VT_MOUNT and VT_NS
+# as val_aux.  Copying a cell copies the slot twice, which is harmless.
+val_f:     Ptr[float64]
+# (Reading a float64 through a pointer is outside what the compiler's LLVM
+# lane does today -- it loads an integer -- so reads go through _vf: the
+# slot's 8 bytes are copied into a one-element float64 array and read from
+# there.  Stores through val_f are fine.)
+vf_slot:   Array[1, float64]
+vf_slot_i: Ptr[int64]               # the same 8 bytes as an integer (shm_init)
+
+
+def _vf(c: uint64) -> float64:
+    vf_slot_i[0] = val_aux[c]
+    return vf_slot[0]
+
+
 # val_aux is a SECOND payload word per cell. VT_MOUNT uses it for the
 # bound-path str ref (val_pay holds the namespace-identity tag, §13).
 # val_es / val_ec / val_aux are all indexed by cell id, so they MUST
 # be VAL_MAX-sized — a 1024-slot array let v_new write past the end
 # the moment the session created its 1025th value cell.
-val_aux:   Array[VAL_MAX, int64]
-val_es:    Array[VAL_MAX, uint64]  # elem_start (list/dict)
-val_ec:    Array[VAL_MAX, uint64]  # elem_count
+val_aux:   Ptr[int64]
+val_es:    Ptr[uint32]  # elem_start (list/dict)
+val_ec:    Ptr[uint32]  # elem_count
 val_count: uint64 = 1            # cell 0 reserved = nil
 
-val_elem:  Array[LISTELEM_MAX, int32]    # value-cell indices
+val_elem:  Ptr[int32]    # value-cell indices
 val_elem_cursor: uint64 = 0
 
 # §17 (#110): a deferred collection stack for building list/dict values
@@ -3701,10 +4133,10 @@ val_elem_cursor: uint64 = 0
 # element-by-element push into val_elem would violate. Used as a stack:
 # each nested build records its base cursor, appends above it, then pops
 # back after materialising its result.
-comp_out:   Array[COMP_MAX, int32]   # collected element / list cell ids
+comp_out:   Ptr[int32]   # collected element / list cell ids
 comp_out_n: uint64 = 0
-comp_key:   Array[COMP_MAX, int32]   # dict-comprehension key cell ids
-comp_val:   Array[COMP_MAX, int32]   # dict-comprehension value cell ids
+comp_key:   Ptr[int32]   # dict-comprehension key cell ids
+comp_val:   Ptr[int32]   # dict-comprehension value cell ids
 comp_dn:    uint64 = 0
 
 
@@ -3714,8 +4146,9 @@ def _comp_push(c: int32):
     # 4096 — which is why `for i in range(20000)` iterated 4096 times and
     # printed a confidently wrong sum (review §6.1 blamed VAL_MAX; the
     # measured cut-off, 4096 iterations, is this cap). Overflow raises now.
+    _comp_need()
     if comp_out_n >= COMP_MAX:
-        rt_raise("collection too large (COMP_MAX elements per list/range/comprehension)")
+        rt_raise(shm_msg("out of memory (collection)", "collection too large (SH_COMP_LIMIT elements per list/range/comprehension)"))
         return
     comp_out[comp_out_n] = c
     comp_out_n = comp_out_n + 1
@@ -3738,8 +4171,8 @@ def v_new(t: int32) -> int32:
         # (The arena IS collected now — see gc_collect. Reaching this
         # means one STATEMENT allocated 16384 live cells, not that a long
         # session leaked them.)
-        return rt_raise(
-            "value arena exhausted (VAL_MAX live cells) — split the loop")
+        if shm_grow(G_VAL, val_count + 1) == 0:
+            return rt_raise(shm_msg("out of memory (values)", "too many values (SH_VAL_LIMIT) — split the loop"))
     n: uint64 = val_count
     val_count = val_count + 1
     val_type[n] = t
@@ -3747,7 +4180,6 @@ def v_new(t: int32) -> int32:
     val_aux[n]  = 0
     val_es[n]   = 0
     val_ec[n]   = 0
-    val_f[n]    = 0.0
     return cast[int32](n)
 
 
@@ -3932,7 +4364,7 @@ def render_float(x: float64) -> Ptr[uint8]:
 def _val_as_float(v: int32) -> float64:
     t: int32 = val_type[cast[uint64](v)]
     if t == VT_FLOAT:
-        return val_f[cast[uint64](v)]
+        return _vf(cast[uint64](v))
     if t == VT_INT or t == VT_BOOL:
         return cast[float64](val_pay[cast[uint64](v)])
     if t == VT_STR:
@@ -3991,7 +4423,7 @@ def v_is_truthy(v: int32) -> int32:
             return 1
         return 0
     if t == VT_FLOAT:
-        if val_f[cast[uint64](v)] != 0.0:
+        if _vf(cast[uint64](v)) != 0.0:
             return 1
         return 0
     if t == VT_STR:
@@ -4019,8 +4451,9 @@ def v_list_begin() -> int32:
 
 
 def v_list_push(listv: int32, elem: int32):
+    _elems_need(1)
     if val_elem_cursor >= LISTELEM_MAX:
-        rt_raise("list/dict element pool exhausted (LISTELEM_MAX slots)")
+        rt_raise(shm_msg("out of memory (list elements)", "too many list elements (SH_ELEM_LIMIT)"))
         return
     val_elem[val_elem_cursor] = elem
     val_elem_cursor = val_elem_cursor + 1
@@ -4064,6 +4497,7 @@ def _list_make_top(listv: int32) -> int32:
     ln: uint64 = val_ec[lu]
     src: uint64 = val_es[lu]
     dst: uint64 = val_elem_cursor
+    _elems_need(ln + 1)
     if dst + ln >= LISTELEM_MAX:
         return 0
     i: uint64 = 0
@@ -4096,6 +4530,7 @@ def v_list_insert(listv: int32, idx: int64, elem: int32):
             idx = 0
     if idx > ln:
         idx = ln
+    _elems_need(1)
     if val_elem_cursor >= LISTELEM_MAX:
         return
     base: uint64 = val_es[lu]
@@ -4174,6 +4609,7 @@ def _dict_make_top(d: int32) -> int32:
     n2: uint64 = val_ec[du] * 2
     src: uint64 = val_es[du]
     dst: uint64 = val_elem_cursor
+    _elems_need(n2 + 1)
     if dst + n2 >= LISTELEM_MAX:
         return 0
     i: uint64 = 0
@@ -4198,6 +4634,7 @@ def v_dict_set(d: int32, key: int32, val: int32) -> int32:
         return 1
     if _dict_make_top(d) == 0:
         return 0
+    _elems_need(2)
     if val_elem_cursor + 1 >= LISTELEM_MAX:
         return 0
     val_elem[val_elem_cursor] = key
@@ -4419,7 +4856,7 @@ def v_render(v: int32) -> Ptr[uint8]:
         render_buf[pos] = 0
         return &render_buf[0]
     if t == VT_FLOAT:
-        pos: uint64 = _render_append(0, render_float(val_f[cast[uint64](v)]))
+        pos: uint64 = _render_append(0, render_float(_vf(cast[uint64](v))))
         render_buf[pos] = 0
         return &render_buf[0]
     if t == VT_BOOL:
@@ -4558,7 +4995,7 @@ def v_render_str_only(v: int32) -> Ptr[uint8]:
         render_sub[i] = 0
         return &render_sub[0]
     if t == VT_FLOAT:
-        src: Ptr[uint8] = render_float(val_f[cast[uint64](v)])
+        src: Ptr[uint8] = render_float(_vf(cast[uint64](v)))
         i: uint64 = 0
         while src[i] != 0 and i + 1 < 64:
             render_sub[i] = src[i]
@@ -4677,9 +5114,9 @@ def v_render_str_only(v: int32) -> Ptr[uint8]:
 # compacts the table, so the ceiling is now recoverable from inside the shell
 # instead of only by restarting it. The removed cell also stops being a GC
 # root, so unsetting a large list reclaims it.
-sc_name:  Array[SCOPE_MAX, uint64]
-sc_val:   Array[SCOPE_MAX, int32]
-sc_frame: Array[SCOPE_MAX, int32]
+sc_name:  Ptr[uint32]
+sc_val:   Ptr[int32]
+sc_frame: Ptr[int32]
 sc_count: uint64 = 0
 sc_depth: int32 = 0
 
@@ -4713,8 +5150,9 @@ def scope_set(name: uint64, val: int32):
     if sc_count >= SCOPE_MAX:
         # NEVER silently drop a binding: the script would then read the
         # variable back as nil and compute a confidently wrong answer.
-        rt_raise("scope: too many variables (SCOPE_MAX bindings) — use `unset NAME` to free slots")
-        return
+        if shm_grow(G_SCOPE, sc_count + 1) == 0:
+            rt_raise(shm_msg("out of memory (variables)", "scope: too many variables (SH_SCOPE_LIMIT) — use `unset NAME` to free slots"))
+            return
     sc_name[sc_count]  = name
     sc_val[sc_count]   = val
     sc_frame[sc_count] = sc_depth
@@ -5226,7 +5664,7 @@ def _val_as_int(v: int32) -> int64:
     if t == VT_BOOL:
         return val_pay[cast[uint64](v)]
     if t == VT_FLOAT:
-        return cast[int64](_f_trunc(val_f[cast[uint64](v)]))
+        return cast[int64](_f_trunc(_vf(cast[uint64](v))))
     if t == VT_STR:
         # parse leading decimal
         s: Ptr[uint8] = str_ptr(cast[uint64](val_pay[cast[uint64](v)]))
@@ -5519,9 +5957,9 @@ def eval_binop(node: int32) -> int32:
 # pass. The node arena is shared and append-only within a line, so the
 # nested AST simply extends it.
 
-tok_save_kind: Array[TOK_MAX, int32]
-tok_save_str:  Array[TOK_MAX, uint64]
-tok_save_int:  Array[TOK_MAX, int64]
+tok_save_kind: Ptr[uint8]
+tok_save_str:  Ptr[uint32]
+tok_save_int:  Ptr[int64]
 
 
 def _save_tokens() -> uint64:
@@ -6536,8 +6974,9 @@ def v_list_sort(node: int32, listv: int32):
     cn: uint64 = val_ec[cast[uint64](listv)]
     ci: uint64 = 0
     while ci < cn:
+        _comp_need()
         if comp_out_n >= COMP_MAX:
-            rt_raise("collection too large (COMP_MAX elements per list/range/comprehension)")
+            rt_raise(shm_msg("out of memory (collection)", "collection too large (SH_COMP_LIMIT elements per list/range/comprehension)"))
             break
         el: int32 = v_list_get(listv, ci)
         comp_out[comp_out_n] = el
@@ -6676,6 +7115,7 @@ def _comp_run(comp: int32, ci: uint64, is_dict: int32):
         if is_dict != 0:
             kk: int32 = eval_expr(nd_a[cast[uint64](comp)])
             vv: int32 = eval_expr(nd_b[cast[uint64](comp)])
+            _comp_need()
             if comp_dn < COMP_MAX:
                 comp_key[comp_dn] = kk
                 comp_val[comp_dn] = vv
@@ -6730,6 +7170,7 @@ def eval_dictcomp(node: int32) -> int32:
     val_ec[cast[uint64](d)] = 0
     i: uint64 = base
     while i < comp_dn:
+        _elems_need(2)
         if val_elem_cursor + 1 < LISTELEM_MAX:
             val_elem[val_elem_cursor] = comp_key[i]
             val_elem[val_elem_cursor + 1] = comp_val[i]
@@ -6809,7 +7250,7 @@ _cmp_b: Array[256, uint8]
 # Parallel key column for `sorted(seq, key=FN)`: sort_key[i] holds the
 # comparison key computed for comp_out[i], carried alongside it through
 # the selection sort so the ELEMENTS end up ordered by their keys.
-sort_key: Array[COMP_MAX, int32]
+sort_key: Ptr[int32]
 
 
 def _call_user_fn1(nameref: uint64, argval: int32) -> int32:
@@ -6977,7 +7418,7 @@ def _apply_fn_name(nameref: uint64, argval: int32) -> int32:
         return v_str_cstr(v_render_str_only(argval))
     if cstr_eq(np, "abs") != 0:
         if _v_is_float(argval) != 0:
-            return v_float(_f_abs(val_f[cast[uint64](argval)]))
+            return v_float(_f_abs(_vf(cast[uint64](argval))))
         x: int64 = _val_as_int(argval)
         if x < 0:
             return v_int(-x)
@@ -7374,7 +7815,7 @@ def eval_call(node: int32) -> int32:
         if nargs >= 1:
             av: int32 = eval_expr(nd_kid_at(node, 0))
             if _v_is_float(av) != 0:
-                return v_float(_f_abs(val_f[cast[uint64](av)]))
+                return v_float(_f_abs(_vf(cast[uint64](av))))
             x: int64 = _val_as_int(av)
             if x < 0:
                 return v_int(-x)
@@ -7406,7 +7847,7 @@ def eval_call(node: int32) -> int32:
         if nargs >= 1:
             rv: int32 = eval_expr(nd_kid_at(node, 0))
             if _v_is_float(rv) != 0:
-                rx: float64 = val_f[cast[uint64](rv)]
+                rx: float64 = _vf(cast[uint64](rv))
                 if rx >= 0.0:
                     return v_int(cast[int64](rx + 0.5))
                 return v_int(cast[int64](rx - 0.5))
@@ -7564,6 +8005,7 @@ def eval_call(node: int32) -> int32:
                     keep = v_is_truthy(_apply_hof(fnm2, fnv2, ev2))
                 else:
                     keep = v_is_truthy(ev2)
+                _comp_need()
                 if keep != 0 and comp_out_n < COMP_MAX:
                     comp_out[comp_out_n] = ev2
                     comp_out_n = comp_out_n + 1
@@ -7620,8 +8062,9 @@ def eval_call(node: int32) -> int32:
             cn: uint64 = _iter_count(a)
             ci: uint64 = 0
             while ci < cn:
+                _comp_need()
                 if comp_out_n >= COMP_MAX:
-                    rt_raise("collection too large (COMP_MAX elements per list/range/comprehension)")
+                    rt_raise(shm_msg("out of memory (collection)", "collection too large (SH_COMP_LIMIT elements per list/range/comprehension)"))
                     break
                 el: int32 = _iter_get(a, ci)
                 comp_out[comp_out_n] = el
@@ -7712,6 +8155,7 @@ def eval_call(node: int32) -> int32:
                 pi: uint64 = 0
                 while pi < pn:
                     pair: int32 = v_list_get(a, pi)
+                    _elems_need(2)
                     if _iter_count(pair) >= 2 \
                             and val_elem_cursor + 1 < LISTELEM_MAX:
                         val_elem[val_elem_cursor] = _iter_get(pair, 0)
@@ -8203,7 +8647,7 @@ def eval_expr(node: int32) -> int32:
         a: int32 = eval_expr(nd_a[nu])
         if op == OP_MINUS:
             if _v_is_float(a) != 0:
-                return v_float(0.0 - val_f[cast[uint64](a)])
+                return v_float(0.0 - _vf(cast[uint64](a)))
             return v_int(-_val_as_int(a))
         if op == OP_NOT:
             if v_is_truthy(a) != 0:
@@ -8253,6 +8697,7 @@ def eval_expr(node: int32) -> int32:
         while i + 1 < nd_kn[nu]:
             key: int32 = eval_expr(nd_kid_at(node, i))
             value: int32 = eval_expr(nd_kid_at(node, i + 1))
+            _elems_need(2)
             if val_elem_cursor + 1 < LISTELEM_MAX:
                 val_elem[val_elem_cursor] = key
                 val_elem[val_elem_cursor + 1] = value
@@ -12456,6 +12901,7 @@ def _list_slice_assign(cont: int32, sn: int32, rhs: int32) -> int32:
         errstr_set("slice-assign: element pool exhausted")
         return 0
     es: uint64 = val_es[lu]
+    shm_grow(G_ELEM, es + newn + 1)
     if es + newn >= LISTELEM_MAX:
         comp_out_n = base
         errstr_set("slice-assign: element pool exhausted")
@@ -15185,23 +15631,51 @@ line_buf:   Array[LINE_MAX, uint8]
 
 GC_MARKED: int32 = -1
 
-gc_fwd_nd:   Array[NODE_MAX, int32]    # old node id  -> new node id
-gc_fwd_kd:   Array[KID_MAX, int32]    # old kid slot -> new kid slot
-gc_fwd_vl:   Array[VAL_MAX, int32]    # old cell id  -> new cell id
-gc_stk_nd:   Array[NODE_MAX, int32]
+gc_fwd_nd:   Ptr[int32]    # old node id  -> new node id
+gc_fwd_kd:   Ptr[int32]    # old kid slot -> new kid slot
+gc_fwd_vl:   Ptr[int32]    # old cell id  -> new cell id
+gc_stk_nd:   Ptr[int32]
 gc_stk_nd_n: uint64 = 0
-gc_stk_vl:   Array[VAL_MAX, int32]
+gc_stk_vl:   Ptr[int32]
 gc_stk_vl_n: uint64 = 0
 # Element-pool sweep helper: elem-pool start slot -> owning cell id. Every
 # live span is owned by exactly ONE cell (val_es is only ever assigned a
 # fresh cursor or a relocation target — never copied between cells), so the
 # spans partition the pool and an ascending sweep compacts them in place.
-gc_owner:    Array[LISTELEM_MAX, int32]
+gc_owner:    Ptr[int32]
 # Strings are variable-length, so compaction stages them out and blits back.
 # A session whose LIVE strings exceed the stage keeps its arena uncompacted
 # (nodes/values still shrink) and str_intern_n's loud overflow still applies.
-gc_str_stage: Array[GC_STR_STAGE_MAX, uint8]
+gc_str_stage: Ptr[uint8]
 gc_str_cur:  uint64 = 0
+gc_str_stage_cap: uint64 = 0     # bytes of gc_str_stage in this collection
+gc_nomem:    uint64 = 0          # collections not made for lack of memory
+
+
+def _gc_tables() -> int32:
+    # gc_fwd_nd, gc_stk_nd (a node each), gc_fwd_kd (a kid slot each),
+    # gc_fwd_vl, gc_stk_vl (a value each), gc_owner (an element each), and
+    # the stage for the strings, which are at most what the arena holds.
+    stage: uint64 = (str_cursor + 8) & 0xFFFFFFFFFFFFFFF8
+    need: uint64 = 4 * (2 * NODE_MAX + KID_MAX + 2 * VAL_MAX + LISTELEM_MAX) + stage
+    at: uint64 = shm_tmp(need)
+    if at == 0:
+        return 0
+    gc_fwd_nd = cast[Ptr[int32]](at)
+    at = at + 4 * NODE_MAX
+    gc_stk_nd = cast[Ptr[int32]](at)
+    at = at + 4 * NODE_MAX
+    gc_fwd_kd = cast[Ptr[int32]](at)
+    at = at + 4 * KID_MAX
+    gc_fwd_vl = cast[Ptr[int32]](at)
+    at = at + 4 * VAL_MAX
+    gc_stk_vl = cast[Ptr[int32]](at)
+    at = at + 4 * VAL_MAX
+    gc_owner = cast[Ptr[int32]](at)
+    at = at + 4 * LISTELEM_MAX
+    gc_str_stage = cast[Ptr[uint8]](at)
+    gc_str_stage_cap = stage
+    return 1
 gc_runs:     uint64 = 0          # collections performed this session
 gc_str_skipped: uint64 = 0       # collections whose live strings overflowed
 
@@ -15366,7 +15840,7 @@ def _gc_str_take(off: uint64, mode: int32) -> uint64:
         gc_str_cur = gc_str_cur + ln + 1
         return off
     d: uint64 = gc_str_cur
-    if d + ln + 1 > GC_STR_STAGE_MAX:
+    if d + ln + 1 > gc_str_stage_cap:
         return off                          # measured first — unreachable
     i: uint64 = 0
     while i < ln:
@@ -15429,6 +15903,11 @@ def _gc_str_pass(mode: int32):
 
 
 def gc_collect():
+    # Hamnix Micro: the tables come from the top of the heap for the length
+    # of this call.  Without the memory for them there is no collection.
+    if _gc_tables() == 0:
+        gc_nomem = gc_nomem + 1
+        return
     gc_runs = gc_runs + 1
     # --- 1. clear the forwarding tables (FULL width: a stale entry above
     # the current count would forward a bogus id on the next collection).
@@ -15531,7 +16010,6 @@ def gc_collect():
                     _gc_fnd(cast[int32](val_pay[c2])))
             else:
                 val_pay[dv] = val_pay[c2]
-            val_f[dv]   = val_f[c2]
             val_aux[dv] = val_aux[c2]
             val_es[dv]  = val_es[c2]
             val_ec[dv]  = val_ec[c2]
@@ -15591,7 +16069,7 @@ def gc_collect():
     # --- 10. compact the string arena (measure, then stage + blit back)
     _gc_str_pass(0)
     ms_n(3, gc_str_cur)
-    if gc_str_cur <= GC_STR_STAGE_MAX:
+    if gc_str_cur <= gc_str_stage_cap:
         _gc_str_pass(1)
         total: uint64 = gc_str_cur
         str_arena[0] = 0
@@ -15645,19 +16123,31 @@ def _builtin_arenas():
     write_cstr1(render_int(cast[int64](gc_runs)))
     write_cstr1(" gcstrskip=")
     write_cstr1(render_int(cast[int64](gc_str_skipped)))
+    write_cstr1(" heap=")
+    write_cstr1(render_int(cast[int64](shm_top - shm_base)))
+    write_cstr1("/")
+    write_cstr1(render_int(cast[int64](shm_end - shm_base)))
+    write_cstr1(" grows=")
+    write_cstr1(render_int(cast[int64](shm_grows)))
+    write_cstr1(" nomem=")
+    write_cstr1(render_int(cast[int64](shm_nomem + gc_nomem)))
     write_cstr1("\n")
 
 
 def _maybe_recycle_arenas():
-    # Collect when ANY arena nears its cap. Reachability decides what
-    # survives — a live `def` or variable no longer pins the whole session's
-    # garbage (see the header above).
-    if nd_count < NODE_MAX - RECYCLE_HEADROOM and val_count < VAL_MAX - RECYCLE_HEADROOM and \
-            str_cursor < STR_ARENA_MAX - RECYCLE_STR_HEADROOM and \
-            val_elem_cursor < LISTELEM_MAX - RECYCLE_HEADROOM and \
-            nd_kid_cursor < KID_MAX - RECYCLE_KID_HEADROOM:
+    # Collect when an arena has grown since the last collection, or is three
+    # quarters full.  Reachability decides what survives — a live `def` or
+    # variable no longer pins the whole session's garbage (see the header
+    # above).  Then the arenas are cut back to what is live plus room to
+    # work, and the memory behind them returned to the system (shm_trim).
+    if shm_grew == 0 and \
+            nd_count < NODE_MAX - NODE_MAX / 4 and val_count < VAL_MAX - VAL_MAX / 4 and \
+            str_cursor < STR_ARENA_MAX - STR_ARENA_MAX / 4 and \
+            val_elem_cursor < LISTELEM_MAX - LISTELEM_MAX / 4 and \
+            nd_kid_cursor < KID_MAX - KID_MAX / 4:
         return
     gc_collect()
+    shm_trim()
 
 
 def _brace_balance(buf: Ptr[uint8], n: uint64) -> int64:
@@ -17275,6 +17765,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # or one of its peers; if we don't see this, control never reached
     # main() at all (call from _start in runtime.S broke).
     _dbg_stage(cast[Ptr[uint8]]("[hamsh:stage-01] main-enter\n"))
+    if shm_init() == 0:
+        sys_write(2, cast[Ptr[uint8]]("hamsh: out of memory\n"), 21)
+        return 1
     str_arena_init()
     scope_reset()
     errstr_clear()

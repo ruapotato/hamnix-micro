@@ -13,8 +13,10 @@
 #     0x20200000, so processes get the same MPU blocks.
 # Then types the shell session of `make test` (tests/run_all.sh, part 8) at
 # it.  Differences from that session, because of the memory: a script is run
-# with `source` (a second shell cannot fit beside the first), and
-# `hamsh FILE` is expected to fail cleanly.
+# with `source` (a second shell cannot fit beside the first: here the
+# shell's code is in RAM too, and a block of 320 KB needs a 512 KB MPU
+# region, of which the 704 KB arena has one), and `hamsh FILE` is expected
+# to fail cleanly.
 # What this does NOT emulate: the Teensy's clocks and peripherals, cache and
 # bus timing, and the kernel's static data living in 256 KB of DTCM (the
 # sizes are the same; QEMU's RAM is larger).

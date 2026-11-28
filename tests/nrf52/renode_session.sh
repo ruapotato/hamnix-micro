@@ -75,8 +75,8 @@ expect "soft double: 7.5 / 2.5 + 0.25" $S '^f1 3\.25$'
 expect "soft double: 1.0 / 3.0 (rounding of the last digits)" $S '^f2 0\.333333333333$'
 expect "soft double: 2.5 * 4.0 - 0.1" $S '^f3 9\.9$'
 expect "soft double: 10.0 / 4 (int to double)" $S '^f5 2\.5$'
-if grep -q '^second shell status 0$' $S; then bad "a second shell started: the arena should not hold two"
-else ok "a second shell does not fit and fails cleanly: $(grep -m1 '^second shell status' $S)"; fi
+expect "a second shell fits beside the first, runs the script and ends with the script's exit status" $S '^second shell status 5$'
+[ "$(grep -c '^script n is 42$' $S)" = 2 ] && ok "... the script ran twice: by source, and in the second shell" || bad "the script's output appears $(grep -c '^script n is 42$' $S) times, not 2"
 n12="$(grep -cE '^1 2 [78]$' $S)"
 [ "$n12" = 12 ] && ok "a loop of 12 pipelines, 24 processes one after another" || bad "the loop of 12 pipelines printed $n12 counts"
 expect "ps: Hamnix's, reading /proc/tasks" $S '^ +[0-9]+ +[0-9]+ run +4 proc +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ ps$'

@@ -14,3 +14,6 @@ PROG_AFLAGS := --llvm-optsize
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768
+# ... and its block may grow to 448 KiB, 7/8 of a 512 KiB MPU region, which
+# leaves the programs it runs 256 KiB of the arena.
+GROW_hamsh := 458752

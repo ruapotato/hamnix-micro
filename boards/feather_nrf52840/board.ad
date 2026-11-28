@@ -26,7 +26,7 @@
 
 from kernel.cpu import mmio_read32, mmio_write32
 from kernel.print import kputs, kput_u64, kput_hex32
-from kernel.sched.core import Thread, threads, thread_create, thread_sleep, systick_handler, proc_ustack_used, thread_kstack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, THREAD_MAX, T_UNUSED, TF_PROC
+from kernel.sched.core import Thread, threads, thread_create, thread_sleep, systick_handler, proc_ustack_used, thread_kstack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, THREAD_MAX, T_UNUSED, TF_PROC, TF_DETACHED
 from mm.slab import kheap
 from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con_ring_max, console_hw_errors
 from mm.heap import heap_last_fail_size
@@ -405,7 +405,7 @@ def board_late_init():
     kputs(", MPU window ")
     kput_u64(cast[uint64](_xip_size() / 1024))
     kputs(" KB\n")
-    thread_create("led", cast[uint64](&_led_main), 0, 6, 1024, 0)
+    thread_create("led", cast[uint64](&_led_main), 0, 6, 1024, TF_DETACHED)    # detached: its stack is freed when a program takes the LED
     kputs("memory: kernel heap ")
     kput_u64(cast[uint64](kheap.used_bytes))
     kputs(" of ")

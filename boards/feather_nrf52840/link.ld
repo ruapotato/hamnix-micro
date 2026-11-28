@@ -55,7 +55,9 @@ MEMORY
 __romfs_window = 0x00060000;
 __uf2_limit = 0x000AD000;             /* bootloader 0.2.6 drops UF2 blocks from here on */
 __prog_start = 0x20018000;
-__stack_size = 0x2000;               /* handler-mode (MSP) stack */
+__stack_size = 0x800;                /* handler-mode (MSP) stack: 2 KB.  Measured (/proc/stacks, the
+                                        Renode sessions): handlers 252 bytes, the boot
+                                        code before them 364 */
 __user_size  = 0x100;                /* shared arena of in-image unprivileged
                                         threads: none in this image */
 

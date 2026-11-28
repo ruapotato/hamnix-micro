@@ -39,6 +39,8 @@ ADDER   ?= ../adder
 CLANG   ?= clang
 LLD     ?= ld.lld
 OBJDUMP ?= llvm-objdump
+OPTLL   ?= opt
+NM      ?= llvm-nm
 OBJCOPY ?= llvm-objcopy
 SIZE    ?= llvm-size
 QEMU    ?= qemu-system-arm
@@ -206,8 +208,33 @@ ROOT_ktest := tests/ktest_main.ad
 KOBJS_ktest := $(B)/switch.o $(B)/fptest.o
 ROOT_faulttest := tests/fault_main.ad
 
-$(B)/%.o: $(B)/%.ll
-	$(CLANG) $(LLFLAGS) -c $< -o $@
+# An image is one Adder module, and so is a program.  Before it is
+# compiled, every name in it that nothing outside the module refers to is
+# made local to it (LLVM's internalize), and globalopt then sees which
+# globals are never written: the named constants of the sources (Adder has
+# no constants; `X: uint64 = 4` is a variable in .data) become numbers in the
+# code, tables that are only read go to .rodata, and what is not used at all
+# is dropped.  "Outside" is every global name of the other objects of the
+# link (what they leave undefined, and what they define: a weak default in
+# vectors.S must still be overridden by the module's handler) and every name
+# in the linker script (the .api file); INTERN_KEEP adds names (a function
+# kept out of line on purpose).
+#
+# Only the DATA is made local.  Every function keeps its name (the .keep
+# file: the other objects' names and all `define`s of the module), because
+# a local function with one caller is always inlined, and its frame then
+# becomes part of the caller's: the kernel's exec path ran off its 2.5 KB
+# stack that way, and every stack size in the board files is a measurement
+# of the code as it is laid out now.
+INTERN_PASSES := internalize,globalopt
+.PRECIOUS: $(B)/%.api $(B)/user/prog.api $(B)/%.bc $(B)/user/%.bc
+$(B)/%.api: $(B)/startup.o $(B)/aeabi.o $(B)/cpu.o $(B)/switch.o $(B)/romfs.o $(KRT_OBJS) $(foreach i,$(IMAGES),$(KOBJS_$(i)) $(COBJS_$(i))) $(BOARD_COBJS) $(LINK_LD)
+	{ $(NM) -g --format=just-symbols $(B)/startup.o $(B)/aeabi.o $(B)/cpu.o $(KOBJS_$*) $(COBJS_$*) $(BOARD_COBJS) $(B)/romfs.o $(KRT_OBJS); grep -oE '[A-Za-z_][A-Za-z0-9_]*' $(LINK_LD); echo $(INTERN_KEEP) | tr ' ' '\n'; } | sort -u > $@
+
+$(B)/%.o: $(B)/%.ll $(B)/%.api
+	{ cat $(B)/$*.api; sed -n 's/^define [^@]*@\([A-Za-z0-9_.$$]*\)(.*/\1/p' $<; } > $(B)/$*.keep
+	$(OPTLL) -passes='$(INTERN_PASSES)' -internalize-public-api-file=$(B)/$*.keep $< -o $(B)/$*.bc
+	$(CLANG) $(LLFLAGS) -c $(B)/$*.bc -o $@
 
 $(B)/user:
 	mkdir -p $(B)/user
@@ -221,8 +248,19 @@ $(B)/user/%.ll: user/progs/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT) | $(B)/user
 $(B)/user/%.ll: user/hamnix/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT) | $(B)/user
 	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(PROG_AFLAGS) $< $(abspath $@)
 
-$(B)/user/%.o: $(B)/user/%.ll
+# The run-time is linked into every program: its names stay.
+$(B)/user/rt.o: $(B)/user/rt.ll
 	$(CLANG) $(UFLAGS) -c $< -o $@
+
+# What a program's module has to leave visible: what crt.o, the run-time and
+# the float helpers call back (main), and the linker scripts' names.
+$(B)/user/prog.api: $(URT) $(B)/user/grow.o user/rt/prog.ld user/rt/prog_rwpi.ld
+	{ echo main; $(NM) -g --format=just-symbols $(URT) $(B)/user/grow.o; grep -ohE '[A-Za-z_][A-Za-z0-9_]*' user/rt/prog.ld user/rt/prog_rwpi.ld; echo $(INTERN_KEEP_USER) | tr ' ' '\n'; } | sort -u > $@
+
+$(B)/user/%.o: $(B)/user/%.ll $(B)/user/prog.api
+	{ cat $(B)/user/prog.api; sed -n 's/^define [^@]*@\([A-Za-z0-9_.$$]*\)(.*/\1/p' $<; } > $(B)/user/$*.keep
+	$(OPTLL) -passes='$(INTERN_PASSES)' -internalize-public-api-file=$(B)/user/$*.keep $< -o $(B)/user/$*.bc
+	$(CLANG) $(UFLAGS) -c $(B)/user/$*.bc -o $@
 
 # A C program: natural C code, position-independent, no C library.
 $(B)/user/%.o: user/progs/%.c | $(B)/user

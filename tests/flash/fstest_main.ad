@@ -14,6 +14,7 @@
 #               device mounted again and compared with what the step may
 #               leave: the state before it or the state after it.  One cut
 #               in three is followed by a second cut during the mount.
+#   format cut  the power cut in every operation of a forced format
 #   full        filled until refusal, with large files and with small ones;
 #               remove; use again
 #   many, large 300 small files; one file as large as the device takes
@@ -668,6 +669,58 @@ def test_powercut():
     nf_wl_delta = 8
 
 
+# A power cut in every operation of mkflashfs -f on a device that holds a
+# file system.  What may be left: a device that does not mount (and takes
+# another mkflashfs -f), the old file system whole (the cut came before
+# anything was changed), or the new, empty one.
+def test_format_cut():
+    kputs("-- a power cut during a forced format\n")
+    fresh(16)
+    nf_format(0)
+    put_file("old", 1, 9000, 1000)
+    put_file("small", 2, 300, 300)
+    mem_save(&save_a[0])
+    ops0: uint64 = fr_ops
+    nf_format(1)
+    n: uint64 = fr_ops - ops0
+    bad: uint32 = 0
+    unmountable: uint32 = 0
+    old_n: uint32 = 0
+    new_n: uint32 = 0
+    j: uint64 = 1
+    while j <= n:
+        mem_load(&save_a[0])
+        nf_reset()
+        fr_power_on()
+        nf_mount()
+        fr_cut(j, cast[uint32](j % 3))
+        nf_format(1)
+        fr_power_on()
+        nf_reset()
+        r: int32 = nf_mount()
+        if r == -22:
+            unmountable = unmountable + 1
+        elif r != 0:
+            bad = bad + 1
+        elif count("") == 0:
+            new_n = new_n + 1
+        elif count("") == 2 and is_file("old", 1, 9000) != 0 and is_file("small", 2, 300) != 0:
+            old_n = old_n + 1
+        else:
+            bad = bad + 1
+        if nf_format(0) != -17 and r != 0:
+            bad = bad + 1               # not blank any more: only -f may format it
+        if nf_format(1) != 0 or count("") != 0 or put_file("x", 3, 5000, 500) != 0 or is_file("x", 3, 5000) == 0:
+            bad = bad + 1
+        j = j + 1
+    info("  operations of the format, each cut once", n)
+    info("  left a device that does not mount", cast[uint64](unmountable))
+    info("  left the old file system whole", cast[uint64](old_n))
+    info("  left the new, empty one", cast[uint64](new_n))
+    check(cast[uint32](n > 10 and bad == 0), "never a half-formatted file system that mounts; format without force refuses what is left; a forced format always works afterwards")
+    check(cast[uint32](unmountable > 10 and cast[uint64](unmountable + old_n + new_n) == n), "the cuts leave a device that does not mount (the old file system stops being one with the first operation, the new one is one with the last)")
+
+
 # ---------------------------------------------------------------- full
 def nm(prefix: uint32, i: uint32) -> Ptr[uint8]:
     buf2[900] = cast[uint8](prefix)
@@ -870,6 +923,7 @@ def main() -> int32:
     test_basic()
     test_refuse()
     test_powercut()
+    test_format_cut()
     test_full()
     test_many()
     test_wear()

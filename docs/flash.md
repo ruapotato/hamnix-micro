@@ -69,7 +69,9 @@ argument it is refused unless every byte of the device is 0xFF. `mkflashfs
 -f` erases whatever is there. It reads the whole device first (on the
 Feather that takes on the order of ten seconds; an erase of a full chip up
 to a few minutes more). In a shell that has changed its namespace the new
-`/n/flash` may not appear: `bind '#n' /n/flash`.
+`/n/flash` may not appear: `bind '#n' /n/flash`. A `mkflashfs` that the
+power interrupts leaves a device that is neither blank nor a file system:
+it does not mount, and `mkflashfs -f` finishes the job.
 
 **The convention**, applied by init before the first shell starts:
 
@@ -104,17 +106,18 @@ bytes free for files 2044240 of 2072576
 files 5, directories 2, live bytes in the log 2272
 erases: least 0, most 1, all 3
 io: reads 2661, programs 5, erases 0, errors 0
-raw off
+raw writes refused
 ```
 
 Commands written to `/dev/flashctl` (one per write): `mount`, `unmount`,
-`format`, `format force`, `sync`, `check` (reads the whole device and sets
-the `content` line: `blank`, `norfs`, or `not blank, not a norfs`), `raw
-on`, `raw off`.
+`format`, `"format force"` (quoted: the shell's `echo` writes unquoted
+words one by one), `sync`, `check` (reads the whole device and sets the
+`content` line: `blank`, `norfs`, or `not blank, not a norfs`), `rawon`,
+`rawoff`.
 
 **`/dev/flash`** is the raw device, a seekable file of the device's size.
 Reading is always allowed (`hm9p get /dev/flash backup.img` copies a whole
-chip to the PC). Writing needs `raw on` and no mounted file system; a write
+chip to the PC). Writing needs `rawon` and no mounted file system; a write
 that begins on a sector boundary erases that sector first, so an image
 written from offset 0 in order arrives as it is (`hm9p put backup.img
 /dev/flash`).
@@ -376,8 +379,8 @@ sectors nothing live refers to, with the kind byte zeroed first.
 |--|--|
 | table of 8 open files | 768 |
 | copy buffer, a record header being built, CRC table | 228 |
-| driver and block layer state, the lock, counters | about 360 |
-| **static, in all** | **1,352** |
+| driver and block layer state, the lock, counters, the device files' state | about 770 |
+| **static, in all** (data and bss of the image, against the image without flash) | **1,768** |
 | sector map: 2 bits per sector, from the kernel heap while mounted | 129 for 2 MB (512 sectors) |
 | per file open for **writing**, from the heap until it is closed | its bytes if it is small (64 to 1024), or 2 bytes per 4 KB block (16 to about 1100 for a 2 MB file) |
 
@@ -402,16 +405,19 @@ measured, the chip has not run it) expect on the order of 200 KB/s read and
 (the data sheet's typical; 300 ms maximum), and the full read of the chip
 that `mkflashfs` and `check` do about ten seconds.
 
-**Code** on the Feather (`-Oz`): 30.6 KB of kernel text (the file system
-13 KB, the hooks in the file layer 1.5 KB, device files and boot 3 KB, the
-QSPI driver 2.7 KB, the rest messages and smaller functions), and 2.3 KB
-for `/bin/mkflashfs`.
+**Code** on the Feather (`-Oz`): 30.7 KB of kernel text and constants (the
+file system 18.7 KB, its glue and the hooks in the file layer 3.1 KB, the
+device files, the boot part and the block layer 3.5 KB, the QSPI driver
+with the board's part 3.3 KB, message texts 1.9 KB), and 1.9 KB for
+`/bin/mkflashfs`. The image ends at 0xA2CC0: 41,792 bytes below the
+bootloader's limit (0xAD000); the kernel's part ends 62,560 bytes before
+`/bin` begins.
 
 ## 7. Tests
 
 `make test` and `make test-m4`, part 11:
 
-* **`tests/flash/fstest_main.ad`** (102 checks): norfs over the chip model
+* **`tests/flash/fstest_main.ad`** (104 checks): norfs over the chip model
   with no other part of the kernel. Basics and refusals; **power cuts**: a
   workload of 150 steps (small and large files, appends, overwrites,
   renames, a rename that replaces, removes, directories, churn that forces
@@ -421,7 +427,9 @@ for `/bin/mkflashfs`.
   all, one in three followed by a second cut during the mount; after each,
   the device must mount, hold exactly the files of the state before the
   step or the state after it, take a new file, give it back, remove it and
-  mount again. Then: filled until refusal with large and with small files,
+  mount again. A forced format cut in each of its operations (it leaves
+  a device that does not mount and that only `mkflashfs -f` formats, never
+  half a file system). Then: filled until refusal with large and with small files,
   remove, reuse; 300 small files; one file as large as the device takes;
   the wear run; a flipped bit in a small file, a block list and a data
   block.
@@ -536,7 +544,7 @@ In this order. Steps 1 to 4 write nothing to the chip.
    Then a power cycle instead of `halt`.
 7. A larger file both ways from the PC and a comparison:
    `hm9p put FILE /n/flash/f`, reset, `hm9p get /n/flash/f`.
-8. To put the backup back: `echo unmount > /dev/flashctl ; echo raw on >
+8. To put the backup back: `echo unmount > /dev/flashctl ; echo rawon >
    /dev/flashctl`, then `python3 tools/hm9p.py --tty /dev/ttyUSB0 put
    feather-flash-backup.img /dev/flash`.
 

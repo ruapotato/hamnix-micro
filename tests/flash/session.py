@@ -42,6 +42,7 @@ BASE, SIZE = 0x20100000, 0x100000
 W = os.path.join(B, "flash-session")
 fails = 0
 checks = 0
+runs = []                           # every emulator started, so that none is left running
 
 
 def check(cond, msg):
@@ -64,6 +65,7 @@ class Run:
         if image:
             argv += ["-device", "loader,file=%s,addr=0x%x" % (image, BASE)]
         self.tr = hm9p.Transport.command(argv)
+        runs.append(self.tr.proc)
         self.boot = self.tr.read_until(b"hamsh$ ", 90).decode("latin-1")
         self.boot += self.tr.read_until(b"ed-readline-first", 30).decode("latin-1")
         time.sleep(0.5)
@@ -273,7 +275,7 @@ def main():
     r.sh("cp /bin/hello /dev/flash")
     r.sh("echo check > /dev/flashctl")
     o = r.sh("cat /dev/flashctl")
-    check("content not blank, not a norfs" in o and "programs 0, erases 0" in o, "a write to /dev/flash without `raw on` is refused; /dev/flashctl: not blank, not a norfs; programs 0, erases 0")
+    check("content not blank, not a norfs" in o and "programs 0, erases 0" in o, "a write to /dev/flash without `rawon` is refused; /dev/flashctl: not blank, not a norfs; programs 0, erases 0")
     check(r.halt_and_save(img4b), "halt; saved")
     check(open(img4b, "rb").read() == bytes(foreign), "the chip is byte for byte what it was: boot, the refused mkflashfs and the refused write changed nothing")
     r = Run(img4)
@@ -283,8 +285,8 @@ def main():
     o = r.sh("cat /n/flash/f")
     check("now a file system\n" in o, "... and it takes a file")
     # the raw device: an image written over it from the host (a restore)
-    o = r.sh("echo unmount > /dev/flashctl ; echo raw on > /dev/flashctl ; cat /dev/flashctl")
-    check("fs not mounted" in o and "raw on" in o, "unmount; raw on")
+    o = r.sh("echo unmount > /dev/flashctl ; echo rawon > /dev/flashctl ; cat /dev/flashctl")
+    check("fs not mounted" in o and "raw writes allowed" in o, "unmount; rawon")
     part = open(img3, "rb").read()[:10 * 4096]          # the PC-built image's used sectors
     s = hm9p.Session(r.tr)
     c = s.start("/")
@@ -294,7 +296,7 @@ def main():
     s.end()
     r.tr.read_until(b"hamsh$ ", 20)
     time.sleep(0.3)
-    r.sh("echo raw off > /dev/flashctl ; echo mount > /dev/flashctl")
+    r.sh("echo rawoff > /dev/flashctl ; echo mount > /dev/flashctl")
     o = r.sh("cat /n/flash/readme")
     check("made on the PC\n" in o, "mount: the restored image's files are there")
     check(r.halt_and_save(img4b), "halt; saved")
@@ -305,8 +307,13 @@ def main():
 
 
 if __name__ == "__main__":
+    rc = 99
     try:
-        sys.exit(main())
-    except hm9p.P9Error as e:
+        rc = main()
+    except (hm9p.P9Error, OSError, ValueError, KeyError) as e:
         print("[flash] FAIL: the session stopped: %s" % e, flush=True)
-        sys.exit(99)
+    finally:
+        for p in runs:              # an emulator a failed run left behind would spin for ever
+            if p.poll() is None:
+                p.kill()
+    sys.exit(rc)

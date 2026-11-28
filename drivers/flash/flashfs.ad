@@ -4,7 +4,7 @@
 # place in the boot (docs/flash.md).
 #
 #   /dev/flash       the raw device: a seekable file of fl_size bytes.
-#                    Reading is always allowed.  Writing only after "raw on"
+#                    Reading is always allowed.  Writing only after "rawon"
 #                    and with no file system mounted: a write that begins
 #                    on a sector boundary erases that sector first (unless
 #                    it is blank), then every write programs its bytes, so
@@ -21,7 +21,9 @@
 #                      sync             commit open files, wait for the chip
 #                      check            read the whole device: is it blank,
 #                                       a norfs, or something else ("content")
-#                      raw on | raw off
+#                      rawon | rawoff   allow, forbid writing to /dev/flash
+#                    (One word each but "format force": the shell's echo
+#                    writes its words one by one unless they are quoted.)
 #
 # flashfs_start() runs once at boot.  It never writes to a device that does
 # not already hold a valid file system: an attempt to mount only reads, and
@@ -38,7 +40,7 @@ from kernel.print import kputs, kput_u64
 
 FFS_TEXT: uint64 = 640
 
-ffs_raw: uint32 = 0                 # "raw on": /dev/flash may be written
+ffs_raw: uint32 = 0                 # "rawon": /dev/flash may be written
 ffs_content: uint32 = 9             # what "check" found: 0 blank, 1 norfs, 2 something else, 9 not looked
 ffs_bound: uint32 = 0               # /n/flash is in the boot namespace
 
@@ -59,7 +61,7 @@ def _raw_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 def _raw_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     chk: Array[64, uint8]
     if ffs_raw == 0 or nf_mounted != 0:
-        return -1                       # EPERM: say "raw on" first, with nothing mounted
+        return -1                       # EPERM: say "rawon" first, with nothing mounted
     if pos >= cast[uint64](fl_size) or n > cast[uint64](fl_size) - pos:
         return -28
     nv_enter()
@@ -153,11 +155,11 @@ def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     _line(&o, ", programs ", fl_n_prog)
     _line(&o, ", erases ", fl_n_erase)
     _line(&o, ", errors ", fl_errors)
-    dt_s(&o, "\nraw ")
+    dt_s(&o, "\nraw writes ")
     if ffs_raw != 0:
-        dt_s(&o, "on\n")
+        dt_s(&o, "allowed\n")
     else:
-        dt_s(&o, "off\n")
+        dt_s(&o, "refused\n")
     r: int64 = devtree_text(cast[Ptr[uint8]](t), o.n, buf, n, pos)
     kfree(t)
     return r
@@ -200,13 +202,12 @@ def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
             if r >= 0:
                 ffs_content = cast[uint32](r)
                 r = 0
-    elif dt_word(&s, "raw") != 0:
-        if dt_word(&s, "on") != 0:
-            ffs_raw = 1
-            r = 0
-        elif dt_word(&s, "off") != 0:
-            ffs_raw = 0
-            r = 0
+    elif dt_word(&s, "rawon") != 0:
+        ffs_raw = 1
+        r = 0
+    elif dt_word(&s, "rawoff") != 0:
+        ffs_raw = 0
+        r = 0
     nv_leave()
     _bind()
     if r < 0:

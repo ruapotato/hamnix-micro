@@ -40,8 +40,8 @@ exist depends on the board, below.)
 | `/dev/screen/text` | the characters on the text cells, a line per row | text for the screen, as the console would print it |
 | `/dev/screen/data` | the frame buffer (800 x 480 at 1 bit: 48000 bytes, most significant bit left); seekable | pixels, shown at the next refresh, which the write requests |
 | `/dev/keys` | | text, typed key by key on the emulated key matrix |
-| `/dev/flash` | the raw flash device, seekable ([`flash.md`](flash.md)) | only after `raw on` and with no file system mounted: a write that begins on a sector boundary erases the sector first |
-| `/dev/flashctl` | geometry, JEDEC id, whether a file system is mounted and if not why, sector and erase counts | `mount`, `unmount`, `format`, `format force`, `sync`, `check`, `raw on`, `raw off` |
+| `/dev/flash` | the raw flash device, seekable ([`flash.md`](flash.md)) | only after `rawon` and with no file system mounted: a write that begins on a sector boundary erases the sector first |
+| `/dev/flashctl` | geometry, JEDEC id, whether a file system is mounted and if not why, sector and erase counts | `mount`, `unmount`, `format`, `format force`, `sync`, `check`, `rawon`, `rawoff` |
 | `/dev/model/sht4x` | `ticks 26214 32768 writes 4 reads 4` | `ticks T RH`: what the emulated sensor measures, in the data sheet's raw units (T = -45 + 175 * ticks / 65535 C, RH = -6 + 125 * ticks / 65535 %) |
 | `/dev/model/gpio` | a line per emulated pin: `5 in 1` | `drive PIN LEVEL`: what the outside drives an input to |
 

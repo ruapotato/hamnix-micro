@@ -15,7 +15,7 @@
 
 An image is the raw content of the flash device, byte for byte: what
 `hm9p get /dev/flash` fetches from a board, what the emulator's flash model
-holds, and what `hm9p put IMAGE /dev/flash` (after "raw on") writes back.
+holds, and what `hm9p put IMAGE /dev/flash` (after "rawon") writes back.
 
 Written from docs/flash.md, not from the kernel's code (fs/norfs.ad): the
 tests use it to check that the two agree on the format.  Python standard

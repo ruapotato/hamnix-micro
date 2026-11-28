@@ -53,7 +53,7 @@ extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 # userland wrapper from lib/p9.ad — exact same signature so call sites
 # keep their integer-fd / SPAWN_STDIO_NS sentinels (-2 / -1 / 0..15).
 from lib.p9 import (
-    spawn, p9_note, p9_listdir, p9_is_dir,
+    spawn, p9_note, p9_listdir, p9_is_dir_buf,
     spawn_pipeline_stage, p9_pipe_pins_release,
     P9_PIPE_PIN_W, P9_PIPE_PIN_R, P9_PIPE_PIN_RA, P9_PIPE_PIN_RB,
 )
@@ -787,9 +787,12 @@ SB_CMP_LIST: uint64 = 30
 SB_CMP_DIR: uint64 = 31
 SB_ED_FW_BUF: uint64 = 32
 SB_RTNAME_BUF: uint64 = 33
-SB_N: uint64 = 34
-SB_ARGSTK: uint64 = 34
-SB_NSLOT: uint64 = 35
+SB_HIST_PATH_BUF: uint64 = 34
+SB_P9STAT_BUF: uint64 = 35
+SB_IND_STACK: uint64 = 36
+SB_N: uint64 = 37
+SB_ARGSTK: uint64 = 37
+SB_NSLOT: uint64 = 38
 
 sb_addr:  Array[SB_NSLOT, uint32]      # where each is; 0: not taken in this line
 sb_size:  Array[SB_NSLOT, uint16]      # bytes
@@ -834,6 +837,9 @@ def _sb_sizes():
     sb_size[SB_CMP_DIR] = cast[uint16]((256) * 1)
     sb_size[SB_ED_FW_BUF] = cast[uint16]((128) * 1)
     sb_size[SB_RTNAME_BUF] = cast[uint16]((160) * 1)
+    sb_size[SB_HIST_PATH_BUF] = cast[uint16]((256) * 1)
+    sb_size[SB_P9STAT_BUF] = cast[uint16]((560) * 1)
+    sb_size[SB_IND_STACK] = cast[uint16]((64) * 4)
 
 
 def sb_init() -> int32:
@@ -1207,7 +1213,7 @@ tok_count: uint64 = 0
 # inside ( ) / [ ] (Python's implicit line-join rule). _lex_line_no is
 # the running 1-based line counter stamped onto every emitted token.
 IND_STACK_MAX: uint64 = 64
-_ind_stack:   Array[64, int32]
+# _ind_stack: a line buffer (SB_IND_STACK, sb_*), 64 of int32
 _ind_sp:      uint64 = 1
 _at_line_start: int32 = 1
 _paren_depth: int32 = 0
@@ -1343,6 +1349,7 @@ def _scan_balanced(buf: Ptr[uint8], n: uint64, start: uint64,
 
 
 def _emit_indent_for_col(col: int32):
+    sb_ind_stack: Ptr[int32] = cast[Ptr[int32]](0)
     # At a fresh non-blank logical line whose leading column is `col`,
     # emit INDENT / DEDENT tokens relative to the indent stack. A deeper
     # column pushes a level (one INDENT); a shallower column pops every
@@ -1350,19 +1357,21 @@ def _emit_indent_for_col(col: int32):
     # dedent that lands between two open levels is tolerated (it snaps to
     # the nearest enclosing level) rather than raising — the parser's
     # colon-suite handling is forgiving so an odd indent never wedges.
-    top: int32 = _ind_stack[_ind_sp - 1]
+    sb_ind_stack = cast[Ptr[int32]](sb_need(SB_IND_STACK))
+    top: int32 = sb_ind_stack[_ind_sp - 1]
     if col > top:
         if _ind_sp < IND_STACK_MAX:
-            _ind_stack[_ind_sp] = col
+            sb_ind_stack[_ind_sp] = col
             _ind_sp = _ind_sp + 1
         _emit_tok(TK_INDENT, 0, 0)
     elif col < top:
-        while _ind_sp > 1 and _ind_stack[_ind_sp - 1] > col:
+        while _ind_sp > 1 and sb_ind_stack[_ind_sp - 1] > col:
             _ind_sp = _ind_sp - 1
             _emit_tok(TK_DEDENT, 0, 0)
 
 
 def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
+    sb_ind_stack: Ptr[int32] = cast[Ptr[int32]](0)
     # Tokenize buf[0..n) into the tok_* arrays. Returns 0 on success,
     # -1 on a lexical error (unterminated quote/brace). A trailing
     # TK_EOF is always appended.
@@ -1370,7 +1379,8 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
     lex_error = 0
     _lex_saw_sep = 1                          # first token is never "glued"
     _ind_sp = 1                               # reset the indent stack
-    _ind_stack[0] = 0
+    sb_ind_stack = cast[Ptr[int32]](sb_need(SB_IND_STACK))
+    sb_ind_stack[0] = 0
     _at_line_start = 1                        # measure the first line's indent
     _paren_depth = 0
     _lex_line_no = 1
@@ -5529,21 +5539,34 @@ def scope_has(name: uint64) -> int32:
 ENV_NAME_MAX:   uint64 = 32
 ENV_VAL_MAX:    uint64 = 192
 
-# Hamnix Micro: a slot of env_kv holds the whole "NAME=value" string, which
-# is what a new program is handed (_build_envp points at the slots; there
-# is no second copy).  env_name keeps the names for the look-up.
+# Hamnix Micro: a variable is one "NAME=value" string in the string arena
+# (env_ref; the collector keeps it), which is what a new program is handed
+# (_build_envp points at the strings).  In Hamnix it was two static tables,
+# 2 KiB here for eight variables, whatever they held.
 ENV_KV_MAX:     uint64 = 224              # ENV_NAME_MAX + ENV_VAL_MAX
-env_name:  Array[ENV_MAX * 32, uint8]
-env_kv:    Array[ENV_MAX * 224, uint8]
+env_ref:   Array[ENV_MAX, uint32]
 env_used:  Array[ENV_MAX, int32]
 env_count: uint64 = 0
+
+
+def _env_is(i: uint64, name: Ptr[uint8]) -> int32:
+    # 1 when slot i holds the variable `name`.
+    kv: Ptr[uint8] = str_ptr(cast[uint64](env_ref[i]))
+    j: uint64 = 0
+    while name[j] != 0:
+        if kv[j] != name[j]:
+            return 0
+        j = j + 1
+    if kv[j] == 61 and j > 0:
+        return 1
+    return 0
 
 
 def env_find(name: Ptr[uint8]) -> int64:
     i: uint64 = 0
     while i < ENV_MAX:
         if env_used[i] != 0:
-            if cstr_eq(&env_name[i * ENV_NAME_MAX], name) != 0:
+            if _env_is(i, name) != 0:
                 return cast[int64](i)
         i = i + 1
     return -1
@@ -5553,8 +5576,8 @@ def env_get(name: Ptr[uint8]) -> Ptr[uint8]:
     idx: int64 = env_find(name)
     if idx < 0:
         return cast[Ptr[uint8]](0)
-    kb: uint64 = cast[uint64](idx) * ENV_KV_MAX
-    return &env_kv[kb + cstr_len(&env_name[cast[uint64](idx) * ENV_NAME_MAX]) + 1]
+    kv: Ptr[uint8] = str_ptr(cast[uint64](env_ref[cast[uint64](idx)]))
+    return &kv[cstr_len(name) + 1]
 
 
 def env_set(name: Ptr[uint8], val: Ptr[uint8]):
@@ -5573,24 +5596,33 @@ def env_set(name: Ptr[uint8], val: Ptr[uint8]):
             i = i + 1
         if found == 0:
             return
-    nb: uint64 = slot * ENV_NAME_MAX
     j: uint64 = 0
     while name[j] != 0 and j + 1 < ENV_NAME_MAX:
-        env_name[nb + j] = name[j]
         j = j + 1
-    env_name[nb + j] = 0
-    vb: uint64 = slot * ENV_KV_MAX
-    o: uint64 = 0
-    while o < j:
-        env_kv[vb + o] = env_name[nb + o]
-        o = o + 1
-    env_kv[vb + o] = 61                      # '='
-    o = o + 1
     k: uint64 = 0
     while val[k] != 0 and k + 1 < ENV_VAL_MAX:
-        env_kv[vb + o + k] = val[k]
         k = k + 1
-    env_kv[vb + o + k] = 0
+    if j == 0:
+        return
+    # "NAME=value" written at the top of the arena, which may grow for it
+    # (name and val may lie in the arena: it does not move).
+    if str_cursor + j + k + 3 >= STR_ARENA_MAX:
+        if shm_grow(G_STR, str_cursor + j + k + 4) == 0:
+            rt_raise(shm_msg("out of memory (strings)", "too many strings (SH_STR_LIMIT bytes)"))
+            return
+    off: uint64 = str_cursor
+    o: uint64 = 0
+    while o < j:
+        str_arena[off + o] = name[o]
+        o = o + 1
+    str_arena[off + j] = 61                  # '='
+    o = 0
+    while o < k:
+        str_arena[off + j + 1 + o] = val[o]
+        o = o + 1
+    str_arena[off + j + 1 + k] = 0
+    str_cursor = off + j + k + 2
+    env_ref[slot] = cast[uint32](off)
     env_used[slot] = 1
     if idx < 0 and slot >= env_count:
         env_count = slot + 1
@@ -9572,15 +9604,15 @@ def _build_path(prefix: Ptr[uint8], cmd: Ptr[uint8]):
 
 # envp for spawn() — children inherit /env through it.  Hamnix Micro: the
 # vector points at the "NAME=value" slots of env_kv themselves.
-envp_ptrs:    Array[33, uint64]
+envp_ptrs:    Array[ENV_MAX * 2, uint64]    # Hamnix Micro: one for each variable and the 0 behind them (it was 33)
 
 
 def _build_envp() -> Ptr[uint64]:
     n: uint64 = 0
     i: uint64 = 0
-    while i < ENV_MAX and n < 32:
+    while i < ENV_MAX and n + 1 < ENV_MAX * 2:
         if env_used[i] != 0:
-            envp_ptrs[n] = cast[uint64](&env_kv[i * ENV_KV_MAX])
+            envp_ptrs[n] = cast[uint64](str_ptr(cast[uint64](env_ref[i])))
             n = n + 1
         i = i + 1
     envp_ptrs[n] = 0
@@ -12384,7 +12416,7 @@ job_pgid:   Array[JOBS_MAX, int32]            # process-group id (== leader pid)
 job_pid:    Array[JOBS_MAX, int32]            # leader pid (single-stage = the cmd)
 job_id:     Array[JOBS_MAX, int32]            # human job number [%n]
 job_code:   Array[JOBS_MAX, int32]            # exit code once JOB_DONE
-job_cmd:    Array[JOBS_MAX * 128, uint8]          # 8 jobs * 128 bytes, NUL-terminated
+job_cmd:    Array[JOBS_MAX, uint32]               # Hamnix Micro: the command text, a string in the arena (the collector keeps it); at most JOB_CMD_MAX - 1 bytes
 job_next_id: int32 = 1                  # monotonically increasing %n
 job_current: int32 = 0                  # the "+" job (last touched), 0=none
 
@@ -12420,21 +12452,29 @@ def _job_set_cmd(slot: uint64):
     # Reconstruct the command text from the current argv arena into the
     # job's command buffer (space-joined argv). argv_ptr/argv_n still
     # reflect the command being launched.
-    base: uint64 = slot * JOB_CMD_MAX
+    # Hamnix Micro: written at the top of the string arena, which grows
+    # for it if it has to (the words lie in the arena: it does not move).
+    if str_cursor + JOB_CMD_MAX + 2 >= STR_ARENA_MAX:
+        if shm_grow(G_STR, str_cursor + JOB_CMD_MAX + 2) == 0:
+            job_cmd[slot] = 0                   # no memory: the job has no text
+            return
+    base: uint64 = str_cursor
     o: uint64 = 0
     ai: uint64 = 0
     while ai < argv_n:
         if ai > 0 and o + 1 < JOB_CMD_MAX:
-            job_cmd[base + o] = 32              # ' '
+            str_arena[base + o] = 32            # ' '
             o = o + 1
         s: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[ai])
         k: uint64 = 0
         while s[k] != 0 and o + 1 < JOB_CMD_MAX:
-            job_cmd[base + o] = s[k]
+            str_arena[base + o] = s[k]
             o = o + 1
             k = k + 1
         ai = ai + 1
-    job_cmd[base + o] = 0
+    str_arena[base + o] = 0
+    str_cursor = base + o + 1
+    job_cmd[slot] = cast[uint32](base)
 
 
 def _job_register(pid: int32, pgid: int32) -> int32:
@@ -12456,7 +12496,7 @@ def _job_register(pid: int32, pgid: int32) -> int32:
 
 
 def _job_print_cmd(slot: uint64):
-    write_cstr1(&job_cmd[slot * JOB_CMD_MAX])
+    write_cstr1(str_ptr(cast[uint64](job_cmd[slot])))
 
 
 def _job_report_line(slot: uint64, tag: Ptr[uint8]):
@@ -14083,8 +14123,8 @@ SVC_RESTART_ALWAYS:    int32 = 2
 svc_in_use:        Array[SVC_MAX, int32]
 svc_name:          Array[SVC_MAX * 32, uint8]      # 2 * 32 bytes, NUL-terminated
 svc_ns:            Array[SVC_MAX * 16, uint8]       # 2 * 16 bytes, NUL-terminated
-svc_cmd:           Array[SVC_MAX * 256, uint8]      # 2 * 256 bytes, NUL-terminated
-svc_desc:          Array[SVC_MAX * 96, uint8]      # 2 * 96 bytes, NUL-terminated
+svc_cmd:           Array[SVC_MAX, uint32]           # Hamnix Micro: string refs (_svc_keep)
+svc_desc:          Array[SVC_MAX, uint32]           # Hamnix Micro: string refs (_svc_keep)
 svc_state:         Array[SVC_MAX, int32]
 svc_restart_pol:   Array[SVC_MAX, int32]
 svc_pid:           Array[SVC_MAX, int32]        # 0 when not running
@@ -14135,11 +14175,21 @@ def _svc_ns_at(idx: uint64) -> Ptr[uint8]:
 
 
 def _svc_cmd_at(idx: uint64) -> Ptr[uint8]:
-    return &svc_cmd[idx * SVC_CMD_MAX]
+    return str_ptr(cast[uint64](svc_cmd[idx]))
 
 
 def _svc_desc_at(idx: uint64) -> Ptr[uint8]:
-    return &svc_desc[idx * SVC_DESC_MAX]
+    return str_ptr(cast[uint64](svc_desc[idx]))
+
+
+def _svc_keep(src: Ptr[uint8], cap: uint64) -> uint32:
+    # Hamnix Micro: a service's command line and description are strings in
+    # the arena (the collector keeps them), as long as they are; at most
+    # cap - 1 bytes, as the static tables held.
+    n: uint64 = 0
+    while src[n] != 0 and n + 1 < cap:
+        n = n + 1
+    return cast[uint32](str_intern_n(src, n))
 
 
 def _svc_copy_in(dst: Ptr[uint8], src: Ptr[uint8], cap: uint64):
@@ -14199,8 +14249,8 @@ def svc_register(name: Ptr[uint8], ns: Ptr[uint8], cmdline: Ptr[uint8],
     u: uint64 = cast[uint64](idx)
     _svc_copy_in(_svc_name_at(u), name, SVC_NAME_MAX)
     _svc_copy_in(_svc_ns_at(u), ns, SVC_NS_MAX)
-    _svc_copy_in(_svc_cmd_at(u), cmdline, SVC_CMD_MAX)
-    _svc_copy_in(_svc_desc_at(u), desc, SVC_DESC_MAX)
+    svc_cmd[u] = _svc_keep(cmdline, SVC_CMD_MAX)
+    svc_desc[u] = _svc_keep(desc, SVC_DESC_MAX)
     svc_restart_pol[u] = restart_pol
     svc_backoff_init[u] = backoff_ms
     svc_backoff_max[u]  = backoff_max_ms
@@ -16420,6 +16470,34 @@ def _gc_str_pass(mode: int32):
         if mode != 0:
             alias_val[ai] = rv
         ai = ai + 1
+    # Hamnix Micro: the environment, the jobs' command texts, the services'
+    # command lines and descriptions.
+    ei: uint64 = 0
+    while ei < ENV_MAX:
+        if env_used[ei] != 0:
+            re: uint64 = _gc_str_take(cast[uint64](env_ref[ei]), mode)
+            if mode != 0:
+                env_ref[ei] = cast[uint32](re)
+        ei = ei + 1
+    ji: uint64 = 0
+    while ji < JOBS_MAX:
+        if job_state[ji] == JOB_FREE:
+            job_cmd[ji] = 0
+        rj: uint64 = _gc_str_take(cast[uint64](job_cmd[ji]), mode)
+        if mode != 0:
+            job_cmd[ji] = cast[uint32](rj)
+        ji = ji + 1
+    vi: uint64 = 0
+    while vi < SVC_MAX:
+        if svc_in_use[vi] == 0:
+            svc_cmd[vi] = 0
+            svc_desc[vi] = 0
+        rc: uint64 = _gc_str_take(cast[uint64](svc_cmd[vi]), mode)
+        rd: uint64 = _gc_str_take(cast[uint64](svc_desc[vi]), mode)
+        if mode != 0:
+            svc_cmd[vi] = cast[uint32](rc)
+            svc_desc[vi] = cast[uint32](rd)
+        vi = vi + 1
     di: uint64 = 0
     while di < dir_stack_n:
         rd: uint64 = _gc_str_take(dir_stack[di], mode)
@@ -17011,10 +17089,12 @@ def _hist_load(back: uint64):
 # $HOME/.hamsh_history (falling back to /.hamsh_history when HOME is
 # unset or the bare root placeholder), one command per line, capped at
 # the ring depth (O_TRUNC on save keeps it bounded).
-hist_path_buf: Array[256, uint8]
+# hist_path_buf: a line buffer (SB_HIST_PATH_BUF, sb_*), 256 of uint8
+# p9stat_buf: a line buffer (SB_P9STAT_BUF, sb_*), 560 of uint8; Hamnix Micro: the record p9_is_dir_buf reads (it was a static buffer of lib/p9.ad)
 
 
 def _hist_path() -> Ptr[char]:
+    sb_hist_path_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
     # Compose the history file path into hist_path_buf and return it.
     # "$HOME/.hamsh_history"; a "/"-only or unset HOME yields the root
     # "/.hamsh_history" (always writable on the tmpfs root).
@@ -17022,22 +17102,24 @@ def _hist_path() -> Ptr[char]:
     h: Ptr[uint8] = env_get(cast[Ptr[uint8]]("HOME"))
     if cast[uint64](h) != 0 and h[0] != 0:
         i: uint64 = 0
+        sb_hist_path_buf = cast[Ptr[uint8]](sb_need(SB_HIST_PATH_BUF))
         while h[i] != 0 and p + 1 < 256:
-            hist_path_buf[p] = h[i]
+            sb_hist_path_buf[p] = h[i]
             p = p + 1
             i = i + 1
         # Drop a single trailing '/' so we don't emit a doubled slash
         # ("/" -> "" here, then the suffix supplies the leading slash).
-        if p > 0 and hist_path_buf[p - 1] == 47:
+        if p > 0 and sb_hist_path_buf[p - 1] == 47:
             p = p - 1
     suffix: Ptr[uint8] = "/.hamsh_history"
     j: uint64 = 0
+    sb_hist_path_buf = cast[Ptr[uint8]](sb_need(SB_HIST_PATH_BUF))
     while suffix[j] != 0 and p + 1 < 256:
-        hist_path_buf[p] = suffix[j]
+        sb_hist_path_buf[p] = suffix[j]
         p = p + 1
         j = j + 1
-    hist_path_buf[p] = 0
-    return cast[Ptr[char]](&hist_path_buf[0])
+    sb_hist_path_buf[p] = 0
+    return cast[Ptr[char]](&sb_hist_path_buf[0])
 
 
 def hist_load_file():
@@ -17817,6 +17899,7 @@ ed_tab_pending: int32 = 0
 
 
 def _cmp_path_is_dir(path: Ptr[uint8]) -> int32:
+    sb_p9stat_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
     # Classify `path` as a directory (1) or not (0) via a by-path 9P stat
     # (p9_is_dir → SYS_STAT_P9), which reads the entry's qid_type QTDIR
     # bit. The old probe used p9_listdir(path) >= 0, but since SYS_LISTDIR
@@ -17824,7 +17907,8 @@ def _cmp_path_is_dir(path: Ptr[uint8]) -> int32:
     # succeeds and returns its content bytes, so every readable file was
     # mis-classified as a directory and path completion appended a bogus
     # trailing '/' to files (e.g. `/bin/uptime` -> `/bin/uptime/`).
-    return p9_is_dir(cast[Ptr[char]](path))
+    sb_p9stat_buf = cast[Ptr[uint8]](sb_need(SB_P9STAT_BUF))
+    return p9_is_dir_buf(cast[Ptr[char]](path), &sb_p9stat_buf[0], 560)
 
 
 def _cmp_reset():
@@ -18037,9 +18121,12 @@ def _cmp_offer_env(pfx: Ptr[uint8], plen: uint64):
     i: uint64 = 0
     while i < ENV_MAX:
         if env_used[i] != 0:
-            nm: Ptr[uint8] = &env_name[i * ENV_NAME_MAX]
-            if nm[0] != 0:
-                _cmp_offer_if_prefix(nm, cstr_len(nm), pfx, plen, 0)
+            nm: Ptr[uint8] = str_ptr(cast[uint64](env_ref[i]))
+            nl: uint64 = 0
+            while nm[nl] != 0 and nm[nl] != 61:
+                nl = nl + 1
+            if nl != 0:
+                _cmp_offer_if_prefix(nm, nl, pfx, plen, 0)
         i = i + 1
 
 

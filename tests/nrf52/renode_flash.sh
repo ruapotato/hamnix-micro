@@ -13,8 +13,8 @@
 #      the script ran, the files and the program are there
 # and tools/norfs.py reads the chip file after each.
 # EMULATOR ONLY, and less than that: the QSPI model is this tree's own
-# reading of the specification, and in it nothing takes time.  The driver
-# has not run on the chip.
+# reading of the specification, and in it nothing takes time.  (The driver
+# has also run on the real chip: docs/flash.md.)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 RENODE="${RENODE:-/var/tmp/hackerslide-agent/tools/dl-renode-1.17.1/renode_1.17.1-portable/renode}"

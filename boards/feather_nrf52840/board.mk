@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # BOARD=feather-nrf52840: Adafruit Feather nRF52840 Express (Nordic
-# nRF52840, Cortex-M4F 64 MHz, 1 MB flash, 256 KB RAM).  UNTESTED ON HARDWARE.
+# nRF52840, Cortex-M4F 64 MHz, 1 MB flash, 256 KB RAM).  Runs on a real
+# Feather; docs/boards/feather-nrf52840.md lists what was tried there.
 #   make BOARD=feather-nrf52840       build/feather-nrf52840/hmicro.elf, .bin, .hex, .uf2
 #   make test-nrf52                   everything that can be checked without it
 #                                     (tests/nrf52/; boots it in Renode)
@@ -36,8 +37,8 @@ PROGS_SKIP := crel p9srv_demo srv
 # board: config.ad, progs.ad and shell.ad here.
 # The UARTE's receive path (the console).
 #   dma       soc/nrf52/uarte.ad: two DMA buffers in turn, bytes counted by
-#             TIMER1 through PPI.  The default since milestone 7.  NEVER RUN
-#             ON THE CHIP (docs/boards/feather-nrf52840.md, milestone 7).
+#             TIMER1 through PPI.  The default since milestone 7; has run
+#             on the chip since version 0.7.
 #   onebyte   soc/nrf52/uarte_onebyte.ad in its place: one byte per DMA
 #             transfer, the receive path that ran on the first board:
 #                 make BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte

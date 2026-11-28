@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David Hamner */
 /* Hamnix Micro -- vector table for the Adafruit Feather nRF52840 Express
  * (Nordic nRF52840); included by arch/armv7m/startup.S.
- * UNTESTED ON HARDWARE.
+ * Has run on a real Feather (docs/boards/feather-nrf52840.md).
  *
  * This table is the first thing of the image, at the application start
  * address of Adafruit's UF2 bootloader with SoftDevice S140 6.1.1 (0x26000,

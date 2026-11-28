@@ -144,6 +144,20 @@ never enumerates after a software reset, so no drive appears and the
 board waits there until reset by hand. A double-tap of reset is the way
 in. (Whether a newer bootloader behaves differently is not known here.)
 
+**Bootloader 0.2.6 leaves its drive mode by itself after five minutes.**
+The `FTHR840BOOT` drive is there for exactly 300 s after the double-tap
+(a timer in the bootloader's `dfu_single_bank.c`, which runs whether or
+not a valid system is installed); then the bootloader does a software
+reset. Seen on the board: the drive vanished while a file was being
+prepared. Copy the `.uf2` within five minutes of the double-tap.
+
+**USB does not come up after any software reset with bootloader 0.2.6**,
+not only after `halt uf2`. A board left in the bootloader by a software
+reset (for example with an erased first page of the system, tried here
+as a way to keep the drive open) sits there with the NeoPixel red and no
+USB device until the reset button is pressed; one press then gives the
+drive when no valid system is installed, a double-tap otherwise.
+
 **Not yet run on the board** (all emulator-tested in Renode):
 
 * starting a service (`svc start`);
@@ -414,7 +428,9 @@ settings stay as they were (`tests/nrf52/check_image.py` checks every
 block's address). To go back to Arduino or CircuitPython, double-tap reset
 and copy their UF2 in the same way.
 
-Each later flash needs a double-tap. A single tap of reset restarts Hamnix Micro.
+Each later flash needs a double-tap, and the copy has to be made within
+five minutes of it (bootloader 0.2.6 closes the drive after 300 s; "What
+does not work"). A single tap of reset restarts Hamnix Micro.
 The `halt` program (`halt 0` at the prompt) also restarts it, through the
 bootloader. `halt uf2` is meant to restart into the bootloader's drive
 without the button; **with bootloader 0.2.6 it does not work** (above).

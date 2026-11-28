@@ -285,7 +285,8 @@ what emulators cannot show: the handbook, section 15.
 | `kernel/rt.ad` | 64-bit divide/modulo, integer/float64 conversion, memcpy/memset |
 | `kernel/fault.ad`, `kernel/print.ad`, `kernel/printk/` | fatal report, console formatting |
 | `mm/` | heap (`heap.ad`) and the allocation names Hamnix code expects; the reserve that file data may not take (`slab.ad`) |
-| `soc/nrf52/uarte.ad`, `uarte_onebyte.ad` | the UARTE driver (DMA buffers, a counting TIMER; never run on the chip) and the one before it (one byte per transfer; has run), chosen by `NRF_UARTE_RX` |
+| `soc/nrf52/uarte.ad`, `uarte_onebyte.ad` | the UARTE driver (DMA buffers, a counting TIMER; on the chip since 0.7) and the one before it (one byte per transfer), chosen by `NRF_UARTE_RX` |
+| `drivers/flash/`, `fs/norfs.ad`, `fs/norvfs.ad`, `soc/nrf52/qspi.ad` | flash storage: the device layer and a RAM chip for QEMU, the file system norfs, its place in the file layer, the Feather's QSPI flash chip ([`docs/flash.md`](docs/flash.md)) |
 | `kernel/irqstat.ad`, `tests/measure/irqoff.sh` | the hook and the measuring build for how long interrupts stay masked (`make irqoff`) |
 | `tests/nrf52/renode/` | this tree's Renode models of the nRF52 UARTE, PPI and a counting TIMER (C#, loaded by the test scripts) |
 | `fs/hvfs.ad` | descriptors, path resolution through the caller's namespace, device files, `/bin`, `/fd` names, the FAT glue (Hamnix Micro) |

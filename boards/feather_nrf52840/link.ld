@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David Hamner */
 /* Hamnix Micro -- linker script for the Adafruit Feather nRF52840 Express
- * (Nordic nRF52840).  UNTESTED ON HARDWARE.
+ * (Nordic nRF52840).  Images linked with it run on a real Feather.
  *
  * Flash (1 MB at 0), as Adafruit's UF2 bootloader lays it out
  * (Adafruit_nRF52_Bootloader: linker/nrf52840.ld, dfu_types.h, uf2cfg.h,

@@ -34,7 +34,10 @@ hamsh$ echo kill > /proc/11/note  # or: kill 11
 * **Ctrl-C is the note `interrupt`** for the console's foreground group
   (or, when the shell has named none, for what it is waiting for: a
   pipeline). A program with a handler takes it and goes on.
-* `/proc/<pid>/ctl` takes `kill`, `stop` and `start`. A stopped process
+* `/proc/<pid>/ctl` takes `kill`, `stop` and `start`. (`ps` goes on
+  showing a process told to stop as `wait` while it is inside a system
+  call such as `sleep`: it stops when the call returns, and shows `stop`
+  from then.) A stopped process
   does not run its own code; one that is inside a system call finishes the
   call first (a stopped `sleep` still wakes up at its time, and then
   waits).

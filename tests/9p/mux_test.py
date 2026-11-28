@@ -22,7 +22,10 @@ program:
   * hmterm.py as a program: terminal on stdin/stdout, --share, --9p with
     hm9p.py --bridge as its client and a raw 9P2000 client of the kind
     Linux's v9fs is; then killed with SIGKILL: the plain console is back
---small: sizes for the Feather's memory.
+  * hmterm.py with commands instead of a terminal; hmterm.py on a pty:
+    Ctrl-C goes to the device, Ctrl-] leaves, the plain console is back at once
+--small: sizes for the Feather's memory.  MUX_QUICK=1 in the environment:
+short transfers, for trying a change (one check then fails by design).
 Prints one "[mux] ok:" or "FAIL:" line per check; exit status = failures.
 """
 import os
@@ -414,6 +417,49 @@ def main(argv):
         except hm9p.P9Error:
             ok = False
         check(ok, "hmterm.py (--idle 20) killed with SIGKILL: %.1f s later the device says that nothing came for 20 s, and a plain console answers" % dt)
+        # ---- the tool without a terminal, and with a real one (a pty)
+        tr.close()
+        r = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "hmterm.py"), kind, where, "--quiet",
+                            "cat", "/proc/version", "--", "stat", "/bin/hello"], capture_output=True, timeout=120)
+        o = r.stdout.decode()
+        check(r.returncode == 0 and "Hamnix Micro" in o and "hello mode" in o,
+              "hmterm.py cat /proc/version -- stat /bin/hello: no terminal, the commands' output, exit status 0")
+        import pty
+        master, slave = pty.openpty()
+        p = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "hmterm.py"), kind, where], stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        os.set_blocking(master, False)
+        seen = bytearray()
+
+        def ptyterm(expect, timeout=30.0):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end and expect not in seen:
+                try:
+                    seen.extend(os.read(master, 4096))
+                except BlockingIOError:
+                    time.sleep(0.05)
+                except OSError:
+                    break
+            return expect in seen
+        ok = ptyterm(b"Ctrl-] leaves")
+        os.write(master, b"echo on-a-pty | tr a-z A-Z\r")
+        ok = ok and ptyterm(b"ON-A-PTY\r")
+        os.write(master, b"\x03")                 # raw mode: Ctrl-C goes to the device, it does not end the tool
+        time.sleep(0.5)
+        alive = p.poll() is None
+        os.write(master, b"\x1d")
+        try:
+            rc = p.wait(15)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = -1
+        os.close(master)
+        t0 = time.monotonic()
+        tr = connect(kind, where)
+        back = plain_prompt(tr, 3)
+        check(ok and alive and rc == 0 and back,
+              "hmterm.py on a terminal (a pty): it says it is attached, a command typed there runs, Ctrl-C does not end the tool, Ctrl-] does (status 0), and the plain console answers %.1f s later"
+              % (time.monotonic() - t0))
         # the watchdog that ended those sessions runs on the reaper's stack
         tr.write(b"cat /proc/stacks\r")
         try:

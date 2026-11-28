@@ -147,7 +147,7 @@ mux() {
     bash tests/nrf52/renode_mux.sh > $L/renodemux.out 2>&1; rc=$?
     [ $rc = 77 ] && { tail -1 $L/renodemux.out; return 77; }
     cat $L/renodemux.out
-    [ $rc = 0 ] && [ "$(grep -c '^\[mux\] ok: ' $L/renodemux.out)" = 29 ]
+    [ $rc = 0 ] && [ "$(grep -c '^\[mux\] ok: ' $L/renodemux.out)" = 31 ]
 }
 step renodemux mux
 step renodemem bash tests/nrf52/renode_mem.sh

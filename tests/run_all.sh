@@ -1066,7 +1066,7 @@ python3 -I tests/9p/mux_test.py --unix $MW/con.sock $B/user $MW --halt > $B/mux.
 kill $MQ 2>/dev/null; wait $MQ 2>/dev/null
 cat $B/mux.txt
 nm="$(grep -c '^\[mux\] ok: ' $B/mux.txt)"
-[ $mrc -eq 0 ] && [ "$nm" = 29 ] && ok "mux: the shared console line: $nm checks" || bad "mux: the shared console line: status $mrc, $nm of 29 checks ok"
+[ $mrc -eq 0 ] && [ "$nm" = 31 ] && ok "mux: the shared console line: $nm checks" || bad "mux: the shared console line: status $mrc, $nm of 31 checks ok"
 fi
 if want 10; then
 echo "[test] === 10. out of memory: / filled until the kernel refuses, a burst of background jobs; the session goes on"

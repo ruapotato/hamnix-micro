@@ -855,7 +855,7 @@ Still printed from handler context: the three characters of `^C`, and XOFF.
 
 #### What milestone 7 costs and gives on this board
 
-Image: kernel code and constants 143,856 bytes (137,384 in milestone 6),
+Image: kernel code and constants 143,944 bytes (137,384 in milestone 6),
 `/bin` 268,688 bytes with 38 programs, end of image 0xA2358,
 **44,200 bytes to spare** below 0xAD000. Static RAM: the two receive
 buffers and their guards 520 bytes, three words per thread for a fault's

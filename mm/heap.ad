@@ -269,6 +269,20 @@ def heap_largest_free(h: Ptr[Heap]) -> uint64:
     return cast[uint64](best - HEAP_HDR)
 
 
+# 1 when some free block can hold `size` bytes (the walk stops at the first
+# that does, so with a large block low in the heap this is short).
+def heap_has_block(h: Ptr[Heap], size: uint64) -> uint32:
+    irq: uint32 = cpu_irq_save()
+    b: uint32 = h[0].free_head
+    while b != 0:
+        if cast[uint64](_blk_size(b)) >= size + cast[uint64](HEAP_HDR):
+            cpu_irq_restore(irq)
+            return 1
+        b = _hw(b, 16)
+    cpu_irq_restore(irq)
+    return 0
+
+
 # Walk every block and check the invariants: sizes chain exactly from base to
 # the sentinel, `prev` fields match, magics match the used bit, no two free
 # blocks are adjacent, and the free list holds exactly the free blocks in

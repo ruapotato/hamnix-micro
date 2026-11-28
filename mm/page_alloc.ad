@@ -12,7 +12,7 @@
 # kernel heap, a 40 KB file left the largest free block at 4064 bytes and no
 # program could start (tests/imxrt/t41mem.sh).
 
-from mm.slab import kmalloc, kfree
+from mm.slab import kmalloc_data, kfree
 
 PA_SITE_NONE: uint64 = 0
 PA_SITE_TMPFS: uint64 = 18
@@ -27,7 +27,7 @@ def pa_set_site(site: uint64):
 
 def alloc_pages(order: int32) -> uint64:
     n: uint64 = PAGE_SIZE << cast[uint64](order)
-    p: uint64 = kmalloc(n)
+    p: uint64 = kmalloc_data(n)         # file data: may not take the kernel's reserve (mm/slab.ad)
     if p != 0:
         pa_pages_live = pa_pages_live + (cast[uint64](1) << cast[uint64](order))
     return p

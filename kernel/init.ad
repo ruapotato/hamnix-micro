@@ -8,7 +8,9 @@ from kernel.trap import hmicro_thread_fault, trap_init
 from kernel.syscall import syscall_dispatch, syscall_init
 from kernel.sched.core import sched_init, sched_start, sched_pick, systick_handler
 from kernel.mpu import mpu_init
-from mm.slab import mm_init
+from mm.slab import mm_init, km_set_reserve
+from kernel.sched.core import KSTACK_DEFAULT
+from kernel.proc import PROC_ARG_MAX
 from drivers.tty.console import console_init, uart0_rx_handler
 from fs.hvfs import vfs_init, vfs_fat_mount
 from drivers.devfiles import devfiles_init
@@ -18,6 +20,13 @@ from drivers.devfiles import devfiles_init
 # boot stack with the scheduler stopped.
 def kernel_init():
     mm_init()
+    # What files in / may not take from the kernel heap (mm/slab.ad): what
+    # starting ONE process takes there -- its kernel stack, the argument
+    # buffer of its exec, and 4 KB for rfork's copy of the caller's stack
+    # (as deep as the shell is in its own code at that moment; 1.7 KB was
+    # the most seen), block headers and the gap in front of an aligned
+    # stack.  One process is `rm`.
+    km_set_reserve(cast[uint64](KSTACK_DEFAULT + PROC_ARG_MAX + 4096))
     mpu_init()
     sched_init()
     syscall_init()

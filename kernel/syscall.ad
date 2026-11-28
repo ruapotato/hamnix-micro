@@ -19,7 +19,7 @@
 # Pointers from an unprivileged caller are checked against what the MPU lets
 # that caller touch before the kernel uses them.
 
-from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED
+from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
 from kernel.uaccess import uok, ustr
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
@@ -157,6 +157,51 @@ def _sys_nanosleep(req: uint64) -> int64:
 # 256, its Plan 9 style ones from 256, Hamnix Micro's own from 512); each range
 # has its own chain of comparisons, so no call is found after more than the
 # calls of its own range.  read and write are first.
+# ---- two failures the kernel reports itself ---------------------------------
+# A write refused for lack of space, and an rfork refused for lack of
+# memory or of a process slot, are written to the caller's descriptor 2
+# here, with its name.  The error code goes back to the caller as always;
+# but most of Hamnix's programs do not look at what write returns (`seq 1
+# 9999 > /tmp/f` would end silently with half a file), and its shell
+# answers a refused rfork in a dozen places, most of them silently.  In the
+# kernel the message costs its text once; in the run-time it would be in
+# every program (user/rt/rt.ad is linked into each).
+#
+# Once per run of failures: the flag is cleared by the next call of the
+# kind that succeeds, so a long-lived process (the shell) is told again the
+# next time.  _told(flag, 1) sets it and returns what it was.
+def _told(flag: uint32, on: uint32) -> uint32:
+    t: Ptr[Thread] = current_thread()
+    irq: uint32 = cpu_irq_save()
+    was: uint32 = t[0].pflags & flag
+    if on != 0:
+        t[0].pflags = t[0].pflags | flag
+    elif was != 0:
+        t[0].pflags = t[0].pflags & (0xFFFFFFFF ^ flag)
+    cpu_irq_restore(irq)
+    return was
+
+
+def _tell_s(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    vfs_write(2, s, n)
+
+
+# "NAME: text" or "NAME: text<why>)\n" on the caller's descriptor 2.
+def _tell(text: Ptr[uint8], why: Ptr[uint8]):
+    t: Ptr[Thread] = current_thread()
+    if (t[0].flags & TF_PROC) == 0:
+        return
+    _tell_s(&t[0].name[0])
+    _tell_s(": ")
+    _tell_s(text)
+    if why != cast[Ptr[uint8]](0):
+        _tell_s(why)
+        _tell_s(")\n")
+
+
 def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64:
     if nr >= 512:
         return _sys_own(nr, a0, a1, a2, a3)
@@ -169,7 +214,12 @@ def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uin
         if current_thread()[0].held_children != 0 and vfs_fd_is_pipe(cast[int32](a0)) != 0:
             proc_release_held()
         current_thread()[0].nb_idle = 0
-        return vfs_write(cast[int32](a0), cast[Ptr[uint8]](a1), a2)
+        w: int64 = vfs_write(cast[int32](a0), cast[Ptr[uint8]](a1), a2)
+        if w >= 0:
+            _told(PF_TOLD_NOSPACE, 0)
+        elif w == -28 and a0 != 2 and _told(PF_TOLD_NOSPACE, 1) == 0:
+            _tell("write: no space left (files in / share the kernel's memory: rm something; cat /proc/meminfo)\n", cast[Ptr[uint8]](0))
+        return w
     if nr == SYS_READ or nr == SYS_READ_NB:
         if uok(a1, a2, 1) == 0:
             return _bad()
@@ -295,7 +345,12 @@ def _sys_p9(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint
             cast[Ptr[int64]](a1)[1] = 0
         return rs
     if nr == SYS_RFORK:
-        return cast[int64](proc_rfork(cast[uint32](a0)))
+        rf: int32 = proc_rfork(cast[uint32](a0))
+        if rf > 0:
+            _told(PF_TOLD_NOPROC, 0)
+        elif (rf == -12 or rf == -11) and _told(PF_TOLD_NOPROC, 1) == 0:
+            _tell("out of memory: no new process (", &current_thread()[0].errstr[0])
+        return cast[int64](rf)
     if nr == SYS_WAITPID_JC:
         if a1 != 0 and uok(a1, 8, 1) == 0:
             return _bad()

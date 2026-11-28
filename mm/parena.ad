@@ -107,6 +107,23 @@ def parena_free(addr: uint64) -> int32:
     return 0
 
 
+# The largest gap between blocks (a block needs alignment on top of this).
+def parena_largest_free() -> uint64:
+    irq: uint32 = cpu_irq_save()
+    best: uint32 = 0
+    at: uint32 = pa_start
+    i: uint32 = 0
+    while i < pa_n:
+        if pa_base[i] - at > best:
+            best = pa_base[i] - at
+        at = pa_base[i] + pa_size[i]
+        i = i + 1
+    if pa_end - at > best:
+        best = pa_end - at
+    cpu_irq_restore(irq)
+    return cast[uint64](best)
+
+
 def parena_live() -> uint32:
     return pa_n
 

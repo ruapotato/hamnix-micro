@@ -15,6 +15,8 @@
 #      mounts)
 #   9. 9P from the host: tests/9p/host_test.py against `exportfs /dev/console`
 #  10. out of memory: / filled until refusal, a burst of background jobs
+#  11. flash: the file system's own tests over a chip model (power cuts),
+#      then the system across emulator restarts with the chip's content kept
 # Exit status is non-zero if anything fails.  Every check is counted: a check
 # that does not run makes the count wrong, which is a failure.
 set -uo pipefail
@@ -31,7 +33,7 @@ OBJCOPY="${OBJCOPY:-llvm-objcopy}"
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
-ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10}"
+ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
 # system reset; -no-reboot turns the reset into the end of the emulator run.
@@ -945,7 +947,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, consctl, eia1 and seven driver directories and files" $S '^12 12 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, consctl, eia1, flash, flashctl and seven driver directories and files" $S '^14 14 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P
@@ -1099,6 +1101,19 @@ grep -q 'fault\|FAULT\|ended:' $M && bad "memory: a fault was reported during th
 nmark="$(grep -c '^she-[0-9]*-done$' $M)"
 [ "$nmark" = "$e" ] && ok "memory: all $e commands were answered" || bad "memory: $nmark of $e commands answered"
 grep '^handler stack\|^kernel stack of a process\|^the most user' $M | sed 's/^/[test] info: /'
+fi
+if want 11; then
+echo "[test] === 11. flash: the file system over a NOR chip model, power cuts; then in the running system across emulator restarts (tests/flash/)"
+# The file system's own image: every check a PASS line (tests/flash/run.sh).
+bash tests/flash/run.sh $B $MACHINE > $B/fstest.log 2>&1; frc=$?
+grep -E '^(INFO|FAIL|--)' $B/fstest.txt | sed 's/^/[test] flash: /'
+[ $frc -eq 0 ] && ok "flash: norfs over the chip model: $(grep -c '^PASS ' $B/fstest.txt) checks, among them $(sed -n 's/^INFO   power cuts: //p' $B/fstest.txt) power cuts" || { bad "flash: the file system test"; tail -5 $B/fstest.log; }
+# The shell, 9P and tools/norfs.py, with the chip's content carried from
+# one emulator run to the next (tests/flash/session.py).
+python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$?
+cat $B/flash-session.txt
+nf="$(grep -c '^\[flash\] ok: ' $B/flash-session.txt)"
+[ $frc -eq 0 ] && [ "$nf" = 55 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 55 checks ok"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

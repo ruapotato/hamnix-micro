@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- mkflashfs [-f]: make an empty file system on the flash
+# device and mount it at /n/flash (docs/flash.md).
+#
+# Without -f it is refused unless the device is blank (every byte 0xFF): a
+# device that holds a file system, or anything else, is left as it is.
+# With -f everything on the device is erased.  The work is the kernel's
+# ("format" written to /dev/flashctl); this program is the name to type and
+# the place for the messages.
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_close(fd: int32) -> int32
+
+text: Array[640, uint8]
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(1, s, n)
+
+
+# Print lines first..last (counted from 0) of /dev/flashctl.
+def show(first: uint32, last: uint32):
+    fd: int32 = sys_open("/dev/flashctl")
+    if fd < 0:
+        return
+    n: int64 = sys_read(fd, &text[0], 639)
+    sys_close(fd)
+    line: uint32 = 0
+    i: int64 = 0
+    st: int64 = 0
+    while i < n:
+        if text[i] == 10:
+            if line >= first and line <= last:
+                say("  ")
+                sys_write(1, &text[st], cast[uint64](i - st + 1))
+            line = line + 1
+            st = i + 1
+        i = i + 1
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    force: uint32 = 0
+    if argc > 1:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        if argc == 2 and a[0] == 45 and a[1] == 102 and a[2] == 0:
+            force = 1
+        else:
+            say("usage: mkflashfs [-f]\n  makes an empty file system on the flash device (/dev/flash), mounted at /n/flash\n  -f  also when the device is not blank: EVERYTHING ON IT IS ERASED\n")
+            return 1
+    fd: int32 = sys_open_mode("/dev/flashctl", 1)
+    if fd < 0:
+        say("mkflashfs: this board has no flash device (no /dev/flashctl)\n")
+        return 1
+    r: int64 = 0
+    if force != 0:
+        r = sys_write(fd, "format force", 12)
+    else:
+        r = sys_write(fd, "format", 6)
+    sys_close(fd)
+    if r < 0:
+        say("mkflashfs: not done: the device is not blank, or it failed.  /dev/flashctl says:\n")
+        show(1, 1)
+        if force == 0:
+            say("mkflashfs -f erases whatever the device holds and makes the file system\n")
+        return 1
+    say("mkflashfs: done\n")
+    show(1, 1)
+    show(3, 4)
+    say("if `ls /n/flash` does not find it in this shell: bind '#n' /n/flash\n")
+    return 0

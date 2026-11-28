@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the flash file system as the server #n (bound at /n/flash
+# when a file system is found at boot or made later): what fs/hvfs.ad calls.
+#
+# One mutex, nv_lock, serialises everything that touches the flash device:
+# these functions, the raw device file and the control file
+# (drivers/flash/flashfs.ad).  It is taken alone, never under hvfs's
+# fs_lock for longer than a memory read, and flash operations may take
+# long (an erase: tens of milliseconds), so other files stay usable
+# meanwhile.  Errors come back as negative errno values with the thread's
+# error string set.
+#
+# When changes reach the flash (docs/flash.md): creating, removing,
+# renaming and mkdir at once; what is written into a file when it is
+# closed (by the program, or by the kernel when the program ends), at
+# `halt`, and at "sync" written to /dev/flashctl.
+
+from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
+from kernel.sched.core import set_current_errstr
+from drivers.rtc.cmos import rtc_read_unix_time, rtc_is_set
+from fs.norfs import nf_mount, nf_unmount, nf_format, nf_open, nf_close, nf_read, nf_write, nf_size, nf_stat, nf_list, nf_mkdir, nf_unlink, nf_rename, nf_sync, nf_mounted, nf_time, nf_why, NfRec, NF_WR, NF_CREATE, NF_TRUNC, T_DIR
+
+nv_lock: Mutex
+nv_ready: uint32 = 0
+
+
+def norvfs_init():
+    if nv_ready == 0:
+        mutex_init(&nv_lock)
+        mutex_register(&nv_lock)
+        nv_ready = 1
+
+
+def nv_enter():
+    mutex_lock(&nv_lock)
+    if rtc_is_set != 0:
+        nf_time = cast[uint32](rtc_read_unix_time())
+
+
+def nv_leave():
+    mutex_unlock(&nv_lock)
+
+
+def nv_err(rc: int32) -> int32:
+    m: Ptr[uint8] = "flash: error"
+    if rc == -2:
+        m = "file does not exist"
+    elif rc == -5:
+        m = "flash: input/output error (a checksum did not match, or the device failed)"
+    elif rc == -12:
+        m = "out of memory"
+    elif rc == -16:
+        m = "flash: the file is open (for writing, or it is the one to remove or replace)"
+    elif rc == -17:
+        m = "file exists"
+    elif rc == -19:
+        m = "no flash file system is mounted"
+    elif rc == -20:
+        m = "not a directory"
+    elif rc == -21:
+        m = "is a directory"
+    elif rc == -22:
+        m = "flash: a directory cannot be moved into itself"
+    elif rc == -23:
+        m = "flash: too many open files on the flash file system"
+    elif rc == -27:
+        m = "flash: file too large"
+    elif rc == -28:
+        m = "flash: no space left on the device"
+    elif rc == -36:
+        m = "flash: name too long (63 characters)"
+    elif rc == -39:
+        m = "directory not empty"
+    set_current_errstr(m)
+    return rc
+
+
+# What `rel` names: 0 nothing, 1 a file, 2 a directory.
+def nv_kind(rel: Ptr[uint8]) -> uint32:
+    r: NfRec
+    if nf_mounted == 0:
+        return 0
+    nv_enter()
+    k: int32 = nf_stat(rel, &r)
+    nv_leave()
+    if k == 2 or (k == 1 and r.typ == T_DIR):
+        return 2
+    if k == 1:
+        return 1
+    return 0
+
+
+# 1 a file, 2 a directory, or an errno; size, mtime and id for the stat record.
+def nv_stat(rel: Ptr[uint8], size: Ptr[uint32], mtime: Ptr[uint32], id: Ptr[uint32]) -> int32:
+    r: NfRec
+    nv_enter()
+    k: int32 = nf_stat(rel, &r)
+    nv_leave()
+    if k < 0:
+        return nv_err(k)
+    size[0] = 0
+    mtime[0] = 0
+    id[0] = 1
+    if k == 2:
+        return 2
+    mtime[0] = r.mtime
+    id[0] = r.id
+    if r.typ == T_DIR:
+        return 2
+    size[0] = r.size
+    return 1
+
+
+def nv_list(rel: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uint64:
+    nv_enter()
+    n: uint32 = nf_list(rel, buf, cast[uint32](cap), cast[uint32](off))
+    nv_leave()
+    return cast[uint64](n)
+
+
+# flags: NF_WR, NF_CREATE, NF_TRUNC.  A handle or an errno.
+def nv_open(rel: Ptr[uint8], flags: uint32) -> int32:
+    nv_enter()
+    h: int32 = nf_open(rel, flags)
+    nv_leave()
+    if h < 0:
+        return nv_err(h)
+    return h
+
+
+def nv_close(h: int32) -> int32:
+    nv_enter()
+    r: int32 = nf_close(h)
+    nv_leave()
+    if r < 0:
+        return nv_err(r)
+    return 0
+
+
+def nv_read(h: int32, pos: uint64, buf: Ptr[uint8], n: uint64) -> int64:
+    if pos > 0x7FFFFFFF:
+        return 0
+    if n > 0x100000:
+        n = 0x100000
+    nv_enter()
+    r: int32 = nf_read(h, cast[uint32](pos), buf, cast[uint32](n))
+    nv_leave()
+    if r < 0:
+        return cast[int64](nv_err(r))
+    return cast[int64](r)
+
+
+def nv_write(h: int32, pos: uint64, buf: Ptr[uint8], n: uint64) -> int64:
+    if pos > 0x7FFFFFFF or n > 0x7FFFFFFF:
+        return cast[int64](nv_err(-27))
+    nv_enter()
+    r: int32 = nf_write(h, cast[uint32](pos), buf, cast[uint32](n))
+    nv_leave()
+    if r < 0:
+        return cast[int64](nv_err(r))
+    return cast[int64](r)
+
+
+def nv_size(h: int32) -> uint64:
+    return cast[uint64](nf_size(h))
+
+
+def nv_mkdir(rel: Ptr[uint8]) -> int32:
+    nv_enter()
+    r: int32 = nf_mkdir(rel)
+    nv_leave()
+    if r < 0:
+        return nv_err(r)
+    return 0
+
+
+def nv_unlink(rel: Ptr[uint8]) -> int32:
+    nv_enter()
+    r: int32 = nf_unlink(rel)
+    nv_leave()
+    if r == -16 and rel[0] == 0:
+        set_current_errstr("cannot remove the root of the flash file system")
+        return r
+    if r < 0:
+        return nv_err(r)
+    return 0
+
+
+def nv_rename(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    nv_enter()
+    r: int32 = nf_rename(a, b)
+    nv_leave()
+    if r < 0:
+        return nv_err(r)
+    return 0
+
+
+# Before a reset: commit what is open for writing, wait for the chip.
+def nv_sync() -> int32:
+    if nv_ready == 0:
+        return 0
+    nv_enter()
+    r: int32 = nf_sync()
+    nv_leave()
+    return r

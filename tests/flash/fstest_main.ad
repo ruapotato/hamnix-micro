@@ -287,6 +287,13 @@ def test_basic():
     while n < 8:
         nf_close(hs[n])
         n = n + 1
+    # sync: what a writer has written so far is committed without a close
+    h = nf_open("held", NF_WR | NF_CREATE)
+    put_range(h, 12, 0, 6000, 1000)
+    check(cast[uint32](nf_sync() == 0 and is_file("held", 12, 6000)), "sync commits a file that is still open for writing")
+    put_range(h, 12, 6000, 7000, 1000)
+    nf_reset()                          # the power goes; nobody closed the file
+    check(cast[uint32](nf_mount() == 0 and is_file("held", 12, 6000) and nf_unlink("held") == 0), "... after a reset without a close the file is what the sync committed")
     # remount
     live0: uint64 = kheap.n_live
     check(cast[uint32](nf_unmount() == 0 and nf_mount() == 0), "unmount, mount")

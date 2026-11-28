@@ -16,6 +16,7 @@ from board.devices import board_display_start, board_input_start, board_devices_
 from kernel.printk.printk import printk1, printk2
 from kernel.proc import proc_spawn, proc_waitpid
 from drivers.tty.console import console_rx_enable, console_set_mode, CON_RAW
+from drivers.flash.flashfs import flashfs_start, flashfs_profile
 from fs.hvfs import vfs_open_stdio, vfs_open, vfs_write, vfs_close, vfs_mkdir, OWRITE, OTRUNC, OCREATE
 
 init_argv: Array[2, uint64]
@@ -38,6 +39,7 @@ def init_main(arg: uint64) -> int64:
     # owner, uid 1, as on Hamnix) and a place to keep its history.
     _put_file("/etc/passwd", "live:x:1:1:owner:/home:/bin/hamsh\n")
     vfs_mkdir("/home")
+    flashfs_profile()                   # /n/flash/home and /n/flash/etc, if the flash has them (docs/flash.md)
     console_set_mode(CON_RAW)
     while 1 == 1:
         init_argv[0] = cast[uint64]("/bin/hamsh")
@@ -60,6 +62,7 @@ def main() -> int32:
     kernel_init()
     board_late_init()
     board_devices_start()               # the board's device files (docs/devices.md)
+    flashfs_start()                     # /dev/flash; /n/flash if the device holds a file system (docs/flash.md)
     board_display_start()               # the console on a display too, where the board has one
     board_input_start()                 # ... and a keyboard beside the UART, where it has one
     console_rx_enable()

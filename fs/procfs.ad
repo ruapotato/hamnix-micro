@@ -56,6 +56,7 @@ from board.board import board_name
 from kernel.power import power_render
 from drivers.tty.console import con_rx_bytes, con_rx_irqs, con_rx_dropped, con_ring_max, con_throttles, con_hw_overruns, con_hw_errors, con_hw_lost, con_hw_resyncs, con_wire_sessions, con_wire_timeouts, con_wire_orphans, con_mode
 from kernel.print import kmsg_held_total, kmsg_lost_total
+from fs.norfs import nf_nsect, nf_D, nf_avail
 
 PROC_BUF: uint64 = 2048
 
@@ -87,7 +88,7 @@ def proc_keys(msg: Ptr[uint8], n: uint64) -> int32:
     return proc_keys_fn(msg, n)
 
 proc_fat_mounted: uint32 = 0        # set by fs/hvfs.ad: /sd exists
-proc_flash_mounted: uint32 = 0      # ... /flash exists
+proc_flash_mounted: uint32 = 0      # set by drivers/flash/flashfs.ad: the flash file system is mounted
 
 
 class PBuf:
@@ -372,7 +373,11 @@ def _render_mounts(b: Ptr[PBuf]):
     if proc_fat_mounted != 0:
         pb_s(b, "sd0           /sd          vfat   rw\n")
     if proc_flash_mounted != 0:
-        pb_s(b, "flash0        /flash       lfs    rw\n")
+        pb_s(b, "flash0        /n/flash     norfs  rw  ")
+        pb_u(b, cast[uint64](nf_nsect) * cast[uint64](nf_D) / 1024, 0, 32)
+        pb_s(b, "K, free ")
+        pb_u(b, cast[uint64](nf_avail()) / 1024, 0, 32)
+        pb_s(b, "K\n")
 
 
 def _cl(b: Ptr[PBuf], label: Ptr[uint8], v: uint64):

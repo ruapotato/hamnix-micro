@@ -32,6 +32,8 @@
 #        read, created, overwritten, appended to and removed; long names can
 #        be read, new names must be 8.3 (what Hamnix's write path supports);
 #        no mkdir, no rename, and a redirection cannot target it yet.
+#   #n   the flash file system, when one is mounted (fs/norvfs.ad over
+#        fs/norfs.ad; docs/flash.md): bound at /n/flash.
 # The boot namespace binds them at /, /dev, /bin, /fd, /proc and /sd.
 #
 # /fd names.  Hamnix's shell wires every pipe and redirection with them: each
@@ -70,6 +72,7 @@ from fs.svcfs import svc_lookup, svc_render, svc_listdir, svc_ctl_text
 from fs.procfs import proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_REALTIME, PROC_POWER, PROC_KEYS
 from kernel.power import power_ctl
 from kernel.pipe import pipe_init, pipe_alloc_chan, pipe_valid, pipe_owner, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_release_unbound
+from fs.norvfs import nv_kind, nv_stat, nv_list, nv_open, nv_close, nv_read, nv_write, nv_size, nv_mkdir, nv_unlink, nv_rename
 from fs.tmpfs import tmpfs_lookup, tmpfs_open_for_write_t, tmpfs_read, tmpfs_write, tmpfs_size, tmpfs_ftruncate, tmpfs_unlink, tmpfs_rename, tmpfs_mkdir, tmpfs_listdir, tmpfs_path_is_dir, tmpfs_path_exists, tmpfs_mtime, tmpfs_is_dir, tmpfs_table, TmpfsEntry, TMPFS_MAX_FILES
 
 # errno values (Linux numbering, as Hamnix returns them)
@@ -116,12 +119,14 @@ PROCW_CTL: uint32 = 0x1000000
 OF_FATW: uint32 = 7                 # ... open for writing: dirbuf = its path on the volume, aux1 = size
 OF_SOCK: uint32 = 9                 # one end of a socketpair: aux0 = the pipe it reads, aux1 = the pipe it writes
 OF_9P: uint32 = 10                  # a file on a 9P server: slot = connection (fs/p9c.ad), aux0 = fid
+OF_FLASH: uint32 = 11               # a file on the flash file system: slot = its handle (fs/norfs.ad)
 
 FS_KIND_ROM: uint32 = 1             # = FS_KIND_CPIO, "read-only baked root" in Hamnix's table
 FS_KIND_PROC: uint32 = 5            # = FS_KIND_EXT4 in Hamnix's table: Hamnix Micro has no ext4 and serves /proc (fs/procfs.ad) under this kind
 FS_KIND_FD: uint32 = 2              # = FS_KIND_PROCFS, names served by the kernel
 FS_KIND_9P: uint32 = 7              # "/#M<n>/...": files of the 9P server on connection n (fs/p9c.ad)
 FS_KIND_SRV: uint32 = 8             # "/#s/<name>": posted connections (fs/srv.ad)
+FS_KIND_FLASH: uint32 = 9           # "/#n/...": the flash file system (fs/norvfs.ad)
 # Each server has a key space of its own in Hamnix's table (fs/vfs_mount.ad):
 # tmpfs holds "/...", every other server "/#<letter>/...", which is what a
 # name is turned into once the caller's namespace has resolved it (below).
@@ -702,6 +707,8 @@ def _key_kind(key: Ptr[uint8]) -> uint32:
                 r = 2
         _p9_end(pc)
         return r
+    if kind == FS_KIND_FLASH:
+        return nv_kind(rel)
     if rel[0] == 0:
         return 2
     if kind == FS_KIND_SRV:
@@ -865,6 +872,8 @@ def _list_key(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uin
             si = si + 1
     elif kind == FS_KIND_9P:
         end = _p9_list(key, buf, cap, end)
+    elif kind == FS_KIND_FLASH:
+        end = nv_list(rel, buf, cap, end)
     elif kind == FS_KIND_FD:
         num: Array[8, uint8]
         fi: uint32 = 0
@@ -949,6 +958,11 @@ def _p9_token(conn: int32, fid: uint64) -> uint64:
 
 def _p9_finish(tok: uint64, tell: uint32):
     if tok == 0:
+        return
+    if (tok >> 63) != 0:
+        # the last reference to a file on the flash file system: what was
+        # written is committed now
+        nv_close(cast[int32](tok & 0xFFFF))
         return
     conn: uint32 = cast[uint32](tok >> 32) - 1
     if tell != 0 and thread_dying() == 0:
@@ -1080,6 +1094,85 @@ def _p9_open(key: Ptr[uint8], mode: uint32) -> int32:
     return fd
 
 
+# ---- the flash file system (fs/norvfs.ad) ----
+# A file there is an entry of the open-file table whose slot is the file
+# system's handle; like a 9P file it can be a channel (below).  fs_lock is
+# not held while the flash is read or written.
+def _fl_open_idx(key: Ptr[uint8], mode: uint32) -> int32:
+    fl: uint32 = 0
+    if (mode & 3) != OREAD or (mode & (OTRUNC | OCREATE | OAPPEND)) != 0:
+        fl = 1
+    if (mode & OCREATE) != 0:
+        fl = fl | 2
+    if (mode & OTRUNC) != 0:
+        fl = fl | 4
+    h: int32 = nv_open(cast[Ptr[uint8]](vfs_fs_rel(_pc(key))), fl)
+    if h < 0:
+        return h
+    rc: int32 = 0
+    mutex_lock(&fs_lock)
+    i: int32 = 0
+    while i < cast[int32](VFS_NR_OPEN) and ofiles[i].refs != 0:
+        i = i + 1
+    if i == cast[int32](VFS_NR_OPEN):
+        rc = _err(EMFILE, "too many open files")
+    else:
+        ofiles[i].refs = 1
+        ofiles[i].kind = OF_FLASH
+        ofiles[i].slot = h
+        ofiles[i].mode = mode & (3 | OAPPEND)
+        ofiles[i].pos = 0
+        ofiles[i].dirbuf = 0
+        ofiles[i].dirlen = 0
+        rc = i
+    mutex_unlock(&fs_lock)
+    if rc < 0:
+        nv_close(h)
+    return rc
+
+
+def _fl_open(key: Ptr[uint8], mode: uint32) -> int32:
+    idx: int32 = _fl_open_idx(key, mode)
+    if idx < 0:
+        return idx
+    t: Ptr[Thread] = current_thread()
+    mutex_lock(&fs_lock)
+    fd: int32 = 0
+    while fd < cast[int32](VFS_NR_FDS) and t[0].fd[fd] >= 0:
+        fd = fd + 1
+    tok: uint64 = 0
+    if fd == cast[int32](VFS_NR_FDS):
+        tok = _close_index(idx)
+        fd = _err(EMFILE, "too many open files")
+    else:
+        t[0].fd[fd] = idx
+    mutex_unlock(&fs_lock)
+    _p9_finish(tok, 1)
+    return fd
+
+
+def _fl_read(of: Ptr[OpenFile], buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
+    if (of[0].mode & 3) == OWRITE:
+        return cast[int64](_err(EBADF, "read: not open for reading"))
+    r: int64 = nv_read(of[0].slot, of[0].pos, buf, n)
+    if r > 0:
+        of[0].pos = of[0].pos + cast[uint64](r)
+    if r == 0 and nonblock != 0:
+        return -1
+    return r
+
+
+def _fl_write(of: Ptr[OpenFile], buf: Ptr[uint8], n: uint64) -> int64:
+    if (of[0].mode & 3) == OREAD:
+        return cast[int64](_err(EBADF, "write: not open for writing"))
+    if (of[0].mode & OAPPEND) != 0:
+        of[0].pos = nv_size(of[0].slot)
+    r: int64 = nv_write(of[0].slot, of[0].pos, buf, n)
+    if r > 0:
+        of[0].pos = of[0].pos + cast[uint64](r)
+    return r
+
+
 # ---- a 9P file as a channel (a redirection: `cmd < /n/x/f`, `>`, `>>`) ----
 # vfs_openchan hands out CHAN_INLINE_TAG | CHAN_OF | index for a file on a 9P
 # server: an entry of the open-file table that no descriptor refers to yet.
@@ -1133,7 +1226,11 @@ def _p9_openchan(key: Ptr[uint8], mode: int32) -> int32:
         m = OWRITE | OCREATE | OTRUNC
     elif mode == 2:
         m = OWRITE | OCREATE | OAPPEND
-    idx: int32 = _p9_open_idx(key, m)
+    idx: int32 = 0
+    if _kind(key) == FS_KIND_FLASH:
+        idx = _fl_open_idx(key, m)      # a file on the flash file system is a channel the same way
+    else:
+        idx = _p9_open_idx(key, m)
     if idx < 0:
         return idx
     i: uint32 = 0
@@ -1292,6 +1389,8 @@ def vfs_open(path: Ptr[uint8], mode: uint32) -> int32:
         return rc
     if _kind(&key[0]) == FS_KIND_9P:
         return _p9_open(&key[0], mode)
+    if _kind(&key[0]) == FS_KIND_FLASH:
+        return _fl_open(&key[0], mode)
     mutex_lock(&fs_lock)
     fd: int32 = _open_locked(&key[0], mode)
     mutex_unlock(&fs_lock)
@@ -1313,6 +1412,8 @@ def _close_index(idx: int32) -> uint64:
             pipe_close_writer(cast[int32](ofiles[idx].aux1))
         elif ofiles[idx].kind == OF_9P:
             tok = _p9_token(ofiles[idx].slot, ofiles[idx].aux0)
+        elif ofiles[idx].kind == OF_FLASH:
+            tok = (cast[uint64](1) << 63) | cast[uint64](ofiles[idx].slot)
         ofiles[idx].kind = 0
     return tok
 
@@ -1366,6 +1467,8 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
         # a file on a 9P server; the position is the open file's, shared by
         # every name it is bound at
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
+        if of[0].kind == OF_FLASH:
+            return _fl_read(of, buf, n, nonblock)
         pr: int64 = p9c_read(cast[uint32](of[0].slot), cast[uint32](of[0].aux0), of[0].pos, buf, n)
         if pr > 0:
             of[0].pos = of[0].pos + cast[uint64](pr)
@@ -1426,6 +1529,8 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64) -> int64:
         return cast[int64](w)
     if _chan_is_of(kind, arg) != 0:
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
+        if of[0].kind == OF_FLASH:
+            return _fl_write(of, buf, n)
         if (of[0].mode & 3) == OREAD:
             return cast[int64](_err(EBADF, "write: not open for writing"))
         pw: int64 = p9c_write(cast[uint32](of[0].slot), cast[uint32](of[0].aux0), of[0].pos, buf, n)
@@ -1631,7 +1736,7 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
             # a 9P file: the caller opened it just now (the waiting reference
             # becomes this name's), or holds it at a name already
             oi: int32 = arg & 0xFFFF
-            if oi < cast[int32](VFS_NR_OPEN) and ofiles[oi].refs != 0 and ofiles[oi].kind == OF_9P:
+            if oi < cast[int32](VFS_NR_OPEN) and ofiles[oi].refs != 0 and (ofiles[oi].kind == OF_9P or ofiles[oi].kind == OF_FLASH):
                 alt: uint32 = 0
                 if (me[0].pflags & PF_VFORK) != 0:
                     alt = me[0].ppid
@@ -1713,7 +1818,7 @@ def vfs_openchan(path: Ptr[uint8], mode: int32) -> int32:
     if rc < 0:
         return rc
     kind: uint32 = _kind(&canon[0])
-    if kind == FS_KIND_9P:
+    if kind == FS_KIND_9P or kind == FS_KIND_FLASH:
         return _p9_openchan(&canon[0], mode)
     rel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0])))
     if kind == FS_KIND_DEVFS:
@@ -1790,6 +1895,9 @@ def vfs_read(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
         if sr == -4:
             return cast[int64](_err(-4, "interrupted"))
         return sr
+    if f[0].kind == OF_FLASH:
+        mutex_unlock(&fs_lock)
+        return _fl_read(f, buf, n, nonblock)
     if f[0].kind == OF_9P:
         if (f[0].mode & 3) == OWRITE:
             mutex_unlock(&fs_lock)
@@ -1859,6 +1967,9 @@ def vfs_write(fd: int32, buf: Ptr[uint8], n: uint64) -> int64:
         if sw == -4:
             return cast[int64](_err(-4, "interrupted"))
         return sw
+    if f[0].kind == OF_FLASH:
+        mutex_unlock(&fs_lock)
+        return _fl_write(f, buf, n)
     if f[0].kind == OF_9P:
         if (f[0].mode & 3) == OREAD:
             mutex_unlock(&fs_lock)
@@ -1961,6 +2072,8 @@ def vfs_lseek(fd: int32, off: int64, whence: uint32) -> int64:
             base = cast[int64](rom_size(cast[uint32](f[0].slot)))
         elif f[0].kind == OF_FAT or f[0].kind == OF_FATW:
             base = cast[int64](f[0].aux1)
+        elif f[0].kind == OF_FLASH:
+            base = cast[int64](nv_size(f[0].slot))
         else:
             base = cast[int64](tmpfs_size(f[0].slot))
     elif whence != SEEK_SET:
@@ -2012,6 +2125,8 @@ def vfs_mkdir(path: Ptr[uint8]) -> int32:
         return rc
     if _kind(&canon[0]) == FS_KIND_9P:
         return _p9_mkdir(&canon[0])
+    if _kind(&canon[0]) == FS_KIND_FLASH:
+        return nv_mkdir(cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0]))))
     if _kind(&canon[0]) != FS_KIND_TMPFS:
         return _err(EROFS, "read-only file system")
     mutex_lock(&fs_lock)
@@ -2045,6 +2160,8 @@ def vfs_unlink(path: Ptr[uint8]) -> int32:
         return rc
     if _kind(&canon[0]) == FS_KIND_9P:
         return _p9_remove(&canon[0])
+    if _kind(&canon[0]) == FS_KIND_FLASH:
+        return nv_unlink(cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0]))))
     if _kind(&canon[0]) == FS_KIND_SRV:
         if srv_remove(_proc_rel(cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0]))))) < 0:
             return _err(ENOENT, "file does not exist")
@@ -2079,6 +2196,8 @@ def vfs_rename(oldpath: Ptr[uint8], newpath: Ptr[uint8]) -> int32:
         rc = _resolve(newpath, &cn[0], &nsname[0], RES_CREATE)
     if rc < 0:
         return rc
+    if _kind(&co[0]) == FS_KIND_FLASH and _kind(&cn[0]) == FS_KIND_FLASH:
+        return nv_rename(cast[Ptr[uint8]](vfs_fs_rel(_pc(&co[0]))), cast[Ptr[uint8]](vfs_fs_rel(_pc(&cn[0]))))
     if _kind(&co[0]) != FS_KIND_TMPFS or _kind(&cn[0]) != FS_KIND_TMPFS:
         return _err(EROFS, "read-only file system")
     if _is_troot(&co[0]) != 0 or _is_troot(&cn[0]) != 0:
@@ -2193,6 +2312,16 @@ def _stat_key(canon: Ptr[uint8], name: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64
     kind: uint32 = _kind(canon)
     if kind == FS_KIND_9P:
         return _p9_stat(canon, buf, nbuf)
+    if kind == FS_KIND_FLASH:
+        nsz: uint32 = 0
+        nmt: uint32 = 0
+        nid: uint32 = 0
+        nk: int32 = nv_stat(cast[Ptr[uint8]](vfs_fs_rel(_pc(canon))), &nsz, &nmt, &nid)
+        if nk < 0:
+            return cast[int64](nk)
+        if nk == 2:
+            return _stat_encode(buf, nbuf, name, QTDIR, 0x8000000 + cast[uint64](nid), DMDIR | 0x1FF, nmt, 0)
+        return _stat_encode(buf, nbuf, name, 0, 0x8000000 + cast[uint64](nid), 0x1B6, nmt, cast[uint64](nsz))
     if kind == FS_KIND_SRV:
         xrel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(canon)))
         if xrel[0] == 0:
@@ -2281,6 +2410,8 @@ def vfs_fstat(fd: int32, buf: Ptr[uint8], nbuf: uint64) -> int64:
         if r == -34:
             _err(ERANGE, "stat buffer too small")
         return r
+    elif f[0].kind == OF_FLASH:
+        r = _stat_encode(buf, nbuf, "", 0, 0x8000000 + cast[uint64](f[0].slot), 0x1B6, 0, nv_size(f[0].slot))
     elif f[0].kind == OF_SOCK:
         r = _stat_encode(buf, nbuf, "", 0, 0x7100, 0x1B6, 0, 0)
     elif f[0].kind == OF_FAT or f[0].kind == OF_FATW:
@@ -2692,6 +2823,7 @@ def vfs_init():
     vfs_mount("/#d", FS_KIND_FD, 3, 0)
     vfs_mount("/#p", FS_KIND_PROC, 3, 0)
     vfs_mount("/#s", FS_KIND_SRV, 3, 0)
+    vfs_mount("/#n", FS_KIND_FLASH, 3, 0)
     p9c_init()
     # the boot namespace: what every process sees until it binds something
     # else (Hamnix's pgrp_init plants its default namespace the same way)

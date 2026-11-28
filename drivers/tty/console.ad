@@ -251,13 +251,19 @@ def _con_out(c: uint32):
 def console_write(buf: Ptr[uint8], n: uint64):
     if con_mode == CON_WIRE:
         if sched_running == 0 or sched_in_handler() != 0 or current_thread()[0].tid != con_wire_owner:
-            irq: uint32 = cpu_irq_save()
+            # 64 bytes to a critical section: a process may write
+            # kilobytes at once, and interrupts must not wait for all of it
             k: uint64 = 0
             while k < n:
-                if buf[k] != 13:
-                    kmsg_store(cast[uint32](buf[k]))
-                k = k + 1
-            cpu_irq_restore(irq)
+                irq: uint32 = cpu_irq_save()
+                e: uint64 = k + 64
+                if e > n:
+                    e = n
+                while k < e:
+                    if buf[k] != 13:
+                        kmsg_store(cast[uint32](buf[k]))
+                    k = k + 1
+                cpu_irq_restore(irq)
             return
     locked: uint32 = 0
     if con_ready != 0 and sched_running != 0 and sched_in_handler() == 0:
@@ -420,11 +426,26 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
         got = got + 1
         if c == 10 and con_mode == CON_COOKED:
             break
+        if (got & 63) == 0:
+            # a reader with a large buffer takes up to a ring full: not in
+            # one critical section (the ring is consistent here; what the
+            # receive interrupt adds meanwhile is taken too)
+            cpu_irq_restore(irq)
+            irq = cpu_irq_save()
     if con_throttled != 0 and con_count <= CON_LOW:
         # room again: let the sender go, and take what the UART already holds
         con_throttled = 0
         board_console_rx_throttle(0)
+        # ... 32 bytes to a critical section (there can be hundreds: this
+        # was 12,000 instructions with interrupts masked,
+        # tests/measure/irqoff.sh).  If the receive interrupt gets in at
+        # one of the openings it takes the rest itself.
+        k: uint32 = 0
         while con_throttled == 0 and board_console_rx_ready() != 0:
             console_input(board_console_getc())
+            k = k + 1
+            if (k & 31) == 0:
+                cpu_irq_restore(irq)
+                irq = cpu_irq_save()
     cpu_irq_restore(irq)
     return cast[int64](got)

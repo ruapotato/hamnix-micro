@@ -20,7 +20,7 @@ from kernel.sched.core import sched_kill_group, T_ZOMBIE, Thread, thr, threads, 
 from kernel.sync import Mutex, mutex_init, mutex_lock, mutex_unlock, mutex_trylock, mutex_lock_timeout, Semaphore, sem_init, sem_wait, sem_wait_timeout, sem_post, Cond, cond_init, cond_wait, cond_wait_timeout, cond_signal, cond_broadcast, MsgQueue, mq_init, mq_destroy, mq_send, mq_recv, SYNC_OK, SYNC_TIMEOUT, SYNC_EPERM, SYNC_EDEADLK
 from kernel.trap import trap_count, trap_last_tid, trap_last_kind, trap_last_addr, FAULT_STACK_OVERFLOW, FAULT_ACCESS, FAULT_USAGE
 from kernel.syscall import sys_count, sys_bad_ptr
-from mm.slab import kheap, uheap, kmalloc, kfree, kmalloc_aligned, umalloc_aligned, ufree
+from mm.slab import kheap, uheap, kmalloc, kfree, kmalloc_aligned, umalloc_aligned, ufree, km_fail_after
 from mm.heap import Heap, heap_free, heap_check, heap_free_blocks, heap_largest_free, heap_total
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_mkdir, vfs_unlink, vfs_rename, vfs_open_stdio, vfs_open_count, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, OAPPEND
 from drivers.tty.console import console_rx_enable, console_input, console_set_mode, console_read, con_rx_bytes, con_rx_dropped, con_rx_irqs, CON_RAW, CON_COOKED
@@ -1253,6 +1253,126 @@ def test_pipes():
     check(cast[uint32](kheap.n_live == klive0 and vfs_open_count() == open0 and pipe_live == 0 and heap_check(&kheap) == 0), "pipe: nothing left allocated or open")
 
 
+# ============================================================ 12b. no memory
+# Every kernel-heap allocation is made to fail in turn (mm/slab.ad,
+# km_fail_after: the n-th from now and all after it), under a set of
+# operations that allocate: directory listings, files, /proc, pipes, kernel
+# threads, namespaces, starting programs, and programs that themselves
+# fork, exec and use pipes.  What is asked: every call comes back (with an
+# error or not), nothing faults, and when the allocator works again nothing
+# is left allocated, open or running.
+nm_errs: uint32 = 0
+nm_mask: uint32 = 0               # which operations have failed (one bit per place in nm_ops)
+
+
+def nm_ops():
+    nul: Ptr[uint8] = cast[Ptr[uint8]](0)
+    b: Array[64, uint8]
+    r: int64 = 0
+    i: uint32 = 0
+    fd: int32 = vfs_open("/tmp", OREAD)
+    if fd >= 0:
+        r = vfs_read(fd, &b[0], 64, 0)
+        vfs_close(fd)
+    else:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 1
+    fd = vfs_open("/tmp/nomem.txt", OWRITE | OCREATE | OTRUNC)
+    if fd >= 0:
+        r = 32
+        while i < 300 and r == 32:
+            r = vfs_write(fd, "0123456789abcdef0123456789abcdef", 32)
+            i = i + 1
+        if r != 32:
+            nm_errs = nm_errs + 1
+            nm_mask = nm_mask | 2
+        vfs_close(fd)
+    else:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 4
+    vfs_unlink("/tmp/nomem.txt")
+    fd = vfs_open("/proc/meminfo", OREAD)
+    if fd >= 0:
+        r = vfs_read(fd, &b[0], 64, 0)
+        vfs_close(fd)
+    else:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 8
+    s: int32 = pipe_alloc_chan(1)
+    if s >= 0:
+        pipe_inc_reader(s)
+        pipe_inc_writer(s)
+        pipe_close_writer(s)
+        pipe_close_reader(s)
+    else:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 16
+    tid: uint32 = spawn("nm-thread", cast[uint64](&w_nop), 0, 3, 0)
+    if tid != 0:
+        join(tid)
+    else:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 32
+    if vfs_mkdir("/tmp/nm-a") < 0:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 64
+    vfs_mkdir("/tmp/nm-b")
+    if vfs_bind("/tmp/nm-a", "/tmp/nm-b", MREPL) >= 0:
+        vfs_unmount(nul, "/tmp/nm-b")
+    else:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 128
+    vfs_unlink("/tmp/nm-a")
+    vfs_unlink("/tmp/nm-b")
+    if run_prog("/bin/hello", "with", "two", nul) != 3:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 256
+    if run_prog("/bin/ptest", "pipe", nul, nul) != 255:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 512
+    if run_prog("/bin/ptest", "vfpipe", nul, nul) != 40:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 1024
+    if run_prog("/bin/ptest", "redir", "/bin/hello", nul) != 15:
+        nm_errs = nm_errs + 1
+        nm_mask = nm_mask | 2048
+    vfs_unlink("/tmp/redir.out")
+
+
+def test_nomem():
+    printk0("-- 12b. every kernel allocation fails in turn\n")
+    nm_ops()                            # once with memory: what is cached is allocated now
+    thread_sleep(30)
+    klive0: uint32 = kheap.n_live
+    open0: uint32 = vfs_open_count()
+    thr0: uint32 = threads_in_use()
+    par0: uint32 = parena_live()
+    traps0: uint64 = trap_count
+    e0: uint32 = nm_errs
+    printk1("   operations that failed with memory available: mask %x\n", cast[uint64](nm_mask))
+    check(cast[uint32](nm_errs == 0), "nomem: the operations all succeed while there is memory")
+    n: uint64 = 1
+    rounds_with_errors: uint32 = 0
+    while n <= 40:
+        before: uint32 = nm_errs
+        km_fail_after(n)
+        nm_ops()
+        km_fail_after(0)
+        if nm_errs != before:
+            rounds_with_errors = rounds_with_errors + 1
+        n = n + 1
+    thread_sleep(50)
+    printk2("   40 rounds (the operations make fewer allocations than that), %d with refusals, %d refused or failed operations in all\n", cast[uint64](rounds_with_errors), cast[uint64](nm_errs - e0))
+    check(cast[uint32](rounds_with_errors >= 20 and rounds_with_errors < 40), "nomem: with the n-th kernel allocation failing, for every n the operations reach, they fail, and every call returns")
+    check(cast[uint32](trap_count == traps0), "nomem: ... without a fault")
+    check(cast[uint32](heap_check(&kheap) == 0 and kheap.n_live == klive0), "nomem: ... and afterwards the kernel heap is consistent and holds what it held before")
+    check(cast[uint32](vfs_open_count() == open0 and pipe_live == 0 and parena_live() == par0 and threads_in_use() == thr0), "nomem: ... no file left open, no pipe, no program block, no thread")
+    before2: uint32 = nm_errs
+    nm_ops()
+    printk0("   (once more, with memory)\n")
+    check(cast[uint32](nm_errs == before2), "nomem: ... and with memory again everything works as before")
+
+
 # ============================================================ 13. FAT
 fat_io: Array[4096, uint8]
 
@@ -1978,6 +2098,7 @@ def runner(arg: uint64) -> int64:
     test_c()
     test_proc()
     test_pipes()
+    test_nomem()
     test_fat()
     test_ns()
     test_devfiles()

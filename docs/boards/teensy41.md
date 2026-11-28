@@ -2,7 +2,9 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Hamnix Micro on the Teensy 4.1
 
-**Status: UNTESTED ON HARDWARE.** Nothing in this port has run on a Teensy.
+**Status: UNTESTED ON HARDWARE.** Nothing in this port has run on a Teensy
+(the Feather nRF52840 is the only board Hamnix Micro has run on; how the
+system works in general is in [`../handbook.md`](../handbook.md)).
 It builds, it links at the right addresses, and every piece that could be
 checked without the board was checked (section 6). The first power-up is
 the first real test; section 5 is the order in which to find out what works.
@@ -70,7 +72,7 @@ In this order. Each step tells you how far the boot got:
    before anything else. **If it never lights**, the boot ROM did not start
    the image: the boot header, the flash contents, or the image's entry.
 2. **The banner on the console:**
-   `Hamnix Micro 0.3 (milestone 3) -- ARM Cortex-M7, Teensy 4.1 (NXP i.MX RT1062)`.
+   `Hamnix Micro 0.7 (milestone 7) -- ARM Cortex-M7, Teensy 4.1 (NXP i.MX RT1062)`.
    **If the LED is on but nothing arrives**, the code runs but the console does
    not: wiring, baud rate, the LPUART6 clock root or the pin mux. The kernel
    carries on regardless (a character that cannot be sent is dropped after

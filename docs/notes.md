@@ -5,7 +5,9 @@
 Notes are Plan 9's signals: a short text posted to a process. Hamnix Micro
 has them as Hamnix defines them (`notify` 270, `noted` 271), delivered the
 Plan 9 way, through files. **Emulators only** (QEMU Cortex-M7 and M4F, the
-Feather image in Renode); nothing here has run on a board.
+Feather image in Renode); nothing here has run on a board. Where notes
+sit in the system: [`handbook.md`](handbook.md), section 11; a session:
+[`tour.md`](tour.md), step 6.
 
 ## From the shell
 
@@ -17,7 +19,7 @@ notetest: note 'hello'
 [1]+ Done notetest catch
 hamsh$ sleep 100 &
 [1] 11
-hamsh$ echo stop > /proc/11/ctl   # ps shows it as "stop"
+hamsh$ echo stop > /proc/11/ctl   # ps shows "stop" once it is out of its system call (a computing process: at once)
 hamsh$ echo start > /proc/11/ctl
 hamsh$ echo kill > /proc/11/note  # or: kill 11
 ```

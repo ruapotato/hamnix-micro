@@ -150,7 +150,7 @@ endif
 STRIP   ?= llvm-strip
 
 .SECONDARY:
-.PHONY: all test run size measure clean compiler test-teensy test-nrf52 test-m4
+.PHONY: all test run size measure irqoff clean compiler test-teensy test-nrf52 test-m4
 all: $(IMAGES:%=$(B)/%.elf) $(BOARD_ALL)
 
 # Bootstrap the compiler in ITS tree if its binary is missing or older than
@@ -347,6 +347,11 @@ test: $(B)/hmicro.elf $(B)/monitor.elf $(B)/ktest.elf $(B)/selftest.elf $(B)/fau
 
 measure: $(HOST_AC)
 	ADDER=$(ADDER) bash tests/measure.sh
+
+# How long kernel interrupts stay masked, per call site, in instructions
+# (tests/measure/irqoff.sh: the QEMU image with timed critical sections).
+irqoff: $(B)/hmicro.elf $(B)/sd.img
+	ADDER=$(ADDER) bash tests/measure/irqoff.sh
 
 clean:
 	rm -rf $(B)

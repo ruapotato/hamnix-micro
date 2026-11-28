@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The measuring version of kernel/irqstat.ad (tests/measure/irqoff.sh puts
+# it in that file's place): a table of critical sections by call site.
+#
+# tests/measure/cpu_irqstat.S calls irqstat_note at the end of every
+# OUTERMOST critical section (cpu_irq_restore back to BASEPRI 0), with
+# kernel interrupts still masked:
+#   site      the return address of the cpu_irq_save that opened it
+#   counts    SysTick counts (25 MHz: 40 ns each) between that save and
+#             this restore.  Under QEMU's -icount shift=5 an instruction is
+#             32 ns, so instructions = counts * 5 / 4.
+#   closer    the return address of the cpu_irq_restore that ended it
+#   crossed   1 when a tick period ended inside the section (the SysTick
+#             counter wrapped): then `counts` may be short by whole
+#             milliseconds (25000 counts each); such sections are counted.
+# The time irqstat_note itself takes is not in any section's figure (the
+# counter is read before it is called), but it does keep interrupts masked
+# longer than the unmeasured kernel would: the measuring image is not a
+# real-time image.
+
+from kernel.print import kputs, kput_u64, kput_hex32
+
+IS_SITES: uint32 = 96
+
+is_site: Array[96, uint32]
+is_max: Array[96, uint32]
+is_end: Array[96, uint32]            # where the longest one was closed (cpu_irq_restore's caller)
+is_n: Array[96, uint32]
+is_sum: Array[96, uint64]
+is_crossed: Array[96, uint32]
+is_used: uint32 = 0
+is_overflow: uint32 = 0             # sections whose site found no room in the table
+is_on: uint32 = 1
+
+
+def irqstat_note(site: uint64, counts: uint64, crossed: uint64, closer: uint64):
+    if is_on == 0:
+        return
+    s: uint32 = cast[uint32](site) & 0xFFFFFFFE
+    i: uint32 = 0
+    while i < is_used and is_site[i] != s:
+        i = i + 1
+    if i == is_used:
+        if is_used >= IS_SITES:
+            is_overflow = is_overflow + 1
+            return
+        is_site[i] = s
+        is_max[i] = 0
+        is_n[i] = 0
+        is_sum[i] = 0
+        is_crossed[i] = 0
+        is_used = is_used + 1
+    c: uint32 = cast[uint32](counts)
+    if c > is_max[i]:
+        is_max[i] = c
+        is_end[i] = cast[uint32](closer) & 0xFFFFFFFE
+    is_n[i] = is_n[i] + 1
+    is_sum[i] = is_sum[i] + counts
+    if crossed != 0:
+        is_crossed[i] = is_crossed[i] + 1
+
+
+# One line per site: "IRQOFF <site> max <counts> n <sections> sum <counts>
+# crossed <n> end <where the longest was closed>".  The script turns sites into function names and counts into
+# instructions.
+def irqstat_report():
+    is_on = 0
+    i: uint32 = 0
+    while i < is_used:
+        kputs("IRQOFF ")
+        kput_hex32(is_site[i])
+        kputs(" max ")
+        kput_u64(cast[uint64](is_max[i]))
+        kputs(" n ")
+        kput_u64(cast[uint64](is_n[i]))
+        kputs(" sum ")
+        kput_u64(is_sum[i])
+        kputs(" crossed ")
+        kput_u64(cast[uint64](is_crossed[i]))
+        kputs(" end ")
+        kput_hex32(is_end[i])
+        kputs("\n")
+        i = i + 1
+    kputs("IRQOFF-END sites ")
+    kput_u64(cast[uint64](is_used))
+    kputs(" not-recorded ")
+    kput_u64(cast[uint64](is_overflow))
+    kputs("\n")

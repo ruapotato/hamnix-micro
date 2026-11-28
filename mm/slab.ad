@@ -11,7 +11,7 @@
 # The second arena, the user arena, is what unprivileged threads may touch
 # (kernel/mpu.ad): user stacks and sys_mmap memory come from it.
 
-from mm.parena import parena_init, parena_alloc, parena_free
+from mm.parena import parena_init, parena_alloc, parena_free, parena_reserve, parena_resize
 from mm.heap import Heap, heap_init, heap_alloc, heap_alloc_aligned, heap_free, heap_block_req, heap_has_block
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memset
@@ -157,3 +157,13 @@ def palloc_aligned(size: uint64, align: uint64) -> uint64:
 
 def pfree(addr: uint64) -> int32:
     return parena_free(addr)
+
+
+# A block of the program arena made longer or shorter in place, and the room
+# a block would like kept free behind it (mm/parena.ad).
+def presize(addr: uint64, size: uint64) -> int32:
+    return parena_resize(addr, size)
+
+
+def preserve(addr: uint64, reach: uint64) -> int32:
+    return parena_reserve(addr, reach)

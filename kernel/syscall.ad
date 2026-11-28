@@ -96,6 +96,7 @@ SYS_SPAWN: uint32 = 517             # (path, argv) -> pid: a new process, no for
 SYS_OPEN_MODE: uint32 = 519         # (path, mode): open an existing file; mode 0 read, 1 write, 2 both, | 16 truncate
 SYS_HALT: uint32 = 518              # (status): report the status and reset the machine
 SYS_SUSPEND: uint32 = 520           # (ms, sources): suspend the system until a wake source fires
+SYS_BRK: uint32 = 521               # (end): move the end of the caller's block; 0 asks where it is
 
 NB_IDLE_SPINS: uint32 = 16          # empty polls in a row before a yield becomes a wait
 sys_count: uint64 = 0               # system calls dispatched so far
@@ -502,6 +503,8 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
         if ustr(a0) == 0:
             return _bad()
         return cast[int64](vfs_open(cast[Ptr[uint8]](a0), cast[uint32](a1) & (3 | OTRUNC)))
+    if nr == SYS_BRK:
+        return proc_brk(a0)
     if nr == SYS_HALT:
         hmicro_exit(cast[uint32](a0))
         return 0

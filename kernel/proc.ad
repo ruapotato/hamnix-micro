@@ -55,7 +55,7 @@ from board.board import board_code_loaded, board_xip_lo, board_xip_hi
 from board.config import PROC_ARG_MAX
 from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar
 from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, WAIT_FOREVER
-from mm.slab import kmalloc, kfree, palloc_aligned, pfree
+from mm.slab import kmalloc, kfree, palloc_aligned, pfree, presize, preserve
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL
 from kernel.pipe import EAGAIN
 from kernel.uaccess import uok, ustr
@@ -79,6 +79,7 @@ PROC_PRIO: uint32 = 4
 PT_LOAD: uint32 = 1
 PT_DYNAMIC: uint32 = 2
 PT_GNU_STACK: uint32 = 0x6474E551
+PT_NOTE: uint32 = 4
 DT_REL: uint32 = 17
 DT_RELSZ: uint32 = 18
 DT_RELA: uint32 = 7
@@ -93,6 +94,7 @@ proc_last_stack: uint32 = 0         # the stack
 proc_last_relocs: uint32 = 0        # relocations applied
 proc_last_xip: uint32 = 0           # 1: the last load ran its code in place (flash)
 proc_xip_loads: uint64 = 0          # loads whose code stayed in flash
+proc_brks: uint64 = 0               # times a process changed the size of its block
 
 
 # What a load produced.
@@ -152,6 +154,92 @@ def _region_for(need: uint32, k_out: Ptr[uint32]) -> uint32:
     return s
 
 
+# A program that grows (user/rt/grow.S: a note in its file, `GROW_<name>` in
+# the Makefile) says how large its block may become.  The note at file
+# offset `off`: namesz 8, descsz 4, type 1, "HMicro\0\0", the size.  0 when
+# it is not that note.
+def _note_grow(fd: int32, off: uint32, size: uint32) -> uint32:
+    nb: Array[24, uint8]
+    if size < 24 or _read_at(fd, off, cast[uint64](&nb[0]), 24) != 0:
+        return 0
+    if _rd32(&nb[0], 0) != 8 or _rd32(&nb[0], 4) != 4 or _rd32(&nb[0], 8) != 1:
+        return 0
+    if _rd32(&nb[0], 12) != 0x63694D48 or _rd32(&nb[0], 16) != 0x00006F72:      # "HMic" "ro\0\0"
+        return 0
+    return _rd32(&nb[0], 20)
+
+
+# A block of `bsize` bytes under an MPU region of `rsize`, for a program that
+# may want to grow to `grow` bytes (0: it does not).  Growing happens in
+# place (proc_brk), and a block must be aligned to the region that covers
+# it, so a growing program is put where the alignment allows the most, and
+# the room behind it is asked to be kept free (mm/parena.ad).
+def _block_alloc(bsize: uint32, rsize: uint32, grow: uint32) -> uint64:
+    if grow > bsize:
+        k: uint32 = 0
+        al: uint32 = _region_for(grow, &k)
+        while al > rsize:
+            base: uint64 = palloc_aligned(cast[uint64](bsize), cast[uint64](al))
+            if base != 0:
+                reach: uint32 = grow
+                if reach > al:
+                    reach = al
+                preserve(base, cast[uint64](reach))
+                return base
+            al = al >> 1
+    return palloc_aligned(cast[uint64](bsize), cast[uint64](rsize))
+
+
+# brk: the calling process moves the end of its block to `want` (an address;
+# 0 asks where it is).  The block grows or shrinks where it lies, in the
+# steps its MPU region allows (an eighth of the region).  Returns the new
+# end, which is at or above `want`, or -ENOMEM when the memory behind the
+# block is taken or the block's address does not suit the larger region.
+# New memory reads as zeros.  A program finds its heap between the end of
+# its .bss and this address (user/rt/rt.ad, hmicro_brk).
+#
+# A child of rfork runs on its parent's block until it execs: its call
+# changes the parent's block, for both.
+def proc_brk(want: uint64) -> int64:
+    t: Ptr[Thread] = current_thread()
+    if (t[0].flags & TF_PROC) == 0:
+        return cast[int64](_fail(EINVAL, "brk: only a process has a block"))
+    o: Ptr[Thread] = t
+    if t[0].mem_base == 0:
+        o = thread_by_tid(t[0].ppid)
+        if (t[0].pflags & PF_VFORK) == 0 or t[0].ppid == 0 or o == cast[Ptr[Thread]](0) or o[0].mem_base == 0 or o[0].mem_lo != t[0].mem_lo:
+            return cast[int64](_fail(EINVAL, "brk: no block"))
+    lo: uint32 = o[0].mem_lo
+    hi: uint32 = o[0].mem_hi
+    if want == 0:
+        return cast[int64](hi)
+    if want <= cast[uint64](o[0].stack_top) or want > cast[uint64](lo) + 0x4000000:
+        return cast[int64](_fail(EINVAL, "brk: address outside what a block can be"))
+    k: uint32 = 0
+    rsize: uint32 = _region_for(cast[uint32](want) - lo, &k)
+    bsize: uint32 = (rsize / 8) * k
+    if bsize == hi - lo:
+        return cast[int64](hi)
+    if (lo & (rsize - 1)) != 0:
+        return cast[int64](_fail(ENOMEM, "brk: the block cannot grow further where it lies"))
+    if presize(o[0].mem_base, cast[uint64](bsize)) != 0:
+        return cast[int64](_fail(ENOMEM, "brk: out of program memory"))
+    if bsize > hi - lo:
+        rt_memset(cast[uint64](hi), 0, cast[uint64](lo + bsize - hi))
+    irq: uint32 = cpu_irq_save()
+    o[0].mem_hi = lo + bsize
+    o[0].uhi = lo + bsize
+    o[0].mpu.rasr = mpu_proc_rasr(rsize, k)
+    if o != t:
+        t[0].mem_hi = o[0].mem_hi
+        t[0].uhi = o[0].uhi
+        t[0].mpu.rasr = o[0].mpu.rasr
+    sched_mpu_apply(cast[uint64](t))
+    cpu_irq_restore(irq)
+    proc_brks = proc_brks + 1
+    return cast[int64](lo + bsize)
+
+
 # Load the program at `path` into a new block.  Runs in the caller's context
 # (its descriptor table is used for the one open).  0 or a negative errno
 # with the error string set; on success `img` describes the block.
@@ -186,12 +274,15 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
     # pass 1: extent of the image, stack size
     hi: uint32 = 0
     stack: uint32 = PROC_STACK_DEFAULT
+    grow: uint32 = 0
     i: uint32 = 0
     while i < phnum:
         if _read_at(fd, phoff + i * 32, cast[uint64](ph), 32) != 0:
             return _fail(ENOEXEC, "exec: truncated program headers")
         ptype: uint32 = _rd32(ph, 0)
-        if ptype == PT_LOAD:
+        if ptype == PT_NOTE:
+            grow = _note_grow(fd, _rd32(ph, 4), _rd32(ph, 16))
+        elif ptype == PT_LOAD:
             vaddr: uint32 = _rd32(ph, 8)
             filesz: uint32 = _rd32(ph, 16)
             memsz: uint32 = _rd32(ph, 20)
@@ -213,7 +304,7 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
     k: uint32 = 0
     rsize: uint32 = _region_for(need, &k)
     bsize: uint32 = (rsize / 8) * k
-    base: uint64 = palloc_aligned(cast[uint64](bsize), cast[uint64](rsize))
+    base: uint64 = _block_alloc(bsize, rsize, grow)
     if base == 0:
         return _fail(ENOMEM, "exec: out of program memory")
     # A new program must never see what the block held before.
@@ -307,8 +398,8 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
 # linked at 0 (code, constants), one R+W segment (data, bss, heap) linked
 # elsewhere.  The block:
 #
-#     base                  load = sb                         end
-#     | stack (grows down) | argv | data, bss, heap | [code, if not in place] |
+#     base                                 load = sb               end
+#     | stack (grows down) | argv | [code, if not in place] | data, bss, heap |
 #
 # The code runs in place when the file is in the ROM table, inside the
 # board's flash window, 8-byte aligned (its link alignment); otherwise it is
@@ -322,13 +413,16 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
     dmem: uint32 = 0
     ndata: uint32 = 0
     stack: uint32 = PROC_STACK_DEFAULT
+    grow: uint32 = 0
     i: uint32 = 0
     while i < phnum:
         if _read_at(fd, phoff + i * 32, cast[uint64](ph), 32) != 0:
             return _fail(ENOEXEC, "exec: truncated program headers")
         ptype: uint32 = _rd32(ph, 0)
         pflags: uint32 = _rd32(ph, 24)
-        if ptype == PT_LOAD and _rd32(ph, 20) != 0:
+        if ptype == PT_NOTE:
+            grow = _note_grow(fd, _rd32(ph, 4), _rd32(ph, 16))
+        elif ptype == PT_LOAD and _rd32(ph, 20) != 0:
             filesz: uint32 = _rd32(ph, 16)
             memsz: uint32 = _rd32(ph, 20)
             if filesz > memsz or memsz > 0x4000000:
@@ -366,16 +460,18 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
         if (c & 7) == 0 and c >= board_xip_lo() and c + cast[uint64](tsize) <= board_xip_hi():
             code = c
     need: uint32 = stack + dsize
-    if code == 0:
-        need = need + ((tsize + 15) & 0xFFFFFFF0)
+    csize: uint32 = 0                   # code copied into the block: below the data, so
+    if code == 0:                       # that the block ends with the heap either way
+        csize = (tsize + 15) & 0xFFFFFFF0
+        need = need + csize
     k: uint32 = 0
     rsize: uint32 = _region_for(need, &k)
     bsize: uint32 = (rsize / 8) * k
-    base: uint64 = palloc_aligned(cast[uint64](bsize), cast[uint64](rsize))
+    base: uint64 = _block_alloc(bsize, rsize, grow)
     if base == 0:
         return _fail(ENOMEM, "exec: out of program memory")
     rt_memset(base, 0, cast[uint64](bsize))
-    load: uint32 = cast[uint32](base) + stack
+    load: uint32 = cast[uint32](base) + stack + csize
     if dfile != 0:
         if _read_at(fd, doff, cast[uint64](load), dfile) != 0:
             pfree(base)
@@ -383,7 +479,7 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
     xip: uint32 = 1
     if code == 0:
         xip = 0
-        code = cast[uint64](load + dsize)
+        code = cast[uint64](cast[uint32](base) + stack)
         if _read_at(fd, toff, code, tsize) != 0:
             pfree(base)
             return _fail(ENOEXEC, "exec: truncated code segment")
@@ -395,7 +491,7 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
     img[0].rasr = mpu_proc_rasr(rsize, k)
     img[0].load = load
     img[0].entry = cast[uint32](code) + (entry & 0xFFFFFFFE)
-    img[0].stack_top = load
+    img[0].stack_top = cast[uint32](base) + stack
     img[0].sb = load
     proc_last_block = bsize
     proc_last_image = dmem + (1 - xip) * tsize

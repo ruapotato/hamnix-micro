@@ -13,6 +13,11 @@
 # First fit by address over aligned candidates; at most PARENA_MAX blocks
 # (one per thread slot is the most there can be).  Interrupts are masked for
 # the table walk, as in the heap.
+#
+# A block can be made longer or shorter where it is (parena_resize: a
+# process moving the end of its memory, kernel/proc.ad proc_brk), and can ask
+# that the room behind it be left free while other room exists
+# (parena_reserve).  Nothing is ever moved.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 
@@ -20,6 +25,7 @@ PARENA_MAX: uint32 = 32
 
 pa_base: Array[32, uint32]          # sorted by address
 pa_size: Array[32, uint32]
+pa_resv: Array[32, uint32]          # bytes from its start a block wants kept free for itself (0: none)
 pa_n: uint32 = 0
 pa_start: uint32 = 0
 pa_end: uint32 = 0
@@ -43,8 +49,45 @@ def _pa_up(v: uint64, al: uint64) -> uint64:
     return (v + al - 1) & (0xFFFFFFFFFFFFFFFF ^ (al - 1))
 
 
+# The end of what block i keeps others away from: its own end, or as far as
+# it has asked to be able to grow (parena_reserve), never past the next block.
+def _pa_reach(i: uint32) -> uint64:
+    e: uint64 = cast[uint64](pa_base[i]) + cast[uint64](pa_size[i])
+    r: uint64 = cast[uint64](pa_base[i]) + cast[uint64](pa_resv[i])
+    if r > e:
+        lim: uint64 = cast[uint64](pa_end)
+        if i + 1 < pa_n:
+            lim = cast[uint64](pa_base[i + 1])
+        if r > lim:
+            r = lim
+        e = r
+    return e
+
+
+def _pa_insert(i: uint32, addr: uint64, sz: uint64):
+    j: uint32 = pa_n
+    while j > i:
+        pa_base[j] = pa_base[j - 1]
+        pa_size[j] = pa_size[j - 1]
+        pa_resv[j] = pa_resv[j - 1]
+        j = j - 1
+    pa_base[i] = cast[uint32](addr)
+    pa_size[i] = cast[uint32](sz)
+    pa_resv[i] = 0
+    pa_n = pa_n + 1
+    pa_used = pa_used + sz
+    if pa_used > pa_peak:
+        pa_peak = pa_used
+    pa_n_alloc = pa_n_alloc + 1
+
+
 # `size` bytes at a multiple of `align` (a power of two, at least 16).
 # Returns the address, or 0 when no gap holds it.
+#
+# First the lowest address that is outside every block's reserve (the room
+# a growing block asked to keep: parena_reserve).  If there is none, the
+# HIGHEST address that fits at all, reserve or not: a reserve is a wish, not
+# a claim, and what is taken from it is taken from its far end.
 def parena_alloc(size: uint64, align: uint64) -> uint64:
     al: uint64 = align
     if al < 16:
@@ -61,31 +104,81 @@ def parena_alloc(size: uint64, align: uint64) -> uint64:
     i: uint32 = 0
     while i < pa_n:
         b: uint64 = cast[uint64](pa_base[i])
-        e: uint64 = b + cast[uint64](pa_size[i])
         if cand + sz <= b:
             break                           # fits in the gap before block i
+        e: uint64 = _pa_reach(i)
         if e > cand:
             cand = _pa_up(e, al)
         i = i + 1
-    if cand + sz > cast[uint64](pa_end):
+    if cand + sz <= cast[uint64](pa_end):
+        _pa_insert(i, cand, sz)
+        cpu_irq_restore(irq)
+        return cand
+    # from the top down, reserves ignored: gap g lies below block g (below
+    # the arena's end for g == pa_n)
+    g: uint32 = pa_n + 1
+    while g > 0:
+        g = g - 1
+        ghi: uint64 = cast[uint64](pa_end)
+        if g < pa_n:
+            ghi = cast[uint64](pa_base[g])
+        glo: uint64 = cast[uint64](pa_start)
+        if g > 0:
+            glo = cast[uint64](pa_base[g - 1]) + cast[uint64](pa_size[g - 1])
+        if ghi >= glo + sz:
+            c: uint64 = (ghi - sz) & (0xFFFFFFFFFFFFFFFF ^ (al - 1))
+            if c >= glo:
+                _pa_insert(g, c, sz)
+                cpu_irq_restore(irq)
+                return c
+    pa_n_fail = pa_n_fail + 1
+    cpu_irq_restore(irq)
+    return 0
+
+
+def _pa_find(addr: uint64) -> uint32:
+    i: uint32 = 0
+    while i < pa_n and cast[uint64](pa_base[i]) != addr:
+        i = i + 1
+    return i
+
+
+# The block at `addr` would like the `reach` bytes from its start kept free
+# for it to grow into (0: no wish).  Other blocks are then placed elsewhere
+# while there is an elsewhere.
+def parena_reserve(addr: uint64, reach: uint64) -> int32:
+    irq: uint32 = cpu_irq_save()
+    i: uint32 = _pa_find(addr)
+    if i == pa_n:
+        cpu_irq_restore(irq)
+        return -1
+    pa_resv[i] = cast[uint32](reach)
+    cpu_irq_restore(irq)
+    return 0
+
+
+# Make the block at `addr` `size` bytes long, where it is.  0, or -1 when
+# the bytes behind it are not free (or there is no such block).
+def parena_resize(addr: uint64, size: uint64) -> int32:
+    sz: uint64 = (size + 15) & 0xFFFFFFF0
+    irq: uint32 = cpu_irq_save()
+    i: uint32 = _pa_find(addr)
+    if i == pa_n or sz == 0:
+        cpu_irq_restore(irq)
+        return -1
+    lim: uint64 = cast[uint64](pa_end)
+    if i + 1 < pa_n:
+        lim = cast[uint64](pa_base[i + 1])
+    if addr + sz > lim:
         pa_n_fail = pa_n_fail + 1
         cpu_irq_restore(irq)
-        return 0
-    # insert at i, keeping the table sorted
-    j: uint32 = pa_n
-    while j > i:
-        pa_base[j] = pa_base[j - 1]
-        pa_size[j] = pa_size[j - 1]
-        j = j - 1
-    pa_base[i] = cast[uint32](cand)
+        return -1
+    pa_used = pa_used - cast[uint64](pa_size[i]) + sz
     pa_size[i] = cast[uint32](sz)
-    pa_n = pa_n + 1
-    pa_used = pa_used + sz
     if pa_used > pa_peak:
         pa_peak = pa_used
-    pa_n_alloc = pa_n_alloc + 1
     cpu_irq_restore(irq)
-    return cand
+    return 0
 
 
 # Free the block that starts at `addr`.  0, or -1 if there is none.
@@ -101,6 +194,7 @@ def parena_free(addr: uint64) -> int32:
     while i + 1 < pa_n:
         pa_base[i] = pa_base[i + 1]
         pa_size[i] = pa_size[i + 1]
+        pa_resv[i] = pa_resv[i + 1]
         i = i + 1
     pa_n = pa_n - 1
     cpu_irq_restore(irq)

@@ -1,0 +1,40 @@
+# The out-of-memory session of tests/nrf52/renode_mem.sh, typed by
+# uart_session.py.  `she` ends a command with a built-in (`echo`), so the
+# session goes on when no process can be started.
+prompt hamsh$ 
+she cat /proc/meminfo
+# fill / until the kernel refuses (6.4 KB a file)
+she seq 1 1500 > /tmp/a
+she cp /tmp/a /tmp/b
+she cp /tmp/a /tmp/c
+she cp /tmp/a /tmp/d
+she cp /tmp/a /tmp/e
+she cp /tmp/a /tmp/f
+she cp /tmp/a /tmp/g
+she seq 1 500 > /tmp/h
+she echo mem-full ; cat /proc/meminfo
+she echo still-starts ; wc < /tmp/a
+she rm /tmp/b
+she seq 1 500 > /tmp/h
+she echo refilled ; wc < /tmp/h
+she rm /tmp/a /tmp/c /tmp/d /tmp/e /tmp/f /tmp/g /tmp/h
+# more background jobs than fit (the program arena or the kernel heap gives
+# out first, whichever)
+she for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] { sleep 3 & }
+she echo bomb-thrown
+sleep 4
+she echo after-bomb ; ls /bin | wc
+# two users of one 9P mount at the same moment: the shell, exportfs and four
+# more processes (milestone 6 had no room for their kernel stacks)
+she mkdir /tmp/ex
+she seq 1 1500 > /tmp/ex/big
+she exportfs -s ex /tmp/ex &
+she mount /srv/ex /n/ex
+she cat /n/ex/big | wc &
+she cat /n/ex/big | wc
+sleep 2
+she echo p9-two-done
+she echo mem-end ; cat /proc/meminfo
+she cat /proc/stacks
+shn halt 0
+end exit status

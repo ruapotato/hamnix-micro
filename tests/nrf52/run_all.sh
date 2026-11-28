@@ -16,6 +16,7 @@
 #                none), the soft-double helpers linked, every program an
 #                RWPI executable with no load-time relocation
 #   renode       the image in Renode's nRF52840 machine, the shell session
+#   renodemem    the same image out of memory (renode_mem.sh)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 L=build/nrf52; mkdir -p $L
@@ -111,5 +112,8 @@ step drvtest_old_compare bash tests/nrf52/drvtest.sh tests/nrf52/old/rtc_compare
 step drvtest_old_start bash tests/nrf52/drvtest.sh tests/nrf52/old/rtc_start_assumes_zero.ad rtc-start 'count of 5000 left'
 step renode bash tests/nrf52/renode_session.sh
 step renode9p bash tests/nrf52/renode_9p.sh
+# Out of memory: / filled until refusal, a burst of background jobs, two
+# users of one 9P mount (tests/nrf52/renode_mem.sh).
+step renodemem bash tests/nrf52/renode_mem.sh
 echo "[nrf52] $failed failed steps"
 exit $failed

@@ -11,6 +11,8 @@
 #   sh CMD           type CMD, then `wc < /dev/null`, and wait for its
 #                    "0 0 0" (the n-th one for the n-th sh): CMD is done
 #   shn CMD          type CMD without waiting
+#   she CMD          like sh, but the end mark is a built-in (`echo
+#                    she-N-done`): for when no process can be started
 #   raw HEX          send bytes (e.g. 03 = Ctrl-C)
 #   keys TEXT        type TEXT, with \\x1b, \\r and the like as escapes
 #   killbg           type `kill PID` with the PID of the last "[n] PID" the
@@ -85,6 +87,7 @@ def send(text):
 
 fails = 0
 marks = 0
+emarks = 0
 for line in script:
     op, _, arg = line.partition(' ')
     if op == 'prompt':
@@ -98,6 +101,13 @@ for line in script:
         send('wc < /dev/null\r')
         if not wait_for('0 0 0', marks, 60):
             print(f"uart_session: no answer to command #{marks} ({arg})", file=sys.stderr)
+            fails += 1
+    elif op == 'she':
+        emarks += 1
+        send(arg + '\r')
+        send('echo she-%d-done\r' % emarks)
+        if not wait_for('\nshe-%d-done' % emarks, 1, 60):
+            print(f"uart_session: no answer to command e#{emarks} ({arg})", file=sys.stderr)
             fails += 1
     elif op == 'shn':
         send(arg + '\r')
@@ -140,5 +150,5 @@ for line in script:
             fails += 1
         time.sleep(0.5)
 done = True
-print(f"uart_session: {marks} commands sent, {fails} waits failed", file=sys.stderr)
+print(f"uart_session: {marks + emarks} commands sent, {fails} waits failed", file=sys.stderr)
 sys.exit(fails)

@@ -14,6 +14,7 @@
 #   8. the shell session (programs, pipelines, namespaces, device files, 9P
 #      mounts)
 #   9. 9P from the host: tests/9p/host_test.py against `exportfs /dev/console`
+#  10. out of memory: / filled until refusal, a burst of background jobs
 # Exit status is non-zero if anything fails.  Every check is counted: a check
 # that does not run makes the count wrong, which is a failure.
 set -uo pipefail
@@ -30,7 +31,7 @@ OBJCOPY="${OBJCOPY:-llvm-objcopy}"
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
-ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9}"
+ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
 # system reset; -no-reboot turns the reset into the end of the emulator run.
@@ -1031,6 +1032,66 @@ python3 -I tests/9p/host_test.py --cmd "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
 [ $hrc -eq 0 ] && [ "$nh" = 23 ] && ok "9p: host client against exportfs on the console: $nh checks" || bad "9p: host client: status $hrc, $nh of 23 checks ok"
+fi
+if want 10; then
+echo "[test] === 10. out of memory: / filled until the kernel refuses, a burst of background jobs; the session goes on"
+# Files in / take their data from the kernel heap, which is also where a new
+# process gets its kernel stack.  mm/slab.ad keeps a reserve that file data
+# may not take; this session fills / until writes are refused and then
+# shows that a command still starts, that rm gives the memory back, and that
+# more background jobs than there are process slots are refused one by one.
+# The end mark of a command is a built-in here (`echo`), not a program.
+qemu_start $B/hmicro.elf $B/mem.out "$SDCARD"
+e=0
+# (the typed line is one line of the raw log, with the shell's redraws; the
+# built-in's output is the second line that holds the mark)
+she() { e=$((e+1)); say "$1\\r"; say "echo she-$e-done\\r"; wait_for "she-$e-done" 2 || { bad "memory: no answer to command #$e ($1)"; return 1; }; }
+if wait_for "hamsh\$ "; then
+    sleep 1
+    she 'cat /proc/meminfo'
+    she 'seq 1 200000 > /tmp/a'
+    she 'cp /tmp/a /tmp/b'
+    she 'cp /tmp/a /tmp/c'
+    she 'seq 1 5000 > /tmp/d'
+    she 'echo mem-full ; cat /proc/meminfo'
+    she 'echo still-starts ; wc < /tmp/a'
+    she 'rm /tmp/b'
+    she 'seq 1 5000 > /tmp/e'
+    she 'echo refilled ; wc < /tmp/e'
+    she 'for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34] { sleep 3 & }'
+    she 'echo bomb-thrown'
+    sleep 4
+    she 'echo after-bomb ; ls /bin | wc'
+    she 'echo mem-end ; cat /proc/meminfo ; cat /proc/stacks'
+    say 'halt 0\r'
+else
+    bad "memory: the shell never printed its prompt"
+fi
+qemu_wait; rc=$?
+sed 's/\r*$//; s/.*\r//; s/\x1b\[[0-9;?]*[A-Za-z]//g' < $B/mem.out | grep -v '^\[hamsh:stage' > $B/mem.txt
+M=$B/mem.txt
+grep -v '^she-[0-9]*-done$\|^$' $M | sed 's/^/    /'
+[ $rc -eq 0 ] && ok "memory: 'halt 0' ended the run with status 0" || bad "memory: exit status $rc"
+NPROG=$(ls $B/user | grep -cv '\.')
+after() { awk -v m="$1" -v n="${3:-1}" '$0==m{f=1; next} f&&n>0{print; n--}' $M | grep -Eq -- "$2"; }   # after <mark line> <regex> [lines]
+expect "memory: /proc/meminfo names the kernel heap's largest free block, the file data and the reserve" $M '^KernelReserve: +[1-9][0-9]* kB$'
+expect "memory: a copy into a full / is refused, and cp says so" $M '^cp: short write to /tmp/c$'
+expect "memory: ... and the kernel tells the writer on its descriptor 2 (ENOSPC), once" $M "^cp: write: no space left"
+expect "memory: ... so a program that ignores what write returns (seq) does not fail silently" $M "^seq: write: no space left"
+after mem-full '^FileDataRefused: +[1-9]' 20 && ok "memory: /proc/meminfo counts the refused file-data allocations" || bad "memory: no FileDataRefused count after the fill"
+blk="$(awk '$0=="mem-full"{f=1} f&&/^KernelHeapBlock:/{print $2; exit}' $M)"; rsv="$(awk '/^KernelReserve:/{print $2; exit}' $M)"; fd="$(awk '$0=="mem-full"{f=1} f&&/^FileData:/{print $2; exit}' $M)"
+echo "[test] info: with / full: file data $fd kB, largest free block of the kernel heap $blk kB while cat runs (the reserve is $rsv kB)"
+[ -n "$fd" ] && [ "$fd" -gt 1000 ] && ok "memory: / took what the heap had ($fd kB of file data) ..." || bad "memory: file data after the fill: '$fd' kB"
+after still-starts '^200000 200000 1288895$' 3 && ok "memory: ... and a program still starts (the reserve: one process): wc < /tmp/a" || bad "memory: wc did not run with / full"
+after refilled '^5000 5000 23893$' 3 && ok "memory: rm gives the memory back: the file that was refused can be written" || bad "memory: after rm the file was not written"
+nref="$(grep -c '^hamsh: cannot start: sleep$' $M)"; njob="$(grep -cE '^\[[0-9]+\] [0-9]+$' $M)"
+[ "$nref" -ge 1 ] && [ $((nref + njob)) = 34 ] && ok "memory: 34 background jobs at once: $njob started, $nref refused, each with a message" || bad "memory: $njob jobs started and $nref refused, of 34"
+expect "memory: ... and the kernel's reason on the shell's descriptor 2" $M 'hamsh: out of memory: no new process \(rfork: out of process slots or memory\)$'
+after after-bomb "^$NPROG $NPROG [0-9]+\$" 40 && ok "memory: when the jobs have ended, commands start again" || bad "memory: no pipeline after the burst of jobs"
+grep -q 'fault\|FAULT\|ended:' $M && bad "memory: a fault was reported during the session" || ok "memory: no fault, no hang: every command was answered"
+nmark="$(grep -c '^she-[0-9]*-done$' $M)"
+[ "$nmark" = "$e" ] && ok "memory: all $e commands were answered" || bad "memory: $nmark of $e commands answered"
+grep '^handler stack\|^kernel stack of a process\|^the most user' $M | sed 's/^/[test] info: /'
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

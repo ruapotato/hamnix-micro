@@ -187,6 +187,7 @@ ROOT_hmicro := init/main.ad
 ROOT_monitor := init/monitor_main.ad
 KOBJS_monitor := $(B)/switch.o
 ROOT_selftest := demo/main.ad
+ROOT_fstest := tests/flash/fstest_main.ad
 KOBJS_hmicro := $(B)/switch.o
 ROOT_ktest := tests/ktest_main.ad
 KOBJS_ktest := $(B)/switch.o $(B)/fptest.o

@@ -740,6 +740,10 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # ---- milestone 6: notes, /proc/<pid>/ctl ----
     # the whole of it from a test program that posts notes to its children
     sh 'notetest'
+    # one more case needs a console nobody types at: a note to a process
+    # that is blocked reading it
+    shn 'notetest cons'; sleep 3
+    sh 'echo cons-status $status'
     # Ctrl-C is the note "interrupt" for the foreground program: one with a
     # handler takes it and goes on
     shn 'notetest catch'; sleep 1; say '\x03'
@@ -996,7 +1000,8 @@ expect "9p serial: mounted again (a new Tversion on the same line)" $S '^PC-DEEP
 expect "9p serial: with nobody at the other end the mount fails after its 5 s, it does not hang" $S '^mount: .*(server has gone|9P)'
 # milestone 6: notes
 nn="$(grep -c '^note ok: ' $S)"
-[ "$nn" = 10 ] && grep -q '^notes: all passed$' $S && ok "notes: notetest: all $nn checks (a handler in a computing and in a sleeping process, with and without a floating-point context, the default action, kill, noted(1), three in a row, ctl stop/start/kill)" || bad "notes: $nn of 10 checks of notetest passed"
+[ "$nn" = 18 ] && grep -q '^notes: all passed$' $S && ok "notes: notetest: all $nn checks (a handler in a computing and in a sleeping process, with and without a floating-point context, the default action, kill, noted(1), three in a row, ctl stop/start/kill; milestone 8: a process blocked in a pipe read, in waitpid, in a 9P request, in a console read; a note during a handler; d8-d15 across a handler; no room on the stack)" || bad "notes: $nn of 18 checks of notetest passed"
+expect "notes: ... the console case ran by itself and passed" $S '^cons-status 0$'
 grep '^note FAIL' $S
 expect "notes: Ctrl-C reaches a foreground program's handler as the note \"interrupt\"" $S "^notetest: note 'interrupt'\$"
 expect "notes: ... and the program goes on and ends by itself (42, not 130)" $S '^caught-status 42$'

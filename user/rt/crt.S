@@ -119,3 +119,71 @@ hmicro_test_exec_dirty:
         add     sp, sp, #20
         pop     {r4-r11, pc}
         .size   hmicro_test_exec_dirty, . - hmicro_test_exec_dirty
+
+/* hmicro_test_fp_load(): d8-d15 (s16-s31), the floating-point registers a
+ * function must preserve, get a value each.  hmicro_test_fp_check() -> 1
+ * when they still hold them.  hmicro_test_fp_scribble(): other values, as
+ * a note handler that computes would leave (it never returns, so nobody
+ * restores them for it: noted(0) must).  For user/progs/notetest.ad.    */
+        .section .text.hmicro_test_fp_load, "ax", %progbits
+        .global hmicro_test_fp_load
+        .thumb_func
+        .type   hmicro_test_fp_load, %function
+hmicro_test_fp_load:
+        movw    r0, #0x0D80
+        movt    r0, #0x4D8F
+        .irp    n, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        adds    r0, #1
+        vmov    s\n, r0
+        .endr
+        bx      lr
+        .size   hmicro_test_fp_load, . - hmicro_test_fp_load
+
+        .section .text.hmicro_test_fp_check, "ax", %progbits
+        .global hmicro_test_fp_check
+        .thumb_func
+        .type   hmicro_test_fp_check, %function
+hmicro_test_fp_check:
+        movw    r2, #0x0D80
+        movt    r2, #0x4D8F
+        movs    r0, #1
+        .irp    n, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        adds    r2, #1
+        vmov    r3, s\n
+        cmp     r3, r2
+        it      ne
+        movne   r0, #0
+        .endr
+        movs    r1, #0
+        bx      lr
+        .size   hmicro_test_fp_check, . - hmicro_test_fp_check
+
+        .section .text.hmicro_test_fp_scribble, "ax", %progbits
+        .global hmicro_test_fp_scribble
+        .thumb_func
+        .type   hmicro_test_fp_scribble, %function
+hmicro_test_fp_scribble:
+        movw    r0, #0x5C5C
+        movt    r0, #0x5C5C
+        .irp    n, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        vmov    s\n, r0
+        .endr
+        bx      lr
+        .size   hmicro_test_fp_scribble, . - hmicro_test_fp_scribble
+
+/* hmicro_test_low_stack(sp, flag): move the stack pointer to `sp` and
+ * compute there until *flag is not 0 (it never is, in the test: the
+ * process is ended from outside).  Does not return.                     */
+        .section .text.hmicro_test_low_stack, "ax", %progbits
+        .global hmicro_test_low_stack
+        .thumb_func
+        .type   hmicro_test_low_stack, %function
+hmicro_test_low_stack:
+        bic     r0, r0, #7
+        mov     sp, r0
+1:      ldr     r3, [r2]
+        cmp     r3, #0
+        beq     1b
+2:      b       2b
+        .size   hmicro_test_low_stack, . - hmicro_test_low_stack
+

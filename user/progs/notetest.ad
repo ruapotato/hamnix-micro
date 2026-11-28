@@ -15,6 +15,26 @@
 #     notetest catchdflt  the handler answers noted(1): the default action
 #     notetest catchsleep notify(handler), then sleep 20 s; 43 when a note
 #                         cut the sleep short
+#     notetest catchpipe  notify(handler), then read a pipe nobody writes to;
+#                         46 when the read returned "interrupted"
+#     notetest catchwait  ... then wait for a child that sleeps; 48
+#     notetest catch9p    ... then mount a 9P connection nobody answers on
+#                         (the kernel's client waits for the reply to its
+#                         first request); 49
+#     notetest catchbusy  the handler computes for 0.3 s at the first note,
+#                         and a second note arrives meanwhile; 51 when the
+#                         second was handled after the first, not inside it
+#     notetest catchfp8   d8-d15 hold values, the handler overwrites them;
+#                         52 when noted(0) brought them back (computing)
+#     notetest catchfp8s  the same with the process in a system call; 53
+#     notetest lowstack   notify(handler), then compute with the stack
+#                         pointer 150 bytes above the stack's low end: no
+#                         room for the handler's frame, so the note's
+#                         default action must end the process (the handler
+#                         would exit with 50)
+#     notetest cons       one more check, apart because it needs a silent
+#                         console: a child blocked in a read of the console
+#                         (`notetest catchcons`, 47) gets a note
 #     notetest loop       compute for ever (no handler)
 #     notetest spin2      compute for 0.3 s by the clock; 45
 #
@@ -33,6 +53,15 @@ extern def sys_get_jiffies() -> uint64
 extern def sys_notify(handler: uint64) -> int32
 extern def sys_noted(action: int32) -> int32
 extern def hmicro_test_dirty_fp()
+extern def hmicro_test_fp_load()
+extern def hmicro_test_fp_check() -> uint32
+extern def hmicro_test_fp_scribble()
+extern def hmicro_test_low_stack(sp: uint64, flag: Ptr[uint32])
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_getpid() -> int32
+extern def sys_socketpair(domain: int32, type: int32, protocol: int32, sv: Ptr[int32]) -> int32
+extern def sys_mount(srvfd: int32, afd: int32, old: Ptr[uint8], flag: int32, spec: Ptr[uint8]) -> int32
 
 counter: uint64 = 0
 child_argv: Array[4, uint64]
@@ -59,12 +88,37 @@ def seq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
 note_seen: volatile uint32 = 0      # notes the handler has taken (volatile: the loop that waits for it has no call in it)
 note_text: Array[32, uint8]         # the last one's text
 note_dflt: uint32 = 0               # the handler asks for the default action
+note_slow: uint32 = 0               # the handler computes for 0.3 s at the first note
+note_fp: uint32 = 0                 # the handler overwrites d8-d15
+note_never: uint32 = 0              # the handler must not run at all
+note_in: uint32 = 0                 # a handler is running
+note_nested: uint32 = 0             # a handler started while another ran
+note_first: Array[32, uint8]        # the first note's text
+never: uint32 = 0
+sv: Array[2, int32]
+iobuf: Array[1024, uint8]
 
 
 # The note handler.  It scribbles over as many registers as a function
 # gets to hold, on purpose: noted(0) must give the interrupted code its own
 # values back.
 def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
+    if note_never != 0:
+        sys_exit(50)
+    if note_in != 0:
+        note_nested = 1
+    note_in = 1
+    if note_fp != 0:
+        hmicro_test_fp_scribble()
+    if note_slow != 0 and note_seen == 0:
+        f: uint32 = 0
+        while f < 31 and msg[f] != 0:
+            note_first[f] = msg[f]
+            f = f + 1
+        note_first[f] = 0
+        j0: uint64 = sys_get_jiffies()
+        while sys_get_jiffies() - j0 < 30:      # 0.3 s, in this program's own code and in system calls
+            counter = counter + 1
     i: uint32 = 0
     while i < 31 and msg[i] != 0:
         note_text[i] = msg[i]
@@ -83,6 +137,7 @@ def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
         k = k + 1
     counter = a ^ b ^ c ^ d
     note_seen = note_seen + 1
+    note_in = 0
     if note_dflt != 0:
         sys_noted(1)
     sys_noted(0)
@@ -224,16 +279,170 @@ def t_notes() -> int32:
     note_to(c, "kill", "ctl")
     bad = bad + note_check(cast[uint32](sys_waitpid(c) == 137), "ctl kill ends a stopped process (137)")
     bad = bad + note_check(cast[uint32](note_to(c, "kill", "note") < 0), "a note for a process that is gone is refused")
+    # 8. a handler, the process blocked in other system calls
+    c = note_child("catchpipe")
+    sys_sleep_ms(150)
+    t0 = sys_get_jiffies()
+    note_to(c, "pipe", "note")
+    r3 = sys_waitpid(c)
+    bad = bad + note_check(cast[uint32](r3 == 46 and sys_get_jiffies() - t0 < 200), "a note to a process blocked in a read of an empty pipe: the handler runs, the read returns \"interrupted\" (46)")
+    c = note_child("catchwait")
+    sys_sleep_ms(250)
+    t0 = sys_get_jiffies()
+    note_to(c, "wait", "note")
+    r3 = sys_waitpid(c)
+    bad = bad + note_check(cast[uint32](r3 == 48 and sys_get_jiffies() - t0 < 200), "... blocked in waitpid for a child that sleeps: the same, and the child can still be waited for afterwards (48)")
+    c = note_child("catch9p")
+    sys_sleep_ms(150)
+    t0 = sys_get_jiffies()
+    note_to(c, "ninep", "note")
+    r3 = sys_waitpid(c)
+    bad = bad + note_check(cast[uint32](r3 == 49 and sys_get_jiffies() - t0 < 200), "... blocked in a 9P request (mount of a connection nobody answers on: the client waits for its first reply): the same (49)")
+    # 9. a note that arrives while a handler runs
+    c = note_child("catchbusy")
+    sys_sleep_ms(150)
+    note_to(c, "first", "note")
+    sys_sleep_ms(100)
+    note_to(c, "second", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 51), "a note that arrives while a handler runs (0.3 s) waits for its noted, then gets its own handler run (51)")
+    # 10. d8-d15 across a handler that overwrites them
+    c = note_child("catchfp8")
+    sys_sleep_ms(150)
+    note_to(c, "fp", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 52), "d8-d15 of a computing process are as they were after a handler that overwrote all of them (52)")
+    c = note_child("catchfp8s")
+    sys_sleep_ms(150)
+    note_to(c, "fp", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 53), "... and of a process that was in a system call (53)")
+    # 11. no room on the stack for the handler's frame
+    c = note_child("lowstack")
+    sys_sleep_ms(200)
+    note_to(c, "hello there", "note")
+    r3 = sys_waitpid(c)
+    bad = bad + note_check(cast[uint32](r3 == 128), "a process whose stack has no room for the handler's frame gets the note's default action instead: it ends (128), nothing is overwritten")
     if bad == 0:
         puts("notes: all passed\n")
         return 0
     return 1
 
 
+# The low end of this process's stack, from /proc/stacks (the line of this
+# process: TID KSTACK OF USTACK OF NAME; the fifth number is the stack's
+# size) and from the argument strings, which the kernel puts at its very
+# top.  0 when it cannot be told.
+def stack_low(argc: int32, argv: Ptr[uint64]) -> uint64:
+    last: Ptr[uint8] = cast[Ptr[uint8]](argv[argc - 1])
+    top: uint64 = (cast[uint64](last) + slen(last) + 1 + 7) & 0xFFFFFFF8
+    fd: int32 = sys_open("/proc/stacks")
+    if fd < 0:
+        return 0
+    n: int64 = sys_read(fd, &iobuf[0], 1023)
+    sys_close(fd)
+    if n <= 0:
+        return 0
+    me: uint64 = cast[uint64](sys_getpid())
+    p: uint64 = 0
+    while p < cast[uint64](n):
+        # the numbers of this line
+        v: Array[5, uint64]
+        k: uint32 = 0
+        q: uint64 = p
+        while q < cast[uint64](n) and iobuf[q] != 10 and k < 5:
+            while q < cast[uint64](n) and iobuf[q] == 32:
+                q = q + 1
+            if q >= cast[uint64](n) or iobuf[q] < 48 or iobuf[q] > 57:
+                break
+            x: uint64 = 0
+            while q < cast[uint64](n) and iobuf[q] >= 48 and iobuf[q] <= 57:
+                x = x * 10 + cast[uint64](iobuf[q] - 48)
+                q = q + 1
+            v[k] = x
+            k = k + 1
+        if k == 5 and v[0] == me and v[4] > 300 and v[4] < top:
+            return top - v[4]
+        while p < cast[uint64](n) and iobuf[p] != 10:
+            p = p + 1
+        p = p + 1
+    return 0
+
+
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if argc < 2:
         return t_notes()
     cmd: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    if seq(cmd, "cons") != 0:
+        cc: int32 = note_child("catchcons")
+        sys_sleep_ms(300)
+        tc: uint64 = sys_get_jiffies()
+        note_to(cc, "console", "note")
+        rc: int64 = sys_waitpid(cc)
+        return cast[int32](note_check(cast[uint32](rc == 47 and sys_get_jiffies() - tc < 200), "a note to a process blocked in a read of the console: the handler runs, the read returns \"interrupted\" (47)"))
+    if seq(cmd, "catchpipe") != 0 or seq(cmd, "catchcons") != 0:
+        sys_notify(cast[uint64](&on_note))
+        rfd: int32 = 0
+        code: int32 = 47
+        if seq(cmd, "catchpipe") != 0:
+            if sys_socketpair(1, 1, 0, &sv[0]) < 0:
+                return 6
+            rfd = sv[0]
+            code = 46
+        rr: int64 = sys_read(rfd, &iobuf[0], 8)
+        if rr == -4 and note_seen == 1:
+            return code
+        return 7
+    if seq(cmd, "catchwait") != 0:
+        sys_notify(cast[uint64](&on_note))
+        child_argv[0] = cast[uint64]("/bin/sleep")
+        child_argv[1] = cast[uint64]("30")
+        child_argv[2] = 0
+        gc: int32 = sys_spawn("/bin/sleep", &child_argv[0])
+        if gc < 0:
+            return 6
+        wr: int64 = sys_waitpid(gc)
+        if wr != -4 or note_seen != 1:
+            return 7
+        note_to(gc, "kill", "note")
+        if sys_waitpid(gc) != 137:
+            return 8
+        return 48
+    if seq(cmd, "catch9p") != 0:
+        sys_notify(cast[uint64](&on_note))
+        if sys_socketpair(1, 1, 0, &sv[0]) < 0:
+            return 6
+        # nobody reads the other end: Tversion goes into the pipe, and the
+        # kernel's 9P client waits for an answer that does not come
+        mr: int32 = sys_mount(sv[0], -1, "/n/notetest", 0, "")
+        if mr < 0 and note_seen == 1:
+            return 49
+        return 7
+    if seq(cmd, "catchbusy") != 0:
+        note_slow = 1
+        sys_notify(cast[uint64](&on_note))
+        okb: uint32 = spin_until_notes(2)
+        if okb != 0 and note_nested == 0 and seq(&note_first[0], "first") != 0 and seq(&note_text[0], "second") != 0:
+            return 51
+        return 7
+    if seq(cmd, "catchfp8") != 0 or seq(cmd, "catchfp8s") != 0:
+        note_fp = 1
+        sys_notify(cast[uint64](&on_note))
+        hmicro_test_fp_load()
+        if seq(cmd, "catchfp8s") != 0:
+            sys_sleep_ms(20000)
+            if hmicro_test_fp_check() != 0 and note_seen == 1:
+                return 53
+            return 7
+        okf: uint32 = spin_until_notes(1)
+        if hmicro_test_fp_check() != 0 and okf != 0:
+            return 52
+        return 7
+    if seq(cmd, "lowstack") != 0:
+        lo: uint64 = stack_low(argc, argv)
+        if lo == 0:
+            return 6
+        note_never = 1
+        sys_notify(cast[uint64](&on_note))
+        hmicro_test_low_stack(lo + 150, &never)
+        return 7
     if seq(cmd, "catchfp") != 0:
         # the same as "catch" for a process that has a floating-point
         # context: its exception frames are the long kind, and d8-d15 are

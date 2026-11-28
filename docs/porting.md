@@ -43,7 +43,7 @@ A board directory holds six files (`devices.ad`, below, is the sixth):
 | `board_late_init()` | after `kernel_init`: the boot report (clocks, chip id), the heartbeat thread |
 | `board_halt(code)` | last call before the reset: flush the UART; for a code other than 0, signal it and stop |
 | `board_cpu_name()` | for the banner |
-| `board_console_rx_throttle(on)` | hold the console's sender off / let it go (flow control, or the receive interrupt off where the emulator back-pressures); may do nothing |
+| `board_console_rx_throttle(level)` | flow control of console input. 1: the input ring is half full, ask the sender to stop (XOFF, RTS) but keep taking bytes unless the sender stops within a byte; 2: the ring is nearly full, stop taking bytes from the UART (an emulator back-pressures; hardware without a flow-control line overruns); 0: let the sender go. A board may treat 1 like 2, or do nothing. In wire mode (9P on the console) only 2 and 0 are used |
 | `board_console_tee(c)` | every console byte, for a display; empty without one |
 | `board_tick_stop_for(ticks)`, `board_tick_resume()` | tickless idle (docs/power.md); return 0 to keep the periodic tick |
 | `board_suspend(ms, sources, res)` | suspend; return 0 when not supported |

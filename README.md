@@ -10,7 +10,7 @@ system (it needs the `cortex-m7` branch of
 [ruapotato/adder](https://github.com/ruapotato/adder/tree/cortex-m7)), and is meant to reuse Hamnix's file-system layer, libraries and shell
 on top of a new kernel that needs no page tables.
 
-## Status: milestone 5, emulators only
+## Status: milestone 6, emulators only
 
 **A shell prompt that runs real programs, each in a namespace of its own
 that `bind` and `mount` rearrange; drivers that are files; 9P between the
@@ -18,11 +18,11 @@ device's programs, and between the device and a PC over a serial line; an
 editor, a display and a keyboard, and a processor that sleeps when there
 is nothing to do: all in emulators.** Hamnix Micro boots to Hamnix's shell, `hamsh`, on the
 serial console. The shell is an unprivileged process loaded from a file; so
-are `ls`, `cat`, `grep`, `vi` and the other 35 programs it runs. It runs in
+are `ls`, `cat`, `grep`, `vi` and the other 36 programs it runs. It runs in
 QEMU's `mps2-an500` (Cortex-M7) and `mps2-an386` (Cortex-M4F) machines and,
 as the Feather nRF52840 image, in Renode. On real hardware only the
 milestone-3 image has run (a Feather nRF52840, 2026-11-28); nothing of
-milestones 4 and 5 has.
+milestones 4, 5 and 6 has.
 
 ```
 hamsh$ ls /bin | grep h | wc
@@ -40,8 +40,33 @@ idlestat, tickless: 3000 ms, of them idle 2999
 hamsh$ suspend 30
 ```
 
-New in milestone 5 (checked by `make test`, `make test-m4`,
-`make test-nrf52`):
+New in milestone 6 (checked by `make test`, `make test-m4`,
+`make test-nrf52`; emulators only):
+
+- **A hazard audit of the nRF52 port against what the chip does while
+  code runs**, which emulators hide
+  ([`docs/boards/feather-nrf52840.md`](docs/boards/feather-nrf52840.md),
+  "Milestone 6"). The RTC and UARTE drivers now run against register
+  models whose clock moves at every register access; that test reproduces
+  the `sleep` hang of the first real board on the old driver and found a
+  second fault in the tick's start. Console flow control no longer stops
+  taking bytes at the moment it sends XOFF. `/proc/console` shows overruns
+  and drops on a running system.
+- **`exportfs` on the console cannot leave the console stuck**
+  ([`docs/9p.md`](docs/9p.md)): wire mode ends after 30 s of silence, when
+  the server ends, and the host tool sends the escape on its way out;
+  kernel messages and other programs' output wait until the session is
+  over.
+- **Notes** ([`docs/notes.md`](docs/notes.md)): `notify` and `noted` with
+  Hamnix's numbers, any text to `/proc/<pid>/note`, Ctrl-C as the note
+  `interrupt`, and `/proc/<pid>/ctl` (`kill`, `stop`, `start`).
+- **Services** ([`docs/services.md`](docs/services.md)): the shell's
+  supervisor (`svc start NAME`) with the kernel's side of it, `/proc/svc`.
+- **9P under several users and under Ctrl-C**: processes share a mount
+  request by request; an interrupted request no longer costs the
+  connection, wherever it was cut.
+
+New in milestone 5:
 
 - **Per-process namespaces** ([`docs/namespaces.md`](docs/namespaces.md),
   with examples to type). Path lookup goes through the mount table of the
@@ -232,14 +257,20 @@ everything here from source, and runs:
    for one command, `/proc/self/ns` replayed), a script that drives the
    emulated devices through `/dev`, 9P (Hamnix's demo server and
    `exportfs` mounted from `/srv`, redirections onto the mount, a mount as a
-   union member and inside `ns { }`, a server killed while mounted; and a
+   union member and inside `ns { }`, a server killed while mounted, four
+   processes on one mount at once, a namespace text with a mount line
+   replayed, Ctrl-C at a server that does not answer; notes
+   (`notetest`, Ctrl-C at a handler, `echo` to `/proc/PID/note`, `ctl`);
+   services (`svc`, `/proc/svc`); and a
    directory of the host, served by `tools/hm9pd.py` on the board's second
    UART, mounted, written to and compared on the host), the editor, a
    command typed on the emulated key matrix, idle and suspend measurements,
    a pasted block; and the same session as the fake e-paper panel showed it;
 9. 9P from the host: `tests/9p/host_test.py` types `exportfs /dev/console`
    and uses the device's tree as a 9P client over the emulated console
-   UART (16 checks).
+   UART; then a session during which a background job prints and faults, a
+   client that falls silent, and the server killed in mid-session (23
+   checks).
 
 Every check prints `PASS` or `FAIL`; the number of `PASS` lines must equal the
 number of checks in the source, so a check that does not run is a failure.
@@ -254,7 +285,9 @@ Other targets: `make size`, `make measure` (code size of small functions
 against the same functions in C; sizes of the image and of every program),
 `make BOARD=teensy41` and `make test-teensy`, `make BOARD=feather-nrf52840`
 and `make test-nrf52` (above; the latter needs Renode, see
-`tests/nrf52/renode_session.sh`, and is skipped without it).
+`tests/nrf52/renode_session.sh`, and is skipped without it; it also runs
+the nRF52 drivers against register models with a running clock,
+`tests/nrf52/drvtest.sh`, in QEMU).
 
 `BOARD` selects `boards/<dir>/board.mk`; Adder code imports the board as
 `board.board`, and every Adder unit is compiled inside `build/root` (or
@@ -295,6 +328,7 @@ Hamnix code are applied (`scripts/mkroot.sh`). The default is
 | `fs/hvfs.ad` | descriptors, path resolution through the caller's namespace, device files, `/bin`, `/fd` names, the FAT glue (Hamnix Micro) |
 | `fs/ns.ad` | namespaces: the per-process mount tables, shared copy-on-write; union search order; `/proc/<pid>/ns` |
 | `fs/p9c.ad`, `fs/srv.ad` | the kernel's 9P2000 client (what stands behind a mounted name); `/srv` |
+| `fs/svcfs.ad` | `/proc/svc`: the kernel's side of the shell's service supervisor |
 | `user/progs/exportfs.ad`, `srv.ad` | a 9P file server for a directory of its own namespace (to `/srv`, or over the console line); posting a serial device in `/srv` |
 | `tools/hm9p.py`, `tools/hm9pd.py` | the PC's side of 9P over a serial line: a client for the device's tree, a server for a PC directory (Python standard library) |
 | `tests/9p/host_test.py` | the device's tree used from the host over the console UART |
@@ -321,8 +355,10 @@ Hamnix code are applied (`scripts/mkroot.sh`). The default is
 | `docs/namespaces.md` | namespaces: examples, how lookup works, what it costs, differences from Hamnix |
 | `docs/devices.md` | the files under `/dev`, which board has which, the Feather's pins, how a driver adds one |
 | `docs/9p.md` | 9P: mounting a server, `/srv`, `exportfs`, the device's tree from a PC and a PC's directory on the device; what is and is not tested |
+| `docs/notes.md` | notes (`notify`, `noted`, `/proc/<pid>/note`), `/proc/<pid>/ctl` |
+| `docs/services.md` | the shell's service supervisor and `/proc/svc` |
 | `docs/boards/teensy41.md` | flashing, wiring, first power-up, bring-up checklist, memory |
-| `docs/boards/feather-nrf52840.md` | the same for the Feather nRF52840 |
+| `docs/boards/feather-nrf52840.md` | the same for the Feather nRF52840; the first run on a board; the hazard audit of the nRF52 drivers |
 | `docs/porting.md` | what a new board, chip family or architecture needs |
 | `docs/power.md` | tickless idle, suspend, the board's hooks, what was measured |
 | `docs/display-input.md` | frame buffer, e-paper driver model, fake panel and PNG frames, text screen; TCA8418 driver, key map, the chip model; the I2C bus interface |
@@ -362,15 +398,17 @@ linked. A C file works the same way (`user/progs/crel.c`).
 ## Known shortcomings
 
 - Only the milestone-3 image has run on hardware (a Feather nRF52840);
-  namespaces, device files, 9P, the `-Oz` build, tickless idle and the
-  editor have run in emulators only. The QEMU board's tables are sized for its
+  namespaces, device files, 9P, notes, services, the `-Oz` build, tickless
+  idle and the editor have run in emulators only. The Feather page lists
+  what a real nRF52840 may do differently (its "hazard audit"). The QEMU board's tables are sized for its
   16 MB; the Teensy 4.1's (1 MB) are smaller by per-board patches, with the
   limits listed in docs/boards/teensy41.md.
-- **No signals.** Ctrl-C ends the foreground command or pipeline (status
-  130), `kill PID` any process (137). There is no Ctrl-Z, and no end-of-file
-  key while the console is in raw mode: `wc` typed without a redirection
-  waits until Ctrl-C. While pasted input is being held off (more than half a
-  ring of unread input), Ctrl-C is held with it.
+- **Notes, not signals** (docs/notes.md): Ctrl-C is the note `interrupt`
+  (status 130 for a program that does not catch it), `kill PID` ends any
+  process (137). One note waits at a time. There is no Ctrl-Z, and no
+  end-of-file key while the console is in raw mode: `wc` typed without a
+  redirection waits until Ctrl-C. While pasted input is being held off
+  (more than half a ring of unread input), Ctrl-C is held with it.
 - **`rfork` is vfork.** A built-in command inside a pipeline, a `{ }` block
   after `&`, and everything else where Hamnix's shell forks and keeps running
   shell code works only as far as vfork allows: the child runs in the shell's
@@ -383,18 +421,20 @@ linked. A C file works the same way (`user/progs/crel.c`).
   grow a heap.
 - The shell and the editor poll for input; the kernel turns their polling
   into waiting (docs/power.md), which leaves four wake-ups a second while
-  idle. `kill` ends a process outright; nothing can be caught.
+  idle.
 - The display stack has only ever driven the fake panel; scrolling costs a
   full refresh per line. The keyboard layout is provisional. No SPI
   interface, no nRF52 I2C driver, no persistent file system on flash.
-- 9P: one request at a time per connection and no `Tflush`, so a slow
-  server holds up everyone using its mount; no authentication, no `wstat`
-  (`mv` across a mount copies and removes), four mounted servers at most.
-  `ls -l` of a 9P directory shows names only. The serial paths have never
-  seen a real line: only the QEMU boards have a second serial port as a
-  file, and the console's wire mode on a real UART at 115200 baud is
-  untested. No notes a process can catch (`notify`/`noted`): no program
-  taken from Hamnix uses them.
+- 9P: one request at a time per connection and no `Tflush`, so a server
+  that does not answer holds up everyone using its mount (each can be
+  interrupted; docs/9p.md says why `Tflush` would not help with these
+  servers); no authentication, no `wstat` (`mv` across a mount copies and
+  removes), four mounted servers at most. `ls -l` of a 9P directory shows
+  names only. The serial paths have never seen a real line: only the QEMU
+  boards have a second serial port as a file, and the console's wire mode
+  on a real UART at 115200 baud is untested.
+- Services: the supervisor is the interactive shell; a service's record in
+  `/proc/svc` cuts its command line at 63 characters; no runlevel scripts.
 - A union is only what was bound at a name (Hamnix's rule): `bind -a` onto
   a directory with nothing bound hides the directory's own files.
 - A process is one thread. 32 threads and processes in all, 16 descriptors

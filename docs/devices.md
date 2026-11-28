@@ -27,7 +27,7 @@ exist depends on the board, below.)
 | File | Read | Write |
 |--|--|--|
 | `/dev/console` (`cons`), `null`, `zero` | as before | as before |
-| `/dev/consctl` | | `rawon`, `rawoff` (Plan 9's), `wireon`, `wireoff`: the console's mode. In wire mode the console is a plain byte channel: no Ctrl-C, no CR before LF, nothing to the display; `exportfs /dev/console` uses it ([`9p.md`](9p.md)) |
+| `/dev/consctl` | | `rawon`, `rawoff` (Plan 9's), `wireon`, `wireoff`: the console's mode. In wire mode the console is a plain byte channel: no Ctrl-C, no CR before LF, nothing to the display; `exportfs /dev/console` uses it ([`9p.md`](9p.md)). Wire mode belongs to the process that wrote `wireon` and ends with it; `wireon N` also ends it after N seconds without a received byte (`wireon` alone: 30; `wireon 0`: no limit). Kernel messages and other processes' console output are held meanwhile |
 | `/dev/eia1` | bytes that arrived on the second serial port (waits; 0 after 5 s of silence) | bytes to send. For 9P to another machine: `srv /dev/eia1 pc` ([`9p.md`](9p.md)) |
 | `/dev/power/ctl` | the idle and wake-up counters (the text of `/proc/power`) | `tickless 0`, `tickless 1` |
 | `/dev/i2c/0/ctl` | `addr 44 count 6`, then the result of the last transfer: `ok`, `nack`, or the bytes read in hexadecimal | `w ADDR BYTE...` write bytes; `r ADDR COUNT` read 1..32 bytes; `addr ADDR` and `count COUNT` set what `data` uses. Addresses and bytes are hexadecimal, counts decimal |

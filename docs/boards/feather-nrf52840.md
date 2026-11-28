@@ -250,6 +250,7 @@ with logs in `build/nrf52/`.
 | `check_regs.py` | Every register address, offset, bit field and value, and every interrupt number, against Nordic's `nrf52840.h`/`_bitfields.h` (the struct layouts computed and checked against the header's size comments); the vector count against the header's last IRQn. It found one error: the UARTE baud value (fixed) |
 | `check_image.py` | Vector table at 0x26000, MSP and reset as the bootloader requires, no single-tap magic at 0x26200, HEX and UF2 only inside 0x26000..0xEA000, UF2 block format (also byte-identical to Microsoft's `uf2conv.py` output), the /bin MPU window, pins and bootloader constants against `feather_facts.txt` |
 | `extract_facts.py` | Re-extracts those facts from Adafruit's bootloader and Arduino sources when `ADAFRUIT_BOOTLOADER=`/`ADAFRUIT_ARDUINO=` are given. The SoftDevice's own size word gives the application start (0x26000 for 6.1.1, 0x27000 for 7.3.0) |
+| `drvtest.sh` (milestone 6) | `soc/nrf52/rtc.ad` and `uarte.ad`, unchanged, in a QEMU image against register models (`tests/nrf52/models/`) in which time passes at every register access: the tick with the counter moving under the driver, the start after a bootloader that used RTC1, tickless stretches, `suspend`; UARTE receive with a 5-byte hardware FIFO behind the one-byte transfers (a 300-byte burst with the interrupt on time, 0.5 ms late, 0.8 ms late), overrun and recovery, hold and release, off and on, transmit and its time-out. 57 checks. Run twice more against old versions of the RTC driver, which must fail. The models are a reading of the product specification, not the chip |
 | code check | No double-precision FPU instruction anywhere (the M4F has none); the shell links compiler-rt's soft double; every program is an RWPI executable with no load-time relocation |
 
 **Not covered:** Adafruit's bootloader itself (Renode starts the image
@@ -470,10 +471,124 @@ The last is the least certain on real hardware: 9P requests of up to 280
 bytes arrive in one burst at 115200 baud and the UARTE takes them a byte
 per interrupt; Renode shows the protocol working on this image (16 checks,
 `tests/nrf52/renode_9p.sh`), not the timing. If it fails on the board the
-tool reports a timeout and the console may be left in wire mode: reset the
-board. Add to the bring-up checklist: `help`; the LED commands above;
+tool reports a timeout; since milestone 6 the console leaves wire mode by
+itself after 30 s of silence (no reset needed). Add to the bring-up checklist: `help`; the LED commands above;
 `cat /proc/self/ns`; the `ns { }` line; the `exportfs`/`mount` lines; then
 `hm9p.py ... cat /proc/version` from the PC.
+
+### Milestone 6: real-hardware hazard audit of this port (2026-11-28)
+
+The RTC fault above was invisible in Renode because an emulator's clock
+stands still while code runs. So the nRF52 code (`soc/nrf52/*`,
+`boards/feather_nrf52840/*`, and the console's receive path up through
+`drivers/tty/console.ad`) was read again against what Nordic's product
+specification says the chip does (from memory of the specification: it was
+not downloaded), looking for exactly that kind of thing. **None of this has
+run on the board.** The findings are sorted by how much is known.
+
+How to read "proven" here: `make test-nrf52` now runs the RTC and UARTE
+drivers, unchanged, against register models in which time passes at every
+register access (`tests/nrf52/drvtest.sh`, `tests/nrf52/models/`; 57
+checks). The models are my reading of the specification, not the chip. The
+RTC model does reproduce the fault the real board showed: the driver from
+before the fix stops ticking in it (the suite runs that old driver and
+requires the test to fail). That is the evidence that the model is not far
+off; it is not proof about silicon.
+
+**Fixed, and shown by the model test**
+
+| # | Hazard | Fix |
+|--|--|--|
+| 1 | **The tick's start assumed COUNTER = 0 right after TASKS_CLEAR.** CLEAR and STOP act on the 32 kHz clock, 15 to 46 us after the write; the driver read COUNTER about a microsecond later. Adafruit's bootloader runs its timers on RTC1, so a count is left there. The driver would have extended that stale count across the clear (the clock jumps by up to 512 s, capped at 1000 ticks) and aimed the first compare behind the old count: no tick until the cleared counter got there, i.e. a boot that stalls for as long as the bootloader had been running. Whether the real bootloader leaves a non-zero count was not checked on the board; the driver no longer depends on it. | `rtc_tick_start` waits 100 us after STOP and after CLEAR and takes whatever COUNTER then reads as its zero (`rtc_base24`). Model test: a count of 5000 left, a counter left running, a count just below the 24-bit wrap. The test fails on the driver of `f9fee6f`. |
+| 2 | PRESCALER was written directly after TASKS_STOP (it may only be written while the RTC is stopped, and STOP takes up to 46 us). Harmless as long as the old prescaler was 0 too. | The same wait. |
+| 3 | The compare race of the first board run (`a2c97fd`: CC written within a count of COUNTER never fires). Not new, but until now untested. | Model test with one and two counter steps per register access and with the interrupt taken up to 1.5 ms late: 3000 ticks in 3 s, never more than 5 ms without one; tickless stretches and `suspend` likewise. The test fails on the driver from before `a2c97fd` (the tick stops, as on the board). |
+
+**Fixed by reasoning; an emulator cannot show the fault**
+
+| # | Hazard | Fix |
+|--|--|--|
+| 4 | **Flow control held the receiver at the moment it sent XOFF.** With the receiver held, the UARTE keeps only what its hardware FIFO holds (about five bytes). A terminal that honours XOFF stops late: a USB serial adapter first sends what is in its own buffer (tens of bytes or more). Everything after the fifth byte would have been an overrun, exactly in the situation flow control exists for (a pasted block). Renode hides it: its UART model simply stops delivering while the receiver is held. | Two levels (`drivers/tty/console.ad`): XOFF at 512 bytes of the 1024-byte input ring, the receiver held only at 760. In between there is room for 248 late bytes. With an RTS line configured the receiver is still held at once (RTS stops the sender within a byte). In wire mode (9P) no XOFF is sent at all: it would be a byte in the stream. |
+| 5 | `rtc_suspend` cleared the compare event after it had checked that the new compare was still ahead. With the 30 us margin the check leaves, the clear could not really eat the new event; the order is now the safe one anyway (clear, then check). | Reordered. |
+| 6 | A kernel message printed from an exception handler (a process's fault report, about 100 characters) holds every interrupt of the console's priority off for its whole length: 9 ms at 115200 baud, a hundred lost bytes if the host is sending. During a 9P session that would have corrupted the stream twice over. | In wire mode kernel messages and other processes' console output are held in a 512-byte buffer and printed afterwards (below). Outside wire mode this is unchanged: input typed while a fault report prints can be lost. |
+
+**Suspected; not fixed, needs the board**
+
+1. **Receive is one byte per DMA transfer.** Between ENDRX and the handler's
+   STARTRX, bytes wait in the UARTE's FIFO. I take that FIFO as five bytes
+   (what Zephyr's and Nordic's drivers assume; the specification promises
+   four after STOPRX). So the receive interrupt may be held off for at most
+   about five character times, **430 us at 115200 baud**; the model test
+   shows the driver loses nothing at 6 bytes of delay and loses bytes,
+   counts them and carries on at 9. What holds it off on the real system:
+   kernel critical sections, the tick handler (same priority; it is short
+   unless it has ticks to catch up on), and polled transmission from
+   handler context. I did not measure the longest critical section. **A
+   280-byte 9P request (24 ms on the line) therefore arrives intact only if
+   no such stretch exceeds 430 us while it comes in.** The board will say:
+   `cat /proc/console` now shows `uart_overruns` and `dropped` at any time
+   (and `hm9p.py` reports a timeout). If overruns appear: set
+   `CONSOLE_RTS_PIN` and wire RTS, or lower the baud rate. The proper cure,
+   not attempted because neither emulator can test it, is a long DMA buffer
+   with the ENDRX-STARTRX shortcut and a TIMER counting RXDRDY through PPI.
+2. **Echo in cooked mode comes from the receive handler** and waits a
+   character time per echoed character, so input at full line speed cannot
+   be kept up with there (about 80 characters, by arithmetic). The system
+   runs the console in raw mode, where the shell echoes from thread
+   context, so this only concerns a program that writes `rawoff` to
+   `/dev/consctl`.
+3. **The clock runs from the uncalibrated RC oscillator** (a few per cent
+   off, drifting with temperature; no calibration is ever started). `date`
+   and `sleep` are that inaccurate. The Express has a 32.768 kHz crystal
+   that is not used, so that the same image runs on the Sense.
+4. **Erratum 87** (as I remember Nordic's errata for this chip: a pending
+   FPU exception flag keeps the processor from sleeping). Nothing clears
+   FPSCR before WFI. If it applies, tickless idle draws more current than
+   Renode's wake-up count suggests; nothing would malfunction.
+5. With the console as a wake source the UARTE receiver, and with it the
+   32 MHz crystal, stays on in idle and in `suspend`: milliamps, not
+   microamps. Known; `suspend -n` switches it off.
+6. `uarte_rx_off` stops the receiver without FLUSHRX: up to four bytes that
+   arrived around the stop may be delivered when it is switched on again
+   after `suspend -n`.
+7. A line held low (an adapter that is plugged in but unpowered) reads as
+   break: a framing error, which the handler clears, and a zero byte. Four
+   zero bytes are also what ends a 9P session.
+8. All interrupts have one priority, so a console byte cannot interrupt the
+   tick handler. After a long masked stretch the tick handler delivers up
+   to 1000 ticks in one go (milliseconds).
+
+**Read and found in order** (no change): every event is cleared before the
+task that can raise it again is triggered, and each clear is followed by a
+read of the peripheral or enough code before the handler returns; ENDRX is
+cleared before STARTRX; ERRORSRC is cleared and reception goes on after an
+overrun (model test); the interrupt lines are levels, so a wake-up that is
+already pending ends the WFI of tickless idle and of `suspend` at once;
+every wait for a flag has a bound (the clock starts, ENDTX, RXTO); the
+receive interrupt is enabled before the NVIC line, the tick before the
+first thread runs with interrupts on; `_now` (the 24-bit counter's
+extension) is only called with interrupts masked or from the tick handler.
+
+**exportfs on the console is safe to try now.** Wire mode ends by itself:
+when the PC has been silent for 30 s (`exportfs -t N`, `hm9p.py --idle N`),
+when `exportfs` ends however it ends, and `hm9p.py` sends the escape on its
+way out after an error or Ctrl-C. A reset is no longer the way out.
+
+**What milestone 6 costs on this board** (static RAM, measured from the
+linked image): the thread table 768 bytes (48 per entry: a note's handler,
+state and text), the buffer for held messages 512, the service mailbox and
+table 248, the 9P connections 128, console state about 90. The kernel heap
+is what is left of the kernel's RAM, so it shrank from 48,064 to 46,224
+bytes; the shell session's peak is unchanged (42,032). A published service
+takes 136 bytes of that heap. `/bin` grew by `notetest` (a 12 KB block when
+it runs; two fit beside the shell). **Not run on this image:** two
+processes using one 9P mount at the same moment. Beside the shell and
+`exportfs`, a second and third program need two more 4 KB kernel stacks,
+which the heap does not have at that point; the test runs on the QEMU
+boards only.
+
+Add to the bring-up checklist: after any session, and after pasting text,
+`cat /proc/console`; `notetest` (notes, section below in `docs/notes.md`);
+`sleep 2 ; date` against a watch for a minute (the RC oscillator).
 
 ## 8. How this board is put together
 

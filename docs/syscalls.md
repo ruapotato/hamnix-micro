@@ -94,7 +94,11 @@ Hamnix's `sys_*` stubs keeps its meaning. Hamnix Micro-only calls start at 512.
 | 288, 289 | `sys_getuid()`, `sys_getgid()` | 1: there is one user, the owner | same value for Hamnix's hostowner |
 | 290 | `sys_setuid(uid)` | succeeds for the current uid only | |
 | 297 | `sys_setpgid(pid, pgid)` | puts a process in a group (`pgid` 0: its own); children inherit it | same |
-| 298 | `sys_tcsetpgrp(pgid)` | names the group that has the console: Ctrl-C ends every process in it with exit code 130 | Hamnix posts SIGINT, which a program may catch; also Ctrl-Z |
+| 270 | `sys_notify(handler)` | notes posted to this process are handed to `handler(ureg, msg)`; 0 = none. [`notes.md`](notes.md) | same number and meaning; Hamnix calls the handler without arguments |
+| 271 | `sys_noted(action)` | from a note handler: 0 (`NCONT`) goes on where the process was interrupted, 1 (`NDFLT`) takes the default action (the process ends). `-EINVAL` outside a handler | same; Hamnix treats `NSAVE`/`NRSTR` as `NCONT`, here anything but 1 is `NCONT` |
+| 291 | `sys_svc_publish(name, payload)` | the shell's service supervisor records one service for `/proc/svc/NAME` (payload 0: remove). [`services.md`](services.md) | same call and payload |
+| 296 | `sys_svc_ctl(verb, name, cap)` | the supervisor's mailbox: verbs 1..6 leave a request, 0 takes the next one, 7 fetches its name | same |
+| 298 | `sys_tcsetpgrp(pgid)` | names the group that has the console: Ctrl-C posts the note `interrupt` to every process in it (exit code 130 for one without a handler) | Hamnix posts SIGINT; also Ctrl-Z |
 | 299 | `sys_waitpid_jc(pid, &status)` | never waits: `pid` when the process has ended (`status = (code & 0xFF) << 8 \| 1`, and it is gone), 0 while it runs, `-ECHILD` | no stopped or continued states |
 | 308 | `nanosleep({sec, nsec})` | rounded up to scheduler ticks (1 ms) | same structure |
 | 516 | `sys_sleep_ms(ms)` | | Hamnix Micro only |
@@ -108,8 +112,10 @@ an RWPI program): the callee-saved core registers and all floating-point
 registers and FPSCR, after `spawn` and after `exec`. A process never sees
 floating-point values another process computed.
 
-A process ended by Ctrl-C has exit code 130; by a note (below) 137 (`kill`),
-130 (`interrupt`), 129 (`hangup`) or 143 (`term`).
+A process ended by Ctrl-C has exit code 130; by a note it does not catch
+137 (`kill`), 130 (`interrupt`), 129 (`hangup`), 143 (`term`) or 128 (any
+other text). A system call that was waiting when a note arrived for the
+process's handler returns `-EINTR` (-4), error string `interrupted`.
 
 A process ended by a fault has exit code 139 (memory access, including a stack
 overflow), 135 (bus fault) or 132 (undefined instruction and other usage
@@ -161,7 +167,10 @@ are what Hamnix's `ps`, `free`, `df` and `date` read, with Hamnix Micro's conten
 | `/proc/screen` | the text on the display's character cells, or `no display` |
 | `/proc/keys` | write-only, on a board with the emulated keyboard: the text written is typed through the key matrix model |
 | `/proc/<pid>/ns` | the namespace of process `<pid>` as `bind` and `mount` commands in the order they were made; `self` stands for the reader ([`namespaces.md`](namespaces.md)) |
-| `/proc/<pid>/note` | write-only: `kill`, `interrupt`, `hangup` or `term` ends process `<pid>`. This is all there is of Plan 9's notes: nothing can be caught. Hamnix's shell built-in `kill PID` writes `kill` here |
+| `/proc/<pid>/note` | write-only: a note for process `<pid>`, any text; one write is one note ([`notes.md`](notes.md)). Hamnix's shell built-in `kill PID` writes `kill` here |
+| `/proc/<pid>/ctl` | write-only: `kill`, `stop` (the process does not run until) `start` |
+| `/proc/console` | the console's counters: bytes in, the input ring's peak, flow control, bytes dropped, the UART's overruns where the board counts them, 9P sessions on the console and how they ended, messages held back during them |
+| `/proc/svc/NAME`, `/proc/svc/ctl` | the shell's service supervisor: one line per service it has published; `ctl` takes `start NAME`, `stop NAME`, `restart NAME` ([`services.md`](services.md)) |
 
 ### Memory and threads
 
@@ -190,10 +199,8 @@ cost.
 
 ### Accepted but empty
 
-So that Hamnix's shell links and runs: `svc_ctl` (296) answers "nothing
-pending" to the shell's idle poll and `-ENOSYS` to everything else. Any other
-number returns `-ENOSYS` (-38) with the error string `unknown syscall`
-(Hamnix returns -1).
+Any other number returns `-ENOSYS` (-38) with the error string `unknown
+syscall` (Hamnix returns -1).
 
 ## What is deliberately different without an MMU
 
@@ -237,9 +244,7 @@ number returns `-ENOSYS` (-38) with the error string `unknown syscall`
 ## Not implemented (Hamnix has them)
 
 `pipe` (14; use `pipechan` + `fdbind`), `kill` (15; write to `/proc/<pid>/note`),
-`fd2path` (264), `wstat`/`fwstat` (266-267), `notify`/`noted` (270-271: no
-program or library copied from Hamnix calls them, and none in Hamnix's
-`user/` or `lib/` does),
-`svc_publish` (291), `setuid_auth` (300), `clock_gettime` (307),
+`fd2path` (264), `wstat`/`fwstat` (266-267),
+`setuid_auth` (300), `clock_gettime` (307),
 `waitfds` (313), `listdir_records` (318), `chan_dir_mode` (319: `ls -l` falls
-back to the plain listing), sockets, services, graphics, and the rest.
+back to the plain listing), sockets, graphics, and the rest.

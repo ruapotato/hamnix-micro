@@ -353,7 +353,14 @@ variables, 16 functions, a 2-line history, 4 KB of interned strings. grep's
 regex is limited to 64 nodes. Long or complex scripts can hit "arena
 exhausted". There is no /sd: the Feather has no card socket.
 
-**The 2 MB QSPI flash is not used.** It is not needed for the shell and
+**The 2 MB QSPI flash holds files since the flash milestone**
+([`docs/flash.md`](../flash.md): `/n/flash`, `/dev/flash`, `mkflashfs`;
+its section 9 is the order for a first try on the board, read-only steps
+first). The driver has run only against this tree's models, never on the
+chip; holding the user switch at reset leaves the chip untouched. What
+follows is the note from before, kept for the two things it also
+mentions that were not done (programs run in place from the QSPI flash).
+It is not needed for the shell and
 coreutils, since code runs from the internal flash, which has about
 236 KB free between the kernel (ending at 0x45098) and /bin (0x80000), and
 180 KB above the image (0xBD000..0xEA000). What it would take, as read-only program storage or a small FAT:

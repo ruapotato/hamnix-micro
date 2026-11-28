@@ -16,7 +16,8 @@ flash chip.  Four runs:
      script ran; every file as it was; 9P get; changes; halt
   3  a chip image built on the PC by tools/norfs.py from a directory
   4  a chip with something else on it: not mounted, mkflashfs refused, and
-     not one byte of it changed; mkflashfs -f
+     not one byte of it changed; mkflashfs -f; then an image written to the
+     raw device from the host and mounted
 
 After each run tools/norfs.py, which shares no code with the kernel, reads
 the saved image: its checksums, and the files compared with what was
@@ -281,9 +282,24 @@ def main():
     r.sh("echo now a file system > /n/flash/f")
     o = r.sh("cat /n/flash/f")
     check("now a file system\n" in o, "... and it takes a file")
+    # the raw device: an image written over it from the host (a restore)
+    o = r.sh("echo unmount > /dev/flashctl ; echo raw on > /dev/flashctl ; cat /dev/flashctl")
+    check("fs not mounted" in o and "raw on" in o, "unmount; raw on")
+    part = open(img3, "rb").read()[:10 * 4096]          # the PC-built image's used sectors
+    s = hm9p.Session(r.tr)
+    c = s.start("/")
+    c.write("/dev/flash", part, create=False)
+    back = c.read("/dev/flash")
+    check(len(back) == SIZE and back[:len(part)] == part, "9P put of an image's first 10 sectors to /dev/flash; /dev/flash read back whole (1 MB)")
+    s.end()
+    r.tr.read_until(b"hamsh$ ", 20)
+    time.sleep(0.3)
+    r.sh("echo raw off > /dev/flashctl ; echo mount > /dev/flashctl")
+    o = r.sh("cat /n/flash/readme")
+    check("made on the PC\n" in o, "mount: the restored image's files are there")
     check(r.halt_and_save(img4b), "halt; saved")
     f, problems, im = pc(img4b)
-    check(not problems and f == {"f": b"now a file system\n"}, "tools/norfs.py: one file, checksums good")
+    check(not problems and f.get("docs/deep/data.bin") == blob and "f" not in f, "tools/norfs.py: the restored image, checksums good")
     print("[flash] %d checks, %d failed" % (checks, fails), flush=True)
     return fails
 

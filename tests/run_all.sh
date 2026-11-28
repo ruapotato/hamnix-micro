@@ -1113,7 +1113,7 @@ grep -E '^(INFO|FAIL|--)' $B/fstest.txt | sed 's/^/[test] flash: /'
 python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$?
 cat $B/flash-session.txt
 nf="$(grep -c '^\[flash\] ok: ' $B/flash-session.txt)"
-[ $frc -eq 0 ] && [ "$nf" = 55 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 55 checks ok"
+[ $frc -eq 0 ] && [ "$nf" = 58 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 58 checks ok"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

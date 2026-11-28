@@ -16,7 +16,7 @@ from drivers.gpio.gpiofs import gpiofs_set_board, gpiofs_add
 from soc.nrf52840.soc import QSPI_BASE
 from soc.nrf52.qspi import qspi_init, qspi_jedec, qspi_sr1, qspi_sr2, qspi_ro, qspi_sleep_fn, qspi_sleep_set, NOR_SR2_QE
 from soc.nrf52.delay import delay_us
-from kernel.sched.core import sched_running, sched_in_handler, thread_sleep
+from kernel.sched.core import sched_running, sched_in_handler, thread_sleep, thread_dying
 from kernel.print import kputs, kput_hex
 
 
@@ -105,9 +105,11 @@ PIN_QSPI_IO2: uint32 = 23            # unchecked: P0.23, D31 "QSPI Data 2"
 PIN_QSPI_IO3: uint32 = 21            # unchecked: P0.21, D32 "QSPI Data 3"
 
 
-# A millisecond of an erase: asleep once threads run, a delay loop before.
+# A millisecond of an erase: asleep once threads run, a delay loop before
+# (and for a thread that has been asked to end, whose sleeps may be cut
+# short: the driver counts these waits).
 def _flash_ms(ms: uint32) -> int32:
-    if sched_running != 0 and sched_in_handler() == 0:
+    if sched_running != 0 and sched_in_handler() == 0 and thread_dying() == 0:
         thread_sleep(cast[uint64](ms))
     else:
         delay_us(ms * 1000)

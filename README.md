@@ -214,9 +214,15 @@ Works since milestone 3, and is checked by `make test`:
 - Runs end with a status line and a system reset; nothing depends on a
   debugger channel.
 
+**Files that survive a reset** ([`docs/flash.md`](docs/flash.md)): a
+power-fail-safe file system for NOR flash at `/n/flash`, the device as
+`/dev/flash` and `/dev/flashctl`, `mkflashfs`, and `tools/norfs.py` for
+images on a PC. Tested in emulators, power cuts included; the Feather's
+driver for its 2 MB flash chip has never run on the chip.
+
 Does not exist yet: signals a program can catch, threads inside a process,
 shared libraries, a way to compile on the device, USB, PSRAM, a driver for a
-real display or keyboard, a persistent file system on flash, audio.
+real display or keyboard, audio.
 
 ## A second board: the Teensy 4.1 (UNTESTED ON HARDWARE)
 

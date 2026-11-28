@@ -327,8 +327,9 @@ def qspi_init(base: uint64, p0: uint64, p1: uint64, sck: uint32, csn: uint32, io
     mmio_write32(base + QSPI_IFCONFIG1, (mmio_read32(base + QSPI_IFCONFIG1) & QSPI_IFCONFIG1_KEEP) | QSPI_SCKDELAY | (QSPI_SCKFREQ_8MHZ << QSPI_IFCONFIG1_SCKFREQ_SHIFT))
     mmio_write32(base + QSPI_EVENTS_READY, 0)
     mmio_write32(base + QSPI_TASKS_ACTIVATE, 1)
-    if _ready_wait() < 0:
-        return -5
+    _ready_wait()                           # not fatal by itself: if this activation waits for a chip that
+                                            # sleeps, the instruction below (which activates again, pins
+                                            # disconnected) is what tells whether the peripheral is alive
     # the chip may be in deep power-down: release it (a chip that is awake
     # ignores this, a chip that is busy too), and give it its wake-up time
     if _cinstr(NOR_RDP, 1, 0, 0, &rx[0]) < 0:

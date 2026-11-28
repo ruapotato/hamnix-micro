@@ -48,12 +48,17 @@ check(facts['BL_SD_DEFAULT_NRF52840'] == '6.1.1', "Adafruit's nRF52840 bootloade
 mk = open('boards/feather_nrf52840/board.mk').read()
 check(re.search(r'^NRF_APP_START \?= 0x0*26000$', mk, re.M) is not None and app == 0x26000,
       f"NRF_APP_START 0x26000 = S140 6.1.1's own size word (SD_SIZE_GET); 7.3.0 would be 0x{num('SD_S140_7_3_0_APP_START'):x}")
-check(syms['hmicro_vectors'] == app and syms['__vectors_start'] == app, f"vector table at the application start 0x{app:x}")
+# Since the firmware self-update (docs/update.md) the application area
+# begins with stage-0 (boot/nrf52/), and the system image, the ELF, follows.
+S0 = 0x2000
+main = app + S0
+check(syms['hmicro_vectors'] == main and syms['__vectors_start'] == main and syms['__stage0_size'] == S0,
+      f"the system image's vector table at 0x{main:x}, behind stage-0's {S0 // 1024} KB at the application start 0x{app:x}")
 
 ph = subprocess.run(['llvm-readelf', '-l', f'{B}/hmicro.elf'], capture_output=True, text=True).stdout
 loads = [l.split() for l in ph.split('\n') if l.strip().startswith('LOAD')]
-bad = [l for l in loads if int(l[4], 16) and not (app <= int(l[3], 16) < user_end)]
-check(loads and not bad, f"every ELF load segment with file contents has its load address inside 0x{app:x}..0x{user_end:x} "
+bad = [l for l in loads if int(l[4], 16) and not (main <= int(l[3], 16) < user_end)]
+check(loads and not bad, f"every ELF load segment with file contents has its load address inside 0x{main:x}..0x{user_end:x} "
       f"({len(loads)} segments; programming the ELF over SWD writes nothing else)")
 
 # the image's bytes, from the HEX
@@ -73,14 +78,56 @@ lo, hi = min(mem), max(mem) + 1
 check(lo == app, f"the HEX starts at 0x{lo:x}: nothing for the MBR (0..0x{mbr:x}) or the SoftDevice (0x{mbr:x}..0x{app:x})")
 check(hi <= user_end, f"the HEX ends at 0x{hi:x}, below the bootloader's application-data area (0x{user_end:x}..0x{bl_start:x})")
 w = lambda a: int.from_bytes(bytes(mem.get(a + i, 0xFF) for i in range(4)), 'little')
+s0syms = {}
+for line in subprocess.run(['llvm-nm', f'{B}/stage0/stage0.elf'], capture_output=True, text=True).stdout.split('\n'):
+    p = line.split()
+    if len(p) == 3:
+        s0syms[p[2]] = int(p[0], 16)
+flsyms = {}
+for line in subprocess.run(['llvm-nm', f'{B}/stage0/flasher.elf'], capture_output=True, text=True).stdout.split('\n'):
+    p = line.split()
+    if len(p) == 3:
+        flsyms[p[2]] = int(p[0], 16)
 sp, rst = w(app), w(app + 4)
+check(sp == 0x20040000 and w(app) != 0xFFFFFFFF,
+      f"word 0 of the application area = stage-0's initial MSP 0x{sp:08x}, the end of RAM; not 0xFFFFFFFF (bootloader_app_is_valid: an erased first word means 'no application')")
+check(rst & 1 and app <= rst < app + 0x1000 and (rst & ~1) == s0syms['s0_reset'],
+      f"word 1 = stage-0's reset stub|1 = 0x{rst:08x}, in the first page of the application area")
+check(all(w(app + 4 * i) == (s0syms['s0_fault'] | 1) for i in range(2, 16)), "stage-0's other 14 vectors are its fault stub (reset)")
+t = [w(app + 0x40 + 4 * i) for i in range(10)]
+check(t[0] == 0x30534D48 and t[1] == 1 and t[2] == 1 and t[7] == S0 and t[8] == 0xAD000 and t[9] == 15,
+      f"stage-0's table at 0x{app + 0x40:x}: magic, stage-0 version {t[1]}, protocol {t[2]}, size 0x{t[7]:x}, limit 0x{t[8]:x}, trial {t[9]} s")
+blob = bytes(mem[a] for a in range(t[3], t[3] + t[4]))
+check(app + 0x80 <= t[3] and t[3] + t[4] <= app + S0 and t[4] % 4 == 0 and blob == open(f'{B}/stage0/flasher.bin', 'rb').read(),
+      f"the flasher blob: {t[4]} bytes at 0x{t[3]:x}, inside stage-0 ({app + S0 - t[3] - t[4]} bytes of stage-0 unused), identical to flasher.bin")
+check(t[5] == flsyms['__fl_start'] == 0x2003C000 and t[6] == flsyms['fl_entry'] | 1 and flsyms['fl_entry'] == t[5]
+      and flsyms['__fl_end'] - flsyms['__fl_start'] == t[4],
+      f"it is linked for, and the table names, RAM 0x{t[5]:x}; entry = its first byte")
+ram = [v for k, v in flsyms.items()]
+check(all(0x2003C000 <= v <= 0x20040000 for v in ram) and flsyms['__fl_bss_end'] <= 0x20040000 - 2048,
+      f"every symbol of the flasher lies in 0x2003C000..0x20040000 (the top 16 KB of RAM: blob {t[4]}, .bss {flsyms['__fl_bss_end'] - flsyms['__fl_bss_start']}, "
+      f"{0x20040000 - flsyms['__fl_bss_end']} left for its stack)")
+und = subprocess.run(['llvm-nm', '-u', f'{B}/stage0/flasher.elf'], capture_output=True, text=True).stdout.strip()
+dis = open(f'{B}/stage0/flasher.lst').read()
+far = [l for l in dis.split('\n') if re.search(r'\tbl?x?\t0x[0-9a-f]+', l) and not re.search(r'0x2003[c-f][0-9a-f]{3}\b', l)]
+check(und == '' and not far and not re.search(r'\bv(ldr|str|add|mul|mov|push|pop|cvt)', dis),
+      "the flasher has no undefined symbol, no branch out of its RAM image, no FPU instruction")
+h = [w(main + 0x100 + 4 * i) for i in range(6)]
+img = bytes(mem.get(a, 0xFF) for a in range(main, hi))
+import zlib
+crc = zlib.crc32(img[0x118:], zlib.crc32(img[:0x10C])) & 0xFFFFFFFF
+check(h[0] == 0x57464D48 and h[1] == 1 and h[2] == hi - main == syms['__flash_end'] - main and h[2] % 4 == 0 and syms['hmicro_fwhdr'] == main + 0x100,
+      f"the image's table at 0x{main + 0x100:x}: magic, version 1, length {h[2]} = to the end of the HEX = to __flash_end")
+check(h[3] == crc and h[4] == 0 and h[5] == 0, f"its CRC-32 {h[3]:08x} is that of the image without the CRC word and the two state words; those are 0, 0 (confirmed: a UF2 copy starts without a trial)")
+check(len(mem) == hi - lo, "the HEX defines every byte from the application start to the end of the image (the unused space too, as 0xFF: it is part of the CRC)")
+sp, rst = w(main), w(main + 4)
 check(0x20000000 <= sp <= 0x20040000 and sp % 4 == 0 and sp == syms['__stack_top'],
-      f"word 0 = initial MSP 0x{sp:08x} = __stack_top, in RAM, aligned (bootloader_app_is_valid)")
-check(rst & 1 and app <= rst < bl_start and (rst & ~1) == syms['Reset_Handler'],
-      f"word 1 = Reset_Handler|1 = 0x{rst:08x}, inside the application area (bootloader_app_is_valid)")
+      f"the image's word 0 = initial MSP 0x{sp:08x} = __stack_top, in RAM, aligned (stage-0 checks it)")
+check(rst & 1 and main <= rst < hi and (rst & ~1) == syms['Reset_Handler'],
+      f"the image's word 1 = Reset_Handler|1 = 0x{rst:08x}, inside the image (stage-0 checks it)")
 for i, s in ((11, 'svc_handler'), (14, 'pendsv_handler'), (16 + 2, 'uart0_rx_handler'), (16 + 17, 'board_rtc1_handler')):
-    check(w(app + 4 * i) == syms[s] | 1, f"vector {i} = {s}")
-others = [w(app + 4 * i) for i in range(16, 64) if i not in (18, 33)]
+    check(w(main + 4 * i) == syms[s] | 1, f"vector {i} = {s}")
+others = [w(main + 4 * i) for i in range(16, 64) if i not in (18, 33)]
 check(all(x == syms['irq_default_handler'] | 1 for x in others), "the other 46 interrupt vectors are the default handler")
 magic, off = facts['BL_SINGLE_TAP_MAGIC'].split('@')
 check(w(app + int(off, 0)) != int(magic, 0), f"no {magic} at 0x{app + int(off, 0):x} (it would make one reset enter the bootloader)")
@@ -139,5 +186,84 @@ check(c('ID_SENSE') == (num('BL_USB_VID_SENSE') << 16 | num('BL_UF2_PID_SENSE'))
 check(c('XIP_WINDOW') == syms['__romfs_start'], "board.ad's XIP_WINDOW = the ROM table's address")
 doc = open('docs/boards/feather-nrf52840.md').read() if __import__('os').path.exists('docs/boards/feather-nrf52840.md') else ''
 check(facts['BL_VOLUME_EXPRESS'] in doc, f"the doc names the bootloader drive {facts['BL_VOLUME_EXPRESS']}")
+# The firmware update's numbers: one definition in C (boot/nrf52/fwimage.h),
+# copies in Python and Adder; and the flasher's register addresses against
+# the Adder drivers' (which check_regs.py checks against Nordic's header).
+def cdefs(path):
+    d = {}
+    for m in re.finditer(r'^#define\s+(\w+)\s+(.+?)\s*(?:/\*.*)?$', open(path).read(), re.M):
+        d[m.group(1)] = m.group(2)
+    def ev(x, depth=0):
+        x = re.sub(r'\b(0x[0-9A-Fa-f]+|\d+)u\b', r'\1', x)
+        x = re.sub(r'\b[A-Za-z_]\w*\b', lambda m: '(' + str(ev(d[m.group(0)], depth + 1)) + ')', x)
+        return eval(x, {'__builtins__': {}})
+    out = {}
+    for k, v in d.items():
+        try:
+            out[k] = ev(v)
+        except Exception:
+            pass
+    return out
+
+
+def adconst(path):
+    return {m.group(1): int(m.group(2), 0) for m in re.finditer(r'^(\w+): \w+ = (0x[0-9A-Fa-f]+|\d+)', open(path).read(), re.M)}
+
+
+fw = cdefs('boot/nrf52/fwimage.h')
+sys.path.insert(0, 'tools')
+import hmflash
+mk = open('scripts/mkfwimage.py').read()
+mkv = lambda name: int(re.search(rf'\b{name}\b[^=\n]*= ([^\n]+)', mk).group(1).split(',')[0], 0)
+check((hmflash.PAGE, hmflash.S0_OFF, hmflash.S0_MAGIC, hmflash.HDR_OFF, hmflash.HDR_MAGIC, hmflash.HDR_VERSION, hmflash.PROTO, hmflash.MAX_PAYLOAD,
+       hmflash.MAX_CRCS, hmflash.UNLOCK_KEY, hmflash.FRESH, hmflash.TRYING, hmflash.CONFIRMED, hmflash.W_LEN, hmflash.W_CRC, hmflash.W_TRIED, hmflash.W_CONFIRMED)
+      == (fw['FW_PAGE'], fw['FW_S0_OFF'], fw['FW_S0_MAGIC'], fw['FW_HDR_OFF'], fw['FW_HDR_MAGIC'], fw['FW_HDR_VERSION'], fw['FW_PROTO'], fw['FW_MAX_PAYLOAD'],
+          fw['FW_MAX_CRCS'], fw['FW_UNLOCK_KEY'], fw['FW_STATE_FRESH'], fw['FW_STATE_TRYING'], fw['FW_STATE_CONFIRMED'], fw['FW_HDR_W_LEN'], fw['FW_HDR_W_CRC'],
+          fw['FW_HDR_W_TRIED'], fw['FW_HDR_W_CONFIRMED'])
+      and hmflash.SYNC_HOST == fw['FW_SYNC_HOST'].to_bytes(4, 'little') and hmflash.SYNC_DEV == fw['FW_SYNC_DEV'].to_bytes(4, 'little')
+      and (hmflash.HELLO, hmflash.CRCS, hmflash.PAGE_CMD, hmflash.ERASE, hmflash.BOOT, hmflash.UNLOCK)
+      == tuple(fw['FW_CMD_' + x] for x in ('HELLO', 'CRCS', 'PAGE', 'ERASE', 'BOOT', 'UNLOCK'))
+      and [getattr(hmflash, 'E_' + x) for x in ('CRC', 'CMD', 'RANGE', 'ORDER', 'ERASE', 'VERIFY', 'NVMC', 'IMAGE', 'KEY')]
+      == [fw['FW_E_' + x] for x in ('CRC', 'CMD', 'RANGE', 'ORDER', 'ERASE', 'VERIFY', 'NVMC', 'IMAGE', 'KEY')]
+      and list(hmflash.HI[:15]) == [k[6:].lower() for k, v in sorted(((k, v) for k, v in fw.items() if k.startswith('FW_HI_') and k != 'FW_HI_WORDS'), key=lambda kv: kv[1])],
+      "tools/hmflash.py's protocol and layout numbers are boot/nrf52/fwimage.h's")
+check((mkv('S0_SIZE'), mkv('HDR_OFF'), mkv('LIMIT')) == (fw['FW_STAGE0_SIZE'], fw['FW_HDR_OFF'], fw['FW_LIMIT']) and fw['FW_LIMIT'] == syms['__uf2_limit']
+      and fw['FW_STAGE0_SIZE'] == S0 and fw['FW_WDT_SECONDS'] == t[9],
+      "scripts/mkfwimage.py's and link.ld's are too (stage-0 size, table offset, the 0xAD000 limit)")
+ad = adconst('soc/nrf52/fwupdate.ad')
+check((ad['FW_S0_OFF'], ad['FW_S0_MAGIC'], ad['FW_HDR_OFF'], ad['FW_MODE_UPDATE'], ad['FW_MODE_CONFIRM'], ad['FW_HDR_W_CONFIRMED'])
+      == (fw['FW_S0_OFF'], fw['FW_S0_MAGIC'], fw['FW_HDR_OFF'], fw['FW_MODE_UPDATE'], fw['FW_MODE_CONFIRM'], fw['FW_HDR_W_CONFIRMED']),
+      "soc/nrf52/fwupdate.ad's are too")
+halt = open('user/progs/halt.ad').read()
+check(f"code = {ad['FW_HALT_UPDATE']}\n" in halt and f"code = {ad['FW_HALT_CONFIRM']}\n" in halt, "`halt fwupdate` and `halt fwconfirm` send the codes the board acts on")
+flc = cdefs('boot/nrf52/flasher.c')
+hw = cdefs('boot/nrf52/hw_nrf52.h')
+soc = adconst('soc/nrf52840/soc.ad')
+ua = adconst('soc/nrf52/uarte_onebyte.ad')
+gp = adconst('soc/nrf52/gpio.ad')
+nv, wd = ad['FW_NVMC_BASE'], ad['FW_WDT_BASE']
+check((flc['NVMC_READY'], flc['NVMC_CONFIG'], flc['NVMC_ERASEPAGE'], flc['NVMC_ICACHECNF'], flc['NVMC_REN'], flc['NVMC_WEN'], flc['NVMC_EEN'])
+      == (nv + ad['FW_NVMC_READY'], nv + ad['FW_NVMC_CONFIG'], nv + ad['FW_NVMC_ERASEPAGE'], nv + ad['FW_NVMC_ICACHECNF'], ad['FW_NVMC_REN'], ad['FW_NVMC_WEN'], ad['FW_NVMC_EEN'])
+      and nv == soc['NVMC_BASE']
+      and (flc['WDT_TASKS_START'], flc['WDT_RUNSTATUS'], flc['WDT_CRV'], flc['WDT_CONFIG'], flc['WDT_RR0'], flc['WDT_RELOAD'])
+      == (wd + ad['FW_WDT_TASKS_START'], wd + ad['FW_WDT_RUNSTATUS'], wd + ad['FW_WDT_CRV'], wd + ad['FW_WDT_CONFIG'], wd + ad['FW_WDT_RR0'], ad['FW_WDT_RELOAD'])
+      and (flc['AIRCR'], flc['AIRCR_RESET']) == (soc['AIRCR'], soc['AIRCR_SYSRESETREQ']),
+      "flasher.c's NVMC, WDT and reset register numbers = the Adder constants that check_regs.py checks against Nordic's header")
+u = soc['UARTE0_BASE']
+pairs = [('U_STARTRX', 'UARTE_TASKS_STARTRX'), ('U_STOPRX', 'UARTE_TASKS_STOPRX'), ('U_STARTTX', 'UARTE_TASKS_STARTTX'), ('U_STOPTX', 'UARTE_TASKS_STOPTX'),
+         ('U_EV_ENDRX', 'UARTE_EVENTS_ENDRX'), ('U_EV_ENDTX', 'UARTE_EVENTS_ENDTX'), ('U_EV_ERROR', 'UARTE_EVENTS_ERROR'), ('U_EV_RXTO', 'UARTE_EVENTS_RXTO'),
+         ('U_EV_TXSTOPPED', 'UARTE_EVENTS_TXSTOPPED'), ('U_SHORTS', 'UARTE_SHORTS'), ('U_INTENCLR', 'UARTE_INTENCLR'), ('U_ERRORSRC', 'UARTE_ERRORSRC'),
+         ('U_ENABLE', 'UARTE_ENABLE'), ('U_PSEL_RTS', 'UARTE_PSEL_RTS'), ('U_PSEL_TXD', 'UARTE_PSEL_TXD'), ('U_PSEL_CTS', 'UARTE_PSEL_CTS'),
+         ('U_PSEL_RXD', 'UARTE_PSEL_RXD'), ('U_BAUDRATE', 'UARTE_BAUDRATE'), ('U_RXD_PTR', 'UARTE_RXD_PTR'), ('U_RXD_MAXCNT', 'UARTE_RXD_MAXCNT'),
+         ('U_TXD_PTR', 'UARTE_TXD_PTR'), ('U_TXD_MAXCNT', 'UARTE_TXD_MAXCNT'), ('U_CONFIG', 'UARTE_CONFIG')]
+check(hw['UARTE0'] == u and all(hw[a] == u + ua[b] for a, b in pairs) and hw['U_BAUD_115200'] == ua['UARTE_BAUD_115200'],
+      f"hw_nrf52.h's {len(pairs)} UARTE registers and the 115200 divisor = soc/nrf52/uarte_onebyte.ad's")
+p0, p1 = soc['P0_BASE'], soc['P1_BASE']
+check((hw['P0_OUTSET'], hw['P0_PIN_CNF0'], hw['P1_OUT'], hw['P1_OUTSET'], hw['P1_OUTCLR'], hw['P1_PIN_CNF0'])
+      == (p0 + gp['GPIO_OUTSET'], p0 + gp['GPIO_PIN_CNF0'], p1 + gp['GPIO_OUT'], p1 + gp['GPIO_OUTSET'], p1 + gp['GPIO_OUTCLR'], p1 + gp['GPIO_PIN_CNF0'])
+      and (hw['CLOCK_HFCLKSTART'], hw['CLOCK_EV_HFCLKSTARTED'], hw['CLOCK_HFCLKSTAT'])
+      == (soc['CLOCK_BASE'] + soc['CLOCK_TASKS_HFCLKSTART'], soc['CLOCK_BASE'] + soc['CLOCK_EVENTS_HFCLKSTARTED'], soc['CLOCK_BASE'] + soc['CLOCK_HFCLKSTAT'])
+      and (hw['PIN_TX'], hw['PIN_RX'], hw['LED_EXPRESS'] + 32, hw['LED_SENSE'] + 32, hw['BOOTCFG']) == (c('PIN_TX'), c('PIN_RX'), c('PIN_LED_EXPRESS'), c('PIN_LED_SENSE'), c('BOOTCFG')),
+      "hw_nrf52.h's GPIO and clock registers, the TX, RX and LED pins and the bootloader's configuration address = the kernel's")
 print(f"check_image: {n} checks, {fails} failures")
 sys.exit(fails)

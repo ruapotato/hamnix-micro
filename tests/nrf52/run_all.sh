@@ -24,6 +24,15 @@
 #   renodemux    the console line shared: terminal, 9P both ways, a
 #                damaged line, the host tool killed (renode_mux.sh)
 #   renodemem    the same image out of memory (renode_mem.sh)
+#   fwhost       the firmware update without an emulator: the flasher's C
+#                compiled for the PC (the range check of the two functions
+#                that change flash), hmflash.py's protocol code against it
+#   fwupdate     the firmware update in Renode: install, update, resume,
+#                damaged frames, power cuts, a bad image, the trial
+#                (fwupdate_test.py; docs/update.md)
+# Every Renode step starts the image the way the board does since the
+# firmware update: a stand-in for the bootloader, stage-0, its check of the
+# image (renode_resc.sh).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 L=build/nrf52; mkdir -p $L
@@ -153,5 +162,14 @@ step renodemux mux
 step renodemem bash tests/nrf52/renode_mem.sh
 # The image built with the one-byte UARTE driver boots too (the way back).
 step renode_onebyte bash tests/nrf52/renode_onebyte.sh
+# The firmware self-update (docs/update.md).
+step fwhost bash tests/nrf52/fwhost/run.sh
+fwupdate() {
+    python3 -I tests/nrf52/fwupdate_test.py $B $L/fwupdate > $L/fwupdate.out 2>&1; rc=$?
+    [ $rc = 77 ] && { tail -1 $L/fwupdate.out; return 77; }
+    cat $L/fwupdate.out
+    [ $rc = 0 ] && [ "$(grep -c '^\[fwupdate\] ok: ' $L/fwupdate.out)" = 80 ]
+}
+step fwupdate fwupdate
 echo "[nrf52] $failed failed steps"
 exit $failed

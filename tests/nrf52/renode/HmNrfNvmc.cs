@@ -91,6 +91,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             bus.SetHookBeforePeripheralWrite<uint>(flash, (value, offset) => Program(offset, value, 4));
             bus.SetHookBeforePeripheralWrite<ushort>(flash, (value, offset) => (ushort)Program(offset, value, 2));
             bus.SetHookBeforePeripheralWrite<byte>(flash, (value, offset) => (byte)Program(offset, value, 1));
+            MarkPages();
+        }
+
+        // A reset of the machine makes the processor model forget which
+        // pages go through the bus (found by the tests: after the first
+        // reset no write was counted any more).  They are marked again at
+        // the first write to CONFIG after a reset, which every flash
+        // operation begins with.  So between a reset and that write, a
+        // stray write to flash is NOT caught by this model.
+        private void MarkPages()
+        {
             foreach(var cpu in machine.GetSystemBus(this).GetCPUs())
             {
                 var t = cpu as TranslationCPU;
@@ -98,11 +109,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     continue;
                 }
-                for(ulong a = 0; a < (ulong)flash.Size; a += 0x1000)
+                // the processor model's pages are 1 KB
+                for(ulong a = 0; a < (ulong)flash.Size; a += 0x400)
                 {
+                    t.ClearPageAccessViaIo(a);      // its table has room for each page once
                     t.SetPageAccessViaIo(a);
                 }
             }
+            remark = false;
         }
 
         // What a programmer (the bootloader's drive, a debug probe) does
@@ -124,6 +138,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public void Reset()
         {
             config = 0;
+            remark = hooked;
+            if(dead)
+            {
+                dead = false;
+                foreach(var cpu in machine.GetSystemBus(this).GetCPUs())
+                {
+                    cpu.IsHalted = false;
+                }
+            }
             busy.Enabled = false;
             ready = true;
             // an erase that was under way stays what it was: rubbish
@@ -136,6 +159,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(internalWrite)
             {
                 return value;
+            }
+            if(dead)
+            {
+                return old;
             }
             if(config != 1)
             {
@@ -188,7 +215,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private void Done()
         {
             busy.Enabled = false;
-            if(erasing >= 0)
+            if(erasing >= 0 && !dead)
             {
                 Fill(erasing, 0xFF);
                 erasing = -1;
@@ -210,6 +237,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void Erase(uint address)
         {
+            if(dead)
+            {
+                return;
+            }
             if(config != 2)
             {
                 WritesRefused++;
@@ -246,12 +277,19 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         // The power goes and comes back: flash keeps what it holds at this
         // instant, everything else starts as from power-on.
+        // The reset is carried out a little later by the emulator: until
+        // then the processor is halted and nothing more reaches the flash.
         public void PowerCut()
         {
             PowerCuts++;
+            dead = true;
             if(wdt != null)
             {
                 wdt.PowerOn();
+            }
+            foreach(var cpu in machine.GetSystemBus(this).GetCPUs())
+            {
+                cpu.IsHalted = true;
             }
             machine.RequestReset();
         }
@@ -273,7 +311,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             Attach();
             switch(offset)
             {
-            case 0x504: config = value & 3; break;
+            case 0x504:
+                if(remark)
+                {
+                    MarkPages();
+                }
+                config = value & 3;
+                break;
             case 0x508: Erase(value); break;
             case 0x540: icache = value; break;
             default: break;
@@ -314,7 +358,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly ulong allowedLo, allowedHi, eraseUs, writeUs;
         private readonly byte[] writes;
         private uint config, icache;
-        private bool ready = true, hooked, internalWrite;
+        private bool ready = true, hooked, internalWrite, remark, dead;
         private long erasing = -1;
     }
 

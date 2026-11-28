@@ -1,0 +1,224 @@
+# A heavy interactive session, typed by tests/nrf52/uart_session.py: long
+# pipelines, loops, functions, lists and dictionaries, comprehensions,
+# globbing, $( ), aliases, history recall, a sourced script, background
+# jobs, namespaces, a service, 9P, and the commands of docs/tour.md.  It
+# is what the sizes in docs/shell-memory.md were measured with
+# (tests/shell/measure.sh), on the QEMU boards and on the Feather image in
+# Renode.  Device names a board does not have just give an error message.
+prompt hamsh$ 
+sh echo heavy session begins
+# --- the tour, parts 1 to 4
+sh cat /proc/version
+sh ls /
+sh ls /bin | wc
+sh echo hello from the feather > /tmp/note
+sh echo a second line >> /tmp/note
+sh cat /tmp/note
+sh wc < /tmp/note
+sh cat /tmp/note | tr a-z A-Z
+sh ls /bin | grep e | head -3 | wc
+sh ls /proc
+sh ps
+sh cat /proc/meminfo
+shn ptest peek 20000000
+sh echo $status
+sh cat /proc/self/ns
+sh mkdir /tmp/mybin
+sh cat /bin/hello > /tmp/mybin/seq
+sh seq 3
+sh ns { bind -b /tmp/mybin /bin ; seq 3 }
+sh bind -b /tmp/mybin /bin
+sh cat /proc/self/ns
+sh ls /bin | wc
+sh unmount /tmp/mybin /bin
+sh bind -ac /tmp/mybin /bin
+sh echo x > /bin/scratch
+sh ls /tmp/mybin
+sh unmount /tmp/mybin /bin
+sh rm /tmp/mybin/scratch
+sh rm /tmp/mybin/seq
+sh rm /tmp/mybin
+sh ls '#c'
+sh ns clean { bind '#c/gpio' /pins ; bind '#r' /bin ; ls / ; ls /pins | head -3 }
+sh ls /dev/gpio
+sh cat /dev/gpio/blue
+sh echo 1 > /dev/gpio/blue
+sh echo 0 > /dev/gpio/blue
+sh cat /dev/gpio/button
+# --- long pipelines
+sh ls /bin | cat | cat | cat | wc
+sh ls /bin | grep -v zz | sort | uniq | head -20 | tail -5
+sh seq 1 200 | grep 1 | sort -r | head -30 | tr 0-9 a-j | wc
+sh echo one two three four five six seven eight nine ten | tr ' ' '\n' | sort | head -4
+sh cat /proc/meminfo | grep -i free | wc
+# --- variables, arithmetic, strings
+sh n = 6 * 7
+sh echo n is $n
+sh name = "feather"
+sh greeting = "hello " + name
+sh echo $greeting
+sh x = 7.5 / 2.5 + 0.25
+sh echo f1 $x
+sh big = 123456789 * 1000
+sh echo $big
+sh s = "The quick brown fox jumps over the lazy dog"
+sh echo $s | wc
+sh words = split(s, " ")
+sh echo $words
+sh nw = len(words)
+sh echo $nw words
+sh up = upper(s)
+sh echo $up
+# --- lists, dictionaries, comprehensions
+sh nums = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+sh squares = [i * i for i in nums]
+sh echo $squares
+sh evens = [i for i in nums if i % 2 == 0]
+sh echo $evens
+sh total = 0
+sh for i in nums { total = total + i }
+sh echo total $total
+sh d = {"red": 1, "green": 2, "blue": 3, "amber": 4}
+sh echo $d
+sh for k in d { echo key $k }
+sh r = range(40)
+sh t = 0
+sh for i in range(100) { t = t + i * 2 }
+sh echo t is $t
+sh for i in range(30) { j = i * i ; if j % 7 == 0 { echo seven $i $j } }
+sh k = 0
+sh while k < 25 { k = k + 1 }
+sh echo k $k
+sh srt = sorted([5, 3, 9, 1, 7, 2, 8])
+sh echo $srt
+sh names = ["delta", "alpha", "charlie", "bravo", "echo", "foxtrot", "golf", "hotel"]
+sh for w in sorted(names) { echo name $w }
+sh lens = [len(w) for w in names]
+sh echo $lens
+# --- functions
+sh def greet(who) { echo hello $who from a function }
+sh greet("world")
+sh def add3(a, b, c) { return a + b + c }
+sh r = add3(1, 2, 3)
+sh echo $r
+sh def fact(n) { if n <= 1 { return 1 } ; return n * fact(n - 1) }
+sh r = fact(10)
+sh echo $r
+sh def fib(n) { if n < 2 { return n } ; return fib(n - 1) + fib(n - 2) }
+sh r = fib(7)
+sh echo $r
+sh def count_to(n) { i = 0 ; while i < n { i = i + 1 } ; return i }
+sh r = count_to(30)
+sh echo $r
+sh def show(l) { for e in l { echo item $e } }
+sh show(names)
+sh def lines_of(f) { cat $f | wc }
+sh lines_of("/tmp/note")
+# --- loops over commands
+sh for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] { echo loop $i | wc }
+sh for f in ["/tmp/a1", "/tmp/a2", "/tmp/a3"] { echo data > $f }
+sh for i in range(8) { echo line $i >> /tmp/acc }
+sh cat /tmp/acc | wc
+sh if n == 42 { echo n is forty-two } else { echo n is not }
+# --- globbing and capture
+sh ls /tmp/a*
+sh echo /bin/h*
+sh echo /bin/*e*
+sh ls /bin/s* | wc
+sh rm /tmp/a1 /tmp/a2 /tmp/a3 /tmp/acc
+sh c = $(ls /bin | wc)
+sh echo captured $c
+sh v = $(cat /proc/version)
+sh echo $v
+sh echo today $(date)
+# --- aliases, environment, cd
+sh alias ll='ls -l'
+sh ll /tmp
+sh alias count='wc -l'
+sh ls /bin | count
+sh export GREETING=hi
+sh echo $GREETING
+sh cd /tmp
+sh pwd
+sh cd /
+# --- history: recall and edit (up, up, down; Ctrl-R; cursor keys)
+keys echo history one\r
+keys echo history two\r
+keys \x1b[A\x1b[A\x1b[B\r
+keys \x1b[A\x1b[A\r
+keys echo edited lien\x1b[D\x1b[D\x1b[D\x7f\x7fin\r
+sh echo after history
+# --- a script, sourced
+sh echo 'echo script started' > /tmp/s.hsh
+sh echo 'n = 6 * 7' >> /tmp/s.hsh
+sh echo 'for w in ["alpha", "beta", "gamma"] { echo script word $w }' >> /tmp/s.hsh
+sh echo 'def twice(x) { return x * 2 }' >> /tmp/s.hsh
+sh echo 'if n == 42 { echo script n is $n }' >> /tmp/s.hsh
+sh echo 'tw = twice(21)' >> /tmp/s.hsh
+sh echo 'echo twice gives $tw' >> /tmp/s.hsh
+sh echo 'ls /bin | wc > /tmp/count' >> /tmp/s.hsh
+sh echo 'cat /tmp/count' >> /tmp/s.hsh
+sh source /tmp/s.hsh
+sh source /tmp/s.hsh
+sh rm /tmp/s.hsh /tmp/count
+# --- jobs and notes (tour part 6)
+sh ptest loop &
+sh jobs
+sh ps
+killbg
+sleep 0.5
+sh echo job-check
+sh sleep 1 &
+sh sleep 1 &
+sh jobs
+sleep 1.5
+sh echo jobs done
+# --- a service (tour part 7)
+sh mkdir /etc/services.d
+sh echo "name: nap" > /etc/services.d/nap.svc
+sh echo "ns: init" >> /etc/services.d/nap.svc
+sh echo "exec: /bin/sleep 100" >> /etc/services.d/nap.svc
+sh echo "restart: on-failure" >> /etc/services.d/nap.svc
+sh svc start nap
+sh svc status
+sh cat /proc/svc/nap
+sh echo "stop nap" > /proc/svc/ctl
+sh svc status
+sh rm /etc/services.d/nap.svc
+# --- 9P on the device (tour part 8)
+sh mkdir /tmp/ex
+sh echo one > /tmp/ex/a
+sh exportfs -s ex /tmp/ex &
+sh ls /srv
+sh mount /srv/ex /n/ex
+sh ls /n/ex
+sh cat /n/ex/a
+sh echo written through 9P > /n/ex/new
+sh cat /tmp/ex/new
+sh cp /n/ex/a /tmp/copy-of-a
+sh cat /n/ex/a | tr a-z A-Z | wc
+sh unmount /n/ex
+sh rm /srv/ex
+sh rm /tmp/ex/new
+sh rm /tmp/ex/a
+sh rm /tmp/ex
+sh rm /tmp/copy-of-a /tmp/note
+# --- more of the language, after everything above is still defined
+sh m = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+sh for row in m { echo row $row }
+sh flat = [e for row in m for e in row]
+sh echo $flat
+sh inv = {}
+sh for w in names { inv[w] = len(w) }
+sh echo $inv
+sh r = fib(8) + fact(12) + add3(10, 20, 30)
+sh echo $r
+sh for i in range(60) { t = t + 1 }
+sh echo t now $t
+sh try { cat /no/such/file } except { echo caught }
+sh echo "a string with spaces and $n and ${name}" 'and single quotes'
+sh arenas
+sh free
+sh cat /proc/stacks
+shn halt 0
+end exit status

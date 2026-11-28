@@ -33,7 +33,9 @@ SECTIONS
     . = 0;
     .text : ALIGN(8) { *(.text.hmicro_crt_start) *(.text .text.*) }
     .rodata : ALIGN(8) { *(.rodata .rodata.*) }
+    .note.hmicro : ALIGN(4) { KEEP(*(.note.hmicro)) }      /* user/rt/grow.S; absent from most programs */
     . = 0x40000000;
+    __data_start = .;
     .data : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) *(.data .data.*) }
     .bss (NOLOAD) : ALIGN(8)
     {

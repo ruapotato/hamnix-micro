@@ -36,6 +36,7 @@ from mm.slab import kmalloc_aligned, kfree, umalloc_aligned, ufree, pfree
 from kernel.mpu import mpu_switch, mpu_ctx_set, MpuCtx
 from board.board import board_tick_start, board_tick_stop_for, board_tick_resume
 from board.config import THREAD_MAX, KSTACK_DEFAULT, REAPER_STACK
+from kernel.ustat import ustat_proc
 
 # THREAD_MAX (threads and processes at once), KSTACK_DEFAULT (a process's
 # kernel stack) and REAPER_STACK are the board's: boards/<board>/config.ad.
@@ -1184,6 +1185,7 @@ def _proc_release(t: uint64):
         if used > proc_ustack_max:
             proc_ustack_max = used
             _copy_name(&proc_ustack_max_name[0], &thr(t)[0].name[0], 16)
+        ustat_proc(&thr(t)[0].name[0], used, cast[uint64](thr(t)[0].stack_top - thr(t)[0].mem_lo), cast[uint64](thr(t)[0].mem_hi - thr(t)[0].mem_lo))
         pfree(thr(t)[0].mem_base)
         thr(t)[0].mem_base = 0
     irq: uint32 = cpu_irq_save()

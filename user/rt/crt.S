@@ -56,6 +56,21 @@ hmicro_syscall:
         .endm
 
         heap_bound hmicro_heap_lo, __heap_start
+/* hmicro_data_lo() -> uint64: where the program's .data begins
+ * (lib/shmemstat_on.ad).  In an RWPI program that is the static base. */
+#ifdef HMICRO_RWPI
+        .section .text.hmicro_data_lo, "ax", %progbits
+        .global hmicro_data_lo
+        .thumb_func
+        .type   hmicro_data_lo, %function
+hmicro_data_lo:
+        mov     r0, r9
+        movs    r1, #0
+        bx      lr
+        .size   hmicro_data_lo, . - hmicro_data_lo
+#else
+        heap_bound hmicro_data_lo, __data_start
+#endif
         heap_bound hmicro_heap_hi, __heap_end
 
 /* ---- test helpers (linked only into a program that calls them) ---------- */

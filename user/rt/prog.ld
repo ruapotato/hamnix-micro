@@ -22,6 +22,7 @@ SECTIONS
     . = 0;
     .text : { *(.text.hmicro_crt_start) *(.text .text.*) }
     .rodata : { *(.rodata .rodata.*) }
+    .note.hmicro : ALIGN(4) { KEEP(*(.note.hmicro)) }      /* user/rt/grow.S; absent from most programs */
     .dynsym : { *(.dynsym) }
     .dynstr : { *(.dynstr) }
     .hash : { *(.hash) }
@@ -29,6 +30,8 @@ SECTIONS
     .rel.dyn : ALIGN(4) { *(.rel.dyn) *(.rel.*) }
     .dynamic : ALIGN(4) { *(.dynamic) }
     .got : ALIGN(4) { *(.got) *(.got.*) }
+    . = ALIGN(8);
+    __data_start = .;
     .data : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) *(.data .data.*) }
     .bss (NOLOAD) : ALIGN(8)
     {

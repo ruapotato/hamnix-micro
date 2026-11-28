@@ -37,6 +37,9 @@
 # Sizes of the shell's arenas, tables and buffers: boards/<board>/shell.ad.
 from board.shell import (LINE_MAX, TOK_MAX, NODE_MAX, STR_ARENA_MAX, VAL_MAX, SCOPE_MAX, ARGV_MAX, LISTELEM_MAX, COMP_MAX, ENV_MAX, FN_MAX, ALIAS_MAX, NEWSHELL_BUF_MAX, JOBS_MAX, SVC_MAX, SVC_SPAWN_ARGV_BYTES, SVC_DEF_BUF_MAX, GLOB_LIST_MAX, GC_STR_STAGE_MAX, ED_LINE_MAX, HIST_FILE_MAX, KID_MAX, SRC_BUF_MAX, CAPTURE_MAX, SVC_DEFS_LIST_MAX, CMP_BUF_MAX, RC_BUF_MAX, RECYCLE_HEADROOM, RECYCLE_STR_HEADROOM, RECYCLE_KID_HEADROOM, HIST_WID, HIST_BYTES)
 
+# Memory measurement (empty functions unless built with SHMEM_STAT=1).
+from lib.shmemstat import ms_line, ms_begin, ms_n, ms_cmd
+
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -627,6 +630,7 @@ def _emit_tok(kind: int32, sref: uint64, ival: int64):
     if _lex_saw_sep == 0:
         tok_glued[tok_count] = 1        # abuts previous token (no space)
     tok_count = tok_count + 1
+    ms_n(0, tok_count)
     _lex_saw_sep = 0
 
 
@@ -3715,6 +3719,7 @@ def _comp_push(c: int32):
         return
     comp_out[comp_out_n] = c
     comp_out_n = comp_out_n + 1
+    ms_n(1, comp_out_n)
 
 
 def val_reset():
@@ -8389,6 +8394,7 @@ def _argv_push_cstr(s: Ptr[uint8]) -> int32:
     ref: uint64 = str_intern_cstr(s)
     argv_ptr[argv_n] = cast[uint64](str_ptr(ref))
     argv_n = argv_n + 1
+    ms_n(2, argv_n)
     return 1
 
 
@@ -8779,6 +8785,7 @@ def spawn_resolved(cmd: Ptr[uint8], argv: Ptr[uint64]) -> int32:
     # diagnostic and no bogus task is ever spawned.
     if cmd[0] == 0:
         return -1
+    ms_cmd(cmd)
     hmicro_rfork_refused()              # Hamnix Micro: forget an earlier refusal
     envp: Ptr[uint64] = _build_envp()
     has_slash: int32 = 0
@@ -15583,6 +15590,7 @@ def gc_collect():
     raised_val = _gc_fvl(raised_val)
     # --- 10. compact the string arena (measure, then stage + blit back)
     _gc_str_pass(0)
+    ms_n(3, gc_str_cur)
     if gc_str_cur <= GC_STR_STAGE_MAX:
         _gc_str_pass(1)
         total: uint64 = gc_str_cur
@@ -15761,8 +15769,14 @@ def run_source(buf: Ptr[uint8], n: uint64) -> int32:
     _rs_depth = _rs_depth + 1
     if _rs_depth == 1:
         _maybe_recycle_arenas()
+        ms_begin(nd_count, nd_kid_cursor, val_count, val_elem_cursor, str_cursor, gc_runs)
     r: int32 = _run_source_inner(buf, n)
     _rs_depth = _rs_depth - 1
+    if _rs_depth == 0:
+        ms_line(nd_count, nd_kid_cursor, val_count, val_elem_cursor, str_cursor, sc_count)
+        ms_n(4, fn_count)
+        ms_n(5, alias_n)
+        ms_n(6, n)
     return r
 
 

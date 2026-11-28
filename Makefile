@@ -64,6 +64,8 @@ endif
 #                 r9-relative (RWPI), so the kernel can run a program's code
 #                 in place from flash and copy only its data (docs/porting.md).
 #   PROGS_SKIP    programs not built for this board.
+#   GROW_<prog>   bytes the program's block may grow to while it runs (it moves
+#                 its end with hmicro_brk; user/rt/grow.S).  Only the shell.
 LINK_LD       := boards/$(BOARD_DIR)/link.ld
 IMAGES        := hmicro
 PROG_AFLAGS   :=
@@ -76,6 +78,13 @@ BOARD_COBJS   :=
 BOARD_SHT4X   := 0
 BOARD_SWAPS   :=
 include boards/$(BOARD_DIR)/board.mk
+# SHMEM_STAT=1: the shell built with its memory measurement (lib/shmemstat_on.ad
+# in the place of the empty lib/shmemstat.ad) and a kernel that prints what
+# each ended process used (kernel/ustat_on.ad); docs/shell-memory.md.
+SHMEM_STAT ?= 0
+ifeq ($(SHMEM_STAT),1)
+BOARD_SWAPS += lib/shmemstat.ad=lib/shmemstat_on.ad kernel/ustat.ad=kernel/ustat_on.ad
+endif
 ifeq ($(BOARD_SHT4X),1)
 COBJS_hmicro = $(COBJS_SHT4X)
 endif
@@ -120,6 +129,7 @@ PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlest
 HEAP_ptest   := 8192
 PROGS_HAMNIX := echo cat ls cp rm mkdir wc head grep hamsh mv touch tail sort uniq tr date df free ps kill od tee cut seq vi p9srv_demo
 STACK_hamsh  ?= 65536
+GROW_hamsh   ?= 2097152
 PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_HAMNIX))
 PROG_BINS    := $(PROGS:%=$(B)/user/%)
 SRC_USER     := $(wildcard user/progs/*.ad user/hamnix/*.ad user/rt/*.ad lib/*.ad lib/*/*.ad kernel/rt.ad)
@@ -167,7 +177,9 @@ $(B):
 # build takes from another file (a board's choice between two drivers).  The
 # choice is part of a stamp's name, so changing it rebuilds the tree.
 SRCROOT := $(B)/root/.stamp
-SWAPSTAMP := $(B)/.swaps-$(subst /,_,$(subst =,-is-,$(firstword $(BOARD_SWAPS) none)))
+empty :=
+space := $(empty) $(empty)
+SWAPSTAMP := $(B)/.swaps-$(subst /,_,$(subst =,-is-,$(subst $(space),+,$(strip $(BOARD_SWAPS) none))))
 $(SWAPSTAMP): | $(B)
 	rm -f $(B)/.swaps-*
 	touch $@
@@ -247,8 +259,11 @@ $(B)/crt/k_aeabi_dcmp.o: $(CRT_DIR)/arm/aeabi_dcmp.S | $(B)/crt
 $(B)/crt/u_aeabi_dcmp.o: $(CRT_DIR)/arm/aeabi_dcmp.S | $(B)/crt
 	$(CLANG) $(CRT_CFLAGS) -c $< -o $@
 
-$(B)/user/%.elf: $(B)/user/%.o $(URT) user/rt/prog.ld user/rt/prog_rwpi.ld
-	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $<
+$(B)/user/grow.o: user/rt/grow.S | $(B)/user
+	$(CLANG) $(UAFLAGS) -c $< -o $@
+
+$(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o user/rt/prog.ld user/rt/prog_rwpi.ld
+	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $< $(if $(GROW_$*),$(B)/user/grow.o --defsym=__hmicro_grow=$(GROW_$*))
 
 $(B)/user/%: $(B)/user/%.elf
 	$(STRIP) --strip-all -o $@ $<

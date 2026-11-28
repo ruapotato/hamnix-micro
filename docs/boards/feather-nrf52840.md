@@ -40,8 +40,8 @@ and is even less tested than the Express: it has never run on a Sense.
 | LEDs, button | red P1.15 (`/dev/gpio/red`; the heartbeat until something writes to it), blue P1.10 (`/dev/gpio/blue`), user switch P1.02 (`/dev/gpio/button`) |
 | Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
 | Programs | `/bin` runs in place from flash (RWPI); 39 programs |
-| Image | stage-0 at 0x26000 (8 KB), the system at 0x28000..0xA76E0; must end below **0xAD000** ("Layout and the size limit") |
-| RAM | kernel heap 57 KB, program arena 160 KB |
+| Image | stage-0 at 0x26000 (8 KB), the system at 0x28000..0xA28C0; must end below **0xAD000** ("Layout and the size limit") |
+| RAM | kernel heap 67 KB, program arena 160 KB; the shell at its prompt is a 24 KB block of it |
 | Checks without the board | `make test-nrf52 ADDER=../adder` (section 6) |
 | Storage | none: no card socket; the 2 MB QSPI flash is not used |
 
@@ -250,11 +250,11 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`):
 |--|--|--|
 | MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
 | stage-0 of the firmware self-update: reset stub and flasher, 4,900 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
-| vector table, image table, kernel code and constants (flash storage included) | 0x28000..0x55258 | 184,920 |
-| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x55258..0x60000 | 44,456 |
-| `/bin`: 39 programs, run in place | 0x60000..0xA6AB8 | 289,464 |
-| `.data` initial values | 0xA6AB8..0xA76E0 | 3,112 |
-| **spare below 0xAD000** | 0xA76E0..0xAD000 | **22,816** |
+| vector table, image table, kernel code and constants (flash storage included) | 0x28000..0x51DC8 | 171,464 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x51DC8..0x60000 | 57,912 |
+| `/bin`: 39 programs, run in place | 0x60000..0xA2870 | 272,496 |
+| `.data` initial values | 0xA2870..0xA28C0 | 80 |
+| **spare below 0xAD000** | 0xA28C0..0xAD000 | **42,816** |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
 
 RAM, at this commit:
@@ -293,6 +293,23 @@ levels deep. The small programs are 2.5 KB blocks instead of 5. What
 still limits: sixteen threads and processes in all; one command line of
 511 characters; 8 environment variables; 16 functions; and a block
 behind the shell (a background job) stops it from growing past it.
+
+**Since the second pass** (measured in Renode, not yet on the board;
+[`../shell-memory.md`](../shell-memory.md), section 7): the shell is a
+block of 24 KB at its prompt (8 KB of stack, 10 KB of static data, 6 KB
+of heap), also when the prompt comes back after a heavy line; beside it
+the arena has 32 KB below and 104 KB above, and `MemFree` at the first
+prompt is 176 kB (144 after the first pass, 77 in version 0.8). The
+kernel's static data is 30,568 bytes (`.data` 80, the tmpfs table 4,864,
+`.bss` 25,624: 0x20000000..0x20006768), the handler and fault stacks end
+at 0x20007768, and the kernel heap is 0x20007770..0x20017F00, 67,472
+bytes, 8,000 in use at boot. A thread's files, directory and error string
+are 512 bytes of that heap for each thread that exists. `sort`, `vi`,
+`ls`, `cp -r` and `exportfs` take the memory their input needs: `sort`
+3.5 KB and its input (it was 20 KB, for at most 48 lines), `vi` 7 KB and
+80 bytes a line (24 KB), `ls` 3.5 KB (7), `cp` 6 KB (10), `exportfs` 8 KB
+(10), `grep` 12 KB (16). The RAM table above gives the addresses of
+version 0.8 with flash storage.
 
 The rows above about `hamsh` (112 KB) and the list that follows describe
 version 0.8:
@@ -422,7 +439,7 @@ Feather from USB. On the Pi:
    the file manager at that moment is normal.
 
 What the UF2 file touches: only 0x26000 up to the end of the image
-(0xA76E0 at this commit; it must stay below 0xAD000, see "Layout and the
+(0xA28C0 at this commit; it must stay below 0xAD000, see "Layout and the
 size limit"). The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
 40 KB application-data area at 0xEA000, the bootloader at 0xF4000 and its
 settings stay as they were (`tests/nrf52/check_image.py` checks every

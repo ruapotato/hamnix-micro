@@ -8,34 +8,48 @@ much it takes, where the numbers come from, what was cut after version
 what happens when there is none. The last part is the same for the other
 programs in `/bin`.
 
+There were two passes. The first (sections 3 to 6) made the arenas a heap
+and cut the block at an idle prompt from 112 KB to 48. The second
+(section 7) took the shell's scratch buffers out of its static data, made
+the named constants of the sources constants, gave `sort`, `vi`, `ls`,
+`cp -r` and `exportfs` heaps that grow with their input, and took 13 KB
+out of the kernel's static data: the block is 24 KB. Nothing was removed
+to get there: the same 39 programs, the same built-in commands, the same
+`help`.
+
 **Everything here was measured in emulators** (QEMU's Cortex-M7 machine,
 and the unchanged Feather image in Renode). None of it has been on the
 real Feather yet.
 
 ## 1. Before and after, on the Feather nRF52840
 
-| | Version 0.8 | Now |
-|--|--:|--:|
-| the shell's code (in flash, costs no RAM) | 167,560 | 176,524 |
-| its static data (`.data` + `.bss`) | 104,608 | 32,912 |
-| its heap at an idle prompt | none | 7,512 |
-| its stack | 8,192 | 8,192 |
-| **its block of RAM at an idle prompt** | **114,688 (112 KB)** | **49,152 (48 KB)** |
-| `MemFree` at the first prompt (`cat /proc/meminfo`) | 77 kB | 144 kB |
-| program arena free / largest free piece | 43 / 27 kB | 109 / 80 kB |
-| one line may use (values) | 256 cells, then an error | what is free: 510 cells in the heavy session |
-| a script (`source FILE`, `hamsh FILE`) | 1 KB at most | as long as memory allows |
-| a function calling itself | 1,400 bytes of stack a level: the fifth ran off the 8 KB (the shell ends with a fault) | 360 bytes a level: 12 levels, then an error |
-| a second shell beside the first | did not fit | fits |
-| `cp` with `exportfs` running and `/srv/pc` mounted | ENOMEM (also on the real board) | runs |
+| | Version 0.8 | First pass | Now |
+|--|--:|--:|--:|
+| the shell's code (in flash, costs no RAM) | 167,560 | 176,524 | 160,722 |
+| its static data (`.data` + `.bss`) | 104,608 | 32,912 | 10,128 |
+| its heap at an idle prompt | none | 7,512 | 6,000 |
+| its stack | 8,192 | 8,192 | 8,192 |
+| **its block of RAM at an idle prompt** | **114,688 (112 KB)** | **49,152 (48 KB)** | **24,576 (24 KB)** |
+| `MemFree` at the first prompt (`cat /proc/meminfo`) | 77 kB | 144 kB | 176 kB |
+| program arena free / largest free piece | 43 / 27 kB | 109 / 80 kB | 133 / 104 kB |
+| the kernel's static data (`.data` + `.bss`; with flash storage and self-update, which came between the passes) | | 43,936 | 30,568 |
+| the kernel heap (bytes) | | 57,488 | 67,456 |
+| one line may use (values) | 256 cells, then an error | what is free: 510 cells in the heavy session | the same |
+| a script (`source FILE`, `hamsh FILE`) | 1 KB at most | as long as memory allows | the same |
+| a function calling itself | 1,400 bytes of stack a level: the fifth ran off the 8 KB (the shell ends with a fault) | 360 bytes a level: 12 levels, then an error | the same |
+| a second shell beside the first | did not fit | fits | fits |
+| `cp` with `exportfs` running and `/srv/pc` mounted | ENOMEM (also on the real board) | runs | runs |
+| the block when the prompt comes back after a heavy line | | still grown until the next line is entered | 24 KB again |
+| the Feather image: bytes left below the bootloader's limit | 36,512 | 22,816 (with flash storage and self-update) | 42,816 |
 
-The block is 48 KB and not 48.6 because the kernel gives memory in eighths
-of an MPU region (8 KB steps here): stack, data and the initial heap were
-chosen to fit six of them. While a command runs the block grows by more
-steps and shrinks again afterwards. In the heavy session of section 2 the
-heap peaks at 30 KB (a block of 80 KB for that moment: above 64 KB the
-steps are 16 KB) and is 15 KB at the end, with eight functions and 33
-variables defined (a block of 56 KB).
+The kernel gives a block memory in eighths of an MPU region: steps of
+4 KB up to 32 KB, of 8 KB up to 64, of 16 KB above. Stack, data and the
+initial heap were chosen to fit six steps of 4 KB (24,320 of the 24,576
+bytes). While a command runs the block grows by more steps, and it shrinks
+again when the command line is done. In the heavy session of section 2 the
+heap peaks at 31 KB (a block of 56 KB for that moment; 80 KB after the
+first pass) and is 16 KB at the end, with eight functions and 33
+variables defined (a block of 40 KB; it was 56).
 
 ## 2. How it is measured
 
@@ -113,8 +127,10 @@ way, a recursive `fib(14)` took 2,091 cells in one line.
 The start sizes are a little above what an ordinary command line needs
 (the test sessions' "most one line added": 42 nodes, 69 values, 287 bytes
 of strings), so that typing commands does not grow anything; they also
-make the block exactly 48 KB. The limits only stop a runaway script; what
-the system has free decides first.
+made the block exactly 48 KB after the first pass. The limits only stop a
+runaway script; what the system has free decides first. (The second pass
+starts them a little lower, for a block of 24 KB: 48 nodes and child
+links, 56 values, 24 variables, 24 tokens.)
 
 ### The static buffers
 
@@ -250,8 +266,10 @@ base                      ^ end of .bss                                         
   (`mm/parena.ad`): other programs are placed outside it while there is
   an outside (on the Feather the 32 KB below the shell), and from its far
   end when there is not.
-* **Giving back**: at the top of a command line, when an arena has grown
-  or is three quarters full, the collector runs; then every arena is cut
+* **Giving back**: when a command line is done (and again at the top of
+  the next, for what happened at the prompt in between), if an arena has
+  grown, is three quarters full, or a line buffer was taken (section 7),
+  the collector runs; then every arena is cut
   back to half again what is live (not below its start size) and the
   block's end moves down (`shm_trim`). The collector's tables are
   borrowed above the heap for the length of the collection.
@@ -292,57 +310,62 @@ run-time every program links (`user/rt/`) has 16 bytes of data.
 
 A program's block is its stack plus its static data, rounded up to
 eighths of an MPU region. On the Feather (bytes; "used" is the deepest
-the stack went in the Renode sessions, arguments included):
+the stack went in the Renode sessions, arguments included; `sort`, `vi`,
+`ls`, `cp -r` and `exportfs` have a heap since the second pass, section 7,
+and their block is what they start with):
 
-| Program | 0.8: stack / data / block | Stack used | Now: stack / data / block |
-|--|--:|--:|--:|
-| `cat` | 4,096 / 144 / 5,120 | 504 | 2,048 / 144 / 2,560 |
-| `cp` | 4,096 / 12,848 / 20,480 | 416 | 4,096 / 5,680 / 10,240 |
-| `cut` | 4,096 / 10,384 / 16,384 | 856 | 2,048 / 3,216 / 6,144 |
-| `date` | 4,096 / 16 / 5,120 | 432 | 2,048 / 16 / 2,560 |
-| `df` | 4,096 / 16 / 5,120 | 1,296 | 3,072 / 16 / 3,584 |
-| `echo` | 4,096 / 16 / 5,120 | not run | 2,048 / 16 / 2,560 |
-| `exportfs` | 4,096 / 6,256 / 12,288 | 536 | 3,072 / 6,256 / 10,240 |
-| `free` | 4,096 / 16 / 5,120 | 904 | 2,048 / 16 / 2,560 |
-| `grep` | 8,192 / 6,736 / 16,384 | 7,196 | 8,192 / 6,736 / 16,384 |
-| `halt` | 4,096 / 16 / 5,120 | not run | 2,048 / 16 / 2,560 |
-| `hamsh` | 8,192 / 104,608 / 114,688 | 5,676 | 8,192 / 32,912 / 49,152 |
-| `head` | 4,096 / 16 / 5,120 | 520 | 2,048 / 16 / 2,560 |
-| `hello` | 4,096 / 16 / 5,120 | 912 | 2,048 / 16 / 2,560 |
-| `help` | 4,096 / 16 / 5,120 | 240 | 2,048 / 16 / 2,560 |
-| `idlestat` | 4,096 / 1,040 / 6,144 | 400 | 2,048 / 1,040 / 3,584 |
-| `keypress` | 4,096 / 272 / 5,120 | not run | 4,096 / 272 / 5,120 |
-| `kill` | 4,096 / 4,752 / 10,240 | not run | 4,096 / 1,696 / 6,144 |
-| `ls` | 4,096 / 4,704 / 10,240 | 648 | 2,048 / 4,704 / 7,168 |
-| `mkdir` | 4,096 / 16 / 5,120 | 312 | 2,048 / 16 / 2,560 |
-| `mv` | 4,096 / 4,112 / 10,240 | 320 | 2,048 / 1,040 / 3,584 |
-| `notetest` | 4,096 / 1,184 / 6,144 | 4,016 | 4,096 / 1,184 / 6,144 |
-| `od` | 4,096 / 16 / 5,120 | 528 | 2,048 / 16 / 2,560 |
-| `ps` | 4,096 / 16 / 5,120 | 416 | 2,048 / 16 / 2,560 |
-| `ptest` | 4,096 / 18,640 / 24,576 | 380 | 4,096 / 18,640 / 24,576 |
-| `rm` | 4,096 / 16 / 5,120 | 344 | 2,048 / 16 / 2,560 |
-| `seq` | 4,096 / 16 / 5,120 | 352 | 2,048 / 16 / 2,560 |
-| `setdate` | 4,096 / 16 / 5,120 | 264 | 2,048 / 16 / 2,560 |
-| `sleep` | 4,096 / 16 / 5,120 | 312 | 2,048 / 16 / 2,560 |
-| `sort` | 4,096 / 16,864 / 24,576 | 608 | 2,048 / 16,864 / 20,480 |
-| `suspend` | 4,096 / 1,040 / 6,144 | 336 | 2,048 / 1,040 / 3,584 |
-| `tail` | 4,096 / 12,320 / 20,480 | 280 | 2,048 / 3,104 / 6,144 |
-| `tee` | 4,096 / 16 / 5,120 | 520 | 2,048 / 16 / 2,560 |
-| `touch` | 4,096 / 16 / 5,120 | 264 | 2,048 / 16 / 2,560 |
-| `tr` | 4,096 / 3,408 / 8,192 | 2,400 | 4,096 / 3,408 / 8,192 |
-| `uniq` | 4,096 / 2,112 / 7,168 | 584 | 2,048 / 2,112 / 5,120 |
-| `vi` | 4,096 / 18,160 / 24,576 | 1,352 | 4,096 / 18,160 / 24,576 |
-| `wc` | 4,096 / 16 / 5,120 | 1,440 | 3,072 / 16 / 3,584 |
+| Program | 0.8: stack / data / block | First pass | Stack used now | Now: stack / data / block |
+|--|--:|--:|--:|--:|
+| `cat` | 4,096 / 144 / 5,120 | 2,048 / 144 / 2,560 | 504 | 2,048 / 144 / 2,560 |
+| `cp` | 4,096 / 12,848 / 20,480 | 4,096 / 5,680 / 10,240 | 416 | 4,096 / 1,568 / 6,144; `-r` 512 more for each level |
+| `cut` | 4,096 / 10,384 / 16,384 | 2,048 / 3,216 / 6,144 | 864 | 2,048 / 3,193 / 6,144 |
+| `date` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 432 | 2,048 / 16 / 2,560 |
+| `df` | 4,096 / 16 / 5,120 | 3,072 / 16 / 3,584 | 1,296 | 3,072 / 16 / 3,584 |
+| `echo` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | not run | 2,048 / 16 / 2,560 |
+| `exportfs` | 4,096 / 6,256 / 12,288 | 3,072 / 6,256 / 10,240 | 544 | 3,072 / 4,208 / 8,192; 10,240 with 16 fids |
+| `free` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 896 | 2,048 / 16 / 2,560 |
+| `grep` | 8,192 / 6,736 / 16,384 | 8,192 / 6,736 / 16,384 | 2,076 | 4,096 / 6,668 / 12,288 |
+| `halt` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | not run | 2,048 / 16 / 2,560 |
+| `hamsh` | 8,192 / 104,608 / 114,688 | 8,192 / 32,912 / 49,152 | 5,724 | 8,192 / 10,128 / 24,576 |
+| `head` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 536 | 2,048 / 16 / 2,560 |
+| `hello` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 912 | 2,048 / 16 / 2,560 |
+| `help` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 240 | 2,048 / 16 / 2,560 |
+| `idlestat` | 4,096 / 1,040 / 6,144 | 2,048 / 1,040 / 3,584 | 392 | 2,048 / 1,040 / 3,584 |
+| `keypress` | 4,096 / 272 / 5,120 | 4,096 / 272 / 5,120 | not run | 4,096 / 272 / 5,120 |
+| `kill` | 4,096 / 4,752 / 10,240 | 4,096 / 1,696 / 6,144 | not run | 4,096 / 1,680 / 6,144 |
+| `ls` | 4,096 / 4,704 / 10,240 | 2,048 / 4,704 / 7,168 | 688 | 2,048 / 544 / 3,584; 5,120 for `/bin` |
+| `mkdir` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 312 | 2,048 / 16 / 2,560 |
+| `mv` | 4,096 / 4,112 / 10,240 | 2,048 / 1,040 / 3,584 | 312 | 2,048 / 1,040 / 3,584 |
+| `notetest` | 4,096 / 1,184 / 6,144 | 4,096 / 1,184 / 6,144 | 4,016 | 4,096 / 1,184 / 6,144 |
+| `od` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 536 | 2,048 / 16 / 2,560 |
+| `ps` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 416 | 2,048 / 16 / 2,560 |
+| `ptest` | 4,096 / 18,640 / 24,576 | 4,096 / 18,640 / 24,576 | 380 | 4,096 / 18,640 / 24,576 |
+| `rm` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 344 | 2,048 / 16 / 2,560 |
+| `seq` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 352 | 2,048 / 16 / 2,560 |
+| `setdate` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 264 | 2,048 / 16 / 2,560 |
+| `sleep` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 312 | 2,048 / 16 / 2,560 |
+| `sort` | 4,096 / 16,864 / 24,576 | 2,048 / 16,864 / 20,480 | 632 | 2,048 / 108 / 3,584 and its input |
+| `suspend` | 4,096 / 1,040 / 6,144 | 2,048 / 1,040 / 3,584 | 336 | 2,048 / 1,040 / 3,584 |
+| `tail` | 4,096 / 12,320 / 20,480 | 2,048 / 3,104 / 6,144 | 272 | 2,048 / 3,088 / 6,144 |
+| `tee` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 520 | 2,048 / 16 / 2,560 |
+| `touch` | 4,096 / 16 / 5,120 | 2,048 / 16 / 2,560 | 264 | 2,048 / 16 / 2,560 |
+| `tr` | 4,096 / 3,408 / 8,192 | 4,096 / 3,408 / 8,192 | 2,400 | 4,096 / 3,408 / 8,192 |
+| `uniq` | 4,096 / 2,112 / 7,168 | 2,048 / 2,112 / 5,120 | 592 | 2,048 / 2,096 / 5,120 |
+| `vi` | 4,096 / 18,160 / 24,576 | 4,096 / 18,160 / 24,576 | 1,352 | 4,096 / 2,128 / 7,168 and 80 bytes a line (24,576 with 200) |
+| `wc` | 4,096 / 16 / 5,120 | 3,072 / 16 / 3,584 | 1,436 | 3,072 / 48 / 3,584 |
 
 The stacks: what a program used at most, plus 512 bytes for a longer
 command line than the sessions had (the arguments are on the stack), plus
 a quarter, rounded up to 1 KB. That is 2 KB for everything that used 912
 bytes or less (the default was 4 KB), 3 KB for `wc` and `df`, and 4 KB
-for `tr`. Left as they were: `grep` (7,196 of 8,192: its matcher recurses;
-this one is tight), and what was not exercised enough to cut: `cp -r`,
+for `tr`. Left as they were: what was not exercised enough to cut: `cp -r`,
 `vi`, `kill`, `keypress`, the test programs `ptest` and `notetest`.
 `exportfs` got 3 KB although it used 536, because it is a server that
-stays, and its block is the same 10 KB with 2 or 3.
+stays. `grep` had 8 KB and used 7,196 of them, 6.1 KB of that a 4 KB read
+buffer and a table of 256 file names on its stack; since the second pass
+it reads 1 KB at a time, leaves the names in `argv` and has 4 KB (2,076
+used, which leaves its matcher, which recurses with the nesting of the
+pattern, 3,000 bytes where it had 2,100).
 
 The buffers: `cp` and `mv` copied through 4 KB (1 KB now: what one 9P
 message and one tmpfs chunk hold here), `cp -r` kept 8 KB of directory
@@ -352,11 +375,123 @@ line, `kill` a 4 KB listing of `/proc`. They are named sizes in
 QEMU boards and the Teensy keep the old values.
 
 By the table, the six programs of `ls /bin | cat | cat | cat | cat | wc`
-were 35.8 KB of program arena beside the shell and are 21 KB.
+were 35.8 KB of program arena beside the shell, 21 KB after the first
+pass, and are 18.9 KB.
 
-## 7. Limits, and what is not tested
+## 7. The second pass
 
-* Emulators only. The real Feather has run none of this.
+Static data of the shell on the Feather after each step (bytes), from
+32,912:
+
+| Step | `.data`+`.bss` after it | Saved |
+|--|--:|--:|
+| **Line buffers.** 34 scratch buffers (the text a value is rendered into, the operands and results of the string methods, slices, f-strings, the path a command is looked up at, glob and tab-completion names, a service definition while it is read ...) and the lambda argument stack are taken from the top of the string arena when a command line first touches them, and dropped when the line is done | 16,784 | 16,128 |
+| **Kept strings.** The environment (two tables, 2 KB for eight variables), the text of each job (128 bytes for each of eight) and the command line and description of each service are strings in the arena, as long as they are, which the collector keeps. The history path, the lexer's indentation stack and the 9P stat record are line buffers | 11,904 | 4,880 |
+| **Constants are constants** (the build, below): 306 named constants of the shell's sources were variables in `.data` | 10,128 | 1,776 |
+
+**A line buffer** is 1 KB (or less) of the string arena, zeroed, on an
+8-byte boundary, whose address holds until the command line is done: the
+string arena is the first thing in the heap and never moves. A function
+that uses one asks for it first (`sb_need`; the comment "line buffers" in
+[`user/hamnix/hamsh.ad`](../user/hamnix/hamsh.ad) has the rule). A command
+that touches none (most commands that only start a program touch the
+256-byte path buffer) leaves the shell at its idle size while the program
+runs; `echo $x` takes the 1 KB render buffer for the length of the line.
+In the heavy session a line took at most 2.6 KB of them.
+
+The price is a collection after every line that took one (440 in the
+heavy session on the Feather; there were 134). With the arenas at their
+sizes there that is short, and the constants (below) more than pay for
+it: in Renode the heavy session costs the shell 1,403 clock ticks of
+processor time where it cost 1,574. On QEMU, both builds run side by
+side, 7,109 and 7,074: the same to within what that can measure.
+
+No memory for a line buffer is the error "out of memory (strings)", which
+ends the statement like any other runtime error. Until the statement
+ends, the buffer is the one that stayed static, zeroed: the lexer's word
+buffer. Two buffers can then be the same memory and hold nonsense, but
+only text: no command is started and no variable set once an error is
+raised. Tables of indexes or addresses (the argument vector, pipeline
+process ids) are for that reason not line buffers.
+
+The lambda argument stack had a fault of its own in Hamnix: with all 256
+slots in use it called the function with part of its arguments. That, and
+no memory for the stack, is an error now.
+
+**The build.** Adder has no constants: `VT_INT: int32 = 1` is a variable,
+in RAM, read wherever it is used. Before a module is compiled, one LLVM
+step (`opt -passes=internalize,globalopt`; the `Makefile` says how the
+names that must stay visible are found) makes every global that nothing
+outside the module refers to local to it, and globalopt then sees which
+are never written: they become numbers in the code, tables that are only
+read go to flash, and what nothing uses is dropped. Functions keep their
+names on purpose: a local function with one caller is always inlined and
+its frame becomes part of the caller's, and every stack size in the board
+files is a measurement of the code as it is laid out (with functions
+local too, the kernel's exec path ran off its 2.5 KB stack). This is for
+every program and for the kernel:
+
+| Feather | before | after |
+|--|--:|--:|
+| the kernel's `.data` (initial values, also 3 KB of flash) | 3,112 | 80 |
+| the kernel's code and constants | 184,920 | 171,464 |
+| the shell's code (with the line buffers, which cost 3.9 KB of it) | 180,396 | 160,722 |
+| `/bin`, 39 programs | 289,464 | 272,496 |
+| the image's end, and what is left below 0xAD000 | 0xA76E0, 22,816 | 0xA28C0, 42,816 |
+
+**The other programs.** `hmicro_heap(bytes)` in the run-time
+(`user/rt/rt.ad`) makes the program's heap at least that long, with
+`hmicro_brk`; a program that uses it has `GROW_<name>` in the build, which
+says how large its block may become (`board.mk`: 32 KB for `sort` and
+`vi` on the Feather, the room below the shell).
+
+* `sort` read at most 4 KB and sorted at most 48 lines of at most 256
+  bytes (static tables of 16.8 KB), and cut off what did not fit without
+  a word. It reads its whole input into the heap and sorts a table of
+  where each line is: 3.5 KB and its input. No memory is "sort: out of
+  memory", status 2.
+* `vi` held 200 lines of 80 bytes whatever it edited (18 KB): the lines
+  are in the heap, which grows as lines are added. No memory for another
+  line is what a full buffer was.
+* `ls` had 4 KB for a listing, `cp` eight listings of 512 bytes for the
+  levels of `cp -r`, `exportfs` 128 bytes of path for each of 16 fids:
+  each takes what the directory, the depth or the fids in use need.
+* `grep`: its stack, above.
+
+**The kernel.** A slot of the thread table was 928 bytes, 512 of them its
+`/fd` names, descriptors, working directory and error string: 8 KB for
+the 16 slots of the Feather, used or not. Those are a block of the kernel
+heap now, taken when a slot is claimed and given back when it is released
+(`ProcExt`, `kernel/sched/core.ad`). The FAT driver's two sector buffers
+and its long-name buffers (1.9 KB) are taken when a volume is mounted: a
+board without a card does not hold them. With the constants, the kernel's
+static data went from 43,936 to 30,568 bytes, and the kernel heap, which
+is what is left of the 96 KB below the program arena, from 57,488 to
+67,456 bytes.
+
+## 8. Limits, and what is not tested
+
+* Emulators only. The real Feather has run none of this, neither the first
+  pass nor the second.
+* The second pass changed how every image is built (the LLVM step of
+  section 7) and where a thread's file state lies. All four test suites
+  pass; the kernel's largest stack in the Feather session is 1,752 bytes
+  of 2,560 (1,768 before), the shell's 5,724 of 8,192.
+* A line buffer is found by rule, not by the compiler: a function that
+  used one without asking for it first would write through a null
+  pointer, which ends the shell with a fault. The conversion was made by
+  a script that puts the request before the first use on every path, and
+  the sessions run every converted function that the tests reach; a path
+  no session takes is not proven.
+* `arenas gc` in the middle of a line leaves the strings where they are
+  while a line buffer is in use (it counts as `gcstrskip`).
+* `sort`, `vi`, `ls`, `cp -r` and `exportfs` were tested with small inputs
+  and with the sessions' directories. Out of memory in each was read, not
+  run, except for `sort` (`tests/nrf52/renode_shellmem.sh`: 300 lines are
+  sorted, 9,000 are refused).
+* Another thread's `ProcExt` is looked at in one place (is this file open
+  anywhere?), with interrupts off. A stale pointer to a released slot
+  would now find a null pointer where it found old data.
 * The numbers are from the sessions named in section 2. A script that
   builds long strings, or a program fed input the sessions did not have,
   can need more; the margins are stated above so that they can be argued

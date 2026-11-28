@@ -85,8 +85,8 @@ radio, audio.
 
 ## Quick start: QEMU
 
-Needs `clang` and `ld.lld` (19 was used), `llvm-objdump`, `llvm-objcopy`,
-`llvm-nm`, `llvm-size`, `llvm-strip`, `qemu-system-arm` (10.0 was used),
+Needs `clang` and `ld.lld` (19 was used), LLVM's `opt` of the same
+version, `llvm-objdump`, `llvm-objcopy`, `llvm-nm`, `llvm-size`, `llvm-strip`, `qemu-system-arm` (10.0 was used),
 Python 3.10+, GNU make, and mtools (`mformat`, `mcopy`, `mmd`)
 for the FAT image. No ARM GCC, no newlib, no system compiler-rt.
 
@@ -400,10 +400,10 @@ linked. A C file works the same way (`user/progs/crel.c`).
   (`cat << EOF` is `cat` on the console); a word ending in `:` starts a
   block, so `cut -d:` must be written `cut -d ":"`; `kill %1` does not
   parse, `kill PID` does; a number such as `01` is printed as `1`.
-- The shell is the largest program: on the Feather a 48 KB block of RAM
-  at its prompt (it was 112 KB in version 0.8; its arenas are a heap
-  that grows while a command needs more and shrinks afterwards), 33 KB of
-  that still static buffers; a 371 KB file and a 768 KB block (it was
+- The shell is the largest program: on the Feather a 24 KB block of RAM
+  at its prompt (it was 112 KB in version 0.8; its arenas and scratch
+  buffers are a heap that grows while a command needs more and shrinks
+  when it is done), 10 KB of that static data and 8 KB its stack; a 371 KB file and a 768 KB block (it was
   2 MB) on the QEMU boards, where its code is in RAM too. Measured in emulators
   ([`docs/shell-memory.md`](docs/shell-memory.md)); the real Feather has
   not run it yet.

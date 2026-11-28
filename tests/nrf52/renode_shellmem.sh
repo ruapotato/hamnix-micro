@@ -51,6 +51,10 @@ NPROG=$(ls build/feather-nrf52840/user | grep -cv '\.')
 if awk '$0=="after-oom"{on=1} on' $S | grep -Eq "^$NPROG $NPROG [0-9]+\$"; then ok "... and the next line starts programs again (ls /bin | wc)"; else bad "no pipeline after the out-of-memory error"; fi
 [ -n "$final" ] && [ "$final" -le $LIMIT_KB ] && ok "... with the shell back at $final KB" || bad "after out of memory the shell is '$final' KB, want at most $LIMIT_KB"
 if grep -q "'hamsh' ended" $S; then bad "the shell ended with a fault: $(grep -m1 "'hamsh' ended" $S)"; else ok "the shell never faulted"; fi
+expect "sort: 300 lines, the largest first (it had room for 48)" $S '^300$'
+expect "... all 300 of them" $S '^ *300 +300 +1092$'
+expect "... and 9000 lines, 49 KB, do not fit its 32 KB: \"sort: out of memory\"" $S '^sort: out of memory$'
+expect "... after which sort still sorts" $S '^cat$'
 expect "'halt 0' ends the run with status 0" $S '^\[hmicro\] exit status 0$'
 echo "[shellmem]   $(grep -m1 ' hamsh$' <(awk '/TID KSTACK/{on=1} on' $S) | awk '{print "the shell used " $4 " of its " $5 " bytes of stack"}')"
 echo "[shellmem] $fails failures"

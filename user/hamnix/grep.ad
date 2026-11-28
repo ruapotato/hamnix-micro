@@ -1,6 +1,6 @@
 # Hamnix Micro: copied from Hamnix user/grep.ad at commit 1c5d976ac08fa89d58eb6a703db5f4153c5398a9
-# (GPL-3.0-or-later, Copyright David Hamner).  Local changes: this 3-line header only;
-# see fs/HAMNIX_ORIGIN.  Do not edit: fix it in Hamnix and copy again.
+# (GPL-3.0-or-later, Copyright David Hamner).  Hamnix Micro is a fork of Hamnix:
+# this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/grep.ad
 #
 # Native Hamnix `grep` — line filter with real regular expressions, no
@@ -31,6 +31,7 @@
 # on-device runtime and the host thunk in user/linux-runtime.S open
 # %rdi (path) O_RDONLY.
 
+from board.progs import GREP_PATBUF, GREP_LINE_BUF
 from lib.regex import (rx_compile, rx_search, rx_mstart, rx_mend)
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -71,7 +72,7 @@ f_word:  int32 = 0
 f_line:  int32 = 0
 
 # ---- patterns ----
-patbuf:  Array[8192, uint8]
+patbuf:  Array[GREP_PATBUF, uint8]
 patbuf_len: uint64 = 0
 pat_off: Array[64, int32]
 pat_len: Array[64, int32]
@@ -79,8 +80,7 @@ npat:    int32 = 0
 active_pat: int32 = -1        # which pattern is currently compiled
 
 # ---- current line + match span ----
-LINE_BUF: uint64 = 65536
-line: Array[65536, uint8]
+line: Array[GREP_LINE_BUF, uint8]
 gm_s: uint64 = 0
 gm_e: uint64 = 0
 
@@ -92,7 +92,7 @@ def add_pattern(s: Ptr[uint8]):
         return
     off: uint64 = patbuf_len
     i: uint64 = 0
-    while s[i] != 0 and patbuf_len < 8192:
+    while s[i] != 0 and patbuf_len < GREP_PATBUF:
         patbuf[patbuf_len] = s[i]
         patbuf_len = patbuf_len + 1
         i = i + 1
@@ -319,7 +319,7 @@ def grep_fd(fd: int32, fname: Ptr[uint8], multi: int32):
                 handle_line(line_pos, lnum, fname, multi, &cnt)
                 line_pos = 0
             else:
-                if line_pos + 1 < LINE_BUF:
+                if line_pos + 1 < GREP_LINE_BUF:
                     line[line_pos] = c
                     line_pos = line_pos + 1
             i = i + 1

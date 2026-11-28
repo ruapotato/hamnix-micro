@@ -5,13 +5,12 @@
 #   make test-teensy               everything that can be checked without it
 # The image is the system image (init + shell); the QEMU test images do not
 # exist for this board.  Programs are built for size (they are copied into
-# the 512 KB program arena to run), and the copied Hamnix code carries
-# per-board size patches (boards/teensy41/patches/, applied in build/teensy41/root
-# only).
+# the program arena to run); the sizes of their buffers, of the shell's
+# arenas and of the kernel's tables on this board are in config.ad, progs.ad
+# and shell.ad here.
 IMAGES := hmicro
 BOARD_ALL := $(B)/hmicro.hex $(B)/hmicro.bin
 PROG_AFLAGS := --llvm-optsize
-BOARD_PATCHES := $(wildcard boards/teensy41/patches/*/*.patch boards/teensy41/patches/*/*/*.patch)
-# The shell's stack: 32 KiB instead of 64 (with its size patch the shell is
+# The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768

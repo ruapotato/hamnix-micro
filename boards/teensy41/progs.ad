@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro: sizes of the static buffers of programs in /bin on the Teensy 4.1
+# (imported as `board.progs`; the shell's are in shell.ad, the kernel's in
+# config.ad).  A program's static data is RAM it takes while it runs.
+#
+# Programs are copied whole into a 704 KiB arena to run, so the PC's sizes do
+# not fit: grep's tables alone would be 699 KiB, sort's 336 KiB, vi's line
+# store 4 MiB.
+
+# ---- ls ----------------------------------------------------------------------
+LS_LISTBUF: uint64 = 16384          # a directory's names; a longer listing is reported as truncated
+
+# ---- grep, and the regex library it and the shell use (lib/regex.ad) ---------
+GREP_PATBUF: uint64 = 8192          # all patterns of one command
+GREP_LINE_BUF: uint64 = 8192        # one line; a longer line is matched in pieces
+RX_MAX_NODES: int32 = 2048          # compiled nodes of a pattern (seven parallel arrays)
+RX_MAX_CLASS_ROWS: int32 = 128      # bracket classes, 256 bytes each
+RX_CONT_MAX: int32 = 4096           # continuation stack entries
+RX_REP_ENDS: int32 = 2048           # end positions a greedy repeat can take, per nesting depth
+
+# ---- sort ----------------------------------------------------------------------
+SORT_INPUT_CAP: uint64 = 16384      # input bytes; more is cut off
+SORT_LINES_MAX: uint64 = 256        # lines, of 256 bytes each
+
+# ---- vi ------------------------------------------------------------------------
+VI_MAX_LINES: uint64 = 1024         # lines the buffer can hold
+VI_MAX_COLS: uint64 = 128           # bytes per line
+
+# ---- exportfs ------------------------------------------------------------------
+EXPORTFS_MSIZE: uint32 = 4120       # one message: 4096 bytes of data + the largest header
+EXPORTFS_NFID: uint32 = 32          # fids (128 bytes of path each)
+EXPORTFS_DLIST: uint32 = 2048       # a directory's names, as the kernel lists them
+
+# ---- lib/passwd (the shell's `newshell`) ---------------------------------------
+PASSWD_MAX_ENTRIES: uint64 = 32     # /etc/passwd entries

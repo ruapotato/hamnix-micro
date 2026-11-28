@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro: sizes of kernel tables, stacks and buffers on the QEMU boards (mps2-an500, mps2-an386).
+#
+# The kernel sources import these from `board.config` (the build tree's
+# `board` is this directory: scripts/mkroot.sh).  One file per board; the
+# same names in every board's file.  Programs' sizes are in progs.ad, the
+# shell's in shell.ad.
+#
+# QEMU's MPS2 boards have 16 MiB: nothing is tight.  boards/mps2_an386 uses
+# this file too (a link).
+
+# ---- scheduler (kernel/sched/core.ad, init/main.ad) -------------------------
+THREAD_MAX: uint32 = 32             # threads and processes at once
+KSTACK_DEFAULT: uint32 = 16384      # kernel stack of a process (bytes, 1 KiB guard included)
+REAPER_STACK: uint32 = 8192         # the reaper thread's stack
+INIT_STACK: uint32 = 16384          # the init thread's stack
+
+# ---- processes and pipes (kernel/proc.ad, kernel/pipe.ad) -------------------
+PROC_ARG_MAX: uint32 = 4096         # argv and envp strings plus their pointer arrays (kernel heap, during spawn/exec)
+PIPE_CAP: uint32 = 4096             # pipe buffer, a power of two (kernel heap, per open pipe)
+
+# ---- memory (mm/page_alloc.ad) ----------------------------------------------
+PAGE_SIZE: uint64 = 4096            # a "page": only tmpfs's storage chunks are allocated in pages
+
+# ---- files in / (fs/tmpfs.ad) -----------------------------------------------
+TMPFS_MAX_FILES: uint64 = 1024      # entries: files and directories (the table is static data)
+TMPFS_CHUNK_SIZE: uint64 = 4096     # one storage chunk = one page (TMPFS_CHUNK_ORDER 0)
+TMPFS_MAX_CHUNKS: uint64 = 512      # chunks per file
+TMPFS_FILE_CAP: uint64 = 2097152    # largest file = TMPFS_CHUNK_SIZE * TMPFS_MAX_CHUNKS
+TMPFS_LOGICAL_CAP: uint64 = 2097152 # = TMPFS_FILE_CAP: no sparse band above it
+TMPFS_NAME_LEN: uint64 = 256        # one path component, NUL included
+
+# ---- open files, directories, namespaces, 9P (fs/hvfs.ad, ns.ad, p9c.ad) ----
+VFS_NR_OPEN: uint32 = 64            # open files, system-wide (static table)
+VFS_DIRBUF: uint64 = 8192           # snapshot of a directory listing (kernel heap, while it is open)
+NS_TAB_MAX: uint32 = 4096           # bytes of entries in one namespace's mount table (kernel heap)
+P9C_MSIZE: uint32 = 4120            # one 9P message: 4096 bytes of data and the largest header

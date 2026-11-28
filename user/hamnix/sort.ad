@@ -1,6 +1,6 @@
 # Hamnix Micro: copied from Hamnix user/sort.ad at commit 1c5d976ac08fa89d58eb6a703db5f4153c5398a9
-# (GPL-3.0-or-later, Copyright David Hamner).  Local changes: this 3-line header only;
-# see fs/HAMNIX_ORIGIN.  Do not edit: fix it in Hamnix and copy again.
+# (GPL-3.0-or-later, Copyright David Hamner).  Hamnix Micro is a fork of Hamnix:
+# this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/sort.ad
 #
 # Hamnix `sort`: reads lines from stdin and/or FILE operands, sorts them
@@ -22,27 +22,27 @@
 #        the separator; a leading blank belongs to the following field).
 #
 # Ties (equal keys) break by original input order — the sort is stable.
-# Buffers are fixed: up to LINES_MAX lines of LINE_CAP bytes each; longer
+# Buffers are fixed: up to SORT_LINES_MAX lines of LINE_CAP bytes each; longer
 # lines are clipped at the boundary. Plenty for initramfs-scale inputs.
 
+from board.progs import SORT_INPUT_CAP, SORT_LINES_MAX
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 
 
-INPUT_CAP: uint64 = 65536
+# SORT_INPUT_CAP and SORT_LINES_MAX: boards/<board>/progs.ad
 LINE_CAP:  uint64 = 256
-LINES_MAX: uint64 = 1024
 
 
 # Globals so the buffers don't blow the kernel-side user stack.
-in_buf:    Array[65536, uint8]
+in_buf:    Array[SORT_INPUT_CAP, uint8]
 # Pack lines into a single flat array: line i occupies
 # [i*LINE_CAP .. i*LINE_CAP + lens[i]]. Avoids a real 2D type which the
 # M16 backend doesn't carry yet.
-lines_buf: Array[262144, uint8]      # LINES_MAX * LINE_CAP
-lens:      Array[1024, uint64]
+lines_buf: Array[SORT_LINES_MAX * LINE_CAP, uint8]
+lens:      Array[SORT_LINES_MAX, uint64]
 
 
 # --- flag state (globals so the compare core reads them without arg
@@ -285,10 +285,10 @@ in_total: uint64 = 0
 
 
 def slurp_fd(fd: int32):
-    while in_total < INPUT_CAP:
+    while in_total < SORT_INPUT_CAP:
         n: int64 = sys_read(fd, cast[Ptr[uint8]](
             cast[uint64](&in_buf[0]) + in_total),
-            INPUT_CAP - in_total)
+            SORT_INPUT_CAP - in_total)
         if n <= 0:
             break
         in_total = in_total + cast[uint64](n)
@@ -385,7 +385,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     line_ct: uint64 = 0
     cur_len: uint64 = 0
     i: uint64 = 0
-    while i < in_total and line_ct < LINES_MAX:
+    while i < in_total and line_ct < SORT_LINES_MAX:
         c: uint8 = in_buf[i]
         if c == 10:
             lens[line_ct] = cur_len
@@ -396,12 +396,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 lines_buf[line_ct * 256 + cur_len] = c
                 cur_len = cur_len + 1
         i = i + 1
-    if cur_len > 0 and line_ct < LINES_MAX:
+    if cur_len > 0 and line_ct < SORT_LINES_MAX:
         lens[line_ct] = cur_len
         line_ct = line_ct + 1
 
     # 4. Stable insertion sort (swap only on a strict ordering, so equal
-    #    keys keep input order). n^2/2 compares; fine at <= LINES_MAX.
+    #    keys keep input order). n^2/2 compares; fine at <= SORT_LINES_MAX.
     kk: uint64 = 1
     while kk < line_ct:
         j: uint64 = kk

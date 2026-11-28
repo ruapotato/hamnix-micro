@@ -1,6 +1,6 @@
 # Hamnix Micro: copied from Hamnix user/hamsh.ad at commit 1c5d976ac08fa89d58eb6a703db5f4153c5398a9
-# (GPL-3.0-or-later, Copyright David Hamner).  Local changes: this 3-line header
-# plus user/hamnix/hamsh.ad.patch (arena sizes).  See fs/HAMNIX_ORIGIN.
+# (GPL-3.0-or-later, Copyright David Hamner).  Hamnix Micro is a fork of Hamnix:
+# this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/hamsh.ad
 #
 # hamsh — the Hamnix shell. Clean-sheet rewrite per docs/HAMSH_SPEC.md.
@@ -34,6 +34,9 @@
 #       user/hamsh.ad -o build/user/hamsh.elf
 
 # --- syscalls -------------------------------------------------------
+# Sizes of the shell's arenas, tables and buffers: boards/<board>/shell.ad.
+from board.shell import (LINE_MAX, TOK_MAX, NODE_MAX, STR_ARENA_MAX, VAL_MAX, SCOPE_MAX, ARGV_MAX, LISTELEM_MAX, COMP_MAX, ENV_MAX, FN_MAX, ALIAS_MAX, NEWSHELL_BUF_MAX, JOBS_MAX, SVC_MAX, SVC_SPAWN_ARGV_BYTES, SVC_DEF_BUF_MAX, GLOB_LIST_MAX, GC_STR_STAGE_MAX, ED_LINE_MAX, HIST_FILE_MAX, KID_MAX, SRC_BUF_MAX, CAPTURE_MAX, SVC_DEFS_LIST_MAX, CMP_BUF_MAX, RC_BUF_MAX, RECYCLE_HEADROOM, RECYCLE_STR_HEADROOM, RECYCLE_KID_HEADROOM, HIST_WID, HIST_BYTES)
+
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -222,7 +225,6 @@ MRDONLY_FLAG: int32 = 16
 # allocator returns the null cell) and the line driver recycles the
 # arenas back to a baseline when it is provably safe (no live defs and
 # no variables referencing high cells — see _maybe_recycle_arenas).
-LINE_MAX:      uint64 = 2048     # one logical input line (multi-line)
 # tokens per logical input. The rc/init path (_run_rc_path) reads a
 # whole multi-line script into a 16 KiB buffer and lexes it in ONE
 # pass, so this must comfortably exceed the token count of the largest
@@ -233,8 +235,6 @@ LINE_MAX:      uint64 = 2048     # one logical input line (multi-line)
 # and aborted the whole script with a spurious "empty command". Sized
 # generously now, and lex_line raises a clean "token-limit exceeded"
 # instead of truncating (see _emit_tok / lex_error).
-TOK_MAX:       uint64 = 4096     # tokens per logical input
-NODE_MAX:      uint64 = 4096    # AST node arena (session-lifetime)
 # STR_ARENA_MAX — interned string bytes, SESSION-LIFETIME.
 #
 # THE 2026-07-25 STRESS-SOAK FATALITY LIVED HERE. Every command word the
@@ -254,14 +254,9 @@ NODE_MAX:      uint64 = 4096    # AST node arena (session-lifetime)
 # the overflow is now LOUD (see str_intern_n), and spawn_resolved refuses
 # an empty command outright — so the class is diagnosable rather than
 # silent when a long enough session eventually reaches it.
-STR_ARENA_MAX: uint64 = 131072  # interned string bytes (session)
-VAL_MAX:       uint64 = 4096    # value cells (session-lifetime)
-SCOPE_MAX:     uint64 = 1024     # variable bindings (one flat table)
 # ARGV_MAX — the shell's ARG_MAX. See the long note at _argv_push_cstr: this
 # is NOT a "pick a number" cap, it is sized to the kernel's execve argument
 # budget (arch/x86/kernel/syscall.ad MAX_ARGV) and exhaustion is LOUD.
-ARGV_MAX:      uint64 = 2048     # argv slots for an external command
-LISTELEM_MAX:  uint64 = 4096    # list/dict element slots (shared pool)
 
 
 # ====================================================================
@@ -271,7 +266,7 @@ LISTELEM_MAX:  uint64 = 4096    # list/dict element slots (shared pool)
 # A "string ref" is the byte offset of the first char. Offset 0 is the
 # empty string (a single NUL planted at init).
 
-str_arena:  Array[131072, uint8]
+str_arena:  Array[STR_ARENA_MAX, uint8]
 str_cursor: uint64 = 1            # 0 reserved for ""
 
 
@@ -293,7 +288,7 @@ def str_intern_n(src: Ptr[uint8], n: uint64) -> uint64:
     # lexer interns before the evaluator exists; rt_raise only sets a
     # latch + writes stderr, so it is safe from anywhere.)
     if str_cursor + n + 1 >= STR_ARENA_MAX:
-        rt_raise("string arena exhausted (STR_ARENA_MAX=131072 live bytes)")
+        rt_raise("string arena exhausted (STR_ARENA_MAX live bytes)")
         return 0
     off: uint64 = str_cursor
     i: uint64 = 0
@@ -504,17 +499,17 @@ OP_POW:      int32 = 37   # **  (power / exponentiation)
 OP_TILDE:    int32 = 38   # ~   (integer bitwise NOT, unary)
 
 # Parallel token arrays. tok_kind drives, the other two carry payload.
-tok_kind: Array[4096, int32]
-tok_str:  Array[4096, uint64]   # str-arena offset for WORD/STR/DOLLAR
-tok_int:  Array[4096, int64]    # int literal / op code / sub-span end
+tok_kind: Array[TOK_MAX, int32]
+tok_str:  Array[TOK_MAX, uint64]   # str-arena offset for WORD/STR/DOLLAR
+tok_int:  Array[TOK_MAX, int64]    # int literal / op code / sub-span end
 # QA-N20: tok_glued[i]=1 iff token i abuts the PREVIOUS token with NO
 # whitespace/separator between them (`Kpre$s`, `$s.txt`, `p/$a/$b`).
 # The parser fuses a run of glued word-continuation tokens into ONE
 # argv word (ND_ARGCAT) — the `$`-adjacency analog of QA-N7 `=`-fusion.
-tok_glued: Array[4096, int32]
+tok_glued: Array[TOK_MAX, int32]
 # tok_line[i] = the 1-based source line number token i was lexed on.
 # Fuels line-numbered parse errors (ps_set_err reads tok_line[ps_pos]).
-tok_line:  Array[4096, int32]
+tok_line:  Array[TOK_MAX, int32]
 tok_count: uint64 = 0
 
 # --- significant-indentation lexer state ----------------------------
@@ -1471,18 +1466,18 @@ WITH_BIND:   int64 = 1
 WITH_MOUNT:  int64 = 2
 WITH_ENTER:  int64 = 3
 
-nd_kind: Array[4096, int32]
-nd_a:    Array[4096, int32]
-nd_b:    Array[4096, int32]
-nd_c:    Array[4096, int32]
-nd_i:    Array[4096, int64]
+nd_kind: Array[NODE_MAX, int32]
+nd_a:    Array[NODE_MAX, int32]
+nd_b:    Array[NODE_MAX, int32]
+nd_c:    Array[NODE_MAX, int32]
+nd_i:    Array[NODE_MAX, int64]
 # nd_str / nd_ks / nd_ke / nd_kn are indexed by node id, so they MUST
 # be sized to NODE_MAX (16384) — a 512-slot array would let nd_new
 # write past the end the moment the session creates its 513th node.
-nd_str:  Array[4096, uint64]
-nd_ks:   Array[4096, int32]   # head slot of the kid linked-list (0 = empty)
-nd_ke:   Array[4096, int32]   # tail slot of the kid linked-list (O(1) append)
-nd_kn:   Array[4096, uint64]  # kid count
+nd_str:  Array[NODE_MAX, uint64]
+nd_ks:   Array[NODE_MAX, int32]   # head slot of the kid linked-list (0 = empty)
+nd_ke:   Array[NODE_MAX, int32]   # tail slot of the kid linked-list (O(1) append)
+nd_kn:   Array[NODE_MAX, uint64]  # kid count
 nd_count: uint64 = 1          # node 0 reserved as null
 
 # Kid storage is a LINKED LIST, not a contiguous run. The previous
@@ -1492,8 +1487,8 @@ nd_count: uint64 = 1          # node 0 reserved as null
 # the NEXT statement pushes that statement's OWN word-kids into the
 # pool in between, scattering the block's kid run. A per-slot `next`
 # pointer makes append correct regardless of interleaving.
-nd_kid:      Array[8192, int32]   # the kid node id at this slot
-nd_kid_next: Array[8192, int32]   # next slot in the owner's list (0 = end)
+nd_kid:      Array[KID_MAX, int32]   # the kid node id at this slot
+nd_kid_next: Array[KID_MAX, int32]   # next slot in the owner's list (0 = end)
 nd_kid_cursor: uint64 = 1          # slot 0 reserved as the list terminator
 
 # Parser cursor + error.
@@ -1539,7 +1534,7 @@ def nd_new(kind: int32) -> int32:
         # — gc_collect already ran at the top of this line. The old
         # message ("node arena full") was the sole symptom of the
         # 83-minute desktop death, so name the limit and the cause.
-        ps_set_err("node arena full: live ASTs exceed NODE_MAX=4096")
+        ps_set_err("node arena full: live ASTs exceed NODE_MAX")
         return 0
     n: uint64 = nd_count
     nd_count = nd_count + 1
@@ -1562,8 +1557,8 @@ def nd_kid_push(node: int32, kid: int32):
     # scattered a block's statements when each statement's own kids
     # got pushed between two block-level pushes).
     nu: uint64 = cast[uint64](node)
-    if nd_kid_cursor >= 8192:
-        ps_set_err("AST kid pool full: live ASTs exceed 8192 slots")
+    if nd_kid_cursor >= KID_MAX:
+        ps_set_err("AST kid pool full: live ASTs exceed KID_MAX slots")
         return
     slot: uint64 = nd_kid_cursor
     nd_kid_cursor = nd_kid_cursor + 1
@@ -3673,24 +3668,24 @@ VT_SET:    int32 = 11     # §Set: a Python set. Elements live SINGLE-per-slot
                           # `|`/`&`/`-` are union/intersection/difference and
                           # `x in s` / len(s) / `for x in s` all work.
 
-val_type:  Array[4096, int32]
-val_pay:   Array[4096, int64]    # int / bool / str ref / pid / nsid
+val_type:  Array[VAL_MAX, int32]
+val_pay:   Array[VAL_MAX, int64]    # int / bool / str ref / pid / nsid
 # §Float: a SECOND, float-typed payload column, indexed by cell id like
 # val_pay. VT_FLOAT stores its IEEE-754 double here (val_pay unused).
 # A parallel column — rather than bit-punning val_pay — keeps float
 # handling exact and sidesteps any int<->float reinterpret-cast idiom.
-val_f:     Array[4096, float64]
+val_f:     Array[VAL_MAX, float64]
 # val_aux is a SECOND payload word per cell. VT_MOUNT uses it for the
 # bound-path str ref (val_pay holds the namespace-identity tag, §13).
 # val_es / val_ec / val_aux are all indexed by cell id, so they MUST
 # be VAL_MAX-sized — a 1024-slot array let v_new write past the end
 # the moment the session created its 1025th value cell.
-val_aux:   Array[4096, int64]
-val_es:    Array[4096, uint64]  # elem_start (list/dict)
-val_ec:    Array[4096, uint64]  # elem_count
+val_aux:   Array[VAL_MAX, int64]
+val_es:    Array[VAL_MAX, uint64]  # elem_start (list/dict)
+val_ec:    Array[VAL_MAX, uint64]  # elem_count
 val_count: uint64 = 1            # cell 0 reserved = nil
 
-val_elem:  Array[4096, int32]    # value-cell indices
+val_elem:  Array[LISTELEM_MAX, int32]    # value-cell indices
 val_elem_cursor: uint64 = 0
 
 # §17 (#110): a deferred collection stack for building list/dict values
@@ -3702,11 +3697,10 @@ val_elem_cursor: uint64 = 0
 # element-by-element push into val_elem would violate. Used as a stack:
 # each nested build records its base cursor, appends above it, then pops
 # back after materialising its result.
-COMP_MAX:   uint64 = 4096
-comp_out:   Array[4096, int32]   # collected element / list cell ids
+comp_out:   Array[COMP_MAX, int32]   # collected element / list cell ids
 comp_out_n: uint64 = 0
-comp_key:   Array[4096, int32]   # dict-comprehension key cell ids
-comp_val:   Array[4096, int32]   # dict-comprehension value cell ids
+comp_key:   Array[COMP_MAX, int32]   # dict-comprehension key cell ids
+comp_val:   Array[COMP_MAX, int32]   # dict-comprehension value cell ids
 comp_dn:    uint64 = 0
 
 
@@ -3717,7 +3711,7 @@ def _comp_push(c: int32):
     # printed a confidently wrong sum (review §6.1 blamed VAL_MAX; the
     # measured cut-off, 4096 iterations, is this cap). Overflow raises now.
     if comp_out_n >= COMP_MAX:
-        rt_raise("collection too large (COMP_MAX=4096 elements per list/range/comprehension)")
+        rt_raise("collection too large (COMP_MAX elements per list/range/comprehension)")
         return
     comp_out[comp_out_n] = c
     comp_out_n = comp_out_n + 1
@@ -3740,7 +3734,7 @@ def v_new(t: int32) -> int32:
         # means one STATEMENT allocated 16384 live cells, not that a long
         # session leaked them.)
         return rt_raise(
-            "value arena exhausted (VAL_MAX=4096 live cells) — split the loop")
+            "value arena exhausted (VAL_MAX live cells) — split the loop")
     n: uint64 = val_count
     val_count = val_count + 1
     val_type[n] = t
@@ -4021,7 +4015,7 @@ def v_list_begin() -> int32:
 
 def v_list_push(listv: int32, elem: int32):
     if val_elem_cursor >= LISTELEM_MAX:
-        rt_raise("list/dict element pool exhausted (LISTELEM_MAX=4096 slots)")
+        rt_raise("list/dict element pool exhausted (LISTELEM_MAX slots)")
         return
     val_elem[val_elem_cursor] = elem
     val_elem_cursor = val_elem_cursor + 1
@@ -4678,9 +4672,9 @@ def v_render_str_only(v: int32) -> Ptr[uint8]:
 # compacts the table, so the ceiling is now recoverable from inside the shell
 # instead of only by restarting it. The removed cell also stops being a GC
 # root, so unsetting a large list reclaims it.
-sc_name:  Array[1024, uint64]
-sc_val:   Array[1024, int32]
-sc_frame: Array[1024, int32]
+sc_name:  Array[SCOPE_MAX, uint64]
+sc_val:   Array[SCOPE_MAX, int32]
+sc_frame: Array[SCOPE_MAX, int32]
 sc_count: uint64 = 0
 sc_depth: int32 = 0
 
@@ -4714,7 +4708,7 @@ def scope_set(name: uint64, val: int32):
     if sc_count >= SCOPE_MAX:
         # NEVER silently drop a binding: the script would then read the
         # variable back as nil and compute a confidently wrong answer.
-        rt_raise("scope: too many variables (SCOPE_MAX=1024 bindings) — use `unset NAME` to free slots")
+        rt_raise("scope: too many variables (SCOPE_MAX bindings) — use `unset NAME` to free slots")
         return
     sc_name[sc_count]  = name
     sc_val[sc_count]   = val
@@ -4795,12 +4789,11 @@ def scope_has(name: uint64) -> int32:
 # seeds the mirror from /env at startup. Children inherit env through
 # the namespace.
 
-ENV_MAX:        uint64 = 32
 ENV_NAME_MAX:   uint64 = 32
 ENV_VAL_MAX:    uint64 = 192
 
-env_name:  Array[1024, uint8]    # 32 * 32
-env_val:   Array[6144, uint8]    # 32 * 192
+env_name:  Array[ENV_MAX * 32, uint8]    # 8 * 32
+env_val:   Array[ENV_MAX * 192, uint8]    # 8 * 192
 env_used:  Array[32, int32]
 env_count: uint64 = 0
 
@@ -5048,7 +5041,6 @@ def eval_err(msg: Ptr[uint8]) -> int32:
 # `def` registers a function: name + the ND_DEF node. Functions persist
 # across lines (the node arena does NOT reset while a def is live), so
 # defs live in their own small arena copied out of the per-line nodes.
-FN_MAX:       uint64 = 512
 # FN_NAME_MAX WAS 16, AND THAT WAS A SILENT CAP OF THE SAME CLASS AS
 # FN_MAX=32 (fixed here 2026-07-30). The copy loop below truncated at 15
 # bytes with no error, while every lookup (`call_user_fn`, `exec_def`'s own
@@ -5068,9 +5060,9 @@ FN_MAX:       uint64 = 512
 # from 8 KiB — a measured +24576 bytes, paid once, in a process whose
 # arenas already total ~4 MiB), and a name that STILL does not fit now
 # raises at the `def` instead of mis-registering.
-fn_name:      Array[32768, uint8]  # 512 * 64
+fn_name:      Array[FN_MAX * 64, uint8]  # 16 * 64
 FN_NAME_MAX:  uint64 = 64
-fn_node:      Array[512, int32]
+fn_node:      Array[FN_MAX, int32]
 fn_count:     uint64 = 0
 
 
@@ -5522,9 +5514,9 @@ def eval_binop(node: int32) -> int32:
 # pass. The node arena is shared and append-only within a line, so the
 # nested AST simply extends it.
 
-tok_save_kind: Array[4096, int32]
-tok_save_str:  Array[4096, uint64]
-tok_save_int:  Array[4096, int64]
+tok_save_kind: Array[TOK_MAX, int32]
+tok_save_str:  Array[TOK_MAX, uint64]
+tok_save_int:  Array[TOK_MAX, int64]
 
 
 def _save_tokens() -> uint64:
@@ -6540,7 +6532,7 @@ def v_list_sort(node: int32, listv: int32):
     ci: uint64 = 0
     while ci < cn:
         if comp_out_n >= COMP_MAX:
-            rt_raise("collection too large (COMP_MAX=4096 elements per list/range/comprehension)")
+            rt_raise("collection too large (COMP_MAX elements per list/range/comprehension)")
             break
         el: int32 = v_list_get(listv, ci)
         comp_out[comp_out_n] = el
@@ -6812,7 +6804,7 @@ _cmp_b: Array[256, uint8]
 # Parallel key column for `sorted(seq, key=FN)`: sort_key[i] holds the
 # comparison key computed for comp_out[i], carried alongside it through
 # the selection sort so the ELEMENTS end up ordered by their keys.
-sort_key: Array[4096, int32]
+sort_key: Array[COMP_MAX, int32]
 
 
 def _call_user_fn1(nameref: uint64, argval: int32) -> int32:
@@ -7624,7 +7616,7 @@ def eval_call(node: int32) -> int32:
             ci: uint64 = 0
             while ci < cn:
                 if comp_out_n >= COMP_MAX:
-                    rt_raise("collection too large (COMP_MAX=4096 elements per list/range/comprehension)")
+                    rt_raise("collection too large (COMP_MAX elements per list/range/comprehension)")
                     break
                 el: int32 = _iter_get(a, ci)
                 comp_out[comp_out_n] = el
@@ -8345,7 +8337,7 @@ def dict_get(d: int32, key: int32) -> int32:
 
 # argv assembly arenas. The argv strings are interned; argv_ptr holds
 # cstring pointers for spawn() (NULL-terminated). Sized from ARGV_MAX.
-argv_ptr:   Array[2048, uint64]
+argv_ptr:   Array[ARGV_MAX, uint64]
 argv_n:     uint64 = 0
 
 # Globbing scratch.
@@ -8381,7 +8373,7 @@ def _argv_overflow() -> int32:
     # (arch/x86/kernel/syscall.ad: 2048 pointers = 16 KiB + a 64 KiB argv
     # string budget). Both sides raise/E2BIG at the same wall, so there is no
     # window where hamsh accepts a vector the kernel then truncates.
-    rt_raise("argv: too many arguments (ARGV_MAX=2048 words) — command NOT run")
+    rt_raise("argv: too many arguments (ARGV_MAX words) — command NOT run")
     return 0
 
 
@@ -8501,13 +8493,12 @@ def _argv_glob_expand(pattern: Ptr[uint8]):
 # substitution is single-level (an alias whose expansion names itself does
 # NOT recurse) so it can never loop. This is a purely interactive/scripting
 # convenience — it is NOT persisted and never touches the namespace.
-ALIAS_MAX:  uint64 = 512
-alias_name: Array[512, uint64]          # interned name refs
-alias_val:  Array[512, uint64]          # interned replacement-text refs
+alias_name: Array[ALIAS_MAX, uint64]          # interned name refs
+alias_val:  Array[ALIAS_MAX, uint64]          # interned replacement-text refs
 alias_n:    uint64 = 0
 _alias_words_scratch: Array[512, uint8]
 _alias_name_scratch:  Array[128, uint8]
-_alias_saved:         Array[2048, uint64]   # ARGV_MAX; see _alias_expand
+_alias_saved:         Array[ARGV_MAX, uint64]   # ARGV_MAX; see _alias_expand
 
 
 def _alias_find(name: Ptr[uint8]) -> int32:
@@ -8694,7 +8685,7 @@ def _build_path(prefix: Ptr[uint8], cmd: Ptr[uint8]):
 
 # envp staging for spawn() — children inherit /env through it.
 ENVP_STRIDE:  uint64 = 224
-envp_strs:    Array[7168, uint8]   # 32 * 224
+envp_strs:    Array[ENV_MAX * 224, uint8]   # 8 * 224
 envp_ptrs:    Array[33, uint64]
 
 
@@ -10228,8 +10219,7 @@ from lib.hamsdl_dev import (
 from lib.hamcomplete import hc_prefix_match, hc_common_prefix_len
 
 
-NEWSHELL_BUF_MAX: uint64 = 4096
-newshell_passwd_buf: Array[4096, uint8]
+newshell_passwd_buf: Array[NEWSHELL_BUF_MAX, uint8]
 # Response buffer for /dev/auth — "ok <uid> <gid>\n" or "denied\n".
 # 64 bytes covers either rendering with comfortable headroom.
 newshell_auth_resp: Array[64, uint8]
@@ -10786,7 +10776,7 @@ def builtin_import(argc: int32) -> int32:
 # token buffer was already consumed by the outer parse, so re-entering
 # the lex/parse/exec pipeline here is safe. Returns 0 on success (file
 # ran), 1 if the file was absent or unreadable.
-src_buf: Array[16384, uint8]
+src_buf: Array[SRC_BUF_MAX, uint8]
 
 
 def builtin_source(argc: int32) -> int32:
@@ -10800,11 +10790,11 @@ def builtin_source(argc: int32) -> int32:
         return 1
     total: uint64 = 0
     while True:
-        n: int64 = sys_read(fd, &src_buf[total], 16384 - total)
+        n: int64 = sys_read(fd, &src_buf[total], SRC_BUF_MAX - total)
         if n <= 0:
             break
         total = total + cast[uint64](n)
-        if total >= 16384:
+        if total >= SRC_BUF_MAX:
             break
     sys_close(fd)
     if total > 0:
@@ -11503,7 +11493,6 @@ JOB_RUNNING: int32 = 1
 JOB_STOPPED: int32 = 2
 JOB_DONE:    int32 = 3      # exited, not yet reported to the user
 
-JOBS_MAX:    uint64 = 32
 JOB_CMD_MAX: uint64 = 128
 
 job_state:  Array[32, int32]            # JOB_*
@@ -11511,7 +11500,7 @@ job_pgid:   Array[32, int32]            # process-group id (== leader pid)
 job_pid:    Array[32, int32]            # leader pid (single-stage = the cmd)
 job_id:     Array[32, int32]            # human job number [%n]
 job_code:   Array[32, int32]            # exit code once JOB_DONE
-job_cmd:    Array[4096, uint8]          # 32 jobs * 128 bytes, NUL-terminated
+job_cmd:    Array[JOBS_MAX * 128, uint8]          # 8 jobs * 128 bytes, NUL-terminated
 job_next_id: int32 = 1                  # monotonically increasing %n
 job_current: int32 = 0                  # the "+" job (last touched), 0=none
 
@@ -11791,7 +11780,7 @@ def _builtin_bg(argc: int32):
 # --- command substitution `{ ... } (§8) -----------------------------
 # Run a command, capture its stdout into a string. A pipe Chan
 # captures the bytes; we drain it after the command exits.
-capture_buf: Array[4096, uint8]
+capture_buf: Array[CAPTURE_MAX, uint8]
 
 
 def capture_command(sref: uint64) -> int32:
@@ -11821,7 +11810,7 @@ CAPTURE_FD: int32 = 9
 
 
 # Saved argv arena for the nested-capture case (see below).
-cap_argv_save: Array[2048, uint64]   # ARGV_MAX
+cap_argv_save: Array[ARGV_MAX, uint64]   # ARGV_MAX
 
 
 def _run_and_capture(cmdnode: int32) -> uint64:
@@ -11881,11 +11870,11 @@ def _run_and_capture(cmdnode: int32) -> uint64:
     if pid >= 0 and rfd >= 0:
         while True:
             n: int64 = sys_read(rfd, &capture_buf[total],
-                                4096 - total)
+                                CAPTURE_MAX - total)
             if n <= 0:
                 break
             total = total + cast[uint64](n)
-            if total >= 4096:
+            if total >= CAPTURE_MAX:
                 break
         sys_waitpid(pid)
     if rfd >= 0:
@@ -12040,7 +12029,7 @@ def exec_block(node: int32) -> int32:
         # (observed: a malformed value pegged a core re-executing garbage
         # statements — the VT login shells' idle hang). Stop rather than
         # iterate a corrupt/huge count off into uninitialised kid slots.
-        if i >= 8192:
+        if i >= KID_MAX:
             break
         st: int32 = nd_kid_at(node, i)
         ex: int32 = exec_statement(st)
@@ -12529,7 +12518,7 @@ def exec_def(node: int32) -> int32:
         # registry is now 512 wide (a sourced library of shell functions
         # fits) and exhaustion RAISES here, at the `def` that could not be
         # recorded, naming the limit.
-        rt_raise("def: too many functions (FN_MAX=512) — function NOT defined")
+        rt_raise("def: too many functions (FN_MAX) — function NOT defined")
         return EX_NORMAL
     np: Ptr[uint8] = str_ptr(nd_str[nu])
     # A name the registry cannot store VERBATIM must be refused HERE, at the
@@ -13168,7 +13157,6 @@ def _run_prebuilt_command(node: int32, argc: int32) -> int32:
 # to know what `linux` binds — it consumes the same captured ns
 # value as the regular `enter`/`spawn` verbs.
 
-SVC_MAX:        uint64 = 32
 SVC_NAME_MAX:   uint64 = 32
 SVC_CMD_MAX:    uint64 = 256
 SVC_NS_MAX:     uint64 = 16
@@ -13190,10 +13178,10 @@ SVC_RESTART_ALWAYS:    int32 = 2
 # the slot "occupied" (we don't compact on removal — a removed slot is
 # just marked free so its name can be re-registered later).
 svc_in_use:        Array[32, int32]
-svc_name:          Array[1024, uint8]      # 32 * 32 bytes, NUL-terminated
-svc_ns:            Array[512, uint8]       # 32 * 16 bytes, NUL-terminated
-svc_cmd:           Array[8192, uint8]      # 32 * 256 bytes, NUL-terminated
-svc_desc:          Array[3072, uint8]      # 32 * 96 bytes, NUL-terminated
+svc_name:          Array[SVC_MAX * 32, uint8]      # 2 * 32 bytes, NUL-terminated
+svc_ns:            Array[SVC_MAX * 16, uint8]       # 2 * 16 bytes, NUL-terminated
+svc_cmd:           Array[SVC_MAX * 256, uint8]      # 2 * 256 bytes, NUL-terminated
+svc_desc:          Array[SVC_MAX * 96, uint8]      # 2 * 96 bytes, NUL-terminated
 svc_state:         Array[32, int32]
 svc_restart_pol:   Array[32, int32]
 svc_pid:           Array[32, int32]        # 0 when not running
@@ -13483,8 +13471,7 @@ def svc_render_status():
 # from the shell's main argv_ptr/argv_strs arenas so a supervisor tick
 # firing mid-command doesn't trample the in-flight argv.
 SVC_SPAWN_ARGV_MAX:    uint64 = 16
-SVC_SPAWN_ARGV_BYTES:  uint64 = 1024
-svc_spawn_argv_buf:    Array[1024, uint8]
+svc_spawn_argv_buf:    Array[SVC_SPAWN_ARGV_BYTES, uint8]
 svc_spawn_argv_ptr:    Array[16, uint64]
 svc_spawn_argv_n:      uint64 = 0
 svc_spawn_argv_cursor: uint64 = 0
@@ -14027,11 +14014,11 @@ def _svc_source_path(path: Ptr[char]) -> int32:
         return -1
     total: uint64 = 0
     while True:
-        n: int64 = sys_read(fd, &src_buf[total], 16384 - total)
+        n: int64 = sys_read(fd, &src_buf[total], SRC_BUF_MAX - total)
         if n <= 0:
             break
         total = total + cast[uint64](n)
-        if total >= 16384:
+        if total >= SRC_BUF_MAX:
             break
     sys_close(fd)
     if total > 0:
@@ -14040,7 +14027,7 @@ def _svc_source_path(path: Ptr[char]) -> int32:
 
 
 # Scratch buffer for listing /etc/services.d/.
-svc_defs_list: Array[2048, uint8]
+svc_defs_list: Array[SVC_DEFS_LIST_MAX, uint8]
 
 
 def svc_load_all_defs():
@@ -14051,7 +14038,7 @@ def svc_load_all_defs():
     # runlevel — no edit to any rc script. Each entry whose name ends in
     # ".svc" is loaded by its base name (svc_def_load strips nothing, so
     # we pass the leading name; svc_def_load rebuilds the full path).
-    nlist: int64 = _ext_listdir("/etc/services.d", &svc_defs_list[0], 2048)
+    nlist: int64 = _ext_listdir("/etc/services.d", &svc_defs_list[0], SVC_DEFS_LIST_MAX)
     if nlist <= 0:
         return
     p: uint64 = 0
@@ -14385,8 +14372,7 @@ def sys_waitpid_nb(pid: int32) -> int64:
 # Read buffer for the def file. 4 KiB is well above the brief's
 # example (~7 short lines); if a file overflows, the parser truncates
 # it and svc_def_load errs out with "file too long".
-SVC_DEF_BUF_MAX:  uint64 = 4096
-svc_def_buf:      Array[4096, uint8]
+svc_def_buf:      Array[SVC_DEF_BUF_MAX, uint8]
 
 # Per-parse scratch fields. Each entry is NUL-terminated; an empty
 # string for a required field surfaces as the validation error.
@@ -14987,8 +14973,7 @@ glob_leaf: Array[128, uint8]
 # argv cap caused, one layer further out. 64 KiB holds ~8000 short names, well
 # past ARGV_MAX (2048), so argv's loud raise is always the wall that is hit
 # first; a full buffer is nevertheless treated as truncation and raised.
-GLOB_LIST_MAX: uint64 = 65536
-glob_list: Array[65536, uint8]
+glob_list: Array[GLOB_LIST_MAX, uint8]
 
 
 def _fnmatch(pat: Ptr[uint8], name: Ptr[uint8]) -> int32:
@@ -15059,7 +15044,7 @@ def _glob_try(pattern: Ptr[uint8]) -> int32:
         # read. Expanding the glob against a PREFIX of the directory would
         # silently half-do whatever the command is (`rm`, `mv`, `chmod`).
         # Refuse instead; exec_statement's rt_fault check stops the command.
-        rt_raise("glob: directory listing too large (GLOB_LIST_MAX=65536 bytes) — command NOT run")
+        rt_raise("glob: directory listing too large (GLOB_LIST_MAX bytes) — command NOT run")
         return 0
     count: int32 = 0
     p: uint64 = 0
@@ -15130,7 +15115,7 @@ def _ext_listdir(path: Ptr[uint8], buf: Ptr[uint8],
 # the closing `}` (§5), so we count braces and keep reading until they
 # balance. Paste-robust and REPL-friendly.
 
-line_buf:   Array[2048, uint8]
+line_buf:   Array[LINE_MAX, uint8]
 # (Interactive input is collected by the line editor — see ed_readline
 #  below. The rc/init path reads its script into rc_buf directly.)
 
@@ -15193,23 +15178,22 @@ line_buf:   Array[2048, uint8]
 
 GC_MARKED: int32 = -1
 
-gc_fwd_nd:   Array[4096, int32]    # old node id  -> new node id
-gc_fwd_kd:   Array[8192, int32]    # old kid slot -> new kid slot
-gc_fwd_vl:   Array[4096, int32]    # old cell id  -> new cell id
-gc_stk_nd:   Array[4096, int32]
+gc_fwd_nd:   Array[NODE_MAX, int32]    # old node id  -> new node id
+gc_fwd_kd:   Array[KID_MAX, int32]    # old kid slot -> new kid slot
+gc_fwd_vl:   Array[VAL_MAX, int32]    # old cell id  -> new cell id
+gc_stk_nd:   Array[NODE_MAX, int32]
 gc_stk_nd_n: uint64 = 0
-gc_stk_vl:   Array[4096, int32]
+gc_stk_vl:   Array[VAL_MAX, int32]
 gc_stk_vl_n: uint64 = 0
 # Element-pool sweep helper: elem-pool start slot -> owning cell id. Every
 # live span is owned by exactly ONE cell (val_es is only ever assigned a
 # fresh cursor or a relocation target — never copied between cells), so the
 # spans partition the pool and an ascending sweep compacts them in place.
-gc_owner:    Array[4096, int32]
+gc_owner:    Array[LISTELEM_MAX, int32]
 # Strings are variable-length, so compaction stages them out and blits back.
 # A session whose LIVE strings exceed the stage keeps its arena uncompacted
 # (nodes/values still shrink) and str_intern_n's loud overflow still applies.
-GC_STR_STAGE_MAX: uint64 = 65536
-gc_str_stage: Array[65536, uint8]
+gc_str_stage: Array[GC_STR_STAGE_MAX, uint8]
 gc_str_cur:  uint64 = 0
 gc_runs:     uint64 = 0          # collections performed this session
 gc_str_skipped: uint64 = 0       # collections whose live strings overflowed
@@ -15267,7 +15251,7 @@ def _gc_fkd(s: int32) -> int32:
     if s <= 0:
         return 0
     u: uint64 = cast[uint64](s)
-    if u >= 8192:
+    if u >= KID_MAX:
         return 0
     return gc_fwd_kd[u]
 
@@ -15352,7 +15336,7 @@ def _gc_mark_nodes():
         slot: int32 = nd_ks[u]
         while slot != 0:
             su: uint64 = cast[uint64](slot)
-            if su >= 8192:
+            if su >= KID_MAX:
                 break
             if gc_fwd_kd[su] != 0:
                 break                      # already walked (or a cycle)
@@ -15446,7 +15430,7 @@ def gc_collect():
         gc_fwd_nd[i] = 0
         i = i + 1
     k: uint64 = 0
-    while k < 8192:
+    while k < KID_MAX:
         gc_fwd_kd[k] = 0
         k = k + 1
     v: uint64 = 0
@@ -15620,7 +15604,9 @@ def _builtin_arenas():
     write_cstr1(render_int(cast[int64](NODE_MAX)))
     write_cstr1(" kids=")
     write_cstr1(render_int(cast[int64](nd_kid_cursor)))
-    write_cstr1("/8192 vals=")
+    write_cstr1("/")
+    write_cstr1(render_int(cast[int64](KID_MAX)))
+    write_cstr1(" vals=")
     write_cstr1(render_int(cast[int64](val_count)))
     write_cstr1("/")
     write_cstr1(render_int(cast[int64](VAL_MAX)))
@@ -15658,10 +15644,10 @@ def _maybe_recycle_arenas():
     # Collect when ANY arena nears its cap. Reachability decides what
     # survives — a live `def` or variable no longer pins the whole session's
     # garbage (see the header above).
-    if nd_count < NODE_MAX - 1024 and val_count < VAL_MAX - 1024 and \
-            str_cursor < STR_ARENA_MAX - 4096 and \
-            val_elem_cursor < LISTELEM_MAX - 1024 and \
-            nd_kid_cursor < 8192 - 2048:
+    if nd_count < NODE_MAX - RECYCLE_HEADROOM and val_count < VAL_MAX - RECYCLE_HEADROOM and \
+            str_cursor < STR_ARENA_MAX - RECYCLE_STR_HEADROOM and \
+            val_elem_cursor < LISTELEM_MAX - RECYCLE_HEADROOM and \
+            nd_kid_cursor < KID_MAX - RECYCLE_KID_HEADROOM:
         return
     gc_collect()
 
@@ -15866,8 +15852,7 @@ def cont_prompt():
 # One physical input line, generously larger than any line a human
 # types interactively (and smaller than LINE_MAX so a full edited line
 # always fits into line_buf with room for the appended newline).
-ED_LINE_MAX: uint64 = 2047      # < LINE_MAX (2048) so the '\n' always fits
-ed_buf:   Array[2047, uint8]    # the line being edited (no NUL needed)
+ed_buf:   Array[ED_LINE_MAX, uint8]    # the line being edited (no NUL needed)
 ed_len:   uint64 = 0            # number of live bytes in ed_buf
 ed_cur:   uint64 = 0            # cursor position, 0..ed_len
 # SILENT-TRUNCATION LATCH (2026-07-28, same class as the argv cap).
@@ -15886,9 +15871,14 @@ HIST_MAX:  uint64 = 48          # ring depth
 # HIST_WID must stay == ED_LINE_MAX. When it was smaller, _hist_append
 # clamped the stored copy (copy_n > HIST_WID) — so recalling an over-long
 # line with Up gave back a SILENTLY SHORTENED command that Enter then ran.
-HIST_WID:  uint64 = 2047        # bytes per stored line (== ED_LINE_MAX)
-hist_buf:  Array[98256, uint8]  # HIST_MAX * HIST_WID, flattened
-hist_len:  Array[48, uint64]    # live byte count of each slot
+# (HIST_WID is in boards/<board>/shell.ad, beside ED_LINE_MAX.)
+hist_buf:  Array[HIST_BYTES, uint8]  # Hamnix Micro: a packed ring, each line as long as it is; of
+                                     # HIST_BYTES bytes: the oldest lines go when a new one needs room
+hist_off:  Array[HIST_MAX, uint64]    # where each slot's line starts in hist_buf
+hist_live: uint64 = 0           # lines the ring holds now
+hist_used: uint64 = 0           # ... and their bytes
+hist_head: uint64 = 0           # where the next line goes
+hist_len:  Array[HIST_MAX, uint64]    # live byte count of each slot
 hist_count: uint64 = 0          # number of lines ever appended
 # hist_view: -1 == editing a fresh line; >=0 == browsing history,
 # counting back from the newest entry (0 = newest).
@@ -15922,35 +15912,41 @@ def hist_append(buf: Ptr[uint8], n: uint64):
     # interactive convenience.
     if n == 0:
         return
-    if hist_count > 0:
+    if hist_live > 0:
         prev: uint64 = (hist_count - 1) % HIST_MAX
         if hist_len[prev] == n:
             same: int32 = 1
             k: uint64 = 0
             while k < n:
-                if hist_buf[prev * HIST_WID + k] != buf[k]:
+                if hist_buf[(hist_off[prev] + k) % HIST_BYTES] != buf[k]:
                     same = 0
                     break
                 k = k + 1
             if same != 0:
                 return
+    if n > HIST_BYTES or n > HIST_WID:
+        return                          # longer than the ring: not kept (never kept shortened)
+    while hist_live > 0 and (hist_live == HIST_MAX or hist_used + n > HIST_BYTES):
+        oldest: uint64 = (hist_count - hist_live) % HIST_MAX
+        hist_used = hist_used - hist_len[oldest]
+        hist_live = hist_live - 1
     slot: uint64 = hist_count % HIST_MAX
     copy_n: uint64 = n
-    if copy_n > HIST_WID:
-        copy_n = HIST_WID
+    hist_off[slot] = hist_head
     i: uint64 = 0
     while i < copy_n:
-        hist_buf[slot * HIST_WID + i] = buf[i]
+        hist_buf[(hist_head + i) % HIST_BYTES] = buf[i]
         i = i + 1
+    hist_head = (hist_head + copy_n) % HIST_BYTES
+    hist_used = hist_used + copy_n
+    hist_live = hist_live + 1
     hist_len[slot] = copy_n
     hist_count = hist_count + 1
 
 
 def _hist_depth() -> uint64:
     # Number of distinct history entries currently retrievable.
-    if hist_count < HIST_MAX:
-        return hist_count
-    return HIST_MAX
+    return hist_live
 
 
 def _hist_load(back: uint64):
@@ -15960,7 +15956,7 @@ def _hist_load(back: uint64):
     n: uint64 = hist_len[slot]
     i: uint64 = 0
     while i < n:
-        ed_buf[i] = hist_buf[slot * HIST_WID + i]
+        ed_buf[i] = hist_buf[(hist_off[slot] + i) % HIST_BYTES]
         i = i + 1
     ed_len = n
     ed_cur = n
@@ -15976,9 +15972,8 @@ def _hist_load(back: uint64):
 # $HOME/.hamsh_history (falling back to /.hamsh_history when HOME is
 # unset or the bare root placeholder), one command per line, capped at
 # the ring depth (O_TRUNC on save keeps it bounded).
-HIST_FILE_MAX: uint64 = 98256    # read cap == HIST_MAX * HIST_WID
 hist_path_buf: Array[256, uint8]
-hist_file_buf: Array[98256, uint8]
+hist_file_buf: Array[HIST_FILE_MAX, uint8]
 
 
 def _hist_path() -> Ptr[char]:
@@ -16056,7 +16051,13 @@ def hist_save_file():
         slot: uint64 = (hist_count - 1 - b) % HIST_MAX
         n: uint64 = hist_len[slot]
         if n > 0:
-            sys_write(fd, &hist_buf[slot * HIST_WID], n)
+            h0: uint64 = hist_off[slot]
+            h1: uint64 = n
+            if h0 + h1 > HIST_BYTES:
+                h1 = HIST_BYTES - h0
+            sys_write(fd, &hist_buf[h0], h1)
+            if h1 < n:
+                sys_write(fd, &hist_buf[0], n - h1)
             sys_write(fd, &nl[0], 1)
     sys_close(fd)
 
@@ -16412,7 +16413,7 @@ def ed_readline() -> int64:
                 # command the user never wrote (`rm a b … z` minus its
                 # tail). Refuse it, loudly, and hand the caller an empty
                 # line so nothing is parsed or run.
-                write_str(2, "hamsh: input line too long (ED_LINE_MAX=2047 bytes) — line NOT run\n")
+                write_str(2, "hamsh: input line too long (ED_LINE_MAX bytes) — line NOT run\n")
                 ed_len = 0
                 ed_cur = 0
                 ed_truncated = 0
@@ -16569,12 +16570,12 @@ def _hist_slot_contains(back: uint64, q: Ptr[uint8], qlen: uint64) -> int32:
     L: uint64 = hist_len[slot]
     if qlen > L:
         return 0
-    base: uint64 = slot * HIST_WID
+    base: uint64 = hist_off[slot]
     start: uint64 = 0
     last: uint64 = L - qlen
     while start <= last:
         k: uint64 = 0
-        while k < qlen and hist_buf[base + start + k] == q[k]:
+        while k < qlen and hist_buf[(base + start + k) % HIST_BYTES] == q[k]:
             k = k + 1
         if k == qlen:
             return 1
@@ -16609,7 +16610,13 @@ def _rs_paint():
         slot: uint64 = (hist_count - 1 - cast[uint64](rs_back)) % HIST_MAX
         n: uint64 = hist_len[slot]
         if n > 0:
-            sys_write(1, &hist_buf[slot * HIST_WID], n)
+            h0: uint64 = hist_off[slot]
+            h1: uint64 = n
+            if h0 + h1 > HIST_BYTES:
+                h1 = HIST_BYTES - h0
+            sys_write(1, &hist_buf[h0], h1)
+            if h1 < n:
+                sys_write(1, &hist_buf[0], n - h1)
     _ed_esc(cast[Ptr[uint8]]("\x1b[K"))       # clear stale tail
 
 
@@ -16752,11 +16759,11 @@ def _ed_hist_next():
 cmp_buf:   Array[256, uint8]    # running longest common prefix
 cmp_len:   uint64 = 0           # live bytes in cmp_buf
 cmp_count: uint64 = 0           # number of matches seen so far
-cmp_list:  Array[4096, uint8]   # collected "NAME\n" lines for listing
+cmp_list:  Array[CMP_BUF_MAX, uint8]   # collected "NAME\n" lines for listing
 cmp_list_len: uint64 = 0
 cmp_is_dir: int32 = 0           # the SOLE match (cmp_count==1) is a dir
 cmp_dir:   Array[256, uint8]    # path-completion directory
-cmp_scan:  Array[4096, uint8]   # listdir scratch for one directory
+cmp_scan:  Array[CMP_BUF_MAX, uint8]   # listdir scratch for one directory
 
 # A consecutive-Tab counter: a second Tab with no progress lists the
 # candidates. Reset to 0 by every non-Tab key in ground state.
@@ -16826,7 +16833,7 @@ def _cmp_offer(name: Ptr[uint8], nlen: uint64, is_dir: int32):
         cmp_len = hc_common_prefix_len(&cmp_buf[0], cmp_len, name, nlen)
     cmp_count = cmp_count + 1
     # Append "name\n" to the listing buffer (truncate if it overflows).
-    if cmp_list_len + nlen + 1 < 4096:
+    if cmp_list_len + nlen + 1 < CMP_BUF_MAX:
         j: uint64 = 0
         while j < nlen:
             cmp_list[cmp_list_len + j] = name[j]
@@ -16880,7 +16887,7 @@ def _cmp_offer_dir_entries(dir: Ptr[uint8], pfx: Ptr[uint8],
     # List `dir`, offering every entry that begins with `pfx`. When
     # `want_slash` is set the entry's directory-ness is probed so a sole
     # match can be completed with a trailing '/'.
-    n: int64 = _ext_listdir(dir, &cmp_scan[0], 4096)
+    n: int64 = _ext_listdir(dir, &cmp_scan[0], CMP_BUF_MAX)
     if n <= 0:
         return
     dlen: uint64 = cstr_len(dir)
@@ -17479,7 +17486,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
 # needs — and a truncated rc is a silent-failure footgun (the cut
 # lands mid-statement, so the boot recipe runs only partially), so the
 # buffer must stay safely larger than the on-disk rc.
-rc_buf: Array[16384, uint8]
+rc_buf: Array[RC_BUF_MAX, uint8]
 
 
 def _run_rc_path(path: Ptr[char]) -> int32:
@@ -17495,11 +17502,11 @@ def _run_rc_path(path: Ptr[char]) -> int32:
         return 0
     total: uint64 = 0
     while True:
-        n: int64 = sys_read(fd, &rc_buf[total], 16384 - total)
+        n: int64 = sys_read(fd, &rc_buf[total], RC_BUF_MAX - total)
         if n <= 0:
             break
         total = total + cast[uint64](n)
-        if total >= 16384:
+        if total >= RC_BUF_MAX:
             break
     sys_close(fd)
     if total > 0:

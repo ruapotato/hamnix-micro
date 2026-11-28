@@ -51,6 +51,7 @@
 # process is one thread); a new thread gets copies of its creator's.
 
 from board.board import board_storage_init
+from board.config import VFS_NR_OPEN, VFS_DIRBUF
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
@@ -159,9 +160,9 @@ DEV_ZERO: int32 = 3
 DEV_TREE: int32 = 16                # DEV_TREE + n: file n of the drivers' tree (fs/devtree.ad)
 
 VFS_NR_FDS: uint32 = 16             # per thread (Hamnix: 64 per task)
-VFS_NR_OPEN: uint32 = 64            # system-wide open files
+# VFS_NR_OPEN (open files, system-wide) and VFS_DIRBUF (the snapshot of a
+# directory listing): boards/<board>/config.ad
 VFS_PATH_MAX: uint32 = 256
-VFS_DIRBUF: uint64 = 8192
 
 QTDIR: uint32 = 0x80
 DMDIR: uint32 = 0x80000000
@@ -180,7 +181,7 @@ class OpenFile:
     aux1: uint64
 
 
-ofiles: Array[64, OpenFile]
+ofiles: Array[VFS_NR_OPEN, OpenFile]
 fs_lock: Mutex
 vfs_ready: uint32 = 0
 fat_mounted: uint32 = 0

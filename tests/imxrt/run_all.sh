@@ -11,7 +11,7 @@
 #   5. the uSDHC + SD card driver against QEMU's models          (usdhc_qemu.sh)
 #   6. LPUART, LPI2C, LPSPI, GPIO, clock arithmetic against register models
 #      in a QEMU mps2-an500 image                                (drvtest.sh)
-#   7. the Teensy's programs and kernel size patches, in QEMU, in a memory map
+#   7. the Teensy's programs and kernel table sizes, in QEMU, in a memory map
 #      the size of the Teensy's                                  (t41mem.sh)
 # PJRC_CORES=<checkout of PaulStoffregen/cores> adds the comparisons with
 # PJRC's files (FCB, pin table); without it they are skipped, with a note.

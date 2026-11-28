@@ -1,6 +1,6 @@
 # Hamnix Micro: copied from Hamnix user/vi.ad at commit 1c5d976ac08fa89d58eb6a703db5f4153c5398a9
-# (GPL-3.0-or-later, Copyright David Hamner).  Local changes: this 3-line header only;
-# see fs/HAMNIX_ORIGIN.  Do not edit: fix it in Hamnix and copy again.
+# (GPL-3.0-or-later, Copyright David Hamner).  Hamnix Micro is a fork of Hamnix:
+# this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/vi.ad
 #
 # Hamnix `vi` — a modal, vi-shape full-screen text editor. This is the
@@ -45,10 +45,11 @@
 #   :q! (force quit) :x (write if modified, then quit).
 #
 # This is an in-memory editor: the whole file is held in a fixed line
-# pool (MAX_LINES x MAX_COLS). Files larger than that are truncated to
+# pool (VI_MAX_LINES x VI_MAX_COLS). Files larger than that are truncated to
 # fit (and flagged), which is plenty for editing config/source files on
 # a small OS.
 
+from board.progs import VI_MAX_LINES, VI_MAX_COLS
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[char]) -> int32
@@ -59,16 +60,16 @@ extern def sys_yield() -> int32
 
 
 # --- editor capacity -------------------------------------------------
-MAX_LINES: uint64 = 4096        # lines the buffer can hold
-MAX_COLS:  uint64 = 1024        # bytes per line
+# VI_MAX_LINES (lines the buffer can hold) and VI_MAX_COLS (bytes per line):
+# boards/<board>/progs.ad
 SCREEN_ROWS: uint64 = 24        # visible text rows (status line is +1)
 SCREEN_COLS: uint64 = 80        # visible columns (for horizontal clamp)
 
 # Line storage: lines[i][0..len[i]) is the live content of line i.
 # Flattened into one big buffer so the global stays a simple Array.
 # 4096 * 1024 = 4 MiB of .bss — sized for editing real source files.
-lines: Array[4194304, uint8]    # MAX_LINES * MAX_COLS, flattened
-line_len: Array[4096, uint64]   # live byte count of each line
+lines: Array[VI_MAX_LINES * VI_MAX_COLS, uint8]    # flattened
+line_len: Array[VI_MAX_LINES, uint64]   # live byte count of each line
 num_lines: uint64 = 1           # number of lines in the buffer (>=1)
 
 # Cursor + viewport.
@@ -143,7 +144,7 @@ def render_uint(v: uint64) -> Ptr[uint8]:
 
 # Pointer to the first byte of line `i` inside the flattened pool.
 def line_ptr(i: uint64) -> Ptr[uint8]:
-    return cast[Ptr[uint8]](cast[uint64](&lines[0]) + i * MAX_COLS)
+    return cast[Ptr[uint8]](cast[uint64](&lines[0]) + i * VI_MAX_COLS)
 
 
 # ====================================================================
@@ -191,7 +192,7 @@ def load_file(path: Ptr[char]):
             c: uint8 = chunk[i]
             if c == 10:                       # newline -> next line
                 line_len[li] = col
-                if li + 1 >= MAX_LINES:
+                if li + 1 >= VI_MAX_LINES:
                     truncated = 1
                     sys_close(fd)
                     num_lines = li + 1
@@ -200,7 +201,7 @@ def load_file(path: Ptr[char]):
                 col = 0
                 line_len[li] = 0
             else:
-                if col + 1 < MAX_COLS:
+                if col + 1 < VI_MAX_COLS:
                     line_ptr(li)[col] = c
                     col = col + 1
                 else:
@@ -261,7 +262,7 @@ def insert_char(c: uint8):
     # Insert byte c at cur_col on the current line, shifting the tail
     # right, then advance the cursor.
     ll: uint64 = line_len[cur_row]
-    if ll + 1 >= MAX_COLS:
+    if ll + 1 >= VI_MAX_COLS:
         return
     p: Ptr[uint8] = line_ptr(cur_row)
     i: uint64 = ll
@@ -291,7 +292,7 @@ def delete_char_at():
 
 def open_line_below():
     # Insert a fresh empty line after cur_row, shifting lines down.
-    if num_lines + 1 > MAX_LINES:
+    if num_lines + 1 > VI_MAX_LINES:
         return
     i: uint64 = num_lines
     while i > cur_row + 1:
@@ -339,7 +340,7 @@ def split_line():
     # Enter in INSERT mode: split the current line at cur_col. The tail
     # (cur_col..end) becomes a new line below; the cursor moves to its
     # start.
-    if num_lines + 1 > MAX_LINES:
+    if num_lines + 1 > VI_MAX_LINES:
         return
     # Make room for one new line below cur_row.
     i: uint64 = num_lines
@@ -383,7 +384,7 @@ def join_prev():
     cl: uint64 = line_len[cur_row]
     new_col: uint64 = pl
     j: uint64 = 0
-    while j < cl and pl + j < MAX_COLS - 1:
+    while j < cl and pl + j < VI_MAX_COLS - 1:
         prev[pl + j] = cur[j]
         j = j + 1
     line_len[cur_row - 1] = pl + j
@@ -671,7 +672,7 @@ def handle_normal(c: uint8):
 
 def open_line_above_first():
     # 'O' on the first line: shift every line down by one and clear row 0.
-    if num_lines + 1 > MAX_LINES:
+    if num_lines + 1 > VI_MAX_LINES:
         return
     i: uint64 = num_lines
     while i > 0:

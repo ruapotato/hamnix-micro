@@ -17,10 +17,10 @@
 #                           drivers against register models (tests/imxrt/)
 #
 # BOARD picks boards/<dir>/board.mk (the linker script, the vector table, which
-# images exist, per-board size patches).  Adder code imports the board as
-# `board.board`; the compiler runs in $(B)/root, a tree of links to these
-# sources in which `board` is the selected board directory
-# (scripts/mkroot.sh).  Output goes to build/ for qemu-mps2 and to
+# images exist).  Adder code imports the board as `board.board` and its sizes
+# as `board.config` (kernel), `board.progs` (programs) and `board.shell` (the
+# shell); the compiler runs in $(B)/root, a tree of links to these sources in
+# which `board` is the selected board directory (scripts/mkroot.sh).  Output goes to build/ for qemu-mps2 and to
 # build/<BOARD>/ for every other board.
 #
 # ADDER points at a checkout of the Adder compiler that has the
@@ -66,7 +66,6 @@ endif
 #   PROGS_SKIP    programs not built for this board.
 LINK_LD       := boards/$(BOARD_DIR)/link.ld
 IMAGES        := hmicro
-BOARD_PATCHES :=
 PROG_AFLAGS   :=
 CPU           := cortex-m7
 FPU           := fpv5-d16
@@ -114,7 +113,7 @@ SRC_AD := $(wildcard drivers/display/*.c kernel/*.ad kernel/*/*.ad mm/*.ad fs/*.
 # from /bin.  $(B)/user/NAME.elf keeps its symbols; $(B)/user/NAME is the
 # stripped file that goes into the image's ROM file table.
 #   user/progs/NAME.ad    Hamnix Micro's own (tests, examples)
-#   user/hamnix/NAME.ad   copied from Hamnix (fs/HAMNIX_ORIGIN)
+#   user/hamnix/NAME.ad   came from Hamnix (docs/PROVENANCE.md)
 # Per program: STACK_NAME (bytes of stack, default 8192) and HEAP_NAME
 # (bytes of heap for sys_mmap, default 0).
 PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest
@@ -172,8 +171,8 @@ SWAPSTAMP := $(B)/.swaps-$(subst /,_,$(subst =,-is-,$(firstword $(BOARD_SWAPS) n
 $(SWAPSTAMP): | $(B)
 	rm -f $(B)/.swaps-*
 	touch $@
-$(SRCROOT): $(SRC_AD) $(SRC_USER) $(BOARD_PATCHES) scripts/mkroot.sh boards/$(BOARD_DIR)/board.mk $(SWAPSTAMP) | $(B)
-	bash scripts/mkroot.sh $(B)/root $(BOARD_DIR) $(BOARD_PATCHES) $(BOARD_SWAPS)
+$(SRCROOT): $(SRC_AD) $(SRC_USER) scripts/mkroot.sh boards/$(BOARD_DIR)/board.mk $(SWAPSTAMP) | $(B)
+	bash scripts/mkroot.sh $(B)/root $(BOARD_DIR) $(BOARD_SWAPS)
 
 # One Adder translation unit per image: the root file plus its import closure.
 # The compiler resolves imports relative to the current directory, so it runs

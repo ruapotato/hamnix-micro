@@ -43,6 +43,7 @@
 # What Linux's 9P client sends with version=9p2000 is served (docs/9p.md).
 # The server ends when its connection is closed.
 
+from board.progs import EXPORTFS_MSIZE, EXPORTFS_NFID, EXPORTFS_DLIST
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -58,36 +59,35 @@ extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 extern def sys_socketpair(domain: int32, type: int32, protocol: int32, sv: Ptr[int32]) -> int32
 extern def sys_srv_post(name: Ptr[uint8], srvfd: int32) -> int32
 
-MSIZE: uint32 = 4120                # one message: 4096 bytes of data + the largest header
+# EXPORTFS_MSIZE (one message), EXPORTFS_NFID (fids) and EXPORTFS_DLIST (a
+# directory's names, as the kernel lists them): boards/<board>/progs.ad
 DEV_MSIZE: uint32 = 280             # ... over a device: a whole request must fit a serial
                                     # driver's receive buffer before the sender is held off
                                     # (the console's is 1024 bytes, throttled at 512)
 IOHDR: uint32 = 24
-NFID: uint32 = 32
 PATHMAX: uint32 = 128
-DLIST: uint32 = 2048                # a directory's names, as the kernel lists them
 
-rx: Array[4120, uint8]
-tx: Array[4120, uint8]
-dlist: Array[2048, uint8]
+rx: Array[EXPORTFS_MSIZE, uint8]
+tx: Array[EXPORTFS_MSIZE, uint8]
+dlist: Array[EXPORTFS_DLIST, uint8]
 sbuf: Array[256, uint8]
 tmp: Array[160, uint8]
 root: Array[128, uint8]
 sv: Array[2, int32]
 
-f_used: Array[32, uint32]
-f_fid: Array[32, uint32]
-f_fd: Array[32, int32]              # -1: not open
-f_dir: Array[32, uint32]
-f_doff: Array[32, uint64]           # where the next directory read must start
-f_dent: Array[32, uint32]           # ... and which entry that is
-f_path: Array[4096, uint8]          # 32 x 128
+f_used: Array[EXPORTFS_NFID, uint32]
+f_fid: Array[EXPORTFS_NFID, uint32]
+f_fd: Array[EXPORTFS_NFID, int32]              # -1: not open
+f_dir: Array[EXPORTFS_NFID, uint32]
+f_doff: Array[EXPORTFS_NFID, uint64]           # where the next directory read must start
+f_dent: Array[EXPORTFS_NFID, uint32]           # ... and which entry that is
+f_path: Array[EXPORTFS_NFID * PATHMAX, uint8]
 
 rfd: int32 = 0
 wfd: int32 = 1
-msize: uint32 = 4120
+msize: uint32 = 0                   # EXPORTFS_MSIZE, set in main
 served: uint64 = 0
-max_msize: uint32 = 4120
+max_msize: uint32 = 0               # the same
 wire: int32 = -1                    # /dev/consctl, when the console is the transport
 muxdev: uint32 = 0                  # the transport is /dev/mux/export
 last_read: int64 = 1                # what the last read of the transport returned
@@ -185,7 +185,7 @@ def rerror_sys() -> int32:
 
 def fid_find(fid: uint32) -> int32:
     i: uint32 = 0
-    while i < NFID:
+    while i < EXPORTFS_NFID:
         if f_used[i] != 0 and f_fid[i] == fid:
             return cast[int32](i)
         i = i + 1
@@ -194,7 +194,7 @@ def fid_find(fid: uint32) -> int32:
 
 def fid_new(fid: uint32) -> int32:
     i: uint32 = 0
-    while i < NFID:
+    while i < EXPORTFS_NFID:
         if f_used[i] == 0:
             f_used[i] = 1
             f_fid[i] = fid
@@ -269,7 +269,7 @@ def t_version() -> int32:
         return reply(101, o0 + 7)
     msize = m
     i: uint32 = 0
-    while i < NFID:
+    while i < EXPORTFS_NFID:
         if f_used[i] != 0:
             fid_drop(i)
         i = i + 1
@@ -449,7 +449,7 @@ def read_dir(u: uint32, off: uint64, count: uint32) -> int32:
         f_doff[u] = 0
         f_dent[u] = 0
     sys_lseek(f_fd[u], 0, 0)
-    ln: int64 = sys_read(f_fd[u], &dlist[0], cast[uint64](DLIST))
+    ln: int64 = sys_read(f_fd[u], &dlist[0], cast[uint64](EXPORTFS_DLIST))
     if ln < 0:
         return rerror_sys()
     o: uint32 = 11
@@ -596,7 +596,7 @@ def t_wstat(size: uint32) -> int32:
             return rerror("wstat: a directory has no length to set")
         if hi != 0 or lo > cur:
             return rerror("wstat: a file is not made longer this way")
-        if lo > MSIZE - 16:
+        if lo > EXPORTFS_MSIZE - 16:
             return rerror("wstat: a file can be cut to nothing or to less than one message")
         fd: int32 = 0
         if lo != 0:
@@ -653,7 +653,7 @@ def serve_one() -> int32:
     if read_exact(&rx[0], 4) < 0:
         return 0
     size: uint32 = g32(&rx[0], 0)
-    if size < 7 or size > MSIZE:
+    if size < 7 or size > EXPORTFS_MSIZE:
         return -1
     if read_exact(&rx[4], size - 4) < 0:
         return 0
@@ -694,6 +694,8 @@ def serve_one() -> int32:
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    msize = EXPORTFS_MSIZE
+    max_msize = EXPORTFS_MSIZE
     if argc < 2:
         say("usage: exportfs -s NAME [DIR]   or   exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
@@ -780,7 +782,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             # the next read fails and this server ends.
             wfail = 0
             fi: uint32 = 0
-            while fi < NFID:
+            while fi < EXPORTFS_NFID:
                 if f_used[fi] != 0:
                     fid_drop(fi)
                 fi = fi + 1

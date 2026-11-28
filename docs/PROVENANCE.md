@@ -1,0 +1,66 @@
+# Where the code came from
+
+Hamnix Micro is a fork of [Hamnix](https://github.com/HamnixOS/Hamnix), David
+Hamner's x86-64 operating system written in the same language, Adder.  The
+files below were taken from Hamnix at commit
+`1c5d976ac08fa89d58eb6a703db5f4153c5398a9` (licence GPL-3.0-or-later,
+Copyright David Hamner; Hamnix Micro is AGPL-3.0-or-later, and GPLv3
+section 13 allows the combination).  Everything else in this tree was
+written for Hamnix Micro.
+
+They are ordinary source files here.  Until version 0.8 they were kept as
+byte-identical copies, checked by hash, and changed only by patch files
+applied at build time (one set per board); that scheme is gone.  A file is
+edited in place, and what differs between boards is a named size in the
+board's directory (`boards/<board>/config.ad` for the kernel, `progs.ad` for
+programs, `shell.ad` for the shell).  The first line of each file still names
+its origin.
+
+To see what has changed in a file since it was taken: drop its first three
+lines (the origin header) and compare with `git show 1c5d976a:<Hamnix path>`
+in a Hamnix checkout.  A fix made in Hamnix is taken by hand, like a change
+from any other related project.
+
+| File here | Hamnix path | State when the patch scheme was retired |
+|---|---|---|
+| `fs/tmpfs.ad` | `fs/tmpfs.ad` | table, chunk and name sizes come from the board (board.config) |
+| `fs/vfs_mount.ad` | `fs/vfs_mount.ad` | as taken |
+| `lib/p9dir.ad` | `lib/p9dir.ad` | as taken |
+| `lib/9p/9p.ad` | `lib/9p/9p.ad` | as taken |
+| `user/hamnix/echo.ad` | `user/echo.ad` | as taken |
+| `user/hamnix/cat.ad` | `user/cat.ad` | as taken |
+| `user/hamnix/ls.ad` | `user/ls.ad` | listing buffer size comes from the board (board.progs) |
+| `user/hamnix/cp.ad` | `user/cp.ad` | as taken |
+| `user/hamnix/rm.ad` | `user/rm.ad` | as taken |
+| `user/hamnix/mkdir.ad` | `user/mkdir.ad` | as taken |
+| `user/hamnix/wc.ad` | `user/wc.ad` | as taken |
+| `user/hamnix/head.ad` | `user/head.ad` | as taken |
+| `user/hamnix/grep.ad` | `user/grep.ad` | buffer sizes come from the board (board.progs) |
+| `user/hamnix/hamsh.ad` | `user/hamsh.ad` | arena and buffer sizes come from the board (board.shell); history is a packed ring |
+| `lib/p9.ad` | `lib/p9.ad` | as taken |
+| `lib/perror.ad` | `lib/perror.ad` | as taken |
+| `lib/regex.ad` | `lib/regex.ad` | table sizes come from the board (board.progs) |
+| `lib/hamcomplete.ad` | `lib/hamcomplete.ad` | as taken |
+| `lib/passwd/passwd.ad` | `lib/passwd/passwd.ad` | table size comes from the board (board.progs) |
+| `fs/fat.ad` | `fs/fat.ad` | as taken |
+| `user/hamnix/mv.ad` | `user/mv.ad` | as taken |
+| `user/hamnix/touch.ad` | `user/touch.ad` | as taken |
+| `user/hamnix/tail.ad` | `user/tail.ad` | as taken |
+| `user/hamnix/sort.ad` | `user/sort.ad` | buffer sizes come from the board (board.progs) |
+| `user/hamnix/uniq.ad` | `user/uniq.ad` | as taken |
+| `user/hamnix/tr.ad` | `user/tr.ad` | as taken |
+| `user/hamnix/date.ad` | `user/date.ad` | as taken |
+| `user/hamnix/df.ad` | `user/df.ad` | as taken |
+| `user/hamnix/free.ad` | `user/free.ad` | as taken |
+| `user/hamnix/ps.ad` | `user/ps.ad` | as taken |
+| `user/hamnix/kill.ad` | `user/kill.ad` | as taken |
+| `user/hamnix/od.ad` | `user/od.ad` | as taken |
+| `user/hamnix/tee.ad` | `user/tee.ad` | as taken |
+| `user/hamnix/cut.ad` | `user/cut.ad` | as taken |
+| `user/hamnix/seq.ad` | `user/seq.ad` | as taken |
+| `user/hamnix/vi.ad` | `user/vi.ad` | line store size comes from the board (board.progs) |
+| `user/hamnix/p9srv_demo.ad` | `user/p9srv_demo.ad` | as taken |
+
+`make test` (part 2) checks that every file in this table exists and names
+its origin, that no patch files are left, and that every board's
+`config.ad`, `progs.ad` and `shell.ad` define the same names.

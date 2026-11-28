@@ -32,7 +32,8 @@ OPT ?= -Oz
 # go if room is needed: ptest (12 KB, a test program), vi (9 KB), sort, cut,
 # tr, idlestat (docs/boards/feather-nrf52840.md, size).
 PROGS_SKIP := crel p9srv_demo srv
-BOARD_PATCHES := $(wildcard boards/feather_nrf52840/patches/*/*.patch boards/feather_nrf52840/patches/*/*/*.patch)
+# Sizes of kernel tables, program buffers and the shell's arenas on this
+# board: config.ad, progs.ad and shell.ad here.
 # The UARTE's receive path (the console).
 #   dma       soc/nrf52/uarte.ad: two DMA buffers in turn, bytes counted by
 #             TIMER1 through PPI.  The default since milestone 7.  NEVER RUN

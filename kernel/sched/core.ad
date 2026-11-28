@@ -35,13 +35,14 @@ from kernel.rt import rt_memset
 from mm.slab import kmalloc_aligned, kfree, umalloc_aligned, ufree, pfree
 from kernel.mpu import mpu_switch, mpu_ctx_set, MpuCtx
 from board.board import board_tick_start, board_tick_stop_for, board_tick_resume
+from board.config import THREAD_MAX, KSTACK_DEFAULT, REAPER_STACK
 
-THREAD_MAX: uint32 = 32
+# THREAD_MAX (threads and processes at once), KSTACK_DEFAULT (a process's
+# kernel stack) and REAPER_STACK are the board's: boards/<board>/config.ad.
 SCHED_PRIOS: uint32 = 8
 SCHED_HZ: uint32 = 1000
 SCHED_SLICE: uint32 = 10
 STACK_GUARD: uint32 = 1024         # no-access MPU region at the bottom of a stack
-KSTACK_DEFAULT: uint32 = 16384
 STACK_FILL: uint32 = 0xA5A5A5A5
 
 T_UNUSED: uint32 = 0
@@ -160,7 +161,7 @@ class Thread:
     name: Array[16, uint8]
 
 
-threads: Array[32, Thread]
+threads: Array[THREAD_MAX, Thread]
 sched_current: uint64 = 0           # Ptr[Thread]; read by switch.S
 sched_running: uint32 = 0
 sched_ticks: volatile uint64 = 0
@@ -1545,7 +1546,7 @@ def sched_init():
     wq_init(&reaper_wq)
     wq_init(&idle_poll_wq)
     thread_create("idle", cast[uint64](&_idle_main), 0, SCHED_PRIOS - 1, 2048, 0)
-    thread_create("reaper", cast[uint64](&_reaper_main), 0, SCHED_PRIOS - 2, 8192, 0)
+    thread_create("reaper", cast[uint64](&_reaper_main), 0, SCHED_PRIOS - 2, REAPER_STACK, 0)
 
 
 # Start scheduling: never returns.  Interrupt priorities: SVCall, SysTick and

@@ -1,6 +1,6 @@
 # Hamnix Micro: copied from Hamnix user/ls.ad at commit 1c5d976ac08fa89d58eb6a703db5f4153c5398a9
-# (GPL-3.0-or-later, Copyright David Hamner).  Local changes: this 3-line header only;
-# see fs/HAMNIX_ORIGIN.  Do not edit: fix it in Hamnix and copy again.
+# (GPL-3.0-or-later, Copyright David Hamner).  Hamnix Micro is a fork of Hamnix:
+# this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/ls.ad
 #
 # Minimal Hamnix `ls`. Two modes:
@@ -25,6 +25,7 @@
 #                         where <mode-string> renders the perm-bits + a
 #                         leading 'd' for QTDIR.
 
+from board.progs import LS_LISTBUF
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[char]) -> int32
@@ -40,14 +41,14 @@ from lib.p9dir import P9_DMDIR
 from lib.9p.9p import P9_QTDIR
 
 
-# LISTBUF — the raw "NAME\n" directory-listing buffer. At 4096 a directory
+# LS_LISTBUF — the raw "NAME\n" directory-listing buffer. At 4096 a directory
 # whose listing exceeded 4 KiB (~500 short names) was SILENTLY CUT: p9_listdir
 # stops when the buffer fills, so `ls` printed a PREFIX of the directory and
 # exited 0, and anything piping it (`ls | wc -l`, `ls | grep`) got a confident
 # undercount. Same class as the hamsh argv/glob caps fixed 2026-07-28. 64 KiB
 # holds ~8000 short names, and a FULL buffer is now reported on stderr with a
 # nonzero exit rather than passed off as a complete listing.
-LISTBUF:  uint64 = 65536
+# LS_LISTBUF: boards/<board>/progs.ad
 
 
 def strlen_u8(s: Ptr[uint8]) -> uint64:
@@ -77,7 +78,7 @@ def write_dec(fd: int32, v: uint64):
 
 
 # BSS scratch buffers — Adder quirks: module-scope BSS only.
-ls_buf: Array[65536, uint8]   # LISTBUF
+ls_buf: Array[LS_LISTBUF, uint8]
 ls_modebuf: Array[12, uint8]
 
 
@@ -136,7 +137,7 @@ def ls_long(target: Ptr[char]) -> int32:
         # Backing doesn't support Dir-record mode yet. Fall back to the
         # cheap line-stream path (which is the legacy ls behaviour).
         sys_close(fd)
-        n_fb: int64 = p9_listdir(target, &ls_buf[0], LISTBUF)
+        n_fb: int64 = p9_listdir(target, &ls_buf[0], LS_LISTBUF)
         if n_fb < 0:
             write_str(2, "ls: listdir failed\n")
             return 1
@@ -144,10 +145,10 @@ def ls_long(target: Ptr[char]) -> int32:
         return 0
     # Drain the Dir-record stream into ls_buf.
     total: uint64 = 0
-    while total < LISTBUF:
+    while total < LS_LISTBUF:
         slice_ptr: Ptr[uint8] = cast[Ptr[uint8]](
             cast[uint64](&ls_buf[0]) + total)
-        n: int64 = sys_read(fd, slice_ptr, LISTBUF - total)
+        n: int64 = sys_read(fd, slice_ptr, LS_LISTBUF - total)
         if n <= 0:
             break
         total = total + cast[uint64](n)
@@ -197,17 +198,17 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if long_mode != 0:
         return ls_long(target)
     # Plain ls: line-stream path, unchanged.
-    n: int64 = p9_listdir(target, &ls_buf[0], LISTBUF)
+    n: int64 = p9_listdir(target, &ls_buf[0], LS_LISTBUF)
     if n < 0:
         write_str(2, "ls: listdir failed: ")
         write_str(2, cast[Ptr[uint8]](target))
         write_str(2, "\n")
         return 1
     sys_write(1, &ls_buf[0], cast[uint64](n))
-    if cast[uint64](n) >= LISTBUF:
+    if cast[uint64](n) >= LS_LISTBUF:
         # The listing filled the buffer, so entries past it were never read.
         # Say so and fail — a truncated listing reported as success is how a
         # user (or a script) concludes a directory is smaller than it is.
-        write_str(2, "ls: listing TRUNCATED at 65536 bytes — output is INCOMPLETE\n")
+        write_str(2, "ls: listing TRUNCATED (LS_LISTBUF bytes) — output is INCOMPLETE\n")
         return 1
     return 0

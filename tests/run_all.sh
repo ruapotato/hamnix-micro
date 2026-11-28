@@ -98,27 +98,31 @@ fi
 
 fi
 if want 2; then
-echo "[test] === 2. files copied from Hamnix are unmodified, or differ only by a recorded patch (fs/HAMNIX_ORIGIN)"
-ncopies=0; npatched=0
-while read -r sum path; do
-    case "$sum" in \#*|"") continue;; esac
-    ncopies=$((ncopies+1))
-    head -1 "$path" | grep -q '^# Hamnix Micro: copied from Hamnix' || { bad "$path has no origin header"; continue; }
-    if [ -f "$path.patch" ]; then
-        # the copy minus its header, with the recorded patch taken out again,
-        # must be the Hamnix original
-        npatched=$((npatched+1))
-        tail -n +4 "$path" > $B/origin_check.tmp
-        have="$(patch -R -s -o - $B/origin_check.tmp "$path.patch" 2>/dev/null | sha256sum | cut -d' ' -f1)"
-        nlines="$(grep -c '^[-+][^-+]' "$path.patch")"
-        [ "$have" = "$sum" ] && ok "$path is its Hamnix original plus $path.patch ($nlines changed lines)" \
-            || bad "$path is not its Hamnix original plus $path.patch"
-    else
-        have="$(tail -n +4 "$path" | sha256sum | cut -d' ' -f1)"
-        [ "$have" = "$sum" ] && ok "$path matches its Hamnix original" || bad "$path differs from the recorded Hamnix original"
-    fi
-done < fs/HAMNIX_ORIGIN
-[ "$ncopies" -ge 4 ] && ok "$ncopies copied files listed, $npatched of them with a patch file" || bad "$ncopies copied files listed, expected at least 4"
+echo "[test] === 2. files that came from Hamnix are recorded (docs/PROVENANCE.md); every board defines the same sizes"
+nfrom=0
+while IFS='|' read -r _ path _; do
+    path="$(echo "$path" | tr -d ' `')"
+    case "$path" in */*.ad) ;; *) continue;; esac
+    nfrom=$((nfrom+1))
+    [ -f "$path" ] || { bad "docs/PROVENANCE.md lists $path, which does not exist"; continue; }
+    head -1 "$path" | grep -q '^# Hamnix Micro: copied from Hamnix .* at commit [0-9a-f]\{40\}' || bad "$path does not name its origin in its first line"
+done < docs/PROVENANCE.md
+[ "$nfrom" -ge 30 ] && ok "$nfrom files from Hamnix listed, each present and naming its origin" || bad "$nfrom files listed in docs/PROVENANCE.md, expected at least 30"
+nheads="$(grep -l '^# Hamnix Micro: copied from Hamnix' $(git ls-files '*.ad' 2>/dev/null || find . -name '*.ad' -not -path './build/*') 2>/dev/null | wc -l)"
+[ "$nheads" = "$nfrom" ] && ok "no file names a Hamnix origin without being listed" || bad "$nheads files name a Hamnix origin, $nfrom are listed"
+npatch="$(find . -name '*.patch' -not -path './build/*' -not -path './third_party/*' | wc -l)"
+[ "$npatch" = 0 ] && ok "no patch files: sources are edited in place" || bad "$npatch .patch files in the tree"
+# The sizes a board chooses: the same names, each once, in every board's file.
+for cf in config progs shell; do
+    ref="$(grep -o '^[A-Za-z_][A-Za-z0-9_]*:' boards/mps2_an500/$cf.ad | sort)"
+    nn="$(echo "$ref" | wc -l)"; same=1
+    [ "$(echo "$ref" | uniq -d | wc -l)" = 0 ] || { bad "boards/mps2_an500/$cf.ad defines a name twice"; same=0; }
+    for bd in boards/*/; do
+        [ -f "$bd$cf.ad" ] || { bad "$bd has no $cf.ad"; same=0; continue; }
+        [ "$(grep -o '^[A-Za-z_][A-Za-z0-9_]*:' "$bd$cf.ad" | sort)" = "$ref" ] || { bad "$bd$cf.ad does not define the same names as boards/mps2_an500/$cf.ad"; same=0; }
+    done
+    [ $same = 1 ] && ok "every board's $cf.ad defines the same $nn sizes"
+done
 
 echo "[test] === 2b. third-party C code is unmodified, and C and Adder only meet through extern \"C\""
 nthird=0

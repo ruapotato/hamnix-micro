@@ -1,6 +1,6 @@
 # Hamnix Micro: copied from Hamnix lib/regex.ad at commit 1c5d976ac08fa89d58eb6a703db5f4153c5398a9
-# (GPL-3.0-or-later, Copyright David Hamner).  Local changes: this 3-line header only;
-# see fs/HAMNIX_ORIGIN.  Do not edit: fix it in Hamnix and copy again.
+# (GPL-3.0-or-later, Copyright David Hamner).  Hamnix Micro is a fork of Hamnix:
+# this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # lib/regex.ad
 #
 # A small, self-contained, EXTERN-FREE regular-expression engine shared
@@ -32,6 +32,8 @@
 # extern-free and pure compute, so it compiles for BOTH the on-device
 # x86_64-adder-user target and the x86_64-linux host cross-check.
 
+from board.progs import RX_MAX_NODES, RX_MAX_CLASS_ROWS, RX_CONT_MAX, RX_REP_ENDS
+
 # ---- node types --------------------------------------------------
 # NT_CHAR   literal byte (rx_nch)
 # NT_ANY    '.'  (any byte except '\n')
@@ -52,22 +54,22 @@ NT_ALT:    int32 = 6
 NT_REPEAT: int32 = 7
 NT_EMPTY:  int32 = 8
 
-RX_MAX_NODES:      int32 = 2048
-RX_MAX_CLASS_ROWS: int32 = 128
+# RX_MAX_NODES, RX_MAX_CLASS_ROWS, RX_CONT_MAX and RX_REP_ENDS are the
+# board's: boards/<board>/progs.ad.
 
 # ---- compiled program (node arena) -------------------------------
-rx_ntype:   Array[2048, int32]
-rx_nch:     Array[2048, uint8]
-rx_ncls_of: Array[2048, int32]
-rx_nmin:    Array[2048, int32]
-rx_nmax:    Array[2048, int32]
-rx_na:      Array[2048, int32]
-rx_nb:      Array[2048, int32]
+rx_ntype:   Array[RX_MAX_NODES, int32]
+rx_nch:     Array[RX_MAX_NODES, uint8]
+rx_ncls_of: Array[RX_MAX_NODES, int32]
+rx_nmin:    Array[RX_MAX_NODES, int32]
+rx_nmax:    Array[RX_MAX_NODES, int32]
+rx_na:      Array[RX_MAX_NODES, int32]
+rx_nb:      Array[RX_MAX_NODES, int32]
 rx_nn:      int32 = 0
 rx_root:    int32 = 0
 
 # bracket-class rows: RX_MAX_CLASS_ROWS * 256 booleans (0/1)
-rx_cls:      Array[32768, uint8]
+rx_cls:      Array[RX_MAX_CLASS_ROWS * 256, uint8]
 rx_nclsrows: int32 = 0
 
 # ---- parser state ------------------------------------------------
@@ -84,14 +86,13 @@ rx_text: Ptr[uint8]
 rx_tlen: uint64 = 0
 
 # continuation stack: node indices still to match after the current one
-rx_contstk: Array[4096, int32]
+rx_contstk: Array[RX_CONT_MAX, int32]
 contdepth:  int32 = 0
 cont_base:  int32 = 0
 
 # per-repeat-depth end-position stacks for greedy backtracking
 RX_MAXREPDEPTH: int32 = 4
-RX_REP_ENDS:    int32 = 32768
-rx_ends:    Array[131072, int32]   # RX_MAXREPDEPTH * RX_REP_ENDS
+rx_ends:    Array[RX_MAXREPDEPTH * RX_REP_ENDS, int32]
 rx_repdepth: int32 = 0
 
 # ---- results (leftmost match span, byte offsets into rx_text) ----

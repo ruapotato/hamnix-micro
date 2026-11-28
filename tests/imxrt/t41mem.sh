@@ -4,9 +4,9 @@
 # The Teensy 4.1's software in the Teensy's memory, in QEMU.
 #
 # Builds a QEMU mps2-an500 system image whose /bin holds the programs of
-# build/teensy41/user/ -- the same files that go into the Teensy image, size
-# patches and --llvm-optsize included -- and whose kernel carries the
-# teensy41 tmpfs patch, linked with:
+# build/teensy41/user/ -- the same files that go into the Teensy image, its
+# sizes and --llvm-optsize included -- and whose kernel has the Teensy's
+# table sizes (boards/teensy41/config.ad), linked with:
 #   * a kernel heap of exactly the Teensy's (__heap_end - __heap_start of
 #     build/teensy41/hmicro.elf: what DTCM leaves after data and stacks);
 #   * a program arena of exactly the Teensy's 704 KB, 1 MB aligned like its
@@ -36,7 +36,7 @@ arena=$(( 0x$(llvm-nm $T/hmicro.elf | awk '$3=="__prog_end"{print $1}') - 0x$(ll
 echo "[t41mem] Teensy kernel heap $heap bytes, program arena $arena bytes"
 # (The QEMU board's emulated display stays off in this image: its
 # board_display_start refuses with a heap as small as the Teensy's.)
-bash scripts/mkroot.sh $B/root mps2_an500 boards/teensy41/patches/fs/tmpfs.ad.patch || exit 1
+bash scripts/mkroot.sh $B/root mps2_an500 boards/mps2_an500/config.ad=boards/teensy41/config.ad || exit 1
 (cd $B/root && "$AC" --backend=llvm --target=thumbv7em-none-eabihf init/main.ad "$(pwd)/../hmicro.ll") > $B/compile.log 2>&1 || { cat $B/compile.log; exit 1; }
 clang $CPU -O2 -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-override-module -c $B/hmicro.ll -o $B/hmicro.o || exit 1
 PROGS="hello ptest crel halt echo cat ls cp rm mkdir wc head grep hamsh"

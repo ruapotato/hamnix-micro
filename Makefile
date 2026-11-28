@@ -175,14 +175,15 @@ $(B):
 # The tree the compiler runs in (see the top of this file).
 # BOARD_SWAPS (board.mk): PATH=REPLACEMENT pairs, files of the tree that this
 # build takes from another file (a board's choice between two drivers).  The
-# choice is part of a stamp's name, so changing it rebuilds the tree.
+# tree is made again, and everything compiled again, when the choice changes.
 SRCROOT := $(B)/root/.stamp
-empty :=
-space := $(empty) $(empty)
-SWAPSTAMP := $(B)/.swaps-$(subst /,_,$(subst =,-is-,$(subst $(space),+,$(strip $(BOARD_SWAPS) none))))
-$(SWAPSTAMP): | $(B)
-	rm -f $(B)/.swaps-*
-	touch $@
+# $(B)/.swaps holds the choice; it is rewritten (and the tree made again)
+# only when the choice is another one than last time.
+SWAPSTAMP := $(B)/.swaps
+.PHONY: swaps-check
+swaps-check: | $(B)
+	@echo '$(strip $(BOARD_SWAPS))' | cmp -s - $(SWAPSTAMP) || echo '$(strip $(BOARD_SWAPS))' > $(SWAPSTAMP)
+$(SWAPSTAMP): swaps-check ;
 $(SRCROOT): $(SRC_AD) $(SRC_USER) scripts/mkroot.sh boards/$(BOARD_DIR)/board.mk $(SWAPSTAMP) | $(B)
 	bash scripts/mkroot.sh $(B)/root $(BOARD_DIR) $(BOARD_SWAPS)
 
@@ -263,7 +264,7 @@ $(B)/user/grow.o: user/rt/grow.S | $(B)/user
 	$(CLANG) $(UAFLAGS) -c $< -o $@
 
 $(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o user/rt/prog.ld user/rt/prog_rwpi.ld
-	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $< $(if $(GROW_$*),$(B)/user/grow.o --defsym=__hmicro_grow=$(GROW_$*))
+	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__hmicro_stack=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $< $(if $(GROW_$*),$(B)/user/grow.o --defsym=__hmicro_grow=$(GROW_$*))
 
 $(B)/user/%: $(B)/user/%.elf
 	$(STRIP) --strip-all -o $@ $<

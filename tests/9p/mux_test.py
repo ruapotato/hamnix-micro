@@ -229,6 +229,19 @@ def main(argv):
 
         # ---- channel 1: the device's tree from the host
         check(m.start_export("/"), "`exportfs /dev/mux/export &` typed at the prompt; the device reports a server reading the channel")
+        # ---- both directions at once, and programs started beside them.  On the
+        # real Feather (version 0.8) this is where `cp` could not be loaded:
+        # exportfs running, /srv/pc mounted, and a shell of 112 KB.
+        hello = open(os.path.join(udir, "hello"), "rb").read()
+        cp_ok = d.sh("cp /bin/hello /n/pc/hello-copy ; echo cp-both $status | tr a-z A-Z", "CP-BOTH 0\r", 90)
+        try:
+            same = open(os.path.join(pc, "hello-copy"), "rb").read() == hello
+        except OSError:
+            same = False
+        check(cp_ok and same, "exportfs serving and /srv/pc mounted at once: cp /bin/hello /n/pc/hello-copy starts and the PC has the file (%d bytes, identical)" % len(hello))
+        nh = len([f for f in os.listdir(udir) if "." not in f and "h" in f])
+        check(d.sh("ls /bin | grep h | wc ; echo pipe-both $status | tr a-z A-Z", "PIPE-BOTH 0\r", 90) and (b"%d %d " % (nh, nh)) in d.txt,
+              "... and a pipeline of three programs beside them: ls /bin | grep h | wc counts %d names" % nh)
         marks = {"sent": 0, "seen": 0, "busy": False}
 
         def tick():

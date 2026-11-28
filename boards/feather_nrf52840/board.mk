@@ -56,11 +56,36 @@ endif
 NRF_APP_START ?= 0x26000
 UF2_FAMILY := 0xADA52840
 LDFLAGS_BOARD := --defsym=__app_start=$(NRF_APP_START)
-# Stacks (bytes; the rest of a program's block is its data).  Measured
-# needs: docs/boards/feather-nrf52840.md, memory.
+# Stacks (bytes; the rest of a program's block is its data).  A program's
+# stack also holds its arguments and environment (up to 1 KiB here).  The
+# numbers are what each program used at most in the Renode sessions (the
+# shell session, tests/shell/tools_session.txt with a command line of 400
+# characters, the heavy session; docs/shell-memory.md has the table), plus
+# 512 for a longer command line, plus a quarter, rounded up to 1 KiB:
+#   2048   the default: every program that used 912 or less
+#   3072   wc (1,440: a 1 KiB buffer on its stack), df (1,296); exportfs
+#          (536, but a server that stays: its block is 10 KiB either way)
+#   4096   tr (2,400); and what was not measured through, or is a test:
+#          cp (-r recurses), vi (1,352 for one short edit), kill, keypress,
+#          ptest, notetest (4,016 of 4,096 in its own stack test)
+#   8192   grep (7,196: its matcher recurses), the shell (below)
+STACK_DEFAULT_BOARD := 2048
+STACK_wc := 3072
+STACK_df := 3072
+STACK_exportfs := 3072
+STACK_tr := 4096
+STACK_cp := 4096
+STACK_vi := 4096
+STACK_kill := 4096
+STACK_keypress := 4096
+STACK_ptest := 4096
+STACK_notetest := 4096
+STACK_grep := 8192
+# The shell: 1,400 bytes for an ordinary command line, 360 more for each
+# level of a function that calls itself (5,676 at the twelve levels the
+# shell allows); it refuses to go deeper when fewer than SH_STACK_RESERVE
+# (shell.ad) are left.
 STACK_hamsh := 8192
 # The shell's block may grow to this (its arenas grow and shrink:
 # docs/shell-memory.md): a 128 KiB MPU region at 0x20020000, to the end of RAM.
 GROW_hamsh := 131072
-STACK_DEFAULT_BOARD := 4096
-STACK_grep := 8192

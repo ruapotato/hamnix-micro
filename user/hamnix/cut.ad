@@ -17,17 +17,18 @@
 # 1-based. Ranges are sorted and merged (adjacent ranges coalesce) exactly
 # like GNU, so output positions are always ascending and de-duplicated.
 #
-# This reads whole lines into a fixed buffer; lines longer than LINE_CAP
+# This reads whole lines into a fixed buffer; lines longer than CUT_LINE_CAP
 # are clipped at the boundary (plenty for initramfs-scale text).
 
+from board.progs import CUT_LINE_CAP
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 
-LINE_CAP: uint64 = 8192
+# CUT_LINE_CAP (one line): boards/<board>/progs.ad
 HI_INF:   uint64 = 0xFFFFFFFFFFFFFFFF
 
-line: Array[8192, uint8]
+line: Array[CUT_LINE_CAP, uint8]
 
 # raw + merged range tables
 rlo: Array[64, uint64]
@@ -358,7 +359,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 emit_line(pos)
                 pos = 0
             else:
-                if pos < LINE_CAP:
+                if pos < CUT_LINE_CAP:
                     line[pos] = ch
                     pos = pos + 1
             bi = bi + 1

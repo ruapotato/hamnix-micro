@@ -56,6 +56,22 @@ hmicro_syscall:
         .endm
 
         heap_bound hmicro_heap_lo, __heap_start
+/* hmicro_stack_size() -> uint64: the size of the program's stack, as it was
+ * linked (-z stack-size; the Makefile defines __hmicro_stack to match).
+ * The stack is that many bytes below the argument strings the kernel put
+ * at its top; hamsh checks how much of it is left before it recurses. */
+        .section .text.hmicro_stack_size, "ax", %progbits
+        .global hmicro_stack_size
+        .thumb_func
+        .type   hmicro_stack_size, %function
+hmicro_stack_size:
+        ldr     r0, 1f
+        movs    r1, #0
+        bx      lr
+        .p2align 2
+1:      .word   __hmicro_stack
+        .size   hmicro_stack_size, . - hmicro_stack_size
+
 /* hmicro_data_lo() -> uint64: where the program's .data begins
  * (lib/shmemstat_on.ad).  In an RWPI program that is the static base. */
 #ifdef HMICRO_RWPI

@@ -5,8 +5,8 @@
 #
 # Hamnix `cp`: single-file copy with optional `-r` for recursive
 # directory copies. File size is unbounded: copy_file streams the
-# source through a fixed BUF-byte buffer with multiple read/write
-# pairs, so files of arbitrary length copy correctly. (BUF is just
+# source through a fixed CP_BUF-byte buffer with multiple read/write
+# pairs, so files of arbitrary length copy correctly. (CP_BUF is just
 # the per-syscall transfer size; the kernel's vfs_open_write path
 # grows the destination's extent leaf as the write spills past each
 # block.)
@@ -28,6 +28,7 @@
 # hardlink dedup, `cp -a` archive mode. The win condition for
 # small-commands #5 is "tree appears at the destination."
 
+from board.progs import CP_BUF, CP_LIST_CAP
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_write(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -37,20 +38,20 @@ extern def sys_mkdir(path: Ptr[char]) -> int32
 from lib.p9 import p9_listdir, p9_chan_dir_mode
 
 
-BUF: uint64 = 4096
+# CP_BUF (one read or write) and CP_LIST_CAP (a directory's names, per level
+# of cp -r): boards/<board>/progs.ad
 MAX_DEPTH: int32 = 8
-LIST_CAP: uint64 = 1024
 PATH_CAP: uint64 = 256
 
 # Per-syscall transfer buffer. 4 KiB is one ext4 block on the kernel-
 # mkfs disk image, so each pump is one block-aligned chunk — the
 # write path appends one extent per filled block.
-data: Array[4096, uint8]
+data: Array[CP_BUF, uint8]
 
 # Per-level listdir scratch: each recursion level gets its own slice
 # of `levels` so the parent walk's cursor isn't clobbered when a
 # child recurses. Mirrors user/find.ad's depth scratch.
-levels: Array[8192, uint8]
+levels: Array[8 * CP_LIST_CAP, uint8]      # MAX_DEPTH levels
 
 # Path scratch for the source-side walker. The recursive walker
 # appends/prunes "/<entry>" in place, exactly like find.ad does on
@@ -102,9 +103,9 @@ def path_append(path: Ptr[uint8], path_len: uint64,
     return p + seg_len
 
 
-# Copy a single file SRC -> DST by pumping through a fixed BUF-byte
+# Copy a single file SRC -> DST by pumping through a fixed CP_BUF-byte
 # buffer until the source EOFs. File size is unbounded — each
-# iteration reads up to BUF bytes from `in_fd` and writes them to
+# iteration reads up to CP_BUF bytes from `in_fd` and writes them to
 # `out_fd`, growing the destination's extent leaf as needed (the
 # kernel write path handles the block-by-block allocation). Returns
 # 0 on success, -1 on open/short-write failure.
@@ -123,7 +124,7 @@ def copy_file(src: Ptr[char], dst: Ptr[char]) -> int32:
         write_str(2, "\n")
         return -1
     while True:
-        n: int64 = sys_read(in_fd, &data[0], BUF)
+        n: int64 = sys_read(in_fd, &data[0], CP_BUF)
         if n <= 0:
             break
         # Drain `n` bytes into the destination. The kernel write
@@ -185,9 +186,9 @@ def walk(src_len: uint64, dst_len: uint64, depth: int32) -> int32:
         write_str(2, "\n")
         return 0
     lbuf: Ptr[uint8] = cast[Ptr[uint8]](
-        cast[uint64](&levels[0]) + cast[uint64](depth) * LIST_CAP)
+        cast[uint64](&levels[0]) + cast[uint64](depth) * CP_LIST_CAP)
     n: int64 = p9_listdir(cast[Ptr[char]](&src_path[0]),
-                          lbuf, LIST_CAP)
+                          lbuf, CP_LIST_CAP)
     if n < 0:
         # Source isn't readable as a directory anymore — odd, but
         # treat as "nothing to copy" rather than a hard fail; the

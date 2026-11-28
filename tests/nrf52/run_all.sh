@@ -24,6 +24,8 @@
 #   renodemux    the console line shared: terminal, 9P both ways, a
 #                damaged line, the host tool killed (renode_mux.sh)
 #   renodemem    the same image out of memory (renode_mem.sh)
+#   renodeshellmem  the shell's memory: size at the prompt, growth, give-back,
+#                out of memory and deep recursion as errors (renode_shellmem.sh)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 L=build/nrf52; mkdir -p $L
@@ -147,10 +149,14 @@ mux() {
     bash tests/nrf52/renode_mux.sh > $L/renodemux.out 2>&1; rc=$?
     [ $rc = 77 ] && { tail -1 $L/renodemux.out; return 77; }
     cat $L/renodemux.out
-    [ $rc = 0 ] && [ "$(grep -c '^\[mux\] ok: ' $L/renodemux.out)" = 31 ]
+    [ $rc = 0 ] && [ "$(grep -c '^\[mux\] ok: ' $L/renodemux.out)" = 33 ]
 }
 step renodemux mux
 step renodemem bash tests/nrf52/renode_mem.sh
+# The shell's memory: its size at the prompt, arenas that grow and give the
+# memory back, a long script, deep recursion and out of memory as errors
+# (tests/nrf52/renode_shellmem.sh; docs/shell-memory.md).
+step renodeshellmem bash tests/nrf52/renode_shellmem.sh
 # The image built with the one-byte UARTE driver boots too (the way back).
 step renode_onebyte bash tests/nrf52/renode_onebyte.sh
 echo "[nrf52] $failed failed steps"

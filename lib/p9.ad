@@ -115,6 +115,7 @@
 # COMPILER QUIRKS HONOURED: single-file module, no nested helpers, no
 # adjacent string-literal concatenation.
 
+from board.progs import P9_TREE_DIR_CAP
 from lib.p9dir import (
     p9_dir_encode_into, p9d_get_u16, p9d_get_u32, p9d_get_u64,
     P9_DMDIR,
@@ -712,7 +713,7 @@ def p9_listdir(path: Ptr[char], buf: Ptr[uint8], count: uint64) -> int64:
 # pids wrap or be reused MUST add a start-time/generation check here.
 _P9_TREE_MAX: uint64 = 64
 _p9_tree_kids:  Array[64, int32]
-_p9_tree_dir:   Array[4096, uint8]
+_p9_tree_dir:   Array[P9_TREE_DIR_CAP, uint8]     # boards/<board>/progs.ad
 _p9_tree_stat:  Array[256, uint8]
 _p9_tree_path:  Array[64, uint8]
 
@@ -796,7 +797,7 @@ def _p9_collect_children(pid: int32, at: uint64) -> uint64:
     # is "NAME\n"-packed and carries one decimal entry per live pid.
     if at >= _P9_TREE_MAX:
         return at
-    n: int64 = p9_listdir(cast[Ptr[char]]("/proc"), &_p9_tree_dir[0], 4096)
+    n: int64 = p9_listdir(cast[Ptr[char]]("/proc"), &_p9_tree_dir[0], P9_TREE_DIR_CAP)
     if n <= 0:
         return at
     ln: uint64 = cast[uint64](n)

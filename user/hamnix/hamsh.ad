@@ -37,15 +37,14 @@
 # Sizes of the shell's arenas, tables and buffers: boards/<board>/shell.ad.
 from board.shell import (
     LINE_MAX, ARGV_MAX, ENV_MAX, FN_MAX, ALIAS_MAX, NEWSHELL_BUF_MAX, JOBS_MAX, SVC_MAX,
-    SVC_SPAWN_ARGV_BYTES, SVC_DEF_BUF_MAX, GLOB_LIST_MAX, ED_LINE_MAX, HIST_FILE_MAX, SRC_BUF_MAX,
-    CAPTURE_MAX, SVC_DEFS_LIST_MAX, CMP_BUF_MAX, RC_BUF_MAX, HIST_WID, HIST_BYTES, SH_STR_INIT,
-    SH_STR_LIMIT, SH_NODE_INIT, SH_NODE_LIMIT, SH_KID_INIT, SH_KID_LIMIT, SH_VAL_INIT,
-    SH_VAL_LIMIT, SH_ELEM_INIT, SH_ELEM_LIMIT, SH_SCOPE_INIT, SH_SCOPE_LIMIT, SH_COMP_INIT,
-    SH_COMP_LIMIT, SH_TOK_INIT, SH_TOK_LIMIT,
+    SVC_SPAWN_ARGV_BYTES, SVC_DEF_BUF_MAX, ED_LINE_MAX, CMP_BUF_MAX, HIST_WID,
+    HIST_BYTES, SH_STR_INIT, SH_STR_LIMIT, SH_NODE_INIT, SH_NODE_LIMIT, SH_KID_INIT, SH_KID_LIMIT,
+    SH_VAL_INIT, SH_VAL_LIMIT, SH_ELEM_INIT, SH_ELEM_LIMIT, SH_SCOPE_INIT, SH_SCOPE_LIMIT,
+    SH_COMP_INIT, SH_COMP_LIMIT, SH_TOK_INIT, SH_TOK_LIMIT, SH_STACK_RESERVE,
 )
 
 # Memory measurement (empty functions unless built with SHMEM_STAT=1).
-from lib.shmemstat import ms_line, ms_begin, ms_n, ms_cmd
+from lib.shmemstat import ms_line, ms_begin, ms_n, ms_cmd, ms_end
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -303,6 +302,7 @@ MRDONLY_FLAG: int32 = 16
 # variables now.  How small an arena starts and how large it may get is the
 # board's: SH_*_INIT and SH_*_LIMIT in boards/<board>/shell.ad.
 extern def hmicro_brk(end: uint64) -> int64
+extern def hmicro_stack_size() -> uint64
 extern def hmicro_heap_lo() -> uint64
 extern def rt_memmove(dst: uint64, src: uint64, n: uint64) -> uint64
 extern def rt_memset(dst: uint64, c: uint64, n: uint64) -> uint64
@@ -330,8 +330,8 @@ TOK_MAX:       uint64 = 0
 
 shm_arr_g:   Array[33, uint8]     # each array's group
 shm_arr_esz: Array[33, uint8]     # ... and element size
-shm_addr:    Array[33, uint64]    # where each array is
-shm_naddr:   Array[33, uint64]    # ... and is going (_shm_layout)
+shm_addr:    Array[33, uint32]    # where each array is
+shm_naddr:   Array[33, uint32]    # ... and is going (_shm_layout)
 shm_cap:     Array[8, uint64]     # each group's capacity
 shm_ncap:    Array[8, uint64]
 shm_base:    uint64 = 0           # the heap: the end of .bss
@@ -339,9 +339,53 @@ shm_top:     uint64 = 0           # the end of the last array
 shm_end:     uint64 = 0           # the end of the block
 shm_grew:    int32 = 0            # an arena grew since the last collection
 shm_limited: int32 = 0            # the last shm_grow failed at its limit, not for memory
+shm_denied:  int32 = 0            # the system refused memory since the last collection
 shm_grows:   uint64 = 0           # times an arena grew
 shm_nomem:   uint64 = 0           # times the system had no memory for it
 shm_peak:    uint64 = 0           # the most heap the session used (bytes)
+
+
+# The stack is the one thing that cannot grow: it lies at the bottom of the
+# block.  A function that calls itself, or input nested deeply, would run
+# off it -- a fault that ends the shell.  Hamnix bounds both by counting
+# (CALL_DEPTH_MAX, PS_DEPTH_MAX: 12 levels, for a 256 KiB stack); here the
+# same places also look at where the stack pointer IS, and refuse to go
+# deeper when fewer than SH_STACK_RESERVE bytes are left below it: what one
+# level of evaluation, a built-in and a program start are measured to need
+# (docs/shell-memory.md).
+stack_floor: uint64 = 0             # the stack's lowest address; 0 until _stack_init
+
+
+def _stack_init(argc: int32, argv: Ptr[uint64]):
+    # The kernel puts the argument and environment strings at the very top
+    # of the stack, the vectors below them (kernel/proc.ad, _proc_stack): the
+    # end of the highest string, rounded up, is the top.
+    hi: uint64 = cast[uint64](argv)
+    i: int32 = 0
+    while i < argc and i < 64:
+        e: uint64 = argv[cast[uint64](i)] + cstr_len(cast[Ptr[uint8]](argv[cast[uint64](i)])) + 1
+        if e > hi:
+            hi = e
+        i = i + 1
+    ev: Ptr[uint64] = cast[Ptr[uint64]](cast[uint64](argv) + (cast[uint64](argc) + 1) * 8)
+    j: uint64 = 0
+    while j < 64 and ev[j] != 0:
+        e2: uint64 = ev[j] + cstr_len(cast[Ptr[uint8]](ev[j])) + 1
+        if e2 > hi:
+            hi = e2
+        j = j + 1
+    hi = (hi + 7) & 0xFFFFFFFFFFFFFFF8
+    stack_floor = hi - hmicro_stack_size()
+
+
+def _stack_low() -> int32:
+    # 1 when the stack is too nearly used up to go one level deeper.
+    here: uint64 = 0
+    if stack_floor == 0:
+        return 0
+    if cast[uint64](&here) < stack_floor + SH_STACK_RESERVE:
+        return 1
+    return 0
 
 
 def _shm_def(a: uint64, g: uint64, esz: uint64):
@@ -512,6 +556,8 @@ def shm_grow(g: uint64, need: uint64) -> int32:
     # into them across a call that can allocate.
     if need <= shm_cap[g]:
         return 1
+    if shm_denied != 0 and rt_fault != 0:
+        return 0                        # already refused in this statement, which is unwinding
     shm_limited = 0
     lim: uint64 = _shm_limit(g)
     if need > lim:
@@ -529,6 +575,7 @@ def shm_grow(g: uint64, need: uint64) -> int32:
         # not by half, then: by what is asked for
         shm_ncap[g] = need
         if n == need or _shm_layout() == 0:
+            shm_denied = 1
             return 0
     shm_grew = 1
     shm_grows = shm_grows + 1
@@ -585,6 +632,7 @@ def shm_trim():
     # end moved down to match.  An arena that would shrink by less than a
     # quarter is left alone.
     shm_grew = 0
+    shm_denied = 0
     tok_count = 0                       # the last line's tokens are not looked at again
     ps_pos = 0
     _shm_caps_now()
@@ -712,6 +760,48 @@ def str_intern_n(src: Ptr[uint8], n: uint64) -> uint64:
     str_arena[off + n] = 0
     str_cursor = off + n + 1
     return off
+
+
+# Hamnix Micro: a file (or a pipe) read whole into the top of the string
+# arena, which grows as the bytes come.  The scripts, the rc file, the
+# history file, the output of $( ) and a directory listing for a glob were
+# each a static buffer of fixed size; this way they take memory while they
+# are in use, and a script is as long as the memory allows.
+#
+# str_read_fd returns the arena offset of the bytes, a NUL behind them, and
+# their count through n_out; the cursor is past them, so strings interned
+# meanwhile do not touch them.  It also PINS the arena: no collection (which
+# would move strings over bytes nothing refers to) until str_read_done, which
+# hands the bytes back if nothing was interned behind them and otherwise
+# leaves them for the next collection.  -1 through n_out: no memory.
+str_pins: int32 = 0
+
+
+def str_read_fd(fd: int32, n_out: Ptr[int64]) -> uint64:
+    off: uint64 = str_cursor
+    total: uint64 = 0
+    n_out[0] = 0
+    while True:
+        if off + total + 258 >= STR_ARENA_MAX:
+            if shm_grow(G_STR, off + total + 1024) == 0:
+                n_out[0] = -1
+                return 0
+        n: int64 = sys_read(fd, &str_arena[off + total], STR_ARENA_MAX - (off + total) - 2)
+        if n <= 0:
+            break
+        total = total + cast[uint64](n)
+    str_arena[off + total] = 0
+    str_cursor = off + total + 1
+    str_pins = str_pins + 1
+    n_out[0] = cast[int64](total)
+    return off
+
+
+def str_read_done(off: uint64, total: uint64):
+    if str_pins > 0:
+        str_pins = str_pins - 1
+    if str_cursor == off + total + 1:
+        str_cursor = off
 
 
 def str_intern_cstr(src: Ptr[uint8]) -> uint64:
@@ -2117,7 +2207,7 @@ def parse_expr() -> int32:
     # sub-expression ( ( ) / [ ] / dict / call args ) re-enters here,
     # so the guard here catches adversarial deep nesting before the C
     # stack overflows.
-    if ps_depth >= PS_DEPTH_MAX:
+    if ps_depth >= PS_DEPTH_MAX or _stack_low() != 0:
         ps_set_err("expression nested too deep")
         return 0
     ps_depth = ps_depth + 1
@@ -3847,7 +3937,7 @@ def parse_statement() -> int32:
     # `{`, so an adversarial `{ { { ... } } }` would recurse the C
     # stack without bound — the guard turns that into a clean parse
     # error well before a stack fault.
-    if ps_depth >= PS_DEPTH_MAX:
+    if ps_depth >= PS_DEPTH_MAX or _stack_low() != 0:
         ps_set_err("statement nested too deep")
         return 0
     ps_depth = ps_depth + 1
@@ -5235,9 +5325,13 @@ def scope_has(name: uint64) -> int32:
 ENV_NAME_MAX:   uint64 = 32
 ENV_VAL_MAX:    uint64 = 192
 
-env_name:  Array[ENV_MAX * 32, uint8]    # 8 * 32
-env_val:   Array[ENV_MAX * 192, uint8]    # 8 * 192
-env_used:  Array[32, int32]
+# Hamnix Micro: a slot of env_kv holds the whole "NAME=value" string, which
+# is what a new program is handed (_build_envp points at the slots; there
+# is no second copy).  env_name keeps the names for the look-up.
+ENV_KV_MAX:     uint64 = 224              # ENV_NAME_MAX + ENV_VAL_MAX
+env_name:  Array[ENV_MAX * 32, uint8]
+env_kv:    Array[ENV_MAX * 224, uint8]
+env_used:  Array[ENV_MAX, int32]
 env_count: uint64 = 0
 
 
@@ -5255,7 +5349,8 @@ def env_get(name: Ptr[uint8]) -> Ptr[uint8]:
     idx: int64 = env_find(name)
     if idx < 0:
         return cast[Ptr[uint8]](0)
-    return &env_val[cast[uint64](idx) * ENV_VAL_MAX]
+    kb: uint64 = cast[uint64](idx) * ENV_KV_MAX
+    return &env_kv[kb + cstr_len(&env_name[cast[uint64](idx) * ENV_NAME_MAX]) + 1]
 
 
 def env_set(name: Ptr[uint8], val: Ptr[uint8]):
@@ -5280,12 +5375,18 @@ def env_set(name: Ptr[uint8], val: Ptr[uint8]):
         env_name[nb + j] = name[j]
         j = j + 1
     env_name[nb + j] = 0
-    vb: uint64 = slot * ENV_VAL_MAX
+    vb: uint64 = slot * ENV_KV_MAX
+    o: uint64 = 0
+    while o < j:
+        env_kv[vb + o] = env_name[nb + o]
+        o = o + 1
+    env_kv[vb + o] = 61                      # '='
+    o = o + 1
     k: uint64 = 0
     while val[k] != 0 and k + 1 < ENV_VAL_MAX:
-        env_val[vb + k] = val[k]
+        env_kv[vb + o + k] = val[k]
         k = k + 1
-    env_val[vb + k] = 0
+    env_kv[vb + o + k] = 0
     env_used[slot] = 1
     if idx < 0 and slot >= env_count:
         env_count = slot + 1
@@ -5503,7 +5604,10 @@ def eval_err(msg: Ptr[uint8]) -> int32:
 # from 8 KiB — a measured +24576 bytes, paid once, in a process whose
 # arenas already total ~4 MiB), and a name that STILL does not fit now
 # raises at the `def` instead of mis-registering.
-fn_name:      Array[FN_MAX * 64, uint8]  # 16 * 64
+# Hamnix Micro: the names are interned strings (a root of the collector,
+# _gc_str_pass), not FN_MAX slots of FN_NAME_MAX bytes.  The length limit
+# stays, with its message.
+fn_nameref:   Array[FN_MAX, uint32]
 FN_NAME_MAX:  uint64 = 64
 fn_node:      Array[FN_MAX, int32]
 fn_count:     uint64 = 0
@@ -7261,13 +7365,13 @@ def _call_user_fn1(nameref: uint64, argval: int32) -> int32:
     fi: uint64 = 0
     found: int64 = -1
     while fi < fn_count:
-        if cstr_eq(&fn_name[fi * FN_NAME_MAX], np) != 0:
+        if cstr_eq(str_ptr(fn_nameref[fi]), np) != 0:
             found = cast[int64](fi)
             break
         fi = fi + 1
     if found < 0:
         return argval
-    if call_depth >= CALL_DEPTH_MAX:
+    if call_depth >= CALL_DEPTH_MAX or _stack_low() != 0:
         return argval
     defnode: int32 = fn_node[cast[uint64](found)]
     dnu: uint64 = cast[uint64](defnode)
@@ -7320,7 +7424,7 @@ def _invoke_func_node(defnode: int32, argp: Ptr[int32], argc: uint64) -> int32:
     # to their default expr, else 0), runs the body, returns its value.
     if defnode == 0:
         return 0
-    if call_depth >= CALL_DEPTH_MAX:
+    if call_depth >= CALL_DEPTH_MAX or _stack_low() != 0:
         return 0
     dnu: uint64 = cast[uint64](defnode)
     mark: int32 = scope_push_frame()
@@ -8944,12 +9048,12 @@ def _argv_glob_expand(pattern: Ptr[uint8]):
 # substitution is single-level (an alias whose expansion names itself does
 # NOT recurse) so it can never loop. This is a purely interactive/scripting
 # convenience — it is NOT persisted and never touches the namespace.
-alias_name: Array[ALIAS_MAX, uint64]          # interned name refs
-alias_val:  Array[ALIAS_MAX, uint64]          # interned replacement-text refs
+alias_name: Array[ALIAS_MAX, uint32]          # interned name refs
+alias_val:  Array[ALIAS_MAX, uint32]          # interned replacement-text refs
 alias_n:    uint64 = 0
 _alias_words_scratch: Array[512, uint8]
 _alias_name_scratch:  Array[128, uint8]
-_alias_saved:         Array[ARGV_MAX, uint64]   # ARGV_MAX; see _alias_expand
+_alias_saved:         Array[ARGV_MAX, uint32]   # ARGV_MAX; see _alias_expand
 
 
 def _alias_find(name: Ptr[uint8]) -> int32:
@@ -9134,36 +9238,17 @@ def _build_path(prefix: Ptr[uint8], cmd: Ptr[uint8]):
     spawn_path[pi] = 0
 
 
-# envp staging for spawn() — children inherit /env through it.
-ENVP_STRIDE:  uint64 = 224
-envp_strs:    Array[ENV_MAX * 224, uint8]   # 8 * 224
+# envp for spawn() — children inherit /env through it.  Hamnix Micro: the
+# vector points at the "NAME=value" slots of env_kv themselves.
 envp_ptrs:    Array[33, uint64]
 
 
 def _build_envp() -> Ptr[uint64]:
     n: uint64 = 0
     i: uint64 = 0
-    while i < ENV_MAX:
+    while i < ENV_MAX and n < 32:
         if env_used[i] != 0:
-            base: uint64 = n * ENVP_STRIDE
-            envp_ptrs[n] = cast[uint64](&envp_strs[base])
-            off: uint64 = 0
-            nb: uint64 = i * ENV_NAME_MAX
-            j: uint64 = 0
-            while env_name[nb + j] != 0 and off + 1 < ENVP_STRIDE:
-                envp_strs[base + off] = env_name[nb + j]
-                off = off + 1
-                j = j + 1
-            if off + 1 < ENVP_STRIDE:
-                envp_strs[base + off] = 61          # '='
-                off = off + 1
-            vb: uint64 = i * ENV_VAL_MAX
-            k: uint64 = 0
-            while env_val[vb + k] != 0 and off + 1 < ENVP_STRIDE:
-                envp_strs[base + off] = env_val[vb + k]
-                off = off + 1
-                k = k + 1
-            envp_strs[base + off] = 0
+            envp_ptrs[n] = cast[uint64](&env_kv[i * ENV_KV_MAX])
             n = n + 1
         i = i + 1
     envp_ptrs[n] = 0
@@ -9400,17 +9485,18 @@ def builtin_dirs(argc: int32) -> int32:
 # file-cache dependency, fast on the very first invocation. Writes via
 # write_cstr1 so an in-process redirect (`pwd > f`) still lands (builtins have
 # their redirects wired before dispatch — see _builtin_dispatch_kind_check).
-pwd_buf: Array[512, uint8]
+# (Hamnix Micro: pwd uses cd_scratch, the other getcwd buffer; neither is
+# kept across a call.)
 
 
 def builtin_pwd(argc: int32) -> int32:
-    n: int64 = sys_getcwd(&pwd_buf[0], 512)
+    n: int64 = sys_getcwd(&cd_scratch[0], 512)
     if n <= 0:
         errstr_pull_kernel()
         return 1
     # SYS_GETCWD returns bytes INCLUDING the trailing NUL, so the buffer is
     # already NUL-terminated (see user/find.ad / user/du.ad usage).
-    write_cstr1(&pwd_buf[0])
+    write_cstr1(&cd_scratch[0])
     write_cstr1("\n")
     return 0
 
@@ -11228,9 +11314,9 @@ def builtin_import(argc: int32) -> int32:
 # token buffer was already consumed by the outer parse, so re-entering
 # the lex/parse/exec pipeline here is safe. Returns 0 on success (file
 # ran), 1 if the file was absent or unreadable.
-src_buf: Array[SRC_BUF_MAX, uint8]
-
-
+# Hamnix Micro: the script is read into the string arena (str_read_fd), so
+# it may be as long as memory allows, and a script that sources another
+# does not overwrite itself.
 def builtin_source(argc: int32) -> int32:
     if argc < 2:
         errstr_set("source: usage: source file")
@@ -11240,17 +11326,16 @@ def builtin_source(argc: int32) -> int32:
     if fd < 0:
         errstr_set("source: cannot open file")
         return 1
-    total: uint64 = 0
-    while True:
-        n: int64 = sys_read(fd, &src_buf[total], SRC_BUF_MAX - total)
-        if n <= 0:
-            break
-        total = total + cast[uint64](n)
-        if total >= SRC_BUF_MAX:
-            break
+    got: int64 = 0
+    off: uint64 = str_read_fd(fd, &got)
     sys_close(fd)
-    if total > 0:
-        run_source(&src_buf[0], total)
+    if got < 0:
+        errstr_set("source: out of memory")
+        write_str(2, "hamsh: source: out of memory: the script was NOT run\n")
+        return 1
+    if got > 0:
+        run_source(str_ptr(off), cast[uint64](got))
+    str_read_done(off, cast[uint64](got))
     return 0
 
 
@@ -11947,11 +12032,11 @@ JOB_DONE:    int32 = 3      # exited, not yet reported to the user
 
 JOB_CMD_MAX: uint64 = 128
 
-job_state:  Array[32, int32]            # JOB_*
-job_pgid:   Array[32, int32]            # process-group id (== leader pid)
-job_pid:    Array[32, int32]            # leader pid (single-stage = the cmd)
-job_id:     Array[32, int32]            # human job number [%n]
-job_code:   Array[32, int32]            # exit code once JOB_DONE
+job_state:  Array[JOBS_MAX, int32]            # JOB_*
+job_pgid:   Array[JOBS_MAX, int32]            # process-group id (== leader pid)
+job_pid:    Array[JOBS_MAX, int32]            # leader pid (single-stage = the cmd)
+job_id:     Array[JOBS_MAX, int32]            # human job number [%n]
+job_code:   Array[JOBS_MAX, int32]            # exit code once JOB_DONE
 job_cmd:    Array[JOBS_MAX * 128, uint8]          # 8 jobs * 128 bytes, NUL-terminated
 job_next_id: int32 = 1                  # monotonically increasing %n
 job_current: int32 = 0                  # the "+" job (last touched), 0=none
@@ -12232,7 +12317,8 @@ def _builtin_bg(argc: int32):
 # --- command substitution `{ ... } (§8) -----------------------------
 # Run a command, capture its stdout into a string. A pipe Chan
 # captures the bytes; we drain it after the command exits.
-capture_buf: Array[CAPTURE_MAX, uint8]
+# (Hamnix Micro: the output is read straight into the string arena, where
+# it would be interned anyway: no buffer, no 4 KiB limit.)
 
 
 def capture_command(sref: uint64) -> int32:
@@ -12262,7 +12348,7 @@ CAPTURE_FD: int32 = 9
 
 
 # Saved argv arena for the nested-capture case (see below).
-cap_argv_save: Array[ARGV_MAX, uint64]   # ARGV_MAX
+cap_argv_save: Array[ARGV_MAX, uint32]   # ARGV_MAX
 
 
 def _run_and_capture(cmdnode: int32) -> uint64:
@@ -12319,15 +12405,13 @@ def _run_and_capture(cmdnode: int32) -> uint64:
                 sys_write(2, cmd, cstr_len(cmd))
                 sys_write(2, cast[Ptr[uint8]]("\n"), 1)
     total: uint64 = 0
+    coff: uint64 = 0
+    cgot: int64 = 0
     if pid >= 0 and rfd >= 0:
-        while True:
-            n: int64 = sys_read(rfd, &capture_buf[total],
-                                CAPTURE_MAX - total)
-            if n <= 0:
-                break
-            total = total + cast[uint64](n)
-            if total >= CAPTURE_MAX:
-                break
+        coff = str_read_fd(rfd, &cgot)
+        if cgot >= 0:
+            total = cast[uint64](cgot)
+            str_pins = str_pins - 1         # unpinned, and kept: they are the value
         sys_waitpid(pid)
     if rfd >= 0:
         sys_close(rfd)
@@ -12341,10 +12425,16 @@ def _run_and_capture(cmdnode: int32) -> uint64:
         argv_ptr[ri] = cap_argv_save[ri]
         ri = ri + 1
     argv_n = saved_argv_n
-    # strip exactly one trailing newline
-    if total > 0 and capture_buf[total - 1] == 10:
+    if cgot < 0:
+        rt_raise("out of memory (the output of $( ))")
+        return 0
+    if coff == 0:
+        return str_intern_n(str_ptr(0), 0)  # nothing ran: a fresh empty string, as before
+    # strip exactly one trailing newline; the bytes are the string
+    if total > 0 and str_arena[coff + total - 1] == 10:
         total = total - 1
-    return str_intern_n(&capture_buf[0], total)
+        str_arena[coff + total] = 0
+    return coff
 
 
 # ====================================================================
@@ -12370,35 +12460,13 @@ CALL_DEPTH_MAX: int32 = 12
 CALL_ARGS_MAX:  uint64 = 64
 
 
-def call_user_fn(nameref: uint64, callnode: int32) -> int32:
-    # Look up a user-defined function; bind args into a fresh frame;
-    # run the body; return its value.
-    np: Ptr[uint8] = str_ptr(nameref)
-    fi: uint64 = 0
-    found: int64 = -1
-    while fi < fn_count:
-        if cstr_eq(&fn_name[fi * FN_NAME_MAX], np) != 0:
-            found = cast[int64](fi)
-            break
-        fi = fi + 1
-    if found < 0:
-        # Was: `return 0` — a silent nil. Calling a function that was never
-        # registered therefore produced an EMPTY/zero value that flowed on
-        # into the expression as if it were an answer. That is exactly how
-        # the old FN_MAX=32 silent drop presented: `def`ing the 33rd
-        # function no-op'd, and the failure surfaced as `echo ${ f() }`
-        # printing NOTHING. Both halves are now loud — exec_def raises when
-        # the registry is full, and an unknown name raises HERE.
-        return rt_raise_undef_fn(np)
-    if call_depth >= CALL_DEPTH_MAX:
-        # Was: set $errstr, return nil — and in EXPRESSION context that
-        # nil silently became 0, so `f(20)` with a recursive f printed a
-        # plausible small number instead of failing (review §6.3). Raise
-        # a real fault so the caller cannot mistake the truncation for a
-        # result.
-        return rt_raise("call: recursion too deep (CALL_DEPTH_MAX=12 frames)")
-    defnode: int32 = fn_node[cast[uint64](found)]
-    dnu: uint64 = cast[uint64](defnode)
+# Hamnix Micro: the first half of call_user_fn, in a function of its own
+# because of its three argument arrays (1 KB): they are needed until the
+# parameters are bound and not while the body runs.  In one function they
+# were part of every level of a recursion, which on a stack of 8 KB ended
+# at the third level.  1 = the frame is pushed and bound (its mark through
+# mark_out); 0 = an error was raised and no frame was pushed.
+def _call_bind(callnode: int32, defnode: int32, mark_out: Ptr[int32]) -> int32:
     # evaluate args in the CALLER's scope first (kwargs — the trailing
     # ND_KWARG kids counted by nd_c — are not positional parameters).
     nkw: uint64 = cast[uint64](nd_c[cast[uint64](callnode)])
@@ -12409,7 +12477,8 @@ def call_user_fn(nameref: uint64, callnode: int32) -> int32:
     # shape as the argv cap, one layer up. Wider now, and loud past it.
     argvals: Array[64, int32]
     if nargs > CALL_ARGS_MAX:
-        return rt_raise("call: too many arguments (CALL_ARGS_MAX=64)")
+        rt_raise("call: too many arguments (CALL_ARGS_MAX=64)")
+        return 0
     ai: uint64 = 0
     while ai < nargs:
         argvals[ai] = eval_expr(nd_kid_at(callnode, ai))
@@ -12420,7 +12489,8 @@ def call_user_fn(nameref: uint64, callnode: int32) -> int32:
     kwnames: Array[64, uint64]
     kwvals:  Array[64, int32]
     if nkw > CALL_ARGS_MAX:
-        return rt_raise("call: too many keyword arguments (CALL_ARGS_MAX=64)")
+        rt_raise("call: too many keyword arguments (CALL_ARGS_MAX=64)")
+        return 0
     ki: uint64 = 0
     while ki < nkw:
         kwn: int32 = nd_kid_at(callnode, nargs + ki)
@@ -12428,7 +12498,7 @@ def call_user_fn(nameref: uint64, callnode: int32) -> int32:
         kwvals[ki] = eval_expr(nd_a[cast[uint64](kwn)])
         ki = ki + 1
     # push a fresh frame and bind parameters
-    mark: int32 = scope_push_frame()
+    mark_out[0] = scope_push_frame()
     nparams: uint64 = nd_kn[defnode]
     pi: uint64 = 0
     while pi < nparams:
@@ -12454,6 +12524,43 @@ def call_user_fn(nameref: uint64, callnode: int32) -> int32:
                 else:
                     scope_set(pname, 0)
         pi = pi + 1
+    return 1
+
+
+def call_user_fn(nameref: uint64, callnode: int32) -> int32:
+    # Look up a user-defined function; bind args into a fresh frame;
+    # run the body; return its value.
+    np: Ptr[uint8] = str_ptr(nameref)
+    fi: uint64 = 0
+    found: int64 = -1
+    while fi < fn_count:
+        if cstr_eq(str_ptr(fn_nameref[fi]), np) != 0:
+            found = cast[int64](fi)
+            break
+        fi = fi + 1
+    if found < 0:
+        # Was: `return 0` — a silent nil. Calling a function that was never
+        # registered therefore produced an EMPTY/zero value that flowed on
+        # into the expression as if it were an answer. That is exactly how
+        # the old FN_MAX=32 silent drop presented: `def`ing the 33rd
+        # function no-op'd, and the failure surfaced as `echo ${ f() }`
+        # printing NOTHING. Both halves are now loud — exec_def raises when
+        # the registry is full, and an unknown name raises HERE.
+        return rt_raise_undef_fn(np)
+    if _stack_low() != 0:
+        return rt_raise("call: recursion too deep (the shell's stack is nearly used up)")
+    if call_depth >= CALL_DEPTH_MAX:
+        # Was: set $errstr, return nil — and in EXPRESSION context that
+        # nil silently became 0, so `f(20)` with a recursive f printed a
+        # plausible small number instead of failing (review §6.3). Raise
+        # a real fault so the caller cannot mistake the truncation for a
+        # result.
+        return rt_raise("call: recursion too deep (CALL_DEPTH_MAX=12 frames)")
+    defnode: int32 = fn_node[cast[uint64](found)]
+    dnu: uint64 = cast[uint64](defnode)
+    mark: int32 = 0
+    if _call_bind(callnode, defnode, &mark) == 0:
+        return 0
     eval_retval = 0
     call_depth = call_depth + 1
     ex: int32 = exec_block(nd_b[dnu])
@@ -12988,15 +13095,11 @@ def exec_def(node: int32) -> int32:
     fi: uint64 = 0
     slot: uint64 = fn_count
     while fi < fn_count:
-        if cstr_eq(&fn_name[fi * FN_NAME_MAX], np) != 0:
+        if cstr_eq(str_ptr(fn_nameref[fi]), np) != 0:
             slot = fi
             break
         fi = fi + 1
-    j: uint64 = 0
-    while np[j] != 0 and j + 1 < FN_NAME_MAX:
-        fn_name[slot * FN_NAME_MAX + j] = np[j]
-        j = j + 1
-    fn_name[slot * FN_NAME_MAX + j] = 0
+    fn_nameref[slot] = nd_str[nu]
     fn_node[slot] = node
     if slot >= fn_count:
         fn_count = fn_count + 1
@@ -13630,42 +13733,42 @@ SVC_RESTART_ALWAYS:    int32 = 2
 # index i in [0, svc_count) is one service. svc_in_use[i] != 0 makes
 # the slot "occupied" (we don't compact on removal — a removed slot is
 # just marked free so its name can be re-registered later).
-svc_in_use:        Array[32, int32]
+svc_in_use:        Array[SVC_MAX, int32]
 svc_name:          Array[SVC_MAX * 32, uint8]      # 2 * 32 bytes, NUL-terminated
 svc_ns:            Array[SVC_MAX * 16, uint8]       # 2 * 16 bytes, NUL-terminated
 svc_cmd:           Array[SVC_MAX * 256, uint8]      # 2 * 256 bytes, NUL-terminated
 svc_desc:          Array[SVC_MAX * 96, uint8]      # 2 * 96 bytes, NUL-terminated
-svc_state:         Array[32, int32]
-svc_restart_pol:   Array[32, int32]
-svc_pid:           Array[32, int32]        # 0 when not running
-svc_last_exit:     Array[32, int32]
+svc_state:         Array[SVC_MAX, int32]
+svc_restart_pol:   Array[SVC_MAX, int32]
+svc_pid:           Array[SVC_MAX, int32]        # 0 when not running
+svc_last_exit:     Array[SVC_MAX, int32]
 # docs/security.md Phase 11: per-service uid. Defaults to 1
 # (hostowner) when the .hamsh file doesn't declare a `uid:` field.
 # System services like sshd should set `uid: 2` so a sshd compromise
 # doesn't grant hostowner authority. The supervisor switches to this
 # uid via sys_setuid in the rfork'd child BEFORE spawn().
-svc_uid:           Array[32, uint32]
-svc_restarts:      Array[32, int32]        # restarts in this session
-svc_backoff_ms:    Array[32, int64]        # current backoff (ms)
-svc_backoff_init:  Array[32, int64]        # configured initial
-svc_backoff_max:   Array[32, int64]        # configured ceiling
-svc_last_start_j:  Array[32, uint64]       # jiffies at last start
-svc_next_start_j:  Array[32, uint64]       # jiffies at which to start
+svc_uid:           Array[SVC_MAX, uint32]
+svc_restarts:      Array[SVC_MAX, int32]        # restarts in this session
+svc_backoff_ms:    Array[SVC_MAX, int64]        # current backoff (ms)
+svc_backoff_init:  Array[SVC_MAX, int64]        # configured initial
+svc_backoff_max:   Array[SVC_MAX, int64]        # configured ceiling
+svc_last_start_j:  Array[SVC_MAX, uint64]       # jiffies at last start
+svc_next_start_j:  Array[SVC_MAX, uint64]       # jiffies at which to start
 # Stop-requested latch. svc_stop() sets this when an operator (or a
 # runlevel 0/6 stop-all) deliberately SIGTERMs a service. The reaper
 # consults it: a deliberately-stopped service that exits — even with
 # the non-zero SIGTERM exit code (143) — is STOPPED, not FAILED. Reset
 # to 0 on every (re)start so a later unexpected crash still reads
 # FAILED. Without this, `service NAME stop` left the service `failed`.
-svc_stop_req:      Array[32, int32]
+svc_stop_req:      Array[SVC_MAX, int32]
 # Runlevel / autostart (init-system layer). svc_enabled[i] != 0 means
 # the service autostarts when its runlevel is entered. svc_runlevel[i]
 # is a bitmask of runlevels the service belongs to: bit N = runlevel N
 # (so a service in runlevels 3 and 5 has mask (1<<3)|(1<<5)). The
 # declarative .svc file sets these via `enabled: yes` and
 # `runlevel: 3 5`. The default multi-user level is 3.
-svc_enabled:       Array[32, int32]
-svc_runlevel:      Array[32, int32]        # bitmask of runlevels
+svc_enabled:       Array[SVC_MAX, int32]
+svc_runlevel:      Array[SVC_MAX, int32]        # bitmask of runlevels
 
 svc_count:         uint64 = 0              # high-water mark (slots seen)
 
@@ -14465,22 +14568,21 @@ def _svc_source_path(path: Ptr[char]) -> int32:
     fd: int32 = sys_open(path)
     if fd < 0:
         return -1
-    total: uint64 = 0
-    while True:
-        n: int64 = sys_read(fd, &src_buf[total], SRC_BUF_MAX - total)
-        if n <= 0:
-            break
-        total = total + cast[uint64](n)
-        if total >= SRC_BUF_MAX:
-            break
+    got: int64 = 0
+    off: uint64 = str_read_fd(fd, &got)
     sys_close(fd)
-    if total > 0:
-        run_source(&src_buf[0], total)
+    if got < 0:
+        errstr_set("source: out of memory")
+        write_str(2, "hamsh: source: out of memory: the script was NOT run\n")
+        return 1
+    if got > 0:
+        run_source(str_ptr(off), cast[uint64](got))
+    str_read_done(off, cast[uint64](got))
     return 0
 
 
 # Scratch buffer for listing /etc/services.d/.
-svc_defs_list: Array[SVC_DEFS_LIST_MAX, uint8]
+# (Hamnix Micro: the listing is read into the string arena, _dir_listing.)
 
 
 def svc_load_all_defs():
@@ -14491,9 +14593,11 @@ def svc_load_all_defs():
     # runlevel — no edit to any rc script. Each entry whose name ends in
     # ".svc" is loaded by its base name (svc_def_load strips nothing, so
     # we pass the leading name; svc_def_load rebuilds the full path).
-    nlist: int64 = _ext_listdir("/etc/services.d", &svc_defs_list[0], SVC_DEFS_LIST_MAX)
+    soff: uint64 = 0
+    nlist: int64 = _dir_listing("/etc/services.d", &soff, 1)
     if nlist <= 0:
         return
+    svc_defs_list: Ptr[uint8] = str_ptr(soff)
     p: uint64 = 0
     nm: Array[64, uint8]
     while p < cast[uint64](nlist):
@@ -14523,6 +14627,7 @@ def svc_load_all_defs():
                     c = c + 1
                 nm[c] = 0
                 svc_def_load(&nm[0])
+    _dir_listing_done(soff, nlist)
 
 
 def svc_start_enabled_for_level(level: int32):
@@ -15426,7 +15531,40 @@ glob_leaf: Array[128, uint8]
 # argv cap caused, one layer further out. 64 KiB holds ~8000 short names, well
 # past ARGV_MAX (2048), so argv's loud raise is always the wall that is hit
 # first; a full buffer is nevertheless treated as truncation and raised.
-glob_list: Array[GLOB_LIST_MAX, uint8]
+# (Hamnix Micro: a directory listing is read into the top of the string
+# arena, which grows until the whole of it fits; see _dir_listing.)
+glob_list: Ptr[uint8]
+
+
+def _dir_listing(dir: Ptr[uint8], off_out: Ptr[uint64], quiet: int32) -> int64:
+    # The names in `dir`, "NAME\n" each, in the string arena behind the
+    # cursor, which is moved past them (the caller may intern strings while
+    # it reads the names).  Returns their length and, through off_out, where
+    # they are; 0 for none.  The caller hands the bytes back with
+    # _dir_listing_done.  No memory for the whole listing: 0, and a raised
+    # error unless `quiet`.
+    room: uint64 = 512
+    while True:
+        if str_cursor + room + 2 >= STR_ARENA_MAX:
+            if shm_grow(G_STR, str_cursor + room + 2) == 0:
+                if quiet == 0:
+                    rt_raise(shm_msg("out of memory (directory listing)", "directory listing too large — command NOT run"))
+                return 0
+        n: int64 = _ext_listdir(dir, &str_arena[str_cursor], room)
+        if n <= 0:
+            return 0
+        if cast[uint64](n) < room:
+            off_out[0] = str_cursor
+            str_cursor = str_cursor + cast[uint64](n) + 1
+            return n
+        room = room * 2                 # it filled the room: there may be more
+
+
+def _dir_listing_done(off: uint64, n: int64):
+    # Nothing was interned behind the listing: its bytes back.  Otherwise
+    # the next collection takes them.
+    if n > 0 and str_cursor == off + cast[uint64](n) + 1:
+        str_cursor = off
 
 
 def _fnmatch(pat: Ptr[uint8], name: Ptr[uint8]) -> int32:
@@ -15489,16 +15627,15 @@ def _glob_try(pattern: Ptr[uint8]) -> int32:
         li = li + 1
     glob_leaf[li] = 0
     # listdir
-    nlist: int64 = _ext_listdir(&glob_dir[0], &glob_list[0], GLOB_LIST_MAX)
+    # The whole listing or none of it: expanding the glob against a PREFIX
+    # of the directory would silently half-do whatever the command is (`rm`,
+    # `mv`, `chmod`).  _dir_listing raises when it cannot hold it all;
+    # exec_statement's rt_fault check then stops the command.
+    goff: uint64 = 0
+    nlist: int64 = _dir_listing(&glob_dir[0], &goff, 0)
     if nlist <= 0:
         return 0
-    if cast[uint64](nlist) >= GLOB_LIST_MAX:
-        # The listing filled the buffer, so entries beyond it were never
-        # read. Expanding the glob against a PREFIX of the directory would
-        # silently half-do whatever the command is (`rm`, `mv`, `chmod`).
-        # Refuse instead; exec_statement's rt_fault check stops the command.
-        rt_raise("glob: directory listing too large (GLOB_LIST_MAX bytes) — command NOT run")
-        return 0
+    glob_list = str_ptr(goff)
     count: int32 = 0
     p: uint64 = 0
     fp: Array[384, uint8]
@@ -15545,6 +15682,7 @@ def _glob_try(pattern: Ptr[uint8]) -> int32:
             fp[fi] = 0
             _argv_push_cstr(&fp[0])
             count = count + 1
+    _dir_listing_done(goff, nlist)
     return count
 
 
@@ -15885,6 +16023,12 @@ def _gc_str_pass(mode: int32):
         if mode != 0:
             sc_name[si] = rn
         si = si + 1
+    fni: uint64 = 0
+    while fni < fn_count:
+        rf: uint64 = _gc_str_take(fn_nameref[fni], mode)
+        if mode != 0:
+            fn_nameref[fni] = rf
+        fni = fni + 1
     ai: uint64 = 0
     while ai < alias_n:
         ra: uint64 = _gc_str_take(alias_name[ai], mode)
@@ -16140,7 +16284,9 @@ def _maybe_recycle_arenas():
     # variable no longer pins the whole session's garbage (see the header
     # above).  Then the arenas are cut back to what is live plus room to
     # work, and the memory behind them returned to the system (shm_trim).
-    if shm_grew == 0 and \
+    if str_pins != 0:
+        return                          # a script is being read out of the string arena (str_read_fd)
+    if shm_grew == 0 and shm_denied == 0 and \
             nd_count < NODE_MAX - NODE_MAX / 4 and val_count < VAL_MAX - VAL_MAX / 4 and \
             str_cursor < STR_ARENA_MAX - STR_ARENA_MAX / 4 and \
             val_elem_cursor < LISTELEM_MAX - LISTELEM_MAX / 4 and \
@@ -16378,11 +16524,11 @@ HIST_MAX:  uint64 = 48          # ring depth
 # (HIST_WID is in boards/<board>/shell.ad, beside ED_LINE_MAX.)
 hist_buf:  Array[HIST_BYTES, uint8]  # Hamnix Micro: a packed ring, each line as long as it is; of
                                      # HIST_BYTES bytes: the oldest lines go when a new one needs room
-hist_off:  Array[HIST_MAX, uint64]    # where each slot's line starts in hist_buf
+hist_off:  Array[HIST_MAX, uint32]    # where each slot's line starts in hist_buf
 hist_live: uint64 = 0           # lines the ring holds now
 hist_used: uint64 = 0           # ... and their bytes
 hist_head: uint64 = 0           # where the next line goes
-hist_len:  Array[HIST_MAX, uint64]    # live byte count of each slot
+hist_len:  Array[HIST_MAX, uint32]    # live byte count of each slot
 hist_count: uint64 = 0          # number of lines ever appended
 # hist_view: -1 == editing a fresh line; >=0 == browsing history,
 # counting back from the newest entry (0 = newest).
@@ -16477,7 +16623,6 @@ def _hist_load(back: uint64):
 # unset or the bare root placeholder), one command per line, capped at
 # the ring depth (O_TRUNC on save keeps it bounded).
 hist_path_buf: Array[256, uint8]
-hist_file_buf: Array[HIST_FILE_MAX, uint8]
 
 
 def _hist_path() -> Ptr[char]:
@@ -16515,13 +16660,13 @@ def hist_load_file():
     fd: int32 = sys_open(path)
     if fd < 0:
         return
-    total: uint64 = 0
-    while total < HIST_FILE_MAX:
-        n: int64 = sys_read(fd, &hist_file_buf[total], HIST_FILE_MAX - total)
-        if n <= 0:
-            break
-        total = total + cast[uint64](n)
+    got: int64 = 0
+    hoff: uint64 = str_read_fd(fd, &got)
     sys_close(fd)
+    if got < 0:
+        return
+    total: uint64 = cast[uint64](got)
+    hist_file_buf: Ptr[uint8] = str_ptr(hoff)
     # Split on '\n' and append each non-empty line.
     p: uint64 = 0
     while p < total:
@@ -16533,6 +16678,7 @@ def hist_load_file():
             p = p + 1
         if llen > 0:
             hist_append(&hist_file_buf[s], llen)
+    str_read_done(hoff, total)
 
 
 def hist_save_file():
@@ -17267,7 +17413,7 @@ cmp_list:  Array[CMP_BUF_MAX, uint8]   # collected "NAME\n" lines for listing
 cmp_list_len: uint64 = 0
 cmp_is_dir: int32 = 0           # the SOLE match (cmp_count==1) is a dir
 cmp_dir:   Array[256, uint8]    # path-completion directory
-cmp_scan:  Array[CMP_BUF_MAX, uint8]   # listdir scratch for one directory
+# (Hamnix Micro: a directory is listed into the string arena, _dir_listing.)
 
 # A consecutive-Tab counter: a second Tab with no progress lists the
 # candidates. Reset to 0 by every non-Tab key in ground state.
@@ -17391,9 +17537,11 @@ def _cmp_offer_dir_entries(dir: Ptr[uint8], pfx: Ptr[uint8],
     # List `dir`, offering every entry that begins with `pfx`. When
     # `want_slash` is set the entry's directory-ness is probed so a sole
     # match can be completed with a trailing '/'.
-    n: int64 = _ext_listdir(dir, &cmp_scan[0], CMP_BUF_MAX)
+    coff: uint64 = 0
+    n: int64 = _dir_listing(dir, &coff, 1)
     if n <= 0:
         return
+    cmp_scan: Ptr[uint8] = str_ptr(coff)
     dlen: uint64 = cstr_len(dir)
     p: uint64 = 0
     ent: Array[256, uint8]
@@ -17431,6 +17579,7 @@ def _cmp_offer_dir_entries(dir: Ptr[uint8], pfx: Ptr[uint8],
                     full[fi] = 0
                     is_dir = _cmp_path_is_dir(&full[0])
                 _cmp_offer(&ent[0], ec, is_dir)
+    _dir_listing_done(coff, n)
 
 
 def _ed_token_start() -> uint64:
@@ -17765,6 +17914,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # or one of its peers; if we don't see this, control never reached
     # main() at all (call from _start in runtime.S broke).
     _dbg_stage(cast[Ptr[uint8]]("[hamsh:stage-01] main-enter\n"))
+    _stack_init(argc, argv)
     if shm_init() == 0:
         sys_write(2, cast[Ptr[uint8]]("hamsh: out of memory\n"), 21)
         return 1
@@ -17939,6 +18089,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 # EOF on stdin — exit cleanly.
                 write_cstr1("\n")
                 hist_save_file()
+                ms_end()
                 return cast[int32](eval_status)
             if el == -2:
                 # Ctrl-C — abandon the whole logical line, fresh prompt.
@@ -17982,6 +18133,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if run_source(&line_buf[0], total) != 0:
             # `exit` (or another unwind) — persist history before leaving.
             hist_save_file()
+            ms_end()
             return cast[int32](eval_status)
     return 0
 
@@ -17993,7 +18145,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
 # needs — and a truncated rc is a silent-failure footgun (the cut
 # lands mid-statement, so the boot recipe runs only partially), so the
 # buffer must stay safely larger than the on-disk rc.
-rc_buf: Array[RC_BUF_MAX, uint8]
+# (Hamnix Micro: read into the string arena; see str_read_fd.)
 
 
 def _run_rc_path(path: Ptr[char]) -> int32:
@@ -18007,18 +18159,18 @@ def _run_rc_path(path: Ptr[char]) -> int32:
     fd: int32 = sys_open(path)
     if fd < 0:
         return 0
-    total: uint64 = 0
-    while True:
-        n: int64 = sys_read(fd, &rc_buf[total], RC_BUF_MAX - total)
-        if n <= 0:
-            break
-        total = total + cast[uint64](n)
-        if total >= RC_BUF_MAX:
-            break
+    got: int64 = 0
+    off: uint64 = str_read_fd(fd, &got)
     sys_close(fd)
-    if total > 0:
-        if run_source(&rc_buf[0], total) != 0:
-            return 2
+    if got < 0:
+        write_str(2, "hamsh: out of memory: the script was NOT run\n")
+        return 1
+    ex: int32 = 0
+    if got > 0:
+        ex = run_source(str_ptr(off), cast[uint64](got))
+    str_read_done(off, cast[uint64](got))
+    if ex != 0:
+        return 2
     return 1
 
 

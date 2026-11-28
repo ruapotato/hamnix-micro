@@ -689,6 +689,29 @@ if wait_for "hamsh\$ "; then
     sh 'mount /srv/pc /n/dead'
     sh 'rm /srv/pc'
     sh 'echo p9-ps ; ps | grep exportfs ; echo p9-ps-end'
+    # ---- milestone 6: notes, /proc/<pid>/ctl ----
+    # the whole of it from a test program that posts notes to its children
+    sh 'notetest'
+    # Ctrl-C is the note "interrupt" for the foreground program: one with a
+    # handler takes it and goes on
+    shn 'notetest catch'; sleep 1; say '\x03'
+    sh 'echo caught-status $status'
+    # a note written with the shell's echo
+    sh 'notetest catch &'
+    npid="$(tr -d '\r' < $QLOG | sed -n 's/^\[[0-9]*\] \([0-9][0-9]*\)$/\1/p' | tail -1)"
+    sh "echo from-the-shell > /proc/${npid:-0}/note"
+    sleep 0.5
+    sh 'echo note-jobs ; jobs ; echo note-jobs-end'
+    # stop, as ps shows it, and kill, which no handler catches
+    sh 'notetest catch &'
+    npid="$(tr -d '\r' < $QLOG | sed -n 's/^\[[0-9]*\] \([0-9][0-9]*\)$/\1/p' | tail -1)"
+    sh "echo stop > /proc/${npid:-0}/ctl"
+    sh 'cat /proc/tasks > /tmp/tasks3'
+    sh 'grep notetest < /tmp/tasks3'
+    sh "ls /proc/${npid:-0}"
+    sh "echo kill > /proc/${npid:-0}/note"
+    sleep 0.5
+    sh 'echo kill-jobs ; jobs ; echo kill-jobs-end'
     # power: how often the processor wakes while the system idles at the
     # prompt of a sleeping command, tickless and with the periodic tick;
     # then suspend, ended by a key and by its timer
@@ -887,6 +910,17 @@ expect "9p serial: /proc/self/ns shows the mount" $S '^mount /srv/pc /n/pc$'
 expect "9p serial: unmount" $S '^cat: cannot open /n/pc/sub/d: .*file does not exist'
 expect "9p serial: mounted again (a new Tversion on the same line)" $S '^PC-DEEP$'
 expect "9p serial: with nobody at the other end the mount fails after its 5 s, it does not hang" $S '^mount: .*(server has gone|9P)'
+# milestone 6: notes
+nn="$(grep -c '^note ok: ' $S)"
+[ "$nn" = 10 ] && grep -q '^notes: all passed$' $S && ok "notes: notetest: all $nn checks (a handler in a computing and in a sleeping process, with and without a floating-point context, the default action, kill, noted(1), three in a row, ctl stop/start/kill)" || bad "notes: $nn of 10 checks of notetest passed"
+grep '^note FAIL' $S
+expect "notes: Ctrl-C reaches a foreground program's handler as the note \"interrupt\"" $S "^notetest: note 'interrupt'\$"
+expect "notes: ... and the program goes on and ends by itself (42, not 130)" $S '^caught-status 42$'
+expect "notes: echo TEXT > /proc/PID/note from the unmodified shell reaches the handler" $S "^notetest: note 'from-the-shell'\$"
+nd="$(grep -cE '^\[[0-9]+\][+-]? +Done notetest catch$' $S)"
+[ "$nd" = 2 ] && ok "notes: the job with the handler ends by itself after its note; echo kill > /proc/PID/note ends a stopped one that has a handler (2 jobs done)" || bad "notes: $nd of 2 'notetest catch' jobs reported done"
+expect "ctl: echo stop > /proc/PID/ctl: ps shows the process stopped" $S '^ +[0-9]+ +[0-9]+ stop +[0-9]+ proc .* notetest$'
+expect "ctl: /proc/PID lists note, ctl and ns" $S '^ctl$'
 # the same session as the fake e-paper panel showed it
 P=$B/panel-shell.txt
 python3 -I tests/display/panel2png.py $B/panel-shell.bin $B/panel-shell --font third_party/font8x8/font8x8_basic.h --yscale 2 --keep 3 > $P 2>&1; prc=$?

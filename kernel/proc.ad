@@ -53,7 +53,7 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memcpy, rt_memset
 from board.board import board_code_loaded, board_xip_lo, board_xip_hi
 from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar
-from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, WAIT_FOREVER
+from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, WAIT_FOREVER
 from mm.slab import kmalloc, kfree, palloc_aligned, pfree
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL
 from kernel.pipe import EAGAIN
@@ -650,6 +650,7 @@ def proc_exec(path: Ptr[uint8], argv: uint64, envp: uint64) -> int32:
     rt_memset(cast[uint64](&t[0].svc_regs[0]), 0, 32)
     t[0].svc_regs[5] = img.sb
     t[0].exec_new = 1
+    note_reset(t)
     was_vfork: uint32 = t[0].pflags & PF_VFORK
     t[0].pflags = (t[0].pflags & (0xFFFFFFFF ^ PF_VFORK)) | PF_VFDONE
     sched_mpu_apply(cast[uint64](t))
@@ -667,7 +668,7 @@ def proc_exec(path: Ptr[uint8], argv: uint64, envp: uint64) -> int32:
             wq_wake_all(&par[0].vf_wq)
             t[0].pflags = t[0].pflags | PF_HELD
             par[0].held_children = par[0].held_children + 1
-            while (t[0].pflags & PF_HELD) != 0 and thread_killed() == 0:
+            while (t[0].pflags & PF_HELD) != 0 and thread_dying() == 0:
                 wq_wait(&t[0].hold_wq, WAIT_FOREVER)
         cpu_irq_restore(irq)
     return 0

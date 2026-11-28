@@ -15,6 +15,7 @@
 #   keys TEXT        type TEXT, with \\x1b, \\r and the like as escapes
 #   killbg           type `kill PID` with the PID of the last "[n] PID" the
 #                    shell printed for a background job, and wait like sh
+#   bg CMD           like sh, with %s in CMD replaced by that PID
 #   paste N TEXT     N lines of TEXT (%d = the line number) in ONE write to
 #                    the socket: a pasted block, as fast as the emulated
 #                    UART takes it
@@ -110,6 +111,18 @@ for line in script:
         send('wc < /dev/null\r')
         if not wait_for('0 0 0', marks, 60):
             print("uart_session: no answer to kill", file=sys.stderr)
+            fails += 1
+    elif op == 'bg':
+        # a command about the background job the shell announced last:
+        # %s in it is that job's PID
+        import re
+        with lock:
+            pids = re.findall(rb'\[\d+\] (\d+)\r?\n', bytes(buf))
+        marks += 1
+        send(arg.replace('%s', pids[-1].decode() if pids else '0') + '\r')
+        send('wc < /dev/null\r')
+        if not wait_for('0 0 0', marks, 60):
+            print(f"uart_session: no answer to command #{marks} ({arg})", file=sys.stderr)
             fails += 1
     elif op == 'keys':
         # keystrokes with Python escapes (\x1b, \r), typed one by one

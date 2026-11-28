@@ -236,6 +236,19 @@ def sys_svc_ctl(verb: int32, name: Ptr[uint8], cap: uint64) -> int64:
     return hmicro_syscall(296, cast[uint64](verb), 0, 0, 0, 0, 0)
 
 
+# Notes (Plan 9's signals; kernel/sched/core.ad).  notify(handler): notes
+# posted to this process are handed to `handler(ureg, msg)`; 0 = none (the
+# default action, which ends the process).  The handler ends with
+# noted(0) to go on where the process was interrupted, or noted(1) for the
+# default action; it must not return.
+def sys_notify(handler: uint64) -> int32:
+    return cast[int32](hmicro_syscall(270, handler, 0, 0, 0, 0, 0))
+
+
+def sys_noted(action: int32) -> int32:
+    return cast[int32](hmicro_syscall(271, cast[uint64](cast[uint32](action)), 0, 0, 0, 0, 0))
+
+
 def sys_svc_publish(name: Ptr[uint8], payload: Ptr[uint8]) -> int32:
     return cast[int32](hmicro_syscall(291, 0, 0, 0, 0, 0, 0))
 

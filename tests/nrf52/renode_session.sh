@@ -129,6 +129,14 @@ expect "9p: ... and is not in the shell's namespace" $S '^cat: cannot open /n/in
 expect "9p: exportfs as a process: its block in the program arena (the MEM-KB column of ps)" $S '^ +[0-9]+ +[0-9]+ wait +[0-9]+ proc +[0-9]+ .* exportfs$'
 expect "9p: unmount" $S '^cat: cannot open /n/ex/a: .*file does not exist'
 seq_is p9-jobs 1 "p9-jobs p9-jobs-end " "9p: exportfs ends when its mount and its /srv name are gone"
+nn="$(grep -c '^note ok: ' $S)"
+[ "$nn" = 10 ] && grep -q '^notes: all passed$' $S && ok "notes: notetest: all $nn checks (handlers in a computing and in a sleeping process, the default action, kill, noted(1), three in a row, ctl stop/start/kill)" || bad "notes: $nn of 10 checks of notetest passed"
+expect "notes: Ctrl-C reaches a foreground program's handler as the note \"interrupt\" (UARTE receive interrupt)" $S "^notetest: note 'interrupt'\$"
+expect "notes: ... and the program goes on and ends by itself (42, not 130)" $S '^caught-status 42$'
+expect "notes: echo TEXT > /proc/PID/note from the shell reaches the handler" $S "^notetest: note 'from-the-shell'\$"
+nd="$(grep -cE '^\[[0-9]+\][+-]? +Done notetest catch$' $S)"
+[ "$nd" = 2 ] && ok "notes: the job with the handler ends by itself after its note; echo kill > /proc/PID/note ends a stopped one that has a handler (2 jobs done)" || bad "notes: $nd of 2 'notetest catch' jobs reported done"
+expect "ctl: echo stop > /proc/PID/ctl: ps shows the process stopped" $S '^ +[0-9]+ +[0-9]+ stop +[0-9]+ proc .* notetest$'
 expect "devices: the I2C bus has no device (and no controller driver) here: nack" $S '^nack$'
 expect "devices: /dev/power/ctl" $S '^tickless: +1$'
 expect "vi: scripted keystrokes, left with :wq" $S '^vi-status 0$'

@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- notetest: notes (Plan 9's signals) and /proc/<pid>/ctl,
+# tested from user space.
+#
+#     notetest            the whole test: starts copies of itself in the
+#                         modes below, posts notes to them through
+#                         /proc/<pid>/note and /proc/<pid>/ctl, and looks at
+#                         how each ends.  Prints "note ok: ..." or "note
+#                         FAIL: ..." per check; exit status 0 when all pass.
+#     notetest catch      notify(handler), then compute until one note has
+#                         been handled; prints its text; exit status 42
+#     notetest catchfp    the same with a floating-point context
+#     notetest catch3     ... until three notes
+#     notetest catchdflt  the handler answers noted(1): the default action
+#     notetest catchsleep notify(handler), then sleep 20 s; 43 when a note
+#                         cut the sleep short
+#     notetest loop       compute for ever (no handler)
+#     notetest spin2      compute for 0.3 s by the clock; 45
+#
+# A small program of its own rather than part of ptest: two of it fit
+# beside the shell in the Feather's program arena.
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_exit(code: uint64)
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32
+extern def sys_waitpid(pid: int32) -> int64
+extern def sys_waitpid_jc(pid: int32, status: Ptr[int64]) -> int64
+extern def sys_get_jiffies() -> uint64
+extern def sys_notify(handler: uint64) -> int32
+extern def sys_noted(action: int32) -> int32
+extern def hmicro_test_dirty_fp()
+
+counter: uint64 = 0
+child_argv: Array[4, uint64]
+
+
+def slen(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def puts(s: Ptr[uint8]):
+    sys_write(1, s, slen(s))
+
+
+def seq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    return cast[uint32](a[i] == b[i])
+
+
+note_seen: volatile uint32 = 0      # notes the handler has taken (volatile: the loop that waits for it has no call in it)
+note_text: Array[32, uint8]         # the last one's text
+note_dflt: uint32 = 0               # the handler asks for the default action
+
+
+# The note handler.  It scribbles over as many registers as a function
+# gets to hold, on purpose: noted(0) must give the interrupted code its own
+# values back.
+def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
+    i: uint32 = 0
+    while i < 31 and msg[i] != 0:
+        note_text[i] = msg[i]
+        i = i + 1
+    note_text[i] = 0
+    a: uint64 = 0x1111111111111111
+    b: uint64 = 0x2222222222222222
+    c: uint64 = 0x3333333333333333
+    d: uint64 = 0x4444444444444444
+    k: uint32 = 0
+    while k < 50:
+        a = a * 3 + b
+        b = b ^ c
+        c = c + d + cast[uint64](k)
+        d = d * 5 + a
+        k = k + 1
+    counter = a ^ b ^ c ^ d
+    note_seen = note_seen + 1
+    if note_dflt != 0:
+        sys_noted(1)
+    sys_noted(0)
+    sys_exit(99)                        # not reached
+
+
+# Loop in this program's own code, with several values that live in
+# registers, until `want` notes have been handled.  1 when the values came
+# through every interruption intact.
+def spin_until_notes(want: uint32) -> uint32:
+    x: uint64 = 1
+    y: uint64 = 2
+    z: uint64 = 3
+    w: uint64 = 4
+    n: uint64 = 0
+    while note_seen < want:
+        x = x + 1
+        y = y + 2
+        z = z + 3
+        w = w + 4
+        n = n + 1
+    if x == n + 1 and y == 2 * n + 2 and z == 3 * n + 3 and w == 4 * n + 4:
+        return 1
+    return 0
+
+
+def note_to(pid: int32, text: Ptr[uint8], file: Ptr[uint8]) -> int64:
+    path: Array[40, uint8]
+    pre: Ptr[uint8] = "/proc/"
+    i: uint32 = 0
+    while pre[i] != 0:
+        path[i] = pre[i]
+        i = i + 1
+    d: Array[12, uint8]
+    n: uint32 = 0
+    v: uint32 = cast[uint32](pid)
+    while v != 0:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        path[i] = d[n]
+        i = i + 1
+    path[i] = 47
+    i = i + 1
+    k: uint32 = 0
+    while file[k] != 0:
+        path[i] = file[k]
+        i = i + 1
+        k = k + 1
+    path[i] = 0
+    fd: int32 = sys_open_write(&path[0])
+    if fd < 0:
+        return -1
+    r: int64 = sys_write(fd, text, slen(text))
+    sys_close(fd)
+    return r
+
+
+def note_child(mode: Ptr[uint8]) -> int32:
+    child_argv[0] = cast[uint64]("/bin/notetest")
+    child_argv[1] = cast[uint64](mode)
+    child_argv[2] = 0
+    return sys_spawn("/bin/notetest", &child_argv[0])
+
+
+def note_check(ok: uint32, what: Ptr[uint8]) -> uint32:
+    if ok != 0:
+        puts("note ok: ")
+    else:
+        puts("note FAIL: ")
+    puts(what)
+    puts("\n")
+    return 1 - ok
+
+
+# The whole of notes, as a parent that posts them to
+# children running the modes below and looks at how each child ends.
+def t_notes() -> int32:
+    bad: uint32 = 0
+    # 1. a handler, the process in its own code
+    c: int32 = note_child("catch")
+    sys_sleep_ms(150)
+    note_to(c, "hello there", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 42), "a note with any text reaches the handler of a process that is computing; noted(0) resumes it with its registers intact (42)")
+    c = note_child("catchfp")
+    sys_sleep_ms(150)
+    note_to(c, "with fp", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 42), "the same for a process with a floating-point context (the long exception frame, d8-d15)")
+    # 2. the same note, no handler: the default action
+    c = note_child("loop")
+    sys_sleep_ms(100)
+    note_to(c, "hello there", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 128), "the same note ends a process that has no handler (128)")
+    # 3. a handler, the process blocked in a system call
+    c = note_child("catchsleep")
+    sys_sleep_ms(150)
+    t0: uint64 = sys_get_jiffies()
+    note_to(c, "wake up", "note")
+    r3: int64 = sys_waitpid(c)
+    bad = bad + note_check(cast[uint32](r3 == 43 and sys_get_jiffies() - t0 < 200), "a note interrupts a 20 s sleep: the handler runs, the system call returns early (43)")
+    # 4. kill cannot be caught
+    c = note_child("catch")
+    sys_sleep_ms(100)
+    note_to(c, "kill", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 137), "\"kill\" ends a process that has a handler (137)")
+    # 5. the handler asks for the default action
+    c = note_child("catchdflt")
+    sys_sleep_ms(100)
+    note_to(c, "interrupt", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 130), "noted(1) in the handler: the default action of \"interrupt\" (130)")
+    # 6. three notes in a row, each handled before the next
+    c = note_child("catch3")
+    sys_sleep_ms(100)
+    note_to(c, "one", "note")
+    sys_sleep_ms(50)
+    note_to(c, "two", "note")
+    sys_sleep_ms(50)
+    note_to(c, "three", "note")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 44), "three notes one after another: three handler runs, the last text is the last note's (44)")
+    # 7. /proc/<pid>/ctl: stop, start, kill
+    c = note_child("spin2")
+    sys_sleep_ms(100)
+    note_to(c, "stop", "ctl")
+    sys_sleep_ms(50)
+    j0: uint64 = sys_get_jiffies()
+    st: int64 = 0
+    w0: int64 = sys_waitpid_jc(c, &st)
+    sys_sleep_ms(700)                   # it would have ended by itself in 300 ms
+    w1: int64 = sys_waitpid_jc(c, &st)
+    note_to(c, "start", "ctl")
+    r7: int64 = sys_waitpid(c)
+    bad = bad + note_check(cast[uint32](w0 == 0 and w1 == 0 and r7 == 45 and sys_get_jiffies() - j0 >= 70), "ctl stop: a process that would end in 0.3 s is still there after 0.7 s; ctl start: it runs on and ends (45)")
+    c = note_child("loop")
+    sys_sleep_ms(50)
+    note_to(c, "stop", "ctl")
+    sys_sleep_ms(50)
+    note_to(c, "kill", "ctl")
+    bad = bad + note_check(cast[uint32](sys_waitpid(c) == 137), "ctl kill ends a stopped process (137)")
+    bad = bad + note_check(cast[uint32](note_to(c, "kill", "note") < 0), "a note for a process that is gone is refused")
+    if bad == 0:
+        puts("notes: all passed\n")
+        return 0
+    return 1
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc < 2:
+        return t_notes()
+    cmd: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    if seq(cmd, "catchfp") != 0:
+        # the same as "catch" for a process that has a floating-point
+        # context: its exception frames are the long kind, and d8-d15 are
+        # part of what a note must bring back
+        hmicro_test_dirty_fp()
+        cmd = "catch"
+    if seq(cmd, "catch") != 0 or seq(cmd, "catchdflt") != 0 or seq(cmd, "catch3") != 0:
+        # install a handler, then compute until a note has been handled
+        if seq(cmd, "catchdflt") != 0:
+            note_dflt = 1
+        sys_notify(cast[uint64](&on_note))
+        want: uint32 = 1
+        if seq(cmd, "catch3") != 0:
+            want = 3
+        okr: uint32 = spin_until_notes(want)
+        puts("notetest: note '")
+        puts(&note_text[0])
+        puts("'\n")
+        if okr == 0:
+            return 9
+        if want == 3:
+            if seq(&note_text[0], "three") != 0:
+                return 44
+            return 8
+        return 42
+    if seq(cmd, "catchsleep") != 0:
+        sys_notify(cast[uint64](&on_note))
+        sys_sleep_ms(20000)
+        if note_seen == 1:
+            return 43
+        return 7
+    if seq(cmd, "spin2") != 0:
+        # computes for about 0.3 s, by the clock, without waiting anywhere
+        j: uint64 = sys_get_jiffies()
+        while sys_get_jiffies() - j < 30:       # jiffies are 1/100 s
+            counter = counter + 1
+        return 45
+    if seq(cmd, "loop") != 0:
+        spin: uint64 = 0
+        while 1 == 1:
+            spin = spin + 1
+            counter = spin
+    return 201

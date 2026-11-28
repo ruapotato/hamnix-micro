@@ -19,7 +19,7 @@
 # Pointers from an unprivileged caller are checked against what the MPU lets
 # that caller touch before the kernel uses them.
 
-from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_poll_wait, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED
+from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED
 from kernel.uaccess import uok, ustr
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
@@ -64,6 +64,8 @@ SYS_STAT_P9: uint32 = 261
 SYS_FSTAT_P9: uint32 = 262
 SYS_REMOVE: uint32 = 263
 SYS_ERRSTR: uint32 = 265
+SYS_NOTIFY: uint32 = 270            # (handler): the function notes are handed to; 0 = none
+SYS_NOTED: uint32 = 271             # (action): from a note handler: 0 go on, 1 take the default action
 SYS_SRV_POST: uint32 = 275          # (name, fd): leave a socket end in /srv
 SYS_SRV_OPEN: uint32 = 276          # (name) -> descriptor for the end posted in /srv
 SYS_FDBIND: uint32 = 278            # (pid, fdnum, kind, arg): bind an /fd name
@@ -345,6 +347,16 @@ def _sys_p9(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint
             return 0
         set_current_errstr("svc: no service supervisor")
         return cast[int64](ENOSYS)
+    if nr == SYS_NOTIFY:
+        if note_notify(cast[uint32](a0)) < 0:
+            set_current_errstr("notify: only a process has notes")
+            return cast[int64](EINVAL)
+        return 0
+    if nr == SYS_NOTED:
+        if note_noted(cast[uint32](a0)) < 0:
+            set_current_errstr("noted: not in a note handler")
+            return cast[int64](EINVAL)
+        return 0
     if nr == SYS_BIND:
         if ustr(a0) == 0 or ustr(a1) == 0:
             return _bad()
@@ -532,11 +544,22 @@ def syscall_dispatch(frame: uint64):
         r = sys_call(nr, a0, a[0], a[1], a[2], a[3], a[4])
     # Asked to end (Ctrl-C) while inside the call: this is the place, with
     # every kernel lock released.
-    if thread_killed() != 0 and (t[0].flags & TF_PROC) != 0:
-        thread_exit(cast[int64](t[0].kill_code))
+    if (t[0].flags & TF_PROC) != 0:
+        thread_park_if_stopped()        # "stop" written to /proc/<pid>/ctl
+        if thread_dying() != 0:
+            thread_exit(cast[int64](t[0].kill_code))
     if nr == SYS_EXECVE and r == 0:
         # the caller's frame belongs to a program that no longer exists; the
         # return goes through the new program's first frame (kernel/proc.ad)
         return
+    if nr == SYS_NOTED and r == 0:
+        # the return has been aimed at the context the note interrupted,
+        # whose r0 is not this call's to write
+        if t[0].note_pending != 0:
+            note_at_sysret(cast[uint64](t[0].usp))      # the next note waited for this one's handler
+        return
     f[0] = cast[uint32](cast[uint64](r))
     f[1] = cast[uint32](cast[uint64](r) >> 32)
+    # A note for this process: the call returns into its handler.
+    if t[0].note_pending != 0:
+        note_at_sysret(frame)

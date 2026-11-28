@@ -27,16 +27,21 @@
 #   /proc/<pid>/ns      the namespace of process <pid> as bind and mount
 #                       commands (fs/ns.ad renders it; fs/hvfs.ad serves it).
 #                       "self" stands for the reader's own pid
-#   /proc/<pid>/note    write-only: "kill", "interrupt", "hangup" or "term"
-#                       ends process <pid> with exit code 137, 130, 129 or 143
-#                       (Plan 9's notes as far as Hamnix Micro has them: nothing
-#                       can be caught)
+#   /proc/<pid>/note    write-only: a note for process <pid>, any text
+#                       (Plan 9's notes, kernel/sched/core.ad).  A process
+#                       that has called notify() gets it handed to its
+#                       handler; any other is ended, with exit code 130 for
+#                       "interrupt", 129 "hangup", 143 "term", 128 for any
+#                       other text.  "kill" ends it whatever it has asked
+#                       for (137)
+#   /proc/<pid>/ctl     write-only: "kill" (as the note), "stop" (the
+#                       process does not run until) "start"
 #
 # A read is a snapshot: the text is rendered into a buffer when the file is
 # opened (fs/hvfs.ad keeps it like a directory listing).
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, thread_kstack_used, proc_ustack_used, sched_switches, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER
+from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER
 from mm.slab import kheap, uheap
 from mm.heap import heap_total, heap_free_bytes, heap_largest_free
 from mm.parena import pa_start, pa_end, pa_used, pa_peak
@@ -192,6 +197,11 @@ def proc_note_pid(rel: Ptr[uint8]) -> uint32:
     return _pid_sub(rel, "/note")
 
 
+# "<pid>/ctl" -> pid, else 0.
+def proc_ctl_pid(rel: Ptr[uint8]) -> uint32:
+    return _pid_sub(rel, "/ctl")
+
+
 # "<pid>/ns" of a process that exists -> pid, else 0.
 def proc_ns_pid(rel: Ptr[uint8]) -> uint32:
     pid: uint32 = _pid_sub(rel, "/ns")
@@ -275,7 +285,10 @@ def _render_tasks(b: Ptr[PBuf]):
             pb_c(b, 32)
             pb_u(b, cast[uint64](t[0].ppid), 5, 32)
             pb_c(b, 32)
-            pb_name(b, _state_name(t[0].state), 6)
+            if (t[0].pflags & PF_PARKED) != 0:
+                pb_name(b, "stop", 6)
+            else:
+                pb_name(b, _state_name(t[0].state), 6)
             pb_u(b, cast[uint64](t[0].prio), 3, 32)
             pb_c(b, 32)
             mem: uint64 = 0
@@ -427,10 +440,11 @@ def _has(msg: Ptr[uint8], n: uint64, word: Ptr[uint8]) -> uint32:
     return 1
 
 
-# A note written to /proc/<pid>/note.  0, -3 (no such process), -22 (a note
-# Hamnix Micro does not know).
+# A note written to /proc/<pid>/note.  0, -3 (no such process), -22 (empty).
 def proc_note(pid: uint32, msg: Ptr[uint8], n: uint64) -> int32:
-    code: uint32 = 0
+    code: uint32 = 128
+    if n == 0 or msg[0] == 10:
+        return -22
     if _has(msg, n, "kill") != 0:
         code = 137
     elif _has(msg, n, "interrupt") != 0:
@@ -439,9 +453,18 @@ def proc_note(pid: uint32, msg: Ptr[uint8], n: uint64) -> int32:
         code = 129
     elif _has(msg, n, "term") != 0:
         code = 143
-    else:
-        return -22
-    return sched_kill_pid(pid, code)
+    return sched_note_pid(pid, msg, n, code)
+
+
+# A command written to /proc/<pid>/ctl.  0, -3, -22 (not a command).
+def proc_ctl(pid: uint32, msg: Ptr[uint8], n: uint64) -> int32:
+    if _has(msg, n, "kill") != 0:
+        return sched_kill_pid(pid, 137)
+    if _has(msg, n, "stop") != 0:
+        return sched_stop_pid(pid, 1)
+    if _has(msg, n, "start") != 0:
+        return sched_stop_pid(pid, 0)
+    return -22
 
 
 # Decimal seconds since 1970 written to /proc/realtime.

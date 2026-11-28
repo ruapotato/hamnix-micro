@@ -63,6 +63,8 @@ PF_CLEANING: uint32 = 16           # resources are being released right now
 PF_REAPING: uint32 = 32            # somebody is collecting this zombie
 PF_KILL: uint32 = 64               # to be ended at the next opportunity (Ctrl-C, a note)
 PF_WAITING: uint32 = 128           # blocked in waitpid for a child (kernel/proc.ad)
+PF_STOPPED: uint32 = 256           # "stop" written to /proc/<pid>/ctl: not to run until "start"
+PF_PARKED: uint32 = 512            # ... and it has been taken off the processor for that
 
 KILL_EXIT_CODE: int64 = 130        # 128 + SIGINT, as a shell would show it
 KILL_KIND: uint32 = 5              # fault_kind of a thread ended this way
@@ -140,6 +142,13 @@ class Thread:
     fdn_pos: Array[16, uint64]
     # ---- per-thread kernel state used by other subsystems ----
     fd: Array[16, int32]            # open-file table indices, -1 = closed (fs/hvfs.ad)
+    # ---- notes (Plan 9's signals; see "notes" below) ----
+    note_handler: uint32            # notify(handler): the function a note is handed to; 0 = none
+    note_pending: uint32            # a note waits for delivery
+    note_code: uint32               # exit code if it ends the process (130 interrupt, 143 term, ...)
+    note_ureg: uint32               # while the handler runs: where the interrupted context is saved
+    note_exc: uint32                # ... and the EXC_RETURN that context resumes with
+    note_msg: Array[32, uint8]      # the note's text
     nsg: uint32                     # namespace group (fs/ns.ad); 0 = the boot namespace
     cwd: Array[128, uint8]
     errstr: Array[64, uint8]
@@ -469,9 +478,17 @@ def sched_mpu_apply(t: uint64):
 def sched_pick():
     cur: uint64 = sched_current
     if thr(cur)[0].state == T_RUNNING:
-        thr(cur)[0].state = T_READY
-        _rq_push(cur)
+        if (thr(cur)[0].pflags & (PF_STOPPED | PF_KILL)) == PF_STOPPED and thr(cur)[0].usp == 0 and (thr(cur)[0].flags & TF_PROC) != 0:
+            # stopped (/proc/<pid>/ctl) while running its own code: it
+            # simply is not made ready again until "start"
+            thr(cur)[0].state = T_BLOCKED
+            thr(cur)[0].pflags = thr(cur)[0].pflags | PF_PARKED
+        else:
+            thr(cur)[0].state = T_READY
+            _rq_push(cur)
     nxt: uint64 = _rq_pop()
+    if thr(nxt)[0].note_pending != 0 and thr(nxt)[0].usp == 0:
+        _note_switch_in(thr(nxt))
     thr(nxt)[0].state = T_RUNNING
     thr(nxt)[0].slice = SCHED_SLICE
     if nxt != cur:
@@ -567,9 +584,10 @@ def sched_now() -> uint64:
     return t
 
 
-# Ask every process of group `pgid` to end.  Safe from interrupt handlers.
-# A blocked one is woken so that its wait can give up (the waits a process
-# can be in check thread_killed()).  Returns how many were asked.
+# Ctrl-C: post the note "interrupt" to every process of group `pgid`.  One
+# without a note handler is ended (exit code 130).  Safe from interrupt
+# handlers.  A blocked one is woken so that its wait can give up (the waits
+# a process can be in check thread_killed()).  Returns how many were asked.
 def sched_kill_group(pgid: uint32) -> uint32:
     if pgid == 0:
         return 0
@@ -579,7 +597,7 @@ def sched_kill_group(pgid: uint32) -> uint32:
     while i < THREAD_MAX:
         t: Ptr[Thread] = &threads[i]
         if (t[0].flags & TF_PROC) != 0 and t[0].pgid == pgid and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
-            _mark_kill(t, cast[uint32](KILL_EXIT_CODE))
+            _post_note(t, "interrupt", 9, cast[uint32](KILL_EXIT_CODE))
             n = n + 1
         i = i + 1
     cpu_irq_restore(irq)
@@ -590,9 +608,271 @@ def sched_kill_group(pgid: uint32) -> uint32:
 def _mark_kill(t: Ptr[Thread], code: uint32):
     if (t[0].pflags & PF_KILL) == 0:
         t[0].kill_code = code
-    t[0].pflags = t[0].pflags | PF_KILL
+    t[0].pflags = (t[0].pflags | PF_KILL) & (0xFFFFFFFF ^ PF_PARKED)
     if t[0].state == T_BLOCKED:
         _wake(cast[uint64](t), WAKE_KILLED)
+
+
+# ---------------------------------------------------------------- notes
+# Plan 9's notes.  A note is a short text posted to a process: by a write
+# to /proc/<pid>/note (fs/procfs.ad), or by the console for Ctrl-C
+# ("interrupt", to the foreground group).  A process that has called
+# notify(handler) (system call 270, Hamnix's number) gets the note handed
+# to its handler, in user mode, on its own stack:
+#
+#     def handler(ureg: Ptr[uint32], msg: Ptr[uint8])
+#
+# `msg` is the text; `ureg` is the interrupted context as the context
+# switch saves it: r4-r11, [d8-d15 when the process has a floating-point
+# context], then the exception frame r0-r3, r12, lr, pc, xPSR.  The handler
+# must not return: it calls noted(NCONT) (271) to go on where the process
+# was interrupted, or noted(NDFLT) to take the default action.  The default
+# action, and what happens to a process without a handler, is to end, with
+# the exit code that belongs to the note (130 interrupt, 129 hangup, 143
+# term, 128 any other text).  "kill" cannot be caught (137).
+#
+# Where a note reaches the process:
+#   * running its own code: at the next context switch into it.  The
+#     switch has saved its context on its stack, in exactly the `ureg`
+#     layout; _note_switch_in puts the handler's frame below it.  Posting a
+#     note pends a switch, so that happens at once.
+#   * inside a system call: when the call returns (note_at_sysret, called
+#     by kernel/syscall.ad).  A call that was waiting is woken and gives up
+#     with "interrupted" (the waits check thread_killed()), and its result
+#     is what the interrupted code finds after noted(NCONT).
+# One note waits at a time; a second one posted before the first has been
+# delivered replaces it.  While a handler runs, a new note waits for noted.
+NOTE_MSG: uint32 = 32               # = the dimension of Thread.note_msg
+NCONT: uint32 = 0
+NDFLT: uint32 = 1
+notes_posted: uint64 = 0
+notes_delivered: uint64 = 0
+
+
+# Critical section only.  `code` is the exit code of the default action.
+def _post_note(t: Ptr[Thread], msg: Ptr[uint8], n: uint64, code: uint32):
+    notes_posted = notes_posted + 1
+    if t[0].note_handler == 0 or code == 137:
+        _mark_kill(t, code)
+        return
+    i: uint64 = 0
+    while i < n and i + 1 < cast[uint64](NOTE_MSG) and msg[i] != 0 and msg[i] != 10:
+        t[0].note_msg[i] = msg[i]
+        i = i + 1
+    t[0].note_msg[i] = 0
+    t[0].note_code = code
+    t[0].note_pending = 1
+    if t[0].state == T_BLOCKED and (t[0].pflags & PF_PARKED) == 0:
+        _wake(cast[uint64](t), WAKE_KILLED)
+    sched_pend_switch()
+
+
+# Post a note to process `pid`.  0, or -3 when there is no such process.
+def sched_note_pid(pid: uint32, msg: Ptr[uint8], n: uint64, code: uint32) -> int32:
+    rc: int32 = -3
+    irq: uint32 = cpu_irq_save()
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].tid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
+            _post_note(t, msg, n, code)
+            rc = 0
+        i = i + 1
+    cpu_irq_restore(irq)
+    return rc
+
+
+# Put the handler's exception frame, and the note's text, on the process's
+# stack below `ureg`, the saved context.  `exc` is the EXC_RETURN that
+# context resumes with (bit 4 clear: it has a floating-point context, and
+# then the handler's frame must be of the same, extended, kind).  Returns
+# the frame's address, 0 when the stack has no room.  Critical section.
+def _note_frame(t: Ptr[Thread], ureg: uint32, exc: uint32) -> uint32:
+    fsz: uint32 = 32
+    if (exc & 0x10) == 0:
+        fsz = 104
+    msg: uint32 = (ureg - NOTE_MSG) & 0xFFFFFFFC
+    nf: uint32 = (msg - fsz) & 0xFFFFFFF8
+    if ureg > t[0].uhi or nf < t[0].ulo + 128 or nf > ureg:
+        return 0
+    m: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](msg))
+    i: uint32 = 0
+    while i < NOTE_MSG:
+        m[i] = t[0].note_msg[i]
+        i = i + 1
+    f: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](nf))
+    i = 0
+    while i < fsz / 4:
+        f[i] = 0
+        i = i + 1
+    f[0] = ureg                         # first argument (r0:r1)
+    f[2] = msg                          # second argument (r2:r3)
+    f[6] = t[0].note_handler & 0xFFFFFFFE
+    f[7] = 0x01000000                   # xPSR: Thumb
+    t[0].note_ureg = ureg
+    t[0].note_exc = exc
+    t[0].note_pending = 0
+    notes_delivered = notes_delivered + 1
+    return nf
+
+
+# From sched_pick: `t` is about to be switched in, was preempted in its own
+# code, and a note waits.  Its saved context at t.sp IS the ureg; the
+# handler's frame goes below it, and below that a copy of the callee-saved
+# registers for the switch to load.
+def _note_switch_in(t: Ptr[Thread]):
+    if t[0].note_handler == 0 or t[0].note_ureg != 0 or (t[0].flags & TF_PROC) == 0 or (t[0].pflags & PF_KILL) != 0:
+        return
+    csz: uint32 = 32
+    if (t[0].exc_return & 0x10) == 0:
+        csz = 96
+    old: uint32 = t[0].sp
+    nf: uint32 = _note_frame(t, old, t[0].exc_return)
+    if nf == 0:
+        t[0].note_pending = 0
+        _mark_kill(t, t[0].note_code)   # no room on its stack: the default action
+        return
+    src: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](old))
+    dst: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](nf - csz))
+    i: uint32 = 0
+    while i < csz / 4:
+        dst[i] = src[i]
+        i = i + 1
+    t[0].sp = nf - csz
+
+
+# From the end of a system call (thread mode): a note waits for the calling
+# process.  `frame` is the caller's exception frame, with the call's result
+# already in it.  The context is completed below it (r4-r11 as the call
+# found them, d8-d15 from where the system-call entry parked them) and the
+# call returns into the handler.  Returns 1; 0 when nothing was done; ends
+# the process when its stack has no room.
+def note_at_sysret(frame: uint64) -> uint32:
+    t: Ptr[Thread] = current_thread()
+    if t[0].note_pending == 0 or t[0].note_ureg != 0 or (t[0].flags & TF_PROC) == 0:
+        return 0
+    if t[0].note_handler == 0:
+        t[0].note_pending = 0
+        return 0
+    irq: uint32 = cpu_irq_save()
+    csz: uint32 = 32
+    if (t[0].svc_exc & 0x10) == 0:
+        csz = 96
+    ureg: uint32 = cast[uint32](frame) - csz
+    nf: uint32 = 0
+    if ureg >= t[0].ulo + 128 and cast[uint32](frame) <= t[0].uhi:
+        u: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](ureg))
+        i: uint32 = 0
+        while i < 8:
+            u[i] = t[0].svc_regs[i]
+            i = i + 1
+        if csz == 96:
+            k: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](t[0].kstack_top - 64))
+            i = 0
+            while i < 16:
+                u[8 + i] = k[i]
+                i = i + 1
+        nf = _note_frame(t, ureg, t[0].svc_exc)
+    if nf == 0:
+        code: uint32 = t[0].note_code
+        t[0].note_pending = 0
+        cpu_irq_restore(irq)
+        thread_exit(cast[int64](code))
+    t[0].usp = nf
+    cpu_irq_restore(irq)
+    return 1
+
+
+# noted(action), from the system call (thread mode).  NDFLT ends the
+# process.  NCONT: 0 when the return of this system call has been aimed at
+# the interrupted context (the caller must then not write a result), or -1.
+def note_noted(action: uint32) -> int32:
+    t: Ptr[Thread] = current_thread()
+    if t[0].note_ureg == 0:
+        return -1
+    if action == NDFLT:
+        thread_exit(cast[int64](t[0].note_code))
+    irq: uint32 = cpu_irq_save()
+    u: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](t[0].note_ureg))
+    fr: uint32 = t[0].note_ureg + 32
+    if (t[0].note_exc & 0x10) == 0:
+        if (t[0].svc_exc & 0x10) != 0:
+            # cannot happen (a context with floating point keeps it): the
+            # d8-d15 slots on the kernel stack do not exist in this call
+            cpu_irq_restore(irq)
+            thread_exit(cast[int64](t[0].note_code))
+        k: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](t[0].kstack_top - 64))
+        i: uint32 = 0
+        while i < 16:
+            k[i] = u[8 + i]
+            i = i + 1
+        fr = fr + 64
+    j: uint32 = 0
+    while j < 8:
+        t[0].svc_regs[j] = u[j]
+        j = j + 1
+    # the frame was in the process's hands: it returns to thread mode, in
+    # Thumb state, whatever the handler wrote there
+    x: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](fr))
+    x[7] = (x[7] & 0xFE0FFE00) | 0x01000000
+    t[0].usp = fr
+    t[0].svc_exc = t[0].note_exc
+    t[0].exec_new = 1                   # syscall_trampoline loads r4-r11 from svc_regs
+    t[0].note_ureg = 0
+    cpu_irq_restore(irq)
+    return 0
+
+
+def note_notify(handler: uint32) -> int32:
+    t: Ptr[Thread] = current_thread()
+    if (t[0].flags & TF_PROC) == 0:
+        return -1
+    t[0].note_handler = handler
+    return 0
+
+
+# A new program image: nothing of the old one's notes applies.
+def note_reset(t: Ptr[Thread]):
+    t[0].note_handler = 0
+    t[0].note_pending = 0
+    t[0].note_ureg = 0
+
+
+# "stop" and "start" of /proc/<pid>/ctl.  A stopped process does not run
+# its own code: one that is running it is taken off the processor at the
+# next context switch (sched_pick), one inside a system call finishes the
+# call first (thread_park_if_stopped).  0, or -3.
+def sched_stop_pid(pid: uint32, stop: uint32) -> int32:
+    rc: int32 = -3
+    irq: uint32 = cpu_irq_save()
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].tid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
+            rc = 0
+            if stop != 0:
+                t[0].pflags = t[0].pflags | PF_STOPPED
+                sched_pend_switch()
+            else:
+                t[0].pflags = t[0].pflags & (0xFFFFFFFF ^ PF_STOPPED)
+                if (t[0].pflags & PF_PARKED) != 0:
+                    t[0].pflags = t[0].pflags & (0xFFFFFFFF ^ PF_PARKED)
+                    if t[0].state == T_BLOCKED:
+                        _wake(cast[uint64](t), WAKE_OK)
+        i = i + 1
+    cpu_irq_restore(irq)
+    return rc
+
+
+# At the end of a system call: wait here while the process is stopped.
+def thread_park_if_stopped():
+    t: Ptr[Thread] = current_thread()
+    while (t[0].pflags & (PF_STOPPED | PF_KILL)) == PF_STOPPED:
+        irq: uint32 = cpu_irq_save()
+        if (t[0].pflags & (PF_STOPPED | PF_KILL)) == PF_STOPPED:
+            t[0].pflags = t[0].pflags | PF_PARKED
+            _block_current(WAIT_FOREVER)
+        cpu_irq_restore(irq)
 
 
 # Ask process `pid` to end with exit code `code` (a note written to
@@ -630,7 +910,7 @@ def sched_kill_waited() -> uint32:
             while j < THREAD_MAX:
                 c: Ptr[Thread] = &threads[j]
                 if (c[0].flags & TF_PROC) != 0 and c[0].ppid == p[0].tid and c[0].pgid == p[0].pgid and c[0].state != T_UNUSED and c[0].state != T_ZOMBIE:
-                    _mark_kill(c, cast[uint32](KILL_EXIT_CODE))
+                    _post_note(c, "interrupt", 9, cast[uint32](KILL_EXIT_CODE))
                     n = n + 1
                 j = j + 1
         i = i + 1
@@ -638,8 +918,22 @@ def sched_kill_waited() -> uint32:
     return n
 
 
-# Has the calling thread been asked to end?
+# Should the calling thread give up what it is waiting for?  It has been
+# asked to end, or a note waits for its handler (the wait then fails with
+# "interrupted" and the note is delivered when the system call returns).
 def thread_killed() -> uint32:
+    if sched_current == 0:
+        return 0
+    t: Ptr[Thread] = thr(sched_current)
+    if (t[0].pflags & PF_KILL) != 0:
+        return 1
+    if t[0].note_pending != 0 and t[0].note_handler != 0 and t[0].note_ureg == 0:
+        return 1
+    return 0
+
+
+# Has the calling thread been asked to END?
+def thread_dying() -> uint32:
     if sched_current != 0 and (thr(sched_current)[0].pflags & PF_KILL) != 0:
         return 1
     return 0

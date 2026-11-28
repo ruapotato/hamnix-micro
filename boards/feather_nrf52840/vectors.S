@@ -50,8 +50,9 @@ hmicro_vectors:
  * docs/update.md), directly behind the vector table (link.ld keeps it at
  * +0x100).  The length is the linker's; scripts/mkfwimage.py fills in the
  * CRC; stage-0 checks both at every reset before it starts this image.
- * State 0 = confirmed: an image that arrives through the bootloader's
- * drive starts without a trial (tools/hmflash.py sends 0xFFFFFFFF).      */
+ * The two state words are 0 = tried and confirmed: an image that arrives
+ * through the bootloader's drive starts without a trial (tools/hmflash.py
+ * sends both as 0xFFFFFFFF = fresh).                                     */
         .section .fwhdr, "a", %progbits
         .balign 4
         .global hmicro_fwhdr
@@ -61,6 +62,7 @@ hmicro_fwhdr:
         .word   1                       /* FW_HDR_VERSION                 */
         .word   __fw_image_len          /* bytes from the vector table    */
         .word   0                       /* CRC-32 (mkfwimage.py)          */
-        .word   0                       /* state: FW_STATE_CONFIRMED      */
-        .word   0, 0, 0
+        .word   0                       /* tried                          */
+        .word   0                       /* confirmed                      */
+        .word   0, 0
         .size hmicro_fwhdr, . - hmicro_fwhdr

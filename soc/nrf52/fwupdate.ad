@@ -23,12 +23,34 @@ FW_S0_MAGIC: uint32 = 0x30534D48     # unchecked: same, "HMS0"
 FW_HDR_OFF: uint64 = 0x100           # unchecked: same
 FW_MODE_UPDATE: uint32 = 1           # unchecked: same
 FW_MODE_CONFIRM: uint32 = 2          # unchecked: same
-FW_STATE_TRYING: uint32 = 0xFFFF0000   # unchecked: same
+FW_HDR_W_CONFIRMED: uint64 = 5      # unchecked: same (the word that is 0 once the image is confirmed)
 FW_HALT_UPDATE: uint32 = 70          # unchecked: policy -- `halt fwupdate` (user/progs/halt.ad)
 FW_HALT_CONFIRM: uint32 = 71         # unchecked: policy -- `halt fwconfirm`
 FW_MPU_CTRL: uint64 = 0xE000ED94     # unchecked: ARMv7-M architecture (MPU_CTRL)
 FW_WDT_BASE: uint64 = 0x40010000     # hdr: NRF_WDT_BASE
 FW_WDT_RUNSTATUS: uint64 = 0x400     # hdr: NRF_WDT_Type.RUNSTATUS
+
+# The registers the flasher uses (boot/nrf52/flasher.c and hw_nrf52.h are C
+# and carry their own copies).  They are listed here, unused by the kernel,
+# so that tests/nrf52/check_regs.py checks them against Nordic's header;
+# tests/nrf52/check_image.py then compares the C files' numbers with these
+# and with soc/nrf52840/soc.ad, soc/nrf52/uarte_onebyte.ad and gpio.ad.
+FW_NVMC_BASE: uint64 = 0x4001E000    # hdr: NRF_NVMC_BASE
+FW_NVMC_READY: uint64 = 0x400        # hdr: NRF_NVMC_Type.READY
+FW_NVMC_CONFIG: uint64 = 0x504       # hdr: NRF_NVMC_Type.CONFIG
+FW_NVMC_ERASEPAGE: uint64 = 0x508    # hdr: NRF_NVMC_Type.ERASEPAGE
+FW_NVMC_ICACHECNF: uint64 = 0x540    # hdr: NRF_NVMC_Type.ICACHECNF
+FW_NVMC_REN: uint32 = 0              # hdr: NVMC_CONFIG_WEN_Ren
+FW_NVMC_WEN: uint32 = 1              # hdr: NVMC_CONFIG_WEN_Wen
+FW_NVMC_EEN: uint32 = 2              # hdr: NVMC_CONFIG_WEN_Een
+FW_WDT_TASKS_START: uint64 = 0x000   # hdr: NRF_WDT_Type.TASKS_START
+FW_WDT_CRV: uint64 = 0x504           # hdr: NRF_WDT_Type.CRV
+FW_WDT_CONFIG: uint64 = 0x50C        # hdr: NRF_WDT_Type.CONFIG
+FW_WDT_RR0: uint64 = 0x600           # hdr: NRF_WDT_Type.RR[0]
+FW_WDT_RELOAD: uint32 = 0x6E524635   # hdr: WDT_RR_RR_Reload
+FW_WDT_CONFIG_SLEEP_RUN: uint32 = 1  # hdr: WDT_CONFIG_SLEEP_Msk
+FW_UARTE_TASKS_STOPTX: uint64 = 0x00C        # hdr: NRF_UARTE_Type.TASKS_STOPTX
+FW_UARTE_EVENTS_TXSTOPPED: uint64 = 0x158    # hdr: NRF_UARTE_Type.EVENTS_TXSTOPPED
 
 
 def _s0(word: uint64) -> uint32:
@@ -52,12 +74,12 @@ def fw_report():
     kput_u64(cast[uint64](_s0(1)))
     kputs(", image CRC ")
     kput_hex32(mmio_read32(hdr + 12))
-    if mmio_read32(hdr + 16) == FW_STATE_TRYING:
+    if mmio_read32(hdr + FW_HDR_W_CONFIRMED * 4) == 0:
+        kputs(", confirmed")
+    else:
         kputs(", ON TRIAL: `halt fwconfirm` within ")
         kput_u64(cast[uint64](_s0(9)))
         kputs(" s of the start keeps it")
-    elif mmio_read32(hdr + 16) == 0:
-        kputs(", confirmed")
     if (mmio_read32(FW_WDT_BASE + FW_WDT_RUNSTATUS) & 1) != 0:
         kputs("; watchdog running")
     kputs("\n")

@@ -8,9 +8,9 @@ The nRF52840 flash image of Hamnix Micro with firmware self-update
 behind it the system image, whose table (boot/nrf52/fwimage.h, FW_HDR_*)
 gets its length and its CRC-32 here.  MAIN.bin is `objcopy -O binary
 --gap-fill 0xFF` of the kernel's ELF: the unused space between the kernel
-and /bin is part of the image and of the CRC, as erased flash.  The state
-word is left as the linker wrote it (0 = confirmed: an image put on the
-board through the bootloader's drive starts without a trial).
+and /bin is part of the image and of the CRC, as erased flash.  The two
+state words are left as the linker wrote them (0, 0 = confirmed: an image
+put on the board through the bootloader's drive starts without a trial).
 OUT.bin starts at ADDR; OUT.hex is the same as Intel HEX at its addresses
 (every byte, the 0xFF ones too: what the bootloader's drive writes must be
 the whole image), and the Makefile makes the .uf2 from that.
@@ -21,14 +21,14 @@ import zlib
 
 S0_SIZE, S0_OFF, S0_MAGIC = 0x2000, 0x40, 0x30534D48
 HDR_OFF, HDR_MAGIC, HDR_VERSION = 0x100, 0x57464D48, 1
-W_LEN, W_CRC, W_STATE = 2, 3, 4
+W_LEN, W_CRC, W_TRIED, W_CONFIRMED = 2, 3, 4, 5
 LIMIT = 0xAD000
 
 
 def image_crc(main):
-    """CRC-32 of the image without its CRC and state words."""
+    """CRC-32 of the image without its CRC word and its two state words."""
     at = HDR_OFF + 4 * W_CRC
-    return zlib.crc32(main[at + 8:], zlib.crc32(main[:at])) & 0xFFFFFFFF
+    return zlib.crc32(main[at + 12:], zlib.crc32(main[:at])) & 0xFFFFFFFF
 
 
 def write_hex(path, base, data):
@@ -62,7 +62,7 @@ def main():
         sys.exit("mkfwimage: stage-0 has the bootloader's single-tap magic at +0x200")
     while len(m) % 4:
         m.append(0xFF)
-    magic, ver, length, crc, state = struct.unpack_from('<5I', m, HDR_OFF)
+    magic, ver, length, crc, tried, confirmed = struct.unpack_from('<6I', m, HDR_OFF)
     if magic != HDR_MAGIC or ver != HDR_VERSION:
         sys.exit("mkfwimage: no image table at +0x100 of " + a[3])
     if length != len(m):
@@ -74,7 +74,7 @@ def main():
     open(a[4], 'wb').write(out)
     write_hex(a[5], app, out)
     print(f"mkfwimage: stage-0 v{w[1]} {len(s0)} bytes at 0x{app:x} (flasher {w[4]} bytes, runs at 0x{w[5]:x}); "
-          f"image 0x{app + S0_SIZE:x}..0x{app + S0_SIZE + len(m):x}, CRC {image_crc(m):08x}, state {state:08x}")
+          f"image 0x{app + S0_SIZE:x}..0x{app + S0_SIZE + len(m):x}, CRC {image_crc(m):08x}, state words {tried:08x} {confirmed:08x}")
 
 
 main()

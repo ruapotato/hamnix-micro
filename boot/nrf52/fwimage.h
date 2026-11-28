@@ -51,12 +51,20 @@
 #define FW_HDR_W_MAGIC  0
 #define FW_HDR_W_VERSION 1
 #define FW_HDR_W_LEN    2               /* bytes from FW_MAIN_START, a multiple of 4 */
-#define FW_HDR_W_CRC    3               /* CRC-32 of those bytes without this word and the next */
-#define FW_HDR_W_STATE  4               /* directly behind the CRC word */
+#define FW_HDR_W_CRC    3               /* CRC-32 of those bytes without this word and the next two */
+#define FW_HDR_W_TRIED  4               /* 0xFFFFFFFF until stage-0 starts the image for the first time, then 0 */
+#define FW_HDR_W_CONFIRMED 5            /* 0 once the image is confirmed (as built: 0), else 0xFFFFFFFF */
 #define FW_HDR_WORDS    8
-#define FW_STATE_FRESH      0xFFFFFFFFu /* never started: start it on trial */
-#define FW_STATE_TRYING     0xFFFF0000u /* started on trial, not confirmed */
-#define FW_STATE_CONFIRMED  0x00000000u /* start it */
+/* The image's state, from those two words (each is written at most once
+ * between erases of its page, twice if a power cut interrupted the write;
+ * the chip allows two):
+ *   confirmed word 0                     FW_STATE_CONFIRMED  start it
+ *   both words 0xFFFFFFFF                FW_STATE_FRESH      start it on trial
+ *   anything else                        FW_STATE_TRYING     do not start it
+ * The values below are what HELLO reports.                                */
+#define FW_STATE_FRESH      0xFFFFFFFFu
+#define FW_STATE_TRYING     0xFFFF0000u
+#define FW_STATE_CONFIRMED  0x00000000u
 
 #define FW_WDT_SECONDS  15u
 
@@ -126,7 +134,7 @@
 #define FW_HI_MAXP      6
 #define FW_HI_REASON    7
 #define FW_HI_IMAGE     8   /* 0, or FW_BAD_* */
-#define FW_HI_STATE     9   /* the image table's state word */
+#define FW_HI_STATE     9   /* the image's state, FW_STATE_* */
 #define FW_HI_LEN       10  /* its length word */
 #define FW_HI_CRC       11  /* its CRC word */
 #define FW_HI_WDT       12  /* 1: the watchdog is running */

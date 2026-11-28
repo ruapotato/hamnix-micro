@@ -171,11 +171,21 @@ static uint32_t hdr(uint32_t w)
     return flash_rd(FW_MAIN_START + FW_HDR_OFF + 4 * w);
 }
 
+/* FW_STATE_*: see fwimage.h. */
+static uint32_t image_state(void)
+{
+    if (hdr(FW_HDR_W_CONFIRMED) == 0)
+        return FW_STATE_CONFIRMED;
+    if (hdr(FW_HDR_W_TRIED) == 0xFFFFFFFFu && hdr(FW_HDR_W_CONFIRMED) == 0xFFFFFFFFu)
+        return FW_STATE_FRESH;
+    return FW_STATE_TRYING;
+}
+
 /* 0 when the image may be started as far as its contents go, or FW_BAD_*. */
 static uint32_t image_check(void)
 {
     uint32_t len = hdr(FW_HDR_W_LEN);
-    uint32_t skip = FW_MAIN_START + FW_HDR_OFF + 4 * FW_HDR_W_CRC;      /* the CRC and state words are not part of the CRC */
+    uint32_t skip = FW_MAIN_START + FW_HDR_OFF + 4 * FW_HDR_W_CRC;      /* the CRC word and the two state words are not part of the CRC */
     uint32_t sp = flash_rd(FW_MAIN_START), pc = flash_rd(FW_MAIN_START + 4);
     uint32_t c;
     if (hdr(FW_HDR_W_MAGIC) != FW_HDR_MAGIC || hdr(FW_HDR_W_VERSION) != FW_HDR_VERSION)
@@ -184,7 +194,7 @@ static uint32_t image_check(void)
         return FW_BAD_LENGTH;
     c = crc_flash(0xFFFFFFFFu, FW_MAIN_START, skip - FW_MAIN_START);
     wdt_feed();
-    c = crc_flash(c, skip + 8, FW_MAIN_START + len - (skip + 8));
+    c = crc_flash(c, skip + 12, FW_MAIN_START + len - (skip + 12));
     wdt_feed();
     if (~c != hdr(FW_HDR_W_CRC))
         return FW_BAD_CRC;
@@ -424,7 +434,7 @@ static void serve(void)
             put32(p + 4 * FW_HI_MAXP, FW_MAX_PAYLOAD);
             put32(p + 4 * FW_HI_REASON, why);
             put32(p + 4 * FW_HI_IMAGE, bad);
-            put32(p + 4 * FW_HI_STATE, hdr(FW_HDR_W_STATE));
+            put32(p + 4 * FW_HI_STATE, image_state());
             put32(p + 4 * FW_HI_LEN, hdr(FW_HDR_W_LEN));
             put32(p + 4 * FW_HI_CRC, hdr(FW_HDR_W_CRC));
             put32(p + 4 * FW_HI_WDT, wdt_running());
@@ -491,14 +501,14 @@ static void fl_boot(void)
         why = FW_WHY_NO_IMAGE;
         return;
     }
-    state = hdr(FW_HDR_W_STATE);
+    state = image_state();
     if (state == FW_STATE_FRESH) {
         /* A new image: one start, with the watchdog running.  If it does
          * not confirm itself (`halt fwconfirm`, which tools/hmflash.py
-         * types) the next reset finds FW_STATE_TRYING and stays here.    */
+         * types) the next reset finds it tried and stays here.           */
         start_wdt();
-        if (fl_write_word(FW_MAIN_START + FW_HDR_OFF + 4 * FW_HDR_W_STATE, FW_STATE_TRYING) != 0
-                || hdr(FW_HDR_W_STATE) != FW_STATE_TRYING) {
+        if (fl_write_word(FW_MAIN_START + FW_HDR_OFF + 4 * FW_HDR_W_TRIED, 0) != 0
+                || hdr(FW_HDR_W_TRIED) != 0) {
             why = FW_WHY_STATE;
             return;
         }
@@ -511,13 +521,13 @@ static void fl_boot(void)
 
 static void fl_confirm(void)
 {
-    uint32_t state = hdr(FW_HDR_W_STATE);
+    uint32_t state = image_state();
     if (image_check() != 0) {
         say("[fw] confirm: the image in flash does not pass its check; nothing written\r\n");
     } else if (state == FW_STATE_CONFIRMED) {
         say("[fw] confirm: this image is confirmed already\r\n");
-    } else if (fl_write_word(FW_MAIN_START + FW_HDR_OFF + 4 * FW_HDR_W_STATE, FW_STATE_CONFIRMED) == 0
-               && hdr(FW_HDR_W_STATE) == FW_STATE_CONFIRMED) {
+    } else if (fl_write_word(FW_MAIN_START + FW_HDR_OFF + 4 * FW_HDR_W_CONFIRMED, 0) == 0
+               && hdr(FW_HDR_W_CONFIRMED) == 0) {
         say("[fw] confirm: image confirmed\r\n");
     } else {
         say("[fw] confirm: THE STATE WORD COULD NOT BE WRITTEN\r\n");
@@ -550,7 +560,7 @@ void fl_main(uint32_t mode)
         fl_confirm();
     say("\r\n[fw] Hamnix Micro stage-0 flasher: ");
     say(why == FW_WHY_ASKED ? "update requested" : why == FW_WHY_NO_IMAGE ? "no valid system image in flash" :
-        why == FW_WHY_TRIAL ? "the new image was started once and did not confirm" : "the image's state word could not be written");
+        why == FW_WHY_TRIAL ? "the new image was started once and did not confirm" : "the image could not be marked as tried");
     say("\r\n[fw] nothing is started until an image passes its check; send one with tools/hmflash.py\r\n");
     serve();
 }

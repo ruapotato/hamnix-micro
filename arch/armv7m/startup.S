@@ -83,6 +83,15 @@ Reset_Handler:
 #endif
         ldr     r0, =__stack_top        /* do not rely on the loader's MSP */
         mov     sp, r0
+        /* Fill the boot stack (it becomes the handler stack), so that the
+         * deepest point the boot code reaches can be read off before the
+         * first thread starts (boot_stack_used, /proc/stacks).            */
+        ldr     r1, =__stack_bottom
+        ldr     r2, =0xA5A5A5A5         /* STACK_FILL (kernel/sched/core.ad) */
+3:      cmp     r1, r0
+        itt     lo
+        strlo   r2, [r1], #4
+        blo     3b
         /* CPACR (0xE000ED88): full access to CP10+CP11 = enable the FPU.  */
         ldr     r0, =0xE000ED88
         ldr     r1, [r0]

@@ -65,6 +65,8 @@ PF_KILL: uint32 = 64               # to be ended at the next opportunity (Ctrl-C
 PF_WAITING: uint32 = 128           # blocked in waitpid for a child (kernel/proc.ad)
 PF_STOPPED: uint32 = 256           # "stop" written to /proc/<pid>/ctl: not to run until "start"
 PF_PARKED: uint32 = 512            # ... and it has been taken off the processor for that
+PF_TOLD_NOSPACE: uint32 = 1024     # has been told that a write found no space (kernel/syscall.ad)
+PF_TOLD_NOPROC: uint32 = 2048      # ... that an rfork was refused for lack of memory
 
 KILL_EXIT_CODE: int64 = 130        # 128 + SIGINT, as a shell would show it
 KILL_KIND: uint32 = 5              # fault_kind of a thread ended this way
@@ -169,6 +171,7 @@ reap_stack_used: uint64 = 0
 # report, docs/boards/*.md): the most kernel stack and the most user stack
 # one used, and which program that was.
 reap_kstack_max: uint64 = 0
+zombie_stacks_freed: uint64 = 0     # kernel stacks released before their zombie was collected
 proc_ustack_max: uint64 = 0
 proc_ustack_max_name: Array[16, uint8]
 rq_head: Array[8, uint64]
@@ -214,6 +217,8 @@ pw_poll_waits: uint64 = 0
 sched_kills: uint32 = 0             # processes ended that way so far
 
 extern def sched_launch()
+extern def __stack_bottom()             # the handler stack (boards/*/link.ld)
+extern def __stack_top()
 extern def uthread_exit_stub()
 
 
@@ -1203,9 +1208,10 @@ def thread_exit(code: int64) -> int64:
         _wake(thr(t)[0].join_wq.head, WAKE_OK)
     while idle_poll_wq.head != 0:           # a shell polling at its prompt reaps its jobs
         _wake(idle_poll_wq.head, WAKE_OK)
-    if (thr(t)[0].flags & TF_DETACHED) != 0:
-        while reaper_wq.head != 0:
-            _wake(reaper_wq.head, WAKE_OK)
+    # the reaper releases a detached thread, and the kernel stack of any
+    # other (_zombie_stack)
+    while reaper_wq.head != 0:
+        _wake(reaper_wq.head, WAKE_OK)
     sched_pend_switch()
     cpu_irq_restore(0)
     while 1 == 1:
@@ -1321,8 +1327,31 @@ def _stack_unused(base: uint64, size: uint64) -> uint64:
     return n * 4 - cast[uint64](STACK_GUARD)
 
 
+# The handler stack (MSP: every exception handler runs on it).  sched_launch
+# fills it when the boot code has left it; the lowest word that no longer
+# holds the fill is the deepest any handler has reached.
+def handler_stack_size() -> uint64:
+    return cast[uint64](&__stack_top) - cast[uint64](&__stack_bottom)
+
+
+# The same stack carried the boot code (main() up to sched_start): how deep
+# that went, taken just before the stack is handed to the handlers.
+boot_stack_used: uint64 = 0
+
+
+def handler_stack_used() -> uint64:
+    w: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](&__stack_bottom))
+    lim: uint64 = handler_stack_size() / 4
+    n: uint64 = 0
+    while n < lim and w[n] == STACK_FILL:
+        n = n + 1
+    return (lim - n) * 4
+
+
 # High-water mark: the most stack the thread has used so far, in bytes.
 def thread_kstack_used(t: Ptr[Thread]) -> uint64:
+    if t[0].kstack_base == 0:           # a zombie whose stack is gone (_zombie_stack)
+        return t[0].kstack_size
     return t[0].kstack_size - cast[uint64](STACK_GUARD) - _stack_unused(t[0].kstack_base, t[0].kstack_size)
 
 
@@ -1404,10 +1433,39 @@ def _idle_main(arg: uint64) -> int64:
 REAPER_PERIOD: uint64 = 1000        # a safety net only: it is woken whenever there is work
 
 
+# A zombie that somebody will wait for keeps its table slot (the exit code)
+# until then, but not its kernel stack: it will never run again, and a
+# stack is the largest thing the kernel heap holds per process.  Without
+# this the finished stages of a pipeline, and background jobs that have
+# ended but that the shell has not collected yet, each kept a stack that a
+# new process could not have.  The high-water mark is taken first and kept
+# in kstack_size (thread_kstack_used returns it once the stack is gone).
+# The reaper thread only: the zombie is off the processor for good by the
+# time another thread sees its state.
+def _zombie_stack(t: Ptr[Thread]):
+    if t[0].state != T_ZOMBIE or t[0].kstack_base == 0 or (t[0].flags & TF_DETACHED) != 0:
+        return
+    if (t[0].pflags & (PF_REAPING | PF_DIRTY | PF_CLEANING)) != 0:
+        return
+    tid: uint32 = t[0].tid
+    used: uint64 = thread_kstack_used(t)
+    base: uint64 = 0
+    irq: uint32 = cpu_irq_save()
+    if t[0].state == T_ZOMBIE and t[0].tid == tid and t[0].kstack_base != 0 and (t[0].pflags & (PF_REAPING | PF_DIRTY | PF_CLEANING)) == 0:
+        base = t[0].kstack_base
+        t[0].kstack_base = 0
+        t[0].kstack_size = used
+    cpu_irq_restore(irq)
+    if base != 0:
+        kfree(base)
+        zombie_stacks_freed = zombie_stacks_freed + 1
+
+
 def _reaper_main(arg: uint64) -> int64:
     while 1 == 1:
         i: uint32 = 0
         while i < THREAD_MAX:
+            _zombie_stack(&threads[i])
             if threads[i].state == T_ZOMBIE and (threads[i].pflags & PF_REAPING) == 0:
                 if (threads[i].pflags & (PF_DIRTY | PF_CLEANING)) != 0:
                     thread_cleanup_dead(&threads[i])
@@ -1458,4 +1516,5 @@ def sched_start():
     sched_mpu_apply(nxt)
     sched_running = 1
     board_tick_start(SCHED_HZ)          # calls systick_handler SCHED_HZ times a second
+    boot_stack_used = handler_stack_used()
     sched_launch()

@@ -171,6 +171,16 @@ fp_dirty:
         movs    r1, #2
         msr     control, r1             /* thread mode now runs on PSP     */
         isb
+        /* Nothing lives on the handler stack now: fill it, so that how much
+         * of it handlers ever use can be read off later
+         * (handler_stack_used in kernel/sched/core.ad; /proc/stacks).      */
+        ldr     r0, =__stack_bottom
+        ldr     r1, =__stack_top
+        ldr     r2, =0xA5A5A5A5         /* STACK_FILL                      */
+7:      cmp     r0, r1
+        itt     lo
+        strlo   r2, [r0], #4
+        blo     7b
         pop     {r0-r3, r12, lr}        /* unstack the initial frame by hand */
         pop     {r4, r5}                /* pc, xPSR                        */
         orr     r6, r6, #2

@@ -893,3 +893,31 @@ Differences from the Cortex-M7 boards, and why:
 - **The tick is RTC1**, because SysTick stops while the nRF52's CPU sleeps in WFI.
 - **Programs are ROPI/RWPI** (`PROG_ABI=rwpi`): code runs in place from
   flash, r9 points at the data. See `docs/porting.md`.
+
+## Run on the real board, 2026-11-28 (version 0.7, commit 19614c0)
+
+Flashed through the bootloader's drive and driven over the PL2303 serial
+cable at 115200 baud. Both images were run: `NRF_UARTE_RX=onebyte` first,
+then the default (double-buffered receive with the PPI/TIMER1 byte count).
+
+Works on the chip, with both receive drivers unless noted:
+
+* boot, the shell, `/proc/version`, `/proc/console`;
+* `sleep 2`, and `sleep 5 &` going from Running to Done in `jobs`: the RTC
+  compare fix of `a2c97fd` and the start-up changes of milestone 6 hold;
+* `/dev/gpio` lists red, blue, button and the 21 pins; a write to `blue`
+  reads back (whether the LED lights was not confirmed by eye);
+* `bind /proc /tmp`, `ls /tmp`, `unmount /tmp` (one-byte image);
+* 9P over the console line with `tools/hm9p.py --tty /dev/ttyUSB0`: `ls`,
+  `cat`, `write` to a GPIO file, `put` and `get` of a 4 KB text file
+  (one-byte image) and of 9,000 random bytes plus `get /bin/vi` (default
+  image), all byte-identical. `/proc/console` afterwards: 12,290 bytes in,
+  `uart_overruns 0`, `uart_bytes_lost 0`, `uart_resyncs 0`, `dropped 0`.
+
+Does not work with bootloader 0.2.6: **`halt uf2`**. The system restarts
+into the bootloader (its NeoPixel shows red), but the bootloader's USB never
+enumerates after a software reset, so no drive appears and the board waits
+there until reset by hand. A double-tap of reset is still the way in.
+
+Not yet run on the board: notes, services, the out-of-memory tests, two
+users of one mount, the wire-mode timeout, RTS flow control, `suspend`.

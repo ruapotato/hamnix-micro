@@ -91,7 +91,7 @@ What it is not:
   `mmap` of files, no users or permissions (one user, uid 1), no sockets;
 * not a real-time kernel: all interrupts share one priority and some
   critical sections are long (section 17);
-* not finished for any real product: no USB, no flash file system, no
+* not finished for any real product: no USB, no
   radio, no driver for a real display or keyboard, no audio
   ([`audio.md`](audio.md) is a design note only);
 * not proven on hardware beyond what the Feather page lists. The Teensy 4.1
@@ -809,8 +809,9 @@ yields `NAME\n` lines, `stat` returns a 9P stat record.
 **tmpfs at `/`.** A fixed table of entries (1024; 32 on the Feather)
 whose data lives in chunks from the kernel heap (4 KiB; 1 KiB on the
 Feather), allocated as a file grows. This is the only writable file
-system on a board without a card, and it is RAM: everything in `/tmp`,
-`/etc` and `/home` is gone at reset, and competes with process starts for
+system on a board without a card or a flash chip, and it is RAM:
+everything in `/tmp`, `/etc` and `/home` is gone at reset (unless
+`/n/flash/home` is bound over `/home`, below), and competes with process starts for
 the kernel heap (section 5.7).
 
 **`/bin`.** Read-only, no RAM: a read copies from the ROM table in the
@@ -844,6 +845,17 @@ hamsh$ cat /dev/gpio/button
 (`kernel/block/blk.ad`). On the QEMU boards the device is a RAM disk the
 emulator preloads; on the Teensy it is the SD card driver (untested on a
 card); the Feather has none.
+
+**`/n/flash`.** norfs, a file system for NOR flash written for this
+system (`fs/norfs.ad`, `fs/norvfs.ad`): a log of checksummed records
+plus data sectors, safe against a power cut at any write, with wear
+levelling. On the Feather it is the board's 2 MB flash chip behind the
+QSPI driver (`soc/nrf52/qspi.ad`); on the QEMU boards a region of RAM
+that keeps its content across a reset. The chip is never formatted
+without the command `mkflashfs`. `/n/flash/home` is bound over `/home`
+and `/n/flash/etc/hamsh.rc` runs when the shell starts.
+[`flash.md`](flash.md) has the format, the commands, the PC tool
+`tools/norfs.py` and what was tested where.
 
 ### 8.4 Pipes and `/fd` names
 
@@ -1301,6 +1313,7 @@ this board. Words instead of a letter say what the situation is.
 | Tickless idle | E | E | not used (periodic tick) | E; on by default in the image that ran, not measured there |
 | `suspend` | E (time-keeping only) | E | not implemented | E; not run on the board |
 | Files in `/` (tmpfs) | E | E | E in QEMU with its sizes | E, **H** |
+| Files on flash: norfs at `/n/flash`, `/dev/flash`, `mkflashfs` | E (RAM chip model, power cuts at every write) | E | – (no driver) | M (QSPI register model), E (Renode with this tree's chip model), **H** with the build before the merge into 0.8 (`5ed0536`): format, persistence across resets and a reflash, 360 rewrites, a full device; a real power cut during a write not tried |
 | FAT at `/sd` | E (RAM disk) | E | M (QEMU's own SD models); never a real card | – |
 | `/proc` | E | E | untested | E, **H** (`version`, `console`) |
 | GPIO as files | E (emulated pins) | E | – | E, **H** (files listed; the blue LED and the user button confirmed by eye) |

@@ -1,0 +1,935 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The flash file system's own test image (QEMU; tests/flash/run.sh):
+# fs/norfs.ad over the RAM model of a NOR chip (drivers/flash/flash_ram.ad),
+# with no scheduler and no other part of the kernel but the heap.
+#
+#   basics      format, files small and large, directories, rename, remove,
+#               what is refused, a remount in between
+#   refusals    a blank device and a device with foreign data do not mount
+#               and are not changed by the attempt; format needs `force`
+#   power cut   a scripted workload of 150 steps on a small device; the
+#               power is cut in EVERY program and erase operation of every
+#               step, three ways (not done, half done, torn at random), the
+#               device mounted again and compared with what the step may
+#               leave: the state before it or the state after it.  One cut
+#               in three is followed by a second cut during the mount.
+#   format cut  the power cut in every operation of a forced format
+#   full        filled until refusal, with large files and with small ones;
+#               remove; use again
+#   many, large 300 small files; one file as large as the device takes
+#   wear        a long churn beside data that never changes; the erase
+#               counts of all sectors, the model's own
+#   damage      a flipped bit in a file's data, in a small file, in a
+#               block list: the read fails, nothing else does
+#
+# Output: "PASS name" / "FAIL name" per check, INFO lines, then the exit
+# status line.
+
+from kernel.start import hmicro_start
+from kernel.fault import hmicro_fault
+from kernel.print import kputs, kputc, kput_u64
+from kernel.rt import rt_memcpy, rt_memset
+from mm.slab import mm_init, kheap
+from drivers.flash.flash import flash_read, fl_size, fl_n_erase
+from drivers.flash.flash_ram import flash_ram_attach, fr_cut, fr_power_on, fr_ops, fr_lost, fr_erases, fr_off, fr_base
+from fs.norfs import nf_format, nf_mount, nf_unmount, nf_reset, nf_probe, nf_open, nf_close, nf_read, nf_write, nf_size, nf_commit, nf_sync, nf_stat, nf_list, nf_mkdir, nf_unlink, nf_rename, nf_info, nf_avail, NfRec, NfInfo, nf_free, nf_nsect, nf_D, nf_why, nf_n_compact, nf_n_moved, nf_n_redo, nf_n_zeroed, nf_n_discard, nf_wl_every, nf_wl_delta, nf_mounted, nf_erase_max, NF_WR, NF_CREATE, NF_TRUNC, T_DIR, T_INLINE, T_BLOCKS
+
+MODEL_BASE: uint64 = 0x20100000     # 1 MB of kernel RAM (boards/mps2_*/link.ld)
+SMALL: uint32 = 20                  # sectors of the power-cut device
+SAVE: uint32 = 81920                # = SMALL * 4096 = the dimension of save_a, save_b
+
+failures: uint32 = 0
+buf: Array[1024, uint8]
+buf2: Array[1024, uint8]
+lst: Array[8192, uint8]
+save_a: Array[81920, uint8]
+save_b: Array[81920, uint8]
+
+
+def check(ok: uint32, name: Ptr[uint8]):
+    if ok != 0:
+        kputs("PASS ")
+    else:
+        kputs("FAIL ")
+        failures = failures + 1
+    kputs(name)
+    kputc(10)
+
+
+def info(name: Ptr[uint8], v: uint64):
+    kputs("INFO ")
+    kputs(name)
+    kputs(": ")
+    kput_u64(v)
+    kputc(10)
+
+
+def seq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    return cast[uint32](a[i] == b[i])
+
+
+# Byte i of the test content with this seed.
+def gen(seed: uint32, i: uint32) -> uint8:
+    x: uint32 = (seed * 2654435761) ^ (i * 40503) ^ (i >> 7)
+    x = x ^ (x >> 13)
+    return cast[uint8]((x * 13 + (i & 255)) & 255)
+
+
+ops_base: uint64 = 0                # fr_ops and fl_n_erase when the device was made new
+erase_base: uint64 = 0
+
+
+def fresh(sectors: uint32):
+    nf_reset()
+    flash_ram_attach(MODEL_BASE, sectors, 4096, 1)
+    ops_base = fr_ops
+    erase_base = fl_n_erase
+
+
+def remount() -> int32:
+    nf_reset()
+    return nf_mount()
+
+
+# Write [a, b) of content `seed` into the file in pieces of `chunk` bytes.
+def put_range(h: int32, seed: uint32, a: uint32, b: uint32, chunk: uint32) -> int32:
+    while a < b:
+        c: uint32 = b - a
+        if c > chunk:
+            c = chunk
+        i: uint32 = 0
+        while i < c:
+            buf[i] = gen(seed, a + i)
+            i = i + 1
+        r: int32 = nf_write(h, a, &buf[0], c)
+        if r != cast[int32](c):
+            if r < 0:
+                return r
+            return -28
+        a = a + c
+    return 0
+
+
+def put_file(path: Ptr[uint8], seed: uint32, len: uint32, chunk: uint32) -> int32:
+    h: int32 = nf_open(path, NF_WR | NF_CREATE | NF_TRUNC)
+    if h < 0:
+        return h
+    r: int32 = put_range(h, seed, 0, len, chunk)
+    c: int32 = nf_close(h)
+    if r < 0:
+        return r
+    return c
+
+
+# Is the file exactly `len` bytes of content `seed`, with [pa, pb) from pseed?
+def file_is(path: Ptr[uint8], seed: uint32, len: uint32, pa: uint32, pb: uint32, pseed: uint32) -> uint32:
+    h: int32 = nf_open(path, 0)
+    if h < 0:
+        return 0
+    ok: uint32 = cast[uint32](nf_size(h) == len)
+    pos: uint32 = 0
+    while ok != 0 and pos < len:
+        r: int32 = nf_read(h, pos, &buf2[0], 700)
+        if r <= 0:
+            ok = 0
+            break
+        i: uint32 = 0
+        while i < cast[uint32](r):
+            want: uint8 = gen(seed, pos + i)
+            if pos + i >= pa and pos + i < pb:
+                want = gen(pseed, pos + i)
+            if buf2[i] != want:
+                ok = 0
+            i = i + 1
+        pos = pos + cast[uint32](r)
+    if ok != 0 and nf_read(h, len, &buf2[0], 10) != 0:
+        ok = 0
+    nf_close(h)
+    return ok
+
+
+def is_file(path: Ptr[uint8], seed: uint32, len: uint32) -> uint32:
+    return file_is(path, seed, len, 0, 0, 0)
+
+
+def kind_of(path: Ptr[uint8]) -> int32:
+    r: NfRec
+    k: int32 = nf_stat(path, &r)
+    if k == 1:
+        return cast[int32](r.typ)
+    return k
+
+
+# Number of names in a directory.
+def count(path: Ptr[uint8]) -> uint32:
+    n: uint32 = nf_list(path, &lst[0], 8192, 0)
+    c: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        if lst[i] == 10:
+            c = c + 1
+        i = i + 1
+    return c
+
+
+def listed(path: Ptr[uint8], name: Ptr[uint8]) -> uint32:
+    n: uint32 = nf_list(path, &lst[0], 8192, 0)
+    i: uint32 = 0
+    while i < n:
+        k: uint32 = 0
+        while name[k] != 0 and i + k < n and lst[i + k] == name[k]:
+            k = k + 1
+        if name[k] == 0 and i + k < n and lst[i + k] == 10:
+            return 1
+        while i < n and lst[i] != 10:
+            i = i + 1
+        i = i + 1
+    return 0
+
+
+def mem_sum() -> uint64:
+    p: Ptr[uint32] = cast[Ptr[uint32]](MODEL_BASE)
+    n: uint32 = fl_size / 4
+    s: uint64 = 0
+    i: uint32 = 0
+    while i < n:
+        s = s * 31 + cast[uint64](p[i])
+        i = i + 1
+    return s
+
+
+# ---------------------------------------------------------------- basics
+def test_basic():
+    kputs("-- basics\n")
+    fresh(64)
+    check(cast[uint32](nf_probe() == 0), "a new chip is blank")
+    check(cast[uint32](nf_mount() == -22), "a blank device does not mount")
+    s0: uint64 = mem_sum()
+    check(cast[uint32](nf_mount() == -22 and mem_sum() == s0 and fr_ops == ops_base), "... and the attempt programs and erases nothing")
+    check(cast[uint32](nf_format(0) == 0 and nf_mounted == 1), "format of a blank device, then mounted")
+    check(cast[uint32](fl_n_erase == erase_base), "... without one erase (every sector was blank)")
+    check(cast[uint32](count("") == 0 and nf_free == 63), "an empty root; one sector holds the log")
+    check(cast[uint32](put_file("hello", 1, 100, 64) == 0 and is_file("hello", 1, 100)), "a small file: written, read back")
+    check(cast[uint32](kind_of("hello") == cast[int32](T_INLINE) and nf_free == 63), "... it lives in the log: no sector taken")
+    check(cast[uint32](put_file("big", 2, 30000, 777) == 0 and is_file("big", 2, 30000)), "a 30000-byte file in 777-byte writes")
+    check(cast[uint32](kind_of("big") == cast[int32](T_BLOCKS) and nf_free == 63 - 8), "... in 8 data sectors")
+    check(cast[uint32](put_file("edge", 3, 1024, 1000) == 0 and kind_of("edge") == cast[int32](T_INLINE) and is_file("edge", 3, 1024)), "1024 bytes still live in the log")
+    check(cast[uint32](put_file("edge1", 4, 1025, 1000) == 0 and kind_of("edge1") == cast[int32](T_BLOCKS) and is_file("edge1", 4, 1025)), "1025 bytes take a sector")
+    check(cast[uint32](put_file("blk", 5, 4048, 4048 / 4) == 0 and is_file("blk", 5, 4048) and put_file("blk1", 6, 4049, 500) == 0 and is_file("blk1", 6, 4049)), "exactly one block, and one byte more")
+    check(cast[uint32](nf_mkdir("d") == 0 and nf_mkdir("d/e") == 0 and kind_of("d/e") == cast[int32](T_DIR)), "mkdir d, d/e")
+    check(cast[uint32](nf_mkdir("d") == -17 and nf_mkdir("x/y") == -2 and nf_mkdir("hello/y") == -20), "mkdir: exists; no parent; parent is a file")
+    check(cast[uint32](put_file("d/e/deep", 7, 2000, 300) == 0 and is_file("/d/e/deep", 7, 2000) and is_file("d//e/deep", 7, 2000)), "a file two directories down")
+    check(cast[uint32](count("") == 7 and count("d") == 1 and count("d/e") == 1 and listed("", "big") != 0 and listed("d/e", "deep") != 0 and listed("", "deep") == 0), "listings")
+    check(cast[uint32](nf_open("nope", 0) == -2 and nf_open("d", 0) == -21 and nf_open("", NF_WR) == -21 and nf_open("hello/x", NF_WR | NF_CREATE) == -20), "open: missing; a directory; the root; through a file")
+    # append
+    h: int32 = nf_open("hello", NF_WR)
+    check(cast[uint32](h >= 0 and nf_size(h) == 100 and put_range(h, 1, 100, 400, 50) == 0), "append to the small file")
+    check(is_file("hello", 1, 100), "... a reader sees the old 100 bytes until the writer closes")
+    check(cast[uint32](nf_close(h) == 0 and is_file("hello", 1, 400)), "... and all 400 after")
+    h = nf_open("hello", NF_WR)
+    check(cast[uint32](put_range(h, 1, 400, 5000, 333) == 0 and nf_close(h) == 0 and is_file("hello", 1, 5000) and kind_of("hello") == cast[int32](T_BLOCKS)), "append past 1024: the file moves into sectors")
+    h = nf_open("big", NF_WR)
+    check(cast[uint32](put_range(h, 2, 30000, 41000, 1000) == 0 and nf_close(h) == 0 and is_file("big", 2, 41000)), "append to the large file (its last block is copied, then grows)")
+    # overwrite in place
+    h = nf_open("big", NF_WR)
+    check(cast[uint32](put_range(h, 9, 5000, 9000, 512) == 0 and nf_close(h) == 0 and file_is("big", 2, 41000, 5000, 9000, 9)), "overwrite 4000 bytes across a block boundary")
+    f0: uint32 = nf_free
+    h = nf_open("big", NF_WR)
+    put_range(h, 2, 5000, 9000, 512)
+    check(cast[uint32](nf_close(h) == 0 and is_file("big", 2, 41000) and nf_free == f0), "... and back; the two replaced sectors are free again")
+    # a hole
+    h = nf_open("holes", NF_WR | NF_CREATE)
+    check(cast[uint32](put_range(h, 8, 20000, 20100, 100) == 0 and nf_close(h) == 0), "a write far past the end of a new file")
+    h = nf_open("holes", 0)
+    z: uint32 = 1
+    pos: uint32 = 0
+    while pos < 20000:
+        nf_read(h, pos, &buf2[0], 1000)
+        i: uint32 = 0
+        while i < 1000:
+            if buf2[i] != 0:
+                z = 0
+            i = i + 1
+        pos = pos + 1000
+    check(cast[uint32](z != 0 and nf_size(h) == 20100 and nf_read(h, 20000, &buf2[0], 100) == 100 and buf2[5] == gen(8, 20005)), "... reads as zeros up to the data")
+    nf_close(h)
+    # truncating rewrite, and the old state until close
+    h = nf_open("big", NF_WR | NF_TRUNC)
+    check(cast[uint32](h >= 0 and is_file("big", 2, 41000)), "open with truncate: the old content stays")
+    put_range(h, 10, 0, 50, 50)
+    check(cast[uint32](is_file("big", 2, 41000) and nf_close(h) == 0 and is_file("big", 10, 50) and kind_of("big") == cast[int32](T_INLINE)), "... until the close; then 50 bytes, back in the log")
+    # busy
+    h = nf_open("hello", NF_WR)
+    check(cast[uint32](nf_open("hello", NF_WR) == -16 and nf_unlink("hello") == -16 and nf_rename("edge", "hello") == -16), "a file open for writing: no second writer, no remove, no rename onto it")
+    check(cast[uint32](nf_rename("hello", "hello2") == 0 and put_range(h, 1, 5000, 5100, 100) == 0 and nf_close(h) == 0 and is_file("hello2", 1, 5100) and kind_of("hello") == -2), "renamed while open, then written and closed under the new name")
+    # rename
+    check(cast[uint32](nf_rename("hello2", "d/h") == 0 and is_file("d/h", 1, 5100) and kind_of("hello2") == -2), "rename into a directory")
+    f0 = nf_free
+    check(cast[uint32](nf_rename("edge", "d/h") == 0 and is_file("d/h", 3, 1024) and kind_of("edge") == -2 and nf_free == f0 + 2), "rename onto a file: it is replaced, its two sectors freed")
+    check(cast[uint32](nf_rename("d", "d/e/x") == -22 and nf_rename("d", "blk") == -20 and nf_rename("blk", "d") == -21 and nf_rename("nope", "x") == -2), "rename: a directory into itself; onto a file; a file onto a directory; missing")
+    check(cast[uint32](nf_rename("d/e", "e2") == 0 and is_file("e2/deep", 7, 2000) and count("d") == 1), "rename a directory: its files come along")
+    check(cast[uint32](nf_unlink("e2") == -39 and nf_unlink("e2/deep") == 0 and nf_unlink("e2") == 0 and kind_of("e2") == -2 and nf_unlink("e2") == -2), "remove: not a directory with a file in it; the file; then the directory")
+    # names
+    check(cast[uint32](put_file("123456789012345678901234567890123456789012345678901234567890123", 11, 10, 10) == 0 and is_file("123456789012345678901234567890123456789012345678901234567890123", 11, 10)), "a name of 63 characters")
+    check(cast[uint32](nf_open("1234567890123456789012345678901234567890123456789012345678901234", NF_WR | NF_CREATE) == -36), "... 64 are too long")
+    # handles
+    hs: Array[8, int32]
+    n: uint32 = 0
+    while n < 8:
+        hs[n] = nf_open("blk", 0)
+        n = n + 1
+    check(cast[uint32](hs[7] >= 0 and nf_open("blk", 0) == -23), "eight open files; the ninth is refused")
+    check(cast[uint32](nf_unmount() == -16), "no unmount with files open")
+    n = 0
+    while n < 8:
+        nf_close(hs[n])
+        n = n + 1
+    # sync: what a writer has written so far is committed without a close
+    h = nf_open("held", NF_WR | NF_CREATE)
+    put_range(h, 12, 0, 6000, 1000)
+    check(cast[uint32](nf_sync() == 0 and is_file("held", 12, 6000)), "sync commits a file that is still open for writing")
+    put_range(h, 12, 6000, 7000, 1000)
+    nf_reset()                          # the power goes; nobody closed the file
+    check(cast[uint32](nf_mount() == 0 and is_file("held", 12, 6000) and nf_unlink("held") == 0), "... after a reset without a close the file is what the sync committed")
+    # remount
+    live0: uint64 = kheap.n_live
+    check(cast[uint32](nf_unmount() == 0 and nf_mount() == 0), "unmount, mount")
+    check(cast[uint32](is_file("blk", 5, 4048) and is_file("blk1", 6, 4049) and is_file("d/h", 3, 1024) and is_file("big", 10, 50) and is_file("edge1", 4, 1025)), "everything is there after the remount")
+    check(cast[uint32](count("") == 7 and nf_free == f0 + 2), "... the same names, the same free sectors")
+    check(cast[uint32](kheap.n_live == live0), "... and the heap holds what it held (the sector map)")
+    check(cast[uint32](fr_lost == 0), "no program ever asked for a 1 where a 0 was")
+    check(cast[uint32](nf_format(0) == -17 and is_file("blk", 5, 4048)), "format without force refuses a device with a file system, and leaves it")
+    check(cast[uint32](nf_format(1) == 0 and count("") == 0 and nf_free == 63), "format with force: empty")
+    ii: NfInfo
+    nf_info(&ii)
+    check(cast[uint32](ii.erase_max == 1 and ii.erase_min == 0), "... the sectors that were blank kept their count, the others have 1")
+
+
+def test_refuse():
+    kputs("-- a device with something else on it\n")
+    fresh(64)
+    p: Ptr[uint8] = cast[Ptr[uint8]](MODEL_BASE)
+    i: uint32 = 0
+    while i < 3000:
+        p[70000 + i] = gen(99, i)       # "a FAT, or CircuitPython's files"
+        i = i + 1
+    s0: uint64 = mem_sum()
+    check(cast[uint32](nf_probe() == 2), "foreign data is seen as such")
+    check(cast[uint32](nf_mount() == -22 and mem_sum() == s0 and fr_ops == ops_base), "it does not mount, and nothing is written")
+    check(cast[uint32](nf_format(0) == -17 and mem_sum() == s0 and fr_ops == ops_base), "format without force refuses, and nothing is written")
+    kputs("INFO   the reason given: ")
+    kputs(nf_why)
+    kputc(10)
+    check(cast[uint32](nf_format(1) == 0 and put_file("a", 1, 9000, 500) == 0 and remount() == 0 and is_file("a", 1, 9000)), "format with force, then it is a file system")
+    check(cast[uint32](fl_n_erase == erase_base + 1), "... one sector had to be erased")
+
+
+# ---------------------------------------------------------------- power cuts
+class OFile:
+    path: Ptr[uint8]                # 0: no such entry
+    isdir: uint32
+    len: uint32
+    seed: uint32
+    pa: uint32
+    pb: uint32
+    pseed: uint32
+
+
+O_MAX: uint32 = 16
+o_now: Array[16, OFile]             # what the steps so far should have left
+o_bef: Array[16, OFile]
+o_mid: Array[16, OFile]             # a state a step passes through (a new file, still empty)
+o_has_mid: uint32 = 0
+pc_names: Array[8, Ptr[uint8]]
+
+
+def o_copy(dst: Ptr[OFile], src: Ptr[OFile]):
+    i: uint32 = 0
+    while i < O_MAX:
+        dst[i].path = src[i].path
+        dst[i].isdir = src[i].isdir
+        dst[i].len = src[i].len
+        dst[i].seed = src[i].seed
+        dst[i].pa = src[i].pa
+        dst[i].pb = src[i].pb
+        dst[i].pseed = src[i].pseed
+        i = i + 1
+
+
+def o_find(t: Ptr[OFile], path: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while i < O_MAX:
+        if cast[uint64](t[i].path) != 0 and seq(t[i].path, path) != 0:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def o_new(t: Ptr[OFile], path: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while i < O_MAX and cast[uint64](t[i].path) != 0:
+        i = i + 1
+    t[i].path = path
+    t[i].isdir = 0
+    t[i].len = 0
+    t[i].seed = 0
+    t[i].pa = 0
+    t[i].pb = 0
+    t[i].pseed = 0
+    return cast[int32](i)
+
+
+# Does the device hold exactly the files of table t?
+def o_verify(t: Ptr[OFile]) -> uint32:
+    n: uint32 = 0
+    ndirs: uint32 = 0
+    i: uint32 = 0
+    while i < O_MAX:
+        if cast[uint64](t[i].path) != 0:
+            n = n + 1
+            if t[i].isdir != 0:
+                if kind_of(t[i].path) != cast[int32](T_DIR):
+                    return 0
+            elif file_is(t[i].path, t[i].seed, t[i].len, t[i].pa, t[i].pb, t[i].pseed) == 0:
+                return 0
+        i = i + 1
+    # ... and nothing else: the names in the root and in every directory
+    have: uint32 = count("")
+    i = 0
+    while i < O_MAX:
+        if cast[uint64](t[i].path) != 0 and t[i].isdir != 0:
+            have = have + count(t[i].path)
+        i = i + 1
+    return cast[uint32](have == n)
+
+
+def s_mkdir(path: Ptr[uint8]) -> int32:
+    i: int32 = o_new(&o_now[0], path)
+    o_now[i].isdir = 1
+    return nf_mkdir(path)
+
+
+def s_write(path: Ptr[uint8], seed: uint32, len: uint32) -> int32:
+    i: int32 = o_find(&o_now[0], path)
+    if i < 0:
+        o_copy(&o_mid[0], &o_now[0])
+        o_new(&o_mid[0], path)
+        o_has_mid = 1
+        i = o_new(&o_now[0], path)
+    o_now[i].seed = seed
+    o_now[i].len = len
+    o_now[i].pb = 0
+    return put_file(path, seed, len, 300)
+
+
+def s_append(path: Ptr[uint8], add: uint32) -> int32:
+    i: int32 = o_find(&o_now[0], path)
+    old: uint32 = o_now[i].len
+    o_now[i].len = old + add
+    h: int32 = nf_open(path, NF_WR)
+    if h < 0:
+        return h
+    put_range(h, o_now[i].seed, old, old + add, 250)
+    return nf_close(h)
+
+
+def s_patch(path: Ptr[uint8], a: uint32, b: uint32, pseed: uint32) -> int32:
+    i: int32 = o_find(&o_now[0], path)
+    o_now[i].pa = a
+    o_now[i].pb = b
+    o_now[i].pseed = pseed
+    h: int32 = nf_open(path, NF_WR)
+    if h < 0:
+        return h
+    put_range(h, pseed, a, b, 400)
+    return nf_close(h)
+
+
+def s_rename(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    j: int32 = o_find(&o_now[0], b)
+    if j >= 0:
+        o_now[j].path = cast[Ptr[uint8]](0)
+    i: int32 = o_find(&o_now[0], a)
+    o_now[i].path = b
+    return nf_rename(a, b)
+
+
+def s_unlink(path: Ptr[uint8]) -> int32:
+    i: int32 = o_find(&o_now[0], path)
+    o_now[i].path = cast[Ptr[uint8]](0)
+    return nf_unlink(path)
+
+
+# Step k of the workload, on the device and on o_now.  1 while there are
+# steps (2: the step is one that may be refused for lack of space).
+def do_step(k: uint32) -> uint32:
+    o_has_mid = 0
+    if k == 0:
+        s_mkdir("d")
+    elif k == 1:
+        s_write("a", 1, 100)
+    elif k == 2:
+        s_write("d/b", 2, 9000)
+    elif k == 3:
+        s_append("a", 300)
+    elif k == 4:
+        s_append("a", 900)                  # past 1024: into a sector
+    elif k == 5:
+        s_append("d/b", 3000)
+    elif k == 6:
+        s_patch("d/b", 3500, 4700, 77)      # across the first block boundary
+    elif k == 7:
+        s_write("c", 3, 5000)
+    elif k == 8:
+        s_rename("c", "d/c")
+    elif k == 9:
+        s_rename("a", "d/c")                # replaces a file that has sectors
+    elif k == 10:
+        s_mkdir("d/e")
+    elif k == 11:
+        s_write("d/e/f", 4, 600)
+    elif k == 12:
+        s_rename("d/e", "g")
+        o_now[o_find(&o_now[0], "d/e/f")].path = "g/f"     # the file in it comes along
+    elif k == 13:
+        s_unlink("d/b")
+    elif k == 14:
+        s_write("g/f", 5, 12500)            # a small file becomes a large one
+    elif k == 15:
+        s_write("g/f", 6, 40)               # ... and small again
+    elif k == 16:
+        s_write("cold", 7, 8000)            # written once: what wear levelling has to move
+    elif k < 110:
+        # churn of small files: fills the log, which is then compacted
+        s_write(pc_names[k % 5], k, 30 + (k * 37) % 420)
+    elif k < 140:
+        # churn of files in sectors: sectors are erased and taken again
+        if (k % 4) == 3:
+            s_append(pc_names[5 + (k / 4) % 2], 700 + (k * 131) % 3000)
+        else:
+            s_write(pc_names[5 + k % 2], k, 1100 + (k * 997) % 9000)
+    elif k == 140:
+        s_unlink("p5")
+    elif k == 141:
+        s_unlink("p6")
+    elif k == 142:
+        s_rename("p0", "g/p0")
+    elif k == 143:
+        s_unlink("g/f")
+    elif k < 150:
+        s_write(pc_names[(k % 3) + 1], k, 2000 + k)
+    else:
+        return 0
+    return 1
+
+
+def mem_save(dst: Ptr[uint8]):
+    rt_memcpy(cast[uint64](dst), MODEL_BASE, cast[uint64](SAVE))
+
+
+def mem_load(src: Ptr[uint8]):
+    rt_memcpy(MODEL_BASE, cast[uint64](src), cast[uint64](SAVE))
+
+
+def pc_report(k: uint32, j: uint64, mode: uint32, what: Ptr[uint8]):
+    kputs("INFO   step ")
+    kput_u64(cast[uint64](k))
+    kputs(" cut at operation ")
+    kput_u64(j)
+    kputs(" mode ")
+    kput_u64(cast[uint64](mode))
+    kputs(": ")
+    kputs(what)
+    kputc(10)
+
+
+def test_powercut():
+    kputs("-- power cuts: every program and erase operation of a 150-step workload, three ways\n")
+    pc_names[0] = "p0"
+    pc_names[1] = "p1"
+    pc_names[2] = "p2"
+    pc_names[3] = "d/p3"
+    pc_names[4] = "d/p4"
+    pc_names[5] = "p5"
+    pc_names[6] = "p6"
+    fresh(SMALL)
+    nf_wl_every = 1                     # look at the wear after every erase and move early: the moves are cut too
+    nf_wl_delta = 1
+    check(cast[uint32](nf_format(0) == 0), "a 20-sector device")
+    oi: uint32 = 0
+    while oi < O_MAX:
+        o_now[oi].path = cast[Ptr[uint8]](0)
+        oi = oi + 1
+    k: uint32 = 0
+    cuts: uint64 = 0
+    nested: uint64 = 0
+    bad: uint32 = 0
+    bad_mount: uint32 = 0
+    bad_state: uint32 = 0
+    bad_use: uint32 = 0
+    bad_clean: uint32 = 0
+    old_n: uint32 = 0
+    new_n: uint32 = 0
+    mid_n: uint32 = 0
+    lost0: uint64 = fr_lost
+    while True:
+        mem_save(&save_a[0])
+        o_copy(&o_bef[0], &o_now[0])
+        ops0: uint64 = fr_ops
+        if do_step(k) == 0:
+            break
+        n: uint64 = fr_ops - ops0
+        if o_verify(&o_now[0]) == 0:
+            bad_clean = bad_clean + 1
+            if bad_clean < 4:
+                pc_report(k, 0, 0, "the step itself, uncut, left the wrong state")
+        mem_save(&save_b[0])
+        mode: uint32 = 0
+        while mode < 3:
+            j: uint64 = 1
+            while j <= n:
+                mem_load(&save_a[0])
+                nf_reset()
+                fr_power_on()
+                if nf_mount() != 0:
+                    bad_mount = bad_mount + 1
+                o_copy(&o_now[0], &o_bef[0])
+                fr_cut(j, mode)
+                do_step(k)
+                cuts = cuts + 1
+                if fr_off == 0:
+                    pc_report(k, j, mode, "the cut did not happen (the step took fewer operations this time)")
+                    bad = bad + 1
+                fr_power_on()
+                nf_reset()
+                if (j % 3) == 0:
+                    # a second cut, while the mount repairs
+                    fr_cut(1 + ((j / 3) % 2), mode)
+                    nf_mount()
+                    if fr_off != 0:
+                        nested = nested + 1
+                    fr_power_on()
+                    nf_reset()
+                if nf_mount() != 0:
+                    bad_mount = bad_mount + 1
+                    if bad_mount < 4:
+                        pc_report(k, j, mode, "does not mount")
+                else:
+                    st: uint32 = 0
+                    if o_verify(&o_now[0]) != 0:
+                        st = 1
+                        new_n = new_n + 1
+                    elif o_verify(&o_bef[0]) != 0:
+                        st = 1
+                        old_n = old_n + 1
+                    elif o_has_mid != 0 and o_verify(&o_mid[0]) != 0:
+                        st = 1
+                        mid_n = mid_n + 1
+                    if st == 0:
+                        bad_state = bad_state + 1
+                        if bad_state < 6:
+                            pc_report(k, j, mode, "neither the state before the step nor the one after")
+                    # ... and it is a file system that works
+                    elif put_file("zz", 500 + k, 1500, 500) != 0 or is_file("zz", 500 + k, 1500) == 0 or nf_unlink("zz") != 0 or remount() != 0 or kind_of("zz") != -2:
+                        bad_use = bad_use + 1
+                        if bad_use < 4:
+                            pc_report(k, j, mode, "mounted, but a file could not be written, read and removed")
+                j = j + 1
+            mode = mode + 1
+        mem_load(&save_b[0])
+        nf_reset()
+        fr_power_on()
+        if nf_mount() != 0:
+            bad_mount = bad_mount + 1
+        k = k + 1
+    info("  steps", cast[uint64](k))
+    info("  power cuts", cuts)
+    info("  ... with a second cut during the mount that followed", nested)
+    info("  left the state before the step", cast[uint64](old_n))
+    info("  left the state after the step", cast[uint64](new_n))
+    info("  left a new file empty (created, content not yet committed)", cast[uint64](mid_n))
+    info("  log sectors compacted", cast[uint64](nf_n_compact))
+    info("  sectors moved for wear", cast[uint64](nf_n_moved))
+    info("  mounts that finished an update (marked the replaced record)", cast[uint64](nf_n_redo))
+    info("  mounts that discarded an interrupted compaction", cast[uint64](nf_n_discard))
+    info("  bytes of torn records zeroed by mounts", cast[uint64](nf_n_zeroed))
+    check(cast[uint32](k == 150 and bad_clean == 0), "the workload itself: every step leaves what it should")
+    check(cast[uint32](cuts > 3000 and bad == 0), "every operation of every step was cut")
+    check(cast[uint32](bad_mount == 0), "after every cut the device mounts")
+    check(cast[uint32](bad_state == 0), "... and holds the state before the step or the state after it, every file whole")
+    check(cast[uint32](bad_use == 0), "... and takes a new file, gives it back, removes it, and mounts again")
+    check(cast[uint32](old_n > 100 and new_n > 100), "both outcomes occurred")
+    check(cast[uint32](nf_n_compact > 20 and nf_n_moved > 20 and nf_n_redo > 20 and nf_n_discard > 5 and nf_n_zeroed > 100), "compaction, wear moves, and all three repairs at mount were among what was cut")
+    check(cast[uint32](fr_lost == lost0), "no program ever asked for a 1 where a 0 was")
+    nf_wl_every = 16
+    nf_wl_delta = 8
+
+
+# A power cut in every operation of mkflashfs -f on a device that holds a
+# file system.  What may be left: a device that does not mount (and takes
+# another mkflashfs -f), the old file system whole (the cut came before
+# anything was changed), or the new, empty one.
+def test_format_cut():
+    kputs("-- a power cut during a forced format\n")
+    fresh(16)
+    nf_format(0)
+    put_file("old", 1, 9000, 1000)
+    put_file("small", 2, 300, 300)
+    mem_save(&save_a[0])
+    ops0: uint64 = fr_ops
+    nf_format(1)
+    n: uint64 = fr_ops - ops0
+    bad: uint32 = 0
+    unmountable: uint32 = 0
+    old_n: uint32 = 0
+    new_n: uint32 = 0
+    j: uint64 = 1
+    while j <= n:
+        mem_load(&save_a[0])
+        nf_reset()
+        fr_power_on()
+        nf_mount()
+        fr_cut(j, cast[uint32](j % 3))
+        nf_format(1)
+        fr_power_on()
+        nf_reset()
+        r: int32 = nf_mount()
+        if r == -22:
+            unmountable = unmountable + 1
+        elif r != 0:
+            bad = bad + 1
+        elif count("") == 0:
+            new_n = new_n + 1
+        elif count("") == 2 and is_file("old", 1, 9000) != 0 and is_file("small", 2, 300) != 0:
+            old_n = old_n + 1
+        else:
+            bad = bad + 1
+        if nf_format(0) != -17 and r != 0:
+            bad = bad + 1               # not blank any more: only -f may format it
+        if nf_format(1) != 0 or count("") != 0 or put_file("x", 3, 5000, 500) != 0 or is_file("x", 3, 5000) == 0:
+            bad = bad + 1
+        j = j + 1
+    info("  operations of the format, each cut once", n)
+    info("  left a device that does not mount", cast[uint64](unmountable))
+    info("  left the old file system whole", cast[uint64](old_n))
+    info("  left the new, empty one", cast[uint64](new_n))
+    check(cast[uint32](n > 10 and bad == 0), "never a half-formatted file system that mounts; format without force refuses what is left; a forced format always works afterwards")
+    check(cast[uint32](unmountable > 10 and cast[uint64](unmountable + old_n + new_n) == n), "the cuts leave a device that does not mount (the old file system stops being one with the first operation, the new one is one with the last)")
+
+
+# ---------------------------------------------------------------- full
+def nm(prefix: uint32, i: uint32) -> Ptr[uint8]:
+    buf2[900] = cast[uint8](prefix)
+    buf2[901] = cast[uint8](48 + (i / 100) % 10)
+    buf2[902] = cast[uint8](48 + (i / 10) % 10)
+    buf2[903] = cast[uint8](48 + i % 10)
+    buf2[904] = 0
+    return &buf2[900]
+
+
+def test_full():
+    kputs("-- full\n")
+    fresh(64)
+    nf_format(0)
+    n: uint32 = 0
+    rc: int32 = 0
+    while n < 200:
+        rc = put_file(nm(70, n), n, 10000, 1000)       # F000, F001, ...: 3 sectors each
+        if rc < 0:
+            break
+        n = n + 1
+    info("  10000-byte files that fitted in 64 sectors", cast[uint64](n))
+    check(cast[uint32](rc == -28 and n == 20), "large files until the device refuses: 20 of them, then ENOSPC")
+    check(cast[uint32](kind_of(nm(70, n)) == cast[int32](T_INLINE) and is_file(nm(70, n), 0, 0)), "the file that did not fit exists, empty (its content was never committed)")
+    ok: uint32 = 1
+    i: uint32 = 0
+    while i < n:
+        if is_file(nm(70, i), i, 10000) == 0:
+            ok = 0
+        i = i + 1
+    check(ok, "the 20 are intact")
+    check(cast[uint32](put_file("small", 1, 200, 100) == 0 and is_file("small", 1, 200)), "a small file still fits (the log has room)")
+    check(cast[uint32](nf_mkdir("dir") == 0), "... and a directory")
+    check(cast[uint32](put_file(nm(70, 3), 300, 10000, 1000) == -28 and is_file(nm(70, 3), 3, 10000)), "rewriting a large file on the full device is refused; the file keeps its content")
+    check(cast[uint32](nf_unlink(nm(70, 5)) == 0 and nf_avail() >= 10000), "rm of one file: its space is back")
+    check(cast[uint32](put_file(nm(70, n), 777, 10000, 1000) == 0 and is_file(nm(70, n), 777, 10000)), "... and the file that did not fit now does")
+    check(cast[uint32](remount() == 0 and is_file(nm(70, n), 777, 10000) and is_file(nm(70, 0), 0, 10000) and kind_of(nm(70, 5)) == -2), "after a remount too")
+    # full of small files: the log itself
+    fresh(16)
+    nf_format(0)
+    n = 0
+    while n < 400:
+        rc = put_file(nm(83, n), n, 900, 450)           # S000, ...: each about a quarter of a sector of log
+        if rc < 0:
+            break
+        n = n + 1
+    info("  900-byte files that fitted in 16 sectors", cast[uint64](n))
+    info("  free sectors then", cast[uint64](nf_free))
+    check(cast[uint32](rc == -28 and n >= 48), "small files until the log is full: at least 48 (4 per sector in 12 sectors)")
+    ok = 1
+    i = 0
+    while i < n:
+        if is_file(nm(83, i), i, 900) == 0:
+            ok = 0
+        i = i + 1
+    check(ok, "all intact")
+    check(cast[uint32](nf_mkdir("nodir") == -28 or nf_unlink("nodir") == 0), "a full log refuses cleanly")
+    check(cast[uint32](nf_unlink(nm(83, 7)) == 0 and nf_unlink(nm(83, 8)) == 0 and nf_unlink(nm(83, 9)) == 0 and nf_unlink(nm(83, 10)) == 0), "rm works on the full device (it needs no space)")
+    check(cast[uint32](put_file("again", 5, 900, 300) == 0 and is_file("again", 5, 900)), "... and then a file fits again")
+    i = 0
+    ok = 1
+    while i < n:
+        if i < 7 or i > 10:
+            if nf_unlink(nm(83, i)) != 0:
+                ok = 0
+        i = i + 1
+    check(cast[uint32](ok != 0 and nf_unlink("again") == 0 and nf_unlink(nm(83, n)) == 0 and count("") == 0), "everything removed")
+    check(cast[uint32](put_file("big", 9, 40000, 4096) == 0 and is_file("big", 9, 40000)), "the emptied device takes a 40000-byte file (the dead log was reclaimed)")
+    check(cast[uint32](fr_lost == 0), "no program ever asked for a 1 where a 0 was")
+
+
+def test_many():
+    kputs("-- many small files, one large file\n")
+    fresh(256)
+    nf_format(0)
+    nf_mkdir("m")
+    i: uint32 = 0
+    ok: uint32 = 1
+    while i < 300:
+        if put_file(nm(109 + (i & 1) * 0, i), i, 20 + (i * 53) % 230, 100) != 0:
+            ok = 0
+        i = i + 1
+    check(ok, "300 files of 20 to 250 bytes written")
+    ok = 1
+    i = 0
+    while i < 300:
+        if is_file(nm(109, i), i, 20 + (i * 53) % 230) == 0:
+            ok = 0
+        i = i + 1
+    check(cast[uint32](ok != 0 and count("") == 301), "... and read back; 301 names in the root")
+    check(cast[uint32](remount() == 0), "remount")
+    ok = 1
+    i = 0
+    while i < 300:
+        if (i % 2) == 0:
+            if nf_unlink(nm(109, i)) != 0:
+                ok = 0
+        elif is_file(nm(109, i), i, 20 + (i * 53) % 230) == 0:
+            ok = 0
+        i = i + 1
+    check(cast[uint32](ok != 0 and count("") == 151), "every second one removed, the others intact")
+    ii: NfInfo
+    nf_info(&ii)
+    info("  sectors of log for 150 files", cast[uint64](ii.meta))
+    info("  live bytes in the log", cast[uint64](ii.log_live))
+    # one large file: what the device takes
+    fresh(256)
+    nf_format(0)
+    big: uint32 = nf_avail()
+    info("  bytes a new file can take on an empty 1 MB device", cast[uint64](big))
+    check(cast[uint32](put_file("large", 42, big, 1000) == 0), "one file of that size, in 1000-byte writes")
+    check(cast[uint32](is_file("large", 42, big) and nf_avail() == 0), "... read back and compared; the device is full")
+    h: int32 = nf_open("large", NF_WR)
+    check(cast[uint32](put_range(h, 42, big, big + 5000, 1000) == -28 and nf_close(h) == -28 and is_file("large", 42, big)), "one more block is refused, and the file is what it was")
+    check(cast[uint32](remount() == 0 and nf_size(nf_open("large", 0)) >= big), "remount: it is still all there")
+    nf_reset()
+    nf_mount()
+    check(cast[uint32](nf_unlink("large") == 0 and nf_free == 255), "removed: every sector but the log's is free")
+
+
+def test_wear():
+    kputs("-- wear: 4000 rewrites beside data that never changes\n")
+    fresh(64)
+    nf_format(0)
+    check(cast[uint32](put_file("static", 1, 30 * 4048, 2000) == 0), "30 of 64 sectors hold a file that is never written again")
+    i: uint32 = 0
+    ok: uint32 = 1
+    while i < 4000:
+        r: int32 = 0
+        if (i % 3) == 0:
+            r = put_file(nm(119, i % 7), i, 2000 + (i * 811) % 14000, 1024)
+        else:
+            r = put_file(nm(120, i % 11), i, 40 + (i * 37) % 800, 256)
+        if r != 0:
+            ok = 0
+        i = i + 1
+    check(ok, "the rewrites all succeeded")
+    check(is_file("static", 1, 30 * 4048), "the static file is intact")
+    mn: uint32 = 0xFFFF
+    mx: uint32 = 0
+    sum: uint32 = 0
+    s: uint32 = 0
+    while s < 64:
+        e: uint32 = cast[uint32](fr_erases[s])
+        if e < mn:
+            mn = e
+        if e > mx:
+            mx = e
+        sum = sum + e
+        s = s + 1
+    ii: NfInfo
+    nf_info(&ii)
+    info("  erases in all (the model's count)", cast[uint64](sum))
+    info("  least-erased sector", cast[uint64](mn))
+    info("  most-erased sector", cast[uint64](mx))
+    info("  the same from the sector headers: least", cast[uint64](ii.erase_min))
+    info("  ... most", cast[uint64](ii.erase_max))
+    info("  sectors moved for wear", cast[uint64](nf_n_moved))
+    check(cast[uint32](ii.erase_min == mn and ii.erase_max == mx), "the counts in the sector headers are the model's")
+    check(cast[uint32](mx - mn <= 12 and mn > 0), "most-erased minus least-erased is at most 12, although half the device never changes")
+    check(cast[uint32](fr_lost == 0), "no program ever asked for a 1 where a 0 was")
+
+
+def flip(addr: uint32):
+    p: Ptr[uint8] = cast[Ptr[uint8]](MODEL_BASE)
+    p[addr] = p[addr] ^ 0x10
+
+
+def test_damage():
+    kputs("-- damage: a flipped bit\n")
+    fresh(64)
+    nf_format(0)
+    put_file("s", 1, 500, 500)
+    put_file("b", 2, 9000, 1000)
+    put_file("t", 3, 9000, 1000)
+    put_file("ok", 4, 9000, 1000)
+    r: NfRec
+    nf_stat("s", &r)
+    flip(r.sec * 4096 + r.off + 36 + 1 + 100)       # a byte of the small file
+    check(cast[uint32](nf_open("s", 0) == -5), "in a small file's bytes: the open fails with EIO")
+    nf_stat("t", &r)
+    flip(r.sec * 4096 + r.off + 36 + 1 + 2)         # its block list
+    check(cast[uint32](nf_open("t", 0) == -5), "in a block list: the open fails")
+    nf_stat("b", &r)
+    b2: Array[4, uint8]
+    flash_read(r.sec * 4096 + r.off + 36 + 1 + 2, &b2[0], 2)
+    sec: uint32 = cast[uint32](b2[0]) | (cast[uint32](b2[1]) << 8)
+    flip(sec * 4096 + 48 + 1000)                    # a byte of block 1
+    h: int32 = nf_open("b", 0)
+    check(cast[uint32](h >= 0 and nf_read(h, 0, &buf2[0], 1000) == 1000 and buf2[10] == gen(2, 10)), "in a data block: the open succeeds, the block before it reads")
+    check(cast[uint32](nf_read(h, 4048, &buf2[0], 500) == -5 and nf_read(h, 8500, &buf2[0], 100) == 100), "... the damaged block gives EIO, the block after it reads")
+    nf_close(h)
+    check(cast[uint32](is_file("ok", 4, 9000) and remount() == 0 and is_file("ok", 4, 9000)), "the file beside them is untouched, also after a remount")
+    check(cast[uint32](nf_unlink("s") == 0 and nf_unlink("t") == 0 and nf_unlink("b") == 0 and count("") == 1), "the damaged files can be removed")
+
+
+def main() -> int32:
+    kputs("\nHamnix Micro flash file system test\n")
+    mm_init()
+    test_basic()
+    test_refuse()
+    test_powercut()
+    test_format_cut()
+    test_full()
+    test_many()
+    test_wear()
+    test_damage()
+    if failures == 0:
+        kputs("RESULT: PASS (all checks passed)\n")
+    else:
+        kputs("RESULT: FAIL\n")
+    return cast[int32](failures)

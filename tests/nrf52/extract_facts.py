@@ -47,6 +47,9 @@ for board, key in (('feather_nrf52840_express', 'EXPRESS'), ('feather_nrf52840_s
     fact(f'AR_SERIAL1_TX_{key}', pins[gv('PIN_SERIAL1_TX')], f'Arduino variants/{board}: g_ADigitalPinMap[PIN_SERIAL1_TX = {gv("PIN_SERIAL1_TX")}]')
     fact(f'AR_SERIAL1_RX_{key}', pins[gv('PIN_SERIAL1_RX')], f'Arduino variants/{board}: g_ADigitalPinMap[PIN_SERIAL1_RX = {gv("PIN_SERIAL1_RX")}]')
     fact(f'AR_LED_RED_{key}', pins[gv('PIN_LED1')], f'Arduino variants/{board}: g_ADigitalPinMap[PIN_LED1 = LED_RED = {gv("PIN_LED1")}]')
+    for q in ('SCK', 'CS', 'IO0', 'IO1', 'IO2', 'IO3'):
+        fact(f'AR_QSPI_{q}_{key}', pins[gv('PIN_QSPI_' + q)], f'Arduino variants/{board}: g_ADigitalPinMap[PIN_QSPI_{q} = {gv("PIN_QSPI_" + q)}]')
+    fact(f'AR_FLASH_{key}', re.search(r'#define\s+EXTERNAL_FLASH_DEVICES\s+(\w+)', vh).group(1), f'Arduino variants/{board}/variant.h EXTERNAL_FLASH_DEVICES')
 ck = rd(bl, 'src/usb/uf2/configkeys.h')
 for n in ('CFG_MAGIC0', 'CFG_MAGIC1', 'CFG_BOOTLOADER_BOARD_ID'):
     fact(f'BL_{n}', hex(int(re.search(rf'#define {n} (\w+)', ck).group(1), 0)), 'bootloader src/usb/uf2/configkeys.h')

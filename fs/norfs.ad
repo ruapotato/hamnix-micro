@@ -1,0 +1,1946 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- norfs: a power-fail-safe file system for NOR flash.
+#
+# The on-flash format, what is guaranteed after a power cut, and why, are
+# in docs/flash.md; tools/norfs.py reads and builds the same format on a PC
+# from that description.  In short:
+#
+#   * The device is its erase sectors.  A sector is free, a META sector (a
+#     log of records, appended to; only the newest one, the head, grows) or
+#     a DATA sector (one block of one file, written once and sealed with a
+#     checksum).
+#   * A record is a file or a directory: its name, the id of its directory,
+#     and either the file's bytes (up to 1024: small files live in the log)
+#     or the list of the DATA sectors that hold its blocks.  Exactly one
+#     record per file is live.
+#   * Every change is: write what is new into space nobody refers to, then
+#     ONE record whose header, written last, makes it valid (the commit),
+#     then mark the record it replaces obsolete by programming one byte of
+#     it to zero.  A power cut before the header leaves the old state; after
+#     it, the new one (mount finishes the marking).  Removing a file is the
+#     one-byte mark alone and needs no free space, so a full device can
+#     always be emptied.
+#   * Garbage in the log is collected by copying one sector's live records
+#     into a fresh sector and then killing the old sector with one byte; a
+#     copy the power interrupted is recognised and discarded at mount.
+#   * Sectors are taken round-robin and carry their erase count; now and
+#     then the least-worn sector in use is moved, so that data which never
+#     changes does not keep its sector young.
+#
+# RAM: two bits per sector (128 bytes for 2 MB), a table of NF_HANDLES
+# open files, a 128-byte copy buffer; while a file is open for writing, its
+# bytes if it is small (up to 1024) or two bytes per 4 KB block of it.
+# Nothing grows with the number of files: a name is found by reading the
+# log, so a lookup costs time in proportion to the records there are.
+#
+# No locking here and no scheduler: fs/norvfs.ad serialises the callers.
+
+from drivers.flash.flash import flash_read, flash_prog, flash_erase, flash_sync, fl_present, fl_size, fl_sector
+from mm.slab import kmalloc, kfree, kmalloc_data
+from kernel.rt import rt_memcpy, rt_memset
+
+NF_MAGIC: uint32 = 0x53464E48       # "HNFS"
+NF_VERSION: uint32 = 1
+NF_SH: uint32 = 48                  # bytes of sector header
+NF_RH: uint32 = 36                  # bytes of record header
+NF_NAME_MAX: uint32 = 63
+NF_INLINE_MAX: uint32 = 1024        # a file up to this size is kept in its record
+NF_HANDLES: uint32 = 8              # = the dimension of nf_h
+NF_NONE: uint32 = 0xFFFFFFFF
+NF_HOLE: uint32 = 0xFFFF            # a block that was never written: reads as zeros
+NF_CB: uint32 = 128                 # = the dimension of nf_cb
+
+K_FREE: uint32 = 0xFF               # sector kinds (header byte 12)
+K_META: uint32 = 0x4D
+K_DATA: uint32 = 0x44
+K_DEAD: uint32 = 0
+
+T_SUPER: uint32 = 1                 # record types
+T_DIR: uint32 = 2
+T_INLINE: uint32 = 3
+T_BLOCKS: uint32 = 4
+
+ST_FREE: uint32 = 0                 # what the map says of a sector
+ST_META: uint32 = 1
+ST_DATA: uint32 = 2                 # a block of a file's committed state
+ST_SESS: uint32 = 3                 # taken, but nothing committed refers to it yet
+
+NF_WR: uint32 = 1                   # nf_open flags
+NF_CREATE: uint32 = 2
+NF_TRUNC: uint32 = 4
+
+NF_ENOENT: int32 = -2
+NF_EIO: int32 = -5
+NF_EBADF: int32 = -9
+NF_ENOMEM: int32 = -12
+NF_EBUSY: int32 = -16
+NF_EEXIST: int32 = -17
+NF_ENODEV: int32 = -19
+NF_ENOTDIR: int32 = -20
+NF_EISDIR: int32 = -21
+NF_EINVAL: int32 = -22
+NF_ENFILE: int32 = -23
+NF_EFBIG: int32 = -27
+NF_ENOSPC: int32 = -28
+NF_ENAMETOOLONG: int32 = -36
+NF_ENOTEMPTY: int32 = -39
+
+
+class NfRec:
+    sec: uint32                     # where the record is: sector and offset in it
+    off: uint32
+    noff: uint32                    # iterator: offset of the next one
+    one: uint32                     # iterator: do not leave this sector
+    live: uint32                    # header byte 0: 0xFF live, anything else obsolete
+    typ: uint32
+    nlen: uint32
+    plen: uint32
+    id: uint32
+    parent: uint32
+    size: uint32
+    mtime: uint32
+    repl: uint32
+    pcrc: uint32
+
+
+class NfSec:
+    a_ok: uint32                    # magic, erase count and their checksum are good
+    erases: uint32
+    kind: uint32
+    b_ok: uint32
+    seq: uint32
+    gcsrc: uint32
+    gcseq: uint32
+    c_ok: uint32                    # the seal of a data sector is good
+    id: uint32
+    idx: uint32
+    len: uint32
+    dcrc: uint32
+    hblank: uint32                  # header bytes 12..47 are all 0xFF
+
+
+class NfHandle:
+    used: uint32
+    id: uint32
+    rec: uint32                     # flash address of the file's live record
+    nlen: uint32
+    plen: uint32
+    typ: uint32
+    size: uint32
+    vblk: uint32                    # the block whose seal was checked last, its sector and length
+    vsec: uint32
+    vlen: uint32
+    wr: uint32                      # open for writing: the fields below are its uncommitted state
+    w_dirty: uint32
+    w_fail: uint32                  # a write could not be completed: the close commits nothing
+    w_size: uint32
+    w_blocks: uint32                # 0: the bytes are in w_mem; 1: w_mem is the block list
+    w_n: uint32                     # blocks in the list
+    w_cap: uint32                   # bytes (w_blocks 0) or entries (1) w_mem has room for
+    w_mem: uint64
+    t_blk: uint32                   # the block still being filled (NF_NONE: none), its sector,
+    t_sec: uint32                   # how much of it is programmed, and the checksum so far
+    t_fill: uint32
+    t_crc: uint32
+
+
+nf_mounted: uint32 = 0
+nf_io: uint32 = 0                   # a flash operation failed: nothing more is written until the next mount
+nf_why: Ptr[uint8]                  # why the last nf_mount or nf_format refused
+nf_time: uint32 = 0                 # the caller's clock (seconds), stored as modification time
+nf_S: uint32 = 0                    # sector size
+nf_D: uint32 = 0                    # payload bytes of a sector (nf_S - NF_SH)
+nf_nsect: uint32 = 0
+nf_map: Ptr[uint8]                  # two bits per sector
+nf_free: uint32 = 0
+nf_head: uint32 = 0xFFFFFFFF
+nf_head_off: uint32 = 0
+nf_seq: uint32 = 0
+nf_next_id: uint32 = 2
+nf_cursor: uint32 = 0
+nf_erase_max: uint32 = 0
+nf_erase_avg: uint32 = 0
+nf_wl_due: uint32 = 0
+nf_wl_every: uint32 = 16            # erases between two looks at the wear
+nf_wl_delta: uint32 = 8             # a sector in use this many erases behind the most worn is moved
+nf_h: Array[8, NfHandle]
+nf_cb: Array[128, uint8]
+nf_crc_tab: Array[16, uint32]
+nf_crc_ready: uint32 = 0
+ap_base: uint32 = 0                 # the record being appended: its address, bytes after the header so far
+ap_pos: uint32 = 0
+ap_crc: uint32 = 0
+ap_hdr: Array[36, uint8]
+# counters (/dev/flashctl, the tests)
+nf_n_compact: uint32 = 0            # log sectors compacted
+nf_n_moved: uint32 = 0              # sectors moved for wear
+nf_n_redo: uint32 = 0               # records marked obsolete at mount (an update the power cut short)
+nf_n_zeroed: uint32 = 0             # bytes of a torn record zeroed at mount
+nf_n_discard: uint32 = 0            # interrupted compactions discarded at mount
+nf_n_commit: uint32 = 0
+
+
+# ---------------------------------------------------------------- small things
+def _crc(c: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        c = c ^ cast[uint32](p[i])
+        c = (c >> 4) ^ nf_crc_tab[c & 15]
+        c = (c >> 4) ^ nf_crc_tab[c & 15]
+        i = i + 1
+    return c
+
+
+# CRC-32 as in zlib (reflected, polynomial 0xEDB88320).
+def nf_crc32(p: Ptr[uint8], n: uint32) -> uint32:
+    return _crc(0xFFFFFFFF, p, n) ^ 0xFFFFFFFF
+
+
+def _crc_init():
+    i: uint32 = 0
+    while i < 16:
+        c: uint32 = i
+        k: uint32 = 0
+        while k < 4:
+            if (c & 1) != 0:
+                c = (c >> 1) ^ 0xEDB88320
+            else:
+                c = c >> 1
+            k = k + 1
+        nf_crc_tab[i] = c
+        i = i + 1
+    nf_crc_ready = 1
+
+
+def _g16(b: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](b[o]) | (cast[uint32](b[o + 1]) << 8)
+
+
+def _g32(b: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](b[o]) | (cast[uint32](b[o + 1]) << 8) | (cast[uint32](b[o + 2]) << 16) | (cast[uint32](b[o + 3]) << 24)
+
+
+def _p16(b: Ptr[uint8], o: uint32, v: uint32):
+    b[o] = cast[uint8](v & 255)
+    b[o + 1] = cast[uint8]((v >> 8) & 255)
+
+
+def _p32(b: Ptr[uint8], o: uint32, v: uint32):
+    b[o] = cast[uint8](v & 255)
+    b[o + 1] = cast[uint8]((v >> 8) & 255)
+    b[o + 2] = cast[uint8]((v >> 16) & 255)
+    b[o + 3] = cast[uint8]((v >> 24) & 255)
+
+
+def _at(p: uint64, o: uint32) -> Ptr[uint8]:
+    return cast[Ptr[uint8]](p + cast[uint64](o))
+
+
+# Flash access with a sticky failure: after the first operation that fails
+# nothing more is programmed or erased, so a sequence "write the new, then
+# retire the old" cannot run its second half without its first.
+def _rd(addr: uint32, buf: Ptr[uint8], n: uint32):
+    if nf_io == 0 and flash_read(addr, buf, n) < 0:
+        nf_io = 1
+    if nf_io != 0:
+        rt_memset(cast[uint64](buf), 0, cast[uint64](n))
+
+
+def _pg(addr: uint32, buf: Ptr[uint8], n: uint32):
+    if nf_io == 0 and flash_prog(addr, buf, n) < 0:
+        nf_io = 1
+
+
+def _er(addr: uint32):
+    if nf_io == 0 and flash_erase(addr) < 0:
+        nf_io = 1
+
+
+def _st(s: uint32) -> uint32:
+    return (cast[uint32](nf_map[s >> 2]) >> ((s & 3) * 2)) & 3
+
+
+def _st_set(s: uint32, v: uint32):
+    sh: uint32 = (s & 3) * 2
+    nf_map[s >> 2] = cast[uint8]((cast[uint32](nf_map[s >> 2]) & (0xFF ^ (3 << sh))) | (v << sh))
+
+
+def _free_sec(s: uint32):
+    if _st(s) != ST_FREE:
+        _st_set(s, ST_FREE)
+        nf_free = nf_free + 1
+
+
+def _rlen(nlen: uint32, plen: uint32) -> uint32:
+    return (NF_RH + nlen + plen + 3) & 0xFFFFFFFC
+
+
+# One byte of zero: retires a record (its byte 0) or a sector (its byte 12).
+def _kill(addr: uint32):
+    z: Array[4, uint8]
+    z[0] = 0
+    _pg(addr, &z[0], 1)
+
+
+# Is flash[addr .. addr+n) all 0xFF?
+def _is_blank(addr: uint32, n: uint32) -> uint32:
+    done: uint32 = 0
+    while done < n:
+        c: uint32 = n - done
+        if c > NF_CB:
+            c = NF_CB
+        _rd(addr + done, &nf_cb[0], c)
+        if nf_io != 0:
+            return 0
+        i: uint32 = 0
+        while i < c:
+            if nf_cb[i] != 0xFF:
+                return 0
+            i = i + 1
+        done = done + c
+    return 1
+
+
+# ---------------------------------------------------------------- sectors
+def _sec_rd(s: uint32, h: Ptr[NfSec]):
+    b: Array[48, uint8]
+    _rd(s * nf_S, &b[0], NF_SH)
+    h[0].a_ok = 0
+    h[0].b_ok = 0
+    h[0].c_ok = 0
+    h[0].erases = _g32(&b[0], 4)
+    if _g32(&b[0], 0) == NF_MAGIC and nf_crc32(&b[0], 8) == _g32(&b[0], 8):
+        h[0].a_ok = 1
+    h[0].kind = cast[uint32](b[12])
+    h[0].seq = _g32(&b[0], 16)
+    h[0].gcsrc = _g32(&b[0], 20)
+    h[0].gcseq = _g32(&b[0], 24)
+    if nf_crc32(&b[12], 16) == _g32(&b[0], 28):
+        h[0].b_ok = 1
+    h[0].id = _g32(&b[0], 32)
+    h[0].idx = _g16(&b[0], 36)
+    h[0].len = _g16(&b[0], 38)
+    h[0].dcrc = _g32(&b[0], 40)
+    if nf_crc32(&b[32], 12) == _g32(&b[0], 44) and h[0].len <= nf_D:
+        h[0].c_ok = 1
+    h[0].hblank = 1
+    i: uint32 = 12
+    while i < NF_SH:
+        if b[i] != 0xFF:
+            h[0].hblank = 0
+        i = i + 1
+
+
+def _put_a(s: uint32, erases: uint32):
+    b: Array[12, uint8]
+    _p32(&b[0], 0, NF_MAGIC)
+    _p32(&b[0], 4, erases)
+    _p32(&b[0], 8, nf_crc32(&b[0], 8))
+    _pg(s * nf_S, &b[0], 12)
+
+
+# Make sector s erased, with its count in its header.  A sector that is not
+# provably blank is first marked dead (so that an erase the power interrupts
+# cannot leave something that looks alive), then erased.
+def _clean(s: uint32):
+    h: NfSec
+    _sec_rd(s, &h)
+    e: uint32 = nf_erase_avg
+    if h.a_ok != 0:
+        e = h.erases
+    if h.a_ok != 0 and h.hblank != 0 and _is_blank(s * nf_S + NF_SH, nf_D) != 0:
+        return
+    if h.kind != K_DEAD:
+        _kill(s * nf_S + 12)
+    _er(s * nf_S)
+    e = e + 1
+    _put_a(s, e)
+    if e > nf_erase_max:
+        nf_erase_max = e
+    nf_wl_due = nf_wl_due + 1
+
+
+# Take a free sector (`want`, or the next one after the cursor) and give it
+# its kind.  The caller sets its state in the map.  The sector, or an errno.
+def _alloc(kind: uint32, seq: uint32, gcsrc: uint32, gcseq: uint32, want: uint32) -> int32:
+    s: uint32 = want
+    if s == NF_NONE:
+        k: uint32 = 0
+        while k < nf_nsect:
+            c: uint32 = (nf_cursor + k) % nf_nsect
+            if _st(c) == ST_FREE:
+                s = c
+                break
+            k = k + 1
+        if s == NF_NONE:
+            return NF_ENOSPC
+        nf_cursor = (s + 1) % nf_nsect
+    _clean(s)
+    b: Array[20, uint8]
+    b[0] = cast[uint8](kind)
+    b[1] = 0
+    b[2] = 0
+    b[3] = 0
+    _p32(&b[0], 4, seq)
+    _p32(&b[0], 8, gcsrc)
+    _p32(&b[0], 12, gcseq)
+    _p32(&b[0], 16, nf_crc32(&b[0], 16))
+    _pg(s * nf_S + 12, &b[0], 20)
+    if nf_io != 0:
+        return NF_EIO
+    _st_set(s, ST_SESS)
+    nf_free = nf_free - 1
+    return cast[int32](s)
+
+
+# ---------------------------------------------------------------- records
+# What is at sector s, offset off: 1 a record (r filled in), 2 a zeroed word
+# (what mount turns a torn record into; skip it), 0 nothing valid.
+def _parse(s: uint32, off: uint32, r: Ptr[NfRec]) -> uint32:
+    b: Array[36, uint8]
+    _rd(s * nf_S + off, &b[0], NF_RH)
+    if nf_io != 0:
+        return 0
+    if b[0] == 0 and b[1] == 0 and b[2] == 0 and b[3] == 0:
+        return 2
+    if b[1] == 0xFF or b[1] == 0:
+        return 0
+    if nf_crc32(&b[1], 31) != _g32(&b[0], 32):
+        return 0
+    r[0].live = cast[uint32](b[0])
+    r[0].typ = cast[uint32](b[1])
+    r[0].nlen = cast[uint32](b[2])
+    r[0].plen = _g16(&b[0], 4)
+    r[0].id = _g32(&b[0], 8)
+    r[0].parent = _g32(&b[0], 12)
+    r[0].size = _g32(&b[0], 16)
+    r[0].mtime = _g32(&b[0], 20)
+    r[0].repl = _g32(&b[0], 24)
+    r[0].pcrc = _g32(&b[0], 28)
+    if off + _rlen(r[0].nlen, r[0].plen) > nf_S:
+        return 0
+    return 1
+
+
+def _next_meta(s: uint32) -> uint32:
+    if s == NF_NONE:
+        s = 0
+    else:
+        s = s + 1
+    while s < nf_nsect and _st(s) != ST_META:
+        s = s + 1
+    return s
+
+
+# Iterate the records of the log (one < 0) or of one sector, obsolete ones
+# included.  Order is by sector number, which means nothing.
+def _it_init(r: Ptr[NfRec], one: uint32):
+    r[0].one = 0
+    r[0].sec = NF_NONE
+    r[0].noff = NF_SH
+    if one != NF_NONE:
+        r[0].one = 1
+        r[0].sec = one
+
+
+def _it_next(r: Ptr[NfRec]) -> uint32:
+    if r[0].sec == NF_NONE:
+        r[0].sec = _next_meta(NF_NONE)
+    while nf_io == 0 and r[0].sec < nf_nsect:
+        lim: uint32 = nf_S
+        if r[0].sec == nf_head:
+            lim = nf_head_off
+        while r[0].noff + NF_RH <= lim:
+            k: uint32 = _parse(r[0].sec, r[0].noff, r)
+            if k == 2:
+                r[0].noff = r[0].noff + 4
+                continue
+            if k == 0:
+                break
+            r[0].off = r[0].noff
+            r[0].noff = r[0].noff + _rlen(r[0].nlen, r[0].plen)
+            return 1
+        if r[0].one != 0:
+            return 0
+        r[0].sec = _next_meta(r[0].sec)
+        r[0].noff = NF_SH
+    return 0
+
+
+def _addr(r: Ptr[NfRec]) -> uint32:
+    return r[0].sec * nf_S + r[0].off
+
+
+def _name_eq(r: Ptr[NfRec], name: Ptr[uint8], nlen: uint32) -> uint32:
+    b: Array[64, uint8]
+    if r[0].nlen != nlen or nlen > NF_NAME_MAX:
+        return 0
+    _rd(_addr(r) + NF_RH, &b[0], nlen)
+    i: uint32 = 0
+    while i < nlen:
+        if b[i] != name[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def _find(parent: uint32, name: Ptr[uint8], nlen: uint32, r: Ptr[NfRec]) -> uint32:
+    _it_init(r, NF_NONE)
+    while _it_next(r) != 0:
+        if r[0].live == 0xFF and r[0].typ != T_SUPER and r[0].parent == parent and _name_eq(r, name, nlen) != 0:
+            return 1
+    return 0
+
+
+def _find_id(id: uint32, r: Ptr[NfRec]) -> uint32:
+    _it_init(r, NF_NONE)
+    while _it_next(r) != 0:
+        if r[0].live == 0xFF and r[0].typ != T_SUPER and r[0].id == id:
+            return 1
+    return 0
+
+
+# Look `path` up from the root ("a/b", "/a/b"; "" and "/" are the root).
+#   2  the root directory
+#   1  found: r
+#   0  not there, but its directory is: pid[0] = that directory's id
+#  <0  an errno
+# lo[0], ll[0]: where the last component is in `path`, and its length.
+def _walk(path: Ptr[uint8], r: Ptr[NfRec], pid: Ptr[uint32], lo: Ptr[uint32], ll: Ptr[uint32]) -> int32:
+    cur: uint32 = 1
+    root: uint32 = 1
+    i: uint32 = 0
+    while True:
+        while path[i] == 47:
+            i = i + 1
+        if path[i] == 0:
+            break
+        st: uint32 = i
+        while path[i] != 0 and path[i] != 47:
+            i = i + 1
+        ln: uint32 = i - st
+        if ln > NF_NAME_MAX:
+            return NF_ENAMETOOLONG
+        if root == 0 and r[0].typ != T_DIR:
+            return NF_ENOTDIR
+        pid[0] = cur
+        lo[0] = st
+        ll[0] = ln
+        if _find(cur, _at(cast[uint64](path), st), ln, r) == 0:
+            if nf_io != 0:
+                return NF_EIO
+            j: uint32 = i
+            while path[j] == 47:
+                j = j + 1
+            if path[j] == 0:
+                return 0
+            return NF_ENOENT
+        cur = r[0].id
+        root = 0
+    if root != 0:
+        return 2
+    return 1
+
+
+# ---- appending a record to the head sector.  The caller has made room
+# (_room); the bytes after the header are written first, the header last:
+# a header that is valid says the whole record is there.
+def _ap_begin(typ: uint32, nlen: uint32, plen: uint32, id: uint32, parent: uint32, size: uint32, mtime: uint32, repl: uint32):
+    ap_base = nf_head * nf_S + nf_head_off
+    ap_pos = 0
+    ap_crc = 0xFFFFFFFF
+    ap_hdr[0] = 0xFF
+    ap_hdr[1] = cast[uint8](typ)
+    ap_hdr[2] = cast[uint8](nlen)
+    ap_hdr[3] = 0
+    _p16(&ap_hdr[0], 4, plen)
+    _p16(&ap_hdr[0], 6, 0)
+    _p32(&ap_hdr[0], 8, id)
+    _p32(&ap_hdr[0], 12, parent)
+    _p32(&ap_hdr[0], 16, size)
+    _p32(&ap_hdr[0], 20, mtime)
+    _p32(&ap_hdr[0], 24, repl)
+    nf_head_off = nf_head_off + _rlen(nlen, plen)
+
+
+def _ap_ram(p: Ptr[uint8], n: uint32):
+    _pg(ap_base + NF_RH + ap_pos, p, n)
+    ap_crc = _crc(ap_crc, p, n)
+    ap_pos = ap_pos + n
+
+
+def _ap_flash(src: uint32, n: uint32):
+    done: uint32 = 0
+    while done < n:
+        c: uint32 = n - done
+        if c > NF_CB:
+            c = NF_CB
+        _rd(src + done, &nf_cb[0], c)
+        _ap_ram(&nf_cb[0], c)
+        done = done + c
+
+
+def _ap_end() -> uint32:
+    _p32(&ap_hdr[0], 28, ap_crc ^ 0xFFFFFFFF)
+    _p32(&ap_hdr[0], 32, nf_crc32(&ap_hdr[1], 31))
+    _pg(ap_base, &ap_hdr[0], NF_RH)
+    return ap_base
+
+
+# A record moved (or was rewritten): the open files that hold its address.
+def _h_moved(old: uint32, new: uint32):
+    i: uint32 = 0
+    while i < NF_HANDLES:
+        if nf_h[i].used != 0 and nf_h[i].rec == old:
+            nf_h[i].rec = new
+        i = i + 1
+
+
+def _h_open_id(id: uint32, wr_only: uint32) -> uint32:
+    i: uint32 = 0
+    while i < NF_HANDLES:
+        if nf_h[i].used != 0 and nf_h[i].id == id and (wr_only == 0 or nf_h[i].wr != 0):
+            return 1
+        i = i + 1
+    return 0
+
+
+# ---------------------------------------------------------------- the log's space
+# Bytes of live records in META sector s.
+def _sec_live(s: uint32) -> uint32:
+    r: NfRec
+    n: uint32 = 0
+    _it_init(&r, s)
+    while _it_next(&r) != 0:
+        if r.live == 0xFF:
+            n = n + _rlen(r.nlen, r.plen)
+    return n
+
+
+# The log sector (not the head) with the most bytes to gain, and that gain;
+# sectors with nothing live in them are freed on the way.  -1: none.
+def _victim(gain: Ptr[uint32]) -> int32:
+    best: int32 = -1
+    gain[0] = 0
+    s: uint32 = _next_meta(NF_NONE)
+    while s < nf_nsect and nf_io == 0:
+        if s != nf_head:
+            live: uint32 = _sec_live(s)
+            if live == 0:
+                _kill(s * nf_S + 12)
+                _free_sec(s)
+            elif nf_D - live > gain[0]:
+                gain[0] = nf_D - live
+                best = cast[int32](s)
+        s = _next_meta(s)
+    return best
+
+
+# Copy the live records of log sector v into a fresh sector, which becomes
+# the head; then kill v with one byte.  Until that byte is programmed the
+# new sector names v as its source and v is alive: a mount in that state
+# discards the copy.  Needs one free sector and gives one back.
+def _compact(v: uint32) -> int32:
+    b: Array[36, uint8]
+    _rd(v * nf_S + 16, &b[0], 4)        # v's sequence number
+    ni: int32 = _alloc(K_META, nf_seq + 1, v, _g32(&b[0], 0), NF_NONE)
+    if ni < 0:
+        return ni
+    n: uint32 = cast[uint32](ni)
+    nf_seq = nf_seq + 1
+    off: uint32 = NF_SH
+    r: NfRec
+    _it_init(&r, v)
+    while _it_next(&r) != 0:
+        if r.live != 0xFF:
+            continue
+        ln: uint32 = _rlen(r.nlen, r.plen)
+        src: uint32 = v * nf_S + r.off
+        dst: uint32 = n * nf_S + off
+        done: uint32 = NF_RH
+        while done < ln:
+            c: uint32 = ln - done
+            if c > NF_CB:
+                c = NF_CB
+            _rd(src + done, &nf_cb[0], c)
+            _pg(dst + done, &nf_cb[0], c)
+            done = done + c
+        _rd(src, &b[0], NF_RH)
+        b[0] = 0xFF
+        _p32(&b[0], 24, 0)              # what it once replaced is long gone
+        _p32(&b[0], 32, nf_crc32(&b[1], 31))
+        _pg(dst, &b[0], NF_RH)
+        _h_moved(src, dst)
+        off = off + ln
+    _kill(v * nf_S + 12)                # the commit
+    if nf_io != 0:
+        return NF_EIO
+    _free_sec(v)
+    _st_set(n, ST_META)
+    nf_head = n
+    nf_head_off = off
+    nf_n_compact = nf_n_compact + 1
+    return 0
+
+
+# Make room for a record of `need` bytes at the head of the log.
+def _room(need: uint32) -> int32:
+    tries: uint32 = 0
+    if need > nf_D:
+        return NF_EFBIG
+    while tries < 4:
+        tries = tries + 1
+        if nf_io != 0:
+            return NF_EIO
+        if nf_head != NF_NONE and nf_S - nf_head_off >= need:
+            return 0
+        gain: uint32 = 0
+        v: int32 = _victim(&gain)
+        if v >= 0 and gain >= need and (gain >= nf_D / 2 or nf_free < 2):
+            rc: int32 = _compact(cast[uint32](v))
+            if rc < 0:
+                return rc
+            continue
+        if nf_free < 2:
+            return NF_ENOSPC
+        s: int32 = _alloc(K_META, nf_seq + 1, NF_NONE, 0, NF_NONE)
+        if s < 0:
+            return s
+        nf_seq = nf_seq + 1
+        _st_set(cast[uint32](s), ST_META)
+        nf_head = cast[uint32](s)
+        nf_head_off = NF_SH
+    return NF_ENOSPC
+
+
+# A sector for a block of a file being written.  Two sectors stay back: one
+# for the log's compaction, one so that the record that commits the file
+# has somewhere to go.
+def _alloc_data() -> int32:
+    if nf_free < 3:
+        g: uint32 = 0
+        _victim(&g)
+        if nf_free < 3:
+            return NF_ENOSPC
+    return _alloc(K_DATA, 0, NF_NONE, 0, NF_NONE)
+
+
+# ---------------------------------------------------------------- wear
+# The block list entry `idx` of the record at `addr` (name length nlen).
+def _ptr_at(addr: uint32, nlen: uint32, idx: uint32) -> uint32:
+    b: Array[4, uint8]
+    _rd(addr + NF_RH + nlen + idx * 2, &b[0], 2)
+    return _g16(&b[0], 0)
+
+
+# Rewrite the record r with block `idx` pointing at sector `to`.
+def _repoint(r: Ptr[NfRec], idx: uint32, to: uint32) -> uint32:
+    b: Array[4, uint8]
+    old: uint32 = _addr(r)
+    _ap_begin(r[0].typ, r[0].nlen, r[0].plen, r[0].id, r[0].parent, r[0].size, r[0].mtime, 0)
+    _ap_flash(old + NF_RH, r[0].nlen + idx * 2)
+    _p16(&b[0], 0, to)
+    _ap_ram(&b[0], 2)
+    _ap_flash(old + NF_RH + r[0].nlen + idx * 2 + 2, r[0].plen - idx * 2 - 2)
+    new: uint32 = _ap_end()
+    _kill(old)
+    _h_moved(old, new)
+    return new
+
+
+# Move the committed data block in sector v to sector `to` (free, or
+# NF_NONE for any).  0 moved, 1 left alone, <0 errno.
+def _move_data(v: uint32, to: uint32) -> int32:
+    vh: NfSec
+    r: NfRec
+    _sec_rd(v, &vh)
+    if vh.c_ok == 0 or _h_open_id(vh.id, 1) != 0:
+        return 1
+    if _find_id(vh.id, &r) == 0 or r.typ != T_BLOCKS or vh.idx * 2 >= r.plen:
+        return 1
+    rc: int32 = _room(_rlen(r.nlen, r.plen))
+    if rc < 0:
+        return 1
+    if _find_id(vh.id, &r) == 0 or _ptr_at(_addr(&r), r.nlen, vh.idx) != v:
+        return 1
+    if to != NF_NONE and _st(to) != ST_FREE:
+        to = NF_NONE
+    ni: int32 = _alloc(K_DATA, 0, NF_NONE, 0, to)
+    if ni < 0:
+        return 1
+    n: uint32 = cast[uint32](ni)
+    done: uint32 = 0
+    while done < vh.len:
+        c: uint32 = vh.len - done
+        if c > NF_CB:
+            c = NF_CB
+        _rd(v * nf_S + NF_SH + done, &nf_cb[0], c)
+        _pg(n * nf_S + NF_SH + done, &nf_cb[0], c)
+        done = done + c
+    _rd(v * nf_S + 32, &nf_cb[0], 16)
+    _pg(n * nf_S + 32, &nf_cb[0], 16)   # the same seal: id, index, length, checksums
+    _repoint(&r, vh.idx, n)
+    if nf_io != 0:
+        return NF_EIO
+    _st_set(n, ST_DATA)
+    _free_sec(v)
+    i: uint32 = 0
+    while i < NF_HANDLES:
+        nf_h[i].vblk = NF_NONE
+        i = i + 1
+    return 0
+
+
+# Static wear levelling: if the least-erased sector in use is nf_wl_delta
+# erases behind the most-erased sector of the device, its content moves (a
+# data block to the most-worn free sector) and it joins the free ones.
+def _wl():
+    b: Array[12, uint8]
+    if nf_wl_due < nf_wl_every or nf_free < 4 or nf_io != 0:
+        return
+    nf_wl_due = 0
+    cold: uint32 = NF_NONE
+    cold_e: uint32 = 0xFFFFFFFF
+    hot: uint32 = NF_NONE
+    hot_e: uint32 = 0
+    s: uint32 = 0
+    while s < nf_nsect:
+        st: uint32 = _st(s)
+        if st != ST_SESS and s != nf_head:
+            _rd(s * nf_S, &b[0], 12)
+            e: uint32 = _g32(&b[0], 4)
+            if _g32(&b[0], 0) != NF_MAGIC or nf_crc32(&b[0], 8) != _g32(&b[0], 8):
+                e = nf_erase_avg
+            if st == ST_FREE:
+                if e >= hot_e:
+                    hot_e = e
+                    hot = s
+            elif e < cold_e:
+                cold_e = e
+                cold = s
+        s = s + 1
+    if cold == NF_NONE or nf_io != 0 or nf_erase_max < cold_e + nf_wl_delta:
+        return
+    if _st(cold) == ST_META:
+        if _compact(cold) == 0:
+            nf_n_moved = nf_n_moved + 1
+    elif _move_data(cold, hot) == 0:
+        nf_n_moved = nf_n_moved + 1
+
+
+# ---------------------------------------------------------------- mount, format
+def nf_unmount() -> int32:
+    i: uint32 = 0
+    if nf_mounted == 0:
+        return 0
+    while i < NF_HANDLES:
+        if nf_h[i].used != 0:
+            return NF_EBUSY
+        i = i + 1
+    kfree(cast[uint64](nf_map))
+    nf_mounted = 0
+    return 0
+
+
+# Forget everything without a word to the device (the tests: the power went).
+def nf_reset():
+    i: uint32 = 0
+    while i < NF_HANDLES:
+        if nf_h[i].used != 0 and nf_h[i].wr != 0 and nf_h[i].w_mem != 0:
+            kfree(nf_h[i].w_mem)
+        nf_h[i].used = 0
+        i = i + 1
+    if nf_mounted != 0:
+        kfree(cast[uint64](nf_map))
+    nf_mounted = 0
+    nf_io = 0
+
+
+def _geometry() -> int32:
+    if nf_crc_ready == 0:
+        _crc_init()
+    nf_io = 0
+    if fl_present == 0:
+        nf_why = "no flash device"
+        return NF_ENODEV
+    nf_S = fl_sector
+    nf_nsect = fl_size / fl_sector
+    if nf_S < 1024 or nf_S > 32768 or (nf_S & (nf_S - 1)) != 0 or nf_nsect < 8 or nf_nsect > 65534:
+        nf_why = "the device's geometry is not one norfs handles (sectors of 1 to 32 KB, 8 to 65534 of them)"
+        return NF_EINVAL
+    nf_D = nf_S - NF_SH
+    return 0
+
+
+def _map_new() -> int32:
+    n: uint64 = cast[uint64](nf_nsect / 4 + 1)
+    p: uint64 = kmalloc(n)
+    if p == 0:
+        nf_why = "out of memory"
+        return NF_ENOMEM
+    rt_memset(p, 0, n)
+    nf_map = cast[Ptr[uint8]](p)
+    nf_head = NF_NONE
+    nf_head_off = 0
+    nf_seq = 0
+    nf_next_id = 2
+    nf_cursor = 0
+    nf_wl_due = 0
+    i: uint32 = 0
+    while i < NF_HANDLES:
+        nf_h[i].used = 0
+        i = i + 1
+    return 0
+
+
+# Mount.  Nothing is written unless a valid file system was found, and then
+# only what finishes an operation the power interrupted: at most a few
+# bytes programmed to zero.  0, or an errno with nf_why set.
+def nf_mount() -> int32:
+    h: NfSec
+    r: NfRec
+    if nf_mounted != 0:
+        return 0
+    rc: int32 = _geometry()
+    if rc == 0:
+        rc = _map_new()
+    if rc < 0:
+        return rc
+    # A: the sector headers
+    nmeta: uint32 = 0
+    nok: uint32 = 0
+    sum: uint64 = 0
+    nf_erase_max = 0
+    s: uint32 = 0
+    while s < nf_nsect:
+        _sec_rd(s, &h)
+        if h.a_ok != 0:
+            nok = nok + 1
+            sum = sum + cast[uint64](h.erases)
+            if h.erases > nf_erase_max:
+                nf_erase_max = h.erases
+            if h.b_ok != 0 and h.kind == K_META:
+                _st_set(s, ST_META)
+                nmeta = nmeta + 1
+                if h.seq > nf_seq:
+                    nf_seq = h.seq
+        s = s + 1
+    nf_erase_avg = 0
+    if nok != 0:
+        nf_erase_avg = cast[uint32](sum / cast[uint64](nok))
+    if nf_io != 0:
+        nf_why = "the device does not answer"
+        rc = NF_EIO
+    elif nmeta == 0:
+        nf_why = "no Hamnix Micro flash file system on the device"
+        rc = NF_EINVAL
+    if rc < 0:
+        kfree(cast[uint64](nf_map))
+        return rc
+    # A2: a log sector that is the unfinished copy of a sector still alive
+    s = _next_meta(NF_NONE)
+    while s < nf_nsect:
+        _sec_rd(s, &h)
+        src: uint32 = h.gcsrc
+        want: uint32 = h.gcseq
+        if src < nf_nsect and src != s:
+            _sec_rd(src, &h)
+            if h.a_ok != 0 and h.b_ok != 0 and h.kind == K_META and h.seq == want:
+                _st_set(s, ST_SESS)     # to be marked dead below
+        s = _next_meta(s)
+    # the head: the log sector with the highest sequence number
+    hs: uint32 = NF_NONE
+    hseq: uint32 = 0
+    s = _next_meta(NF_NONE)
+    while s < nf_nsect:
+        _sec_rd(s, &h)
+        if hs == NF_NONE or h.seq > hseq:
+            hs = s
+            hseq = h.seq
+        s = _next_meta(s)
+    last: uint32 = NF_NONE              # address of the last record written, its id, what it replaced
+    last_id: uint32 = 0
+    last_repl: uint32 = 0
+    hend: uint32 = NF_SH
+    gend: uint32 = 0
+    if hs != NF_NONE:
+        _it_init(&r, hs)
+        while _it_next(&r) != 0:
+            last = _addr(&r)
+            last_id = r.id
+            last_repl = r.repl
+        hend = r.noff
+        if hend + NF_RH > nf_S:
+            hend = nf_S
+        # what follows must be erased; a torn record is zeroed below
+        o: uint32 = hend
+        while o < nf_S:
+            c: uint32 = nf_S - o
+            if c > NF_CB:
+                c = NF_CB
+            _rd(hs * nf_S + o, &nf_cb[0], c)
+            i: uint32 = 0
+            while i < c:
+                if nf_cb[i] != 0xFF:
+                    gend = (o + i + 4) & 0xFFFFFFFC
+                i = i + 1
+            o = o + c
+    nf_head = hs
+    nf_head_off = hend
+    # B: every record
+    kills: Array[4, uint32]
+    sb: Array[12, uint8]
+    nk: uint32 = 0
+    super_ok: uint32 = 0
+    bad: uint32 = 0
+    _it_init(&r, NF_NONE)
+    while _it_next(&r) != 0:
+        if r.id >= nf_next_id and r.typ != T_SUPER:
+            nf_next_id = r.id + 1
+        if r.live != 0xFF:
+            continue
+        a: uint32 = _addr(&r)
+        if r.typ == T_SUPER:
+            _rd(a + NF_RH, &sb[0], 12)
+            if r.plen == 12 and _g32(&sb[0], 0) == NF_VERSION and _g32(&sb[0], 4) == nf_S and _g32(&sb[0], 8) == nf_nsect:
+                super_ok = 1
+            continue
+        if last != NF_NONE and a != last and (r.id == last_id or (last_repl != 0 and r.id == last_repl)):
+            if nk < 4:
+                kills[nk] = a
+                nk = nk + 1
+            else:
+                bad = 1
+            continue
+        if r.typ == T_BLOCKS:
+            done: uint32 = 0
+            while done < r.plen:
+                c2: uint32 = r.plen - done
+                if c2 > NF_CB:
+                    c2 = NF_CB
+                _rd(a + NF_RH + r.nlen + done, &nf_cb[0], c2)
+                j: uint32 = 0
+                while j + 1 < c2:
+                    p: uint32 = _g16(&nf_cb[0], j)
+                    if p < nf_nsect and _st(p) == ST_FREE:
+                        _st_set(p, ST_DATA)
+                    j = j + 2
+                done = done + c2
+    if nf_io != 0:
+        nf_why = "the device does not answer"
+        rc = NF_EIO
+    elif super_ok == 0:
+        nf_why = "no Hamnix Micro flash file system on the device (or one made for another geometry or version)"
+        rc = NF_EINVAL
+    elif bad != 0:
+        nf_why = "the file system is damaged: several records claim one file"
+        rc = NF_EIO
+    if rc < 0:
+        kfree(cast[uint64](nf_map))
+        return rc
+    # finish what the power interrupted
+    s = 0
+    while s < nf_nsect:
+        if _st(s) == ST_SESS:
+            _kill(s * nf_S + 12)
+            _st_set(s, ST_FREE)
+            nf_n_discard = nf_n_discard + 1
+        s = s + 1
+    if gend > hend:
+        rt_memset(cast[uint64](&nf_cb[0]), 0, cast[uint64](NF_CB))
+        o2: uint32 = hend
+        while o2 < gend:
+            c3: uint32 = gend - o2
+            if c3 > NF_CB:
+                c3 = NF_CB
+            _pg(hs * nf_S + o2, &nf_cb[0], c3)
+            o2 = o2 + c3
+        nf_n_zeroed = nf_n_zeroed + (gend - hend)
+        nf_head_off = gend
+    while nk > 0:
+        nk = nk - 1
+        _kill(kills[nk])
+        nf_n_redo = nf_n_redo + 1
+    nf_free = 0
+    s = 0
+    while s < nf_nsect:
+        if _st(s) == ST_FREE:
+            nf_free = nf_free + 1
+        s = s + 1
+    if hs != NF_NONE:
+        nf_cursor = (hs + 1) % nf_nsect
+    if nf_io != 0:
+        nf_why = "the device does not answer"
+        kfree(cast[uint64](nf_map))
+        return NF_EIO
+    nf_mounted = 1
+    return 0
+
+
+# What the device holds: 0 nothing (all 0xFF), 1 sectors with norfs
+# headers, 2 something else.  Reads the whole device.
+def nf_probe() -> int32:
+    h: NfSec
+    rc: int32 = _geometry()
+    if rc < 0:
+        return rc
+    ours: uint32 = 0
+    other: uint32 = 0
+    s: uint32 = 0
+    while s < nf_nsect and other == 0:
+        _sec_rd(s, &h)
+        if h.a_ok != 0:
+            ours = ours + 1
+        elif _is_blank(s * nf_S, nf_S) == 0:
+            other = 1
+        s = s + 1
+    if nf_io != 0:
+        return NF_EIO
+    if other != 0:
+        return 2
+    if ours != 0:
+        return 1
+    return 0
+
+
+# Make an empty file system.  Without `force` only on a device that is
+# blank; with it, on anything (erase counts of an older norfs are kept).
+def nf_format(force: uint32) -> int32:
+    r: NfRec
+    h: NfSec
+    if nf_mounted != 0 and force == 0:
+        nf_why = "the device already holds a Hamnix Micro flash file system (or the remains of one)"
+        return NF_EEXIST
+    if nf_mounted != 0 and nf_unmount() < 0:
+        nf_why = "files are open on the mounted file system"
+        return NF_EBUSY
+    what: int32 = nf_probe()
+    if what < 0:
+        return what
+    if what != 0 and force == 0:
+        if what == 1:
+            nf_why = "the device already holds a Hamnix Micro flash file system (or the remains of one)"
+        else:
+            nf_why = "the device is not blank: it holds data that is not a Hamnix Micro flash file system"
+        return NF_EEXIST
+    # an old file system stops being one before anything is erased
+    if what == 1 and nf_mount() == 0:
+        _it_init(&r, NF_NONE)
+        while _it_next(&r) != 0:
+            if r.typ == T_SUPER and r.live == 0xFF:
+                _kill(_addr(&r))
+        nf_unmount()
+    rc: int32 = _geometry()
+    if rc == 0:
+        rc = _map_new()
+    if rc < 0:
+        return rc
+    nf_erase_avg = 0
+    nf_erase_max = 0
+    s: uint32 = 0
+    while s < nf_nsect and nf_io == 0:
+        _sec_rd(s, &h)
+        if what == 0 or (h.a_ok == 0 and _is_blank(s * nf_S, nf_S) != 0):
+            _put_a(s, 0)                # blank and never counted: no erase needed
+        else:
+            _clean(s)
+        s = s + 1
+    nf_free = nf_nsect
+    rc = _room(_rlen(0, 12))
+    if rc == 0:
+        sb: Array[12, uint8]
+        _p32(&sb[0], 0, NF_VERSION)
+        _p32(&sb[0], 4, nf_S)
+        _p32(&sb[0], 8, nf_nsect)
+        _ap_begin(T_SUPER, 0, 12, 0, 0, 0, nf_time, 0)
+        _ap_ram(&sb[0], 12)
+        _ap_end()
+    kfree(cast[uint64](nf_map))
+    if nf_io != 0:
+        nf_why = "the device does not answer"
+        return NF_EIO
+    if rc < 0:
+        return rc
+    flash_sync()
+    return nf_mount()
+
+
+# ---------------------------------------------------------------- names
+# Kind of what `path` names: r filled in for 1.  1 found, 2 the root, or
+# an errno.
+def nf_stat(path: Ptr[uint8], r: Ptr[NfRec]) -> int32:
+    pid: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if nf_mounted == 0:
+        return NF_ENODEV
+    k: int32 = _walk(path, r, &pid, &lo, &ll)
+    if k == 0:
+        return NF_ENOENT
+    return k
+
+
+# Append the names in directory `path` to buf[0..off) as "NAME\n" lines.
+# The new length (unchanged if `path` is not a directory).
+def nf_list(path: Ptr[uint8], buf: Ptr[uint8], cap: uint32, off: uint32) -> uint32:
+    r: NfRec
+    pid: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if nf_mounted == 0:
+        return off
+    k: int32 = _walk(path, &r, &pid, &lo, &ll)
+    dir: uint32 = 1
+    if k == 1 and r.typ == T_DIR:
+        dir = r.id
+    elif k != 2:
+        return off
+    _it_init(&r, NF_NONE)
+    while _it_next(&r) != 0:
+        if r.live == 0xFF and r.typ != T_SUPER and r.parent == dir and off + r.nlen + 1 <= cap:
+            _rd(_addr(&r) + NF_RH, _at(cast[uint64](buf), off), r.nlen)
+            buf[off + r.nlen] = 10
+            off = off + r.nlen + 1
+    return off
+
+
+def _free_blocks(addr: uint32, nlen: uint32, plen: uint32):
+    i: uint32 = 0
+    while i * 2 < plen:
+        p: uint32 = _ptr_at(addr, nlen, i)
+        if p < nf_nsect and _st(p) == ST_DATA:
+            _free_sec(p)
+        i = i + 1
+
+
+def nf_mkdir(path: Ptr[uint8]) -> int32:
+    r: NfRec
+    pid: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if nf_mounted == 0:
+        return NF_ENODEV
+    rc: int32 = _room(_rlen(NF_NAME_MAX, 0))
+    if rc < 0:
+        return rc
+    k: int32 = _walk(path, &r, &pid, &lo, &ll)
+    if k < 0:
+        return k
+    if k != 0:
+        return NF_EEXIST
+    _ap_begin(T_DIR, ll, 0, nf_next_id, pid, 0, nf_time, 0)
+    _ap_ram(_at(cast[uint64](path), lo), ll)
+    _ap_end()
+    nf_next_id = nf_next_id + 1
+    if nf_io != 0:
+        return NF_EIO
+    _wl()
+    return 0
+
+
+# Remove a file or an empty directory: one byte programmed, no space needed.
+def nf_unlink(path: Ptr[uint8]) -> int32:
+    r: NfRec
+    c: NfRec
+    pid: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if nf_mounted == 0:
+        return NF_ENODEV
+    k: int32 = _walk(path, &r, &pid, &lo, &ll)
+    if k == 2:
+        return NF_EBUSY
+    if k == 0:
+        return NF_ENOENT
+    if k < 0:
+        return k
+    if r.typ == T_DIR:
+        _it_init(&c, NF_NONE)
+        while _it_next(&c) != 0:
+            if c.live == 0xFF and c.typ != T_SUPER and c.parent == r.id:
+                return NF_ENOTEMPTY
+    elif _h_open_id(r.id, 0) != 0:
+        return NF_EBUSY
+    if nf_io != 0:
+        return NF_EIO
+    _kill(_addr(&r))
+    if nf_io != 0:
+        return NF_EIO
+    if r.typ == T_BLOCKS:
+        _free_blocks(_addr(&r), r.nlen, r.plen)
+    return 0
+
+
+# Rename, replacing a file that has the new name (never a directory).  One
+# record: the old name and the replaced file go together.
+def nf_rename(a: Ptr[uint8], bpath: Ptr[uint8]) -> int32:
+    r: NfRec
+    t: NfRec
+    pid: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if nf_mounted == 0:
+        return NF_ENODEV
+    k: int32 = _walk(a, &r, &pid, &lo, &ll)
+    if k == 2:
+        return NF_EBUSY
+    if k == 0:
+        return NF_ENOENT
+    if k < 0:
+        return k
+    id: uint32 = r.id
+    rc: int32 = _room(_rlen(NF_NAME_MAX, r.plen))
+    if rc < 0:
+        return rc
+    k = _walk(bpath, &t, &pid, &lo, &ll)
+    if k == 2:
+        return NF_EBUSY
+    if k < 0:
+        return k
+    if _find_id(id, &r) == 0:
+        return NF_EIO
+    repl: uint32 = 0
+    taddr: uint32 = 0
+    tplen: uint32 = 0
+    if k == 1:
+        if t.id == id:
+            return 0
+        if t.typ == T_DIR:
+            return NF_EISDIR
+        if r.typ == T_DIR:
+            return NF_ENOTDIR
+        if _h_open_id(t.id, 0) != 0:
+            return NF_EBUSY
+        repl = t.id
+        taddr = _addr(&t)
+        pid = t.parent
+        if t.typ == T_BLOCKS:
+            tplen = t.plen
+    tnlen: uint32 = t.nlen
+    if r.typ == T_DIR:
+        # a directory cannot move into itself (t is free for the climb: a
+        # directory replaces nothing)
+        up: uint32 = pid
+        depth: uint32 = 0
+        while up != 1:
+            if up == id or depth > 32:
+                return NF_EINVAL
+            if _find_id(up, &t) == 0:
+                return NF_EIO
+            up = t.parent
+            depth = depth + 1
+    old: uint32 = _addr(&r)
+    _ap_begin(r.typ, ll, r.plen, id, pid, r.size, r.mtime, repl)
+    _ap_ram(_at(cast[uint64](bpath), lo), ll)
+    _ap_flash(old + NF_RH + r.nlen, r.plen)
+    new: uint32 = _ap_end()
+    if nf_io != 0:
+        return NF_EIO
+    _kill(old)
+    if repl != 0:
+        _kill(taddr)
+        _free_blocks(taddr, tnlen, tplen)
+    i: uint32 = 0
+    while i < NF_HANDLES:
+        if nf_h[i].used != 0 and nf_h[i].id == id:
+            nf_h[i].rec = new
+            nf_h[i].nlen = ll
+        i = i + 1
+    if nf_io != 0:
+        return NF_EIO
+    _wl()
+    return 0
+
+
+# ---------------------------------------------------------------- open files
+def _hp(hi: int32) -> Ptr[NfHandle]:
+    if nf_mounted == 0 or hi < 0 or hi >= cast[int32](NF_HANDLES) or nf_h[hi].used == 0:
+        return cast[Ptr[NfHandle]](0)
+    return &nf_h[hi]
+
+
+# Checksum of a record's name and payload against its header.
+def _verify(addr: uint32, nlen: uint32, plen: uint32, pcrc: uint32) -> uint32:
+    c: uint32 = 0xFFFFFFFF
+    n: uint32 = nlen + plen
+    done: uint32 = 0
+    while done < n:
+        k: uint32 = n - done
+        if k > NF_CB:
+            k = NF_CB
+        _rd(addr + NF_RH + done, &nf_cb[0], k)
+        c = _crc(c, &nf_cb[0], k)
+        done = done + k
+    if nf_io == 0 and (c ^ 0xFFFFFFFF) == pcrc:
+        return 1
+    return 0
+
+
+def _max_blocks(nlen: uint32) -> uint32:
+    return (nf_D - NF_RH - ((nlen + 3) & 0xFFFFFFFC)) / 2
+
+
+def _sess_begin(h: Ptr[NfHandle], trunc: uint32) -> int32:
+    h[0].t_blk = NF_NONE
+    h[0].w_dirty = 0
+    h[0].w_fail = 0
+    h[0].w_blocks = 0
+    h[0].w_mem = 0
+    h[0].w_cap = 0
+    h[0].w_size = 0
+    h[0].w_n = 0
+    if trunc != 0:
+        if h[0].size != 0 or h[0].typ == T_BLOCKS:
+            h[0].w_dirty = 1
+    elif h[0].typ == T_INLINE and h[0].size != 0:
+        h[0].w_cap = (h[0].size + 63) & 0xFFFFFFC0
+        h[0].w_mem = kmalloc_data(cast[uint64](h[0].w_cap))
+        if h[0].w_mem == 0:
+            return NF_ENOMEM
+        _rd(h[0].rec + NF_RH + h[0].nlen, cast[Ptr[uint8]](h[0].w_mem), h[0].size)
+        h[0].w_size = h[0].size
+    elif h[0].typ == T_BLOCKS:
+        h[0].w_n = h[0].plen / 2
+        h[0].w_cap = h[0].w_n + 8
+        h[0].w_mem = kmalloc_data(cast[uint64](h[0].w_cap) * 2)
+        if h[0].w_mem == 0:
+            return NF_ENOMEM
+        rt_memset(h[0].w_mem, 0xFF, cast[uint64](h[0].w_cap) * 2)
+        _rd(h[0].rec + NF_RH + h[0].nlen, cast[Ptr[uint8]](h[0].w_mem), h[0].plen)
+        h[0].w_size = h[0].size
+        h[0].w_blocks = 1
+    h[0].wr = 1
+    return 0
+
+
+# Open a file: flags NF_WR, NF_CREATE, NF_TRUNC.  A handle, or an errno.
+def nf_open(path: Ptr[uint8], flags: uint32) -> int32:
+    r: NfRec
+    pid: uint32 = 0
+    lo: uint32 = 0
+    ll: uint32 = 0
+    if nf_mounted == 0:
+        return NF_ENODEV
+    hi: uint32 = 0
+    while hi < NF_HANDLES and nf_h[hi].used != 0:
+        hi = hi + 1
+    if hi == NF_HANDLES:
+        return NF_ENFILE
+    if (flags & NF_CREATE) != 0:
+        rc: int32 = _room(_rlen(NF_NAME_MAX, 0))
+        if rc < 0 and rc != NF_ENOSPC:
+            return rc
+    k: int32 = _walk(path, &r, &pid, &lo, &ll)
+    if k == 2:
+        return NF_EISDIR
+    if k < 0:
+        return k
+    h: Ptr[NfHandle] = &nf_h[hi]
+    if k == 0:
+        if (flags & NF_CREATE) == 0:
+            return NF_ENOENT
+        if nf_head == NF_NONE or nf_S - nf_head_off < _rlen(ll, 0):
+            return NF_ENOSPC
+        _ap_begin(T_INLINE, ll, 0, nf_next_id, pid, 0, nf_time, 0)
+        _ap_ram(_at(cast[uint64](path), lo), ll)
+        h[0].rec = _ap_end()
+        if nf_io != 0:
+            return NF_EIO
+        h[0].id = nf_next_id
+        nf_next_id = nf_next_id + 1
+        h[0].nlen = ll
+        h[0].plen = 0
+        h[0].typ = T_INLINE
+        h[0].size = 0
+    else:
+        if r.typ == T_DIR:
+            return NF_EISDIR
+        if (flags & NF_WR) != 0 and _h_open_id(r.id, 1) != 0:
+            return NF_EBUSY
+        if _verify(_addr(&r), r.nlen, r.plen, r.pcrc) == 0:
+            return NF_EIO
+        h[0].rec = _addr(&r)
+        h[0].id = r.id
+        h[0].nlen = r.nlen
+        h[0].plen = r.plen
+        h[0].typ = r.typ
+        h[0].size = r.size
+    h[0].vblk = NF_NONE
+    h[0].wr = 0
+    h[0].w_mem = 0
+    if (flags & NF_WR) != 0:
+        rs: int32 = _sess_begin(h, flags & NF_TRUNC)
+        if rs < 0:
+            return rs
+    h[0].used = 1
+    if k == 0:
+        _wl()                           # a create wrote to the log: the wear is looked at as after any change
+    return cast[int32](hi)
+
+
+def nf_size(hi: int32) -> uint32:
+    h: Ptr[NfHandle] = _hp(hi)
+    if h == cast[Ptr[NfHandle]](0):
+        return 0
+    if h[0].wr != 0:
+        return h[0].w_size
+    return h[0].size
+
+
+def nf_id(hi: int32) -> uint32:
+    h: Ptr[NfHandle] = _hp(hi)
+    if h == cast[Ptr[NfHandle]](0):
+        return 0
+    return h[0].id
+
+
+def _list_get(h: Ptr[NfHandle], i: uint32) -> uint32:
+    return _g16(cast[Ptr[uint8]](h[0].w_mem), i * 2)
+
+
+# Which sector holds block i as this handle sees the file, and how many
+# bytes of it are written (vlen).  A sealed block is checked against its
+# seal and its checksum the first time the handle comes to it.
+def _blk(h: Ptr[NfHandle], i: uint32) -> int32:
+    sh: NfSec
+    sec: uint32 = NF_HOLE
+    if h[0].wr != 0:
+        if i < h[0].w_n:
+            sec = _list_get(h, i)
+        if i == h[0].t_blk:
+            h[0].vblk = NF_NONE
+            h[0].vsec = sec
+            h[0].vlen = h[0].t_fill
+            return 0
+    elif i * 2 < h[0].plen:
+        sec = _ptr_at(h[0].rec, h[0].nlen, i)
+    if i == h[0].vblk and sec == h[0].vsec:
+        return 0
+    h[0].vblk = i
+    h[0].vsec = sec
+    h[0].vlen = 0
+    if sec == NF_HOLE:
+        return 0
+    if sec >= nf_nsect:
+        return NF_EIO
+    _sec_rd(sec, &sh)
+    if sh.c_ok == 0 or sh.id != h[0].id or sh.idx != i:
+        h[0].vblk = NF_NONE
+        return NF_EIO
+    c: uint32 = 0xFFFFFFFF
+    done: uint32 = 0
+    while done < sh.len:
+        k: uint32 = sh.len - done
+        if k > NF_CB:
+            k = NF_CB
+        _rd(sec * nf_S + NF_SH + done, &nf_cb[0], k)
+        c = _crc(c, &nf_cb[0], k)
+        done = done + k
+    if nf_io != 0 or (c ^ 0xFFFFFFFF) != sh.dcrc:
+        h[0].vblk = NF_NONE
+        return NF_EIO
+    h[0].vlen = sh.len
+    return 0
+
+
+# Read: bytes, 0 at the end of the file, or an errno (-5: a checksum did
+# not match, or the device failed).
+def nf_read(hi: int32, pos: uint32, buf: Ptr[uint8], n: uint32) -> int32:
+    h: Ptr[NfHandle] = _hp(hi)
+    if h == cast[Ptr[NfHandle]](0):
+        return NF_EBADF
+    size: uint32 = h[0].size
+    blocks: uint32 = cast[uint32](h[0].typ == T_BLOCKS)
+    if h[0].wr != 0:
+        size = h[0].w_size
+        blocks = h[0].w_blocks
+    if pos >= size:
+        return 0
+    if n > size - pos:
+        n = size - pos
+    if blocks == 0:
+        if h[0].wr != 0:
+            rt_memcpy(cast[uint64](buf), h[0].w_mem + cast[uint64](pos), cast[uint64](n))
+        else:
+            _rd(h[0].rec + NF_RH + h[0].nlen + pos, buf, n)
+    else:
+        done: uint32 = 0
+        while done < n:
+            i: uint32 = (pos + done) / nf_D
+            o: uint32 = (pos + done) % nf_D
+            c: uint32 = nf_D - o
+            if c > n - done:
+                c = n - done
+            rc: int32 = _blk(h, i)
+            if rc < 0:
+                return rc
+            have: uint32 = 0
+            if o < h[0].vlen:
+                have = h[0].vlen - o
+                if have > c:
+                    have = c
+                _rd(h[0].vsec * nf_S + NF_SH + o, _at(cast[uint64](buf), done), have)
+            if have < c:
+                rt_memset(cast[uint64](buf) + cast[uint64](done + have), 0, cast[uint64](c - have))
+            done = done + c
+    if nf_io != 0:
+        return NF_EIO
+    return cast[int32](n)
+
+
+# Program bytes [from, to) of the block in sector dst: from sector src
+# where src has them (below srcv), zeros otherwise.
+def _fill(h: Ptr[NfHandle], dst: uint32, lo_: uint32, to: uint32, src: uint32, srcv: uint32):
+    while lo_ < to:
+        c: uint32 = to - lo_
+        if c > NF_CB:
+            c = NF_CB
+        if src != NF_HOLE and lo_ < srcv:
+            if lo_ + c > srcv:
+                c = srcv - lo_
+            _rd(src * nf_S + NF_SH + lo_, &nf_cb[0], c)
+        else:
+            rt_memset(cast[uint64](&nf_cb[0]), 0, cast[uint64](c))
+        _pg(dst * nf_S + NF_SH + lo_, &nf_cb[0], c)
+        h[0].t_crc = _crc(h[0].t_crc, &nf_cb[0], c)
+        lo_ = lo_ + c
+
+
+# Seal the block being filled: whose it is, its length and checksum.
+def _seal(h: Ptr[NfHandle]):
+    b: Array[16, uint8]
+    if h[0].t_blk == NF_NONE:
+        return
+    _p32(&b[0], 0, h[0].id)
+    _p16(&b[0], 4, h[0].t_blk)
+    _p16(&b[0], 6, h[0].t_fill)
+    _p32(&b[0], 8, h[0].t_crc ^ 0xFFFFFFFF)
+    _p32(&b[0], 12, nf_crc32(&b[0], 12))
+    _pg(h[0].t_sec * nf_S + 32, &b[0], 16)
+    h[0].t_blk = NF_NONE
+    h[0].vblk = NF_NONE
+
+
+# Room for `need` entries in the block list.
+def _list_room(h: Ptr[NfHandle], need: uint32) -> int32:
+    if need > _max_blocks(NF_NAME_MAX):
+        return NF_EFBIG
+    if need <= h[0].w_cap:
+        return 0
+    cap: uint32 = h[0].w_cap * 2
+    if cap < 8:
+        cap = 8
+    while cap < need:
+        cap = cap * 2
+    p: uint64 = kmalloc_data(cast[uint64](cap) * 2)
+    if p == 0:
+        return NF_ENOMEM
+    rt_memset(p, 0xFF, cast[uint64](cap) * 2)
+    if h[0].w_mem != 0:
+        rt_memcpy(p, h[0].w_mem, cast[uint64](h[0].w_n) * 2)
+        kfree(h[0].w_mem)
+    h[0].w_mem = p
+    h[0].w_cap = cap
+    return 0
+
+
+# The file outgrows its record: its bytes so far become block 0.
+def _spill(h: Ptr[NfHandle]) -> int32:
+    buf: uint64 = h[0].w_mem
+    p: uint64 = kmalloc_data(16)
+    if p == 0:
+        return NF_ENOMEM
+    rt_memset(p, 0xFF, 16)
+    if h[0].w_size != 0:
+        s: int32 = _alloc_data()
+        if s < 0:
+            kfree(p)
+            return s
+        _pg(cast[uint32](s) * nf_S + NF_SH, cast[Ptr[uint8]](buf), h[0].w_size)
+        h[0].t_crc = _crc(0xFFFFFFFF, cast[Ptr[uint8]](buf), h[0].w_size)
+        h[0].t_blk = 0
+        h[0].t_sec = cast[uint32](s)
+        h[0].t_fill = h[0].w_size
+        _p16(cast[Ptr[uint8]](p), 0, cast[uint32](s))
+        h[0].w_n = 1
+    else:
+        h[0].w_n = 0
+    if buf != 0:
+        kfree(buf)
+    h[0].w_mem = p
+    h[0].w_cap = 8
+    h[0].w_blocks = 1
+    return 0
+
+
+# Write n bytes at pos.  Nothing a reader or a power cut can see changes
+# until nf_commit / nf_close.  n, or an errno; after an errno (no space)
+# the handle commits nothing any more: the file keeps the state it had.
+def nf_write(hi: int32, pos: uint32, buf: Ptr[uint8], n: uint32) -> int32:
+    sh: NfSec
+    h: Ptr[NfHandle] = _hp(hi)
+    if h == cast[Ptr[NfHandle]](0) or h[0].wr == 0:
+        return NF_EBADF
+    if n == 0:
+        return 0
+    if pos > 0x7FFFFFFF - n:
+        return NF_EFBIG
+    end: uint32 = pos + n
+    if h[0].w_blocks == 0:
+        if end <= NF_INLINE_MAX:
+            if end > h[0].w_cap:
+                cap: uint32 = 64
+                while cap < end:
+                    cap = cap * 2
+                p: uint64 = kmalloc_data(cast[uint64](cap))
+                if p == 0:
+                    h[0].w_fail = 1
+                    return NF_ENOMEM
+                if h[0].w_mem != 0:
+                    rt_memcpy(p, h[0].w_mem, cast[uint64](h[0].w_size))
+                    kfree(h[0].w_mem)
+                h[0].w_mem = p
+                h[0].w_cap = cap
+            if pos > h[0].w_size:
+                rt_memset(h[0].w_mem + cast[uint64](h[0].w_size), 0, cast[uint64](pos - h[0].w_size))
+            rt_memcpy(h[0].w_mem + cast[uint64](pos), cast[uint64](buf), cast[uint64](n))
+            if end > h[0].w_size:
+                h[0].w_size = end
+            h[0].w_dirty = 1
+            return cast[int32](n)
+        rs: int32 = _spill(h)
+        if rs < 0:
+            h[0].w_fail = 1
+            return rs
+    done: uint32 = 0
+    err: int32 = 0
+    while done < n:
+        i: uint32 = (pos + done) / nf_D
+        o: uint32 = (pos + done) % nf_D
+        c: uint32 = nf_D - o
+        if c > n - done:
+            c = n - done
+        err = _list_room(h, i + 1)
+        if err < 0:
+            break
+        src: Ptr[uint8] = _at(cast[uint64](buf), done)
+        if i == h[0].t_blk and o >= h[0].t_fill:
+            _fill(h, h[0].t_sec, h[0].t_fill, o, NF_HOLE, 0)
+            _pg(h[0].t_sec * nf_S + NF_SH + o, src, c)
+            h[0].t_crc = _crc(h[0].t_crc, src, c)
+            h[0].t_fill = o + c
+        else:
+            # a block of its own: new, or a copy of the one that is there
+            old: uint32 = NF_HOLE
+            oldv: uint32 = 0
+            if i < h[0].w_n:
+                old = _list_get(h, i)
+            if i == h[0].t_blk:
+                oldv = h[0].t_fill
+            elif old != NF_HOLE:
+                _sec_rd(old, &sh)
+                if sh.c_ok == 0:
+                    err = NF_EIO
+                    break
+                oldv = sh.len
+                _seal(h)
+            else:
+                _seal(h)
+            ns: int32 = _alloc_data()
+            if ns < 0:
+                err = ns
+                break
+            new: uint32 = cast[uint32](ns)
+            h[0].t_crc = 0xFFFFFFFF
+            _fill(h, new, 0, o, old, oldv)
+            _pg(new * nf_S + NF_SH + o, src, c)
+            h[0].t_crc = _crc(h[0].t_crc, src, c)
+            fill: uint32 = o + c
+            if oldv > fill:
+                _fill(h, new, fill, oldv, old, oldv)
+                fill = oldv
+            if old != NF_HOLE and _st(old) == ST_SESS:
+                _free_sec(old)
+            _p16(cast[Ptr[uint8]](h[0].w_mem), i * 2, new)
+            if i >= h[0].w_n:
+                h[0].w_n = i + 1
+            h[0].t_blk = i
+            h[0].t_sec = new
+            h[0].t_fill = fill
+            h[0].vblk = NF_NONE
+        done = done + c
+        if pos + done > h[0].w_size:
+            h[0].w_size = pos + done
+        h[0].w_dirty = 1
+    if nf_io != 0:
+        return NF_EIO
+    if err < 0:
+        h[0].w_fail = 1
+        return err
+    return cast[int32](done)
+
+
+# Commit what was written through the handle: the file's new state becomes
+# THE state, at once for every reader and for good.
+def nf_commit(hi: int32) -> int32:
+    h: Ptr[NfHandle] = _hp(hi)
+    if h == cast[Ptr[NfHandle]](0) or h[0].wr == 0:
+        return NF_EBADF
+    if h[0].w_fail != 0:
+        return NF_ENOSPC
+    if h[0].w_dirty == 0:
+        return 0
+    _seal(h)
+    typ: uint32 = T_INLINE
+    plen: uint32 = h[0].w_size
+    if h[0].w_blocks != 0:
+        typ = T_BLOCKS
+        plen = h[0].w_n * 2
+    rc: int32 = _room(_rlen(h[0].nlen, plen))
+    if rc < 0:
+        return rc
+    hb: Array[36, uint8]
+    old: uint32 = h[0].rec
+    _rd(old, &hb[0], NF_RH)
+    _ap_begin(typ, h[0].nlen, plen, h[0].id, _g32(&hb[0], 12), h[0].w_size, nf_time, 0)
+    _ap_flash(old + NF_RH, h[0].nlen)
+    if plen != 0:
+        _ap_ram(cast[Ptr[uint8]](h[0].w_mem), plen)
+    new: uint32 = _ap_end()
+    if nf_io != 0:
+        return NF_EIO
+    _kill(old)
+    # blocks the old state had and the new one does not
+    if h[0].typ == T_BLOCKS:
+        i: uint32 = 0
+        while i * 2 < h[0].plen:
+            p: uint32 = _ptr_at(old, h[0].nlen, i)
+            if p < nf_nsect and _st(p) == ST_DATA and (h[0].w_blocks == 0 or i >= h[0].w_n or _list_get(h, i) != p):
+                _free_sec(p)
+            i = i + 1
+    if h[0].w_blocks != 0:
+        j: uint32 = 0
+        while j < h[0].w_n:
+            q: uint32 = _list_get(h, j)
+            if q < nf_nsect and _st(q) == ST_SESS:
+                _st_set(q, ST_DATA)
+            j = j + 1
+    k: uint32 = 0
+    while k < NF_HANDLES:
+        if nf_h[k].used != 0 and nf_h[k].id == h[0].id:
+            nf_h[k].rec = new
+            nf_h[k].plen = plen
+            nf_h[k].typ = typ
+            nf_h[k].size = h[0].w_size
+            nf_h[k].vblk = NF_NONE
+        k = k + 1
+    h[0].w_dirty = 0
+    nf_n_commit = nf_n_commit + 1
+    if nf_io != 0:
+        return NF_EIO
+    _wl()
+    return 0
+
+
+# Close.  A file open for writing is committed; if that fails (no space)
+# the file keeps the state it had and the errno is returned.
+def nf_close(hi: int32) -> int32:
+    h: Ptr[NfHandle] = _hp(hi)
+    if h == cast[Ptr[NfHandle]](0):
+        return NF_EBADF
+    rc: int32 = 0
+    if h[0].wr != 0:
+        rc = nf_commit(hi)
+        if rc < 0 and h[0].w_blocks != 0:
+            i: uint32 = 0
+            while i < h[0].w_n:
+                q: uint32 = _list_get(h, i)
+                if q < nf_nsect and _st(q) == ST_SESS:
+                    _free_sec(q)
+                i = i + 1
+        if h[0].w_mem != 0:
+            kfree(h[0].w_mem)
+    h[0].used = 0
+    h[0].wr = 0
+    return rc
+
+
+# Commit every file that is open for writing, and wait for the chip.
+def nf_sync() -> int32:
+    rc: int32 = 0
+    if nf_mounted == 0:
+        return 0
+    i: uint32 = 0
+    while i < NF_HANDLES:
+        if nf_h[i].used != 0 and nf_h[i].wr != 0:
+            r: int32 = nf_commit(cast[int32](i))
+            if r < 0:
+                rc = r
+        i = i + 1
+    flash_sync()
+    return rc
+
+
+# Numbers for df and /dev/flashctl: sectors by state, bytes in the log that
+# are live, the erase counts in the sector headers.
+class NfInfo:
+    sectors: uint32
+    free: uint32
+    meta: uint32
+    data: uint32
+    log_live: uint32
+    erase_min: uint32
+    erase_max: uint32
+    erase_sum: uint64
+    files: uint32
+    dirs: uint32
+
+
+def nf_info(o: Ptr[NfInfo]):
+    b: Array[12, uint8]
+    r: NfRec
+    o[0].sectors = nf_nsect
+    o[0].free = nf_free
+    o[0].meta = 0
+    o[0].data = 0
+    o[0].log_live = 0
+    o[0].erase_min = 0xFFFFFFFF
+    o[0].erase_max = 0
+    o[0].erase_sum = 0
+    o[0].files = 0
+    o[0].dirs = 0
+    if nf_mounted == 0:
+        return
+    s: uint32 = 0
+    while s < nf_nsect:
+        st: uint32 = _st(s)
+        if st == ST_META:
+            o[0].meta = o[0].meta + 1
+        elif st != ST_FREE:
+            o[0].data = o[0].data + 1
+        _rd(s * nf_S, &b[0], 12)
+        if _g32(&b[0], 0) == NF_MAGIC and nf_crc32(&b[0], 8) == _g32(&b[0], 8):
+            e: uint32 = _g32(&b[0], 4)
+            o[0].erase_sum = o[0].erase_sum + cast[uint64](e)
+            if e < o[0].erase_min:
+                o[0].erase_min = e
+            if e > o[0].erase_max:
+                o[0].erase_max = e
+        s = s + 1
+    _it_init(&r, NF_NONE)
+    while _it_next(&r) != 0:
+        if r.live == 0xFF:
+            o[0].log_live = o[0].log_live + _rlen(r.nlen, r.plen)
+            if r.typ == T_DIR:
+                o[0].dirs = o[0].dirs + 1
+            elif r.typ != T_SUPER:
+                o[0].files = o[0].files + 1
+
+
+# Bytes a new file could still take: the free sectors beyond the two that
+# stay back.
+def nf_avail() -> uint32:
+    if nf_mounted == 0 or nf_free < 3:
+        return 0
+    return (nf_free - 2) * nf_D

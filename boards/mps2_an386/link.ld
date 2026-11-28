@@ -116,6 +116,10 @@ SECTIONS
     __ramdisk_start = ORIGIN(RAM) + 0x200000;
     __ramdisk_size = 0x200000;
     ASSERT(__fault_stack_top <= __ramdisk_start, "kernel data runs into the RAM disk")
+    /* The flash chip model (drivers/flash/flash_ram.ad): 1 MB below the RAM
+     * disk; boards/<board>/devices.ad and tests/flash/ use this address. */
+    __flash_model_start = ORIGIN(RAM) + 0x100000;
+    ASSERT(__fault_stack_top <= __flash_model_start, "kernel data runs into the flash model")
 
     __user_end = ORIGIN(XRAM) + LENGTH(XRAM);
     __user_start = __user_end - __user_size;

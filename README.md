@@ -66,6 +66,7 @@ session to type.
 | Namespaces, `/proc`, device files | emulator-tested | emulator-tested | emulator-tested; `bind`, `/proc`, GPIO files (blue LED and button seen by eye) **run on the real board**; a private namespace through `rfork` not yet | never run |
 | 9P: device's files from a PC over the console | emulator-tested | emulator-tested | emulator-tested; **run on the real board** | never run |
 | 9P between programs, notes, out-of-memory handling | emulator-tested | emulator-tested | emulator-tested; **run on the real board** | never run |
+| Files on flash that survive a reset (`/n/flash`, [`docs/flash.md`](docs/flash.md)) | emulator-tested (chip model, power cuts) | emulator-tested | emulator-tested; **run on the real board** with the build before the merge into 0.8 (a real power cut during a write: not yet) | no driver |
 | Services, `vi`, Ctrl-C | emulator-tested | emulator-tested | emulator-tested (Renode) only | never run |
 | Tickless idle, `suspend` | emulator-tested | emulator-tested | emulator-tested only; no current measured | not implemented |
 | FAT, display, keyboard, sensor | emulated devices | emulated devices | none on this board | SD driver against QEMU's models only |
@@ -79,8 +80,8 @@ work there (`halt uf2` with the old bootloader), is in
 The full table is in the handbook, "State of things".
 
 Does not exist: threads inside a process, shared libraries, a way to
-compile on the device, USB, a persistent file system on flash, a driver
-for a real display or keyboard, radio, audio.
+compile on the device, USB, a driver for a real display or keyboard,
+radio, audio.
 
 ## Quick start: QEMU
 
@@ -167,6 +168,7 @@ the untested parts.
 | [`docs/namespaces.md`](docs/namespaces.md) | namespaces in detail: examples, lookup, cost, differences from Hamnix |
 | [`docs/devices.md`](docs/devices.md) | the files under `/dev`, which board has which, the Feather's pins, how a driver adds a file |
 | [`docs/9p.md`](docs/9p.md) | 9P: mounting a server, `/srv`, `exportfs`, the PC tools, what is and is not tested |
+| [`docs/flash.md`](docs/flash.md) | files that survive a reset: the flash file system norfs, `/n/flash`, `/dev/flash`, `mkflashfs`, `tools/norfs.py`, what was tested where |
 | [`docs/notes.md`](docs/notes.md) | notes (`notify`, `noted`, `/proc/<pid>/note`), `/proc/<pid>/ctl` |
 | [`docs/services.md`](docs/services.md) | the shell's service supervisor and `/proc/svc` |
 | [`docs/syscalls.md`](docs/syscalls.md) | the system-call table, the calling convention, `/proc`, differences from Hamnix |
@@ -377,7 +379,7 @@ linked. A C file works the same way (`user/progs/crel.c`).
   idle.
 - The display stack has only ever driven the fake panel; scrolling costs a
   full refresh per line. The keyboard layout is provisional. No SPI
-  interface, no nRF52 I2C driver, no persistent file system on flash.
+  interface, no nRF52 I2C driver.
 - 9P: one request at a time per connection and no `Tflush`, so a server
   that does not answer holds up everyone using its mount (each can be
   interrupted; docs/9p.md says why `Tflush` would not help with these

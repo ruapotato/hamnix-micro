@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the flash block layer: one NOR flash device behind five
+# functions.
+#
+#     flash_read(addr, buf, n)     n bytes from byte address addr
+#     flash_prog(addr, buf, n)     program: every bit of the range becomes
+#                                  (what it was) AND (the bit given).  Any
+#                                  range; the driver splits it at the chip's
+#                                  program pages.  Programming 0xFF changes
+#                                  nothing.
+#     flash_erase(addr)            the erase sector that begins at addr
+#                                  becomes all 0xFF
+#     flash_sync()                 returns when nothing is in progress in
+#                                  the chip (a reset may follow)
+#     fl_size, fl_sector, fl_page  geometry in bytes; fl_present, fl_name,
+#                                  fl_jedec (0 for a device without one)
+#
+# Each returns 0 or a negative errno (-5: the device did not answer, timed
+# out, or the power is gone).  They do not sleep on a lock of their own and
+# keep no cache: the caller serialises (fs/norvfs.ad holds one mutex around
+# every user of the device).  A driver registers itself with flash_register;
+# without one fl_present is 0 and every call fails with -19.
+#
+# Drivers: drivers/flash/flash_ram.ad (a model in RAM that keeps NOR rules
+# and can cut the power after any operation; the QEMU boards and the tests)
+# and soc/nrf52/qspi.ad (the nRF52840's QSPI peripheral with a GD25Q16C: the
+# Feather).  docs/flash.md.
+
+FL_EIO: int32 = -5
+FL_ENODEV: int32 = -19
+FL_EINVAL: int32 = -22
+
+fl_present: uint32 = 0
+fl_size: uint32 = 0                 # bytes
+fl_sector: uint32 = 0               # bytes erased by one erase
+fl_page: uint32 = 0                 # most bytes one program command takes
+fl_jedec: uint32 = 0                # manufacturer << 16 | type << 8 | capacity, 0 if the device has none
+fl_name: Ptr[uint8]
+fl_read_fn: Fn[int32, uint32, Ptr[uint8], uint32]
+fl_prog_fn: Fn[int32, uint32, Ptr[uint8], uint32]
+fl_erase_fn: Fn[int32, uint32]
+fl_sync_fn: Fn[int32]
+fl_n_read: uint64 = 0               # calls and bytes, for /dev/flashctl
+fl_n_prog: uint64 = 0
+fl_n_erase: uint64 = 0
+fl_b_read: uint64 = 0
+fl_b_prog: uint64 = 0
+fl_errors: uint64 = 0
+
+
+def flash_register(name: Ptr[uint8], size: uint32, sector: uint32, page: uint32, jedec: uint32, rd: Fn[int32, uint32, Ptr[uint8], uint32], pg: Fn[int32, uint32, Ptr[uint8], uint32], er: Fn[int32, uint32], sy: Fn[int32]):
+    fl_name = name
+    fl_size = size
+    fl_sector = sector
+    fl_page = page
+    fl_jedec = jedec
+    fl_read_fn = rd
+    fl_prog_fn = pg
+    fl_erase_fn = er
+    fl_sync_fn = sy
+    fl_present = 1
+
+
+def flash_unregister():
+    fl_present = 0
+
+
+def _range(addr: uint32, n: uint32) -> int32:
+    if fl_present == 0:
+        return FL_ENODEV
+    if addr > fl_size or n > fl_size - addr:
+        return FL_EINVAL
+    return 0
+
+
+def flash_read(addr: uint32, buf: Ptr[uint8], n: uint32) -> int32:
+    r: int32 = _range(addr, n)
+    if r == 0 and n != 0:
+        fl_n_read = fl_n_read + 1
+        fl_b_read = fl_b_read + cast[uint64](n)
+        r = fl_read_fn(addr, buf, n)
+    if r < 0:
+        fl_errors = fl_errors + 1
+    return r
+
+
+def flash_prog(addr: uint32, buf: Ptr[uint8], n: uint32) -> int32:
+    r: int32 = _range(addr, n)
+    if r == 0 and n != 0:
+        fl_n_prog = fl_n_prog + 1
+        fl_b_prog = fl_b_prog + cast[uint64](n)
+        r = fl_prog_fn(addr, buf, n)
+    if r < 0:
+        fl_errors = fl_errors + 1
+    return r
+
+
+def flash_erase(addr: uint32) -> int32:
+    r: int32 = _range(addr, fl_sector)
+    if r == 0 and (addr % fl_sector) != 0:
+        r = FL_EINVAL
+    if r == 0:
+        fl_n_erase = fl_n_erase + 1
+        r = fl_erase_fn(addr)
+    if r < 0:
+        fl_errors = fl_errors + 1
+    return r
+
+
+def flash_sync() -> int32:
+    if fl_present == 0:
+        return 0
+    return fl_sync_fn()

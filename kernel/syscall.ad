@@ -28,6 +28,7 @@ from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup
 from drivers.tty.console import console_write
 from fs.svcfs import svc_ctl, svc_publish
 from kernel.exit import hmicro_exit
+from drivers.flash.flashfs import flashfs_sync
 from kernel.power import power_suspend
 
 extern def __text_end()
@@ -506,6 +507,7 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
     if nr == SYS_BRK:
         return proc_brk(a0)
     if nr == SYS_HALT:
+        flashfs_sync()                  # files open on the flash are committed, the chip is idle
         hmicro_exit(cast[uint32](a0))
         return 0
     if nr == SYS_SUSPEND:

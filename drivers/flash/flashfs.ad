@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the flash device as files, and the flash file system's
+# place in the boot (docs/flash.md).
+#
+#   /dev/flash       the raw device: a seekable file of fl_size bytes.
+#                    Reading is always allowed.  Writing only after "rawon"
+#                    and with no file system mounted: a write that begins
+#                    on a sector boundary erases that sector first (unless
+#                    it is blank), then every write programs its bytes, so
+#                    an image written from the start in order arrives as it
+#                    is (`hm9p put image /dev/flash`).
+#   /dev/flashctl    read: the device's geometry, whether a file system is
+#                    mounted and if not why, sector and erase counts.
+#                    write, one command per write:
+#                      mount            mount the file system, bind it at /n/flash
+#                      unmount
+#                      format           make an empty file system; refused
+#                                       unless the device is blank
+#                      format force     ... whatever the device holds
+#                      sync             commit open files, wait for the chip
+#                      check            read the whole device: is it blank,
+#                                       a norfs, or something else ("content")
+#                      rawon | rawoff   allow, forbid writing to /dev/flash
+#                    (One word each but "format force": the shell's echo
+#                    writes its words one by one unless they are quoted.)
+#
+# flashfs_start() runs once at boot.  It never writes to a device that does
+# not already hold a valid file system: an attempt to mount only reads, and
+# a device that is blank or holds something else is reported and left.
+
+from fs.devtree import devtree_add, devtree_text, DtOut, dt_c, dt_s, dt_u, dt_x2, DtIn, dt_in, dt_end, dt_word
+from drivers.flash.flash import flash_read, flash_prog, flash_erase, flash_sync, fl_present, fl_size, fl_sector, fl_page, fl_jedec, fl_name, fl_n_read, fl_n_prog, fl_n_erase, fl_errors
+from fs.norvfs import norvfs_init, nv_enter, nv_leave
+from fs.norfs import nf_mount, nf_unmount, nf_format, nf_probe, nf_sync, nf_info, nf_avail, nf_stat, NfInfo, NfRec, nf_mounted, nf_why, nf_nsect, nf_free, nf_D, T_DIR
+from fs.ns import ns_add, ns_remove, NS_BIND, MBEFORE
+from fs.procfs import proc_flash_mounted
+from mm.slab import kmalloc, kfree
+from kernel.print import kputs, kput_u64
+
+FFS_TEXT: uint64 = 640
+
+ffs_raw: uint32 = 0                 # "rawon": /dev/flash may be written
+ffs_content: uint32 = 9             # what "check" found: 0 blank, 1 norfs, 2 something else, 9 not looked
+ffs_bound: uint32 = 0               # /n/flash is in the boot namespace
+
+
+def _raw_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if pos >= cast[uint64](fl_size):
+        return 0
+    if n > cast[uint64](fl_size) - pos:
+        n = cast[uint64](fl_size) - pos
+    nv_enter()
+    r: int32 = flash_read(cast[uint32](pos), buf, cast[uint32](n))
+    nv_leave()
+    if r < 0:
+        return -5
+    return cast[int64](n)
+
+
+def _raw_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    chk: Array[64, uint8]
+    if ffs_raw == 0 or nf_mounted != 0:
+        return -1                       # EPERM: say "rawon" first, with nothing mounted
+    if pos >= cast[uint64](fl_size) or n > cast[uint64](fl_size) - pos:
+        return -28
+    nv_enter()
+    r: int32 = 0
+    done: uint32 = 0
+    p: uint32 = cast[uint32](pos)
+    while done < cast[uint32](n) and r == 0:
+        c: uint32 = fl_sector - ((p + done) % fl_sector)
+        if c > cast[uint32](n) - done:
+            c = cast[uint32](n) - done
+        if ((p + done) % fl_sector) == 0:
+            # a sector is begun: erase it unless it is blank
+            blank: uint32 = 1
+            o: uint32 = 0
+            while o < fl_sector and blank != 0 and r == 0:
+                r = flash_read(p + done + o, &chk[0], 64)
+                i: uint32 = 0
+                while i < 64:
+                    if chk[i] != 0xFF:
+                        blank = 0
+                    i = i + 1
+                o = o + 64
+            if r == 0 and blank == 0:
+                r = flash_erase(p + done)
+        if r == 0:
+            r = flash_prog(p + done, cast[Ptr[uint8]](cast[uint64](buf) + cast[uint64](done)), c)
+        done = done + c
+    nv_leave()
+    ffs_content = 9
+    if r < 0:
+        return -5
+    return cast[int64](n)
+
+
+def _line(o: Ptr[DtOut], a: Ptr[uint8], v: uint64):
+    dt_s(o, a)
+    dt_u(o, v)
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    ii: NfInfo
+    t: uint64 = kmalloc(FFS_TEXT)
+    if t == 0:
+        return -12
+    o: DtOut
+    o.p = cast[Ptr[uint8]](t)
+    o.n = 0
+    o.cap = FFS_TEXT
+    dt_s(&o, "device ")
+    dt_s(&o, fl_name)
+    _line(&o, ", ", cast[uint64](fl_size))
+    _line(&o, " bytes, sectors of ", cast[uint64](fl_sector))
+    _line(&o, ", pages of ", cast[uint64](fl_page))
+    dt_s(&o, ", jedec ")
+    dt_x2(&o, fl_jedec >> 16)
+    dt_x2(&o, fl_jedec >> 8)
+    dt_x2(&o, fl_jedec)
+    if nf_mounted != 0:
+        dt_s(&o, "\nfs norfs, mounted")
+        if ffs_bound != 0:
+            dt_s(&o, " at /n/flash")
+    else:
+        dt_s(&o, "\nfs not mounted: ")
+        dt_s(&o, nf_why)
+    dt_s(&o, "\ncontent ")
+    if nf_mounted != 0 or ffs_content == 1:
+        dt_s(&o, "norfs")
+    elif ffs_content == 0:
+        dt_s(&o, "blank")
+    elif ffs_content == 2:
+        dt_s(&o, "not blank, not a norfs")
+    else:
+        dt_s(&o, "not looked at (write \"check\")")
+    if nf_mounted != 0:
+        nv_enter()
+        nf_info(&ii)
+        nv_leave()
+        _line(&o, "\nsectors ", cast[uint64](ii.sectors))
+        _line(&o, ": free ", cast[uint64](ii.free))
+        _line(&o, ", log ", cast[uint64](ii.meta))
+        _line(&o, ", data ", cast[uint64](ii.data))
+        _line(&o, "\nbytes free for files ", cast[uint64](nf_avail()))
+        _line(&o, " of ", cast[uint64](ii.sectors) * cast[uint64](nf_D))
+        _line(&o, "\nfiles ", cast[uint64](ii.files))
+        _line(&o, ", directories ", cast[uint64](ii.dirs))
+        _line(&o, ", live bytes in the log ", cast[uint64](ii.log_live))
+        _line(&o, "\nerases: least ", cast[uint64](ii.erase_min))
+        _line(&o, ", most ", cast[uint64](ii.erase_max))
+        _line(&o, ", all ", ii.erase_sum)
+    _line(&o, "\nio: reads ", fl_n_read)
+    _line(&o, ", programs ", fl_n_prog)
+    _line(&o, ", erases ", fl_n_erase)
+    _line(&o, ", errors ", fl_errors)
+    dt_s(&o, "\nraw writes ")
+    if ffs_raw != 0:
+        dt_s(&o, "allowed\n")
+    else:
+        dt_s(&o, "refused\n")
+    r: int64 = devtree_text(cast[Ptr[uint8]](t), o.n, buf, n, pos)
+    kfree(t)
+    return r
+
+
+def _bind():
+    proc_flash_mounted = nf_mounted
+    if nf_mounted != 0 and ffs_bound == 0:
+        if ns_add(0, "/n/flash", "#n", 0, NS_BIND) >= 0:
+            ffs_bound = 1
+    elif nf_mounted == 0 and ffs_bound != 0:
+        ns_remove(0, "/n/flash", "#n")
+        ffs_bound = 0
+
+
+def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    r: int32 = -22
+    nv_enter()
+    if dt_word(&s, "mount") != 0:
+        r = nf_mount()
+    elif dt_word(&s, "unmount") != 0:
+        nf_sync()
+        r = nf_unmount()
+    elif dt_word(&s, "format") != 0:
+        if dt_word(&s, "force") != 0:
+            r = nf_format(1)
+        elif dt_end(&s) != 0:
+            r = nf_format(0)
+        ffs_content = 9
+    elif dt_word(&s, "sync") != 0:
+        r = nf_sync()
+    elif dt_word(&s, "check") != 0:
+        r = 0
+        if nf_mounted == 0:
+            r = nf_probe()
+            if r >= 0:
+                ffs_content = cast[uint32](r)
+                r = 0
+    elif dt_word(&s, "rawon") != 0:
+        ffs_raw = 1
+        r = 0
+    elif dt_word(&s, "rawoff") != 0:
+        ffs_raw = 0
+        r = 0
+    nv_leave()
+    _bind()
+    if r < 0:
+        return cast[int64](r)
+    return cast[int64](n)
+
+
+def flashfs_sync():
+    if fl_present != 0:
+        nv_enter()
+        nf_sync()
+        nv_leave()
+
+
+# At boot, after the board has registered its flash device (if it has one):
+# the device files, and the file system if the device holds one.
+def flashfs_start():
+    norvfs_init()
+    if fl_present == 0:
+        nf_why = "no flash device"
+        return
+    devtree_add("flash", cast[uint64](&_raw_rd), cast[uint64](&_raw_wr), 0)
+    devtree_add("flashctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
+    r: int32 = nf_mount()
+    _bind()
+    kputs("flash: ")
+    kputs(fl_name)
+    kputs(", ")
+    kput_u64(cast[uint64](fl_size / 1024))
+    if r == 0:
+        kputs(" KB: file system mounted at /n/flash, ")
+        kput_u64(cast[uint64](nf_free))
+        kputs(" of ")
+        kput_u64(cast[uint64](nf_nsect))
+        kputs(" sectors free\n")
+    else:
+        kputs(" KB: not mounted (")
+        kputs(nf_why)
+        kputs("); nothing was written to it.  mkflashfs makes a file system\n")
+
+
+# The convention (docs/flash.md), applied by init before the first shell:
+#   /n/flash/home  if it is a directory, is /home (the shell's history, the
+#                  user's files)
+#   /n/flash/etc   if it is a directory, is searched before /etc: the shell
+#                  runs /etc/hamsh.rc at its start, so /n/flash/etc/hamsh.rc
+#                  is the device's start-up script
+def flashfs_profile():
+    r: NfRec
+    if nf_mounted == 0:
+        return
+    nv_enter()
+    home: int32 = nf_stat("home", &r)
+    if home == 1 and r.typ != T_DIR:
+        home = 0
+    etc: int32 = nf_stat("etc", &r)
+    if etc == 1 and r.typ != T_DIR:
+        etc = 0
+    nv_leave()
+    if home == 1:
+        ns_add(0, "/home", "#n/home", 0, NS_BIND)
+    if etc == 1:
+        ns_add(0, "/etc", "#t/etc", 0, NS_BIND)
+        ns_add(0, "/etc", "#n/etc", MBEFORE, NS_BIND)

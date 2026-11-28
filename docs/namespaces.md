@@ -47,6 +47,7 @@ named with `#` and a letter (quote it: `#` starts a comment in the shell):
 | `#d` | the `/fd` names of the process that looks |
 | `#f` | the FAT volume, on a board that has one |
 | `#s` | `/srv`: where 9P servers post themselves ([`9p.md`](9p.md)) |
+| `#n` | the flash file system, bound at `/n/flash` when the board's flash device holds one ([`flash.md`](flash.md)) |
 
 A server can be used without a name in the namespace: `ls '#c'`,
 `cat '#p/version'`.

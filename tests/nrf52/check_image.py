@@ -132,6 +132,11 @@ check(c('PIN_TX') == num('AR_SERIAL1_TX_EXPRESS') == num('AR_SERIAL1_TX_SENSE'),
 check(c('PIN_RX') == num('AR_SERIAL1_RX_EXPRESS') == num('AR_SERIAL1_RX_SENSE'), f"RX pin P0.{c('PIN_RX')} = Arduino Serial1 RX (D1) on both")
 check(c('PIN_LED_EXPRESS') == num('AR_LED_RED_EXPRESS') == num('BL_LED_PRIMARY_EXPRESS'), "red LED P1.15 (Express): Arduino LED_RED and the bootloader's LED_PRIMARY_PIN")
 check(c('PIN_LED_SENSE') == num('AR_LED_RED_SENSE') == num('BL_LED_PRIMARY_SENSE'), "red LED P1.09 (Sense): Arduino LED_RED and the bootloader's LED_PRIMARY_PIN")
+dv = open('boards/feather_nrf52840/devices.ad').read()
+d = lambda name: int(re.search(rf'^{name}: \w+ = (0x[0-9A-Fa-f]+|\d+)', dv, re.M).group(1), 0)
+check(all(d('PIN_QSPI_' + q) == num(f'AR_QSPI_{q}_EXPRESS') == num(f'AR_QSPI_{q}_SENSE') for q in ('SCK', 'CS', 'IO0', 'IO1', 'IO2', 'IO3')),
+      "QSPI flash pins SCK P0.%d CS P0.%d IO0..3 P0.%d/%d/%d/%d = Arduino PIN_QSPI_* on the Express and the Sense" % tuple(d('PIN_QSPI_' + q) for q in ('SCK', 'CS', 'IO0', 'IO1', 'IO2', 'IO3')))
+check(facts['AR_FLASH_EXPRESS'] == facts['AR_FLASH_SENSE'] == 'GD25Q16C', "the flash chip Adafruit's variant names for both boards is the GD25Q16C the driver was written for")
 check(c('BOOTCFG') == num('BL_CONFIG_ADDR'), "the bootloader's CF2 configuration block at 0xFD800")
 check(c('CFG_MAGIC0') == num('BL_CFG_MAGIC0') and c('CFG_MAGIC1') == num('BL_CFG_MAGIC1') and c('CFG_BOARD_ID') == num('BL_CFG_BOOTLOADER_BOARD_ID'), "CF2 magics and the board-id key")
 check(c('ID_EXPRESS') == (num('BL_USB_VID_EXPRESS') << 16 | num('BL_UF2_PID_EXPRESS')), "board id of the Express (VID << 16 | UF2 PID)")

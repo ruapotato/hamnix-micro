@@ -125,7 +125,7 @@ SRC_AD := $(wildcard drivers/display/*.c kernel/*.ad kernel/*/*.ad mm/*.ad fs/*.
 #   user/hamnix/NAME.ad   came from Hamnix (docs/PROVENANCE.md)
 # Per program: STACK_NAME (bytes of stack, default 8192) and HEAP_NAME
 # (bytes of heap for sys_mmap, default 0).
-PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest
+PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest mkflashfs
 HEAP_ptest   := 8192
 PROGS_HAMNIX := echo cat ls cp rm mkdir wc head grep hamsh mv touch tail sort uniq tr date df free ps kill od tee cut seq vi p9srv_demo
 STACK_hamsh  ?= 65536
@@ -199,6 +199,7 @@ ROOT_hmicro := init/main.ad
 ROOT_monitor := init/monitor_main.ad
 KOBJS_monitor := $(B)/switch.o
 ROOT_selftest := demo/main.ad
+ROOT_fstest := tests/flash/fstest_main.ad
 KOBJS_hmicro := $(B)/switch.o
 ROOT_ktest := tests/ktest_main.ad
 KOBJS_ktest := $(B)/switch.o $(B)/fptest.o
@@ -343,7 +344,7 @@ test-nrf52:
 # The kernel tests and the shell session on QEMU's Cortex-M4F machine
 # (tests/m4/run_all.sh).
 test-m4:
-	$(MAKE) BOARD=qemu-m4 ADDER=$(ADDER) build/qemu-m4/hmicro.elf build/qemu-m4/ktest.elf build/qemu-m4/sd.img
+	$(MAKE) BOARD=qemu-m4 ADDER=$(ADDER) build/qemu-m4/hmicro.elf build/qemu-m4/ktest.elf build/qemu-m4/sd.img build/qemu-m4/fstest.elf
 	ADDER=$(ADDER) bash tests/m4/run_all.sh
 
 # The checks of the i.MX RT code that need no board (tests/imxrt/README).
@@ -357,7 +358,7 @@ run: $(B)/hmicro.elf $(B)/sd.img
 size: $(B)/hmicro.elf
 	$(SIZE) $<
 
-test: $(B)/hmicro.elf $(B)/monitor.elf $(B)/ktest.elf $(B)/selftest.elf $(B)/faulttest.elf $(B)/sd.img
+test: $(B)/hmicro.elf $(B)/monitor.elf $(B)/ktest.elf $(B)/selftest.elf $(B)/faulttest.elf $(B)/sd.img $(B)/fstest.elf
 	ADDER=$(ADDER) bash tests/run_all.sh
 
 measure: $(HOST_AC)

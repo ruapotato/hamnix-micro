@@ -21,6 +21,7 @@ from drivers.i2c.sht4xfs import sht4xfs_init
 from drivers.gpio.gpio_model import gpio_model_attach
 from drivers.tty.cmsdk_eia import cmsdk_eia_add
 from mm.slab import kheap
+from drivers.flash.flash_ram import flash_ram_attach
 from mm.heap import heap_total
 
 
@@ -133,4 +134,9 @@ def board_devices_start() -> int32:
         sht4xfs_init()
     gpio_model_attach()
     cmsdk_eia_add("eia1", 0x40006000)   # UART2: a serial line of its own (docs/9p.md)
+    # A NOR flash chip modelled in RAM (drivers/flash/flash_ram.ad): 1 MB in
+    # 4 KB sectors at __flash_model_start (link.ld).  The tests load an image
+    # there and save it from the host, so files survive an emulator restart
+    # (tests/flash/session.sh); without an image it is a blank chip.
+    flash_ram_attach(0x20100000, 256, 4096, 0)
     return 0

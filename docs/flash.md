@@ -560,3 +560,29 @@ In this order. Steps 1 to 4 write nothing to the chip.
 
 Report what steps 2 to 4 print whatever happens; they are what tells
 whether the driver's reading of the peripheral is right.
+
+## Run on the real Feather, 2026-11-28
+
+Commits `a1e9074` and `5ed0536`, over the serial cable. The chip was blank.
+
+* Boot: `flash: QSPI: JEDEC id 0xc84015, status 0x00 0x02 (quad-enable
+  set; left as it is)`; not mounted, nothing written.
+* `echo check > /dev/flashctl`: `content blank`, under 15 s for the chip.
+* `mkflashfs`: mounted, `sectors 512: free 511, log 1, data 0`.
+* Small files, `mkdir`, an 8,893-byte file (three data sectors), `ls`.
+* After a reset and after reflashing the system: the files are there
+  (`wc < /n/flash/home/big` gives `2000 2000 8893`), `/home` shows
+  `/n/flash/home`, and the line in `/n/flash/etc/hamsh.rc` ran at shell
+  start.
+* `cp /bin/hamsh /n/flash/hamsh.copy` (about 170 KB): 5.6 s, about
+  30 KB/s written. Fetched back to the PC with `hm9p.py get` and compared:
+  identical. `rm` returned the space (`free 2000K`).
+* `/dev/flashctl` throughout: `errors 0`, `erases 0` (the chip was blank,
+  so nothing has needed an erase yet).
+
+Not run on the chip: a power cut (as opposed to a reset), any erase or
+compaction, a full device, Ctrl-C during a long copy, a program run from
+flash (typed, output not captured).
+
+A stall first reported from the board (`wc FILE`, `head FILE`, `od FILE`)
+was not the flash: those programs read standard input only.

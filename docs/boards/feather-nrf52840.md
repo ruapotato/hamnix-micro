@@ -580,7 +580,9 @@ table 248, the 9P connections 128, console state about 90. The kernel heap
 is what is left of the kernel's RAM, so it shrank from 48,064 to 46,224
 bytes; the shell session's peak is unchanged (42,032). A published service
 takes 136 bytes of that heap. `/bin` grew by `notetest` (a 12 KB block when
-it runs; two fit beside the shell). **Not run on this image:** two
+it runs; two fit beside the shell). The image: kernel code and constants
+137,384 bytes (126,968 in milestone 5), `/bin` 268,480 bytes with 38
+programs, end of image 0xA21C0, **44,608 bytes to spare** below 0xAD000. **Not run on this image:** two
 processes using one 9P mount at the same moment. Beside the shell and
 `exportfs`, a second and third program need two more 4 KB kernel stacks,
 which the heap does not have at that point; the test runs on the QEMU

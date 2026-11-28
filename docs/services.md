@@ -31,7 +31,7 @@ hamsh$ svc stop blink ; svc restart blink ; service blink status
 * If `/var/log/svc` exists, a service's output goes to
   `/var/log/svc/NAME.log` (`mkdir /var ; mkdir /var/log ; mkdir
   /var/log/svc`); otherwise to the console.
-* The Feather's shell has room for two services (its size patch).
+* The Feather's shell has room for two services (`SVC_MAX` in its `shell.ad`).
 
 ## What the kernel does (`fs/svcfs.ad`)
 

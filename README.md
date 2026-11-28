@@ -19,10 +19,11 @@ Hamnix Micro is its own operating system. It is a fork of
 concept on x86, and shares its language,
 [Adder](https://github.com/HamnixOS/adder). The kernel is new. The shell
 (`hamsh`), the RAM file system, the FAT code, the libraries and 26
-programs began as Hamnix's source and are being taken over as ordinary
-source of this repository, free to change for small memory (today the
-build still checks them against their recorded originals; the handbook,
-section 2, says how, and that this is being retired). It was started for the HackerSlide hack pad (an NXP i.MX RT117x
+programs began as Hamnix's source and are ordinary source of this
+repository now, changed freely for small memory
+([`docs/PROVENANCE.md`](docs/PROVENANCE.md) records where each came from;
+what differs between boards is a few named sizes in each board's
+directory, the handbook, section 2). It was started for the HackerSlide hack pad (an NXP i.MX RT117x
 handheld that does not exist yet) and runs today on two QEMU machines
 and an Adafruit Feather nRF52840; a Teensy 4.1 port is built but has
 never been on a board.
@@ -85,7 +86,7 @@ for a real display or keyboard, radio, audio.
 
 Needs `clang` and `ld.lld` (19 was used), `llvm-objdump`, `llvm-objcopy`,
 `llvm-nm`, `llvm-size`, `llvm-strip`, `qemu-system-arm` (10.0 was used),
-Python 3.10+, GNU make, `patch`, and mtools (`mformat`, `mcopy`, `mmd`)
+Python 3.10+, GNU make, and mtools (`mformat`, `mcopy`, `mmd`)
 for the FAT image. No ARM GCC, no newlib, no system compiler-rt.
 
 It also needs the Adder compiler with the `thumbv7em-none-eabihf` target:
@@ -203,8 +204,8 @@ together is in the handbook, section 3.
 everything here from source, and runs:
 
 1. the compiler's regression test for this target;
-2. checks that the files copied from Hamnix are byte-identical to their
-   recorded originals, or differ by exactly the patch file next to them, that
+2. checks that the files that came from Hamnix are recorded
+   (`docs/PROVENANCE.md`), that every board defines the same sizes, that
    the third-party C code is unmodified, and that C and Adder code only call
    each other through `extern "C"` declarations;
 3. static checks on the linked images (vector tables, the empty null-guard
@@ -259,8 +260,8 @@ what emulators cannot show: the handbook, section 15.
 | `arch/armv7m/switch.S` | PendSV context switch, SVC entry and exit, first-thread start |
 | `arch/armv7m/cpu.S`, `aeabi.S` | special-register access; shims from the EABI helper names to their Adder implementations (also linked into every program) |
 | `boards/mps2_an500/` | the QEMU machine: board functions, vector table, linker script, `board.mk` |
-| `boards/teensy41/` | the Teensy 4.1: boot header and vector table, linker script, board functions, size patches (`patches/`) |
-| `boards/feather_nrf52840/` | the Feather nRF52840 Express: vector table, linker script, board functions, size patches |
+| `boards/teensy41/` | the Teensy 4.1: boot header and vector table, linker script, board functions, sizes (`config.ad`, `progs.ad`, `shell.ad`) |
+| `boards/feather_nrf52840/` | the Feather nRF52840 Express: vector table, linker script, board functions, sizes |
 | `soc/nrf52/`, `soc/nrf52840/` | nRF52 UARTE, GPIO, RTC tick, delays; nRF52840 addresses, interrupts, clocks |
 | `user/rt/prog_rwpi.ld` | the layout of an RWPI program (code in place in flash, data at r9) |
 | `scripts/mkuf2.py` | Intel HEX to UF2 |
@@ -294,9 +295,9 @@ what emulators cannot show: the handbook, section 15.
 | `tools/hmterm.py` | the PC's side of that: a terminal, `--share DIR` for the device to mount, `--9p` a socket on which the device's tree is served (to `hm9p.py --bridge`, or to Linux's 9P client) |
 | `tests/9p/mux_test.py` | the shared line, on the three emulated boards |
 | `drivers/tty/cmsdk_eia.ad` | a second UART as the device file `/dev/eia1` (QEMU boards) |
-| `fs/tmpfs.ad`, `fs/fat.ad`, `fs/vfs_mount.ad`, `lib/p9dir.ad`, `lib/9p/` | copied from Hamnix (`fs/HAMNIX_ORIGIN`); `tmpfs.ad` with a size patch |
-| `user/hamnix/` | Hamnix's shell and programs, copied; `hamsh.ad` with a size patch |
-| `lib/p9.ad`, `perror.ad`, `regex.ad`, `hamcomplete.ad`, `passwd/` | Hamnix libraries those programs import, copied |
+| `fs/tmpfs.ad`, `fs/fat.ad`, `fs/vfs_mount.ad`, `lib/p9dir.ad`, `lib/9p/` | came from Hamnix (`docs/PROVENANCE.md`); ordinary source here |
+| `user/hamnix/` | the shell and the programs that came from Hamnix |
+| `lib/p9.ad`, `perror.ad`, `regex.ad`, `hamcomplete.ad`, `passwd/` | libraries those programs import, also from Hamnix |
 | `lib/hamui.ad`, `lib/hamsdl*.ad` | Hamnix Micro stand-ins for Hamnix's GUI libraries (the shell imports them) |
 | `user/rt/` | what every program is linked with: entry point, system-call wrappers, heap, linker script |
 | `user/progs/` | Hamnix Micro's own programs: `hello`, `halt`, the process test program, a C program |
@@ -351,7 +352,7 @@ linked. A C file works the same way (`user/progs/crel.c`).
   real nRF52840 may do differently from the emulators (its "hazard
   audit"). The Teensy 4.1 port has never run. The QEMU board's tables are
   sized for its 16 MB; the Teensy 4.1's (1 MB) and the Feather's (256 KB)
-  are smaller by per-board patches, with the limits listed in their
+  are smaller (each board's `config.ad`, `progs.ad`, `shell.ad`), with the limits listed in their
   pages.
 - **Notes, not signals** (docs/notes.md): Ctrl-C is the note `interrupt`
   (status 130 for a program that does not catch it), `kill PID` ends any
@@ -422,7 +423,7 @@ linked. A C file works the same way (`user/progs/crel.c`).
 
 AGPL-3.0-or-later. See `LICENSE`.
 
-Files copied from Hamnix (`fs/HAMNIX_ORIGIN`: the file systems, the shell, the
+Files that came from Hamnix (`docs/PROVENANCE.md`: the file systems, the shell, the
 programs and their libraries) are GPL-3.0-or-later by the same author. `third_party/` holds code under its own licences (currently
 BSD-3-Clause: Sensirion's driver, NXP's RT1062 device files, Nordic's
 nRF52840 device headers; Apache-2.0 WITH LLVM-exception: LLVM compiler-rt's

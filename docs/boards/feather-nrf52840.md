@@ -685,8 +685,8 @@ found" for it. Small files in /: 32 entries, 64 KB per file at most.
 
 **What does not fit:** a second shell (`hamsh FILE` fails with ENOMEM; use
 `source FILE`); cp or ptest alongside grep in one pipeline (each needs the
-one 32 KB-aligned gap); the shell at its Teensy or QEMU sizes. The per-board
-size patches in `boards/feather_nrf52840/patches/` make the shell's tables
+one 32 KB-aligned gap); the shell at its Teensy or QEMU sizes. The board's
+sizes in `boards/feather_nrf52840/shell.ad` make the shell's tables
 smaller: 512-byte input lines, 128 tokens, 64 argv words, 8 environment
 variables, 16 functions, a 2-line history, 4 KB of interned strings. grep's
 regex is limited to 64 nodes. Long or complex scripts can hit "arena

@@ -103,46 +103,39 @@ the QEMU Cortex-M7 machine stands in for it.
 
 ## 2. Where the code comes from
 
-This section describes the tree **as it is built today**. It still
-treats the files that came from Hamnix as checked copies. **That scheme
-is being retired**: Hamnix Micro is a fork, and the formerly-Hamnix files
-(the shell, tmpfs, FAT, the libraries, the programs) will become
-ordinary source of this repository, edited directly, with their origin
-kept as provenance only. That change to the code and to `make test` has
-not happened yet at this commit.
+Hamnix Micro is a fork of Hamnix, its own system sharing the language.
+Two kinds of source.
 
-Three kinds of source today.
+**Taken from Hamnix.** 37 files: `fs/tmpfs.ad` (the RAM file system),
+`fs/vfs_mount.ad` (the table that routes a name to a file system),
+`fs/fat.ad`, `lib/p9dir.ad`, `lib/9p/9p.ad`, the libraries `lib/p9.ad`,
+`lib/perror.ad`, `lib/regex.ad`, `lib/hamcomplete.ad`,
+`lib/passwd/passwd.ad`, and the programs in `user/hamnix/`, the shell
+(`hamsh.ad`) among them. They are ordinary source of this repository and
+are edited in place. The first line of each names the Hamnix file and
+commit it was taken from; [`PROVENANCE.md`](PROVENANCE.md) lists them all
+and says how to see what has changed since. Until version 0.8 these files
+were byte-identical copies checked by hash and changed only by patch files
+applied at build time; that scheme is gone, and with it the rule that a fix
+must be made in Hamnix first.
 
-**Copied from Hamnix, unchanged.** 35 files: `fs/vfs_mount.ad` (the table
-that routes a name to a file system), `fs/fat.ad`, `lib/p9dir.ad`,
-`lib/9p/9p.ad`, the libraries `lib/p9.ad`, `lib/perror.ad`,
-`lib/regex.ad`, `lib/hamcomplete.ad`, `lib/passwd/passwd.ad`, and every
-program in `user/hamnix/` except the shell. Each copy is the Hamnix file
-with a three-line origin header in front and is otherwise byte-identical.
+**Sizes are the board's.** Hamnix sizes its tables for gigabytes; a Feather
+has 256 KB. What differs between boards is not the code but named sizes,
+kept in three small files in each board's directory and imported by the
+sources that use them:
 
-**Copied from Hamnix, with a recorded patch.** Two files: `fs/tmpfs.ad`
-(the RAM file system) and `user/hamnix/hamsh.ad` (the shell). Next to each
-lies `<file>.patch`, a unified diff with the reason at its top. For tmpfs
-the patch changes size constants only (Hamnix sizes its tables for
-gigabytes). For the shell it shrinks the static arenas and, since version
-0.7, changes one message: "cannot start: NAME" instead of "command not
-found" when a command could not be started for lack of memory.
+| File | Imported as | Holds |
+|--|--|--|
+| `boards/<board>/config.ad` | `board.config` | kernel: thread slots, kernel stacks, pipe and argument buffers, tmpfs table and chunk sizes, open files, 9P message size |
+| `boards/<board>/progs.ad` | `board.progs` | programs: the buffers of `ls`, `grep` (and the regex library), `sort`, `vi`, `exportfs` |
+| `boards/<board>/shell.ad` | `board.shell` | the shell's arenas, tables and buffers |
 
-[`fs/HAMNIX_ORIGIN`](../fs/HAMNIX_ORIGIN) records the Hamnix commit and the
-sha256 of every original. `make test` (part 2 of `tests/run_all.sh`) strips
-the header from each copy, reverse-applies the patch if there is one, and
-requires the hash to match. So today the difference between these files
-and their Hamnix originals is exactly the patch files. When the scheme
-is retired the hash check and the `.patch` files go, and
-`fs/HAMNIX_ORIGIN` remains as a record of where the code came from.
-
-**Per-board size patches** are a second, separate mechanism:
-`boards/<board>/patches/<path>.patch`. They are applied only in that
-board's build tree (section 3), to copied files and to kernel files alike,
-and only change sizes (the Feather has 16 thread slots, 1 KB pipes, a
-3.5 KB kernel stack per process, and so on;
-[`porting.md`](porting.md), "Size knobs", has the table). The committed
-files stay at the QEMU board's sizes.
+So `threads: Array[THREAD_MAX, Thread]` in `kernel/sched/core.ad` is 32
+entries on QEMU and 16 on the Feather (an array length may be a named
+constant or a product of them). Every board's file defines the same names;
+`make test` checks that. The two QEMU boards share one set (the files in
+`boards/mps2_an386/` are links). [`porting.md`](porting.md), "Size knobs",
+has the table of values.
 
 **Written for Hamnix Micro.** Everything else, and in particular everything
 that in Hamnix depends on page tables or on its task structure:
@@ -185,12 +178,12 @@ One command builds one image for one board: `make BOARD=<name>`
    compiler runs in, and has no search path. So the build makes
    `build/<BOARD>/root/`, a tree of symbolic links to the sources in which
    `board` is the selected `boards/<dir>`. Kernel code says
-   `from board.board import ...` and gets that board. In the same tree the
-   board's size patches are applied to copies, and a board may swap one
-   file for another (`BOARD_SWAPS`: the Feather picks its UART receive
-   driver that way).
-2. **The programs.** Each program in `user/progs/` (Hamnix Micro's own) and
-   `user/hamnix/` (Hamnix's) is compiled as its own unit and linked with
+   `from board.board import ...` and gets that board, and
+   `from board.config import THREAD_MAX` and gets that board's size
+   (section 2). A board may also swap one file for another in its tree
+   (`BOARD_SWAPS`: the Feather picks its UART receive driver that way).
+2. **The programs.** Each program in `user/progs/` and `user/hamnix/`
+   (those that came from Hamnix) is compiled as its own unit and linked with
    the run-time in `user/rt/` (entry point, system-call wrappers, a heap).
    The result is an ELF file, stripped.
 3. **The ROM file table** (`scripts/mkromfs.sh`): an assembly file that
@@ -1157,7 +1150,7 @@ whatever the boot path needs before it), `link.ld` (the memory map, with
 the symbol names the kernel expects), `board.ad` (about thirty small
 functions: console, tick, MPU regions, storage, power hooks, boot
 report, halt), `devices.ad` (the board's device files, display and
-keyboard) and optionally `patches/`.
+keyboard) and its sizes: `config.ad`, `progs.ad`, `shell.ad` (section 2).
 
 | Board | `BOARD=` | Chip | Programs | Tick | Extra |
 |--|--|--|--|--|--|

@@ -178,10 +178,10 @@ I-cache is on), interrupt latency, and every real card's behaviour.
 | DTCM | 0x20000000 | 288 KB | kernel `.data`/`.bss` (~40 KB, 25 KB of it the thread table), tmpfs table (44 KB), stacks (18 KB), kernel heap (172 KB): kernel stacks of threads and processes (16 KB per process), pipes, **the data of files in `/`** |
 | OCRAM | 0x20200000 | 704 KB | the program arena (OCRAM2 512 KB + 6 FlexRAM banks as OCRAM) |
 
-The shell (with `boards/teensy41/patches/user/hamnix/hamsh.ad.patch`) is
+The shell (with the sizes in `boards/teensy41/shell.ad`) is
 183 KB of code, 1.3 KB of data and 219 KB of tables, plus a 32 KB stack: a
 448 KB block, 7/8 of a 512 KB MPU region, which must start at 0x20200000.
-That leaves 256 KB for the programs it runs; `grep` (patched) is the
+That leaves 256 KB for the programs it runs; `grep` (with the sizes in `progs.ad`) is the
 largest at 192 KB.
 
 Consequences, each a limit of this board without PSRAM:
@@ -190,7 +190,7 @@ Consequences, each a limit of this board without PSRAM:
   fit; `source FILE` runs a script in the running shell.
 - **Files in `/` (tmpfs) share the kernel heap** with kernel stacks: a few
   tens of KB of files in `/tmp` is the practical limit (a file is at most
-  256 KB by the tmpfs patch). Large files belong on `/sd`.
+  256 KB by `boards/teensy41/config.ad`). Large files belong on `/sd`.
 - The shell's limits are 1/16 of Hamnix's (256 AST nodes and values, 8 KB of
   strings, 256 tokens per input line, 4 lines of history): enough for
   interactive use and short scripts; a long script can hit "arena
@@ -209,7 +209,7 @@ with a working set beyond ~256 KB.
 
 The image is 463,944 bytes of text, 2,400 of data, 101,424 of bss; 33
 programs. `vi` holds 1024 lines of 127 characters here and `sort` 256 lines
-(size patches). Not on this board yet: tickless idle and suspend (the hooks
+(`boards/teensy41/progs.ad`). Not on this board yet: tickless idle and suspend (the hooks
 say "not supported": SysTick here counts a 100 kHz reference; a GPT would be
 the time base), console flow control (no pins: a full input ring drops and
 counts), the display and keyboard stacks (no driver for a real panel or the

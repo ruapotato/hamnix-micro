@@ -18,17 +18,17 @@ first (boot: section 4; memory and the MPU: section 5; boards: section
 `boards/<dir>/board.mk`. Adder has no include path, so
 `scripts/mkroot.sh` builds `build/<BOARD>/root/`, a tree of links to the
 sources in which `board` is `boards/<dir>`. Kernel code imports
-`board.board`, and a board's size patches are applied to copies there.
+`board.board`, and its sizes as `board.config`, `board.progs` and `board.shell`.
 
 A board directory holds six files (`devices.ad`, below, is the sixth):
 
 | File | What |
 |--|--|
-| `board.mk` | `CPU`, `FPU`, `SOFT_DOUBLE`, `PROG_ABI`, `PROGS_SKIP` (the board's program set), `OPT` (`OPT ?= -Oz` where flash is short), `IMAGES`, `BOARD_ALL` (extra outputs: .hex, .uf2), `PROG_AFLAGS`, `BOARD_PATCHES`, `STACK_<prog>` / `STACK_DEFAULT_BOARD`, `LDFLAGS_BOARD` |
+| `board.mk` | `CPU`, `FPU`, `SOFT_DOUBLE`, `PROG_ABI`, `PROGS_SKIP` (the board's program set), `OPT` (`OPT ?= -Oz` where flash is short), `IMAGES`, `BOARD_ALL` (extra outputs: .hex, .uf2), `PROG_AFLAGS`, `STACK_<prog>` / `STACK_DEFAULT_BOARD`, `LDFLAGS_BOARD` |
 | `vectors.S` | `hmicro_vectors` (16 + the chip's interrupt count, aligned to the power of two above its size) and whatever the boot path needs before it: Teensy the FlexSPI boot header, QEMU the reset-only table at 0. Included by `arch/armv7m/startup.S`. Optional `board_reset_early` (define `BOARD_RESET_EARLY`) for work before a stack exists |
 | `link.ld` | The memory map, with the section and symbol names of `boards/mps2_an500/link.ld` (`__vectors_start`, `__text_end`, `__data_load/start/end`, `__xbss_*`, `__bss_*`, `__stack_top`, `__fault_stack_top`, `__heap_start/end`, `__prog_start/end`, `__user_start/end`, `__ramdisk_*`) |
 | `board.ad` | The board functions below |
-| `patches/` | Per-board size patches of copied or kernel code (`<path>.patch`, a `diff -u` against the committed file, with a header saying why) |
+| `config.ad`, `progs.ad`, `shell.ad` | The board's sizes: kernel tables and stacks, programs' buffers, the shell's arenas (section 6). Every board defines the same names; start from a copy of the nearest board's |
 
 ## 2. The board functions (`board.ad`)
 
@@ -70,7 +70,7 @@ Example: another i.MX RT1062 board, or another nRF52840 board.
 4. **Clocks**: start what the console's baud rate needs. Report what you
    found instead of assuming.
 5. **Sizes**: `make BOARD=x`, then `llvm-size` on the kernel and on
-   `build/x/user/*.elf`. Where they do not fit, add size patches (section 6).
+   `build/x/user/*.elf`. Where they do not fit, lower the sizes in the board's `progs.ad` and `shell.ad` (section 6).
 6. **Image format**: the boot header or the bootloader's file format
    (.hex for the Teensy loader, .uf2 for Adafruit's bootloader, via
    `scripts/mkuf2.py`).
@@ -102,8 +102,8 @@ Example: another i.MX RT1062 board, or another nRF52840 board.
    `board_mpu_extra`. The PMSAv7 rules are the same on M3/M4/M7. On an M7 with
    caches, cover unanswered address ranges with no-access regions (it reads
    speculatively). The M3/M4 do not need that.
-5. **Little RAM** (under ~512 KB): `PROG_ABI := rwpi` (section 5) and size
-   patches.
+5. **Little RAM** (under ~512 KB): `PROG_ABI := rwpi` (section 5) and smaller
+   sizes (section 6).
 
 ## 5. Programs: PIE or RWPI
 
@@ -139,9 +139,10 @@ executable (MPU region 4), and `uok` lets a process pass pointers into it
 ## 6. Size knobs
 
 Static arrays are real memory from boot, so sizes are compile-time
-constants changed by per-board patches (`boards/<dir>/patches/`, applied
-by `mkroot.sh` in the board's build tree only). The ones that matter, with
-the Feather's values:
+constants, and each board names its own: `boards/<dir>/config.ad`
+(kernel), `progs.ad` (programs) and `shell.ad` (the shell), imported by the
+sources as `board.config`, `board.progs` and `board.shell`. The ones that
+matter, with the Feather's values:
 
 | File | Knob | QEMU / Teensy / Feather |
 |--|--|--|
@@ -155,7 +156,7 @@ the Feather's values:
 | `fs/p9c.ad`, `user/progs/exportfs.ad` | one 9P message: the kernel's buffer per mounted server, exportfs's two buffers | 4120 / 4120 / 1048 bytes |
 | `init/main.ad` | init thread stack | 16 / 16 / 3 KB (2 KB above its guard) |
 | `user/hamnix/hamsh.ad` | the shell's arenas and buffers | 1.5 MB / 218 KB / 104 KB of data |
-| `lib/regex.ad`, `user/hamnix/grep.ad`, `ls.ad`, `lib/passwd/passwd.ad` | grep's tables, ls's listing, the passwd table | see the patches |
+| `lib/regex.ad`, `user/hamnix/grep.ad`, `ls.ad`, `lib/passwd/passwd.ad` | grep's tables, ls's listing, the passwd table | the boards' `progs.ad` |
 | `board.mk` | `STACK_<prog>`, `STACK_DEFAULT_BOARD` | 64 / 32 / 8 KB for the shell |
 
 **Flash is a knob too.** `OPT` is the C compiler's optimisation level for
@@ -177,7 +178,7 @@ shows the kernel heap, its largest free block, what files hold of it, and
 the program arena with its largest gap. The Feather's board also prints a
 memory report at `halt`; `tests/nrf52/renode_session.sh` quotes it. The
 Feather's stack sizes were chosen that way, with the margins written into
-its patches (`boards/feather_nrf52840/patches/`) and its document.
+its `config.ad` and its document.
 
 **The kernel heap is shared** by kernel stacks, pipes and the files in
 `/`. `kernel/init.ad` sets a reserve that file data may not take, from

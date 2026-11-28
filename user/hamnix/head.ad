@@ -3,14 +3,15 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/head.ad
 #
-# Minimal Hamnix `head`. Reads stdin, writes the first N lines
-# (default 10) to stdout, then exits. The -N flag is parsed as
-# `-<digits>`; anything else is an error. Composes with pipes:
+# Minimal Hamnix `head`. Reads stdin, or FILE (Hamnix Micro: `head [-N]
+# [FILE]`), writes the first N lines (default 10) to stdout, then
+# exits. The -N flag is parsed as `-<digits>`. Composes with pipes:
 #
 #   /cat /mnt/HELLO.TXT | /head -1
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[char]) -> int32
 
 
 def strlen_u8(s: Ptr[uint8]) -> uint64:
@@ -38,23 +39,28 @@ def parse_int(s: Ptr[uint8]) -> int32:
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     limit: int32 = 10
-    if argc >= 2:
-        arg: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
-        if arg[0] == 45:                       # '-'
+    in_fd: int32 = 0
+    ai: int32 = 1
+    while ai < argc:
+        arg: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
+        ai = ai + 1
+        if arg[0] == 45 and arg[1] != 0:       # '-N'
             v: int32 = parse_int(cast[Ptr[uint8]](
                 cast[uint64](arg) + 1))
             if v < 0:
                 write_str(2, "head: bad -N\n")
                 return 1
             limit = v
-        else:
-            write_str(2, "head: expected -N\n")
-            return 1
+        elif arg[0] != 45 and in_fd == 0:      # FILE (a lone "-" is stdin)
+            in_fd = sys_open(cast[Ptr[char]](arg))
+            if in_fd < 0:
+                write_str(2, "head: cannot open file\n")
+                return 1
 
     buf: Array[256, uint8]
     count: int32 = 0
     while count < limit:
-        n: int64 = sys_read(0, &buf[0], 256)
+        n: int64 = sys_read(in_fd, &buf[0], 256)
         if n <= 0:
             return 0
         # Scan the chunk for newlines but write in WHOLE spans. A

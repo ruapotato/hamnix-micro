@@ -413,6 +413,15 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'echo second line >> /tmp/note'
     sh 'cat /tmp/note'
     sh 'wc < /tmp/note'
+    # the filters take a file argument too (Hamnix's read standard input only)
+    sh 'wc /tmp/note'
+    sh 'wc -l /tmp/note /tmp/note'
+    sh 'head -1 /tmp/note | tr a-z A-Z'
+    sh 'tail -1 /tmp/note | tr a-z A-Z'
+    sh 'od /tmp/note | head -1'
+    sh 'cut -c1-4 /tmp/note | tr a-z A-Z'
+    sh 'uniq -c /tmp/note | grep second | tr a-z A-Z'
+    sh 'wc /tmp/no-such-file'
     sh 'cat /tmp/note | grep second > /tmp/found'
     sh 'cat /tmp/found'
     sh 'cp /tmp/note /tmp/copy'
@@ -845,6 +854,14 @@ expect "shell: a four-stage pipeline" $S '^2 2 [0-9]+$'
 expect "shell: a built-in as the first stage of a pipeline" $S '^1 4 22$'
 expect "shell: > and >> to a file, read back with cat" $S '^second line$'
 expect "shell: < from a file" $S '^2 4 23$'
+expect "tools: wc FILE counts the file and names it" $S '^2 4 23 /tmp/note$'
+expect "tools: wc -l FILE FILE ends with a total" $S '^4 total$'
+expect "tools: head -1 FILE" $S '^FIRST LINE$'
+expect "tools: tail -1 FILE" $S '^SECOND LINE$'
+expect "tools: od FILE" $S '^66 69 72 73 74 20 6c 69 6e 65 0a 73 65 63 6f 6e$'
+expect "tools: cut -c1-4 FILE" $S '^SECO$'
+expect "tools: uniq -c FILE" $S '^ *1 SECOND LINE$'
+expect "tools: wc of a missing file says so" $S '^wc: cannot open file$'
 nsec="$(grep -c '^second line$' $S)"
 [ "$nsec" = 2 ] && ok "shell: pipeline into a redirection (cat | grep > file), read back" || bad "shell: 'second line' seen $nsec times, expected 2"
 expect "shell: cp, mkdir, ls /tmp" $S '^copy$'
@@ -1060,7 +1077,7 @@ echo "[test] === 9. 9P from the host: the device's own tree exported over its co
 python3 -I tests/9p/host_test.py --cmd "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello --halt > $B/9p-host.txt 2>&1; hrc=$?
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
-[ $hrc -eq 0 ] && [ "$nh" = 23 ] && ok "9p: host client against exportfs on the console: $nh checks" || bad "9p: host client: status $hrc, $nh of 23 checks ok"
+[ $hrc -eq 0 ] && [ "$nh" = 24 ] && ok "9p: host client against exportfs on the console: $nh checks" || bad "9p: host client: status $hrc, $nh of 24 checks ok"
 
 echo "[test] === 9b. the console line shared: a terminal, 9P served by the device and 9P served by the host at once (tests/9p/mux_test.py, tools/hmterm.py)"
 # The console UART on a Unix socket this time, so that one host program

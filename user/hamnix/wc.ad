@@ -14,11 +14,14 @@
 # Flags may be combined (`-lw`) and select which columns print, in the
 # canonical wc order (lines, words, bytes). Without any count flag all
 # three print. Any argv token starting with `-` is parsed as flags;
-# everything else is ignored (Hamnix wc reads stdin only — no file
-# operands yet).
+# everything else is a file to count (Hamnix Micro; Hamnix's wc read
+# stdin only and ignored operands). With files, each line ends with the
+# file's name, and more than one file gets a `total` line.
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_close(fd: int32) -> int32
 
 
 def is_ws(c: uint8) -> int32:
@@ -46,40 +49,23 @@ def put_dec(n: uint64):
     sys_write(1, &out[0], i)
 
 
-def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    # Parse flags: -l lines, -w words, -c bytes, -m chars (==bytes for
-    # byte streams). Combinable (`-lw`). Any non-flag operand is
-    # ignored (stdin-only). No count flag selected => print all three.
-    want_l: int32 = 0
-    want_w: int32 = 0
-    want_c: int32 = 0
-    ai: int32 = 1
-    while ai < argc:
-        a: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
-        if a[0] == 45 and a[1] != 0:      # '-' followed by flag letters
-            fi: uint64 = 1
-            while a[fi] != 0:
-                f: uint8 = a[fi]
-                if f == 108:              # 'l'
-                    want_l = 1
-                elif f == 119:            # 'w'
-                    want_w = 1
-                elif f == 99 or f == 109:  # 'c' / 'm'
-                    want_c = 1
-                fi = fi + 1
-        ai = ai + 1
-    if want_l == 0 and want_w == 0 and want_c == 0:
-        want_l = 1
-        want_w = 1
-        want_c = 1
+want_l: int32 = 0
+want_w: int32 = 0
+want_c: int32 = 0
+lines: uint64 = 0
+words: uint64 = 0
+byte_ct: uint64 = 0
 
+
+# Count everything `fd` gives, into lines/words/byte_ct.
+def count_fd(fd: int32):
     buf: Array[1024, uint8]
-    lines: uint64 = 0
-    words: uint64 = 0
-    byte_ct: uint64 = 0
     in_word: int32 = 0
+    lines = 0
+    words = 0
+    byte_ct = 0
     while True:
-        n: int64 = sys_read(0, &buf[0], 1024)
+        n: int64 = sys_read(fd, &buf[0], 1024)
         if n <= 0:
             break
         i: uint64 = 0
@@ -95,21 +81,87 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     words = words + 1
                     in_word = 1
             i = i + 1
-    # Emit only the selected columns, space-separated in canonical
-    # wc order (lines, words, bytes), then a newline.
+
+
+# The selected columns, space-separated in canonical wc order (lines,
+# words, bytes), then the name if there is one, then a newline.
+def emit(l: uint64, w: uint64, c: uint64, name: Ptr[uint8]):
     printed: int32 = 0
     if want_l != 0:
-        put_dec(lines)
+        put_dec(l)
         printed = 1
     if want_w != 0:
         if printed != 0:
             sys_write(1, " ", 1)
-        put_dec(words)
+        put_dec(w)
         printed = 1
     if want_c != 0:
         if printed != 0:
             sys_write(1, " ", 1)
-        put_dec(byte_ct)
-        printed = 1
+        put_dec(c)
+    if cast[uint64](name) != 0:
+        sys_write(1, " ", 1)
+        k: uint64 = 0
+        while name[k] != 0:
+            k = k + 1
+        sys_write(1, name, k)
     sys_write(1, "\n", 1)
-    return 0
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    # Flags: -l lines, -w words, -c bytes, -m chars (==bytes for byte
+    # streams). Combinable (`-lw`). No count flag selected => all three.
+    nfiles: int32 = 0
+    ai: int32 = 1
+    while ai < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
+        if a[0] == 45 and a[1] != 0:      # '-' followed by flag letters
+            fi: uint64 = 1
+            while a[fi] != 0:
+                f: uint8 = a[fi]
+                if f == 108:              # 'l'
+                    want_l = 1
+                elif f == 119:            # 'w'
+                    want_w = 1
+                elif f == 99 or f == 109:  # 'c' / 'm'
+                    want_c = 1
+                fi = fi + 1
+        else:
+            nfiles = nfiles + 1
+        ai = ai + 1
+    if want_l == 0 and want_w == 0 and want_c == 0:
+        want_l = 1
+        want_w = 1
+        want_c = 1
+
+    if nfiles == 0:
+        count_fd(0)
+        emit(lines, words, byte_ct, cast[Ptr[uint8]](0))
+        return 0
+    rc: int32 = 0
+    tl: uint64 = 0
+    tw: uint64 = 0
+    tc: uint64 = 0
+    ai = 1
+    while ai < argc:
+        a2: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
+        ai = ai + 1
+        if a2[0] == 45 and a2[1] != 0:
+            continue
+        fd: int32 = 0
+        if a2[0] != 45:                   # a lone "-" is stdin
+            fd = sys_open(cast[Ptr[char]](a2))
+            if fd < 0:
+                sys_write(2, "wc: cannot open file\n", 21)
+                rc = 1
+                continue
+        count_fd(fd)
+        if fd != 0:
+            sys_close(fd)
+        emit(lines, words, byte_ct, a2)
+        tl = tl + lines
+        tw = tw + words
+        tc = tc + byte_ct
+    if nfiles > 1:
+        emit(tl, tw, tc, "total")
+    return rc

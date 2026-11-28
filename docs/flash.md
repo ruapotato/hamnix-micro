@@ -2,12 +2,17 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Flash: files that survive a reset
 
-Status: **emulators only.** The file system and everything above it run in
-QEMU on a model of a NOR chip and are tested there, power cuts included.
-The Feather nRF52840's driver for its 2 MB flash chip has run only against
-this tree's own models of the QSPI peripheral and of the chip; **it has
-never run on the chip.** Section 9 is the order in which to try it on a
-real board, read-only steps first.
+Status: **emulator-tested, and run on one real Feather.** The file system
+and everything above it run in QEMU on a model of a NOR chip and are
+tested there, power cuts included; the Feather nRF52840's driver for its
+2 MB flash chip is tested against this tree's own models of the QSPI
+peripheral and of the chip. On 2026-11-28 it also ran on the real chip
+(format, files across resets, rewrites with erases, a full device: the
+last section), with the builds `a1e9074` and `5ed0536`, which are from
+before flash storage was merged into version 0.8 and the smaller shell.
+**The merged system has run in emulators only**, and a power cut during a
+write has never been tried on the chip. Section 9 is the order in which a
+first try on a board was made, read-only steps first.
 
 Until now every file lived in RAM. With a flash device a board has a second
 place, `/n/flash`, whose files are there after a reset or a power cut.
@@ -585,7 +590,8 @@ compaction, a full device, Ctrl-C during a long copy, a program run from
 flash (typed, output not captured).
 
 A stall first reported from the board (`wc FILE`, `head FILE`, `od FILE`)
-was not the flash: those programs read standard input only.
+was not the flash: those programs read standard input only then (they
+take a file argument since the merge).
 
 Later the same day, commit `5ed0536` on the chip:
 
@@ -594,7 +600,8 @@ Later the same day, commit `5ed0536` on the chip:
   reset (`halt 0`).
 * The device filled with twelve copies of `/bin/hamsh` (170 KB each):
   `free 3K`, the thirteenth refused with "no space left" (the message
-  wrongly speaks of the kernel's memory: it is the tmpfs wording). All
+  then spoke of the kernel's memory, the tmpfs wording; since the merge
+  a write to the flash says `no space left on the flash`, emulator-tested). All
   removed: `free 1996K`. A copy written onto the reused sectors
   (`erases 86` by then, `most 2`) fetched to the PC: identical.
   `errors 0` throughout.
@@ -603,4 +610,6 @@ Still not run on the chip: a power cut, Ctrl-C during a long copy.
 
 Seen beside it: a nested shell loop of 10 x 20 literal items ended with
 `hamsh: uncaught exception: value arena exhausted (VAL_MAX=256 live
-cells)` on the Feather's shell configuration.
+cells)` on the Feather's shell configuration. That limit went with the
+shell's growing heap ([`shell-memory.md`](shell-memory.md)), which has
+run in emulators only.

@@ -12,6 +12,7 @@
 # Lines longer than LINE_BUF are clipped at the buffer edge.
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 
@@ -85,6 +86,7 @@ def emit(buf: Ptr[uint8], blen: uint64, count: uint64):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    in_fd: int32 = 0                        # stdin, or FILE (Hamnix Micro)
     i: int32 = 1
     while i < argc:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[cast[uint64](i)])
@@ -104,6 +106,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     write_str(2, "uniq: unknown flag\n")
                     return 1
                 k = k + 1
+        elif a[0] != 45 and in_fd == 0:
+            in_fd = sys_open(cast[Ptr[char]](a))
+            if in_fd < 0:
+                write_str(2, "uniq: cannot open file\n")
+                return 1
         i = i + 1
 
     chunk: Array[256, uint8]
@@ -113,7 +120,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     have_prev: int32 = 0
 
     while True:
-        n: int64 = sys_read(0, &chunk[0], 256)
+        n: int64 = sys_read(in_fd, &chunk[0], 256)
         if n <= 0:
             break
         bi: uint64 = 0

@@ -101,6 +101,14 @@ step facts facts
 step image python3 -I tests/nrf52/check_image.py tests/nrf52/feather_facts.txt $B
 step uf2conv uf2conv
 step code code
+# The RTC and UARTE drivers against register models whose clock runs while
+# the driver computes (what Renode cannot show), and the same test against
+# two earlier versions of the RTC driver, which it must fail on: the one
+# that hung `sleep` on the first real board, and the one that assumed the
+# counter was 0 after a boot loader had used it.
+step drvtest bash tests/nrf52/drvtest.sh
+step drvtest_old_compare bash tests/nrf52/drvtest.sh 'a2c97fd^' rtc-compare 'never more than 5 ms'
+step drvtest_old_start bash tests/nrf52/drvtest.sh f9fee6f rtc-start 'count of 5000 left'
 step renode bash tests/nrf52/renode_session.sh
 step renode9p bash tests/nrf52/renode_9p.sh
 echo "[nrf52] $failed failed steps"

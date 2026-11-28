@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Stand-in for kernel/cpu.ad in the nRF52 driver test image
+# (tests/nrf52/drvtest.sh): every register access of soc/nrf52/rtc.ad and
+# uarte.ad lands here and is answered by a model of that block at the
+# nRF52840's real addresses (tests/nrf52/models/*_model.ad), so the drivers
+# run unchanged, with their production base addresses.  The NVIC registers
+# the drivers touch (ISER0, ICER0, ISPR0, ICPR0) are modelled too and never
+# reach the emulator's NVIC.  Any other address is the QEMU machine's own
+# (its UART prints the results).
+#
+# Time.  Model time is microseconds.  It moves by m_access_us at every
+# register access (the "speed of the code": an emulator's clock stands
+# still while code runs, which is how the first real board found a race no
+# emulator had shown), by a delay, and in a WFI until an interrupt is
+# pending.  Nothing here is real time.
+
+from tests.nrf52.models.rtc_model import mr_rd, mr_wr, mr_tick_to, mr_irq
+from tests.nrf52.models.uarte_model import mu_rd, mu_wr, mu_tick_to, mu_irq
+
+KERNEL_BASEPRI: uint32 = 0x40
+
+M_UARTE0: uint64 = 0x40002000
+M_RTC1: uint64 = 0x40011000
+M_NVIC_ISER0: uint64 = 0xE000E100
+M_NVIC_ICER0: uint64 = 0xE000E180
+M_NVIC_ISPR0: uint64 = 0xE000E200
+M_NVIC_ICPR0: uint64 = 0xE000E280
+M_IRQ_UARTE0: uint32 = 0x4          # interrupt 2
+M_IRQ_RTC1: uint32 = 0x20000        # interrupt 17
+
+m_now_us: uint64 = 0
+m_access_us: uint64 = 1             # model microseconds per register access
+m_iser: uint32 = 0
+m_pend: uint32 = 0                  # the NVIC's pending latches
+m_wfi_cap_us: uint64 = 700000000    # a WFI that nothing ends is given up after this (and counted)
+m_wfi_stuck: uint32 = 0
+m_wfis: uint32 = 0
+m_basepri: uint32 = 0
+
+
+def m_advance(us: uint64):
+    m_now_us = m_now_us + us
+    mr_tick_to(m_now_us)
+    mu_tick_to(m_now_us)
+
+
+# The interrupt lines are levels (event AND its enable bit): the pending
+# latch follows them, and a write to ICPR cannot clear a line that is high.
+def m_pending() -> uint32:
+    if mr_irq() != 0:
+        m_pend = m_pend | M_IRQ_RTC1
+    if mu_irq() != 0:
+        m_pend = m_pend | M_IRQ_UARTE0
+    return m_pend
+
+
+# The test plays the processor taking interrupt `bit`: 1 when it is pending
+# and enabled (the latch is cleared, as on exception entry).
+def m_take_irq(bit: uint32) -> uint32:
+    if (m_pending() & m_iser & bit) == 0:
+        return 0
+    m_pend = m_pend & (0xFFFFFFFF ^ bit)
+    return 1
+
+
+def mmio_read32(addr: uint64) -> uint32:
+    if addr >= M_RTC1 and addr < M_RTC1 + 0x1000:
+        m_advance(m_access_us)
+        return mr_rd(addr - M_RTC1)
+    if addr >= M_UARTE0 and addr < M_UARTE0 + 0x1000:
+        m_advance(m_access_us)
+        return mu_rd(addr - M_UARTE0)
+    if addr == M_NVIC_ISER0 or addr == M_NVIC_ICER0:
+        return m_iser
+    if addr == M_NVIC_ISPR0 or addr == M_NVIC_ICPR0:
+        return m_pending()
+    return cast[Ptr[volatile uint32]](addr)[0]
+
+
+def mmio_write32(addr: uint64, v: uint32):
+    if addr >= M_RTC1 and addr < M_RTC1 + 0x1000:
+        m_advance(m_access_us)
+        mr_wr(addr - M_RTC1, v)
+        return
+    if addr >= M_UARTE0 and addr < M_UARTE0 + 0x1000:
+        m_advance(m_access_us)
+        mu_wr(addr - M_UARTE0, v)
+        return
+    if addr == M_NVIC_ISER0:
+        m_iser = m_iser | v
+        return
+    if addr == M_NVIC_ICER0:
+        m_iser = m_iser & (0xFFFFFFFF ^ v)
+        return
+    if addr == M_NVIC_ISPR0:
+        m_pend = m_pend | v
+        return
+    if addr == M_NVIC_ICPR0:
+        m_pend = m_pend & (0xFFFFFFFF ^ v)
+        return
+    cast[Ptr[volatile uint32]](addr)[0] = v
+
+
+def mmio_write8(addr: uint64, v: uint32):
+    cast[Ptr[volatile uint8]](addr)[0] = cast[uint8](v)
+
+
+# WFI: time passes, one LFCLK period at a time, until an enabled interrupt
+# is pending (PRIMASK does not stop the wake-up).
+def cpu_wfi():
+    m_wfis = m_wfis + 1
+    t0: uint64 = m_now_us
+    while (m_pending() & m_iser) == 0:
+        if m_now_us - t0 > m_wfi_cap_us:
+            m_wfi_stuck = m_wfi_stuck + 1
+            return
+        m_advance(30)
+
+
+def cpu_irq_save() -> uint32:
+    p: uint32 = m_basepri
+    m_basepri = KERNEL_BASEPRI
+    return p
+
+
+def cpu_irq_restore(prev: uint32):
+    m_basepri = prev
+
+
+def cpu_basepri() -> uint32:
+    return m_basepri
+
+
+def cpu_set_basepri(v: uint32):
+    m_basepri = v
+
+
+def cpu_primask() -> uint32:
+    return 0
+
+
+def cpu_ipsr() -> uint32:
+    return 0
+
+
+def cpu_control() -> uint32:
+    return 0
+
+
+def cpu_psp() -> uint32:
+    return 0
+
+
+def cpu_set_psp(v: uint32):
+    return
+
+
+def cpu_msp() -> uint32:
+    return 0
+
+
+def cpu_sp() -> uint32:
+    return 0
+
+
+def cpu_isb():
+    return
+
+
+def cpu_irq_disable():
+    return
+
+
+def cpu_irq_enable():
+    return
+
+
+def cpu_wait_for_interrupt():
+    cpu_wfi()

@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A model of the nRF52840's UARTE (one instance) for
+# tests/nrf52/drvtest_main.ad.  My reading of Nordic's product specification
+# (UARTE: "reception", "transmission", "error conditions") and of what
+# Zephyr's and Nordic's drivers assume (a hardware receive FIFO of 5 bytes),
+# not an independent oracle.  What it models that Renode's UARTE does not:
+#
+#   * receive: a byte goes into the DMA buffer only while a transfer is
+#     running (STARTRX ... ENDRX).  Otherwise it waits in a FIFO of
+#     mu_fifo_depth bytes; a byte that finds the FIFO full is LOST, sets
+#     ERRORSRC.OVERRUN and raises ERROR.  STARTRX takes PTR and MAXCNT as
+#     they are at that moment and first empties the FIFO into the buffer;
+#   * the receiver keeps running after an error;
+#   * transmit: a byte takes MU_CHAR_US of model time; ENDTX comes after
+#     the last one (never, with mu_tx_stuck set);
+#   * ERRORSRC bits are cleared by writing 1.
+# No pins, no flow-control lines, no baud rate other than as MU_CHAR_US.
+
+MU_CHAR_US: uint64 = 87             # ten bits at 115200 baud
+
+mu_fifo_depth: uint32 = 5
+mu_fifo: Array[8, uint8]
+mu_fifo_n: uint32 = 0
+mu_rx_active: uint32 = 0
+mu_rx_ptr: uint32 = 0
+mu_rx_max: uint32 = 0
+mu_rx_amount: uint32 = 0
+mu_ptr_reg: uint32 = 0
+mu_max_reg: uint32 = 0
+mu_ev_endrx: uint32 = 0
+mu_ev_rxto: uint32 = 0
+mu_ev_error: uint32 = 0
+mu_ev_endtx: uint32 = 0
+mu_errorsrc: uint32 = 0
+mu_inten: uint32 = 0
+mu_enable: uint32 = 0
+mu_lost: uint32 = 0                 # bytes lost to an overrun
+mu_startrx_n: uint32 = 0
+mu_bad_start: uint32 = 0            # STARTRX while a transfer was running, or with the ENDRX event still set
+mu_tx_ptr: uint32 = 0
+mu_tx_max: uint32 = 0
+mu_tx_busy_until: uint64 = 0
+mu_tx_active: uint32 = 0
+mu_tx_stuck: uint32 = 0
+mu_tx_overlap: uint32 = 0           # STARTTX while a byte was still being sent
+mu_wire: Array[64, uint8]           # what was transmitted
+mu_wire_n: uint32 = 0
+mu_now: uint64 = 0
+
+
+def mu_reset():
+    mu_fifo_n = 0
+    mu_rx_active = 0
+    mu_ev_endrx = 0
+    mu_ev_rxto = 0
+    mu_ev_error = 0
+    mu_ev_endtx = 0
+    mu_errorsrc = 0
+    mu_inten = 0
+    mu_lost = 0
+    mu_startrx_n = 0
+    mu_bad_start = 0
+    mu_tx_active = 0
+    mu_tx_stuck = 0
+    mu_tx_overlap = 0
+    mu_wire_n = 0
+
+
+def _to_buffer(c: uint32):
+    cast[Ptr[uint8]](cast[uint64](mu_rx_ptr))[mu_rx_amount] = cast[uint8](c)
+    mu_rx_amount = mu_rx_amount + 1
+    if mu_rx_amount >= mu_rx_max:
+        mu_rx_active = 0
+        mu_ev_endrx = 1
+
+
+# A byte arrives on the line.
+def mu_rx_inject(c: uint32):
+    if mu_rx_active != 0:
+        _to_buffer(c)
+        return
+    if mu_fifo_n >= mu_fifo_depth:
+        mu_lost = mu_lost + 1
+        mu_errorsrc = mu_errorsrc | 1
+        mu_ev_error = 1
+        return
+    mu_fifo[mu_fifo_n] = cast[uint8](c)
+    mu_fifo_n = mu_fifo_n + 1
+
+
+def _fifo_drain():
+    while mu_rx_active != 0 and mu_fifo_n > 0:
+        c: uint32 = cast[uint32](mu_fifo[0])
+        i: uint32 = 1
+        while i < mu_fifo_n:
+            mu_fifo[i - 1] = mu_fifo[i]
+            i = i + 1
+        mu_fifo_n = mu_fifo_n - 1
+        _to_buffer(c)
+
+
+def mu_tick_to(now_us: uint64):
+    mu_now = now_us
+    if mu_tx_active != 0 and mu_tx_stuck == 0 and now_us >= mu_tx_busy_until:
+        mu_tx_active = 0
+        mu_ev_endtx = 1
+
+
+def mu_irq() -> uint32:
+    if mu_ev_endrx != 0 and (mu_inten & 0x10) != 0:
+        return 1
+    if mu_ev_error != 0 and (mu_inten & 0x200) != 0:
+        return 1
+    return 0
+
+
+def mu_rd(off: uint64) -> uint32:
+    if off == 0x110:
+        return mu_ev_endrx
+    if off == 0x120:
+        return mu_ev_endtx
+    if off == 0x124:
+        return mu_ev_error
+    if off == 0x144:
+        return mu_ev_rxto
+    if off == 0x480:
+        return mu_errorsrc
+    if off == 0x304 or off == 0x308:
+        return mu_inten
+    if off == 0x500:
+        return mu_enable
+    if off == 0x53C:
+        return mu_rx_amount
+    return 0
+
+
+def mu_wr(off: uint64, v: uint32):
+    if off == 0x000:                    # STARTRX
+        mu_startrx_n = mu_startrx_n + 1
+        if mu_rx_active != 0 or mu_ev_endrx != 0:
+            mu_bad_start = mu_bad_start + 1
+        mu_rx_ptr = mu_ptr_reg
+        mu_rx_max = mu_max_reg
+        mu_rx_amount = 0
+        mu_rx_active = 1
+        _fifo_drain()
+    elif off == 0x004:                  # STOPRX
+        if mu_rx_active != 0:
+            mu_rx_active = 0
+            mu_ev_endrx = 1
+        mu_ev_rxto = 1
+    elif off == 0x008:                  # STARTTX
+        if mu_tx_active != 0:
+            mu_tx_overlap = mu_tx_overlap + 1
+        i: uint32 = 0
+        while i < mu_tx_max:
+            if mu_wire_n < 64:
+                mu_wire[mu_wire_n] = cast[Ptr[uint8]](cast[uint64](mu_tx_ptr))[i]
+                mu_wire_n = mu_wire_n + 1
+            i = i + 1
+        mu_tx_active = 1
+        mu_tx_busy_until = mu_now + MU_CHAR_US * cast[uint64](mu_tx_max)
+    elif off == 0x00C:                  # STOPTX
+        mu_tx_active = 0
+    elif off == 0x110:
+        if v == 0:
+            mu_ev_endrx = 0
+    elif off == 0x120:
+        if v == 0:
+            mu_ev_endtx = 0
+    elif off == 0x124:
+        if v == 0:
+            mu_ev_error = 0
+    elif off == 0x144:
+        if v == 0:
+            mu_ev_rxto = 0
+    elif off == 0x304:
+        mu_inten = mu_inten | v
+    elif off == 0x308:
+        mu_inten = mu_inten & (0xFFFFFFFF ^ v)
+    elif off == 0x480:
+        mu_errorsrc = mu_errorsrc & (0xFFFFFFFF ^ v)
+    elif off == 0x500:
+        mu_enable = v
+    elif off == 0x534:
+        mu_ptr_reg = v
+    elif off == 0x538:
+        mu_max_reg = v
+    elif off == 0x544:
+        mu_tx_ptr = v
+    elif off == 0x548:
+        mu_tx_max = v

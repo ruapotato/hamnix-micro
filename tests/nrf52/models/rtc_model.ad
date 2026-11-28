@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A model of the nRF52840's RTC (one instance, prescaler 0) for
+# tests/nrf52/drvtest_main.ad.  It is my reading of Nordic's product
+# specification (RTC: "compare feature", "task and event jitter/delay"),
+# not an independent oracle.  What it models, because the driver's
+# correctness on the chip depends on it and no emulator in use here does:
+#
+#   * the counter counts the 32768 Hz clock whatever the processor is
+#     doing: it moves with model time, between any two register accesses;
+#   * a CC equal to COUNTER or COUNTER + 1 at the moment it is written
+#     raises no COMPARE (the specification says "may not"; the model takes
+#     the bad case).  COUNTER + 2 or later does;
+#   * when CC is written while the old CC is COUNTER + 1 or + 2, the old
+#     value may still match (taken literally: the old value stays in force
+#     for the next two counts);
+#   * STOP and CLEAR act on the 32 kHz clock, here on the second clock edge
+#     after the write (30 to 61 us; the specification: 15 to 46 us); START
+#     likewise;
+#   * 24 bits: a compare that was missed matches again 512 s later.
+
+MR_PERIOD_NS: uint64 = 30518        # one count of the 32768 Hz clock, rounded (1e9 / 32768 = 30517.6)
+
+mr_counter: uint32 = 0
+mr_running: uint32 = 0
+mr_cc: uint32 = 0
+mr_cc_old: uint32 = 0
+mr_cc_old_left: uint32 = 0          # counts for which the old CC still matches
+mr_blind: uint32 = 0                # counts for which the new CC cannot match yet
+mr_event: uint32 = 0
+mr_inten: uint32 = 0
+mr_prescaler: uint32 = 0xFFF
+mr_edges: uint64 = 0                # clock edges so far
+mr_pend_stop: uint32 = 0            # edges until the task acts (0 = none)
+mr_pend_clear: uint32 = 0
+mr_pend_start: uint32 = 0
+mr_events: uint64 = 0               # COMPARE events raised
+mr_prescaler_live: uint32 = 0       # PRESCALER written while the counter was running
+mr_cc_writes: uint64 = 0
+
+
+def mr_reset(counter: uint32, running: uint32):
+    mr_counter = counter
+    mr_running = running
+    mr_cc = 0
+    mr_cc_old_left = 0
+    mr_blind = 0
+    mr_event = 0
+    mr_inten = 0
+    mr_prescaler = 0xFFF
+    mr_pend_stop = 0
+    mr_pend_clear = 0
+    mr_pend_start = 0
+    mr_events = 0
+    mr_prescaler_live = 0
+    mr_cc_writes = 0
+
+
+def _edge():
+    mr_edges = mr_edges + 1
+    if mr_pend_stop != 0:
+        mr_pend_stop = mr_pend_stop - 1
+        if mr_pend_stop == 0:
+            mr_running = 0
+    if mr_pend_start != 0:
+        mr_pend_start = mr_pend_start - 1
+        if mr_pend_start == 0:
+            mr_running = 1
+    if mr_pend_clear != 0:
+        mr_pend_clear = mr_pend_clear - 1
+        if mr_pend_clear == 0:
+            mr_counter = 0
+            return
+    if mr_running == 0:
+        return
+    mr_counter = (mr_counter + 1) & 0xFFFFFF
+    if mr_blind != 0:
+        mr_blind = mr_blind - 1
+    elif mr_counter == mr_cc:
+        mr_event = 1
+        mr_events = mr_events + 1
+    if mr_cc_old_left != 0:
+        mr_cc_old_left = mr_cc_old_left - 1
+        if mr_counter == mr_cc_old:
+            mr_event = 1
+            mr_events = mr_events + 1
+
+
+def mr_tick_to(now_us: uint64):
+    want: uint64 = now_us * 1000 / MR_PERIOD_NS
+    while mr_edges < want:
+        _edge()
+
+
+def mr_irq() -> uint32:
+    if mr_event != 0 and (mr_inten & 0x10000) != 0:
+        return 1
+    return 0
+
+
+def mr_rd(off: uint64) -> uint32:
+    if off == 0x504:
+        return mr_counter
+    if off == 0x140:
+        return mr_event
+    if off == 0x540:
+        return mr_cc
+    if off == 0x304 or off == 0x308:
+        return mr_inten
+    if off == 0x508:
+        return mr_prescaler
+    return 0
+
+
+def mr_wr(off: uint64, v: uint32):
+    if off == 0x000:
+        mr_pend_start = 2
+    elif off == 0x004:
+        mr_pend_stop = 2
+    elif off == 0x008:
+        mr_pend_clear = 2
+    elif off == 0x140:
+        if v == 0:
+            mr_event = 0
+    elif off == 0x304:
+        mr_inten = mr_inten | v
+    elif off == 0x308:
+        mr_inten = mr_inten & (0xFFFFFFFF ^ v)
+    elif off == 0x508:
+        if mr_running != 0:
+            mr_prescaler_live = mr_prescaler_live + 1
+        mr_prescaler = v
+    elif off == 0x540:
+        mr_cc_writes = mr_cc_writes + 1
+        d_old: uint32 = (mr_cc - mr_counter) & 0xFFFFFF
+        mr_cc_old_left = 0
+        if d_old == 1 or d_old == 2:
+            mr_cc_old = mr_cc
+            mr_cc_old_left = d_old
+        mr_cc = v & 0xFFFFFF
+        d: uint32 = (mr_cc - mr_counter) & 0xFFFFFF
+        mr_blind = 0
+        if d == 1:
+            mr_blind = 1                # COUNTER + 1: the match at the next count is not seen
+        # d == 0 needs nothing: the counter is not at CC again for 2^24 counts

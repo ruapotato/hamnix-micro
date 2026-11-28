@@ -313,6 +313,7 @@ $(B)/hmicro.uf2: $(B)/hmicro.hex scripts/mkuf2.py
 # (tests/nrf52/run_all.sh).
 test-nrf52:
 	$(MAKE) BOARD=feather-nrf52840 ADDER=$(ADDER)
+	$(MAKE) ADDER=$(ADDER) build/startup.o build/aeabi.o
 	ADDER=$(ADDER) bash tests/nrf52/run_all.sh
 
 # The kernel tests and the shell session on QEMU's Cortex-M4F machine

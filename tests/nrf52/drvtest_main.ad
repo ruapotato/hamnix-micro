@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# nRF52 driver test image (QEMU mps2-an500; tests/nrf52/drvtest.sh):
+# soc/nrf52/rtc.ad and uarte.ad, compiled unchanged, against register
+# models in which TIME PASSES WHILE CODE RUNS (tests/nrf52/models/).
+#
+# Why: Renode's and QEMU's clocks stand still while the guest computes, so
+# a register written "a moment too late" is never late there.  The first
+# real Feather showed what that hides: the RTC compare for the next tick
+# was written when the counter had already reached it, and nothing fired
+# for 512 s.  Here every register access costs model time (m_access_us), so
+# the counter moves between a driver's read and its write, as on the chip.
+#
+# kernel/cpu.ad and soc/nrf52/delay.ad are replaced in this image's source
+# tree (and imported under those names).  The models are my reading of
+# Nordic's product specification, not an independent oracle: what this
+# proves is that the drivers do what that reading requires.
+#
+# Output: "PASS name" / "FAIL name" per check, then the exit status line.
+
+from kernel.start import hmicro_start
+from kernel.fault import hmicro_fault
+from kernel.print import kputs, kputc, kput_u64, kput_hex32
+from kernel.cpu import mmio_write32, cpu_wfi, m_advance, m_take_irq, m_now_us, m_access_us, m_wfi_stuck, m_iser, m_pend, m_pending, M_IRQ_RTC1, M_IRQ_UARTE0
+from tests.nrf52.models.rtc_model import mr_reset, mr_counter, mr_events, mr_prescaler_live, mr_prescaler, mr_running
+from tests.nrf52.models.uarte_model import mu_reset, mu_rx_inject, mu_lost, mu_rx_active, mu_fifo_n, mu_errorsrc, mu_bad_start, mu_wire, mu_wire_n, mu_tx_overlap, mu_tx_stuck, mu_irq, mu_ev_endrx, mu_startrx_n
+from soc.nrf52.rtc import rtc_tick_start, rtc_tick_ack, rtc_tick_stop_for, rtc_tick_resume, rtc_suspend
+from soc.nrf52.uarte import uarte_init, uarte_putc, uarte_rx_irq_enable, uarte_rx_ready, uarte_getc, uarte_clear_errors, uarte_rx_hold, uarte_rx_off, uarte_rx_on, uarte_rx_guard_ok, uarte_rx_overruns, uarte_rx_errors, uarte_tx_timeouts, UARTE_BAUD_115200
+
+RTC1: uint64 = 0x40011000
+UARTE0: uint64 = 0x40002000
+
+failures: uint32 = 0
+res: Array[2, uint64]
+got: Array[512, uint8]
+ngot: uint32 = 0
+t_ticks: uint64 = 0                 # tick periods accounted for since rtc_tick_start
+t_start_us: uint64 = 0
+t_last_us: uint64 = 0
+t_max_gap_us: uint64 = 0
+t_first_us: uint64 = 0
+
+
+def check(ok: uint32, name: Ptr[uint8]):
+    if ok != 0:
+        kputs("PASS ")
+    else:
+        kputs("FAIL ")
+        failures = failures + 1
+    kputs(name)
+    kputc(10)
+
+
+def info(name: Ptr[uint8], v: uint64):
+    kputs("INFO ")
+    kputs(name)
+    kputs(": ")
+    kput_u64(v)
+    kputc(10)
+
+
+# ---------------------------------------------------------------- RTC
+def rtc_begin(left_count: uint32, left_running: uint32, access_us: uint64):
+    mr_reset(left_count, left_running)
+    m_access_us = access_us
+    m_iser = M_IRQ_RTC1
+    m_pend = 0
+    rtc_tick_start(RTC1, 1000)
+    t_ticks = 0
+    t_start_us = m_now_us
+    t_last_us = m_now_us
+    t_max_gap_us = 0
+    t_first_us = 0
+
+
+# The processor takes the tick interrupt if it is pending.
+def rtc_irq():
+    if m_take_irq(M_IRQ_RTC1) != 0:
+        n: uint32 = rtc_tick_ack(RTC1)
+        if n != 0:
+            if t_first_us == 0:
+                t_first_us = m_now_us - t_start_us
+            if m_now_us - t_last_us > t_max_gap_us:
+                t_max_gap_us = m_now_us - t_last_us
+            t_last_us = m_now_us
+        t_ticks = t_ticks + cast[uint64](n)
+
+
+# Run the periodic tick for `ms` of model time; the "program" between
+# interrupts is `step_us` long.
+def rtc_run(ms: uint64, step_us: uint64):
+    end: uint64 = m_now_us + ms * 1000
+    while m_now_us < end:
+        m_advance(step_us)
+        rtc_irq()
+    if m_now_us - t_last_us > t_max_gap_us:
+        t_max_gap_us = m_now_us - t_last_us     # a tick that stopped altogether
+
+
+def elapsed_ms() -> uint64:
+    return (m_now_us - t_start_us) / 1000
+
+
+def near(a: uint64, b: uint64, tol: uint64) -> uint32:
+    if a > b:
+        return cast[uint32](a - b <= tol)
+    return cast[uint32](b - a <= tol)
+
+
+def test_rtc_periodic(access_us: uint64, step_us: uint64, name_first: Ptr[uint8], name_count: Ptr[uint8], name_gap: Ptr[uint8]):
+    rtc_begin(0, 0, access_us)
+    rtc_run(3000, step_us)
+    check(cast[uint32](t_first_us != 0 and t_first_us < 3000), name_first)
+    check(near(t_ticks, elapsed_ms(), 2), name_count)
+    check(cast[uint32](t_max_gap_us < 5000), name_gap)
+    info("  ticks in 3 s", t_ticks)
+    info("  longest gap between tick interrupts, us", t_max_gap_us)
+
+
+def test_rtc():
+    kputs("-- RTC: the periodic tick, with the counter moving while the driver computes\n")
+    test_rtc_periodic(1, 50, "rtc: 1 us per register access: the first tick comes within 3 ms", "rtc: ... 3000 ticks in 3 s", "rtc: ... never more than 5 ms without a tick")
+    test_rtc_periodic(13, 50, "rtc: 13 us per access: the first tick comes within 3 ms", "rtc: ... 3000 ticks in 3 s", "rtc: ... never more than 5 ms without a tick")
+    # One whole count per register access: between the driver's read of
+    # COUNTER and its write of CC the counter has moved on.  This is the
+    # fault of the first real board (a compare written at COUNTER + 1 never
+    # fires; the tick stopped for 512 s).
+    test_rtc_periodic(31, 50, "rtc: a count (31 us) per access: the first tick comes within 3 ms", "rtc: ... 3000 ticks in 3 s (a CC that the counter has passed is aimed again)", "rtc: ... never more than 5 ms without a tick")
+    test_rtc_periodic(70, 50, "rtc: two counts (70 us) per access: the first tick comes within 3 ms", "rtc: ... 3000 ticks in 3 s", "rtc: ... never more than 5 ms without a tick")
+    # The interrupt taken up to a millisecond late (interrupts masked, a
+    # handler of the same priority): the next tick is then due at once, and
+    # the compare has to be aimed 2 or 3 counts ahead of a counter that moves.
+    test_rtc_periodic(31, 997, "rtc: a count per access, the interrupt up to 1 ms late: the first tick comes within 3 ms", "rtc: ... 3000 ticks in 3 s", "rtc: ... never more than 5 ms without a tick")
+    test_rtc_periodic(7, 1493, "rtc: 7 us per access, the interrupt up to 1.5 ms late: the first tick comes within 3 ms", "rtc: ... 3000 ticks in 3 s", "rtc: ... never more than 5 ms without a tick")
+
+    kputs("-- RTC: started after a boot loader that used it\n")
+    rtc_begin(5000, 0, 1)
+    rtc_run(20, 50)
+    check(cast[uint32](t_first_us != 0 and t_first_us < 3000), "rtc: a count of 5000 left in a stopped counter: the first tick still comes within 3 ms")
+    check(near(t_ticks, elapsed_ms(), 2), "rtc: ... and the clock does not jump (20 ticks in 20 ms)")
+    rtc_begin(123456, 1, 1)
+    check(cast[uint32](mr_prescaler_live == 0 and mr_prescaler == 0), "rtc: a counter left RUNNING: PRESCALER is written only after STOP has acted")
+    rtc_run(20, 50)
+    check(cast[uint32](t_first_us != 0 and t_first_us < 3000) & near(t_ticks, elapsed_ms(), 2), "rtc: ... first tick within 3 ms, 20 ticks in 20 ms")
+    rtc_begin(0xFFFFF0, 0, 1)
+    rtc_run(20, 50)
+    check(near(t_ticks, elapsed_ms(), 2), "rtc: a count left just below the 24-bit wrap: 20 ticks in 20 ms")
+
+    kputs("-- RTC: tickless idle\n")
+    a: uint64 = 1
+    while a <= 31:
+        rtc_begin(0, 0, a)
+        rtc_run(10, 50)
+        k: uint32 = 0
+        ok: uint32 = 1
+        sleeps: uint32 = 0
+        while k < 5:
+            # the idle thread's loop: sleep until 500 ticks have gone by,
+            # however often something ends a sleep early
+            t0: uint64 = m_now_us
+            acc: uint64 = 0
+            while acc < 500:
+                if rtc_tick_stop_for(RTC1, cast[uint32](500 - acc)) == 0:
+                    m_advance(40)       # a tick is due: take it first
+                    before: uint64 = t_ticks
+                    rtc_irq()
+                    acc = acc + (t_ticks - before)
+                    continue
+                cpu_wfi()
+                sleeps = sleeps + 1
+                r: uint32 = rtc_tick_resume(RTC1)
+                t_ticks = t_ticks + cast[uint64](r)
+                acc = acc + cast[uint64](r)
+                rtc_irq()
+            if acc != 500 or near((m_now_us - t0) / 1000, 500, 1) == 0:
+                ok = 0
+            rtc_run(3, 50)
+            k = k + 1
+        info("  sleeps (WFI) for five stretches of 500 ticks", cast[uint64](sleeps))
+        if a == 1:
+            check(ok, "rtc: tickless, 1 us per access: five stretches of 500 idle ticks each take 500 ms and account for 500")
+            check(near(t_ticks, elapsed_ms(), 2), "rtc: ... and the clock is right afterwards")
+        else:
+            check(ok, "rtc: tickless, a count per access: five stretches of 500 idle ticks each take 500 ms and account for 500")
+            check(near(t_ticks, elapsed_ms(), 2), "rtc: ... and the clock is right afterwards")
+        a = a + 30
+    check(cast[uint32](m_wfi_stuck == 0), "rtc: no sleep had to be given up by the model (no compare was missed)")
+    # a sleep ended early by another interrupt
+    rtc_begin(0, 0, 1)
+    rtc_run(5, 50)
+    while rtc_tick_stop_for(RTC1, 1000) == 0:
+        m_advance(40)
+        rtc_irq()
+    m_advance(123456)                   # 123 ms into it ...
+    r2: uint32 = rtc_tick_resume(RTC1)  # ... something else woke the processor
+    t_ticks = t_ticks + cast[uint64](r2)
+    check(near(cast[uint64](r2), 123, 1), "rtc: a tickless sleep ended early after 123 ms accounts for 123 ticks")
+    rtc_run(50, 50)
+    check(near(t_ticks, elapsed_ms(), 2), "rtc: ... and the periodic tick goes on")
+    # the longest sleep the driver takes: 60 s
+    while rtc_tick_stop_for(RTC1, 0xFFFFFF) == 0:
+        m_advance(40)
+        rtc_irq()
+    cpu_wfi()
+    r2 = rtc_tick_resume(RTC1)
+    t_ticks = t_ticks + cast[uint64](r2)
+    rtc_irq()
+    check(near(cast[uint64](r2), 60000, 1), "rtc: a sleep with no timer set is cut at 60 s (the 24-bit counter wraps at 512 s)")
+
+    kputs("-- RTC: suspend\n")
+    a = 1
+    while a <= 31:
+        rtc_begin(0, 0, a)
+        rtc_run(5, 50)
+        m_iser = m_iser | M_IRQ_UARTE0
+        rc: int32 = rtc_suspend(RTC1, 2000, 0, M_IRQ_RTC1, &res[0])
+        t_ticks = t_ticks + res[0]
+        if a == 1:
+            check(cast[uint32](rc == 2) & near(res[0], 2000, 1), "rtc: suspend for 2000 ms ends by the timer after 2000 ms")
+        else:
+            check(cast[uint32](rc == 2) & near(res[0], 2000, 1), "rtc: ... the same at a count per register access")
+        check(cast[uint32]((m_iser & M_IRQ_UARTE0) != 0), "rtc: ... and the other interrupts are enabled again")
+        rtc_irq()
+        rtc_run(20, 50)
+        check(near(t_ticks, elapsed_ms(), 2), "rtc: ... and the clock is right afterwards")
+        a = a + 30
+    mmio_write32(0xE000E200, M_IRQ_UARTE0)          # a byte at the console is pending
+    rc2: int32 = rtc_suspend(RTC1, 5000, M_IRQ_UARTE0, M_IRQ_RTC1, &res[0])
+    t_ticks = t_ticks + res[0]
+    check(cast[uint32](rc2 == 1 and res[0] < 3), "rtc: suspend with a wake interrupt already pending returns at once (reason 1)")
+    m_pend = m_pend & (0xFFFFFFFF ^ M_IRQ_UARTE0)
+    rc2 = rtc_suspend(RTC1, 200000, 0, M_IRQ_RTC1, &res[0])
+    t_ticks = t_ticks + res[0]
+    info("  suspend 200 s: milliseconds accounted", res[0])
+    info("  suspend 200 s: times the processor woke", res[1])
+    check(cast[uint32](rc2 == 2 and res[1] >= 2 and res[1] <= 3) & near(res[0], 200000, 1), "rtc: suspend for 200 s: two stretches (the counter is read every 128 s), 200000 ms")
+    rtc_irq()
+    rtc_run(20, 50)
+    check(near(t_ticks, elapsed_ms(), 3), "rtc: ... and the clock is right afterwards")
+    check(cast[uint32](m_wfi_stuck == 0), "rtc: no suspend had to be given up by the model")
+
+
+# ---------------------------------------------------------------- UARTE
+# What drivers/tty/console.ad's receive handler does with the driver.
+def uart_irq():
+    if m_take_irq(M_IRQ_UARTE0) == 0:
+        return
+    uarte_clear_errors(UARTE0)
+    while uarte_rx_ready(UARTE0) != 0:
+        c: uint32 = uarte_getc(UARTE0)
+        if ngot < 512:
+            got[ngot] = cast[uint8](c)
+            ngot = ngot + 1
+
+
+def pat(i: uint32) -> uint32:
+    return (i * 7 + 1) & 0xFF
+
+
+# `n` bytes arrive back to back; the processor gets to the receive
+# interrupt only after every `late` bytes (interrupts masked, or a handler
+# of the same priority running, for that long).
+def burst(n: uint32, late: uint32):
+    ngot = 0
+    i: uint32 = 0
+    while i < n:
+        mu_rx_inject(pat(i))
+        m_advance(87)
+        i = i + 1
+        if (i % late) == 0:
+            uart_irq()
+    uart_irq()
+    uart_irq()
+
+
+def in_order(n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if cast[uint32](got[i]) != pat(i):
+            return 0
+        i = i + 1
+    return 1
+
+
+# got[] is a subsequence of the pattern (bytes missing, none invented or swapped)
+def subsequence(n: uint32) -> uint32:
+    j: uint32 = 0
+    i: uint32 = 0
+    while i < ngot:
+        while j < n and pat(j) != cast[uint32](got[i]):
+            j = j + 1
+        if j >= n:
+            return 0
+        j = j + 1
+        i = i + 1
+    return 1
+
+
+def test_uarte():
+    kputs("-- UARTE: receive, one byte per transfer, the 5-byte hardware FIFO behind it\n")
+    m_access_us = 1
+    mu_reset()
+    uarte_init(UARTE0, 25, 24, UARTE_BAUD_115200)
+    uarte_rx_irq_enable(UARTE0)
+    m_iser = M_IRQ_UARTE0
+    m_pend = 0
+    burst(300, 1)
+    check(cast[uint32](ngot == 300) & in_order(300), "uarte: 300 bytes back to back (a 9P request and more), an interrupt per byte: all there, in order")
+    burst(300, 6)
+    check(cast[uint32](ngot == 300 and mu_lost == 0 and uarte_rx_overruns == 0) & in_order(300), "uarte: the same with the interrupt held off for 6 bytes at a time (0.5 ms): nothing lost (1 in the transfer, 5 in the FIFO)")
+    burst(300, 9)
+    info("  bytes the model lost with the interrupt held off for 9 bytes at a time", cast[uint64](mu_lost))
+    check(cast[uint32](mu_lost != 0 and ngot == 300 - mu_lost) & subsequence(300), "uarte: held off for 9 bytes (0.8 ms): the FIFO overruns; what arrives is in order, the rest is lost")
+    check(cast[uint32](uarte_rx_overruns != 0 and mu_errorsrc == 0), "uarte: ... the overrun is counted and ERRORSRC is cleared")
+    lost0: uint32 = mu_lost
+    burst(40, 1)
+    check(cast[uint32](ngot == 40 and mu_lost == lost0) & in_order(40), "uarte: ... and the receiver goes on afterwards (40 more bytes arrive)")
+    check(cast[uint32](mu_bad_start == 0), "uarte: STARTRX was never triggered with a transfer running or the ENDRX event still set")
+    check(uarte_rx_guard_ok(), "uarte: nothing was written behind the receive buffer")
+
+    kputs("-- UARTE: the receiver held (the console's input ring is full)\n")
+    uarte_rx_hold(UARTE0, 1)
+    ngot = 0
+    mu_rx_inject(0x41)
+    uart_irq()
+    check(cast[uint32](ngot == 1 and got[0] == 0x41 and mu_rx_active == 0), "uarte: hold: the byte in flight is delivered, the receiver is not restarted")
+    mu_rx_inject(0x42)
+    mu_rx_inject(0x43)
+    mu_rx_inject(0x44)
+    uart_irq()
+    check(cast[uint32](ngot == 1 and mu_fifo_n == 3 and mu_irq() == 0), "uarte: ... three more bytes wait in the FIFO; no interrupt is left asserted")
+    uarte_rx_hold(UARTE0, 0)
+    uart_irq()
+    uart_irq()
+    check(cast[uint32](ngot == 4 and got[1] == 0x42 and got[2] == 0x43 and got[3] == 0x44), "uarte: release: they arrive, in order")
+
+    kputs("-- UARTE: receiver off and on (suspend)\n")
+    uarte_rx_off(UARTE0, M_IRQ_UARTE0)
+    check(cast[uint32](mu_rx_active == 0 and mu_ev_endrx == 0 and (m_pending() & M_IRQ_UARTE0) == 0), "uarte: off: the transfer is stopped, no event and no interrupt left behind")
+    uarte_rx_on(UARTE0)
+    burst(10, 1)
+    check(cast[uint32](ngot == 10) & in_order(10), "uarte: on: bytes arrive again")
+
+    kputs("-- UARTE: transmit\n")
+    t0: uint64 = m_now_us
+    uarte_putc(UARTE0, 72)
+    uarte_putc(UARTE0, 105)
+    uarte_putc(UARTE0, 33)
+    check(cast[uint32](mu_wire_n == 3 and mu_wire[0] == 72 and mu_wire[1] == 105 and mu_wire[2] == 33 and mu_tx_overlap == 0), "uarte: three bytes go out in order, one at a time")
+    check(cast[uint32](m_now_us - t0 >= 3 * 87), "uarte: ... each waited for (three character times passed)")
+    mu_tx_stuck = 1
+    uarte_putc(UARTE0, 88)
+    check(cast[uint32](uarte_tx_timeouts == 1), "uarte: a transmitter that never finishes costs a bounded wait, not a hang")
+    mu_tx_stuck = 0
+    uarte_putc(UARTE0, 89)
+    check(cast[uint32](mu_wire_n == 5 and mu_wire[4] == 89 and uarte_tx_timeouts == 1), "uarte: ... and the next byte goes out")
+
+
+def main() -> int32:
+    kputs("\nHamnix Micro nRF52 driver test (register models with a running clock, QEMU mps2-an500)\n")
+    test_rtc()
+    test_uarte()
+    info("model seconds in all", m_now_us / 1000000)
+    return cast[int32](failures)

@@ -29,6 +29,7 @@
 # specification: a CC of COUNTER or COUNTER+1 may not raise COMPARE).
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_wfi
+from soc.nrf52.delay import delay_us
 
 RTC_TASKS_START: uint64 = 0x000          # hdr: NRF_RTC_Type.TASKS_START
 RTC_TASKS_STOP: uint64 = 0x004           # hdr: NRF_RTC_Type.TASKS_STOP
@@ -49,6 +50,7 @@ RTC_MAX_SLEEP_TICKS: uint32 = 60000      # unchecked: policy -- longest tickless
 
 rtc_hz: uint32 = 1000
 rtc_last24: uint32 = 0                   # COUNTER as last read
+rtc_base24: uint32 = 0                   # COUNTER when the extended count was 0 (rtc_tick_start)
 rtc_count: uint64 = 0                    # the counter extended to 64 bits
 rtc_tick_no: uint64 = 0                  # ticks delivered or accounted for so far
 rtc_long: uint32 = 0                     # the tick is stopped (rtc_tick_stop_for)
@@ -96,7 +98,7 @@ def _aim(base: uint64, k: uint64, now: uint64):
         if cc < c + 3:
             cc = c + 3
             rtc_reaims = rtc_reaims + 1
-        mmio_write32(base + RTC_CC0, cast[uint32](cc) & RTC_COUNTER_MASK)
+        mmio_write32(base + RTC_CC0, (cast[uint32](cc) + rtc_base24) & RTC_COUNTER_MASK)
         if cc >= _now(base) + 2:
             return
         tries = tries + 1
@@ -104,21 +106,44 @@ def _aim(base: uint64, k: uint64, now: uint64):
     mmio_write32(0xE000E200, cast[uint32](1) << cast[uint32]((base >> 12) & 0x1F))    # unchecked: NVIC ISPR0 (ARMv7-M); nRF52 interrupt number = peripheral id
 
 
+# Wait until what a STOP or CLEAR task asked for can be seen.  Both are
+# carried out on the LFCLK, 15 to 46 us after the write (product
+# specification, RTC "task and event jitter/delay"; Nordic's own app_timer
+# waits 47 us).  Bounded by counter reads, because the delay loop needs the
+# cycle counter, which an emulator may not have: about 100 us on the chip.
+RTC_TASK_SETTLE_US: uint32 = 100     # unchecked: policy -- > 46 us, the longest task delay in the product specification
+
+
+def _settle():
+    delay_us(RTC_TASK_SETTLE_US)
+
+
+# The counter is NOT assumed to be 0 afterwards: a boot loader that used
+# this RTC leaves a count in it (Adafruit's runs its timers on RTC1), CLEAR
+# takes effect up to 46 us after it is written, and a count read in that
+# window and then "extended" across the clear would look like 512 s gone
+# by: the first compare would be aimed behind the old count and the first
+# tick would come only when the cleared counter got there.  So: stop, clear,
+# wait, and then take whatever the counter reads as the zero of the
+# extended count.
 def rtc_tick_start(base: uint64, hz: uint32):
     mmio_write32(base + RTC_TASKS_STOP, 1)
     mmio_write32(base + RTC_INTENCLR, 0xFFFFFFFF)
     mmio_write32(base + RTC_EVTENCLR, 0xFFFFFFFF)
+    _settle()                           # PRESCALER may only be written while the RTC is stopped
     mmio_write32(base + RTC_PRESCALER, 0)
     mmio_write32(base + RTC_TASKS_CLEAR, 1)
+    _settle()
     rtc_hz = hz
-    rtc_last24 = 0
+    rtc_base24 = mmio_read32(base + RTC_COUNTER) & RTC_COUNTER_MASK
+    rtc_last24 = rtc_base24
     rtc_count = 0
     rtc_tick_no = 0
     rtc_long = 0
-    _aim(base, 1, 0)
     mmio_write32(base + RTC_EVENTS_COMPARE0, 0)
     mmio_write32(base + RTC_INTENSET, RTC_INT_COMPARE0)
     mmio_write32(base + RTC_TASKS_START, 1)
+    _aim(base, 1, 0)
 
 
 # From the RTC's interrupt handler.  Returns how many ticks are due (the
@@ -200,12 +225,15 @@ def rtc_suspend(base: uint64, ms: uint64, wake_irqs: uint32, rtc_irq_bit: uint32
             nxt = target
         if nxt < now + 3:
             nxt = now + 3
-        mmio_write32(base + RTC_CC0, cast[uint32](nxt) & RTC_COUNTER_MASK)
-        if nxt < _now(base) + 2:
-            continue                    # the counter ran past it: aim again (see _aim)
+        mmio_write32(base + RTC_CC0, (cast[uint32](nxt) + rtc_base24) & RTC_COUNTER_MASK)
+        # Forget an earlier compare BEFORE checking that the new one is
+        # still ahead: once the check has passed, an event can only be the
+        # new compare's, and nothing clears it any more.
         mmio_write32(base + RTC_EVENTS_COMPARE0, 0)
         mmio_read32(base + RTC_EVENTS_COMPARE0)
-        mmio_write32(0xE000E280, rtc_irq_bit)               # unchecked: NVIC ICPR0 -- forget an earlier compare
+        mmio_write32(0xE000E280, rtc_irq_bit)               # unchecked: NVIC ICPR0
+        if nxt < _now(base) + 2:
+            continue                    # the counter ran past it: aim again (see _aim)
         if (mmio_read32(0xE000E200) & wake_irqs) == 0:      # unchecked: NVIC ISPR0
             cpu_wfi()
         wakes = wakes + 1

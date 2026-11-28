@@ -2,7 +2,8 @@
 # Copyright (C) 2026 David Hamner
 # nRF52 driver test image (QEMU mps2-an500; tests/nrf52/drvtest.sh):
 # soc/nrf52/rtc.ad and uarte.ad, compiled unchanged, against register
-# models in which TIME PASSES WHILE CODE RUNS (tests/nrf52/models/).
+# models in which TIME PASSES WHILE CODE RUNS (tests/nrf52/models/): RTC1,
+# UARTE0, and the TIMER1 and PPI that the UARTE driver counts bytes with.
 #
 # Why: Renode's and QEMU's clocks stand still while the guest computes, so
 # a register written "a moment too late" is never late there.  The first
@@ -23,16 +24,19 @@ from kernel.fault import hmicro_fault
 from kernel.print import kputs, kputc, kput_u64, kput_hex32
 from kernel.cpu import mmio_write32, cpu_wfi, m_advance, m_take_irq, m_now_us, m_access_us, m_wfi_stuck, m_iser, m_pend, m_pending, M_IRQ_RTC1, M_IRQ_UARTE0
 from tests.nrf52.models.rtc_model import mr_reset, mr_counter, mr_events, mr_prescaler_live, mr_prescaler, mr_running
-from tests.nrf52.models.uarte_model import mu_reset, mu_rx_inject, mu_lost, mu_rx_active, mu_fifo_n, mu_errorsrc, mu_bad_start, mu_wire, mu_wire_n, mu_tx_overlap, mu_tx_stuck, mu_irq, mu_ev_endrx, mu_startrx_n
+from tests.nrf52.models.uarte_model import mu_reset, mu_rx_inject, mu_rx_inject_framing, mu_lost, mu_rx_active, mu_fifo_n, mu_errorsrc, mu_bad_start, mu_wire, mu_wire_n, mu_tx_overlap, mu_tx_stuck, mu_irq, mu_ev_endrx, mu_startrx_n, mu_short_starts, mu_dma_lag_us
+from tests.nrf52.models.count_model import mc_reset, mc_dead, mc_no_cap1
 from soc.nrf52.rtc import rtc_tick_start, rtc_tick_ack, rtc_tick_stop_for, rtc_tick_resume, rtc_suspend
-from soc.nrf52.uarte import uarte_init, uarte_putc, uarte_rx_irq_enable, uarte_rx_ready, uarte_getc, uarte_clear_errors, uarte_rx_hold, uarte_rx_off, uarte_rx_on, uarte_rx_guard_ok, uarte_rx_overruns, uarte_rx_errors, uarte_tx_timeouts, UARTE_BAUD_115200
+from soc.nrf52.uarte import uarte_init, uarte_hwfc, uarte_putc, uarte_rx_irq_enable, uarte_rx_ready, uarte_getc, uarte_clear_errors, uarte_rx_hold, uarte_rx_off, uarte_rx_on, uarte_rx_guard_ok, uarte_rx_overruns, uarte_rx_errors, uarte_tx_timeouts, uarte_rx_counter, uarte_rx_buf_overruns, uarte_rx_lost, uarte_rx_resyncs, uarte_rx_unsettled, UARTE_BAUD_115200
 
 RTC1: uint64 = 0x40011000
 UARTE0: uint64 = 0x40002000
+TIMER1: uint64 = 0x40009000
+PPI: uint64 = 0x4001F000
 
 failures: uint32 = 0
 res: Array[2, uint64]
-got: Array[512, uint8]
+got: Array[1024, uint8]
 ngot: uint32 = 0
 t_ticks: uint64 = 0                 # tick periods accounted for since rtc_tick_start
 t_start_us: uint64 = 0
@@ -248,7 +252,18 @@ def uart_irq():
     uarte_clear_errors(UARTE0)
     while uarte_rx_ready(UARTE0) != 0:
         c: uint32 = uarte_getc(UARTE0)
-        if ngot < 512:
+        if ngot < 1024:
+            got[ngot] = cast[uint8](c)
+            ngot = ngot + 1
+
+
+# What the console does when it lets a held receiver go: it takes what is
+# there, with interrupts masked, without waiting for an interrupt.
+def uart_poll():
+    uarte_clear_errors(UARTE0)
+    while uarte_rx_ready(UARTE0) != 0:
+        c: uint32 = uarte_getc(UARTE0)
+        if ngot < 1024:
             got[ngot] = cast[uint8](c)
             ngot = ngot + 1
 
@@ -296,52 +311,185 @@ def subsequence(n: uint32) -> uint32:
     return 1
 
 
+def a5_in(n: uint32) -> uint32:
+    k: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        if pat(i) == 0xA5:
+            k = k + 1
+        i = i + 1
+    return k
+
+
 def test_uarte():
-    kputs("-- UARTE: receive, one byte per transfer, the 5-byte hardware FIFO behind it\n")
-    m_access_us = 1
+    kputs("-- UARTE receive: two DMA buffers in turn (ENDRX-STARTRX shortcut, the next address pre-loaded), bytes counted by TIMER1 through PPI\n")
     mu_reset()
+    mc_reset()
     uarte_init(UARTE0, 25, 24, UARTE_BAUD_115200)
+    uarte_rx_counter(TIMER1, PPI, 0)
     uarte_rx_irq_enable(UARTE0)
-    m_iser = M_IRQ_UARTE0
-    m_pend = 0
     burst(300, 1)
     check(cast[uint32](ngot == 300) & in_order(300), "uarte: 300 bytes back to back (a 9P request and more), an interrupt per byte: all there, in order")
+    # typed characters: one at a time, long pauses
+    ngot = 0
+    okt: uint32 = 1
+    k: uint32 = 0
+    while k < 5:
+        mu_rx_inject(0x61 + k)
+        m_advance(87)
+        uart_irq()
+        if ngot != k + 1 or cast[uint32](got[k]) != 0x61 + k or (m_pending() & M_IRQ_UARTE0) != 0:
+            okt = 0
+        m_advance(200000)
+        k = k + 1
+    check(okt, "uarte: a typed character is delivered by the interrupt of its own arrival (five, 0.2 s apart): none waits for a buffer to fill, no interrupt is left asserted")
+    ngot = 0
+    mu_rx_inject(0xA5)
+    m_advance(87)
+    uart_irq()
+    check(cast[uint32](ngot == 1 and got[0] == 0xA5), "uarte: ... also a byte with the value the driver marks unwritten buffer places with (0xA5)")
     burst(300, 6)
-    check(cast[uint32](ngot == 300 and mu_lost == 0 and uarte_rx_overruns == 0) & in_order(300), "uarte: the same with the interrupt held off for 6 bytes at a time (0.5 ms): nothing lost (1 in the transfer, 5 in the FIFO)")
-    burst(300, 9)
-    info("  bytes the model lost with the interrupt held off for 9 bytes at a time", cast[uint64](mu_lost))
-    check(cast[uint32](mu_lost != 0 and ngot == 300 - mu_lost) & subsequence(300), "uarte: held off for 9 bytes (0.8 ms): the FIFO overruns; what arrives is in order, the rest is lost")
-    check(cast[uint32](uarte_rx_overruns != 0 and mu_errorsrc == 0), "uarte: ... the overrun is counted and ERRORSRC is cleared")
-    lost0: uint32 = mu_lost
-    burst(40, 1)
-    check(cast[uint32](ngot == 40 and mu_lost == lost0) & in_order(40), "uarte: ... and the receiver goes on afterwards (40 more bytes arrive)")
-    check(cast[uint32](mu_bad_start == 0), "uarte: STARTRX was never triggered with a transfer running or the ENDRX event still set")
-    check(uarte_rx_guard_ok(), "uarte: nothing was written behind the receive buffer")
-
-    kputs("-- UARTE: the receiver held (the console's input ring is full)\n")
+    check(cast[uint32](ngot == 300 and mu_lost == 0 and uarte_rx_overruns == 0) & in_order(300), "uarte: 300 bytes with the interrupt held off for 6 bytes at a time (0.5 ms): nothing lost")
+    burst(300, 1000)
+    check(cast[uint32](ngot == 300 and mu_lost == 0) & in_order(300), "uarte: a 300-byte burst with the receive interrupt held off for the whole 26 ms: nothing lost, in order")
+    burst(1000, 230)
+    check(cast[uint32](ngot == 1000 and mu_lost == 0) & in_order(1000), "uarte: 1000 bytes with the interrupt 20 ms late every time (230 bytes): nothing lost, in order")
+    check(cast[uint32](uarte_rx_buf_overruns == 0 and uarte_rx_lost == 0 and uarte_rx_resyncs == 0 and uarte_rx_overruns == 0 and uarte_rx_errors == 0), "uarte: ... no overrun, no loss, no disagreement between the byte counter and the transfer ends")
+    info("  STARTRX tasks written by the driver so far", cast[uint64](mu_startrx_n))
+    info("  transfers started by the ENDRX-STARTRX shortcut", cast[uint64](mu_short_starts))
+    check(cast[uint32](mu_startrx_n == 1 and mu_short_starts >= 7 and mu_bad_start == 0), "uarte: the receiver was started once; every later transfer was started by the shortcut")
+    check(uarte_rx_guard_ok(), "uarte: nothing was written behind a receive buffer")
+    # later than the design allows: 60 ms
+    burst(1000, 700)
+    info("  bytes the driver counted as lost with the interrupt 61 ms late", uarte_rx_lost)
+    check(cast[uint32](uarte_rx_buf_overruns != 0 and uarte_rx_lost != 0 and cast[uint64](ngot) + uarte_rx_lost == 1000) & subsequence(1000), "uarte: the interrupt 61 ms late (700 bytes, more than two buffers): whole buffers are lost and COUNTED; what arrives is in order")
+    lost1: uint64 = uarte_rx_lost
+    burst(600, 1)
+    check(cast[uint32](ngot == 600 and uarte_rx_lost == lost1) & in_order(600), "uarte: ... and reception goes on afterwards (600 more bytes, all there)")
+    # a byte that reaches RAM later than its RXDRDY
+    mu_dma_lag_us = 12
+    uns0: uint64 = uarte_rx_unsettled
+    ngot = 0
+    k = 0
+    while k < 40:
+        mu_rx_inject(pat(k))
+        uart_irq()                      # at once: counted, not yet in RAM
+        m_advance(87)
+        uart_irq()
+        k = k + 1
+    check(cast[uint32](ngot == 40 and uarte_rx_unsettled == uns0) & in_order(40), "uarte: a byte that reaches RAM 12 us after its RXDRDY, read by a handler that is there at once: waited for, not read too early")
+    mu_dma_lag_us = 0
+    # a framing error in the middle of a stream
+    err0: uint64 = uarte_rx_errors
+    ngot = 0
+    mu_rx_inject(pat(0))
+    m_advance(87)
+    mu_rx_inject_framing(pat(1))
+    m_advance(87)
+    uart_irq()
+    mu_rx_inject(pat(2))
+    m_advance(87)
+    uart_irq()
+    check(cast[uint32](ngot == 3 and uarte_rx_errors == err0 + 1 and mu_errorsrc == 0 and (m_pending() & M_IRQ_UARTE0) == 0) & in_order(3), "uarte: a framing error: counted, ERRORSRC cleared, the byte and the ones after it arrive, no interrupt left asserted")
+    # hold: nothing is handed over, the buffers go on filling
+    kputs("-- UARTE receive: hold, off and on\n")
     uarte_rx_hold(UARTE0, 1)
     ngot = 0
-    mu_rx_inject(0x41)
-    uart_irq()
-    check(cast[uint32](ngot == 1 and got[0] == 0x41 and mu_rx_active == 0), "uarte: hold: the byte in flight is delivered, the receiver is not restarted")
-    mu_rx_inject(0x42)
-    mu_rx_inject(0x43)
-    mu_rx_inject(0x44)
-    uart_irq()
-    check(cast[uint32](ngot == 1 and mu_fifo_n == 3 and mu_irq() == 0), "uarte: ... three more bytes wait in the FIFO; no interrupt is left asserted")
+    k = 0
+    while k < 200:
+        mu_rx_inject(pat(k))
+        m_advance(87)
+        uart_irq()
+        k = k + 1
+    check(cast[uint32](ngot == 0 and mu_irq() == 0), "uarte: hold: nothing is handed over and no interrupt is asserted while 200 bytes arrive")
     uarte_rx_hold(UARTE0, 0)
-    uart_irq()
-    uart_irq()
-    check(cast[uint32](ngot == 4 and got[1] == 0x42 and got[2] == 0x43 and got[3] == 0x44), "uarte: release: they arrive, in order")
-
-    kputs("-- UARTE: receiver off and on (suspend)\n")
+    uart_poll()
+    check(cast[uint32](ngot == 200 and mu_lost == 0) & in_order(200), "uarte: release: all 200 arrive, in order (they were in the DMA buffers)")
+    uarte_rx_hold(UARTE0, 1)
+    lost2: uint64 = uarte_rx_lost
+    ngot = 0
+    k = 0
+    while k < 900:
+        mu_rx_inject(pat(k))
+        m_advance(87)
+        k = k + 1
+    uarte_rx_hold(UARTE0, 0)
+    uart_poll()
+    check(cast[uint32](uarte_rx_lost != lost2 and cast[uint64](ngot) + (uarte_rx_lost - lost2) == 900) & subsequence(900), "uarte: held while 900 bytes arrive (more than the buffers hold, and no RTS line): the loss is counted, the rest is in order")
+    burst(300, 1)
+    check(cast[uint32](ngot == 300) & in_order(300), "uarte: ... and reception goes on")
+    # hold with hardware flow control: the receiver must come to a stop, so
+    # that the UARTE's RTS line can hold the sender (the model has no RTS
+    # line: the test plays the sender and stops when the receiver has
+    # stopped and the FIFO holds four bytes, as a sender held by RTS would)
+    uarte_rx_off(UARTE0, M_IRQ_UARTE0)
+    uarte_hwfc(UARTE0, 6, 0xFF)
+    uarte_rx_on(UARTE0)
+    burst(100, 1)
+    st0: uint32 = mu_startrx_n
+    uarte_rx_hold(UARTE0, 1)
+    ngot = 0
+    sent: uint32 = 0
+    while sent < 600 and (mu_rx_active != 0 or mu_fifo_n < 4):
+        mu_rx_inject(pat(sent))
+        m_advance(87)
+        sent = sent + 1
+    check(cast[uint32](mu_rx_active == 0 and mu_fifo_n == 4 and sent < 600 and mu_lost == 0 and mu_irq() == 0), "uarte: hold with flow control: the receiver stops at the end of its buffer (the shortcut is off) and the FIFO fills: RTS would now hold the sender")
+    uarte_rx_hold(UARTE0, 0)
+    uart_poll()
+    more: uint32 = 0
+    while more < 300:
+        mu_rx_inject(pat(sent + more))
+        m_advance(87)
+        uart_irq()
+        more = more + 1
+    check(cast[uint32](ngot == sent + 300 and mu_lost == 0 and mu_rx_active != 0 and mu_startrx_n == st0 + 1 and mu_bad_start == 0) & in_order(sent + 300), "uarte: release: the receiver is started again (once, by hand), what waited and what follows arrive in order, nothing lost")
+    # off and on (suspend without the console as a wake source)
     uarte_rx_off(UARTE0, M_IRQ_UARTE0)
     check(cast[uint32](mu_rx_active == 0 and mu_ev_endrx == 0 and (m_pending() & M_IRQ_UARTE0) == 0), "uarte: off: the transfer is stopped, no event and no interrupt left behind")
+    k = 0
+    while k < 10:
+        mu_rx_inject(0xEE)
+        m_advance(87)
+        k = k + 1
     uarte_rx_on(UARTE0)
     burst(10, 1)
-    check(cast[uint32](ngot == 10) & in_order(10), "uarte: on: bytes arrive again")
-
-    kputs("-- UARTE: transmit\n")
+    check(cast[uint32](ngot == 10) & in_order(10), "uarte: on: bytes arrive again, and none of those sent while it was off (the FIFO was flushed)")
+    check(cast[uint32](mu_errorsrc == 0 and uarte_rx_overruns != 0), "uarte: ... the FIFO's overrun while it was off is counted and cleared")
+    # the second line of defence: a counter that does not count
+    kputs("-- UARTE receive: when the byte counter does not behave as read from the specification\n")
+    uarte_rx_off(UARTE0, M_IRQ_UARTE0)
+    uarte_rx_on(UARTE0)
+    mc_dead = 1
+    rs0: uint64 = uarte_rx_resyncs
+    ngot = 0
+    okt = 1
+    k = 0
+    while k < 5:
+        mu_rx_inject(0x61 + k)
+        m_advance(87)
+        uart_irq()
+        if ngot != k + 1 or cast[uint32](got[k]) != 0x61 + k:
+            okt = 0
+        m_advance(200000)
+        k = k + 1
+    check(okt, "uarte: TIMER1 never counts: typed characters still arrive one by one (the buffer's contents are believed)")
+    burst(700, 1)
+    check(cast[uint32](ngot == 700) & in_order(700), "uarte: ... and 700 bytes across buffer ends, an interrupt per byte, in order")
+    check(cast[uint32](uarte_rx_resyncs != rs0), "uarte: ... counted as disagreements (uarte_rx_resyncs), for /proc/console to show")
+    mc_dead = 0
+    uarte_rx_off(UARTE0, M_IRQ_UARTE0)
+    uarte_rx_on(UARTE0)
+    mc_no_cap1 = 1
+    burst(700, 5)
+    check(cast[uint32](ngot == 700) & in_order(700), "uarte: the capture at ENDRX never happens (CC[1] stays 0): 700 bytes still arrive in order (a buffer is taken as ended one buffer after the last)")
+    mc_no_cap1 = 0
+    uarte_rx_off(UARTE0, M_IRQ_UARTE0)
+    uarte_rx_on(UARTE0)
+    burst(300, 100)
+    check(cast[uint32](ngot == 300) & in_order(300), "uarte: with the counter working again, a restart brings the normal path back")
+    check(uarte_rx_guard_ok(), "uarte: nothing was written behind a receive buffer in any of this")
+    kputs("-- UARTE transmit\n")
     t0: uint64 = m_now_us
     uarte_putc(UARTE0, 72)
     uarte_putc(UARTE0, 105)

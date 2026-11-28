@@ -2,7 +2,8 @@
 // Copyright (C) 2026 David Hamner
 // Renode platform for tests/nrf52/: the nRF52840 parts Hamnix Micro touches, with
 // Renode's own nRF52840 peripheral models (the same models and addresses as
-// Renode's platforms/cpus/nrf52840.repl, without its SVD download).
+// Renode's platforms/cpus/nrf52840.repl, without its SVD download), except
+// the UARTE and what it counts bytes with.
 // Renode has no QSPI, USB or LED model; the LED pin is a GPIO output.
 nvic: IRQControllers.NVIC @ sysbus 0xE000E000
     -> cpu@0
@@ -11,8 +12,17 @@ cpu: CPU.CortexM @ sysbus
     cpuType: "cortex-m4f"
     nvic: nvic
 
-uart0: UART.NRF52840_UART @ sysbus 0x40002000
-    easyDMA: true
+// The UARTE, and the TIMER1 and PPI that soc/nrf52/uarte.ad counts received
+// bytes with, are this tree's own models (tests/nrf52/renode/HmNrfUarte.cs,
+// which says why Renode's are not used); the scripts load that file before
+// this one.
+ppi: UART.HmNrfPpi @ sysbus 0x4001F000
+
+timer1: UART.HmNrfCounter @ sysbus 0x40009000
+
+uart0: UART.HmNrfUarte @ sysbus 0x40002000
+    address: 0x40002000
+    ppi: ppi
     -> nvic@2
 
 rtc0: Timers.NRF52840_RTC @ sysbus 0x4000B000

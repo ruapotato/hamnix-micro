@@ -3,7 +3,8 @@
 # Stand-in for kernel/cpu.ad in the nRF52 driver test image
 # (tests/nrf52/drvtest.sh): every register access of soc/nrf52/rtc.ad and
 # uarte.ad lands here and is answered by a model of that block at the
-# nRF52840's real addresses (tests/nrf52/models/*_model.ad), so the drivers
+# nRF52840's real addresses (tests/nrf52/models/*_model.ad: RTC1, UARTE0,
+# and the TIMER1 and PPI the UARTE driver counts bytes with), so the drivers
 # run unchanged, with their production base addresses.  The NVIC registers
 # the drivers touch (ISER0, ICER0, ISPR0, ICPR0) are modelled too and never
 # reach the emulator's NVIC.  Any other address is the QEMU machine's own
@@ -17,11 +18,14 @@
 
 from tests.nrf52.models.rtc_model import mr_rd, mr_wr, mr_tick_to, mr_irq
 from tests.nrf52.models.uarte_model import mu_rd, mu_wr, mu_tick_to, mu_irq
+from tests.nrf52.models.count_model import mc_timer_rd, mc_timer_wr, mc_ppi_rd, mc_ppi_wr
 
 KERNEL_BASEPRI: uint32 = 0x40
 
 M_UARTE0: uint64 = 0x40002000
 M_RTC1: uint64 = 0x40011000
+M_TIMER1: uint64 = 0x40009000
+M_PPI: uint64 = 0x4001F000
 M_NVIC_ISER0: uint64 = 0xE000E100
 M_NVIC_ICER0: uint64 = 0xE000E180
 M_NVIC_ISPR0: uint64 = 0xE000E200
@@ -71,6 +75,12 @@ def mmio_read32(addr: uint64) -> uint32:
     if addr >= M_UARTE0 and addr < M_UARTE0 + 0x1000:
         m_advance(m_access_us)
         return mu_rd(addr - M_UARTE0)
+    if addr >= M_TIMER1 and addr < M_TIMER1 + 0x1000:
+        m_advance(m_access_us)
+        return mc_timer_rd(addr - M_TIMER1)
+    if addr >= M_PPI and addr < M_PPI + 0x1000:
+        m_advance(m_access_us)
+        return mc_ppi_rd(addr - M_PPI)
     if addr == M_NVIC_ISER0 or addr == M_NVIC_ICER0:
         return m_iser
     if addr == M_NVIC_ISPR0 or addr == M_NVIC_ICPR0:
@@ -86,6 +96,14 @@ def mmio_write32(addr: uint64, v: uint32):
     if addr >= M_UARTE0 and addr < M_UARTE0 + 0x1000:
         m_advance(m_access_us)
         mu_wr(addr - M_UARTE0, v)
+        return
+    if addr >= M_TIMER1 and addr < M_TIMER1 + 0x1000:
+        m_advance(m_access_us)
+        mc_timer_wr(addr - M_TIMER1, v)
+        return
+    if addr >= M_PPI and addr < M_PPI + 0x1000:
+        m_advance(m_access_us)
+        mc_ppi_wr(addr - M_PPI, v)
         return
     if addr == M_NVIC_ISER0:
         m_iser = m_iser | v

@@ -15,7 +15,12 @@
 #   code         no double-precision FPU instruction anywhere (the M4F has
 #                none), the soft-double helpers linked, every program an
 #                RWPI executable with no load-time relocation
+#   drvtest*     the RTC and UARTE drivers against register models with a
+#                running clock; old drivers that must fail the same test
 #   renode       the image in Renode's nRF52840 machine, the shell session
+#   renode9p*    9P from the host over the emulated console UART; again with
+#                every UARTE interrupt 20 ms late; the one-byte driver's
+#                image under the same delay must fail
 #   renodemem    the same image out of memory (renode_mem.sh)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -103,17 +108,39 @@ step image python3 -I tests/nrf52/check_image.py tests/nrf52/feather_facts.txt $
 step uf2conv uf2conv
 step code code
 # The RTC and UARTE drivers against register models whose clock runs while
-# the driver computes (what Renode cannot show), and the same test against
-# two earlier versions of the RTC driver, which it must fail on: the one
+# the driver computes and in which an interrupt can be late (what Renode
+# cannot show), and the same test against two earlier versions of the RTC
+# driver, which it must fail on: the one
 # that hung `sleep` on the first real board, and the one that assumed the
 # counter was 0 after a boot loader had used it.
 step drvtest bash tests/nrf52/drvtest.sh
 step drvtest_old_compare bash tests/nrf52/drvtest.sh tests/nrf52/old/rtc_compare_race.ad rtc-compare 'never more than 5 ms'
 step drvtest_old_start bash tests/nrf52/drvtest.sh tests/nrf52/old/rtc_start_assumes_zero.ad rtc-start 'count of 5000 left'
+# ... and against the UARTE driver of milestones 3 to 6 (one byte per DMA
+# transfer; still buildable: NRF_UARTE_RX=onebyte), which must fail where
+# the interrupt is tens of milliseconds late.
+step drvtest_old_uarte bash tests/nrf52/drvtest.sh soc/nrf52/uarte_onebyte.ad uarte-onebyte 'held off for the whole 26 ms'
 step renode bash tests/nrf52/renode_session.sh
 step renode9p bash tests/nrf52/renode_9p.sh
+# The same 9P session with every UARTE interrupt 20 ms late (the Renode
+# UARTE model's IrqDelayMicroseconds; requests of up to 280 bytes arrive in
+# one burst): nothing may be lost.  And the image with the one-byte driver
+# in the same conditions, which must NOT get through.
+step renode9p_late env IRQ_DELAY_US=20000 bash tests/nrf52/renode_9p.sh
+late_onebyte() {
+    HMICRO_ELF=build/feather-onebyte/hmicro.elf IRQ_DELAY_US=20000 bash tests/nrf52/renode_9p.sh > $L/renode9p_late_onebyte.out 2>&1; rc=$?
+    [ $rc = 77 ] && { tail -1 $L/renode9p_late_onebyte.out; return 77; }
+    grep -a 'the session broke' $L/renode9p_late_onebyte.out | cut -c1-160
+    if [ $rc -ne 0 ] && grep -aq 'the session broke' $L/renode9p_late_onebyte.out; then
+        echo "ok: with the one-byte driver the same session breaks (interrupts 20 ms late): the test would have caught it"; return 0
+    fi
+    echo "FAIL: the one-byte driver got through a session with interrupts 20 ms late (status $rc): the test does not test that"; return 1
+}
+step renode9p_late_onebyte late_onebyte
 # Out of memory: / filled until refusal, a burst of background jobs, two
 # users of one 9P mount (tests/nrf52/renode_mem.sh).
 step renodemem bash tests/nrf52/renode_mem.sh
+# The image built with the one-byte UARTE driver boots too (the way back).
+step renode_onebyte bash tests/nrf52/renode_onebyte.sh
 echo "[nrf52] $failed failed steps"
 exit $failed

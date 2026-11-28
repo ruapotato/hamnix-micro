@@ -5,26 +5,21 @@
 # starts it), its console on a TCP socket, and tests/9p/host_test.py at the
 # other end of that socket: `exportfs /dev/console` typed at the shell, then
 # the device's tree used from the host over 9P2000 on the console's UARTE0.
-# EMULATOR ONLY.  Renode's UARTE model queues received bytes without limit
-# and has no baud rate: this shows the protocol and the console's wire mode
-# on the real image, not that a real line at 115200 baud loses nothing.
+# EMULATOR ONLY.  The UARTE is this tree's model
+# (tests/nrf52/renode/HmNrfUarte.cs: bytes arrive at the baud rate, a
+# five-byte FIFO behind the DMA transfer, PPI and a counting TIMER as the
+# driver uses them).  IRQ_DELAY_US=N makes every UARTE interrupt N
+# microseconds late; HMICRO_ELF= names another image (the one-byte
+# driver's).  It is my reading of the chip, not the chip.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 RENODE="${RENODE:-/var/tmp/hackerslide-agent/tools/dl-renode-1.17.1/renode_1.17.1-portable/renode}"
-E=build/feather-nrf52840/hmicro.elf
+E="${HMICRO_ELF:-build/feather-nrf52840/hmicro.elf}"
 B=build/nrf52/renode9p; mkdir -p $B
 [ -x "$RENODE" ] || { echo "[renode-9p] SKIP: no Renode at $RENODE (set RENODE=)"; exit 77; }
 [ -f $E ] || { echo "[renode-9p] FAIL: $E missing (make BOARD=feather-nrf52840)"; exit 1; }
 PORT=$(( 20000 + RANDOM % 20000 ))
-cat > $B/session.resc <<RESC
-mach create "feather"
-machine LoadPlatformDescription @$(pwd)/tests/nrf52/feather_nrf52840.repl
-sysbus LoadELF @$(pwd)/$E
-cpu VectorTableOffset 0x26000
-emulation CreateServerSocketTerminal $PORT "term" false
-connector Connect sysbus.uart0 term
-start
-RESC
+XONXOFF=0 bash tests/nrf52/renode_resc.sh $E $PORT > $B/session.resc
 rm -f $B/stdin; mkfifo $B/stdin
 "$RENODE" --disable-gui --console -e "include @$(pwd)/$B/session.resc" < $B/stdin > $B/renode.log 2>&1 &
 RPID=$!

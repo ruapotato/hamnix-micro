@@ -106,19 +106,28 @@ def main(argv):
         tr.read_until(b"1 1 14", 20)
         check(True, "the shell has its console back: a pipeline typed afterwards runs")
 
-        # --- messages during a session: a background job prints a line 1.5 s
-        # from now and faults 0.3 s later (the kernel reports that)
-        tr.write(b"ptest late 5dc &\r")
+        # --- messages during a session: a background job prints a line 4 s
+        # of the DEVICE's time from now and faults 0.3 s later (the kernel
+        # reports that).  The device's time, not this host's: an emulator
+        # that fell behind during the transfers above catches up while the
+        # device idles, so seconds here can be shorter there.  The requests
+        # go on until the console says it is holding the messages back.
+        tr.write(b"ptest late fa0 &\r")
         time.sleep(0.3)
         c = s.start("/")
         t0 = time.monotonic()
-        n, good = 0, True
-        while time.monotonic() - t0 < 3.0:
+        n, good, held = 0, True, 0
+        while time.monotonic() - t0 < 20.0 and held <= 60:
             good = good and c.read("/proc/version").decode().startswith("Hamnix Micro ")
             n += 1
+            if n % 8 == 0:
+                st = dict(l.split(":") for l in c.read("/proc/console").decode().splitlines())
+                held = int(st["held_bytes"])
+        for i in range(8):
+            good = good and c.read("/proc/version").decode().startswith("Hamnix Micro ")
         st = dict(l.split(":") for l in c.read("/proc/console").decode().splitlines())
         held = int(st["held_bytes"])
-        check(good and held > 60, "%d requests over 3 s while a background job printed and then faulted: every reply intact, %d bytes held back" % (n, held))
+        check(good and held > 60, "%d requests over %.1f s while a background job printed and then faulted: every reply intact, %d bytes held back" % (n + 8, time.monotonic() - t0, held))
         tail = s.end().decode("utf-8", "replace")
         check("late line from a background job" in tail and "ended: unprivileged access violation" in tail,
               "... and both the job's line and the kernel's fault report are printed when the session ends")

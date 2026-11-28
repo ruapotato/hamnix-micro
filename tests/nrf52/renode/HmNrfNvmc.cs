@@ -13,7 +13,13 @@
 // HmNrfNvmc
 //   * the flash (the `flash` memory of the platform) is not writable by
 //     the processor unless CONFIG.WEN = 1: a write in any other state
-//     changes nothing and is counted (WritesRefused);
+//     changes nothing and is counted (WritesRefused).  That costs speed
+//     (every access of the processor to flash, its constants included,
+//     then goes through the bus), so it is done only with `Strict true`,
+//     which the firmware-update tests set.  Without it the processor's
+//     accesses are watched only while CONFIG is not 0 (the write itself
+//     is modelled as below), and a stray write to flash with CONFIG = 0
+//     goes through unnoticed, as it did before this model existed;
 //   * a write can only clear bits: the cell becomes old AND new;
 //   * ERASEPAGE (with CONFIG.EEN = 2) sets one 4 KB page to 0xFF.  It takes
 //     `eraseMicroseconds` (85 ms): READY reads 0 meanwhile, and the page
@@ -91,16 +97,33 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             bus.SetHookBeforePeripheralWrite<uint>(flash, (value, offset) => Program(offset, value, 4));
             bus.SetHookBeforePeripheralWrite<ushort>(flash, (value, offset) => (ushort)Program(offset, value, 2));
             bus.SetHookBeforePeripheralWrite<byte>(flash, (value, offset) => (byte)Program(offset, value, 1));
-            MarkPages();
+            if(strict)
+            {
+                MarkPages(true);
+            }
         }
 
-        // A reset of the machine makes the processor model forget which
-        // pages go through the bus (found by the tests: after the first
-        // reset no write was counted any more).  They are marked again at
-        // the first write to CONFIG after a reset, which every flash
-        // operation begins with.  So between a reset and that write, a
-        // stray write to flash is NOT caught by this model.
-        private void MarkPages()
+        public bool Strict
+        {
+            get { return strict; }
+            set
+            {
+                strict = value;
+                if(hooked)
+                {
+                    MarkPages(strict || config != 0);
+                }
+            }
+        }
+
+        // Which of the processor's accesses to flash go through the bus (and
+        // so through Program above): all of them, or none.  A reset of the
+        // machine makes the processor model forget (found by the tests:
+        // after the first reset no write was counted any more), so with
+        // Strict they are marked again at the first write to CONFIG after a
+        // reset, which every flash operation begins with; between a reset
+        // and that write a stray write to flash is NOT caught.
+        private void MarkPages(bool on)
         {
             foreach(var cpu in machine.GetSystemBus(this).GetCPUs())
             {
@@ -109,13 +132,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 {
                     continue;
                 }
-                // the processor model's pages are 1 KB
+                // the processor model's pages are 1 KB; its table has room for each once
                 for(ulong a = 0; a < (ulong)flash.Size; a += 0x400)
                 {
-                    t.ClearPageAccessViaIo(a);      // its table has room for each page once
-                    t.SetPageAccessViaIo(a);
+                    t.ClearPageAccessViaIo(a);
+                    if(on)
+                    {
+                        t.SetPageAccessViaIo(a);
+                    }
                 }
             }
+            marked = on;
             remark = false;
         }
 
@@ -138,7 +165,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public void Reset()
         {
             config = 0;
-            remark = hooked;
+            remark = hooked && strict;
+            marked = marked && strict;
             if(dead)
             {
                 dead = false;
@@ -312,11 +340,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             switch(offset)
             {
             case 0x504:
-                if(remark)
-                {
-                    MarkPages();
-                }
                 config = value & 3;
+                if(hooked && (remark || marked != (strict || config != 0)))
+                {
+                    MarkPages(strict || config != 0);
+                }
                 break;
             case 0x508: Erase(value); break;
             case 0x540: icache = value; break;
@@ -358,7 +386,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly ulong allowedLo, allowedHi, eraseUs, writeUs;
         private readonly byte[] writes;
         private uint config, icache;
-        private bool ready = true, hooked, internalWrite, remark, dead;
+        private bool ready = true, hooked, internalWrite, remark, dead, strict, marked;
         private long erasing = -1;
     }
 

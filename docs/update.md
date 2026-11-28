@@ -304,11 +304,14 @@ of READY = 0 (the model's processor is not stalled; it waits for READY as
 the flasher does anyway); a third write to a word since its page's erase
 is counted; every operation outside 0x26000..0xAD000 is counted; a power
 cut can be placed at the n-th erase (the page is left as rubbish) or the
-n-th word. The tests demand zero in each of those counters. Two gaps of
-the Renode model: between a reset and the first access to the flash
-controller after it, a stray write to flash would go through unnoticed;
-and bytes that arrive while the real processor would be stalled are not
-lost in the model.
+n-th word. The tests demand zero in each of those counters. Gaps of the
+Renode model: between a reset and the first access to the flash controller
+after it, a stray write to flash would go through unnoticed; the model's
+processor is not stalled during an erase or a write; and only the
+firmware-update tests run it in its strict mode, because watching every
+access to flash slows the emulation enough to upset the timing of other
+tests (in the other Renode tests the flash is watched only while the
+controller is in write or erase mode).
 
 ## What is proven and what is assumed
 

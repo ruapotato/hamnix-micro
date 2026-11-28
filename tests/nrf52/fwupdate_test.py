@@ -73,7 +73,7 @@ class Machine:
         self.out = out
         self.mport = 20000 + (os.getpid() * 7 + len(name) * 131 + int(time.time())) % 20000
         self.uport = self.mport + 1
-        env = dict(os.environ, MONITOR_ONLY="1", XONXOFF="0", FW_IMAGE=image)
+        env = dict(os.environ, MONITOR_ONLY="1", XONXOFF="0", FW_IMAGE=image, NVMC_STRICT=os.environ.get("NVMC_STRICT", "true"))
         resc = subprocess.run(["bash", "tests/nrf52/renode_resc.sh", os.path.join(BUILD, "hmicro.elf"), str(self.uport)],
                               cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
         self.resc = os.path.join(out, name + ".resc")

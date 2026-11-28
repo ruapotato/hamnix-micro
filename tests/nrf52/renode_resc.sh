@@ -13,7 +13,9 @@
 # 0x13 is data.  IRQ_DELAY_US=N: every UARTE interrupt reaches the
 # processor N microseconds late.  FW_IMAGE=FILE: that .bin instead;
 # FW_IMAGE=none: the application area stays erased.  MONITOR_ONLY=1: do not
-# start (the caller's script goes on).
+# start (the caller's script goes on).  NVMC_STRICT=true: every access of
+# the processor to flash goes through the NVMC model (a write without WEN
+# is refused and counted; slower: the firmware-update tests set it).
 REPL="${3:-tests/nrf52/feather_nrf52840.repl}"
 X=true; [ "${XONXOFF:-1}" = 0 ] && X=false
 APP="${NRF_APP_START:-0x26000}"
@@ -28,6 +30,7 @@ mach create "feather"
 machine LoadPlatformDescription @$(pwd)/$REPL
 sysbus.uart0 XonXoff $X
 sysbus.uart0 IrqDelayMicroseconds ${IRQ_DELAY_US:-0}
+sysbus.nvmc Strict ${NVMC_STRICT:-false}
 sysbus.nvmc Blank
 sysbus.nvmc Factory true
 sysbus LoadBinary @$(pwd)/$D/fakeboot.bin 0x0

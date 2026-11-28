@@ -120,6 +120,22 @@ def hp_rand() -> uint32:
 
 def test_heap():
     printk0("-- 2. kernel heap\n")
+    # The checks below want three allocations that lie one behind the other.
+    # The heap has small holes by now (a thread's ProcExt is taken and given
+    # back with its slot), and first fit would put the first of the three in
+    # one: fill every hole below a free piece of 1 KiB with 100-byte blocks
+    # (the one that lands above where that piece began is the last), and
+    # free them at the end.
+    plug: Array[48, uint64]
+    nplug: uint32 = 0
+    big: uint64 = kmalloc(1024)
+    kfree(big)
+    while nplug < 48:
+        f: uint64 = kmalloc(100)
+        plug[nplug] = f
+        nplug = nplug + 1
+        if f == 0 or f >= big:
+            break
     used0: uint32 = kheap.used_bytes
     live0: uint32 = kheap.n_live
     blocks0: uint64 = heap_free_blocks(&kheap)
@@ -136,6 +152,14 @@ def test_heap():
     kfree(c)
     fb3: uint64 = heap_free_blocks(&kheap)
     check(cast[uint32](fb1 == blocks0 + 1 and fb2 == blocks0 + 1 and fb3 == blocks0 and kheap.used_bytes == used0), "heap: freed neighbours coalesce in both directions")
+    while nplug > 0:
+        nplug = nplug - 1
+        if plug[nplug] != 0:
+            kfree(plug[nplug])
+    used0 = kheap.used_bytes
+    live0 = kheap.n_live
+    blocks0 = heap_free_blocks(&kheap)
+    large0 = heap_largest_free(&kheap)
     al: uint64 = kmalloc_aligned(5000, 4096)
     check(cast[uint32](al != 0 and (al & 4095) == 0 and heap_check(&kheap) == 0), "heap: 4 KiB-aligned allocation")
     kfree(al)

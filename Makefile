@@ -75,6 +75,7 @@ PROG_ABI      := pie
 PROGS_SKIP    :=
 BOARD_COBJS   :=
 BOARD_SHT4X   := 0
+BOARD_SWAPS   :=
 include boards/$(BOARD_DIR)/board.mk
 ifeq ($(BOARD_SHT4X),1)
 COBJS_hmicro = $(COBJS_SHT4X)
@@ -163,9 +164,16 @@ $(B):
 	mkdir -p $(B)
 
 # The tree the compiler runs in (see the top of this file).
+# BOARD_SWAPS (board.mk): PATH=REPLACEMENT pairs, files of the tree that this
+# build takes from another file (a board's choice between two drivers).  The
+# choice is part of a stamp's name, so changing it rebuilds the tree.
 SRCROOT := $(B)/root/.stamp
-$(SRCROOT): $(SRC_AD) $(SRC_USER) $(BOARD_PATCHES) scripts/mkroot.sh boards/$(BOARD_DIR)/board.mk | $(B)
-	bash scripts/mkroot.sh $(B)/root $(BOARD_DIR) $(BOARD_PATCHES)
+SWAPSTAMP := $(B)/.swaps-$(subst /,_,$(subst =,-is-,$(firstword $(BOARD_SWAPS) none)))
+$(SWAPSTAMP): | $(B)
+	rm -f $(B)/.swaps-*
+	touch $@
+$(SRCROOT): $(SRC_AD) $(SRC_USER) $(BOARD_PATCHES) scripts/mkroot.sh boards/$(BOARD_DIR)/board.mk $(SWAPSTAMP) | $(B)
+	bash scripts/mkroot.sh $(B)/root $(BOARD_DIR) $(BOARD_PATCHES) $(BOARD_SWAPS)
 
 # One Adder translation unit per image: the root file plus its import closure.
 # The compiler resolves imports relative to the current directory, so it runs
@@ -313,6 +321,7 @@ $(B)/hmicro.uf2: $(B)/hmicro.hex scripts/mkuf2.py
 # (tests/nrf52/run_all.sh).
 test-nrf52:
 	$(MAKE) BOARD=feather-nrf52840 ADDER=$(ADDER)
+	$(MAKE) BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte B=build/feather-onebyte ADDER=$(ADDER) build/feather-onebyte/hmicro.elf
 	$(MAKE) ADDER=$(ADDER) build/startup.o build/aeabi.o
 	ADDER=$(ADDER) bash tests/nrf52/run_all.sh
 

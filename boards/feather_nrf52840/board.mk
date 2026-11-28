@@ -33,6 +33,21 @@ OPT ?= -Oz
 # tr, idlestat (docs/boards/feather-nrf52840.md, size).
 PROGS_SKIP := crel p9srv_demo srv
 BOARD_PATCHES := $(wildcard boards/feather_nrf52840/patches/*/*.patch boards/feather_nrf52840/patches/*/*/*.patch)
+# The UARTE's receive path (the console).
+#   dma       soc/nrf52/uarte.ad: two DMA buffers in turn, bytes counted by
+#             TIMER1 through PPI.  The default since milestone 7.  NEVER RUN
+#             ON THE CHIP (docs/boards/feather-nrf52840.md, milestone 7).
+#   onebyte   soc/nrf52/uarte_onebyte.ad in its place: one byte per DMA
+#             transfer, the receive path that ran on the first board:
+#                 make BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte
+#             (`make test-nrf52` builds that image too, as
+#             build/feather-onebyte/, and boots it in Renode.)
+NRF_UARTE_RX ?= dma
+ifeq ($(NRF_UARTE_RX),onebyte)
+BOARD_SWAPS := soc/nrf52/uarte.ad=soc/nrf52/uarte_onebyte.ad
+else ifneq ($(NRF_UARTE_RX),dma)
+$(error NRF_UARTE_RX=$(NRF_UARTE_RX): dma or onebyte)
+endif
 # Application start of Adafruit's bootloader: after SoftDevice S140 6.1.1
 # (what the Feather nRF52840 ships with; INFO_UF2.TXT on its drive says
 # "SoftDevice: S140 6.1.1").  A bootloader with S140 7.x starts applications

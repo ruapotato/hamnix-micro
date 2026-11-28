@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- nRF52 UARTE (UART with EasyDMA, NRF_UARTE_Type): the driver
+# of milestones 3 to 6, which receives ONE BYTE PER DMA TRANSFER.
+#
+# Not what an image is built from by default since milestone 7
+# (soc/nrf52/uarte.ad is: a long DMA buffer, the next one pre-loaded, bytes
+# counted by a TIMER).  Kept for two reasons:
+#   * it is the receive path that HAS run on a real nRF52840 (milestone 3,
+#     2026-11-28), and the new one has not.  If the new one misbehaves on a
+#     board:  make BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte
+#     builds the image with this file in place of soc/nrf52/uarte.ad
+#     (boards/feather_nrf52840/board.mk; scripts/mkroot.sh makes the swap).
+#   * the driver test must FAIL on it where the new driver passes (an
+#     interrupt that is tens of milliseconds late): tests/nrf52/run_all.sh
+#     runs that.
+# It tolerates about 430 us of interrupt latency at 115200 baud (the
+# UARTE's five-byte FIFO).  Same interface as soc/nrf52/uarte.ad.
+#
+# EasyDMA moves bytes between the UARTE and RAM; it cannot read flash, so
+# both directions go through one-byte buffers in .bss (Data RAM).
+#   transmit  polled, one byte per DMA transfer.  Interrupts are masked only
+#             while the transfer is set up, NOT for the character time (87 us
+#             at 115200): the receive interrupt stays live while the system
+#             prints.  A printer that interrupts another (a handler's echo
+#             or fault report, a preempting thread) first waits for the byte
+#             in flight (ENDTX), so two transfers never overlap.  A UARTE
+#             that never finishes costs UARTE_TX_SPINS polls and a STOPTX,
+#             not a hang.
+#   receive   one byte per DMA transfer: STARTRX with MAXCNT 1; ENDRX
+#             interrupts; uarte_getc takes the byte and starts the next
+#             transfer (_rx_start has the order of that, and why).  Bytes that arrive in between wait in the UARTE's
+#             RX FIFO (product specification, UARTE reception), so a late
+#             interrupt loses nothing until that FIFO is full; when it is,
+#             ERRORSRC.OVERRUN says so and uarte_rx_overruns counts it.
+#             Longer buffers were considered and not used: bytes would have
+#             to be counted through RXDRDY, which merges when the handler is
+#             late, and Renode's model (the only place this code has run)
+#             moves one queued byte per STARTRX.
+#   hold      uarte_rx_hold(base, 1): the next ENDRX does not restart the
+#             receiver.  The FIFO then fills, and with hardware flow control
+#             enabled (uarte_hwfc) the UARTE itself raises RTS: the sender
+#             stops, nothing is lost.  Without it, what the FIFO cannot hold
+#             is an overrun.  uarte_rx_hold(base, 0) starts it again.
+#             ERROR is enabled as an interrupt too, so overrun, parity,
+#             framing and break are cleared (ERRORSRC is write-1-to-clear)
+#             instead of leaving the line pending.
+# Two instances at most (UARTE0, UARTE1); `base` is NRF_UARTEn_BASE.
+
+from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
+
+UARTE_TASKS_STARTRX: uint64 = 0x000      # hdr: NRF_UARTE_Type.TASKS_STARTRX
+UARTE_TASKS_STOPRX: uint64 = 0x004       # hdr: NRF_UARTE_Type.TASKS_STOPRX
+UARTE_TASKS_STARTTX: uint64 = 0x008      # hdr: NRF_UARTE_Type.TASKS_STARTTX
+UARTE_TASKS_STOPTX: uint64 = 0x00C       # hdr: NRF_UARTE_Type.TASKS_STOPTX
+UARTE_EVENTS_ENDRX: uint64 = 0x110       # hdr: NRF_UARTE_Type.EVENTS_ENDRX
+UARTE_EVENTS_RXTO: uint64 = 0x144        # hdr: NRF_UARTE_Type.EVENTS_RXTO
+UARTE_EVENTS_ENDTX: uint64 = 0x120       # hdr: NRF_UARTE_Type.EVENTS_ENDTX
+UARTE_EVENTS_ERROR: uint64 = 0x124       # hdr: NRF_UARTE_Type.EVENTS_ERROR
+UARTE_EVENTS_TXSTOPPED: uint64 = 0x158   # hdr: NRF_UARTE_Type.EVENTS_TXSTOPPED
+UARTE_SHORTS: uint64 = 0x200             # hdr: NRF_UARTE_Type.SHORTS
+UARTE_INTENSET: uint64 = 0x304           # hdr: NRF_UARTE_Type.INTENSET
+UARTE_INTENCLR: uint64 = 0x308           # hdr: NRF_UARTE_Type.INTENCLR
+UARTE_ERRORSRC: uint64 = 0x480           # hdr: NRF_UARTE_Type.ERRORSRC
+UARTE_ENABLE: uint64 = 0x500             # hdr: NRF_UARTE_Type.ENABLE
+UARTE_PSEL_RTS: uint64 = 0x508           # hdr: NRF_UARTE_Type.PSEL.RTS
+UARTE_PSEL_TXD: uint64 = 0x50C           # hdr: NRF_UARTE_Type.PSEL.TXD
+UARTE_PSEL_CTS: uint64 = 0x510           # hdr: NRF_UARTE_Type.PSEL.CTS
+UARTE_PSEL_RXD: uint64 = 0x514           # hdr: NRF_UARTE_Type.PSEL.RXD
+UARTE_BAUDRATE: uint64 = 0x524           # hdr: NRF_UARTE_Type.BAUDRATE
+UARTE_RXD_PTR: uint64 = 0x534            # hdr: NRF_UARTE_Type.RXD.PTR
+UARTE_RXD_MAXCNT: uint64 = 0x538         # hdr: NRF_UARTE_Type.RXD.MAXCNT
+UARTE_RXD_AMOUNT: uint64 = 0x53C         # hdr: NRF_UARTE_Type.RXD.AMOUNT
+UARTE_TXD_PTR: uint64 = 0x544            # hdr: NRF_UARTE_Type.TXD.PTR
+UARTE_TXD_MAXCNT: uint64 = 0x548         # hdr: NRF_UARTE_Type.TXD.MAXCNT
+UARTE_CONFIG: uint64 = 0x56C             # hdr: NRF_UARTE_Type.CONFIG
+
+UARTE_ENABLE_ENABLED: uint32 = 8         # hdr: UARTE_ENABLE_ENABLE_Enabled
+UARTE_ENABLE_DISABLED: uint32 = 0        # hdr: UARTE_ENABLE_ENABLE_Disabled
+UARTE_BAUD_115200: uint32 = 0x01D60000   # hdr: UARTE_BAUDRATE_BAUDRATE_Baud115200 (115108 baud, -0.08 %)
+UARTE_PSEL_DISCONNECTED: uint32 = 0xFFFFFFFF   # unchecked: CONNECT bit 31 = 1 (checked below) and the reset value
+UARTE_PSEL_CONNECT_MSK: uint32 = 0x80000000    # hdr: UARTE_PSEL_TXD_CONNECT_Msk
+UARTE_PSEL_PORT_SHIFT: uint32 = 5        # hdr: UARTE_PSEL_TXD_PORT_Pos
+UARTE_INT_ENDRX: uint32 = 0x10           # hdr: UARTE_INTENSET_ENDRX_Msk
+UARTE_INT_ERROR: uint32 = 0x200          # hdr: UARTE_INTENSET_ERROR_Msk
+UARTE_CONFIG_HWFC: uint32 = 1            # hdr: UARTE_CONFIG_HWFC_Msk
+UARTE_ERRORSRC_OVERRUN: uint32 = 1       # hdr: UARTE_ERRORSRC_OVERRUN_Msk
+UARTE_CONFIG_8N1: uint32 = 0             # unchecked: HWFC off, PARITY excluded, one stop bit: all fields 0 (UARTE_CONFIG_*_Disabled/Excluded/One are 0)
+UARTE_TX_SPINS: uint32 = 200000          # unchecked: policy -- polls of ENDTX per character (>> 87 us at 64 MHz)
+
+ua_tx: Array[2, uint32]                  # one-byte DMA buffers (word-sized slots), per instance
+ua_rx: Array[4, uint32]                  # per instance: the DMA word, then a guard word
+UARTE_RX_GUARD: uint32 = 0xC0DEC0DE      # unchecked: a value nothing writes: the word behind each receive buffer
+uarte_tx_timeouts: uint64 = 0            # characters given up on
+uarte_rx_errors: uint64 = 0              # ERROR events cleared
+uarte_last_errorsrc: uint32 = 0
+uarte_rx_overruns: uint64 = 0            # of them: the RX FIFO was full (bytes lost)
+uarte_rx_buf_overruns: uint64 = 0        # (soc/nrf52/uarte.ad's counters; this driver has no buffers to lose: always 0)
+uarte_rx_lost: uint64 = 0
+uarte_rx_resyncs: uint64 = 0
+uarte_rx_unsettled: uint64 = 0
+ua_tx_started: Array[2, uint32]          # a byte has been started and ENDTX not yet consumed
+ua_rx_held: Array[2, uint32]             # do not restart the receiver (uarte_rx_hold)
+ua_rx_idle: Array[2, uint32]             # the receiver is waiting to be restarted
+
+
+def _idx(base: uint64) -> uint32:
+    if base == 0x40002000:              # unchecked: = UARTE0_BASE (checked in soc/nrf52840/soc.ad)
+        return 0
+    return 1
+
+
+# PSEL value for pin 32 * port + n: PORT bit 5, PIN bits 4:0, CONNECT (bit
+# 31) 0 = connected.  The two fields are adjacent, so it is the pin number.
+def uarte_psel(pin: uint32) -> uint32:
+    return pin & 0x3F
+
+
+# 8N1 at `baud_reg` (UARTE_BAUD_115200), no flow control.  The pins must be
+# GPIO-configured by the caller: TXD an output driven high (idle), RXD an
+# input -- the product specification asks for that before ENABLE.
+def uarte_init(base: uint64, txd_pin: uint32, rxd_pin: uint32, baud_reg: uint32):
+    mmio_write32(base + UARTE_ENABLE, UARTE_ENABLE_DISABLED)
+    mmio_write32(base + UARTE_INTENCLR, 0xFFFFFFFF)
+    mmio_write32(base + UARTE_SHORTS, 0)
+    mmio_write32(base + UARTE_PSEL_RTS, UARTE_PSEL_DISCONNECTED)
+    mmio_write32(base + UARTE_PSEL_CTS, UARTE_PSEL_DISCONNECTED)
+    mmio_write32(base + UARTE_PSEL_TXD, uarte_psel(txd_pin))
+    mmio_write32(base + UARTE_PSEL_RXD, uarte_psel(rxd_pin))
+    mmio_write32(base + UARTE_BAUDRATE, baud_reg)
+    mmio_write32(base + UARTE_CONFIG, UARTE_CONFIG_8N1)
+    mmio_write32(base + UARTE_ERRORSRC, 0xFFFFFFFF)
+    mmio_write32(base + UARTE_EVENTS_ENDTX, 0)
+    mmio_write32(base + UARTE_EVENTS_ENDRX, 0)
+    mmio_write32(base + UARTE_EVENTS_ERROR, 0)
+    mmio_write32(base + UARTE_ENABLE, UARTE_ENABLE_ENABLED)
+
+
+# Hardware flow control: RTS (an output of this side: "you may send") and
+# CTS (an input: "I may send") on the given pins; a pin number of 0xFF leaves
+# that line unused.  Call after uarte_init, before the receiver is started;
+# the RTS pin must be a GPIO output driven high (not ready) by the caller.
+def uarte_hwfc(base: uint64, rts_pin: uint32, cts_pin: uint32):
+    mmio_write32(base + UARTE_ENABLE, UARTE_ENABLE_DISABLED)
+    if rts_pin != 0xFF:
+        mmio_write32(base + UARTE_PSEL_RTS, uarte_psel(rts_pin))
+    if cts_pin != 0xFF:
+        mmio_write32(base + UARTE_PSEL_CTS, uarte_psel(cts_pin))
+    mmio_write32(base + UARTE_CONFIG, UARTE_CONFIG_8N1 | UARTE_CONFIG_HWFC)
+    mmio_write32(base + UARTE_ENABLE, UARTE_ENABLE_ENABLED)
+
+
+# Wait for the byte in flight, if there is one.  Any context.
+def _tx_wait(base: uint64, i: uint32):
+    n: uint32 = 0
+    while ua_tx_started[i] != 0 and mmio_read32(base + UARTE_EVENTS_ENDTX) == 0:
+        n = n + 1
+        if n >= UARTE_TX_SPINS:
+            mmio_write32(base + UARTE_TASKS_STOPTX, 1)
+            uarte_tx_timeouts = uarte_tx_timeouts + 1
+            ua_tx_started[i] = 0
+            return
+
+
+# One byte, polled.  Interrupts are masked while the transfer is set up (and,
+# only if somebody else's byte is still in flight, until that one is out),
+# then the character time is waited for with interrupts enabled.
+def uarte_putc(base: uint64, c: uint32):
+    i: uint32 = _idx(base)
+    irq: uint32 = cpu_irq_save()
+    _tx_wait(base, i)
+    ua_tx[i] = c & 0xFF
+    mmio_write32(base + UARTE_EVENTS_ENDTX, 0)
+    mmio_write32(base + UARTE_TXD_PTR, cast[uint32](cast[uint64](&ua_tx[i])))
+    mmio_write32(base + UARTE_TXD_MAXCNT, 1)
+    mmio_write32(base + UARTE_TASKS_STARTTX, 1)
+    ua_tx_started[i] = 1
+    cpu_irq_restore(irq)
+    # ENDTX stays set when this returns: it is what tells the next printer,
+    # in whatever context, that the line is free.
+    _tx_wait(base, i)
+
+
+# Every byte uarte_putc hands over has finished when it returns (ENDTX), so
+# there is nothing left to drain.
+def uarte_flush(base: uint64):
+    return
+
+
+# Start the next one-byte transfer.  The order matters twice over.
+#
+# Hardware: the ENDRX event must be cleared BEFORE STARTRX.  A byte waiting
+# in the FIFO completes the new transfer at once, and clearing afterwards
+# would wipe that completion.
+#
+# Renode's model (the only place this has run): it keeps transferring
+# arriving bytes whenever the ENDRX event is clear, counting from where the
+# last transfer stopped, and raises ENDRX only when its count EQUALS MAXCNT.
+# A byte that arrives between the clear and the STARTRX (its terminal runs
+# on another host thread, and a pasted block arrives all at once) made the
+# count 2, never equal to 1, and every later byte was written on through
+# memory behind the buffer.  So MAXCNT is 2 while the event is being
+# cleared: such a byte then lands in the second byte of this word, completes
+# a "transfer" and raises ENDRX, and uarte_getc finds it there.  The word is
+# zeroed first so that the two cases can be told apart; a second byte that
+# is zero reads the same either way.  On hardware MAXCNT is only looked at
+# when STARTRX is triggered, so none of this changes anything there.
+def _rx_start(base: uint64, i: uint32):
+    ua_rx[i * 2] = 0
+    mmio_write32(base + UARTE_RXD_MAXCNT, 2)
+    mmio_write32(base + UARTE_EVENTS_ENDRX, 0)
+    mmio_write32(base + UARTE_RXD_PTR, cast[uint32](cast[uint64](&ua_rx[i * 2])))
+    mmio_write32(base + UARTE_RXD_MAXCNT, 1)
+    mmio_write32(base + UARTE_TASKS_STARTRX, 1)
+
+
+# 1 while nothing has been written behind a receive buffer.
+def uarte_rx_guard_ok() -> uint32:
+    if ua_rx[1] == UARTE_RX_GUARD and ua_rx[3] == UARTE_RX_GUARD:
+        return 1
+    return 0
+
+
+# soc/nrf52/uarte.ad counts received bytes with a TIMER through PPI; this
+# driver needs neither.
+def uarte_rx_counter(timer_base: uint64, ppi_base: uint64, ch: uint32):
+    return
+
+
+def uarte_rx_irq_enable(base: uint64):
+    ua_rx[1] = UARTE_RX_GUARD
+    ua_rx[3] = UARTE_RX_GUARD
+    mmio_write32(base + UARTE_EVENTS_ERROR, 0)
+    mmio_write32(base + UARTE_INTENSET, UARTE_INT_ENDRX | UARTE_INT_ERROR)
+    ua_rx_held[_idx(base)] = 0
+    ua_rx_idle[_idx(base)] = 0
+    _rx_start(base, _idx(base))
+
+
+# Hold the receiver (1) or let it run (0).  Call with interrupts masked or
+# from the receive handler.  A hold takes effect at the next ENDRX: that
+# byte is still delivered, and then the receiver is not restarted.  While it
+# waits, EVENTS_ENDRX is left SET with its interrupt disabled: the event is
+# what says "this transfer is over, nothing is being received", for the
+# hardware (bytes go to the FIFO) and for Renode's model (which otherwise
+# keeps writing bytes behind a buffer whose event was cleared).
+def uarte_rx_hold(base: uint64, on: uint32):
+    i: uint32 = _idx(base)
+    ua_rx_held[i] = on
+    if on == 0 and ua_rx_idle[i] != 0:
+        ua_rx_idle[i] = 0
+        _rx_start(base, i)
+        mmio_write32(base + UARTE_INTENSET, UARTE_INT_ENDRX)
+
+
+def uarte_rx_ready(base: uint64) -> uint32:
+    if ua_rx_idle[_idx(base)] == 0 and mmio_read32(base + UARTE_EVENTS_ENDRX) != 0:
+        return 1
+    return 0
+
+
+# The received byte; the next transfer is started (unless held).  ENDRX
+# with MAXCNT 1 means one byte: the first byte of the word, or, in the
+# emulator's case described at _rx_start, the second.
+def uarte_getc(base: uint64) -> uint32:
+    i: uint32 = _idx(base)
+    w: uint32 = ua_rx[i * 2]
+    c: uint32 = w & 0xFF
+    if ((w >> 8) & 0xFF) != 0:
+        c = (w >> 8) & 0xFF
+    if ua_rx_held[i] != 0:
+        mmio_write32(base + UARTE_INTENCLR, UARTE_INT_ENDRX)
+        ua_rx_idle[i] = 1
+    else:
+        _rx_start(base, i)
+    return c
+
+
+# Switch the receiver off (suspend without the console as a wake source:
+# an enabled receiver keeps the high-frequency clock running) and on again.
+# STOPRX ends the transfer in progress (ENDRX with AMOUNT 0, then RXTO);
+# both events are discarded here, with the interrupt they raised.  Bytes
+# sent to the board meanwhile are lost, which is what "not a wake source"
+# means.  Interrupts off.
+def uarte_rx_off(base: uint64, irq_bit: uint32):
+    i: uint32 = _idx(base)
+    mmio_write32(base + UARTE_INTENCLR, UARTE_INT_ENDRX)
+    if ua_rx_idle[i] == 0:
+        mmio_write32(base + UARTE_TASKS_STOPRX, 1)
+        n: uint32 = 0
+        while mmio_read32(base + UARTE_EVENTS_RXTO) == 0 and n < UARTE_TX_SPINS:
+            n = n + 1
+        mmio_write32(base + UARTE_EVENTS_ENDRX, 0)   # stopped: nothing is transferred until STARTRX
+    mmio_write32(base + UARTE_EVENTS_RXTO, 0)
+    mmio_write32(0xE000E280, irq_bit)                # unchecked: NVIC ICPR0
+
+
+def uarte_rx_on(base: uint64):
+    i: uint32 = _idx(base)
+    if ua_rx_held[i] != 0:
+        ua_rx_idle[i] = 1
+    else:
+        ua_rx_idle[i] = 0
+        _rx_start(base, i)
+        mmio_write32(base + UARTE_INTENSET, UARTE_INT_ENDRX)
+
+
+def uarte_clear_errors(base: uint64):
+    if mmio_read32(base + UARTE_EVENTS_ERROR) != 0:
+        mmio_write32(base + UARTE_EVENTS_ERROR, 0)
+        uarte_last_errorsrc = mmio_read32(base + UARTE_ERRORSRC)
+        mmio_write32(base + UARTE_ERRORSRC, uarte_last_errorsrc)
+        uarte_rx_errors = uarte_rx_errors + 1
+        if (uarte_last_errorsrc & UARTE_ERRORSRC_OVERRUN) != 0:
+            uarte_rx_overruns = uarte_rx_overruns + 1

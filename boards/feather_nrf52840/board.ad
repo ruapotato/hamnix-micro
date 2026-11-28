@@ -28,11 +28,11 @@ from kernel.cpu import mmio_read32, mmio_write32
 from kernel.print import kputs, kput_u64, kput_hex32
 from kernel.sched.core import Thread, threads, thread_create, thread_sleep, systick_handler, proc_ustack_used, thread_kstack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, THREAD_MAX, T_UNUSED, TF_PROC, TF_DETACHED
 from mm.slab import kheap
-from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con_ring_max, console_hw_errors
+from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con_ring_max, console_hw_errors, console_hw_detail
 from mm.heap import heap_last_fail_size
 from mm.parena import pa_peak, pa_n_fail
-from soc.nrf52840.soc import UARTE0_BASE, UARTE0_IRQ, RTC1_BASE, RTC1_IRQ, P0_BASE, P1_BASE, FICR_INFO_PART, FICR_INFO_VARIANT, FICR_INFO_RAM, FICR_INFO_FLASH, FICR_DEVICEID0, FICR_DEVICEID1, nvic_enable, nrf52840_system_init, nrf52840_clocks_start, nrf52840_hfxo_release, nrf52840_hfxo_request, hfxo_ok, lfclk_ok, ficr, reset_reason, reset_reason_clear
-from soc.nrf52.uarte import uarte_init, uarte_putc, uarte_flush, uarte_rx_irq_enable, uarte_rx_ready, uarte_getc, uarte_clear_errors, uarte_rx_hold, uarte_hwfc, uarte_rx_off, uarte_rx_on, uarte_rx_guard_ok, uarte_rx_overruns, uarte_rx_errors, UARTE_BAUD_115200
+from soc.nrf52840.soc import UARTE0_BASE, UARTE0_IRQ, RTC1_BASE, RTC1_IRQ, TIMER1_BASE, PPI_BASE, P0_BASE, P1_BASE, FICR_INFO_PART, FICR_INFO_VARIANT, FICR_INFO_RAM, FICR_INFO_FLASH, FICR_DEVICEID0, FICR_DEVICEID1, nvic_enable, nrf52840_system_init, nrf52840_clocks_start, nrf52840_hfxo_release, nrf52840_hfxo_request, hfxo_ok, lfclk_ok, ficr, reset_reason, reset_reason_clear
+from soc.nrf52.uarte import uarte_init, uarte_putc, uarte_flush, uarte_rx_irq_enable, uarte_rx_ready, uarte_getc, uarte_clear_errors, uarte_rx_hold, uarte_hwfc, uarte_rx_off, uarte_rx_on, uarte_rx_guard_ok, uarte_rx_overruns, uarte_rx_errors, uarte_rx_counter, uarte_rx_buf_overruns, uarte_rx_lost, uarte_rx_resyncs, uarte_rx_unsettled, UARTE_BAUD_115200
 from soc.nrf52.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, PULL_UP, DRIVE_S0S1
 from soc.nrf52.rtc import rtc_tick_start, rtc_tick_ack, rtc_tick_stop_for, rtc_tick_resume, rtc_suspend, rtc_stops
 from soc.nrf52.delay import delay_init, delay_us
@@ -159,7 +159,15 @@ def board_console_putc(c: uint32):
     uarte_putc(UARTE0_BASE, c)
 
 
+# The receive path counts bytes with TIMER1 through PPI channels 0 and 1
+# (soc/nrf52/uarte.ad).  Nothing else in this system uses a TIMER or PPI;
+# the SoftDevice, which would (TIMER0, the pre-programmed channels), is not
+# running.
+CONSOLE_PPI_CH: uint32 = 0           # unchecked: policy -- the first of the two PPI channels
+
+
 def board_console_rx_irq_enable():
+    uarte_rx_counter(TIMER1_BASE, PPI_BASE, CONSOLE_PPI_CH)
     uarte_rx_irq_enable(UARTE0_BASE)
     nvic_enable(UARTE0_IRQ, 0x80)
 
@@ -204,7 +212,8 @@ def board_console_rx_throttle(on: uint32):
 
 def board_console_rx_irq_ack():
     uarte_clear_errors(UARTE0_BASE)
-    console_hw_errors(uarte_rx_overruns, uarte_rx_errors - uarte_rx_overruns)
+    console_hw_errors(uarte_rx_overruns + uarte_rx_buf_overruns, uarte_rx_errors - uarte_rx_overruns)
+    console_hw_detail(uarte_rx_lost, uarte_rx_resyncs)
 
 
 # ---- scheduler tick: RTC1 ---------------------------------------------------
@@ -429,9 +438,15 @@ def _mem_report():
     kputs(" times, dropped ")
     kput_u64(con_rx_dropped)
     kputs(", UART overruns ")
-    kput_u64(uarte_rx_overruns)
+    kput_u64(uarte_rx_overruns + uarte_rx_buf_overruns)
     kputs(", other UART errors ")
     kput_u64(uarte_rx_errors - uarte_rx_overruns)
+    kputs(", bytes lost in the DMA buffers ")
+    kput_u64(uarte_rx_lost)
+    kputs(", counter resyncs ")
+    kput_u64(uarte_rx_resyncs)
+    kputs(", unsettled ")
+    kput_u64(uarte_rx_unsettled)
     if uarte_rx_guard_ok() != 0:
         kputs(", DMA guard intact\n")
     else:

@@ -96,6 +96,8 @@ con_wire_timeouts: uint64 = 0      # wire sessions ended by silence
 con_wire_orphans: uint64 = 0       # ... by their owner ending without "wireoff"
 con_hw_overruns: uint64 = 0        # the UART's own counts, where the board reports them
 con_hw_errors: uint64 = 0
+con_hw_lost: uint64 = 0
+con_hw_resyncs: uint64 = 0
 con_throttles: uint64 = 0          # how often that happened
 con_ring_max: uint32 = 0           # the fullest the ring has been
 
@@ -154,6 +156,15 @@ def console_owner_gone(tid: uint32):
 def console_hw_errors(overruns: uint64, errors: uint64):
     con_hw_overruns = overruns
     con_hw_errors = errors
+
+
+# ... and of a UART driver that receives into DMA buffers and counts bytes
+# with a hardware counter (soc/nrf52/uarte.ad): bytes overwritten in the
+# buffers before they were taken, and times the counter and the transfer
+# ends disagreed.  Both should stay 0.
+def console_hw_detail(lost: uint64, resyncs: uint64):
+    con_hw_lost = lost
+    con_hw_resyncs = resyncs
 
 
 def console_init():

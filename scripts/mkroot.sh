@@ -16,8 +16,9 @@
 #                   patches in a tree for the QEMU board)
 #   OUT/<PATH>      for each PATH=REPLACEMENT: a link to REPLACEMENT instead
 #                   (the driver tests swap soc/imxrt/reg.ad and delay.ad for
-#                   register models this way; never used for an image that
-#                   runs on a board)
+#                   register models this way; a board.mk names such pairs
+#                   in BOARD_SWAPS to choose between two drivers:
+#                   boards/feather_nrf52840/board.mk, NRF_UARTE_RX)
 #
 # Run from the firmware root.  OUT is removed and made again.
 set -euo pipefail

@@ -152,8 +152,27 @@ def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32:
 
 # vfork semantics on Hamnix Micro: the parent is suspended until the child calls
 # exec or exit, and the child runs on the parent's memory until then.
+#
+# hmicro_rfork_refused(): 1 when the last rfork was refused for lack of
+# memory or of a process slot (-ENOMEM, -EAGAIN); it reads and clears the
+# mark.  The shell asks, to say "cannot start" instead of "command not
+# found" (user/hamnix/hamsh.ad.patch); the kernel has by then written its
+# reason on descriptor 2 (kernel/syscall.ad).
+hmicro_rfork_mark: uint32 = 0
+
+
+def hmicro_rfork_refused() -> uint32:
+    m: uint32 = hmicro_rfork_mark
+    hmicro_rfork_mark = 0
+    return m
+
+
 def sys_rfork(flags: int32) -> int32:
-    return cast[int32](hmicro_syscall(256, cast[uint64](flags), 0, 0, 0, 0, 0))
+    rc: int32 = cast[int32](hmicro_syscall(256, cast[uint64](flags), 0, 0, 0, 0, 0))
+    hmicro_rfork_mark = 0
+    if rc == -12 or rc == -11:
+        hmicro_rfork_mark = 1
+    return rc
 
 
 def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32:

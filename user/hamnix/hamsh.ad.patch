@@ -4,7 +4,7 @@ Reason: the shell keeps its whole state in static arenas sized for a desktop:
 4.16 MB of zero-initialised data, which on Hamnix Micro is the size of the block
 every instance of the shell occupies (there is no demand paging: bss is real
 memory from the first instruction).  This patch divides the four big arenas
-and their dependent tables, and nothing else:
+and their dependent tables:
 
     string arena              1 MiB   -> 128 KiB   (STR_ARENA_MAX)
     AST nodes                 16384   -> 4096      (NODE_MAX, nd_* arrays)
@@ -15,8 +15,16 @@ and their dependent tables, and nothing else:
 
 The shell's own collector (gc_collect) compacts the arenas when they fill, and
 its thresholds are written relative to these sizes, so they move with them.
-Every changed line is a size literal or a message that quotes one; no logic
-is changed.  Result: bss 4,163,664 -> 1,525,832 bytes.
+Every other changed line is a size literal or a message that quotes one; no
+other logic is changed.  Result: bss 4,163,664 -> 1,525,832 bytes.
+
+One more change, added in milestone 7, is logic, in three places: when a
+command could not be started because rfork was refused for lack of memory
+or of a process slot, the shell says "hamsh: cannot start: NAME" instead of
+"hamsh: command not found: NAME" (run_one_command_x and the `{ }` capture;
+spawn_resolved forgets an earlier refusal first).  It asks the run-time
+(user/rt/rt.ad, hmicro_rfork_refused), which also prints the kernel's
+reason.  Hamnix itself has memory to fork with and does not need it.
 
 Not changed, and why hamsh needs no patch for them:
   * fork: the kernel implements rfork(RFPROC) as vfork (kernel/proc.ad).
@@ -29,7 +37,15 @@ for the original in fs/HAMNIX_ORIGIN.
 
 --- a/user/hamsh.ad
 +++ b/user/hamsh.ad
-@@ -230,7 +230,7 @@
+@@ -57,6 +57,7 @@
+ extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
+ extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+ extern def sys_rfork(flags: int32) -> int32
++extern def hmicro_rfork_refused() -> uint32   # Hamnix Micro (user/rt/rt.ad): the last rfork was refused for lack of memory
+ extern def sys_bind(new: Ptr[char], old: Ptr[char], flag: int32) -> int32
+ extern def sys_unmount(new: Ptr[char], old: Ptr[char]) -> int32
+ # #450 F6: SYS_KILL's positive-pid drift arm is retired — `kill <pid>`
+@@ -230,7 +231,7 @@
  # generously now, and lex_line raises a clean "token-limit exceeded"
  # instead of truncating (see _emit_tok / lex_error).
  TOK_MAX:       uint64 = 4096     # tokens per logical input
@@ -38,7 +54,7 @@ for the original in fs/HAMNIX_ORIGIN.
  # STR_ARENA_MAX — interned string bytes, SESSION-LIFETIME.
  #
  # THE 2026-07-25 STRESS-SOAK FATALITY LIVED HERE. Every command word the
-@@ -250,14 +250,14 @@
+@@ -250,14 +251,14 @@
  # the overflow is now LOUD (see str_intern_n), and spawn_resolved refuses
  # an empty command outright — so the class is diagnosable rather than
  # silent when a long enough session eventually reaches it.
@@ -56,7 +72,7 @@ for the original in fs/HAMNIX_ORIGIN.
  
  
  # ====================================================================
-@@ -267,7 +267,7 @@
+@@ -267,7 +268,7 @@
  # A "string ref" is the byte offset of the first char. Offset 0 is the
  # empty string (a single NUL planted at init).
  
@@ -65,7 +81,7 @@ for the original in fs/HAMNIX_ORIGIN.
  str_cursor: uint64 = 1            # 0 reserved for ""
  
  
-@@ -289,7 +289,7 @@
+@@ -289,7 +290,7 @@
      # lexer interns before the evaluator exists; rt_raise only sets a
      # latch + writes stderr, so it is safe from anywhere.)
      if str_cursor + n + 1 >= STR_ARENA_MAX:
@@ -74,7 +90,7 @@ for the original in fs/HAMNIX_ORIGIN.
          return 0
      off: uint64 = str_cursor
      i: uint64 = 0
-@@ -1467,18 +1467,18 @@
+@@ -1467,18 +1468,18 @@
  WITH_MOUNT:  int64 = 2
  WITH_ENTER:  int64 = 3
  
@@ -102,7 +118,7 @@ for the original in fs/HAMNIX_ORIGIN.
  nd_count: uint64 = 1          # node 0 reserved as null
  
  # Kid storage is a LINKED LIST, not a contiguous run. The previous
-@@ -1488,8 +1488,8 @@
+@@ -1488,8 +1489,8 @@
  # the NEXT statement pushes that statement's OWN word-kids into the
  # pool in between, scattering the block's kid run. A per-slot `next`
  # pointer makes append correct regardless of interleaving.
@@ -113,7 +129,7 @@ for the original in fs/HAMNIX_ORIGIN.
  nd_kid_cursor: uint64 = 1          # slot 0 reserved as the list terminator
  
  # Parser cursor + error.
-@@ -1535,7 +1535,7 @@
+@@ -1535,7 +1536,7 @@
          # — gc_collect already ran at the top of this line. The old
          # message ("node arena full") was the sole symptom of the
          # 83-minute desktop death, so name the limit and the cause.
@@ -122,7 +138,7 @@ for the original in fs/HAMNIX_ORIGIN.
          return 0
      n: uint64 = nd_count
      nd_count = nd_count + 1
-@@ -1558,8 +1558,8 @@
+@@ -1558,8 +1559,8 @@
      # scattered a block's statements when each statement's own kids
      # got pushed between two block-level pushes).
      nu: uint64 = cast[uint64](node)
@@ -133,7 +149,7 @@ for the original in fs/HAMNIX_ORIGIN.
          return
      slot: uint64 = nd_kid_cursor
      nd_kid_cursor = nd_kid_cursor + 1
-@@ -3669,24 +3669,24 @@
+@@ -3669,24 +3670,24 @@
                            # `|`/`&`/`-` are union/intersection/difference and
                            # `x in s` / len(s) / `for x in s` all work.
  
@@ -165,7 +181,7 @@ for the original in fs/HAMNIX_ORIGIN.
  val_elem_cursor: uint64 = 0
  
  # §17 (#110): a deferred collection stack for building list/dict values
-@@ -3736,7 +3736,7 @@
+@@ -3736,7 +3737,7 @@
          # means one STATEMENT allocated 16384 live cells, not that a long
          # session leaked them.)
          return rt_raise(
@@ -174,7 +190,7 @@ for the original in fs/HAMNIX_ORIGIN.
      n: uint64 = val_count
      val_count = val_count + 1
      val_type[n] = t
-@@ -4017,7 +4017,7 @@
+@@ -4017,7 +4018,7 @@
  
  def v_list_push(listv: int32, elem: int32):
      if val_elem_cursor >= LISTELEM_MAX:
@@ -183,7 +199,36 @@ for the original in fs/HAMNIX_ORIGIN.
          return
      val_elem[val_elem_cursor] = elem
      val_elem_cursor = val_elem_cursor + 1
-@@ -12030,7 +12030,7 @@
+@@ -8784,6 +8785,7 @@
+     # diagnostic and no bogus task is ever spawned.
+     if cmd[0] == 0:
+         return -1
++    hmicro_rfork_refused()              # Hamnix Micro: forget an earlier refusal
+     envp: Ptr[uint64] = _build_envp()
+     has_slash: int32 = 0
+     i: uint64 = 0
+@@ -11320,7 +11322,10 @@
+         sys_fdbind(0, P9_PIPE_PIN_R, DEVFD_CONS, 0)
+     if pid < 0:
+         errstr_set("command not found")
+-        write_cstr1("hamsh: command not found: ")
++        if hmicro_rfork_refused() != 0: # Hamnix Micro: the program is there, a process for it is not
++            write_cstr1("hamsh: cannot start: ")
++        else:
++            write_cstr1("hamsh: command not found: ")
+         write_cstr1(cmd)
+         write_cstr1("\n")
+         # On the do_wait==0 path the caller expects a PID-or-negative, NOT
+@@ -11864,6 +11869,8 @@
+                 # so the user sees why the substitution produced nothing.
+                 # (fd 2, not fd 1, so the captured value is unaffected.)
+                 msg_pfx: Ptr[uint8] = cast[Ptr[uint8]]("hamsh: command not found: ")
++                if hmicro_rfork_refused() != 0:     # Hamnix Micro: see run_one_command_x
++                    msg_pfx = cast[Ptr[uint8]]("hamsh: cannot start: ")
+                 sys_write(2, msg_pfx, cstr_len(msg_pfx))
+                 sys_write(2, cmd, cstr_len(cmd))
+                 sys_write(2, cast[Ptr[uint8]]("\n"), 1)
+@@ -12030,7 +12037,7 @@
          # (observed: a malformed value pegged a core re-executing garbage
          # statements — the VT login shells' idle hang). Stop rather than
          # iterate a corrupt/huge count off into uninitialised kid slots.
@@ -192,7 +237,7 @@ for the original in fs/HAMNIX_ORIGIN.
              break
          st: int32 = nd_kid_at(node, i)
          ex: int32 = exec_statement(st)
-@@ -15183,18 +15183,18 @@
+@@ -15183,18 +15190,18 @@
  
  GC_MARKED: int32 = -1
  
@@ -217,7 +262,7 @@ for the original in fs/HAMNIX_ORIGIN.
  # Strings are variable-length, so compaction stages them out and blits back.
  # A session whose LIVE strings exceed the stage keeps its arena uncompacted
  # (nodes/values still shrink) and str_intern_n's loud overflow still applies.
-@@ -15257,7 +15257,7 @@
+@@ -15257,7 +15264,7 @@
      if s <= 0:
          return 0
      u: uint64 = cast[uint64](s)
@@ -226,7 +271,7 @@ for the original in fs/HAMNIX_ORIGIN.
          return 0
      return gc_fwd_kd[u]
  
-@@ -15342,7 +15342,7 @@
+@@ -15342,7 +15349,7 @@
          slot: int32 = nd_ks[u]
          while slot != 0:
              su: uint64 = cast[uint64](slot)
@@ -235,7 +280,7 @@ for the original in fs/HAMNIX_ORIGIN.
                  break
              if gc_fwd_kd[su] != 0:
                  break                      # already walked (or a cycle)
-@@ -15436,7 +15436,7 @@
+@@ -15436,7 +15443,7 @@
          gc_fwd_nd[i] = 0
          i = i + 1
      k: uint64 = 0
@@ -244,7 +289,7 @@ for the original in fs/HAMNIX_ORIGIN.
          gc_fwd_kd[k] = 0
          k = k + 1
      v: uint64 = 0
-@@ -15610,7 +15610,7 @@
+@@ -15610,7 +15617,7 @@
      write_cstr1(render_int(cast[int64](NODE_MAX)))
      write_cstr1(" kids=")
      write_cstr1(render_int(cast[int64](nd_kid_cursor)))
@@ -253,7 +298,7 @@ for the original in fs/HAMNIX_ORIGIN.
      write_cstr1(render_int(cast[int64](val_count)))
      write_cstr1("/")
      write_cstr1(render_int(cast[int64](VAL_MAX)))
-@@ -15651,7 +15651,7 @@
+@@ -15651,7 +15658,7 @@
      if nd_count < NODE_MAX - 1024 and val_count < VAL_MAX - 1024 and \
              str_cursor < STR_ARENA_MAX - 4096 and \
              val_elem_cursor < LISTELEM_MAX - 1024 and \

@@ -60,6 +60,7 @@ extern def sys_chdir(path: Ptr[char]) -> int32
 extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 extern def sys_rfork(flags: int32) -> int32
+extern def hmicro_rfork_refused() -> uint32   # Hamnix Micro (user/rt/rt.ad): the last rfork was refused for lack of memory
 extern def sys_bind(new: Ptr[char], old: Ptr[char], flag: int32) -> int32
 extern def sys_unmount(new: Ptr[char], old: Ptr[char]) -> int32
 # #450 F6: SYS_KILL's positive-pid drift arm is retired — `kill <pid>`
@@ -8787,6 +8788,7 @@ def spawn_resolved(cmd: Ptr[uint8], argv: Ptr[uint64]) -> int32:
     # diagnostic and no bogus task is ever spawned.
     if cmd[0] == 0:
         return -1
+    hmicro_rfork_refused()              # Hamnix Micro: forget an earlier refusal
     envp: Ptr[uint64] = _build_envp()
     has_slash: int32 = 0
     i: uint64 = 0
@@ -11323,7 +11325,10 @@ def run_one_command_x(cmdnode: int32, in_pipe: int32, out_pipe: int32,
         sys_fdbind(0, P9_PIPE_PIN_R, DEVFD_CONS, 0)
     if pid < 0:
         errstr_set("command not found")
-        write_cstr1("hamsh: command not found: ")
+        if hmicro_rfork_refused() != 0: # Hamnix Micro: the program is there, a process for it is not
+            write_cstr1("hamsh: cannot start: ")
+        else:
+            write_cstr1("hamsh: command not found: ")
         write_cstr1(cmd)
         write_cstr1("\n")
         # On the do_wait==0 path the caller expects a PID-or-negative, NOT
@@ -11867,6 +11872,8 @@ def _run_and_capture(cmdnode: int32) -> uint64:
                 # so the user sees why the substitution produced nothing.
                 # (fd 2, not fd 1, so the captured value is unaffected.)
                 msg_pfx: Ptr[uint8] = cast[Ptr[uint8]]("hamsh: command not found: ")
+                if hmicro_rfork_refused() != 0:     # Hamnix Micro: see run_one_command_x
+                    msg_pfx = cast[Ptr[uint8]]("hamsh: cannot start: ")
                 sys_write(2, msg_pfx, cstr_len(msg_pfx))
                 sys_write(2, cmd, cstr_len(cmd))
                 sys_write(2, cast[Ptr[uint8]]("\n"), 1)

@@ -94,3 +94,10 @@ STACK_hamsh := 8192
 # The shell's block may grow to this (its arenas grow and shrink:
 # docs/shell-memory.md): a 128 KiB MPU region at 0x20020000, to the end of RAM.
 GROW_hamsh := 131072
+# sort, vi, cp -r and ls keep their input in a heap that grows with it
+# (hmicro_heap): what each block may become.  32 KiB is the room below the
+# shell; vi with all of its 200 lines is 24 KiB.
+GROW_sort := 32768
+GROW_vi := 32768
+GROW_cp := 16384
+GROW_ls := 8192

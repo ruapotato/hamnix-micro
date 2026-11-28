@@ -133,6 +133,12 @@ HEAP_ptest   := 8192
 PROGS_HAMNIX := echo cat ls cp rm mkdir wc head grep hamsh mv touch tail sort uniq tr date df free ps kill od tee cut seq vi p9srv_demo
 STACK_hamsh  ?= 65536
 GROW_hamsh   ?= 2097152
+# Programs whose memory is their input's (hmicro_heap in user/rt/rt.ad): how
+# large the block of each may become.  A board with little RAM sets its own.
+GROW_sort    ?= 2097152
+GROW_vi      ?= 6291456
+GROW_cp      ?= 131072
+GROW_ls      ?= 131072
 PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_HAMNIX))
 PROG_BINS    := $(PROGS:%=$(B)/user/%)
 SRC_USER     := $(wildcard user/progs/*.ad user/hamnix/*.ad user/rt/*.ad lib/*.ad lib/*/*.ad kernel/rt.ad)

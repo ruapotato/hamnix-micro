@@ -17,3 +17,7 @@ STACK_hamsh := 32768
 # ... and its block may grow to 448 KiB, 7/8 of a 512 KiB MPU region, which
 # leaves the programs it runs 256 KiB of the arena.
 GROW_hamsh := 458752
+GROW_sort := 262144
+GROW_vi := 262144
+GROW_cp := 65536
+GROW_ls := 65536

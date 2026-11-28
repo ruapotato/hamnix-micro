@@ -391,6 +391,39 @@ def hmicro_brk(end: uint64) -> int64:
     return hmicro_syscall(521, end, 0, 0, 0, 0, 0)
 
 
+# hmicro_heap(bytes): this program's heap, made at least `bytes` long.
+# Returns where it starts (the end of .bss, rounded up to 8; the same every
+# time) or 0 when the system has no memory for it.  The heap only grows;
+# new memory reads as zeros.  For a program whose need depends on its input
+# (sort, vi, ls, cp -r): it starts small and takes what the input asks for.
+# Such a program has GROW_<name> in the Makefile, which says how large its
+# block may become; without it the block grows only as far as it happens to
+# be able to where it was put.  Not to be mixed with sys_mmap.
+hmicro_heap_base: uint64 = 0
+hmicro_heap_top: uint64 = 0
+
+
+def hmicro_heap(bytes: uint64) -> uint64:
+    if hmicro_heap_base == 0:
+        lo: uint64 = (hmicro_heap_lo() + 7) & 0xFFFFFFFFFFFFFFF8
+        e: int64 = hmicro_brk(0)
+        if e < cast[int64](lo):
+            return 0
+        hmicro_heap_base = lo
+        hmicro_heap_top = cast[uint64](e)
+    if hmicro_heap_base + bytes > hmicro_heap_top:
+        r: int64 = hmicro_brk(hmicro_heap_base + bytes)
+        if r < cast[int64](hmicro_heap_base + bytes):
+            return 0
+        hmicro_heap_top = cast[uint64](r)
+    return hmicro_heap_base
+
+
+def hmicro_heap_size() -> uint64:
+    # Bytes the heap holds now (at least what was last asked for).
+    return hmicro_heap_top - hmicro_heap_base
+
+
 # suspend(ms, sources): stop the system until a wake source fires (1 = a byte
 # at the console, 2 = after `ms` milliseconds); returns the source that did,
 # or -22.  Hamnix Micro only (docs/syscalls.md, 520).

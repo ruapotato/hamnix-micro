@@ -27,6 +27,7 @@
 
 from board.progs import LS_LISTBUF
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def hmicro_heap(bytes: uint64) -> uint64
 extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -78,7 +79,40 @@ def write_dec(fd: int32, v: uint64):
 
 
 # BSS scratch buffers — Adder quirks: module-scope BSS only.
-ls_buf: Array[LS_LISTBUF, uint8]
+# Hamnix Micro: the listing lies in the program's heap, which starts at
+# LS_FIRST bytes and is made longer while a listing fills it, up to
+# LS_LISTBUF (hmicro_heap; GROW_ls in the Makefile): a short directory is a
+# small program.
+LS_FIRST: uint64 = 512
+ls_buf: Ptr[uint8]
+ls_cap: uint64 = 0
+
+
+def ls_room(want: uint64) -> int32:
+    # 1 when ls_buf holds `want` bytes (never more than LS_LISTBUF).
+    if want > LS_LISTBUF:
+        want = LS_LISTBUF
+    if want <= ls_cap:
+        return 1
+    b: uint64 = hmicro_heap(want)
+    if b == 0:
+        return 0
+    ls_buf = cast[Ptr[uint8]](b)
+    ls_cap = want
+    return 1
+
+
+def ls_listdir(target: Ptr[char]) -> int64:
+    # p9_listdir into ls_buf, which is made longer and the directory listed
+    # again while the listing fills it.  The bytes, or negative.
+    if ls_room(LS_FIRST) == 0:
+        return -12
+    while True:
+        n: int64 = p9_listdir(target, &ls_buf[0], ls_cap)
+        if n < 0 or cast[uint64](n) < ls_cap or ls_cap >= LS_LISTBUF:
+            return n
+        if ls_room(ls_cap * 2) == 0:
+            return n
 ls_modebuf: Array[12, uint8]
 
 
@@ -137,7 +171,7 @@ def ls_long(target: Ptr[char]) -> int32:
         # Backing doesn't support Dir-record mode yet. Fall back to the
         # cheap line-stream path (which is the legacy ls behaviour).
         sys_close(fd)
-        n_fb: int64 = p9_listdir(target, &ls_buf[0], LS_LISTBUF)
+        n_fb: int64 = ls_listdir(target)
         if n_fb < 0:
             write_str(2, "ls: listdir failed\n")
             return 1
@@ -145,10 +179,17 @@ def ls_long(target: Ptr[char]) -> int32:
         return 0
     # Drain the Dir-record stream into ls_buf.
     total: uint64 = 0
+    if ls_room(LS_FIRST) == 0:
+        sys_close(fd)
+        write_str(2, "ls: out of memory\n")
+        return 1
     while total < LS_LISTBUF:
+        if total == ls_cap:
+            if ls_room(ls_cap * 2) == 0:
+                break
         slice_ptr: Ptr[uint8] = cast[Ptr[uint8]](
             cast[uint64](&ls_buf[0]) + total)
-        n: int64 = sys_read(fd, slice_ptr, LS_LISTBUF - total)
+        n: int64 = sys_read(fd, slice_ptr, ls_cap - total)
         if n <= 0:
             break
         total = total + cast[uint64](n)
@@ -198,14 +239,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if long_mode != 0:
         return ls_long(target)
     # Plain ls: line-stream path, unchanged.
-    n: int64 = p9_listdir(target, &ls_buf[0], LS_LISTBUF)
+    n: int64 = ls_listdir(target)
     if n < 0:
         write_str(2, "ls: listdir failed: ")
         write_str(2, cast[Ptr[uint8]](target))
         write_str(2, "\n")
         return 1
     sys_write(1, &ls_buf[0], cast[uint64](n))
-    if cast[uint64](n) >= LS_LISTBUF:
+    if cast[uint64](n) >= ls_cap:
         # The listing filled the buffer, so entries past it were never read.
         # Say so and fail — a truncated listing reported as success is how a
         # user (or a script) concludes a directory is smaller than it is.

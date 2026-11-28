@@ -30,6 +30,7 @@
 
 from board.progs import CP_BUF, CP_LIST_CAP
 extern def sys_open(path: Ptr[char]) -> int32
+extern def hmicro_heap(bytes: uint64) -> uint64
 extern def sys_open_write(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -51,7 +52,9 @@ data: Array[CP_BUF, uint8]
 # Per-level listdir scratch: each recursion level gets its own slice
 # of `levels` so the parent walk's cursor isn't clobbered when a
 # child recurses. Mirrors user/find.ad's depth scratch.
-levels: Array[8 * CP_LIST_CAP, uint8]      # MAX_DEPTH levels
+# Hamnix Micro: the slices lie in the program's heap, which is made long
+# enough for a level when cp -r reaches it (hmicro_heap; GROW_cp in the
+# Makefile).  A plain cp has none.
 
 # Path scratch for the source-side walker. The recursive walker
 # appends/prunes "/<entry>" in place, exactly like find.ad does on
@@ -185,8 +188,13 @@ def walk(src_len: uint64, dst_len: uint64, depth: int32) -> int32:
         write_str(2, &src_path[0])
         write_str(2, "\n")
         return 0
-    lbuf: Ptr[uint8] = cast[Ptr[uint8]](
-        cast[uint64](&levels[0]) + cast[uint64](depth) * CP_LIST_CAP)
+    lv: uint64 = hmicro_heap((cast[uint64](depth) + 1) * CP_LIST_CAP)
+    if lv == 0:
+        write_str(2, "cp: out of memory at ")
+        write_str(2, &src_path[0])
+        write_str(2, "\n")
+        return -1
+    lbuf: Ptr[uint8] = cast[Ptr[uint8]](lv + cast[uint64](depth) * CP_LIST_CAP)
     n: int64 = p9_listdir(cast[Ptr[char]](&src_path[0]),
                           lbuf, CP_LIST_CAP)
     if n < 0:

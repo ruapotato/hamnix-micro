@@ -242,6 +242,24 @@ def prompt(m, timeout=60.0):
         tr.close()
 
 
+def reset_and_see(m, *commands):
+    """Resets the board (monitor commands) with the console line already
+    open, so that nothing it prints is missed.  Returns (0, hello's
+    answer) when the flasher's text comes, (1, None) for a shell prompt,
+    (-1, None) for neither in 30 s."""
+    tr = m.line()
+    try:
+        link = hmflash.Link(tr)
+        link.drain(0.3)
+        del link.text[:]
+        for c in commands:
+            m.cmd(c)
+        k, _ = link.wait_text([hmflash.FLASHER_TEXT, hmflash.PROMPT], 30.0)
+        return k, (link.hello() if k == 0 else None)
+    finally:
+        tr.close()
+
+
 def shell(m, command, marker, timeout=30.0):
     tr = m.line()
     try:
@@ -411,12 +429,7 @@ def group_trouble(A, B):
         tr.close()
         check(info["image"] != 0 and info["reason"] == 1, "host gone after 4 pages and half a frame: the board is in its flasher, no valid image (%s)"
               % hmflash.BAD[info["image"]])
-        m.cmd("sysbus.nvmc PowerCut")
-        tr = m.line()
-        link = hmflash.Link(tr)
-        k, _ = link.wait_text([hmflash.FLASHER_TEXT, hmflash.PROMPT], 30.0)
-        info = link.hello()
-        tr.close()
+        k, info = reset_and_see(m, "sysbus.nvmc PowerCut")
         check(k == 0 and info["reason"] == 2, "... a power cycle in that state ends in the flasher again, not in half an image")
         res = run_update(m, C, "resume", trial=False)
         check(isinstance(res, dict) and (res.get("version") or "").startswith("Hamnix Micro 9.1") and res["written"] < 12,
@@ -514,13 +527,8 @@ def group_trouble(A, B):
         res = run_update(m, C, "trial without confirmation", confirm=False)
         check(isinstance(res, dict) and res["trial"], "C installed and left on trial")
         t = shell(m, "cat /proc/version", "Hamnix Micro 9.1")
-        m.cmd("sysbus.nvmc PowerCut")
+        k, info = reset_and_see(m, "sysbus.nvmc PowerCut")
         cuts += 1
-        tr = m.line()
-        link = hmflash.Link(tr)
-        k, _ = link.wait_text([hmflash.FLASHER_TEXT, hmflash.PROMPT], 30.0)
-        info = link.hello()
-        tr.close()
         check(t is not None and k == 0 and info["reason"] == 3 and info["image"] == 0 and info["state"] == hmflash.TRYING and info["wdt"] == 0,
               "power cut during the trial: the board is in its flasher (%s); the image is intact but was not confirmed" % hmflash.WHY[info["reason"]])
         res = run_update(m, C, "after the cut in the trial")
@@ -578,13 +586,8 @@ def group_badimage(A, B):
         tr.close()
         check(info["reason"] == 3 and info["image"] == 0 and info["state"] == hmflash.TRYING,
               "the board is in its flasher: %s (the image's CRC is right; it is not started a second time)" % hmflash.WHY[info["reason"]])
-        m.cmd("machine Reset")
-        m.cmd("start")
-        tr = m.line()
-        link = hmflash.Link(tr)
-        k, _ = link.wait_text([hmflash.FLASHER_TEXT, hmflash.PROMPT], 30.0)
-        tr.close()
-        check(k == 0, "... also after another reset")
+        k, info = reset_and_see(m, "machine Reset", "start")
+        check(k == 0 and info["reason"] == 3, "... also after another reset")
         res = run_update(m, B, "a good image after the bad one")
         check(isinstance(res, dict) and (res.get("version") or "").startswith("Hamnix Micro 9.9") and not res["trial"],
               "a good image installed from there: trial, confirmed, B runs")

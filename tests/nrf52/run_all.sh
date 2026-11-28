@@ -21,6 +21,8 @@
 #   renode9p*    9P from the host over the emulated console UART; again with
 #                every UARTE interrupt 20 ms late; the one-byte driver's
 #                image under the same delay must fail
+#   renodemux    the console line shared: terminal, 9P both ways, a
+#                damaged line, the host tool killed (renode_mux.sh)
 #   renodemem    the same image out of memory (renode_mem.sh)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -139,6 +141,15 @@ late_onebyte() {
 step renode9p_late_onebyte late_onebyte
 # Out of memory: / filled until refusal, a burst of background jobs, two
 # users of one 9P mount (tests/nrf52/renode_mem.sh).
+# Milestone 8: the console line shared between the shell, 9P served by the
+# device and 9P served by the host (tests/9p/mux_test.py, tools/hmterm.py).
+mux() {
+    bash tests/nrf52/renode_mux.sh > $L/renodemux.out 2>&1; rc=$?
+    [ $rc = 77 ] && { tail -1 $L/renodemux.out; return 77; }
+    cat $L/renodemux.out
+    [ $rc = 0 ] && [ "$(grep -c '^\[mux\] ok: ' $L/renodemux.out)" = 29 ]
+}
+step renodemux mux
 step renodemem bash tests/nrf52/renode_mem.sh
 # The image built with the one-byte UARTE driver boots too (the way back).
 step renode_onebyte bash tests/nrf52/renode_onebyte.sh

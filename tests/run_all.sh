@@ -13,7 +13,9 @@
 #      scheduler runs)
 #   8. the shell session (programs, pipelines, namespaces, device files, 9P
 #      mounts)
-#   9. 9P from the host: tests/9p/host_test.py against `exportfs /dev/console`
+#   9. 9P from the host: tests/9p/host_test.py against `exportfs /dev/console`;
+#      the console line shared by a terminal and 9P both ways
+#      (tests/9p/mux_test.py, tools/hmterm.py)
 #  10. out of memory: / filled until refusal, a burst of background jobs
 # Exit status is non-zero if anything fails.  Every check is counted: a check
 # that does not run makes the count wrong, which is a failure.
@@ -1048,6 +1050,18 @@ python3 -I tests/9p/host_test.py --cmd "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
 [ $hrc -eq 0 ] && [ "$nh" = 23 ] && ok "9p: host client against exportfs on the console: $nh checks" || bad "9p: host client: status $hrc, $nh of 23 checks ok"
+
+echo "[test] === 9b. the console line shared: a terminal, 9P served by the device and 9P served by the host at once (tests/9p/mux_test.py, tools/hmterm.py)"
+# The console UART on a Unix socket this time, so that one host program
+# can leave (or be killed) and the next can connect.  Milestone 8.
+MW=$B/muxtest; mkdir -p $MW; rm -f $MW/con.sock
+timeout 900 "$QEMU" -M $MACHINE -nographic -monitor none -serial unix:$MW/con.sock,server=on,wait=off -no-reboot $SDCARD -kernel $B/hmicro.elf </dev/null >$MW/qemu.log 2>&1 &
+MQ=$!
+python3 -I tests/9p/mux_test.py --unix $MW/con.sock $B/user $MW --halt > $B/mux.txt 2>&1; mrc=$?
+kill $MQ 2>/dev/null; wait $MQ 2>/dev/null
+cat $B/mux.txt
+nm="$(grep -c '^\[mux\] ok: ' $B/mux.txt)"
+[ $mrc -eq 0 ] && [ "$nm" = 29 ] && ok "mux: the shared console line: $nm checks" || bad "mux: the shared console line: status $mrc, $nm of 29 checks ok"
 fi
 if want 10; then
 echo "[test] === 10. out of memory: / filled until the kernel refuses, a burst of background jobs; the session goes on"

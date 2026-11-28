@@ -94,6 +94,33 @@ shell sessions of `make test`, `make test-m4` and `make test-nrf52`, which
 also type Ctrl-C at a program with a handler and write notes with the
 shell's `echo`.
 
+Milestone 8 added the cases milestone 6 had left untested; 18 checks now,
+on the three emulated boards. None of them needed a kernel change:
+
+* a note to a process blocked in a read of an empty pipe, in `waitpid`
+  for a child that sleeps (the child can still be waited for afterwards),
+  and in a 9P request (a `mount` of a connection nobody answers on: the
+  kernel's client waits for the reply to its `Tversion`): the handler
+  runs, the call returns -4;
+* the same for a read of the console. That one runs by itself (`notetest
+  cons`), because the test scripts type ahead and a process that reads the
+  console would take their next command;
+* a note that arrives while a handler runs (the handler computes for
+  0.3 s): it waits for `noted`, then gets a handler run of its own, not
+  one nested in the first;
+* d8-d15 hold sixteen known values, the handler overwrites all of them,
+  and after `noted(0)` they are back: once for a process that was
+  computing, once for one that was in a system call (`sleep`);
+* no room on the stack: a process sets its stack pointer 150 bytes above
+  the low end of its stack and computes there. The handler's frame does
+  not fit, so the note's default action ends the process (128); the
+  handler, which would exit with 50, never runs, and nothing faults.
+
+Not tested still: a note to a process blocked in a 9P *read* whose server
+answers late (the 9P case above is the first request of a mount; the code
+path in `fs/p9c.ad` is the same one, and milestone 6's Ctrl-C tests cover
+a read), and a handler that itself blocks when the next note arrives.
+
 ## Differences from Plan 9 and from Hamnix
 
 * Hamnix calls the handler without arguments (its system-call return path

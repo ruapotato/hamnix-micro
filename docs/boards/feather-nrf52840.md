@@ -867,6 +867,45 @@ only been measured in Renode); fill `/tmp` until `cp` says "no space",
 then `rm`; `ptest peek 20000000` (the fault report now comes from thread
 context).
 
+### Milestone 8 (2026-11-28): the console line shared, history
+
+**Nothing in this section has run on the board.** Renode (this tree's
+UARTE model, bytes at the baud rate) and arithmetic on the build.
+
+`tools/hmterm.py` on the PC shares the console's UART between a terminal,
+9P served by the board and 9P served by the PC
+([`docs/9p.md`](../9p.md), "The console line shared", which also has the
+commands to try on this board, in order). What it costs here:
+
+| | bytes |
+|--|--|
+| kernel code and constants | 150,616 (milestone 7: 143,944): the frame code, `/dev/mux`, and the rest of this milestone |
+| `/bin` | 276,272 (268,688): `exportfs` with `Twstat`, `notetest` with eight more cases, `hamsh`'s history, `help` |
+| end of image | 0xA4160: **36,512 to spare** below 0xAD000 (44,200) |
+| static RAM for the shared mode | 1,256: two 256-byte rings (the 9P channels), one frame being received (120), one frame of console text being built (120), echo and message staging (64 + 64), counters |
+| kernel heap | 56,112 (57,360): the 1,256 above came out of it; nothing is allocated when the tool attaches |
+| while attached | no memory; `mount /srv/pc` takes one 9P message buffer from the heap (1,048), `exportfs /dev/mux/export` its usual block of the program arena and a kernel stack |
+| `hamsh` data + bss | 104,608 (104,144): the history ring |
+
+The watchdog that ends a silent session runs in the reaper thread, whose
+stack is 1,024 bytes: 184 of them used after the whole of
+`tests/9p/mux_test.py` in Renode, which checks it (312 is the most seen,
+in the shell session, for other work).
+
+`exportfs` over the shared line uses its full message size (1,048), where
+wire mode uses 280: the frames' windows do the flow control. Linux's 9P
+client refuses a server whose message size is below 4096; the bridge in
+`hmterm.py` deals with that (docs/9p.md).
+
+**Shell history** was two lines here (two fixed slots of 511 bytes).
+The board's `hamsh` patch now stores lines packed in a ring of 1,024
+bytes: the last 48 commands or as many as fit (about 40 of 25 bytes each),
+the oldest dropped when a new one needs room; a line longer than the ring
+is not kept. Up and Down, Ctrl-R and the history file work as before
+(`session.txt` types twelve commands and recalls the tenth-previous with
+ten Up keys). The Teensy's patch has the same ring with 4 KB (it had four
+slots of 2,047 bytes: 8 KB).
+
 ## 8. How this board is put together
 
 | Path | What |

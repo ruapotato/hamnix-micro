@@ -40,6 +40,32 @@ idlestat, tickless: 3000 ms, of them idle 2999
 hamsh$ suspend 30
 ```
 
+New in milestone 8 (emulators only: QEMU M7 and M4, the Feather image in
+Renode; the commands for the real Feather are in
+[`docs/9p.md`](docs/9p.md)):
+
+- **The console line shared.** `tools/hmterm.py --tty /dev/ttyUSB0 --share
+  DIR --9p SOCK` is a terminal on the device's console and, on the same
+  wire at the same time, 9P both ways: the device mounts the PC's directory
+  (`mount /srv/pc /n/pc`, and runs programs stored there), and the PC uses
+  the device's files (`tools/hm9p.py --bridge SOCK ls /dev`) while you type
+  at the shell. A five-byte handshake switches the console to small
+  checked frames with per-channel flow control (`drivers/tty/conmux.ad`);
+  without the tool nothing changes, and the plain console is back when the
+  tool leaves, dies (8 s) or a frame arrives damaged (the tool then
+  attaches again by itself).
+- **Linux can mount the device**: `--9p tcp:5640` relays 9P2000 to any
+  client. `exportfs` now answers what Linux's client sends (`Twstat` for
+  rename, truncate and sync, directory reads at any record, 32 fids, the
+  version downgrade). The mount itself needs root and was not run; a
+  client that does the same things is part of the tests.
+- **Notes**: eight more cases tested (a process blocked in a pipe read,
+  in `waitpid`, in a 9P request, in a console read; a note during a
+  handler; d8-d15 across a handler, computing and in a system call; no
+  room on the stack). All passed without a kernel change.
+- **Shell history** on the Feather and the Teensy is a packed ring (1 KB
+  and 4 KB): about 40 short commands instead of 2 and 4.
+
 New in milestone 7 (checked by `make test`, `make test-m4`,
 `make test-nrf52`; emulators only):
 
@@ -383,6 +409,9 @@ Hamnix code are applied (`scripts/mkroot.sh`). The default is
 | `user/progs/exportfs.ad`, `srv.ad` | a 9P file server for a directory of its own namespace (to `/srv`, or over the console line); posting a serial device in `/srv` |
 | `tools/hm9p.py`, `tools/hm9pd.py` | the PC's side of 9P over a serial line: a client for the device's tree, a server for a PC directory (Python standard library) |
 | `tests/9p/host_test.py` | the device's tree used from the host over the console UART |
+| `drivers/tty/conmux.ad`, `muxfs.ad` | milestone 8: the console line shared with a host tool (frames, three channels, flow control); its 9P channels as `/dev/mux/export`, `/dev/mux/pc`, `/srv/pc` |
+| `tools/hmterm.py` | the PC's side of that: a terminal, `--share DIR` for the device to mount, `--9p` a socket on which the device's tree is served (to `hm9p.py --bridge`, or to Linux's 9P client) |
+| `tests/9p/mux_test.py` | the shared line, on the three emulated boards |
 | `drivers/tty/cmsdk_eia.ad` | a second UART as the device file `/dev/eia1` (QEMU boards) |
 | `fs/tmpfs.ad`, `fs/fat.ad`, `fs/vfs_mount.ad`, `lib/p9dir.ad`, `lib/9p/` | copied from Hamnix (`fs/HAMNIX_ORIGIN`); `tmpfs.ad` with a size patch |
 | `user/hamnix/` | Hamnix's shell and programs, copied; `hamsh.ad` with a size patch |

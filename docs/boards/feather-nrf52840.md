@@ -1208,9 +1208,38 @@ only been measured in Renode); fill `/tmp` until `cp` says "no space",
 then `rm`; `ptest peek 20000000` (the fault report now comes from thread
 context).
 
+### Version 0.8 on the real board (2026-11-28)
+
+Commit `e3851cc`, default image, over the PL2303 cable at 115200 baud;
+`tools/hmterm.py --tty /dev/ttyUSB0` driven through a pty by a script.
+
+* `hmterm.py ... ls /dev -- cat /proc/version -- get /bin/hello`: the file
+  byte-identical.
+* `hmterm.py --share DIR --9p SOCK` as a terminal: `mount /srv/pc /n/pc`,
+  `ls`, `cat /n/pc/readme` (a PC file read on the board), `echo
+  from-the-feather > /n/pc/note` (arrived on the PC). Meanwhile
+  `hm9p.py --bridge SOCK get /bin/hamsh` fetched the shell's 167 KB
+  byte-identical while commands were typed and answered.
+* `hmterm.py --share DIR` (no `--9p`): `cp /bin/hello /n/pc/hello`
+  byte-identical on the PC; `/n/pc/pchello` (a program stored on the PC)
+  ran, and ran by name after `bind -a /n/pc /bin`.
+* After the tool left: a plain console at once. `/proc/console`:
+  `mux_sessions 3`, `mux_errors 0`, `mux_frames_in 659`,
+  `mux_frames_out 4815`, `uart_overruns 0`, `uart_bytes_lost 0`.
+* `notetest` in the plain console: passed.
+
+**Found: memory.** With `--9p` attached (so `exportfs /dev/mux/export`
+is running, a 12 KB block) and `/srv/pc` mounted, `cp` could not be
+loaded: `exec: OUT OF MEMORY (ENOMEM) loading /bin/cp`. The same `cp`
+worked without `--9p`. The shell's 112 KB is what leaves so little.
+
+Not run: the Linux kernel's own `mount -t 9p` (needs root), the host tool
+killed in mid-session, a damaged frame on the real wire, the history ring
+by hand.
+
 ### Milestone 8 (2026-11-28): the console line shared, history
 
-**Nothing in this section has run on the board.** Renode (this tree's
+**Written before the run above;** the figures are from Renode (this tree's
 UARTE model, bytes at the baud rate) and arithmetic on the build.
 
 `tools/hmterm.py` on the PC shares the console's UART between a terminal,

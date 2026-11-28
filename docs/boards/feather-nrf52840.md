@@ -82,9 +82,9 @@ With both unless noted:
   12,290 bytes in, `uart_overruns 0`, `uart_bytes_lost 0`,
   `uart_resyncs 0`, `dropped 0`.
 
-**Version 0.7, a later session the same day.** Reported by the session
-that ran it; no transcript is in this page yet, so this is a list of
-what was confirmed, not a record:
+**Version 0.7, a later session the same day** (default image, typed over
+the serial cable by a script; excerpts of what the board printed follow
+the list):
 
 * `notetest`: 10 of 10 checks; `/proc/N/ctl` `stop`, `start`, `kill`; a
   note written to `/proc/N/note`;
@@ -94,6 +94,41 @@ what was confirmed, not a record:
 * two users of one 9P mount;
 * the blue LED and the user button as `/dev/gpio` files, **confirmed by
   eye**.
+
+```
+hamsh$ notetest
+...
+note ok: a note interrupts a 20 s sleep: the handler runs, the system call returns early (43)
+note ok: ctl kill ends a stopped process (137)
+notes: all passed
+hamsh$ exportfs -t 3 /dev/console
+exportfs: 9P on the console until four zero bytes arrive
+console: nothing received for 3 s: the 9P session is over
+exportfs: the console is a console again
+hamsh$ cp /tmp/a /tmp/d
+cp: write: no space left (files in / share the kernel's memory: rm something; cat /proc/meminfo)
+cp: short write to /tmp/d
+hamsh$ echo still-starts ; wc < /tmp/a
+still-starts
+1500 1500 6393
+hamsh$ for i in [1, 2, ... 14] { sleep 3 & }
+exec: OUT OF MEMORY (ENOMEM) loading /bin/sleep - the machine is out of usable RAM; the binary is fine
+hamsh: out of memory: no new process (rfork: out of process slots or memory)
+hamsh: cannot start: sleep
+hamsh$ echo after-bomb ; ls /bin | wc
+after-bomb
+38 38 198
+hamsh$ cat /n/ex/big | wc &          (a mount of `exportfs -s ex /tmp/ex`)
+hamsh$ cat /n/ex/big | wc
+1500 1500 6393
+1500 1500 6393
+```
+
+`/proc/meminfo` afterwards: `FileDataRefused 505`, `KernelHeapFailed 10`,
+`ProgArenaFailed 3`. `/proc/stacks` on the board: handler stack 212 of
+2,048 bytes; the most kernel stack an ended process used 1,304 of 2,560.
+A stopped `sleep` showed as `wait` in `ps`, not `stop`. The owner switched
+the blue LED on and off from the shell many times and read the button.
 
 Not confirmed in that session: starting a real service; `rfork` with a
 private namespace.

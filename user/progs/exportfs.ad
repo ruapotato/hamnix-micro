@@ -228,6 +228,16 @@ def stat_of(path: Ptr[uint8]) -> int32:
     n: int64 = sys_stat_p9(path, &sbuf[0], 256)
     if n < 49:
         return -1
+    # Permissions: this system has one user and no permission checks, and
+    # the kernel reports 0755 / 0644 with an owner a PC does not know.  A
+    # client that enforces modes itself (Linux's v9fs, for anyone but root)
+    # would then refuse to create or write.  So group and others are
+    # reported with the owner's bits: 0755 becomes 0777, 0644 0666, and a
+    # read-only file of /bin stays 0555 (docs/9p.md).
+    own: uint32 = (cast[uint32](sbuf[21]) | (cast[uint32](sbuf[22]) << 8)) >> 6 & 7
+    perm: uint32 = own << 6 | own << 3 | own
+    sbuf[21] = cast[uint8](perm & 0xFF)
+    sbuf[22] = (sbuf[22] & 0xFE) | cast[uint8](perm >> 8)
     return cast[int32](n)
 
 

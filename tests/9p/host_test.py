@@ -69,6 +69,8 @@ def main(argv):
         e = {x["name"]: x for x in c.ls("/tmp")}
         check("hd" in e and e["hd"]["dir"] and e["h9"]["length"] == 1000, "mkdir; the directory listing has it, and the file with its length")
         check(c.read("/tmp/hd/inner") == b"inside\n", "a file created in the new directory")
+        m = (e["hd"]["mode"] & 0o777, e["h9"]["mode"] & 0o777, c.stat("/bin/hello")["mode"] & 0o777)
+        check(m == (0o777, 0o666, 0o555), "modes: group and others as the owner, so a client that checks them itself lets its users write (directory %o, file %o, /bin/hello %o)" % m)
         c.remove("/tmp/hd/inner")
         c.remove("/tmp/hd")
         c.remove("/tmp/h9")

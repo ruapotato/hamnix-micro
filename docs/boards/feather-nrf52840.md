@@ -843,7 +843,11 @@ nothing (QEMU's UART is instant, its tick never late), both changed:
   system waiting (hazard 6 of the audit above). The handler now records
   what happened in the thread's table entry and the report is printed in
   thread context by whoever collects the dead thread (its parent in
-  `waitpid`, or the reaper).
+  `waitpid`, or the reaper), at the highest thread priority for its
+  length: from the reaper's own low priority it came out in pieces on a
+  busy system (the 9P test caught half a report). So a report still takes
+  9.5 ms of this board's line during which no other thread runs; what has
+  changed is that interrupts are served meanwhile.
 - **The tick after a stall ran the tick handler once per missed tick**, up
   to 1000 times. `sched_tick_n(n)` does it in one pass.
 

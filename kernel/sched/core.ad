@@ -1279,7 +1279,23 @@ def thread_cleanup_dead(t: Ptr[Thread]):
     cpu_irq_restore(irq)
     if mine != 0:
         if t[0].fault_text != 0 and sched_fault_print_hook_set != 0:
+            # At the highest priority for the length of the report: the
+            # collector may be the reaper, whose own priority is the lowest
+            # but one, and on a busy system its report came out in pieces,
+            # the last of them long after the fault (the 9P test saw half
+            # of one).  Interrupts stay enabled, which is what moving the
+            # report out of the fault handler was for.
+            me: uint64 = sched_current
+            irqp: uint32 = cpu_irq_save()
+            old_base: uint32 = thr(me)[0].base_prio
+            thr(me)[0].base_prio = 0
+            sched_set_prio(me, 0)
+            cpu_irq_restore(irqp)
             sched_fault_print_hook(cast[uint64](t))
+            irqp = cpu_irq_save()
+            thr(me)[0].base_prio = old_base
+            sched_set_prio(me, old_base)
+            cpu_irq_restore(irqp)
         t[0].fault_text = 0
         _thread_release(cast[uint64](t))
         irq = cpu_irq_save()

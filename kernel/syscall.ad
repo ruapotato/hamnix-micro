@@ -24,7 +24,7 @@ from kernel.uaccess import uok, ustr
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
 from mm.slab import user_arena_start, user_arena_end, umalloc_aligned, ufree
-from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
+from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_fd_is_flash, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
 from drivers.tty.console import console_write
 from fs.svcfs import svc_ctl, svc_publish
 from kernel.exit import hmicro_exit
@@ -220,7 +220,10 @@ def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uin
         if w >= 0:
             _told(PF_TOLD_NOSPACE, 0)
         elif w == -28 and a0 != 2 and _told(PF_TOLD_NOSPACE, 1) == 0:
-            _tell("write: no space left (files in / share the kernel's memory: rm something; cat /proc/meminfo)\n", cast[Ptr[uint8]](0))
+            if vfs_fd_is_flash(cast[int32](a0)) != 0:
+                _tell("write: no space left on the flash (rm something; df; cat /dev/flashctl)\n", cast[Ptr[uint8]](0))
+            else:
+                _tell("write: no space left (files in / share the kernel's memory: rm something; cat /proc/meminfo)\n", cast[Ptr[uint8]](0))
         return w
     if nr == SYS_READ or nr == SYS_READ_NB:
         if uok(a1, a2, 1) == 0:

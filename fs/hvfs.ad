@@ -1561,6 +1561,15 @@ def vfs_fd_is_pipe(fd: int32) -> uint32:
     return 0
 
 
+# Whether `fd` is a file on the flash file system (the wording of "no space
+# left": kernel/syscall.ad).
+def vfs_fd_is_flash(fd: int32) -> uint32:
+    f: Ptr[OpenFile] = _fd_file(fd)
+    if f == cast[Ptr[OpenFile]](0) or f[0].kind != OF_FLASH:
+        return 0
+    return 1
+
+
 # ---- who may bind what ------------------------------------------------
 # fdbind takes slot numbers, and a number can be guessed.  So a process may
 # bind only what it holds:

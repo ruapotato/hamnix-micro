@@ -642,10 +642,9 @@ def _victim(gain: Ptr[uint32]) -> int32:
 # new sector names v as its source and v is alive: a mount in that state
 # discards the copy.  Needs one free sector and gives one back.
 def _compact(v: uint32) -> int32:
-    vh: NfSec
     b: Array[36, uint8]
-    _sec_rd(v, &vh)
-    ni: int32 = _alloc(K_META, nf_seq + 1, v, vh.seq, NF_NONE)
+    _rd(v * nf_S + 16, &b[0], 4)        # v's sequence number
+    ni: int32 = _alloc(K_META, nf_seq + 1, v, _g32(&b[0], 0), NF_NONE)
     if ni < 0:
         return ni
     n: uint32 = cast[uint32](ni)
@@ -1142,7 +1141,7 @@ def nf_format(force: uint32) -> int32:
     s: uint32 = 0
     while s < nf_nsect and nf_io == 0:
         _sec_rd(s, &h)
-        if h.a_ok == 0 and _is_blank(s * nf_S, nf_S) != 0:
+        if what == 0 or (h.a_ok == 0 and _is_blank(s * nf_S, nf_S) != 0):
             _put_a(s, 0)                # blank and never counted: no erase needed
         else:
             _clean(s)
@@ -1302,6 +1301,7 @@ def nf_rename(a: Ptr[uint8], bpath: Ptr[uint8]) -> int32:
         return NF_EIO
     repl: uint32 = 0
     taddr: uint32 = 0
+    tplen: uint32 = 0
     if k == 1:
         if t.id == id:
             return 0
@@ -1314,17 +1314,20 @@ def nf_rename(a: Ptr[uint8], bpath: Ptr[uint8]) -> int32:
         repl = t.id
         taddr = _addr(&t)
         pid = t.parent
+        if t.typ == T_BLOCKS:
+            tplen = t.plen
+    tnlen: uint32 = t.nlen
     if r.typ == T_DIR:
-        # a directory cannot move into itself
+        # a directory cannot move into itself (t is free for the climb: a
+        # directory replaces nothing)
         up: uint32 = pid
         depth: uint32 = 0
-        c: NfRec
         while up != 1:
             if up == id or depth > 32:
                 return NF_EINVAL
-            if _find_id(up, &c) == 0:
+            if _find_id(up, &t) == 0:
                 return NF_EIO
-            up = c.parent
+            up = t.parent
             depth = depth + 1
     old: uint32 = _addr(&r)
     _ap_begin(r.typ, ll, r.plen, id, pid, r.size, r.mtime, repl)
@@ -1336,8 +1339,7 @@ def nf_rename(a: Ptr[uint8], bpath: Ptr[uint8]) -> int32:
     _kill(old)
     if repl != 0:
         _kill(taddr)
-        if t.typ == T_BLOCKS:
-            _free_blocks(taddr, t.nlen, t.plen)
+        _free_blocks(taddr, tnlen, tplen)
     i: uint32 = 0
     while i < NF_HANDLES:
         if nf_h[i].used != 0 and nf_h[i].id == id:

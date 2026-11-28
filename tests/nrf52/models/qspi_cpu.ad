@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Stand-in for kernel/cpu.ad in the QSPI driver test image
+# (tests/nrf52/qspitest.sh): the register accesses of soc/nrf52/qspi.ad land
+# here and are answered by tests/nrf52/models/qspi_model.ad at the
+# peripheral's real address; the GPIO ports' PIN_CNF and OUT registers are
+# kept in a table.  Any other address is the QEMU machine's own (its UART
+# prints the results).  Model time is microseconds: it moves by m_access_us
+# at every register access and by every delay.
+
+from tests.nrf52.models.qspi_model import mq_rd, mq_wr, mq_tick_to
+
+KERNEL_BASEPRI: uint32 = 0x40
+
+M_QSPI: uint64 = 0x40029000
+M_P0: uint64 = 0x50000000           # P0 at +0x000, P1 at +0x300; registers from +0x500
+
+m_now_us: uint64 = 0
+m_access_us: uint64 = 1             # model microseconds per register access
+m_basepri: uint32 = 0
+m_gpio: Array[768, uint32]          # the two ports' registers, by (address - M_P0) / 4
+m_gpio_out: Array[2, uint32]
+
+
+def m_advance(us: uint64):
+    m_now_us = m_now_us + us
+    mq_tick_to(m_now_us)
+
+
+# PIN_CNF of pin (32 * port + n) and the level its OUT bit has.
+def m_pin_cnf(pin: uint32) -> uint32:
+    return m_gpio[((pin >> 5) * 0x300 + 0x700 + (pin & 31) * 4) / 4]
+
+
+def m_pin_out(pin: uint32) -> uint32:
+    return (m_gpio_out[pin >> 5] >> (pin & 31)) & 1
+
+
+def mmio_read32(addr: uint64) -> uint32:
+    if addr >= M_QSPI and addr < M_QSPI + 0x1000:
+        m_advance(m_access_us)
+        return mq_rd(addr - M_QSPI)
+    if addr >= M_P0 and addr < M_P0 + 0xC00:
+        return m_gpio[(addr - M_P0) / 4]
+    return cast[Ptr[volatile uint32]](addr)[0]
+
+
+def mmio_write32(addr: uint64, v: uint32):
+    if addr >= M_QSPI and addr < M_QSPI + 0x1000:
+        m_advance(m_access_us)
+        mq_wr(addr - M_QSPI, v)
+        return
+    if addr >= M_P0 and addr < M_P0 + 0xC00:
+        port: uint32 = 0                # P0's registers are at +0x500.., P1's at +0x800..
+        off: uint64 = addr - M_P0
+        if off >= 0x800:
+            port = 1
+            off = off - 0x300
+        if off == 0x508:
+            m_gpio_out[port] = m_gpio_out[port] | v
+        elif off == 0x50C:
+            m_gpio_out[port] = m_gpio_out[port] & (0xFFFFFFFF ^ v)
+        m_gpio[(addr - M_P0) / 4] = v
+        return
+    cast[Ptr[volatile uint32]](addr)[0] = v
+
+
+def mmio_write8(addr: uint64, v: uint32):
+    cast[Ptr[volatile uint8]](addr)[0] = cast[uint8](v)
+
+
+def cpu_wfi():
+    m_advance(30)
+
+
+def cpu_irq_save() -> uint32:
+    p: uint32 = m_basepri
+    m_basepri = KERNEL_BASEPRI
+    return p
+
+
+def cpu_irq_restore(prev: uint32):
+    m_basepri = prev
+
+
+def cpu_basepri() -> uint32:
+    return m_basepri
+
+
+def cpu_set_basepri(v: uint32):
+    m_basepri = v
+
+
+def cpu_primask() -> uint32:
+    return 0
+
+
+def cpu_ipsr() -> uint32:
+    return 0
+
+
+def cpu_control() -> uint32:
+    return 0
+
+
+def cpu_psp() -> uint32:
+    return 0
+
+
+def cpu_set_psp(v: uint32):
+    return
+
+
+def cpu_msp() -> uint32:
+    return 0
+
+
+def cpu_sp() -> uint32:
+    return 0
+
+
+def cpu_isb():
+    return
+
+
+def cpu_irq_disable():
+    return
+
+
+def cpu_irq_enable():
+    return
+
+
+def cpu_wait_for_interrupt():
+    cpu_wfi()

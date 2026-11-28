@@ -13,6 +13,11 @@ from board.board import led_pin, led_heartbeat, PIN_BLUE_LED, PIN_BUTTON
 from soc.nrf52840.soc import P0_BASE, P1_BASE
 from soc.nrf52.gpio import gpio_set, gpio_clear, gpio_out_level, gpio_read, gpio_is_output, gpio_output, gpio_input, DRIVE_S0S1, PULL_NONE, PULL_UP
 from drivers.gpio.gpiofs import gpiofs_set_board, gpiofs_add
+from soc.nrf52840.soc import QSPI_BASE
+from soc.nrf52.qspi import qspi_init, qspi_jedec, qspi_sr1, qspi_sr2, qspi_ro, qspi_sleep_fn, qspi_sleep_set, NOR_SR2_QE
+from soc.nrf52.delay import delay_us
+from kernel.sched.core import sched_running, sched_in_handler, thread_sleep
+from kernel.print import kputs, kput_hex
 
 
 def board_display_start() -> int32:
@@ -88,10 +93,59 @@ def _pin_dir(pin: uint32, out: uint32) -> int32:
     return 0
 
 
+# ---- the 2 MB flash chip on QSPI (soc/nrf52/qspi.ad; docs/flash.md) -------
+# The pins are the chip's, not the header's: nRF pin numbers from Adafruit's
+# variant.cpp, g_ADigitalPinMap[PIN_QSPI_*] (tests/nrf52/feather_facts.txt,
+# AR_QSPI_*; tests/nrf52/check_image.py compares).  NEVER RUN ON THE BOARD.
+PIN_QSPI_SCK: uint32 = 19            # unchecked: P0.19, variant.cpp D27 "QSPI CLK"; check_image.py
+PIN_QSPI_CS: uint32 = 20             # unchecked: P0.20, D28 "QSPI CS"
+PIN_QSPI_IO0: uint32 = 17            # unchecked: P0.17, D29 "QSPI Data 0"
+PIN_QSPI_IO1: uint32 = 22            # unchecked: P0.22, D30 "QSPI Data 1"
+PIN_QSPI_IO2: uint32 = 23            # unchecked: P0.23, D31 "QSPI Data 2"
+PIN_QSPI_IO3: uint32 = 21            # unchecked: P0.21, D32 "QSPI Data 3"
+
+
+# A millisecond of an erase: asleep once threads run, a delay loop before.
+def _flash_ms(ms: uint32) -> int32:
+    if sched_running != 0 and sched_in_handler() == 0:
+        thread_sleep(cast[uint64](ms))
+    else:
+        delay_us(ms * 1000)
+    return 0
+
+
+# Find the flash chip: read-only (its id and its status bytes).  With the
+# user switch held down at reset nothing is done at all: the way to boot
+# if this code, which no chip has run yet, misbehaves.
+def _flash_start():
+    delay_us(100)                       # the switch's pull-up, just enabled
+    if gpio_read(P1_BASE, PIN_BUTTON) == 0:
+        kputs("flash: the user switch is held down: the flash chip is not touched\n")
+        return
+    qspi_sleep_fn = _flash_ms
+    qspi_sleep_set = 1
+    r: int32 = qspi_init(QSPI_BASE, P0_BASE, P1_BASE, PIN_QSPI_SCK, PIN_QSPI_CS, PIN_QSPI_IO0, PIN_QSPI_IO1, PIN_QSPI_IO2, PIN_QSPI_IO3)
+    kputs("flash: QSPI: JEDEC id ")
+    kput_hex(cast[uint64](qspi_jedec), 6)
+    if r < 0:
+        kputs(": no chip that answers like one (nothing was written)\n")
+        return
+    kputs(", status ")
+    kput_hex(cast[uint64](qspi_sr1), 2)
+    kputs(" ")
+    kput_hex(cast[uint64](qspi_sr2), 2)
+    if (qspi_sr2 & NOR_SR2_QE) != 0:
+        kputs(" (quad-enable set; left as it is)")
+    if qspi_ro != 0:
+        kputs(" (block protection set: read-only)")
+    kputs("\n")
+
+
 def board_devices_start() -> int32:
     gpiofs_set_board(_pin_get, _pin_set, _pin_dir)
     gpio_output(P1_BASE, PIN_BLUE_LED, 0, DRIVE_S0S1)
     gpio_input(P1_BASE, PIN_BUTTON, PULL_UP)
+    _flash_start()
     gpiofs_add("gpio/red", PIN_RED)
     gpiofs_add("gpio/blue", PIN_BLUE_LED)
     gpiofs_add("gpio/button", PIN_BUTTON)

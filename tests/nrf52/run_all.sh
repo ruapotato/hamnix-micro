@@ -120,6 +120,9 @@ step drvtest_old_start bash tests/nrf52/drvtest.sh tests/nrf52/old/rtc_start_ass
 # transfer; still buildable: NRF_UARTE_RX=onebyte), which must fail where
 # the interrupt is tens of milliseconds late.
 step drvtest_old_uarte bash tests/nrf52/drvtest.sh soc/nrf52/uarte_onebyte.ad uarte-onebyte 'held off for the whole 26 ms'
+# The QSPI flash driver against a register model of the peripheral and the
+# flash chip in which time passes and NOR rules hold (Renode has no QSPI).
+step qspitest bash tests/nrf52/qspitest.sh
 step renode bash tests/nrf52/renode_session.sh
 step renode9p bash tests/nrf52/renode_9p.sh
 # The same 9P session with every UARTE interrupt 20 ms late (the Renode
@@ -140,6 +143,9 @@ step renode9p_late_onebyte late_onebyte
 # Out of memory: / filled until refusal, a burst of background jobs, two
 # users of one 9P mount (tests/nrf52/renode_mem.sh).
 step renodemem bash tests/nrf52/renode_mem.sh
+# The flash in the Feather image: Renode with this tree's QSPI and flash
+# chip model added, two runs on one chip file (tests/nrf52/renode_flash.sh).
+step renode_flash bash tests/nrf52/renode_flash.sh
 # The image built with the one-byte UARTE driver boots too (the way back).
 step renode_onebyte bash tests/nrf52/renode_onebyte.sh
 echo "[nrf52] $failed failed steps"

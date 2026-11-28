@@ -141,14 +141,15 @@ the Feather's values:
 
 | File | Knob | QEMU / Teensy / Feather |
 |--|--|--|
-| `kernel/sched/core.ad` | threads, kernel stack per process, reaper stack | 32 / 32 / 16; 16 / 16 / 4 KB; 8 / 8 / 3 KB |
+| `kernel/sched/core.ad` | threads, kernel stack per process, reaper stack | 32 / 32 / 16; 16 / 16 / 3.5 KB; 8 / 8 / 2 KB |
 | `kernel/proc.ad` | exec argument buffer | 4 / 4 / 1 KB |
 | `kernel/pipe.ad` | pipe buffer | 4 / 4 / 1 KB |
-| `fs/tmpfs.ad`, `mm/page_alloc.ad` | files in /, chunk size | 1024 / 128 / 32; 4 / 4 / 1 KB |
+| `fs/tmpfs.ad`, `mm/page_alloc.ad` | files in /, chunk size, longest name | 1024 / 128 / 32; 4 / 4 / 1 KB; 255 / 255 / 63 characters |
+| `link.ld` | `__stack_size`: the handler stack (the boot code runs on it first) | 16 / 16 / 2 KB |
 | `fs/hvfs.ad` | directory listing snapshot (the limit: a listing is cut down to its length once made); open files in the system | 8 / 8 / 2 KB; 64 / 64 / 32 |
 | `fs/ns.ad` | bytes of one namespace's mount table (it grows by 64 as binds are made; docs/namespaces.md) | 4 / 4 / 1 KB |
 | `fs/p9c.ad`, `user/progs/exportfs.ad` | one 9P message: the kernel's buffer per mounted server, exportfs's two buffers | 4120 / 4120 / 1048 bytes |
-| `init/main.ad` | init thread stack | 16 / 16 / 3 KB |
+| `init/main.ad` | init thread stack | 16 / 16 / 3 KB (2 KB above its guard) |
 | `user/hamnix/hamsh.ad` | the shell's arenas and buffers | 1.5 MB / 218 KB / 104 KB of data |
 | `lib/regex.ad`, `user/hamnix/grep.ad`, `ls.ad`, `lib/passwd/passwd.ad` | grep's tables, ls's listing, the passwd table | see the patches |
 | `board.mk` | `STACK_<prog>`, `STACK_DEFAULT_BOARD` | 64 / 32 / 8 KB for the shell |
@@ -163,10 +164,32 @@ are in `arch/armv7m/aeabi.S`. `PROGS_SKIP` names the programs a board's
 and `ls -l build/<board>/user`; `tests/nrf52/check_image.py` shows how a
 hard limit is checked.
 
-Measure, do not guess. The Feather's board prints a memory report at
-`halt` (kernel heap peak, failed allocations and the size of the last one,
-the program arena's peak, the largest kernel and user stack any process
-used: `proc_ustack_used`, `reap_kstack_max`). `tests/nrf52/renode_session.sh` quotes it.
+Measure, do not guess. `cat /proc/stacks` shows the high-water mark of
+every stack on a running system: the handler stack (filled with a pattern
+at reset and again when the first thread starts, so the boot code's depth
+and the handlers' are both there), every thread's kernel stack, every
+process's own, and the most any ended process used. `cat /proc/meminfo`
+shows the kernel heap, its largest free block, what files hold of it, and
+the program arena with its largest gap. The Feather's board also prints a
+memory report at `halt`; `tests/nrf52/renode_session.sh` quotes it. The
+Feather's stack sizes were chosen that way, with the margins written into
+its patches (`boards/feather_nrf52840/patches/`) and its document.
+
+**The kernel heap is shared** by kernel stacks, pipes and the files in
+`/`. `kernel/init.ad` sets a reserve that file data may not take, from
+the board's sizes: one kernel stack, one argument buffer and 4 KB
+(`mm/slab.ad`). A board with little RAM needs nothing else for a full `/`
+to be survivable, but should check with its own session what still starts
+then (`tests/nrf52/renode_mem.sh` is the Feather's).
+
+**A tick source that can be late** (a counter read in the handler, as on
+the nRF52) calls `sched_tick_n(n)` once with the number of tick periods
+that have passed, not the tick handler `n` times.
+
+**Two drivers for one device**: `BOARD_SWAPS` in a `board.mk` names
+`PATH=REPLACEMENT` pairs that `mkroot.sh` applies to the board's build
+tree; the Feather chooses its UARTE receive path that way
+(`NRF_UARTE_RX`).
 
 ## 7. A new architecture: Cortex-M0+ (RP2040) or Cortex-M33 (RP2350)
 

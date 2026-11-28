@@ -10,7 +10,7 @@ system (it needs the `cortex-m7` branch of
 [ruapotato/adder](https://github.com/ruapotato/adder/tree/cortex-m7)), and is meant to reuse Hamnix's file-system layer, libraries and shell
 on top of a new kernel that needs no page tables.
 
-## Status: milestone 6, emulators only
+## Status: milestone 7, emulators only
 
 **A shell prompt that runs real programs, each in a namespace of its own
 that `bind` and `mount` rearrange; drivers that are files; 9P between the
@@ -22,7 +22,7 @@ are `ls`, `cat`, `grep`, `vi` and the other 36 programs it runs. It runs in
 QEMU's `mps2-an500` (Cortex-M7) and `mps2-an386` (Cortex-M4F) machines and,
 as the Feather nRF52840 image, in Renode. On real hardware only the
 milestone-3 image has run (a Feather nRF52840, 2026-11-28); nothing of
-milestones 4, 5 and 6 has.
+milestones 4 to 7 has.
 
 ```
 hamsh$ ls /bin | grep h | wc
@@ -40,8 +40,52 @@ idlestat, tickless: 3000 ms, of them idle 2999
 hamsh$ suspend 30
 ```
 
-New in milestone 6 (checked by `make test`, `make test-m4`,
+New in milestone 7 (checked by `make test`, `make test-m4`,
 `make test-nrf52`; emulators only):
+
+- **Out of memory does not end a session.** Files in `/` keep their data
+  in the kernel heap, which is also where a new process gets its kernel
+  stack; a large file could take the last of it, and then nothing could be
+  started, not even `rm` (seen on the Feather in milestone 6). The heap now
+  has a reserve that file data may not take: what starting one process
+  needs. A write that would go into it gets ENOSPC, and the kernel says so
+  on the writer's descriptor 2 (most of Hamnix's programs do not look at
+  what `write` returns). A command that cannot be started for lack of
+  memory is "cannot start: NAME" with the kernel's reason, not "command
+  not found". A process that has ended gives up its kernel stack at once,
+  not when its parent collects it. `cat /proc/meminfo` shows the heap, its
+  largest free block, the file data and the reserve; `cat /proc/stacks`
+  the high-water mark of every stack. Tested by filling `/` until refusal
+  on all three emulated boards, by more background jobs than fit, and by
+  making every kernel allocation fail in turn under a set of operations
+  (the kernel tests).
+- **The Feather's RAM, from measurements**
+  ([`docs/boards/feather-nrf52840.md`](docs/boards/feather-nrf52840.md),
+  "Milestone 7"): the handler stack, the kernel stacks and the file table
+  are sized from what `/proc/stacks` showed in the test sessions, with the
+  margins stated there. The kernel heap grew from 46 to 57 KB; a pipeline
+  of six programs fits, and two pipelines reading through one 9P mount at
+  the same moment, which milestone 6 could not hold.
+- **An nRF52 UARTE receive path that an interrupt may be late for**:
+  two DMA buffers in turn, the next one's address pre-loaded, the
+  ENDRX-STARTRX shortcut, bytes counted by a TIMER through PPI and
+  delivered at each byte's own interrupt. The handler may be 22 ms late at
+  115200 baud without loss (the driver before: about 430 us). **It has
+  never run on the chip**; the Feather page lists what it relies on, and
+  `make BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte` builds with the
+  driver that has. The driver test delays the interrupt by 26 ms during a
+  300-byte burst; in Renode the 9P session runs once more with every UARTE
+  interrupt 20 ms late; the old driver must fail both.
+- **How long interrupts stay masked, measured** (`make irqoff`: the QEMU
+  image with every critical section timed, per call site, in
+  instructions). Shortened: the tick after a stall (one pass, not up to
+  1000), a fault's report (printed by the thread that collects the dead
+  one, not by the fault handler: it was 9 ms of a 115200 baud line), the
+  zeroing of a new file chunk (it ran with interrupts masked for no
+  reason), the console's copies. The list that remains is on the Feather
+  page.
+
+New in milestone 6:
 
 - **A hazard audit of the nRF52 port against what the chip does while
   code runs**, which emulators hide
@@ -243,8 +287,9 @@ everything here from source, and runs:
 3. static checks on the linked images (vector tables, the empty null-guard
    area, constants in read-only memory, no undefined symbols);
 4. the run-time self-test from milestone 1 (arithmetic, FPU, start-up);
-5. the kernel tests: one image, 243 counted checks, including processes
-   (isolation, faults, spawn, rfork, exec, wait), pipes, FAT, namespaces
+5. the kernel tests: one image, 249 counted checks, including processes
+   (isolation, faults, spawn, rfork, exec, wait), pipes, every kernel
+   allocation failing in turn, FAT, namespaces
    (bind, unions, rfork's namespace flags), device files, power (tickless
    idle, suspend), the display stack and the keyboard stack, with console
    input typed into the emulated UART by the harness; then the fake panel's
@@ -270,7 +315,9 @@ everything here from source, and runs:
    and uses the device's tree as a 9P client over the emulated console
    UART; then a session during which a background job prints and faults, a
    client that falls silent, and the server killed in mid-session (23
-   checks).
+   checks);
+10. out of memory: `/` filled until the kernel refuses, a program that
+   still starts, `rm`, 34 background jobs at once (14 checks).
 
 Every check prints `PASS` or `FAIL`; the number of `PASS` lines must equal the
 number of checks in the source, so a check that does not run is a failure.
@@ -278,7 +325,7 @@ The kernel tests use QEMU's instruction counter as the clock, which makes the
 tick-exact timing checks independent of the host's load; the two typed
 sessions run in real time.
 
-`make test-m4` runs parts 5, 8 and 9 again on QEMU's Cortex-M4F machine
+`make test-m4` runs parts 5, 8, 9 and 10 again on QEMU's Cortex-M4F machine
 (`BOARD=qemu-m4`: single-precision FPU, software float64, 8-region MPU).
 
 Other targets: `make size`, `make measure` (code size of small functions
@@ -287,7 +334,8 @@ against the same functions in C; sizes of the image and of every program),
 and `make test-nrf52` (above; the latter needs Renode, see
 `tests/nrf52/renode_session.sh`, and is skipped without it; it also runs
 the nRF52 drivers against register models with a running clock,
-`tests/nrf52/drvtest.sh`, in QEMU).
+`tests/nrf52/drvtest.sh`, in QEMU, and builds and boots the image with the
+one-byte UARTE driver), `make irqoff` (how long interrupts stay masked).
 
 `BOARD` selects `boards/<dir>/board.mk`; Adder code imports the board as
 `board.board`, and every Adder unit is compiled inside `build/root` (or
@@ -324,7 +372,10 @@ Hamnix code are applied (`scripts/mkroot.sh`). The default is
 | `kernel/start.ad`, `kernel/init.ad`, `kernel/exit.ad` | start-up, kernel bring-up, ending a run |
 | `kernel/rt.ad` | 64-bit divide/modulo, integer/float64 conversion, memcpy/memset |
 | `kernel/fault.ad`, `kernel/print.ad`, `kernel/printk/` | fatal report, console formatting |
-| `mm/` | heap (`heap.ad`) and the allocation names Hamnix code expects |
+| `mm/` | heap (`heap.ad`) and the allocation names Hamnix code expects; the reserve that file data may not take (`slab.ad`) |
+| `soc/nrf52/uarte.ad`, `uarte_onebyte.ad` | the UARTE driver (DMA buffers, a counting TIMER; never run on the chip) and the one before it (one byte per transfer; has run), chosen by `NRF_UARTE_RX` |
+| `kernel/irqstat.ad`, `tests/measure/irqoff.sh` | the hook and the measuring build for how long interrupts stay masked (`make irqoff`) |
+| `tests/nrf52/renode/` | this tree's Renode models of the nRF52 UARTE, PPI and a counting TIMER (C#, loaded by the test scripts) |
 | `fs/hvfs.ad` | descriptors, path resolution through the caller's namespace, device files, `/bin`, `/fd` names, the FAT glue (Hamnix Micro) |
 | `fs/ns.ad` | namespaces: the per-process mount tables, shared copy-on-write; union search order; `/proc/<pid>/ns` |
 | `fs/p9c.ad`, `fs/srv.ad` | the kernel's 9P2000 client (what stands behind a mounted name); `/srv` |
@@ -448,9 +499,18 @@ linked. A C file works the same way (`user/progs/crel.c`).
 - A thread that faults while it holds a kernel lock no longer blocks the
   system, but what the lock protected may be half-updated.
 - A kernel-stack frame larger than the 1 KB guard can step over it.
-- The heap, the console output path and the file system each run with kernel
-  interrupts masked or under one big lock for longer than a real-time system
-  should. Console output is polled.
+- Kernel interrupts are masked for up to a few hundred instructions in the
+  heap and the pipes, and for thousands in two places that are bounded by a
+  buffer's size, not by a constant: the receive handler emptying what
+  arrived while it was held off, and the display's text console scrolling
+  (`make irqoff` lists them). All interrupts have one priority. Console
+  output is polled.
+- A full `/` is refused cleanly, but what is refused depends on what is
+  running: the reserve is a largest-free-block rule on one shared heap, so
+  with several processes alive (their kernel stacks are in that heap) a
+  small file can be refused that would fit when they have ended. Only one
+  process's worth is kept back: with `/` full a single command (`rm`)
+  starts, a pipeline may not.
 - Removing an open file is refused; directory reads are a snapshot.
 - 64-bit division is a bit-at-a-time loop: correct, slow.
 

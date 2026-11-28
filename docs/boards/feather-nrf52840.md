@@ -307,6 +307,11 @@ restored over SWD from Adafruit's `*_bootloader-*_s140_6.1.1.hex`.
 
 ## 7a. Memory
 
+(Milestone 7 changed the sizes in this section and in the updates after
+it: the kernel heap is 57 KB, a process's kernel stack 3.5 KB, and a full
+`/` is refused instead of taking the heap. See "Milestone 7" below; what
+follows is kept as it was written.)
+
 256 KB of RAM holds everything. Programs' **code stays in flash** (the
 ROM table at 0x60000, run in place). Only their data and stacks are in RAM.
 Figures from `make BOARD=feather-nrf52840` and the Renode session's memory
@@ -591,6 +596,269 @@ boards only.
 Add to the bring-up checklist: after any session, and after pasting text,
 `cat /proc/console`; `notetest` (notes, section below in `docs/notes.md`);
 `sleep 2 ; date` against a watch for a minute (the RC oscillator).
+
+### Milestone 7 (2026-11-28): memory, stacks, the UARTE receive path, masked interrupts
+
+**Nothing in this section has run on the board.** It is measured in Renode
+and QEMU, or reasoned; each part says which.
+
+#### Out of memory
+
+Milestone 6 ended with this: during a 9P session a 6 KB file in `/tmp`
+took the last of the kernel heap, and then nothing could be started, not
+even `rm`. Where the memory comes from on this board:
+
+| What | From | Size |
+|--|--|--|
+| a process's kernel stack | kernel heap | 3,584 bytes (was 4,096) |
+| a kernel thread's stack (idle, reaper, led, init) | kernel heap | 2,048 + 2,048 + 2,048 + 3,072 |
+| a pipe; an exec's argument buffer; rfork's copy of the caller's stack | kernel heap | 1,024; 1,024 (for the call); what the caller's stack holds (1.7 KB at most seen) |
+| a mounted 9P server's message buffer | kernel heap | 1,048 |
+| a file in `/`: a 512-byte table when it gets its first byte, then 1 KB per KB | kernel heap | |
+| a process's stack and data | program arena (one MPU block each) | 5 KB (`cat`) to 112 KB (`hamsh`) |
+| thread table, file table, tmpfs table, console ring, UARTE buffers | static | below |
+
+So files and process starts compete for one heap. The fix is a **reserve**
+(`mm/slab.ad`): an allocation for file data is refused when it would leave
+less than 8,704 bytes free in one piece, which is what starting one
+process takes there (a kernel stack, an argument buffer, and 4 KB for
+rfork's stack copy, block headers and the gap in front of an aligned
+stack). The kernel's own allocations are not limited; they are what the
+reserve is for. I chose this over a fixed pool for files, and over moving
+file data into the program arena: a pool takes its kilobytes from the heap
+whether or not there are files, on a board where 9 KB decides whether a
+9P session fits; and 1 KB chunks scattered through the program arena would
+destroy the few 16 and 32 KB gaps that a process's MPU block needs. What
+the choice costs: what a file may take depends on what is running (the
+rule looks at the largest free block, and running processes' kernel
+stacks are in that heap), and only ONE process's worth is kept back: with
+`/` full, `rm` starts; a pipeline may be refused.
+
+What a user sees (Renode, `tests/nrf52/renode_mem.sh`; the same on the
+QEMU boards, `tests/run_all.sh` section 10):
+
+```
+hamsh$ cp /tmp/a /tmp/g
+cp: write: no space left (files in / share the kernel's memory: rm something; cat /proc/meminfo)
+cp: short write to /tmp/g
+hamsh$ wc < /tmp/a                  # a program still starts
+1500 1500 6393
+hamsh$ rm /tmp/b ; seq 1 500 > /tmp/h    # and rm gives the memory back
+hamsh$ for i in [1, 2, ..., 14] { sleep 3 & }
+[1] 19
+...
+hamsh: out of memory: no new process (rfork: out of process slots or memory)
+hamsh: cannot start: sleep
+hamsh$ cat /proc/meminfo
+KernelHeap:           56 kB
+KernelHeapFree:       ...
+KernelHeapBlock:      ...   the largest free block
+FileData:             ...   what files in / hold
+KernelReserve:         8 kB
+KernelStacks:         ...
+ProgArenaBlock:       ...   the largest gap in the program arena
+FileDataRefused:    ...     allocations for files refused because of the reserve
+KernelHeapFailed:   ...     allocations that found no memory at all
+```
+
+The first line of each refusal is the kernel's, written to the caller's
+descriptor 2 once per run of failures (`kernel/syscall.ad`): `seq 1 9999 >
+/tmp/f` used to end silently with half a file, because `seq` does not look
+at what `write` returns. "cannot start" is the shell's (it said "command
+not found"). Also new: a process that has ended gives its kernel stack
+back at once (the reaper frees it) and not when its parent collects it, so
+the finished stages of a pipeline and ended background jobs no longer hold
+3.5 KB each.
+
+With `/` full, when processes that are already running have used the
+reserve, nothing new starts, `rm` included. The way out needs no process:
+built-ins (`echo > /tmp/file` truncates it; `echo kill > /proc/PID/ctl`
+ends a job) or waiting for a job to end.
+
+Proven in emulators: the fill, the refusal, the program that still starts,
+`rm`, the burst of background jobs (all three boards); in the kernel
+tests, every one of the 27 kernel allocations that a set of operations
+makes (directory, file, `/proc`, pipe, thread, bind, three programs that
+fork and pipe) failing in turn: every call returns, nothing faults,
+nothing is left allocated. Not tested: the program arena's failure paths
+beyond "a second shell does not fit" and the background jobs here; FAT's
+allocations (no card on this board).
+
+#### RAM, from measurements
+
+`cat /proc/stacks` (new) shows the high-water mark of every stack; every
+stack is filled with a pattern when it is made, the handler stack at reset
+and again when the first thread starts. Measured over the Renode sessions
+(`renode_session.sh`: shell, pipelines, vi, notes, 9P; `renode_mem.sh`),
+this image:
+
+| Stack | Was | Used at most | Now | Margin |
+|--|--|--|--|--|
+| handler stack (MSP; all exception handlers) | 8,192 | 252 by handlers, 364 by the boot code before them | 2,048 | 8 times the handlers' use (the sessions cannot reach every nesting: PendSV preempted by a device interrupt, a fault report) |
+| kernel stack of a process (above its 1 KB guard) | 3,072 | 1,768 | 2,560 | measured + 25 % + 200 bytes (an interrupt's frame with floating-point state and a context save, taken at the deepest point) = 2,410 |
+| init thread | 3,072 | 1,120 | 2,048 | 83 % |
+| reaper thread | 2,048 | 296 | 1,024 | 3.4 times |
+| idle, led threads | 1,024 | 132, 256 | 1,024 | unchanged (2 KB is the least a thread gets: 1 KB and the guard) |
+| a program's own stack | 4,096 (hamsh, grep: 8,192) | 7,140 of 8,192 (grep), 1,664 (hamsh), 592 or less (the rest) | unchanged | |
+
+The guards stay 1 KB: the largest kernel stack frame is 788 bytes
+(`vfs_rename`; the build's listing), so an overflow cannot step over one.
+A kernel stack that is too small after all ends its process with a
+"stack overflow" report; it does not overwrite anything.
+
+Also: file names in `/` are at most 63 characters here (Hamnix: 255). The
+tmpfs table shrinks from 11,008 to 4,864 bytes, and nine name buffers on
+kernel stacks by 192 bytes each, which is why the stacks above are
+shallower than in milestone 6 (init: 1,648 then).
+
+| RAM | Milestone 6 | Milestone 7 |
+|--|--|--|
+| `.data` + `.bss` (thread table, file tables, console ring, UARTE buffers, ...) | 2,304 + 39,296 | 2,504 + 34,072 |
+| handler stack + fault stack | 8,192 + 2,048 | 2,048 + 2,048 |
+| **kernel heap** | **46,224** | **57,360** |
+| ... in use at boot | 7,440 | 6,416 |
+| ... at the shell session's peak | 42,032 | 39,088 |
+| program arena | 163,840 | 163,840 |
+
+What fits that did not: a pipeline of six programs (milestone 6: five);
+**two pipelines reading one file through one 9P mount at the same moment**
+(the shell, `exportfs`, `cat | wc` twice: `renode_mem.sh`), which
+milestone 6 could not run for lack of two kernel stacks. The other boards'
+sizes are unchanged: their stacks are 16 KB and their heaps hundreds of
+kilobytes; `/proc/stacks` is there for the day that matters (QEMU M7,
+`-O2`: a process's kernel stack 2,516 of 15,360, the handler stack 148
+bytes, the boot code 1,148).
+
+#### The UARTE receive path: what it relies on
+
+`soc/nrf52/uarte.ad` is new and is what the image is built from. The
+driver of milestones 3 to 6 took one byte per DMA transfer and lost bytes
+when the receive interrupt was more than about 430 us late; it is kept as
+`soc/nrf52/uarte_onebyte.ad`, and
+
+```
+make BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte
+```
+
+builds the image with it (`make test-nrf52` builds that image too and
+boots it in Renode). **Use that if the console misbehaves on the board**:
+the new path has never seen the chip.
+
+The design: the receiver is started once, into a 256-byte buffer, with
+the second buffer's address already in `RXD.PTR`. `SHORTS.ENDRX_STARTRX`
+starts each next transfer in hardware; the handler only writes the address
+for the transfer after. TIMER1 in counter mode counts `EVENTS_RXDRDY`
+through PPI channel 0, and PPI channel 1 captures that count into `CC[1]`
+at `EVENTS_ENDRX`. `RXDRDY` and `ENDRX` interrupt. The handler reads the
+count and hands over the bytes between what it has delivered and the
+count. Every buffer place holds a mark (0xA5) until the UARTE writes it
+and again after the driver has read it.
+
+It relies on these behaviours of the chip. Each is my reading of Nordic's
+product specification (from memory: it was not downloaded), with what the
+driver does if the reading is wrong where it can do anything:
+
+| # | Relied on | If it is not so |
+|--|--|--|
+| 1 | `RXD.PTR` and `RXD.MAXCNT` are latched by STARTRX (double-buffered): written after `RXSTARTED`, they are for the next transfer. | Bytes go to the wrong buffer from the first one on: garbage at the first prompt. Nothing in the driver helps. Build `onebyte`. |
+| 2 | The shortcut starts the next transfer without losing a byte that arrives at that instant (the UARTE's FIFO takes it). | A byte lost at every 256th: `uart_resyncs` in `/proc/console` grows with the traffic. |
+| 3 | `EVENTS_RXDRDY` occurs once for every received byte while a DMA transfer runs, and PPI passes each to TIMER1's COUNT; a TIMER in counter mode, started, adds one per COUNT; CAPTURE[n] copies the count to CC[n]. | The count is behind or stands still. The driver then believes the buffer: a place that no longer holds the mark has been written. Bytes still arrive as typed (a received 0xA5 waits for the byte after it), and `uart_resyncs` counts every time. Model-tested with a counter that never counts. |
+| 4 | The capture at ENDRX sees the count that includes the transfer's last byte. | If it is one short (or CC[1] is never written), the driver takes the transfer as ended one buffer after the last and counts a resync per buffer; reception is right. Model-tested with CC[1] dead. |
+| 5 | A counted byte is in RAM within microseconds of its RXDRDY ("received, but potentially not yet transferred to Data RAM"), and the count is not behind the byte in RAM by more than that. | The newest byte, when its place still holds the mark, is read again up to 32 times with a register read in between before it is believed, and the count is given the same time before the buffer is believed instead. Longer than that: a byte read as 0xA5 (`unsettled` in the halt report), or a resync. |
+| 6 | An error (framing, break, overrun) does not stop the transfer; its byte is stored and counted like any other, or neither. | Stored but not counted: rule 3's fallback. Counted but not stored: one byte too many is taken as arrived until the buffer ends, then CC[1] puts it right (a resync). |
+| 7 | FLUSHRX, triggered once before the receiver starts, empties the FIFO into `RXD.PTR` and raises ENDRX (the driver waits at most 200 polls for it). | Old FIFO bytes go into the first buffer uncounted: rule 3's fallback delivers them. |
+| 8 | TIMER1 and PPI channels 0 and 1 are free: the SoftDevice is not enabled when Adafruit's bootloader starts an application, and nothing else here uses a TIMER or PPI. | Another user of TIMER1 breaks the count. `CONSOLE_PPI_CH` in `board.ad` moves the channels; `uarte_rx_counter` names the timer. |
+| 9 | The interrupt line is the OR of (event AND its INTEN bit), so an event that is set when the handler returns interrupts again. | A byte whose RXDRDY came while the handler ran would wait for the next byte. |
+
+How late the handler may be: a buffer's worth, 256 character times, **22 ms
+at 115200 baud**. Later than that, the transfer after next goes into the
+same buffer again (the handler did not write the other address in time)
+and whole buffers are lost; that is noticed from the count, added to
+`uart_overruns` and `uart_bytes_lost`, and reception goes on. While the
+console holds input off (a pasted block: the ring is full) the two buffers
+go on filling, so about 500 bytes more are kept than before; with an RTS
+line configured the shortcut is taken away during a hold, the receiver
+stops at the end of its buffer and RTS stops the sender (model-tested
+without the line itself, which no model here has).
+
+What is shown, and where:
+
+- **Register model with a running clock** (`tests/nrf52/drvtest.sh`, QEMU;
+  73 checks with the RTC's): a 300-byte burst with the interrupt held off
+  for all of its 26 ms; 1000 bytes with it 20 ms late every time; typed
+  characters delivered one by one by their own interrupt; a byte that
+  reaches RAM 12 us after its RXDRDY; 61 ms late: 512 bytes lost, counted,
+  the rest in order; hold, release, off and on; a framing error; the dead
+  counter and the dead capture of rules 3 and 4. The one-byte driver fails
+  the 26 ms check (the suite requires that).
+- **The real image in Renode** with this tree's UARTE model
+  (`tests/nrf52/renode/HmNrfUarte.cs`: bytes at the baud rate, a five-byte
+  FIFO, the shortcut, a terminal that honours XON/XOFF sixteen bytes
+  late): the shell session, the paste, the 9P session from the host; the
+  9P session again with **every UARTE interrupt 20 ms late**: nothing
+  lost, 24 checks. The one-byte image breaks under that delay at the
+  first typed line (the suite requires that too).
+- Both models are my reading of the specification, written by the author
+  of the driver. They show that the driver does what that reading asks.
+  Renode's own UARTE could not be used (no shortcut, `RXD.PTR` taken when
+  written, no baud rate), and Renode's PPI delivered the count after the
+  byte, which the chip does not.
+
+On the board, in this order: type at the prompt (rules 1, 3); `cat
+/proc/console` (`uart_resyncs`, `uart_bytes_lost` and `uart_overruns`
+should be 0); paste a few kilobytes of text with and without `picocom
+--flow x`; `tools/hm9p.py --tty ... cat /proc/version -- ls /bin`, then
+its `write` of a 1000-byte file. If anything is off: the one-byte build.
+
+Unchanged from the audit above (still open): echo in cooked mode comes
+from the receive handler; the RC oscillator; erratum 87; the receiver's
+current in idle; a line held low reads as break.
+
+#### How long interrupts stay masked
+
+`make irqoff` builds the QEMU image (Cortex-M7, `-O2`) with every
+outermost `cpu_irq_save ... cpu_irq_restore` timed per call site, runs a
+shell session (pipelines, a 20,000-line file, a fault, Ctrl-C, 9P, eight
+background jobs, a pasted block) under QEMU's instruction counter, and
+prints the table. Instructions, not time (QEMU has no cycle model); on
+this chip very roughly 40 to 60 instructions are a microsecond. Before and
+after this milestone's changes, the longest section per call site:
+
+| Opened in | Before | After | What it is |
+|--|--|--|--|
+| `_tmpfs_get_chunk` (through `spinlock_lock`) | 26,948 (every new chunk: 15,191 on average) | gone | a new 4 KiB file chunk zeroed with interrupts masked (1 KiB here). The "spinlock" masked interrupts although every tmpfs call is already under the file-system mutex; it no longer does. |
+| `uart0_rx_handler` | 29,166 | 28,066 to 31,112 (three runs) | the receive handler emptying what arrived while it was away: about 40 instructions a byte, bounded by the input ring (760 bytes before it stops taking them). QEMU's UART has no baud rate and hands over a pasted block at once; on the chip the bound is what the DMA buffers hold, 512 bytes. Not shortened: a handler cannot let an interrupt of its own priority in. |
+| `console_read` | 7,178 to 28,720 | 4,591 | copying up to a ring full to the reader, and taking what the UART holds when input is let go again: now 64 and 32 bytes to a section. |
+| `dispcon_putc`, `_dc_main` | 11,353; 5,873 | the same | the display's text console (QEMU boards only: this board has no display): a scroll, a flush. Bounded by the screen; not shortened. |
+| pipes, heap, process start and exit | 1,125 and less | the same | 1 KB copied per section; a first-fit walk; table scans. |
+
+Two things the table cannot show, because they are in handlers that mask
+nothing (QEMU's UART is instant, its tick never late), both changed:
+
+- **A fault's report was printed by the fault handler**: about 110
+  characters, polled, 9.5 ms at 115200 baud with every interrupt of the
+  system waiting (hazard 6 of the audit above). The handler now records
+  what happened in the thread's table entry and the report is printed in
+  thread context by whoever collects the dead thread (its parent in
+  `waitpid`, or the reaper).
+- **The tick after a stall ran the tick handler once per missed tick**, up
+  to 1000 times. `sched_tick_n(n)` does it in one pass.
+
+Still printed from handler context: the three characters of `^C`, and XOFF.
+
+#### What milestone 7 costs and gives on this board
+
+Image: kernel code and constants 143,856 bytes (137,384 in milestone 6),
+`/bin` 268,688 bytes with 38 programs, end of image 0xA2358,
+**44,200 bytes to spare** below 0xAD000. Static RAM: the two receive
+buffers and their guards 520 bytes, three words per thread for a fault's
+report 192, against 6,144 saved in the tmpfs table.
+
+Add to the bring-up checklist: the UARTE order above; `cat /proc/stacks`
+after a session (compare with the table: the `-Oz` build's stacks have
+only been measured in Renode); fill `/tmp` until `cp` says "no space",
+then `rm`; `ptest peek 20000000` (the fault report now comes from thread
+context).
 
 ## 8. How this board is put together
 

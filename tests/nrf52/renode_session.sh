@@ -153,6 +153,8 @@ grep '^console:' $S | sed 's/^/[renode]   /'
 expect "'halt 0' ends the run with status 0" $S '^\[hmicro\] exit status 0$'
 expect "memory report" $S '^memory: kernel heap peak [0-9]+ of [0-9]+, program arena peak [0-9]+$'
 grep '^memory:' $S | sed 's/^/[renode]   /'
+expect "/proc/stacks: the handler stack's and the kernel stacks' high-water marks" $S '^handler stack: [0-9]+ of [0-9]+ bytes used by handlers, [0-9]+ by the boot code before them$'
+grep '^handler stack\|^kernel stack of a process' $S | sed 's/^/[renode]   /'
 grep -c 'fault\|FAULT' $S >/dev/null
 echo "[renode] $fails failures"
 exit $fails

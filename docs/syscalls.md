@@ -160,7 +160,8 @@ are what Hamnix's `ps`, `free`, `df` and `date` read, with Hamnix Micro's conten
 | `/proc/version` | system and board |
 | `/proc/uptime` | seconds up, seconds idle |
 | `/proc/tasks` | every thread and process: id, parent, state, priority, kind, memory block, kernel and user stack used, CPU time, name |
-| `/proc/meminfo` | `MemTotal` and `MemFree` (kernel heap plus program arena), then both separately with their peaks |
+| `/proc/meminfo` | `MemTotal` and `MemFree` (kernel heap plus program arena), then both separately with their peaks and largest free block, what the files in `/` hold (`FileData`), the reserve they may not take (`KernelReserve`), the kernel stacks, and counts of refused and failed allocations |
+| `/proc/stacks` | the high-water mark of every stack: the handler stack (and the boot code's use of it), each thread's kernel stack, each process's own |
 | `/proc/mounts` | the mount table |
 | `/proc/realtime` | `YYYY-MM-DDTHH:MM:SSZ <seconds since 1970>`, or `unavailable 0` until the clock has been set. **Writing** a number of seconds sets it (`/bin/setdate`) |
 | `/proc/power` | idle and wake-up counters ([`power.md`](power.md)). Writing `tickless 0` or `tickless 1` switches tickless idle |
@@ -169,7 +170,7 @@ are what Hamnix's `ps`, `free`, `df` and `date` read, with Hamnix Micro's conten
 | `/proc/<pid>/ns` | the namespace of process `<pid>` as `bind` and `mount` commands in the order they were made; `self` stands for the reader ([`namespaces.md`](namespaces.md)) |
 | `/proc/<pid>/note` | write-only: a note for process `<pid>`, any text; one write is one note ([`notes.md`](notes.md)). Hamnix's shell built-in `kill PID` writes `kill` here |
 | `/proc/<pid>/ctl` | write-only: `kill`, `stop` (the process does not run until) `start` |
-| `/proc/console` | the console's counters: bytes in, the input ring's peak, flow control, bytes dropped, the UART's overruns where the board counts them, 9P sessions on the console and how they ended, messages held back during them |
+| `/proc/console` | the console's counters: bytes in, the input ring's peak, flow control, bytes dropped, the UART's overruns where the board counts them (and, for a driver that receives into DMA buffers, bytes lost there and `uart_resyncs`), 9P sessions on the console and how they ended, messages held back during them |
 | `/proc/svc/NAME`, `/proc/svc/ctl` | the shell's service supervisor: one line per service it has published; `ctl` takes `start NAME`, `stop NAME`, `restart NAME` ([`services.md`](services.md)) |
 
 ### Memory and threads

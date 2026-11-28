@@ -7,17 +7,285 @@ Express (product 4062: Nordic nRF52840, 64 MHz Cortex-M4F with a
 single-precision FPU and an 8-region MPU, 1 MB flash, 256 KB RAM, 2 MB QSPI
 flash, Adafruit's UF2 bootloader).
 
-**Nothing here has run on a Feather. Every hardware-facing piece is UNTESTED
-ON HARDWARE.** The same image, unchanged, boots and runs the whole shell
-session in Renode's nRF52840 machine (section 6). That is the strongest
-check available without the board. It is not proof that the board behaves the same.
+**This is the only board Hamnix Micro has run on.** Version 0.7 was
+flashed and used on a Feather nRF52840 Express on 2026-11-28; "What has
+run on the real board" below says exactly what. Everything else on this
+page has run in Renode's nRF52840 machine and against register models
+only, and is marked so. An emulator run is not proof that the board
+behaves the same: both faults of the first day on hardware were invisible
+in the emulators.
+
+The page has two parts. **The first is the current reference**: pins,
+flashing, the size limit, the build options, memory, what has and has not
+run on the board, what is suspected. **The second, "History", is the lab
+diary**: the first-boot debugging, the hazard audit and the milestone
+sections, kept as they were written. Where the two differ, the reference
+is the newer.
 
 The Feather nRF52840 **Sense** has the same chip, the same TX/RX pins and
 the same bootloader layout, but its red LED is on P1.09 and it has no
 32 kHz crystal. Hamnix Micro reads the board id from the bootloader's
 configuration block and picks the LED pin from that, and it runs the low-frequency clock
 from the internal RC oscillator on both boards. Sense support is optional
-and is even less tested than the Express.
+and is even less tested than the Express: it has never run on a Sense.
+
+## At a glance
+
+| | |
+|--|--|
+| Build | `make BOARD=feather-nrf52840 ADDER=../adder` → `build/feather-nrf52840/hmicro.uf2` (and `.hex`, `.bin`, `.elf`) |
+| Flash | double-tap reset, copy the `.uf2` to the `FTHR840BOOT` drive (section 3) |
+| Console | UARTE0 on the header pins: **GND**, board **RX = P0.24**, board **TX = P0.25**; 115200 baud, 8N1, 3.3 V (section 2). No USB console |
+| Flow control | XON/XOFF sent by default (`picocom --flow x`); an RTS line is optional ("Build options") |
+| LEDs, button | red P1.15 (`/dev/gpio/red`; the heartbeat until something writes to it), blue P1.10 (`/dev/gpio/blue`), user switch P1.02 (`/dev/gpio/button`) |
+| Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
+| Programs | `/bin` runs in place from flash (RWPI); 38 programs |
+| Image | 0x26000..0xA2358; must end below **0xAD000** ("Layout and the size limit") |
+| RAM | kernel heap 57 KB, program arena 160 KB |
+| Checks without the board | `make test-nrf52 ADDER=../adder` (section 6) |
+| Storage | none: no card socket; the 2 MB QSPI flash is not used |
+
+## What has run on the real board
+
+One board (Express, Adafruit bootloader 0.2.6 with SoftDevice S140
+6.1.1), one day (2026-11-28), console on TX/RX at 115200 baud through a
+USB serial cable. Three images got as far as a prompt. The full records
+are in "History".
+
+**The milestone-3 image** (first run, after the layout was changed to fit
+the bootloader's limit):
+
+* the boot report (`part 0x00052840`, 256 KB RAM, HFCLK from the
+  crystal);
+* the shell, typing and echo, `ls /bin`, `echo one two three | wc`, a
+  four-program pipeline, `echo saved > /tmp/f` and `cat`;
+* `ptest peek 20000000` ending with status 139: the MPU, on the real
+  Cortex-M4.
+* It also showed the second fault: `sleep 2` never returned (the RTC
+  compare race; fixed in `a2c97fd`).
+
+**Version 0.7, commit `19614c0`**, both the image built with
+`NRF_UARTE_RX=onebyte` and the default image (the DMA receive driver).
+With both unless noted:
+
+* boot, the shell, `/proc/version`, `/proc/console`;
+* `sleep 2`, and `sleep 5 &` going from Running to Done in `jobs` (so
+  the RTC compare fix and the start-up changes of milestone 6 hold);
+* `/dev/gpio` lists `red`, `blue`, `button` and the 21 pins; a write to
+  `blue` reads back (whether the LED lights was not confirmed by eye in
+  this session; it was in the later one, below);
+* `bind /proc /tmp`, `ls /tmp`, `unmount /tmp` (one-byte image);
+* 9P over the console line with `tools/hm9p.py --tty /dev/ttyUSB0`:
+  `ls`, `cat`, `write` to a GPIO file, `put` and `get` of a 4 KB text
+  file (one-byte image) and of 9,000 random bytes plus `get /bin/vi`
+  (default image), all byte-identical. `/proc/console` afterwards:
+  12,290 bytes in, `uart_overruns 0`, `uart_bytes_lost 0`,
+  `uart_resyncs 0`, `dropped 0`.
+
+**Version 0.7, a later session the same day** (default image, typed over
+the serial cable by a script; excerpts of what the board printed follow
+the list):
+
+* `notetest`: 10 of 10 checks; `/proc/N/ctl` `stop`, `start`, `kill`; a
+  note written to `/proc/N/note`;
+* the console's wire-mode timeout (`exportfs -t 3`);
+* out of memory: a write refused, recovery with `rm`; 14 background jobs
+  refused cleanly;
+* two users of one 9P mount;
+* the blue LED and the user button as `/dev/gpio` files, **confirmed by
+  eye**.
+
+```
+hamsh$ notetest
+...
+note ok: a note interrupts a 20 s sleep: the handler runs, the system call returns early (43)
+note ok: ctl kill ends a stopped process (137)
+notes: all passed
+hamsh$ exportfs -t 3 /dev/console
+exportfs: 9P on the console until four zero bytes arrive
+console: nothing received for 3 s: the 9P session is over
+exportfs: the console is a console again
+hamsh$ cp /tmp/a /tmp/d
+cp: write: no space left (files in / share the kernel's memory: rm something; cat /proc/meminfo)
+cp: short write to /tmp/d
+hamsh$ echo still-starts ; wc < /tmp/a
+still-starts
+1500 1500 6393
+hamsh$ for i in [1, 2, ... 14] { sleep 3 & }
+exec: OUT OF MEMORY (ENOMEM) loading /bin/sleep - the machine is out of usable RAM; the binary is fine
+hamsh: out of memory: no new process (rfork: out of process slots or memory)
+hamsh: cannot start: sleep
+hamsh$ echo after-bomb ; ls /bin | wc
+after-bomb
+38 38 198
+hamsh$ cat /n/ex/big | wc &          (a mount of `exportfs -s ex /tmp/ex`)
+hamsh$ cat /n/ex/big | wc
+1500 1500 6393
+1500 1500 6393
+```
+
+`/proc/meminfo` afterwards: `FileDataRefused 505`, `KernelHeapFailed 10`,
+`ProgArenaFailed 3`. `/proc/stacks` on the board: handler stack 212 of
+2,048 bytes; the most kernel stack an ended process used 1,304 of 2,560.
+A stopped `sleep` showed as `wait` in `ps`, not `stop`. The owner switched
+the blue LED on and off from the shell many times and read the button.
+
+Not confirmed in that session: starting a real service; `rfork` with a
+private namespace.
+
+The record of the first 0.7 run does not include pipelines or the fault test
+(`ptest peek 20000000`); those were seen with the milestone-3 image only.
+
+## What does not work, and what has not been tried
+
+**Does not work with bootloader 0.2.6: `halt uf2`.** The system restarts
+into the bootloader (its NeoPixel shows red), but the bootloader's USB
+never enumerates after a software reset, so no drive appears and the
+board waits there until reset by hand. A double-tap of reset is the way
+in. (Whether a newer bootloader behaves differently is not known here.)
+
+**Not yet run on the board** (all emulator-tested in Renode):
+
+* starting a service (`svc start`);
+* `rfork` with a private namespace: `ns { }`, `ns clean`; unions;
+  `/proc/<pid>/ns`;
+* a client killed in mid-session with the default 30 s timeout;
+* Ctrl-C; a pasted block of text, with and without `picocom --flow x`;
+  RTS flow control;
+* `suspend`, `idlestat`; any measurement of current;
+* `vi`;
+* timing against a wall clock (`sleep`, `date`: the RC oscillator);
+* the red LED's hand-over by eye; a header pin with a meter;
+* `cat /proc/stacks` after a session (the `-Oz` build's stacks have only
+  been measured in Renode);
+* anything on a Feather nRF52840 Sense, or with a newer bootloader.
+
+## Open suspicions
+
+Things that reading the code against the chip's documented behaviour
+suggests may go wrong on hardware, that no emulator here can show, and
+that the board has not yet confirmed or refuted. The reasoning for each
+is in "History" (milestone 6, "Suspected; not fixed, needs the board",
+and milestone 7, "The UARTE receive path: what it relies on"). The
+product specification was quoted from memory there; it was not
+downloaded.
+
+1. **The one-byte receive driver loses bytes when its interrupt is more
+   than about 430 µs late** (five character times at 115200 baud; by
+   arithmetic and in the register model). On the board one 4 KB `put`
+   and `get` over 9P came back identical with that driver. That is one
+   session, not a bound; the DMA driver is the default for this reason.
+2. **The DMA receive driver relies on nine behaviours of the chip.** The
+   0.7 run agrees with the first four as far as it goes: by the table's
+   own "if it is not so" column, a wrong reading of rule 1 would have
+   garbled the first prompt, and of rules 2 to 4 would have raised
+   `uart_resyncs`; the prompt was readable and `uart_resyncs` was 0 after
+   12,290 bytes. The run did not exercise a late interrupt, a line error
+   (rule 6), a hold with RTS, or old bytes in the FIFO at start (rule 7).
+3. **Echo in cooked mode comes from the receive handler** and cannot keep
+   up with input at full line speed. Only matters to a program that
+   writes `rawoff` to `/dev/consctl`; the shell runs the console raw.
+4. **The clock runs from the uncalibrated RC oscillator**: `date` and
+   `sleep` may be a few per cent off. Not measured.
+5. **Erratum 87** (as remembered: a pending FPU exception flag keeps the
+   processor from sleeping). Nothing clears FPSCR before WFI. If it
+   applies, idle draws more current than the wake-up count suggests;
+   nothing would malfunction.
+6. With the console as a wake source the UARTE receiver, and with it the
+   32 MHz crystal, stays on in idle and in `suspend`: milliamps, not
+   microamps. `suspend -n` switches it off.
+7. `uarte_rx_off` stops the receiver without FLUSHRX: up to four bytes
+   that arrived around the stop may be delivered after `suspend -n`.
+8. A line held low (an adapter plugged in but unpowered) reads as break:
+   a framing error and a zero byte. Four zero bytes are also what ends a
+   9P session.
+9. All interrupts have one priority, so a console byte cannot interrupt
+   the tick handler. `^C` and XOFF are still printed from handler
+   context.
+10. Whether Adafruit's bootloader leaves RTC1 with a non-zero count was
+    never checked on the board; the driver no longer depends on it.
+11. What `UICR.APPROTECT` holds on a given Feather is not known (section
+    7).
+
+## Build options
+
+| Option | Values | Meaning |
+|--|--|--|
+| `NRF_UARTE_RX=` (make) | `dma` (default), `onebyte` | the console UART's receive driver. `dma`: `soc/nrf52/uarte.ad`, two 256-byte DMA buffers in turn, bytes counted by TIMER1 through PPI channels 0 and 1; the receive interrupt may be about 22 ms late at 115200 baud (by arithmetic; model- and Renode-tested). `onebyte`: `soc/nrf52/uarte_onebyte.ad`, one byte per DMA transfer; about 430 µs. **Both have run on the board.** `make BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte` is the way back if the console misbehaves |
+| `NRF_APP_START=` (make) | `0x26000` (default), `0x27000` | where the bootloader starts applications: after SoftDevice S140 6.1.1, or 7.x. `FLASH ORIGIN` in `link.ld` must be changed to match; the link stops when the two disagree (section 3) |
+| `CONSOLE_XONXOFF` (`board.ad`) | 1 (default), 0 | send XOFF when the input ring is half full and XON when it has drained. The terminal must honour it (`picocom --flow x`); one that does not just ignores the two bytes |
+| `CONSOLE_RTS_PIN` (`board.ad`) | `0xFF` = none (default), a pin number | an RTS line to the adapter's CTS (for example 6 = P0.06, D11): the UARTE then stops the sender in hardware. Never run on the board |
+| `CONSOLE_PPI_CH` (`board.ad`) | 0 (default) | the first of the two PPI channels the DMA receive driver uses |
+| `OPT` (make) | `-Oz` (default here) | everything is compiled for size because of the limit below |
+| `PROGS_SKIP` (`board.mk`) | `crel p9srv_demo srv` | programs left out of this board's `/bin` |
+
+## Layout and the size limit
+
+**Adafruit's bootloader 0.2.6 silently drops every UF2 block at or above
+0xAD000.** An image that runs past it is flashed without any error and
+then crashes at its first use of an initialised global (the first board's
+reset loop; "History"). So the whole image must end below 0xAD000:
+`__uf2_limit`, an ASSERT in `boards/feather_nrf52840/link.ld` and a check
+in `tests/nrf52/check_image.py`. Newer Adafruit bootloaders raise the
+limit to 0xED000; updating the bootloader is the board owner's decision,
+and the image does not depend on it.
+
+Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`):
+
+| | address | bytes |
+|--|--|--|
+| MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
+| vector table, kernel code and constants | 0x26000..0x49248 | 143,944 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x49248..0x60000 | 93,624 |
+| `/bin`: 38 programs, run in place | 0x60000..0xA1990 | 268,688 |
+| `.data` initial values | 0xA1990..0xA2358 | 2,504 |
+| **spare below 0xAD000** | 0xA2358..0xAD000 | **44,200** |
+| application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
+
+RAM, at this commit:
+
+| | address | bytes |
+|--|--|--|
+| `.data`, the tmpfs table (`.xbss`), `.bss` | 0x20000000..0x20008EE0 | 2,504 + 4,864 + 29,208 |
+| handler stack (MSP) | ..0x200096E0 | 2,048 |
+| fault stack | ..0x20009EE0 | 2,048 |
+| kernel heap | 0x20009EE0..0x20017F00 | 57,360 usable; 6,416 in use at boot (Renode) |
+| shared user arena (unused in this image) | ..0x20018000 | 256 |
+| program arena | 0x20018000..0x20040000 | 163,840 |
+
+What takes memory at run time:
+
+| What | From | Size |
+|--|--|--|
+| a process's kernel stack | kernel heap | 3,584 bytes (2,560 above its 1 KB guard) |
+| kernel threads' stacks: idle, reaper, led, init | kernel heap | 2,048 + 2,048 + 2,048 + 3,072 |
+| a pipe; an exec's argument buffer | kernel heap | 1,024; 1,024 for the call |
+| a mounted 9P server's message buffer | kernel heap | 1,048 |
+| a file in `/` | kernel heap | a 512-byte table at its first byte, then 1 KB per KB; 64 KB at most; 32 files; names up to 63 characters |
+| the reserve file data may not take | kernel heap | 8,704 bytes free in one piece |
+| a process's data and stack | program arena, one MPU block | `hamsh` 112 KB (at 0x20020000); `ptest` 24 KB; `ps`, `sleep` 5 KB (this commit, Renode). As measured at earlier milestones: `vi`, `sort` 24 KB; `tail`, `cp` 20 KB; `grep`, `cut` 16 KB; `exportfs`, `notetest` 12 KB; `ls` 10 KB; the small ones 5 KB |
+
+Beside the shell the arena has one 32 KB gap (below it) and one 16 KB
+gap (above it). **What fits** (Renode): a pipeline of six small programs
+beside the shell; the shell, `exportfs` and two `cat | wc` pipelines
+reading through one 9P mount; the shell plus **one** of `vi`, `sort`,
+`grep`, `ptest` (start the biggest stage of a pipeline first: `sort < f |
+head`, not `cat f | sort`). **What does not:** a second shell (`hamsh
+FILE` fails with ENOMEM; use `source FILE`); `cp` or `ptest` alongside
+`grep` in one pipeline. Sixteen threads and processes in all. The shell's
+own tables are small here (512-byte input lines, 128 tokens, 8
+environment variables, 16 functions, a 2-line history): long or complex
+scripts can hit "arena exhausted". Known and being worked on elsewhere:
+the 2-line history is being fixed, and the shell's 112 KB (103 KB of it
+fixed tables) is to go on a diet.
+
+`cat /proc/meminfo` and `cat /proc/stacks` show the state on a running
+system; `halt` prints a memory report. How these sizes were arrived at,
+with the measurements and margins, is in "History" (7a and its updates;
+the milestone-7 section has the stack table).
+
+The pins as files (`/dev/gpio/red`, `blue`, `button`, 21 header pins):
+[`../devices.md`](../devices.md), "The Feather's pins".
 
 ## 1. What you need
 
@@ -29,59 +297,10 @@ and is even less tested than the Express.
 - On the PC: `make BOARD=feather-nrf52840` output, and `picocom` or `screen`.
 - Optional: a Raspberry Pi Pico as an SWD probe (section 7).
 
-## First run on a real board (2026-11-28) and the old-bootloader limit
-
-A Feather nRF52840 Express with **Adafruit bootloader 0.2.6** (2018,
-`INFO_UF2.TXT`: "UF2 Bootloader 0.2.6 ... s140 6.1.1") did not start the
-first images: the chip reset in a loop. The cause was not in the kernel.
-Bootloader 0.2.6 has `USER_FLASH_END 0xAD000` (its `src/usb/uf2/uf2cfg.h`)
-and **silently drops every UF2 block at or above 0xAD000**. The image then
-ended at 0xBD000 with `/bin` at 0x80000, so the end of `/bin` and all of
-`.data`'s initial values were never written: every initialised global read
-as erased flash (0xFFFFFFFF) and the first register write through one
-(`CLOCK_BASE + CLOCK_INTENCLR`) was a bus fault at 0xFFFFFFFE, then a CPU
-lock-up reset. Renode loads the ELF, so it could not show this.
-
-Fix: `/bin` moved to 0x60000 and the whole image must end below 0xAD000
-(`__uf2_limit`: an ASSERT in `link.ld` and a check in
-`tests/nrf52/check_image.py`). The MPU region for `/bin` is now computed
-from where the table lies (`board_mpu_xip_*`), with the sub-regions outside
-it disabled.
-
-Run on that board with this layout, **milestone-3 image only** (console on
-TX/RX at 115200 through a USB-serial cable): the boot report (`part
-0x00052840`, 256 KB RAM, HFCLK from the crystal), the shell, typing and
-echo, `ls /bin`, `echo one two three | wc`, a four-program pipeline,
-`echo saved > /tmp/f` and `cat`, and `ptest peek 20000000` ending with
-status 139 (the MPU on the real Cortex-M4). Not yet run on the board:
-anything added in milestone 4 (the editor, the extra programs, tickless
-idle and suspend, pasted input), Ctrl-C, timing accuracy, current draw.
-
-Second fault found on the board (2026-11-28): `sleep 2` never returned and
-`/proc/uptime` stood still. The RTC compare for the next tick could be
-written when the counter had already moved to within one count of it, and
-then COMPARE does not fire until the counter wraps (512 s). `_aim` in
-`soc/nrf52/rtc.ad` now reads the counter back after the write and tries
-again, and pends the interrupt if it cannot get 2 counts ahead. **This fix
-has passed the emulator suites only; it has not run on the board yet.**
-
-`halt uf2` restarts into the bootloader's drive (GPREGRET = 0x57), so a new
-image can be copied without the reset button. Also not yet tried on the
-board.
-
-How it was found without a debugger, for the next board: the bootloader's
-drive exposes the application flash as `CURRENT.UF2`, so a build that
-writes words into a reserved erased page (NVMC) at each start-up stage and
-in the fault handler (exception number, CFSR, BFAR, stacked PC) can be read
-back over USB after a double-tap.
-
-Size is a constraint on such boards. The milestone-4 image ended at 0xaa288, 11 KB below the limit; the milestone-5 image is built with `-Oz` and ends at 0xa0af0, 49 KB below it (section 7a, "Milestone 5 update"). Newer Adafruit bootloaders
-raise the limit to 0xED000; updating the bootloader is the board owner's
-decision.
-
 ## 2. Console wiring
 
-The console is UARTE0 at **115200 baud, 8N1**, 3.3 V logic, no flow control:
+The console is UARTE0 at **115200 baud, 8N1**, 3.3 V logic, no hardware
+flow control by default (XON/XOFF is sent; "Build options"):
 
 | Feather pin | nRF52840 | direction |
 |--|--|--|
@@ -170,8 +389,9 @@ Feather from USB. On the Pi:
    The drive disappears and the board restarts into Hamnix Micro. An error from
    the file manager at that moment is normal.
 
-What the UF2 file touches: only 0x26000 up to the end of the image (about
-0xBD000). The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
+What the UF2 file touches: only 0x26000 up to the end of the image
+(0xA2358 at this commit; it must stay below 0xAD000, see "Layout and the
+size limit"). The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
 40 KB application-data area at 0xEA000, the bootloader at 0xF4000 and its
 settings stay as they were (`tests/nrf52/check_image.py` checks every
 block's address). To go back to Arduino or CircuitPython, double-tap reset
@@ -179,41 +399,49 @@ and copy their UF2 in the same way.
 
 Each later flash needs a double-tap. A single tap of reset restarts Hamnix Micro.
 The `halt` program (`halt 0` at the prompt) also restarts it, through the
-bootloader.
+bootloader. `halt uf2` is meant to restart into the bootloader's drive
+without the button; **with bootloader 0.2.6 it does not work** (above).
 
 ## 4. What should happen at the first power-up
 
 1. **The red LED (D3, P1.15) lights at once.** That is
    the very first thing Hamnix Micro does after setting up memory. If it stays
    dark, Hamnix Micro never ran (section 5, step 1).
-2. Within a fraction of a second the console shows this (the Renode
-   run's transcript, `build/nrf52/renode/console.txt`, shortened):
+2. Within a fraction of a second the console shows this (version 0.7
+   in Renode, the shell's `[hamsh:stage-NN]` trace lines left out):
 
    ```
-   Hamnix Micro 0.3 (milestone 3) -- ARM Cortex-M4F, Adafruit Feather nRF52840 Express (Nordic nRF52840)
+   Hamnix Micro 0.7 (milestone 7) -- ARM Cortex-M4F, Adafruit Feather nRF52840 Express (Nordic nRF52840)
    chip: part 0x00000000 variant 0x00000000, 0 KB RAM, 0 KB flash, device id 0x00000000 0x00000000
    reset reason 0x00000000, bootloader board id 0x00000000 (unknown: assuming the Express, red LED P1.15)
    clocks: HFCLK from the 32 MHz crystal, LFCLK from the RC oscillator
-   /bin in place at 0x00060000..0x0009c8a8, MPU window 1024 KB
-   memory: kernel heap 7216 of 50640 bytes in use at boot; program arena 0x20018000..0x20040000
+   /bin in place at 0x00060000..0x000a1990, MPU window 1024 KB
+   memory: kernel heap 6416 of 57360 bytes in use at boot; program arena 0x20018000..0x20040000
    hamsh — Hamnix shell. Type 'help'.
    hamsh$
    ```
 
    In Renode the FICR, the reset reason and the bootloader's flash read zero.
-   On the board expect `part 0x00052840`, `256 KB RAM, 1024 KB flash`, a
+   On the board expect `part 0x00052840`, `256 KB RAM, 1024 KB flash` (the
+   first two were seen on the real board), a
    non-zero reset reason (bit 0 = the reset pin, bit 2 = a soft reset,
    0 after power-on), and `bootloader board id 0x239a0029 (Feather
    nRF52840 Express ...)`. "unknown" there means the bootloader has no
    configuration block at 0xFD800 (an old bootloader); the Express LED is
    used then.
 3. **The red LED then blinks at 1 Hz**: the scheduler and its RTC1 tick are running.
-4. `ls /bin`, `echo hi | wc`, `cat /bin/hello | wc` should work as in section 6.
+4. `ls /bin`, `echo hi | wc`, `cat /bin/hello | wc` should work as in section 6
+   ([`../tour.md`](../tour.md) has a longer session to type).
 5. After a fatal kernel error the LED repeats N short flashes and a pause
    (N = the exit code, at most 9) instead of resetting. The report is on
    the console.
 
-## 5. Bring-up checklist (UNTESTED items, in the order to check them)
+## 5. Bring-up checklist (in the order to check a new board)
+
+For a board that has not run Hamnix Micro before. On the one board that
+has, items 2, 3 and 5's pipelines and fault were seen ("What has run on
+the real board"); the LED's behaviour (1, 4), Ctrl-C and timing (6) are
+not in the records.
 
 1. **LED on at power-up.** If it stays dark:
    - Is the UF2 right for the SoftDevice (step 2 of section 3)?
@@ -250,10 +478,11 @@ with logs in `build/nrf52/`.
 | `check_regs.py` | Every register address, offset, bit field and value, and every interrupt number, against Nordic's `nrf52840.h`/`_bitfields.h` (the struct layouts computed and checked against the header's size comments); the vector count against the header's last IRQn. It found one error: the UARTE baud value (fixed) |
 | `check_image.py` | Vector table at 0x26000, MSP and reset as the bootloader requires, no single-tap magic at 0x26200, HEX and UF2 only inside 0x26000..0xEA000, UF2 block format (also byte-identical to Microsoft's `uf2conv.py` output), the /bin MPU window, pins and bootloader constants against `feather_facts.txt` |
 | `extract_facts.py` | Re-extracts those facts from Adafruit's bootloader and Arduino sources when `ADAFRUIT_BOOTLOADER=`/`ADAFRUIT_ARDUINO=` are given. The SoftDevice's own size word gives the application start (0x26000 for 6.1.1, 0x27000 for 7.3.0) |
-| `drvtest.sh` (milestone 6) | `soc/nrf52/rtc.ad` and `uarte.ad`, unchanged, in a QEMU image against register models (`tests/nrf52/models/`) in which time passes at every register access: the tick with the counter moving under the driver, the start after a bootloader that used RTC1, tickless stretches, `suspend`; UARTE receive with a 5-byte hardware FIFO behind the one-byte transfers (a 300-byte burst with the interrupt on time, 0.5 ms late, 0.8 ms late), overrun and recovery, hold and release, off and on, transmit and its time-out. 57 checks. Run twice more against old versions of the RTC driver, which must fail. The models are a reading of the product specification, not the chip |
+| `drvtest.sh` | `soc/nrf52/rtc.ad` and `uarte.ad`, unchanged, in a QEMU image against register models (`tests/nrf52/models/`) in which time passes at every register access: the tick with the counter moving under the driver, the start after a bootloader that used RTC1, tickless stretches, `suspend`; UARTE receive into the two DMA buffers with the interrupt held off for a 300-byte burst's whole 26 ms, 20 ms late every time, 61 ms late (loss counted), hold and release, off and on, a framing error, a dead counter and a dead capture, transmit and its time-out. 73 checks. Run three more times against old drivers (two of the RTC, the one-byte UARTE), which must fail. The models are a reading of the product specification, not the chip |
+| Renode with this tree's UARTE model (`renode_9p.sh`, `renode_mem.sh`, `renode_onebyte.sh`) | 9P from the host over the emulated console UART (24 checks), again with every UARTE interrupt 20 ms late; the one-byte image, which must break under that delay; out of memory and two users of one 9P mount; the one-byte image booting |
 | code check | No double-precision FPU instruction anywhere (the M4F has none); the shell links compiler-rt's soft double; every program is an RWPI executable with no load-time relocation |
 
-**Not covered:** Adafruit's bootloader itself (Renode starts the image
+**Not covered by any of these:** Adafruit's bootloader itself (Renode starts the image
 directly); real UART timing and the RX FIFO behaviour between two DMA
 transfers; the crystal oscillators (Renode's CLOCK model just reports them
 started); the RC oscillator's accuracy; sleep in WFI (the tick is RTC1
@@ -304,6 +533,116 @@ does not set it). If OpenOCD cannot connect, OpenOCD's `nrf52_recover`
 command (in recent OpenOCD releases) opens the chip by **erasing all of
 it, bootloader included**. The bootloader can then be
 restored over SWD from Adafruit's `*_bootloader-*_s140_6.1.1.hex`.
+
+## 8. How this board is put together
+
+| Path | What |
+|--|--|
+| `boards/feather_nrf52840/` | `vectors.S` (64-entry table), `link.ld` (memory map above), `board.ad` (console, LED, tick, MPU window, memory report), `devices.ad` (the pins as files), `board.mk` (CPU, soft double, RWPI, stacks, UF2, the UARTE driver choice), `patches/` (size patches) |
+| `soc/nrf52/` | UARTE (`uarte.ad`, `uarte_onebyte.ad`), GPIO, RTC tick, delays: IP shared by the nRF52 family |
+| `soc/nrf52840/soc.ad` | addresses, IRQs, clock start, FICR, reset reason, APPROTECT |
+| `scripts/mkuf2.py` | Intel HEX to UF2 |
+| `tests/nrf52/` | the checks of section 6, the Renode platform, the session |
+| `third_party/nordic-mdk-nrf52840/` | Nordic's device headers (BSD-3-Clause), read as data |
+| `third_party/llvm-compiler-rt-builtins/` | soft double precision (Apache-2.0 WITH LLVM-exception) |
+
+Differences from the Cortex-M7 boards, and why:
+
+- **No double-precision FPU** (fpv4-sp-d16). float64 arithmetic calls
+  compiler-rt's `__aeabi_d*`. The hard-float ABI and the Adder target are
+  unchanged, since the M4F still has d0-d15 as register pairs.
+- **8 MPU regions**, not 16: the kernel's plan uses 0..7 and the board adds
+  none. Region rules are the same PMSAv7 ones (power-of-two size of at least 32
+  bytes, aligned to its size, eight sub-regions from 256 bytes). The M4 has
+  no cache and does not read speculatively, so no extra no-access regions
+  are needed (the M7 Teensy needs them). Region 4 is, while a process
+  runs, the read-only executable window over /bin.
+- **The tick is RTC1**, because SysTick stops while the nRF52's CPU sleeps in WFI.
+- **Programs are ROPI/RWPI** (`PROG_ABI=rwpi`): code runs in place from
+  flash, r9 points at the data. See [`../porting.md`](../porting.md) and
+  [`../handbook.md`](../handbook.md), "Loading a program".
+
+
+# History
+
+The lab diary of this port, oldest first, **as it was written at the
+time**. Nothing below has been edited except the three notes in square
+brackets that say where the record has since moved on. Statements such
+as "nothing in this section has run on the board" were true when
+written; "What has run on the real board" at the top of this page is the
+current list. Section numbers in the text refer to this page's numbered
+sections (2 wiring, 3 flashing, 4 first power-up, 5 bring-up checklist,
+6 checks without the board, 7 SWD); "7a" is the memory section below.
+Numbers in the older sections (image size, heap size, stack sizes) were
+superseded by the later ones; the current ones are in "Layout and the
+size limit" above.
+
+Before the first board, the page began with this sentence: "Nothing here
+has run on a Feather. Every hardware-facing piece is UNTESTED ON
+HARDWARE. The same image, unchanged, boots and runs the whole shell
+session in Renode's nRF52840 machine (section 6). That is the strongest
+check available without the board. It is not proof that the board
+behaves the same."
+
+The table of section 6 described the driver test as it was in milestone
+6, before the DMA receive driver existed, in this row:
+
+| Check | What it covers |
+|--|--|
+| `drvtest.sh` (milestone 6) | `soc/nrf52/rtc.ad` and `uarte.ad`, unchanged, in a QEMU image against register models (`tests/nrf52/models/`) in which time passes at every register access: the tick with the counter moving under the driver, the start after a bootloader that used RTC1, tickless stretches, `suspend`; UARTE receive with a 5-byte hardware FIFO behind the one-byte transfers (a 300-byte burst with the interrupt on time, 0.5 ms late, 0.8 ms late), overrun and recovery, hold and release, off and on, transmit and its time-out. 57 checks. Run twice more against old versions of the RTC driver, which must fail. The models are a reading of the product specification, not the chip |
+
+## First run on a real board (2026-11-28) and the old-bootloader limit
+
+A Feather nRF52840 Express with **Adafruit bootloader 0.2.6** (2018,
+`INFO_UF2.TXT`: "UF2 Bootloader 0.2.6 ... s140 6.1.1") did not start the
+first images: the chip reset in a loop. The cause was not in the kernel.
+Bootloader 0.2.6 has `USER_FLASH_END 0xAD000` (its `src/usb/uf2/uf2cfg.h`)
+and **silently drops every UF2 block at or above 0xAD000**. The image then
+ended at 0xBD000 with `/bin` at 0x80000, so the end of `/bin` and all of
+`.data`'s initial values were never written: every initialised global read
+as erased flash (0xFFFFFFFF) and the first register write through one
+(`CLOCK_BASE + CLOCK_INTENCLR`) was a bus fault at 0xFFFFFFFE, then a CPU
+lock-up reset. Renode loads the ELF, so it could not show this.
+
+Fix: `/bin` moved to 0x60000 and the whole image must end below 0xAD000
+(`__uf2_limit`: an ASSERT in `link.ld` and a check in
+`tests/nrf52/check_image.py`). The MPU region for `/bin` is now computed
+from where the table lies (`board_mpu_xip_*`), with the sub-regions outside
+it disabled.
+
+Run on that board with this layout, **milestone-3 image only** (console on
+TX/RX at 115200 through a USB-serial cable): the boot report (`part
+0x00052840`, 256 KB RAM, HFCLK from the crystal), the shell, typing and
+echo, `ls /bin`, `echo one two three | wc`, a four-program pipeline,
+`echo saved > /tmp/f` and `cat`, and `ptest peek 20000000` ending with
+status 139 (the MPU on the real Cortex-M4). Not yet run on the board:
+anything added in milestone 4 (the editor, the extra programs, tickless
+idle and suspend, pasted input), Ctrl-C, timing accuracy, current draw.
+
+Second fault found on the board (2026-11-28): `sleep 2` never returned and
+`/proc/uptime` stood still. The RTC compare for the next tick could be
+written when the counter had already moved to within one count of it, and
+then COMPARE does not fire until the counter wraps (512 s). `_aim` in
+`soc/nrf52/rtc.ad` now reads the counter back after the write and tries
+again, and pends the interrupt if it cannot get 2 counts ahead. **This fix
+has passed the emulator suites only; it has not run on the board yet.**
+[Later the same day it did: `sleep 2` returned on the board with version
+0.7; see the last section.]
+
+`halt uf2` restarts into the bootloader's drive (GPREGRET = 0x57), so a new
+image can be copied without the reset button. Also not yet tried on the
+board. [Tried with version 0.7: it does not work with bootloader 0.2.6;
+see the last section.]
+
+How it was found without a debugger, for the next board: the bootloader's
+drive exposes the application flash as `CURRENT.UF2`, so a build that
+writes words into a reserved erased page (NVMC) at each start-up stage and
+in the fault handler (exception number, CFSR, BFAR, stacked PC) can be read
+back over USB after a double-tap.
+
+Size is a constraint on such boards. The milestone-4 image ended at 0xaa288, 11 KB below the limit; the milestone-5 image is built with `-Oz` and ends at 0xa0af0, 49 KB below it (section 7a, "Milestone 5 update"). Newer Adafruit bootloaders
+raise the limit to 0xED000; updating the bootloader is the board owner's
+decision.
 
 ## 7a. Memory
 
@@ -472,6 +811,8 @@ and from the PC, with nothing else on the serial port:
 $ tools/hm9p.py --tty /dev/ttyUSB0 ls /dev -- cat /proc/version -- write /dev/gpio/blue 1
 ```
 
+[This, the 9P session from the PC, ran on the board with version 0.7,
+with both receive drivers; see the last section.]
 The last is the least certain on real hardware: 9P requests of up to 280
 bytes arrive in one burst at 115200 baud and the UARTE takes them a byte
 per interrupt; Renode shows the protocol working on this image (16 checks,
@@ -905,33 +1246,6 @@ is not kept. Up and Down, Ctrl-R and the history file work as before
 (`session.txt` types twelve commands and recalls the tenth-previous with
 ten Up keys). The Teensy's patch has the same ring with 4 KB (it had four
 slots of 2,047 bytes: 8 KB).
-
-## 8. How this board is put together
-
-| Path | What |
-|--|--|
-| `boards/feather_nrf52840/` | `vectors.S` (64-entry table), `link.ld` (memory map above), `board.ad` (console, LED, tick, MPU window, memory report), `board.mk` (CPU, soft double, RWPI, stacks, UF2), `patches/` (size patches) |
-| `soc/nrf52/` | UARTE, GPIO, RTC tick, delays: IP shared by the nRF52 family |
-| `soc/nrf52840/soc.ad` | addresses, IRQs, clock start, FICR, reset reason, APPROTECT |
-| `scripts/mkuf2.py` | Intel HEX to UF2 |
-| `tests/nrf52/` | the checks of section 6, the Renode platform, the session |
-| `third_party/nordic-mdk-nrf52840/` | Nordic's device headers (BSD-3-Clause), read as data |
-| `third_party/llvm-compiler-rt-builtins/` | soft double precision (Apache-2.0 WITH LLVM-exception) |
-
-Differences from the Cortex-M7 boards, and why:
-
-- **No double-precision FPU** (fpv4-sp-d16). float64 arithmetic calls
-  compiler-rt's `__aeabi_d*`. The hard-float ABI and the Adder target are
-  unchanged, since the M4F still has d0-d15 as register pairs.
-- **8 MPU regions**, not 16: the kernel's plan uses 0..7 and the board adds
-  none. Region rules are the same PMSAv7 ones (power-of-two size of at least 32
-  bytes, aligned to its size, eight sub-regions from 256 bytes). The M4 has
-  no cache and does not read speculatively, so no extra no-access regions
-  are needed (the M7 Teensy needs them). Region 4 is, while a process
-  runs, the read-only executable window over /bin.
-- **The tick is RTC1**, because SysTick stops while the nRF52's CPU sleeps in WFI.
-- **Programs are ROPI/RWPI** (`PROG_ABI=rwpi`): code runs in place from
-  flash, r9 points at the data. See `docs/porting.md`.
 
 ## Run on the real board, 2026-11-28 (version 0.7, commit 19614c0)
 

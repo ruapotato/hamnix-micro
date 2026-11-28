@@ -5,8 +5,12 @@
 Hamnix Micro runs on four boards so far: QEMU `mps2-an500` (Cortex-M7, the test
 machine) and `mps2-an386` (Cortex-M4F, `BOARD=qemu-m4`), the Teensy 4.1 (i.MX RT1062, Cortex-M7) and the Adafruit
 Feather nRF52840 (Cortex-M4F). This note says what a new one needs, in
-the order to write it. The last two are UNTESTED ON HARDWARE; their docs
-in `docs/boards/` say how each was checked without the board.
+the order to write it. The Teensy 4.1 port is UNTESTED ON HARDWARE; the
+Feather has run on a board (its page says what). Their docs in
+`docs/boards/` say how each was checked without the board. For how the
+kernel uses what a board supplies, read [`handbook.md`](handbook.md)
+first (boot: section 4; memory and the MPU: section 5; boards: section
+14).
 
 ## 1. How a board is selected
 

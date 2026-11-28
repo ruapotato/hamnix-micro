@@ -2,7 +2,11 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Hamnix Micro system calls
 
-Status: milestone 5, emulators only (QEMU's Cortex-M7 and Cortex-M4 machines, Renode's nRF52840). This is the interface between unprivileged
+Status (version 0.7): emulator-tested (QEMU's Cortex-M7 and Cortex-M4
+machines, Renode's nRF52840); the shell and a handful of programs have
+also run on a real Feather nRF52840, which exercises the calls they
+make and no others. The mechanism in context:
+[`handbook.md`](handbook.md), section 7. This is the interface between unprivileged
 code and the kernel: programs loaded from the file system (processes), and
 the unprivileged threads that the kernel test image carries inside itself.
 
@@ -80,6 +84,7 @@ Hamnix's `sys_*` stubs keeps its meaning. Hamnix Micro-only calls start at 512.
 | 263 | `sys_remove(path)` | as `unlink` | same |
 | 265 | `sys_errstr(buf, n)` | copies the caller's last error string | read only; Hamnix can also install a string |
 | 514 | `sys_rename(old, new)` | tmpfs only | Hamnix renames through `wstat` (266), which Hamnix Micro does not implement |
+| 519 | `sys_open_mode(path, mode)` | open an existing file: mode 0 read, 1 write, 2 both, or-ed with 16 to truncate. Does not create (`exportfs` uses it) | Hamnix Micro only |
 
 ### Processes
 
@@ -228,19 +233,22 @@ syscall` (Hamnix returns -1).
   connections, no cache, no authentication ([`9p.md`](9p.md)).
 * **Open modes.** As in Hamnix, `open` is read-only and `open_write` creates or
   truncates. The kernel-internal `vfs_open(path, mode)` also has read-write
-  and append; only `create` exposes read-write to programs so far.
-* **No signals; notes only end a process.** Ctrl-C at the console ends the
-  foreground group outright (a process running its own code is ended at the
+  and append; `create` (260) and Hamnix Micro's `open_mode` (519) expose
+  read-write to programs, append is not exposed.
+* **No signals; notes instead** ([`notes.md`](notes.md)). Ctrl-C at the
+  console posts the note `interrupt` to the foreground group. A process
+  without a note handler is ended by it (one running its own code at the
   next timer tick, one inside a system call when the call returns; a wait on
-  the console, a pipe or a child gives up at once). Hamnix's shell names a
+  the console, a pipe or a child gives up at once); a process that has
+  called `notify` gets its handler called instead. Hamnix's shell names a
   group for a single foreground command but not for a pipeline, so with no
   group (or an empty one) Ctrl-C ends **the processes that a waiting process
   is waiting for** and that are still in its group: the stages of a pipeline,
   or a script's shell together with what it runs; a background job has its
   own group and is spared. Only when that finds nobody is Ctrl-C a byte for
   whoever reads the console (the shell's editor). A note written to
-  `/proc/<pid>/note` ends that process the same way. A program can catch
-  neither.
+  `/proc/<pid>/note` is delivered the same way; the note `kill` cannot
+  be caught.
 
 ## Not implemented (Hamnix has them)
 

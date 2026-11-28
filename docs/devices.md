@@ -2,8 +2,15 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Drivers as files
 
-Status: milestone 5, **emulators only** (the Feather's files drive Renode's
-GPIO model, not yet the board's pins). A Hamnix Micro driver is not reached through
+Status (version 0.7): emulator-tested. On the real Feather nRF52840
+(2026-11-28) `/dev/gpio` listed its files and a write to `blue` read
+back, and a GPIO file was written from a PC over 9P; the blue LED and
+the user button were then confirmed by eye. No header pin has been
+checked. Everything else
+here drives emulated devices. See also [`handbook.md`](handbook.md),
+section 8, and [`tour.md`](tour.md), step 5.
+
+A Hamnix Micro driver is not reached through
 a system call of its own. It puts files under `/dev` (the server `#c`), and
 a program, or a line typed at the shell, reads and writes them. This is
 Plan 9's way and what Hamnix's `dev*.ad` files do; the tree itself is
@@ -66,13 +73,15 @@ there and behave as in milestone 4 (Hamnix's `date` reads
 | `screen/*`, `keys` | | the fake e-paper panel and the key matrix model | | |
 | `model/*` | | yes | | |
 
-Nothing here has run on hardware.
+On hardware: only the Feather's `gpio/*` files, as far as the status
+paragraph at the top says.
 
 ## The Feather's pins
 
 On the Feather nRF52840 the files under `/dev/gpio` are the chip's GPIO
 registers (`boards/feather_nrf52840/devices.ad`; in the tests, Renode's
-model of them):
+model of them; the comments below say what each line should do; on the real board
+the blue LED and the button have been confirmed by eye):
 
 ```
 hamsh$ echo 1 > /dev/gpio/blue        # the blue LED on

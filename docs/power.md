@@ -2,10 +2,14 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Hamnix Micro power management
 
-Status: milestone 4. Everything here has run in emulators only. **No current
-has been measured, because there is no hardware.** What is measured is how
-often the processor is woken, which is what an idle system's consumption
-follows; the numbers are at the end.
+Status (version 0.7): emulator-tested. **No current has been measured on
+any board.** What is measured is how often the processor is woken, in
+emulators, which is what an idle system's consumption follows; the
+numbers are at the end. On the real Feather nRF52840 (2026-11-28) the
+image with tickless idle on by default booted, `sleep 2` returned and a
+background `sleep 5` finished; `idlestat` and `suspend` were not run
+there. The scheduler's side of this is in [`handbook.md`](handbook.md),
+sections 6.3 and 13.
 
 ## Three levels
 
@@ -66,7 +70,7 @@ that woke the system is not lost: its interrupt is taken on the way out.
 | Board | Suspend |
 |--|--|
 | QEMU | SysTick is the only timer and has no low-power mode: it runs in the longest stretches it can count, only to keep the time (the processor wakes every 0.67 s) |
-| Feather nRF52840 | console is a wake source: UARTE0 keeps receiving, so the 32 MHz clock stays on. Console is not (`-n`): the receiver is stopped and the crystal released; only LFCLK and RTC1 run, and bytes sent meanwhile are lost. RTC1 wakes the processor every 128 s at most to be read before its 24 bits wrap. UNTESTED ON HARDWARE |
+| Feather nRF52840 | console is a wake source: UARTE0 keeps receiving, so the 32 MHz clock stays on. Console is not (`-n`): the receiver is stopped and the crystal released; only LFCLK and RTC1 run, and bytes sent meanwhile are lost. RTC1 wakes the processor every 128 s at most to be read before its 24 bits wrap. UNTESTED ON HARDWARE (`suspend` has not been run on the board) |
 | Teensy 4.1 | not implemented (`-EINVAL`) |
 
 What suspend does not do yet: switch off anything outside the chip (a

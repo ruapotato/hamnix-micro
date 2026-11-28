@@ -1,0 +1,1350 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 David Hamner -->
+# How Hamnix Micro works
+
+This is the document to read first. It explains the system as a whole, as
+it is at version 0.7: what each part does, how the parts meet, and where in
+the tree to look. The other documents go deeper into one subject each and
+are linked where they apply. For a session to type, see
+[`tour.md`](tour.md).
+
+**The design goal is a very memory-efficient microcontroller operating
+system with as many Unix and Plan 9 features as possible.** Hamnix Micro
+is its own system: a fork of Hamnix, which was the proof of concept on
+x86, sharing its language (Adder).
+
+The reader is assumed to know C-level embedded programming, the Cortex-M
+exception model and Unix. Plan 9 terms are explained when they first
+appear.
+
+Three words are used with a fixed meaning throughout:
+
+| Word | Meaning |
+|--|--|
+| **emulator-tested** | a test suite in this tree exercises it in QEMU or Renode and checks the result |
+| **run on the real Feather** | it was typed and seen on an Adafruit Feather nRF52840 Express; the board page lists exactly what and when ([`boards/feather-nrf52840.md`](boards/feather-nrf52840.md), "What has run on the real board") |
+| **untested** | written, perhaps compiled, never executed in a way that checks it |
+
+Most of the system is emulator-tested only. Section 16 has the table.
+
+Contents: [1 What it is](#1-what-it-is-and-is-not) ·
+[2 Where the code comes from](#2-where-the-code-comes-from) ·
+[3 How an image is built](#3-how-an-image-is-built) ·
+[4 Boot](#4-from-reset-to-the-shell-prompt) ·
+[5 Memory](#5-memory-without-an-mmu) ·
+[6 Threads and processes](#6-threads-processes-and-the-scheduler) ·
+[7 System calls](#7-system-calls) ·
+[8 Files](#8-the-file-layer) ·
+[9 Namespaces](#9-namespaces) ·
+[10 9P](#10-9p) ·
+[11 Notes and services](#11-notes-and-services) ·
+[12 Console](#12-the-console-and-the-serial-path) ·
+[13 Power](#13-power) ·
+[14 Boards](#14-boards-and-chips) ·
+[15 Tests](#15-the-test-suites) ·
+[16 State of things](#16-state-of-things) ·
+[17 Limits](#17-limits-worth-knowing)
+
+## 1. What it is and is not
+
+Hamnix Micro is an operating system for ARM Cortex-M microcontrollers
+(ARMv7-M: Cortex-M7 and Cortex-M4F so far). These processors have a memory
+protection unit (MPU) but no memory management unit: there are no page
+tables, every address is a physical address, and nothing can be mapped,
+copied on write or paged.
+
+It is a fork of [Hamnix](https://github.com/HamnixOS/Hamnix), a Plan
+9-flavoured system for x86 PCs written in the Adder language, which
+served as the proof of concept. Hamnix Micro is an operating system of
+its own that shares that language. It has its own kernel, written for a
+machine without an MMU. Its shell (`hamsh`), RAM file system, FAT code,
+libraries and 26 of its programs began as Hamnix's source. Staying
+identical to Hamnix is not a goal: that code is to be changed wherever
+memory can be saved.
+
+What "Plan 9-flavoured" means here, concretely:
+
+* **Everything a program can reach has a name in a tree**, and each process
+  has its own tree (its *namespace*). `bind` and `mount` rearrange the tree
+  of the process that calls them.
+* **Drivers are files.** A driver puts files under `/dev`; a program, or
+  `echo` and `cat` at the shell, reads and writes them. There is no
+  `ioctl` and no system call per driver.
+* **Kernel state is files too**: `/proc/<pid>/ns`, `/proc/<pid>/note`,
+  `/proc/meminfo`.
+* **9P** is the one protocol for reaching files that somebody else serves:
+  another program on the device, or a PC at the other end of the serial
+  cable.
+* **Notes**, not signals: a short text posted to a process.
+
+What it is:
+
+* a preemptive kernel with threads, processes isolated from the kernel and
+  from each other by the MPU, system calls, pipes, a file layer and
+  per-process namespaces;
+* a shell on a serial console that starts programs from `/bin`;
+* four boards: two QEMU machines, the Teensy 4.1, the Feather nRF52840.
+
+What it is not:
+
+* not a Unix: no `fork` (only a vfork-like `rfork`), no signals, no
+  `mmap` of files, no users or permissions (one user, uid 1), no sockets;
+* not a real-time kernel: all interrupts share one priority and some
+  critical sections are long (section 17);
+* not finished for any real product: no USB, no flash file system, no
+  radio, no driver for a real display or keyboard, no audio
+  ([`audio.md`](audio.md) is a design note only);
+* not proven on hardware beyond what the Feather page lists. The Teensy 4.1
+  port has never been on a Teensy.
+
+The target it was started for is the HackerSlide hack pad (an NXP
+i.MX RT117x, Cortex-M7, 64-128 MB of SDRAM). That board does not exist yet;
+the QEMU Cortex-M7 machine stands in for it.
+
+## 2. Where the code comes from
+
+This section describes the tree **as it is built today**. It still
+treats the files that came from Hamnix as checked copies. **That scheme
+is being retired**: Hamnix Micro is a fork, and the formerly-Hamnix files
+(the shell, tmpfs, FAT, the libraries, the programs) will become
+ordinary source of this repository, edited directly, with their origin
+kept as provenance only. That change to the code and to `make test` has
+not happened yet at this commit.
+
+Three kinds of source today.
+
+**Copied from Hamnix, unchanged.** 35 files: `fs/vfs_mount.ad` (the table
+that routes a name to a file system), `fs/fat.ad`, `lib/p9dir.ad`,
+`lib/9p/9p.ad`, the libraries `lib/p9.ad`, `lib/perror.ad`,
+`lib/regex.ad`, `lib/hamcomplete.ad`, `lib/passwd/passwd.ad`, and every
+program in `user/hamnix/` except the shell. Each copy is the Hamnix file
+with a three-line origin header in front and is otherwise byte-identical.
+
+**Copied from Hamnix, with a recorded patch.** Two files: `fs/tmpfs.ad`
+(the RAM file system) and `user/hamnix/hamsh.ad` (the shell). Next to each
+lies `<file>.patch`, a unified diff with the reason at its top. For tmpfs
+the patch changes size constants only (Hamnix sizes its tables for
+gigabytes). For the shell it shrinks the static arenas and, since version
+0.7, changes one message: "cannot start: NAME" instead of "command not
+found" when a command could not be started for lack of memory.
+
+[`fs/HAMNIX_ORIGIN`](../fs/HAMNIX_ORIGIN) records the Hamnix commit and the
+sha256 of every original. `make test` (part 2 of `tests/run_all.sh`) strips
+the header from each copy, reverse-applies the patch if there is one, and
+requires the hash to match. So today the difference between these files
+and their Hamnix originals is exactly the patch files. When the scheme
+is retired the hash check and the `.patch` files go, and
+`fs/HAMNIX_ORIGIN` remains as a record of where the code came from.
+
+**Per-board size patches** are a second, separate mechanism:
+`boards/<board>/patches/<path>.patch`. They are applied only in that
+board's build tree (section 3), to copied files and to kernel files alike,
+and only change sizes (the Feather has 16 thread slots, 1 KB pipes, a
+3.5 KB kernel stack per process, and so on;
+[`porting.md`](porting.md), "Size knobs", has the table). The committed
+files stay at the QEMU board's sizes.
+
+**Written for Hamnix Micro.** Everything else, and in particular everything
+that in Hamnix depends on page tables or on its task structure:
+
+| Hamnix Micro | Stands where Hamnix has | Why it could not be copied |
+|--|--|--|
+| `kernel/`, `mm/`, `arch/armv7m/` | its x86 kernel | different processor, no MMU |
+| `fs/hvfs.ad` (descriptors, path lookup, device files) | `fs/vfs.ad` and the channel layer | Hamnix's descriptors live in its task structure and every open goes through its Chan layer |
+| `fs/ns.ad` (namespaces) | `sys/src/9/port/chan.ad` | Hamnix's namespace is a fixed 10 KB table copied whole at every `rfork(RFNAMEG)`; the Feather's whole kernel heap is 57 KB |
+| `fs/p9c.ad` (9P client) | `9p_client.ad` | built on Hamnix's pipes, descriptors and a page cache |
+| `kernel/pipe.ad` | `fs/pipe.ad` | 128 KiB ring per pipe, cooperative yield loops |
+| `fs/procfs.ad`, `fs/devtree.ad`, `fs/srv.ad`, `fs/svcfs.ad` | its procfs and `dev*.ad` | different kernel underneath |
+| `mm/slab.ad`, `mm/page_alloc.ad` | the same names | they only supply the allocation names the copied files import |
+| `user/rt/` | `user/runtime.S` | supplies the `sys_*` names Hamnix programs declare, over this kernel's system-call instruction |
+| `lib/hamui.ad`, `lib/hamsdl*.ad` | its GUI libraries | stand-ins: the shell imports them |
+
+The interfaces came from Hamnix wherever the two systems have the same thing:
+system-call numbers, the `rfork` flags, `bind`'s flags and search order,
+the `/fd` names the shell builds pipelines from, 9P stat records, negative
+errno values with a per-thread error string. That is how the shell and
+the programs could be brought over without rewriting them. It is a
+starting point, not a constraint: the differences so far are listed in
+each subject's document under "Differences from Hamnix".
+
+The kernel is Adder. Assembly is five files (`arch/armv7m/startup.S`,
+`switch.S`, `cpu.S`, `aeabi.S`, `user/rt/crt.S`): the reset stub, exception
+entry and exit, special-register access, the EABI helper shims and the
+two-instruction system-call stub. The only C is third-party driver code
+(`third_party/`: Sensirion's SHT4x driver, LLVM's software double
+precision), its small library shim (`lib/cshim/`) and test fixtures.
+
+## 3. How an image is built
+
+One command builds one image for one board: `make BOARD=<name>`
+(`qemu-mps2` by default; `qemu-m4`, `teensy41`, `feather-nrf52840`). The
+[`Makefile`](../Makefile) does this:
+
+1. **The source tree for the board** (`scripts/mkroot.sh`). Adder resolves
+   `from a.b import x` as the file `a/b.ad` relative to the directory the
+   compiler runs in, and has no search path. So the build makes
+   `build/<BOARD>/root/`, a tree of symbolic links to the sources in which
+   `board` is the selected `boards/<dir>`. Kernel code says
+   `from board.board import ...` and gets that board. In the same tree the
+   board's size patches are applied to copies, and a board may swap one
+   file for another (`BOARD_SWAPS`: the Feather picks its UART receive
+   driver that way).
+2. **The programs.** Each program in `user/progs/` (Hamnix Micro's own) and
+   `user/hamnix/` (Hamnix's) is compiled as its own unit and linked with
+   the run-time in `user/rt/` (entry point, system-call wrappers, a heap).
+   The result is an ELF file, stripped.
+3. **The ROM file table** (`scripts/mkromfs.sh`): an assembly file that
+   `.incbin`s every program, each aligned to 8 bytes, behind a table of
+   {name, address, size}. It is linked into the kernel image and appears
+   as `/bin`. The programs are part of the image; nothing is loaded from
+   storage at boot.
+4. **The kernel.** One Adder translation unit: the root file
+   (`init/main.ad` for the system image) plus everything it imports,
+   compiled to LLVM IR by the Adder compiler and to an object by clang.
+   Linked with the assembly files, the ROM table and the board's linker
+   script (`boards/<dir>/link.ld`) by `ld.lld`, with `--gc-sections`.
+5. **The board's file format**: an ELF for QEMU and Renode, Intel HEX for
+   the Teensy loader, UF2 for the Feather's bootloader
+   (`scripts/mkuf2.py`).
+
+Other root files give other images from the same kernel: `tests/ktest_main.ad`
+(the kernel test image), `init/monitor_main.ad` (a kernel with a built-in
+monitor instead of a shell), `demo/main.ad` (a start-up self-test),
+`tests/fault_main.ad` (faults before the scheduler runs).
+
+A program's stack and heap sizes are fixed when it is linked
+(`STACK_<name>`, `HEAP_<name>` in the Makefile; a board may set its own).
+
+## 4. From reset to the shell prompt
+
+The Feather nRF52840 is used as the example; the other boards differ only
+in the board functions. The boot report below is this tree's image in
+Renode (the chip-identity registers read zero there).
+
+```
+Hamnix Micro 0.7 (milestone 7) -- ARM Cortex-M4F, Adafruit Feather nRF52840 Express (Nordic nRF52840)
+chip: part 0x00000000 variant 0x00000000, 0 KB RAM, 0 KB flash, device id 0x00000000 0x00000000
+reset reason 0x00000000, bootloader board id 0x00000000 (unknown: assuming the Express, red LED P1.15)
+clocks: HFCLK from the 32 MHz crystal, LFCLK from the RC oscillator
+/bin in place at 0x00060000..0x000a1990, MPU window 1024 KB
+memory: kernel heap 6416 of 57360 bytes in use at boot; program arena 0x20018000..0x20040000
+hamsh — Hamnix shell. Type 'help'.
+hamsh$
+```
+
+(Hamnix's shell also prints a few `[hamsh:stage-NN]` trace lines while it
+starts; they are left out here.)
+
+Step by step:
+
+1. **The bootloader** (Adafruit's, in flash above 0xF4000) starts the
+   application whose vector table is at 0x26000: stack pointer from
+   word 0, entry point from word 1. The entry point is `Reset_Handler`.
+   (Renode and QEMU skip this step and start the image directly.)
+2. **`Reset_Handler`** (`arch/armv7m/startup.S`): interrupts off; stack
+   pointer set to `__stack_top` again (it does not trust the loader);
+   the boot stack filled with the pattern 0xA5A5A5A5 so that its
+   high-water mark can be read later; the FPU switched on (LLVM may move
+   64-bit values through FPU registers, so this must happen before any
+   compiled code). Then `hmicro_start`.
+3. **`hmicro_start`** (`kernel/start.ad`): copies `.data` from flash to
+   RAM, clears `.bss`, points VTOR at `hmicro_vectors`, enables the
+   MemManage, BusFault and UsageFault exceptions and the divide-by-zero
+   trap. Then the board: `board_init_early` (clear `.xbss`, the tmpfs
+   table; on the Feather: read the reset reason and the bootloader's board
+   id, red LED on) and `board_console_init` (start the clocks, set up
+   UARTE0). Interrupts on. Then `main`.
+4. **`main`** (`init/main.ad`) prints the banner and calls
+   **`kernel_init`** (`kernel/init.ad`), which runs on the boot stack with
+   no scheduler yet:
+   * `mm_init`: the kernel heap, the small shared user arena, the program
+     arena (section 5), and `km_set_reserve`: what file data may not take;
+   * `mpu_init`: the fixed MPU regions, MPU on;
+   * `sched_init`: the thread table, the `idle` and `reaper` threads;
+   * `syscall_init`, `trap_init`, `console_init`;
+   * `vfs_init`: the servers' key spaces, the boot namespace (`/`, `/dev`,
+     `/bin`, `/fd`, `/proc`, `/srv`), `/tmp` and `/etc`;
+   * `vfs_fat_mount`: `/sd`, on a board that has a block device;
+   * `devfiles_init`: the device files every board has.
+5. Back in `main`: `board_late_init` prints the boot report and starts
+   the board's heartbeat thread (`led`); `board_devices_start` registers
+   the board's device files (the Feather's pins); display and keyboard are
+   started where a board has them (the QEMU boards' emulated ones);
+   `console_rx_enable` turns the receive interrupt on.
+6. `main` creates the **`init` thread** (a kernel thread, priority 2) and
+   calls **`sched_start`**: exception priorities are set, the board's tick
+   is started (`board_tick_start(1000)`), and `sched_launch`
+   (`arch/armv7m/switch.S`) enters the first thread. The boot stack
+   becomes the handler stack from here on.
+7. **`init_main`** opens the console as descriptors 0, 1 and 2, writes
+   `/etc/passwd` (one user), makes `/home`, switches the console to raw
+   mode (the shell does its own echo and line editing), and then loops:
+   `proc_spawn("/bin/hamsh")`, wait for it, start another. The shell is an
+   ordinary unprivileged process loaded from `/bin`.
+
+The system stops only when something asks: the `halt` program (system
+call 518) prints `[hmicro] exit status N` and requests a system reset
+(`kernel/exit.ad`). On a board that restarts it; an emulator started with
+`-no-reboot` ends its run there, which is the whole protocol between an
+image and the test harness.
+
+On the Feather the red LED shows three stages without a console: on at
+step 3, blinking at 1 Hz once the scheduler and its tick run, and N short
+flashes repeated after a fatal error with code N.
+
+## 5. Memory without an MMU
+
+### 5.1 The Feather's memory map
+
+Addresses of the image built at this commit
+(`llvm-nm build/feather-nrf52840/hmicro.elf`;
+`boards/feather_nrf52840/link.ld`).
+
+```
+RAM (256 KB)
+0x20040000 +--------------------------------+ end of RAM
+           | program arena        160 KB    | one block per process:
+           |   0x2003C000..: 16 KB free     |   stack | argv | data, bss, heap
+           |   0x20020000..: hamsh, 112 KB  |   (code stays in flash)
+           |   0x20018000..: 32 KB free     |
+0x20018000 +--------------------------------+ __prog_start
+           | shared user arena    256 bytes | unused in the system image
+0x20017F00 +--------------------------------+ __heap_end
+           | kernel heap          57 KB     | kernel stacks, pipes, file data of /,
+           |                                | 9P message buffers, namespace tables
+0x20009EE0 +--------------------------------+ __heap_start
+           | fault stack          2 KB      | only for the fatal report
+0x200096E0 +--------------------------------+ __stack_top
+           | handler stack (MSP)  2 KB      | every exception handler; the boot code before
+0x20008EE0 +--------------------------------+
+           | .bss                 29 KB     | thread table, open files, console ring, UART buffers
+0x20001CC8 +--------------------------------+
+           | .xbss                4.9 KB    | the tmpfs table (32 entries)
+0x200009C8 +--------------------------------+
+           | .data                2.5 KB    |
+0x20000000 +--------------------------------+
+
+Flash (1 MB)
+0x000F4000  Adafruit's bootloader                         never written
+0x000EA000  the bootloader layout's application-data area never written
+0x000AD000  __uf2_limit: bootloader 0.2.6 writes nothing at or above this
+0x000A2358  end of the image (44,200 bytes below the limit)
+0x000A1990  initial values of .data                2,504 bytes
+0x00060000  /bin: 38 programs, run in place      268,688 bytes
+0x00049248  end of kernel code and constants; unused up to 0x60000
+0x00026000  vector table, kernel                 143,944 bytes
+0x00001000  SoftDevice S140 (not used; left as it is)
+0x00000000  MBR
+```
+
+The shell's block must start on a 128 KB boundary (below), and
+`__prog_start` is placed so that it does, with one 32 KB and one 16 KB gap
+left for the programs it runs. The QEMU boards have the same roles at
+other addresses and sizes (code at 0, kernel data at 0x20000000, a 4 MB
+kernel heap and an 11 MB program arena at 0x60000000;
+`boards/mps2_an500/link.ld`).
+
+### 5.2 The MPU plan
+
+ARMv7-M's MPU (PMSAv7) has 8 regions on the Cortex-M4 and 16 on the M7.
+A region is a power-of-two block aligned to its own size, divided into
+eight sub-regions that can be switched off one by one; a higher-numbered
+region overrides a lower one. Privileged code also gets the default memory
+map wherever no region matches, which is how the kernel reaches
+peripherals. Unprivileged code can touch only what a region grants.
+
+`kernel/mpu.ad` uses eight regions:
+
+| # | Covers | Privileged | Unprivileged | Purpose |
+|--|--|--|--|--|
+| 0 | all code (flash) | read, execute | nothing, while a process runs | kernel text and constants |
+| 1 | the first 4 KB | none | none | a null pointer faults, for the kernel too |
+| 2, 3 | kernel RAM | read/write | none | kernel data, heap, the arena as the kernel sees it |
+| 4 | while a process runs, on a board that runs programs from flash: the `/bin` window (off on the other boards) | read, execute | read, execute | the code of every program in the ROM table |
+| 4 | while an in-image user thread runs: the shared user arena | read/write | read/write | test image only |
+| 5 | the current process's block | read/write/execute | read/write/execute | the one thing a process can write |
+| 6 | 1 KB at the bottom of an in-image user thread's stack | none | none | stack guard (test image only) |
+| 7 | 1 KB at the bottom of the current thread's kernel stack | none | none | stack guard |
+| 8+ | whatever a 16-region board adds (`board_mpu_extra`) | | | the Teensy covers unanswered address ranges |
+
+Regions 1 to 3 are set once (`mpu_init`). The rest depend on the thread:
+`mpu_switch` writes regions 5 to 7 at every context switch from values
+precomputed when the thread was made (`MpuCtx` in the thread structure),
+and changes regions 0 and 4 only when the *kind* of thread changes, so a
+switch costs a few register writes.
+
+Consequences:
+
+* A process can read and write **its own block and nothing else**: not
+  the kernel's data, not another process, not even the kernel's code. On
+  the Feather it can also read and execute the `/bin` window, which holds
+  every program's code and constants (all processes see all of `/bin`'s
+  bytes; that is public data).
+* The kernel cannot write its own code or constants, and a kernel stack
+  that overflows hits its guard instead of the heap block below.
+* Inside its block a process may do anything, including overwriting its
+  own code where that code was copied into RAM.
+
+On the Feather the `/bin` window is a 1 MB region at 0 with only
+sub-regions 3 to 5 enabled, so processes see 0x60000-0xBFFFF: the ROM
+table, and behind it `.data`'s initial values and erased flash. The
+kernel's code below 0x60000 stays closed (`board_mpu_xip_rasr` in
+`boards/feather_nrf52840/board.ad` computes this from where the table
+lies).
+
+### 5.3 Two allocators: the kernel heap and the program arena
+
+**The kernel heap** (`mm/heap.ad`, under Hamnix's names `kmalloc` /
+`kfree` in `mm/slab.ad`): first fit over an address-ordered free list,
+immediate coalescing, a 16-byte header per block. Everything the kernel
+allocates at run time comes from it: a kernel stack per thread, pipe
+buffers, the data of files in `/`, a 9P message buffer per mounted server,
+namespace tables, `exec`'s argument buffer, `rfork`'s copy of the caller's
+stack.
+
+**The program arena** (`mm/parena.ad`): one block per process, first fit
+by address over *aligned* candidates. Its bookkeeping is a table in kernel
+memory, not headers inside the arena, so a block can start exactly at the
+arena's start and nothing of the allocator is inside memory a process can
+write.
+
+They are separate because their constraints differ. A process block must
+be coverable by one MPU region: `_region_for` in `kernel/proc.ad` takes
+the smallest power-of-two region that holds the program, and uses the
+sub-region bits so that the block is k/8 of that region (k = 5..8 for all
+but the smallest programs). The block is aligned to the *region's* size.
+The shell on the Feather needs about 104 KB of data and an 8 KB stack: a
+112 KB block, 7/8 of a 128 KB region, at a multiple of 128 KB. With general heap
+allocations scattered through the same memory there would soon be no such
+slot.
+
+### 5.4 Loading a program
+
+There are two program formats, chosen per board (`PROG_ABI` in
+`board.mk`). Both are handled by `proc_load` in `kernel/proc.ad`.
+
+**PIE** (QEMU boards, Teensy): a position-independent ELF executable
+(`ET_DYN`, `clang -fPIE`, `ld.lld -pie`, `user/rt/prog.ld`). The loader
+allocates a block, copies the load segments into it, and applies the
+relocations, which are all of one kind (`R_ARM_RELATIVE`: add the load
+address to a word). Code and data move together and reach each other
+PC-relative. Every program's code is in RAM.
+
+**RWPI** (Feather): compiled `-fropi -frwpi` and linked as an `ET_EXEC`
+with two segments (`user/rt/prog_rwpi.ld`). Code and constants reach each
+other PC-relative; writable data is reached relative to register **r9**,
+the static base. So the two halves need not be together. The loader
+(`_load_rwpi`):
+
+* asks the file layer whether the file is in the ROM table and where
+  (`vfs_rom_addr`). If its code lies inside the board's flash window
+  (`board_xip_lo/hi`) and is 8-byte aligned, the code is **run in place**
+  and takes no RAM. Otherwise (a program copied to `/tmp`, or read from a
+  9P mount) the code is copied into the block behind the data;
+* copies the data segment's initial values into the block and leaves the
+  rest zero (bss, heap);
+* starts the program with r9 = the address the data went to.
+
+No relocation is applied at load time. A program whose initialised data
+contains an absolute pointer would need one, so the build refuses such a
+program (`tests/nrf52/run_all.sh`, step `code`). The kernel itself is not
+RWPI; it treats r9 as an ordinary callee-saved register and therefore
+preserves a program's r9 across every system call and interrupt.
+
+In both formats the block is laid out the same way:
+
+```
+base                        load                              end
+| stack (grows down)  | argv | [code,] data, bss, heap          |
+```
+
+**The stack is at the bottom of the block.** Running off it leaves the
+block, which is an MPU fault whatever the size of the frame, so a
+process's own stack needs no guard region. The stack size comes from the
+program's `PT_GNU_STACK` header. The block is zeroed before the program is
+loaded, so a new program never sees what the memory held before.
+
+`argv` and `envp` pass through a kernel buffer (4 KB; 1 KB on the Feather),
+because the caller's memory is not the new program's; `_proc_stack` copies
+them to the top of the new stack and builds the first exception frame
+below them, so the first "return" into the process enters
+`hmicro_crt_start(argc, argv, envp)` in `user/rt/rt.ad`.
+
+A program's memory is fixed at start. There is no `brk`; `sys_mmap` inside
+a process is not a system call but the run-time handing out the heap that
+was linked into the program's bss.
+
+### 5.5 Stacks
+
+| Stack | Where | Size (QEMU / Feather) | Guard |
+|--|--|--|--|
+| handler stack (MSP): all exception handlers | static, `link.ld` | 16 KB / 2 KB | none |
+| fault stack: the fatal report only | static | 2 KB / 2 KB | none |
+| kernel stack of a process: its system calls run on it | kernel heap | 16 KB / 3.5 KB | lowest 1 KB, MPU region 7 |
+| stack of a kernel thread (`idle`, `reaper`, `init`, a board's) | kernel heap | per thread, at least 2 KB | lowest 1 KB, region 7 |
+| a process's own stack | bottom of its block | link-time; 8 KB default, 4 KB default on the Feather | the block's lower edge |
+
+Every stack is filled with a pattern when it is made, and
+`cat /proc/stacks` shows the high-water mark of each. The Feather's sizes
+were chosen from those numbers as measured in Renode, with the margins
+written down in its page.
+
+The context switch saves a thread's registers below its stack pointer,
+with the handler's privilege. Before it does, `pendsv_handler` checks that
+the save fits where that thread's stack may be; a thread without the room
+is ended as a stack overflow (`sched_bad_stack`) instead of the kernel
+writing into a guard or outside a process's block.
+
+### 5.6 What happens on a fault
+
+Every fault exception enters `hmicro_fault_entry`
+(`arch/armv7m/startup.S`).
+
+* **Taken from thread mode on the process stack** (a thread or process
+  did something wrong, in its own code or in a system call): offered to
+  `hmicro_thread_fault` (`kernel/trap.ad`). It works out what happened
+  (access violation, stack overflow, bus fault, usage fault, a bad `svc`),
+  records it in the thread's table entry, marks the thread dead and asks
+  for a context switch. The rest of the system runs on. The exit code is
+  139 for a memory access or stack overflow, 135 for a bus fault, 132 for
+  an undefined instruction or other usage fault.
+* **Anything else** (a fault in a handler, inside a kernel critical
+  section, before the scheduler runs): fatal. `hmicro_fault`
+  (`kernel/fault.ad`) prints the exception, the fault status registers and
+  the stacked frame on its own stack, and the run ends with status 3 (an
+  emulator run ends; the Feather then repeats three flashes of its red
+  LED instead of resetting).
+
+The handler does not print the report of a dead thread: at 115200 baud a
+hundred characters take 9 ms during which no interrupt of the kernel's
+priority would be served. The report is printed in thread context by
+whoever collects the dead thread, its parent in `waitpid` or the reaper
+thread (`thread_cleanup_dead`), and only then are the dead thread's files,
+pipe ends and memory released. A kernel mutex it held is taken back first
+(what the mutex protected may be half-updated; that is a known limit).
+
+```
+hamsh$ ptest peek 20000000
+
+*** Hamnix Micro: process 49 'ptest' ended: unprivileged access violation at 0x20000000, pc 0x000635fa, CFSR 0x00000082 ***
+hamsh$ echo $status
+139
+```
+
+(The Feather image in Renode. The program read address 0x20000000, kernel
+memory. The same command ended with status 139 on the real Feather with
+the milestone-3 image.)
+
+### 5.7 Running out of memory
+
+Files in `/` and process starts take from the same kernel heap. Without a
+limit a large file takes the last of it, and then nothing can be started,
+not even the `rm` that would give the memory back.
+
+So the heap has a **reserve** (`mm/slab.ad`). An allocation for *file
+data* (tmpfs chunks through `mm/page_alloc.ad`, and tmpfs's chunk tables)
+is refused when it would leave less than `km_reserve` bytes free **in one
+piece**. `kernel_init` sets `km_reserve` to what starting one process
+takes: one kernel stack, one argument buffer and 4 KB (8,704 bytes on the
+Feather). The kernel's own allocations are not limited; they are what the
+reserve is for.
+
+What a user sees: the writer gets `-ENOSPC`, and because most programs do
+not look at what `write` returns, the kernel itself writes one line to the
+writer's descriptor 2 (`kernel/syscall.ad`, `_tell`):
+
+```
+cp: write: no space left (files in / share the kernel's memory: rm something; cat /proc/meminfo)
+```
+
+A command that cannot be started for lack of memory or of a process slot
+is reported as "cannot start: NAME" with the kernel's reason. The reserve
+keeps back one process's worth: with `/` full, `rm` starts; a pipeline may
+not. `cat /proc/meminfo` shows the heap, its largest free block, the file
+data, the reserve and the counts of refused allocations.
+
+Emulator-tested on all three emulated boards (fill `/` until refusal, a
+program still starts, `rm`, a burst of background jobs), and in the kernel
+tests by making every kernel allocation fail in turn under a set of
+operations. On the real Feather the refusal, the recovery with `rm` and
+14 background jobs refused cleanly have been seen.
+
+## 6. Threads, processes and the scheduler
+
+All of this is `kernel/sched/core.ad` (threads, scheduler, wait queues,
+timers, notes, the reaper), `kernel/proc.ad` (processes) and
+`arch/armv7m/switch.S` (the switch itself).
+
+### 6.1 Threads
+
+The schedulable unit is a thread: an entry in a fixed table (32; 16 on the
+Feather). There are three kinds:
+
+* **kernel threads**: privileged, one stack. `idle`, `reaper`, `init`, and
+  what a board adds (the Feather's `led`, the QEMU boards' `display` and
+  `keyboard`);
+* **processes**: a thread with `TF_PROC` that runs a loaded program
+  unprivileged in its own block and has a kernel stack for its system
+  calls. **A process is exactly one thread**; process ids are thread ids;
+* **in-image unprivileged threads**: unprivileged code compiled into the
+  kernel image, sharing one small arena. Only the kernel test image has
+  them.
+
+Scheduling is preemptive with fixed priorities 0 (highest) to 7 (the idle
+thread), round robin within a priority with a time slice of 10 ticks
+(10 ms). Processes run at priority 4 unless started otherwise, `init` at
+2, the reaper at 6.
+
+```
+hamsh$ ps
+  PID  PPID STATE PRI KIND  MEM-KB  KSTK  USTK  TIME-MS NAME
+    1     0 ready   7 kern       0   132     0    17409 idle
+    2     0 wait    6 kern       0    80     0        0 reaper
+    3     0 wait    6 kern       0   120     0        0 led
+    4     0 wait    2 kern       0  1120     0        2 init
+    5     4 ready   4 proc     112  1232   832       46 hamsh
+   22     5 run     4 proc       5  1288   384        2 ps
+```
+
+(The Feather image in Renode; `ps` is Hamnix's and prints `/proc/tasks`.
+KSTK and USTK are bytes of kernel and user stack used so far.)
+
+### 6.2 The context switch
+
+Threads run in thread mode on the process stack pointer (PSP); every
+exception handler runs on the main stack (MSP). The switch is the PendSV
+exception, which has the lowest priority and so runs when every other
+handler has returned. `pendsv_handler` saves r4-r11 (and d8-d15 if the
+thread has used the FPU; the processor has already pushed the rest) below
+the thread's stack pointer, calls `sched_pick` (Adder) to choose the next
+thread, programs the MPU for it, restores its registers and returns into
+it with its privilege level.
+
+The tick, the UART interrupt and SVCall all have exception priority 0x80
+and never preempt one another. A kernel critical section is
+`irq = cpu_irq_save() ... cpu_irq_restore(irq)`, which raises BASEPRI to
+0x40: it holds off all of those and the context switch. All scheduler
+state is only touched inside one. Threads block on **wait queues**
+(`wq_wait`, `wq_wake_one`, `wq_wake_all`), with an optional timeout kept
+in one sorted timer queue. `kernel/sync.ad` builds a mutex (with simple
+priority inheritance), a semaphore, a condition variable and a message
+queue from them.
+
+Floating-point registers never carry values from one thread to another: a
+thread with FPU state has it saved and restored, and a thread without has
+the registers zeroed when it is switched in after someone who used them.
+
+### 6.3 The tick, and no tick
+
+The scheduler's clock is 1000 Hz. The board provides it
+(`board_tick_start`): SysTick on the QEMU boards and the Teensy, RTC1 on
+the nRF52 because SysTick stops there while the processor sleeps. Each
+tick moves `sched_ticks`, wakes the timers that are due and ends a time
+slice (`sched_tick_n`; a tick source that can be late reports how many
+periods have passed and they are handled in one pass).
+
+When no thread is ready, the idle thread (`_idle_main`) does not let the
+tick wake the processor a thousand times a second for nothing. It asks
+the board to stop the tick until the next timer is due
+(`board_tick_stop_for`), sleeps in `wfi`, and afterwards asks how many
+tick periods went by (`board_tick_resume`) and moves the clock by that.
+Any interrupt ends the sleep early and the clock is right either way.
+This is **tickless idle**; section 13 and [`power.md`](power.md) have the
+rest.
+
+### 6.4 Starting a program: spawn, rfork, exec
+
+**`spawn(path, argv)`** (system call 517) is the native way: load the
+program into a new block, give a new thread a kernel stack and the
+caller's descriptors, `/fd` names, directory and namespace, and make it
+ready. `init` starts the shell this way.
+
+**`rfork(flags)`** (256) exists because Hamnix's shell starts every
+command with `rfork` + `exec`. A real fork needs a copy of the caller's
+memory at the same addresses, which cannot be had without an MMU. So
+`rfork(RFPROC)` is **vfork**:
+
+* the child is a new thread with its own descriptors and `/fd` names that
+  runs **in the parent's block, on the parent's stack**;
+* the parent is suspended until the child calls `exec` or `exit`;
+* the kernel copies the parent's stack (from the system-call frame up)
+  into the kernel heap before the child runs and puts it back when the
+  parent resumes, so whatever the child did to the stack is undone. What
+  it wrote to globals stays.
+
+A child that keeps running shell code instead of calling `exec` (a
+built-in inside a pipeline, an `ns { }` block) therefore runs as part of
+the shell's memory while the shell waits.
+
+`rfork` also carries the namespace flags: `RFNAMEG` gives the child a copy
+of the namespace, `RFCNAMEG` an empty one; without `RFPROC` they change
+the caller's own (section 9).
+
+**`exec(path, argv, envp)`** (10) loads the new program into a *new*
+block first, and only when that has succeeded switches the calling thread
+over to it and frees the old block (a vfork child has none of its own to
+free). On failure nothing has changed. The new program starts with every
+register zero that is not used to pass something in, floating-point
+registers included.
+
+One rule exists only because of the combination of vfork and preemption.
+Hamnix's shell binds a child's standard streams *after* `rfork` + `exec`,
+relying on Hamnix's cooperative scheduler not to run the child first.
+Here a child that came from `rfork` is **held after `exec`** until its
+parent next yields, waits, sleeps, reads, forks again or writes to a pipe
+(`proc_release_held`).
+
+### 6.5 Ending and waiting
+
+A thread that ends (`thread_exit`) releases its files, `/fd` names and
+process block at once and becomes a zombie that keeps only its table slot
+and exit code. `waitpid` (12) returns the code and frees the slot;
+`waitpid_jc` (299) is the shell's non-blocking form. A child whose parent
+has ended is detached and collected by the **reaper thread**, which also
+releases what a thread killed by a fault held (it could not do that
+itself), and frees a zombie's kernel stack as soon as the thread is off
+the processor, not when its parent gets round to collecting it: on the
+Feather that stack is 3.5 KB of a 57 KB heap.
+
+### 6.6 Polling programs
+
+Hamnix's shell and editor wait for a key by calling a non-blocking read
+and `yield` in a loop, and the shell waits for its foreground job the
+same way. Under a preemptive scheduler that would keep the processor busy
+for ever. The kernel turns the `yield` that follows 16 empty polls in a
+row into a wait: until console input arrives, a pipe is written, a
+process ends, or 250 ms pass (`thread_poll_wait`; `kernel/syscall.ad`,
+`SYS_YIELD`). The sources are unchanged. An idle shell therefore wakes the
+processor four times a second.
+
+## 7. System calls
+
+A program calls `hmicro_syscall(nr, a0, ..., a5)` through a wrapper in
+`user/rt/rt.ad`. The stub is two instructions, `svc #0` and a return
+(`user/rt/crt.S`). With Adder's calling convention every argument is 64
+bits wide: the number is in r0:r1 and `a0` in r2:r3, which the processor
+pushes onto the caller's stack as part of the exception frame; `a1`...
+are already on that stack just above it.
+
+The call does **not** run inside the exception handler. `svc_handler`
+(`arch/armv7m/switch.S`) records the caller's frame, moves the thread to
+its kernel stack, makes it privileged and returns to thread mode in
+`syscall_trampoline`, which calls `syscall_dispatch`
+(`kernel/syscall.ad`). So a system call is ordinary preemptible kernel
+code on its own stack and may block. When it is done the trampoline
+executes `svc #1`, which only the kernel may do, and the handler returns
+through the caller's original frame with the result written into its
+r0:r1 slots.
+
+`syscall_dispatch` reads only as many stack arguments as the call takes,
+and every pointer from an unprivileged caller is checked against what the
+MPU lets that caller touch before the kernel uses it
+(`kernel/uaccess.ad`: `uok`, `ustr`): its own block, plus the flash
+window for reading. Anything else is `-EFAULT`.
+
+**Numbering.** Calls that Hamnix also has carry Hamnix's native numbers
+(below 256 its classic calls, from 256 its Plan 9-style ones); Hamnix
+Micro's own start at 512. A number the kernel does not know returns
+`-ENOSYS`. Results are zero or positive on success and a negative Linux
+errno on failure, with an error string per thread (`errstr`, 265).
+
+[`syscalls.md`](syscalls.md) has the table, the calling convention in
+detail and the differences from Hamnix.
+
+## 8. The file layer
+
+`fs/hvfs.ad` is the file layer: descriptors, path lookup, and the glue to
+each kind of file. It is new code; underneath it Hamnix's `tmpfs.ad`,
+`fat.ad` and `vfs_mount.ad` run unmodified.
+
+### 8.1 Servers
+
+In Plan 9 terms a *server* is anything that provides a tree of files. The
+kernel has these built in, each named with `#` and a letter:
+
+| Name | Serves | Bound at | Code |
+|--|--|--|--|
+| `#t` | the RAM file system | `/` | `fs/tmpfs.ad` (Hamnix's) |
+| `#c` | device files | `/dev` | `fs/devtree.ad`, `drivers/` |
+| `#r` | the programs in the kernel image | `/bin` | the ROM table, read in place |
+| `#p` | kernel state | `/proc` | `fs/procfs.ad` |
+| `#d` | the caller's `/fd` names | `/fd` | `fs/hvfs.ad` |
+| `#s` | posted 9P connections | `/srv` | `fs/srv.ad` |
+| `#f` | a FAT32 volume | `/sd`, where a board has one | `fs/fat.ad` (Hamnix's) |
+| `#M<n>` | the 9P server on connection n | wherever it was mounted | `fs/p9c.ad` |
+
+"Bound at" is the boot namespace that `vfs_init` plants. A server can
+also be named directly without any binding: `ls '#c'`.
+
+### 8.2 From a path to a file
+
+`vfs_open(path, mode)`:
+
+1. makes the path absolute and canonical (`vfs_canon`);
+2. looks it up in the **caller's namespace** (`_resolve`, section 9),
+   which turns it into a server name such as `#t/tmp/note` or
+   `#c/gpio/blue`. A path that no binding covers does not exist: there is
+   no global root behind the namespace;
+3. turns the server name into a key in Hamnix's backend table
+   (`fs/vfs_mount.ad`), which says which server's code handles it;
+4. calls that server's open and installs an entry in the system-wide
+   open-file table (64 entries; 32 on the Feather), referenced from the
+   process's descriptor table (16 descriptors per process).
+
+One mutex (`fs_lock`) serialises everything that touches tmpfs or the
+tables; device reads and writes and 9P requests run outside it because
+they may block.
+
+Programs see Hamnix's native interface: `open(path)` is read-only,
+`open_write(path)` creates or truncates, a directory opened for reading
+yields `NAME\n` lines, `stat` returns a 9P stat record.
+
+### 8.3 The file systems
+
+**tmpfs at `/`.** A fixed table of entries (1024; 32 on the Feather)
+whose data lives in chunks from the kernel heap (4 KiB; 1 KiB on the
+Feather), allocated as a file grows. This is the only writable file
+system on a board without a card, and it is RAM: everything in `/tmp`,
+`/etc` and `/home` is gone at reset, and competes with process starts for
+the kernel heap (section 5.7).
+
+**`/bin`.** Read-only, no RAM: a read copies from the ROM table in the
+image. On the Feather a program started from `/bin` executes straight
+from there.
+
+**`/proc`.** Text files rendered by the kernel into a buffer when they
+are opened, so a read is a snapshot: `version`, `uptime`, `tasks`,
+`meminfo`, `stacks`, `mounts`, `realtime`, `power`, `console`, `svc/`.
+Per process: `/proc/<pid>/ns` (its namespace), and the write-only
+`note` and `ctl`. `self` stands for the reader.
+
+**`/dev`.** `console`, `null`, `zero`, plus the driver tree. A driver
+registers a path and up to two functions with `devtree_add`
+(`fs/devtree.ad`): `rd(arg, buf, n, pos)` and `wr(arg, buf, n, pos)`.
+They run in the context of the process that reads or writes, outside the
+file-system lock, and may sleep. Directories exist because a file lies
+below them. [`devices.md`](devices.md) lists the files and which board
+has which. On the Feather `/dev/gpio/red`, `blue`, `button` and 21 header
+pins are the chip's GPIO registers:
+
+```
+hamsh$ echo 1 > /dev/gpio/blue
+hamsh$ cat /dev/gpio/blue
+1
+hamsh$ cat /dev/gpio/button
+1
+```
+
+**`/sd`.** Hamnix's FAT32 code over a block device
+(`kernel/block/blk.ad`). On the QEMU boards the device is a RAM disk the
+emulator preloads; on the Teensy it is the SD card driver (untested on a
+card); the Feather has none.
+
+### 8.4 Pipes and `/fd` names
+
+A pipe (`kernel/pipe.ad`) is a ring in the kernel heap (4 KiB; 1 KiB on
+the Feather; 16 pipes) with reader and writer counts. A reader sees end
+of file when no writer is left and the ring is empty; a writer gets
+`-EPIPE` when no reader is left.
+
+Hamnix's shell does not build pipelines from `pipe` and `dup`. Each
+process has sixteen **names** `/fd/0` to `/fd/15`, and each name is bound
+to the console, one end of a pipe, a file, or nothing (`fdbind`, 278). A
+descriptor opened on `/fd/N` does not point at a file: every read and
+write looks up what N is bound to *in the calling process at that
+moment*. So a parent can redirect a child's standard streams after the
+child exists, which is what the shell does. The bindings are copied to a
+child with the pipe ends counted and dropped when a process ends; that is
+what delivers end of file and `-EPIPE`. A process can bind only pipes and
+files it holds itself. [`syscalls.md`](syscalls.md), "`/fd` names", has
+the calls.
+
+## 9. Namespaces
+
+A namespace is the table that says which server stands behind which
+name. `fs/ns.ad` holds the tables; `fs/hvfs.ad` consults them for every
+path.
+
+```
+hamsh$ cat /proc/self/ns
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#d' /fd
+```
+
+* **An entry** maps a name in the namespace (the mount point) to a
+  server-anchored name: `/dev` → `#c`. The source of a `bind` is resolved
+  when the bind is made and stored in that form, so later changes of the
+  namespace do not redirect an existing binding. A 9P mount is an entry
+  whose target is `#M<connection>`.
+* **`bind SOURCE NAME`** makes `NAME` lead to what `SOURCE` names now.
+  The mount point need not exist as a directory anywhere.
+* **A union** is several entries at one name. `bind -b` puts the new
+  member before what is there, `-a` after, plain `bind` replaces. A
+  lookup asks the members in order and the first that has the name wins;
+  a listing is every member's names, each once; a create goes to the
+  first member, or to the member bound with `-c` if there is one.
+* **Lookup** (`ns_walk`): find the deepest bound name that covers the
+  path, and for the n-th member at that name rewrite the path by
+  replacing the covered part. `fs/hvfs.ad` asks for members in turn and
+  probes whether each has the file.
+
+**Who shares what.** Every thread holds a *group* number. `spawn` and
+plain `rfork(RFPROC)` put the child in the parent's group: a bind by
+either is seen by both. `rfork(RFNAMEG)` gives the child a group of its
+own with a copy of the table; `RFCNAMEG` an empty one.
+
+**Copy on write.** Hamnix's shell passes `RFNAMEG` for every command it
+starts, so every command would carry a copy. Here a "copy" is a new
+8-byte group entry that points at the *same* table with its reference
+count raised; the table (one heap block of packed entries, under 200
+bytes for the boot namespace) is duplicated only when one of its users
+binds or unmounts. A command that only inherits its namespace costs no
+heap.
+
+`/proc/<pid>/ns` renders a namespace as the commands that rebuild it.
+The shell's `ns { ... }` runs a block in a copy of the namespace, `ns
+clean { ... }` in an empty one:
+
+```
+hamsh$ ns { bind -b /tmp/mybin /bin ; seq 3 }
+hello from a loaded program
+  arg: 3
+hamsh$ seq 3
+1
+2
+3
+```
+
+(`/tmp/mybin/seq` was a copy of `/bin/hello`; inside the block it
+shadowed the real `seq`.)
+
+[`namespaces.md`](namespaces.md) has more examples, the system calls, the
+measured cost and the differences from Hamnix and Plan 9. One difference
+matters in daily use: a union is made only of what was *bound* at a name,
+so `bind -a` onto a directory nothing was bound at hides the directory's
+own files.
+
+## 10. 9P
+
+9P2000 is a small request/reply protocol for file trees: attach, walk,
+open, read, write, create, remove, stat, clunk. Hamnix Micro uses it in
+three ways; [`9p.md`](9p.md) has the details of each.
+
+**The kernel is a 9P client** (`fs/p9c.ad`). `mount(srvfd, ..., "/n/x")`
+(system call 258) takes any descriptor that carries bytes both ways,
+exchanges `Tversion` and `Tattach` on it, and adds the namespace entry
+`/n/x` → `#M<n>`. From then on the file layer turns operations below
+`/n/x` into 9P requests on that connection. One request at a time per
+connection, guarded by a lock, so processes sharing a mount take turns;
+four connections; no authentication.
+
+**`/srv`** (`fs/srv.ad`) is where a server leaves one end of a connection
+under a name, so that others can open and mount it: `srv_post` (275),
+`srv_open` (276). The shell's `mount /srv/NAME PATH` is those two calls.
+
+**`exportfs`** (`user/progs/exportfs.ad`) is a 9P *server* as an ordinary
+program. It serves a directory of its own namespace by translating each
+request into ordinary system calls. `exportfs -s NAME DIR` makes a pair
+of connected descriptors (`socketpair`, two kernel pipes), posts one end
+in `/srv` and serves on the other.
+
+### The console line as a 9P connection
+
+`exportfs /dev/console` serves over the console's own serial line, so a
+PC can reach the device's files with no second UART. It writes `wireon`
+to `/dev/consctl`, which puts the console into *wire mode*: a plain byte
+channel, no Ctrl-C, no CR before LF, kernel messages and other
+processes' output held back in a buffer. It speaks 9P until four zero
+bytes arrive (a message size no 9P message has), and then the shell has
+its console back. Wire mode also ends by itself when the PC has been
+silent for 30 seconds or when `exportfs` ends in any way, so a pulled
+cable costs a wait, not a reset.
+
+On the PC, [`tools/hm9p.py`](../tools/hm9p.py) (Python standard library
+only) types the `exportfs` command at the prompt, acts as the 9P client,
+and sends the four zero bytes on its way out:
+
+```
+$ tools/hm9p.py --tty /dev/ttyUSB0 ls /dev -- write /dev/gpio/blue 1 -- get /tmp/note note.txt
+```
+
+```
+ PC                                   Feather
+ hm9p.py  --Twalk/Topen/Tread-->  UARTE0 --> receive interrupt --> console ring (wire mode)
+                                                                         |
+                                                    read("/dev/console") v
+                                              exportfs (a process): turns each request into
+                                              open / read / write / stat in its own namespace
+                                                                         |
+          <--Rwalk/Ropen/Rread--  UARTE0 <-- console_write <-- write("/dev/console")
+```
+
+This path has **run on the real Feather** (2026-11-28, with both UART
+receive drivers): `ls`, `cat`, `write` to a GPIO file, `put` and `get` of
+files up to 9,000 bytes, all byte-identical.
+
+### A PC's directory mounted on the device
+
+The other direction: [`tools/hm9pd.py`](../tools/hm9pd.py) serves a
+directory of the PC, and the device mounts it. This needs a second serial
+port that is a device file. Only the QEMU boards have one (`/dev/eia1`),
+so this is emulator-tested there and does not exist on the Feather or the
+Teensy yet.
+
+```
+hamsh$ srv /dev/eia1 pc          # post the serial device in /srv
+hamsh$ mount /srv/pc /n/pc
+hamsh$ cat /n/pc/readme
+```
+
+What `cat /n/pc/readme` goes through:
+
+```
+cat (a process)            kernel                                          PC
+  open("/n/pc/readme")
+     svc --> vfs_open                                   fs/hvfs.ad
+               _resolve --> ns_walk(group, "/n/pc/readme")   fs/ns.ad
+                              entry "/n/pc" -> "#M0"  gives  "#M0/readme"
+               kind 9P --> _p9_open
+                              p9c_walk, p9c_open              fs/p9c.ad
+                                 _rpc: Twalk --> _tx --> devtree_write --> /dev/eia1 --> UART --> hm9pd.py
+                                       Rwalk <-- _rx <-- devtree_read  <-- /dev/eia1 <-- UART <--
+                                       Topen / Ropen the same way
+  read(fd, ...)
+     svc --> vfs_read: an OF_9P file --> p9c_read: Tread / Rread
+  close(fd)
+     svc --> vfs_close --> p9c_clunk: Tclunk / Rclunk
+```
+
+(The lookup also probes whether the name exists before the open, with a
+`Twalk` and `Tclunk` of its own.) With a server posted by `exportfs -s`
+the route is the same except that `_tx` and `_rx` use a pair of kernel
+pipes instead of a device.
+
+A request whose caller is interrupted leaves its reply on the wire; the
+next request on that connection reads it away first. There is no
+`Tflush`. A server that never answers holds up every user of its mount;
+each of them can be interrupted. [`9p.md`](9p.md) explains why.
+
+## 11. Notes and services
+
+**Notes** are Plan 9's counterpart of signals: a short text posted to a
+process. Any text written to `/proc/<pid>/note` is a note. A process
+that has registered a handler with `notify` (270) gets `handler(ureg,
+msg)` called in user mode on its own stack and ends it with `noted`
+(271); a process without a handler is ended (exit code 130 for
+`interrupt`, 129 `hangup`, 143 `term`, 128 otherwise; `kill` ends it
+whatever it asked for, 137). **Ctrl-C** at the console is the note
+`interrupt` to the foreground group. A system call that was waiting when
+a note arrived returns `-EINTR`. `/proc/<pid>/ctl` takes `kill`, `stop`
+and `start`.
+
+The mechanism reuses the context switch: a preempted thread's registers
+are already saved on its stack in a fixed layout, so for a process in its
+own code that saved context *is* the `ureg`; the kernel writes the text
+and a new exception frame below it and lets the switch resume in the
+handler. [`notes.md`](notes.md).
+
+**Services.** Hamnix's shell has a service supervisor built in
+(`svc start NAME`, definitions in `/etc/services.d/NAME.svc`), and it
+works here because the shell is the same source. The kernel's part is
+small: a record per published service for `/proc/svc/NAME`, and a
+mailbox that `/proc/svc/ctl` writes into and the shell polls at its
+prompt (`fs/svcfs.ad`; system calls 291 and 296). The supervisor is the
+interactive shell; there is no init system. [`services.md`](services.md).
+
+Both are emulator-tested on all three emulated boards. Notes and `ctl`
+have also run on the real Feather (`notetest`, 10 of 10 checks); starting
+a real service has not been confirmed there.
+
+## 12. The console and the serial path
+
+`drivers/tty/console.ad` is the console; the board supplies the UART
+(`board_console_*`).
+
+**Output** is polled: `console_write` holds a mutex for its whole buffer
+so that messages do not interleave, and sends byte by byte through
+`board_console_putc`. Writes from interrupt handlers and before the
+scheduler runs go straight out.
+
+**Input** arrives in the UART's receive interrupt
+(`uart0_rx_handler` → `console_input`) and waits in a 1024-byte ring for
+a reader. Three modes:
+
+* *cooked* (the default at boot): the line discipline echoes, handles
+  backspace and Ctrl-U, and delivers whole lines;
+* *raw* (what `init` selects for the shell): every byte is delivered at
+  once, unechoed. Ctrl-C is recognised here and posts the note
+  `interrupt`;
+* *wire* (section 10): bytes pass untouched in both directions.
+
+**Fast input.** When the ring is half full the console asks the board to
+hold the sender off (`board_console_rx_throttle(1)`: the Feather sends
+XOFF), and when it is nearly full to stop taking bytes
+(`...(2)`). The two levels are apart because a sender that honours XOFF
+does so late. `cat /proc/console` shows the counters: bytes in, the
+ring's peak, drops, the UART's own overruns.
+
+**The Feather's UART** is UARTE0 on the header pins (board TX P0.25,
+board RX P0.24, 115200 8N1). There are two receive drivers, chosen at
+build time:
+
+| `NRF_UARTE_RX=` | File | How it receives | Interrupt may be late by |
+|--|--|--|--|
+| `dma` (default) | `soc/nrf52/uarte.ad` | two 256-byte DMA buffers in turn, bytes counted by TIMER1 through PPI | about 22 ms at 115200 baud |
+| `onebyte` | `soc/nrf52/uarte_onebyte.ad` | one byte per DMA transfer | about 430 µs |
+
+(The last column is arithmetic from the buffer sizes, checked in the
+register model and in Renode, not measured on the chip.) Both drivers
+have run on the real Feather, including 9P file transfers that came back
+byte-identical. The DMA driver relies on nine behaviours of the chip that
+were written down from memory of the product specification; the Feather
+page lists them and what the driver does if one is not so.
+
+## 13. Power
+
+Three levels ([`power.md`](power.md)):
+
+| Level | What stops | Who decides |
+|--|--|--|
+| idle | the processor, and the periodic tick with it, until the next timer or any interrupt | the kernel, whenever nothing is runnable (section 6.3) |
+| suspend | the whole system, scheduler included, until a console byte or a time | a program: `suspend [SECONDS] [-n]`, system call 520 |
+| off | not implemented; it would be a reboot | |
+
+A board supplies three functions: `board_tick_stop_for`,
+`board_tick_resume`, `board_suspend`. On the Feather the tick is RTC1
+running from the 32 kHz clock, which keeps counting while the processor
+sleeps; the compare register is simply aimed further ahead. On the QEMU
+boards SysTick is reprogrammed. The Teensy keeps its periodic tick and
+has no suspend.
+
+What has been measured is how often the processor is woken, in
+emulators: 5 to 7 times a second at an idle shell instead of 1000.
+
+```
+hamsh$ idlestat 3
+idlestat, tickless: 3001 ms, of them idle 3000
+  processor wake-ups from sleep: 4.9 per second (15)
+  tick interrupts taken:         0.3 per second (1)
+  ticks skipped asleep:          999.6 per second (3000)
+  context switches:              10.3 per second (31)
+```
+
+(The Feather image in Renode, after the heartbeat thread had ended.) **No
+current has been measured on any board.** On the real Feather `sleep 2`
+returned and a background `sleep 5` finished, in an image where tickless
+idle is on by default; `idlestat` and `suspend` have not been run there.
+
+## 14. Boards and chips
+
+The layering:
+
+```
+kernel/  mm/  fs/  drivers/       board-independent; imports board.board
+soc/<family>/                     drivers for a chip family's peripherals, each taking a base address
+soc/<chip>/soc.ad                 one chip: addresses, interrupt numbers, clock start, identity
+boards/<board>/                   one board: which UART is the console, pins, memory map, sizes
+arch/armv7m/                      what the processor architecture requires
+```
+
+A board directory holds `board.mk` (CPU, FPU, program format, program
+set, optimisation level, outputs), `vectors.S` (the vector table and
+whatever the boot path needs before it), `link.ld` (the memory map, with
+the symbol names the kernel expects), `board.ad` (about thirty small
+functions: console, tick, MPU regions, storage, power hooks, boot
+report, halt), `devices.ad` (the board's device files, display and
+keyboard) and optionally `patches/`.
+
+| Board | `BOARD=` | Chip | Programs | Tick | Extra |
+|--|--|--|--|--|--|
+| QEMU `mps2-an500` | `qemu-mps2` | Cortex-M7, 16 MB | PIE in RAM | SysTick | RAM disk as `/sd`, emulated pins, sensor, e-paper panel, key matrix, second UART |
+| QEMU `mps2-an386` | `qemu-m4` | Cortex-M4F, 16 MB | PIE in RAM | SysTick | the same; software float64, 8-region MPU |
+| Teensy 4.1 | `teensy41` | i.MX RT1062, Cortex-M7, 1 MB RAM | PIE in RAM | SysTick | SD card driver; never run on a board |
+| Feather nRF52840 | `feather-nrf52840` | nRF52840, Cortex-M4F, 256 KB RAM | RWPI, code in flash | RTC1 | GPIO files; has run on a board |
+
+[`porting.md`](porting.md) says what a new board, a new chip family and a
+new architecture (Cortex-M0+, Cortex-M33) each need, in the order to
+write it. [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md) and
+[`boards/teensy41.md`](boards/teensy41.md) are the two real boards'
+pages.
+
+## 15. The test suites
+
+Four `make` targets. Each prints `ok` or `FAIL` per check, and a check
+that does not run is a failure (the number of `PASS` lines must equal the
+number of checks in the source).
+
+| Target | Runs in | What it shows |
+|--|--|--|
+| `make test` | QEMU `mps2-an500` (Cortex-M7) | the reference: everything board-independent |
+| `make test-m4` | QEMU `mps2-an386` (Cortex-M4F) | the same kernel tests and sessions on the M4: single-precision FPU, software float64, 8 MPU regions |
+| `make test-nrf52` | Renode's nRF52840, and QEMU for the driver models | the unchanged Feather image, and the nRF52 drivers against a clock that moves |
+| `make test-teensy` | QEMU, static checkers | what can be said about the Teensy port without a Teensy |
+
+**`make test`** (`tests/run_all.sh`), ten parts:
+
+1. the Adder compiler's regression test for this target;
+2. the Hamnix copies match their recorded originals (section 2); the
+   third-party C code is unmodified; C and Adder only call each other
+   through `extern "C"` declarations;
+3. static checks on the linked images (vector tables, the empty
+   null-guard area, constants in read-only memory);
+4. a start-up self-test (arithmetic, FPU);
+5. **the kernel test image** (`tests/ktest_main.ad`): 249 counted checks
+   run by a privileged thread inside the kernel: threads, synchronisation,
+   system calls, MPU isolation and faults, heap, files, processes
+   (spawn, rfork, exec, wait), pipes, every kernel allocation failing in
+   turn, FAT, namespaces, device files, power, the display and keyboard
+   stacks. It uses QEMU's instruction counter as the clock, so the
+   tick-exact timing checks do not depend on the host's load;
+6. a scripted session with the kernel monitor image;
+7. an image that faults before the scheduler starts, for the fatal
+   report;
+8. **a typed shell session**: the harness types at the emulated UART and
+   checks the transcript: pipelines, redirections, a faulting program,
+   FAT, scripts, jobs, history, completion, namespaces, a device script,
+   9P mounts (including a PC directory served by `tools/hm9pd.py` on the
+   second UART), notes, services, the editor, a pasted block;
+9. **9P from the host** (`tests/9p/host_test.py`): the device's tree used
+   through `exportfs /dev/console` over the emulated console UART,
+   including a client that falls silent and a server killed in
+   mid-session;
+10. out of memory: `/` filled until refusal, a program that still starts,
+    `rm`, a burst of background jobs.
+
+**`make test-m4`** (`tests/m4/run_all.sh`) checks that the build really
+is Cortex-M4F code and then runs parts 5, 8, 9 and 10 again.
+
+**`make test-nrf52`** (`tests/nrf52/run_all.sh`):
+
+* every register constant against Nordic's headers; the image and the UF2
+  file against the bootloader's rules; the pins against Adafruit's
+  tables; no double-precision FPU instruction anywhere; every program an
+  RWPI executable without load-time relocations;
+* **the register-model driver tests** (`tests/nrf52/drvtest.sh`): see
+  below;
+* the unchanged image in Renode: a shell session, 9P from the host over
+  the emulated UART (also with every UART interrupt 20 ms late), out of
+  memory, two users of one 9P mount; and the image with the one-byte
+  driver, which must boot, and must fail the 20 ms test.
+
+**`make test-teensy`** (`tests/imxrt/run_all.sh`): the boot header
+against NXP's structures; register constants and pin-mux settings against
+NXP's device files and PJRC's pin table; the SD driver against QEMU's own
+uSDHC and SD card models; the LPUART, LPI2C, LPSPI and GPIO drivers
+against register models; and the Teensy's exact programs in QEMU in a
+memory map the size of the Teensy's.
+
+### The register-model driver tests
+
+An emulator's clock stands still while code runs. A driver that reads a
+counter, computes, and writes a compare register always wins the race in
+an emulator and can lose it on a chip. That is how `sleep` came to hang
+on the first real Feather although every emulator test passed.
+
+So the nRF52 RTC and UARTE drivers (and the i.MX RT drivers) are also
+run, unchanged, in a QEMU image in which their register-access functions
+are swapped (through `mkroot.sh`) for **models written in Adder**
+(`tests/nrf52/models/`, `tests/imxrt/models/`). In the nRF52 models time
+passes at every register access, and an interrupt can be delivered late
+by a chosen amount. The test then asks, for example, for 3000 ticks in
+3 s with the counter moving under the driver, or a 300-byte burst with
+the receive interrupt held off for all of its 26 ms.
+
+Two things keep these tests honest. First, they are run against old
+versions of the drivers that had known faults (`tests/nrf52/old/`, and
+the one-byte UART driver), and the suite requires them to **fail** there:
+the RTC model does reproduce the hang the real board showed. Second,
+their limits are stated: **the models are the author's reading of the
+product specification, not the chip.** They show that a driver does what
+that reading asks.
+
+### What emulators cannot show
+
+* real time: baud rates, oscillator accuracy and start-up, how late an
+  interrupt really is;
+* what a peripheral does in the cases its manual leaves open;
+* the bootloader or boot ROM (Renode and QEMU start the image directly);
+* current;
+* electrical behaviour, and anything analogue;
+* a peripheral's real FIFO depths and error behaviour.
+
+Both faults found on the first real Feather were of these kinds: a
+bootloader that silently dropped the end of the image, and the RTC
+compare race.
+
+## 16. State of things
+
+At commit `62f77a5` (version 0.7, 2026-11-28).
+
+Legend: **E** emulator-tested (QEMU for the two QEMU boards, Renode for
+the Feather image) · **H** run on the real board · **M** tested against
+a register model or an emulator's device model · **–** does not exist on
+this board. Words instead of a letter say what the situation is.
+
+| Feature | QEMU M7 | QEMU M4 | Teensy 4.1 | Feather nRF52840 |
+|--|--|--|--|--|
+| Boot to the shell prompt | E | E | builds; never run | E, **H** (0.7, both UART drivers) |
+| Programs from `/bin`, pipelines, redirections | E | E | E in QEMU with the Teensy's memory sizes; never on the board | E, **H** (milestone-3 image) |
+| MPU isolation, a faulting process ended (139) | E | E | same MPU code; never on the board | E, **H** (milestone-3 image only) |
+| Ctrl-C | E | E | untested | E; not recorded as run on the board |
+| Timers: `sleep`, background jobs | E | E | untested | E, **H** (0.7) |
+| Tickless idle | E | E | not used (periodic tick) | E; on by default in the image that ran, not measured there |
+| `suspend` | E (time-keeping only) | E | not implemented | E; not run on the board |
+| Files in `/` (tmpfs) | E | E | E in QEMU with its sizes | E, **H** |
+| FAT at `/sd` | E (RAM disk) | E | M (QEMU's own SD models); never a real card | – |
+| `/proc` | E | E | untested | E, **H** (`version`, `console`) |
+| GPIO as files | E (emulated pins) | E | – | E, **H** (files listed; the blue LED and the user button confirmed by eye) |
+| Namespaces: `bind`, `unmount` | E | E | untested | E, **H** (`bind /proc /tmp`, `ls`, `unmount`; one-byte image) |
+| Namespaces: unions, `ns { }`, `rfork` with a private namespace, `/proc/<pid>/ns` | E | E | untested | E; **not confirmed on the board** |
+| 9P: a server on the device (`exportfs -s`, `mount /srv/...`) | E | E | untested | E, **H** (two users of one mount) |
+| 9P: the device's tree from a PC over the console (`hm9p.py`) | E | E | untested | E, **H** (`ls`, `cat`, `write`, `put`, `get`; both UART drivers; the `exportfs -t 3` silence timeout) |
+| 9P: a PC directory mounted on the device (`hm9pd.py`) | E | E | – (no second serial file) | – (no second serial file) |
+| Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
+| Services | E | E | untested | E; **starting a service not confirmed on the board** |
+| Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |
+| The editor (`vi`) | E | E | untested | E; not run on the board |
+| Display and keyboard stacks | E (fake panel, chip model) | E | – | – |
+| SHT4x sensor as files | E (emulated sensor) | E | – | – |
+| UART receive, DMA driver | – | – | – | M, E, **H** |
+| UART flow control: XON/XOFF, RTS | – | – | – | E (XON/XOFF), M (RTS); not run on the board |
+| `halt` (reset) | E | E | untested | E; on the board `halt uf2` was tried and **does not work** with bootloader 0.2.6 |
+| Current draw | – | – | never measured | never measured |
+
+"Untested" in the Teensy column means: the code is board-independent and
+passes on the QEMU boards, the Teensy image is built from it, and nothing
+has checked it in that image. The Teensy 4.1 has never been powered with
+this system.
+
+For the Feather, "H" entries are from the lists in
+[`boards/feather-nrf52840.md`](boards/feather-nrf52840.md). Notes, `ctl`,
+the timeout, out of memory, two users of a mount and the LED and button
+by eye were confirmed in a later session the same day and are recorded
+there as reported, without a transcript. Where an
+entry says "milestone-3 image", the feature was seen on the board with
+that earlier image and has not been typed again with 0.7.
+
+## 17. Limits worth knowing
+
+These follow from the design above; the README has the full list.
+
+* **`rfork` is vfork.** Anything where a Unix shell forks and keeps
+  running shell code works only as far as that allows.
+* **A process is one thread**, its memory is fixed at start, and its
+  block is readable, writable and executable throughout.
+* **Files in `/` are RAM and share the kernel heap.** On the Feather a
+  few kilobytes of files is a lot.
+* **The shell is the largest user of RAM**: about 112 KB on the Feather,
+  103 KB of it fixed tables, with a history of 2 lines there. Against the
+  design goal this is the first thing to shrink; a diet is planned.
+* **All interrupts have one priority**, console output is polled, and a
+  few critical sections are long (`make irqoff` measures them).
+* **9P**: one request at a time per connection, no `Tflush`, no
+  authentication, four mounted servers.
+* **One I2C bus with no driver behind it on the real boards**, no SPI
+  files, no ADC or PWM files, no waiting for a pin edge.
+* **Nothing persists** across a reset on a board without a card.

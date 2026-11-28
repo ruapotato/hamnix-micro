@@ -2,9 +2,15 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Namespaces
 
-Status: milestone 5, **emulators only** (QEMU's Cortex-M7 and Cortex-M4
-machines; the Feather nRF52840 image in Renode). The namespace code has not
-run on a board yet. Every Hamnix Micro process looks names up in
+Status (version 0.7): emulator-tested (QEMU's Cortex-M7 and Cortex-M4
+machines; the Feather nRF52840 image in Renode). On a real board only
+this much has run: `bind /proc /tmp`, `ls /tmp` and `unmount /tmp` on a
+Feather nRF52840 (2026-11-28). Unions, `ns { }`, the `rfork` flags and
+`/proc/<pid>/ns` have not been typed there. The mechanism in the context
+of the whole system: [`handbook.md`](handbook.md), section 9; a session:
+[`tour.md`](tour.md), step 4.
+
+Every Hamnix Micro process looks names up in
 its own namespace: a small table that says which server stands behind which
 name. `bind` and `mount` change the table of the process that calls them,
 and nobody else's unless they share it. This is Plan 9's model as Hamnix
@@ -158,7 +164,8 @@ hamsh$ hamsh /tmp/replay
 
 ### On the Feather nRF52840
 
-The same commands work there (the image in Renode; not yet on the board).
+The same commands work there (the image in Renode; on the real board
+only a plain `bind`, `ls` and `unmount` have been typed so far).
 RAM is the limit: every file in `/` is kernel heap, and a block inside `ns
 { }` runs in a child that borrows the shell's memory, so keep the files
 small and remove them afterwards.

@@ -4,7 +4,8 @@
 
 Hamnix's shell has a service supervisor built in, and since the shell here
 is Hamnix's, unmodified, so does Hamnix Micro. Milestone 6 adds the two
-things the supervisor asks the kernel for. **Emulators only.**
+things the supervisor asks the kernel for. **Emulators only** (starting a
+service has not been confirmed on the real Feather). A session: [`tour.md`](tour.md), step 7.
 
 ```
 hamsh$ mkdir /etc/services.d

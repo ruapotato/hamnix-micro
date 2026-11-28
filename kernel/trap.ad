@@ -12,7 +12,7 @@
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_basepri, cpu_set_basepri, cpu_set_psp, cpu_control
 from kernel.print import kputs, kput_hex32, kput_u64, kputc
-from kernel.sched.core import Thread, thr, sched_current, sched_running, thread_kill_current_from_fault, sched_report_hook, sched_report_hook_set, STACK_GUARD, TF_PROC
+from kernel.sched.core import Thread, thr, sched_current, sched_running, thread_kill_current_from_fault, sched_report_hook, sched_report_hook_set, sched_fault_print_hook, sched_fault_print_hook_set, FAULT_TEXT_SWITCH, STACK_GUARD, TF_PROC
 
 FAULT_STACK_OVERFLOW: uint32 = 1
 FAULT_ACCESS: uint32 = 2
@@ -99,37 +99,26 @@ def hmicro_thread_fault(kind: uint64, frame: uint64, exc_return: uint64) -> uint
     pc: uint32 = 0
     if stacking == 0:
         pc = cast[Ptr[uint32]](frame)[6]
-    if (t[0].flags & TF_PROC) != 0:
-        kputs("\n*** Hamnix Micro: process ")
-    else:
-        kputs("\n*** Hamnix Micro: thread ")
-    kput_u64(cast[uint64](t[0].tid))
-    kputs(" '")
-    kputs(&t[0].name[0])
-    kputs("' ended: ")
+    # What the report will say.  It is printed in thread context, by
+    # whoever collects this thread (_trap_print below): not here.
+    text: uint32 = 7                    # "usage fault"
     if what == FAULT_STACK_OVERFLOW:
-        kputs("stack overflow")
+        text = 1
     elif what == FAULT_ACCESS:
+        text = 3
         if unpriv != 0:
-            kputs("unprivileged access violation")
-        else:
-            kputs("access violation")
+            text = 2
     elif what == FAULT_BUS:
-        kputs("bus fault")
+        text = 4
     elif kind == 11:
-        kputs("invalid svc instruction")
+        text = 5
     elif kind == 3:
-        kputs("breakpoint instruction or escalated fault")
-    else:
-        kputs("usage fault")
+        text = 6
     if addr_valid != 0:
-        kputs(" at ")
-        kput_hex32(addr)
-    kputs(", pc ")
-    kput_hex32(pc)
-    kputs(", CFSR ")
-    kput_hex32(cfsr)
-    kputs(" ***\n")
+        text = text | 0x100
+    t[0].fault_text = text
+    t[0].fault_pc = pc
+    t[0].fault_cfsr = cfsr
     trap_count = trap_count + 1
     trap_last_tid = t[0].tid
     trap_last_kind = what
@@ -154,19 +143,10 @@ def hmicro_thread_fault(kind: uint64, frame: uint64, exc_return: uint64) -> uint
     return 0
 
 
-# The context switch refused to save a thread's context (sched_bad_stack).
+# The context switch refused to save a thread's context (sched_bad_stack):
+# counted here, in the handler; the report is _trap_print's.
 def _trap_bad_stack(tp: uint64, sp: uint64) -> int64:
     t: Ptr[Thread] = thr(tp)
-    if (t[0].flags & TF_PROC) != 0:
-        kputs("\n*** Hamnix Micro: process ")
-    else:
-        kputs("\n*** Hamnix Micro: thread ")
-    kput_u64(cast[uint64](t[0].tid))
-    kputs(" '")
-    kputs(&t[0].name[0])
-    kputs("' ended: stack overflow at ")
-    kput_hex32(cast[uint32](sp))
-    kputs(" (no room for its context at a switch) ***\n")
     trap_count = trap_count + 1
     trap_last_tid = t[0].tid
     trap_last_kind = FAULT_STACK_OVERFLOW
@@ -174,6 +154,56 @@ def _trap_bad_stack(tp: uint64, sp: uint64) -> int64:
     return 0
 
 
+# The one-line report of a thread or process that a fault ended.  Thread
+# context: the thread that collects the dead one (its parent in waitpid, a
+# joiner) or the reaper, before its memory and files are released
+# (kernel/sched/core.ad, thread_cleanup_dead).  The fault handler only
+# recorded what there is to say in the thread's table entry.
+def _trap_print(tp: uint64) -> int64:
+    t: Ptr[Thread] = thr(tp)
+    text: uint32 = t[0].fault_text & 0xFF
+    if text == 0:
+        return 0
+    if (t[0].flags & TF_PROC) != 0:
+        kputs("\n*** Hamnix Micro: process ")
+    else:
+        kputs("\n*** Hamnix Micro: thread ")
+    kput_u64(cast[uint64](t[0].tid))
+    kputs(" '")
+    kputs(&t[0].name[0])
+    kputs("' ended: ")
+    if text == FAULT_TEXT_SWITCH:
+        kputs("stack overflow at ")
+        kput_hex32(t[0].fault_addr)
+        kputs(" (no room for its context at a switch) ***\n")
+        return 0
+    if text == 1:
+        kputs("stack overflow")
+    elif text == 2:
+        kputs("unprivileged access violation")
+    elif text == 3:
+        kputs("access violation")
+    elif text == 4:
+        kputs("bus fault")
+    elif text == 5:
+        kputs("invalid svc instruction")
+    elif text == 6:
+        kputs("breakpoint instruction or escalated fault")
+    else:
+        kputs("usage fault")
+    if (t[0].fault_text & 0x100) != 0:
+        kputs(" at ")
+        kput_hex32(t[0].fault_addr)
+    kputs(", pc ")
+    kput_hex32(t[0].fault_pc)
+    kputs(", CFSR ")
+    kput_hex32(t[0].fault_cfsr)
+    kputs(" ***\n")
+    return 0
+
+
 def trap_init():
     sched_report_hook = _trap_bad_stack
     sched_report_hook_set = 1
+    sched_fault_print_hook = _trap_print
+    sched_fault_print_hook_set = 1

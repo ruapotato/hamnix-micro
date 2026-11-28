@@ -168,7 +168,7 @@ fwupdate() {
     python3 -I tests/nrf52/fwupdate_test.py $B $L/fwupdate > $L/fwupdate.out 2>&1; rc=$?
     [ $rc = 77 ] && { tail -1 $L/fwupdate.out; return 77; }
     cat $L/fwupdate.out
-    [ $rc = 0 ] && [ "$(grep -c '^\[fwupdate\] ok: ' $L/fwupdate.out)" = 80 ]
+    [ $rc = 0 ] && [ "$(grep -c '^\[fwupdate\] ok: ' $L/fwupdate.out)" = 88 ]
 }
 step fwupdate fwupdate
 echo "[nrf52] $failed failed steps"

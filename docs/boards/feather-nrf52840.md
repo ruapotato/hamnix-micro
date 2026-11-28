@@ -236,8 +236,8 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`):
 |--|--|--|
 | MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
 | stage-0 of the firmware self-update: reset stub and flasher, 4,900 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
-| vector table, image table, kernel code and constants | 0x28000..0x4CFA0 | 151,456 |
-| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x4CFA0..0x60000 | 77,920 |
+| vector table, image table, kernel code and constants | 0x28000..0x4CF98 | 151,448 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x4CF98..0x60000 | 77,928 |
 | `/bin`: 38 programs, run in place | 0x60000..0xA3840 | 276,544 |
 | `.data` initial values | 0xA3840..0xA42B8 | 2,680 |
 | **spare below 0xAD000** | 0xA42B8..0xAD000 | **36,168** |

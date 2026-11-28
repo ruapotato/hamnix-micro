@@ -103,8 +103,8 @@ stage-0's. The reset stub copies the flasher to RAM and enters it
 | not valid | | stay in the flasher ("no valid system image in flash") |
 
 When it stays, it takes the console UART (115200 8N1, polled), blinks the
-red LED fast (about five times a second, where the system's heartbeat is
-once a second), prints two lines of text and then waits for a host **for
+red LED fast (a few times a second, where the system's heartbeat is once
+a second), prints two lines of text and then waits for a host **for
 as long as it takes**. It prints `[fw] flasher waiting (tools/hmflash.py)`
 after every few seconds of silence. It never starts an image that failed
 the check, and it never gives up waiting.
@@ -161,7 +161,8 @@ that image does not start. An image copied to the bootloader's drive is
 | while stage-0 writes the "tried" word | still fresh (the trial starts at the next reset), or tried: flasher | nothing, or run `hmflash.py` again |
 | during the trial | flasher: "started on trial and did not confirm" (the image itself is intact) | run `hmflash.py` again: only the table's page is rewritten, new trial |
 | while the "confirmed" word is written | confirmed, or still tried: flasher | nothing, or run `hmflash.py` again |
-| the new image hangs, crashes, resets in a loop, or has a dead console | the watchdog resets it within 15 s of its start; flasher | install a good image with `hmflash.py` |
+| the new image hangs, crashes, or has a dead console | the watchdog resets it within 15 s of its start; flasher | install a good image with `hmflash.py` |
+| the new image resets itself | flasher at once (it was tried); the watchdog is still running and the flasher feeds it | the same |
 | the new image works but nobody confirms it in 15 s | the same | the same; or `--no-trial` |
 | the host tool dies, the cable is pulled | flasher, waiting, in the middle of whatever it was | run `hmflash.py` again |
 | `halt fwupdate` typed by hand with no host | flasher, waiting; nothing was erased | press reset: the system starts again. Or run `hmflash.py` |
@@ -169,15 +170,15 @@ that image does not start. An image copied to the bootloader's drive is
 
 The order that makes the first rows true is kept by the flasher itself,
 not only by the tool: it refuses (`order`) to change a page of the image
-other than the table's while a valid table is in flash. So the table goes
-first, and comes back last.
+other than the table's while a table (its magic word) is in flash. So the
+table goes first, and comes back last.
 
 What is **not** covered:
 
 * A fault in stage-0 or in the flasher. They are 4.9 KB that every start
   now goes through. If stage-0 is wrong on the chip in a way the emulator
   does not show, the board does not start at all; the bootloader's drive
-  recovers it (stage-0 cannot damage the bootloader).
+  recovers it.
 * A half-written **word**. The models write a word or do not. On the
   chip a cut during the 41 µs of a word write leaves an undefined word.
   Everywhere in the image the CRC catches that. For the two state words
@@ -291,7 +292,7 @@ no CRC: do not flash it with a debug probe; flash `hmicro.hex`.
 |--|--|
 | `tests/nrf52/fwhost/run.sh` (`fwsim unit`) | `flasher.c` compiled for the PC: `fl_erase_page` and `fl_write_word` refuse 20 addresses outside the range (MBR, SoftDevice, the limit, bootloader, settings, UICR, RAM, peripherals, wrap-around), stage-0 while locked, unaligned addresses, and in every case have not written one register of the flash controller. 211 checks |
 | the same (`test_hmflash.py`) | `hmflash.py`'s frames, the three file formats, the plan; its protocol code against the PC build of the flasher: install, resume, a damaged byte, power cuts, range and order rules, the state words; the command line with `--cmd`. 43 checks |
-| `tests/nrf52/fwupdate_test.py` (step `fwupdate` of `make test-nrf52`; about six minutes) | the Feather image in Renode with `hmflash.py` at the emulated UART: a full install into an erased area with the trial, the confirmation and the watchdog's restart; A → B from the shell; the same image again; a dry run; `hmterm.py`'s shared mode; the refusals; the host dying in mid-frame; damaged and short frames; nine power cuts (in an erase, in a page, in the table's page, at the "tried" word, during the trial, before anything was written); an image that hangs; stage-0 updated on request. After each: flash compared with the file bit for bit, the model's counters, stage-0's CRC. 80 checks |
+| `tests/nrf52/fwupdate_test.py` (step `fwupdate` of `make test-nrf52`; about seven minutes) | the Feather image in Renode with `hmflash.py` at the emulated UART: a full install into an erased area with the trial, the confirmation and the watchdog's restart; A → B from the shell; the same image again; a dry run; `hmterm.py`'s shared mode; the refusals; the host dying in mid-frame; damaged and short frames; ten power cuts (in an erase, in a page, in the table's page, at the "tried" word, during the trial, at the "confirmed" word, before anything was written); an image that hangs; an image that resets itself, so that the watchdog runs on into the flasher, which feeds it; stage-0 updated on request. After each: flash compared with the file bit for bit, the model's counters, stage-0's CRC. 88 checks |
 | `tests/nrf52/check_image.py` | stage-0's vectors and table, the blob, that the flasher links entirely into its RAM region with no outside reference and no FPU instruction, the image table and its CRC, that every number shared between C, Adder and Python is the same |
 | every other Renode test of `make test-nrf52` | now starts the way the board does: a stand-in for the bootloader (`tests/nrf52/fakeboot.S`), stage-0, the image check, the system |
 
@@ -312,9 +313,13 @@ lost in the model.
 ## What is proven and what is assumed
 
 Shown in the emulator and on the PC, with the models named above: the
-table in "What a power cut or a bad image does" except its last row; that
-a normal update leaves stage-0 bit for bit alone; that nothing outside
-0x26000..0xAD000 is written or erased.
+rows of the table in "What a power cut or a bad image does", except the
+last (a cut during `--update-stage0` was not tried) and except that of the
+bad images only two were run: one that hangs in its reset handler and one
+that resets itself at once. A crash, a dead console and a confirmation
+that never comes end the same way as the hang, by the watchdog, and were
+not run separately. Also shown: a normal update leaves stage-0 bit for bit
+alone; nothing outside 0x26000..0xAD000 is written or erased.
 
 **Assumed, not shown** (the real chip may differ; the flasher has never
 run on one):

@@ -21,11 +21,13 @@ Each group starts a fresh machine:
             unlock, a page of a valid image before its table is erased
   trouble   the host dies in mid-frame and another carries on; a page
             damaged on the line; half a frame; power cuts in an erase, in
-            the middle of a page, in the table's page, at the trial's
-            mark, during the trial, and before anything was written
+            the middle of a page, in the table's page, at the 'tried'
+            word, during the trial, at the 'confirmed' word, and before
+            anything was written
   badimage  an image that hangs when started: the trial expires, the board
-            is in its flasher, a good image is installed; stage-0 itself
-            updated on request
+            is in its flasher, a good image is installed; an image that
+            resets itself: the watchdog runs on, the flasher feeds it;
+            stage-0 itself updated on request
 Prints one line per check, "[fwupdate] ok: ..." or "[fwupdate] FAIL: ...";
 exit status = number of failures.
 """
@@ -151,11 +153,12 @@ class Machine:
         self.log.close()
 
 
-def variant(base, name, banner=None, gap_pages=0, hang=False, s0_spare=None):
+def variant(base, name, banner=None, gap_pages=0, hang=False, s0_spare=None, reset_loop=False):
     """A copy of the built image with: another version text in its banner,
     marks in `gap_pages` pages of the unused space between the kernel and
     /bin, its reset handler replaced by a loop, a word of stage-0's table
-    changed.  The CRC is made right again."""
+    changed, its reset handler replaced by a soft reset.  The CRC is made
+    right again."""
     img = hmflash.Image(base.base, base.data, name)
     d = img.data
     if banner:
@@ -173,6 +176,13 @@ def variant(base, name, banner=None, gap_pages=0, hang=False, s0_spare=None):
     if hang:
         reset = struct.unpack_from("<I", d, img.s0_size + 4)[0] & ~1
         struct.pack_into("<H", d, reset - img.base, 0xE7FE)        # b .
+    if reset_loop:
+        # ldr r0, =AIRCR; ldr r1, =VECTKEY|SYSRESETREQ; str r1, [r0]; b .
+        reset = (struct.unpack_from("<I", d, img.s0_size + 4)[0] & ~1) - img.base
+        if reset & 2:
+            struct.pack_into("<H", d, reset, 0xBF00)                # nop: the literals must be word-aligned
+            reset += 2
+        struct.pack_into("<4H2I", d, reset, 0x4801, 0x4902, 0x6001, 0xE7FE, 0xE000ED0C, 0x05FA0004)
     if s0_spare is not None:
         struct.pack_into("<I", d, hmflash.S0_OFF + 4 * 12, s0_spare)
     img.fix_crc()
@@ -209,6 +219,11 @@ def run_update(m, img, what, expect_ok=True, **kw):
         return e
     finally:
         tr.close()
+
+
+def virtual_seconds(m):
+    t = re.search(r"Elapsed Virtual Time: (\d+):(\d+):(\d+)", m.cmd("machine GetTimeSourceInfo"))
+    return int(t.group(1)) * 3600 + int(t.group(2)) * 60 + int(t.group(3))
 
 
 def prompt(m, timeout=60.0):
@@ -513,6 +528,23 @@ def group_trouble(A, B):
               "hmflash again: only the table's page is rewritten, a new trial, confirmed")
         flash_is(m, C, hmflash.CONFIRMED, "after the repeated trial")
 
+        # ... in the write of the 'confirmed' word
+        res = run_update(m, D, "trial without confirmation", confirm=False)
+        m.cmd("sysbus.nvmc CutAfterWrites 1")
+        t = shell(m, "halt fwconfirm", "[fw] Hamnix Micro stage-0 flasher: the new image was started once", timeout=30.0)
+        cuts += 1
+        tr = m.line()
+        link = hmflash.Link(tr)
+        info = link.hello()
+        tr.close()
+        check(isinstance(res, dict) and res["trial"] and m.num("sysbus.nvmc PowerCuts") == cuts and t is not None and "confirm:" not in t and info["reason"] == 3
+              and info["state"] == hmflash.TRYING and info["image"] == 0,
+              "power cut in the write of the 'confirmed' word: the image is still 'tried': flasher, not a half-confirmed system")
+        res = run_update(m, D, "after the cut at the confirmation")
+        check(isinstance(res, dict) and not res["trial"] and (res.get("version") or "").startswith("Hamnix Micro 9.2"), "hmflash again: a new trial, D confirmed")
+        flash_is(m, D, hmflash.CONFIRMED, "after the cut at the confirmation")
+        res = run_update(m, C, "back to C", trial=False)
+
         # ... before anything was written
         tr = m.line()
         link = hmflash.Link(tr)
@@ -559,6 +591,34 @@ def group_badimage(A, B):
         flash_is(m, B, hmflash.CONFIRMED, "after the recovery")
         check(m.crc(A.base, A.s0_size) == s0crc, "stage-0 is bit for bit what it was")
         clean(m, "bad image and recovery")
+
+        # an image that resets itself at once: the watchdog runs on through
+        # the soft reset, and the flasher has to live with it
+        R = variant(A, "R", b"6.7", reset_loop=True)
+        bites = m.num("sysbus.wdt Bites")
+        starts = m.num("sysbus.wdt Starts")
+        t0 = time.monotonic()
+        res = run_update(m, R, "an image that resets itself", expect_ok=False)
+        check(isinstance(res, hmflash.FlashError) and res.status == 3 and time.monotonic() - t0 < 14 and m.cmd("sysbus.wdt Running") == "True"
+              and m.num("sysbus.wdt Bites") == bites,
+              "an image whose reset handler is a soft reset: back in the flasher at once (%.0f s), status 3; the trial's watchdog is still running"
+              % (time.monotonic() - t0))
+        v0 = virtual_seconds(m)
+        tr = m.line()
+        link = hmflash.Link(tr)
+        info = link.hello()
+        while virtual_seconds(m) < v0 + 25:
+            time.sleep(1)
+        info2 = link.hello()
+        tr.close()
+        check(info["wdt"] == 1 and info["reason"] == 3 and info2["wdt"] == 1 and m.num("sysbus.wdt Bites") == bites and m.num("sysbus.wdt Feeds") > 10,
+              "the flasher feeds it: 25 s (emulated) later it still runs, has not struck, and the flasher answers (%d feeds)" % m.num("sysbus.wdt Feeds"))
+        res = run_update(m, B, "a good image with the watchdog already running")
+        check(isinstance(res, dict) and (res.get("version") or "").startswith("Hamnix Micro 9.9") and not res["trial"]
+              and m.num("sysbus.wdt Starts") == starts + 1 and m.num("sysbus.wdt Bites") == bites + 1 and m.cmd("sysbus.wdt Running") == "False",
+              "a good image installed with that watchdog running: trial, confirmed, the same watchdog ends the trial, and is off afterwards")
+        flash_is(m, B, hmflash.CONFIRMED, "after the second recovery")
+        clean(m, "reset loop and recovery")
 
         # stage-0 itself, on request only
         S = variant(B, "S", s0_spare=0x600DF00D)

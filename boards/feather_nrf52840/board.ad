@@ -26,7 +26,7 @@
 
 from kernel.cpu import mmio_read32, mmio_write32
 from kernel.print import kputs, kput_u64, kput_hex32
-from kernel.sched.core import Thread, threads, thread_create, thread_sleep, systick_handler, proc_ustack_used, thread_kstack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, THREAD_MAX, T_UNUSED, TF_PROC, TF_DETACHED
+from kernel.sched.core import Thread, threads, thread_create, thread_sleep, systick_handler, sched_tick_n, proc_ustack_used, thread_kstack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, THREAD_MAX, T_UNUSED, TF_PROC, TF_DETACHED
 from mm.slab import kheap
 from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con_ring_max, console_hw_errors, console_hw_detail
 from mm.heap import heap_last_fail_size
@@ -257,12 +257,10 @@ def board_suspend(ms: uint64, sources: uint32, res: Ptr[uint64]) -> int32:
     return r
 
 
-# IRQ 17.  Runs the kernel's tick once per elapsed tick period.
+# IRQ 17.  The kernel's tick, for as many tick periods as have passed (one,
+# unless interrupts were held off for longer than a millisecond).
 def board_rtc1_handler():
-    n: uint32 = rtc_tick_ack(RTC1_BASE)
-    while n > 0:
-        systick_handler()
-        n = n - 1
+    sched_tick_n(rtc_tick_ack(RTC1_BASE))
 
 
 # SysTick is not the tick here (it stops in WFI); kept for kernel/systick.ad.

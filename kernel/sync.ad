@@ -278,26 +278,23 @@ def mq_recv(q: Ptr[MsgQueue], out: uint64, timeout: uint64) -> int32:
 
 
 # ---------------------------------------------------------------- Hamnix names
-# Hamnix's spinlock_lock/spinlock_unlock are x86 assembly.  On one core a
-# spinlock is a critical section; the saved interrupt state of the outermost
-# lock is kept here (locks nest, they are released in reverse order).
-spin_depth: uint32 = 0
-spin_saved: uint32 = 0
-
-
+# Hamnix's spinlock_lock/spinlock_unlock are x86 assembly.  Here they only
+# mark the lock word.  The one lock taken through them is tmpfs's chunk
+# lock (fs/tmpfs.ad, _tmpfs_get_chunk: it serialises two processors that
+# fault on the same chunk), and on Hamnix Micro every call into tmpfs is
+# made by a thread that holds the file-system mutex (fs/hvfs.ad), never by
+# an interrupt handler: there is nobody to keep out.  Until milestone 7
+# these masked kernel interrupts, and that was the longest critical section
+# in the system: a new chunk is zeroed inside the lock, 15,000 to 27,000
+# instructions for 4 KiB (tests/measure/irqoff.sh).
+# A copied file that takes a spinlock from an interrupt handler, or outside
+# a mutex, would need the masking back.
 def spinlock_lock(l: Ptr[uint32]):
-    irq: uint32 = cpu_irq_save()
-    if spin_depth == 0:
-        spin_saved = irq
-    spin_depth = spin_depth + 1
     l[0] = 1
 
 
 def spinlock_unlock(l: Ptr[uint32]):
     l[0] = 0
-    spin_depth = spin_depth - 1
-    if spin_depth == 0:
-        cpu_irq_restore(spin_saved)
 
 
 # memcpy/memset as Hamnix code calls them: Adder calling convention (64-bit

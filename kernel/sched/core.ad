@@ -123,6 +123,9 @@ class Thread:
     switches: uint64
     fault_kind: uint32              # non-zero when the thread was ended by a fault
     fault_addr: uint32
+    fault_pc: uint32                # what the report of a fault says (kernel/trap.ad): where,
+    fault_cfsr: uint32              # the fault status bits,
+    fault_text: uint32              # which words (0 = nothing to report), bit 8 = "at <fault_addr>"
     uid: uint32
     pflags: uint32
     kill_code: uint32               # exit code when PF_KILL ends it (130 Ctrl-C, 137 kill, ...)
@@ -192,6 +195,14 @@ reaper_wq: WaitQueue
 # (kernel/trap.ad sets it; the scheduler does not print).
 sched_report_hook: Fn[int64, uint64, uint64]
 sched_report_hook_set: uint32 = 0
+# Called in THREAD context for a thread that a fault ended, before what it
+# held is released: prints the report (kernel/trap.ad).  Handlers only
+# record what happened: a report is a hundred characters, 9 ms on a 115200
+# baud line, and a handler that prints it keeps every interrupt of its
+# priority out for that long.
+sched_fault_print_hook: Fn[int64, uint64]
+sched_fault_print_hook_set: uint32 = 0
+FAULT_TEXT_SWITCH: uint32 = 8      # Thread.fault_text: no room for the context at a switch
 # The process group that has the terminal (tcsetpgrp); 0 = none.  Ctrl-C at
 # the console ends the processes of this group (sched_kill_group).
 tty_fg_pgid: uint32 = 0
@@ -550,17 +561,30 @@ def sched_bad_stack(sp: uint64):
     sched_bad_stacks = sched_bad_stacks + 1
     if sched_report_hook_set != 0:
         sched_report_hook(t, sp)
+    thr(t)[0].fault_text = FAULT_TEXT_SWITCH
     thread_kill_current_from_fault(139, 1, cast[uint32](sp))
 
 
 # Exception 15, once per tick.
 def systick_handler():
+    sched_tick_n(1)
+
+
+# The tick, for `n` tick periods at once (n >= 1).  A board whose tick
+# source reports how many periods have passed since its last interrupt (the
+# nRF52's RTC, after a stretch with interrupts held off) calls this once
+# with the number, instead of the tick handler that many times: the timer
+# queue is looked at once, the clock is right at once, and the handler's
+# length does not depend on how late it was (it was up to 1000 passes).
+def sched_tick_n(n: uint32):
+    if n == 0:
+        return
     irq: uint32 = cpu_irq_save()
     pw_tick_irqs = pw_tick_irqs + 1
-    sched_ticks = sched_ticks + 1
+    sched_ticks = sched_ticks + cast[uint64](n)
     now: uint64 = sched_ticks
     cur: uint64 = sched_current
-    thr(cur)[0].cpu_ticks = thr(cur)[0].cpu_ticks + 1
+    thr(cur)[0].cpu_ticks = thr(cur)[0].cpu_ticks + cast[uint64](n)
     while timer_head != 0 and thr(timer_head)[0].wake_tick <= now:
         _wake(timer_head, WAKE_TIMEOUT)
     # A process that is to be ended and is running its own code right now
@@ -572,8 +596,10 @@ def systick_handler():
         thread_kill_current_from_fault(cast[int64](thr(cur)[0].kill_code), KILL_KIND, 0)
         cpu_irq_restore(irq)
         return
-    if thr(cur)[0].slice > 0:
-        thr(cur)[0].slice = thr(cur)[0].slice - 1
+    if thr(cur)[0].slice > n:
+        thr(cur)[0].slice = thr(cur)[0].slice - n
+    else:
+        thr(cur)[0].slice = 0
     if thr(cur)[0].slice == 0:
         if _rq_best() <= thr(cur)[0].prio:
             sched_pend_switch()
@@ -1252,6 +1278,9 @@ def thread_cleanup_dead(t: Ptr[Thread]):
         mine = 1
     cpu_irq_restore(irq)
     if mine != 0:
+        if t[0].fault_text != 0 and sched_fault_print_hook_set != 0:
+            sched_fault_print_hook(cast[uint64](t))
+        t[0].fault_text = 0
         _thread_release(cast[uint64](t))
         irq = cpu_irq_save()
         t[0].pflags = t[0].pflags & (0xFFFFFFFF ^ PF_CLEANING)

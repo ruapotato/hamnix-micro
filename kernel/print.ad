@@ -3,6 +3,7 @@
 # Hamnix Micro -- console output formatting (no allocation, no varargs).
 
 from board.board import board_console_putc
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
 
 
 # Messages held back.  While the console's serial line carries something
@@ -22,14 +23,18 @@ kmsg_held_total: uint64 = 0         # bytes ever held
 kmsg_lost_total: uint64 = 0         # bytes ever dropped
 
 
+# Any context: a thread that prints and an interrupt handler that reports
+# a fault may both be storing.
 def kmsg_store(c: uint32):
+    irq: uint32 = cpu_irq_save()
     kmsg_held_total = kmsg_held_total + 1
     if kmsg_n >= KMSG_HELD:
         kmsg_lost = kmsg_lost + 1
         kmsg_lost_total = kmsg_lost_total + 1
-        return
-    kmsg_buf[kmsg_n] = cast[uint8](c)
-    kmsg_n = kmsg_n + 1
+    else:
+        kmsg_buf[kmsg_n] = cast[uint8](c)
+        kmsg_n = kmsg_n + 1
+    cpu_irq_restore(irq)
 
 
 def kputc(c: uint32):

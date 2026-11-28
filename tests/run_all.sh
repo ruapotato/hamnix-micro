@@ -800,6 +800,12 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     wait_for "hamsh\$ " 2 || bad "no prompt from the second shell"
     sleep 0.5
     say '\x1b[A\x1b[A\x1b[A\r'; sh 'echo after-reload'
+    # history: twelve commands, then the tenth-previous one recalled with
+    # ten Up keys and run again
+    for i in 01 02 03 04 05 06 07 08 09 10 11 12; do say "echo hist-$i\\r"; sleep 0.15; done
+    sleep 0.5
+    say '\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\r'
+    sh 'echo hist-end'
     # a pasted block: 60 command lines in one write, more than the console's
     # input ring would hold if the sender were not held off
     paste=""; for i in $(seq -w 1 60); do paste="${paste}echo paste line x$i >> /tmp/paste\\r"; done
@@ -902,6 +908,9 @@ expect "shell: suspend, ended by a key after about 1.5 s" $S '^woke: console aft
 expect "shell: suspend 2 -n, ended by its timer after 2000 ms" $S '^woke: timer after 2000 ms, processor woken [0-9]+ times in all suspends$'
 [ "$(grep -c '^persistent-history-probe$' $S)" = 2 ] && ok "shell: history survives exit: the next shell recalls a line of the previous one" || bad "shell: persistent-history-probe seen $(grep -c '^persistent-history-probe$' $S) times, expected 2"
 expect "shell: a pasted block of 60 command lines (2 KB in one write): every line ran, in order" $S '^60 180 900$'
+[ "$(grep -c '^hist-03$' $S)" = 2 ] && [ "$(grep -c '^hist-02$' $S)" = 1 ] && [ "$(grep -c '^hist-12$' $S)" = 1 ] \
+    && ok "shell: history: twelve commands typed, ten Up keys recall the tenth-previous (echo hist-03), Enter runs it again" \
+    || bad "shell: history: ten Up keys did not recall the tenth-previous command (hist-03 printed $(grep -c '^hist-03$' $S) times)"
 # milestone 5: namespaces
 expect "ns: the shell's namespace is the boot namespace (seven binds)" $S '^7 21 101$'
 expect "ns: a bind made inside \`ns { }\` (a child after rfork RFNAMEG) works there: file read, eight binds" $S '^8 24 126$'

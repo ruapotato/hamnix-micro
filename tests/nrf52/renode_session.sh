@@ -148,6 +148,9 @@ fi
 expect "suspend, ended by a byte at the console" $S '^woke: console after [0-9]+ ms, processor woken [0-9]+ times in all suspends$'
 expect "suspend 2 -n (UARTE receiver off, crystal released), ended by RTC1 after 2000 ms" $S '^woke: timer after 2000 ms, processor woken [0-9]+ times in all suspends$'
 expect "a pasted block of 40 command lines (1.4 KB in one write): every line ran, in order" $S '^40 120 600$'
+[ "$(grep -c '^hist-03$' $S)" = 2 ] && [ "$(grep -c '^hist-02$' $S)" = 1 ] && [ "$(grep -c '^hist-12$' $S)" = 1 ] \
+    && ok "history: twelve commands typed, ten Up keys recall the tenth-previous (echo hist-03), Enter runs it again" \
+    || bad "history: ten Up keys did not recall the tenth-previous command (hist-03 printed $(grep -c '^hist-03$' $S) times)"
 expect "... with the sender held off while the shell worked, and nothing dropped" $S '^console: [0-9]+ bytes in, input ring peak [0-9]+, sender held off [1-9][0-9]* times, dropped 0, UART overruns 0, other UART errors 0, bytes lost in the DMA buffers 0, counter resyncs 0, unsettled 0, DMA guard intact$'
 grep '^console:' $S | sed 's/^/[renode]   /'
 expect "'halt 0' ends the run with status 0" $S '^\[hmicro\] exit status 0$'

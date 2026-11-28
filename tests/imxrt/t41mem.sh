@@ -71,7 +71,8 @@ say() { printf "$1" >&9; }
 m=0
 sh() { m=$((m+1)); say "$1\\r"; say 'wc < /dev/null\r'; wait_for "0 0 0" $m || { bad "no answer to command #$m ($1)"; return 1; }; }
 shn() { say "$1\\r"; }
-if wait_for "hamsh\$ "; then
+if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
+    sleep 0.5       # the shell flushes its input once at the start (tests/run_all.sh, section 8)
     sh 'echo hello from hamsh'
     sh 'ls /bin'
     sh 'ls /bin | wc'

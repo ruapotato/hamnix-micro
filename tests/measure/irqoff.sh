@@ -48,8 +48,8 @@ wait_for() { local n="${2:-1}" i=0; while [ "$(grep -acF -- "$1" $B/out.raw 2>/d
 say() { printf "$1" >&9; }
 e=0
 she() { e=$((e+1)); say "$1\\r"; say "echo she-$e-done\\r"; wait_for "she-$e-done" 2 || { echo "irqoff: no answer to command #$e ($1)"; return 1; }; }
-if wait_for "hamsh\$ "; then
-    sleep 1
+if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
+    sleep 0.5
     she 'ls /bin | grep h | head -2 | wc'
     she 'seq 1 20000 > /tmp/a'
     she 'cp /tmp/a /tmp/b'

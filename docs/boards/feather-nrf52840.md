@@ -671,9 +671,12 @@ the finished stages of a pipeline and ended background jobs no longer hold
 3.5 KB each.
 
 With `/` full, when processes that are already running have used the
-reserve, nothing new starts, `rm` included. The way out needs no process:
-built-ins (`echo > /tmp/file` truncates it; `echo kill > /proc/PID/ctl`
-ends a job) or waiting for a job to end.
+reserve as well, nothing new starts, `rm` included, until one of them
+ends (Ctrl-C ends the foreground one). Not a way out: `echo > /tmp/file`
+empties the file but keeps its memory (tried on the QEMU board; only
+`rm` gives it back). Not tried: ending a background job from the shell in
+that state (`echo kill > /proc/PID/ctl` is a built-in and a write, but
+opening the file takes 2 KB of the same heap for a moment).
 
 Proven in emulators: the fill, the refusal, the program that still starts,
 `rm`, the burst of background jobs (all three boards); in the kernel

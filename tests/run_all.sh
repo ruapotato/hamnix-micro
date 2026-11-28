@@ -389,7 +389,12 @@ sh() {  # type one command line, then the marker command; wait for the marker
     wait_for "0 0 0" $m || { bad "shell: no answer to command #$m ($1)"; return 1; }
 }
 shn() { say "$1\\r"; }  # type a command line without the marker (it reads no input, so the next line may be typed ahead)
-if wait_for "hamsh\$ "; then
+# (The shell throws away what is typed before its first read: it flushes its
+# input once when the session starts, right after "ed-readline-first".
+# Typing at the first sight of the prompt lost the first command once in a
+# handful of runs.)
+if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
+    sleep 0.5
     sh 'echo hello from hamsh'
     sh 'ls /bin'
     sh 'ls /bin | wc'
@@ -1046,8 +1051,8 @@ e=0
 # (the typed line is one line of the raw log, with the shell's redraws; the
 # built-in's output is the second line that holds the mark)
 she() { e=$((e+1)); say "$1\\r"; say "echo she-$e-done\\r"; wait_for "she-$e-done" 2 || { bad "memory: no answer to command #$e ($1)"; return 1; }; }
-if wait_for "hamsh\$ "; then
-    sleep 1
+if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
+    sleep 0.5
     she 'cat /proc/meminfo'
     she 'seq 1 200000 > /tmp/a'
     she 'cp /tmp/a /tmp/b'

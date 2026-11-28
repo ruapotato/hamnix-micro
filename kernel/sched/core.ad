@@ -183,6 +183,11 @@ sched_report_hook_set: uint32 = 0
 # The process group that has the terminal (tcsetpgrp); 0 = none.  Ctrl-C at
 # the console ends the processes of this group (sched_kill_group).
 tty_fg_pgid: uint32 = 0
+# Called by the reaper thread every time it runs: at least once every
+# REAPER_PERIOD ticks, in thread context, where blocking is allowed (the
+# console's wire-mode watchdog, drivers/tty/console.ad).
+sched_periodic_hook: Fn[int64, uint64]
+sched_periodic_hook_set: uint32 = 0
 # Power: what the idle thread did (kernel/power.ad renders it as /proc/power).
 SCHED_TICKLESS: uint32 = 1          # 0: keep the periodic tick while idle
 IDLE_FOREVER: uint64 = 0xFFFFFFFF   # "no timer is set": sleep as long as the board allows
@@ -1122,6 +1127,8 @@ def _reaper_main(arg: uint64) -> int64:
                     if go != 0:
                         _reap(&threads[i])
             i = i + 1
+        if sched_periodic_hook_set != 0:
+            sched_periodic_hook(0)
         irq: uint32 = cpu_irq_save()
         wq_wait(&reaper_wq, REAPER_PERIOD)
         cpu_irq_restore(irq)

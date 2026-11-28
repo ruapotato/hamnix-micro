@@ -24,19 +24,40 @@
 # writing to /dev/consctl: "wireon", "wireoff" (back to the mode before);
 # "rawon" and "rawoff" as in Plan 9.
 #
+# Wire mode belongs to the process that asked for it, and it always ends:
+#   * "wireoff" from that process;
+#   * that process ending, however it ends (console_owner_gone);
+#   * the other side staying silent: "wireon" alone allows CON_WIRE_IDLE_S
+#     seconds without a received byte, "wireon N" allows N, "wireon 0" any
+#     time.  A watchdog (run by the scheduler's reaper thread once a second)
+#     then takes the line back, and the owner's next read returns 0, the
+#     end of its connection.  So a host program that dies, or a cable
+#     pulled, costs that many seconds, not a reset.
+# While the line is in wire mode only its owner's writes reach it.  Kernel
+# messages (kernel/print.ad: kmsg_hold) and what other processes write to
+# the console are held, in a bounded buffer, and printed when the mode ends.
+#
 # Fast input (a pasted block).  Received bytes wait in a ring of CON_RING
 # bytes for a reader.  A reader that is slower than the line (the shell
 # redraws its prompt at every keystroke) would let the ring overflow, so at
 # CON_HIGH bytes the console asks the board to hold the sender off
-# (board_console_rx_throttle(1): stop taking bytes from the UART, so that
-# its hardware flow control, or the emulator's, pushes back; and XOFF where
-# the board sends one) and lets it go again at CON_LOW.  Where the board can
-# do nothing, bytes beyond a full ring are dropped and counted
-# (con_rx_dropped), as before.  While input is held, Ctrl-C is not seen
-# either: it is a byte in the same stream.
+# (board_console_rx_throttle(1): "ask the sender to stop", XOFF where the
+# board sends one), and at CON_STOP bytes it tells the board to stop taking
+# bytes from the UART (board_console_rx_throttle(2)), so that hardware flow
+# control, or an emulator, pushes back.  Both are undone at CON_LOW
+# (board_console_rx_throttle(0)).  The two levels are apart because a
+# sender that honours XOFF does so late: a USB serial adapter still sends
+# what its own buffer holds.  Between CON_HIGH and CON_STOP there is room
+# for that; a board whose UART keeps only a few bytes must not stop taking
+# them at the moment it sends XOFF.  Where the board can do nothing, bytes
+# beyond a full ring are dropped and counted (con_rx_dropped).  While input
+# is held, Ctrl-C is not seen either: it is a byte in the same stream.
+# In wire mode no XOFF is sent (it would be a byte in the 9P stream): only
+# the second level exists.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32, mmio_write8
-from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, tty_fg_pgid, WAIT_FOREVER
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, tty_fg_pgid, WAIT_FOREVER, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set
+from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kputs, kput_u64
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from board.board import board_console_putc, board_console_rx_ready, board_console_getc, board_console_rx_irq_enable, board_console_rx_irq_ack, board_console_rx_throttle, board_console_tee
 
@@ -44,6 +65,9 @@ CON_RING: uint32 = 1024
 CON_LINE: uint32 = 256
 CON_HIGH: uint32 = 512              # ring fill at which the sender is held off
 CON_LOW: uint32 = 256               # ... and let go again
+CON_STOP: uint32 = 760              # ring fill at which no more bytes are taken from the UART
+                                    # (CON_RING - CON_LINE - 8: a cooked line still fits)
+CON_WIRE_IDLE_S: uint32 = 30        # "wireon" without a number: seconds of silence that end wire mode
 CON_COOKED: uint32 = 1
 CON_RAW: uint32 = 0
 CON_WIRE: uint32 = 2
@@ -62,12 +86,79 @@ con_rx_bytes: uint64 = 0           # statistics
 con_rx_dropped: uint64 = 0
 con_rx_irqs: uint64 = 0            # receive interrupts taken
 con_ready: uint32 = 0
-con_throttled: uint32 = 0          # the sender is being held off
+con_throttled: uint32 = 0          # 0, 1 = the sender has been asked to stop, 2 = no bytes are taken
+con_wire_owner: uint32 = 0         # the process that switched wire mode on
+con_wire_idle: uint64 = 0          # ticks of silence that end wire mode (0 = no limit)
+con_last_rx: uint64 = 0            # tick of the last byte received in wire mode
+con_wire_hangup: uint32 = 0        # wire mode was taken from this process: its next read returns 0
+con_wire_sessions: uint64 = 0      # statistics
+con_wire_timeouts: uint64 = 0      # wire sessions ended by silence
+con_wire_orphans: uint64 = 0       # ... by their owner ending without "wireoff"
+con_hw_overruns: uint64 = 0        # the UART's own counts, where the board reports them
+con_hw_errors: uint64 = 0
 con_throttles: uint64 = 0          # how often that happened
 con_ring_max: uint32 = 0           # the fullest the ring has been
 
 
+# Wire mode ends: the mode from before, the sender let go, and what was
+# held is printed.  Thread context.
+def _wire_off():
+    irq: uint32 = cpu_irq_save()
+    if con_mode != CON_WIRE:
+        cpu_irq_restore(irq)
+        return
+    con_mode = con_mode_saved
+    con_wire_owner = 0
+    cpu_irq_restore(irq)
+    kmsg_release()
+
+
+# Once a second, from the reaper thread: has the other side of a wire
+# session been silent for too long?
+def _con_watchdog(arg: uint64) -> int64:
+    if con_mode != CON_WIRE or con_wire_idle == 0:
+        return 0
+    irq0: uint32 = cpu_irq_save()       # a byte may arrive between the two reads
+    now: uint64 = sched_now()
+    last: uint64 = con_last_rx
+    cpu_irq_restore(irq0)
+    if now < last or now - last < con_wire_idle:
+        return 0
+    con_wire_timeouts = con_wire_timeouts + 1
+    con_wire_hangup = con_wire_owner
+    secs: uint64 = con_wire_idle / 1000
+    irq: uint32 = cpu_irq_save()
+    con_count = 0                       # a request that was never finished is not keystrokes
+    con_head = 0
+    cpu_irq_restore(irq)
+    _wire_off()
+    kputs("console: nothing received for ")
+    kput_u64(secs)
+    kputs(" s: the 9P session is over\n")
+    wq_wake_all(&con_wq)
+    return 0
+
+
+# A process has ended (fs/hvfs.ad calls this for every one): if it was the
+# owner of wire mode and did not switch it off, that happens here.
+def console_owner_gone(tid: uint32):
+    if con_wire_hangup == tid:
+        con_wire_hangup = 0
+    if con_mode == CON_WIRE and con_wire_owner == tid:
+        con_wire_orphans = con_wire_orphans + 1
+        _wire_off()
+        kputs("console: the 9P server ended without leaving wire mode\n")
+
+
+# The board's UART error counts, for /proc/console.
+def console_hw_errors(overruns: uint64, errors: uint64):
+    con_hw_overruns = overruns
+    con_hw_errors = errors
+
+
 def console_init():
+    sched_periodic_hook = _con_watchdog
+    sched_periodic_hook_set = 1
     mutex_init(&con_lock)
     mutex_register(&con_lock)
     wq_init(&con_wq)
@@ -105,12 +196,28 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
     elif _ctl_is(msg, n, "rawoff") != 0:
         con_mode = CON_COOKED
     elif _ctl_is(msg, n, "wireon") != 0:
+        secs: uint64 = cast[uint64](CON_WIRE_IDLE_S)
+        i: uint64 = 6
+        while i < n and msg[i] == 32:
+            i = i + 1
+        if i < n and msg[i] >= 48 and msg[i] <= 57:
+            secs = 0
+            while i < n and msg[i] >= 48 and msg[i] <= 57 and secs < 100000:
+                secs = secs * 10 + cast[uint64](msg[i] - 48)
+                i = i + 1
+        irq: uint32 = cpu_irq_save()
         if con_mode != CON_WIRE:
             con_mode_saved = con_mode
+            con_wire_sessions = con_wire_sessions + 1
+        con_wire_owner = current_thread()[0].tid
+        con_wire_idle = secs * 1000
+        con_last_rx = sched_now()
+        con_wire_hangup = 0
+        kmsg_hold()
         con_mode = CON_WIRE
+        cpu_irq_restore(irq)
     elif _ctl_is(msg, n, "wireoff") != 0:
-        if con_mode == CON_WIRE:
-            con_mode = con_mode_saved
+        _wire_off()
     else:
         return -22
     return 0
@@ -127,8 +234,20 @@ def _con_out(c: uint32):
     board_console_tee(c)                # a display, where the board has one
 
 
-# Write from any context.
+# Write from any context.  In wire mode the line is its owner's: anything
+# else (a kernel message through printk, another process's output) is held
+# with the kernel's messages until the mode ends.
 def console_write(buf: Ptr[uint8], n: uint64):
+    if con_mode == CON_WIRE:
+        if sched_running == 0 or sched_in_handler() != 0 or current_thread()[0].tid != con_wire_owner:
+            irq: uint32 = cpu_irq_save()
+            k: uint64 = 0
+            while k < n:
+                if buf[k] != 13:
+                    kmsg_store(cast[uint32](buf[k]))
+                k = k + 1
+            cpu_irq_restore(irq)
+            return
     locked: uint32 = 0
     if con_ready != 0 and sched_running != 0 and sched_in_handler() == 0:
         mutex_lock(&con_lock)
@@ -149,10 +268,15 @@ def _ring_put(c: uint32):
     con_count = con_count + 1
     if con_count > con_ring_max:
         con_ring_max = con_count
-    if con_count >= CON_HIGH and con_throttled == 0:
+    if con_count >= CON_HIGH and con_throttled == 0 and con_mode != CON_WIRE:
         con_throttled = 1
         con_throttles = con_throttles + 1
         board_console_rx_throttle(1)
+    if con_count >= CON_STOP and con_throttled < 2:
+        if con_throttled == 0:
+            con_throttles = con_throttles + 1
+        con_throttled = 2
+        board_console_rx_throttle(2)
 
 
 def _commit_line():
@@ -170,6 +294,7 @@ def console_input(ch: uint32):
     c: uint32 = ch & 255
     con_rx_bytes = con_rx_bytes + 1
     if con_mode == CON_WIRE:
+        con_last_rx = sched_now()
         _ring_put(c)
         wq_wake_all(&con_wq)
         sched_poll_wake()
@@ -251,7 +376,17 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
     if n == 0:
         return 0
     irq: uint32 = cpu_irq_save()
-    while con_count == 0:
+    while con_count == 0 or con_wire_hangup != 0:
+        if con_wire_hangup != 0 and sched_running != 0 and current_thread()[0].tid == con_wire_hangup:
+            # wire mode was taken from its owner (silence): the end of its
+            # connection.  What is typed from now on is not for it.
+            con_wire_hangup = 0
+            cpu_irq_restore(irq)
+            if nonblock != 0:
+                return -1
+            return 0
+        if con_count != 0:
+            break
         if con_eof > 0:
             con_eof = con_eof - 1
             cpu_irq_restore(irq)

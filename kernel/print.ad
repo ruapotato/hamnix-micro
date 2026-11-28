@@ -5,10 +5,66 @@
 from board.board import board_console_putc
 
 
+# Messages held back.  While the console's serial line carries something
+# other than text (9P: the console's wire mode, drivers/tty/console.ad), a
+# kernel message printed into it would corrupt that stream.  kmsg_hold()
+# makes kputc and everything built on it store its bytes instead, in a
+# buffer of KMSG_HELD bytes; what does not fit is dropped and counted.
+# kmsg_release() prints what was held, and says how much was lost.  A fatal
+# report (kernel/fault.ad, kernel/exit.ad) releases first: it is the last
+# thing the system says.
+KMSG_HELD: uint32 = 512
+kmsg_on: uint32 = 0
+kmsg_buf: Array[512, uint8]
+kmsg_n: uint32 = 0
+kmsg_lost: uint32 = 0               # bytes dropped in the current hold
+kmsg_held_total: uint64 = 0         # bytes ever held
+kmsg_lost_total: uint64 = 0         # bytes ever dropped
+
+
+def kmsg_store(c: uint32):
+    kmsg_held_total = kmsg_held_total + 1
+    if kmsg_n >= KMSG_HELD:
+        kmsg_lost = kmsg_lost + 1
+        kmsg_lost_total = kmsg_lost_total + 1
+        return
+    kmsg_buf[kmsg_n] = cast[uint8](c)
+    kmsg_n = kmsg_n + 1
+
+
 def kputc(c: uint32):
+    if kmsg_on != 0:
+        kmsg_store(c)
+        return
     if c == 10:
         board_console_putc(13)
     board_console_putc(c)
+
+
+def kmsg_hold():
+    kmsg_on = 1
+
+
+def kmsg_held() -> uint32:
+    return kmsg_on
+
+
+def kmsg_release():
+    if kmsg_on == 0:
+        return
+    kmsg_on = 0
+    i: uint32 = 0
+    while i < kmsg_n:
+        kputc(cast[uint32](kmsg_buf[i]))
+        i = i + 1
+    if kmsg_n != 0 and kmsg_buf[kmsg_n - 1] != 10:
+        kputc(10)
+    kmsg_n = 0
+    if kmsg_lost != 0:
+        kputs("[console: ")
+        kput_u64(cast[uint64](kmsg_lost))
+        kputs(" more bytes of messages were dropped while the line carried 9P]\n")
+        kmsg_lost = 0
 
 
 def kputs(s: Ptr[uint8]):

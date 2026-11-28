@@ -710,6 +710,16 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if counter == parse_hex(arg):
             return 77
         return 78
+    if seq(cmd, "late") != 0:
+        # a background job that speaks up later: a line on standard output
+        # after `arg` (hex) milliseconds, and 300 ms after that a fault,
+        # which the kernel reports (tests/9p/host_test.py: both must wait
+        # while the console's line carries 9P)
+        sys_sleep_ms(parse_hex(arg))
+        puts("late line from a background job\n")
+        sys_sleep_ms(300)
+        lp: Ptr[volatile uint32] = cast[Ptr[volatile uint32]](0x20000000)
+        return cast[int32](lp[0] & 0x7F)
     if seq(cmd, "peek") != 0:
         # read memory this process may or may not own
         p: Ptr[volatile uint32] = cast[Ptr[volatile uint32]](parse_hex(arg))

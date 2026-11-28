@@ -56,7 +56,7 @@ from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_ti
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
 from kernel.rt import rt_memcpy, rt_memset
 from mm.slab import kmalloc, kfree
-from drivers.tty.console import console_read, console_write
+from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
 from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete
 from kernel.block.blk import blk_init
@@ -2319,6 +2319,7 @@ def vfs_open_count() -> uint32:
 def _vfs_thread_exit(tp: uint64) -> int64:
     t: Ptr[Thread] = thr(tp)
     toks: Array[16, uint64]
+    console_owner_gone(t[0].tid)        # a 9P server on the console line that did not say "wireoff"
     mutex_lock(&fs_lock)
     fd: uint32 = 0
     while fd < VFS_NR_FDS:

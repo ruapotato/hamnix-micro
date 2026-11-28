@@ -911,7 +911,7 @@ echo "[test] === 9. 9P from the host: the device's own tree exported over its co
 python3 -I tests/9p/host_test.py --cmd "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello --halt > $B/9p-host.txt 2>&1; hrc=$?
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
-[ $hrc -eq 0 ] && [ "$nh" = 16 ] && ok "9p: host client against exportfs on the console: $nh checks" || bad "9p: host client: status $hrc, $nh of 16 checks ok"
+[ $hrc -eq 0 ] && [ "$nh" = 23 ] && ok "9p: host client against exportfs on the console: $nh checks" || bad "9p: host client: status $hrc, $nh of 23 checks ok"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

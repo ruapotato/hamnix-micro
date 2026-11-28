@@ -8,7 +8,7 @@
 # emulator run with status 3).
 
 from kernel.cpu import mmio_read32
-from kernel.print import kputs, kput_hex32, kput_u64, kputc
+from kernel.print import kputs, kput_hex32, kput_u64, kputc, kmsg_release
 from kernel.exit import hmicro_exit
 
 
@@ -52,6 +52,7 @@ def fault_bit(v: uint32, bit: uint32, name: Ptr[uint8]):
 # kind: exception number.  frame: address of the stacked
 # {r0,r1,r2,r3,r12,lr,pc,xpsr}.  exc_return: the EXC_RETURN value.
 def hmicro_fault(kind: uint64, frame: uint64, exc_return: uint64):
+    kmsg_release()
     cfsr: uint32 = mmio_read32(0xE000ED28)
     hfsr: uint32 = mmio_read32(0xE000ED2C)
     mmfar: uint32 = mmio_read32(0xE000ED34)

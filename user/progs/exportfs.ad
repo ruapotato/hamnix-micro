@@ -16,6 +16,12 @@
 #                                 four zero bytes), and then the shell has
 #                                 its console back.  tools/hm9p.py is such a
 #                                 client (docs/9p.md).
+#     exportfs -t SECONDS /dev/console [DIR]
+#                                 how long the client may stay silent before
+#                                 the console takes its line back and the
+#                                 server ends (the default is the console's:
+#                                 30 s; 0 = no limit).  A client that died is
+#                                 thus forgotten without a reset.
 #
 # DIR defaults to /.  What the client sees is what this process sees: its
 # namespace, so `ns { bind ... ; exportfs ... }` serves a tailored tree.
@@ -567,10 +573,24 @@ def serve_one() -> int32:
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if argc < 2:
-        say("usage: exportfs -s NAME [DIR]   or   exportfs DEVICE [DIR]\n")
+        say("usage: exportfs -s NAME [DIR]   or   exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     a1: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
     dirarg: int32 = 2
+    idle: Ptr[uint8] = cast[Ptr[uint8]](0)
+    if a1[0] == 45 and a1[1] == 116 and a1[2] == 0:
+        if argc < 4:
+            say("exportfs: -t needs a number of seconds and a device\n")
+            return 2
+        idle = cast[Ptr[uint8]](argv[2])
+        k: uint32 = 0
+        while idle[k] != 0:
+            if idle[k] < 48 or idle[k] > 57 or k > 5:
+                say("exportfs: -t needs a number of seconds\n")
+                return 2
+            k = k + 1
+        a1 = cast[Ptr[uint8]](argv[3])
+        dirarg = 4
     root[0] = 47
     root[1] = 0
     if a1[0] == 45 and a1[1] == 115 and a1[2] == 0:
@@ -587,6 +607,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         rfd = sv[1]
         wfd = sv[1]
         dirarg = 3
+    elif a1[0] == 45:
+        say("usage: exportfs -s NAME [DIR]   or   exportfs [-t SECONDS] DEVICE [DIR]\n")
+        return 2
     else:
         fd: int32 = sys_open_mode(a1, 2)
         if fd < 0:
@@ -611,7 +634,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return 1
     if wire >= 0:
         say("exportfs: 9P on the console until four zero bytes arrive\n")
-        sys_write(wire, "wireon", 6)
+        if idle != cast[Ptr[uint8]](0):
+            copy(&tmp[0], "wireon ")
+            copy(&tmp[7], idle)
+            sys_write(wire, &tmp[0], cast[uint64](slen(&tmp[0])))
+        else:
+            sys_write(wire, "wireon", 6)
     r: int32 = 1
     while r > 0:
         r = serve_one()

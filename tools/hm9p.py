@@ -26,6 +26,14 @@ Several commands can be given in one session, separated by a lone `--`.
 --tcp HOST:PORT        instead of --tty: a TCP socket that carries the serial
                line (an emulator's, or a serial-to-network bridge)
 --no-start     exportfs is already serving (do not type the command)
+--idle N       seconds this program may stay silent before the device takes
+               its console back (exportfs -t N; the device's default is 30,
+               0 = no limit)
+
+If this program is interrupted or fails, it still sends the four zero bytes
+on its way out; if it is killed outright (or the cable is pulled), the
+device notices the silence after the idle time and its console is a
+console again.
 
 As a module: Session(transport) gives a 9P client (class Client) after
 start(); tests/9p/host_test.py uses it.
@@ -281,18 +289,32 @@ class Session:
         self.tr = tr
         self.client = None
 
-    def start(self, root="/", type_command=True, timeout=20.0):
+    def start(self, root="/", type_command=True, timeout=20.0, idle=None):
         if type_command:
-            self.tr.write(b"exportfs /dev/console %s\r" % root.encode())
+            opt = b"" if idle is None else b"-t %d " % idle
+            self.tr.write(b"exportfs %s/dev/console %s\r" % (opt, root.encode()))
         self.tr.read_until(BANNER, timeout)
         self.tr.read_until(b"\n", timeout)
+        self.active = True
         self.client = Client(self.tr)
         return self.client
 
     def end(self, timeout=10.0):
-        """Give the console back to the shell."""
+        """Give the console back to the shell.  Returns what the console
+        printed up to and including exportfs's last line (messages the
+        device held back during the session come out here)."""
         self.tr.write(b"\0\0\0\0")
-        self.tr.read_until(ENDED, timeout)
+        self.active = False
+        return self.tr.read_until(ENDED, timeout)
+
+    def abort(self):
+        """On the way out after a failure: the escape, without waiting."""
+        if getattr(self, "active", False):
+            self.active = False
+            try:
+                self.tr.write(b"\0\0\0\0")
+            except OSError:
+                pass
 
 
 def run_commands(c, words, out=sys.stdout):
@@ -336,7 +358,7 @@ def run_commands(c, words, out=sys.stdout):
 
 def main(argv):
     tty = cmd = tcp = None
-    baud, root, start = 115200, "/", True
+    baud, root, start, idle = 115200, "/", True, None
     i = 0
     while i < len(argv) and argv[i].startswith("--") and argv[i] != "--":
         if argv[i] == "--tty":
@@ -357,6 +379,9 @@ def main(argv):
         elif argv[i] == "--no-start":
             start = False
             i += 1
+        elif argv[i] == "--idle":
+            idle = int(argv[i + 1])
+            i += 2
         else:
             raise SystemExit(__doc__)
     if [tty, cmd, tcp].count(None) != 2 or i >= len(argv):
@@ -374,7 +399,7 @@ def main(argv):
         elif start:
             tr.write(b"\r")             # is a shell listening?
             tr.read_until(b"hamsh$ ", 5)
-        c = s.start(root, start)
+        c = s.start(root, start, idle=idle)
         try:
             run_commands(c, argv[i:])
         except P9Error as e:
@@ -384,7 +409,11 @@ def main(argv):
     except P9Error as e:
         sys.stderr.write("hm9p: %s\n" % e)
         rc = 2
+    except KeyboardInterrupt:
+        sys.stderr.write("hm9p: interrupted\n")
+        rc = 130
     finally:
+        s.abort()
         tr.close()
     return rc
 

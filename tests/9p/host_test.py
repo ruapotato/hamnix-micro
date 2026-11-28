@@ -38,6 +38,7 @@ def main(argv):
     hello = open(argv[2], "rb").read()
     tr = hm9p.Transport.command(argv[1].split()) if argv[0] == "--cmd" else hm9p.Transport.tcp(argv[1])
     halt = "--halt" in argv[3:]
+    tcp = argv[0] == "--tcp"
     try:
         tr.read_until(b"hamsh$ ", 90)
         time.sleep(0.5)
@@ -86,18 +87,89 @@ def main(argv):
         c.write("/dev/gpio/" + pin, b"0\n")
         zero = c.read("/dev/gpio/" + pin)
         check(one == b"1\n" and zero == b"0\n", "a pin switched from the host: /dev/gpio/%s written 1 then 0, read back each time" % pin)
+        # a burst: the largest request the server accepts, four times, each
+        # in one write to the line; then the console's own counters, read
+        # through the same connection
+        big = bytes((i * 11 + 5) & 255 for i in range(4 * (c.msize - 24)))
+        c.write("/tmp/h9big", big)
+        back = c.read("/tmp/h9big")
+        c.remove("/tmp/h9big")
+        st = dict(l.split(":") for l in c.read("/proc/console").decode().splitlines())
+        st = {k: int(v) for k, v in st.items()}
+        check(back == big and st["dropped"] == 0 and st["uart_overruns"] == 0,
+              "four requests of %d bytes, each sent as one burst: read back intact; /proc/console: ring peak %d, dropped %d, UART overruns %d"
+              % (c.msize, st["ring_peak"], st["dropped"], st["uart_overruns"]))
         dt = time.monotonic() - t0
         s.end()
         check(True, "four zero bytes end the session (%d requests in %.1f s)" % (c.calls, dt))
         tr.write(b"echo shell-is-back | wc\r")
         tr.read_until(b"1 1 14", 20)
         check(True, "the shell has its console back: a pipeline typed afterwards runs")
+
+        # --- messages during a session: a background job prints a line 1.5 s
+        # from now and faults 0.3 s later (the kernel reports that)
+        tr.write(b"ptest late 5dc &\r")
+        time.sleep(0.3)
+        c = s.start("/")
+        t0 = time.monotonic()
+        n, good = 0, True
+        while time.monotonic() - t0 < 3.0:
+            good = good and c.read("/proc/version").decode().startswith("Hamnix Micro ")
+            n += 1
+        st = dict(l.split(":") for l in c.read("/proc/console").decode().splitlines())
+        held = int(st["held_bytes"])
+        check(good and held > 60, "%d requests over 3 s while a background job printed and then faulted: every reply intact, %d bytes held back" % (n, held))
+        tail = s.end().decode("utf-8", "replace")
+        check("late line from a background job" in tail and "ended: unprivileged access violation" in tail,
+              "... and both the job's line and the kernel's fault report are printed when the session ends")
+        check(tail.index("late line") < tail.index("console is a console again"), "... before exportfs gives the console back")
+
+        # --- silence: the host stops talking in the middle of a session
+        tr.write(b"\r")
+        time.sleep(0.3)
+        c = s.start("/", idle=2)
+        c.read("/proc/version")
+        tr.write(b"\x20\x00\x00")                 # the start of a request that never comes
+        t0 = time.monotonic()
+        tr.read_until(b"the 9P session is over", 15)
+        dt = time.monotonic() - t0
+        tr.read_until(hm9p.ENDED, 5)
+        s.active = False
+        check(1.5 <= dt <= 6.0, "exportfs -t 2: after %.1f s without a byte from the host the console takes its line back and exportfs ends" % dt)
+        tr.write(b"echo after-silence | wc\r")
+        tr.read_until(b"1 1 14", 20)
+        check(True, "... and the shell works again, with no reset")
+
+        # --- the server itself is killed while the line is in wire mode
+        tr.write(b"\r")
+        time.sleep(0.3)
+        c = s.start("/", idle=0)
+        pid = [l.split()[0] for l in c.read("/proc/tasks").decode().splitlines() if l.endswith(" exportfs")][0]
+        fid, _ = c.walk("/proc/%s/note" % pid)
+        c._rpc(hm9p.TOPEN, hm9p.struct.pack("<IB", fid, 1))
+        tr.write(hm9p.struct.pack("<IBH", 7 + 4 + 8 + 4 + 4, hm9p.TWRITE, 1) + hm9p.struct.pack("<IQI", fid, 0, 4) + b"kill")
+        s.active = False
+        tr.read_until(b"ended without leaving wire mode", 15)
+        tr.write(b"echo after-a-kill | wc\r")
+        tr.read_until(b"1 1 13", 20)
+        check(True, "the server killed in mid-session (a note written through its own connection): the console is a console again")
+        if tcp:
+            # --- the host program dies: its socket closes without the escape
+            c = s.start("/", idle=2)
+            c.read("/proc/version")
+            tr.close()
+            time.sleep(4.0)
+            tr = hm9p.Transport.tcp(argv[1])
+            s = hm9p.Session(tr)
+            tr.write(b"echo host-came-back | wc\r")
+            tr.read_until(b"1 1 15", 20)
+            check(True, "the host program gone without the escape (socket closed), a new one 4 s later finds the shell")
         if halt:
             tr.write(b"halt 0\r")
             tr.read_until(b"exit status 0", 20)
     except hm9p.P9Error as ex:
         check(False, "the session broke: %s" % ex)
-        sys.stderr.write(repr(bytes(tr.log[-600:])) + "\n")
+        sys.stderr.write(repr(bytes(tr.log[-200:])) + "\n" + repr(bytes(tr.pending[-300:])) + "\n")
     finally:
         if tr.proc is not None:
             tr.proc.kill()

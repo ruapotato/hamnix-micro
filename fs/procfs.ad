@@ -20,6 +20,10 @@
 #   /proc/keys          write-only: text typed through the emulated key matrix
 #                       (the TCA8418 model), where a board has it
 #   /proc/screen        the text on the display's character cells, or "no display"
+#   /proc/console       the console's counters: bytes in, the input ring's
+#                       peak, flow control, bytes dropped, the UART's overruns
+#                       and other errors where the board counts them, wire
+#                       (9P) sessions and how they ended, messages held
 #   /proc/<pid>/ns      the namespace of process <pid> as bind and mount
 #                       commands (fs/ns.ad renders it; fs/hvfs.ad serves it).
 #                       "self" stands for the reader's own pid
@@ -39,6 +43,8 @@ from mm.parena import pa_start, pa_end, pa_used, pa_peak
 from drivers.rtc.cmos import rtc_read_unix_time, rtc_set_unix_time, rtc_is_set
 from board.board import board_name
 from kernel.power import power_render
+from drivers.tty.console import con_rx_bytes, con_rx_irqs, con_rx_dropped, con_ring_max, con_throttles, con_hw_overruns, con_hw_errors, con_wire_sessions, con_wire_timeouts, con_wire_orphans, con_mode
+from kernel.print import kmsg_held_total, kmsg_lost_total
 
 PROC_BUF: uint64 = 2048
 
@@ -58,6 +64,7 @@ proc_screen_set: uint32 = 0
 # /proc/keys (write-only): text to type through the emulated key matrix; set
 # by a board that has one (boards/mps2_an500: the TCA8418 model).
 PROC_KEYS: uint32 = 9
+PROC_CONSOLE: uint32 = 10
 proc_keys_fn: Fn[int32, Ptr[uint8], uint64]
 proc_keys_set: uint32 = 0
 
@@ -150,6 +157,8 @@ def proc_lookup(rel: Ptr[uint8]) -> uint32:
         return PROC_SCREEN
     if _streq(rel, "keys") != 0:
         return PROC_KEYS
+    if _streq(rel, "console") != 0:
+        return PROC_CONSOLE
     return 0
 
 
@@ -329,6 +338,28 @@ def _render_mounts(b: Ptr[PBuf]):
         pb_s(b, "flash0        /flash       lfs    rw\n")
 
 
+def _cl(b: Ptr[PBuf], label: Ptr[uint8], v: uint64):
+    pb_name(b, label, 20)
+    pb_u(b, v, 0, 32)
+    pb_c(b, 10)
+
+
+def _render_console(b: Ptr[PBuf]):
+    _cl(b, "mode:", cast[uint64](con_mode))
+    _cl(b, "bytes_in:", con_rx_bytes)
+    _cl(b, "rx_interrupts:", con_rx_irqs)
+    _cl(b, "ring_peak:", cast[uint64](con_ring_max))
+    _cl(b, "sender_held_off:", con_throttles)
+    _cl(b, "dropped:", con_rx_dropped)
+    _cl(b, "uart_overruns:", con_hw_overruns)
+    _cl(b, "uart_other_errors:", con_hw_errors)
+    _cl(b, "wire_sessions:", con_wire_sessions)
+    _cl(b, "wire_timeouts:", con_wire_timeouts)
+    _cl(b, "wire_orphaned:", con_wire_orphans)
+    _cl(b, "held_bytes:", kmsg_held_total)
+    _cl(b, "held_dropped:", kmsg_lost_total)
+
+
 # Render file `which` into buf; returns the length.
 def proc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
     pb: PBuf
@@ -361,6 +392,8 @@ def proc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
         _render_realtime(b)
     elif which == PROC_POWER:
         pb.n = power_render(buf, cap)
+    elif which == PROC_CONSOLE:
+        _render_console(b)
     elif which == PROC_SCREEN:
         if proc_screen_set != 0:
             pb.n = proc_screen_fn(buf, cap)
@@ -375,7 +408,7 @@ def proc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
     pb.p = buf
     pb.n = 0
     pb.cap = cap
-    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\n")
+    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\n")
     i: uint32 = 0
     while i < THREAD_MAX:
         if threads[i].state != T_UNUSED and (threads[i].flags & TF_PROC) != 0:

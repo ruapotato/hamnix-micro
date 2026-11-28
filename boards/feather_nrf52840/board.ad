@@ -28,7 +28,7 @@ from kernel.cpu import mmio_read32, mmio_write32
 from kernel.print import kputs, kput_u64, kput_hex32
 from kernel.sched.core import Thread, threads, thread_create, thread_sleep, systick_handler, proc_ustack_used, thread_kstack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, THREAD_MAX, T_UNUSED, TF_PROC
 from mm.slab import kheap
-from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con_ring_max
+from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con_ring_max, console_hw_errors
 from mm.heap import heap_last_fail_size
 from mm.parena import pa_peak, pa_n_fail
 from soc.nrf52840.soc import UARTE0_BASE, UARTE0_IRQ, RTC1_BASE, RTC1_IRQ, P0_BASE, P1_BASE, FICR_INFO_PART, FICR_INFO_VARIANT, FICR_INFO_RAM, FICR_INFO_FLASH, FICR_DEVICEID0, FICR_DEVICEID1, nvic_enable, nrf52840_system_init, nrf52840_clocks_start, nrf52840_hfxo_release, nrf52840_hfxo_request, hfxo_ok, lfclk_ok, ficr, reset_reason, reset_reason_clear
@@ -173,19 +173,38 @@ def board_console_getc() -> uint32:
 
 
 # Hold the sender off / let it go (drivers/tty/console.ad).
+#   1  the input ring is half full: XOFF.  The receiver keeps running: a
+#      sender that honours XOFF does so only after what its own buffer
+#      still holds (a USB serial adapter: tens of bytes or more), and this
+#      UARTE can keep only a handful of bytes that nobody takes.  Only with
+#      an RTS line, which stops the sender in hardware within a byte, is
+#      the receiver held at once.
+#   2  the ring is nearly full: the receiver is held (in an emulator that
+#      is back-pressure; on the chip without RTS, bytes that still come are
+#      overruns, counted).
+#   0  XON if XOFF was sent, and the receiver runs again.
+con_xoff_sent: uint32 = 0
+
+
 def board_console_rx_throttle(on: uint32):
-    if on != 0:
-        uarte_rx_hold(UARTE0_BASE, 1)
+    if on == 1:
         if CONSOLE_XONXOFF != 0:
+            con_xoff_sent = 1
             uarte_putc(UARTE0_BASE, 0x13)
+        if CONSOLE_RTS_PIN != 0xFF:
+            uarte_rx_hold(UARTE0_BASE, 1)
+    elif on != 0:
+        uarte_rx_hold(UARTE0_BASE, 1)
     else:
-        if CONSOLE_XONXOFF != 0:
+        if con_xoff_sent != 0:
+            con_xoff_sent = 0
             uarte_putc(UARTE0_BASE, 0x11)
         uarte_rx_hold(UARTE0_BASE, 0)
 
 
 def board_console_rx_irq_ack():
     uarte_clear_errors(UARTE0_BASE)
+    console_hw_errors(uarte_rx_overruns, uarte_rx_errors - uarte_rx_overruns)
 
 
 # ---- scheduler tick: RTC1 ---------------------------------------------------

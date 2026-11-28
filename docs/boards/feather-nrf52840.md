@@ -265,6 +265,23 @@ What takes memory at run time:
 | the reserve file data may not take | kernel heap | 8,704 bytes free in one piece |
 | a process's data and stack | program arena, one MPU block | `hamsh` 112 KB (at 0x20020000); `ptest` 24 KB; `ps`, `sleep` 5 KB (this commit, Renode). As measured at earlier milestones: `vi`, `sort` 24 KB; `tail`, `cp` 20 KB; `grep`, `cut` 16 KB; `exportfs`, `notetest` 12 KB; `ls` 10 KB; the small ones 5 KB |
 
+**Since the shell's diet** (after version 0.8; measured in Renode, not yet
+on the board; [`../shell-memory.md`](../shell-memory.md)): the shell is a
+block of 48 KB at its prompt instead of 112 (8 KB of stack, 33 KB of
+static data, 7 KB of heap), and its arenas grow while a line needs more
+and give the memory back at the next prompt. Beside it the arena has
+32 KB below and 80 KB above. A second shell fits (`hamsh FILE`), `cp`
+starts with `exportfs` running and `/srv/pc` mounted (section "Version 0.8
+on the real board": that failed), a script may be longer than 1 KB, a loop
+may use more than 256 values, and a function may call itself twelve
+levels deep. The small programs are 2.5 KB blocks instead of 5. What
+still limits: sixteen threads and processes in all; one command line of
+511 characters; 8 environment variables; 16 functions; and a block
+behind the shell (a background job) stops it from growing past it.
+
+The rows above about `hamsh` (112 KB) and the list that follows describe
+version 0.8:
+
 Beside the shell the arena has one 32 KB gap (below it) and one 16 KB
 gap (above it). **What fits** (Renode): a pipeline of six small programs
 beside the shell; the shell, `exportfs` and two `cat | wc` pipelines

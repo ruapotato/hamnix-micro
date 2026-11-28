@@ -179,9 +179,13 @@ I-cache is on), interrupt latency, and every real card's behaviour.
 | OCRAM | 0x20200000 | 704 KB | the program arena (OCRAM2 512 KB + 6 FlexRAM banks as OCRAM) |
 
 The shell (with the sizes in `boards/teensy41/shell.ad`) is
-183 KB of code, 1.3 KB of data and 219 KB of tables, plus a 32 KB stack: a
-448 KB block, 7/8 of a 512 KB MPU region, which must start at 0x20200000.
-That leaves 256 KB for the programs it runs; `grep` (with the sizes in `progs.ad`) is the
+192 KB of code, 89 KB of static data and a 32 KB stack (313 KB), plus its
+arenas, which are a heap that grows and shrinks
+([`../shell-memory.md`](../shell-memory.md)): a block under a 512 KB MPU
+region, which must start at 0x20200000 and may grow to 448 KB, 7/8 of the
+region (`GROW_hamsh` in `board.mk`). Until version 0.8 the block was
+always 448 KB (219 KB of fixed tables). That leaves at least 256 KB for
+the programs it runs; `grep` (with the sizes in `progs.ad`) is the
 largest at 192 KB.
 
 Consequences, each a limit of this board without PSRAM:

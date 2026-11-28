@@ -155,7 +155,8 @@ matter, with the Feather's values:
 | `fs/ns.ad` | bytes of one namespace's mount table (it grows by 64 as binds are made; docs/namespaces.md) | 4 / 4 / 1 KB |
 | `fs/p9c.ad`, `user/progs/exportfs.ad` | one 9P message: the kernel's buffer per mounted server, exportfs's two buffers | 4120 / 4120 / 1048 bytes |
 | `init/main.ad` | init thread stack | 16 / 16 / 3 KB (2 KB above its guard) |
-| `user/hamnix/hamsh.ad` | the shell's arenas and buffers | 1.5 MB / 218 KB / 104 KB of data |
+| `user/hamnix/hamsh.ad` (`shell.ad`) | the shell's static buffers; its arenas are a heap with start sizes and limits per board ([`shell-memory.md`](shell-memory.md)) | 215 KB / see `shell.ad` / 33 KB static, 7 KB of heap at the prompt |
+| `board.mk` | `GROW_hamsh`: the largest block the shell may grow to | 2 MB / 448 KB / 128 KB |
 | `lib/regex.ad`, `user/hamnix/grep.ad`, `ls.ad`, `lib/passwd/passwd.ad` | grep's tables, ls's listing, the passwd table | the boards' `progs.ad` |
 | `board.mk` | `STACK_<prog>`, `STACK_DEFAULT_BOARD` | 64 / 32 / 8 KB for the shell |
 

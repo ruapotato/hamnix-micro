@@ -16,6 +16,37 @@ run on a real board since: version 0.7 ran on a Feather nRF52840 on
 files, `bind` and 9P over the serial cable. For how the system works
 now, read the handbook; for the commands, [`tour.md`](tour.md).
 
+## After version 0.8: a fork, and the shell's diet
+
+Emulators only when written (QEMU M7 and M4, the Feather image in Renode).
+
+- **Hamnix Micro is a fork of Hamnix now**, its own system sharing the
+  language. The 37 files that came from Hamnix were byte-identical copies,
+  checked by hash and changed only by patch files applied at build time,
+  some per board; they are ordinary source, edited in place. What differs
+  between boards is named sizes in three files per board
+  (`boards/<board>/config.ad`, `progs.ad`, `shell.ad`), which the sources
+  import; an array length may be a named constant for that (Adder).
+  [`PROVENANCE.md`](PROVENANCE.md) records where each file came from.
+- **The shell on the Feather is 48 KB at its prompt, not 112.** Its
+  arenas (strings, syntax nodes, values, list elements, variables, tokens)
+  were static arrays sized by guess; they are one heap that starts at
+  7 KB, grows while a command needs more and gives the memory back at the
+  next prompt. For that a process can move the end of its block
+  (`hmicro_brk`, system call 521). A loop is no longer limited to 256
+  values, a script to 1 KB, and a function may call itself twelve levels
+  deep (it ran off the stack at the fifth). Running out of memory is an
+  error message. [`shell-memory.md`](shell-memory.md) has the
+  measurements, taken with a build switch that costs nothing when off
+  (`make SHMEM_STAT=1`).
+- **Small programs are 2.5 KB blocks instead of 5** on the Feather:
+  stacks from what each used in Renode, and the PC-sized buffers of `cp`,
+  `mv`, `tail`, `cut` and `kill` are the board's.
+- **What did not fit on the real board in version 0.8 fits in Renode**:
+  `cp /bin/hello /n/pc/hello` with `exportfs` running and `/srv/pc`
+  mounted, and a pipeline beside them (a check in `tests/9p/mux_test.py`,
+  which fails against the 0.8 shell).
+
 ## Milestone 8 (version 0.8)
 
 Emulators only when written (QEMU M7 and M4, the Feather image in Renode).

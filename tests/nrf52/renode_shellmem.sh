@@ -37,7 +37,7 @@ shell_kb() { awk -v m="$1" '$0==m{on=1} on && $NF=="hamsh" && $5=="proc"{print $
 idle="$(shell_kb idle-ps)"; trimmed="$(shell_kb trimmed-ps)"; final="$(shell_kb final-ps)"
 LIMIT_KB=48
 [ -n "$idle" ] && [ "$idle" -le $LIMIT_KB ] && ok "the shell at its first prompt is a block of $idle KB (stack, data and heap; the limit here is $LIMIT_KB)" || bad "the shell at its first prompt: '$idle' KB, want at most $LIMIT_KB"
-expect "the arenas at the prompt, and the heap behind them" $S '^arenas nodes=[0-9]+/[0-9]+ .* heap=[0-9]+/[0-9]+ grows=[0-9]+ nomem=0$'
+expect "the arenas at the prompt, and the heap behind them" $S '^arenas nodes=[0-9]+/[0-9]+ .* heap=[0-9]+/[0-9]+ peak=[0-9]+ grows=[0-9]+ nomem=0$'
 expect "a loop of 300 iterations in one line (more values than the arena of 256 held before it could grow)" $S '^grown 44850$'
 g="$(awk '$0=="grown-arenas"{on=1} on && /^arenas /{print; exit}' $S | sed -n 's/.* grows=\([0-9]*\) .*/\1/p')"
 [ -n "$g" ] && [ "$g" -ge 1 ] && ok "... the arenas grew for it ($g times)" || bad "the arenas did not grow (grows='$g')"

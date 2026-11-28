@@ -297,42 +297,42 @@ Addresses of the image built at this commit
 RAM (256 KB)
 0x20040000 +--------------------------------+ end of RAM
            | program arena        160 KB    | one block per process:
-           |   0x2003C000..: 16 KB free     |   stack | argv | data, bss, heap
-           |   0x20020000..: hamsh, 112 KB  |   (code stays in flash)
-           |   0x20018000..: 32 KB free     |
+           |   0x2002C000..: 80 KB free     |   stack | argv | data, bss, heap
+           |   0x20020000..: hamsh, 48 KB   |   (code stays in flash)
+           |   0x20018000..: 32 KB free     |   at its prompt; it grows upwards
 0x20018000 +--------------------------------+ __prog_start
            | shared user arena    256 bytes | unused in the system image
 0x20017F00 +--------------------------------+ __heap_end
-           | kernel heap          57 KB     | kernel stacks, pipes, file data of /,
+           | kernel heap          55 KB     | kernel stacks, pipes, file data of /,
            |                                | 9P message buffers, namespace tables
-0x20009EE0 +--------------------------------+ __heap_start
+0x2000A470 +--------------------------------+ __heap_start
            | fault stack          2 KB      | only for the fatal report
-0x200096E0 +--------------------------------+ __stack_top
+0x20009C68 +--------------------------------+ __stack_top
            | handler stack (MSP)  2 KB      | every exception handler; the boot code before
-0x20008EE0 +--------------------------------+
-           | .bss                 29 KB     | thread table, open files, console ring, UART buffers
-0x20001CC8 +--------------------------------+
+0x20009468 +--------------------------------+
+           | .bss                 30 KB     | thread table, open files, console ring, UART buffers
+0x20001D48 +--------------------------------+
            | .xbss                4.9 KB    | the tmpfs table (32 entries)
-0x200009C8 +--------------------------------+
-           | .data                2.5 KB    |
+0x20000A48 +--------------------------------+
+           | .data                2.6 KB    |
 0x20000000 +--------------------------------+
 
 Flash (1 MB)
 0x000F4000  Adafruit's bootloader                         never written
 0x000EA000  the bootloader layout's application-data area never written
 0x000AD000  __uf2_limit: bootloader 0.2.6 writes nothing at or above this
-0x000A2358  end of the image (44,200 bytes below the limit)
-0x000A1990  initial values of .data                2,504 bytes
-0x00060000  /bin: 38 programs, run in place      268,688 bytes
-0x00049248  end of kernel code and constants; unused up to 0x60000
-0x00026000  vector table, kernel                 143,944 bytes
+0x000A65B8  end of the image (27,208 bytes below the limit)
+0x000A5B70  initial values of .data                2,632 bytes
+0x00060000  /bin: 38 programs, run in place      285,552 bytes
+0x0004B448  end of kernel code and constants; unused up to 0x60000
+0x00026000  vector table, kernel                 152,648 bytes
 0x00001000  SoftDevice S140 (not used; left as it is)
 0x00000000  MBR
 ```
 
-The shell's block must start on a 128 KB boundary (below), and
-`__prog_start` is placed so that it does, with one 32 KB and one 16 KB gap
-left for the programs it runs. The QEMU boards have the same roles at
+The shell's block starts on a 128 KB boundary, so that it can grow to
+128 KB where it lies (section 5.3); `__prog_start` is placed so that 32 KB
+are left below it for the programs it runs, beside what is free above. The QEMU boards have the same roles at
 other addresses and sizes (code at 0, kernel data at 0x20000000, a 4 MB
 kernel heap and an 11 MB program arena at 0x60000000;
 `boards/mps2_an500/link.ld`).
@@ -406,10 +406,20 @@ be coverable by one MPU region: `_region_for` in `kernel/proc.ad` takes
 the smallest power-of-two region that holds the program, and uses the
 sub-region bits so that the block is k/8 of that region (k = 5..8 for all
 but the smallest programs). The block is aligned to the *region's* size.
-The shell on the Feather needs about 104 KB of data and an 8 KB stack: a
-112 KB block, 7/8 of a 128 KB region, at a multiple of 128 KB. With general heap
-allocations scattered through the same memory there would soon be no such
-slot.
+With general heap allocations scattered through the same memory there
+would soon be no slot for a large one.
+
+**A block can change its size** where it lies: `hmicro_brk(end)` (system
+call 521, `proc_brk`) moves its end in steps of an eighth of its region.
+Nothing is ever moved, so a program that will grow has to be *placed*
+with the alignment of the size it may reach. It says so in a note in its
+file (`user/rt/grow.S`; `GROW_<name>` in the build), and the arena keeps
+the room behind it as a *reserve*: other programs are placed outside it
+while there is an outside, and from its far end when there is not. The
+shell is the one program that does this: at its prompt on the Feather it
+is a 48 KB block (8 KB of stack, 33 KB of static data, 7 KB of heap) at
+0x20020000, and it may grow to 128 KB. [`shell-memory.md`](shell-memory.md)
+has the heap and the measurements.
 
 ### 5.4 Loading a program
 
@@ -433,7 +443,8 @@ the static base. So the two halves need not be together. The loader
   (`vfs_rom_addr`). If its code lies inside the board's flash window
   (`board_xip_lo/hi`) and is 8-byte aligned, the code is **run in place**
   and takes no RAM. Otherwise (a program copied to `/tmp`, or read from a
-  9P mount) the code is copied into the block behind the data;
+  9P mount) the code is copied into the block, between the stack and the
+  data (so that a block always ends with its heap);
 * copies the data segment's initial values into the block and leaves the
   rest zero (bss, heap);
 * starts the program with r9 = the address the data went to.
@@ -463,7 +474,8 @@ them to the top of the new stack and builds the first exception frame
 below them, so the first "return" into the process enters
 `hmicro_crt_start(argc, argv, envp)` in `user/rt/rt.ad`.
 
-A program's memory is fixed at start. There is no `brk`; `sys_mmap` inside
+A program's memory is fixed at start unless it moves the end of its block
+itself (`hmicro_brk`, section 5.3; only the shell does). `sys_mmap` inside
 a process is not a system call but the run-time handing out the heap that
 was linked into the program's bss.
 
@@ -475,7 +487,7 @@ was linked into the program's bss.
 | fault stack: the fatal report only | static | 2 KB / 2 KB | none |
 | kernel stack of a process: its system calls run on it | kernel heap | 16 KB / 3.5 KB | lowest 1 KB, MPU region 7 |
 | stack of a kernel thread (`idle`, `reaper`, `init`, a board's) | kernel heap | per thread, at least 2 KB | lowest 1 KB, region 7 |
-| a process's own stack | bottom of its block | link-time; 8 KB default, 4 KB default on the Feather | the block's lower edge |
+| a process's own stack | bottom of its block | link-time; 8 KB default, 2 KB default on the Feather (measured needs: [`shell-memory.md`](shell-memory.md)) | the block's lower edge |
 
 Every stack is filled with a pattern when it is made, and
 `cat /proc/stacks` shows the high-water mark of each. The Feather's sizes
@@ -1331,9 +1343,11 @@ These follow from the design above; the README has the full list.
   block is readable, writable and executable throughout.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot.
-* **The shell is the largest user of RAM**: about 112 KB on the Feather,
-  103 KB of it fixed tables, with a history of 2 lines there. Against the
-  design goal this is the first thing to shrink; a diet is planned.
+* **The shell is the largest user of RAM**: 48 KB at its prompt on the
+  Feather (it was 112 KB in version 0.8), 33 KB of that static buffers;
+  its arenas grow while a command needs more and shrink afterwards
+  ([`shell-memory.md`](shell-memory.md)). Measured in Renode, not yet on
+  the board.
 * **All interrupts have one priority**, console output is polled, and a
   few critical sections are long (`make irqoff` measures them).
 * **9P**: one request at a time per connection, no `Tflush`, no

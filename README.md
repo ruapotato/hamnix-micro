@@ -170,6 +170,8 @@ the untested parts.
 | [`docs/notes.md`](docs/notes.md) | notes (`notify`, `noted`, `/proc/<pid>/note`), `/proc/<pid>/ctl` |
 | [`docs/services.md`](docs/services.md) | the shell's service supervisor and `/proc/svc` |
 | [`docs/syscalls.md`](docs/syscalls.md) | the system-call table, the calling convention, `/proc`, differences from Hamnix |
+| [`docs/shell-memory.md`](docs/shell-memory.md) | the shell's memory: what it uses (measured), its heap that grows and shrinks, out of memory, what each program in `/bin` takes |
+| [`docs/PROVENANCE.md`](docs/PROVENANCE.md) | which files came from Hamnix, and at which commit |
 | [`docs/power.md`](docs/power.md) | tickless idle, suspend, the board's hooks, what was measured |
 | [`docs/porting.md`](docs/porting.md) | what a new board, chip family or architecture needs; the size knobs |
 | [`docs/boards/feather-nrf52840.md`](docs/boards/feather-nrf52840.md) | the Feather: reference, what has run on the real board, and the lab history |
@@ -395,10 +397,13 @@ linked. A C file works the same way (`user/progs/crel.c`).
   (`cat << EOF` is `cat` on the console); a word ending in `:` starts a
   block, so `cut -d:` must be written `cut -d ":"`; `kill %1` does not
   parse, `kill PID` does; a number such as `01` is printed as `1`.
-- The shell is large: a 400 KB file and a 2 MB block per running instance
-  on the QEMU boards; on the Feather about 112 KB of RAM, 103 KB of it
-  fixed tables, and a history of only 2 lines. A diet for the shell is
-  planned and the history is being fixed.
+- The shell is the largest program: on the Feather a 48 KB block of RAM
+  at its prompt (it was 112 KB in version 0.8; its arenas are a heap
+  that grows while a command needs more and shrinks afterwards), 33 KB of
+  that still static buffers; a 371 KB file and a 768 KB block (it was
+  2 MB) on the QEMU boards, where its code is in RAM too. Measured in emulators
+  ([`docs/shell-memory.md`](docs/shell-memory.md)); the real Feather has
+  not run it yet.
 - FAT: FAT32 only, new names 8.3 only, no `mkdir`, no rename, no redirection
   to a file on it, one volume.
 - A thread that faults while it holds a kernel lock no longer blocks the

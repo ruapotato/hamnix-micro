@@ -4,9 +4,12 @@
 # (user/hamnix/hamsh.ad imports these as `board.shell`; docs/shell-memory.md
 # says where the numbers come from).
 #
-# 256 KiB of RAM for everything.  The shell starts with about 9 KiB of
-# arenas and its block may grow to 128 KiB (GROW_hamsh in board.mk) while
-# nothing else has the memory behind it.
+# 256 KiB of RAM for everything.  With these numbers the shell at its
+# prompt is a block of 48 KiB: 8 of stack (board.mk), 33 of static data,
+# 7 of arenas.  The block may grow to 128 KiB (GROW_hamsh in board.mk)
+# while nothing else has the memory behind it.  The start sizes below are
+# a little above what an ordinary command line needs, and fill the 48 KiB;
+# make them larger and the block is 56.
 
 # ---- arenas: a heap that grows and shrinks -------------------------------------
 # Each starts at its _INIT size, grows by half when full, and is cut back
@@ -30,20 +33,20 @@ SH_TOK_INIT: uint64 = 40          # tokens of one input: a line, or a whole sour
 SH_TOK_LIMIT: uint64 = 4096
 
 # ---- tables and buffers of fixed size (static data of the shell) ----------------
-LINE_MAX: uint64 = 512                  # one logical input line (multi-line)
-ARGV_MAX: uint64 = 64                   # argv slots for an external command
-ENV_MAX: uint64 = 8
-FN_MAX: uint64 = 16
-ALIAS_MAX: uint64 = 32
-NEWSHELL_BUF_MAX: uint64 = 256
-JOBS_MAX: uint64 = 8
-SVC_MAX: uint64 = 2
-SVC_SPAWN_ARGV_BYTES: uint64 = 256
-SVC_DEF_BUF_MAX: uint64 = 512
-ED_LINE_MAX: uint64 = 511               # < LINE_MAX (2048) so the '\n' always fits
-CMP_BUF_MAX: uint64 = 512               # tab completion: candidates, and a directory listing
-HIST_WID: uint64 = 511                  # bytes per stored history line (== ED_LINE_MAX)
-HIST_BYTES: uint64 = 1024               # the history ring: packed lines, the oldest go when a new one needs room
+LINE_MAX: uint64 = 512                  # one logical input line (with its continuation lines)
+ARGV_MAX: uint64 = 64                   # words of one command (argv slots)
+ENV_MAX: uint64 = 8                     # environment variables
+FN_MAX: uint64 = 16                     # functions (`def`)
+ALIAS_MAX: uint64 = 32                  # aliases
+NEWSHELL_BUF_MAX: uint64 = 256          # newshell: the passwd file
+JOBS_MAX: uint64 = 8                    # background jobs
+SVC_MAX: uint64 = 2                     # services
+SVC_SPAWN_ARGV_BYTES: uint64 = 256      # a service's command line, split into words
+SVC_DEF_BUF_MAX: uint64 = 512           # a service definition file
+ED_LINE_MAX: uint64 = 511               # the line being edited (= LINE_MAX - 1, so that the newline fits)
+CMP_BUF_MAX: uint64 = 512               # tab completion: the candidates to list
+HIST_WID: uint64 = 511                  # the longest line history keeps (= ED_LINE_MAX)
+HIST_BYTES: uint64 = 1024               # the history ring: the last 48 lines, or as many as fit this many bytes
 
 # ---- the stack -------------------------------------------------------------------
-SH_STACK_RESERVE: uint64 = 3072         # a function call or a nested expression is refused when fewer bytes than this are left
+SH_STACK_RESERVE: uint64 = 3072         # no deeper function call or nesting when fewer bytes of stack are left

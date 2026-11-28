@@ -288,6 +288,13 @@ call 518) prints `[hmicro] exit status N` and requests a system reset
 `-no-reboot` ends its run there, which is the whole protocol between an
 image and the test harness.
 
+On the Feather there is one more step in front of step 1 since the
+firmware self-update: the bootloader starts **stage-0**, 8 KB at the start
+of the application area, which checks the system image's CRC and starts
+it, or stays and waits on the console UART for `tools/hmflash.py`. `halt
+fwupdate` hands the running system to the same code. [`update.md`](update.md)
+describes it. Emulator-tested only.
+
 On the Feather the red LED shows three stages without a console: on at
 step 3, blinking at 1 Hz once the scheduler and its tick run, and N short
 flashes repeated after a fatal error with code N.

@@ -40,7 +40,7 @@ and is even less tested than the Express: it has never run on a Sense.
 | LEDs, button | red P1.15 (`/dev/gpio/red`; the heartbeat until something writes to it), blue P1.10 (`/dev/gpio/blue`), user switch P1.02 (`/dev/gpio/button`) |
 | Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
 | Programs | `/bin` runs in place from flash (RWPI); 38 programs |
-| Image | 0x26000..0xA2358; must end below **0xAD000** ("Layout and the size limit") |
+| Image | 0x26000..0xA7588; must end below **0xAD000** ("Layout and the size limit") |
 | RAM | kernel heap 57 KB, program arena 160 KB |
 | Checks without the board | `make test-nrf52 ADDER=../adder` (section 6) |
 | Storage | none: no card socket; the 2 MB QSPI flash is not used |
@@ -249,18 +249,18 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`):
 | | address | bytes |
 |--|--|--|
 | MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
-| vector table, kernel code and constants | 0x26000..0x49248 | 143,944 |
-| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x49248..0x60000 | 93,624 |
-| `/bin`: 38 programs, run in place | 0x60000..0xA1990 | 268,688 |
-| `.data` initial values | 0xA1990..0xA2358 | 2,504 |
-| **spare below 0xAD000** | 0xA2358..0xAD000 | **44,200** |
+| vector table, kernel code and constants (flash storage included) | 0x26000..0x52F18 | 184,088 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x52F18..0x60000 | 53,480 |
+| `/bin`: 39 programs, run in place | 0x60000..0xA69A8 | 289,192 |
+| `.data` initial values | 0xA69A8..0xA7588 | 3,040 |
+| **spare below 0xAD000** | 0xA7588..0xAD000 | **23,160** |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
 
 RAM, at this commit:
 
 | | address | bytes |
 |--|--|--|
-| `.data`, the tmpfs table (`.xbss`), `.bss` | 0x20000000..0x20008EE0 | 2,504 + 4,864 + 29,208 |
+| `.data`, the tmpfs table (`.xbss`), `.bss` | 0x20000000..0x20009B58 | 3,040 + 4,864 + 31,864 (flash storage added 536 + 2,656; the addresses in the next four rows are 3,192 higher than shown and the kernel heap that much smaller: 52 kB in `/proc/meminfo`) |
 | handler stack (MSP) | ..0x200096E0 | 2,048 |
 | fault stack | ..0x20009EE0 | 2,048 |
 | kernel heap | 0x20009EE0..0x20017F00 | 57,360 usable; 6,416 in use at boot (Renode) |
@@ -421,7 +421,7 @@ Feather from USB. On the Pi:
    the file manager at that moment is normal.
 
 What the UF2 file touches: only 0x26000 up to the end of the image
-(0xA2358 at this commit; it must stay below 0xAD000, see "Layout and the
+(0xA7588 at this commit; it must stay below 0xAD000, see "Layout and the
 size limit"). The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
 40 KB application-data area at 0xEA000, the bootloader at 0xF4000 and its
 settings stay as they were (`tests/nrf52/check_image.py` checks every

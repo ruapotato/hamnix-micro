@@ -260,6 +260,12 @@ def main():
     s.end()
     r.tr.read_until(b"hamsh$ ", 20)
     time.sleep(0.3)
+    # the device full: copies of the shell (1 MB of flash) until one is refused
+    o = r.sh("cp /bin/hamsh /n/flash/s1 ; cp /bin/hamsh /n/flash/s2 ; cp /bin/hamsh /n/flash/s3 ; cp /bin/hamsh /n/flash/s4", 300)
+    check("cp: write: no space left on the flash" in o and "kernel's memory" not in o, "the device filled with copies of the shell: the writer is told `no space left on the flash`")
+    r.sh("rm /n/flash/s1 /n/flash/s2 /n/flash/s3 /n/flash/s4", 120)
+    o = r.sh("echo room again > /n/flash/room ; cat /n/flash/room ; rm /n/flash/room")
+    check("room again\n" in o, "... and after rm there is room again")
     r.sh("echo added by the kernel >> /n/flash/readme")
     r.sh("rm /n/flash/exact")
     check(r.halt_and_save(img3b), "halt; saved")

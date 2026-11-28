@@ -445,7 +445,7 @@ bootloader's limit (0xAD000); the kernel's part ends 62,560 bytes before
   remove, reuse; 300 small files; one file as large as the device takes;
   the wear run; a flipped bit in a small file, a block list and a data
   block.
-* **`tests/flash/session.py`** (59 checks): the running system. The chip
+* **`tests/flash/session.py`** (61 checks): the running system. The chip
   model's memory is saved from the emulator after `halt` and loaded into
   the next emulator: a blank chip, `mkflashfs`, redirections, `cp`, a
   program run from the flash, `vi`, `mv`, `rm`, a pipeline, `df`, 9P

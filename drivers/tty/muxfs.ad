@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the 9P channels of the shared console line as files
+# (drivers/tty/conmux.ad, docs/9p.md):
+#
+#   /dev/mux/export   channel 1: a 9P server on this device reads requests
+#                     here and writes its replies (`exportfs /dev/mux/export`);
+#                     the client is the host tool (tools/hmterm.py) and
+#                     whatever it bridges to (tools/hm9p.py, Linux's 9P
+#                     client).
+#   /dev/mux/pc       channel 2: the 9P server in the host tool, which
+#                     serves a directory of the PC (hmterm.py --share DIR).
+#                     While a directory is shared the file is posted as
+#                     /srv/pc, so `mount /srv/pc /n/pc` is all it takes.
+#
+# Both are plain byte channels, as /dev/eia1 is.  A read or write while no
+# host tool is attached fails at once (-5); a read of /dev/mux/pc gives up
+# after five seconds without an answer.  When a session ends, /srv/pc goes
+# away and connections mounted from it are dead ("9P: the server has
+# gone"): unmount, and mount again once the host tool is back.
+
+from drivers.tty.console import console_mux_read, console_mux_write, console_mux_hook
+from drivers.tty.conmux import mux_share_set
+from fs.devtree import devtree_add
+from fs.srv import srv_post, srv_remove, srv_find, srv_get, SRV_DEVICE
+from fs.p9c import p9c_device_gone
+
+muxfs_pc: int32 = -1                # /dev/mux/pc's number in the device tree
+
+
+def _rd(i: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return console_mux_read(cast[uint32](i), buf, n)
+
+
+def _wr(i: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return console_mux_write(cast[uint32](i), buf, n)
+
+
+# The host tool shares a directory (1) or stopped, or left (0).  Thread
+# context, the console's lock held.
+def _share(on: uint64) -> int64:
+    if muxfs_pc < 0:
+        return 0
+    if on != 0:
+        if srv_post("pc", muxfs_pc, SRV_DEVICE) == 0:
+            mux_share_set(1)
+        return 0
+    rp: int32 = 0
+    wp: int32 = 0
+    if srv_get("pc", &rp, &wp) == 0 and rp == muxfs_pc and wp == SRV_DEVICE:
+        srv_remove("pc")
+    p9c_device_gone(muxfs_pc)
+    mux_share_set(0)
+    return 0
+
+
+def muxfs_init():
+    devtree_add("mux/export", cast[uint64](&_rd), cast[uint64](&_wr), 0)
+    muxfs_pc = devtree_add("mux/pc", cast[uint64](&_rd), cast[uint64](&_wr), 1)
+    console_mux_hook(_share)

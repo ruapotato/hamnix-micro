@@ -508,6 +508,17 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     return cast[int32](free)
 
 
+# The device file a connection runs over leads somewhere else from now on
+# (the host tool at the other end of the console line left): the
+# connection is dead, and a new mount of that device starts a new one.
+def p9c_device_gone(dev: int32):
+    n: uint32 = 0
+    while n < P9C_MAX:
+        if p9_conns[n].used != 0 and p9_conns[n].kind == P9C_DEVICE and p9_conns[n].rp == dev:
+            p9_conns[n].dead = 1
+        n = n + 1
+
+
 # Give up a connection p9c_connect returned if nothing refers to it.
 def p9c_discard(n: uint32):
     p9c_get(cast[uint64](n))

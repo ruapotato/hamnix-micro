@@ -37,6 +37,23 @@
 # messages (kernel/print.ad: kmsg_hold) and what other processes write to
 # the console are held, in a bounded buffer, and printed when the mode ends.
 #
+# The line shared (drivers/tty/conmux.ad, docs/9p.md): a host tool
+# (tools/hmterm.py) sends the five bytes 0x1E "HMX1"; from then on the line
+# carries frames, and the console's text is one channel among three.  The
+# console's mode (cooked, raw) is untouched: keys arrive in frames instead
+# of bare, output leaves in frames.  Nothing owns that mode on the device;
+# it ends when the host says so, when the host has been silent for eight
+# seconds (it pings), or at the first thing on the line that is not a good
+# frame.  While it is on:
+#   * output from threads goes out in frames, under the console's lock;
+#   * output from interrupt handlers (echo, "^C") and the kernel's messages
+#     wait in small buffers for a thread to frame them: the next writer, a
+#     reader of the console (woken for it), or the watchdog once a second;
+#   * no XOFF is sent and the receiver is never held: the host keeps to the
+#     windows instead.
+# A 0x1E is held until the next byte shows whether the handshake follows;
+# if not, what was held is input like any other.
+#
 # Fast input (a pasted block).  Received bytes wait in a ring of CON_RING
 # bytes for a reader.  A reader that is slower than the line (the shell
 # redraws its prompt at every keystroke) would let the ring overflow, so at
@@ -56,8 +73,9 @@
 # the second level exists.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32, mmio_write8
-from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, tty_fg_pgid, WAIT_FOREVER, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set
-from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kputs, kput_u64
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, thread_yield, tty_fg_pgid, WAIT_FOREVER, WAKE_TIMEOUT, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set
+from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kmsg_take, kmsg_pending, kputs, kput_u64
+from drivers.tty.conmux import mux_init, mux_on, mux_leave_req, mux_work, mux_session, mux_idle, mux_last_rx, mux_share_want, mux_share_on, mux_grace_until, mux_fbuf, mux_rxn, mux_echo_n, mux_rx_byte, mux_frame_out, mux_ctl_out, mux_hello_out, mux_flags, mux_ack_due, mux_ack_out, mux_used0, mux_ring_get, mux_reset_take, mux_reset_set, mux_reader, mux_touch, mux_work_done, mux_echo_put, mux_echo_take, mux_enter_state, mux_leave_state, mux_request_leave, mux_wq, MUX_MAXP, MUX_WK_HELLO, MUX_WK_PONG, MUX_WK_SHARE, MUX_END_QUIT, MUX_END_SILENCE, MUX_END_GARBAGE, MUX_SQUELCH
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from board.board import board_console_putc, board_console_rx_ready, board_console_getc, board_console_rx_irq_enable, board_console_rx_irq_ack, board_console_rx_throttle, board_console_tee
 
@@ -100,6 +118,13 @@ con_hw_lost: uint64 = 0
 con_hw_resyncs: uint64 = 0
 con_throttles: uint64 = 0          # how often that happened
 con_ring_max: uint32 = 0           # the fullest the ring has been
+con_magic_n: uint32 = 0            # bytes of the host tool's handshake seen so far
+con_squelch: uint32 = 0            # the shared mode broke: input is dropped until the line is quiet
+con_squelch_t: uint64 = 0
+con_mux_hook: Fn[int64, uint64]    # drivers/tty/muxfs.ad: 1 = post /srv/pc, 0 = take it away
+con_mux_hook_set: uint32 = 0
+con_stage: Array[120, uint8]       # a frame of console text being put together (under con_lock)
+con_tmp: Array[64, uint8]          # ... and echo or held messages on their way into one
 
 
 # Wire mode ends: the mode from before, the sender let go, and what was
@@ -118,6 +143,15 @@ def _wire_off():
 # Once a second, from the reaper thread: has the other side of a wire
 # session been silent for too long?
 def _con_watchdog(arg: uint64) -> int64:
+    if mux_on != 0:
+        irqm: uint32 = cpu_irq_save()
+        nowm: uint64 = sched_now()
+        lastm: uint64 = mux_last_rx
+        cpu_irq_restore(irqm)
+        if mux_idle != 0 and nowm > lastm and nowm - lastm >= mux_idle:
+            mux_request_leave(MUX_END_SILENCE)
+        console_mux_service()
+        return 0
     if con_mode != CON_WIRE or con_wire_idle == 0:
         return 0
     irq0: uint32 = cpu_irq_save()       # a byte may arrive between the two reads
@@ -168,6 +202,7 @@ def console_hw_detail(lost: uint64, resyncs: uint64):
 
 
 def console_init():
+    mux_init()
     sched_periodic_hook = _con_watchdog
     sched_periodic_hook_set = 1
     mutex_init(&con_lock)
@@ -207,6 +242,8 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
     elif _ctl_is(msg, n, "rawoff") != 0:
         con_mode = CON_COOKED
     elif _ctl_is(msg, n, "wireon") != 0:
+        if mux_on != 0:
+            return -16                  # the line is shared with a host tool: /dev/mux/export is the 9P channel
         secs: uint64 = cast[uint64](CON_WIRE_IDLE_S)
         i: uint64 = 6
         while i < n and msg[i] == 32:
@@ -234,15 +271,241 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
     return 0
 
 
-def _con_out(c: uint32):
-    if con_mode == CON_WIRE:
-        board_console_putc(c)
-        return
+def _con_plain(c: uint32):
     if c == 10:
         board_console_putc(13)
         board_console_tee(13)
     board_console_putc(c)
     board_console_tee(c)                # a display, where the board has one
+
+
+# Output made by the line discipline (echo, "^C"): interrupt context, or
+# interrupts masked.
+def _con_out(c: uint32):
+    if con_mode == CON_WIRE:
+        board_console_putc(c)
+        return
+    if mux_on != 0:
+        if c == 10:
+            mux_echo_put(13)
+            board_console_tee(13)
+        mux_echo_put(c)
+        board_console_tee(c)
+        return
+    _con_plain(c)
+
+
+# ---- the line shared with a host tool (see the top, and conmux.ad) ----------
+# Console text as channel-0 frames, LF as CR LF.  con_lock held.
+def _mux_text(buf: Ptr[uint8], n: uint64, tee: uint32):
+    k: uint32 = 0
+    i: uint64 = 0
+    while i < n:
+        c: uint32 = cast[uint32](buf[i])
+        if c == 10:
+            con_stage[k] = 13
+            k = k + 1
+            if tee != 0:
+                board_console_tee(13)
+        con_stage[k] = cast[uint8](c)
+        k = k + 1
+        if tee != 0:
+            board_console_tee(c)
+        i = i + 1
+        if k + 2 > MUX_MAXP:
+            mux_frame_out(0, &con_stage[0], k)
+            k = 0
+    if k != 0:
+        mux_frame_out(0, &con_stage[0], k)
+
+
+# How much of what the host sent on the console channel has been consumed:
+# everything that is no longer in the ring or in the line being edited.
+def _mux_count0():
+    irq: uint32 = cpu_irq_save()
+    fed: uint32 = mux_rxn[0]
+    out: uint32 = con_count + con_line_len
+    if out > fed:
+        out = fed
+    mux_used0(fed - out)
+    cpu_irq_restore(irq)
+
+
+# The mode ends: the host is told, the line is plain, held messages are
+# printed.  Thread context, con_lock held.
+def _mux_leave():
+    mux_ctl_out(66, mux_leave_req, 0, 2)                # 'B' reason
+    if mux_share_on != 0 and con_mux_hook_set != 0:
+        con_mux_hook(0)
+    r: uint32 = mux_leave_state()
+    if r >= MUX_END_GARBAGE:
+        irq: uint32 = cpu_irq_save()
+        con_squelch_t = sched_now()
+        con_squelch = 1
+        cpu_irq_restore(irq)
+    kmsg_release()
+    if r == MUX_END_SILENCE:
+        kputs("console: nothing from the host tool for ")
+        kput_u64(mux_idle / 1000)
+        kputs(" s: a plain console again\n")
+    elif r != MUX_END_QUIT:
+        kputs("console: a bad frame on the line shared with the host tool (")
+        kput_u64(cast[uint64](r))
+        kputs("): a plain console again\n")
+    wq_wake_all(&con_wq)
+    sched_poll_wake()
+
+
+# Is there something a thread must do for the shared line?  Any context.
+def _mux_pending() -> uint32:
+    if mux_on == 0:
+        return 0
+    if mux_leave_req != 0 or mux_work != 0 or mux_echo_n != 0 or kmsg_pending() != 0:
+        return 1
+    _mux_count0()
+    if mux_ack_due(0) != 0 or mux_ack_due(1) != 0 or mux_ack_due(2) != 0:
+        return 1
+    return 0
+
+
+# Do it.  Thread context, con_lock held.
+def _mux_service():
+    if mux_on == 0:
+        return
+    if mux_leave_req != 0:
+        _mux_leave()
+        return
+    if (mux_work & MUX_WK_HELLO) != 0:
+        mux_work_done(MUX_WK_HELLO)
+        mux_hello_out()
+    if (mux_work & MUX_WK_SHARE) != 0:
+        mux_work_done(MUX_WK_SHARE)
+        if con_mux_hook_set != 0 and mux_share_want != mux_share_on:
+            con_mux_hook(cast[uint64](mux_share_want))
+    if (mux_work & MUX_WK_PONG) != 0:
+        mux_work_done(MUX_WK_PONG)
+        mux_ctl_out(112, mux_flags(), 0, 2)             # 'p' flags
+    if mux_echo_n != 0:
+        en: uint32 = mux_echo_take(&con_tmp[0])
+        mux_frame_out(0, &con_tmp[0], en)
+    while kmsg_pending() != 0:
+        mn: uint32 = kmsg_take(&con_tmp[0], 56)
+        _mux_text(&con_tmp[0], cast[uint64](mn), 0)
+    _mux_count0()
+    ch: uint32 = 0
+    while ch < 3:
+        if mux_ack_due(ch) != 0:
+            mux_ack_out(ch)
+        ch = ch + 1
+
+
+# From any thread, without the lock: frames the host is owed, and the end
+# of the mode when it was asked for.
+def console_mux_service():
+    if sched_running == 0 or sched_in_handler() != 0 or _mux_pending() == 0:
+        return
+    if mutex_lock(&con_lock) != 0:
+        return
+    _mux_service()
+    mutex_unlock(&con_lock)
+
+
+def console_mux_hook(f: Fn[int64, uint64]):
+    con_mux_hook = f
+    con_mux_hook_set = 1
+
+
+# Read from channel i + 1 (0: /dev/mux/export, 1: /dev/mux/pc).  Bytes; 0:
+# for the export channel "the connection broke, the host may come back:
+# forget its state", for the pc channel "no answer in five seconds"; -5:
+# no host tool is attached (any more); -4 interrupted.
+def console_mux_read(i: uint32, buf: Ptr[uint8], n: uint64) -> int64:
+    if n == 0:
+        return 0
+    console_mux_service()
+    irq: uint32 = cpu_irq_save()
+    while 1 == 1:
+        if mux_reset_take(i) != 0:
+            cpu_irq_restore(irq)
+            return 0
+        lim: uint64 = WAIT_FOREVER
+        if mux_on == 0:
+            now: uint64 = sched_now()
+            if i != 0 or now >= mux_grace_until:
+                cpu_irq_restore(irq)
+                return -5
+            lim = mux_grace_until - now
+        else:
+            got: uint32 = mux_ring_get(i, buf, n)
+            if got != 0:
+                cpu_irq_restore(irq)
+                console_mux_service()
+                return cast[int64](got)
+            if i != 0:
+                lim = 5000
+        mux_reader(i, 1)
+        w: uint32 = wq_wait(mux_wq(i), lim)
+        mux_reader(i, -1)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+        if w == WAKE_TIMEOUT and mux_on != 0:
+            cpu_irq_restore(irq)
+            return 0
+    return -5
+
+
+# Write to channel i + 1.  n, or -5 when no host tool is attached or the
+# session ended on the way.  The lock is given up between frames, so that
+# the console's text gets through a long message.
+def console_mux_write(i: uint32, buf: Ptr[uint8], n: uint64) -> int64:
+    if sched_running == 0 or sched_in_handler() != 0:
+        return -5
+    ses: uint32 = mux_session
+    done: uint64 = 0
+    while done < n:
+        if mutex_lock(&con_lock) != 0:
+            return -5
+        _mux_service()
+        if mux_on == 0 or mux_leave_req != 0 or mux_session != ses:
+            mutex_unlock(&con_lock)
+            return -5
+        if mux_reset_take(i) != 0:
+            # the answer to a request of a connection that broke: the host
+            # that came back must not see it; the writer learns at its next read
+            mux_reset_set(i)
+            mutex_unlock(&con_lock)
+            return cast[int64](n)
+        k: uint64 = n - done
+        if k > cast[uint64](MUX_MAXP):
+            k = cast[uint64](MUX_MAXP)
+        mux_touch(i)
+        mux_frame_out(i + 1, cast[Ptr[uint8]](cast[uint64](buf) + done), cast[uint32](k))
+        done = done + k
+        mutex_unlock(&con_lock)
+        if done < n:
+            thread_yield()
+    return cast[int64](n)
+
+
+# Console text from a thread while the line is shared.  1 = done.
+def _mux_write(buf: Ptr[uint8], n: uint64) -> uint32:
+    if sched_running == 0 or sched_in_handler() != 0:
+        k: uint64 = 0
+        while k < n:
+            if buf[k] != 13:
+                kmsg_store(cast[uint32](buf[k]))
+            k = k + 1
+        return 1
+    if mutex_lock(&con_lock) != 0:
+        return 1
+    _mux_service()
+    if mux_on == 0:
+        mutex_unlock(&con_lock)
+        return 0
+    _mux_text(buf, n, 1)
+    mutex_unlock(&con_lock)
+    return 1
 
 
 # Write from any context.  In wire mode the line is its owner's: anything
@@ -265,13 +528,20 @@ def console_write(buf: Ptr[uint8], n: uint64):
                     k = k + 1
                 cpu_irq_restore(irq)
             return
+    if mux_on != 0:
+        if _mux_write(buf, n) != 0:
+            return
     locked: uint32 = 0
     if con_ready != 0 and sched_running != 0 and sched_in_handler() == 0:
         mutex_lock(&con_lock)
         locked = 1
     i: uint64 = 0
+    wire: uint32 = cast[uint32](con_mode == CON_WIRE)
     while i < n:
-        _con_out(cast[uint32](buf[i]))
+        if wire != 0:
+            board_console_putc(cast[uint32](buf[i]))
+        else:
+            _con_plain(cast[uint32](buf[i]))
         i = i + 1
     if locked != 0:
         mutex_unlock(&con_lock)
@@ -285,6 +555,8 @@ def _ring_put(c: uint32):
     con_count = con_count + 1
     if con_count > con_ring_max:
         con_ring_max = con_count
+    if mux_on != 0:
+        return                          # the host keeps to a window; XOFF would be a byte outside a frame
     if con_count >= CON_HIGH and con_throttled == 0 and con_mode != CON_WIRE:
         con_throttled = 1
         con_throttles = con_throttles + 1
@@ -374,6 +646,62 @@ def console_input(ch: uint32):
         _con_out(c)
 
 
+# The shared mode starts (the handshake's last byte).  Interrupt context.
+def _mux_enter():
+    if con_throttled != 0:
+        con_throttled = 0
+        board_console_rx_throttle(0)
+    mux_enter_state()
+    kmsg_hold()
+    wq_wake_all(&con_wq)
+    sched_poll_wake()
+
+
+# The host tool's handshake: 0x1E "HMX1".
+def _magic(k: uint32) -> uint32:
+    if k == 0:
+        return 0x1E
+    m: Ptr[uint8] = "HMX1"
+    return cast[uint32](m[k - 1])
+
+
+# One byte from the console's serial line (a keyboard's keys go straight to
+# console_input).  Interrupt context.
+def console_uart_input(ch: uint32):
+    c: uint32 = ch & 255
+    if con_squelch != 0:
+        now: uint64 = sched_now()
+        if now - con_squelch_t < MUX_SQUELCH:
+            con_squelch_t = now
+            return
+        con_squelch = 0
+    if mux_on != 0:
+        n: uint32 = mux_rx_byte(c)
+        k: uint32 = 0
+        while k < n:
+            console_input(cast[uint32](mux_fbuf[k]))
+            k = k + 1
+        return
+    if con_mode != CON_WIRE:
+        if c == _magic(con_magic_n):
+            con_magic_n = con_magic_n + 1
+            if con_magic_n == 5:
+                con_magic_n = 0
+                _mux_enter()
+            return
+        if con_magic_n != 0:
+            held: uint32 = con_magic_n
+            con_magic_n = 0
+            j: uint32 = 0
+            while j < held:
+                console_input(_magic(j))
+                j = j + 1
+            if c == _magic(0):
+                con_magic_n = 1
+                return
+    console_input(c)
+
+
 # IRQ 0: UART0 receive.
 def uart0_rx_handler():
     irq: uint32 = cpu_irq_save()
@@ -382,7 +710,10 @@ def uart0_rx_handler():
     # raises the interrupt again instead of being acknowledged unseen.
     board_console_rx_irq_ack()
     while board_console_rx_ready() != 0:
-        console_input(board_console_getc())
+        console_uart_input(board_console_getc())
+    if mux_on != 0 and _mux_pending() != 0:
+        wq_wake_all(&con_wq)            # a thread has frames to send for us
+        sched_poll_wake()
     cpu_irq_restore(irq)
 
 
@@ -392,6 +723,8 @@ def uart0_rx_handler():
 def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
     if n == 0:
         return 0
+    console_mux_service()
+    serviced: uint32 = 0
     irq: uint32 = cpu_irq_save()
     while con_count == 0 or con_wire_hangup != 0:
         if con_wire_hangup != 0 and sched_running != 0 and current_thread()[0].tid == con_wire_hangup:
@@ -413,6 +746,14 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
         if nonblock != 0:
             cpu_irq_restore(irq)
             return 0
+        if serviced == 0 and _mux_pending() != 0:
+            # woken to send frames for the interrupt handler (echo, acks)
+            cpu_irq_restore(irq)
+            console_mux_service()
+            serviced = 1
+            irq = cpu_irq_save()
+            continue
+        serviced = 0
         wq_wait(&con_wq, WAIT_FOREVER)
         if thread_killed() != 0:
             cpu_irq_restore(irq)
@@ -442,10 +783,11 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
         # one of the openings it takes the rest itself.
         k: uint32 = 0
         while con_throttled == 0 and board_console_rx_ready() != 0:
-            console_input(board_console_getc())
+            console_uart_input(board_console_getc())
             k = k + 1
             if (k & 31) == 0:
                 cpu_irq_restore(irq)
                 irq = cpu_irq_save()
     cpu_irq_restore(irq)
+    console_mux_service()               # the host's window for keys moves on
     return cast[int64](got)

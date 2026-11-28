@@ -9,11 +9,14 @@
 #   /dev/i2c/0/ctl, /dev/i2c/0/data     the I2C bus (drivers/i2c/i2cfs.ad)
 #   /dev/consctl      write: "rawon", "rawoff", "wireon", "wireoff": the
 #                     console's mode (drivers/tty/console.ad)
+#   /dev/mux/export, /dev/mux/pc      the 9P channels of a console line
+#                     shared with a host tool (drivers/tty/muxfs.ad)
 
 from mm.slab import kmalloc, kfree
 from kernel.power import power_render, power_ctl
 from drivers.tty.console import console_ctl
 from drivers.i2c.i2cfs import i2cfs_init
+from drivers.tty.muxfs import muxfs_init
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end
 
 PW_TEXT: uint64 = 768
@@ -53,3 +56,4 @@ def devfiles_init():
     devtree_add("consctl", 0, cast[uint64](&_cc_wr), 0)
     devtree_add("power/ctl", cast[uint64](&_pw_rd), cast[uint64](&_pw_wr), 0)
     i2cfs_init()
+    muxfs_init()

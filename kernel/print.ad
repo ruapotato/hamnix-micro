@@ -54,6 +54,29 @@ def kmsg_held() -> uint32:
     return kmsg_on
 
 
+def kmsg_pending() -> uint32:
+    return kmsg_n
+
+
+# Take up to cap held bytes out (the console frames them while its line is
+# shared with a host tool: messages are then late, not lost).
+def kmsg_take(buf: Ptr[uint8], cap: uint32) -> uint32:
+    irq: uint32 = cpu_irq_save()
+    n: uint32 = kmsg_n
+    if n > cap:
+        n = cap
+    i: uint32 = 0
+    while i < n:
+        buf[i] = kmsg_buf[i]
+        i = i + 1
+    while i < kmsg_n:
+        kmsg_buf[i - n] = kmsg_buf[i]
+        i = i + 1
+    kmsg_n = kmsg_n - n
+    cpu_irq_restore(irq)
+    return n
+
+
 def kmsg_release():
     if kmsg_on == 0:
         return

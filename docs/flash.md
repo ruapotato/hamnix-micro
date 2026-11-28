@@ -586,3 +586,21 @@ flash (typed, output not captured).
 
 A stall first reported from the board (`wc FILE`, `head FILE`, `od FILE`)
 was not the flash: those programs read standard input only.
+
+Later the same day, commit `5ed0536` on the chip:
+
+* 360 rewrites of one small file in loops: log compaction and the first
+  real erases (`erases 4`), content right after each loop and after a
+  reset (`halt 0`).
+* The device filled with twelve copies of `/bin/hamsh` (170 KB each):
+  `free 3K`, the thirteenth refused with "no space left" (the message
+  wrongly speaks of the kernel's memory: it is the tmpfs wording). All
+  removed: `free 1996K`. A copy written onto the reused sectors
+  (`erases 86` by then, `most 2`) fetched to the PC: identical.
+  `errors 0` throughout.
+
+Still not run on the chip: a power cut, Ctrl-C during a long copy.
+
+Seen beside it: a nested shell loop of 10 x 20 literal items ended with
+`hamsh: uncaught exception: value arena exhausted (VAL_MAX=256 live
+cells)` on the Feather's shell configuration.

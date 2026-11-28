@@ -32,6 +32,7 @@ from kernel.printk.printk import (
     printk_set_level, PRINTK_LEVEL_EMERG,
 )
 from fs.vfs_mount import vfs_mount_fat
+from mm.slab import kmalloc, kfree
 from kernel.sched.core import current_task_uid
 
 extern def memcpy(dst: Ptr[uint8], src: Ptr[uint8], n: uint64) -> Ptr[uint8]
@@ -81,8 +82,33 @@ fat_fat_start_lba:    uint64 = 0
 # kmalloc, and the kernel never calls FAT routines reentrantly so
 # a global scratch is safe. SECTOR_SIZE-sized; if a future image
 # bumps cluster size we'll resize.
-fat_sector_buf: Array[512, uint8]
-fat_fat_buf:    Array[512, uint8]
+# Hamnix Micro: the two sector buffers and the long-name buffers below
+# (1,936 bytes together) come from the kernel heap when a volume is looked
+# at (fat_init) and go back if it is not a FAT volume.  A board without a
+# card, or with none in the socket, does not hold them.
+fat_sector_buf: Ptr[uint8]
+fat_fat_buf:    Ptr[uint8]
+_fat_mem: uint64 = 0
+
+
+def _fat_bufs() -> int32:
+    if _fat_mem != 0:
+        return 0
+    m: uint64 = kmalloc(1936)
+    if m == 0:
+        return -1
+    _fat_mem = m
+    fat_sector_buf = cast[Ptr[uint8]](m)
+    fat_fat_buf = cast[Ptr[uint8]](m + 512)
+    _lk_lfn_collect = cast[Ptr[uint8]](m + 1024)
+    _lk_lfn_decoded = cast[Ptr[uint8]](m + 1664)
+    return 0
+
+
+def _fat_bufs_free():
+    if _fat_mem != 0:
+        kfree(_fat_mem)
+        _fat_mem = 0
 
 
 def _read_u16_le(p: Ptr[uint8]) -> uint16:
@@ -99,19 +125,25 @@ def _read_u32_le(p: Ptr[uint8]) -> uint32:
 def fat_init(slot: int32) -> int32:
     # Read sector 0 (the BPB) and pull out the geometry. Returns 0
     # on success, -1 on read failure / non-FAT image.
+    if _fat_bufs() != 0:
+        printk0("fat: no memory for the sector buffers\n")
+        return -1
     rc: int32 = blk_read_sectors(slot, 0, 1, &fat_sector_buf[0])
     if rc != 0:
         printk0("fat: failed to read boot sector\n")
+        _fat_bufs_free()
         return -1
     p: Ptr[uint8] = &fat_sector_buf[0]
     # Boot signature 0x55 0xAA at offset 510.
     if p[510] != 0x55 or p[511] != 0xAA:
         printk0("fat: bad boot signature\n")
+        _fat_bufs_free()
         return -1
     bytes_per_sector: uint64 = cast[uint64](_read_u16_le(
         cast[Ptr[uint8]](cast[uint64](p) + 11)))
     if bytes_per_sector != SECTOR_SIZE:
         printk1("fat: unsupported sector size %d\n", bytes_per_sector)
+        _fat_bufs_free()
         return -1
 
     fat_blockdev_slot    = slot
@@ -294,8 +326,8 @@ def _fat_streq_ci(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
 # Dedicated LFN-reassembly scratch for the path-resolution scan, kept
 # separate from fat_find_by_longname's _lfn_collect/_lfn_decoded so the
 # two code paths never alias. Module-scope (FAT routines never reenter).
-_lk_lfn_collect: Array[640, uint8]      # up to 20 physical LFN slots
-_lk_lfn_decoded: Array[272, uint8]      # decoded long name (NUL-term)
+_lk_lfn_collect: Ptr[uint8]             # 640 bytes: up to 20 physical LFN slots (_fat_bufs)
+_lk_lfn_decoded: Ptr[uint8]             # 272 bytes: decoded long name (NUL-term)
 
 
 def _lookup_in_dir(dir_cluster: uint64, target83: Ptr[uint8],

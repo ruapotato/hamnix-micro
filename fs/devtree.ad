@@ -57,34 +57,99 @@ def _path(i: uint32) -> Ptr[uint8]:
     return cast[Ptr[uint8]](cast[uint64](dt_nodes[i].path))
 
 
+# A path may hold one component that is "#": any decimal number n < 64 whose
+# bit is set in the uint64 the node's `arg` points at ("gpio/#",
+# "pwm/#/ctl").  One node then stands for all those files; its functions get
+# the number as their first argument.  A file's number (what devtree_find
+# returns and the VFS keeps in a descriptor) is the node's index, plus
+# (n + 1) << 8 for such a file.
+DT_ANY: uint8 = 35                  # '#'
+DT_NONE: uint32 = 0xFFFFFFFF
+
+
+def _mask(i: uint32) -> uint64:
+    return cast[Ptr[uint64]](cast[uint64](dt_nodes[i].arg))[0]
+
+
+# Walk node i's path and `rel` ("/i2c/0/ctl", or a directory "/i2c")
+# together to the end of rel.  1 = rel fits so far: plen[0] is how much of
+# the path it covers, num[0] the number that stood for "#" (DT_NONE: none).
+def _cmp(i: uint32, rel: Ptr[uint8], num: Ptr[uint32], plen: Ptr[uint32]) -> uint32:
+    p: Ptr[uint8] = _path(i)
+    a: uint32 = 0
+    b: uint32 = 1
+    num[0] = DT_NONE
+    while rel[b] != 0:
+        if p[a] == DT_ANY:
+            v: uint32 = 0
+            d: uint32 = 0
+            while rel[b] >= 48 and rel[b] <= 57 and d < 3:
+                v = v * 10 + cast[uint32](rel[b]) - 48
+                b = b + 1
+                d = d + 1
+            if d == 0 or v >= 64 or (rel[b] != 0 and rel[b] != 47):
+                return 0
+            if d > 1 and rel[b - d] == 48:
+                return 0                # "07" is not the name of file 7
+            if ((_mask(i) >> cast[uint64](v)) & 1) == 0:
+                return 0
+            num[0] = v
+            a = a + 1
+        elif p[a] != 0 and p[a] == rel[b]:
+            a = a + 1
+            b = b + 1
+        else:
+            return 0
+    plen[0] = a
+    return 1
+
+
 # rel is the path below /dev with its leading slash ("/i2c/0/ctl").  The
 # file's number, or -1.
 def devtree_find(rel: Ptr[uint8]) -> int32:
-    if rel[0] != 47:
+    if rel[0] != 47 or rel[1] == 0:
         return -1
     i: uint32 = 0
+    num: uint32 = 0
+    a: uint32 = 0
     while i < dt_count:
-        p: Ptr[uint8] = _path(i)
-        k: uint32 = 0
-        while p[k] != 0 and p[k] == rel[k + 1]:
-            k = k + 1
-        if p[k] == 0 and rel[k + 1] == 0:
+        if _cmp(i, rel, &num, &a) != 0 and _path(i)[a] == 0:
+            if num != DT_NONE:
+                return cast[int32](i | ((num + 1) << 8))
             return cast[int32](i)
         i = i + 1
     return -1
 
 
+# Is n a file's number?
+def devtree_valid(n: uint32) -> uint32:
+    i: uint32 = n & 255
+    if i >= dt_count or (n >> 8) > 64:
+        return 0
+    sub: uint32 = n >> 8
+    p: Ptr[uint8] = _path(i)
+    k: uint32 = 0
+    any: uint32 = 0
+    while p[k] != 0:
+        if p[k] == DT_ANY:
+            any = 1
+        k = k + 1
+    if any == 0:
+        return cast[uint32](sub == 0)
+    if sub == 0:
+        return 0
+    return cast[uint32]((_mask(i) >> cast[uint64](sub - 1)) & 1)
+
+
 # How many bytes of node i's path the directory `rel` ("" = /dev itself,
 # "/i2c") covers, counting the slash after it; 0 if the node is not below it.
 def _below(i: uint32, rel: Ptr[uint8]) -> uint32:
-    p: Ptr[uint8] = _path(i)
     if rel[0] == 0:
         return 1
-    k: uint32 = 0
-    while rel[k + 1] != 0 and p[k] == rel[k + 1]:
-        k = k + 1
-    if rel[k + 1] == 0 and p[k] == 47:
-        return k + 2
+    num: uint32 = 0
+    a: uint32 = 0
+    if _cmp(i, rel, &num, &a) != 0 and _path(i)[a] == 47:
+        return a + 2
     return 0
 
 
@@ -99,64 +164,108 @@ def devtree_is_dir(rel: Ptr[uint8]) -> uint32:
     return 0
 
 
+# Append "NAME\n" to buf[start..off) unless it is there; the new length.
+def _list_put(buf: Ptr[uint8], cap: uint64, start: uint64, off: uint64, p: Ptr[uint8], l: uint64) -> uint64:
+    q: uint64 = start
+    while q < off:
+        e: uint64 = q
+        while e < off and buf[e] != 10:
+            e = e + 1
+        if e - q == l:
+            k: uint64 = 0
+            while k < l and buf[q + k] == p[k]:
+                k = k + 1
+            if k == l:
+                return off
+        q = e + 1
+    if off + l + 1 <= cap:
+        rt_memcpy(cast[uint64](buf) + off, cast[uint64](p), l)
+        buf[off + l] = 10
+        off = off + l + 1
+    return off
+
+
 # Append the names directly below directory `rel` to buf[0..off) as
 # "NAME\n" lines, each once.  Returns the new length.
 def devtree_list(rel: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uint64:
     start: uint64 = off
+    dig: Array[4, uint8]
     i: uint32 = 0
     while i < dt_count:
         b: uint32 = _below(i, rel)
         if b != 0:
             p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](_path(i)) + cast[uint64](b) - 1)
-            l: uint64 = 0
-            while p[l] != 0 and p[l] != 47:
-                l = l + 1
-            # listed already? (the nodes of one directory are registered together)
-            seen: uint32 = 0
-            q: uint64 = start
-            while q < off and seen == 0:
-                e: uint64 = q
-                while e < off and buf[e] != 10:
-                    e = e + 1
-                if e - q == l:
-                    k: uint64 = 0
-                    while k < l and buf[q + k] == p[k]:
-                        k = k + 1
-                    if k == l:
-                        seen = 1
-                q = e + 1
-            if seen == 0 and off + l + 1 <= cap:
-                rt_memcpy(cast[uint64](buf) + off, cast[uint64](p), l)
-                buf[off + l] = 10
-                off = off + l + 1
+            if p[0] == DT_ANY:
+                m: uint64 = _mask(i)
+                v: uint32 = 0
+                while v < 64:
+                    if ((m >> cast[uint64](v)) & 1) != 0:
+                        l2: uint64 = 0
+                        if v >= 10:
+                            dig[0] = cast[uint8](48 + v / 10)
+                            l2 = 1
+                        dig[l2] = cast[uint8](48 + v % 10)
+                        off = _list_put(buf, cap, start, off, &dig[0], l2 + 1)
+                    v = v + 1
+            else:
+                l: uint64 = 0
+                while p[l] != 0 and p[l] != 47:
+                    l = l + 1
+                off = _list_put(buf, cap, start, off, p, l)
         i = i + 1
     return off
 
 
-def devtree_read(i: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    if i >= dt_count:
+def _arg(n: uint32) -> uint64:
+    if (n >> 8) != 0:
+        return cast[uint64]((n >> 8) - 1)
+    return cast[uint64](dt_nodes[n & 255].arg)
+
+
+def devtree_read(n: uint32, buf: Ptr[uint8], cnt: uint64, pos: uint64) -> int64:
+    i: uint32 = n & 255
+    if devtree_valid(n) == 0:
         return DT_ENOENT
     if dt_nodes[i].rd == 0:
         return DT_EBADF
     f: Fn[int64, uint64, Ptr[uint8], uint64, uint64] = cast[Fn[int64, uint64, Ptr[uint8], uint64, uint64]](cast[uint64](dt_nodes[i].rd))
-    return f(cast[uint64](dt_nodes[i].arg), buf, n, pos)
+    return f(_arg(n), buf, cnt, pos)
 
 
-def devtree_write(i: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    if i >= dt_count:
+def devtree_write(n: uint32, buf: Ptr[uint8], cnt: uint64, pos: uint64) -> int64:
+    i: uint32 = n & 255
+    if devtree_valid(n) == 0:
         return DT_ENOENT
     if dt_nodes[i].wr == 0:
         return DT_EBADF
     f: Fn[int64, uint64, Ptr[uint8], uint64, uint64] = cast[Fn[int64, uint64, Ptr[uint8], uint64, uint64]](cast[uint64](dt_nodes[i].wr))
-    return f(cast[uint64](dt_nodes[i].arg), buf, n, pos)
+    return f(_arg(n), buf, cnt, pos)
 
 
-def devtree_can(i: uint32, write: uint32) -> uint32:
-    if i >= dt_count:
+def devtree_can(n: uint32, write: uint32) -> uint32:
+    i: uint32 = n & 255
+    if devtree_valid(n) == 0:
         return 0
     if write != 0:
         return cast[uint32](dt_nodes[i].wr != 0)
     return cast[uint32](dt_nodes[i].rd != 0)
+
+
+# A driver's own words for an error: dt_fail(-16, "pin 6 is the spi's")
+# returns the errno and leaves the text for the VFS to hand to the caller
+# (fs/hvfs.ad, _tree_io; errstr).  The text is a string constant.
+dt_errmsg: uint32 = 0
+
+
+def dt_fail(code: int64, msg: Ptr[uint8]) -> int64:
+    dt_errmsg = cast[uint32](cast[uint64](msg))
+    return code
+
+
+def devtree_take_err() -> Ptr[uint8]:
+    m: uint32 = dt_errmsg
+    dt_errmsg = 0
+    return cast[Ptr[uint8]](cast[uint64](m))
 
 
 # ---- helpers for the drivers' read and write functions ----------------------

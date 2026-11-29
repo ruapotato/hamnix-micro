@@ -9,6 +9,9 @@
 #   /dev/i2c/0/ctl, /dev/i2c/0/data     the I2C bus (drivers/i2c/i2cfs.ad)
 #   /dev/consctl      write: "rawon", "rawoff", "wireon", "wireoff": the
 #                     console's mode (drivers/tty/console.ad)
+#   /dev/ticks        read: the kernel's clock in milliseconds since it
+#                     started, as a decimal number and a newline (the
+#                     clock /dev/gpioev's lines are stamped with)
 #   /dev/mux/export, /dev/mux/pc      the 9P channels of a console line
 #                     shared with a host tool (drivers/tty/muxfs.ad)
 
@@ -17,7 +20,8 @@ from kernel.power import power_render, power_ctl
 from drivers.tty.console import console_ctl
 from drivers.i2c.i2cfs import i2cfs_init
 from drivers.tty.muxfs import muxfs_init
-from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, DtOut, dt_u, dt_c
+from kernel.sched.core import sched_now
 
 PW_TEXT: uint64 = 768
 
@@ -52,7 +56,21 @@ def _cc_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return cast[int64](n)
 
 
+def _ticks_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if pos != 0:
+        return 0                        # one number a read from the start
+    text: Array[24, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 24
+    dt_u(&o, sched_now())
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, 0)
+
+
 def devfiles_init():
+    devtree_add("ticks", cast[uint64](&_ticks_rd), 0, 0)
     devtree_add("consctl", 0, cast[uint64](&_cc_wr), 0)
     devtree_add("power/ctl", cast[uint64](&_pw_rd), cast[uint64](&_pw_wr), 0)
     i2cfs_init()

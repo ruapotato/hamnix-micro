@@ -7,8 +7,12 @@
 #
 #     echo 'drive 5 1' > /dev/model/gpio
 #     cat /dev/model/gpio          one line per pin: "5 in 1"
+#
+# Every change of an output, a direction or an outside level is followed by
+# gpioev_scan(), as a real board's pin interrupt would be: the files
+# /dev/gpioev/0..7 (drivers/gpio/gpiofs.ad) report the changes.
 
-from drivers.gpio.gpiofs import gpiofs_set_board, gpiofs_add
+from drivers.gpio.gpiofs import gpiofs_set_board, gpiofs_add_pins, gpiofs_set_watch, gpioev_scan
 from fs.devtree import devtree_add, devtree_text, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 
 GM_PINS: uint32 = 8
@@ -16,6 +20,7 @@ gm_out: Array[8, uint8]             # 1 = the pin is an output
 gm_level: Array[8, uint8]           # what it drives when it is one
 gm_ext: Array[8, uint8]             # what the outside drives it to when it is an input
 gm_sets: uint64 = 0                 # statistics
+gm_mask: uint64 = 0xFF              # the pins that are files
 
 
 def _wire(pin: uint32) -> uint32:
@@ -41,6 +46,7 @@ def gm_set(pin: uint32, level: uint32) -> int32:
     gm_out[pin] = 1
     gm_level[pin] = cast[uint8](level & 1)
     gm_sets = gm_sets + 1
+    gpioev_scan()
     return 0
 
 
@@ -48,6 +54,19 @@ def gm_dir(pin: uint32, out: uint32) -> int32:
     if pin >= GM_PINS:
         return -1
     gm_out[pin] = cast[uint8](out & 1)
+    gpioev_scan()
+    return 0
+
+
+# Nothing to arm: the model looks at the pins itself after every change.
+def gm_watch(pin: uint32, sense: uint32) -> int32:
+    return 0
+
+
+def gm_pull(pin: uint32, pull: uint32) -> int32:
+    if pin >= GM_PINS:
+        return -1
+    gm_out[pin] = 0
     return 0
 
 
@@ -85,17 +104,12 @@ def _m_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     if ok == 0 or v > 1 or dt_end(&s) == 0:
         return -22
     gm_ext[p] = cast[uint8](v)
+    gpioev_scan()
     return cast[int64](n)
 
 
 def gpio_model_attach():
     gpiofs_set_board(gm_get, gm_set, gm_dir)
-    gpiofs_add("gpio/0", 0)
-    gpiofs_add("gpio/1", 1)
-    gpiofs_add("gpio/2", 2)
-    gpiofs_add("gpio/3", 3)
-    gpiofs_add("gpio/4", 4)
-    gpiofs_add("gpio/5", 5)
-    gpiofs_add("gpio/6", 6)
-    gpiofs_add("gpio/7", 7)
+    gpiofs_set_watch(gm_watch, gm_pull)
+    gpiofs_add_pins(&gm_mask)
     devtree_add("model/gpio", cast[uint64](&_m_rd), cast[uint64](&_m_wr), 0)

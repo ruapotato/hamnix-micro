@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- GPIO pins as files: /dev/gpio/<name>.
+# Hamnix Micro -- GPIO pins as files: /dev/gpio/<name>, and their changes as
+# files: /dev/gpioev/<name>.
 #
 #     cat /dev/gpio/3            "0\n" or "1\n": the level at the pin
 #     echo out > /dev/gpio/3     make it an output
@@ -8,16 +9,63 @@
 #     echo 1 > /dev/gpio/3       drive it high (and make it an output)
 #     echo 0 > /dev/gpio/3
 #
-# A board says which pins exist and how to reach them: it sets the three
-# functions and calls gpiofs_add("gpio/3", 3) for each (the path must be a
-# string constant).  `pin` is whatever number the board's functions want.
+#     cat /dev/gpioev/3          waits until the pin changes, then prints
+#                                "LEVEL MILLISECONDS COUNT\n" (the new level,
+#                                the kernel's clock at the change, how many
+#                                changes this file has seen), and waits for
+#                                the next one: the file never ends
+#     head -1 /dev/gpioev/3      one change
+#     echo rising > /dev/gpioev/3     which changes count: rising, falling,
+#                                     both (the default)
+#     echo pullup > /dev/gpioev/3     pullup, pulldown, nopull: the input's pull
+#     echo off > /dev/gpioev/3        stop watching the pin
+#
+# The first read or write of a pin's gpioev file makes the pin an input and
+# starts watching it; a reader gets the first change after its read began (a
+# change between two reads of one reader is in COUNT, not in a line of its
+# own).  Any number of readers; a note or the end of the process ends the
+# wait.  The watch table (GPIOEV_MAX pins) is allocated at the first use.
+#
+# A board says which pins exist and how to reach them: it sets the
+# functions and calls gpiofs_add("gpio/red", pin) for a named pin (the path
+# must be a string constant) and gpiofs_add_pins(&mask) for the numbered
+# ones (bit n of the uint64: pin n has the files gpio/n and gpioev/n).
+# `pin` is whatever number the board's functions want.  A board whose pins
+# can report a change sets gpiofs_set_watch() and calls gpioev_scan() from
+# the interrupt that says "some watched pin is not at the level it was".
 
-from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_fail, DtOut, dt_c, dt_u
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, sched_now, WAIT_FOREVER
+from kernel.rt import rt_memset
+from mm.slab import kmalloc
+from drivers.pins import pin_owner
 
 gpio_get_fn: Fn[uint32, uint32]             # (pin) -> level
-gpio_set_fn: Fn[int32, uint32, uint32]      # (pin, level): drive the pin
+gpio_set_fn: Fn[int32, uint32, uint32]      # (pin, level): drive the pin; 0, or a negative errno
 gpio_dir_fn: Fn[int32, uint32, uint32]      # (pin, 1 = output, 0 = input)
 gpio_fns: uint32 = 0
+gpio_watch_fn: Fn[int32, uint32, uint32]    # (pin, 0 = no more, 1 = tell when it is high, 2 = when it is low)
+gpio_pull_fn: Fn[int32, uint32, uint32]     # (pin, 0 none, 1 down, 2 up): an input with that pull
+gpio_watch_set: uint32 = 0
+
+GPIOEV_MAX: uint32 = 8
+GPIOEV_NONE: uint32 = 0xFFFFFFFF
+GPIOEV_RISING: uint32 = 1
+GPIOEV_FALLING: uint32 = 2
+
+
+class GpioWatch:
+    pin: uint32                     # GPIOEV_NONE = free
+    last: uint32                    # the level it was seen at
+    edges: uint32                   # GPIOEV_RISING | GPIOEV_FALLING
+    count: uint32                   # changes that counted
+    t: uint64                       # the clock at the last of them
+
+
+gpio_ev: uint64 = 0                 # GPIOEV_MAX watches, allocated at the first use
+gpio_ev_wq: WaitQueue
+gpio_ev_irqs: uint64 = 0            # statistics
 
 
 def gpiofs_set_board(get: Fn[uint32, uint32], set: Fn[int32, uint32, uint32], dir: Fn[int32, uint32, uint32]):
@@ -25,6 +73,13 @@ def gpiofs_set_board(get: Fn[uint32, uint32], set: Fn[int32, uint32, uint32], di
     gpio_set_fn = set
     gpio_dir_fn = dir
     gpio_fns = 1
+
+
+def gpiofs_set_watch(watch: Fn[int32, uint32, uint32], pull: Fn[int32, uint32, uint32]):
+    gpio_watch_fn = watch
+    gpio_pull_fn = pull
+    gpio_watch_set = 1
+    wq_init(&gpio_ev_wq)
 
 
 def _rd(pin: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
@@ -42,18 +97,191 @@ def _wr(pin: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     if dt_end(&s) != 0:
         return cast[int64](n)
     p: uint32 = cast[uint32](pin)
+    r: int32 = 0
     if dt_word(&s, "1") != 0:
-        gpio_set_fn(p, 1)
+        r = gpio_set_fn(p, 1)
     elif dt_word(&s, "0") != 0:
-        gpio_set_fn(p, 0)
+        r = gpio_set_fn(p, 0)
     elif dt_word(&s, "out") != 0:
-        gpio_dir_fn(p, 1)
+        r = gpio_dir_fn(p, 1)
     elif dt_word(&s, "in") != 0:
-        gpio_dir_fn(p, 0)
+        r = gpio_dir_fn(p, 0)
     else:
-        return -22
+        return dt_fail(-22, "gpio: 0, 1, in or out")
     if dt_end(&s) == 0:
-        return -22
+        return dt_fail(-22, "gpio: 0, 1, in or out")
+    if r == -16:
+        return dt_fail(-16, "gpio: a peripheral has this pin (pwm, servo, spi, uart or the board itself)")
+    if r < 0:
+        return dt_fail(-1, "gpio: this pin cannot be driven")
+    return cast[int64](n)
+
+
+# ---- changes ------------------------------------------------------------
+def _w(i: uint32) -> Ptr[GpioWatch]:
+    return cast[Ptr[GpioWatch]](gpio_ev + cast[uint64](i) * sizeof(GpioWatch))
+
+
+# The pin's watch; with `make`, started if there is none.  0: none (or no
+# room, no memory).  Interrupts masked.
+def _watch(pin: uint32, make: uint32) -> Ptr[GpioWatch]:
+    i: uint32 = 0
+    if gpio_ev != 0:
+        while i < GPIOEV_MAX:
+            if _w(i)[0].pin == pin:
+                return _w(i)
+            i = i + 1
+    if make == 0:
+        return cast[Ptr[GpioWatch]](0)
+    if gpio_ev == 0:
+        gpio_ev = kmalloc(cast[uint64](GPIOEV_MAX) * sizeof(GpioWatch))
+        if gpio_ev == 0:
+            return cast[Ptr[GpioWatch]](0)
+        i = 0
+        while i < GPIOEV_MAX:
+            _w(i)[0].pin = GPIOEV_NONE
+            i = i + 1
+    i = 0
+    while i < GPIOEV_MAX:
+        if _w(i)[0].pin == GPIOEV_NONE:
+            w: Ptr[GpioWatch] = _w(i)
+            gpio_dir_fn(pin, 0)         # an input (a pin the board keeps as it is stays as it is)
+            w[0].pin = pin
+            w[0].last = gpio_get_fn(pin)
+            w[0].edges = GPIOEV_RISING | GPIOEV_FALLING
+            w[0].count = 0
+            w[0].t = 0
+            if w[0].last != 0:
+                gpio_watch_fn(pin, 2)
+            else:
+                gpio_watch_fn(pin, 1)
+            return w
+        i = i + 1
+    return cast[Ptr[GpioWatch]](0)
+
+
+# From the board's interrupt: look at every watched pin.
+def gpioev_scan():
+    irq: uint32 = cpu_irq_save()
+    gpio_ev_irqs = gpio_ev_irqs + 1
+    woke: uint32 = 0
+    passes: uint32 = 0
+    again: uint32 = 1
+    while again != 0 and passes < 4 and gpio_ev != 0:
+        again = 0
+        i: uint32 = 0
+        while i < GPIOEV_MAX:
+            w: Ptr[GpioWatch] = _w(i)
+            if w[0].pin != GPIOEV_NONE:
+                lvl: uint32 = gpio_get_fn(w[0].pin)
+                if lvl != w[0].last:
+                    w[0].last = lvl
+                    again = 1
+                    if (lvl != 0 and (w[0].edges & GPIOEV_RISING) != 0) or (lvl == 0 and (w[0].edges & GPIOEV_FALLING) != 0):
+                        w[0].count = w[0].count + 1
+                        w[0].t = sched_now()
+                        woke = 1
+                    if lvl != 0:
+                        gpio_watch_fn(w[0].pin, 2)
+                    else:
+                        gpio_watch_fn(w[0].pin, 1)
+            i = i + 1
+        passes = passes + 1
+    cpu_irq_restore(irq)
+    if woke != 0:
+        wq_wake_all(&gpio_ev_wq)
+
+
+def _ev_busy(pin: uint32) -> uint32:
+    o: uint32 = pin_owner(pin)
+    if o != 0:
+        return 1
+    return 0
+
+
+def _ev_rd(pin: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    p: uint32 = cast[uint32](pin)
+    if _ev_busy(p) != 0:
+        return dt_fail(-16, "gpioev: a peripheral has this pin")
+    irq: uint32 = cpu_irq_save()
+    w: Ptr[GpioWatch] = _watch(p, 1)
+    if w == cast[Ptr[GpioWatch]](0):
+        cpu_irq_restore(irq)
+        return dt_fail(-12, "gpioev: no room for another watched pin (8), or no memory")
+    start: uint32 = w[0].count
+    while w[0].pin == p and w[0].count == start:
+        wq_wait(&gpio_ev_wq, WAIT_FOREVER)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+    if w[0].pin != p:
+        cpu_irq_restore(irq)
+        return 0                        # "off" was written: the end of the file
+    lvl: uint32 = w[0].last
+    t: uint64 = w[0].t
+    c: uint32 = w[0].count
+    cpu_irq_restore(irq)
+    text: Array[48, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 48
+    dt_u(&o, cast[uint64](lvl))
+    dt_c(&o, 32)
+    dt_u(&o, t)
+    dt_c(&o, 32)
+    dt_u(&o, cast[uint64](c))
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, 0)
+
+
+def _ev_wr(pin: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    p: uint32 = cast[uint32](pin)
+    if _ev_busy(p) != 0:
+        return dt_fail(-16, "gpioev: a peripheral has this pin")
+    irq: uint32 = cpu_irq_save()
+    if dt_word(&s, "off") != 0:
+        w0: Ptr[GpioWatch] = _watch(p, 0)
+        if w0 != cast[Ptr[GpioWatch]](0):
+            gpio_watch_fn(p, 0)
+            w0[0].pin = GPIOEV_NONE
+        cpu_irq_restore(irq)
+        wq_wake_all(&gpio_ev_wq)
+        return cast[int64](n)
+    w: Ptr[GpioWatch] = _watch(p, 1)
+    if w == cast[Ptr[GpioWatch]](0):
+        cpu_irq_restore(irq)
+        return dt_fail(-12, "gpioev: no room for another watched pin (8), or no memory")
+    bad: uint32 = 0
+    while dt_end(&s) == 0 and bad == 0:
+        if dt_word(&s, "rising") != 0:
+            w[0].edges = GPIOEV_RISING
+        elif dt_word(&s, "falling") != 0:
+            w[0].edges = GPIOEV_FALLING
+        elif dt_word(&s, "both") != 0:
+            w[0].edges = GPIOEV_RISING | GPIOEV_FALLING
+        elif dt_word(&s, "pullup") != 0:
+            gpio_pull_fn(p, 2)
+        elif dt_word(&s, "pulldown") != 0:
+            gpio_pull_fn(p, 1)
+        elif dt_word(&s, "nopull") != 0:
+            gpio_pull_fn(p, 0)
+        else:
+            bad = 1
+    if bad == 0:
+        # the pull may have moved the pin: what it is now is where it starts
+        w[0].last = gpio_get_fn(p)
+        if w[0].last != 0:
+            gpio_watch_fn(p, 2)
+        else:
+            gpio_watch_fn(p, 1)
+    cpu_irq_restore(irq)
+    if bad != 0:
+        return dt_fail(-22, "gpioev: rising, falling, both, pullup, pulldown, nopull or off")
     return cast[int64](n)
 
 
@@ -61,3 +289,20 @@ def gpiofs_add(path: Ptr[uint8], pin: uint32) -> int32:
     if gpio_fns == 0:
         return -1
     return devtree_add(path, cast[uint64](&_rd), cast[uint64](&_wr), cast[uint64](pin))
+
+
+# The change file of a named pin ("gpioev/button").
+def gpiofs_add_event(path: Ptr[uint8], pin: uint32) -> int32:
+    if gpio_fns == 0 or gpio_watch_set == 0:
+        return -1
+    return devtree_add(path, cast[uint64](&_ev_rd), cast[uint64](&_ev_wr), cast[uint64](pin))
+
+
+# The numbered pins: bit n of mask[0] = pin n.
+def gpiofs_add_pins(mask: Ptr[uint64]) -> int32:
+    if gpio_fns == 0:
+        return -1
+    devtree_add("gpio/#", cast[uint64](&_rd), cast[uint64](&_wr), cast[uint64](mask))
+    if gpio_watch_set != 0:
+        devtree_add("gpioev/#", cast[uint64](&_ev_rd), cast[uint64](&_ev_wr), cast[uint64](mask))
+    return 0

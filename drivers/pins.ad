@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- who has a pin.
+#
+# A peripheral that drives or listens on a pin claims it here first (the
+# console's UART, a flash chip's bus, PWM, SPI, a second UART); a second
+# claim by another kind of driver is refused with EBUSY, and so is a write
+# to the pin's /dev/gpio file while a peripheral has it.  Plain GPIO use
+# claims nothing: a pin nobody has claimed is the GPIO files' to drive.
+# A pin is named by the board's number for it (on an nRF52: 32 * port + n).
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+
+PINS_MAX: uint32 = 64
+PIN_FREE: uint32 = 0
+PIN_SYS: uint32 = 1                 # the board's own: console, flash chip, crystal, reset
+PIN_PWM: uint32 = 2
+PIN_SERVO: uint32 = 3
+PIN_SPI: uint32 = 4
+PIN_UART: uint32 = 5
+PIN_I2C: uint32 = 6
+pin_own: Array[64, uint8]
+
+
+# 0, or -16 (EBUSY) when another kind of driver has the pin, -22 for a pin
+# number that is none.
+def pin_claim(pin: uint32, who: uint32) -> int32:
+    if pin >= PINS_MAX:
+        return -22
+    irq: uint32 = cpu_irq_save()
+    o: uint32 = cast[uint32](pin_own[pin])
+    r: int32 = 0
+    if o != PIN_FREE and o != who:
+        r = -16
+    else:
+        pin_own[pin] = cast[uint8](who)
+    cpu_irq_restore(irq)
+    return r
+
+
+def pin_release(pin: uint32, who: uint32):
+    if pin < PINS_MAX and cast[uint32](pin_own[pin]) == who:
+        pin_own[pin] = 0
+
+
+def pin_owner(pin: uint32) -> uint32:
+    if pin >= PINS_MAX:
+        return PIN_SYS
+    return cast[uint32](pin_own[pin])
+
+
+def pin_owner_name(o: uint32) -> Ptr[uint8]:
+    if o == PIN_SYS:
+        return "the board"
+    if o == PIN_PWM:
+        return "pwm"
+    if o == PIN_SERVO:
+        return "servo"
+    if o == PIN_SPI:
+        return "spi"
+    if o == PIN_UART:
+        return "uart"
+    if o == PIN_I2C:
+        return "i2c"
+    return "nobody"

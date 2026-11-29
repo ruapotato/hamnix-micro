@@ -68,7 +68,7 @@ from fs.p9c import p9c_init, p9c_connect, p9c_discard, p9c_get, p9c_put, p9c_nam
 from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_name, SRV_MAX, SRV_DEVICE
 from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUNT
 from kernel.pipe import pipe_readers, pipe_writers
-from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, dt_count
+from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, devtree_valid, devtree_take_err, dt_errmsg
 from fs.svcfs import svc_lookup, svc_render, svc_listdir, svc_ctl_text
 from fs.procfs import proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_REALTIME, PROC_POWER, PROC_KEYS
 from kernel.power import power_ctl
@@ -322,10 +322,13 @@ def _dev_lookup(rel: Ptr[uint8]) -> int32:
 # driver may sleep.  A driver's error is its negative errno.
 def _tree_io(dev: int32, write: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     r: int64 = 0
+    dt_errmsg = 0
     if write != 0:
         r = devtree_write(cast[uint32](dev - DEV_TREE), buf, n, pos)
     else:
         r = devtree_read(cast[uint32](dev - DEV_TREE), buf, n, pos)
+    if r < 0 and r != -4 and dt_errmsg != 0:
+        return cast[int64](_err(cast[int32](r), devtree_take_err()))
     if r == -9:
         if write != 0:
             return cast[int64](_err(EBADF, "write: this device file cannot be written"))
@@ -1785,7 +1788,7 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
             idx: int32 = arg & 0xFFFF
             if (arg & CHAN_DEV) != 0 and (arg & CHAN_ROM) == 0 and idx >= DEV_CONSOLE and idx <= DEV_ZERO:
                 cok = 1
-            if (arg & CHAN_DEV) != 0 and (arg & CHAN_ROM) == 0 and idx >= DEV_TREE and cast[uint32](idx - DEV_TREE) < dt_count:
+            if (arg & CHAN_DEV) != 0 and (arg & CHAN_ROM) == 0 and idx >= DEV_TREE and devtree_valid(cast[uint32](idx - DEV_TREE)) != 0:
                 cok = 1
             if (arg & CHAN_ROM) != 0 and (arg & CHAN_DEV) == 0 and cast[uint32](idx) < rom_count():
                 cok = 1

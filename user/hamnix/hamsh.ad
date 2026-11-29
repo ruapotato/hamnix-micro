@@ -11830,6 +11830,47 @@ def _wire_redirects(cmdnode: int32, pid: int32):
         sys_fdbind(pid, 2, DEVFD_DUP, 1)
 
 
+def _redirect_try(node: int32, mode: int32, what: Ptr[uint8]) -> int32:
+    fp: Array[256, uint8]
+    _node_to_path(node, &fp[0], 256)
+    fslot: int32 = sys_openchan(cast[Ptr[char]](&fp[0]), mode)
+    if fslot >= 0:
+        return 0
+    errstr_pull_kernel()
+    write_cstr1("hamsh: cannot open ")
+    write_cstr1(&fp[0])
+    write_cstr1(what)
+    write_cstr1(&errstr_buf[0])
+    write_cstr1("\n")
+    return 1
+
+
+def _redirects_check(cmdnode: int32) -> int32:
+    # Hamnix Micro: before a program is started, every file its redirections
+    # name is opened once.  Hamnix wired the redirections after the spawn
+    # and ignored a file that could not be opened: `cmd < missing` then ran
+    # cmd on the console (it read the keyboard), and `cmd > /no/dir/f`
+    # printed to the screen.  Now that is an error, the status is 1 and the
+    # program is not started.  The input is tried first, so that a missing
+    # input does not leave an emptied output file behind.  (The channel a
+    # successful try opens is the kernel's to drop: vfs_openchan collects a
+    # caller's unbound channels at its next call.)
+    nu: uint64 = cast[uint64](cmdnode)
+    if nd_b[nu] != 0:
+        if _redirect_try(nd_b[nu], OPENCHAN_READ, " for reading: ") != 0:
+            return 1
+    if nd_a[nu] != 0:
+        m: int32 = OPENCHAN_TRUNC
+        if (nd_c[nu] & 1) != 0:
+            m = OPENCHAN_APPEND
+        if _redirect_try(nd_a[nu], m, " for writing: ") != 0:
+            return 1
+    if nd_i[nu] != 0:
+        if _redirect_try(cast[int32](nd_i[nu]), OPENCHAN_TRUNC, " for writing: ") != 0:
+            return 1
+    return 0
+
+
 # ----- in-process redirect for builtins (§7 in-process variant) -----
 #
 # A builtin runs at the prompt scope — there is no spawned child to
@@ -12227,6 +12268,11 @@ def run_one_command_x(cmdnode: int32, in_pipe: int32, out_pipe: int32,
             _unwire_redirects_self(&ctx[0])
         return rc_builtin
 
+    if _cmd_has_redirect(cmdnode) != 0:
+        if _redirects_check(cmdnode) != 0:
+            if do_wait == 0:
+                return -1
+            return 1
     # external command — spawn it in namespace-bind stdio mode (§7).
     #
     # Pin the pipe ends' refcounts in the SHELL's /fd table across the
@@ -12881,11 +12927,13 @@ def _run_and_capture(cmdnode: int32) -> uint64:
         cmd: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[0])
         rc_b: int32 = run_builtin(cmd, argc)
         if rc_b < 0:
-            pid = spawn_resolved(cmd, cast[Ptr[uint64]](&argv_ptr[0]))
+            pid = -2
+            if _cmd_has_redirect(cmdnode) == 0 or _redirects_check(cmdnode) == 0:
+                pid = spawn_resolved(cmd, cast[Ptr[uint64]](&argv_ptr[0]))
             if pid >= 0:
                 sys_fdbind(pid, 1, DEVFD_PIPE_W, slot)
                 _wire_redirects(cmdnode, pid)
-            else:
+            elif pid != -2:                 # -2: a redirection could not be opened, and that was said
                 # Not found INSIDE a `{ … }` capture: the substitution
                 # value is empty (no stdout). Don't stay fully silent —
                 # report to stderr (fd 2), matching the prompt-path style,

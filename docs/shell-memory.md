@@ -487,9 +487,8 @@ is what is left of the 96 KB below the program arena, from 57,488 to
   section 9), and a missed request would spoil one line's text instead of
   faulting.
 * More background jobs start than before (ten `sleep 3 &` of fourteen
-  where eight did): the thread table (16) is what ends it. The line typed
-  right after such a burst may still fail to start a pipeline; the one
-  after it works. An attempt to cure that did not (section 9): open.
+  where eight did): the thread table (16) is what ends it. The next line
+  starts programs again (section 9).
 * `arenas gc` in the middle of a line leaves the strings where they are
   while a line buffer is in use (it counts as `gcstrskip`).
 * `sort`, `vi`, `ls`, `cp -r` and `exportfs` were tested with small inputs
@@ -534,14 +533,14 @@ status it left. Two systems are then compared command by command:
 | session | commands | what |
 |--|--:|--|
 | `lang.ses` | 312 | the language: arithmetic, every string and list function, dictionaries, sets, functions, defaults, recursion to and past the limit, lambdas, loops, `try`, 20 kinds of error |
-| `shell.ses` | 259 | quoting, `${x:-y}`, `$( )`, globbing, redirections of every kind, pipelines of eight, the 41 built-in commands, `source` and `hamsh FILE` with multi-line scripts and errors, typed blocks, jobs, Ctrl-C, `read`, history, every editing key, reverse search, completion, `newshell`, a second shell |
+| `shell.ses` | 258 | quoting, `${x:-y}`, `$( )`, globbing, redirections of every kind, pipelines of eight, the 41 built-in commands, `source` and `hamsh FILE` with multi-line scripts and errors, typed blocks, jobs, Ctrl-C, `read`, history, every editing key, reverse search, completion, `newshell`, a second shell |
 | `tools.ses` | 331 | the 39 programs with their options, on ordinary and odd input; `vi` on a 260-line file; `cp -r`; the `ptest` cases; `notetest` |
-| `sys.ses` | 213 | `/proc`, `/dev`, `bind` with every flag, `ns`, `ns clean`, a namespace replayed, 9P (twelve files over one mount, two users at once, a second mount), services, notes and `ctl`, forty files, 300-byte lines |
+| `sys.ses` | 218 | `/proc`, `/dev`, `bind` with every flag, `ns`, `ns clean`, a namespace replayed, 9P (twelve files over one mount, two users at once, a second mount), services, notes and `ctl`, forty files, 300-byte lines |
 
 * **`make test` part 12** types the four sessions at the QEMU image and
   compares with what 0.8 printed on the same machine (recorded in
-  `expected/`): **1,101 of 1,115 commands are answered exactly as 0.8
-  answered them**; the other 14 are the intended differences below. A
+  `expected/`): **1,104 of 1,119 commands are answered exactly as 0.8
+  answered them**; the other 15 are the intended differences below. A
   new difference fails the test.
 * **On the Feather image** (Renode; by hand, `emu.sh feather`) the same
   sessions were run on 0.8's image and on this one, and this one was also
@@ -568,11 +567,12 @@ status it left. Two systems are then compared command by command:
 | `seq 1 3000 \| tail -3` | 510 511 512 | 2998 2999 3000 | Hamnix's `tail` kept the first 8,192 bytes and 512 lines of its input and printed the end of *that*; it now keeps the end of its input |
 | `tail +2`, `cut -f 3-` (which the shell passes as `3` and `-`) | the stray word was ignored, or refused | it is the file to read; a lone `-` is standard input | file arguments (flash-storage merge) |
 | `help` | 18 lines | 20 | flash storage, new firmware |
+| `sort` of lines longer than 256 bytes | cut at 256, silently | whole | `sort` reads into a heap now |
+| `cmd < missing`, `cmd < /proc/version`, `cmd > /no/dir/f` | ran on the console (not in the compared sessions: 0.8 hangs) | an error before the program starts; `/proc` files are read | see below |
 | `ls /dev` | | `flash`, `flashctl` too | flash storage |
 
 Found on the way and not differences (0.8 does the same): keys typed while
-a shell starts are thrown away; `cmd < missing-file` reads the console
-instead of failing; `read` wants a line feed; there is no `history`
+a shell starts are thrown away; `read` wants a line feed; there is no `history`
 command; `jobs` cannot be piped; a 1,023-byte limit on what one string
 operation builds.
 
@@ -580,7 +580,8 @@ operation builds.
 
 | found | fix | cost |
 |--|--|--|
-| A line typed straight after a burst of more background jobs than fit (fourteen `sleep 3 &` on the Feather) cannot start a pipeline; the line after it can. 0.8 started eight of the fourteen and the next line worked | the shell now waits for ended jobs before every `rfork` and tries once more after 20 ms. **This did not cure it** in the Feather session (`tests/nrf52/mem_session.txt` still lets one line go by); the cause is not found. Open | none |
+| A line typed straight after a burst of more background jobs than fit (fourteen `sleep 3 &` on the Feather) could not start a program: ended jobs kept their process slots until a prompt collected them, and a job started while the job table was full was never collected at all (it stayed `ended` in `ps`) | ended jobs are collected before a program is started, on every path (`spawn_resolved`, `sh_rfork`), and jobs outside the table are remembered and collected too. Seen and confirmed on the real Feather | none |
+| `cmd < FILE` ran `cmd` on the console when FILE could not be opened, or was a `/proc` file: it read the keyboard until Ctrl-C. `cmd > /no/dir/f` printed to the screen. 0.8 did the same | a `/proc` file can be read through `<`; every redirection is opened before the program is started, and one that cannot be is an error (`hamsh: cannot open F for reading: ...`), status 127, the program not started; also in `$( )`, pipelines and background jobs (`tests/shell/diff/redirect.ses`, 47 commands) | none |
 | **A shell that could not grow could not collect garbage either** (the collector borrowed its tables by growing the block): after one line that ran out of memory every later line failed, `kill` and `rm` too, until another process gave memory back. 0.8 had the tables as static arrays | the block is always kept as much longer than the arenas as a collection of them needs (`_shm_gc_room`) | 2.8 KB at the prompt |
 | `ls` needed 512 bytes from the kernel before it listed anything, and said `listdir failed` without them | the first 512 bytes are part of `ls`; a listing cut short says "out of memory" | 512 bytes while `ls` runs |
 | `tail` on the Feather kept 2,048 bytes and 128 lines (0.8: 8,192 and 512) and printed the wrong lines beyond, silently | a window on the end of the input, 2 KB in the program, grown up to 16 KB only when the lines asked for need it | none (its block is 3.5 KB) |

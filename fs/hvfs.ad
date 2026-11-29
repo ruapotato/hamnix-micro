@@ -1224,6 +1224,20 @@ def _chan_pend_take(tid: uint32, alt: uint32, idx: int32) -> uint32:
     return 0
 
 
+def _chan_pend_add(idx: int32, me: uint32) -> int32:
+    # An entry of the open-file table becomes a channel that waits to be
+    # bound at an /fd name.
+    i: uint32 = 0
+    while i < CHAN_PEND and chan_pend[i].tid != 0:
+        i = i + 1
+    if i == CHAN_PEND:
+        _chan_drop(idx, 1)
+        return _err(EMFILE, "too many redirections waiting to be bound")
+    chan_pend[i].idx = idx
+    chan_pend[i].tid = me
+    return CHAN_INLINE_TAG | CHAN_OF | idx
+
+
 def _p9_openchan(key: Ptr[uint8], mode: int32) -> int32:
     me: uint32 = current_thread()[0].tid
     _chan_pend_reap(me, 1)
@@ -1239,15 +1253,7 @@ def _p9_openchan(key: Ptr[uint8], mode: int32) -> int32:
         idx = _p9_open_idx(key, m)
     if idx < 0:
         return idx
-    i: uint32 = 0
-    while i < CHAN_PEND and chan_pend[i].tid != 0:
-        i = i + 1
-    if i == CHAN_PEND:
-        _chan_drop(idx, 1)
-        return _err(EMFILE, "too many redirections waiting to be bound")
-    chan_pend[i].idx = idx
-    chan_pend[i].tid = me
-    return CHAN_INLINE_TAG | CHAN_OF | idx
+    return _chan_pend_add(idx, me)
 
 
 def _chan_is_of(kind: int32, arg: int32) -> uint32:
@@ -1475,6 +1481,18 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
         if of[0].kind == OF_FLASH:
             return _fl_read(of, buf, n, nonblock)
+        if of[0].dirbuf != 0:
+            # a /proc file: its text was made when it was opened
+            mutex_lock(&fs_lock)
+            left: uint64 = 0
+            if of[0].pos < of[0].dirlen:
+                left = of[0].dirlen - of[0].pos
+            if left > n:
+                left = n
+            rt_memcpy(cast[uint64](buf), of[0].dirbuf + of[0].pos, left)
+            of[0].pos = of[0].pos + left
+            mutex_unlock(&fs_lock)
+            return cast[int64](left)
         pr: int64 = p9c_read(cast[uint32](of[0].slot), cast[uint32](of[0].aux0), of[0].pos, buf, n)
         if pr > 0:
             of[0].pos = of[0].pos + cast[uint64](pr)
@@ -1537,7 +1555,7 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64) -> int64:
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
         if of[0].kind == OF_FLASH:
             return _fl_write(of, buf, n)
-        if (of[0].mode & 3) == OREAD:
+        if (of[0].mode & 3) == OREAD or of[0].dirbuf != 0:
             return cast[int64](_err(EBADF, "write: not open for writing"))
         pw: int64 = p9c_write(cast[uint32](of[0].slot), cast[uint32](of[0].aux0), of[0].pos, buf, n)
         if pw > 0:
@@ -1751,7 +1769,7 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
             # a 9P file: the caller opened it just now (the waiting reference
             # becomes this name's), or holds it at a name already
             oi: int32 = arg & 0xFFFF
-            if oi < cast[int32](VFS_NR_OPEN) and ofiles[oi].refs != 0 and (ofiles[oi].kind == OF_9P or ofiles[oi].kind == OF_FLASH):
+            if oi < cast[int32](VFS_NR_OPEN) and ofiles[oi].refs != 0 and (ofiles[oi].kind == OF_9P or ofiles[oi].kind == OF_FLASH or ofiles[oi].dirbuf != 0):
                 alt: uint32 = 0
                 if (me[0].pflags & PF_VFORK) != 0:
                     alt = me[0].ppid
@@ -1849,7 +1867,30 @@ def vfs_openchan(path: Ptr[uint8], mode: int32) -> int32:
             return _err(EROFS, "read-only file system")
         return CHAN_INLINE_TAG | CHAN_ROM | idx
     if kind != FS_KIND_TMPFS:
-        return _err(EINVAL, "cannot redirect to this kind of file")
+        # A /proc file read: it is opened as open() opens it (its text is
+        # made then, in a buffer), and the entry of the open-file table is
+        # the channel, as for a file on a 9P server.  (`wc < /proc/version`
+        # was refused here, and Hamnix's shell then left the program on the
+        # console.)  Other kinds, and writing, stay refused: the shell says
+        # so before it starts the program.
+        if mode != 0 or kind != FS_KIND_PROC:
+            return _err(EINVAL, "cannot redirect to this kind of file")
+        gme: uint32 = current_thread()[0].tid
+        _chan_pend_reap(gme, 1)
+        mutex_lock(&fs_lock)
+        gfd: int32 = _open_locked(&canon[0], OREAD)
+        gidx: int32 = -1
+        if gfd >= 0:
+            gt: Ptr[Thread] = current_thread()
+            gidx = gt[0].px[0].fd[gfd]
+            gt[0].px[0].fd[gfd] = -1        # the reference is the channel's now
+            if ofiles[gidx].dirbuf == 0:
+                _close_index(gidx)
+                gfd = _err(EINVAL, "cannot redirect to this kind of file")
+        mutex_unlock(&fs_lock)
+        if gfd < 0:
+            return gfd
+        return _chan_pend_add(gidx, gme)
     mutex_lock(&fs_lock)
     slot: int32 = tmpfs_lookup(_pc(&canon[0]))
     if tmpfs_path_is_dir(_pc(&canon[0])) != 0:

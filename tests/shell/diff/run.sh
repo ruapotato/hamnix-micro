@@ -34,10 +34,11 @@ par() {  # par ELF OUTDIR SUFFIX FILE...: run the session files side by side
 case "$MODE" in
 check)
     ELF="${2:-build/hmicro.elf}"; OUT="${3:-build/shelldiff}"; mkdir -p "$OUT"
-    files=(); for n in $SESSIONS; do files+=("$HERE/$n.ses"); done
+    files=(); for n in $SESSIONS redirect; do files+=("$HERE/$n.ses"); done
     par "$ELF" "$OUT" out "${files[@]}"
     rc=0
-    for n in $SESSIONS; do
+    # redirect.ses: expected/redirect.ref is this tree's own answer (0.8 hangs there)
+    for n in $SESSIONS redirect; do
         r="$(python3 -I "$HERE/compare.py" "$HERE/expected/$n.ref" "$OUT/$n.out" "$HERE/intended/$n.txt" > "$OUT/$n.cmp"; echo $?)"
         echo "[shelldiff] $n: $(tail -1 "$OUT/$n.cmp" | sed 's/^compare: //')"
         [ "$r" = 0 ] || { rc=1; grep -v '^compare: [0-9]* commands' "$OUT/$n.cmp" | head -40; }

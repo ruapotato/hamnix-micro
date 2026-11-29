@@ -29,7 +29,7 @@ Emulators only when written (QEMU M7 and M4, the Feather image in Renode).
   import; an array length may be a named constant for that (Adder).
   [`PROVENANCE.md`](PROVENANCE.md) records where each file came from.
 - **Checked against 0.8, command by command** (`tests/shell/diff`,
-  `docs/shell-memory.md` section 9): 1,115 commands in four sessions, 30
+  `docs/shell-memory.md` section 9): 1,119 commands in four sessions, 30
   limits, memory refused on purpose, a long session. Where smaller had
   cost function the memory went back: the shell keeps room for its
   collector (28 KB at the prompt, not 24), `ls` lists without asking for

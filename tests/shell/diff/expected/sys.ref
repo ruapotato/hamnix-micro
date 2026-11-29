@@ -276,20 +276,27 @@ seq
 scratch
 scratch2
 --- status 0
-=== unmount /bin
-hamsh$ unmount /bin
+=== unmount /tmp/mybin /bin
+hamsh$ unmount /tmp/mybin /bin
 --- status 0
 === cat /proc/self/ns
 hamsh$ cat /proc/self/ns
-hamsh: command not found: cat
---- status 127
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#d' /fd
+--- status 0
 === bind /tmp/mybin /mnt
 hamsh$ bind /tmp/mybin /mnt
 --- status 0
 === ls /mnt
 hamsh$ ls /mnt
-hamsh: command not found: ls
---- status 127
+seq
+scratch
+scratch2
+--- status 0
 === bind /tmp/mybin /tmp/mybin
 hamsh$ bind /tmp/mybin /tmp/mybin
 --- status 0
@@ -355,14 +362,18 @@ hamsh$ pwd
 --- status 0
 === ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
 hamsh$ ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
-hamsh: command not found: ls
-hamsh: command not found: ls
-hamsh: command not found: ls
---- status 127
+seq
+scratch
+scratch2
+ls: listdir failed: /mnt
+seq
+scratch
+scratch2
+--- status 0
 === ls /mnt
 hamsh$ ls /mnt
-hamsh: command not found: ls
---- status 127
+ls: listdir failed: /mnt
+--- status 1
 === ns { x_in_ns = 5 } ; echo "[$x_in_ns]"
 hamsh$ ns { x_in_ns = 5 } ; echo "[$x_in_ns]"
 [5]
@@ -388,15 +399,13 @@ hamsh$ x = binds() ; echo $x
 --- status 0
 === cat /proc/self/ns > /tmp/ns.saved
 hamsh$ cat /proc/self/ns > /tmp/ns.saved
-hamsh: command not found: cat
---- status 127
+--- status 0
 === echo 'ns clean {' > /tmp/replay.hsh
 hamsh$ echo 'ns clean {' > /tmp/replay.hsh
 --- status 0
 === cat /tmp/ns.saved >> /tmp/replay.hsh
 hamsh$ cat /tmp/ns.saved >> /tmp/replay.hsh
-hamsh: command not found: cat
---- status 127
+--- status 0
 === echo 'cat /proc/self/ns > /tmp/ns.replayed' >> /tmp/replay.hsh
 hamsh$ echo 'cat /proc/self/ns > /tmp/ns.replayed' >> /tmp/replay.hsh
 --- status 0
@@ -405,205 +414,215 @@ hamsh$ echo '}' >> /tmp/replay.hsh
 --- status 0
 === source /tmp/replay.hsh
 hamsh$ source /tmp/replay.hsh
-hamsh: command not found: cat
 --- status 0
 === cat /tmp/ns.replayed
 hamsh$ cat /tmp/ns.replayed
-hamsh: command not found: cat
---- status 127
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#d' /fd
+bind '#t/tmp/mybin' /tmp/mybin
+--- status 0
 === rm /tmp/ns.saved /tmp/ns.replayed /tmp/replay.hsh
 hamsh$ rm /tmp/ns.saved /tmp/ns.replayed /tmp/replay.hsh
-hamsh: command not found: rm
---- status 127
+--- status 0
 === rm /tmp/mybin/scratch /tmp/mybin/scratch2 /tmp/mybin/seq
 hamsh$ rm /tmp/mybin/scratch /tmp/mybin/scratch2 /tmp/mybin/seq
-hamsh: command not found: rm
---- status 127
+--- status 0
 === rm /tmp/mybin
 hamsh$ rm /tmp/mybin
-hamsh: command not found: rm
---- status 127
+--- status 0
 === mkdir /tmp/ex
 hamsh$ mkdir /tmp/ex
-hamsh: command not found: mkdir
---- status 127
+--- status 0
 === echo one > /tmp/ex/a
 hamsh$ echo one > /tmp/ex/a
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === seq 1 1500 > /tmp/ex/big
 hamsh$ seq 1 1500 > /tmp/ex/big
-hamsh: command not found: seq
---- status 127
+--- status 0
 === mkdir /tmp/ex/sub
 hamsh$ mkdir /tmp/ex/sub
-hamsh: command not found: mkdir
---- status 127
+--- status 0
 === echo inner > /tmp/ex/sub/f
 hamsh$ echo inner > /tmp/ex/sub/f
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === exportfs -s ex /tmp/ex &
 hamsh$ exportfs -s ex /tmp/ex &
-hamsh: command not found: exportfs
+[N] N
 --- status 0
 === ls /srv
 hamsh$ ls /srv
-hamsh: command not found: ls
---- status 127
+ex
+--- status 0
 === mount /srv/ex /n/ex
 hamsh$ mount /srv/ex /n/ex
-mount: srv_open: no such server in /srv
---- status 1
+--- status 0
 === ls /n/ex
 hamsh$ ls /n/ex
-hamsh: command not found: ls
---- status 127
+a
+big
+sub
+--- status 0
 === ls -l /n/ex
 hamsh$ ls -l /n/ex
-hamsh: command not found: ls
---- status 127
+a
+big
+sub
+--- status 0
 === cat /n/ex/a
 hamsh$ cat /n/ex/a
-hamsh: command not found: cat
---- status 127
+one
+--- status 0
 === cat /n/ex/sub/f
 hamsh$ cat /n/ex/sub/f
-hamsh: command not found: cat
---- status 127
+inner
+--- status 0
 === wc < /n/ex/big
 hamsh$ wc < /n/ex/big
-hamsh: command not found: wc
---- status 127
+1500 1500 6393
+--- status 0
 === echo written through 9P > /n/ex/new
 hamsh$ echo written through 9P > /n/ex/new
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === cat /tmp/ex/new
 hamsh$ cat /tmp/ex/new
-hamsh: command not found: cat
---- status 127
+written through 9P
+--- status 0
 === echo appended >> /n/ex/new
 hamsh$ echo appended >> /n/ex/new
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === cat /tmp/ex/new
 hamsh$ cat /tmp/ex/new
-hamsh: command not found: cat
---- status 127
+written through 9P
+appended
+--- status 0
 === cp /n/ex/a /tmp/copy-of-a ; cat /tmp/copy-of-a
 hamsh$ cp /n/ex/a /tmp/copy-of-a ; cat /tmp/copy-of-a
-hamsh: command not found: cp
-hamsh: command not found: cat
---- status 127
+one
+--- status 0
 === cp /n/ex/big /n/ex/big2 ; wc < /tmp/ex/big2
 hamsh$ cp /n/ex/big /n/ex/big2 ; wc < /tmp/ex/big2
-hamsh: command not found: cp
-hamsh: command not found: wc
---- status 127
+1500 1500 6393
+--- status 0
 === cp -r /n/ex/sub /n/ex/sub2 ; ls /tmp/ex/sub2
 hamsh$ cp -r /n/ex/sub /n/ex/sub2 ; ls /tmp/ex/sub2
-hamsh: command not found: cp
-hamsh: command not found: ls
---- status 127
+f
+--- status 0
 === mv /n/ex/big2 /n/ex/big3 ; ls /n/ex
 hamsh$ mv /n/ex/big2 /n/ex/big3 ; ls /n/ex
-hamsh: command not found: mv
-hamsh: command not found: ls
---- status 127
+a
+big
+sub
+new
+sub2
+big3
+--- status 0
 === mkdir /n/ex/made ; ls /tmp/ex
 hamsh$ mkdir /n/ex/made ; ls /tmp/ex
-hamsh: command not found: mkdir
-hamsh: command not found: ls
---- status 127
+a
+big
+sub
+new
+made
+sub2
+big3
+--- status 0
 === touch /n/ex/made/t ; ls /n/ex/made
 hamsh$ touch /n/ex/made/t ; ls /n/ex/made
-hamsh: command not found: touch
-hamsh: command not found: ls
---- status 127
+t
+--- status 0
 === rm /n/ex/made/t
 hamsh$ rm /n/ex/made/t
-hamsh: command not found: rm
---- status 127
+--- status 0
 === rm /n/ex/made
 hamsh$ rm /n/ex/made
-hamsh: command not found: rm
---- status 127
+--- status 0
 === cat /n/ex/a | tr a-z A-Z | wc
 hamsh$ cat /n/ex/a | tr a-z A-Z | wc
-hamsh: command not found: cat
-hamsh: command not found: tr
-hamsh: command not found: wc
+1 1 4
 --- status 0
 === cat /n/ex/nosuch
 hamsh$ cat /n/ex/nosuch
-hamsh: command not found: cat
---- status 127
+cat: cannot open /n/ex/nosuch: file does not exist
+--- status 1
 === echo status $status
 hamsh$ echo status $status
 status 0
 --- status 0
 === grep 15 /n/ex/big | wc
 hamsh$ grep 15 /n/ex/big | wc
-hamsh: command not found: grep
-hamsh: command not found: wc
+36 36 159
 --- status 0
 === for i in range(12) { echo f $i > /n/ex/f$i }
 hamsh$ for i in range(12) { echo f $i > /n/ex/f$i }
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === ls /n/ex | wc
 hamsh$ ls /n/ex | wc
-hamsh: command not found: ls
-hamsh: command not found: wc
+7 7 26
 --- status 0
 === cat /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11
 hamsh$ cat /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11
-hamsh: command not found: cat
---- status 127
+cat: cannot open /n/ex/f0: file does not exist
+cat: cannot open /n/ex/f1: file does not exist
+cat: cannot open /n/ex/f2: file does not exist
+cat: cannot open /n/ex/f3: file does not exist
+cat: cannot open /n/ex/f4: file does not exist
+cat: cannot open /n/ex/f5: file does not exist
+cat: cannot open /n/ex/f6: file does not exist
+cat: cannot open /n/ex/f7: file does not exist
+cat: cannot open /n/ex/f8: file does not exist
+cat: cannot open /n/ex/f9: file does not exist
+cat: cannot open /n/ex/f10: file does not exist
+cat: cannot open /n/ex/f11: file does not exist
+--- status 1
 === grep f /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11 | wc
 hamsh$ grep f /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11 | wc
-hamsh: command not found: grep
-hamsh: command not found: wc
+grep: cannot open /n/ex/f0
+grep: cannot open /n/ex/f1
+grep: cannot open /n/ex/f2
+grep: cannot open /n/ex/f3
+grep: cannot open /n/ex/f4
+grep: cannot open /n/ex/f5
+grep: cannot open /n/ex/f6
+grep: cannot open /n/ex/f7
+grep: cannot open /n/ex/f8
+grep: cannot open /n/ex/f9
+grep: cannot open /n/ex/f10
+grep: cannot open /n/ex/f11
+0 0 0
 --- status 0
 === cat /n/ex/big | wc &
 hamsh$ cat /n/ex/big | wc &
-hamsh: command not found: cat
-hamsh: command not found: wc
+N N N
 --- status 0
 === cat /n/ex/big | wc
 hamsh$ cat /n/ex/big | wc
-hamsh: command not found: cat
-hamsh: command not found: wc
+1500 1500 6393
 --- status 0
 === mount /srv/ex /n/ex2
 hamsh$ mount /srv/ex /n/ex2
-mount: srv_open: no such server in /srv
---- status 1
+--- status 0
 === ls /n/ex2 | wc
 hamsh$ ls /n/ex2 | wc
-hamsh: command not found: ls
-hamsh: command not found: wc
+7 7 26
 --- status 0
 === unmount /n/ex2
 hamsh$ unmount /n/ex2
-unmount: unmount failed: not mounted
---- status 1
+--- status 0
 === cat /proc/self/ns
 hamsh$ cat /proc/self/ns
-hamsh: command not found: cat
---- status 127
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#d' /fd
+bind '#t/tmp/mybin' /tmp/mybin
+mount /srv/ex /n/ex
+--- status 0
 === mount /srv/nosuch /n/x
 hamsh$ mount /srv/nosuch /n/x
 mount: srv_open: no such server in /srv
@@ -622,95 +641,87 @@ mount: mount: usage: mount [-b|-a] src path [as label]
 --- status 1
 === unmount /n/ex
 hamsh$ unmount /n/ex
-unmount: unmount failed: not mounted
---- status 1
+--- status 0
 === ls /n/ex
 hamsh$ ls /n/ex
-hamsh: command not found: ls
---- status 127
+ls: listdir failed: /n/ex
+--- status 1
 === rm /srv/ex
 hamsh$ rm /srv/ex
-hamsh: command not found: rm
---- status 127
+--- status 0
 === ls /srv
+[1]+ Done exportfs -s ex /tmp/ex
 hamsh$ ls /srv
-hamsh: command not found: ls
---- status 127
+--- status 0
 === for i in range(12) { rm /tmp/ex/f$i }
 hamsh$ for i in range(12) { rm /tmp/ex/f$i }
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
---- status 127
+rm: cannot remove /tmp/ex/f0
+rm: cannot remove /tmp/ex/f1
+rm: cannot remove /tmp/ex/f2
+rm: cannot remove /tmp/ex/f3
+rm: cannot remove /tmp/ex/f4
+rm: cannot remove /tmp/ex/f5
+rm: cannot remove /tmp/ex/f6
+rm: cannot remove /tmp/ex/f7
+rm: cannot remove /tmp/ex/f8
+rm: cannot remove /tmp/ex/f9
+rm: cannot remove /tmp/ex/f10
+rm: cannot remove /tmp/ex/f11
+--- status 1
 === rm /tmp/ex/new /tmp/ex/a /tmp/ex/big /tmp/ex/big3 /tmp/ex/sub/f /tmp/ex/sub2/f /tmp/copy-of-a
 hamsh$ rm /tmp/ex/new /tmp/ex/a /tmp/ex/big /tmp/ex/big3 /tmp/ex/sub/f /tmp/ex/sub2/f /tmp/copy-of-a
-hamsh: command not found: rm
---- status 127
+rm: cannot remove /tmp/ex/sub2/f
+--- status 1
 === rm /tmp/ex/sub /tmp/ex/sub2
 hamsh$ rm /tmp/ex/sub /tmp/ex/sub2
-hamsh: command not found: rm
---- status 127
+--- status 0
 === rm /tmp/ex
 hamsh$ rm /tmp/ex
-hamsh: command not found: rm
---- status 127
+rm: cannot remove /tmp/ex
+--- status 1
 === ls /tmp
 hamsh$ ls /tmp
-hamsh: command not found: ls
---- status 127
+ex
+mybin
+--- status 0
 === mkdir /etc/services.d
 hamsh$ mkdir /etc/services.d
-hamsh: command not found: mkdir
---- status 127
+--- status 0
 === echo "name: nap" > /etc/services.d/nap.svc
 hamsh$ echo "name: nap" > /etc/services.d/nap.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === echo "ns: init" >> /etc/services.d/nap.svc
 hamsh$ echo "ns: init" >> /etc/services.d/nap.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === echo "exec: /bin/sleep 100" >> /etc/services.d/nap.svc
 hamsh$ echo "exec: /bin/sleep 100" >> /etc/services.d/nap.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === echo "restart: on-failure" >> /etc/services.d/nap.svc
 hamsh$ echo "restart: on-failure" >> /etc/services.d/nap.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === svc start nap
 hamsh$ svc start nap
-svc: svc: no such service definition
---- status 1
+--- status 0
 === svc status
 hamsh$ svc status
-svc: no services registered
+nap state=running ns=init pid=N restart=on-failure restarts=N uptime=Ns exec=/bin/sleep N
 --- status 0
 === cat /proc/svc/nap
 hamsh$ cat /proc/svc/nap
-hamsh: command not found: cat
---- status 127
+nap state=running ns=init pid=N restart=on-failure restarts=N uptime=Ns exec=/bin/sleep N
+--- status 0
 === ls /proc/svc
 hamsh$ ls /proc/svc
-hamsh: command not found: ls
---- status 127
+ctl
+nap
+--- status 0
 === svc status nap
 hamsh$ svc status nap
-svc: svc: not registered
---- status 1
+nap state=running ns=init pid=N restart=on-failure restarts=N uptime=Ns exec=/bin/sleep N
+--- status 0
 === svc start nap
 hamsh$ svc start nap
-svc: svc: no such service definition
---- status 1
+--- status 0
 === svc start nosuch
 hamsh$ svc start nosuch
 svc: svc: no such service definition
@@ -721,30 +732,27 @@ status 0
 --- status 0
 === svc stop nap
 hamsh$ svc stop nap
-svc: svc: not registered
---- status 1
+--- status 0
 === svc status
 hamsh$ svc status
-svc: no services registered
+nap state=stopped ns=init pid=N restart=never restarts=N exec=/bin/sleep N
 --- status 0
 === svc start nap
 hamsh$ svc start nap
-svc: svc: no such service definition
---- status 1
+--- status 0
 === svc restart nap
 hamsh$ svc restart nap
-svc: svc: no such service definition
---- status 1
+--- status 0
 === echo "stop nap" > /proc/svc/ctl
 hamsh$ echo "stop nap" > /proc/svc/ctl
 --- status 0
 === svc status
 hamsh$ svc status
-svc: no services registered
+nap state=stopped ns=init pid=N restart=never restarts=N exec=/bin/sleep N
 --- status 0
 === svc
 hamsh$ svc
-svc: no services registered
+nap  state=stopped  ns=init  pid=0  restart=never  restarts=0  exec=/bin/sleep 100
 --- status 0
 === svc bogus
 hamsh$ svc bogus
@@ -752,83 +760,74 @@ svc: svc: unknown verb (status/start/stop/restart/reload/enable/disable/runlevel
 --- status 1
 === service nap start
 hamsh$ service nap start
-service: svc: no such service definition
---- status 1
+--- status 0
 === service nap status
 hamsh$ service nap status
-service: service: not registered
---- status 1
+nap state=running ns=init pid=N restart=never restarts=N uptime=Ns exec=/bin/sleep N
+--- status 0
 === service nap stop
 hamsh$ service nap stop
-service: svc: no such service definition
---- status 1
+--- status 0
 === service
 hamsh$ service
-svc: no services registered
+nap  state=stopped  ns=init  pid=0  restart=never  restarts=0  exec=/bin/sleep 100
 --- status 0
 === echo "name: quick" > /etc/services.d/quick.svc
 hamsh$ echo "name: quick" > /etc/services.d/quick.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === echo "exec: /bin/hello from a service" >> /etc/services.d/quick.svc
 hamsh$ echo "exec: /bin/hello from a service" >> /etc/services.d/quick.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === svc start quick
 hamsh$ svc start quick
-svc: svc: no such service definition
+svc: svc: definition missing required key 'ns'
 --- status 1
 === svc status
 hamsh$ svc status
-svc: no services registered
+nap state=stopped ns=init pid=N restart=never restarts=N exec=/bin/sleep N
 --- status 0
 === echo "name: broken" > /etc/services.d/broken.svc
 hamsh$ echo "name: broken" > /etc/services.d/broken.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === echo "exec: /bin/nosuchprogram" >> /etc/services.d/broken.svc
 hamsh$ echo "exec: /bin/nosuchprogram" >> /etc/services.d/broken.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === svc start broken
 hamsh$ svc start broken
-svc: svc: no such service definition
+svc: svc: definition missing required key 'ns'
 --- status 1
 === svc status
 hamsh$ svc status
-svc: no services registered
+nap state=stopped ns=init pid=N restart=never restarts=N exec=/bin/sleep N
 --- status 0
 === echo "garbage without a colon" > /etc/services.d/junk.svc
 hamsh$ echo "garbage without a colon" > /etc/services.d/junk.svc
-echo: redirect: cannot open output file
---- status 1
+--- status 0
 === svc start junk
 hamsh$ svc start junk
-svc: svc: no such service definition
+svc: svc: definition missing required key 'name'
 --- status 1
 === rm /etc/services.d/nap.svc /etc/services.d/quick.svc /etc/services.d/broken.svc /etc/services.d/junk.svc
 hamsh$ rm /etc/services.d/nap.svc /etc/services.d/quick.svc /etc/services.d/broken.svc /etc/services.d/junk.svc
-hamsh: command not found: rm
---- status 127
+--- status 0
 === ptest loop &
 hamsh$ ptest loop &
-hamsh: command not found: ptest
+[N] N
 --- status 0
 === ps | grep ptest
 hamsh$ ps | grep ptest
-hamsh: command not found: ps
-hamsh: command not found: grep
+N N ready N proc N N N N ptest
 --- status 0
 === jobs
 hamsh$ jobs
+[N]+ Running ptest loop
 --- status 0
 === !nowait echo stop > /proc/$(ps | grep ptest | head -1 | tr -s ' ' | cut -d ' ' -f 2)/ctl
 === ps | grep ptest
 hamsh$ echo stop > /proc/$(ps | grep ptest | head N | tr -s ' ' | cut -d ' ' -f N)/ctl
 echo: redirect: cannot open output file
 hamsh$ ps | grep ptest
-hamsh: command not found: ps
-hamsh: command not found: grep
+N N ready N proc N N N N ptest
 --- status 0
 === kill %1
 hamsh$ kill %1
@@ -836,10 +835,11 @@ hamsh: parse error [line 1]: unexpected token after command
 --- status 0
 === jobs
 hamsh$ jobs
+[2]+ Running ptest loop
 --- status 0
 === sleep 50 &
 hamsh$ sleep N &
-hamsh: command not found: sleep
+[N] N
 --- status 0
 === p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)
 hamsh$ p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)
@@ -850,8 +850,7 @@ echo: redirect: cannot open output file
 --- status 1
 === ps | grep sleep
 hamsh$ ps | grep sleep
-hamsh: command not found: ps
-hamsh: command not found: grep
+N N wait N proc N N N N sleep
 --- status 0
 === echo start > /proc/$p/ctl
 hamsh$ echo start > /proc/$p/ctl
@@ -859,8 +858,7 @@ echo: redirect: cannot open output file
 --- status 1
 === ps | grep sleep
 hamsh$ ps | grep sleep
-hamsh: command not found: ps
-hamsh: command not found: grep
+N N wait N proc N N N N sleep
 --- status 0
 === echo hello-note > /proc/$p/note
 hamsh$ echo hello-note > /proc/$p/note
@@ -868,13 +866,11 @@ echo: redirect: cannot open output file
 --- status 1
 === ps | grep sleep | wc
 hamsh$ ps | grep sleep | wc
-hamsh: command not found: ps
-hamsh: command not found: grep
-hamsh: command not found: wc
+N N N
 --- status 0
 === sleep 50 &
 hamsh$ sleep N &
-hamsh: command not found: sleep
+[N] N
 --- status 0
 === p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)
 hamsh$ p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)
@@ -885,9 +881,7 @@ echo: redirect: cannot open output file
 --- status 1
 === ps | grep sleep | wc
 hamsh$ ps | grep sleep | wc
-hamsh: command not found: ps
-hamsh: command not found: grep
-hamsh: command not found: wc
+2 20 124
 --- status 0
 === echo bogus > /proc/$p/ctl
 hamsh$ echo bogus > /proc/$p/ctl
@@ -899,89 +893,109 @@ status 0
 --- status 0
 === jobs
 hamsh$ jobs
+[2]  Running ptest loop
+[3]  Running sleep 50
+[4]+ Running sleep 50
 --- status 0
 === for i in range(40) { echo file $i > /tmp/many$i }
 hamsh$ for i in range(40) { echo file $i > /tmp/many$i }
 --- status 0
 === ls /tmp | wc
 hamsh$ ls /tmp | wc
-hamsh: command not found: ls
-hamsh: command not found: wc
+3 3 14
 --- status 0
 === grep file /tmp/many0 /tmp/many1 /tmp/many2 /tmp/many3 /tmp/many4 /tmp/many5 /tmp/many6 /tmp/many7 /tmp/many8 /tmp/many9 /tmp/many10 /tmp/many11 /tmp/many12 /tmp/many13 /tmp/many14 /tmp/many15 /tmp/many16 /tmp/many17 /tmp/many18 /tmp/many19 | wc
 hamsh$ grep file /tmp/many0 /tmp/many1 /tmp/many2 /tmp/many3 /tmp/many4 /tmp/many5 /tmp/many6 /tmp/many7 /tmp/many8 /tmp/many9 /tmp/many10 /tmp/many11 /tmp/many12 /tmp/many13 /tmp/many14 /tmp/many15 /tmp/many16 /tmp/many17 /tmp/many18 /tmp/many19 | wc
-hamsh: command not found: grep
-hamsh: command not found: wc
+grep: cannot open /tmp/many0
+grep: cannot open /tmp/many1
+grep: cannot open /tmp/many2
+grep: cannot open /tmp/many3
+grep: cannot open /tmp/many4
+grep: cannot open /tmp/many5
+grep: cannot open /tmp/many6
+grep: cannot open /tmp/many7
+grep: cannot open /tmp/many8
+grep: cannot open /tmp/many9
+grep: cannot open /tmp/many10
+grep: cannot open /tmp/many11
+grep: cannot open /tmp/many12
+grep: cannot open /tmp/many13
+grep: cannot open /tmp/many14
+grep: cannot open /tmp/many15
+grep: cannot open /tmp/many16
+grep: cannot open /tmp/many17
+grep: cannot open /tmp/many18
+grep: cannot open /tmp/many19
+0 0 0
 --- status 0
 === grep -c 3 /tmp/many*
 hamsh$ grep -c 3 /tmp/many*
-hamsh: command not found: grep
---- status 127
+1
+--- status 0
 === grep -n 'file 1[0-9]' /tmp/many*
 hamsh$ grep -n 'file 1[0-9]' /tmp/many*
-hamsh: command not found: grep
---- status 127
+--- status 1
 === cat /tmp/many* | wc
 hamsh$ cat /tmp/many* | wc
-hamsh: command not found: cat
-hamsh: command not found: wc
+1 3 11
 --- status 0
 === echo /tmp/many* | wc
 hamsh$ echo /tmp/many* | wc
-hamsh: command not found: wc
+1 1 10
 --- status 0
 === ls /tmp/many* | wc
 hamsh$ ls /tmp/many* | wc
-hamsh: command not found: ls
-hamsh: command not found: wc
+1 3 11
 --- status 0
 === for i in range(40) { rm /tmp/many$i }
 hamsh$ for i in range(40) { rm /tmp/many$i }
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
-hamsh: command not found: rm
---- status 127
+rm: cannot remove /tmp/many0
+rm: cannot remove /tmp/many1
+rm: cannot remove /tmp/many2
+rm: cannot remove /tmp/many3
+rm: cannot remove /tmp/many4
+rm: cannot remove /tmp/many5
+rm: cannot remove /tmp/many6
+rm: cannot remove /tmp/many7
+rm: cannot remove /tmp/many8
+rm: cannot remove /tmp/many9
+rm: cannot remove /tmp/many10
+rm: cannot remove /tmp/many11
+rm: cannot remove /tmp/many12
+rm: cannot remove /tmp/many13
+rm: cannot remove /tmp/many14
+rm: cannot remove /tmp/many15
+rm: cannot remove /tmp/many16
+rm: cannot remove /tmp/many17
+rm: cannot remove /tmp/many18
+rm: cannot remove /tmp/many19
+rm: cannot remove /tmp/many20
+rm: cannot remove /tmp/many21
+rm: cannot remove /tmp/many22
+rm: cannot remove /tmp/many23
+rm: cannot remove /tmp/many24
+rm: cannot remove /tmp/many25
+rm: cannot remove /tmp/many26
+rm: cannot remove /tmp/many27
+rm: cannot remove /tmp/many28
+rm: cannot remove /tmp/many29
+rm: cannot remove /tmp/many30
+rm: cannot remove /tmp/many31
+rm: cannot remove /tmp/many32
+rm: cannot remove /tmp/many33
+rm: cannot remove /tmp/many34
+rm: cannot remove /tmp/many35
+rm: cannot remove /tmp/many36
+rm: cannot remove /tmp/many37
+rm: cannot remove /tmp/many38
+rm: cannot remove /tmp/many39
+--- status 1
 === ls /tmp
 hamsh$ ls /tmp
-hamsh: command not found: ls
---- status 127
+ex
+many
+mybin
+--- status 0
 === x = "0123456789" * 30
 hamsh$ x = "0123456789" * 30
 --- status 0
@@ -993,37 +1007,51 @@ hamsh$ echo $x >> /tmp/longline
 --- status 0
 === wc < /tmp/longline
 hamsh$ wc < /tmp/longline
-hamsh: command not found: wc
---- status 127
+2 2 602
+--- status 0
 === grep 9012 < /tmp/longline | wc
 hamsh$ grep 9012 < /tmp/longline | wc
-hamsh: command not found: grep
-hamsh: command not found: wc
+2 2 602
 --- status 0
 === grep -o 345 < /tmp/longline | wc
 hamsh$ grep -o 345 < /tmp/longline | wc
-hamsh: command not found: grep
-hamsh: command not found: wc
+60 60 240
 --- status 0
 === cut -c 295-305 < /tmp/longline
 hamsh$ cut -c 295-305 < /tmp/longline
-hamsh: command not found: cut
---- status 127
+cut: unknown flag
+--- status 1
 === sort < /tmp/longline | uniq -c | wc
 hamsh$ sort < /tmp/longline | uniq -c | wc
-hamsh: command not found: sort
-hamsh: command not found: uniq
-hamsh: command not found: wc
+1 2 259
 --- status 0
 === tr 0-9 a-j < /tmp/longline | wc
 hamsh$ tr 0-9 a-j < /tmp/longline | wc
-hamsh: command not found: tr
-hamsh: command not found: wc
+tr: too many operands
+0 0 0
 --- status 0
 === rm /tmp/longline
 hamsh$ rm /tmp/longline
-hamsh: command not found: rm
---- status 127
+--- status 0
+=== for i in range(40) { sleep 1 & }
+--- status 0
+=== echo the jobs have been reported
+--- status 0
+=== ps | grep -c ended
+hamsh$ ps | grep -c ended
+0
+--- status 1
+=== ps | grep -c sleep
+hamsh$ ps | grep -c sleep
+2
+--- status 0
+=== hello after the burst
+hamsh$ hello after the burst
+hello from a loaded program
+  arg: after
+  arg: the
+  arg: burst
+--- status 4
 === telinit 3
 hamsh$ telinit 3
 [init] entering runlevel 3
@@ -1042,5 +1070,7 @@ status 0
 --- status 0
 === ls /tmp
 hamsh$ ls /tmp
-hamsh: command not found: ls
---- status 127
+ex
+many
+mybin
+--- status 0

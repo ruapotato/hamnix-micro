@@ -20,6 +20,7 @@ These tests are how "smaller, and nothing lost" is checked and kept.
 | `compare.py` | compares a transcript with `expected/`, block by block; anything that differs and is not in `intended/` (or differs from what is recorded there) fails; an entry in `intended/` that no longer differs fails too |
 | `gen_limits.py`, `limits_table.py` | 25 limits (words of a command, variables, functions, list length, nesting, recursion, pipeline length, jobs, aliases, history ...), each tried at a ladder of sizes; `expected/limits.min` is the largest size 0.8 managed on the QEMU board |
 | `oom.ses`, `nogrow.ses`, `oom_check.py` | memory refused on purpose (`../oom_inject.sh`) |
+| `redirect.ses` | redirections from and to tmpfs, `/proc`, `/dev`, `/bin`, a 9P mount, and ones that cannot be opened. `expected/redirect.ref` is **this tree's** answer, copied from `build/shelldiff/redirect.out` after reading it: 0.8 hangs on these lines |
 | `run.sh` | `check`, `limits`, `record` |
 
 `make test` runs `run.sh check`, `run.sh limits` and `../oom_inject.sh`
@@ -61,7 +62,6 @@ each takes minutes, and 0.8's Feather image has to be built for it.
 
 * Keys typed while a shell starts are thrown away: `!nowait hamsh ...`,
   `!sleep`, then `!unnest`.
-* `cmd < missing-file` does not fail: the command reads the console.
 * `read` wants a line feed, not a carriage return.
 * There is no `history` command, `rm -r` or `kill -9`; `jobs` cannot be
   piped.

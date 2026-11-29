@@ -1,0 +1,57 @@
+# Redirections from and to every kind of file, and redirections whose file
+# cannot be opened.  NOT compared with 0.8: there `cmd < FILE` ran cmd on
+# the console when FILE could not be opened or was a /proc file (it read
+# the keyboard until Ctrl-C), and `cmd > /no/such/dir/f` printed to the
+# screen.  expected/redirect.ref is what THIS tree prints (README.md).
+mkdir /tmp/g
+echo 1 > /tmp/g/a1
+!limit 6
+cat < /nonexistent
+echo after missing input $status
+wc < /tmp
+echo status $status
+ls /bin > /nonexistent/dir/f
+echo status $status
+ls /bin >> /nonexistent/dir/f
+echo status $status
+cat /nonexistent 2> /nonexistent/dir/e
+echo status $status
+ls /bin > /bin/readonly
+echo status $status
+echo builtin > /nonexistent/dir/f
+echo status $status
+cat < /nonexistent | wc -l
+ls /tmp/g | wc -l > /nonexistent/dir/f
+cat < /nonexistent > /tmp/g/keepme
+ls /tmp/g
+!mask
+sleep 5 < /nonexistent &
+jobs
+x = $(cat < /nonexistent) ; echo "[$x]"
+wc < /proc/version
+cat < /proc/version
+cat < /proc/self/ns | wc -l
+grep -c Mem < /proc/meminfo
+wc -c < /dev/null
+wc -c < /bin/hello | wc -l
+head -1 < /tmp/g/a1
+echo data > /tmp/g/x ; wc < /tmp/g/x
+ls /bin > /tmp/g/list ; grep -c hello < /tmp/g/list
+echo more >> /tmp/g/list ; tail -1 < /tmp/g/list
+cat /nonexistent 2> /tmp/g/err ; cat < /tmp/g/err
+mkdir /tmp/ex ; echo nine > /tmp/ex/a
+!mask
+exportfs -s ex /tmp/ex &
+mount /srv/ex /n/ex
+wc < /n/ex/a
+cat < /n/ex/missing
+echo status $status
+echo out > /n/ex/out ; cat < /n/ex/out
+echo more >> /n/ex/out ; tail -1 < /n/ex/out
+cat /nonexistent 2> /n/ex/err ; cat < /n/ex/err
+unmount /n/ex
+rm /srv/ex
+!sleep 1
+!nout
+echo the server has ended
+echo oom-none ; echo redirect-session-end

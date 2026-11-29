@@ -19,8 +19,40 @@
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
 from soc.nrf52.delay import delay_us
-from soc.nrf52.uarte import UARTE_TASKS_STARTRX, UARTE_TASKS_STOPRX, UARTE_TASKS_STARTTX, UARTE_TASKS_STOPTX, UARTE_EVENTS_ENDRX, UARTE_EVENTS_ENDTX, UARTE_EVENTS_ERROR, UARTE_EVENTS_RXTO, UARTE_EVENTS_TXSTOPPED, UARTE_SHORTS, UARTE_INTENSET, UARTE_INTENCLR, UARTE_ERRORSRC, UARTE_ENABLE, UARTE_PSEL_RTS, UARTE_PSEL_TXD, UARTE_PSEL_CTS, UARTE_PSEL_RXD, UARTE_BAUDRATE, UARTE_RXD_PTR, UARTE_RXD_MAXCNT, UARTE_TXD_PTR, UARTE_TXD_MAXCNT, UARTE_CONFIG, UARTE_ENABLE_ENABLED, UARTE_PSEL_DISCONNECTED, UARTE_INT_ENDRX, UARTE_INT_ERROR, UARTE_SHORT_ENDRX_STARTRX, UARTE_CONFIG_8N1
 
+# UARTE registers (the same as UARTE0's: soc/nrf52/uarte.ad; written out
+# here, so that this driver does not depend on which console driver is in
+# the image: the one-byte one, uarte_onebyte.ad, replaces uarte.ad).
+U1_TASKS_STARTRX: uint64 = 0x000      # hdr: NRF_UARTE_Type.TASKS_STARTRX
+U1_TASKS_STOPRX: uint64 = 0x004       # hdr: NRF_UARTE_Type.TASKS_STOPRX
+U1_TASKS_STARTTX: uint64 = 0x008      # hdr: NRF_UARTE_Type.TASKS_STARTTX
+U1_TASKS_STOPTX: uint64 = 0x00C       # hdr: NRF_UARTE_Type.TASKS_STOPTX
+U1_EVENTS_ENDRX: uint64 = 0x110       # hdr: NRF_UARTE_Type.EVENTS_ENDRX
+U1_EVENTS_ENDTX: uint64 = 0x120       # hdr: NRF_UARTE_Type.EVENTS_ENDTX
+U1_EVENTS_ERROR: uint64 = 0x124       # hdr: NRF_UARTE_Type.EVENTS_ERROR
+U1_EVENTS_RXTO: uint64 = 0x144        # hdr: NRF_UARTE_Type.EVENTS_RXTO
+U1_EVENTS_TXSTOPPED: uint64 = 0x158   # hdr: NRF_UARTE_Type.EVENTS_TXSTOPPED
+U1_SHORTS: uint64 = 0x200             # hdr: NRF_UARTE_Type.SHORTS
+U1_INTENSET: uint64 = 0x304           # hdr: NRF_UARTE_Type.INTENSET
+U1_INTENCLR: uint64 = 0x308           # hdr: NRF_UARTE_Type.INTENCLR
+U1_ERRORSRC: uint64 = 0x480           # hdr: NRF_UARTE_Type.ERRORSRC
+U1_ENABLE: uint64 = 0x500             # hdr: NRF_UARTE_Type.ENABLE
+U1_PSEL_RTS: uint64 = 0x508           # hdr: NRF_UARTE_Type.PSEL.RTS
+U1_PSEL_TXD: uint64 = 0x50C           # hdr: NRF_UARTE_Type.PSEL.TXD
+U1_PSEL_CTS: uint64 = 0x510           # hdr: NRF_UARTE_Type.PSEL.CTS
+U1_PSEL_RXD: uint64 = 0x514           # hdr: NRF_UARTE_Type.PSEL.RXD
+U1_BAUDRATE: uint64 = 0x524           # hdr: NRF_UARTE_Type.BAUDRATE
+U1_RXD_PTR: uint64 = 0x534            # hdr: NRF_UARTE_Type.RXD.PTR
+U1_RXD_MAXCNT: uint64 = 0x538         # hdr: NRF_UARTE_Type.RXD.MAXCNT
+U1_TXD_PTR: uint64 = 0x544            # hdr: NRF_UARTE_Type.TXD.PTR
+U1_TXD_MAXCNT: uint64 = 0x548         # hdr: NRF_UARTE_Type.TXD.MAXCNT
+U1_CONFIG: uint64 = 0x56C             # hdr: NRF_UARTE_Type.CONFIG
+U1_ENABLE_ENABLED: uint32 = 8         # hdr: UARTE_ENABLE_ENABLE_Enabled
+U1_PSEL_DISCONNECTED: uint32 = 0xFFFFFFFF   # unchecked: CONNECT bit 31 = 1 (checked below) and the reset value
+U1_INT_ENDRX: uint32 = 0x10           # hdr: UARTE_INTENSET_ENDRX_Msk
+U1_INT_ERROR: uint32 = 0x200          # hdr: UARTE_INTENSET_ERROR_Msk
+U1_SHORT_ENDRX_STARTRX: uint32 = 0x20 # hdr: UARTE_SHORTS_ENDRX_STARTRX_Msk
+U1_CONFIG_8N1: uint32 = 0             # unchecked: HWFC off, PARITY excluded, one stop bit: all fields 0 (UARTE_CONFIG_*_Disabled/Excluded/One are 0)
 UARTE1_BASE: uint64 = 0x40028000         # hdr: NRF_UARTE1_BASE
 UARTE1_IRQ: uint32 = 40                  # hdr: UARTE1_IRQn
 U1_BAUD_1200: uint32 = 0x0004F000        # hdr: UARTE_BAUDRATE_BAUDRATE_Baud1200
@@ -90,39 +122,39 @@ def nrf_uarte1_start(tx: uint32, rx: uint32, baud: uint32) -> int32:
     br: uint32 = _baud_reg(baud)
     if br == 0:
         return -22
-    mmio_write32(b + UARTE_ENABLE, 0)
-    mmio_write32(b + UARTE_PSEL_TXD, tx)
-    mmio_write32(b + UARTE_PSEL_RXD, rx)
-    mmio_write32(b + UARTE_PSEL_RTS, UARTE_PSEL_DISCONNECTED)
-    mmio_write32(b + UARTE_PSEL_CTS, UARTE_PSEL_DISCONNECTED)
-    mmio_write32(b + UARTE_BAUDRATE, br)
-    mmio_write32(b + UARTE_CONFIG, UARTE_CONFIG_8N1)
-    mmio_write32(b + UARTE_ENABLE, UARTE_ENABLE_ENABLED)
-    mmio_write32(b + UARTE_EVENTS_ENDRX, 0)
-    mmio_write32(b + UARTE_EVENTS_ERROR, 0)
-    mmio_write32(b + UARTE_ERRORSRC, 0xF)
-    mmio_write32(b + UARTE_RXD_PTR, cast[uint32](cast[uint64](&u1_rxbyte[0])))
-    mmio_write32(b + UARTE_RXD_MAXCNT, 1)
-    mmio_write32(b + UARTE_SHORTS, UARTE_SHORT_ENDRX_STARTRX)
-    mmio_write32(b + UARTE_INTENSET, UARTE_INT_ENDRX | UARTE_INT_ERROR)
-    mmio_write32(b + UARTE_TASKS_STARTRX, 1)
+    mmio_write32(b + U1_ENABLE, 0)
+    mmio_write32(b + U1_PSEL_TXD, tx)
+    mmio_write32(b + U1_PSEL_RXD, rx)
+    mmio_write32(b + U1_PSEL_RTS, U1_PSEL_DISCONNECTED)
+    mmio_write32(b + U1_PSEL_CTS, U1_PSEL_DISCONNECTED)
+    mmio_write32(b + U1_BAUDRATE, br)
+    mmio_write32(b + U1_CONFIG, U1_CONFIG_8N1)
+    mmio_write32(b + U1_ENABLE, U1_ENABLE_ENABLED)
+    mmio_write32(b + U1_EVENTS_ENDRX, 0)
+    mmio_write32(b + U1_EVENTS_ERROR, 0)
+    mmio_write32(b + U1_ERRORSRC, 0xF)
+    mmio_write32(b + U1_RXD_PTR, cast[uint32](cast[uint64](&u1_rxbyte[0])))
+    mmio_write32(b + U1_RXD_MAXCNT, 1)
+    mmio_write32(b + U1_SHORTS, U1_SHORT_ENDRX_STARTRX)
+    mmio_write32(b + U1_INTENSET, U1_INT_ENDRX | U1_INT_ERROR)
+    mmio_write32(b + U1_TASKS_STARTRX, 1)
     u1_baud = baud
     return 0
 
 
 def nrf_uarte1_stop():
     b: uint64 = UARTE1_BASE
-    mmio_write32(b + UARTE_INTENCLR, UARTE_INT_ENDRX | UARTE_INT_ERROR)
-    mmio_write32(b + UARTE_SHORTS, 0)
-    mmio_write32(b + UARTE_EVENTS_RXTO, 0)
-    mmio_write32(b + UARTE_TASKS_STOPRX, 1)
+    mmio_write32(b + U1_INTENCLR, U1_INT_ENDRX | U1_INT_ERROR)
+    mmio_write32(b + U1_SHORTS, 0)
+    mmio_write32(b + U1_EVENTS_RXTO, 0)
+    mmio_write32(b + U1_TASKS_STOPRX, 1)
     n: uint32 = 0
-    while mmio_read32(b + UARTE_EVENTS_RXTO) == 0 and n < U1_STOP_POLLS:
+    while mmio_read32(b + U1_EVENTS_RXTO) == 0 and n < U1_STOP_POLLS:
         delay_us(U1_POLL_US)
         n = n + 1
-    mmio_write32(b + UARTE_ENABLE, 0)
-    mmio_write32(b + UARTE_PSEL_TXD, UARTE_PSEL_DISCONNECTED)
-    mmio_write32(b + UARTE_PSEL_RXD, UARTE_PSEL_DISCONNECTED)
+    mmio_write32(b + U1_ENABLE, 0)
+    mmio_write32(b + U1_PSEL_TXD, U1_PSEL_DISCONNECTED)
+    mmio_write32(b + U1_PSEL_RXD, U1_PSEL_DISCONNECTED)
     u1_baud = 0
 
 
@@ -132,25 +164,25 @@ def nrf_uarte1_send(buf: Ptr[uint8], n: uint32) -> int32:
     b: uint64 = UARTE1_BASE
     if u1_baud == 0 or n == 0:
         return -5
-    mmio_write32(b + UARTE_EVENTS_ENDTX, 0)
-    mmio_write32(b + UARTE_TXD_PTR, cast[uint32](cast[uint64](buf)))
-    mmio_write32(b + UARTE_TXD_MAXCNT, n)
-    mmio_write32(b + UARTE_TASKS_STARTTX, 1)
+    mmio_write32(b + U1_EVENTS_ENDTX, 0)
+    mmio_write32(b + U1_TXD_PTR, cast[uint32](cast[uint64](buf)))
+    mmio_write32(b + U1_TXD_MAXCNT, n)
+    mmio_write32(b + U1_TASKS_STARTTX, 1)
     # ten bits a byte; twice that, and a millisecond
     limit: uint32 = (n * 20 * (1000000 / U1_POLL_US)) / u1_baud + 50
     k: uint32 = 0
     r: int32 = 0
-    while mmio_read32(b + UARTE_EVENTS_ENDTX) == 0:
+    while mmio_read32(b + U1_EVENTS_ENDTX) == 0:
         if k >= limit:
             u1_tx_timeouts = u1_tx_timeouts + 1
             r = -5
             break
         delay_us(U1_POLL_US)
         k = k + 1
-    mmio_write32(b + UARTE_EVENTS_TXSTOPPED, 0)
-    mmio_write32(b + UARTE_TASKS_STOPTX, 1)
+    mmio_write32(b + U1_EVENTS_TXSTOPPED, 0)
+    mmio_write32(b + U1_TASKS_STOPTX, 1)
     k = 0
-    while mmio_read32(b + UARTE_EVENTS_TXSTOPPED) == 0 and k < U1_STOP_POLLS:
+    while mmio_read32(b + U1_EVENTS_TXSTOPPED) == 0 and k < U1_STOP_POLLS:
         delay_us(U1_POLL_US)
         k = k + 1
     return r
@@ -159,17 +191,17 @@ def nrf_uarte1_send(buf: Ptr[uint8], n: uint32) -> int32:
 def nrf_uarte1_irq():
     b: uint64 = UARTE1_BASE
     irq: uint32 = cpu_irq_save()
-    if mmio_read32(b + UARTE_EVENTS_ERROR) != 0:
-        mmio_write32(b + UARTE_EVENTS_ERROR, 0)
-        mmio_write32(b + UARTE_ERRORSRC, mmio_read32(b + UARTE_ERRORSRC))
+    if mmio_read32(b + U1_EVENTS_ERROR) != 0:
+        mmio_write32(b + U1_EVENTS_ERROR, 0)
+        mmio_write32(b + U1_ERRORSRC, mmio_read32(b + U1_ERRORSRC))
         if u1_fns != 0:
             u1_err_fn(0)
     # The event is cleared first and the byte read after: a byte that
     # completes from here on raises the event again and is seen by the next
     # pass (or the next interrupt), not lost.
     n: uint32 = 0
-    while mmio_read32(b + UARTE_EVENTS_ENDRX) != 0 and n < 4:
-        mmio_write32(b + UARTE_EVENTS_ENDRX, 0)
+    while mmio_read32(b + U1_EVENTS_ENDRX) != 0 and n < 4:
+        mmio_write32(b + U1_EVENTS_ENDRX, 0)
         if u1_fns != 0:
             u1_rx_fn(cast[uint32](u1_rxbyte[0]))
         n = n + 1

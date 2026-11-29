@@ -18,6 +18,9 @@ be quiet, types Ctrl-C and `echo`, and wants: the answer, and exactly one
   mm         what ModemManager sends to a port it does not know: "AT\\r"
              (mm-port-probe.c, twenty times, three seconds apart there) and
              its QCDM probe 7E 00 78 F0 7E, twice.
+  repeat     a typed line that begins with what a program just printed:
+             input, not an echo
+  switch     `echofilter off` and `on` written to /dev/consctl
   mux-*      the host tool's handshake cut short, and a whole handshake
              followed by bytes that are no frames.
   random-S   2,000 random bytes, seed S (no Ctrl-D: an empty line's Ctrl-D
@@ -134,6 +137,16 @@ def run_repeat(e):
     return "a typed line that begins with the output just printed, 3 times"
 
 
+def run_switch(e):
+    # echofilter off / on through /dev/consctl, seen in /proc/console
+    for word, want in ((b"off", b"0"), (b"on", b"1")):
+        p0 = len(e.buf)
+        e.send(b"echo echofilter " + word + b" > /dev/consctl ; echo sw-$status ; grep echo_filter /proc/console\r")
+        if not e.wait(rb"sw-0\r?\n", 5, p0) or not e.wait(rb"echo_filter: +" + want, 5, p0):
+            return "SWITCH-BAD"
+    return "echofilter off and on"
+
+
 def rnd(seed, n=2000):
     r = random.Random(seed)
     return bytes(x for x in (r.randrange(256) for _ in range(n)) if x != 4)
@@ -147,6 +160,7 @@ CASES = [
     # typed text that repeats what was just printed is input, not an echo:
     # the shell must run it (the echo canceller once dropped such a line)
     ("repeat", lambda e: run_repeat(e)),
+    ("switch", lambda e: run_switch(e)),
     ("mux-short", lambda e: run_bytes(e, b"\x1eHMX" + b"ls\r" + b"\x1eHM" + b"\x1e\x1eHMXX\r")),
     ("mux-garbage", lambda e: run_bytes(e, b"\x1eHMX1" + bytes(range(256)) * 2 + b"\x7e\x00\x78\xf0\x7e" * 8)),
     ("random-1", lambda e: run_bytes(e, rnd(1))),
@@ -165,6 +179,9 @@ for name, fn in CASES:
             print("[fuzz] FAIL: %s: no prompt" % name); bad += 1; continue
         e.pump(1.0)
         what = fn(e)
+        if what == "SWITCH-BAD":
+            print("[fuzz] FAIL: %s: echofilter off/on through /dev/consctl not taken or not shown in /proc/console" % name); bad += 1
+            continue
         if what == "REPEAT-LOST":
             print("[fuzz] FAIL: %s: a typed line that repeats the output just printed was dropped" % name); bad += 1
             continue

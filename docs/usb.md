@@ -221,8 +221,11 @@ emulator the same loop ran every name that `ls /bin` printed.
 What the console does about it now (`drivers/tty/console.ad`, "the echo of
 the other end"): input that is exactly the echo of what a process has just
 written is held back, and after eight such bytes input is dropped until the
-line has been quiet for half a second.  `/proc/console` counts it
-(`echo_recognised`).  `tests/shell/fuzz_console.py` (in `make test`) plays
+line has been quiet for half a second, and the line being typed is
+thrown away.  Only an echo that carries the line discipline's mark (CR LF
+for a line end, `^X` for a control character) counts: typed text never
+has it.  `/proc/console` counts it (`echo_recognised`); `echo echofilter
+off > /dev/consctl` turns it off ([`handbook.md`](handbook.md), section 12).  `tests/shell/fuzz_console.py` (in `make test`) plays
 such a PC, ModemManager's probes, a broken handshake of the host tool and
 random bytes; afterwards the shell must answer, there must be one shell and
 nothing may have been started.  **Emulator only so far.**  It recognises

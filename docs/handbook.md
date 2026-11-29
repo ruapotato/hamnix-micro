@@ -1151,6 +1151,32 @@ lines and input comes from either (`console_line_input`); while a host
 tool shares the line, only the line it is on is used
 (`board_console_line`).
 
+**The echo filter.**  A serial port that a PC program opens without
+putting it into raw mode (a script that writes to `/dev/ttyACM0`, `cat` on
+the port) echoes back everything the device prints: that is what a Linux
+terminal line does by default.  The shell then reads its own prompt and
+output as typed commands; on the real Feather this started a second shell,
+and in the emulator it ran every name `ls /bin` printed.  The console
+recognises such an echo and drops it (`drivers/tty/console.ad`, "the echo
+of the other end"): input that is exactly the echo of what a program
+printed within the last 200 ms, **and** that carries the line
+discipline's mark (a line end that came back as CR LF, or a control
+character as `^X`) is held back; after eight such bytes it is an echo, and
+input is ignored until the line has been quiet for half a second.  The
+line being typed when it happened is thrown away (cooked mode), or the
+shell at its prompt gets a Ctrl-C (raw mode), so nothing that was echoed
+can become part of a command.  Text a person types never has the mark, and
+is never held for more than a moment (0.03 s for a reader that waits, up
+to 0.25 s for the shell, which polls).  `/proc/console` shows
+`echo_recognised`, `echo_bytes_held` and `echo_filter`;
+`echo echofilter off > /dev/consctl` turns it off (`on` again).
+**The clean fix is on the PC**: open the port in raw mode (`picocom`,
+`tools/hmterm.py`, or `stty -F /dev/ttyACM0 raw -echo` first), and keep
+ModemManager away from the port (`tools/99-hamnix-micro.rules`, a udev
+rule; [`usb.md`](usb.md)).  `tests/shell/fuzz_console.py` (in `make test`)
+plays the echo, ModemManager's probes, typed lines that repeat the output,
+and random bytes.
+
 **Output** is polled: `console_write` holds a mutex for its whole buffer
 so that messages do not interleave, and sends byte by byte through
 `board_console_putc`. Writes from interrupt handlers and before the

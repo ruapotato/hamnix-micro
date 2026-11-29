@@ -60,6 +60,8 @@ from lib.p9 import (
 extern def sys_waitpid(pid: int32) -> int64
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_write(path: Ptr[char]) -> int32
+extern def sys_unlink(path: Ptr[uint8]) -> int32     # Hamnix Micro (user/rt/rt.ad): here-documents
+extern def sys_getpid() -> int32
 extern def sys_close(fd: int32) -> int32
 extern def sys_pipe(fds: Ptr[int32]) -> int32
 # §15: open a 9P server posted on the kernel /srv table. `mount` of a
@@ -1208,6 +1210,7 @@ OP_POW:      int32 = 37   # **  (power / exponentiation)
 # operator now; the tilde-expansion word path is checked FIRST and is
 # unchanged.
 OP_TILDE:    int32 = 38   # ~   (integer bitwise NOT, unary)
+OP_HEREDOC:  int32 = 60   # << WORD (Hamnix Micro): the next token is a TK_STR with the body
 
 # Parallel token arrays. tok_kind drives, the other two carry payload.
 tok_kind: Ptr[uint8]
@@ -1388,6 +1391,140 @@ def _emit_indent_for_col(col: int32):
             _emit_tok(TK_DEDENT, 0, 0)
 
 
+# ---- here-documents (Hamnix Micro) ----------------------------------
+# `cmd << WORD`, then the body's lines, then a line that is WORD alone.
+# `<<-` drops leading tabs of the body's lines and of the end line.  WORD
+# in quotes ('EOF' or "EOF"): the body is taken as it is; bare: $name and
+# ${ } in it are expanded when the command runs, as in a "string".
+# The lexer takes the body out of the input (it follows the line the `<<`
+# is on; a second `<<` on that line takes the lines after the first body)
+# and emits OP_HEREDOC and a TK_STR holding it.  When the command runs,
+# the body is written to a file in /tmp, which is the command's input and
+# is removed when the statement has ended (_heredoc_make, exec_statement).
+# Nothing is static here but a few counters: the body is a string in the
+# arena and a file while the command runs.
+_hd_body_next: uint64 = 0           # lexer: where the next body starts (0: after the current line)
+
+
+def _hd_word(buf: Ptr[uint8], n: uint64, p: uint64, out: Ptr[uint64]) -> uint64:
+    # buf[p..] follows a `<<`.  out[0], out[1]: the end word's start and
+    # length; out[2]: 1 = `<<-`, 2 = the word was quoted.  Returns the
+    # position after the word, 0 when no word follows on the line.
+    fl: uint64 = 0
+    if p < n and buf[p] == 45:              # '-'
+        fl = 1
+        p = p + 1
+    while p < n and (buf[p] == 32 or buf[p] == 9):
+        p = p + 1
+    if p >= n:
+        return 0
+    c: uint8 = buf[p]
+    if c == 34 or c == 39:                  # "WORD" 'WORD'
+        q: uint64 = p + 1
+        while q < n and buf[q] != c and buf[q] != 10:
+            q = q + 1
+        if q >= n or buf[q] != c or q == p + 1:
+            return 0
+        out[0] = p + 1
+        out[1] = q - (p + 1)
+        out[2] = fl | 2
+        return q + 1
+    q2: uint64 = p
+    while q2 < n and (_is_ident(buf[q2]) != 0 or buf[q2] == 46 or buf[q2] == 45):
+        q2 = q2 + 1
+    if q2 == p:
+        return 0
+    out[0] = p
+    out[1] = q2 - p
+    out[2] = fl
+    return q2
+
+
+def _hd_body(buf: Ptr[uint8], n: uint64, start: uint64, ws: uint64, wl: uint64,
+             dash: uint64, out: Ptr[uint64]) -> int32:
+    # The body starts at `start`.  out[0]: where it ends (the start of the
+    # end line), out[1]: where the input goes on (after the end line).
+    # Returns 1 when the end line was found; without one the body is the
+    # rest of the input.
+    ls: uint64 = start
+    while ls < n:
+        le: uint64 = ls
+        while le < n and buf[le] != 10:
+            le = le + 1
+        a: uint64 = ls
+        if dash != 0:
+            while a < le and buf[a] == 9:
+                a = a + 1
+        if le - a == wl:
+            k: uint64 = 0
+            while k < wl and buf[a + k] == buf[ws + k]:
+                k = k + 1
+            if k == wl:
+                out[0] = ls
+                out[1] = le
+                if le < n:
+                    out[1] = le + 1
+                return 1
+        ls = le + 1
+    out[0] = n
+    if start > n:
+        out[0] = start
+    out[1] = n
+    return 0
+
+
+def _hd_scan(buf: Ptr[uint8], n: uint64) -> int32:
+    # For the prompt: 0 = no here-document in the text, 1 = every one has
+    # its end line, 2 = one is still open (keep reading lines).
+    hw: Array[3, uint64]
+    hb: Array[2, uint64]
+    seen: int32 = 0
+    nxt: uint64 = 0
+    in_q: uint8 = 0
+    i: uint64 = 0
+    while i < n:
+        c: uint8 = buf[i]
+        if in_q != 0:
+            if c == in_q:
+                in_q = 0
+            i = i + 1
+            continue
+        if c == 34 or c == 39:
+            in_q = c
+            i = i + 1
+            continue
+        if c == 35:                         # a comment
+            while i < n and buf[i] != 10:
+                i = i + 1
+            continue
+        if c == 10:
+            if nxt != 0:
+                i = nxt
+                nxt = 0
+                continue
+            i = i + 1
+            continue
+        if c == 60 and i + 1 < n and buf[i + 1] == 60:
+            after: uint64 = _hd_word(buf, n, i + 2, &hw[0])
+            if after != 0:
+                bs: uint64 = nxt
+                if bs == 0:
+                    bs = after
+                    while bs < n and buf[bs] != 10:
+                        bs = bs + 1
+                    if bs >= n:
+                        return 2            # the line itself is not ended yet
+                    bs = bs + 1
+                if _hd_body(buf, n, bs, hw[0], hw[1], hw[2] & 1, &hb[0]) == 0:
+                    return 2
+                seen = 1
+                nxt = hb[1]
+                i = after
+                continue
+        i = i + 1
+    return seen
+
+
 def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
     sb_ind_stack: Ptr[int32] = cast[Ptr[int32]](&sb_emerg[0])
     # Tokenize buf[0..n) into the tok_* arrays. Returns 0 on success,
@@ -1402,6 +1539,7 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
     _at_line_start = 1                        # measure the first line's indent
     _paren_depth = 0
     _lex_line_no = 1
+    _hd_body_next = 0
     p: uint64 = 0
     while p < n:
         # Significant-indentation bookkeeping. At the very start of a
@@ -1448,8 +1586,54 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                 # its indentation on the next iteration. (A ';' separates
                 # statements WITHIN a physical line — no re-measure.)
                 _at_line_start = 1
+                if _hd_body_next != 0:        # the lines after this one were a here-document's
+                    p = _hd_body_next
+                    _hd_body_next = 0
+                    continue
             p = p + 1
             continue
+        # `<< WORD`: a here-document (see _hd_word above)
+        if c == 60 and p + 1 < n and buf[p + 1] == 60:
+            hw: Array[3, uint64]
+            hd_after: uint64 = _hd_word(buf, n, p + 2, &hw[0])
+            if hd_after != 0:
+                hb: Array[2, uint64]
+                hd_bs: uint64 = _hd_body_next
+                if hd_bs == 0:
+                    hd_bs = hd_after
+                    while hd_bs < n and buf[hd_bs] != 10:
+                        hd_bs = hd_bs + 1
+                    if hd_bs < n:
+                        hd_bs = hd_bs + 1
+                _hd_body(buf, n, hd_bs, hw[0], hw[1], hw[2] & 1, &hb[0])
+                hd_len: uint64 = hb[0] - hd_bs
+                if (hw[2] & 1) != 0:
+                    # `<<-`: the lines without their leading tabs, moved
+                    # together in place (this part of the input is not
+                    # looked at again)
+                    hd_w: uint64 = hd_bs
+                    hd_r: uint64 = hd_bs
+                    hd_bol: int32 = 1
+                    while hd_r < hb[0]:
+                        if hd_bol != 0 and buf[hd_r] == 9:
+                            hd_r = hd_r + 1
+                            continue
+                        hd_bol = 0
+                        if buf[hd_r] == 10:
+                            hd_bol = 1
+                        buf[hd_w] = buf[hd_r]
+                        hd_w = hd_w + 1
+                        hd_r = hd_r + 1
+                    hd_len = hd_w - hd_bs
+                _emit_tok(TK_OP, 0, cast[int64](OP_HEREDOC))
+                hd_interp: int64 = 1
+                if (hw[2] & 2) != 0:
+                    hd_interp = 0
+                _emit_tok(TK_STR, str_intern_n(cast[Ptr[uint8]](cast[uint64](buf) + hd_bs), hd_len), hd_interp)
+                _hd_body_next = hb[1]
+                _lex_saw_sep = 1
+                p = hd_after
+                continue
         # §Float division: a SPACE-surrounded `/` right after a value token
         # (`1 / 2`, `$x / $y`, `f(...) / 2`, `a[i] / n`) is the division
         # OPERATOR. It must be flanked by whitespace/EOL on the right (a
@@ -2168,6 +2352,8 @@ ND_SET:      int32 = 63    # §Set: `{a, b, c}` set literal — kids = element
                            # dict, per Python). Evaluates to a deduped VT_SET.
 ND_SETCOMP:  int32 = 64    # §Set: `{expr for x in …}` set comprehension —
                            # a=element expr; kids = clause nodes (as ND_LISTCOMP).
+ND_HEREDOC:  int32 = 90    # Hamnix Micro: `<< WORD` here-document; a = the body (ND_STR, or ND_STRI when
+                           # WORD was not quoted).  Evaluates to the path of a file holding the body.
 ND_NIL:      int32 = 65    # Python `None` literal (capital). Evaluates to the
                            # reserved nil value cell (VT_NIL, id 0). Distinct
                            # from ND_NONE (=0, the reserved "no node" sentinel).
@@ -3540,6 +3726,13 @@ def parse_simple_command() -> int32:
             pk_advance()
             tgt: int32 = _word_token_to_node()
             nd_b[cast[uint64](n)] = tgt
+            continue
+        if pk_is_op(OP_HEREDOC) != 0:       # Hamnix Micro: `<< WORD`, the body is the next token
+            pk_advance()
+            hd_body: int32 = _word_token_to_node()
+            hd_node: int32 = nd_new(ND_HEREDOC)
+            nd_a[cast[uint64](hd_node)] = hd_body
+            nd_b[cast[uint64](n)] = hd_node
             continue
         if pk_is_op(OP_DUP21) != 0:
             pk_advance()
@@ -9064,6 +9257,101 @@ def eval_mount_expr(node: int32) -> int32:
     return h
 
 
+# Here-documents when a command runs (the lexer's part is above lex_line).
+hd_count: int32 = 0                 # files made by the statements now running, /tmp/.hdPID.0 ..
+hd_made_node: int32 = 0             # the node whose file was made last, and its number:
+hd_made_idx: int32 = 0              # a redirection is looked at more than once for one start
+hd_deferred: int32 = 0              # files left for a background job, removed at a later prompt
+hd_path: Array[32, uint8]
+
+
+def _heredoc_path(idx: int32) -> Ptr[uint8]:
+    o: uint64 = 0
+    pre: Ptr[uint8] = cast[Ptr[uint8]]("/tmp/.hd")
+    while pre[o] != 0:
+        hd_path[o] = pre[o]
+        o = o + 1
+    d: Ptr[uint8] = render_int(cast[int64](sys_getpid()))
+    k: uint64 = 0
+    while d[k] != 0 and o + 14 < 32:
+        hd_path[o] = d[k]
+        o = o + 1
+        k = k + 1
+    hd_path[o] = 46                         # '.'
+    o = o + 1
+    d = render_int(cast[int64](idx))
+    k = 0
+    while d[k] != 0 and o + 1 < 32:
+        hd_path[o] = d[k]
+        o = o + 1
+        k = k + 1
+    hd_path[o] = 0
+    return &hd_path[0]
+
+
+def _heredoc_make(node: int32) -> Ptr[uint8]:
+    # Write the body of a here-document to a file and return its name.
+    # If the file cannot be made the name is returned all the same: the
+    # redirection then fails as one from a missing file does.
+    if hd_made_node == node:
+        return _heredoc_path(hd_made_idx)
+    idx: int32 = hd_count
+    hd_count = hd_count + 1
+    hd_made_node = node
+    hd_made_idx = idx
+    body: int32 = nd_a[cast[uint64](node)]
+    bref: uint64 = nd_str[cast[uint64](body)]
+    interp: int32 = 0
+    if nd_kind[cast[uint64](body)] == ND_STRI:
+        interp = 1
+    fd: int32 = sys_open_write(cast[Ptr[char]](_heredoc_path(idx)))
+    if fd < 0:
+        return _heredoc_path(idx)
+    n: uint64 = str_len(bref)
+    if interp == 0:
+        if n > 0:
+            sys_write(fd, str_ptr(bref), n)
+    else:
+        # line by line: $name and ${ } as in a "string" (one line may come
+        # to 1023 bytes, the size of the shell's rendering buffer)
+        ls: uint64 = 0
+        while ls < n:
+            src: Ptr[uint8] = str_ptr(bref)     # again each turn: an expansion may have moved nothing, but ask
+            le: uint64 = ls
+            while le < n and src[le] != 10:
+                le = le + 1
+            lref: uint64 = str_intern_n(cast[Ptr[uint8]](cast[uint64](src) + ls), le - ls)
+            v: int32 = eval_str_interp(lref)
+            vp: Ptr[uint8] = v_render_str_only(v)
+            sys_write(fd, vp, cstr_len(vp))
+            if le < n:
+                sys_write(fd, cast[Ptr[uint8]]("\n"), 1)
+            ls = le + 1
+    sys_close(fd)
+    return _heredoc_path(idx)
+
+
+def _heredoc_remove(first: int32, end: int32):
+    i: int32 = first
+    while i < end:
+        sys_unlink(_heredoc_path(i))
+        i = i + 1
+
+
+def _heredoc_at_prompt():
+    # files a background job was reading: removed when no job is left
+    if hd_deferred == 0:
+        return
+    j: uint64 = 0
+    while j < JOBS_MAX:
+        if job_state[j] != JOB_FREE:
+            return
+        j = j + 1
+    _heredoc_remove(0, hd_count)
+    hd_count = 0
+    hd_deferred = 0
+
+
 def eval_expr(node: int32) -> int32:
     sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     if node == 0:
@@ -9097,6 +9385,8 @@ def eval_expr(node: int32) -> int32:
         return v_str_ref(str_intern_n(&sb_render_buf[0], out))
     if k == ND_STRI:
         return eval_str_interp(nd_str[nu])
+    if k == ND_HEREDOC:
+        return v_str_cstr(_heredoc_make(node))
     if k == ND_TRUE:
         return v_bool(1)
     if k == ND_FALSE:
@@ -11845,7 +12135,17 @@ def _redirect_try(node: int32, mode: int32, what: Ptr[uint8]) -> int32:
     return 1
 
 
+redir_failed: int32 = 0             # a redirection could not be opened in the statement being run (exec_statement makes the status 1)
+
+
 def _redirects_check(cmdnode: int32) -> int32:
+    r: int32 = _redirects_check_inner(cmdnode)
+    if r != 0:
+        redir_failed = 1
+    return r
+
+
+def _redirects_check_inner(cmdnode: int32) -> int32:
     # Hamnix Micro: before a program is started, every file its redirections
     # name is opened once.  Hamnix wired the redirections after the spawn
     # and ignored a file that could not be opened: `cmd < missing` then ran
@@ -13993,6 +14293,30 @@ def exec_command(node: int32) -> int32:
 
 
 def exec_statement(node: int32) -> int32:
+    # Hamnix Micro: a statement in which a redirection could not be opened
+    # ends with status 1, whatever kind it is (a command, a pipeline stage,
+    # a background job, a `$( )` inside an assignment): the command with
+    # the redirection was not started and the reason was printed.
+    hd_base: int32 = hd_count
+    hd_jobs: int32 = job_next_id
+    hd_made_node = 0
+    ex: int32 = _exec_statement_inner(node)
+    if redir_failed != 0:
+        redir_failed = 0
+        eval_status = 1
+    if hd_count > hd_base:
+        # the here-documents of this statement: their files go, unless it
+        # started a background job that may still be reading them
+        if job_next_id != hd_jobs:
+            hd_deferred = 1
+        else:
+            _heredoc_remove(hd_base, hd_count)
+            hd_count = hd_base
+        hd_made_node = 0
+    return ex
+
+
+def _exec_statement_inner(node: int32) -> int32:
     if node == 0:
         return EX_NORMAL
     nu: uint64 = cast[uint64](node)
@@ -18734,6 +19058,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         done: int32 = 0
         first_line: int32 = 1
         indent_mode: int32 = 0
+        hd_open: int32 = 0
         while done == 0:
             # Print the prompt and tell the editor its visible width so
             # it can place the cursor on redraw.
@@ -18743,6 +19068,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 # `Stopped` notices — POSIX shells report job status at
                 # the prompt, not asynchronously.
                 jobs_reap_and_report()
+                _heredoc_at_prompt()
                 prompt()
                 ed_prompt_kind = 0
                 ed_prompt_len = 7
@@ -18777,7 +19103,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 total = total + 1
             # A physical line that opens a Python-style suite (ends with
             # ':') switches this logical input into indentation mode.
-            if _phys_ends_with_colon(&ed_buf[0], cast[uint64](el)) != 0:
+            if hd_open == 0 and _phys_ends_with_colon(&ed_buf[0], cast[uint64](el)) != 0:
                 indent_mode = 1
             # Continuation decision:
             #   * unbalanced `{ }` -> always keep reading (brace form).
@@ -18794,6 +19120,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     done = 0
             else:
                 done = 1
+            # a here-document whose end line has not been typed yet
+            hd_open = 0
+            if _hd_scan(&line_buf[0], total) == 2:
+                hd_open = 1
+                done = 0
             if total + 2 >= LINE_MAX:
                 done = 1
         if run_source(&line_buf[0], total) != 0:

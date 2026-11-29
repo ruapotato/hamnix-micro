@@ -98,7 +98,7 @@ The sessions:
   iterations, eight functions (two of them recursive), lists,
   dictionaries and comprehensions, globbing, `$( )`, aliases, history
   recall with the arrow keys, a sourced script, background jobs, a
-  service, 9P. (The shell has no here-documents.)
+  service, 9P. (The shell had no here-documents then.)
 * [`tests/shell/tools_session.txt`](../tests/shell/tools_session.txt):
   every program in `/bin`, also with a command line of 400 characters.
 
@@ -581,7 +581,7 @@ operation builds.
 | found | fix | cost |
 |--|--|--|
 | A line typed straight after a burst of more background jobs than fit (fourteen `sleep 3 &` on the Feather) could not start a program: ended jobs kept their process slots until a prompt collected them, and a job started while the job table was full was never collected at all (it stayed `ended` in `ps`) | ended jobs are collected before a program is started, on every path (`spawn_resolved`, `sh_rfork`), and jobs outside the table are remembered and collected too. Seen and confirmed on the real Feather | none |
-| `cmd < FILE` ran `cmd` on the console when FILE could not be opened, or was a `/proc` file: it read the keyboard until Ctrl-C. `cmd > /no/dir/f` printed to the screen. 0.8 did the same | a `/proc` file can be read through `<`; every redirection is opened before the program is started, and one that cannot be is an error (`hamsh: cannot open F for reading: ...`), status 127, the program not started; also in `$( )`, pipelines and background jobs (`tests/shell/diff/redirect.ses`, 47 commands) | none |
+| `cmd < FILE` ran `cmd` on the console when FILE could not be opened, or was a `/proc` file: it read the keyboard until Ctrl-C. `cmd > /no/dir/f` printed to the screen. 0.8 did the same | a `/proc` file can be read through `<`; every redirection is opened before the program is started, and one that cannot be is an error (`hamsh: cannot open F for reading: ...`), status 1, the program not started; the same in `$( )`, pipelines and background jobs (`tests/shell/diff/redirect.ses`) | none |
 | **A shell that could not grow could not collect garbage either** (the collector borrowed its tables by growing the block): after one line that ran out of memory every later line failed, `kill` and `rm` too, until another process gave memory back. 0.8 had the tables as static arrays | the block is always kept as much longer than the arenas as a collection of them needs (`_shm_gc_room`) | 2.8 KB at the prompt |
 | `ls` needed 512 bytes from the kernel before it listed anything, and said `listdir failed` without them | the first 512 bytes are part of `ls`; a listing cut short says "out of memory" | 512 bytes while `ls` runs |
 | `tail` on the Feather kept 2,048 bytes and 128 lines (0.8: 8,192 and 512) and printed the wrong lines beyond, silently | a window on the end of the input, 2 KB in the program, grown up to 16 KB only when the lines asked for need it | none (its block is 3.5 KB) |

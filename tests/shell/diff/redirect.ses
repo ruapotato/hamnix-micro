@@ -27,7 +27,8 @@ ls /tmp/g
 !mask
 sleep 5 < /nonexistent &
 jobs
-x = $(cat < /nonexistent) ; echo "[$x]"
+x = $(cat < /nonexistent)
+echo "[$x]"
 wc < /proc/version
 cat < /proc/version
 cat < /proc/self/ns | wc -l
@@ -54,4 +55,71 @@ rm /srv/ex
 !sleep 1
 !nout
 echo the server has ended
+# here-documents (0.8 had none: `cat << EOF` there was cat on the console)
+name = "world"
+!nowait cat << EOF
+!nowait hello $name
+!nowait   two ${1 + 2}
+EOF
+!nowait cat << 'EOF'
+!nowait raw $name ${1 + 2}
+EOF
+!nowait cat << "E.O-F"
+!nowait raw too $name
+E.O-F
+!nowait wc << A | wc -l
+!nowait one
+!nowait two
+A
+!nowait cat << A | grep -c t
+!nowait one
+!nowait two
+!nowait three
+A
+!nowait read v << X
+!nowait from-heredoc
+X
+echo "[$v]"
+!nowait cat << A ; cat << B
+!nowait in-a
+!nowait A
+!nowait in-b
+B
+!nowait cat << EOF > /tmp/g/hd
+!nowait to-file
+EOF
+cat /tmp/g/hd
+!nowait for i in range(3) { cat << E
+!nowait turn $i
+!nowait E
+}
+!nowait def hd(n) { cat << E
+!nowait in a function $n
+!nowait E
+}
+hd(7)
+!nowait cat << EOF &
+!nowait in the background
+EOF
+!sleep 1
+ls -a /tmp
+echo 'cat << END' > /tmp/g/s1
+echo 'line $name' >> /tmp/g/s1
+echo 'END' >> /tmp/g/s1
+echo 'cat <<- "END"' >> /tmp/g/s1
+echo 'Xtabbed, a tab taken off, no expansion: $name' | tr X '\t' >> /tmp/g/s1
+echo 'XXtwo taken off' | tr X '\t' >> /tmp/g/s1
+echo 'XEND' | tr X '\t' >> /tmp/g/s1
+echo 'echo after-the-script' >> /tmp/g/s1
+source /tmp/g/s1
+echo 'exit 3' >> /tmp/g/s1
+hamsh /tmp/g/s1
+!nowait cat << EOF
+!nowait an empty line follows
+!nowait 
+!nowait EOFX is not the end, nor is  EOF
+EOF
+!nowait cat << EOF
+EOF
+ls -a /tmp
 echo oom-none ; echo redirect-session-end

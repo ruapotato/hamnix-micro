@@ -885,6 +885,49 @@ what delivers end of file and `-EPIPE`. A process can bind only pipes and
 files it holds itself. [`syscalls.md`](syscalls.md), "`/fd` names", has
 the calls.
 
+### 8.5 Redirections and here-documents in the shell
+
+`cmd < F`, `cmd > F`, `cmd >> F`, `cmd 2> F` and `2>&1` work for programs,
+built-in commands, each stage of a pipeline, background jobs and inside
+`$( )`. The shell opens every file a command's redirections name **before
+it starts the command**. If one cannot be opened it says why
+(`hamsh: cannot open F for reading: ...`), the command is not started and
+the statement's status is 1, in all of those places.
+
+A **here-document** gives a command its input in the lines that follow it:
+
+```
+cat << EOF
+hello $name, one and two make ${1 + 2}
+EOF
+```
+
+* The body ends at a line that is the word alone. `$name` and `${ }` in it
+  are expanded when the command runs, as in a `"string"`; one expanded
+  line may be 1,023 bytes long.
+* `<< 'EOF'` or `<< "EOF"`: the body is taken as it is.
+* `<<- EOF`: leading tabs of the body's lines and of the end line are
+  dropped (for indented scripts; a tab cannot be typed at the prompt,
+  where it completes names).
+* It works at the prompt (the `> ` prompt asks for lines until the end
+  line), in `source`d scripts and `hamsh FILE`, for programs, built-in
+  commands (`read v << X`), a stage of a pipeline, in loops and functions
+  (expanded anew each time), with other redirections (`cat << EOF > F`),
+  and more than one on a line (`cat << A ; cat << B`: the bodies follow
+  in that order).
+* How: the lexer takes the body out of the input as one string in the
+  shell's string arena. When the command runs, the shell writes it to
+  `/tmp/.hdPID.N` and makes that file the command's input; the file is
+  removed when the statement has ended (for a background job: at a prompt
+  once no job is left). Nothing is reserved for it: a here-document costs
+  its length in the arena, and its length in `/` while the command runs.
+* Not there: a here-document inside `$( )`; at the prompt the whole
+  statement with its bodies is one input line, at most `LINE_MAX` bytes
+  (510 on the Feather; a script has no such limit), and a `{` or `}` in a
+  body typed at the prompt is counted as a block's; without `/tmp`, or
+  with `/` full, the command is not started (the error is that of a
+  redirection from a file that cannot be opened).
+
 ## 9. Namespaces
 
 A namespace is the table that says which server stands behind which

@@ -499,10 +499,12 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'echo pipeline interrupted $status'
     sh 'cat /proc/tasks > /tmp/tasks2'
     sh 'grep -c ptest < /tmp/tasks2'
-    # there are no here-documents in this hamsh: `cat << EOF` reads a file EOF (it was cat on the console
-    # while a redirection that could not be opened was ignored)
-    shn 'cat << EOF'; sleep 0.5; say 'not a here-document\r'; sleep 0.3; say '\x03'
-    sh 'echo no-heredoc $status'
+    # a here-document typed at the prompt (in 0.8 `cat << EOF` was cat on the console)
+    shn 'cat << EOF'; sleep 0.3; shn 'a here-document line'; sleep 0.3; shn 'EOF'
+    sh 'echo heredoc $status'
+    # a redirection that cannot be opened: an error, status 1, the program not started
+    shn 'cat < /no/such/file'
+    sh 'echo no-input $status'
     # programs copied from Hamnix
     sh 'seq 5 > /tmp/n'
     sh 'cat /tmp/n | sort -r | head -2'
@@ -906,8 +908,10 @@ expect "shell: def and a call" $S '^hello world from a function$'
 [ "$(grep -c '^history-probe$' $S)" = 2 ] && ok "shell: up-arrow recalls an earlier line" || bad "shell: history-probe seen $(grep -c '^history-probe$' $S) times, expected 2"
 expect "shell: Tab completes a command name (ec -> echo)" $S '^completed-command$'
 expect "shell: Ctrl-C ends a three-stage pipeline (status 130)" $S '^pipeline interrupted 130$'
-expect "shell: no here-documents: cat << EOF is a redirection from a file EOF, which is not there: an error, cat is not started" $S '^hamsh: cannot open EOF for reading: file does not exist$'
-expect "shell: ... with status 127" $S '^no-heredoc 127$'
+expect "shell: a here-document typed at the prompt is the command's input" $S '^a here-document line$'
+expect "shell: ... with status 0" $S '^heredoc 0$'
+expect "shell: a redirection from a file that is not there: an error, the program is not started" $S '^hamsh: cannot open /no/such/file for reading: file does not exist$'
+expect "shell: ... with status 1" $S '^no-input 1$'
 expect "shell: seq, sort -r, head" $S '^5$'
 expect "shell: sort | uniq -c" $S '^ *2 pear$'
 expect "shell: tr" $S '^SHOUT$'

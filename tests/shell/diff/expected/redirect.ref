@@ -7,7 +7,7 @@ hamsh$ echo 1 > /tmp/g/a1
 === cat < /nonexistent
 hamsh$ cat < /nonexistent
 hamsh: cannot open /nonexistent for reading: file does not exist
---- status 127
+--- status 1
 === echo after missing input $status
 hamsh$ echo after missing input $status
 after missing input 0
@@ -15,7 +15,7 @@ after missing input 0
 === wc < /tmp
 hamsh$ wc < /tmp
 hamsh: cannot open /tmp for reading: is a directory
---- status 127
+--- status 1
 === echo status $status
 hamsh$ echo status $status
 status 0
@@ -23,7 +23,7 @@ status 0
 === ls /bin > /nonexistent/dir/f
 hamsh$ ls /bin > /nonexistent/dir/f
 hamsh: cannot open /nonexistent/dir/f for writing: directory does not exist
---- status 127
+--- status 1
 === echo status $status
 hamsh$ echo status $status
 status 0
@@ -31,7 +31,7 @@ status 0
 === ls /bin >> /nonexistent/dir/f
 hamsh$ ls /bin >> /nonexistent/dir/f
 hamsh: cannot open /nonexistent/dir/f for writing: directory does not exist
---- status 127
+--- status 1
 === echo status $status
 hamsh$ echo status $status
 status 0
@@ -39,7 +39,7 @@ status 0
 === cat /nonexistent 2> /nonexistent/dir/e
 hamsh$ cat /nonexistent 2> /nonexistent/dir/e
 hamsh: cannot open /nonexistent/dir/e for writing: directory does not exist
---- status 127
+--- status 1
 === echo status $status
 hamsh$ echo status $status
 status 0
@@ -47,7 +47,7 @@ status 0
 === ls /bin > /bin/readonly
 hamsh$ ls /bin > /bin/readonly
 hamsh: cannot open /bin/readonly for writing: file does not exist
---- status 127
+--- status 1
 === echo status $status
 hamsh$ echo status $status
 status 0
@@ -64,15 +64,15 @@ status 0
 hamsh$ cat < /nonexistent | wc -l
 hamsh: cannot open /nonexistent for reading: file does not exist
 0
---- status 0
+--- status 1
 === ls /tmp/g | wc -l > /nonexistent/dir/f
 hamsh$ ls /tmp/g | wc -l > /nonexistent/dir/f
 hamsh: cannot open /nonexistent/dir/f for writing: directory does not exist
---- status 0
+--- status 1
 === cat < /nonexistent > /tmp/g/keepme
 hamsh$ cat < /nonexistent > /tmp/g/keepme
 hamsh: cannot open /nonexistent for reading: file does not exist
---- status 127
+--- status 1
 === ls /tmp/g
 hamsh$ ls /tmp/g
 a1
@@ -80,13 +80,16 @@ a1
 === sleep 5 < /nonexistent &
 hamsh$ sleep N < /nonexistent &
 hamsh: cannot open /nonexistent for reading: file does not exist
---- status 0
+--- status 1
 === jobs
 hamsh$ jobs
 --- status 0
-=== x = $(cat < /nonexistent) ; echo "[$x]"
-hamsh$ x = $(cat < /nonexistent) ; echo "[$x]"
+=== x = $(cat < /nonexistent)
+hamsh$ x = $(cat < /nonexistent)
 hamsh: cannot open /nonexistent for reading: file does not exist
+--- status 1
+=== echo "[$x]"
+hamsh$ echo "[$x]"
 []
 --- status 0
 === wc < /proc/version
@@ -150,7 +153,7 @@ hamsh$ wc < /n/ex/a
 === cat < /n/ex/missing
 hamsh$ cat < /n/ex/missing
 hamsh: cannot open /n/ex/missing for reading: file does not exist
---- status 127
+--- status 1
 === echo status $status
 hamsh$ echo status $status
 status 0
@@ -174,6 +177,206 @@ hamsh$ unmount /n/ex
 hamsh$ rm /srv/ex
 --- status 0
 === echo the server has ended
+--- status 0
+=== name = "world"
+hamsh$ name = "world"
+--- status 0
+=== !nowait cat << EOF
+=== !nowait hello $name
+=== !nowait   two ${1 + 2}
+=== EOF
+hamsh$ cat << EOF
+> hello $name
+>   two ${1 + 2}
+> EOF
+hello world
+  two 3
+--- status 0
+=== !nowait cat << 'EOF'
+=== !nowait raw $name ${1 + 2}
+=== EOF
+hamsh$ cat << 'EOF'
+> raw $name ${1 + 2}
+> EOF
+raw $name ${1 + 2}
+--- status 0
+=== !nowait cat << "E.O-F"
+=== !nowait raw too $name
+=== E.O-F
+hamsh$ cat << "E.O-F"
+> raw too $name
+> E.O-F
+raw too $name
+--- status 0
+=== !nowait wc << A | wc -l
+=== !nowait one
+=== !nowait two
+=== A
+hamsh$ wc << A | wc -l
+> one
+> two
+> A
+1
+--- status 0
+=== !nowait cat << A | grep -c t
+=== !nowait one
+=== !nowait two
+=== !nowait three
+=== A
+hamsh$ cat << A | grep -c t
+> one
+> two
+> three
+> A
+2
+--- status 0
+=== !nowait read v << X
+=== !nowait from-heredoc
+=== X
+hamsh$ read v << X
+> from-heredoc
+> X
+--- status 0
+=== echo "[$v]"
+hamsh$ echo "[$v]"
+[from-heredoc]
+--- status 0
+=== !nowait cat << A ; cat << B
+=== !nowait in-a
+=== !nowait A
+=== !nowait in-b
+=== B
+hamsh$ cat << A ; cat << B
+> in-a
+> A
+> in-b
+> B
+in-a
+in-b
+--- status 0
+=== !nowait cat << EOF > /tmp/g/hd
+=== !nowait to-file
+=== EOF
+hamsh$ cat << EOF > /tmp/g/hd
+> to-file
+> EOF
+--- status 0
+=== cat /tmp/g/hd
+hamsh$ cat /tmp/g/hd
+to-file
+--- status 0
+=== !nowait for i in range(3) { cat << E
+=== !nowait turn $i
+=== !nowait E
+=== }
+hamsh$ for i in range(3) { cat << E
+> turn $i
+> E
+> }
+turn 0
+turn 1
+turn 2
+--- status 0
+=== !nowait def hd(n) { cat << E
+=== !nowait in a function $n
+=== !nowait E
+=== }
+hamsh$ def hd(n) { cat << E
+> in a function $n
+> E
+> }
+--- status 0
+=== hd(7)
+hamsh$ hd(7)
+in a function 7
+--- status 0
+=== !nowait cat << EOF &
+=== !nowait in the background
+=== EOF
+hamsh$ cat << EOF &
+> in the background
+> EOF
+[2] 49
+hamsh$ in the background
+--- status 0
+=== ls -a /tmp
+[2]+ Done cat
+hamsh$ ls -a /tmp
+g
+ex
+--- status 0
+=== echo 'cat << END' > /tmp/g/s1
+hamsh$ echo 'cat << END' > /tmp/g/s1
+--- status 0
+=== echo 'line $name' >> /tmp/g/s1
+hamsh$ echo 'line $name' >> /tmp/g/s1
+--- status 0
+=== echo 'END' >> /tmp/g/s1
+hamsh$ echo 'END' >> /tmp/g/s1
+--- status 0
+=== echo 'cat <<- "END"' >> /tmp/g/s1
+hamsh$ echo 'cat <<- "END"' >> /tmp/g/s1
+--- status 0
+=== echo 'Xtabbed, a tab taken off, no expansion: $name' | tr X '\t' >> /tmp/g/s1
+hamsh$ echo 'Xtabbed, a tab taken off, no expansion: $name' | tr X '\t' >> /tmp/g/s1
+--- status 0
+=== echo 'XXtwo taken off' | tr X '\t' >> /tmp/g/s1
+hamsh$ echo 'XXtwo taken off' | tr X '\t' >> /tmp/g/s1
+--- status 0
+=== echo 'XEND' | tr X '\t' >> /tmp/g/s1
+hamsh$ echo 'XEND' | tr X '\t' >> /tmp/g/s1
+--- status 0
+=== echo 'echo after-the-script' >> /tmp/g/s1
+hamsh$ echo 'echo after-the-script' >> /tmp/g/s1
+--- status 0
+=== source /tmp/g/s1
+hamsh$ source /tmp/g/s1
+line world
+tabbed, a tab taken off, no expansion: $name
+two taken off
+after-the-script
+--- status 0
+=== echo 'exit 3' >> /tmp/g/s1
+hamsh$ echo 'exit 3' >> /tmp/g/s1
+--- status 0
+=== hamsh /tmp/g/s1
+hamsh$ hamsh /tmp/g/s1
+[hamsh:_start hit]
+[hamsh:stage-01] main-enter
+[hamsh:stage-02] arenas-ready
+[hamsh:stage-03] env-seeded
+[hamsh:stage-04] fd-ns-ready
+hamsh â Hamnix shell. Type 'help'.
+[hamsh] M16.35 shell ready
+[hamsh:stage-05] rc-open
+[hamsh] init: sourcing boot rc /tmp/g/s1
+line
+tabbed, a tab taken off, no expansion: $name
+two taken off
+after-the-script
+--- status 3
+=== !nowait cat << EOF
+=== !nowait an empty line follows
+=== !nowait 
+=== !nowait EOFX is not the end, nor is  EOF
+=== EOF
+hamsh$ cat << EOF
+> an empty line follows
+>
+> EOFX is not the end, nor is  EOF
+> EOF
+an empty line follows
+EOFX is not the end, nor is  EOF
+--- status 0
+=== !nowait cat << EOF
+=== EOF
+hamsh$ cat << EOF
+> EOF
+--- status 0
+=== ls -a /tmp
+hamsh$ ls -a /tmp
+g
+ex
 --- status 0
 === echo oom-none ; echo redirect-session-end
 hamsh$ echo oom-none ; echo redirect-session-end

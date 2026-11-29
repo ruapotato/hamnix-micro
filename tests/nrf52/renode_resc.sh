@@ -16,6 +16,10 @@
 # start (the caller's script goes on).  NVMC_STRICT=true: every access of
 # the processor to flash goes through the NVMC model (a write without WEN
 # is refused and counted; slower: the firmware-update tests set it).
+# The DWT (0xE0001000: the cycle counter that soc/nrf52/delay.ad reads) is
+# not modelled; its range is silenced, or every delay loop writes a warning
+# a read (half a gigabyte of log for one start of an image with the QSPI
+# driver, and a start too slow for the tests that time it).
 REPL="${3:-tests/nrf52/feather_nrf52840.repl}"
 X=true; [ "${XONXOFF:-1}" = 0 ] && X=false
 APP="${NRF_APP_START:-0x26000}"
@@ -28,6 +32,7 @@ include @$(pwd)/tests/nrf52/renode/HmNrfUarte.cs
 include @$(pwd)/tests/nrf52/renode/HmNrfNvmc.cs
 mach create "feather"
 machine LoadPlatformDescription @$(pwd)/$REPL
+sysbus SilenceRange <0xE0001000 0x1000>
 sysbus.uart0 XonXoff $X
 sysbus.uart0 IrqDelayMicroseconds ${IRQ_DELAY_US:-0}
 sysbus.nvmc Strict ${NVMC_STRICT:-false}

@@ -168,10 +168,11 @@ def variant(base, name, banner=None, gap_pages=0, hang=False, s0_spare=None, res
         while i >= 0:
             d[i + 13:i + 13 + len(banner)] = banner
             i = d.find(old)
-    gap = (d.rfind(b"\xff" * 0x3000, 0, 0x60000 - img.base) & ~0xFFF)
+    # the topmost page of the gap (the gap ends where /bin starts, 0x60000)
+    gap = 0x60000 - img.base - 0x1000
     for k in range(gap_pages):
         o = gap - k * 0x1000
-        assert all(b == 0xFF for b in d[o:o + 0x1000]), "no gap where expected"
+        assert all(b == 0xFF for b in d[o:o + 0x1000]), "the unused space before /bin is smaller than %d pages" % gap_pages
         struct.pack_into("<2I", d, o + 16, 0x4D415247, k)
     if hang:
         reset = struct.unpack_from("<I", d, img.s0_size + 4)[0] & ~1

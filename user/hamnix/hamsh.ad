@@ -9700,6 +9700,12 @@ def spawn_resolved(cmd: Ptr[uint8], argv: Ptr[uint64]) -> int32:
         return -1
     ms_cmd(cmd)
     hmicro_rfork_refused()              # Hamnix Micro: forget an earlier refusal
+    # Background jobs that have ended hold their process slots until the
+    # shell has waited for them; spawn() forks in lib/p9.ad, not through
+    # sh_rfork, so collect them here too (the "Done" lines still come at
+    # the next prompt).  Without this the line typed after a burst of jobs
+    # could not start a program (seen on the real Feather, 2026-11-28).
+    _jobs_reap_quiet()
     envp: Ptr[uint64] = _build_envp()
     has_slash: int32 = 0
     i: uint64 = 0
@@ -12536,10 +12542,42 @@ def _job_report_line(slot: uint64, tag: Ptr[uint8]):
     write_cstr1("\n")
 
 
+# Hamnix Micro: background children started while the job table was full.
+# They run without job control, but the kernel keeps an ended process's slot
+# until its parent has waited for it, so the shell must still collect them
+# (they used to stay "ended" in ps for good, each holding one of the
+# kernel's process slots: seen on the real Feather, 2026-11-28).  More
+# entries than the Feather's kernel has process slots.
+UNTRACKED_MAX: uint64 = 16
+untracked_pid: Array[16, int32]
+
+
+def _untracked_add(pid: int32):
+    k: uint64 = 0
+    while k < UNTRACKED_MAX:
+        if untracked_pid[k] == 0:
+            untracked_pid[k] = pid
+            return
+        k = k + 1
+    # no entry left: wait for it here rather than lose it
+    sys_waitpid(pid)
+
+
+def _untracked_reap():
+    st_word: Array[1, int64]
+    k: uint64 = 0
+    while k < UNTRACKED_MAX:
+        if untracked_pid[k] != 0:
+            if sys_waitpid_jc(untracked_pid[k], &st_word[0]) != 0:   # ended and collected, or not ours any more
+                untracked_pid[k] = 0
+        k = k + 1
+
+
 def jobs_reap_and_report():
     # Called at every prompt: poll each live job non-blockingly, fold in
     # EXITED → JOB_DONE, and print Done/Stopped notices. A reaped DONE
     # job is then freed.
+    _untracked_reap()
     st_word: Array[1, int64]
     j: uint64 = 0
     while j < JOBS_MAX:
@@ -12563,6 +12601,7 @@ def _jobs_reap_quiet() -> int32:
     # frees an ended process's slot only when its parent has waited for it.
     # The "Done" line still comes at the next prompt (the job is JOB_DONE).
     # Returns how many were collected.
+    _untracked_reap()
     st_word: Array[1, int64]
     got: int32 = 0
     j: uint64 = 0
@@ -12642,6 +12681,7 @@ def launch_background(pid: int32):
     slot: int32 = _job_register(pid, pid)
     if slot < 0:
         # Table full — leave the child running, just no job control.
+        _untracked_add(pid)
         return
     su: uint64 = cast[uint64](slot)
     write_cstr1("[")

@@ -73,7 +73,7 @@
 # the second level exists.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32, mmio_write8
-from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, thread_yield, tty_fg_pgid, WAIT_FOREVER, WAKE_TIMEOUT, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, thread_yield, tty_fg_pgid, WAIT_FOREVER, WAKE_TIMEOUT, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set, sched_periodic_soon
 from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kmsg_take, kmsg_pending, kputs, kput_u64
 from drivers.tty.conmux import mux_init, mux_on, mux_leave_req, mux_work, mux_session, mux_idle, mux_last_rx, mux_share_want, mux_share_on, mux_grace_until, mux_fbuf, mux_rxn, mux_echo_n, mux_rx_byte, mux_frame_out, mux_ctl_out, mux_hello_out, mux_flags, mux_ack_due, mux_ack_out, mux_used0, mux_ring_get, mux_reset_take, mux_reset_set, mux_reader, mux_touch, mux_work_done, mux_echo_put, mux_echo_take, mux_enter_state, mux_leave_state, mux_request_leave, mux_wq, MUX_MAXP, MUX_WK_HELLO, MUX_WK_PONG, MUX_WK_SHARE, MUX_END_QUIT, MUX_END_SILENCE, MUX_END_GARBAGE, MUX_SQUELCH
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
@@ -131,6 +131,174 @@ con_tmp: Array[64, uint8]          # ... and echo or held messages on their way 
 
 # Wire mode ends: the mode from before, the sender let go, and what was
 # held is printed.  Thread context.
+# ---- the echo of the other end -------------------------------------------
+# A PC serial port that nobody has put into raw mode (a script that opens
+# /dev/ttyACM0 and sets nothing, `cat` on the port) echoes back every byte
+# the device prints: Linux's line discipline with its defaults (echo, icrnl,
+# echoctl, onlcr).  The shell then reads its own prompt and its own output
+# as commands; on the real Feather that started a second shell, and in the
+# emulator it ran every name `ls /bin` printed (docs/usb.md, section 5a).
+#
+# What is done about it: the first bytes a process writes after the line has
+# been still (the "head", EC_HEAD bytes at most) are remembered for
+# EC_WINDOW ms.  Input that is exactly the echo of that head, from its first
+# byte on, is held back; after EC_K such bytes in a row (or a whole short
+# head and nothing else for EC_HOLD ms) it is an echo: the held bytes are
+# thrown away and input is dropped until the line has been quiet for
+# MUX_SQUELCH ms (the squelch of the shared mode), which ends the loop.
+# Anything else gives the held bytes back in order, EC_HOLD ms late at the
+# most.  The echo expected for a byte is what that line discipline sends:
+# CR LF for a CR or an LF, ^X for a control character, the byte otherwise.
+# Only process output is remembered (console_write), not the echo this
+# console itself makes of typed characters: text pasted twice is not an echo.
+# Not while a host tool shares the line, and not in wire mode.
+EC_HEAD: uint32 = 24
+EC_WINDOW: uint64 = 200
+EC_HOLD: uint64 = 30
+EC_K: uint32 = 8
+EC_MIN: uint32 = 4
+ec_head: Array[24, uint8]
+ec_len: uint32 = 0
+ec_t: uint64 = 0                    # tick of the head's first byte
+ec_pos: Array[2, uint32]            # per line: the head byte whose echo is expected next
+ec_sub: Array[2, uint32]            # ... and which of its two echo bytes
+ec_n: Array[2, uint32]              # ... and how many bytes are held
+ec_ht: Array[2, uint64]             # ... since when
+con_echo_squelches: uint64 = 0      # statistics: how often an echo was recognised
+con_echo_dropped: uint64 = 0        # ... and the held bytes thrown away with it
+
+
+def _ec_two(e: uint32) -> uint32:
+    if e == 13 or e == 10 or e == 127:
+        return 1
+    if e < 32 and e != 9:
+        return 1
+    return 0
+
+
+def _ec_expect(l: uint32) -> uint32:
+    e: uint32 = cast[uint32](ec_head[ec_pos[l]])
+    if e == 13 or e == 10:
+        if ec_sub[l] == 0:
+            return 13
+        return 10
+    if _ec_two(e) != 0:
+        if ec_sub[l] == 0:
+            return 94
+        return e ^ 64
+    return e
+
+
+def _ec_step(l: uint32):
+    if _ec_two(cast[uint32](ec_head[ec_pos[l]])) != 0 and ec_sub[l] == 0:
+        ec_sub[l] = 1
+    else:
+        ec_sub[l] = 0
+        ec_pos[l] = ec_pos[l] + 1
+    ec_n[l] = ec_n[l] + 1
+
+
+# A byte a process writes to the plain console.  Thread context.
+def _ec_tx(c: uint32):
+    irq: uint32 = cpu_irq_save()
+    if ec_len != 0 and ec_n[0] == 0 and ec_n[1] == 0:
+        if sched_now() - ec_t > EC_WINDOW:
+            ec_len = 0
+    if ec_len == 0:
+        if c == 13 or c == 10:
+            cpu_irq_restore(irq)
+            return                      # a head begins with something that can be told apart
+        ec_t = sched_now()
+        ec_pos[0] = 0
+        ec_sub[0] = 0
+        ec_pos[1] = 0
+        ec_sub[1] = 0
+    if ec_len < EC_HEAD:
+        ec_head[ec_len] = cast[uint8](c)
+        ec_len = ec_len + 1
+    cpu_irq_restore(irq)
+
+
+# It was an echo.  Interrupts masked.
+def _ec_confirm(l: uint32):
+    con_echo_squelches = con_echo_squelches + 1
+    con_echo_dropped = con_echo_dropped + cast[uint64](ec_n[l])
+    ec_n[0] = 0
+    ec_n[1] = 0
+    ec_len = 0
+    con_squelch = 1
+    con_squelch_t = sched_now()
+
+
+# It was not: the held bytes are input after all.  Interrupts masked.
+def _ec_flush(l: uint32):
+    tmp: Array[48, uint8]
+    n: uint32 = ec_n[l]
+    ec_pos[l] = 0
+    ec_sub[l] = 0
+    ec_n[l] = 0
+    k: uint32 = 0
+    while k < n and k < 48:
+        tmp[k] = cast[uint8](_ec_expect(l))
+        _ec_step(l)
+        k = k + 1
+    ec_pos[l] = 0
+    ec_sub[l] = 0
+    ec_n[l] = 0
+    j: uint32 = 0
+    while j < k:
+        console_uart_input(cast[uint32](tmp[j]))
+        j = j + 1
+
+
+# One input byte on line l: 1 = held or dropped, 0 = it is input.
+# Interrupts masked.
+def _ec_filter(l: uint32, c: uint32) -> uint32:
+    if ec_len == 0:
+        return 0
+    now: uint64 = sched_now()
+    if ec_n[l] == 0 and now - ec_t > EC_WINDOW:
+        return 0
+    if ec_pos[l] < ec_len and c == _ec_expect(l):
+        if ec_n[l] == 0:
+            ec_ht[l] = now
+            sched_periodic_soon(EC_HOLD)
+        _ec_step(l)
+        if ec_n[l] >= EC_K:
+            _ec_confirm(l)
+        return 1
+    if ec_n[l] == 0:
+        return 0
+    if ec_pos[l] >= ec_len and ec_n[l] >= EC_MIN:
+        _ec_confirm(l)                  # a whole short head came back, and more behind it
+        return 1
+    _ec_flush(l)
+    if ec_len != 0 and c == _ec_expect(l):
+        ec_ht[l] = now
+        sched_periodic_soon(EC_HOLD)
+        _ec_step(l)
+        return 1
+    return 0
+
+
+# From the reaper thread: held bytes that nothing followed.
+def _ec_timeout():
+    irq: uint32 = cpu_irq_save()
+    now: uint64 = sched_now()
+    l: uint32 = 0
+    while l < 2:
+        if ec_n[l] != 0:
+            if now - ec_ht[l] >= EC_HOLD:
+                if ec_pos[l] >= ec_len and ec_n[l] >= EC_MIN:
+                    _ec_confirm(l)
+                else:
+                    _ec_flush(l)
+            else:
+                sched_periodic_soon(EC_HOLD - (now - ec_ht[l]))
+        l = l + 1
+    cpu_irq_restore(irq)
+
+
 def _wire_off():
     irq: uint32 = cpu_irq_save()
     if con_mode != CON_WIRE:
@@ -145,6 +313,8 @@ def _wire_off():
 # Once a second, from the reaper thread: has the other side of a wire
 # session been silent for too long?
 def _con_watchdog(arg: uint64) -> int64:
+    if ec_n[0] != 0 or ec_n[1] != 0:
+        _ec_timeout()
     if mux_on != 0:
         irqm: uint32 = cpu_irq_save()
         nowm: uint64 = sched_now()
@@ -544,6 +714,9 @@ def console_write(buf: Ptr[uint8], n: uint64):
         if wire != 0:
             board_console_putc(cast[uint32](buf[i]))
         else:
+            if buf[i] == 10:
+                _ec_tx(13)               # what _con_plain puts on the line
+            _ec_tx(cast[uint32](buf[i]))
             _con_plain(cast[uint32](buf[i]))
         i = i + 1
     if locked != 0:
@@ -717,6 +890,9 @@ def console_line_input(src: uint32, ch: uint32):
     if mux_on != 0 and src != con_mux_src:
         return
     con_src = src
+    if mux_on == 0 and con_mode != CON_WIRE and con_squelch == 0 and src < 2:
+        if _ec_filter(src, ch & 255) != 0:
+            return
     console_uart_input(ch)
 
 

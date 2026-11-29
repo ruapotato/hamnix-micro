@@ -209,12 +209,32 @@ Linux PC (xhci, behind a hub), the UART cable still in:
   LED switched by writing to `dev/gpio/blue`; `bin/hamsh` read in 1.1 s;
 * the host tool killed: after 8 s the console is plain again on both lines.
 
-Seen and not explained: ModemManager on the PC opened the new port by itself
-and sent about 680 bytes (its modem probe), which the shell took as typed
-input; after that first attach a second `hamsh` was found running under the
-first.  After a restart, with nothing sent by the PC, there was one shell.
-A udev rule that makes ModemManager ignore `1209:0001`
-(`ENV{ID_MM_DEVICE_IGNORE}="1"`) avoids the probe.
+Seen on that first attach, and since explained: about 680 bytes came in
+from the PC that nobody typed, and a second `hamsh` was running under the
+first.  It was not ModemManager (its probes are a few dozen bytes: "AT" and
+a QCDM frame).  A test script of ours had opened `/dev/ttyACM0` without
+putting it into raw mode, and a Linux terminal line in its default mode
+**echoes back everything the device prints**.  The shell read its own
+prompt and banner as commands (`hamsh ...` starts a shell).  In the
+emulator the same loop ran every name that `ls /bin` printed.
+
+What the console does about it now (`drivers/tty/console.ad`, "the echo of
+the other end"): input that is exactly the echo of what a process has just
+written is held back, and after eight such bytes input is dropped until the
+line has been quiet for half a second.  `/proc/console` counts it
+(`echo_recognised`).  `tests/shell/fuzz_console.py` (in `make test`) plays
+such a PC, ModemManager's probes, a broken handshake of the host tool and
+random bytes; afterwards the shell must answer, there must be one shell and
+nothing may have been started.  **Emulator only so far.**  It recognises
+the echo of Linux's default line settings (CR as CR LF, a control character
+as `^X`); a line set up otherwise is not recognised, so: open the port in
+raw mode (`picocom`, `hmterm.py`, `stty -F /dev/ttyACM0 raw -echo`).
+
+ModemManager does open every new ttyACM port and sends its probes, which
+the shell answers with "command not found".
+[`tools/99-hamnix-micro.rules`](../tools/99-hamnix-micro.rules) is a udev
+rule that makes it leave `1209:0001` alone (nothing installs it; the two
+commands are in the file).
 
 Not tried on the board: `--share` over USB, the cable pulled and put back,
 suspend and resume of the PC, Windows or macOS, a long session, writes

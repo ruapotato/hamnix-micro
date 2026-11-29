@@ -226,6 +226,7 @@ tty_fg_pgid: uint32 = 0
 # console's wire-mode watchdog, drivers/tty/console.ad).
 sched_periodic_hook: Fn[int64, uint64]
 sched_periodic_hook_set: uint32 = 0
+reaper_soon: uint64 = 0             # the hook asked to be called again after this many ticks (0 = at the period)
 # Power: what the idle thread did (kernel/power.ad renders it as /proc/power).
 SCHED_TICKLESS: uint32 = 1          # 0: keep the periodic tick while idle
 IDLE_FOREVER: uint64 = 0xFFFFFFFF   # "no timer is set": sleep as long as the board allows
@@ -1560,9 +1561,26 @@ def _reaper_main(arg: uint64) -> int64:
         if sched_periodic_hook_set != 0:
             sched_periodic_hook(0)
         irq: uint32 = cpu_irq_save()
-        wq_wait(&reaper_wq, REAPER_PERIOD)
+        rw: uint64 = REAPER_PERIOD
+        if reaper_soon != 0:
+            rw = reaper_soon
+            reaper_soon = 0
+        wq_wait(&reaper_wq, rw)
         cpu_irq_restore(irq)
     return 0
+
+
+# The periodic hook is to run again in `ticks` ticks at the latest (and once
+# as soon as the reaper thread gets the processor).  Any context, interrupts
+# masked.  The console uses it to give back input it held for a moment
+# (drivers/tty/console.ad, the echo from the other end).
+def sched_periodic_soon(ticks: uint64):
+    if ticks == 0:
+        ticks = 1
+    if reaper_soon == 0 or ticks < reaper_soon:
+        reaper_soon = ticks
+    while reaper_wq.head != 0:
+        _wake(reaper_wq.head, WAKE_OK)
 
 
 def sched_init():

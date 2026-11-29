@@ -1205,6 +1205,14 @@ cat $B/oom_inject.log
 python3 -I tests/shell/soak.py $B/hmicro.elf $B/soak 5 1 qemu > $B/soak.log 2>&1; src=$?
 cat $B/soak.log
 [ $src -eq 0 ] && ok "soak: $(sed -n 's/^soak: \([0-9]* rounds of [0-9]* jobs ([0-9]* commands)\).*/\1/p' $B/soak.log): the same answers every round, the shell's heap and the kernel's heap do not grow" || bad "soak: $(grep -c PROBLEM $B/soak.log) problems ($B/soak.log)"
+# Bytes at the console that nobody typed (tests/shell/fuzz_console.py): the
+# echo of a PC terminal line left in its default mode (the shell must not
+# take its own output as commands), ModemManager's probes, a broken
+# handshake of the host tool, random bytes.  The shell answers afterwards
+# and there is one shell.
+python3 -I tests/shell/fuzz_console.py $B/hmicro.elf > $B/fuzz_console.log 2>&1; frc=$?
+cat $B/fuzz_console.log
+[ $frc -eq 0 ] && ok "console: $(grep -c '^\[fuzz\] ok' $B/fuzz_console.log) streams nobody typed (a terminal's echo of the shell's own output, modem probes, a broken handshake, random bytes): the shell answers afterwards, one shell, nothing was started" || bad "console: $(grep -c '^\[fuzz\] FAIL' $B/fuzz_console.log) streams left the shell wrong ($B/fuzz_console.log)"
 else
 echo "[test] (recorded on the Cortex-M7 QEMU machine; not repeated on $MACHINE)"
 fi

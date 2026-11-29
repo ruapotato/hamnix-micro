@@ -1,0 +1,354 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- PSRAM on FlexSPI2 (i.MX RT1062), as on the Teensy 4.1's pads.
+#
+# UNTESTED ON HARDWARE.  The register sequence is from the RT1060 reference
+# manual (chapter 27, FlexSPI) and the PSRAM data sheets; the pad, clock and
+# timing VALUES are those of PJRC's Teensy 4.1 start-up (configure_external_ram
+# in teensy4/startup.c), which runs on every Teensy 4.1 with PSRAM, so that
+# the first boot does not depend on values nobody has tried.  No code is
+# copied from it.
+#
+# The Teensy 4.1's bottom pads (pins 48-54 and the two SOIC-8 footprints):
+#     GPIO_EMC_24  FLEXSPI2_A_SS0_B   chip select of the first chip
+#     GPIO_EMC_22  FLEXSPI2_A_SS1_B   chip select of the second chip
+#     GPIO_EMC_25  FLEXSPI2_A_SCLK
+#     GPIO_EMC_26..29  FLEXSPI2_A_DATA0..3
+#     GPIO_EMC_23  FLEXSPI2_A_DQS     (loopback sampling)
+# Port A1 is the chip on SS0 and port A2 the chip on SS1; FlexSPI2 maps them
+# one after the other from 0x70000000, each as large as its FLSHCR0 says.
+#
+# Chips (read by their ID, command 0x9F in SPI mode):
+#     0x0D 0x5D ...   AP Memory APS6404L (and ESP-PSRAM64H): 8 MB
+#     0x9D 0x5D ...   ISSI IS66WVS16M8FBLL (16 MB) / IS66WVS8M8 (8 MB):
+#                     density in bits 7:5 of the third byte, 011 = 8 MB,
+#                     100 = 16 MB (ISSI data sheet, "Device ID")
+# Both take the same commands: 0xF5 leave QPI, 0x66 0x99 reset, 0x9F ID,
+# 0x35 enter QPI, then 0xEB quad read with 6 wait cycles and 0x38 quad write,
+# both with a 24-bit address on four lines.  After psram_init the chips are
+# in QPI mode and the window at 0x70000000 reads and writes them directly
+# (AHB); nothing else in the system needs to know they are serial.
+#
+# Caching: the kernel runs with the Cortex-M7 D-cache OFF (soc.ad), so every
+# access goes to FlexSPI2, through its AHB read buffers (prefetch on).
+# Correct without any maintenance, but slow (a word read from PSRAM costs
+# about as much as a FlexSPI transaction).  The MPU (board.ad): the first
+# 32 MB of the window follow the default memory map for the kernel (and a
+# process reaches only its own block there, through its own region); the
+# rest of the 256 MB window is no-access, and FlexSPI2 answers every address
+# of the first 32 MB (the last chip is mapped as 32 MB, a mirror past its
+# end), so a speculative read can never stall the bus.  If the D-cache is
+# ever turned on, the default map makes this window write-back cacheable:
+# DMA into PSRAM would then need cache maintenance.
+
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt.delay import delay_us
+from soc.imxrt.iomuxc import iomuxc_pin
+from soc.imxrt1062.soc import CCM_BASE, CCM_CBCMR, ccm_gate_on, ccm_gate_off
+
+FLEXSPI2_BASE: uint64 = 0x402A4000
+FLEXSPI_MCR0: uint64 = 0x0
+FLEXSPI_MCR1: uint64 = 0x4
+FLEXSPI_MCR2: uint64 = 0x8
+FLEXSPI_AHBCR: uint64 = 0xC
+FLEXSPI_INTEN: uint64 = 0x10
+FLEXSPI_INTR: uint64 = 0x14
+FLEXSPI_LUTKEY: uint64 = 0x18
+FLEXSPI_LUTCR: uint64 = 0x1C
+FLEXSPI_AHBRXBUFCR0: uint64 = 0x20
+FLEXSPI_FLSHCR0: uint64 = 0x60
+FLEXSPI_FLSHCR1: uint64 = 0x70
+FLEXSPI_FLSHCR2: uint64 = 0x80
+FLEXSPI_IPCR0: uint64 = 0xA0
+FLEXSPI_IPCR1: uint64 = 0xA4
+FLEXSPI_IPCMD: uint64 = 0xB0
+FLEXSPI_IPRXFCR: uint64 = 0xB8
+FLEXSPI_IPTXFCR: uint64 = 0xBC
+FLEXSPI_STS0: uint64 = 0xE0
+FLEXSPI_RFDR: uint64 = 0x100
+FLEXSPI_LUT: uint64 = 0x200
+
+FLEXSPI_MCR0_SWRESET: uint32 = 0x1
+FLEXSPI_MCR0_MDIS: uint32 = 0x2
+FLEXSPI_MCR0_RXCLKSRC: uint32 = 0x30
+FLEXSPI_MCR0_RXCLKSRC_SHIFT: uint32 = 4
+FLEXSPI_MCR0_IPGRANTWAIT_SHIFT: uint32 = 16
+FLEXSPI_MCR0_AHBGRANTWAIT_SHIFT: uint32 = 24
+FLEXSPI_MCR1_AHBBUSWAIT_SHIFT: uint32 = 0
+FLEXSPI_MCR1_SEQWAIT_SHIFT: uint32 = 16
+FLEXSPI_MCR2_RESUMEWAIT_SHIFT: uint32 = 24
+FLEXSPI_AHBCR_CACHABLEEN: uint32 = 0x8
+FLEXSPI_AHBCR_BUFFERABLEEN: uint32 = 0x10
+FLEXSPI_AHBCR_PREFETCHEN: uint32 = 0x20
+FLEXSPI_AHBCR_READADDROPT: uint32 = 0x40
+FLEXSPI_INTR_IPCMDDONE: uint32 = 0x1
+FLEXSPI_INTR_IPCMDERR: uint32 = 0x8
+FLEXSPI_INTR_IPRXWA: uint32 = 0x20
+FLEXSPI_LUTCR_UNLOCK: uint32 = 0x2
+FLEXSPI_AHBRXBUFCR0_PREFETCHEN: uint32 = 0x80000000
+FLEXSPI_FLSHCR1_TCSS_SHIFT: uint32 = 0
+FLEXSPI_FLSHCR1_TCSH_SHIFT: uint32 = 5
+FLEXSPI_FLSHCR2_ARDSEQID_SHIFT: uint32 = 0
+FLEXSPI_FLSHCR2_AWRSEQID_SHIFT: uint32 = 8
+FLEXSPI_IPCR1_ISEQID_SHIFT: uint32 = 16
+FLEXSPI_IPCMD_TRG: uint32 = 0x1
+FLEXSPI_IPRXFCR_CLRIPRXF: uint32 = 0x1
+FLEXSPI_IPTXFCR_CLRIPTXF: uint32 = 0x1
+FLEXSPI_STS0_SEQIDLE: uint32 = 0x1
+FLEXSPI_STS0_ARBIDLE: uint32 = 0x2
+FLEXSPI_LUTKEY_VALUE: uint32 = 0x5AF05AF0     # unchecked: reference manual, LUTKEY "fixed key" (FLEXSPI_LUTKEY_KEY has no value macro)
+
+CCM_CBCMR_FLEXSPI2_CLK_SEL: uint32 = 0x300
+CCM_CBCMR_FLEXSPI2_CLK_SEL_SHIFT: uint32 = 8
+CCM_CBCMR_FLEXSPI2_PODF: uint32 = 0xE0000000
+CCM_CBCMR_FLEXSPI2_PODF_SHIFT: uint32 = 29
+CCM_GATE_FLEXSPI2: uint32 = 0x0702  # kCLOCK_FlexSpi2
+
+# LUT instruction: opcode << 10 | pads << 8 | operand, two per 32-bit word
+# (reference manual, FlexSPI "Programmable Sequence Engine"; the same
+# encoding the boot header's read sequence uses, checked by check_boot.py).
+LUT_CMD_SDR: uint32 = 0x01          # unchecked: reference manual, instruction set
+LUT_RADDR_SDR: uint32 = 0x02        # unchecked: reference manual, instruction set
+LUT_WRITE_SDR: uint32 = 0x08        # unchecked: reference manual, instruction set
+LUT_READ_SDR: uint32 = 0x09         # unchecked: reference manual, instruction set
+LUT_DUMMY_SDR: uint32 = 0x0C        # unchecked: reference manual, instruction set
+LUT_PADS_1: uint32 = 0              # unchecked: reference manual, NUM_PADS 0 = 1 line
+LUT_PADS_4: uint32 = 2              # unchecked: reference manual, NUM_PADS 2 = 4 lines
+
+SEQ_QPI_EXIT: uint32 = 0            # unchecked: this driver's LUT layout
+SEQ_RESET_EN: uint32 = 1            # unchecked: this driver's LUT layout
+SEQ_RESET: uint32 = 2               # unchecked: this driver's LUT layout
+SEQ_READ_ID: uint32 = 3             # unchecked: this driver's LUT layout
+SEQ_QPI_ENTER: uint32 = 4           # unchecked: this driver's LUT layout
+SEQ_READ: uint32 = 5                # unchecked: this driver's LUT layout
+SEQ_WRITE: uint32 = 6               # unchecked: this driver's LUT layout
+
+PSRAM_BASE: uint64 = 0x70000000     # unchecked: = FlexSPI2_AMBA_BASE (checked by check_boot.py's map)
+PSRAM_TIMEOUT_US: uint32 = 10000    # unchecked: this driver's bound for one IP command
+
+# Pad control (PJRC's values; tests/imxrt/check_pins.py composes them from
+# the header's fields): fast, strong, hysteresis, and the pulls
+PAD_PSRAM_CS: uint32 = 0x1B0F9      # pad: SRE DSE=7 SPEED=3 PKE PUE PUS=2 HYS; PUS 2 = 100k up (chip select idles high)
+PAD_PSRAM_DQS: uint32 = 0x110F9     # pad: SRE DSE=7 SPEED=3 PKE HYS; keeper
+PAD_PSRAM_SCK: uint32 = 0x100F9     # pad: SRE DSE=7 SPEED=3 HYS
+PAD_PSRAM_DATA: uint32 = 0x170F9    # pad: SRE DSE=7 SPEED=3 PKE PUE PUS=1 HYS; PUS 1 = 47k up
+
+# What psram_init found (the boot report and /proc/meminfo print them).
+psram_chips: uint32 = 0
+psram_mb: Array[2, uint32]          # size of each chip in MB, 0 if absent
+psram_id: Array[2, uint32]          # its ID word as read (first four bytes, little-endian)
+psram_bytes: uint64 = 0             # total, contiguous from PSRAM_BASE
+psram_test_errors: uint32 = 0       # words that read back wrong in the start-up test
+psram_timeouts: uint32 = 0
+
+
+def _lut(op: uint32, pads: uint32, operand: uint32) -> uint32:
+    return (op << 10) | (pads << 8) | (operand & 0xFF)
+
+
+def _pads():
+    iomuxc_pin(0x401F806C, 0x8, 0, 0, 0x401F825C, PAD_PSRAM_CS, 0)                    # IOMUXC_GPIO_EMC_22_FLEXSPI2_A_SS1_B, Teensy pin 51
+    iomuxc_pin(0x401F8070, 0x8, 0x401F872C, 0x1, 0x401F8260, PAD_PSRAM_DQS, 0)        # IOMUXC_GPIO_EMC_23_FLEXSPI2_A_DQS
+    iomuxc_pin(0x401F8074, 0x8, 0, 0, 0x401F8264, PAD_PSRAM_CS, 0)                    # IOMUXC_GPIO_EMC_24_FLEXSPI2_A_SS0_B, Teensy pin 48
+    iomuxc_pin(0x401F8078, 0x8, 0x401F8750, 0x1, 0x401F8268, PAD_PSRAM_SCK, 0)        # IOMUXC_GPIO_EMC_25_FLEXSPI2_A_SCLK, Teensy pin 53
+    iomuxc_pin(0x401F807C, 0x8, 0x401F8730, 0x1, 0x401F826C, PAD_PSRAM_DATA, 0)       # IOMUXC_GPIO_EMC_26_FLEXSPI2_A_DATA00, Teensy pin 52
+    iomuxc_pin(0x401F8080, 0x8, 0x401F8734, 0x1, 0x401F8270, PAD_PSRAM_DATA, 0)       # IOMUXC_GPIO_EMC_27_FLEXSPI2_A_DATA01, Teensy pin 49
+    iomuxc_pin(0x401F8084, 0x8, 0x401F8738, 0x1, 0x401F8274, PAD_PSRAM_DATA, 0)       # IOMUXC_GPIO_EMC_28_FLEXSPI2_A_DATA02, Teensy pin 50
+    iomuxc_pin(0x401F8088, 0x8, 0x401F873C, 0x1, 0x401F8278, PAD_PSRAM_DATA, 0)       # IOMUXC_GPIO_EMC_29_FLEXSPI2_A_DATA03, Teensy pin 54
+
+
+# FLEXSPI2_CLK_ROOT = PLL2 (528 MHz) / 5 = 105.6 MHz (CLK_SEL 3, PODF 4):
+# PJRC's setting; both chips are specified to 133 MHz (APS6404L 133 MHz
+# wrapped/linear bursts within a page; IS66WVS16M8FBLL 133 MHz).
+def _clock():
+    ccm_gate_off(CCM_GATE_FLEXSPI2)
+    v: uint32 = reg_rd(CCM_BASE + CCM_CBCMR) & (0xFFFFFFFF ^ (CCM_CBCMR_FLEXSPI2_PODF | CCM_CBCMR_FLEXSPI2_CLK_SEL))
+    reg_wr(CCM_BASE + CCM_CBCMR, v | (4 << CCM_CBCMR_FLEXSPI2_PODF_SHIFT) | (3 << CCM_CBCMR_FLEXSPI2_CLK_SEL_SHIFT))
+    ccm_gate_on(CCM_GATE_FLEXSPI2)
+
+
+def _wr(off: uint64, v: uint32):
+    reg_wr(FLEXSPI2_BASE + off, v)
+
+
+def _rd(off: uint64) -> uint32:
+    return reg_rd(FLEXSPI2_BASE + off)
+
+
+# One IP command: sequence `seq` at flash address `addr` (the address is
+# where in the 0x70000000 window: it picks the chip), `n` bytes to read into
+# the RX FIFO (0: none).  0, or -1 on an error or a time-out.
+def _ip(seq: uint32, addr: uint32, n: uint32) -> int32:
+    _wr(FLEXSPI_INTR, FLEXSPI_INTR_IPCMDDONE | FLEXSPI_INTR_IPCMDERR | FLEXSPI_INTR_IPRXWA)
+    if n != 0:
+        _wr(FLEXSPI_IPRXFCR, FLEXSPI_IPRXFCR_CLRIPRXF)
+    _wr(FLEXSPI_IPCR0, addr)
+    _wr(FLEXSPI_IPCR1, (seq << FLEXSPI_IPCR1_ISEQID_SHIFT) | n)
+    _wr(FLEXSPI_IPCMD, FLEXSPI_IPCMD_TRG)
+    waited: uint32 = 0
+    while (_rd(FLEXSPI_INTR) & FLEXSPI_INTR_IPCMDDONE) == 0:
+        if waited >= PSRAM_TIMEOUT_US:
+            psram_timeouts = psram_timeouts + 1
+            return -1
+        delay_us(1)
+        waited = waited + 1
+    if (_rd(FLEXSPI_INTR) & FLEXSPI_INTR_IPCMDERR) != 0:
+        _wr(FLEXSPI_INTR, FLEXSPI_INTR_IPCMDERR)
+        return -1
+    return 0
+
+
+# The chip at window address `addr`: reset it into SPI mode and read its ID.
+# Returns its size in MB, 0 when nothing answers like a PSRAM.
+def psram_size_of_id(id: uint32) -> uint32:
+    if (id & 0xFFFF) == 0x5D0D:
+        return 8
+    if (id & 0xFFFF) == 0x5D9D:
+        d: uint32 = (id >> 21) & 7
+        if d == 3:
+            return 8
+        if d == 4:
+            return 16
+    return 0
+
+
+def _probe(chip: uint32, addr: uint32) -> uint32:
+    _ip(SEQ_QPI_EXIT, addr, 0)          # a chip still in QPI mode from before the reset
+    _ip(SEQ_RESET_EN, addr, 0)
+    _ip(SEQ_RESET, addr, 0)
+    delay_us(1)                         # tRST: 50 ns (data sheets)
+    if _ip(SEQ_READ_ID, addr, 4) != 0:
+        return 0
+    id: uint32 = _rd(FLEXSPI_RFDR)
+    _wr(FLEXSPI_INTR, FLEXSPI_INTR_IPRXWA)
+    psram_id[chip] = id
+    return psram_size_of_id(id)
+
+
+def _program_luts():
+    _wr(FLEXSPI_LUTKEY, FLEXSPI_LUTKEY_VALUE)
+    _wr(FLEXSPI_LUTCR, FLEXSPI_LUTCR_UNLOCK)
+    i: uint64 = 0
+    while i < 64:
+        _wr(FLEXSPI_LUT + i * 4, 0)
+        i = i + 1
+    # each sequence is 4 words (8 instructions); unused instructions are STOP (0)
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_QPI_EXIT), _lut(LUT_CMD_SDR, LUT_PADS_4, 0xF5))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_RESET_EN), _lut(LUT_CMD_SDR, LUT_PADS_1, 0x66))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_RESET), _lut(LUT_CMD_SDR, LUT_PADS_1, 0x99))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_READ_ID), _lut(LUT_CMD_SDR, LUT_PADS_1, 0x9F) | (_lut(LUT_DUMMY_SDR, LUT_PADS_1, 24) << 16))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_READ_ID) + 4, _lut(LUT_READ_SDR, LUT_PADS_1, 1))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_QPI_ENTER), _lut(LUT_CMD_SDR, LUT_PADS_1, 0x35))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_READ), _lut(LUT_CMD_SDR, LUT_PADS_4, 0xEB) | (_lut(LUT_RADDR_SDR, LUT_PADS_4, 24) << 16))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_READ) + 4, _lut(LUT_DUMMY_SDR, LUT_PADS_4, 6) | (_lut(LUT_READ_SDR, LUT_PADS_4, 1) << 16))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_WRITE), _lut(LUT_CMD_SDR, LUT_PADS_4, 0x38) | (_lut(LUT_RADDR_SDR, LUT_PADS_4, 24) << 16))
+    _wr(FLEXSPI_LUT + 16 * cast[uint64](SEQ_WRITE) + 4, _lut(LUT_WRITE_SDR, LUT_PADS_4, 1))
+
+
+# Bring FlexSPI2 up and find the chips.  Returns the bytes of PSRAM found
+# (0 when there is none: nothing else is touched then, and the window stays
+# closed).
+def psram_init() -> uint64:
+    psram_chips = 0
+    psram_mb[0] = 0
+    psram_mb[1] = 0
+    psram_bytes = 0
+    _pads()
+    _clock()
+    _wr(FLEXSPI_MCR0, _rd(FLEXSPI_MCR0) | FLEXSPI_MCR0_MDIS)
+    # grant waits at their maximum, sampling on the DQS loopback (RXCLKSRC
+    # 1), no combination mode, no free-running clock; module still disabled
+    _wr(FLEXSPI_MCR0, (0xFF << FLEXSPI_MCR0_AHBGRANTWAIT_SHIFT) | (0xFF << FLEXSPI_MCR0_IPGRANTWAIT_SHIFT) | (1 << FLEXSPI_MCR0_RXCLKSRC_SHIFT) | FLEXSPI_MCR0_MDIS)
+    _wr(FLEXSPI_MCR1, (0xFFFF << FLEXSPI_MCR1_SEQWAIT_SHIFT) | (0xFFFF << FLEXSPI_MCR1_AHBBUSWAIT_SHIFT))
+    _wr(FLEXSPI_MCR2, (_rd(FLEXSPI_MCR2) & 0x00FFFFFF) | (0x20 << FLEXSPI_MCR2_RESUMEWAIT_SHIFT))
+    # AHB: no read-address option, no prefetch across buffers, not
+    # bufferable, not cachable at the FlexSPI level
+    _wr(FLEXSPI_AHBCR, _rd(FLEXSPI_AHBCR) & (0xFFFFFFFF ^ (FLEXSPI_AHBCR_READADDROPT | FLEXSPI_AHBCR_PREFETCHEN | FLEXSPI_AHBCR_BUFFERABLEEN | FLEXSPI_AHBCR_CACHABLEEN)))
+    # read buffers 0 and 1: prefetch on, 64 x 8 bytes; 2 and 3 unused
+    _wr(FLEXSPI_AHBRXBUFCR0, FLEXSPI_AHBRXBUFCR0_PREFETCHEN | 64)
+    _wr(FLEXSPI_AHBRXBUFCR0 + 4, FLEXSPI_AHBRXBUFCR0_PREFETCHEN | 64)
+    _wr(FLEXSPI_AHBRXBUFCR0 + 8, 0)
+    _wr(FLEXSPI_AHBRXBUFCR0 + 12, 0)
+    _wr(FLEXSPI_IPRXFCR, FLEXSPI_IPRXFCR_CLRIPRXF)
+    _wr(FLEXSPI_IPTXFCR, FLEXSPI_IPTXFCR_CLRIPTXF)
+    _wr(FLEXSPI_INTEN, 0)
+    # ports A1 and A2: CS setup and hold one clock, AHB read = SEQ_READ,
+    # AHB write = SEQ_WRITE; sizes come once the chips are known (an
+    # address beyond every size reaches no chip select)
+    k: uint64 = 0
+    while k < 2:
+        _wr(FLEXSPI_FLSHCR1 + k * 4, (1 << FLEXSPI_FLSHCR1_TCSH_SHIFT) | (1 << FLEXSPI_FLSHCR1_TCSS_SHIFT))
+        _wr(FLEXSPI_FLSHCR2 + k * 4, (SEQ_WRITE << FLEXSPI_FLSHCR2_AWRSEQID_SHIFT) | (SEQ_READ << FLEXSPI_FLSHCR2_ARDSEQID_SHIFT))
+        k = k + 1
+    _wr(FLEXSPI_MCR0, _rd(FLEXSPI_MCR0) & (0xFFFFFFFF ^ FLEXSPI_MCR0_MDIS))
+    _program_luts()
+    _wr(FLEXSPI_MCR0, _rd(FLEXSPI_MCR0) | FLEXSPI_MCR0_SWRESET)
+    waited: uint32 = 0
+    while (_rd(FLEXSPI_MCR0) & FLEXSPI_MCR0_SWRESET) != 0:
+        if waited >= PSRAM_TIMEOUT_US:
+            psram_timeouts = psram_timeouts + 1
+            return 0
+        delay_us(1)
+        waited = waited + 1
+    _program_luts()                     # (the software reset may clear the unlock)
+    # Port A1 is sized first so that an address can reach it at all; a
+    # second chip is then probed just after the first.
+    _wr(FLEXSPI_FLSHCR0, 16 << 10)      # FLSHCR0: size in KB; 16 MB while probing
+    s1: uint32 = _probe(0, 0)
+    if s1 == 0:
+        _wr(FLEXSPI_FLSHCR0, 0)
+        return 0
+    psram_mb[0] = s1
+    psram_chips = 1
+    _wr(FLEXSPI_FLSHCR0, s1 << 10)
+    _ip(SEQ_QPI_ENTER, 0, 0)
+    _wr(FLEXSPI_FLSHCR0 + 4, 16 << 10)
+    s2: uint32 = _probe(1, s1 << 20)
+    if s2 != 0:
+        psram_mb[1] = s2
+        psram_chips = 2
+        _wr(FLEXSPI_FLSHCR0 + 4, s2 << 10)
+        _ip(SEQ_QPI_ENTER, s1 << 20, 0)
+    else:
+        _wr(FLEXSPI_FLSHCR0 + 4, 0)
+    psram_bytes = cast[uint64](s1 + s2) << 20
+    # The last port is then sized to 32 MB, so that every address of the
+    # first 32 MB of the window reaches a chip (a mirror of it): the
+    # Cortex-M7 may read memory speculatively, and a read no chip select
+    # answers would stall the bus.  Nothing uses an address past
+    # psram_bytes; the MPU keeps everything past 32 MB closed (board.ad).
+    if psram_chips == 2:
+        _wr(FLEXSPI_FLSHCR0 + 4, 32 << 10)
+    else:
+        _wr(FLEXSPI_FLSHCR0, 32 << 10)
+    return psram_bytes
+
+
+# A quick start-up test over `bytes` at `base` (the PSRAM window on the
+# board; a RAM buffer in the driver test): an address pattern written to one
+# word in every 4 KB, then each read back; then a walking bit at the start.
+# Returns the number of words that read back wrong (also in
+# psram_test_errors).  It overwrites what it tests.
+def psram_test(base: uint64, bytes: uint64) -> uint32:
+    bad: uint32 = 0
+    p: Ptr[uint32] = cast[Ptr[uint32]](base)
+    step: uint64 = 1024                 # words: 4 KB
+    n: uint64 = bytes / 4
+    i: uint64 = 0
+    while i < n:
+        p[i] = cast[uint32](i * 0x9E3779B1) ^ 0xA5A5A5A5
+        i = i + step
+    i = 0
+    while i < n:
+        if p[i] != (cast[uint32](i * 0x9E3779B1) ^ 0xA5A5A5A5):
+            bad = bad + 1
+        i = i + step
+    b: uint32 = 0
+    while b < 32:
+        p[1] = cast[uint32](1) << b
+        if p[1] != (cast[uint32](1) << b):
+            bad = bad + 1
+        b = b + 1
+    p[1] = 0
+    psram_test_errors = bad
+    return bad

@@ -32,6 +32,13 @@ KM_SITE_VFS: uint64 = 1
 KM_SITE_PIPE: uint64 = 12
 
 kheap: Heap
+# A board with a large external RAM (the Teensy 4.1's PSRAM) gives it to the
+# kernel as a second heap for FILE DATA only (kmalloc_data: tmpfs chunks):
+# the data of files in / then no longer competes with kernel stacks and
+# pipes for the small on-chip heap.  Nothing else is put there (it is slower,
+# and nothing time-critical should wait on it).  kmem_add_data_ram.
+xheap: Heap
+xheap_on: uint32 = 0
 uheap: Heap
 km_site: uint64 = 0
 km_ready: uint32 = 0
@@ -91,9 +98,18 @@ def _km_inject() -> uint32:
     return 1
 
 
+def kmem_add_data_ram(start: uint64, end: uint64):
+    heap_init(&xheap, start, end)
+    xheap_on = 1
+
+
 def kmalloc_data(size: uint64) -> uint64:
     if _km_inject() != 0:
         return 0
+    if xheap_on != 0:
+        px: uint64 = heap_alloc(&xheap, size)
+        if px != 0:
+            return px
     irq: uint32 = cpu_irq_save()
     p: uint64 = heap_alloc(&kheap, size)
     if p != 0 and km_reserve != 0 and heap_has_block(&kheap, km_reserve) == 0:
@@ -127,6 +143,9 @@ def kzalloc(size: uint64) -> uint64:
 
 
 def kfree(addr: uint64):
+    if xheap_on != 0 and addr >= cast[uint64](xheap.base) and addr < cast[uint64](xheap.end):
+        heap_free(&xheap, addr)
+        return
     heap_free(&kheap, addr)
 
 

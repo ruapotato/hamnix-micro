@@ -190,6 +190,37 @@ the documents and never seen on hardware:
 * the 20 ms rule for a host that stops reading, with a real PC;
 * behaviour with a hub, a slow host, Windows or macOS.
 
+## 5a. On the real Feather, 2026-11-29
+
+The image of commit `43b860f` (byte for byte the one the suites built),
+installed over the UART cable with `hmflash.py`, the board's USB socket on a
+Linux PC (xhci, behind a hub), the UART cable still in:
+
+* enumerates at the first try: `idVendor=1209, idProduct=0001`, the three
+  strings, `cdc_acm ... ttyACM0`;
+* the shell on `/dev/ttyACM0` answers commands; the UART line goes on working
+  beside it;
+* `hmterm.py --tty /dev/ttyACM0 ls /dev -- cat /proc/version -- get /bin/hamsh F`:
+  166,116 bytes in under 1.6 s for the whole run (the same over the UART at
+  115200: 16.9 s), the two files identical;
+* `hmterm.py --tty /dev/ttyACM0 --9p tcp:5640` and Linux's own 9P client
+  (`mount -t 9p`, as in [`9p.md`](9p.md)): as a user who is not root, a file
+  created, read, renamed and removed in `tmp/`, `proc/version` read, the blue
+  LED switched by writing to `dev/gpio/blue`; `bin/hamsh` read in 1.1 s;
+* the host tool killed: after 8 s the console is plain again on both lines.
+
+Seen and not explained: ModemManager on the PC opened the new port by itself
+and sent about 680 bytes (its modem probe), which the shell took as typed
+input; after that first attach a second `hamsh` was found running under the
+first.  After a restart, with nothing sent by the PC, there was one shell.
+A udev rule that makes ModemManager ignore `1209:0001`
+(`ENV{ID_MM_DEVICE_IGNORE}="1"`) avoids the probe.
+
+Not tried on the board: `--share` over USB, the cable pulled and put back,
+suspend and resume of the PC, Windows or macOS, a long session, writes
+without retry from a non-blocking program (the first such write was refused
+with EAGAIN and went through on the next try).
+
 ## 6. The first try on the board
 
 The serial cable stays in for all of it: it is the console that is known

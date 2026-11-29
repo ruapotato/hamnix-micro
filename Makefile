@@ -145,6 +145,8 @@ GROW_sort    ?= 2097152
 GROW_vi      ?= 6291456
 GROW_cp      ?= 131072
 GROW_ls      ?= 131072
+GROW_tail    ?= 524288
+GROW_cut     ?= 131072
 GROW_exportfs ?= 65536
 PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_HAMNIX))
 PROG_BINS    := $(PROGS:%=$(B)/user/%)

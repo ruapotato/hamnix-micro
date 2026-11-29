@@ -444,6 +444,16 @@ def _shm_bind():
     TOK_MAX       = shm_cap[G_TOK]
 
 
+def _shm_gc_room() -> uint64:
+    # What a collection takes from above the arenas (_gc_tables) when they
+    # have the sizes shm_ncap: the block is always kept this much longer
+    # than the arenas.  Without it a shell that could not grow could not
+    # collect either: one failed line would leave the arenas full, and every
+    # later line, `kill` and `rm` too, would fail until some other process
+    # gave memory back.  The 0.8 shell had these tables as static arrays.
+    return (4 * (2 * shm_ncap[G_NODE] + shm_ncap[G_KID] + 2 * shm_ncap[G_VAL] + shm_ncap[G_ELEM]) + shm_ncap[G_STR] + 23) & 0xFFFFFFFFFFFFFFF8
+
+
 def _shm_layout() -> int32:
     # Give every group the capacity in shm_ncap.  1, or 0 with nothing
     # changed when the block cannot be made large enough.
@@ -453,9 +463,10 @@ def _shm_layout() -> int32:
         shm_naddr[a] = at
         at = at + _shm_bytes(a, shm_ncap[cast[uint64](shm_arr_g[a])])
         a = a + 1
-    if at > shm_end:
-        r: int64 = hmicro_brk(at)
-        if r < cast[int64](at):
+    room: uint64 = _shm_gc_room()
+    if at + room > shm_end:
+        r: int64 = hmicro_brk(at + room)
+        if r < cast[int64](at + room):
             shm_nomem = shm_nomem + 1
             return 0
         shm_end = cast[uint64](r)
@@ -500,8 +511,8 @@ def _shm_layout() -> int32:
     _shm_bind()
     # Hand back what lies behind (the system keeps a block in steps of an
     # eighth of its MPU region; inside a step this changes nothing).
-    back: int64 = hmicro_brk(at)
-    if back >= cast[int64](at):
+    back: int64 = hmicro_brk(at + room)
+    if back >= cast[int64](at + room):
         shm_end = cast[uint64](back)
     return 1
 
@@ -741,6 +752,12 @@ def _comp_need():
 # (never the address from an earlier call kept in a global: it is gone at
 # the next line).  What a buffer holds does not outlive the command line;
 # it reads as zeros when it is new.
+#
+# The rule is checked from the text of this file, for every function and
+# every path through it, by tests/shell/check_linebuf.py (make test).  As a
+# second net the local starts as the address of sb_emerg and not as 0: a
+# use the rule missed would then spoil the text of that one line instead
+# of ending the shell with a fault at address 0.
 #
 # No memory for one: "out of memory (strings)" is raised, which ends the
 # statement at the next boundary like any other runtime error, and until
@@ -1349,7 +1366,7 @@ def _scan_balanced(buf: Ptr[uint8], n: uint64, start: uint64,
 
 
 def _emit_indent_for_col(col: int32):
-    sb_ind_stack: Ptr[int32] = cast[Ptr[int32]](0)
+    sb_ind_stack: Ptr[int32] = cast[Ptr[int32]](&sb_emerg[0])
     # At a fresh non-blank logical line whose leading column is `col`,
     # emit INDENT / DEDENT tokens relative to the indent stack. A deeper
     # column pushes a level (one INDENT); a shallower column pops every
@@ -1371,7 +1388,7 @@ def _emit_indent_for_col(col: int32):
 
 
 def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
-    sb_ind_stack: Ptr[int32] = cast[Ptr[int32]](0)
+    sb_ind_stack: Ptr[int32] = cast[Ptr[int32]](&sb_emerg[0])
     # Tokenize buf[0..n) into the tok_* arrays. Returns 0 on success,
     # -1 on a lexical error (unterminated quote/brace). A trailing
     # TK_EOF is always appended.
@@ -5119,7 +5136,7 @@ def v_frozenset_from_iter(v: int32) -> int32:
 
 
 def _render_append(pos: uint64, s: Ptr[uint8]) -> uint64:
-    sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     i: uint64 = 0
     sb_render_buf = cast[Ptr[uint8]](sb_need(SB_RENDER_BUF))
     while s[i] != 0 and pos + 1 < 1024:
@@ -5130,7 +5147,7 @@ def _render_append(pos: uint64, s: Ptr[uint8]) -> uint64:
 
 
 def v_render(v: int32) -> Ptr[uint8]:
-    sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Render a value to a NUL-terminated string in render_buf.
     t: int32 = val_type[cast[uint64](v)]
     if t == VT_NIL:
@@ -5247,7 +5264,7 @@ render_sub: Array[64, uint8]
 
 
 def _nl_render(v: int32, pos: uint64) -> uint64:
-    sb_nlrender_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_nlrender_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     t: int32 = val_type[cast[uint64](v)]
     if t == VT_LIST:
         if pos + 1 < 1024:
@@ -5282,8 +5299,8 @@ def _nl_render(v: int32, pos: uint64) -> uint64:
 
 
 def v_render_str_only(v: int32) -> Ptr[uint8]:
-    sb_nlrender_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_setrender_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_nlrender_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_setrender_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     t: int32 = val_type[cast[uint64](v)]
     if t == VT_STR:
         return str_ptr(cast[uint64](val_pay[cast[uint64](v)]))
@@ -5731,7 +5748,7 @@ def rt_raise(msg: Ptr[uint8]) -> int32:
 
 
 def rt_raise_name(np: Ptr[uint8]) -> int32:
-    sb_rtname_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_rtname_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # NameError-with-a-hint: names the offending token AND the usual
     # cause (glued arithmetic — hamsh requires spaces around operators
     # because '-' is a legal bare-word character).
@@ -5759,7 +5776,7 @@ def rt_raise_name(np: Ptr[uint8]) -> int32:
 
 
 def rt_raise_undef_fn(np: Ptr[uint8]) -> int32:
-    sb_rtname_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_rtname_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Undefined FUNCTION call. Distinct from rt_raise_name (whose hint is
     # about glued arithmetic in a bare word): the usual cause here is a `def`
     # that never registered, or a typo in the call.
@@ -6032,7 +6049,7 @@ def _val_as_int(v: int32) -> int64:
 
 
 def _v_concat(a: int32, b: int32) -> int32:
-    sb_concat_scratch: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_concat_scratch: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     pa: Ptr[uint8] = v_render_str_only(a)
     la: uint64 = cstr_len(pa)
     i: uint64 = 0
@@ -6094,8 +6111,8 @@ def _v_list_repeat(a: int32, cnt: int64) -> int32:
 
 
 def _v_str_repeat(a: int32, cnt: int64) -> int32:
-    sb_concat_scratch: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_str_rep_src: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_concat_scratch: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_str_rep_src: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Repeat a string `cnt` times (Python `str * n`). Non-positive -> "".
     pa: Ptr[uint8] = v_render_str_only(a)
     la: uint64 = cstr_len(pa)
@@ -6133,8 +6150,8 @@ def _v_streq(a: int32, b: int32) -> int32:
 
 
 def _v_member(needle: int32, container: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # 1 iff `needle` is a member of `container`:
     #   VT_LIST — some element compares string-equal to needle,
     #   VT_DICT — some key compares string-equal to needle,
@@ -6362,7 +6379,7 @@ _pex_hit:  int32 = 0
 
 
 def _pex_word_value(n: uint64) -> int32:
-    sb_pex_word: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_pex_word: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Materialise the replacement word: `$NAME` -> that variable's value,
     # anything else -> the literal text.
     sb_pex_word = cast[Ptr[uint8]](sb_need(SB_PEX_WORD))
@@ -6380,7 +6397,7 @@ def _pex_word_value(n: uint64) -> int32:
 
 
 def _param_expand(src: Ptr[uint8], slen: uint64) -> int32:
-    sb_pex_word: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_pex_word: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Recognise + evaluate a POSIX parameter expansion. Sets _pex_hit=1
     # when it handled the slice; leaves it 0 (and returns 0) when the
     # slice is an ordinary hamsh expression.
@@ -6516,7 +6533,7 @@ def _eval_index_subexpr_node(sref: uint64) -> int32:
 
 
 def eval_str_interp(sref: uint64) -> int32:
-    sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Evaluate a double-quoted string with $name / ${ } interpolation.
     # Single-pass scan of the literal bytes.
     src: Ptr[uint8] = str_ptr(sref)
@@ -6570,7 +6587,7 @@ def eval_str_interp(sref: uint64) -> int32:
 
 
 def eval_fstring(sref: uint64) -> int32:
-    sb_fstr_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_fstr_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # `f"x = {expr}"` — Python-style interpolation. `{expr}` evaluates an
     # arbitrary sub-expression; `{{` / `}}` are literal braces.
     src: Ptr[uint8] = str_ptr(sref)
@@ -6678,8 +6695,8 @@ def _strfn_copy(dst: Ptr[uint8], cap: uint64, v: int32) -> uint64:
 
 
 def v_str_case(v: int32, to_upper: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # upper(s) / lower(s): ASCII case fold.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
     la: uint64 = _strfn_copy(&sb_strfn_a[0], 1024, v)
@@ -6699,7 +6716,7 @@ def v_str_case(v: int32, to_upper: int32) -> int32:
 
 
 def v_str_strip(v: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # strip(s): drop leading + trailing ASCII whitespace.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
     la: uint64 = _strfn_copy(&sb_strfn_a[0], 1024, v)
@@ -6715,7 +6732,7 @@ def v_str_strip(v: int32) -> int32:
 
 
 def v_str_strip_side(v: int32, do_left: int32, do_right: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # lstrip / rstrip: trim ASCII whitespace on the requested side(s).
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
     la: uint64 = _strfn_copy(&sb_strfn_a[0], 1024, v)
@@ -6733,8 +6750,8 @@ def v_str_strip_side(v: int32, do_left: int32, do_right: int32) -> int32:
 
 
 def v_str_titlecase(v: int32, word_mode: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # capitalize (word_mode=0): upper the first char, lower the rest.
     # title (word_mode=1): upper the first letter of each word, lower others.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
@@ -6767,8 +6784,8 @@ def v_str_titlecase(v: int32, word_mode: int32) -> int32:
 
 
 def v_str_pad(v: int32, width: int64, mode: int32, fill: uint8) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # mode: 0=ljust (pad right), 1=rjust (pad left), 2=center, 3=zfill.
     # zfill pads with '0' on the left but keeps a leading +/- sign leftmost.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
@@ -6826,8 +6843,8 @@ def _match_at(hay: Ptr[uint8], hlen: uint64, pos: uint64,
 
 
 def v_str_split(sv: int32, sepv: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # split(s, sep): a list of the substrings between each `sep`. An
     # empty sep returns the whole string as one element.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
@@ -6853,9 +6870,9 @@ def v_str_split(sv: int32, sepv: int32) -> int32:
 
 
 def v_str_join(listv: int32, sepv: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # join(list, sep): concatenate the list's elements with `sep`.
     sb_strfn_b = cast[Ptr[uint8]](sb_need(SB_STRFN_B))
     lb: uint64 = _strfn_copy(&sb_strfn_b[0], 256, sepv)
@@ -6886,8 +6903,8 @@ def v_str_join(listv: int32, sepv: int32) -> int32:
 
 
 def v_str_find(sv: int32, subv: int32) -> int64:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # find(s, sub): 0-based index of the first occurrence of `sub` in
     # `s`, or -1 if absent. An empty needle matches at index 0.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
@@ -6905,8 +6922,8 @@ def v_str_find(sv: int32, subv: int32) -> int64:
 
 
 def v_str_count(sv: int32, subv: int32) -> int64:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # count(s, sub): number of NON-overlapping occurrences of `sub`.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
     la: uint64 = _strfn_copy(&sb_strfn_a[0], 1024, sv)
@@ -6926,8 +6943,8 @@ def v_str_count(sv: int32, subv: int32) -> int64:
 
 
 def v_str_startswith(sv: int32, prev: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # startswith(s, prefix): 1 iff `s` begins with `prefix`.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
     la: uint64 = _strfn_copy(&sb_strfn_a[0], 1024, sv)
@@ -6939,8 +6956,8 @@ def v_str_startswith(sv: int32, prev: int32) -> int32:
 
 
 def v_str_endswith(sv: int32, sufv: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # endswith(s, suffix): 1 iff `s` ends with `suffix`.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
     la: uint64 = _strfn_copy(&sb_strfn_a[0], 1024, sv)
@@ -6952,9 +6969,9 @@ def v_str_endswith(sv: int32, sufv: int32) -> int32:
 
 
 def v_str_replace(sv: int32, oldv: int32, newv: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # replace(s, old, new): replace every occurrence of `old` with `new`.
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
     la: uint64 = _strfn_copy(&sb_strfn_a[0], 1024, sv)
@@ -6991,7 +7008,7 @@ def v_str_replace(sv: int32, oldv: int32, newv: int32) -> int32:
 
 
 def v_str_isclass(v: int32, mode: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Python string classification predicates. `mode` selects the class:
     #   0=isdigit 1=isalpha 2=isalnum 3=isspace 4=isupper 5=islower
     # The empty string is False for ALL predicates (Python semantics).
@@ -7120,8 +7137,8 @@ def _fpow(base: float64, exp: int64) -> float64:
 
 
 def v_str_partition(sv: int32, sepv: int32, from_right: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # str.partition(sep) / str.rpartition(sep): split once at the first
     # (partition) or last (rpartition) occurrence of `sep`, returning a
     # 3-element list [head, sep, tail]. When `sep` is absent Python puts
@@ -7168,8 +7185,8 @@ def v_str_partition(sv: int32, sepv: int32, from_right: int32) -> int32:
 
 
 def v_str_swapcase(v: int32) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_out: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # swapcase(s): ASCII-invert the case of every letter (upper<->lower).
     sb_strfn_a = cast[Ptr[uint8]](sb_need(SB_STRFN_A))
     la: uint64 = _strfn_copy(&sb_strfn_a[0], 1024, v)
@@ -7187,8 +7204,8 @@ def v_str_swapcase(v: int32) -> int32:
 
 
 def v_str_rfind(sv: int32, subv: int32) -> int64:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # rfind(s, sub): 0-based index of the LAST occurrence of `sub` in `s`,
     # or -1 if absent. An empty needle matches at the end (len(s)), which
     # is Python's `s.rfind("")` == len(s).
@@ -7209,8 +7226,8 @@ def v_str_rfind(sv: int32, subv: int32) -> int64:
 
 
 def v_str_rsplit(sv: int32, sepv: int32, maxsplit: int64) -> int32:
-    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_strfn_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_strfn_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # rsplit(s, sep, maxsplit): like split, but when `maxsplit` >= 0 the
     # splits are counted from the RIGHT, so the leftmost element holds any
     # unsplit remainder. maxsplit < 0 means unlimited (identical to split).
@@ -7638,7 +7655,7 @@ def _slice_clamp(i: int64, ln: int64, step: int64) -> int64:
 
 
 def eval_slice(cont: int32, sn: int32) -> int32:
-    sb_slice_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_slice_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Evaluate `cont[lo:hi:step]` for a VT_LIST or VT_STR. Negative
     # indices and a negative step (`s[::-1]`) follow Python semantics.
     t: int32 = val_type[cast[uint64](cont)]
@@ -7880,8 +7897,8 @@ def _apply_fn_name(nameref: uint64, argval: int32) -> int32:
 
 
 def _v_less(a: int32, b: int32) -> int32:
-    sb_cmp_a: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_cmp_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_cmp_a: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_cmp_b: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Ordering predicate for sorted()/min()/max(): numeric when both are
     # int/bool, else lexicographic on the rendered strings.
     ta: int32 = val_type[cast[uint64](a)]
@@ -7942,7 +7959,7 @@ def _kwarg_node(node: int32, name: Ptr[uint8]) -> int32:
 
 
 def eval_call(node: int32) -> int32:
-    sb_slice_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_slice_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Built-in expression functions + user-defined functions.
     nu: uint64 = cast[uint64](node)
     fname: Ptr[uint8] = str_ptr(nd_str[nu])
@@ -9009,8 +9026,8 @@ def _copy_cstr_into(dst: Ptr[uint8], cap: uint64, src: Ptr[uint8]):
 
 
 def eval_mount_expr(node: int32) -> int32:
-    sb_mount_expr_src: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_mount_expr_path: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_mount_expr_src: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_mount_expr_path: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # §14: evaluate a `mount … as L` EXPRESSION to a VT_MOUNT handle.
     # The handle carries (val_pay = creating nsid for the §13 boundary
     # check, val_aux = label str ref). On failure it sets $errstr and
@@ -9047,7 +9064,7 @@ def eval_mount_expr(node: int32) -> int32:
 
 
 def eval_expr(node: int32) -> int32:
-    sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_render_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     if node == 0:
         return 0
     nu: uint64 = cast[uint64](node)
@@ -9456,7 +9473,7 @@ def _alias_remove(name: Ptr[uint8]) -> int32:
 
 
 def _alias_push_words(vp: Ptr[uint8]):
-    sb_alias_words_scratch: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_alias_words_scratch: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Split the replacement text on ASCII whitespace, pushing each field
     # as its own argv word (so `ls -l` becomes two argv entries).
     i: uint64 = 0
@@ -9565,7 +9582,7 @@ def _path_prefix(i: int32) -> Ptr[uint8]:
 # catch, but a distro that advertises a non-standard dir on $PATH must
 # still find its shell.
 def _build_path_dir(dir: Ptr[uint8], dlen: uint64, cmd: Ptr[uint8]):
-    sb_spawn_path: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_spawn_path: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     pi: uint64 = 0
     di: uint64 = 0
     sb_spawn_path = cast[Ptr[uint8]](sb_need(SB_SPAWN_PATH))
@@ -9586,7 +9603,7 @@ def _build_path_dir(dir: Ptr[uint8], dlen: uint64, cmd: Ptr[uint8]):
 
 
 def _build_path(prefix: Ptr[uint8], cmd: Ptr[uint8]):
-    sb_spawn_path: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_spawn_path: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     pi: uint64 = 0
     if cast[uint64](prefix) != 0:
         sb_spawn_path = cast[Ptr[uint8]](sb_need(SB_SPAWN_PATH))
@@ -9659,7 +9676,7 @@ def _spawn_at(path: Ptr[char], argv: Ptr[uint64],
 
 
 def spawn_resolved(cmd: Ptr[uint8], argv: Ptr[uint64]) -> int32:
-    sb_spawn_path: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_spawn_path: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Resolve `cmd` to a path and spawn() it. A command containing
     # '/' is taken verbatim; otherwise PATH dirs are tried in order.
     #
@@ -9761,7 +9778,7 @@ dir_stack_n: uint64 = 0
 
 
 def _cwd_ref() -> uint64:
-    sb_cd_scratch: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_cd_scratch: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Intern the current working directory, or "/" if getcwd fails.
     sb_cd_scratch = cast[Ptr[uint8]](sb_need(SB_CD_SCRATCH))
     n: int64 = sys_getcwd(&sb_cd_scratch[0], 512)
@@ -9859,7 +9876,7 @@ def builtin_dirs(argc: int32) -> int32:
 
 
 def builtin_pwd(argc: int32) -> int32:
-    sb_cd_scratch: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_cd_scratch: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     sb_cd_scratch = cast[Ptr[uint8]](sb_need(SB_CD_SCRATCH))
     n: int64 = sys_getcwd(&sb_cd_scratch[0], 512)
     if n <= 0:
@@ -10135,7 +10152,7 @@ def _alias_print(idx: uint64):
 
 
 def builtin_alias(argc: int32) -> int32:
-    sb_alias_name_scratch: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_alias_name_scratch: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # `alias`                 — list every alias as name='value'.
     # `alias name='ls -l'`    — define/replace (the glued `=` arrives as one
     #                           argv token via OP_ASSIGN_LIT fusion).
@@ -10960,7 +10977,7 @@ def builtin_pygame(argc: int32) -> int32:
 
 
 def builtin_read(argc: int32) -> int32:
-    sb_read_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_read_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Usage: read VAR  | read -s VAR
     if argc < 2:
         errstr_set("read: usage: read [-s] VAR")
@@ -11269,7 +11286,7 @@ def _newshell_become(target_uid: uint32, target_user: Ptr[uint8],
     #     owner satisfies. (This branch is only ever reached for the
     #     uid-1 → uid-1 transition; see builtin_newshell.)
     flags: int32 = RFPROC | RFNAMEG
-    pid: int32 = sys_rfork(flags)
+    pid: int32 = sh_rfork(flags)
     if pid < 0:
         errstr_set("rfork failed")
         return 1
@@ -11347,8 +11364,8 @@ def _newshell_become(target_uid: uint32, target_user: Ptr[uint8],
 
 
 def builtin_newshell(argc: int32) -> int32:
-    sb_read_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_newshell_passwd_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_read_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_newshell_passwd_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     if argc < 2:
         errstr_set("usage: newshell <user> [-c <command>]")
         return 1
@@ -12083,7 +12100,7 @@ def _run_builtin_in_pipeline(cmdnode: int32, cmd: Ptr[uint8], argc: int32,
         sys_fdbind(0, P9_PIPE_PIN_W, DEVFD_PIPE_W, out_pipe)
     if in_pipe >= 0:
         sys_fdbind(0, P9_PIPE_PIN_R, DEVFD_PIPE_R, in_pipe)
-    pid: int32 = sys_rfork(RFPROC | RFFDG_BIT | RFNAMEG)
+    pid: int32 = sh_rfork(RFPROC | RFFDG_BIT | RFNAMEG)
     if pid < 0:
         # Drop the pins we just took; nothing inherited them.
         if out_pipe >= 0:
@@ -12482,6 +12499,10 @@ def _job_register(pid: int32, pgid: int32) -> int32:
     # Returns the table slot or -1 if the table is full.
     slot: int32 = _job_find_free()
     if slot < 0:
+        # A full table may hold jobs that have ended since the last prompt.
+        jobs_reap_and_report()
+        slot = _job_find_free()
+    if slot < 0:
         return -1
     su: uint64 = cast[uint64](slot)
     job_state[su] = JOB_RUNNING
@@ -12534,6 +12555,40 @@ def jobs_reap_and_report():
             _job_report_line(j, "Done")
             job_state[j] = JOB_FREE
         j = j + 1
+
+
+def _jobs_reap_quiet() -> int32:
+    # Collect background jobs that have ended, without printing: the kernel
+    # frees an ended process's slot only when its parent has waited for it.
+    # The "Done" line still comes at the next prompt (the job is JOB_DONE).
+    # Returns how many were collected.
+    st_word: Array[1, int64]
+    got: int32 = 0
+    j: uint64 = 0
+    while j < JOBS_MAX:
+        if job_state[j] == JOB_RUNNING:
+            r: int64 = sys_waitpid_jc(job_pid[j], &st_word[0])
+            if r > 0:
+                kind: int64 = st_word[0] & 0xFF
+                if kind == WAITJC_EXITED:
+                    job_code[j]  = cast[int32]((st_word[0] >> 8) & 0xFF)
+                    job_state[j] = JOB_DONE
+                    got = got + 1
+                elif kind == WAITJC_STOPPED:
+                    job_state[j] = JOB_STOPPED
+        j = j + 1
+    return got
+
+
+def sh_rfork(flags: int32) -> int32:
+    # rfork for the shell.  Background jobs that have ended keep their
+    # process slot in the kernel until the shell has waited for them.  A
+    # prompt does that, but a line typed straight after a burst of jobs, or
+    # a loop that starts many, comes before the next prompt and found the
+    # kernel's table full.  So collect them first (one system call for each
+    # job that is still marked running, none when there are no jobs).
+    _jobs_reap_quiet()
+    return sys_rfork(flags)
 
 
 def _job_wait_foreground(slot: uint64) -> int32:
@@ -13084,7 +13139,7 @@ def exec_ns(node: int32) -> int32:
     # Capture parent stdio BEFORE the fork so a clean child re-inherits the
     # real pipe/pane (not a hardcoded console).
     _ns_capture_parent_stdio()
-    pid: int32 = sys_rfork(flags)
+    pid: int32 = sh_rfork(flags)
     if pid == 0:
         # child: run the body in the private namespace, then exit
         _ns_child_ensure_stdio(clean)
@@ -13155,7 +13210,7 @@ def exec_enter(node: int32) -> int32:
     if clean != 0:
         flags = RFPROC | RFCNAMEG
     _ns_capture_parent_stdio()
-    pid: int32 = sys_rfork(flags)
+    pid: int32 = sh_rfork(flags)
     if pid == 0:
         # child — apply the captured namespace template, run body.
         _ns_child_ensure_stdio(clean)
@@ -13207,7 +13262,7 @@ def exec_spawn(node: int32) -> int32:
     if detached != 0:
         flags = RFPROC | base_flag | RFNOWAIT
     _ns_capture_parent_stdio()
-    pid: int32 = sys_rfork(flags)
+    pid: int32 = sh_rfork(flags)
     if pid == 0:
         # The detached flag controls reaping, not the namespace base —
         # the stdio-ensure clean argument tracks the namespace base.
@@ -13704,7 +13759,7 @@ def _exec_with_enter(node: int32) -> int32:
     if clean != 0:
         flags = RFPROC | RFCNAMEG
     _ns_capture_parent_stdio()
-    pid: int32 = sys_rfork(flags)
+    pid: int32 = sh_rfork(flags)
     if pid == 0:
         _ns_child_ensure_stdio(clean)
         apply_ns_template(nsval)
@@ -14299,7 +14354,7 @@ SVC_PUBLISH_PAYLOAD_BYTES: uint64 = 400
 
 
 def _svc_pub_put_u32(off: uint64, v: uint32):
-    sb_svc_publish_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_publish_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     sb_svc_publish_buf = cast[Ptr[uint8]](sb_need(SB_SVC_PUBLISH_BUF))
     sb_svc_publish_buf[off]     = cast[uint8](v & 0xFF)
     sb_svc_publish_buf[off + 1] = cast[uint8]((v >> 8)  & 0xFF)
@@ -14317,7 +14372,7 @@ def _svc_pub_put_u64(off: uint64, v: uint64):
 
 
 def _svc_pub_put_cstr(off: uint64, cap: uint64, src: Ptr[uint8]):
-    sb_svc_publish_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_publish_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Copy NUL-terminated `src` into svc_publish_buf at [off, off+cap),
     # zero-padding remaining bytes so previously-published longer
     # strings don't bleed into a shorter one.
@@ -14340,7 +14395,7 @@ def _svc_pub_put_cstr(off: uint64, cap: uint64, src: Ptr[uint8]):
 
 
 def _svc_publish_to_kernel(idx: int32):
-    sb_svc_publish_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_publish_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Build the 400-byte payload for slot `idx` and call SYS_SVC_PUBLISH.
     # Silent on failure — the kernel mirror is a best-effort introspection
     # hook, not a load-bearing dependency. A full mirror (32 entries) on
@@ -14439,7 +14494,7 @@ svc_spawn_argv_cursor: uint64 = 0
 
 
 def _svc_argv_tokenize(cmd: Ptr[uint8]) -> int32:
-    sb_svc_spawn_argv_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_spawn_argv_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Tokenize a command line into svc_spawn_argv_buf + svc_spawn_argv_ptr.
     # Whitespace split with QUOTE awareness: a token may be wrapped in
     # matching '...' or "..." so an exec line can carry args that contain
@@ -14724,7 +14779,7 @@ def _svc_spawn_into_ns(idx: int32) -> int32:
     # service's uid and lives just long enough to spawn() + wait.
     if cstr_eq(ns_name, "init") != 0:
         flags_i: int32 = RFPROC | RFNAMEG
-        pid_i: int32 = sys_rfork(flags_i)
+        pid_i: int32 = sh_rfork(flags_i)
         if pid_i == 0:
             rs: int32 = sys_setuid(target_uid)
             if rs < 0:
@@ -14771,7 +14826,7 @@ def _svc_spawn_into_ns(idx: int32) -> int32:
         base_flag = RFCNAMEG
     flags: int32 = RFPROC | base_flag
     _ns_capture_parent_stdio()
-    pid: int32 = sys_rfork(flags)
+    pid: int32 = sh_rfork(flags)
     if pid == 0:
         # Child: clean namespace shape, apply template, switch uid
         # (Phase 11), exec the binary via spawn(), propagate exit.
@@ -14873,7 +14928,7 @@ def svc_stop(idx: int32) -> int32:
 # cpio root — the in-memory flag still takes effect this session).
 
 def _svc_persist_enabled(idx: int32):
-    sb_svc_def_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_def_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Best-effort rewrite of /etc/services.d/<name>.svc with the
     # current svc_enabled flag stamped into an `enabled:` line. We
     # re-read the existing file, drop any existing enabled: line, and
@@ -15361,8 +15416,8 @@ svc_pf_runlevel:  int32 = 0
 
 
 def _svc_pf_reset():
-    sb_svc_pf_exec: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_svc_pf_desc: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_pf_exec: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_svc_pf_desc: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     svc_pf_name[0] = 0
     svc_pf_ns[0] = 0
     sb_svc_pf_exec = cast[Ptr[uint8]](sb_need(SB_SVC_PF_EXEC))
@@ -15477,9 +15532,9 @@ def _svc_apply_runlevel(buf: Ptr[uint8], lo: uint64, hi: uint64):
 
 
 def _svc_parse_buf(n: uint64) -> int32:
-    sb_svc_def_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_svc_pf_exec: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_svc_pf_desc: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_def_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_svc_pf_exec: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_svc_pf_desc: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Walk svc_def_buf[0..n), one line at a time. Returns 0 on success
     # (required fields present), -1 on a missing-required diagnostic
     # (errstr set).
@@ -15575,7 +15630,7 @@ def _svc_path_compose(name: Ptr[uint8], prefix: Ptr[uint8],
 
 
 def _svc_read_def_file(path: Ptr[char]) -> int64:
-    sb_svc_def_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_def_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Read a definition file into svc_def_buf. Returns the byte count on
     # success, -1 if the file can't be opened. The caller validates a
     # zero-length read separately.
@@ -15597,8 +15652,8 @@ def _svc_read_def_file(path: Ptr[char]) -> int64:
 
 
 def svc_def_load(name: Ptr[uint8]) -> int32:
-    sb_svc_pf_exec: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_svc_pf_desc: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_svc_pf_exec: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_svc_pf_desc: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Locate and parse a service definition, then register it. Two
     # search locations, in order:
     #   1. /etc/services.d/<name>.svc — the user-addable declarative
@@ -16023,8 +16078,8 @@ def _fnmatch(pat: Ptr[uint8], name: Ptr[uint8]) -> int32:
 
 
 def _glob_try(pattern: Ptr[uint8]) -> int32:
-    sb_glob_dir: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_glob_leaf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_glob_dir: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_glob_leaf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Split the pattern into dir + leaf, listdir the dir, fnmatch the
     # leaf, push each match as an argv entry. Returns count matched.
     n: uint64 = cstr_len(pattern)
@@ -17099,7 +17154,7 @@ def _hist_load(back: uint64):
 
 
 def _hist_path() -> Ptr[char]:
-    sb_hist_path_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_hist_path_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Compose the history file path into hist_path_buf and return it.
     # "$HOME/.hamsh_history"; a "/"-only or unset HOME yields the root
     # "/.hamsh_history" (always writable on the tmpfs root).
@@ -17722,7 +17777,7 @@ def _hist_search_back(from_back: uint64, q: Ptr[uint8], qlen: uint64) -> int64:
 
 
 def _rs_paint():
-    sb_rs_query: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_rs_query: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Repaint the reverse-search line: the `(reverse-i-search)` prompt,
     # the current query, and — when a match is live — the matched history
     # entry. Mirrors readline's `(reverse-i-search)'QUERY': MATCH`.
@@ -17758,7 +17813,7 @@ def _rs_accept_into_buf():
 
 
 def _ed_reverse_search() -> int32:
-    sb_rs_query: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_rs_query: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Ctrl-R — reverse incremental history search. Runs its own byte
     # read loop, painting the `(reverse-i-search)` line as the query
     # grows. Keys:
@@ -17904,7 +17959,7 @@ ed_tab_pending: int32 = 0
 
 
 def _cmp_path_is_dir(path: Ptr[uint8]) -> int32:
-    sb_p9stat_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_p9stat_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Classify `path` as a directory (1) or not (0) via a by-path 9P stat
     # (p9_is_dir → SYS_STAT_P9), which reads the entry's qid_type QTDIR
     # bit. The old probe used p9_listdir(path) >= 0, but since SYS_LISTDIR
@@ -17924,7 +17979,7 @@ def _cmp_reset():
 
 
 def _cmp_seen(name: Ptr[uint8], nlen: uint64) -> int32:
-    sb_cmp_list: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_cmp_list: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Return 1 if `name` is already among the gathered candidates. The
     # listing buffer holds "NAME\n" lines, so a walk over it dedups —
     # e.g. the `echo` builtin and the /bin/echo executable both offer
@@ -17952,8 +18007,8 @@ def _cmp_seen(name: Ptr[uint8], nlen: uint64) -> int32:
 
 
 def _cmp_offer(name: Ptr[uint8], nlen: uint64, is_dir: int32):
-    sb_cmp_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_cmp_list: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_cmp_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_cmp_list: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Register one candidate `name` (length `nlen`). Folds it into the
     # running longest common prefix (cmp_buf) and appends it to the
     # listing buffer. A name already gathered is ignored (dedup).
@@ -18106,7 +18161,7 @@ def _ed_insert_run_at_cursor(src: Ptr[uint8], n: uint64):
 
 
 def _ed_complete_list():
-    sb_cmp_list: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_cmp_list: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Print the gathered candidate list on its own lines, then repaint
     # the prompt and the edit buffer.
     _ed_putc(13)
@@ -18139,7 +18194,7 @@ def _cmp_offer_env(pfx: Ptr[uint8], plen: uint64):
 
 
 def _ed_first_word() -> uint64:
-    sb_ed_fw_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_ed_fw_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Copy the command word (first whitespace-delimited token on the
     # line) into ed_fw_buf, NUL-terminated, and return its length. Used
     # to key flag completion off the command being invoked.
@@ -18202,8 +18257,8 @@ def _cmp_offer_flags(flags: Ptr[uint8], pfx: Ptr[uint8], plen: uint64):
 
 
 def _ed_complete():
-    sb_cmp_dir: Ptr[uint8] = cast[Ptr[uint8]](0)
-    sb_ed_fw_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_cmp_dir: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    sb_ed_fw_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Tab handler. Completes the token under the cursor against either
     # the command set (first word) or namespace paths (later words).
     tok_start: uint64 = _ed_token_start()
@@ -18297,7 +18352,7 @@ def _ed_complete():
 
 def _ed_complete_apply(tok_start: uint64, leaf_off: uint64,
                        tok_len: uint64, is_command: int32):
-    sb_cmp_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_cmp_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Given the gathered candidates (cmp_*), apply the readline policy:
     # extend to the longest common prefix, complete a unique match in
     # full, or — on a second Tab — list an ambiguous candidate set.
@@ -18711,7 +18766,7 @@ resolved_user: Array[64, uint8]
 
 
 def _resolve_login_user() -> Ptr[uint8]:
-    sb_newshell_passwd_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_newshell_passwd_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Determine WHO this shell belongs to, for the per-user-recipe
     # decision. Prefer the HAMNIX_NEWSHELL_USER env stamp (set by
     # su/login/newshell). But native execve does NOT propagate envp to a
@@ -18818,7 +18873,7 @@ def _load_per_user_namespace():
 
 
 def _set_home_from_passwd():
-    sb_newshell_passwd_buf: Ptr[uint8] = cast[Ptr[uint8]](0)
+    sb_newshell_passwd_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Make $HOME COHERENT in every scope. main() seeds HOME="/" at
     # stage-03 only as a placeholder — at that instant the boot rc has
     # not run, so /etc/passwd is not yet bound and the real home cannot

@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- servosweep: drive a servo through /dev/servo, from a program.
+#
+#     servosweep SERVO PIN [SWEEPS [STEP_DEG [STEP_MS]]]
+#         servo SERVO (0..3) on pin PIN swings 0 -> 180 -> 0 degrees SWEEPS
+#         times (default 1), STEP_DEG degrees at a time (default 10), one
+#         step every STEP_MS milliseconds (default 20, a servo's frame),
+#         then the servo is let go.
+#     servosweep -rate PIN COUNT
+#         writes 1 and 0 to /dev/gpio/PIN COUNT times as fast as it can and
+#         prints how many writes a second that was (the clock: /dev/ticks):
+#         what a compiled loop gets through the device files, against which
+#         a shell loop can be measured (docs/devices.md).
+#
+# An example of the device files used from a compiled program: it opens
+# each file once and writes commands to the open descriptor, which is what
+# makes it faster than the shell, which opens the file for every `echo`.
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+line: Array[64, uint8]
+line_n: uint64 = 0
+path: Array[32, uint8]
+
+
+def slen(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def puts(fd: int32, s: Ptr[uint8]):
+    sys_write(fd, s, slen(s))
+
+
+def num(s: Ptr[uint8], ok: Ptr[uint32]) -> uint64:
+    v: uint64 = 0
+    i: uint64 = 0
+    while s[i] >= 48 and s[i] <= 57:
+        v = v * 10 + cast[uint64](s[i] - 48)
+        i = i + 1
+    ok[0] = cast[uint32](i > 0 and s[i] == 0)
+    return v
+
+
+def l_reset():
+    line_n = 0
+
+
+def l_s(s: Ptr[uint8]):
+    i: uint64 = 0
+    while s[i] != 0 and line_n < 62:
+        line[line_n] = s[i]
+        line_n = line_n + 1
+        i = i + 1
+
+
+def l_u(v: uint64):
+    d: Array[24, uint8]
+    k: uint32 = 0
+    if v == 0:
+        d[0] = 48
+        k = 1
+    while v != 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0 and line_n < 62:
+        k = k - 1
+        line[line_n] = d[k]
+        line_n = line_n + 1
+
+
+# "/dev/" + a + n into `path`.
+def mkpath(a: Ptr[uint8], n: uint64):
+    l_reset()
+    l_s("/dev/")
+    l_s(a)
+    l_u(n)
+    k: uint64 = 0
+    while k < line_n:
+        path[k] = line[k]
+        k = k + 1
+    path[k] = 0
+
+
+def fail(what: Ptr[uint8]) -> int32:
+    why: Array[128, uint8]
+    why[0] = 0
+    sys_errstr(&why[0], 128)
+    puts(2, "servosweep: ")
+    puts(2, what)
+    puts(2, ": ")
+    puts(2, &why[0])
+    puts(2, "\n")
+    return 1
+
+
+# The line in `line` to the open file; 0, or 1 after saying why.
+def send(fd: int32, what: Ptr[uint8]) -> int32:
+    line[line_n] = 10
+    if sys_write(fd, &line[0], line_n + 1) < 0:
+        return fail(what)
+    return 0
+
+
+def ticks() -> uint64:
+    b: Array[24, uint8]
+    fd: int32 = sys_open("/dev/ticks")
+    if fd < 0:
+        return 0
+    n: int64 = sys_read(fd, &b[0], 23)
+    sys_close(fd)
+    v: uint64 = 0
+    i: int64 = 0
+    while i < n and b[i] >= 48 and b[i] <= 57:
+        v = v * 10 + cast[uint64](b[i] - 48)
+        i = i + 1
+    return v
+
+
+def rate(pin: uint64, count: uint64) -> int32:
+    mkpath("gpio/", pin)
+    fd: int32 = sys_open_mode(&path[0], 1)
+    if fd < 0:
+        return fail(&path[0])
+    one: Array[2, uint8]
+    zero: Array[2, uint8]
+    one[0] = 49
+    one[1] = 10
+    zero[0] = 48
+    zero[1] = 10
+    t0: uint64 = ticks()
+    i: uint64 = 0
+    while i < count:
+        if sys_write(fd, &one[0], 2) < 0 or sys_write(fd, &zero[0], 2) < 0:
+            sys_close(fd)
+            return fail(&path[0])
+        i = i + 1
+    t1: uint64 = ticks()
+    sys_close(fd)
+    ms: uint64 = t1 - t0
+    l_reset()
+    l_u(count * 2)
+    l_s(" writes in ")
+    l_u(ms)
+    l_s(" ms: ")
+    if ms == 0:
+        ms = 1
+    l_u(count * 2000 / ms)
+    l_s(" a second")
+    line[line_n] = 10
+    sys_write(1, &line[0], line_n + 1)
+    return 0
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    ok: uint32 = 0
+    if argc == 4 and slen(cast[Ptr[uint8]](argv[1])) == 5:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        if a[0] == 45 and a[1] == 114 and a[2] == 97 and a[3] == 116 and a[4] == 101:   # -rate
+            p: uint64 = num(cast[Ptr[uint8]](argv[2]), &ok)
+            if ok != 0:
+                c: uint64 = num(cast[Ptr[uint8]](argv[3]), &ok)
+                if ok != 0 and c > 0:
+                    return rate(p, c)
+    if argc < 3 or argc > 6:
+        puts(2, "usage: servosweep SERVO PIN [SWEEPS [STEP_DEG [STEP_MS]]]\n       servosweep -rate PIN COUNT\n")
+        return 2
+    servo: uint64 = num(cast[Ptr[uint8]](argv[1]), &ok)
+    if ok == 0 or servo > 3:
+        puts(2, "servosweep: the servo is 0, 1, 2 or 3\n")
+        return 2
+    pin: uint64 = num(cast[Ptr[uint8]](argv[2]), &ok)
+    if ok == 0:
+        puts(2, "servosweep: PIN is a number\n")
+        return 2
+    sweeps: uint64 = 1
+    step: uint64 = 10
+    ms: uint64 = 20
+    if argc > 3:
+        sweeps = num(cast[Ptr[uint8]](argv[3]), &ok)
+        if ok == 0:
+            puts(2, "servosweep: SWEEPS is a number\n")
+            return 2
+    if argc > 4:
+        step = num(cast[Ptr[uint8]](argv[4]), &ok)
+        if ok == 0 or step == 0 or step > 180:
+            puts(2, "servosweep: STEP_DEG is 1..180\n")
+            return 2
+    if argc > 5:
+        ms = num(cast[Ptr[uint8]](argv[5]), &ok)
+        if ok == 0:
+            puts(2, "servosweep: STEP_MS is a number\n")
+            return 2
+    mkpath("servo/", servo)
+    fd: int32 = sys_open_mode(&path[0], 1)
+    if fd < 0:
+        return fail(&path[0])
+    l_reset()
+    l_s("pin ")
+    l_u(pin)
+    if send(fd, &path[0]) != 0:
+        sys_close(fd)
+        return 1
+    rc: int32 = 0
+    moves: uint64 = 0
+    s: uint64 = 0
+    while s < sweeps and rc == 0:
+        d: uint64 = 0
+        up: uint32 = 1
+        while rc == 0:
+            l_reset()
+            l_s("deg ")
+            l_u(d)
+            rc = send(fd, &path[0])
+            moves = moves + 1
+            sys_sleep_ms(ms)
+            if up != 0 and d + step <= 180:
+                d = d + step
+            else:
+                up = 0
+                if d < step:
+                    break
+                d = d - step
+        s = s + 1
+    l_reset()
+    l_s("off")
+    send(fd, &path[0])
+    sys_close(fd)
+    l_reset()
+    l_u(moves)
+    l_s(" positions")
+    line[line_n] = 10
+    sys_write(1, &line[0], line_n + 1)
+    return rc

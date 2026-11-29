@@ -69,6 +69,7 @@ session to type.
 | Files on flash that survive a reset (`/n/flash`, [`docs/flash.md`](docs/flash.md)) | emulator-tested (chip model, power cuts) | emulator-tested | emulator-tested; **run on the real board** with the build before the merge into 0.8 (a real power cut during a write: not yet) | no driver |
 | Services, `vi`, Ctrl-C | emulator-tested | emulator-tested | emulator-tested (Renode) only | never run |
 | Tickless idle, `suspend` | emulator-tested | emulator-tested | emulator-tested only; no current measured | not implemented |
+| PWM, servos, ADC, SPI, a second UART, pin changes as files ([`docs/devices.md`](docs/devices.md)) | pin changes only (emulated pins) | pin changes only | emulator-tested (Renode, models of this tree's own) only | not yet |
 | FAT, display, keyboard, sensor | emulated devices | emulated devices | none on this board | SD driver against QEMU's models only |
 
 "Emulator-tested" means a test suite here exercises it in QEMU or Renode
@@ -169,7 +170,7 @@ the untested parts.
 | [`docs/handbook.md`](docs/handbook.md) | **how the system works**: boot, memory, processes, system calls, files, namespaces, 9P, console, power, boards, tests, and the table of what is tested where |
 | [`docs/tour.md`](docs/tour.md) | a hands-on session, on a Feather or in QEMU |
 | [`docs/namespaces.md`](docs/namespaces.md) | namespaces in detail: examples, lookup, cost, differences from Hamnix |
-| [`docs/devices.md`](docs/devices.md) | the files under `/dev`, which board has which, the Feather's pins, how a driver adds a file |
+| [`docs/devices.md`](docs/devices.md) | the files under `/dev`, which board has which, the Feather's pins, PWM, servos, ADC, SPI, a second UART, pin changes, a robot walkthrough, how a driver adds a file |
 | [`docs/9p.md`](docs/9p.md) | 9P: mounting a server, `/srv`, `exportfs`, the PC tools, what is and is not tested |
 | [`docs/flash.md`](docs/flash.md) | files that survive a reset: the flash file system norfs, `/n/flash`, `/dev/flash`, `mkflashfs`, `tools/norfs.py`, what was tested where |
 | [`docs/notes.md`](docs/notes.md) | notes (`notify`, `noted`, `/proc/<pid>/note`), `/proc/<pid>/ctl` |

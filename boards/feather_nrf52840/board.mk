@@ -33,6 +33,8 @@ OPT ?= -Oz
 # go if room is needed: ptest (12 KB, a test program), vi (9 KB), sort, cut,
 # tr, idlestat (docs/boards/feather-nrf52840.md, size).
 PROGS_SKIP := crel p9srv_demo srv
+# servosweep drives /dev/servo, which this board has (docs/devices.md)
+PROGS_BOARD := servosweep
 # Sizes of kernel tables, program buffers and the shell's arenas on this
 # board: config.ad, progs.ad and shell.ad here.
 # The UARTE's receive path (the console).

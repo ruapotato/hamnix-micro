@@ -44,6 +44,16 @@ exist depends on the board, below.)
 | `/dev/sht4x/humidity` | `56.500`: percent relative humidity | |
 | `/dev/sht4x/serial` | the sensor's serial number, 8 hexadecimal digits | |
 | `/dev/gpio/<pin>` | `0` or `1`: the level an output is driven to, or the level at an input | `0`, `1` drive it (and make it an output); `in`, `out` |
+| `/dev/gpioev/<pin>` | waits for the pin to change, then `LEVEL MS COUNT`: the new level, `/dev/ticks` at the change, how many changes the file has counted; then waits for the next (the file never ends: `head -1` for one change) | `rising`, `falling`, `both` (which changes count; default `both`), `pullup`, `pulldown`, `nopull`, `off` (stop watching; a waiting reader gets end of file) |
+| `/dev/ticks` | the kernel's clock: milliseconds since it started | |
+| `/dev/pwm/<unit>` | `period 1000`, then `ch C pin P us N` for each channel in use | `period US`; `pin CH PIN`, `pin CH off`; `duty CH N` (thousandths of the period); `us CH N` (microseconds high); `off` (all four channels, the unit stopped) |
+| `/dev/servo/<n>` | `pin 6 us 1500 min 500 max 2500` | `pin PIN`; `N` (a pulse of N microseconds); `deg N` (0..180 across min..max); `min US`, `max US`; `off`. A pulse outside the limits is refused, not clipped |
+| `/dev/adc/<pin>`, `adc/vdd`, `adc/battery` | millivolts, one conversion a read (`raw on`: the converter's number) | |
+| `/dev/adc/ctl` | `gain 1/6 ref internal acq 10 bits 12 samples 1 raw off` | any of `gain 1/6`..`4`, `ref internal`/`vdd4`, `acq 3`..`40` (us), `bits 8`..`14`, `samples 1`..`256`, `raw on`/`off`, several on a line |
+| `/dev/spi/0/ctl` | the settings (`pins 14 13 15 cs none mode 0 freq 1000000 order msb count 1 on at 1000000`), then `rx ...`: the bytes the last transfer clocked in (64 shown) | `pins SCK MOSI MISO`, `cs PIN`, `cs none`, `mode 0`..`3`, `freq HZ`, `order msb`/`lsb`, `count N`, `x BYTE...` (one transfer of up to 64 hexadecimal bytes), `off` |
+| `/dev/spi/0/data` | the bytes the last transfer clocked in (binary); with none kept, a transfer of `count` bytes of FF | one transfer of the bytes written (chip select low for all of it); what came in is kept |
+| `/dev/uart/1/ctl` | `baud 9600 pins 7 8 on`, then `rx N dropped N errors N tx N` | `baud N`, `pins TX RX`, `on`, `off` (8N1, no flow control) |
+| `/dev/uart/1/data` | waits for at least one received byte, returns what is there | the bytes are sent; the write returns when they have left |
 | `/dev/screen/ctl` | `size 800 480 depth 1 text 100 30 refreshes 12` | `refresh` sends the whole frame again; `clear` empties the text screen |
 | `/dev/screen/text` | the characters on the text cells, a line per row | text for the screen, as the console would print it |
 | `/dev/screen/data` | the frame buffer (800 x 480 at 1 bit: 48000 bytes, most significant bit left); seekable | pixels, shown at the next refresh, which the write requests |
@@ -54,9 +64,11 @@ exist depends on the board, below.)
 | `/dev/model/gpio` | a line per emulated pin: `5 in 1` | `drive PIN LEVEL`: what the outside drives an input to |
 
 A control file takes one command per write. A command it does not
-understand fails with `-EINVAL` and the error string "device: not
-understood"; a device that does not answer is `-EIO`, "device:
-input/output error".
+understand fails with `-EINVAL`; the drivers of the robot files say what
+they wanted (`echo: pwm: duty is 0..1000 (thousandths of the period)`), the
+older ones "device: not understood". A device that does not answer is
+`-EIO`. The shell's `echo` reports a write that fails and leaves status 1
+(before this it ignored it).
 
 `/proc/power`, `/proc/screen`, `/proc/keys` and `/proc/realtime` are still
 there and behave as in milestone 4 (Hamnix's `date` reads
@@ -73,11 +85,190 @@ there and behave as in milestone 4 (Hamnix's `date` reads
 | `gpio/*` | | eight emulated pins, `0`-`1` and `2`-`3` wired together | **the real pins**: `red`, `blue`, `button`, and 21 pins by nRF number (below) | |
 | `eia1` | | UART2 of the machine | | |
 | `screen/*`, `keys` | | the fake e-paper panel and the key matrix model | | |
-| `flash`, `flashctl` | | a chip model in 1 MB of RAM | the 2 MB chip on QSPI (**never run on the chip**) | |
+| `flash`, `flashctl` | | a chip model in 1 MB of RAM | the 2 MB chip on QSPI (run on the chip: [`flash.md`](flash.md)) | |
+| `gpioev/*` | | the eight emulated pins | the 21 header pins and `button` (GPIOTE port event) | |
+| `ticks` | yes | | | |
+| `pwm/*`, `servo/*` | | | `pwm/0`..`2` (PWM0..2), `servo/0`..`3` (PWM3's four channels) | |
+| `adc/*` | | | AIN on P0.02 03 04 05 28 30 (A4 A5 A0 A1 A3 A2), `vdd`, `battery` (P0.29 behind its 1:2 divider) | |
+| `spi/0/*` | | | SPIM2, default pins SCK 14 MOSI 13 MISO 15 (the header's) | |
+| `uart/1/*` | | | UARTE1 on any two header pins | |
 | `model/*` | | yes | | |
 
-On hardware: only the Feather's `gpio/*` files, as far as the status
-paragraph at the top says.
+On hardware: the Feather's `gpio/*` files (the LEDs and the switch were
+tried by hand) and its flash. **None of `gpioev`, `pwm`, `servo`, `adc`,
+`spi`, `uart` has run on a chip**: they run in Renode against its GPIOTE
+model and four models of this tree's own (below).
+
+## Robot files on the Feather (gpioev, ticks, pwm, servo, adc, spi, uart)
+
+These are the drivers for driving things: motors and servos through PWM,
+sensors through the ADC and SPI, a GPS or a motor controller on a second
+serial port, a bumper or an encoder through pin changes.  The file part is
+board-independent (`drivers/gpio/gpiofs.ad`, `drivers/pwm/pwmfs.ad`,
+`drivers/adc/adcfs.ad`, `drivers/spi/spifs.ad`, `drivers/uart/uartfs.ad`);
+a board gives a few functions that program its hardware
+(`boards/feather_nrf52840/devices.ad` with `soc/nrf52/gpiote.ad`,
+`pwm.ad`, `saadc.ad`, `spim.ad`, `uarte1.ad`).  The other boards have none
+of these files yet, except `gpioev` on the QEMU boards' emulated pins; a
+board that wants them calls the same `*_init` functions with its own.
+
+```sh
+# a pin change, waited for (no polling: the processor sleeps meanwhile)
+echo pullup > /dev/gpioev/26
+head -1 /dev/gpioev/26            # "0 51234 1" when the pin is pulled low
+
+# PWM: the red LED at a quarter
+echo pin 0 47 > /dev/pwm/0
+echo duty 0 250 > /dev/pwm/0
+
+# a servo on pin 5, to the middle
+echo pin 5 > /dev/servo/0
+echo deg 90 > /dev/servo/0
+
+# the battery, in millivolts
+cat /dev/adc/battery
+
+# a flash chip's id on SPI, chip select on pin 6
+echo cs 6 > /dev/spi/0/ctl
+echo x 9f 00 00 00 > /dev/spi/0/ctl ; cat /dev/spi/0/ctl
+
+# a second serial port on pins 7 (TX) and 8 (RX)
+echo pins 7 8 > /dev/uart/1/ctl ; echo baud 9600 > /dev/uart/1/ctl ; echo on > /dev/uart/1/ctl
+echo hello > /dev/uart/1/data ; head -1 /dev/uart/1/data
+```
+
+**Who has a pin.**  `drivers/pins.ad` keeps one owner per pin: the board
+(its console UART P0.24/25, the flash chip's six pins, the NeoPixel P0.16,
+the 32 kHz crystal P0.00/01, reset P0.18), a PWM output, a servo, SPI or
+the second UART.  A driver that wants a pin someone else has is refused
+(`EBUSY`, with the owner's kind in the message), and while a driver has a
+pin its `/dev/gpio` file refuses writes.  Plain GPIO claims nothing.  A
+pin is given back by `off` (PWM channel, servo, SPI, UART).
+
+**Memory.**  Nothing is allocated until a file is used: the pin-watch table
+(8 pins, 192 bytes) at the first `gpioev` read or write, a PWM unit's state
+(48 bytes) at its first write, the SPI bus's (288 bytes) at its first use
+plus 512 bytes during a transfer, the UART's ring (256 bytes) between `on`
+and `off`.  The ADC uses none.
+
+**Pin changes.**  The nRF52 has a "sense" for every pin: while the pin is at
+the sensed level its port's DETECT signal is high, and GPIOTE's PORT event
+fires when DETECT goes high.  The driver senses the level the pin is *not*
+at and turns the sense round at every change, so both edges are seen, from
+any number of pins, with one interrupt and no clock (it wakes the chip
+from sleep).  A change shorter than the interrupt's latency is seen as no
+change; COUNT counts the changes the scan saw, which is not a pulse counter
+for fast signals.
+
+**PWM.**  A unit has one period (1 us .. 4 s; the counter's 15 bits and its
+prescaler decide the resolution: 1/16 us up to 2 ms, coarser beyond) and
+four outputs.  A new duty takes effect at the end of the current period;
+a new pin or period stops the unit for a moment.  `duty 0 1000` is high for
+the whole period.
+
+**ADC.**  One conversion a read, the converter switched on only for it.
+Full scale is reference / gain: 3.6 V with the defaults (0.6 V internal
+reference, gain 1/6); a pin must not go above the supply.  The battery
+file multiplies by two: the Feather's divider (two 100 kOhm resistors) on
+P0.29, as Adafruit's `variant.h` says (`PIN_VBAT = A6 = P0.29`).  A source
+of high impedance needs a longer `acq`.
+
+**SPI.**  SPIM2 (SPIM0 and SPIM1 share addresses with the two I2C
+controllers), up to 8 MHz; the nearest rate that is not faster is used and
+`ctl` shows it (`on at 2000000`).  Every write to `data` is one transfer,
+the chip select (if `cs` is set) low for all of it; to hold it low across
+several transfers set `cs none` and drive the pin through `/dev/gpio`.
+Drivers in the kernel use `spi_begin`, `spi_transfer`, `spi_end`
+(`drivers/spi/spifs.ad`): a display driver will.
+
+**The second UART.**  UARTE1 with a one-byte DMA buffer and an interrupt a
+byte.  That is simple and good for slow devices (a GPS at 9600, a motor
+controller at 115200 that sends short answers); a long burst at a high rate
+can lose bytes when an interrupt is held off for more than a character
+time.  Losses the hardware notices are counted as `errors`.
+
+## A robot's brain: a walkthrough
+
+A script that waits for the user switch, then steers a servo by a
+potentiometer and stops when a bumper closes; `source` it, or put it in
+`/n/flash/etc/hamsh.rc` to run at power-up.  (It is in
+`tests/nrf52/robot_session.txt`, run in Renode with the models' voltages
+and pins.)
+
+```sh
+echo pin 5 > /dev/servo/0
+echo in > /dev/gpio/26 ; echo pullup > /dev/gpioev/26     # a bumper from pin 26 to ground
+echo press the switch
+head -1 /dev/gpioev/button                                # waits, asleep
+for i in range(200) {
+    if $(cat /dev/gpio/26) == "0" { echo BUMP ; break }
+    mv = $(cat /dev/adc/4)                                # a potentiometer on A0: 0..3300 mV
+    deg = int(mv) * 180 / 3300
+    echo deg $deg > /dev/servo/0
+    sleep 0.05
+}
+echo off > /dev/servo/0
+```
+
+The bumper is read in the loop: a background `head -1 /dev/gpioev/26 &&
+...` is not possible, because the shell does not put an `&&` list in the
+background as a whole.
+
+The same from a PC: mount the board over 9P ([`9p.md`](9p.md); over USB
+[`usb.md`](usb.md)) and the files are files there too:
+
+```sh
+python3 tools/hmterm.py --tty /dev/ttyACM0 --9p tcp:5640 &
+sudo mount -t 9p -o trans=tcp,port=5640,version=9p2000,msize=8192,cache=none,access=any 127.0.0.1 /mnt/robot
+echo deg 45 > /mnt/robot/dev/servo/0
+cat /mnt/robot/dev/adc/battery
+head -1 /mnt/robot/dev/gpioev/button         # waits on the PC for the board's switch
+```
+
+**How fast.**  A shell loop that writes a device file starts nothing, but
+every `echo` opens the file, writes and closes it, and the shell interprets
+the line each time; a compiled program opens the file once.  Measured in
+Renode (the emulator's clock, not the chip's; "Loop rates" below has
+the numbers), so for control: the shell for
+decisions a few times to some tens of times a second, a compiled program
+in `/bin` (as `servosweep`) for hundreds a second, and the hardware itself
+(PWM, a pin event) for anything in microseconds.  A servo takes a new
+position 50 times a second anyway.
+
+`/bin/servosweep SERVO PIN [SWEEPS [STEP_DEG [STEP_MS]]]` swings a servo to
+and fro; `servosweep -rate PIN COUNT` toggles a pin through its file COUNT
+times and prints the writes per second (the Feather only).
+
+### Loop rates
+
+Measured in Renode on the unchanged Feather image, 2026-11-29
+(`SESSION=tests/nrf52/rate_session.txt bash tests/nrf52/renode_robot.sh`).
+The clock is `/dev/ticks`, i.e. **the emulated chip's**: Renode runs the
+instructions at its own fixed rate, models no flash wait states, and its
+ADC and SPI models of this tree's take no time at all.  So these numbers
+compare the ways of doing a thing with each other; they are not the real
+board's, which will be lower.
+
+| Loop of 100 turns | emulated ms | per second |
+|--|--:|--:|
+| empty shell loop (`x = i`) | 5 | 20,000 |
+| shell: `echo 1 > /dev/gpio/6 ; echo 0 > /dev/gpio/6` (200 writes) | 52 | 3,800 writes |
+| shell: `v = $(cat /dev/gpio/6)` (a program started for each read) | 164 | 610 |
+| shell: `v = $(cat /dev/adc/4)` | 166 | 600 |
+| shell: ADC read, arithmetic, `echo deg N > /dev/servo/0` | 209 | 480 |
+| compiled: `servosweep -rate 6 500` (1,000 writes to an open file) | 12 | 83,000 writes |
+
+What that means for control loops: in the shell, writing a device file
+costs a fraction of a millisecond, and reading one through `$(cat ...)`
+costs a program start.  A shell loop that reads a sensor and sets an
+output is good for tens to a few hundred turns a second; on the real chip
+expect less.  A compiled program in `/bin` that keeps its files open does
+roughly a hundred times more.  Anything that must be exact in microseconds
+belongs to the hardware: PWM keeps its pulses without the processor, and
+`gpioev` takes the change when it happens.  A servo only takes a new
+position every 20 ms in any case.  **To do on the board:** the same session
+by hand, to put the real numbers here.
+
 
 ## The Feather's pins
 
@@ -158,7 +349,7 @@ devtree_add("mydev/level", cast[uint64](&_rd), cast[uint64](&_wr), 3)
 ```
 
 * The path is a string constant; directories exist because a file lies
-  below them. 48 files in all.
+  below them. 48 nodes in all (a family of numbered files is one).
 * `rd` and `wr` run in the context of the process that reads or writes,
   outside the file system's lock: they may sleep (the SHT4x read does).
 * A text file renders its text at every read and lets `devtree_text` cut out
@@ -167,8 +358,12 @@ devtree_add("mydev/level", cast[uint64](&_rd), cast[uint64](&_wr), 3)
   is 0 and serves later positions from what it kept.
 * `fs/devtree.ad` also has the small formatter (`dt_s`, `dt_u`, `dt_x2`) and
   the command scanner (`dt_word`, `dt_num`, `dt_end`) the drivers here use.
-  The shell's `echo` writes the text and the newline in one or two writes;
-  a control file ignores a write that is only blanks.
+  The shell's `echo` writes its whole line in one write (it used to write
+  every word on its own); a control file ignores a write that is only blanks.
+* A family of numbered files is one node: `devtree_add("pwm/#", rd, wr,
+  &mask)` is `pwm/N` for every bit N set in the uint64 at `mask`, and `rd`
+  and `wr` get N as their argument.  A driver gives its own error text with
+  `return dt_fail(-22, "pwm: duty is 0..1000")` (at most 63 characters).
 * The files are opened like any device file: descriptors, `lseek` (not
   from the end), `stat`, and redirections (`echo x > /dev/...` goes through
   `openchan` and an `/fd` name).
@@ -184,6 +379,9 @@ its own in `boards/<board>/devices.ad`, `board_devices_start()`.
 * One I2C bus, and no lock around it: a script and a driver talking to the
   same device at the same time see each other's transfers.
 * The files have no permissions (there is one user) and no exclusive open.
-* No interrupts as files: a pin cannot be waited on, only read.
+* A pin change is reported by `gpioev`, but only as fast as an interrupt
+  can follow: not a counter for fast pulses (an encoder at speed).
+* The robot files (`gpioev`, `pwm`, `servo`, `adc`, `spi`, `uart`) exist
+  only on the Feather (and `gpioev` on the QEMU boards' emulated pins).
 * `/dev/screen/data` is the raw buffer of the panel driver model; nothing
   like Plan 9's `/dev/draw` exists.

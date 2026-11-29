@@ -850,6 +850,14 @@ hamsh$ cat /dev/gpio/button
 1
 ```
 
+On the Feather there are also files for driving things, none of them run
+on the chip yet: `/dev/gpioev/<pin>` (wait for a pin to change),
+`/dev/pwm/0..2`, `/dev/servo/0..3`, `/dev/adc/<pin>`, `adc/battery`,
+`/dev/spi/0/{ctl,data}`, `/dev/uart/1/{ctl,data}`, and on every board
+`/dev/ticks` (milliseconds).  A peripheral claims the pins it drives, and
+a pin's GPIO file refuses writes while it does.  [`devices.md`](devices.md),
+"Robot files", has the formats and a walkthrough.
+
 **`/sd`.** Hamnix's FAT32 code over a block device
 (`kernel/block/blk.ad`). On the QEMU boards the device is a RAM disk the
 emulator preloads; on the Teensy it is the SD card driver (untested on a
@@ -1377,6 +1385,8 @@ this board. Words instead of a letter say what the situation is.
 | FAT at `/sd` | E (RAM disk) | E | M (QEMU's own SD models); never a real card | – |
 | `/proc` | E | E | untested | E, **H** (`version`, `console`) |
 | GPIO as files | E (emulated pins) | E | – | E, **H** (files listed; the blue LED and the user button confirmed by eye) |
+| Pin changes as files (`/dev/gpioev`), `/dev/ticks` | E (emulated pins) | E | – | E (Renode's GPIOTE model); not run on the board |
+| PWM, servos, ADC, SPI, second UART as files ([`devices.md`](devices.md)) | – | – | – | E (this tree's own models of PWM, SAADC, SPIM, UARTE); **never run on the chip** |
 | Namespaces: `bind`, `unmount` | E | E | untested | E, **H** (`bind /proc /tmp`, `ls`, `unmount`; one-byte image) |
 | Namespaces: unions, `ns { }`, `rfork` with a private namespace, `/proc/<pid>/ns` | E | E | untested | E; **not confirmed on the board** |
 | 9P: a server on the device (`exportfs -s`, `mount /srv/...`) | E | E | untested | E, **H** (two users of one mount) |

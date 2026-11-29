@@ -103,6 +103,28 @@ sh echo UARTLATE ; cat /dev/uart/1/ctl
 sh echo 'baud 300' > /dev/uart/1/ctl ; echo uart-baud status $status
 sh echo off > /dev/uart/1/ctl
 sh echo x > /dev/uart/1/data ; echo uart-off status $status
+# ---- the walkthrough of docs/devices.md: wait for the switch, steer servo 0
+# by the voltage at A0 (P0.04: 1650 mV = 90 degrees), stop on the bumper at pin 26
+mon sysbus.gpio0 OnGPIO 26 true
+mon sysbus.gpio1 OnGPIO 2 true
+sh echo pin 5 > /dev/servo/0
+sh echo in > /dev/gpio/26 ; echo pullup > /dev/gpioev/26
+shn echo press the switch
+shn head -1 /dev/gpioev/button
+sleep 1
+mon sysbus.gpio1 OnGPIO 2 false
+shn for i in range(200) {
+shn     if $(cat /dev/gpio/26) == "0" { echo BUMP ; break }
+shn     mv = $(cat /dev/adc/4)
+shn     deg = int(mv) * 180 / 3300
+shn     echo deg $deg > /dev/servo/0
+shn     sleep 0.05
+shn }
+sleep 2
+mon sysbus.gpio0 OnGPIO 26 false
+sleep 1
+sh echo off > /dev/servo/0
+sh echo WALK ; cat /dev/servo/0
 sh cat /proc/meminfo
 shn halt 0
 end exit status

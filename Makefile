@@ -66,6 +66,8 @@ endif
 #                 r9-relative (RWPI), so the kernel can run a program's code
 #                 in place from flash and copy only its data (docs/porting.md).
 #   PROGS_SKIP    programs not built for this board.
+#   PROGS_BOARD   programs of user/progs/ built for this board only (they need
+#                 its device files).
 #   GROW_<prog>   bytes the program's block may grow to while it runs (it moves
 #                 its end with hmicro_brk; user/rt/grow.S).  Only the shell.
 LINK_LD       := boards/$(BOARD_DIR)/link.ld
@@ -76,6 +78,7 @@ FPU           := fpv5-d16
 SOFT_DOUBLE   := 0
 PROG_ABI      := pie
 PROGS_SKIP    :=
+PROGS_BOARD   :=
 BOARD_COBJS   :=
 BOARD_SHT4X   := 0
 BOARD_SWAPS   :=
@@ -148,7 +151,7 @@ GROW_ls      ?= 131072
 GROW_tail    ?= 524288
 GROW_cut     ?= 131072
 GROW_exportfs ?= 65536
-PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_HAMNIX))
+PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_BOARD) $(PROGS_HAMNIX))
 PROG_BINS    := $(PROGS:%=$(B)/user/%)
 SRC_USER     := $(wildcard user/progs/*.ad user/hamnix/*.ad user/rt/*.ad lib/*.ad lib/*/*.ad kernel/rt.ad)
 ifeq ($(PROG_ABI),rwpi)

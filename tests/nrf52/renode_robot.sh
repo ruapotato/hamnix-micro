@@ -97,6 +97,10 @@ is "41 bytes at 115200, a byte an interrupt" U2 abcdefghijklmnopqrstuvwxyzabcdef
 expect "two bytes before the handler ran: an error is counted" $S '^rx [0-9]+ dropped 0 errors [1-9][0-9]* tx [0-9]+$'
 expect "a rate the UARTE has not is refused" $S '^uart-baud status 1$'
 expect "writing to the port when it is off is an error" $S '^uart-off status 1$'
+# the walkthrough
+expect "walkthrough: it waited for the switch, ran, and stopped on the bumper" $S '^BUMP$'
+pwm "walkthrough: 1650 mV at A0 put servo 0 at 90 degrees (1500 us)" "HmNrfPwm3: period 20000 us; ch0 pin 5 high 1500 us"
+[ "$(after WALK)" = "pin off us 0 min 500 max 2500" ] && ok "walkthrough: the servo was let go at the end" || bad "walkthrough: after the loop servo 0 reads '$(after WALK)'"
 [ "$(grep -c 'Terminated\|Killed\|^\[[0-9]*\][+-]* *\(Done\|Terminated\|Killed\)' $S)" -ge 2 ] && ok "readers waiting for a pin change and for a byte were ended by kill" || bad "a waiting reader was not ended by kill"
 echo "[renode-robot] $fails failures"
 exit $fails

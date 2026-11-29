@@ -1,0 +1,18 @@
+# Loop rates on the Feather image in Renode (docs/devices.md, "Loop rates"):
+# run with SESSION=tests/nrf52/rate_session.txt bash tests/nrf52/renode_robot.sh
+# and read the RATE lines of build/nrf52/renode-robot/console.txt.  The
+# clock is /dev/ticks, the emulated chip's: Renode runs the instructions at
+# its own pace, so these are not the chip's numbers.
+prompt hamsh$ 
+mon sysbus.saadc SetMillivolts 2 1650
+sh echo pin 5 > /dev/servo/0
+sh a = $(cat /dev/ticks) ; for i in range(100) { x = i } ; b = $(cat /dev/ticks) ; d = int(b) - int(a) ; echo RATE empty-loop 100 $d
+sh a = $(cat /dev/ticks) ; for i in range(100) { echo 1 > /dev/gpio/6 ; echo 0 > /dev/gpio/6 } ; b = $(cat /dev/ticks) ; d = int(b) - int(a) ; echo RATE gpio-writes 200 $d
+sh a = $(cat /dev/ticks) ; for i in range(100) { v = $(cat /dev/gpio/6) } ; b = $(cat /dev/ticks) ; d = int(b) - int(a) ; echo RATE gpio-reads 100 $d
+sh a = $(cat /dev/ticks) ; for i in range(100) { v = $(cat /dev/adc/4) } ; b = $(cat /dev/ticks) ; d = int(b) - int(a) ; echo RATE adc-reads 100 $d
+sh a = $(cat /dev/ticks) ; for i in range(100) { mv = $(cat /dev/adc/4) ; deg = int(mv) * 180 / 3300 ; echo deg $deg > /dev/servo/0 } ; b = $(cat /dev/ticks) ; d = int(b) - int(a) ; echo RATE adc-to-servo 100 $d
+sh echo RATE compiled ; servosweep -rate 6 500
+sh servosweep 0 5 1 30 0
+sh echo off > /dev/servo/0
+shn halt 0
+end exit status

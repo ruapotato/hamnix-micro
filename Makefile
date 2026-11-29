@@ -347,6 +347,16 @@ $(B)/c/font8x8.o: drivers/display/font8x8.c $(C_FONT)/font8x8_basic.h | $(B)
 	@mkdir -p $(B)/c
 	$(CLANG) $(CFLAGS) -I$(C_FONT) -c $< -o $@
 
+# The colour panel console's glyphs (drivers/display/font6x13.c): the table
+# is generated from the unmodified public-domain BDF file.
+$(B)/c/font6x13.h: third_party/misc-fixed-6x13/6x13.bdf scripts/bdf2c.py | $(B)
+	@mkdir -p $(B)/c
+	python3 -I scripts/bdf2c.py $< font6x13 $@
+
+$(B)/c/font6x13.o: drivers/display/font6x13.c $(B)/c/font6x13.h | $(B)
+	@mkdir -p $(B)/c
+	$(CLANG) $(CFLAGS) -I$(B)/c -c $< -o $@
+
 $(B)/c/%.o: tests/c/%.c | $(B)
 	@mkdir -p $(B)/c
 	$(CLANG) $(CFLAGS) -c $< -o $@

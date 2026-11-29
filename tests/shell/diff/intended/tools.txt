@@ -1,0 +1,52 @@
+# Commands of tools.ses that this tree answers differently from Hamnix Micro 0.8
+# on purpose, with what it prints now (compare.py; run.sh).  Number = the
+# command's place in the session.
+@ 31 | 0.8's tail read standard input only and ignored a word that was not an option; a word is now the FILE to read (flash-storage merge), so `+2` is looked for as a file. `tail -N` and `tail < FILE` are unchanged.
+=== tail +2 < /tmp/long
+hamsh$ tail +2 < /tmp/long
+tail: cannot open file
+--- status 1
+@ 83 | the shell splits `3-` into `3` and `-`; 0.8's cut refused the lone `-` as an operand, now a lone `-` means standard input (cut takes a FILE since the flash-storage merge), so fields from 3 are printed.
+=== cut -d ' ' -f 3- < /tmp/long
+hamsh$ cut -d ' ' -f 3- < /tmp/long
+three
+line
+line
+last
+--- status 0
+@ 88 | as `cut -f 3-`: a lone `-` is standard input now, not an error.
+=== cut -c 10- < /tmp/long
+hamsh$ cut -c 10- < /tmp/long
+h
+d
+d
+--- status 0
+@ 231 | help has two more lines: flash storage and installing new firmware.
+=== help | wc
+hamsh$ help | wc
+20 182 1327
+--- status 0
+@ 232 | help has two more lines: flash storage and installing new firmware.
+=== help ls
+hamsh$ help ls
+hamsh, the Hamnix shell, on a microcontroller.
+  programs      ls /bin
+  built in      cd pwd echo export unset alias source read exit
+                jobs fg bg wait kill
+  pipes, files  a | b    a > f    a >> f    a < f    a &
+  keys          Tab completes, Up/Down history, Ctrl-C stops a job
+  namespace     bind [-b|-a|-c] SRC NAME    unmount NAME    cat /proc/self/ns
+                ns { ... }   ns clean { ... }   enter T { ... }
+  9P            exportfs -s N DIR &    mount /srv/N NAME    ls /srv
+                exportfs /dev/console  (serve a PC: tools/hm9p.py)
+  with a PC     tools/hmterm.py on the PC shares this console line:
+                mount /srv/pc /n/pc    exportfs /dev/mux/export &
+  devices       ls /dev    cat /dev/gpio/NAME    echo 1 > /dev/gpio/NAME
+  flash         ls /n/flash   cat /dev/flashctl   mkflashfs  (files that survive a reset)
+  notes         echo TEXT > /proc/PID/note    echo stop|start|kill > /proc/PID/ctl
+  services      svc start NAME   svc status   (/etc/services.d/NAME.svc, /proc/svc)
+  system        cat /proc/version /proc/tasks /proc/console
+  memory        cat /proc/meminfo /proc/stacks   (a full / : rm something)
+  restart       halt 0      halt uf2  (into a UF2 bootloader's drive)
+  new firmware  tools/hmflash.py on the PC (it types: halt fwupdate, halt fwconfirm)
+--- status 0

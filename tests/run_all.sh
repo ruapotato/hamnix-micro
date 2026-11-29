@@ -35,7 +35,7 @@ OBJCOPY="${OBJCOPY:-llvm-objcopy}"
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
-ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11}"
+ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
 # system reset; -no-reboot turns the reset into the end of the emulator run.
@@ -110,6 +110,11 @@ while IFS='|' read -r _ path _; do
     head -1 "$path" | grep -q '^# Hamnix Micro: copied from Hamnix .* at commit [0-9a-f]\{40\}' || bad "$path does not name its origin in its first line"
 done < docs/PROVENANCE.md
 [ "$nfrom" -ge 30 ] && ok "$nfrom files from Hamnix listed, each present and naming its origin" || bad "$nfrom files listed in docs/PROVENANCE.md, expected at least 30"
+# The shell's line buffers are taken on demand: every use must come after
+# a request for the buffer, on every path (tests/shell/check_linebuf.py).
+python3 -I tests/shell/check_linebuf.py user/hamnix/hamsh.ad > $B/check_linebuf.log 2>&1 \
+    && ok "hamsh: $(tail -1 $B/check_linebuf.log | sed 's/^check_linebuf: //')" \
+    || bad "hamsh: a line buffer is used without a request before it ($B/check_linebuf.log)"
 nheads="$(grep -l '^# Hamnix Micro: copied from Hamnix' $(git ls-files '*.ad' 2>/dev/null || find . -name '*.ad' -not -path './build/*') 2>/dev/null | wc -l)"
 [ "$nheads" = "$nfrom" ] && ok "no file names a Hamnix origin without being listed" || bad "$nheads files name a Hamnix origin, $nfrom are listed"
 npatch="$(find . -name '*.patch' -not -path './build/*' -not -path './third_party/*' | wc -l)"
@@ -1163,6 +1168,31 @@ python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$
 cat $B/flash-session.txt
 nf="$(grep -c '^\[flash\] ok: ' $B/flash-session.txt)"
 [ $frc -eq 0 ] && [ "$nf" = 61 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 61 checks ok"
+fi
+if want 12; then
+echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"
+if [ "$MACHINE" = mps2-an500 ]; then
+# Four sessions (the language, the shell, every program, the system from the
+# prompt) typed at this image and compared, command by command, with what
+# 0.8 printed (tests/shell/diff/expected, recorded on this QEMU machine);
+# the differences that are meant are listed in tests/shell/diff/intended.
+bash tests/shell/diff/run.sh check $B/hmicro.elf $B/shelldiff > $B/shelldiff.log 2>&1; drc=$?
+grep '^\[shelldiff\]' $B/shelldiff.log
+nsame="$(sed -n 's/^\[shelldiff\] [a-z]*: [0-9]* commands, \([0-9]*\) the same.*/\1/p' $B/shelldiff.log | paste -sd+ | bc)"
+[ $drc -eq 0 ] && ok "as 0.8: ${nsame:-?} commands answered exactly as 0.8 answered them, the rest are the listed intended differences" \
+    || { bad "as 0.8: a command is answered differently ($B/shelldiff.log)"; grep -A12 '^compare: #' $B/shelldiff.log | head -60; }
+# Every limit (words of a command, variables, functions, depth ...) at a
+# ladder of sizes: none is lower than what 0.8 managed (expected/limits.min).
+bash tests/shell/diff/run.sh limits $B/hmicro.elf $B/shelllimits > $B/shelllimits.log 2>&1; lrc=$?
+cat $B/shelllimits.log
+[ $lrc -eq 0 ] && ok "limits: $(grep -c . tests/shell/diff/expected/limits.min) limits tried at a ladder of sizes, none lower than in 0.8" || bad "limits: a limit is lower than in 0.8 ($B/shelllimits.log)"
+# Memory refused on purpose (an instrumented image of its own, build/oom).
+ADDER=$ADDER bash tests/shell/oom_inject.sh > $B/oom_inject.log 2>&1; orc=$?
+cat $B/oom_inject.log
+[ $orc -eq 0 ] && ok "memory refused: $(grep -c '^\[oom\] ok' $B/oom_inject.log) runs; errors are reported, nothing faults, what was defined stays; with no growth at all the everyday commands still work" || bad "memory refused: $(grep -c '^\[oom\] FAIL' $B/oom_inject.log) runs failed ($B/oom_inject.log)"
+else
+echo "[test] (recorded on the Cortex-M7 QEMU machine; not repeated on $MACHINE)"
+fi
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

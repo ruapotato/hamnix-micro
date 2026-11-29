@@ -1,0 +1,260 @@
+# The system from the prompt: /proc, /dev, namespaces, 9P, services, notes,
+# process control, many files, long lines.
+cat /proc/version
+ls /
+ls /proc | wc
+!mask
+cat /proc/meminfo
+!mask
+cat /proc/stacks
+!mask
+cat /proc/tasks
+!mask
+cat /proc/console
+cat /proc/self/ns
+!mask
+cat /proc/self/status
+ls /proc/self
+ls /proc/1
+cat /proc/nonexistent
+cat /proc/99999/ns
+ls /dev
+ls '#c'
+ls /dev/gpio
+cat /dev/gpio/nosuch
+echo 1 > /dev/gpio/nosuch
+cat /dev/null | wc
+echo x > /dev/null
+!mask
+cat /dev/random | head -c 4 | wc
+echo text > /dev/console
+mkdir /tmp/mybin
+cat /bin/hello > /tmp/mybin/seq
+seq 3
+ns { bind -b /tmp/mybin /bin ; seq 3 }
+seq 3
+bind -b /tmp/mybin /bin
+cat /proc/self/ns
+seq 3
+ls /bin | grep -v flash | wc
+unmount /tmp/mybin /bin
+seq 3
+bind -a /tmp/mybin /bin
+seq 3
+unmount /tmp/mybin /bin
+bind -ac /tmp/mybin /bin
+echo x > /bin/scratch
+ls /tmp/mybin
+unmount /tmp/mybin /bin
+bind -bc /tmp/mybin /bin
+echo y > /bin/scratch2
+ls /tmp/mybin
+unmount /bin
+cat /proc/self/ns
+bind /tmp/mybin /mnt
+ls /mnt
+bind /tmp/mybin /tmp/mybin
+bind /nonexistent /mnt
+echo status $status
+bind
+bind -x /tmp /mnt
+bind /tmp
+unmount /mnt
+unmount /mnt
+echo status $status
+unmount /nonexistent
+unmount
+ns clean { bind '#c/gpio' /pins ; bind '#r' /bin ; ls / ; ls /pins | head -3 }
+ns clean { ls / }
+ns { cd /tmp ; pwd }
+pwd
+ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
+ls /mnt
+ns { x_in_ns = 5 } ; echo "[$x_in_ns]"
+ns clean { echo no bin here ; ls /bin }
+!nowait ns {
+!sleep 0.3
+!keys \x03
+echo recovered from open ns
+x = mounts() ; echo $x
+x = binds() ; echo $x
+cat /proc/self/ns > /tmp/ns.saved
+echo 'ns clean {' > /tmp/replay.hsh
+cat /tmp/ns.saved >> /tmp/replay.hsh
+echo 'cat /proc/self/ns > /tmp/ns.replayed' >> /tmp/replay.hsh
+echo '}' >> /tmp/replay.hsh
+source /tmp/replay.hsh
+cat /tmp/ns.replayed
+rm /tmp/ns.saved /tmp/ns.replayed /tmp/replay.hsh
+rm /tmp/mybin/scratch /tmp/mybin/scratch2 /tmp/mybin/seq
+rm /tmp/mybin
+mkdir /tmp/ex
+echo one > /tmp/ex/a
+seq 1 1500 > /tmp/ex/big
+mkdir /tmp/ex/sub
+echo inner > /tmp/ex/sub/f
+!mask
+exportfs -s ex /tmp/ex &
+ls /srv
+mount /srv/ex /n/ex
+ls /n/ex
+ls -l /n/ex
+cat /n/ex/a
+cat /n/ex/sub/f
+wc < /n/ex/big
+echo written through 9P > /n/ex/new
+cat /tmp/ex/new
+echo appended >> /n/ex/new
+cat /tmp/ex/new
+cp /n/ex/a /tmp/copy-of-a ; cat /tmp/copy-of-a
+cp /n/ex/big /n/ex/big2 ; wc < /tmp/ex/big2
+cp -r /n/ex/sub /n/ex/sub2 ; ls /tmp/ex/sub2
+mv /n/ex/big2 /n/ex/big3 ; ls /n/ex
+mkdir /n/ex/made ; ls /tmp/ex
+touch /n/ex/made/t ; ls /n/ex/made
+rm /n/ex/made/t
+rm /n/ex/made
+cat /n/ex/a | tr a-z A-Z | wc
+cat /n/ex/nosuch
+echo status $status
+grep 15 /n/ex/big | wc
+for i in range(12) { echo f $i > /n/ex/f$i }
+ls /n/ex | wc
+cat /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11
+grep f /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11 | wc
+!mask
+cat /n/ex/big | wc &
+cat /n/ex/big | wc
+!sleep 1
+mount /srv/ex /n/ex2
+ls /n/ex2 | wc
+unmount /n/ex2
+cat /proc/self/ns
+mount /srv/nosuch /n/x
+echo status $status
+mount
+mount /srv/ex
+unmount /n/ex
+ls /n/ex
+rm /srv/ex
+!sleep 0.5
+ls /srv
+for i in range(12) { rm /tmp/ex/f$i }
+rm /tmp/ex/new /tmp/ex/a /tmp/ex/big /tmp/ex/big3 /tmp/ex/sub/f /tmp/ex/sub2/f /tmp/copy-of-a
+rm /tmp/ex/sub /tmp/ex/sub2
+rm /tmp/ex
+ls /tmp
+mkdir /etc/services.d
+echo "name: nap" > /etc/services.d/nap.svc
+echo "ns: init" >> /etc/services.d/nap.svc
+echo "exec: /bin/sleep 100" >> /etc/services.d/nap.svc
+echo "restart: on-failure" >> /etc/services.d/nap.svc
+!mask
+svc start nap
+!mask
+svc status
+!mask
+cat /proc/svc/nap
+ls /proc/svc
+!mask
+svc status nap
+svc start nap
+svc start nosuch
+echo status $status
+!mask
+svc stop nap
+!mask
+svc status
+!mask
+svc start nap
+!mask
+svc restart nap
+echo "stop nap" > /proc/svc/ctl
+!mask
+svc status
+svc
+svc bogus
+!mask
+service nap start
+!mask
+service nap status
+!mask
+service nap stop
+service
+echo "name: quick" > /etc/services.d/quick.svc
+echo "exec: /bin/hello from a service" >> /etc/services.d/quick.svc
+!mask
+svc start quick
+!sleep 0.5
+!mask
+svc status
+echo "name: broken" > /etc/services.d/broken.svc
+echo "exec: /bin/nosuchprogram" >> /etc/services.d/broken.svc
+!mask
+svc start broken
+!sleep 0.5
+!mask
+svc status
+echo "garbage without a colon" > /etc/services.d/junk.svc
+svc start junk
+rm /etc/services.d/nap.svc /etc/services.d/quick.svc /etc/services.d/broken.svc /etc/services.d/junk.svc
+!mask
+ptest loop &
+!mask
+ps | grep ptest
+!mask
+jobs
+!nowait echo stop > /proc/$(ps | grep ptest | head -1 | tr -s ' ' | cut -d ' ' -f 2)/ctl
+!sleep 0.3
+!mask
+ps | grep ptest
+kill %1
+!sleep 0.5
+jobs
+!mask
+sleep 50 &
+p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)
+echo stop > /proc/$p/ctl
+!mask
+ps | grep sleep
+echo start > /proc/$p/ctl
+!mask
+ps | grep sleep
+echo hello-note > /proc/$p/note
+!sleep 0.3
+!mask
+ps | grep sleep | wc
+!mask
+sleep 50 &
+p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)
+echo kill > /proc/$p/ctl
+!sleep 0.3
+ps | grep sleep | wc
+echo bogus > /proc/$p/ctl
+echo status $status
+jobs
+for i in range(40) { echo file $i > /tmp/many$i }
+ls /tmp | wc
+grep file /tmp/many0 /tmp/many1 /tmp/many2 /tmp/many3 /tmp/many4 /tmp/many5 /tmp/many6 /tmp/many7 /tmp/many8 /tmp/many9 /tmp/many10 /tmp/many11 /tmp/many12 /tmp/many13 /tmp/many14 /tmp/many15 /tmp/many16 /tmp/many17 /tmp/many18 /tmp/many19 | wc
+grep -c 3 /tmp/many*
+grep -n 'file 1[0-9]' /tmp/many*
+cat /tmp/many* | wc
+echo /tmp/many* | wc
+ls /tmp/many* | wc
+for i in range(40) { rm /tmp/many$i }
+ls /tmp
+x = "0123456789" * 30
+echo $x > /tmp/longline
+echo $x >> /tmp/longline
+wc < /tmp/longline
+grep 9012 < /tmp/longline | wc
+grep -o 345 < /tmp/longline | wc
+cut -c 295-305 < /tmp/longline
+sort < /tmp/longline | uniq -c | wc
+tr 0-9 a-j < /tmp/longline | wc
+rm /tmp/longline
+telinit 3
+echo status $status
+init
+echo status $status
+ls /tmp

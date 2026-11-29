@@ -31,6 +31,13 @@ be quiet, types Ctrl-C and `echo`, and wants: the answer, and exactly one
   switch     `echofilter off` and `on` written to /dev/consctl
   mux-*      the host tool's handshake cut short, and a whole handshake
              followed by bytes that are no frames.
+  mux-leave  the host tool's handshake, then bytes that are no frame, one
+             every 5 ms for a second: the first ends the shared mode, the
+             rest must be dropped (none may reach the shell), also while the
+             thread that ends the mode is slow (`muxleavedelay 300` written
+             to /dev/consctl first: the window is 300 ms wide, so the case
+             does not depend on luck).  mux_test.py once found a ')' of a
+             broken frame at the start of the shell's next line.
   random-S   2,000 random bytes, seed S (no Ctrl-D: an empty line's Ctrl-D
              is the end of the shell's input and init starts another).
 """
@@ -129,6 +136,27 @@ def run_unmute(e):
     return "Ctrl-Q, then a command at once"
 
 
+def run_mux_leave(e):
+    p0 = len(e.buf)
+    e.send(b"echo muxleavedelay 300 > /dev/consctl\r")
+    if not e.wait(rb"hamsh\$ ", 5, p0 + 10):
+        return "LEAVE-SETUP"
+    e.pump(0.3)
+    e.send(b"\x1eHMX1")
+    e.pump(0.3)
+    p1 = len(e.buf)
+    for i in range(200):
+        e.send(b")"); e.pump(0.005)
+    e.pump(1.5)                                     # longer than the squelch
+    e.send(b"echo muxleavedelay 0 > /dev/consctl ; echo leave-ok\r")
+    if not e.wait(rb"\nleave-ok\r?\n", 5, p1):
+        return "LEAVE-LEAK"
+    out = bytes(e.buf[p1:])
+    if re.search(rb"parse error|not found|cannot start|\)echo", out):
+        return "LEAVE-LEAK"
+    return "200 bytes after the handshake, the leaving thread 300 ms slow: none reached the shell"
+
+
 def run_mm(e):
     for i in range(20):
         e.send(b"AT\r"); e.pump(0.15)
@@ -191,6 +219,7 @@ CASES = [
     ("repeat", lambda e: run_repeat(e)),
     ("switch", lambda e: run_switch(e)),
     ("mux-short", lambda e: run_bytes(e, b"\x1eHMX" + b"ls\r" + b"\x1eHM" + b"\x1e\x1eHMXX\r")),
+    ("mux-leave", run_mux_leave),
     ("mux-garbage", lambda e: run_bytes(e, b"\x1eHMX1" + bytes(range(256)) * 2 + b"\x7e\x00\x78\xf0\x7e" * 8)),
     ("random-1", lambda e: run_bytes(e, rnd(1))),
     ("random-2", lambda e: run_bytes(e, rnd(2))),
@@ -216,6 +245,11 @@ for name, fn in CASES:
             continue
         if what == "UNMUTE-BAD":
             print("[fuzz] FAIL: %s: after Ctrl-Q a command typed at once did not run" % name); bad += 1
+            continue
+        if what in ("LEAVE-LEAK", "LEAVE-SETUP"):
+            print("[fuzz] FAIL: %s: bytes that ended the shared mode, or came after them, reached the shell (%s)" % (name, what)); bad += 1
+            tail = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", bytes(e.buf[-300:]))
+            print("        last output: %r" % tail)
             continue
         if what == "REPEAT-LOST":
             print("[fuzz] FAIL: %s: a typed line that repeats the output just printed was dropped" % name); bad += 1

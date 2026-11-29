@@ -198,6 +198,7 @@ ec_mute_t: Array[2, uint64]         # ... the tick of the last byte that came on
 ec_mute_ep: Array[2, uint32]        # ... the board's open count for it when it was muted
 con_echo_unmutes: uint64 = 0        # statistics: lines heard again
 con_echo_mute_drops: uint64 = 0     # ... bytes ignored on muted lines
+con_test_leave_ms: uint64 = 0       # tests: ms the thread waits just after the shared mode has ended (`muxleavedelay N`)
 
 
 def _ec_two(e: uint32) -> uint32:
@@ -542,6 +543,15 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
         cpu_irq_restore(irq)
     elif _ctl_is(msg, n, "wireoff") != 0:
         _wire_off()
+    elif _ctl_is(msg, n, "muxleavedelay") != 0:
+        v: uint64 = 0
+        j: uint64 = 13
+        while j < n and msg[j] == 32:
+            j = j + 1
+        while j < n and msg[j] >= 48 and msg[j] <= 57 and v < 10000:
+            v = v * 10 + cast[uint64](msg[j] - 48)
+            j = j + 1
+        con_test_leave_ms = v
     elif _ctl_is(msg, n, "echofilter on") != 0:
         ec_on = 1
     elif _ctl_is(msg, n, "echofilter off") != 0:
@@ -627,17 +637,25 @@ def _mux_leave():
     mux_ctl_out(66, mux_leave_req, 0, 2)                # 'B' reason
     if mux_share_on != 0 and con_mux_hook_set != 0:
         con_mux_hook(0)
-    r: uint32 = mux_leave_state()
+    # The mode ends and, after a broken frame, the squelch starts in one
+    # critical section: a byte of the broken frame (or of the host tool's
+    # next one) that comes in between would otherwise reach the shell as a
+    # keystroke (seen in mux_test.py: a ')' at the start of the next line).
     irql: uint32 = cpu_irq_save()
-    if ec_muted[con_mux_src] != 0:
-        _ec_unmute(con_mux_src)         # the tool's line answered handshakes: no echo there
-    cpu_irq_restore(irql)
-    _lines_apply()
+    r: uint32 = mux_leave_state()
     if r >= MUX_END_GARBAGE:
-        irq: uint32 = cpu_irq_save()
         con_squelch_t = sched_now()
         con_squelch = 1
-        cpu_irq_restore(irq)
+    if ec_muted[con_mux_src] != 0:
+        _ec_unmute(con_mux_src)         # the tool's line answered handshakes: no echo there
+    _lines_apply()
+    cpu_irq_restore(irql)
+    if con_test_leave_ms != 0:
+        # tests only (`muxleavedelay N` > /dev/consctl): the thread is slow
+        # here, while bytes keep coming (tests/shell/fuzz_console.py)
+        t0: uint64 = sched_now()
+        while sched_now() - t0 < con_test_leave_ms:
+            thread_yield()
     kmsg_release()
     if r == MUX_END_SILENCE:
         kputs("console: nothing from the host tool for ")

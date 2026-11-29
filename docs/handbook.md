@@ -1184,6 +1184,12 @@ polls).  `/proc/console` shows `echo_recognised`, `echo_bytes_held`,
 `echo_filter`, `echo_muted_uart`, `echo_muted_usb`, `echo_unmutes` and
 `echo_muted_bytes`; `/dev/usb` shows `console_muted`;
 `echo echofilter off > /dev/consctl` turns it off (`on` again).
+When the line shared with the host tool breaks (a damaged frame), the
+mode ends and input is dropped until the line has been quiet for half a
+second, both in one step, so no byte of the broken frame or of the tool's
+next one reaches the shell.  (`echo muxleavedelay N > /dev/consctl` makes
+the thread that ends the mode wait N ms afterwards; it is for
+`tests/shell/fuzz_console.py`, which streams bytes through that window.)
 **The clean fix is on the PC**: open the port in raw mode (`picocom`,
 `tools/hmterm.py`, or `stty -F /dev/ttyACM0 raw -echo` first), and keep
 ModemManager away from the port (`tools/99-hamnix-micro.rules`, a udev

@@ -2,7 +2,9 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Hamnix Micro on the Teensy 4.1
 
-**Status: UNTESTED ON HARDWARE.** Nothing in this port has run on a Teensy
+**Status: UNTESTED ON HARDWARE.** The development kit's first boot (wiring,
+LED stages, what to type) is in [`teensy41-first-boot.md`](teensy41-first-boot.md).
+Nothing in this port has run on a Teensy
 (the Feather nRF52840 is the only board Hamnix Micro has run on; how the
 system works in general is in [`../handbook.md`](../handbook.md)).
 It builds, it links at the right addresses, and every piece that could be
@@ -11,7 +13,8 @@ the first real test; section 5 is the order in which to find out what works.
 
 | | |
 |--|--|
-| Board | PJRC Teensy 4.1: NXP i.MX RT1062 (Cortex-M7, up to 600 MHz), 8 MiB QSPI flash (W25Q64JV), 1 MiB on-chip RAM, microSD socket, optional PSRAM pads (not used) |
+| Board | PJRC Teensy 4.1: NXP i.MX RT1062 (Cortex-M7, up to 600 MHz), 8 MiB QSPI flash (W25Q64JV), 1 MiB on-chip RAM, microSD socket, PSRAM on the bottom pads (one or two chips, found at start) |
+| Kit | ST7796 3.5" panel as a second console, CardKB keyboard: wiring and the first power-up in [`teensy41-first-boot.md`](teensy41-first-boot.md) |
 | Build | `make BOARD=teensy41 ADDER=../adder` → `build/teensy41/hmicro.hex` (and `.elf`, `.bin`) |
 | Checks | `make test-teensy ADDER=../adder` (optionally `PJRC_CORES=<checkout of PaulStoffregen/cores>`) |
 | Console | LPUART6 = the Teensy's `Serial1`: pin 1 TX, pin 0 RX, 115200 8N1, 3.3 V |
@@ -219,6 +222,29 @@ the time base), console flow control (no pins: a full input ring drops and
 counts), the display and keyboard stacks (no driver for a real panel or the
 scanner's bus). Nothing new was exercised for this board beyond the build
 and its existing checks.
+
+
+### Programs in place, PSRAM, the kit (2026-11-29)
+
+* **Programs run in place from flash** (`PROG_ABI := rwpi`, as on the
+  Feather): `/bin` is a ROM table on a 128 KB boundary (0x60060000 in this
+  build), opened read-only and executable to processes by MPU region 4. A
+  process's block holds only its stack, data and heap. Measured in
+  `t41mem.sh` (QEMU, the Teensy's memory map, the same binaries): the shell
+  at the prompt is a **160 KB** block (before: 192 KB of code + 89 KB of
+  data + 32 KB of stack = 313 KB at least, in a 448 KB block), the program
+  arena has 534 KB of its 704 KB free at the prompt, and **a second shell
+  fits** beside the first (`hamsh FILE`, which before failed with ENOMEM).
+  `crel` (a test of PIE relocations) is not built here.
+* **PSRAM** (`soc/imxrt1062/psram.ad`): 8 or 16 MB chips, one or two; half
+  for file data, half as a second program arena
+  ([`teensy41-first-boot.md`](teensy41-first-boot.md) section 4).
+* **Panel and keyboard**: the ST7796 on LPSPI3 as a second console (80 x 24,
+  colour), `/dev/screen/ctl` and `/dev/screen/text`; the CardKB on LPI2C1 as
+  console input; LPI2C1 is now the controller behind `/dev/i2c/0`.
+* **LPSPI clock root**: 132 MHz (was 66), the reference manual's limit.
+* **First-boot LED stages**: 2, 3, 4 flashes after the RAM set-up, the
+  console and the kernel.
 
 ## 8. Notes for the HackerSlide board (i.MX RT1176)
 

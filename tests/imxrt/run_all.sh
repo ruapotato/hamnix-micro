@@ -39,6 +39,11 @@ hashes() {
         if [ "$(sha256sum < $NXP/$fname | cut -d' ' -f1)" = "$sum" ]; then echo "ok: $fname"; else echo "FAIL: $fname differs from upstream"; bad=1; fi
     done < <(sed -n '/^Files taken/,/^$/p' $NXP/UPSTREAM)
     [ $n = 8 ] || { echo "FAIL: $n files listed, expected 8"; bad=1; }
+    # the panel console's font (third_party/misc-fixed-6x13), unmodified
+    while read -r sum fname; do
+        [ ${#sum} = 64 ] || continue
+        if [ "$(sha256sum < third_party/misc-fixed-6x13/$fname | cut -d' ' -f1)" = "$sum" ]; then echo "ok: misc-fixed-6x13/$fname"; else echo "FAIL: misc-fixed-6x13/$fname differs from upstream"; bad=1; fi
+    done < third_party/misc-fixed-6x13/UPSTREAM
     return $bad
 }
 PJ_BOOT=""; PJ_PINS=""

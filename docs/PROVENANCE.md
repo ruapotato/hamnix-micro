@@ -64,3 +64,13 @@ from any other related project.
 `make test` (part 2) checks that every file in this table exists and names
 its origin, that no patch files are left, and that every board's
 `config.ad`, `progs.ad` and `shell.ad` define the same names.
+
+## Other sources used for the Teensy 4.1 kit (2026-11-29)
+
+| What | From | How it is used |
+|---|---|---|
+| `third_party/misc-fixed-6x13/6x13.bdf`, `COPYING` | X.Org `font/misc-misc`, commit `c4e2af05583764fae3d0b2aa20d5c93b031cbcbf`; public domain ("Public domain font.  Share and enjoy.") | copied unmodified (hashes in its `UPSTREAM`); `scripts/bdf2c.py` turns its printable ASCII into the glyph table of `drivers/display/font6x13.c` at build time |
+| PSRAM pad, clock and timing values in `soc/imxrt1062/psram.ad` | PJRC's Teensy 4.1 start-up, `teensy4/startup.c` (`configure_external_ram`), PaulStoffregen/cores | the register values (facts about what runs on every Teensy 4.1 with PSRAM), cited where used; no code copied |
+| CardKB key codes in `drivers/input/cardkb.ad` | M5Stack's CardKB firmware, `M5-ProductExampleCodes/Unit/CARDKB/firmware_328p/CardKeyBoard.ino` (its `KeyMap` table) | the code values the keyboard sends (facts about the device); no code copied |
+| ST7796 commands and timing in `drivers/display/st7796.ad` | Sitronix ST7796S data sheet V1.0 | written from the data sheet |
+| LPSPI limits, clock-root limits | NXP IMXRT1060CEC rev 0.1 (table 57), i.MX RT1060 reference manual rev 3 (table 14-5) | cited in `soc/imxrt1062/soc.ad` and `docs/boards/teensy41-first-boot.md` |

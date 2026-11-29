@@ -1,0 +1,192 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 David Hamner -->
+# Teensy 4.1 development kit: first boot
+
+**Nothing here has run on a Teensy yet.** This page is the plan for the first
+power-up of the kit (a ProtoSupplies "Teensy 4.1 Fully Loaded" with 32 MB of
+PSRAM, a 3.5" 320 x 480 ST7796U SPI panel with FT6336U touch, a CardKB-type
+50-key I2C keyboard) and the record of what was checked without it.
+The board's reference page is [`teensy41.md`](teensy41.md).
+
+## 1. Wiring
+
+All signals are 3.3 V. **The Teensy 4.1's pins are not 5 V tolerant.**
+
+| Part | Its pin | Teensy 4.1 pin | Notes |
+|--|--|--|--|
+| USB-serial cable (PL2303, 3.3 V) | black, GND | GND | |
+| | green (its RX) | pin 1 (TX1) | LPUART6 = `Serial1`, 115200 8N1 |
+| | white (its TX) | pin 0 (RX1) | |
+| | red (5 V) | **not connected** | the Teensy is powered by its USB |
+| Panel (14-pin header) | VCC | 3.3 V | the listing recommends 5 V; power it from 3.3 V, or measure that its logic outputs (MISO, touch INT/SDA) stay at 3.3 V before connecting them |
+| | GND | GND | |
+| | CS | pin 38 | LPSPI3 PCS0 |
+| | RESET | pin 8 | GPIO, active low |
+| | DC (RS) | pin 9 | GPIO: 0 command, 1 data |
+| | SDI (MOSI) | pin 26 | LPSPI3 SDO |
+| | SCK | pin 27 | LPSPI3 SCK |
+| | LED (backlight) | pin 7 | GPIO, driven high (on) |
+| | SDO (MISO) | pin 39 | optional: nothing reads the panel yet |
+| | CTP SCL / SDA | pins 19 / 18 | the same I2C bus as the keyboard; touch controller 0x38, no driver yet |
+| | CTP INT / RST | (not connected) | |
+| CardKB (Grove cable) | GND (black) | GND | |
+| | VCC (red) | 3.3 V | specified for 5 V; try 3.3 V first (its ATmega8A runs there at its clock, but this is untested), or use a level shifter |
+| | SDA (yellow) | pin 18 | LPI2C1, 100 kHz, open drain with the Teensy's 22 k pull-ups |
+| | SCL (white) | pin 19 | |
+
+Why SPI1 (pins 26/27/38/39) and not the usual SPI on pins 10-13: pin 13 is
+the LED, and the LED is the only thing that shows how far a boot got before
+the console works.
+
+## 2. Programming it
+
+```sh
+make BOARD=teensy41 ADDER=../adder
+teensy_loader_cli --mcu=TEENSY41 -w -v build/teensy41/hmicro.hex
+```
+
+then press the program button on the Teensy (or open the `.hex` in PJRC's
+Teensy Loader and press the button). After the write the loader restarts the
+board. There is no reset button: to restart, power-cycle it, or `halt 0`.
+
+What the loader does with the file (checked by `tests/imxrt/check_boot.py`
+against `teensy_loader_cli.c`): it takes addresses from extended linear
+address records only (type 4; a segment record would not be translated),
+subtracts the FlexSPI base 0x60000000, writes 1024-byte blocks (always the
+first, whose write erases the chip; then only blocks with data that is not
+all 0xFF) and accepts up to 7936 KB. The image is about 715 KB.
+
+**Recovery:** holding the program button for 13 to 17 seconds erases the
+flash and restores PJRC's blink program (PJRC's Teensy 4.1 page). Nothing
+Hamnix Micro does can prevent that.
+
+## 3. What should happen
+
+Open the console first: `picocom -b 115200 /dev/ttyUSB0`.
+
+| What you see | Meaning |
+|--|--|
+| LED on at once, steady | stage 1: the boot ROM started our image (`vectors.S`, the first instruction) |
+| LED: 2 quick flashes, then on | stage 2: RAM laid out, watchdogs off, caches on |
+| LED: 3 quick flashes, then on | stage 3: the console UART is set up; the banner follows |
+| the banner `Hamnix Micro 0.8 (milestone 8) -- ARM Cortex-M7, Teensy 4.1 (NXP i.MX RT1062)` | the console works |
+| LED: 4 quick flashes, then on | stage 4: the kernel is up |
+| `psram: 2 chip(s): 16 MB (id ...) + 16 MB (id ...) at 0x70000000`, then `psram: test passed; 16 MB for file data, 16 MB as a second program arena` | the PSRAM works (section 4) |
+| the clock report, `core clock measured ...` | the ROM's clocks (they are kept) |
+| `panel: ST7796 480 x 320 on LPSPI3 ... the console, 80 x 24` | the panel was set up (it says this even with no panel attached: the bus is write-only) |
+| `keys: CardKB polled at 0x5F on I2C (pins 18/19)` | the keyboard is polled |
+| the LED blinks once a second | the scheduler runs |
+| `hamsh$` on the UART **and** on the panel | the shell |
+
+**If the boot stops**, the LED stays on steady after the last stage it
+reached. A fatal error instead repeats its code forever: N short flashes and
+a 1.5 s pause (3 = a fault before the scheduler). `T41_STAGE_FLASHES = 0`
+in `boards/teensy41/board.ad` removes the stage flashes (about 2.5 s).
+
+Then try, at the prompt (on either the UART or the CardKB):
+
+```
+cat /proc/meminfo                 # PSRAM shows up as more memory
+ls /bin | wc
+cat /dev/screen/ctl               # size 480 320 depth 16 text 80 24 madctl 0x28 invert 1 ...
+cat /dev/screen/text              # what the panel shows, as text
+```
+
+If the panel's colours are wrong or black shows as white:
+
+```
+echo invert off > /dev/screen/ctl     # IPS glass normally needs inversion ON
+echo rgb > /dev/screen/ctl            # colour filter order (bgr is the default)
+echo madctl 0xe8 > /dev/screen/ctl    # landscape the other way round (0x28 is the default)
+```
+
+## 4. PSRAM
+
+`soc/imxrt1062/psram.ad`. Both chip types the Teensy 4.1 is sold with are
+recognised by their ID (command 0x9F): AP Memory APS6404L (8 MB) and ISSI
+IS66WVS16M8FBLL (16 MB; IS66WVS8M8 8 MB), one or two chips. The pads, clock
+(FlexSPI2 root 105.6 MHz) and timing are PJRC's values from its start-up
+code, which runs on every Teensy 4.1 with PSRAM; the register sequence is
+written from the reference manual (chapter 27). After a quick test (a word in
+every 4 KB, a walking bit), the first half holds **file data** (files in `/`
+no longer compete with kernel stacks for the 180 KB kernel heap) and the
+second half is a **second program arena**, used only when the on-chip
+704 KB cannot hold a process's block.
+
+Caches: the kernel runs with the Cortex-M7 D-cache **off**, so PSRAM is
+always coherent but slow (each access is a FlexSPI2 transaction; its read
+buffers prefetch). The MPU keeps the 256 MB FlexSPI2 window closed except
+its first 32 MB, and FlexSPI2 answers every address of those 32 MB (the
+last chip is mapped as 32 MB, a mirror past its end), so a speculative read
+can never stall the bus. A process reaches only its own block there. If the
+D-cache is ever turned on, the default memory map makes the window
+write-back cacheable and DMA into it would need cache maintenance.
+
+## 5. The CardKB's keys
+
+The CardKB has Shift, Sym and Fn but no Ctrl. `drivers/input/cardkb.ad`
+turns its codes (from M5Stack's firmware) into what a terminal sends:
+
+| Key | Sends |
+|--|--|
+| letters, digits, Shift, Sym | as printed on the keys |
+| Del | Backspace (8); Shift+Del 127 |
+| Enter | CR; Fn+Enter LF |
+| Esc, Tab, Space | 27, 9, 32 |
+| arrows | ESC [ A / B / C / D |
+| **Fn + letter** | **Ctrl + letter**: Fn+C interrupt, Fn+D end of input, Fn+Z, Fn+R history search, Fn+A/E ... |
+| Fn + left / right | Home / End (ESC [ H, ESC [ F) |
+| Fn + up / down | Page up / down (ESC [ 5 ~, ESC [ 6 ~) |
+| Fn + Del | Delete forward (ESC [ 3 ~) |
+| Fn + 1 .. 0 | F1 .. F10 |
+| Fn + , / . | < / > |
+
+The keyboard is polled every 20 ms; it has no key-release and no interrupt.
+If it is not plugged in, its reads are refused and counted, and polling
+goes on, so it can be plugged in later.
+
+## 6. Clocks for the panel
+
+The RT1062 data sheet gives an **absolute maximum of 30 MHz** for LPSPI
+(IMXRT1060CEC, table 57, note 1), and the ST7796S data sheet a serial write
+cycle of at least 66 ns, that is **15 MHz** (read: 150 ns). The LPSPI clock
+root is now at its reference-manual maximum of 132 MHz (PLL2 / 4; it was
+66 MHz), so the possible SCK steps are 66, 44, 33, 26.4, 22, 18.9, 16.5,
+14.7 ... MHz; the panel runs at 14.7 MHz (`T41_PANEL_SPI_HZ`, the highest
+step not above 15 MHz). A full screen then takes 167 ms; the console sends
+only the cells that changed (a keystroke is one 6 x 13 cell, 156 bytes) and
+redraws the whole screen only to scroll. Many people run these panels at
+40-80 MHz; that is outside both data sheets, so it is not the default.
+
+## 7. What was checked without the board, and what was not
+
+Checked (`make test-teensy`, logs in `build/imxrt/`):
+
+* **Boot image** (`check_boot.py`, 52 checks): FCB, IVT, boot data, vector
+  table against NXP's structure definitions; the FCB word for word against
+  PJRC's Teensy 4.1 FCB; the HEX file against the loader's rules (record
+  types, the translated window, the first block); the `/bin` window and its
+  MPU region.
+* **Pins** (`check_pins.py`): every pin-mux call of the board, its devices
+  and the PSRAM driver against NXP's `fsl_iomuxc.h` and PJRC's pin table, every
+  pad-control value composed from the header's fields, the panel's GPIO bits
+  against the Teensy pins they claim to be.
+* **Register constants** (`check_regs.py`): FlexSPI, CCM and LPSPI constants
+  of the new code against `MIMXRT1062.h`.
+* **Programs in place** (`t41mem.sh`): the Teensy's own `/bin`, RWPI, run in
+  place in QEMU in the Teensy's memory map: the whole shell session of
+  `make test`, and now a second shell beside the first.
+* **Kit drivers** (`kittest.sh`): PSRAM detection against a FlexSPI2 model
+  (two ISSI chips, one still in QPI mode from a warm restart; one AP Memory
+  chip; none), the LUT and port set-up; the ST7796 initialisation order and
+  the console drawn into a panel model, read back as text **from the
+  model's pixels** and written as `build/imxrt/kit/panel.png`; the CardKB's
+  codes. These models are my reading of the documents: they prove the drivers
+  do what that reading requires, not that the reading is right. They found
+  one real fault (an invisible cursor on blank lines).
+
+Not covered: whether the boot ROM accepts the image, the clocks it leaves,
+FlexRAM's behaviour, the PSRAM's real timing at 105.6 MHz, the panel's real
+initialisation needs (some modules want the vendor's extra registers set:
+none are sent), its colour order and inversion, the CardKB at 3.3 V, the
+real I2C timing, everything electrical.

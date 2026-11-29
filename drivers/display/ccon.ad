@@ -131,7 +131,7 @@ def _clear(x0: uint32, y0: uint32, x1: uint32, y1: uint32):
             xb = x1
         x: uint32 = xa
         while x < xb:
-            _put(x, y, 32, cc_attr & 0x38)
+            _put(x, y, 32, cc_attr & 0x3F)
             x = x + 1
         y = y + 1
 
@@ -148,7 +148,7 @@ def _scroll():
     while x < cc_cols:
         p: Ptr[uint8] = _cell(x, cc_rows - 1)
         p[0] = 32
-        p[1] = cast[uint8](cc_attr & 0x38)
+        p[1] = cast[uint8](cc_attr & 0x3F)
         x = x + 1
     cc_full = 1
     cc_scrolls = cc_scrolls + 1
@@ -566,19 +566,19 @@ def _text_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return cast[int64](n)
 
 
-# Start the console on an initialised ST7796 (st7796_init returned 0).
-# 0, or -1 (no memory).
-def ccon_start() -> int32:
+# The cell table and the drawing scratch in memory the caller provides
+# (cells: cols * rows * 2 bytes; pix: CC_RUN * 6 * 13 * 2 bytes), the
+# screen cleared to black.  ccon_start does this with kernel memory; the kit
+# test (tests/imxrt/kittest_main.ad) with its own.
+def ccon_setup(cells: uint64, pix: uint64):
     cc_cols = st_w / CC_CW
     cc_rows = st_h / CC_CH
     if cc_cols > CC_COLS_MAX:
         cc_cols = CC_COLS_MAX
     if cc_rows > CC_ROWS_MAX:
         cc_rows = CC_ROWS_MAX
-    cc_cells = kmalloc(cast[uint64](cc_cols * cc_rows * 2))
-    cc_pix = kmalloc(cast[uint64](CC_RUN * CC_CW * CC_CH * 2))
-    if cc_cells == 0 or cc_pix == 0:
-        return -1
+    cc_cells = cells
+    cc_pix = pix
     _pal()
     cc_attr = CC_DEF_ATTR
     i: uint32 = 0
@@ -587,13 +587,35 @@ def ccon_start() -> int32:
         p[0] = 32
         p[1] = cast[uint8](CC_DEF_ATTR)
         i = i + 1
+    y: uint32 = 0
+    while y < CC_ROWS_MAX:
+        cc_d1[y] = 0
+        y = y + 1
     st7796_fill(0x0000, cast[Ptr[uint8]](cc_pix), CC_RUN * CC_CW * CC_CH * 2)
-    wq_init(&cc_wq)
     cc_x = 0
     cc_y = 0
+    cc_cur_x = 0xFFFF
+    cc_cur_y = 0xFFFF
     cc_full = 1
     cc_pending = 1
     cc_on = 1
+
+
+# Start the console on an initialised ST7796 (st7796_init returned 0).
+# 0, or -1 (no memory).
+def ccon_start() -> int32:
+    cols: uint32 = st_w / CC_CW
+    rows: uint32 = st_h / CC_CH
+    if cols > CC_COLS_MAX:
+        cols = CC_COLS_MAX
+    if rows > CC_ROWS_MAX:
+        rows = CC_ROWS_MAX
+    cells: uint64 = kmalloc(cast[uint64](cols * rows * 2))
+    pix: uint64 = kmalloc(cast[uint64](CC_RUN * CC_CW * CC_CH * 2))
+    if cells == 0 or pix == 0:
+        return -1
+    wq_init(&cc_wq)
+    ccon_setup(cells, pix)
     proc_screen_fn = ccon_text
     proc_screen_set = 1
     devtree_add("screen/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)

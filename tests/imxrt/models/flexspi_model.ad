@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Register model of FlexSPI2 with up to two PSRAM chips behind it, for the
+# kit test (tests/imxrt/kittest_main.ad).  My reading of the reference
+# manual and the PSRAM data sheets, not an independent oracle.  What it
+# models:
+#   * the LUT is written only while unlocked (LUTKEY 0x5AF05AF0 then
+#     LUTCR UNLOCK); writes while locked are counted and dropped
+#   * MCR0 SWRESET clears itself
+#   * an IP command (IPCMD TRG) runs the sequence IPCR1[ISEQID]: its first
+#     instruction must be CMD_SDR; the chip is chosen by IPCR0 against the
+#     port sizes FLSHCR0[0], FLSHCR0[1] (KB); an address past both is an
+#     error (INTR IPCMDERR)
+#   * a chip is in SPI or QPI mode.  In QPI mode it understands only
+#     commands sent on four lines; 0xF5 on four lines takes it back to SPI.
+#     In SPI mode: 0x66 then 0x99 reset it, 0x35 puts it in QPI, 0x9F
+#     (one line, 24 dummy clocks, then READ) gives its ID in RFDR[0].
+#     A 0x9F that reaches a chip in QPI mode reads 0xFFFFFFFF.
+
+mf_regs: Array[192, uint32]         # 0x000 .. 0x2FF
+mf_n: uint32 = 2                    # chips present
+mf_id: Array[2, uint32]
+mf_qpi: Array[2, uint32]
+mf_reset_armed: Array[2, uint32]
+mf_resets: Array[2, uint32]
+mf_unlocked: uint32 = 0
+mf_locked_writes: uint32 = 0
+mf_cmds: uint32 = 0
+mf_bad_cmds: uint32 = 0             # sequences not starting with CMD_SDR, unknown commands
+mf_qpi_ignored: uint32 = 0          # commands a chip did not understand in its mode
+mf_rfdr: uint32 = 0
+
+
+def mf_reset(n: uint32, id0: uint32, id1: uint32, qpi0: uint32, qpi1: uint32):
+    i: uint32 = 0
+    while i < 192:
+        mf_regs[i] = 0
+        i = i + 1
+    mf_regs[0] = 0x2                # MCR0 reset: MDIS
+    mf_regs[0x60 >> 2] = 0x10000    # FLSHCR0 reset values (64 MB)
+    mf_regs[0x64 >> 2] = 0x10000
+    mf_n = n
+    mf_id[0] = id0
+    mf_id[1] = id1
+    mf_qpi[0] = qpi0
+    mf_qpi[1] = qpi1
+    mf_reset_armed[0] = 0
+    mf_reset_armed[1] = 0
+    mf_resets[0] = 0
+    mf_resets[1] = 0
+    mf_unlocked = 0
+    mf_locked_writes = 0
+    mf_cmds = 0
+    mf_bad_cmds = 0
+    mf_qpi_ignored = 0
+    mf_rfdr = 0
+
+
+def mf_lut(i: uint32) -> uint32:
+    return mf_regs[(0x200 >> 2) + i]
+
+
+def _run(seq: uint32, addr: uint32):
+    mf_cmds = mf_cmds + 1
+    w: uint32 = mf_lut(seq * 4)
+    op: uint32 = (w >> 10) & 0x3F
+    pads: uint32 = (w >> 8) & 3
+    cmd: uint32 = w & 0xFF
+    if op != 1:
+        mf_bad_cmds = mf_bad_cmds + 1
+        mf_regs[0x14 >> 2] = mf_regs[0x14 >> 2] | 0x8
+        return
+    s1: uint32 = mf_regs[0x60 >> 2] << 10
+    s2: uint32 = mf_regs[0x64 >> 2] << 10
+    chip: uint32 = 9
+    if addr < s1:
+        chip = 0
+    elif addr < s1 + s2:
+        chip = 1
+    if chip == 9:
+        mf_regs[0x14 >> 2] = mf_regs[0x14 >> 2] | 0x8      # IPCMDERR
+        return
+    mf_regs[0x14 >> 2] = mf_regs[0x14 >> 2] | 0x1          # IPCMDDONE
+    if chip >= mf_n:
+        mf_rfdr = 0xFFFFFFFF                                # nobody drives the lines
+        return
+    if mf_qpi[chip] != 0:
+        if pads == 2 and cmd == 0xF5:
+            mf_qpi[chip] = 0
+        else:
+            mf_qpi_ignored = mf_qpi_ignored + 1
+            if cmd == 0x9F:
+                mf_rfdr = 0xFFFFFFFF
+        return
+    if pads != 0:
+        mf_qpi_ignored = mf_qpi_ignored + 1
+        return
+    if cmd == 0x66:
+        mf_reset_armed[chip] = 1
+    elif cmd == 0x99:
+        if mf_reset_armed[chip] != 0:
+            mf_resets[chip] = mf_resets[chip] + 1
+        mf_reset_armed[chip] = 0
+    elif cmd == 0x9F:
+        # 24 dummy clocks then a READ: check the sequence's shape
+        w2: uint32 = mf_lut(seq * 4 + 1)
+        if ((w >> 26) & 0x3F) != 0x0C or ((w >> 16) & 0xFF) != 24 or ((w2 >> 10) & 0x3F) != 0x09:
+            mf_bad_cmds = mf_bad_cmds + 1
+        mf_rfdr = mf_id[chip]
+        mf_reset_armed[chip] = 0
+    elif cmd == 0x35:
+        mf_qpi[chip] = 1
+        mf_reset_armed[chip] = 0
+    else:
+        mf_bad_cmds = mf_bad_cmds + 1
+
+
+def mf_rd(off: uint64) -> uint32:
+    if off == 0x100:
+        return mf_rfdr
+    if off < 0x300:
+        return mf_regs[off >> 2]
+    return 0
+
+
+def mf_wr(off: uint64, v: uint32):
+    if off >= 0x300:
+        return
+    if off == 0x14:                                         # INTR: write 1 to clear
+        mf_regs[5] = mf_regs[5] & (0xFFFFFFFF ^ v)
+        return
+    if off == 0x18:
+        mf_regs[6] = v
+        return
+    if off == 0x1C:
+        if v == 2 and mf_regs[6] == 0x5AF05AF0:
+            mf_unlocked = 1
+        elif v == 1:
+            mf_unlocked = 0
+        mf_regs[7] = v
+        return
+    if off >= 0x200:
+        if mf_unlocked == 0:
+            mf_locked_writes = mf_locked_writes + 1
+            return
+        mf_regs[off >> 2] = v
+        return
+    if off == 0x0:
+        if (v & 1) != 0:
+            mf_unlocked = 0                                 # a software reset locks the LUT again
+        mf_regs[0] = v & (0xFFFFFFFF ^ 1)
+        return
+    if off == 0xB0:
+        if (v & 1) != 0:
+            _run((mf_regs[0xA4 >> 2] >> 16) & 0xF, mf_regs[0xA0 >> 2])
+        return
+    mf_regs[off >> 2] = v

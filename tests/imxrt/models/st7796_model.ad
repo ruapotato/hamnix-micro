@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Model of an ST7796 panel on the LPSPI model's bus (tests/imxrt/models/
+# lpspi_model.ad hands it every byte it shifts out while the hook is on)
+# with D/CX read from the GPIO2 model (bit 11, Teensy pin 9).  My reading
+# of the ST7796S data sheet: commands SWRESET 01, SLPOUT 11, INVOFF/ON
+# 20/21, DISPON 29, CASET 2A, RASET 2B, RAMWR 2C, MADCTL 36, COLMOD 3A; with
+# MADCTL's MV set the frame memory is addressed as 480 columns x 320 rows
+# (only that orientation is modelled; others are counted as errors).  The
+# picture is kept as RGB565, one word per pixel.
+
+from tests.imxrt.models.gpio_model import mg_dr
+
+SM_W: uint32 = 480
+SM_H: uint32 = 320
+sm_fb: Array[153600, uint16]
+sm_cmd: uint32 = 0
+sm_np: uint32 = 0                   # parameter bytes seen for the current command
+sm_par: Array[4, uint32]
+sm_xs: uint32 = 0
+sm_xe: uint32 = 479
+sm_ys: uint32 = 0
+sm_ye: uint32 = 319
+sm_x: uint32 = 0
+sm_y: uint32 = 0
+sm_hi: uint32 = 0                   # first byte of a pixel held
+sm_half: uint32 = 0
+sm_swreset: uint32 = 0
+sm_slpout: uint32 = 0
+sm_dispon: uint32 = 0
+sm_colmod: uint32 = 0
+sm_madctl: uint32 = 0
+sm_inv: uint32 = 0
+sm_pixels: uint32 = 0
+sm_overrun: uint32 = 0              # pixels sent past the window's end
+sm_errors: uint32 = 0
+sm_order: Array[16, uint8]          # the first 16 commands, in order
+sm_ncmd: uint32 = 0
+
+
+def sm_reset():
+    i: uint32 = 0
+    while i < 153600:
+        sm_fb[i] = 0x1234
+        i = i + 1
+    sm_cmd = 0
+    sm_np = 0
+    sm_swreset = 0
+    sm_slpout = 0
+    sm_dispon = 0
+    sm_colmod = 0
+    sm_madctl = 0
+    sm_inv = 0
+    sm_pixels = 0
+    sm_overrun = 0
+    sm_errors = 0
+    sm_ncmd = 0
+
+
+def sm_px(x: uint32, y: uint32) -> uint32:
+    return cast[uint32](sm_fb[y * SM_W + x])
+
+
+def _pixel(v: uint32):
+    sm_pixels = sm_pixels + 1
+    if sm_y > sm_ye:
+        sm_overrun = sm_overrun + 1
+        return
+    if (sm_madctl & 0x20) == 0 or sm_x >= SM_W or sm_y >= SM_H:
+        sm_errors = sm_errors + 1
+    else:
+        sm_fb[sm_y * SM_W + sm_x] = cast[uint16](v)
+    sm_x = sm_x + 1
+    if sm_x > sm_xe:
+        sm_x = sm_xs
+        sm_y = sm_y + 1
+
+
+def sm_byte(b: uint32):
+    dc: uint32 = (mg_dr >> 11) & 1
+    if dc == 0:
+        sm_cmd = b
+        sm_np = 0
+        sm_half = 0
+        if sm_ncmd < 16:
+            sm_order[sm_ncmd] = cast[uint8](b)
+        sm_ncmd = sm_ncmd + 1
+        if b == 0x01:
+            sm_swreset = sm_swreset + 1
+        elif b == 0x11:
+            sm_slpout = sm_slpout + 1
+        elif b == 0x29:
+            sm_dispon = sm_dispon + 1
+        elif b == 0x21:
+            sm_inv = 1
+        elif b == 0x20:
+            sm_inv = 0
+        elif b == 0x2C:
+            sm_x = sm_xs
+            sm_y = sm_ys
+        return
+    if sm_cmd == 0x2C:
+        if sm_half == 0:
+            sm_hi = b
+            sm_half = 1
+        else:
+            _pixel((sm_hi << 8) | b)
+            sm_half = 0
+        return
+    if sm_np < 4:
+        sm_par[sm_np] = b
+    sm_np = sm_np + 1
+    if sm_cmd == 0x3A and sm_np == 1:
+        sm_colmod = b
+    elif sm_cmd == 0x36 and sm_np == 1:
+        sm_madctl = b
+    elif sm_cmd == 0x2A and sm_np == 4:
+        sm_xs = (sm_par[0] << 8) | sm_par[1]
+        sm_xe = (sm_par[2] << 8) | sm_par[3]
+    elif sm_cmd == 0x2B and sm_np == 4:
+        sm_ys = (sm_par[0] << 8) | sm_par[1]
+        sm_ye = (sm_par[2] << 8) | sm_par[3]

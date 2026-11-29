@@ -12,10 +12,13 @@ from tests.imxrt.models.lpuart_model import mu_rd, mu_wr
 from tests.imxrt.models.lpi2c_model import mi_rd, mi_wr
 from tests.imxrt.models.lpspi_model import ms_rd, ms_wr
 from tests.imxrt.models.gpio_model import mg_rd, mg_wr
+from tests.imxrt.models.flexspi_model import mf_rd, mf_wr
 
 M_LPUART6: uint64 = 0x40198000
 M_LPI2C1: uint64 = 0x403F0000
 M_LPSPI4: uint64 = 0x403A0000
+M_LPSPI3: uint64 = 0x4039C000         # the same model as LPSPI4 (one bus at a time)
+M_FLEXSPI2: uint64 = 0x402A4000
 M_GPIO2: uint64 = 0x401BC000
 M_IOMUXC: uint64 = 0x401F8000
 M_CCM: uint64 = 0x400FC000
@@ -67,6 +70,10 @@ def reg_rd(addr: uint64) -> uint32:
         return mi_rd(addr - M_LPI2C1)
     if addr >= M_LPSPI4 and addr < M_LPSPI4 + 0x78:
         return ms_rd(addr - M_LPSPI4)
+    if addr >= M_LPSPI3 and addr < M_LPSPI3 + 0x78:
+        return ms_rd(addr - M_LPSPI3)
+    if addr >= M_FLEXSPI2 and addr < M_FLEXSPI2 + 0x300:
+        return mf_rd(addr - M_FLEXSPI2)
     if addr >= M_GPIO2 and addr < M_GPIO2 + 0x90:
         return mg_rd(addr - M_GPIO2)
     p: Ptr[uint32] = _mem(addr)
@@ -87,6 +94,12 @@ def reg_wr(addr: uint64, v: uint32):
         return
     if addr >= M_LPSPI4 and addr < M_LPSPI4 + 0x78:
         ms_wr(addr - M_LPSPI4, v)
+        return
+    if addr >= M_LPSPI3 and addr < M_LPSPI3 + 0x78:
+        ms_wr(addr - M_LPSPI3, v)
+        return
+    if addr >= M_FLEXSPI2 and addr < M_FLEXSPI2 + 0x300:
+        mf_wr(addr - M_FLEXSPI2, v)
         return
     if addr >= M_GPIO2 and addr < M_GPIO2 + 0x90:
         mg_wr(addr - M_GPIO2, v)

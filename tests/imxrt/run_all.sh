@@ -12,7 +12,9 @@
 #   6. LPUART, LPI2C, LPSPI, GPIO, clock arithmetic against register models
 #      in a QEMU mps2-an500 image                                (drvtest.sh)
 #   7. the Teensy's programs and kernel table sizes, in QEMU, in a memory map
-#      the size of the Teensy's                                  (t41mem.sh)
+#      the size of the Teensy's, programs run in place           (t41mem.sh)
+#   8. the kit's drivers against register models: PSRAM on FlexSPI2, the
+#      ST7796 panel and its colour console, the CardKB's codes   (kittest.sh)
 # PJRC_CORES=<checkout of PaulStoffregen/cores> adds the comparisons with
 # PJRC's files (FCB, pin table); without it they are skipped, with a note.
 # Exit status: number of failed steps.
@@ -48,6 +50,7 @@ step pins python3 -I tests/imxrt/check_pins.py $NXP $PJ_PINS
 step boot python3 -I tests/imxrt/check_boot.py $B/hmicro.elf $B/hmicro.bin $B/hmicro.hex $NXP $PJ_BOOT
 step usdhc_qemu bash tests/imxrt/usdhc_qemu.sh
 [ -f tests/imxrt/drvtest.sh ] && step drvtest bash tests/imxrt/drvtest.sh
+step kittest bash tests/imxrt/kittest.sh
 [ -f tests/imxrt/t41mem.sh ] && step t41mem bash tests/imxrt/t41mem.sh
 echo "[imxrt] $failed failed steps"
 exit $failed

@@ -1,0 +1,285 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Kit test image (QEMU mps2-an500; tests/imxrt/kittest.sh): the drivers for the
+# Teensy 4.1 development kit, compiled unchanged, against register models
+# (tests/imxrt/models/): PSRAM on FlexSPI2 (flexspi_model.ad), the ST7796
+# panel on LPSPI3 with D/CX on GPIO2 (lpspi_model.ad + st7796_model.ad +
+# gpio_model.ad) and the colour text console drawn on it, and the CardKB's
+# key codes.  The models are my reading of the documents; what this proves
+# is that the drivers do what that reading requires.  The panel's final
+# picture is printed as rows of hex ("PIX" lines) for kittest.sh, which
+# writes it as a PNG and reads the text back from it by glyph matching.
+#
+# Output: "PASS name" / "FAIL name" per check, then the exit status line.
+
+from kernel.start import hmicro_start
+from kernel.fault import hmicro_fault
+from kernel.print import kputs, kputc, kput_u64, kput_hex32
+from soc.imxrt.reg import m_unmodelled, m_unmodelled_addr, m_ccm
+from soc.imxrt.delay import model_time_us
+from soc.imxrt.lpspi import lpspi_init, lpspi_transfer
+from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear
+from soc.imxrt1062.soc import clk_lpspi_root_pll2, CCM_CBCMR, CCM_CBCMR_LPSPI_CLK_SEL, CCM_CBCMR_LPSPI_CLK_SEL_SHIFT, CCM_CBCMR_LPSPI_PODF, CCM_CBCMR_LPSPI_PODF_SHIFT
+from soc.imxrt1062.psram import psram_init, psram_test, psram_chips, psram_mb, psram_bytes, psram_size_of_id
+from tests.imxrt.models.flexspi_model import mf_reset, mf_regs, mf_qpi, mf_resets, mf_locked_writes, mf_bad_cmds, mf_lut
+from tests.imxrt.models.lpspi_model import ms_reset_all, ms_hook, ms_ccr, ms_tcr, ms_bad_frames
+from tests.imxrt.models.gpio_model import mg_reset
+from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H
+from drivers.display.st7796 import st7796_init, st_w, st_h
+from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, cc_pal, CC_RUN
+from drivers.input.cardkb import cardkb_key, cardkb_set_output
+
+extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
+
+LPSPI3_T: uint64 = 0x4039C000
+GPIO2_T: uint64 = 0x401BC000
+
+failures: uint32 = 0
+ram: Array[16384, uint32]           # a stand-in for the PSRAM window (64 KB)
+cells: Array[3840, uint8]
+pix: Array[2496, uint8]
+txt: Array[2048, uint8]
+typed: Array[64, uint8]
+ntyped: uint32 = 0
+
+
+def check(ok: uint32, name: Ptr[uint8]):
+    if ok != 0:
+        kputs("PASS ")
+    else:
+        kputs("FAIL ")
+        failures = failures + 1
+    kputs(name)
+    kputc(10)
+
+
+def info(name: Ptr[uint8], v: uint64):
+    kputs("INFO ")
+    kputs(name)
+    kputs(" ")
+    kput_u64(v)
+    kputc(10)
+
+
+# ---- PSRAM -------------------------------------------------------------------
+ISSI16: uint32 = 0x00805D9D         # ISSI IS66WVS16M8FBLL: 9D 5D, density 100 in bits 23:21
+APS8: uint32 = 0x00405D0D           # AP Memory APS6404L: 0D 5D
+
+
+def lut_ok() -> uint32:
+    # sequence 5 (AHB read): CMD_SDR 4 lines 0xEB, RADDR_SDR 4 lines 24 bits,
+    # DUMMY_SDR 4 lines 6 cycles, READ_SDR 4 lines; sequence 6: 0x38, RADDR, WRITE
+    r0: uint32 = mf_lut(20)
+    r1: uint32 = mf_lut(21)
+    w0: uint32 = mf_lut(24)
+    w1: uint32 = mf_lut(25)
+    return cast[uint32](r0 == (0x0A18 << 16 | 0x06EB) and r1 == (0x2601 << 16 | 0x3206) and w0 == (0x0A18 << 16 | 0x0638) and (w1 & 0xFFFF) == 0x2201)
+
+
+def test_psram():
+    check(cast[uint32](psram_size_of_id(ISSI16) == 16 and psram_size_of_id(APS8) == 8 and psram_size_of_id(0x00605D9D) == 8 and psram_size_of_id(0xFFFFFFFF) == 0 and psram_size_of_id(0) == 0), "psram: sizes from IDs (ISSI 16 and 8 MB, AP Memory 8 MB, nothing)")
+    # two ISSI 16 MB chips, the second left in QPI mode by a warm restart
+    mf_reset(2, ISSI16, ISSI16, 0, 1)
+    n: uint64 = psram_init()
+    check(cast[uint32](n == 32 * 1024 * 1024 and psram_chips == 2 and psram_mb[0] == 16 and psram_mb[1] == 16), "psram: two IS66WVS16M8FBLL found, 32 MB (the second one was still in QPI mode)")
+    check(cast[uint32](mf_resets[0] == 1 and mf_resets[1] == 1 and mf_qpi[0] == 1 and mf_qpi[1] == 1), "psram: each chip reset once in SPI mode, then put in QPI mode")
+    check(cast[uint32](mf_regs[0x60 >> 2] == (16 << 10) and mf_regs[0x64 >> 2] == (32 << 10)), "psram: port A1 16 MB, port A2 32 MB (every address of the first 32 MB answers)")
+    check(lut_ok(), "psram: AHB read is 0xEB with 6 wait cycles on four lines, write 0x38")
+    f2: uint32 = mf_regs[0x80 >> 2]
+    check(cast[uint32](f2 == ((6 << 8) | 5) and mf_regs[0x84 >> 2] == f2), "psram: both ports read with sequence 5 and write with sequence 6")
+    check(cast[uint32](mf_locked_writes == 0 and mf_bad_cmds == 0), "psram: no LUT write while locked, every IP command well formed")
+    check(cast[uint32]((mf_regs[0] & 2) == 0 and ((mf_regs[0] >> 4) & 3) == 1), "psram: FlexSPI2 enabled, sampling on the DQS loopback")
+    # one AP Memory chip
+    mf_reset(1, APS8, 0, 0, 0)
+    n = psram_init()
+    check(cast[uint32](n == 8 * 1024 * 1024 and psram_chips == 1 and mf_regs[0x60 >> 2] == (32 << 10) and mf_regs[0x64 >> 2] == 0), "psram: one APS6404L found, 8 MB, mapped as 32 MB on port A1")
+    # nothing on the pads
+    mf_reset(0, 0, 0, 0, 0)
+    n = psram_init()
+    check(cast[uint32](n == 0 and psram_chips == 0 and mf_regs[0x60 >> 2] == 0), "psram: no chip, nothing mapped")
+    check(cast[uint32](psram_test(cast[uint64](&ram[0]), 65536) == 0), "psram: the start-up test passes on good memory (a RAM buffer)")
+
+
+# ---- the panel ---------------------------------------------------------------
+def _send(buf: Ptr[uint8], n: uint32) -> int32:
+    return lpspi_transfer(LPSPI3_T, 0, buf, cast[Ptr[uint8]](0), n)
+
+
+def _dc(level: uint32) -> int32:
+    if level != 0:
+        gpio_set(GPIO2_T, 11)
+    else:
+        gpio_clear(GPIO2_T, 11)
+    return 0
+
+
+def _rst(level: uint32) -> int32:
+    return 0
+
+
+def _ms(ms: uint32) -> int32:
+    return 0                            # the model needs no time
+
+
+def _cell_ok(cx: uint32, cy: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint32:
+    g: Ptr[uint8] = hmicro_font6x13(ch)
+    r: uint32 = 0
+    while r < 13:
+        b: uint32 = 0
+        while b < 6:
+            want: uint32 = bg
+            if (cast[uint32](g[r]) & (0x80 >> b)) != 0:
+                want = fg
+            if sm_px(cx * 6 + b, cy * 13 + r) != want:
+                return 0
+            b = b + 1
+        r = r + 1
+    return 1
+
+
+def say(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        ccon_putc(cast[uint32](s[i]))
+        i = i + 1
+
+
+def test_panel():
+    ms_reset_all()
+    mg_reset()
+    sm_reset()
+    gpio_output(GPIO2_T, 11, 1)
+    clk: uint32 = clk_lpspi_root_pll2()
+    cb: uint32 = m_ccm[CCM_CBCMR >> 2]
+    check(cast[uint32](((cb & CCM_CBCMR_LPSPI_CLK_SEL) >> CCM_CBCMR_LPSPI_CLK_SEL_SHIFT) == 2 and ((cb & CCM_CBCMR_LPSPI_PODF) >> CCM_CBCMR_LPSPI_PODF_SHIFT) == 3), "panel: LPSPI root = PLL2 / 4 (132 MHz at 528 MHz: the root's limit)")
+    clk = 132000000                     # (the CCM model's PLL2 is not set up in this image)
+    check(cast[uint32](lpspi_init(LPSPI3_T, clk, 15000000, 0) == 0), "panel: LPSPI3 at <= 15 MHz")
+    sck: uint32 = clk / ((ms_ccr & 0xFF) + 2) / (cast[uint32](1) << ((ms_tcr >> 27) & 7))
+    info("panel SCK Hz", cast[uint64](sck))
+    check(cast[uint32](sck <= 15000000 and sck > 7500000), "panel: SCK within the ST7796S's 15 MHz write limit, and more than half of it")
+    ms_hook = 1
+    check(cast[uint32](st7796_init(_send, _dc, _rst, _ms) == 0), "panel: st7796_init returns 0")
+    ord: uint32 = cast[uint32](sm_order[0] == 0x01 and sm_order[1] == 0x11 and sm_order[2] == 0x3A and sm_order[3] == 0x36 and sm_order[4] == 0x21 and sm_order[5] == 0x29)
+    check(ord, "panel: SWRESET, SLPOUT, COLMOD, MADCTL, INVON, DISPON in that order")
+    check(cast[uint32](sm_colmod == 0x55 and sm_madctl == 0x28 and sm_inv == 1 and st_w == 480 and st_h == 320), "panel: 16 bits a pixel, landscape (MADCTL 0x28: MV, BGR), inverted (IPS), 480 x 320")
+    ccon_setup(cast[uint64](&cells[0]), cast[uint64](&pix[0]))
+    check(cast[uint32](sm_pixels == 480 * 320 and sm_px(0, 0) == 0 and sm_px(479, 319) == 0 and sm_overrun == 0), "console: the whole screen cleared to black first")
+    ccon_update()
+    say("hamsh$ cat /proc/version\r\nHamnix Micro 0.8 (Teensy 4.1 (NXP i.MX RT1062))\r\n")
+    say("\x1b[32mgreen\x1b[0m \x1b[7minverse\x1b[0m \x1b[1;31mbright red\x1b[0m\r\nhamsh$ ")
+    ccon_update()
+    check(_cell_ok(0, 0, 104, cc_pal[7], cc_pal[0]) & _cell_ok(5, 0, 36, cc_pal[7], cc_pal[0]), "console: 'h' and '$' at row 0, grey on black, pixel for pixel")
+    check(_cell_ok(0, 2, 103, cc_pal[2], cc_pal[0]), "console: ESC [ 32 m: 'g' in green")
+    check(_cell_ok(6, 2, 105, cc_pal[0], cc_pal[7]), "console: ESC [ 7 m: 'i' inverse (black on grey)")
+    check(_cell_ok(14, 2, 98, cc_pal[9], cc_pal[0]), "console: ESC [ 1 ; 31 m: 'b' in bright red")
+    check(_cell_ok(7, 3, 32, cc_pal[0], cc_pal[7]), "console: the cursor is the inverse cell after 'hamsh$ '")
+    l: uint64 = ccon_text(&txt[0], 2048)
+    want: Ptr[uint8] = "hamsh$ cat /proc/version\nHamnix Micro 0.8 (Teensy 4.1 (NXP i.MX RT1062))\ngreen inverse bright red\nhamsh$\n"
+    same: uint32 = 1
+    i: uint32 = 0
+    while want[i] != 0:
+        if cast[uint64](i) >= l or txt[i] != want[i]:
+            same = 0
+        i = i + 1
+    check(same, "console: /dev/screen/text gives the four lines")
+    # scroll: 30 lines on a 24-row screen leave lines 7..30 and the prompt
+    k: uint32 = 1
+    while k <= 30:
+        say("line ")
+        ccon_putc(48 + k / 10)
+        ccon_putc(48 + k % 10)
+        say("\r\n")
+        k = k + 1
+    ccon_update()
+    check(_cell_ok(5, 0, 48 + 0, cc_pal[7], cc_pal[0]) & _cell_ok(6, 0, 56, cc_pal[7], cc_pal[0]), "console: after scrolling, the top row is 'line 08'")
+    check(_cell_ok(0, 23, 32, cc_pal[0], cc_pal[7]), "console: after scrolling, the cursor is on the empty bottom row")
+    check(cast[uint32](sm_errors == 0 and sm_overrun == 0 and ms_bad_frames == 0), "panel: every pixel inside its window, no bad SPI frame")
+    info("panel pixels sent", cast[uint64](sm_pixels))
+    ms_hook = 0
+
+
+def dump_panel():
+    hx: Ptr[uint8] = "0123456789abcdef"
+    y: uint32 = 0
+    while y < SM_H:
+        kputs("PIX ")
+        x: uint32 = 0
+        while x < SM_W:
+            v: uint32 = sm_px(x, y)
+            kputc(cast[uint32](hx[(v >> 12) & 15]))
+            kputc(cast[uint32](hx[(v >> 8) & 15]))
+            kputc(cast[uint32](hx[(v >> 4) & 15]))
+            kputc(cast[uint32](hx[v & 15]))
+            x = x + 1
+        kputc(10)
+        y = y + 1
+
+
+# ---- the CardKB ------------------------------------------------------------
+def _rec(c: uint32) -> int32:
+    if ntyped < 64:
+        typed[ntyped] = cast[uint8](c)
+        ntyped = ntyped + 1
+    return 0
+
+
+def got(s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0:
+        if i >= ntyped or cast[uint32](typed[i]) != cast[uint32](s[i]):
+            return 0
+        i = i + 1
+    return cast[uint32](i == ntyped)
+
+
+def key(code: uint32) -> uint32:
+    ntyped = 0
+    cardkb_key(code)
+    return ntyped
+
+
+def test_cardkb():
+    cardkb_set_output(_rec)
+    key(97)
+    check(got("a"), "cardkb: a letter is itself")
+    key(13)
+    check(got("\r"), "cardkb: Enter is CR")
+    key(8)
+    check(got("\x08"), "cardkb: Del is Backspace (8)")
+    key(181)
+    check(got("\x1b[A"), "cardkb: up arrow is ESC [ A")
+    key(180)
+    check(got("\x1b[D"), "cardkb: left arrow is ESC [ D")
+    key(168)
+    check(got("\x03"), "cardkb: Fn+c is Ctrl-C")
+    key(156)
+    check(got("\x04"), "cardkb: Fn+d is Ctrl-D")
+    key(166)
+    check(got("\x1a"), "cardkb: Fn+z is Ctrl-Z")
+    key(144)
+    check(got("\x12"), "cardkb: Fn+r is Ctrl-R")
+    key(152)
+    check(got("\x1b[H"), "cardkb: Fn+left is Home")
+    key(139)
+    check(got("\x1b[3~"), "cardkb: Fn+Del is Delete")
+    key(129)
+    check(got("\x1bOP"), "cardkb: Fn+1 is F1")
+    key(0)
+    check(cast[uint32](ntyped == 0), "cardkb: 0 (no key) types nothing")
+    key(255)
+    check(cast[uint32](ntyped == 0), "cardkb: 0xFF (bus idle) types nothing")
+
+
+def main() -> int32:
+    kputs("\nHamnix Micro Teensy kit test (register models, QEMU mps2-an500)\n")
+    test_psram()
+    test_panel()
+    test_cardkb()
+    check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
+    if m_unmodelled != 0:
+        kputs("unmodelled access at ")
+        kput_hex32(cast[uint32](m_unmodelled_addr))
+        kputc(10)
+    info("model microseconds in all", model_time_us)
+    dump_panel()
+    return cast[int32](failures)

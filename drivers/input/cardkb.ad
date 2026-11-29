@@ -45,7 +45,21 @@ ck_last: uint32 = 0                 # the last code read
 ck_present: uint32 = 0              # 1 once a read has been answered
 
 
+# Where the typed bytes go: the console, or (the kit test) a recorder.
+ck_out: Array[1, Fn[int32, uint32]]
+ck_out_set: uint32 = 0
+
+
+def cardkb_set_output(f: Fn[int32, uint32]):
+    ck_out[0] = f
+    ck_out_set = 1
+
+
 def _send(c: uint32):
+    if ck_out_set != 0:
+        f: Fn[int32, uint32] = ck_out[0]
+        f(c)
+        return
     irq: uint32 = cpu_irq_save()        # console_input is written for interrupt context
     console_input(c)
     cpu_irq_restore(irq)

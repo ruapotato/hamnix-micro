@@ -397,6 +397,7 @@ try:
     t = usb.sh("ps")
     check(t is not None and len(re.findall(r"\bproc\b.*\bhamsh$", t, re.M)) == 1, "... one shell")
     # ---- the cable pulled ----
+    opened_before = sum("the port is open" in l for l in hostlog())
     cmd("sysbus.power Vbus false")
     uart.pump(1.0)
     f = usbfile(uart)
@@ -405,7 +406,7 @@ try:
     check(t is not None and re.search(r"^%d %d \d+$" % (NPROG, NPROG), t, re.M), "... and the UART console goes on")
     cmd("sysbus.power Vbus true")
     t0 = time.monotonic()
-    while time.monotonic() - t0 < 30 and sum("the port is open" in l for l in hostlog()) < 3:
+    while time.monotonic() - t0 < 30 and sum("the port is open" in l for l in hostlog()) <= opened_before:
         uart.pump(0.2); usb.pump(0.05)
     f = usbfile(uart)
     check("state configured" in f and re.search(r"^attaches 2$", f, re.M), "cable in again: enumerated and configured a second time")

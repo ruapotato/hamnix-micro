@@ -169,9 +169,11 @@ con_tmp: Array[64, uint8]          # ... and echo or held messages on their way 
 # console itself makes of typed characters: text pasted twice is not an echo.
 # The head begins with the first byte written, a CR or an LF included: the
 # shell's line editor redraws with a leading CR, and its echo (CR LF) must
-# be recognised, not taken as Enter.  An Enter typed just after output is
-# one byte (CR or LF), never CR LF: it is held for EC_HOLD ms at the most
-# and then given back.
+# be recognised, not taken as Enter when it comes on another line than the
+# one being typed on (a command typed on the UART, its redraw echoed by a
+# USB port left in its default mode).  On the line being typed on, a CR
+# there is Enter and is given at once (no delay for a person who types
+# Enter just after a key); the matching goes on from the LF of its echo.
 # Not while a host tool shares the line, and not in wire mode.
 EC_HEAD: uint32 = 24
 EC_WINDOW: uint64 = 200
@@ -186,6 +188,8 @@ ec_sub: Array[2, uint32]            # ... and which of its two echo bytes
 ec_n: Array[2, uint32]              # ... and how many bytes are held
 ec_ht: Array[2, uint64]             # ... since when
 ec_marks: Array[2, uint32]          # ... and how many of them were the two-byte echo of a CR, an LF or a control character
+ec_skip: Array[2, uint32]           # ... 1: the head's first byte (a CR or LF) came as a typed Enter and was given; matching goes on from its LF
+ec_typed: uint32 = 0                # the line the last input byte came on (held and muted bytes not counted)
 ec_on: uint32 = 1                   # `echofilter off` > /dev/consctl: 0
 con_echo_squelches: uint64 = 0      # statistics: how often an echo was recognised
 con_echo_dropped: uint64 = 0        # ... and the held bytes thrown away with it
@@ -251,6 +255,8 @@ def _ec_tx(c: uint32):
         ec_sub[0] = 0
         ec_pos[1] = 0
         ec_sub[1] = 0
+        ec_skip[0] = 0
+        ec_skip[1] = 0
     if ec_len < EC_HEAD:
         ec_head[ec_len] = cast[uint8](c)
         ec_len = ec_len + 1
@@ -300,6 +306,7 @@ def _ec_confirm(l: uint32):
     ec_marks[l] = 0
     ec_pos[l] = 0
     ec_sub[l] = 0
+    ec_skip[l] = 0
     if ec_n[1 - l] == 0:
         ec_len = 0                      # (the other line's held bytes are told by the head)
     ec_muted[l] = 1
@@ -313,7 +320,7 @@ def _ec_flush(l: uint32):
     tmp: Array[48, uint8]
     n: uint32 = ec_n[l]
     ec_pos[l] = 0
-    ec_sub[l] = 0
+    ec_sub[l] = ec_skip[l]              # the CR of a typed Enter was given already
     ec_n[l] = 0
     ec_marks[l] = 0
     k: uint32 = 0
@@ -325,6 +332,7 @@ def _ec_flush(l: uint32):
     ec_sub[l] = 0
     ec_n[l] = 0
     ec_marks[l] = 0
+    ec_skip[l] = 0
     j: uint32 = 0
     while j < k:
         console_uart_input(cast[uint32](tmp[j]))
@@ -345,6 +353,12 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
             return 1
         _ec_flush(l)                    # the whole head matched, and no line-discipline mark in it: input
     if ec_pos[l] < ec_len and c == _ec_expect(l):
+        if ec_n[l] == 0 and ec_pos[l] == 0 and ec_sub[l] == 0 and c == 13 and l == ec_typed:
+            # Enter on the line being typed on: given at once; an echo
+            # would go on with the LF of its CR LF
+            ec_sub[l] = 1
+            ec_skip[l] = 1
+            return 0
         if ec_n[l] == 0:
             ec_ht[l] = now
         _ec_step(l)
@@ -352,6 +366,9 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
             _ec_confirm(l)
         return 1
     if ec_n[l] == 0:
+        if ec_skip[l] != 0:
+            ec_skip[l] = 0              # the Enter was an Enter
+            ec_sub[l] = 0
         return 0
     _ec_flush(l)
     if ec_len != 0 and c == _ec_expect(l):
@@ -1009,6 +1026,7 @@ def console_line_input(src: uint32, ch: uint32):
     if ec_on != 0 and mux_on == 0 and con_mode != CON_WIRE and con_squelch == 0 and src < 2:
         if _ec_filter(src, ch & 255) != 0:
             return
+        ec_typed = src
     console_uart_input(ch)
 
 

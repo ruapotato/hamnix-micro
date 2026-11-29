@@ -1163,8 +1163,11 @@ printed within the last 200 ms, **and** that carries the line
 discipline's mark (a line end that came back as CR LF, or a control
 character as `^X`) is held back; after eight such bytes it is an echo.
 The output that starts it may begin with a CR (the shell's line editor
-redraws its line with one): its echo, CR LF, is recognised too, and never
-acts as Enter.  **Then the line it came on is muted**: the console sends
+redraws its line with one): its echo, CR LF, is recognised too, and on a
+line other than the one being typed on it never acts as Enter.  On the
+line being typed on, a CR there is that person's Enter and is given at
+once (no delay); on a board with one line the CR of such an echo may
+therefore end the line being typed, but nothing the device printed runs.  **Then the line it came on is muted**: the console sends
 no more output to that line and ignores what comes on it, so the loop ends
 at once.  Nothing else is touched: the other line, the shell and the line
 being typed go on exactly as if the echoing port were closed (on the

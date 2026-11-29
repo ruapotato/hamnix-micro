@@ -305,7 +305,7 @@ RAM (256 KB)
 0x20040000 +--------------------------------+ end of RAM
            | program arena        160 KB    | one block per process:
            |   0x20026000..: 104 KB free    |   stack | argv | data, bss, heap
-           |   0x20020000..: hamsh, 24 KB   |   (code stays in flash)
+           |   0x20020000..: hamsh, 28 KB   |   (code stays in flash)
            |   0x20018000..: 32 KB free     |   at its prompt; it grows upwards
 0x20018000 +--------------------------------+ __prog_start
            | shared user arena    256 bytes | unused in the system image
@@ -424,8 +424,8 @@ with the alignment of the size it may reach. It says so in a note in its
 file (`user/rt/grow.S`; `GROW_<name>` in the build), and the arena keeps
 the room behind it as a *reserve*: other programs are placed outside it
 while there is an outside, and from its far end when there is not. The
-shell does this: at its prompt on the Feather it is a 24 KB block (8 KB
-of stack, 10 KB of static data, 6 KB of heap) at 0x20020000, and it may
+shell does this: at its prompt on the Feather it is a 28 KB block (8 KB
+of stack, 10 KB of static data, 10 KB of heap, of which 2.8 are kept free for its collector) at 0x20020000, and it may
 grow to 128 KB. So do `sort`, `vi`, `ls`, `cp` and `exportfs`, whose
 memory is their input's (`hmicro_heap` in `user/rt/rt.ad`). [`shell-memory.md`](shell-memory.md)
 has the heap and the measurements.
@@ -1365,7 +1365,7 @@ These follow from the design above; the README has the full list.
   block is readable, writable and executable throughout.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot.
-* **The shell is the largest user of RAM**: 24 KB at its prompt on the
+* **The shell is the largest user of RAM**: 28 KB at its prompt on the
   Feather (it was 112 KB in version 0.8), 10 KB of that static data and
   8 KB its stack; its arenas and scratch buffers take memory while a
   command needs it and give it back when the command is done

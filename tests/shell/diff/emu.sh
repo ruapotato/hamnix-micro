@@ -19,8 +19,8 @@ feather)
     PORT=$(( 20000 + RANDOM % 20000 ))
     bash tests/nrf52/renode_resc.sh "$ELF" $PORT > "$OUT.resc"
     rm -f "$OUT.stdin"; mkfifo "$OUT.stdin"
-    # Renode's own log is cut at 20 MB: a halted kernel makes it write without end
-    ( "$RENODE" --disable-gui --console -e "include @$OUT.resc" < "$OUT.stdin" 2>&1 | head -c 20000000 > "$OUT.emu.log" ) &
+    # Renode's own log is cut at 2 MB: a halted kernel makes it write without end
+    ( "$RENODE" --disable-gui --console -e "include @$OUT.resc" < "$OUT.stdin" 2>&1 | { head -c 2000000; cat > /dev/null; } > "$OUT.emu.log" ) &
     exec 8>"$OUT.stdin"
     python3 -I "$HERE/drive.py" --tcp 127.0.0.1:$PORT "$SES" "$OUT"; rc=$?
     echo quit >&8 2>/dev/null; exec 8>&-

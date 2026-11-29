@@ -13,7 +13,10 @@ and cut the block at an idle prompt from 112 KB to 48. The second
 (section 7) took the shell's scratch buffers out of its static data, made
 the named constants of the sources constants, gave `sort`, `vi`, `ls`,
 `cp -r` and `exportfs` heaps that grow with their input, and took 13 KB
-out of the kernel's static data: the block is 24 KB. Nothing was removed
+out of the kernel's static data: the block was 24 KB. A third pass
+(section 9) compared everything with version 0.8 command by command and
+gave memory back where smaller had cost function: the block is 28 KB.
+Nothing was removed
 to get there: the same 39 programs, the same built-in commands, the same
 `help`.
 
@@ -479,16 +482,13 @@ is what is left of the 96 KB below the program arena, from 57,488 to
   failed in the same way for the tree before this pass on the same busy
   host; the kernel's largest stack in the Feather session is 1,752 bytes
   of 2,560 (1,768 before), the shell's 5,724 of 8,192.
-* A line buffer is found by rule, not by the compiler: a function that
-  used one without asking for it first would write through a null
-  pointer, which ends the shell with a fault. The conversion was made by
-  a script that puts the request before the first use on every path, and
-  the sessions run every converted function that the tests reach; a path
-  no session takes is not proven.
+* A line buffer is found by rule, not by the compiler. The rule is now
+  checked from the source for every path (`tests/shell/check_linebuf.py`,
+  section 9), and a missed request would spoil one line's text instead of
+  faulting.
 * More background jobs start than before (ten `sleep 3 &` of fourteen
-  where eight did): the kernel heap no longer gives out first, the thread
-  table (16) does. The shell collects ended jobs when a command line is
-  done, so the line typed right after such a burst may find no slot.
+  where eight did): the thread table (16) is what ends it. The shell now
+  collects ended jobs before it starts a process (section 9).
 * `arenas gc` in the middle of a line leaves the strings where they are
   while a line buffer is in use (it counts as `gcstrskip`).
 * `sort`, `vi`, `ls`, `cp -r` and `exportfs` were tested with small inputs
@@ -506,10 +506,8 @@ is what is left of the 96 KB below the program arena, from 57,488 to
   recursion level became 360 bytes: the count of twelve levels comes
   first on every board. It was reached, and refused cleanly, when a level
   still cost 1,400 bytes.
-* A collection needs memory for its tables (about a third of the arenas'
-  size). When the block cannot grow for them the collection is skipped;
-  a shell that is out of memory with a background program lying behind
-  its block can then only shrink when that program ends.
+* A collection needs memory for its tables. The block now always holds
+  that room (section 9), so a collection is never skipped for lack of it.
 * A program placed behind the shell (a background job, a service) stops
   the shell's block from growing past it. Programs are placed below the
   shell or at the far end of the arena for that reason, but a full arena
@@ -517,3 +515,181 @@ is what is left of the 96 KB below the program arena, from 57,488 to
 * The Teensy 4.1 and the QEMU boards use the same code with larger start
   sizes and limits (`boards/*/shell.ad`); they were not measured
   separately. The Teensy has never run at all.
+
+## 9. The same as 0.8: how it is checked, and what it cost
+
+After the two passes the question was no longer how small the shell is but
+whether anything was lost on the way. The rule set for this pass: **where
+smaller costs function, the memory is given back.** Version 0.8 (commit
+`8833fee`, the shell with fixed tables) is the reference. All of this ran
+in emulators only.
+
+### The method
+
+`tests/shell/diff/` (its `README.md` has the details) types sessions at the
+shell one command at a time and records what every command printed and the
+status it left. Two systems are then compared command by command:
+
+| session | commands | what |
+|--|--:|--|
+| `lang.ses` | 312 | the language: arithmetic, every string and list function, dictionaries, sets, functions, defaults, recursion to and past the limit, lambdas, loops, `try`, 20 kinds of error |
+| `shell.ses` | 259 | quoting, `${x:-y}`, `$( )`, globbing, redirections of every kind, pipelines of eight, the 41 built-in commands, `source` and `hamsh FILE` with multi-line scripts and errors, typed blocks, jobs, Ctrl-C, `read`, history, every editing key, reverse search, completion, `newshell`, a second shell |
+| `tools.ses` | 331 | the 39 programs with their options, on ordinary and odd input; `vi` on a 260-line file; `cp -r`; the `ptest` cases; `notetest` |
+| `sys.ses` | 213 | `/proc`, `/dev`, `bind` with every flag, `ns`, `ns clean`, a namespace replayed, 9P (twelve files over one mount, two users at once, a second mount), services, notes and `ctl`, forty files, 300-byte lines |
+
+* **`make test` part 12** types the four sessions at the QEMU image and
+  compares with what 0.8 printed on the same machine (recorded in
+  `expected/`): **1,101 of 1,115 commands are answered exactly as 0.8
+  answered them**; the other 14 are the intended differences below. A
+  new difference fails the test.
+* **On the Feather image** (Renode; by hand, `emu.sh feather`) the same
+  sessions were run on 0.8's image and on this one, and this one was also
+  compared with 0.8 *on QEMU*, where 0.8 had tables sixteen times larger:
+  * `lang.ses`: all 312 commands as 0.8 on QEMU. 0.8's own Feather image
+    differs in 12: it runs out of its 256 values and 16 functions.
+  * `shell.ses`, `tools.ses`, `sys.ses`: against 0.8's Feather image 81
+    commands differ, nearly all because 0.8 could not start the program
+    (`OUT OF MEMORY loading /bin/ptest`, `/bin/vi`, `/bin/tail`, a second
+    `hamsh`: its shell held 112 KB) and this tree can. Against 0.8 on
+    QEMU 40 differ beyond the intended ones; each was read: the Feather
+    has other programs in `/bin` (39, not 42) and other process numbers,
+    its 16 process slots end a pipeline of eight where QEMU's 64 do not
+    (0.8's Feather image ends it one program earlier), and its `/` holds
+    32 files. No command was found that 0.8 answers and this tree does
+    not.
+
+### Intended differences (all of them)
+
+| command | 0.8 | now | why |
+|--|--|--|--|
+| `cd -` | printed the directory it left | prints the one it enters | 0.8 printed from `$OLDPWD`'s own buffer after overwriting it |
+| `arenas`, `arenas gc` | sizes of fixed tables | also `heap= peak= grows= nomem=` | the tables are a heap now |
+| `seq 1 3000 \| tail -3` | 510 511 512 | 2998 2999 3000 | Hamnix's `tail` kept the first 8,192 bytes and 512 lines of its input and printed the end of *that*; it now keeps the end of its input |
+| `tail +2`, `cut -f 3-` (which the shell passes as `3` and `-`) | the stray word was ignored, or refused | it is the file to read; a lone `-` is standard input | file arguments (flash-storage merge) |
+| `help` | 18 lines | 20 | flash storage, new firmware |
+| `ls /dev` | | `flash`, `flashctl` too | flash storage |
+
+Found on the way and not differences (0.8 does the same): keys typed while
+a shell starts are thrown away; `cmd < missing-file` reads the console
+instead of failing; `read` wants a line feed; there is no `history`
+command; `jobs` cannot be piped; a 1,023-byte limit on what one string
+operation builds.
+
+### What the comparison found, and what was done
+
+| found | fix | cost |
+|--|--|--|
+| A line typed straight after a burst of background jobs found no process slot (ended jobs were collected only at a prompt) | the shell waits for ended jobs before every `rfork`, and before saying its job table is full | none |
+| **A shell that could not grow could not collect garbage either** (the collector borrowed its tables by growing the block): after one line that ran out of memory every later line failed, `kill` and `rm` too, until another process gave memory back. 0.8 had the tables as static arrays | the block is always kept as much longer than the arenas as a collection of them needs (`_shm_gc_room`) | 2.8 KB at the prompt |
+| `ls` needed 512 bytes from the kernel before it listed anything, and said `listdir failed` without them | the first 512 bytes are part of `ls`; a listing cut short says "out of memory" | 512 bytes while `ls` runs |
+| `tail` on the Feather kept 2,048 bytes and 128 lines (0.8: 8,192 and 512) and printed the wrong lines beyond, silently | a window on the end of the input, 2 KB in the program, grown up to 16 KB only when the lines asked for need it | none (its block is 3.5 KB) |
+| `cut` on the Feather clipped lines at 1,024 bytes (0.8: 8,192) | 1 KB in the program, grown to 8 KB for a longer line | none for short lines |
+| `cp -r` on the Feather listed 512 bytes of names per directory (0.8: 1,024) | 1,024 again | 512 bytes per level while it runs |
+| a use of a line buffer without a request would have been a fault at address 0 | `tests/shell/check_linebuf.py` proves the rule from the source (68 functions, 297 uses, every path); the locals start as the emergency buffer | none |
+
+So the shell at its prompt on the Feather is **28 KB**, not 24: the room
+for the collector crosses a 4 KB step of the block. The rest of that step
+went into larger starting arenas (1,536 bytes of strings, 64 nodes, 32
+tokens), which is what the shell has to work with when the system has no
+memory at all.
+
+| | 0.8 | first pass | second pass | now |
+|--|--:|--:|--:|--:|
+| the shell's block at an idle prompt | 112 KB | 48 KB | 24 KB | **28 KB** |
+| `MemFree` at the first prompt | 77 kB | 144 kB | 176 kB | 172 kB |
+
+### Limits: none is lower
+
+`gen_limits.py` writes a session for each of 30 limits and tries it at a
+ladder of sizes; the table is the largest size that worked. On the QEMU
+board `make test` checks every limit against what 0.8 managed there
+(`expected/limits.min`). On the Feather images (Renode):
+
+| limit | 0.8 on the Feather | now | |
+|--|--:|--:|--|
+| characters in one typed line | 510 | 510 |  |
+| words of one command (a program) | 62 | 62 |  |
+| variables | 250 | 1000+ |  |
+| functions (def) | 16 | 16 |  |
+| elements of one list | 50 | 1000 |  |
+| elements a comprehension builds | 50 | 500 |  |
+| entries of one dictionary | 50 | 500 |  |
+| bytes of one string | 1000 | 1000 |  |
+| turns of a loop on one line | 50 | 1000 |  |
+| blocks inside blocks | 10 | 10 |  |
+| brackets inside brackets | 8 | 8 |  |
+| a function calling itself | 4 | 11 |  |
+| programs in one pipeline | 8 | 8 |  |
+| background jobs at once | 4 | 7 |  |
+| aliases | 32 | 32 |  |
+| exported variables (beside the ones the shell starts with) | 32 | 32+ |  |
+| bytes of one exported value | 400 | 400+ |  |
+| lines back that the Up key reaches | 36 | 36 |  |
+| lines of a sourced script (12 bytes each) | 20 | 100 |  |
+| statements of one function (in a sourced script) | 10 | 100 |  |
+| names one pattern expands to | 10 | 10 |  |
+| bytes of a path | 240 | 240 |  |
+| bytes $( ) takes from a program | 292 | 23893+ |  |
+| terms of one expression | 60 | 120 |  |
+| lines `tail -N` gives back (of N + 50) | 200 | 1000+ |  |
+| lines of input before a correct `tail -3` | 200 | 10000+ |  |
+| bytes of a line `cut` handles whole | 7393 | 7393 |  |
+| lines `sort` sorts | 48 | 1000 |  |
+| lines through sort | uniq -c | wc | 48 | 2000+ |  |
+
+(`+`: the largest size tried worked. Where both columns agree the limit
+is one of the kernel, of the board's settings or of the language, not of
+the shell's memory: 62 words because a program's arguments are 64 slots;
+16 functions; ten names from one pattern because `/` on the Feather is a
+table of 32 files.)
+
+### Memory refused on purpose
+
+`tests/shell/oom_inject.sh` (part of `make test`): an instrumented kernel
+refuses every N-th growth of any block, as if the program memory were
+full; the shell has the Feather's starting arenas.
+
+* **N = 2, 3, 5, 7, 11** over `oom.ses` (23 groups of commands: loops,
+  lists, strings, functions, `$( )`, globbing, pipelines, `sort`, `ls`,
+  `grep`, `cp -r`, a sourced script, the editing keys, 9P, `vi`, jobs, a
+  service, a namespace): a group either says "out of memory" or prints
+  exactly what it prints with nothing refused; no fault; no restarted
+  shell; afterwards the variables, the function and the alias defined
+  before are intact and everything works again.
+* **N = 1, nothing can grow at all** over `nogrow.ses`: three rounds of
+  what one needs to look around and make room (`ls`, `cat`, `ps`, `jobs`,
+  `kill`, `rm`, `cd`, `echo $x`, a small loop, a small function, `cp`,
+  `mv`, completion, history, `svc status`, `free`): every command answers
+  as it does with memory to spare, and "out of memory" is not printed
+  once. Before the fixes above this run printed nothing else.
+
+What it does not do: refuse the kernel's own allocations (test 12b does
+that), or the loading of a program.
+
+### A long session
+
+`tests/shell/soak.py` (in `make test`: 5 rounds on QEMU; by hand on the
+Feather image): 17 jobs (the ones above, plus processes that end while
+`ps` and `/proc/tasks` are being read, a killed process's `/proc/PID`
+files read afterwards, 25 programs started and ended in a row) in another
+order every round. Every command must print what it printed in the first
+round; the shell's heap at the prompt and the kernel's free heap must not
+drift. On QEMU: 5 rounds, no problems. On the
+Feather image: 4 rounds (361 commands), the shell's heap 6,592 bytes after
+every round, its block 28 KB, the kernel's free heap 42 kB, `MemFree`
+172 kB after every round, the shell's stack 5,736 of 8,192 bytes at most.
+
+### What is still not reached
+
+* Real hardware.
+* `hamui`, `pygame`, `import`, `setuid`, `init`, `telinit`: typed, and
+  they answer as in 0.8, but what they would do on a system that has them
+  is not there to test.
+* `newshell` beyond starting and leaving it (there is one user).
+* Mount expressions as values, and service definitions with every key:
+  the checker proves their line buffers, the sessions run the common keys.
+* `exportfs` with all 16 fids in use, `cp -r` eight levels deep.
+* Out of memory inside `vi` and `exportfs`: reached only when the every
+  N-th refusal happens to fall there.
+* A kernel test of its own for a thread slot released and claimed again
+  while another thread looks at it: the soak does it from the prompt.

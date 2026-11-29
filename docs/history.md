@@ -28,6 +28,15 @@ Emulators only when written (QEMU M7 and M4, the Feather image in Renode).
   (`boards/<board>/config.ad`, `progs.ad`, `shell.ad`), which the sources
   import; an array length may be a named constant for that (Adder).
   [`PROVENANCE.md`](PROVENANCE.md) records where each file came from.
+- **Checked against 0.8, command by command** (`tests/shell/diff`,
+  `docs/shell-memory.md` section 9): 1,115 commands in four sessions, 30
+  limits, memory refused on purpose, a long session. Where smaller had
+  cost function the memory went back: the shell keeps room for its
+  collector (28 KB at the prompt, not 24), `ls` lists without asking for
+  memory, `tail` and `cut` handle what 0.8's did and more, the shell
+  collects ended jobs before it starts a process. `tail` now prints the
+  end of an input of any length (Hamnix's printed the end of the first
+  8 KB).
 - **A second pass over memory: the shell on the Feather is 24 KB at its
   prompt.** Its 34 scratch buffers are taken from the string arena while
   a command line uses them; the environment, job texts and service

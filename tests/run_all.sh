@@ -1190,6 +1190,11 @@ cat $B/shelllimits.log
 ADDER=$ADDER bash tests/shell/oom_inject.sh > $B/oom_inject.log 2>&1; orc=$?
 cat $B/oom_inject.log
 [ $orc -eq 0 ] && ok "memory refused: $(grep -c '^\[oom\] ok' $B/oom_inject.log) runs; errors are reported, nothing faults, what was defined stays; with no growth at all the everyday commands still work" || bad "memory refused: $(grep -c '^\[oom\] FAIL' $B/oom_inject.log) runs failed ($B/oom_inject.log)"
+# A long session: 17 jobs in another order every round; nothing leaks, every
+# command prints what it printed the first time (tests/shell/soak.py).
+python3 -I tests/shell/soak.py $B/hmicro.elf $B/soak 5 1 qemu > $B/soak.log 2>&1; src=$?
+cat $B/soak.log
+[ $src -eq 0 ] && ok "soak: $(sed -n 's/^soak: \([0-9]* rounds of [0-9]* jobs ([0-9]* commands)\).*/\1/p' $B/soak.log): the same answers every round, the shell's heap and the kernel's heap do not grow" || bad "soak: $(grep -c PROBLEM $B/soak.log) problems ($B/soak.log)"
 else
 echo "[test] (recorded on the Cortex-M7 QEMU machine; not repeated on $MACHINE)"
 fi

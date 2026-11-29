@@ -41,7 +41,7 @@ and is even less tested than the Express: it has never run on a Sense.
 | Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
 | Programs | `/bin` runs in place from flash (RWPI); 39 programs |
 | Image | stage-0 at 0x26000 (8 KB), the system at 0x28000..0xA28C0; must end below **0xAD000** ("Layout and the size limit") |
-| RAM | kernel heap 67 KB, program arena 160 KB; the shell at its prompt is a 24 KB block of it |
+| RAM | kernel heap 67 KB, program arena 160 KB; the shell at its prompt is a 28 KB block of it |
 | Checks without the board | `make test-nrf52 ADDER=../adder` (section 6) |
 | Storage | none: no card socket; the 2 MB QSPI flash is not used |
 
@@ -296,10 +296,10 @@ behind the shell (a background job) stops it from growing past it.
 
 **Since the second pass** (measured in Renode, not yet on the board;
 [`../shell-memory.md`](../shell-memory.md), section 7): the shell is a
-block of 24 KB at its prompt (8 KB of stack, 10 KB of static data, 6 KB
-of heap), also when the prompt comes back after a heavy line; beside it
+block of 28 KB at its prompt (8 KB of stack, 10 KB of static data, 10 KB
+of heap: 7.4 of arenas and 2.8 kept free for the collector, section 9), also when the prompt comes back after a heavy line; beside it
 the arena has 32 KB below and 104 KB above, and `MemFree` at the first
-prompt is 176 kB (144 after the first pass, 77 in version 0.8). The
+prompt is 172 kB (144 after the first pass, 77 in version 0.8). The
 kernel's static data is 30,568 bytes (`.data` 80, the tmpfs table 4,864,
 `.bss` 25,624: 0x20000000..0x20006768), the handler and fault stacks end
 at 0x20007768, and the kernel heap is 0x20007770..0x20017F00, 67,472

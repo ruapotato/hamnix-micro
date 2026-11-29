@@ -256,5 +256,35 @@ for n in (10, 30, 50, 60, 64, 100, 120, 240):
     s.check(n, "echo TOK $x", r"^TOK %d$" % n)
 s.done()
 
+s = Ses("tail-lines", "lines `tail -N` gives back (of N + 50)")
+for n in (10, 50, 100, 120, 128, 129, 200, 400, 500, 512, 1000):
+    s.cmd("seq 1 %d | tail -%d | wc -l" % (n + 50, n))
+    s.check(n, "seq 1 %d | tail -%d | head -1" % (n + 50, n), r"^51$")
+s.done()
+
+s = Ses("tail-input", "lines of input before a correct `tail -3`")
+for n in (100, 128, 200, 500, 512, 600, 1500, 3000, 10000):
+    s.check(n, "seq 1 %d | tail -3 | head -1" % n, r"^%d$" % (n - 2))
+s.done()
+
+s = Ses("cut-line", "bytes of a line `cut` handles whole")
+for k in (60, 150, 250, 300, 550, 1000, 1700, 2500):
+    ln = sum(len(str(i)) + 1 for i in range(1, k + 1))
+    s.cmd("seq 1 %d | tr '\\n' ' ' > /tmp/ll" % k)
+    s.check(ln, "cut -d ' ' -f %d < /tmp/ll" % k, r"^%d$" % k)
+s.cmd("rm /tmp/ll")
+s.done()
+
+s = Ses("sort-lines", "lines `sort` sorts")
+for n in (20, 40, 48, 49, 100, 300, 1000, 3000):
+    s.cmd("seq 1 %d | sort -rn | wc -l" % n)
+    s.check(n, "seq 1 %d | sort -rn | head -1" % n, r"^%d$" % n)
+s.done()
+
+s = Ses("uniq-wc", "lines through sort | uniq -c | wc")
+for n in (20, 48, 100, 500, 2000):
+    s.check(n, "seq 1 %d | sort | uniq | wc -l" % n, r"^\s*%d\s*$" % n)
+s.done()
+
 json.dump(spec, open(os.path.join(D, "limits.spec"), "w"), indent=0)
 print("gen_limits: %d sessions" % len(spec))

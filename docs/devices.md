@@ -187,6 +187,29 @@ controller at 115200 that sends short answers); a long burst at a high rate
 can lose bytes when an interrupt is held off for more than a character
 time.  Losses the hardware notices are counted as `errors`.
 
+## On the real Feather, 2026-11-29
+
+The image of commit `d7be350`, installed over the UART cable with
+`hmflash.py` (no button), tried by hand with nothing wired to the pins:
+
+| What | Result |
+|--|--|
+| `cat /dev/ticks` | milliseconds since the start |
+| `cat /dev/adc/vdd` | 3304 (mV) |
+| `cat /dev/adc/battery` | 4048 (mV), with the board on USB power; whether a cell was connected was not checked |
+| `cat /dev/adc/ctl` | `gain 1/6 ref internal acq 10 bits 12 samples 1 raw off` |
+| `echo pin 0 47 > /dev/pwm/0`, `echo duty 0 100 > /dev/pwm/0` | accepted, read back as set; whether the red LED dimmed was not seen (nobody at the board) |
+| `servosweep -rate 42 500` | 1000 writes in 39 ms: **25,641 writes a second** from a compiled program |
+| a shell loop of `echo 1 > /dev/gpio/blue ; echo 0 > /dev/gpio/blue`, 200 turns | 400 writes in 302 ms: **about 1,300 writes a second** |
+| a shell loop of `v = $(cat /dev/adc/vdd)`, 100 turns | 468 ms: **about 210 reads a second** (each read starts `cat`) |
+
+So on the chip: the shell for decisions at up to a few hundred a second,
+compiled programs for tens of thousands, PWM and `gpioev` for anything that
+must be exact.
+
+Not tried on the board: `gpioev` (needs the switch pressed), a servo, SPI
+and the second UART (need wiring), PWM on a pin someone watched.
+
 ## A robot's brain: a walkthrough
 
 A script that waits for the user switch, then steers a servo by a

@@ -84,19 +84,34 @@ def write_dec(fd: int32, v: uint64):
 # LS_LISTBUF (hmicro_heap; GROW_ls in the Makefile): a short directory is a
 # small program.
 LS_FIRST: uint64 = 512
+ls_first: Array[512, uint8]         # the first LS_FIRST bytes are part of the program: a short
+                                    # directory is listed without asking for memory, so `ls`
+                                    # still answers when the system has none left
 ls_buf: Ptr[uint8]
 ls_cap: uint64 = 0
+ls_nomem: int32 = 0                 # 1: the listing stopped for lack of memory
 
 
 def ls_room(want: uint64) -> int32:
-    # 1 when ls_buf holds `want` bytes (never more than LS_LISTBUF).
+    # 1 when ls_buf holds `want` bytes (never more than LS_LISTBUF).  What
+    # ls_buf held is kept.
     if want > LS_LISTBUF:
         want = LS_LISTBUF
     if want <= ls_cap:
         return 1
+    if want <= LS_FIRST:
+        ls_buf = cast[Ptr[uint8]](&ls_first[0])
+        ls_cap = LS_FIRST
+        return 1
     b: uint64 = hmicro_heap(want)
     if b == 0:
+        ls_nomem = 1
         return 0
+    if ls_cap != 0 and cast[uint64](ls_buf) != b:
+        i: uint64 = 0
+        while i < ls_cap:
+            cast[Ptr[uint8]](b)[i] = ls_buf[i]
+            i = i + 1
     ls_buf = cast[Ptr[uint8]](b)
     ls_cap = want
     return 1
@@ -214,6 +229,9 @@ def ls_long(target: Ptr[char]) -> int32:
         sys_write(1, &DIR_CUR_NAME[0], DIR_CUR_NAME_LEN)
         sys_write(1, "\n", 1)
         off = off + rl
+    if ls_nomem != 0:
+        write_str(2, "ls: out of memory: the listing is NOT complete\n")
+        return 1
     return 0
 
 
@@ -246,6 +264,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         write_str(2, "\n")
         return 1
     sys_write(1, &ls_buf[0], cast[uint64](n))
+    if ls_nomem != 0:
+        write_str(2, "ls: out of memory: the listing is NOT complete\n")
+        return 1
     if cast[uint64](n) >= ls_cap:
         # The listing filled the buffer, so entries past it were never read.
         # Say so and fail — a truncated listing reported as success is how a

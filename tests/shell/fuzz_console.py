@@ -114,6 +114,26 @@ def run_bytes(e, data, chunk=16):
     return "%d bytes" % len(data)
 
 
+def run_repeat(e):
+    # A program prints a line after the console has been quiet, and a line
+    # that begins with the same text is typed at once (within the 200 ms the
+    # echo canceller remembers the output for): the shell must run it.
+    # Seen in make test: `notetest catch &` typed just after notetest had
+    # printed "notetest: note 'interrupt'" was dropped as an echo.
+    for k in range(3):
+        word = b"repeatline-%d-abcdef" % k
+        e.send(b"sleep 1 ; echo " + word + b"\r")
+        end = time.time() + 6
+        p0 = len(e.buf)
+        while time.time() < end and re.search(rb"\n" + word + rb"\r?\n", e.buf[p0:]) is None:
+            e.pump(0.005)
+        p1 = len(e.buf)
+        e.send(word + b"x\r")                      # not a command: the shell must say so
+        if not e.wait(rb"(not found|cannot start): " + word + b"x", 5, p1):
+            return "REPEAT-LOST"
+    return "a typed line that begins with the output just printed, 3 times"
+
+
 def rnd(seed, n=2000):
     r = random.Random(seed)
     return bytes(x for x in (r.randrange(256) for _ in range(n)) if x != 4)
@@ -124,6 +144,9 @@ CASES = [
     ("echo-ctrl-c", lambda e: run_echo(e, b"\x03")),
     ("echo-command", lambda e: run_echo(e, b"ls /bin\r")),
     ("mm", run_mm),
+    # typed text that repeats what was just printed is input, not an echo:
+    # the shell must run it (the echo canceller once dropped such a line)
+    ("repeat", lambda e: run_repeat(e)),
     ("mux-short", lambda e: run_bytes(e, b"\x1eHMX" + b"ls\r" + b"\x1eHM" + b"\x1e\x1eHMXX\r")),
     ("mux-garbage", lambda e: run_bytes(e, b"\x1eHMX1" + bytes(range(256)) * 2 + b"\x7e\x00\x78\xf0\x7e" * 8)),
     ("random-1", lambda e: run_bytes(e, rnd(1))),
@@ -142,6 +165,9 @@ for name, fn in CASES:
             print("[fuzz] FAIL: %s: no prompt" % name); bad += 1; continue
         e.pump(1.0)
         what = fn(e)
+        if what == "REPEAT-LOST":
+            print("[fuzz] FAIL: %s: a typed line that repeats the output just printed was dropped" % name); bad += 1
+            continue
         # the line quiet (longer than the console's squelch), then Ctrl-C
         # until the first shell answers: a stream may have left a quote or a
         # block open, an editor running, a program reading

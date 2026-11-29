@@ -143,7 +143,11 @@ con_tmp: Array[64, uint8]          # ... and echo or held messages on their way 
 # been still (the "head", EC_HEAD bytes at most) are remembered for
 # EC_WINDOW ms.  Input that is exactly the echo of that head, from its first
 # byte on, is held back; after EC_K such bytes in a row (or a whole short
-# head and nothing else for EC_HOLD ms) it is an echo: the held bytes are
+# head and nothing else for EC_HOLD ms) it is an echo -- but only if the
+# held bytes include the line discipline's mark: a CR or LF that came back
+# as CR LF, or a control character as ^X.  Text typed that merely repeats
+# what was printed (`notetest` just after notetest printed its name; a
+# number the shell printed) has neither, and is input: the held bytes are
 # thrown away and input is dropped until the line has been quiet for
 # MUX_SQUELCH ms (the squelch of the shared mode), which ends the loop.
 # Anything else gives the held bytes back in order, EC_HOLD ms late at the
@@ -164,6 +168,7 @@ ec_pos: Array[2, uint32]            # per line: the head byte whose echo is expe
 ec_sub: Array[2, uint32]            # ... and which of its two echo bytes
 ec_n: Array[2, uint32]              # ... and how many bytes are held
 ec_ht: Array[2, uint64]             # ... since when
+ec_marks: Array[2, uint32]          # ... and how many of them were the two-byte echo of a CR, an LF or a control character
 con_echo_squelches: uint64 = 0      # statistics: how often an echo was recognised
 con_echo_dropped: uint64 = 0        # ... and the held bytes thrown away with it
 
@@ -193,9 +198,20 @@ def _ec_step(l: uint32):
     if _ec_two(cast[uint32](ec_head[ec_pos[l]])) != 0 and ec_sub[l] == 0:
         ec_sub[l] = 1
     else:
+        if ec_sub[l] != 0:
+            ec_marks[l] = ec_marks[l] + 1
         ec_sub[l] = 0
         ec_pos[l] = ec_pos[l] + 1
     ec_n[l] = ec_n[l] + 1
+
+
+# Is what line l holds an echo?  Enough of it, with a two-byte echo in it.
+def _ec_is_echo(l: uint32, enough: uint32) -> uint32:
+    if ec_n[l] < enough:
+        return 0
+    if ec_marks[l] == 0:
+        return 0
+    return 1
 
 
 # A byte a process writes to the plain console.  Thread context.
@@ -225,6 +241,8 @@ def _ec_confirm(l: uint32):
     con_echo_dropped = con_echo_dropped + cast[uint64](ec_n[l])
     ec_n[0] = 0
     ec_n[1] = 0
+    ec_marks[0] = 0
+    ec_marks[1] = 0
     ec_len = 0
     con_squelch = 1
     con_squelch_t = sched_now()
@@ -237,6 +255,7 @@ def _ec_flush(l: uint32):
     ec_pos[l] = 0
     ec_sub[l] = 0
     ec_n[l] = 0
+    ec_marks[l] = 0
     k: uint32 = 0
     while k < n and k < 48:
         tmp[k] = cast[uint8](_ec_expect(l))
@@ -245,6 +264,7 @@ def _ec_flush(l: uint32):
     ec_pos[l] = 0
     ec_sub[l] = 0
     ec_n[l] = 0
+    ec_marks[l] = 0
     j: uint32 = 0
     while j < k:
         console_uart_input(cast[uint32](tmp[j]))
@@ -259,19 +279,21 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
     now: uint64 = sched_now()
     if ec_n[l] == 0 and now - ec_t > EC_WINDOW:
         return 0
+    if ec_n[l] != 0 and ec_pos[l] >= ec_len:
+        if _ec_is_echo(l, EC_MIN) != 0:
+            _ec_confirm(l)              # a whole short head came back, and more behind it
+            return 1
+        _ec_flush(l)                    # the whole head matched, and no line-discipline mark in it: input
     if ec_pos[l] < ec_len and c == _ec_expect(l):
         if ec_n[l] == 0:
             ec_ht[l] = now
             sched_periodic_soon(EC_HOLD)
         _ec_step(l)
-        if ec_n[l] >= EC_K:
+        if _ec_is_echo(l, EC_K) != 0:
             _ec_confirm(l)
         return 1
     if ec_n[l] == 0:
         return 0
-    if ec_pos[l] >= ec_len and ec_n[l] >= EC_MIN:
-        _ec_confirm(l)                  # a whole short head came back, and more behind it
-        return 1
     _ec_flush(l)
     if ec_len != 0 and c == _ec_expect(l):
         ec_ht[l] = now
@@ -289,7 +311,7 @@ def _ec_timeout():
     while l < 2:
         if ec_n[l] != 0:
             if now - ec_ht[l] >= EC_HOLD:
-                if ec_pos[l] >= ec_len and ec_n[l] >= EC_MIN:
+                if ec_pos[l] >= ec_len and _ec_is_echo(l, EC_MIN) != 0:
                     _ec_confirm(l)
                 else:
                     _ec_flush(l)

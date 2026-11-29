@@ -197,8 +197,10 @@ def unit():
 def sim_tests():
     A = hmflash.load_image(os.path.join(BUILD, "hmicro.bin"))
     B = hmflash.Image(A.base, A.data, "B")
+    # six pages of the unused space below /bin (which starts at 0x60000):
+    # blank in A, so they are only written, not erased
     for k in range(6):
-        struct.pack_into("<I", B.data, 0x30000 + k * 0x1000 + 8, 0xB0B0B0B0)
+        struct.pack_into("<I", B.data, 0x60000 - A.base - (k + 1) * 0x1000 + 8, 0xB0B0B0B0)
     struct.pack_into("<I", B.data, 0x3000 + 0x400, 0x12345678)
     B.fix_crc()
     fl = os.path.join(OUT, "sim.flash")

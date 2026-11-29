@@ -39,7 +39,7 @@ and is even less tested than the Express: it has never run on a Sense.
 | Flow control | XON/XOFF sent by default (`picocom --flow x`); an RTS line is optional ("Build options") |
 | LEDs, button | red P1.15 (`/dev/gpio/red`; the heartbeat until something writes to it), blue P1.10 (`/dev/gpio/blue`), user switch P1.02 (`/dev/gpio/button`) |
 | Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
-| Programs | `/bin` runs in place from flash (RWPI); 39 programs |
+| Programs | `/bin` runs in place from flash (RWPI); 40 programs |
 | Image | stage-0 at 0x26000 (8 KB), the system at 0x28000..0xA28C0; must end below **0xAD000** ("Layout and the size limit") |
 | RAM | kernel heap 67 KB, program arena 160 KB; the shell at its prompt is a 28 KB block of it |
 | Checks without the board | `make test-nrf52 ADDER=../adder` (section 6) |
@@ -250,11 +250,11 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`):
 |--|--|--|
 | MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
 | stage-0 of the firmware self-update: reset stub and flasher, 4,900 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
-| vector table, image table, kernel code and constants (flash storage included) | 0x28000..0x51DC8 | 171,464 |
-| unused (the `/bin` window starts on a 128 KB boundary for the MPU) | 0x51DC8..0x60000 | 57,912 |
-| `/bin`: 39 programs, run in place | 0x60000..0xA2870 | 272,496 |
-| `.data` initial values | 0xA2870..0xA28C0 | 80 |
-| **spare below 0xAD000** | 0xA28C0..0xAD000 | **42,816** |
+| vector table, image table, kernel code and constants (flash storage, USB, the robot drivers included) | 0x28000..0x596D0 | 202,448 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU; kernel code may grow into it) | 0x596D0..0x60000 | 26,928 |
+| `/bin`: 40 programs, run in place | 0x60000..0xA5240 | 283,200 |
+| `.data` initial values | 0xA5240..0xA52C8 | 136 |
+| **spare below 0xAD000** | 0xA52C8..0xAD000 | **32,056** |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
 
 RAM, at this commit:

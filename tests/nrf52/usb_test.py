@@ -29,6 +29,8 @@ import os, re, socket, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RENODE = os.environ.get("RENODE", "/var/tmp/hackerslide-agent/tools/dl-renode-1.17.1/renode_1.17.1-portable/renode")
 BUILD, OUT = sys.argv[1], sys.argv[2]
+# the programs in /bin, what `ls /bin | wc` counts
+NPROG = len([f for f in os.listdir(os.path.join(BUILD, "user")) if "." not in f])
 os.makedirs(OUT, exist_ok=True)
 fails = 0
 nok = 0
@@ -225,9 +227,9 @@ try:
     check(t is not None and "\ntyped-on-the-usb-line\n" in t, "USB line: a command typed there runs and prints there")
     u0 = len(uart.buf)
     t = usb.sh("ls /bin | wc")
-    check(t is not None and re.search(r"^39 39 \d+$", t, re.M), "USB line: a pipeline")
+    check(t is not None and re.search(r"^%d %d \d+$" % (NPROG, NPROG), t, re.M), "USB line: a pipeline")
     uart.pump(0.3)
-    check("39 39" in uart.text(u0), "... and the same output is on the UART: the console has two lines")
+    check("%d %d" % (NPROG, NPROG) in uart.text(u0), "... and the same output is on the UART: the console has two lines")
     t = uart.sh("echo typed-on-the-uart")
     check(t is not None and "\ntyped-on-the-uart\n" in t, "UART line: still a console (input from either line)")
     t = usb.sh("seq 1 400", 120)
@@ -299,7 +301,7 @@ try:
     f = usbfile(uart)
     check("state off (no VBUS)" in f and re.search(r"^buffer_bytes 0$", f, re.M), "cable pulled: the controller is off and its 448 bytes are given back")
     t = uart.sh("ls /bin | wc")
-    check(t is not None and re.search(r"^39 39 \d+$", t, re.M), "... and the UART console goes on")
+    check(t is not None and re.search(r"^%d %d \d+$" % (NPROG, NPROG), t, re.M), "... and the UART console goes on")
     cmd("sysbus.power Vbus true")
     t0 = time.monotonic()
     while time.monotonic() - t0 < 30 and sum("the port is open" in l for l in hostlog()) < 3:

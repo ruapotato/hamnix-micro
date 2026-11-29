@@ -328,11 +328,11 @@ Flash (1 MB)
 0x000F4000  Adafruit's bootloader                         never written
 0x000EA000  the bootloader layout's application-data area never written
 0x000AD000  __uf2_limit: bootloader 0.2.6 writes nothing at or above this
-0x000A28C0  end of the image (42,816 bytes below the limit)
-0x000A2870  initial values of .data                   80 bytes
-0x00060000  /bin: 39 programs, run in place      272,496 bytes
-0x00051DC8  end of kernel code and constants; unused up to 0x60000
-0x00028000  vector table, image table, kernel    171,464 bytes
+0x000A52C8  end of the image (32,056 bytes below the limit)
+0x000A5240  initial values of .data                  136 bytes
+0x00060000  /bin: 40 programs, run in place      283,200 bytes
+0x000596D0  end of kernel code and constants; unused up to 0x60000
+0x00028000  vector table, image table, kernel    202,448 bytes
 0x00026000  stage-0 of the firmware update (update.md)  8,192 bytes
 0x00001000  SoftDevice S140 (not used; left as it is)
 0x00000000  MBR

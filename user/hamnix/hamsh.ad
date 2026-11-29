@@ -72,6 +72,7 @@ extern def sys_chdir(path: Ptr[char]) -> int32
 extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 extern def sys_rfork(flags: int32) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
 extern def hmicro_rfork_refused() -> uint32   # Hamnix Micro (user/rt/rt.ad): the last rfork was refused for lack of memory
 extern def sys_bind(new: Ptr[char], old: Ptr[char], flag: int32) -> int32
 extern def sys_unmount(new: Ptr[char], old: Ptr[char]) -> int32
@@ -12580,6 +12581,9 @@ def _jobs_reap_quiet() -> int32:
     return got
 
 
+sh_reaped: int32 = 0                # jobs collected by sh_rfork whose slots the kernel may not have released yet
+
+
 def sh_rfork(flags: int32) -> int32:
     # rfork for the shell.  Background jobs that have ended keep their
     # process slot in the kernel until the shell has waited for them.  A
@@ -12587,8 +12591,15 @@ def sh_rfork(flags: int32) -> int32:
     # a loop that starts many, comes before the next prompt and found the
     # kernel's table full.  So collect them first (one system call for each
     # job that is still marked running, none when there are no jobs).
-    _jobs_reap_quiet()
-    return sys_rfork(flags)
+    sh_reaped = sh_reaped + _jobs_reap_quiet()
+    pid: int32 = sys_rfork(flags)
+    if pid < 0 and sh_reaped > 0:
+        # The kernel gives a collected process's slot back from its reaper
+        # thread, which runs when this one waits: let it, and try once more.
+        sh_reaped = 0
+        sys_sleep_ms(20)
+        pid = sys_rfork(flags)
+    return pid
 
 
 def _job_wait_foreground(slot: uint64) -> int32:

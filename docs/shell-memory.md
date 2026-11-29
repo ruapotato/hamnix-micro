@@ -487,8 +487,9 @@ is what is left of the 96 KB below the program arena, from 57,488 to
   section 9), and a missed request would spoil one line's text instead of
   faulting.
 * More background jobs start than before (ten `sleep 3 &` of fourteen
-  where eight did): the thread table (16) is what ends it. The shell now
-  collects ended jobs before it starts a process (section 9).
+  where eight did): the thread table (16) is what ends it. The line typed
+  right after such a burst may still fail to start a pipeline; the one
+  after it works. An attempt to cure that did not (section 9): open.
 * `arenas gc` in the middle of a line leaves the strings where they are
   while a line buffer is in use (it counts as `gcstrskip`).
 * `sort`, `vi`, `ls`, `cp -r` and `exportfs` were tested with small inputs
@@ -579,7 +580,7 @@ operation builds.
 
 | found | fix | cost |
 |--|--|--|
-| A line typed straight after a burst of background jobs found no process slot (ended jobs were collected only at a prompt) | the shell waits for ended jobs before every `rfork`, and before saying its job table is full | none |
+| A line typed straight after a burst of more background jobs than fit (fourteen `sleep 3 &` on the Feather) cannot start a pipeline; the line after it can. 0.8 started eight of the fourteen and the next line worked | the shell now waits for ended jobs before every `rfork` and tries once more after 20 ms. **This did not cure it** in the Feather session (`tests/nrf52/mem_session.txt` still lets one line go by); the cause is not found. Open | none |
 | **A shell that could not grow could not collect garbage either** (the collector borrowed its tables by growing the block): after one line that ran out of memory every later line failed, `kill` and `rm` too, until another process gave memory back. 0.8 had the tables as static arrays | the block is always kept as much longer than the arenas as a collection of them needs (`_shm_gc_room`) | 2.8 KB at the prompt |
 | `ls` needed 512 bytes from the kernel before it listed anything, and said `listdir failed` without them | the first 512 bytes are part of `ls`; a listing cut short says "out of memory" | 512 bytes while `ls` runs |
 | `tail` on the Feather kept 2,048 bytes and 128 lines (0.8: 8,192 and 512) and printed the wrong lines beyond, silently | a window on the end of the input, 2 KB in the program, grown up to 16 KB only when the lines asked for need it | none (its block is 3.5 KB) |

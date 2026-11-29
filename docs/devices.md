@@ -210,6 +210,28 @@ must be exact.
 Not tried on the board: `gpioev` (needs the switch pressed), a servo, SPI
 and the second UART (need wiring), PWM on a pin someone watched.
 
+## I2C and the CardKB keyboard (Feather, Teensy 4.1), 2026-11-29
+
+`/dev/i2c/0` now has a real controller behind it on both boards: the
+Feather's TWIM0 on **SDA P0.12, SCL P0.11** (the pins marked SDA and SCL;
+the chip's own 13 k pull-ups, the Feather has none) and the Teensy 4.1's
+LPI2C1 on pins 18 (SDA) and 19 (SCL), both at 100 kHz.
+
+A CardKB-type keyboard on that bus (address 0x5F) is polled every 20 ms and
+what it types is console input, beside the UART and USB. Wire its Grove
+cable: black GND, red 3.3 V (the CardKB is specified for 5 V: try 3.3 V
+first), yellow SDA, white SCL. The keys, including Fn + letter for Ctrl +
+letter since it has no Ctrl key, are in
+[`boards/teensy41-first-boot.md`](boards/teensy41-first-boot.md) section 5.
+To see whether it answers: `echo "r 5f 1" > /dev/i2c/0/ctl ; cat /dev/i2c/0/ctl`
+(`nack` when nothing is there).
+
+**Neither has run on a chip.** The Teensy's LPI2C driver was tested against
+a register model (`tests/imxrt/drvtest.sh`); the Feather's TWIM driver has
+no emulator model at all (Renode's nRF52840 models used here have no TWIM:
+there the peripheral does not answer and the board starts without I2C, as
+before). The key mapping is tested (`tests/imxrt/kittest.sh`).
+
 ## A robot's brain: a walkthrough
 
 A script that waits for the user switch, then steers a servo by a

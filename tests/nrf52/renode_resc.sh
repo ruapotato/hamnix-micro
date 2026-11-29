@@ -28,6 +28,7 @@ include @$(pwd)/tests/nrf52/renode/HmNrfUarte.cs
 include @$(pwd)/tests/nrf52/renode/HmNrfNvmc.cs
 mach create "feather"
 machine LoadPlatformDescription @$(pwd)/$REPL
+sysbus SilenceRange <0xE0001000 0x1000>
 sysbus.uart0 XonXoff $X
 sysbus.uart0 IrqDelayMicroseconds ${IRQ_DELAY_US:-0}
 sysbus.nvmc Strict ${NVMC_STRICT:-false}

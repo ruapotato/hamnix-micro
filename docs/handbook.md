@@ -1161,14 +1161,28 @@ recognises such an echo and drops it (`drivers/tty/console.ad`, "the echo
 of the other end"): input that is exactly the echo of what a program
 printed within the last 200 ms, **and** that carries the line
 discipline's mark (a line end that came back as CR LF, or a control
-character as `^X`) is held back; after eight such bytes it is an echo, and
-input is ignored until the line has been quiet for half a second.  The
-line being typed when it happened is thrown away (cooked mode), or the
-shell at its prompt gets a Ctrl-C (raw mode), so nothing that was echoed
-can become part of a command.  Text a person types never has the mark, and
-is never held for more than a moment (0.03 s for a reader that waits, up
-to 0.25 s for the shell, which polls).  `/proc/console` shows
-`echo_recognised`, `echo_bytes_held` and `echo_filter`;
+character as `^X`) is held back; after eight such bytes it is an echo.
+The output that starts it may begin with a CR (the shell's line editor
+redraws its line with one): its echo, CR LF, is recognised too, and on a
+line other than the one being typed on it never acts as Enter.  On the
+line being typed on, a CR there is that person's Enter and is given at
+once (no delay); on a board with one line the CR of such an echo may
+therefore end the line being typed, but nothing the device printed runs.  **Then the line it came on is muted**: the console sends
+no more output to that line and ignores what comes on it, so the loop ends
+at once.  Nothing else is touched: the other line, the shell and the line
+being typed go on exactly as if the echoing port were closed (on the
+Feather: a `cat /dev/ttyACM0` left open does not disturb the UART
+console).  A muted line is heard again when its host opens it afresh
+(USB: the port opened again, which raises DTR; a bus reset; the cable),
+when Ctrl-Q comes on it, or when something comes on it after it has been
+silent for half a second (nothing is sent to a muted line, so nothing can
+be an echo by then).  On a board with one line (QEMU, the Teensy) the
+output goes on and only the line's input is ignored while it echoes.
+Text a person types never has the mark, and is never held for more than a
+moment (0.03 s for a reader that waits, up to 0.25 s for the shell, which
+polls).  `/proc/console` shows `echo_recognised`, `echo_bytes_held`,
+`echo_filter`, `echo_muted_uart`, `echo_muted_usb`, `echo_unmutes` and
+`echo_muted_bytes`; `/dev/usb` shows `console_muted`;
 `echo echofilter off > /dev/consctl` turns it off (`on` again).
 **The clean fix is on the PC**: open the port in raw mode (`picocom`,
 `tools/hmterm.py`, or `stty -F /dev/ttyACM0 raw -echo` first), and keep

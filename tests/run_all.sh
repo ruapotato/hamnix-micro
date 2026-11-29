@@ -499,7 +499,8 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'echo pipeline interrupted $status'
     sh 'cat /proc/tasks > /tmp/tasks2'
     sh 'grep -c ptest < /tmp/tasks2'
-    # there are no here-documents in this hamsh: `cat << EOF` is cat on the console
+    # there are no here-documents in this hamsh: `cat << EOF` reads a file EOF (it was cat on the console
+    # while a redirection that could not be opened was ignored)
     shn 'cat << EOF'; sleep 0.5; say 'not a here-document\r'; sleep 0.3; say '\x03'
     sh 'echo no-heredoc $status'
     # programs copied from Hamnix
@@ -905,7 +906,8 @@ expect "shell: def and a call" $S '^hello world from a function$'
 [ "$(grep -c '^history-probe$' $S)" = 2 ] && ok "shell: up-arrow recalls an earlier line" || bad "shell: history-probe seen $(grep -c '^history-probe$' $S) times, expected 2"
 expect "shell: Tab completes a command name (ec -> echo)" $S '^completed-command$'
 expect "shell: Ctrl-C ends a three-stage pipeline (status 130)" $S '^pipeline interrupted 130$'
-expect "shell: no here-documents: cat << EOF reads the console until Ctrl-C" $S '^no-heredoc 130$'
+expect "shell: no here-documents: cat << EOF is a redirection from a file EOF, which is not there: an error, cat is not started" $S '^hamsh: cannot open EOF for reading: file does not exist$'
+expect "shell: ... with status 127" $S '^no-heredoc 127$'
 expect "shell: seq, sort -r, head" $S '^5$'
 expect "shell: sort | uniq -c" $S '^ *2 pear$'
 expect "shell: tr" $S '^SHOUT$'
@@ -1148,8 +1150,12 @@ echo "[test] info: with / full: file data $fd kB, largest free block of the kern
 after still-starts '^200000 200000 1288895$' 3 && ok "memory: ... and a program still starts (the reserve: one process): wc < /tmp/a" || bad "memory: wc did not run with / full"
 after refilled '^5000 5000 23893$' 3 && ok "memory: rm gives the memory back: the file that was refused can be written" || bad "memory: after rm the file was not written"
 nref="$(grep -c '^hamsh: cannot start: sleep$' $M)"; njob="$(grep -cE '^\[[0-9]+\] [0-9]+$' $M)"
-[ "$nref" -ge 1 ] && [ $((nref + njob)) = 34 ] && ok "memory: 34 background jobs at once: $njob started, $nref refused, each with a message" || bad "memory: $njob jobs started and $nref refused, of 34"
-expect "memory: ... and the kernel's reason on the shell's descriptor 2" $M 'hamsh: out of memory: no new process \(rfork: out of process slots or memory\)$'
+# Since the shell collects ended jobs before it starts a program, the first
+# `sleep 3` may have ended and made room before the last is started: all 34
+# can start.  (Refusals and their message: the Feather session,
+# tests/nrf52/renode_mem.sh, where fourteen do not fit.)
+[ $((nref + njob)) = 34 ] && ok "memory: 34 background jobs in a row: $njob started, $nref refused, each with a message" || bad "memory: $njob jobs started and $nref refused, of 34"
+[ "$nref" = 0 ] || expect "memory: ... and the kernel's reason on the shell's descriptor 2" $M 'hamsh: out of memory: no new process \(rfork: out of process slots or memory\)$'
 after after-bomb "^$NPROG $NPROG [0-9]+\$" 40 && ok "memory: when the jobs have ended, commands start again" || bad "memory: no pipeline after the burst of jobs"
 grep -q 'fault\|FAULT\|ended:' $M && bad "memory: a fault was reported during the session" || ok "memory: no fault, no hang: every command was answered"
 nmark="$(grep -c '^she-[0-9]*-done$' $M)"

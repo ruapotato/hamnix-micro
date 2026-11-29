@@ -16,9 +16,10 @@
  *                     cached: kernel data, stacks, kernel heap.
  *   OCRAM 0x20200000  512 KB of on-chip RAM (OCRAM2 in the manual) and, right
  *                     after it at 0x20280000, FlexRAM banks 10-15 configured
- *                     as OCRAM (192 KB): 704 KB, contiguous, on the AXI bus,
- *                     executable: the program arena.  Programs run from here,
- *                     so it is the only place a process can live.  (NXP's
+ *                     as OCRAM (192 KB): 704 KB, contiguous, on the AXI bus:
+ *                     the program arena.  A process's block holds its stack,
+ *                     data and heap; its code runs in place from /bin in the
+ *                     flash (RWPI, board.mk).  (NXP's
  *                     own MIMXRT1062xxxxx_flexspi_nor.ld treats 0x20200000 +
  *                     768 KB as one region for the default FlexRAM split.)
  * The 512 KB FlexRAM split is __flexram_bank_config below, written to
@@ -71,9 +72,22 @@ SECTIONS
         __vectors_start = .;
         KEEP(*(.vectors))
         *(.text .text.*)
-        *(.rodata .rodata.*)
+        *(EXCLUDE_FILE(*romfs.o) .rodata EXCLUDE_FILE(*romfs.o) .rodata.*)
         . = ALIGN(8);
         __text_end = .;
+    } > FLASH
+
+    /* /bin: the ROM file table.  Programs are RWPI (board.mk) and their code
+     * runs here in place, so the MPU opens this window -- and only this --
+     * read-only and executable to processes (board.ad board_mpu_xip_*: the
+     * smallest power-of-two region with the table on its sub-region
+     * boundaries).  On a 128 KB boundary so that the region stays small. */
+    .romfs ALIGN(0x20000) :
+    {
+        __romfs_start = .;
+        KEEP(*romfs.o(.rodata .rodata.*))
+        . = ALIGN(8);
+        __romfs_end = .;
     } > FLASH
 
     /DISCARD/ : { *(.ARM.exidx* .ARM.extab* .ARM.attributes .comment .note*) }

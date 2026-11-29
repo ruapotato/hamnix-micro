@@ -13,10 +13,11 @@
 #     0x20200000, so processes get the same MPU blocks.
 # Then types the shell session of `make test` (tests/run_all.sh, part 8) at
 # it.  Differences from that session, because of the memory: a script is run
-# with `source` (a second shell cannot fit beside the first: here the
-# shell's code is in RAM too, and a block of 320 KB needs a 512 KB MPU
-# region, of which the 704 KB arena has one), and `hamsh FILE` is expected
-# to fail cleanly.
+# with `source` as well as with `hamsh FILE`: the programs are RWPI and their
+# code runs in place from the ROM table, as on the Teensy (this image's
+# /bin is put on a 128 KB boundary in QEMU's code memory and the board's
+# in-place window opened over it, as boards/teensy41/board.ad does), so a
+# second shell's block (data and stack only) fits beside the first.
 # What this does NOT emulate: the Teensy's clocks and peripherals, cache and
 # bus timing, and the kernel's static data living in 256 KB of DTCM (the
 # sizes are the same; QEMU's RAM is larger).
@@ -38,10 +39,24 @@ arena=$(( 0x$(llvm-nm $T/hmicro.elf | awk '$3=="__prog_end"{print $1}') - 0x$(ll
 echo "[t41mem] Teensy kernel heap $heap bytes, program arena $arena bytes"
 # (The QEMU board's emulated display stays off in this image: its
 # board_display_start refuses with a heap as small as the Teensy's.)
-bash scripts/mkroot.sh $B/root mps2_an500 boards/mps2_an500/config.ad=boards/teensy41/config.ad || exit 1
+# The QEMU board with the Teensy's in-place window: its four board_xip /
+# board_mpu_xip functions replaced by the Teensy's (boards/teensy41/board.ad).
+python3 -I - boards/mps2_an500/board.ad boards/teensy41/board.ad $B/board_xip.ad <<'PY' || exit 1
+import sys, re
+q, t, out = (open(sys.argv[1]).read(), open(sys.argv[2]).read(), sys.argv[3])
+def fn(src, name):
+    m = re.search(r'^def ' + name + r'\(.*?(?=^\S)', src, re.S | re.M)
+    return m.group(0)
+for name in ('board_mpu_xip_rbar', 'board_mpu_xip_rasr', 'board_xip_lo', 'board_xip_hi'):
+    q = q.replace(fn(q, name), '')
+add = fn(t, 'board_xip_lo') + fn(t, 'board_xip_hi') + fn(t, '_xip_size') + fn(t, 'board_mpu_xip_rbar') + fn(t, 'board_mpu_xip_rasr')
+q = q + '\n\n# tests/imxrt/t41mem.sh: the Teensy\'s in-place window\nextern def __romfs_start()\nextern def __romfs_end()\n\n\n' + add
+open(out, 'w').write(q)
+PY
+bash scripts/mkroot.sh $B/root mps2_an500 boards/mps2_an500/config.ad=boards/teensy41/config.ad boards/mps2_an500/board.ad=$B/board_xip.ad || exit 1
 (cd $B/root && "$AC" --backend=llvm --target=thumbv7em-none-eabihf init/main.ad "$(pwd)/../hmicro.ll") > $B/compile.log 2>&1 || { cat $B/compile.log; exit 1; }
 clang $CPU -O2 -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-override-module -c $B/hmicro.ll -o $B/hmicro.o || exit 1
-PROGS="hello ptest crel halt echo cat ls cp rm mkdir wc head grep hamsh"
+PROGS="hello ptest halt echo cat ls cp rm mkdir wc head grep ps hamsh"
 bash scripts/mkromfs.sh $B/romfs.S $(for p in $PROGS; do echo $T/user/$p; done) || exit 1
 clang $CPU -ffreestanding -c $B/romfs.S -o $B/romfs.o || exit 1
 python3 - boards/mps2_an500/link.ld $B/link.ld $heap $arena <<'PY'
@@ -59,6 +74,28 @@ s = s.replace(old, '''    /* tests/imxrt/t41mem.sh: the Teensy 4.1's kernel heap
     __prog_start = 0x60800000;
     __prog_end = __prog_start + %d;
     ASSERT(__heap_end <= __prog_start, "heap overlaps the arena")''' % (heap // 16 * 16, arena))
+old = """        *(.text .text.*)
+        *(.rodata .rodata.*)
+        . = ALIGN(8);
+        __text_end = .;
+    } > CODE
+"""
+assert old in s
+s = s.replace(old, """        *(.text .text.*)
+        *(EXCLUDE_FILE(*romfs.o) .rodata EXCLUDE_FILE(*romfs.o) .rodata.*)
+        . = ALIGN(8);
+        __text_end = .;
+    } > CODE
+
+    /* tests/imxrt/t41mem.sh: /bin on a 128 KB boundary, run in place */
+    .romfs ALIGN(0x20000) :
+    {
+        __romfs_start = .;
+        KEEP(*romfs.o(.rodata .rodata.*))
+        . = ALIGN(8);
+        __romfs_end = .;
+    } > CODE
+""")
 open(dst, 'w').write(s)
 PY
 ld.lld -T $B/link.ld --gc-sections -nostdlib -static -o $B/hmicro.elf build/startup.o build/aeabi.o build/cpu.o build/switch.o build/c/font8x8.o build/c/sht4x_i2c.o build/c/sensirion_i2c.o build/c/sensirion_common.o build/c/libc.o $B/romfs.o $B/hmicro.o || exit 1
@@ -115,10 +152,14 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh "echo 'if n == 42 { echo script n is \$n }' >> /tmp/s.hsh"
     sh "echo 'echo script piped | wc' >> /tmp/s.hsh"
     sh 'source /tmp/s.hsh'
-    shn 'hamsh /tmp/s.hsh'
+    sh 'cp /tmp/s.hsh /tmp/s2.hsh'
+    sh "echo 'exit 5' >> /tmp/s2.hsh"
+    shn 'hamsh /tmp/s2.hsh'
     sh 'echo second shell status $status'
     sh 'for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] { echo loop $i | wc }'
     sh 'ls /tmp | wc'
+    sh 'cat /proc/meminfo'
+    sh 'ps'
     say 'halt 0\r'
 else
     bad "the shell never printed its prompt"
@@ -152,8 +193,11 @@ expect "script by source: started" $S '^script started$'
 expect "script: for loop" $S '^script word beta$'
 expect "script: arithmetic and if" $S '^script n is 42$'
 expect "script: built-in into a pipe" $S '^1 2 13$'
-if grep -q '^second shell status 0$' $S; then bad "a second shell started: the arena should not hold two"
-else ok "a second shell does not fit and fails cleanly: '$(grep -m1 -iE 'memory|cannot|no space|ENOMEM|hamsh:.*/bin/hamsh' $S | head -c 100)' / $(grep -m1 '^second shell status' $S)"; fi
+expect "a second shell (hamsh FILE) runs a script beside the first and ends with its status" $S '^second shell status 5$'
+[ "$(grep -c '^script n is 42$' $S)" = 2 ] && ok "the script ran twice: by source and by a second shell" || bad "the script ran $(grep -c '^script n is 42$' $S) times, expected 2"
+shkb="$(awk '$NF=="hamsh" && $5=="proc" {print $6; exit}' $S)"
+[ -n "$shkb" ] && [ "$shkb" -lt 256 ] && ok "the shell's block is ${shkb} KB at the prompt (its code is not in it: run in place)" || bad "the shell's block is '${shkb}' KB (expected under 256 with its code in flash)"
+
 n12="$(grep -cE '^1 2 [78]$' $S)"
 [ "$n12" = 12 ] && ok "a loop of 12 pipelines, 24 processes one after another (the shell's arenas and collector at the Teensy sizes)" || bad "the loop of 12 pipelines printed $n12 counts"
 nmark="$(grep -c '^0 0 0$' $S)"

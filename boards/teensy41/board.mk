@@ -4,13 +4,20 @@
 #   make BOARD=teensy41            build/teensy41/hmicro.elf, .bin, .hex
 #   make test-teensy               everything that can be checked without it
 # The image is the system image (init + shell); the QEMU test images do not
-# exist for this board.  Programs are built for size (they are copied into
-# the program arena to run); the sizes of their buffers, of the shell's
-# arenas and of the kernel's tables on this board are in config.ad, progs.ad
-# and shell.ad here.
+# exist for this board.  Programs are built for size, as RWPI (PROG_ABI=rwpi,
+# docs/porting.md section 5): their code runs in place from the flash (the
+# ROM table at __romfs_start, link.ld), and only their data, stack and heap
+# take a block of the program arena.  The sizes of their buffers, of the
+# shell's arenas and of the kernel's tables on this board are in config.ad,
+# progs.ad and shell.ad here.
 IMAGES := hmicro
 BOARD_ALL := $(B)/hmicro.hex $(B)/hmicro.bin
+PROG_ABI := rwpi
+# The glyphs of the panel's text console (drivers/display/ccon.ad).
+BOARD_COBJS := $(B)/c/font6x13.o
 PROG_AFLAGS := --llvm-optsize
+# crel is a test of PIE relocations (an RWPI program cannot have them).
+PROGS_SKIP := crel
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768

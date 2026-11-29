@@ -37,7 +37,11 @@ hmicro_vectors:
         .word   board_power_handler     /* IRQ 0: CLOCK_POWER: the USB supply */
         .word   irq_default_handler     /* IRQ 1: RADIO                   */
         .word   uart0_rx_handler        /* IRQ 2: UARTE0 = the console    */
-        .rept   14                      /* IRQ 3..16                      */
+        .rept   3                       /* IRQ 3..5                       */
+        .word   irq_default_handler
+        .endr
+        .word   board_gpiote_handler    /* IRQ 6: GPIOTE = watched pins   */
+        .rept   10                      /* IRQ 7..16                      */
         .word   irq_default_handler
         .endr
         .word   board_rtc1_handler      /* IRQ 17: RTC1 = scheduler tick  */
@@ -45,7 +49,8 @@ hmicro_vectors:
         .word   irq_default_handler
         .endr
         .word   board_usbd_handler      /* IRQ 39: USBD = the console's USB line */
-        .rept   8                       /* IRQ 40..47                     */
+        .word   board_uarte1_handler    /* IRQ 40: UARTE1 = /dev/uart/1   */
+        .rept   7                       /* IRQ 41..47                     */
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors

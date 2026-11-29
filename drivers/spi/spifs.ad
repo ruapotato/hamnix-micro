@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- an SPI bus (this board the master) as files, and for
+# drivers in the kernel.
+#
+#   /dev/spi/0/ctl    write one command a line:
+#       pins SCK MOSI MISO   the three pins (the board has a default)
+#       cs PIN               a chip-select pin, driven low for the length of
+#                            every transfer; "cs none" (the default): none,
+#                            drive one yourself through /dev/gpio
+#       mode 0|1|2|3         clock polarity and phase (default 0)
+#       freq HZ              the bit rate wanted; the nearest one the
+#                            hardware has that is not faster is used
+#       order msb|lsb        (default msb)
+#       count N              how many bytes a read of `data` clocks in when
+#                            no write went before (default 1)
+#       x BYTE...            one transfer of those bytes (hexadecimal, at
+#                            most 64): what came back is in the next read
+#       off                  the bus let go: pins free, hardware off
+#                     read: the settings, and "rx 9f c8 40 15\n": what the
+#                     last transfer clocked in (at most 64 bytes shown)
+#   /dev/spi/0/data   binary.  SPI is full duplex: every byte clocked out
+#                     clocks one in.  A write is ONE transfer of those
+#                     bytes (chip select low from its first byte to its
+#                     last); the bytes that came in during it are kept (the
+#                     first 256), and a read from the start returns them.
+#                     A read with nothing kept is a transfer of `count`
+#                     bytes of 0xFF.  So "write the command, read the
+#                     answer" is two transfers; a command and its answer in
+#                     one transfer is one write of command + filler bytes,
+#                     then a read.
+#
+#     echo 'cs 6' > /dev/spi/0/ctl
+#     echo 'x 9f 00 00 00' > /dev/spi/0/ctl ; cat /dev/spi/0/ctl     # a flash chip's id
+#
+# In the kernel: spi_begin(), spi_transfer(tx, rx, n), spi_end() (a display
+# driver).  The pins are claimed (drivers/pins.ad) at the first transfer
+# and given back by "off".  The bus's state and the kept bytes are
+# allocated at the first use.
+
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2
+from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
+from kernel.rt import rt_memset, rt_memcpy
+from mm.slab import kmalloc, kfree
+from drivers.pins import pin_claim, pin_release, PIN_SPI
+
+SPI_KEEP: uint32 = 256              # bytes of a transfer that are kept for a read
+SPI_CHUNK: uint32 = 256             # bytes a transfer hands the hardware at once
+SPI_NOPIN: uint32 = 0xFF
+
+
+class SpiBus:
+    sck: uint32
+    mosi: uint32
+    miso: uint32
+    cs: uint32
+    mode: uint32
+    lsb: uint32
+    freq: uint32                    # wanted
+    real: uint32                    # what the hardware runs at
+    count: uint32
+    up: uint32                      # the hardware is set up and the pins are ours
+    rxn: uint32                     # kept bytes
+    rx: Array[256, uint8]
+
+
+spi_bus: uint64 = 0                 # the SpiBus, allocated at the first use
+spi_setup_fn: Fn[int32, uint32, uint32, uint32, uint32, uint32, uint32]    # (sck, mosi, miso, mode, lsb, hz) -> the rate, or < 0
+spi_xfer_fn: Fn[int32, Ptr[uint8], Ptr[uint8], uint32]                     # (tx, rx, n): both in RAM
+spi_off_fn: Fn[int32, uint32]
+spi_cs_fn: Fn[int32, uint32, uint32]                                       # (pin, level): drive a chip-select pin
+spi_def_sck: uint32 = 0xFF
+spi_def_mosi: uint32 = 0xFF
+spi_def_miso: uint32 = 0xFF
+spi_pins: uint64 = 0                # address of the board's uint64 of usable pins
+spi_lock: Mutex
+spi_transfers: uint64 = 0           # statistics
+
+
+def _bus() -> Ptr[SpiBus]:
+    if spi_bus == 0:
+        a: uint64 = kmalloc(sizeof(SpiBus))
+        if a == 0:
+            return cast[Ptr[SpiBus]](0)
+        rt_memset(a, 0, sizeof(SpiBus))
+        b: Ptr[SpiBus] = cast[Ptr[SpiBus]](a)
+        b[0].sck = spi_def_sck
+        b[0].mosi = spi_def_mosi
+        b[0].miso = spi_def_miso
+        b[0].cs = SPI_NOPIN
+        b[0].freq = 1000000
+        b[0].count = 1
+        spi_bus = a
+    return cast[Ptr[SpiBus]](spi_bus)
+
+
+def _pin_ok(pin: uint64) -> uint32:
+    if pin >= 64 or spi_pins == 0:
+        return 0
+    return cast[uint32]((cast[Ptr[uint64]](spi_pins)[0] >> pin) & 1)
+
+
+def _down(b: Ptr[SpiBus]):
+    if b[0].up == 0:
+        return
+    spi_off_fn(0)
+    pin_release(b[0].sck, PIN_SPI)
+    pin_release(b[0].mosi, PIN_SPI)
+    pin_release(b[0].miso, PIN_SPI)
+    if b[0].cs != SPI_NOPIN:
+        pin_release(b[0].cs, PIN_SPI)
+    b[0].up = 0
+
+
+def _up(b: Ptr[SpiBus]) -> int64:
+    if b[0].up != 0:
+        return 0
+    if _pin_ok(cast[uint64](b[0].sck)) == 0 or _pin_ok(cast[uint64](b[0].mosi)) == 0 or _pin_ok(cast[uint64](b[0].miso)) == 0:
+        return dt_fail(-22, "spi: the pins are not set (pins SCK MOSI MISO)")
+    if b[0].sck == b[0].mosi or b[0].sck == b[0].miso or b[0].mosi == b[0].miso:
+        return dt_fail(-22, "spi: three different pins")
+    if pin_claim(b[0].sck, PIN_SPI) < 0:
+        return dt_fail(-16, "spi: the clock pin is in use by another driver")
+    if pin_claim(b[0].mosi, PIN_SPI) < 0:
+        pin_release(b[0].sck, PIN_SPI)
+        return dt_fail(-16, "spi: the MOSI pin is in use by another driver")
+    if pin_claim(b[0].miso, PIN_SPI) < 0:
+        pin_release(b[0].sck, PIN_SPI)
+        pin_release(b[0].mosi, PIN_SPI)
+        return dt_fail(-16, "spi: the MISO pin is in use by another driver")
+    if b[0].cs != SPI_NOPIN:
+        if pin_claim(b[0].cs, PIN_SPI) < 0:
+            pin_release(b[0].sck, PIN_SPI)
+            pin_release(b[0].mosi, PIN_SPI)
+            pin_release(b[0].miso, PIN_SPI)
+            return dt_fail(-16, "spi: the chip-select pin is in use by another driver")
+        spi_cs_fn(b[0].cs, 1)
+    r: int32 = spi_setup_fn(b[0].sck, b[0].mosi, b[0].miso, b[0].mode, b[0].lsb, b[0].freq)
+    if r < 0:
+        b[0].up = 1
+        _down(b)
+        return dt_fail(-22, "spi: the hardware has no rate that slow")
+    b[0].real = cast[uint32](r)
+    b[0].up = 1
+    return 0
+
+
+# One transfer of n bytes; tx or rx may be 0 (0xFF out, input thrown
+# away).  The first SPI_KEEP bytes that came in are kept when `keep`.
+# Locked.  Chip select, if the bus has one, is low for the whole of it.
+def _transfer(b: Ptr[SpiBus], tx: Ptr[uint8], rx: Ptr[uint8], n: uint64, keep: uint32) -> int64:
+    r: int64 = _up(b)
+    if r < 0:
+        return r
+    bounce: uint64 = kmalloc(cast[uint64](SPI_CHUNK) * 2)
+    if bounce == 0:
+        return dt_fail(-12, "spi: out of memory")
+    to: Ptr[uint8] = cast[Ptr[uint8]](bounce)
+    ti: Ptr[uint8] = cast[Ptr[uint8]](bounce + cast[uint64](SPI_CHUNK))
+    if keep != 0:
+        b[0].rxn = 0
+    if b[0].cs != SPI_NOPIN:
+        spi_cs_fn(b[0].cs, 0)
+    done: uint64 = 0
+    while done < n and r == 0:
+        k: uint64 = n - done
+        if k > cast[uint64](SPI_CHUNK):
+            k = cast[uint64](SPI_CHUNK)
+        if tx != cast[Ptr[uint8]](0):
+            rt_memcpy(bounce, cast[uint64](tx) + done, k)
+        else:
+            rt_memset(bounce, 0xFF, k)
+        if spi_xfer_fn(to, ti, cast[uint32](k)) < 0:
+            r = dt_fail(-5, "spi: the transfer did not finish")
+        else:
+            if rx != cast[Ptr[uint8]](0):
+                rt_memcpy(cast[uint64](rx) + done, cast[uint64](ti), k)
+            if keep != 0:
+                j: uint64 = 0
+                while j < k and b[0].rxn < SPI_KEEP:
+                    b[0].rx[b[0].rxn] = ti[j]
+                    b[0].rxn = b[0].rxn + 1
+                    j = j + 1
+            done = done + k
+    if b[0].cs != SPI_NOPIN:
+        spi_cs_fn(b[0].cs, 1)
+    kfree(bounce)
+    spi_transfers = spi_transfers + 1
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+# ---- for drivers in the kernel -------------------------------------------
+# spi_begin() takes the bus (and sets it up from the files' settings),
+# spi_transfer() is one transfer, spi_end() gives the bus back.  A driver
+# that needs chip select held over several transfers sets "cs none" and
+# drives its pin itself.
+def spi_begin() -> int32:
+    mutex_lock(&spi_lock)
+    b: Ptr[SpiBus] = _bus()
+    if b == cast[Ptr[SpiBus]](0) or _up(b) < 0:
+        mutex_unlock(&spi_lock)
+        return -1
+    return 0
+
+
+def spi_transfer(tx: Ptr[uint8], rx: Ptr[uint8], n: uint64) -> int32:
+    if _transfer(_bus(), tx, rx, n, 0) < 0:
+        return -5
+    return 0
+
+
+def spi_end():
+    mutex_unlock(&spi_lock)
+
+
+# ---- the files ------------------------------------------------------------
+def _pin_out(o: Ptr[DtOut], p: uint32):
+    if p == SPI_NOPIN:
+        dt_s(o, "none")
+    else:
+        dt_u(o, cast[uint64](p))
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: uint64 = kmalloc(320)
+    if t == 0:
+        return -12
+    o: DtOut
+    o.p = cast[Ptr[uint8]](t)
+    o.n = 0
+    o.cap = 320
+    mutex_lock(&spi_lock)
+    b: Ptr[SpiBus] = _bus()
+    if b == cast[Ptr[SpiBus]](0):
+        mutex_unlock(&spi_lock)
+        kfree(t)
+        return -12
+    dt_s(&o, "pins ")
+    _pin_out(&o, b[0].sck)
+    dt_c(&o, 32)
+    _pin_out(&o, b[0].mosi)
+    dt_c(&o, 32)
+    _pin_out(&o, b[0].miso)
+    dt_s(&o, " cs ")
+    _pin_out(&o, b[0].cs)
+    dt_s(&o, " mode ")
+    dt_u(&o, cast[uint64](b[0].mode))
+    dt_s(&o, " freq ")
+    dt_u(&o, cast[uint64](b[0].freq))
+    if b[0].lsb != 0:
+        dt_s(&o, " order lsb count ")
+    else:
+        dt_s(&o, " order msb count ")
+    dt_u(&o, cast[uint64](b[0].count))
+    if b[0].up != 0:
+        dt_s(&o, " on at ")
+        dt_u(&o, cast[uint64](b[0].real))
+    else:
+        dt_s(&o, " off")
+    dt_s(&o, "\nrx")
+    i: uint32 = 0
+    while i < b[0].rxn and i < 64:
+        dt_c(&o, 32)
+        dt_x2(&o, cast[uint32](b[0].rx[i]))
+        i = i + 1
+    dt_c(&o, 10)
+    mutex_unlock(&spi_lock)
+    r: int64 = devtree_text(cast[Ptr[uint8]](t), o.n, buf, n, pos)
+    kfree(t)
+    return r
+
+
+def _ctl_cmd(b: Ptr[SpiBus], s: Ptr[DtIn]) -> int64:
+    ok: uint32 = 0
+    if dt_word(s, "off") != 0:
+        _down(b)
+        b[0].rxn = 0
+        return 0
+    if dt_word(s, "x") != 0:
+        tx: Array[64, uint8]
+        k: uint64 = 0
+        while dt_end(s) == 0:
+            v: uint64 = dt_num(s, 1, &ok)
+            if ok == 0 or v > 255 or k >= 64:
+                return dt_fail(-22, "spi: x BYTE... (hexadecimal, at most 64)")
+            tx[k] = cast[uint8](v)
+            k = k + 1
+        if k == 0:
+            return dt_fail(-22, "spi: x BYTE... (hexadecimal, at most 64)")
+        r: int64 = _transfer(b, &tx[0], cast[Ptr[uint8]](0), k, 1)
+        if r < 0:
+            return r
+        return 0
+    if dt_word(s, "order") != 0:
+        if dt_word(s, "msb") != 0:
+            b[0].lsb = 0
+        elif dt_word(s, "lsb") != 0:
+            b[0].lsb = 1
+        else:
+            return dt_fail(-22, "spi: order msb or lsb")
+        _down(b)
+        return 0
+    if dt_word(s, "cs") != 0:
+        pin: uint64 = cast[uint64](SPI_NOPIN)
+        if dt_word(s, "none") == 0:
+            pin = dt_num(s, 0, &ok)
+            if ok == 0 or _pin_ok(pin) == 0:
+                return dt_fail(-22, "spi: cs PIN (a pin of this board's header), or cs none")
+        _down(b)
+        b[0].cs = cast[uint32](pin)
+        return 0
+    if dt_word(s, "pins") != 0:
+        a: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or _pin_ok(a) == 0:
+            return dt_fail(-22, "spi: pins SCK MOSI MISO (pins of this board's header)")
+        c: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or _pin_ok(c) == 0:
+            return dt_fail(-22, "spi: pins SCK MOSI MISO (pins of this board's header)")
+        d: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or _pin_ok(d) == 0:
+            return dt_fail(-22, "spi: pins SCK MOSI MISO (pins of this board's header)")
+        _down(b)
+        b[0].sck = cast[uint32](a)
+        b[0].mosi = cast[uint32](c)
+        b[0].miso = cast[uint32](d)
+        return 0
+    kind: uint32 = 0
+    if dt_word(s, "mode") != 0:
+        kind = 1
+    elif dt_word(s, "freq") != 0:
+        kind = 2
+    elif dt_word(s, "count") != 0:
+        kind = 3
+    else:
+        return dt_fail(-22, "spi: pins, cs, mode, freq, order, count, x or off")
+    v2: uint64 = dt_num(s, 0, &ok)
+    if ok == 0:
+        return dt_fail(-22, "spi: a number is missing")
+    if kind == 1:
+        if v2 > 3:
+            return dt_fail(-22, "spi: mode 0, 1, 2 or 3")
+        b[0].mode = cast[uint32](v2)
+        _down(b)
+    elif kind == 2:
+        if v2 == 0 or v2 > 100000000:
+            return dt_fail(-22, "spi: freq HZ")
+        b[0].freq = cast[uint32](v2)
+        _down(b)
+    else:
+        if v2 == 0 or v2 > cast[uint64](SPI_KEEP):
+            return dt_fail(-22, "spi: count 1..256")
+        b[0].count = cast[uint32](v2)
+    return 0
+
+
+def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    mutex_lock(&spi_lock)
+    r: int64 = -12
+    b: Ptr[SpiBus] = _bus()
+    if b != cast[Ptr[SpiBus]](0):
+        r = _ctl_cmd(b, &s)
+        if r == 0 and dt_end(&s) == 0:
+            r = dt_fail(-22, "spi: one command a line")
+    mutex_unlock(&spi_lock)
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+def _data_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if n == 0:
+        return 0
+    mutex_lock(&spi_lock)
+    r: int64 = -12
+    b: Ptr[SpiBus] = _bus()
+    if b != cast[Ptr[SpiBus]](0):
+        r = _transfer(b, buf, cast[Ptr[uint8]](0), n, 1)
+    mutex_unlock(&spi_lock)
+    return r
+
+
+def _data_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    mutex_lock(&spi_lock)
+    b: Ptr[SpiBus] = _bus()
+    if b == cast[Ptr[SpiBus]](0):
+        mutex_unlock(&spi_lock)
+        return -12
+    r: int64 = 0
+    if pos == 0 and b[0].rxn == 0:
+        r = _transfer(b, cast[Ptr[uint8]](0), cast[Ptr[uint8]](0), cast[uint64](b[0].count), 1)
+    if r >= 0:
+        r = devtree_text(&b[0].rx[0], cast[uint64](b[0].rxn), buf, n, pos)
+        if r == 0:
+            b[0].rxn = 0                # read to its end: the next read is a new transfer
+    mutex_unlock(&spi_lock)
+    return r
+
+
+def spifs_init(setup: Fn[int32, uint32, uint32, uint32, uint32, uint32, uint32], xfer: Fn[int32, Ptr[uint8], Ptr[uint8], uint32], off: Fn[int32, uint32], cs: Fn[int32, uint32, uint32], sck: uint32, mosi: uint32, miso: uint32, pins: Ptr[uint64]):
+    spi_setup_fn = setup
+    spi_xfer_fn = xfer
+    spi_off_fn = off
+    spi_cs_fn = cs
+    spi_def_sck = sck
+    spi_def_mosi = mosi
+    spi_def_miso = miso
+    spi_pins = cast[uint64](pins)
+    mutex_init(&spi_lock)
+    mutex_register(&spi_lock)
+    devtree_add("spi/0/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
+    devtree_add("spi/0/data", cast[uint64](&_data_rd), cast[uint64](&_data_wr), 0)

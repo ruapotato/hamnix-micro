@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- a second serial port as files (the first is the console).
+#
+#   /dev/uart/1/ctl    write one command a line:
+#       baud N             1200 ... 1000000 (default 9600); 8 data bits, no
+#                          parity, one stop bit, no flow control
+#       pins TX RX         the two pins (the board's numbers, as in /dev/gpio)
+#       on                 start: the pins are taken, receiving begins
+#       off                stop: pins free, what was received and not read
+#                          is thrown away
+#                      read: "baud 9600 pins 6 8 on\nrx 120 dropped 0 errors 0 tx 14\n"
+#   /dev/uart/1/data   write: the bytes are sent (the write returns when
+#                      they have left); read: waits for at least one
+#                      received byte and returns what is there (a note or
+#                      the end of the process ends the wait)
+#
+#     echo 'pins 6 8' > /dev/uart/1/ctl ; echo 'baud 9600' > /dev/uart/1/ctl
+#     echo on > /dev/uart/1/ctl
+#     echo hello > /dev/uart/1/data ; head -1 /dev/uart/1/data
+#
+# Received bytes wait in a ring of UARTFS_RING bytes, allocated by "on" and
+# freed by "off"; a byte that finds it full is counted as dropped.  How
+# fast bytes may arrive without loss is the board's driver's matter (the
+# nRF52's takes one interrupt a byte: soc/nrf52/uarte1.ad).
+
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
+from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
+from kernel.rt import rt_memcpy
+from mm.slab import kmalloc, kfree
+from drivers.pins import pin_claim, pin_release, PIN_UART
+
+UARTFS_RING: uint32 = 256
+UARTFS_NOPIN: uint32 = 0xFF
+
+uart_baud: uint32 = 9600
+uart_tx_pin: uint32 = 0xFF
+uart_rx_pin: uint32 = 0xFF
+uart_on: uint32 = 0
+uart_ring: uint64 = 0               # UARTFS_RING bytes while on
+uart_head: uint32 = 0
+uart_count: uint32 = 0
+uart_rx_bytes: uint64 = 0           # statistics
+uart_rx_dropped: uint64 = 0
+uart_rx_errors: uint64 = 0
+uart_tx_bytes: uint64 = 0
+uart_wq: WaitQueue
+uart_lock: Mutex                    # ctl commands and senders
+uart_start_fn: Fn[int32, uint32, uint32, uint32]    # (tx pin, rx pin, baud): 0, or -22 for a rate the hardware has not
+uart_stop_fn: Fn[int32, uint32]
+uart_send_fn: Fn[int32, Ptr[uint8], uint32]         # (bytes in RAM, n): 0 when they have left
+uart_pins: uint64 = 0               # address of the board's uint64 of usable pins
+
+
+# From the board's interrupt: a received byte.  Interrupts masked.
+def uartfs_rx(c: uint32):
+    uart_rx_bytes = uart_rx_bytes + 1
+    if uart_ring == 0 or uart_count >= UARTFS_RING:
+        uart_rx_dropped = uart_rx_dropped + 1
+        return
+    cast[Ptr[uint8]](uart_ring)[(uart_head + uart_count) % UARTFS_RING] = cast[uint8](c)
+    uart_count = uart_count + 1
+    wq_wake_all(&uart_wq)
+
+
+# ... a framing, parity or overrun error.
+def uartfs_error():
+    uart_rx_errors = uart_rx_errors + 1
+
+
+def _pin_ok(pin: uint64) -> uint32:
+    if pin >= 64 or uart_pins == 0:
+        return 0
+    return cast[uint32]((cast[Ptr[uint64]](uart_pins)[0] >> pin) & 1)
+
+
+def _off():
+    if uart_on == 0:
+        return
+    uart_stop_fn(0)
+    pin_release(uart_tx_pin, PIN_UART)
+    pin_release(uart_rx_pin, PIN_UART)
+    irq: uint32 = cpu_irq_save()
+    r: uint64 = uart_ring
+    uart_ring = 0
+    uart_count = 0
+    uart_head = 0
+    uart_on = 0
+    cpu_irq_restore(irq)
+    if r != 0:
+        kfree(r)
+    wq_wake_all(&uart_wq)
+
+
+def _on() -> int64:
+    if uart_on != 0:
+        return 0
+    if _pin_ok(cast[uint64](uart_tx_pin)) == 0 or _pin_ok(cast[uint64](uart_rx_pin)) == 0 or uart_tx_pin == uart_rx_pin:
+        return dt_fail(-22, "uart: the pins are not set (pins TX RX)")
+    if pin_claim(uart_tx_pin, PIN_UART) < 0:
+        return dt_fail(-16, "uart: the TX pin is in use by another driver")
+    if pin_claim(uart_rx_pin, PIN_UART) < 0:
+        pin_release(uart_tx_pin, PIN_UART)
+        return dt_fail(-16, "uart: the RX pin is in use by another driver")
+    r: uint64 = kmalloc(cast[uint64](UARTFS_RING))
+    if r == 0:
+        pin_release(uart_tx_pin, PIN_UART)
+        pin_release(uart_rx_pin, PIN_UART)
+        return dt_fail(-12, "uart: out of memory")
+    uart_head = 0
+    uart_count = 0
+    uart_ring = r
+    if uart_start_fn(uart_tx_pin, uart_rx_pin, uart_baud) < 0:
+        uart_ring = 0
+        kfree(r)
+        pin_release(uart_tx_pin, PIN_UART)
+        pin_release(uart_rx_pin, PIN_UART)
+        return dt_fail(-22, "uart: no such rate here (1200 ... 115200 ... 1000000)")
+    uart_on = 1
+    return 0
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[128, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 128
+    dt_s(&o, "baud ")
+    dt_u(&o, cast[uint64](uart_baud))
+    dt_s(&o, " pins ")
+    if uart_tx_pin == UARTFS_NOPIN:
+        dt_s(&o, "none none")
+    else:
+        dt_u(&o, cast[uint64](uart_tx_pin))
+        dt_c(&o, 32)
+        dt_u(&o, cast[uint64](uart_rx_pin))
+    if uart_on != 0:
+        dt_s(&o, " on\nrx ")
+    else:
+        dt_s(&o, " off\nrx ")
+    dt_u(&o, uart_rx_bytes)
+    dt_s(&o, " dropped ")
+    dt_u(&o, uart_rx_dropped)
+    dt_s(&o, " errors ")
+    dt_u(&o, uart_rx_errors)
+    dt_s(&o, " tx ")
+    dt_u(&o, uart_tx_bytes)
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def _ctl_cmd(s: Ptr[DtIn]) -> int64:
+    ok: uint32 = 0
+    if dt_word(s, "on") != 0:
+        return _on()
+    if dt_word(s, "off") != 0:
+        _off()
+        return 0
+    if dt_word(s, "baud") != 0:
+        v: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or v < 1200 or v > 1000000:
+            return dt_fail(-22, "uart: baud 1200..1000000")
+        was: uint32 = uart_on
+        _off()
+        old: uint32 = uart_baud
+        uart_baud = cast[uint32](v)
+        if was != 0:
+            r: int64 = _on()
+            if r < 0:
+                uart_baud = old
+                return r
+        return 0
+    if dt_word(s, "pins") != 0:
+        a: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or _pin_ok(a) == 0:
+            return dt_fail(-22, "uart: pins TX RX (pins of this board's header)")
+        b: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or _pin_ok(b) == 0 or a == b:
+            return dt_fail(-22, "uart: pins TX RX (pins of this board's header)")
+        _off()
+        uart_tx_pin = cast[uint32](a)
+        uart_rx_pin = cast[uint32](b)
+        return 0
+    return dt_fail(-22, "uart: baud N, pins TX RX, on or off")
+
+
+def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    mutex_lock(&uart_lock)
+    r: int64 = _ctl_cmd(&s)
+    if r == 0 and dt_end(&s) == 0:
+        r = dt_fail(-22, "uart: one command a line")
+    mutex_unlock(&uart_lock)
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+def _data_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    chunk: Array[32, uint8]
+    mutex_lock(&uart_lock)
+    if uart_on == 0:
+        mutex_unlock(&uart_lock)
+        return dt_fail(-5, "uart: the port is off (echo on > /dev/uart/1/ctl)")
+    done: uint64 = 0
+    r: int64 = 0
+    while done < n and r == 0:
+        k: uint64 = n - done
+        if k > 32:
+            k = 32
+        rt_memcpy(cast[uint64](&chunk[0]), cast[uint64](buf) + done, k)
+        if uart_send_fn(&chunk[0], cast[uint32](k)) < 0:
+            r = dt_fail(-5, "uart: the bytes did not leave")
+        else:
+            done = done + k
+            uart_tx_bytes = uart_tx_bytes + k
+    mutex_unlock(&uart_lock)
+    if r < 0 and done == 0:
+        return r
+    return cast[int64](done)
+
+
+def _data_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if n == 0:
+        return 0
+    irq: uint32 = cpu_irq_save()
+    while uart_count == 0:
+        if uart_on == 0:
+            cpu_irq_restore(irq)
+            return dt_fail(-5, "uart: the port is off (echo on > /dev/uart/1/ctl)")
+        wq_wait(&uart_wq, WAIT_FOREVER)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+    got: uint64 = 0
+    while got < n and uart_count > 0:
+        buf[got] = cast[Ptr[uint8]](uart_ring)[uart_head]
+        uart_head = (uart_head + 1) % UARTFS_RING
+        uart_count = uart_count - 1
+        got = got + 1
+    cpu_irq_restore(irq)
+    return cast[int64](got)
+
+
+def uartfs_init(start: Fn[int32, uint32, uint32, uint32], stop: Fn[int32, uint32], send: Fn[int32, Ptr[uint8], uint32], pins: Ptr[uint64]):
+    uart_start_fn = start
+    uart_stop_fn = stop
+    uart_send_fn = send
+    uart_pins = cast[uint64](pins)
+    wq_init(&uart_wq)
+    mutex_init(&uart_lock)
+    mutex_register(&uart_lock)
+    devtree_add("uart/1/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
+    devtree_add("uart/1/data", cast[uint64](&_data_rd), cast[uint64](&_data_wr), 0)

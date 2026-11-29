@@ -22,6 +22,9 @@
 #                    the socket: a pasted block, as fast as the emulated
 #                    UART takes it
 #   sleep SECONDS
+#   mon TEXT         a line for the emulator's monitor (the file named by
+#                    the environment's HM_MONITOR, Renode's standard
+#                    input in the scripts): a pin driven from outside
 #   end TEXT         wait (at most 120 s) until TEXT has appeared, then stop
 # Exit status: 0 when every wait succeeded; the number of failed waits else.
 import socket, sys, threading, time
@@ -115,6 +118,11 @@ for line in script:
             fails += 1
     elif op == 'shn':
         send(arg + '\r')
+    elif op == 'mon':
+        import os
+        with open(os.environ['HM_MONITOR'], 'w') as mf:
+            mf.write(arg + '\n')
+        time.sleep(0.3)
     elif op == 'killbg':
         # `kill PID` for the background job the shell announced last ("[1] PID")
         import re

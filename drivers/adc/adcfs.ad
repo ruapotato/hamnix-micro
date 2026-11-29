@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- analogue inputs as files.
+#
+#   /dev/adc/<pin>     read: the voltage at the pin in millivolts, a decimal
+#                      number and a newline ("1650\n"); one conversion a read
+#   /dev/adc/vdd       the chip's supply
+#   /dev/adc/battery   where the board has a divider on the battery: the
+#                      battery's voltage (the divider is allowed for)
+#   /dev/adc/ctl       how conversions are made; write one or more of
+#       gain 1/6|1/5|1/4|1/3|1/2|1|2|4     (default 1/6)
+#       ref internal|vdd4                 0.6 V inside the chip, or a
+#                                         quarter of the supply (default internal)
+#       acq 3|5|10|15|20|40               sampling time, microseconds (default 10)
+#       bits 8|10|12|14                   (default 12)
+#       samples 1|2|4|...|256             conversions averaged into one (default 1)
+#       raw on|off                        on: the files give the converter's
+#                                         number instead of millivolts
+#                      read: the settings, as they would be written
+#
+# Full scale is ref / gain: 3.6 V with the defaults.  With "ref vdd4" the
+# supply is measured too (one more conversion) to turn the number into
+# millivolts.  A higher source impedance needs a longer acq (Nordic's
+# table: 10 kOhm 3 us, 40 kOhm 5, 100 kOhm 10, 200 kOhm 15, 400 kOhm 20,
+# 800 kOhm 40).  The numbers a board accepts are the board's; these are the
+# nRF52's.  Reading a pin does not claim it: the converter only listens.
+# Nothing is allocated; the converter is on only during a conversion.
+
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u
+from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
+
+ADC_VDD: uint32 = 0x100             # a "pin" for the files' argument: the supply
+ADC_BATTERY: uint32 = 0x200         # ... the battery divider (| the pin number)
+ADC_REF_MV: uint64 = 600            # the nRF52's internal reference
+
+adc_gain: uint32 = 0                # index into 1/6 1/5 1/4 1/3 1/2 1 2 4
+adc_ref: uint32 = 0                 # 0 internal, 1 a quarter of the supply
+adc_acq: uint32 = 2                 # index into 3 5 10 15 20 40
+adc_bits: uint32 = 2                # index into 8 10 12 14
+adc_over: uint32 = 0                # 2^n conversions averaged
+adc_raw: uint32 = 0
+# (channel, gain, ref, acq, bits, oversample) -> the converter's number, or a negative errno
+adc_sample_fn: Fn[int32, uint32, uint32, uint32, uint32, uint32, uint32]
+adc_chan_fn: Fn[uint32, uint32]     # (pin, or ADC_VDD) -> the board's channel code, 0 = no analogue input there
+adc_bat_num: uint32 = 2             # the battery divider: volts at the battery = volts at the pin * num / den
+adc_bat_den: uint32 = 1
+adc_mask: uint64 = 0                # the pins that are files
+adc_lock: Mutex
+adc_conversions: uint64 = 0         # statistics
+
+
+def _gnum(g: uint32) -> uint64:
+    if g == 6:
+        return 2
+    if g == 7:
+        return 4
+    return 1
+
+
+def _gden(g: uint32) -> uint64:
+    if g < 5:
+        return cast[uint64](6 - g)
+    return 1
+
+
+# One conversion of channel `ch`; millivolts unless raw.  Locked.
+def _measure(ch: uint32, raw: uint32) -> int64:
+    v: int32 = adc_sample_fn(ch, adc_gain, adc_ref, adc_acq, adc_bits, adc_over)
+    adc_conversions = adc_conversions + 1
+    if v < 0:
+        return cast[int64](v)
+    if raw != 0:
+        return cast[int64](v)
+    ref: uint64 = ADC_REF_MV
+    if adc_ref != 0:
+        s: int32 = adc_sample_fn(adc_chan_fn(ADC_VDD), 0, 0, 2, 2, 0)   # the supply: gain 1/6, internal, 10 us, 12 bits
+        adc_conversions = adc_conversions + 1
+        if s < 0:
+            return cast[int64](s)
+        ref = (cast[uint64](s) * ADC_REF_MV * 6) / 4096 / 4
+    full: uint64 = cast[uint64](1) << cast[uint64](8 + 2 * adc_bits)
+    return cast[int64]((cast[uint64](v) * ref * _gden(adc_gain) + (_gnum(adc_gain) * full) / 2) / (_gnum(adc_gain) * full))
+
+
+def _adc_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if pos != 0:
+        return 0                        # one conversion a read from the start
+    a: uint32 = cast[uint32](arg)
+    pin: uint32 = a & 0xFF
+    if a == ADC_VDD:
+        pin = ADC_VDD
+    ch: uint32 = adc_chan_fn(pin)
+    if ch == 0:
+        return dt_fail(-22, "adc: this pin has no analogue input")
+    mutex_lock(&adc_lock)
+    v: int64 = _measure(ch, adc_raw)
+    mutex_unlock(&adc_lock)
+    if v < 0:
+        return dt_fail(-5, "adc: the converter did not finish")
+    if (a & ADC_BATTERY) != 0 and adc_raw == 0:
+        v = v * cast[int64](adc_bat_num) / cast[int64](adc_bat_den)
+    text: Array[24, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 24
+    dt_u(&o, cast[uint64](v))
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, 0)
+
+
+def _acq_us(i: uint32) -> uint64:
+    if i == 0:
+        return 3
+    if i == 1:
+        return 5
+    if i == 5:
+        return 40
+    return cast[uint64](i - 1) * 5 + 5
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[96, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 96
+    dt_s(&o, "gain ")
+    dt_u(&o, _gnum(adc_gain))
+    if _gden(adc_gain) != 1:
+        dt_c(&o, 47)
+        dt_u(&o, _gden(adc_gain))
+    if adc_ref != 0:
+        dt_s(&o, " ref vdd4 acq ")
+    else:
+        dt_s(&o, " ref internal acq ")
+    dt_u(&o, _acq_us(adc_acq))
+    dt_s(&o, " bits ")
+    dt_u(&o, cast[uint64](8 + 2 * adc_bits))
+    dt_s(&o, " samples ")
+    dt_u(&o, cast[uint64](1) << cast[uint64](adc_over))
+    if adc_raw != 0:
+        dt_s(&o, " raw on\n")
+    else:
+        dt_s(&o, " raw off\n")
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def _ctl_one(s: Ptr[DtIn]) -> int64:
+    ok: uint32 = 0
+    if dt_word(s, "gain") != 0:
+        g: uint32 = 99
+        if dt_word(s, "1/6") != 0:
+            g = 0
+        elif dt_word(s, "1/5") != 0:
+            g = 1
+        elif dt_word(s, "1/4") != 0:
+            g = 2
+        elif dt_word(s, "1/3") != 0:
+            g = 3
+        elif dt_word(s, "1/2") != 0:
+            g = 4
+        elif dt_word(s, "1") != 0:
+            g = 5
+        elif dt_word(s, "2") != 0:
+            g = 6
+        elif dt_word(s, "4") != 0:
+            g = 7
+        if g == 99:
+            return dt_fail(-22, "adc: gain 1/6, 1/5, 1/4, 1/3, 1/2, 1, 2 or 4")
+        adc_gain = g
+        return 0
+    if dt_word(s, "ref") != 0:
+        if dt_word(s, "internal") != 0:
+            adc_ref = 0
+        elif dt_word(s, "vdd4") != 0:
+            adc_ref = 1
+        else:
+            return dt_fail(-22, "adc: ref internal or vdd4")
+        return 0
+    if dt_word(s, "raw") != 0:
+        if dt_word(s, "on") != 0:
+            adc_raw = 1
+        elif dt_word(s, "off") != 0:
+            adc_raw = 0
+        else:
+            return dt_fail(-22, "adc: raw on or off")
+        return 0
+    kind: uint32 = 0
+    if dt_word(s, "acq") != 0:
+        kind = 1
+    elif dt_word(s, "bits") != 0:
+        kind = 2
+    elif dt_word(s, "samples") != 0:
+        kind = 3
+    else:
+        return dt_fail(-22, "adc: gain, ref, acq, bits, samples or raw")
+    v: uint64 = dt_num(s, 0, &ok)
+    if ok == 0:
+        return dt_fail(-22, "adc: a number is missing")
+    i: uint32 = 0
+    if kind == 1:
+        while i < 6:
+            if _acq_us(i) == v:
+                adc_acq = i
+                return 0
+            i = i + 1
+        return dt_fail(-22, "adc: acq 3, 5, 10, 15, 20 or 40")
+    if kind == 2:
+        while i < 4:
+            if cast[uint64](8 + 2 * i) == v:
+                adc_bits = i
+                return 0
+            i = i + 1
+        return dt_fail(-22, "adc: bits 8, 10, 12 or 14")
+    while i < 9:
+        if (cast[uint64](1) << cast[uint64](i)) == v:
+            adc_over = i
+            return 0
+        i = i + 1
+    return dt_fail(-22, "adc: samples 1, 2, 4 ... 256")
+
+
+def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    mutex_lock(&adc_lock)
+    r: int64 = 0
+    while r == 0 and dt_end(&s) == 0:
+        r = _ctl_one(&s)
+    mutex_unlock(&adc_lock)
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+# In-kernel: millivolts at a pin (or ADC_VDD), with the files' settings.
+def adc_read_mv(pin: uint32) -> int64:
+    ch: uint32 = adc_chan_fn(pin)
+    if ch == 0:
+        return -22
+    mutex_lock(&adc_lock)
+    v: int64 = _measure(ch, 0)
+    mutex_unlock(&adc_lock)
+    return v
+
+
+# pins: bit n = pin n is /dev/adc/n; battery: the divider's pin, or 0xFF.
+def adcfs_init(sample: Fn[int32, uint32, uint32, uint32, uint32, uint32, uint32], chan: Fn[uint32, uint32], pins: uint64, battery: uint32):
+    adc_sample_fn = sample
+    adc_chan_fn = chan
+    adc_mask = pins
+    mutex_init(&adc_lock)
+    mutex_register(&adc_lock)
+    devtree_add("adc/#", cast[uint64](&_adc_rd), 0, cast[uint64](&adc_mask))
+    devtree_add("adc/vdd", cast[uint64](&_adc_rd), 0, cast[uint64](ADC_VDD))
+    if battery != 0xFF:
+        devtree_add("adc/battery", cast[uint64](&_adc_rd), 0, cast[uint64](ADC_BATTERY | battery))
+    devtree_add("adc/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)

@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- nRF52840 UARTE1 as a plain second serial port
+# (drivers/uart/uartfs.ad).  The registers are UARTE0's
+# (soc/nrf52/uarte.ad), at another address.
+# Has NOT run on a chip yet (tests/nrf52/renode/HmNrfRobot.cs, this tree's
+# own model, only).
+#
+# Receiving: a one-byte DMA buffer and the ENDRX -> STARTRX short; every
+# byte is an interrupt (ENDRX), which hands it on.  The byte is read from
+# the buffer in the handler: if the handler is held off for longer than a
+# character time (87 us at 115200) the next byte overwrites it and is the
+# one seen -- the first is lost without a trace, except when the hardware
+# reports an overrun.  The console's driver (uarte.ad) goes to great length
+# to avoid exactly this; this port is for slow peripherals.  Up to 19200
+# baud a character lasts longer than any masked section measured in this
+# kernel (tests/measure/irqoff.sh).  Sending: DMA from the caller's RAM
+# buffer, the wait a bounded poll.
+
+from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
+from soc.nrf52.delay import delay_us
+from soc.nrf52.uarte import UARTE_TASKS_STARTRX, UARTE_TASKS_STOPRX, UARTE_TASKS_STARTTX, UARTE_TASKS_STOPTX, UARTE_EVENTS_ENDRX, UARTE_EVENTS_ENDTX, UARTE_EVENTS_ERROR, UARTE_EVENTS_RXTO, UARTE_EVENTS_TXSTOPPED, UARTE_SHORTS, UARTE_INTENSET, UARTE_INTENCLR, UARTE_ERRORSRC, UARTE_ENABLE, UARTE_PSEL_RTS, UARTE_PSEL_TXD, UARTE_PSEL_CTS, UARTE_PSEL_RXD, UARTE_BAUDRATE, UARTE_RXD_PTR, UARTE_RXD_MAXCNT, UARTE_TXD_PTR, UARTE_TXD_MAXCNT, UARTE_CONFIG, UARTE_ENABLE_ENABLED, UARTE_PSEL_DISCONNECTED, UARTE_INT_ENDRX, UARTE_INT_ERROR, UARTE_SHORT_ENDRX_STARTRX, UARTE_CONFIG_8N1
+
+UARTE1_BASE: uint64 = 0x40028000         # hdr: NRF_UARTE1_BASE
+UARTE1_IRQ: uint32 = 40                  # hdr: UARTE1_IRQn
+U1_BAUD_1200: uint32 = 0x0004F000        # hdr: UARTE_BAUDRATE_BAUDRATE_Baud1200
+U1_BAUD_2400: uint32 = 0x0009D000        # hdr: UARTE_BAUDRATE_BAUDRATE_Baud2400
+U1_BAUD_4800: uint32 = 0x0013B000        # hdr: UARTE_BAUDRATE_BAUDRATE_Baud4800
+U1_BAUD_9600: uint32 = 0x00275000        # hdr: UARTE_BAUDRATE_BAUDRATE_Baud9600
+U1_BAUD_19200: uint32 = 0x004EA000       # hdr: UARTE_BAUDRATE_BAUDRATE_Baud19200
+U1_BAUD_38400: uint32 = 0x009D0000       # hdr: UARTE_BAUDRATE_BAUDRATE_Baud38400
+U1_BAUD_57600: uint32 = 0x00EB0000       # hdr: UARTE_BAUDRATE_BAUDRATE_Baud57600
+U1_BAUD_115200: uint32 = 0x01D60000      # hdr: UARTE_BAUDRATE_BAUDRATE_Baud115200
+U1_BAUD_230400: uint32 = 0x03B00000      # hdr: UARTE_BAUDRATE_BAUDRATE_Baud230400
+U1_BAUD_250000: uint32 = 0x04000000      # hdr: UARTE_BAUDRATE_BAUDRATE_Baud250000
+U1_BAUD_460800: uint32 = 0x07400000      # hdr: UARTE_BAUDRATE_BAUDRATE_Baud460800
+U1_BAUD_921600: uint32 = 0x0F000000      # hdr: UARTE_BAUDRATE_BAUDRATE_Baud921600
+U1_BAUD_1M: uint32 = 0x10000000          # hdr: UARTE_BAUDRATE_BAUDRATE_Baud1M
+U1_POLL_US: uint32 = 20                  # unchecked: this driver's poll interval while sending
+U1_STOP_POLLS: uint32 = 2000             # unchecked: this driver's bound, x 20 us, for the receiver and the sender to stop
+
+u1_rxbyte: Array[4, uint8]          # the receiver's one-byte DMA buffer
+u1_baud: uint32 = 0
+u1_rx_fn: Fn[int32, uint32]         # (byte): interrupt context
+u1_err_fn: Fn[int32, uint32]
+u1_fns: uint32 = 0
+u1_tx_timeouts: uint64 = 0          # statistics
+
+
+def nrf_uarte1_set_sink(rx: Fn[int32, uint32], err: Fn[int32, uint32]):
+    u1_rx_fn = rx
+    u1_err_fn = err
+    u1_fns = 1
+
+
+def _baud_reg(baud: uint32) -> uint32:
+    if baud == 1200:
+        return U1_BAUD_1200
+    if baud == 2400:
+        return U1_BAUD_2400
+    if baud == 4800:
+        return U1_BAUD_4800
+    if baud == 9600:
+        return U1_BAUD_9600
+    if baud == 19200:
+        return U1_BAUD_19200
+    if baud == 38400:
+        return U1_BAUD_38400
+    if baud == 57600:
+        return U1_BAUD_57600
+    if baud == 115200:
+        return U1_BAUD_115200
+    if baud == 230400:
+        return U1_BAUD_230400
+    if baud == 250000:
+        return U1_BAUD_250000
+    if baud == 460800:
+        return U1_BAUD_460800
+    if baud == 921600:
+        return U1_BAUD_921600
+    if baud == 1000000:
+        return U1_BAUD_1M
+    return 0
+
+
+# The caller has made tx a GPIO output at 1 and rx an input, and enables
+# the interrupt in the NVIC.  0, or -22 for a rate the UARTE has no value for.
+def nrf_uarte1_start(tx: uint32, rx: uint32, baud: uint32) -> int32:
+    b: uint64 = UARTE1_BASE
+    br: uint32 = _baud_reg(baud)
+    if br == 0:
+        return -22
+    mmio_write32(b + UARTE_ENABLE, 0)
+    mmio_write32(b + UARTE_PSEL_TXD, tx)
+    mmio_write32(b + UARTE_PSEL_RXD, rx)
+    mmio_write32(b + UARTE_PSEL_RTS, UARTE_PSEL_DISCONNECTED)
+    mmio_write32(b + UARTE_PSEL_CTS, UARTE_PSEL_DISCONNECTED)
+    mmio_write32(b + UARTE_BAUDRATE, br)
+    mmio_write32(b + UARTE_CONFIG, UARTE_CONFIG_8N1)
+    mmio_write32(b + UARTE_ENABLE, UARTE_ENABLE_ENABLED)
+    mmio_write32(b + UARTE_EVENTS_ENDRX, 0)
+    mmio_write32(b + UARTE_EVENTS_ERROR, 0)
+    mmio_write32(b + UARTE_ERRORSRC, 0xF)
+    mmio_write32(b + UARTE_RXD_PTR, cast[uint32](cast[uint64](&u1_rxbyte[0])))
+    mmio_write32(b + UARTE_RXD_MAXCNT, 1)
+    mmio_write32(b + UARTE_SHORTS, UARTE_SHORT_ENDRX_STARTRX)
+    mmio_write32(b + UARTE_INTENSET, UARTE_INT_ENDRX | UARTE_INT_ERROR)
+    mmio_write32(b + UARTE_TASKS_STARTRX, 1)
+    u1_baud = baud
+    return 0
+
+
+def nrf_uarte1_stop():
+    b: uint64 = UARTE1_BASE
+    mmio_write32(b + UARTE_INTENCLR, UARTE_INT_ENDRX | UARTE_INT_ERROR)
+    mmio_write32(b + UARTE_SHORTS, 0)
+    mmio_write32(b + UARTE_EVENTS_RXTO, 0)
+    mmio_write32(b + UARTE_TASKS_STOPRX, 1)
+    n: uint32 = 0
+    while mmio_read32(b + UARTE_EVENTS_RXTO) == 0 and n < U1_STOP_POLLS:
+        delay_us(U1_POLL_US)
+        n = n + 1
+    mmio_write32(b + UARTE_ENABLE, 0)
+    mmio_write32(b + UARTE_PSEL_TXD, UARTE_PSEL_DISCONNECTED)
+    mmio_write32(b + UARTE_PSEL_RXD, UARTE_PSEL_DISCONNECTED)
+    u1_baud = 0
+
+
+# n bytes at buf (RAM) leave the pin.  0, or -5 when they did not in twice
+# their time.
+def nrf_uarte1_send(buf: Ptr[uint8], n: uint32) -> int32:
+    b: uint64 = UARTE1_BASE
+    if u1_baud == 0 or n == 0:
+        return -5
+    mmio_write32(b + UARTE_EVENTS_ENDTX, 0)
+    mmio_write32(b + UARTE_TXD_PTR, cast[uint32](cast[uint64](buf)))
+    mmio_write32(b + UARTE_TXD_MAXCNT, n)
+    mmio_write32(b + UARTE_TASKS_STARTTX, 1)
+    # ten bits a byte; twice that, and a millisecond
+    limit: uint32 = (n * 20 * (1000000 / U1_POLL_US)) / u1_baud + 50
+    k: uint32 = 0
+    r: int32 = 0
+    while mmio_read32(b + UARTE_EVENTS_ENDTX) == 0:
+        if k >= limit:
+            u1_tx_timeouts = u1_tx_timeouts + 1
+            r = -5
+            break
+        delay_us(U1_POLL_US)
+        k = k + 1
+    mmio_write32(b + UARTE_EVENTS_TXSTOPPED, 0)
+    mmio_write32(b + UARTE_TASKS_STOPTX, 1)
+    k = 0
+    while mmio_read32(b + UARTE_EVENTS_TXSTOPPED) == 0 and k < U1_STOP_POLLS:
+        delay_us(U1_POLL_US)
+        k = k + 1
+    return r
+
+
+def nrf_uarte1_irq():
+    b: uint64 = UARTE1_BASE
+    irq: uint32 = cpu_irq_save()
+    if mmio_read32(b + UARTE_EVENTS_ERROR) != 0:
+        mmio_write32(b + UARTE_EVENTS_ERROR, 0)
+        mmio_write32(b + UARTE_ERRORSRC, mmio_read32(b + UARTE_ERRORSRC))
+        if u1_fns != 0:
+            u1_err_fn(0)
+    # The event is cleared first and the byte read after: a byte that
+    # completes from here on raises the event again and is seen by the next
+    # pass (or the next interrupt), not lost.
+    n: uint32 = 0
+    while mmio_read32(b + UARTE_EVENTS_ENDRX) != 0 and n < 4:
+        mmio_write32(b + UARTE_EVENTS_ENDRX, 0)
+        if u1_fns != 0:
+            u1_rx_fn(cast[uint32](u1_rxbyte[0]))
+        n = n + 1
+    cpu_irq_restore(irq)

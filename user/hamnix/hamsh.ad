@@ -10455,14 +10455,66 @@ def builtin_export(argc: int32) -> int32:
     return 0
 
 
+def _echo_failed() -> int32:
+    # Hamnix Micro: the line could not be written (a device file that
+    # refused the command, a full file system): say why, status 1.
+    why: Array[128, uint8]
+    why[0] = 0
+    sys_errstr(&why[0], 128)
+    write_str(2, "echo: ")
+    if why[0] != 0:
+        write_str(2, &why[0])
+    else:
+        write_str(2, "write error")
+    write_str(2, "\n")
+    return 1
+
+
 def builtin_echo(argc: int32) -> int32:
+    # Hamnix Micro: the whole line in ONE write (it was a write for every
+    # word, the blanks between them and the newline: a device file's
+    # control command, `echo period 20000 > /dev/pwm/1`, arrived in pieces
+    # and was refused piece by piece), and a write that fails is an error
+    # (it was ignored: status 0).  The line is put together at the top of
+    # the string arena, which grows for it; the words lie in the arena and
+    # the arena does not move.
+    need: uint64 = 2
     i: int32 = 1
     while i < argc:
-        if i > 1:
-            write_cstr1(" ")
-        write_cstr1(cast[Ptr[uint8]](argv_ptr[cast[uint64](i)]))
+        need = need + cstr_len(cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])) + 1
         i = i + 1
-    write_cstr1("\n")
+    one: int32 = 1
+    if str_cursor + need >= STR_ARENA_MAX:
+        if shm_grow(G_STR, str_cursor + need) == 0:
+            one = 0
+    if one == 0:
+        # no memory for the line: word by word, as it was
+        i = 1
+        while i < argc:
+            if i > 1:
+                write_cstr1(" ")
+            write_cstr1(cast[Ptr[uint8]](argv_ptr[cast[uint64](i)]))
+            i = i + 1
+        write_cstr1("\n")
+        return 0
+    base: uint64 = str_cursor
+    o: uint64 = 0
+    i = 1
+    while i < argc:
+        if i > 1:
+            str_arena[base + o] = 32
+            o = o + 1
+        w: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])
+        k: uint64 = 0
+        while w[k] != 0:
+            str_arena[base + o] = w[k]
+            o = o + 1
+            k = k + 1
+        i = i + 1
+    str_arena[base + o] = 10
+    o = o + 1
+    if sys_write(1, &str_arena[base], o) < 0:
+        return _echo_failed()
     return 0
 
 

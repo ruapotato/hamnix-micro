@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- nRF52 pin changes: the GPIO ports' sense mechanism and
+# GPIOTE's PORT event.
+# Has NOT run on a chip yet (Renode's GPIO and GPIOTE models only).
+#
+# A pin whose PIN_CNF.SENSE is High or Low raises its port's DETECT signal
+# while it is at that level; GPIOTE's PORT event fires when DETECT goes
+# from low to high.  This needs no clock, so it also ends System ON sleep
+# (product specification, GPIO "pin sense", GPIOTE "port event").  To see
+# both edges the watcher senses the level the pin is NOT at, and turns the
+# sense round at every change (drivers/gpio/gpiofs.ad, gpioev_scan).
+# While any watched pin sits at its sensed level DETECT stays high and no
+# further PORT event comes: the scan re-arms every pin before it returns.
+
+from kernel.cpu import mmio_read32, mmio_write32
+from soc.nrf52.gpio import GPIO_PIN_CNF0, CNF_PULL_SHIFT
+
+GPIOTE_BASE: uint64 = 0x40006000         # hdr: NRF_GPIOTE_BASE
+GPIOTE_IRQ: uint32 = 6                   # hdr: GPIOTE_IRQn
+GPIOTE_EVENTS_PORT: uint64 = 0x17C       # hdr: NRF_GPIOTE_Type.EVENTS_PORT
+GPIOTE_INTENSET: uint64 = 0x304          # hdr: NRF_GPIOTE_Type.INTENSET
+GPIOTE_INTENCLR: uint64 = 0x308          # hdr: NRF_GPIOTE_Type.INTENCLR
+GPIOTE_INT_PORT: uint32 = 0x80000000     # hdr: GPIOTE_INTENSET_PORT_Msk
+GPIO_LATCH: uint64 = 0x520               # hdr: NRF_GPIO_Type.LATCH
+CNF_SENSE_SHIFT: uint32 = 16             # hdr: GPIO_PIN_CNF_SENSE_Pos
+CNF_SENSE_MSK: uint32 = 0x30000          # hdr: GPIO_PIN_CNF_SENSE_Msk
+CNF_PULL_MSK: uint32 = 0xC               # hdr: GPIO_PIN_CNF_PULL_Msk
+SENSE_HIGH: uint32 = 2                   # hdr: GPIO_PIN_CNF_SENSE_High
+SENSE_LOW: uint32 = 3                    # hdr: GPIO_PIN_CNF_SENSE_Low
+
+
+# sense: 0 = none, 1 = the pin being high, 2 = the pin being low.  The rest
+# of the pin's configuration stays.
+def gpio_sense(port_base: uint64, pin: uint32, sense: uint32):
+    a: uint64 = port_base + GPIO_PIN_CNF0 + cast[uint64](pin & 31) * 4
+    v: uint32 = mmio_read32(a) & (0xFFFFFFFF ^ CNF_SENSE_MSK)
+    if sense == 1:
+        v = v | (SENSE_HIGH << CNF_SENSE_SHIFT)
+    elif sense == 2:
+        v = v | (SENSE_LOW << CNF_SENSE_SHIFT)
+    mmio_write32(a, v)
+
+
+# An input (buffer connected) with the given pull; the sense stays.
+def gpio_input_pull(port_base: uint64, pin: uint32, pull: uint32):
+    a: uint64 = port_base + GPIO_PIN_CNF0 + cast[uint64](pin & 31) * 4
+    v: uint32 = mmio_read32(a) & CNF_SENSE_MSK
+    mmio_write32(a, v | (pull << CNF_PULL_SHIFT))
+
+
+def gpiote_port_enable():
+    mmio_write32(GPIOTE_BASE + GPIOTE_EVENTS_PORT, 0)
+    mmio_write32(GPIOTE_BASE + GPIOTE_INTENSET, GPIOTE_INT_PORT)
+
+
+# In the interrupt: the event is taken (read back, so that the write has
+# reached the peripheral before the handler returns).
+def gpiote_port_ack():
+    mmio_write32(GPIOTE_BASE + GPIOTE_EVENTS_PORT, 0)
+    mmio_read32(GPIOTE_BASE + GPIOTE_EVENTS_PORT)

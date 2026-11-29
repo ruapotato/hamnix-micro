@@ -1,0 +1,108 @@
+# The session of tests/nrf52/renode_robot.sh, typed by uart_session.py.
+prompt hamsh$ 
+sh ls /dev
+sh ls /dev/gpio | wc
+sh ls /dev/gpioev
+sh ls /dev/pwm /dev/servo /dev/adc /dev/spi/0 /dev/uart/1
+sh cat /dev/ticks
+# ---- a pin change: pin 6 driven high from outside while a reader waits
+shn head -1 /dev/gpioev/6 > /tmp/ev6 &
+sleep 1
+mon sysbus.gpio0 OnGPIO 6 true
+sleep 1
+sh echo EV6 ; cat /tmp/ev6
+sh echo falling > /dev/gpioev/7
+shn head -1 /dev/gpioev/7 > /tmp/ev7 &
+sleep 1
+mon sysbus.gpio0 OnGPIO 7 true
+sleep 0.5
+sh echo EV7A ; wc < /tmp/ev7
+mon sysbus.gpio0 OnGPIO 7 false
+sleep 1
+sh echo EV7B ; cat /tmp/ev7
+# the user switch (P1.02, pulled up: pressed is low)
+shn head -1 /dev/gpioev/button > /tmp/evb &
+sleep 1
+mon sysbus.gpio1 OnGPIO 2 true
+sleep 0.3
+mon sysbus.gpio1 OnGPIO 2 false
+sleep 1
+sh echo EVB ; cat /tmp/evb
+# a reader that a note ends
+shn cat /dev/gpioev/10 &
+sleep 1
+killbg
+sh echo off > /dev/gpioev/10
+sh echo off > /dev/gpioev/6 ; echo off > /dev/gpioev/7
+# ---- PWM
+sh echo 'pin 0 47' > /dev/pwm/0
+sh echo 'duty 0 250' > /dev/pwm/0
+sh echo PWM0 ; cat /dev/pwm/0
+sh echo period 20000 > /dev/pwm/1
+sh echo 'pin 2 6' > /dev/pwm/1
+sh echo 'us 2 1500' > /dev/pwm/1
+sh echo 1 > /dev/gpio/6 ; echo gpio-while-pwm status $status
+sh echo 'pin 1 6' > /dev/pwm/0 ; echo pwm-pin-twice status $status
+sh echo 'pin 0 24' > /dev/pwm/2 ; echo pwm-console-pin status $status
+sh echo 'period 9999999' > /dev/pwm/1 ; echo pwm-period status $status
+sh echo off > /dev/pwm/1
+sh echo 1 > /dev/gpio/6 ; echo gpio-after-pwm status $status ; cat /dev/gpio/6
+sh echo off > /dev/pwm/0
+# ---- servos
+sh echo 'pin 5' > /dev/servo/0
+sh echo 1500 > /dev/servo/0
+sh echo 'deg 0' > /dev/servo/0
+sh echo 'deg 180' > /dev/servo/0
+sh echo 3000 > /dev/servo/0 ; echo servo-limit status $status
+sh echo 'pin 27' > /dev/servo/1 ; echo 'deg 90' > /dev/servo/1
+sh echo SERVO ; cat /dev/servo/0 /dev/servo/1
+sh echo off > /dev/servo/0 ; echo off > /dev/servo/1
+# ---- the ADC: 1650 mV at AIN2 (P0.04), 2050 mV at AIN5 (P0.29: half the battery)
+mon sysbus.saadc SetMillivolts 2 1650
+mon sysbus.saadc SetMillivolts 5 2050
+sh echo ADC4 ; cat /dev/adc/4
+sh echo BAT ; cat /dev/adc/battery
+sh echo VDD ; cat /dev/adc/vdd
+sh echo raw on > /dev/adc/ctl ; echo RAW4 ; cat /dev/adc/4 ; echo raw off > /dev/adc/ctl
+sh echo 'gain 1/4 ref vdd4 bits 10 samples 4 acq 40' > /dev/adc/ctl ; cat /dev/adc/ctl ; echo ADC4B ; cat /dev/adc/4
+sh echo 'gain 9' > /dev/adc/ctl ; echo adc-bad status $status
+sh echo 'gain 1/6 ref internal bits 12 samples 1 acq 10' > /dev/adc/ctl
+# ---- SPI: the model's device answers 9F like a flash chip, and returns anything else inverted
+sh echo 'x 9f 00 00 00' > /dev/spi/0/ctl
+sh echo SPI1 ; cat /dev/spi/0/ctl
+sh echo 'cs 6' > /dev/spi/0/ctl ; echo 'mode 3' > /dev/spi/0/ctl ; echo 'freq 3000000' > /dev/spi/0/ctl
+sh echo abc > /dev/spi/0/data
+sh echo SPI2 ; cat /dev/spi/0/ctl
+sh cat /dev/spi/0/data | wc
+sh echo 'count 3' > /dev/spi/0/ctl ; cat /dev/spi/0/data | wc
+sh echo 1 > /dev/gpio/14 ; echo gpio-while-spi status $status
+sh echo off > /dev/spi/0/ctl
+sh echo 0 > /dev/gpio/14 ; echo gpio-after-spi status $status
+# ---- the second UART: the model wires TX to RX
+sh echo 'pins 7 8' > /dev/uart/1/ctl
+sh echo on > /dev/uart/1/ctl
+shn head -1 /dev/uart/1/data > /tmp/u1 &
+sleep 1
+sh echo hello-loop > /dev/uart/1/data
+sleep 1
+sh echo U1 ; cat /tmp/u1
+sh echo UART ; cat /dev/uart/1/ctl
+sh echo baud 115200 > /dev/uart/1/ctl
+sh echo abcdefghijklmnopqrstuvwxyzabcdefghijklmn > /dev/uart/1/data
+sh echo U2 ; head -1 /dev/uart/1/data
+# a reader that a note ends
+shn cat /dev/uart/1/data &
+sleep 1
+killbg
+# two bytes before the handler ran: the model reports the overrun
+mon sysbus.uarte1 Late true
+sh echo ab > /dev/uart/1/data
+sleep 0.5
+mon sysbus.uarte1 Late false
+sh echo UARTLATE ; cat /dev/uart/1/ctl
+sh echo 'baud 300' > /dev/uart/1/ctl ; echo uart-baud status $status
+sh echo off > /dev/uart/1/ctl
+sh echo x > /dev/uart/1/data ; echo uart-off status $status
+sh cat /proc/meminfo
+shn halt 0
+end exit status

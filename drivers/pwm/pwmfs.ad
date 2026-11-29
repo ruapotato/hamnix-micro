@@ -1,0 +1,344 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- PWM outputs and hobby servos as files.
+#
+# /dev/pwm/<unit>     one file per PWM unit; a unit has one period and up
+#                     to four outputs (channels 0..3).  Write one command a
+#                     line:
+#       period US          the period in microseconds (default 1000 = 1 kHz)
+#       pin CH PIN         channel CH drives pin PIN (the board's number for
+#                          it, as in /dev/gpio); "pin CH off" lets it go
+#       duty CH N          high for N thousandths of the period (0..1000)
+#       us CH N            high for N microseconds of every period
+#       off                all four channels let go, the unit stopped
+#                     Read: the period and a line for every channel in use,
+#                     "period 1000\nch 0 pin 47 us 250\n".
+#
+# /dev/servo/<n>      servo n (0..3): a 50 Hz signal whose pulse is the
+#                     position.  Write:
+#       pin PIN            the signal pin; "off" lets it go
+#       N                  a pulse of N microseconds
+#       deg N              N degrees, 0..180, spread over min..max
+#       min US, max US     the limits (default 500 and 2500); a pulse
+#                          outside them is refused, not clipped
+#                     Read: "pin 6 us 1500 min 500 max 2500\n".
+#                     The four servos are the four channels of one PWM unit
+#                     (the board says which; it is not among /dev/pwm).
+#
+#     echo 'pin 0 47' > /dev/pwm/0 ; echo 'duty 0 100' > /dev/pwm/0     # an LED at a tenth
+#     echo 'pin 6' > /dev/servo/0 ; echo 'deg 90' > /dev/servo/0
+#
+# A pin is claimed (drivers/pins.ad) when a channel takes it: a pin another
+# driver has is refused, and the pin's /dev/gpio file refuses writes while
+# PWM has it.  A unit's state (48 bytes) is allocated when it is first
+# written.  The board gives the function that programs a unit.
+
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u
+from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
+from kernel.rt import rt_memset
+from mm.slab import kmalloc
+from drivers.pins import pin_claim, pin_release, PIN_PWM
+
+PWM_UNITS: uint32 = 4
+PWM_CH: uint32 = 4
+PWM_NOPIN: uint32 = 0xFF
+SERVO_PERIOD: uint32 = 20000
+SERVO_MIN: uint32 = 500
+SERVO_MAX: uint32 = 2500
+
+
+class PwmUnit:
+    period: uint32                  # microseconds
+    used: uint32                    # the unit has been programmed and not stopped
+    pin: Array[4, uint8]            # PWM_NOPIN = the channel drives nothing
+    high: Array[4, uint32]          # microseconds high in every period
+    smin: Array[4, uint16]          # servo limits
+    smax: Array[4, uint16]
+
+
+pwm_u: Array[4, uint32]             # the units' PwmUnit, 0 = never written
+pwm_apply_fn: Fn[int32, uint32, uint32, Ptr[uint8], Ptr[uint32]]    # (unit, period us, pins[4], high us[4]); all pins PWM_NOPIN = stop
+pwm_set: uint32 = 0
+pwm_units_mask: uint64 = 0          # which units are /dev/pwm files
+pwm_servo_mask: uint64 = 0xF        # /dev/servo/0..3
+pwm_servo_unit: uint32 = 3
+pwm_pins: uint64 = 0                # address of the board's uint64 of pins that may be used
+pwm_lock: Mutex
+
+
+def _unit(u: uint32) -> Ptr[PwmUnit]:
+    if pwm_u[u] == 0:
+        a: uint64 = kmalloc(sizeof(PwmUnit))
+        if a == 0:
+            return cast[Ptr[PwmUnit]](0)
+        rt_memset(a, 0, sizeof(PwmUnit))
+        p: Ptr[PwmUnit] = cast[Ptr[PwmUnit]](a)
+        p[0].period = 1000
+        c: uint32 = 0
+        while c < PWM_CH:
+            p[0].pin[c] = cast[uint8](PWM_NOPIN)
+            p[0].smin[c] = cast[uint16](SERVO_MIN)
+            p[0].smax[c] = cast[uint16](SERVO_MAX)
+            c = c + 1
+        pwm_u[u] = cast[uint32](a)
+    return cast[Ptr[PwmUnit]](cast[uint64](pwm_u[u]))
+
+
+def _apply(u: uint32, p: Ptr[PwmUnit]) -> int64:
+    r: int32 = pwm_apply_fn(u, p[0].period, &p[0].pin[0], &p[0].high[0])
+    if r == -34:
+        return dt_fail(-34, "pwm: the hardware cannot make this period")
+    if r < 0:
+        return dt_fail(-5, "pwm: the unit did not take the setting")
+    return 0
+
+
+def _pin_ok(pin: uint64) -> uint32:
+    if pin >= 64 or pwm_pins == 0:
+        return 0
+    return cast[uint32]((cast[Ptr[uint64]](pwm_pins)[0] >> pin) & 1)
+
+
+# Channel c of unit u takes `pin` (PWM_NOPIN: lets go of what it has).
+def _take(u: uint32, p: Ptr[PwmUnit], c: uint32, pin: uint32) -> int64:
+    who: uint32 = PIN_PWM + u * 4 + c
+    old: uint32 = cast[uint32](p[0].pin[c])
+    if pin == old:
+        return 0
+    if pin != PWM_NOPIN:
+        if _pin_ok(cast[uint64](pin)) == 0:
+            return dt_fail(-22, "pwm: not a pin of this board's header")
+        if pin_claim(pin, who) < 0:
+            return dt_fail(-16, "pwm: the pin is in use (PWM, a servo or another driver)")
+    if old != PWM_NOPIN:
+        pin_release(old, who)
+    p[0].pin[c] = cast[uint8](pin)
+    return 0
+
+
+def _pwm_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[160, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 160
+    u: uint32 = cast[uint32](arg)
+    dt_s(&o, "period ")
+    if pwm_u[u] == 0:
+        dt_s(&o, "1000\n")
+        return devtree_text(&text[0], o.n, buf, n, pos)
+    p: Ptr[PwmUnit] = _unit(u)
+    dt_u(&o, cast[uint64](p[0].period))
+    dt_c(&o, 10)
+    c: uint32 = 0
+    while c < PWM_CH:
+        if cast[uint32](p[0].pin[c]) != PWM_NOPIN:
+            dt_s(&o, "ch ")
+            dt_u(&o, cast[uint64](c))
+            dt_s(&o, " pin ")
+            dt_u(&o, cast[uint64](p[0].pin[c]))
+            dt_s(&o, " us ")
+            dt_u(&o, cast[uint64](p[0].high[c]))
+            dt_c(&o, 10)
+        c = c + 1
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def _pwm_cmd(u: uint32, s: Ptr[DtIn]) -> int64:
+    ok: uint32 = 0
+    p: Ptr[PwmUnit] = _unit(u)
+    if p == cast[Ptr[PwmUnit]](0):
+        return dt_fail(-12, "pwm: out of memory")
+    if dt_word(s, "off") != 0:
+        c0: uint32 = 0
+        while c0 < PWM_CH:
+            _take(u, p, c0, PWM_NOPIN)
+            p[0].high[c0] = 0
+            c0 = c0 + 1
+        return _apply(u, p)
+    if dt_word(s, "period") != 0:
+        v: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or v == 0 or v > 4000000:
+            return dt_fail(-22, "pwm: period MICROSECONDS")
+        old: uint32 = p[0].period
+        p[0].period = cast[uint32](v)
+        r0: int64 = _apply(u, p)
+        if r0 < 0:
+            p[0].period = old
+            _apply(u, p)
+        return r0
+    kind: uint32 = 0
+    if dt_word(s, "pin") != 0:
+        kind = 1
+    elif dt_word(s, "duty") != 0:
+        kind = 2
+    elif dt_word(s, "us") != 0:
+        kind = 3
+    else:
+        return dt_fail(-22, "pwm: period US | pin CH PIN|off | duty CH N | us CH N | off")
+    ch: uint64 = dt_num(s, 0, &ok)
+    if ok == 0 or ch >= cast[uint64](PWM_CH):
+        return dt_fail(-22, "pwm: the channel is 0, 1, 2 or 3")
+    c: uint32 = cast[uint32](ch)
+    if kind == 1:
+        pin: uint64 = cast[uint64](PWM_NOPIN)
+        if dt_word(s, "off") == 0:
+            pin = dt_num(s, 0, &ok)
+            if ok == 0 or pin >= 64:
+                return dt_fail(-22, "pwm: pin CH PIN, or pin CH off")
+        r1: int64 = _take(u, p, c, cast[uint32](pin))
+        if r1 < 0:
+            return r1
+        return _apply(u, p)
+    val: uint64 = dt_num(s, 0, &ok)
+    if ok == 0:
+        return dt_fail(-22, "pwm: a number is missing")
+    if kind == 2:
+        if val > 1000:
+            return dt_fail(-22, "pwm: duty is 0..1000 (thousandths of the period)")
+        val = (cast[uint64](p[0].period) * val + 500) / 1000
+    if val > cast[uint64](p[0].period):
+        return dt_fail(-22, "pwm: longer than the period")
+    p[0].high[c] = cast[uint32](val)
+    return _apply(u, p)
+
+
+def _pwm_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    mutex_lock(&pwm_lock)
+    r: int64 = _pwm_cmd(cast[uint32](arg), &s)
+    if r == 0 and dt_end(&s) == 0:
+        r = dt_fail(-22, "pwm: one command a line")
+    mutex_unlock(&pwm_lock)
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+# ---- servos -------------------------------------------------------------
+def _servo_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[80, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 80
+    c: uint32 = cast[uint32](arg)
+    pin: uint32 = PWM_NOPIN
+    us: uint32 = 0
+    lo: uint32 = SERVO_MIN
+    hi: uint32 = SERVO_MAX
+    if pwm_u[pwm_servo_unit] != 0:
+        p: Ptr[PwmUnit] = _unit(pwm_servo_unit)
+        pin = cast[uint32](p[0].pin[c])
+        us = p[0].high[c]
+        lo = cast[uint32](p[0].smin[c])
+        hi = cast[uint32](p[0].smax[c])
+    dt_s(&o, "pin ")
+    if pin == PWM_NOPIN:
+        dt_s(&o, "off")
+    else:
+        dt_u(&o, cast[uint64](pin))
+    dt_s(&o, " us ")
+    dt_u(&o, cast[uint64](us))
+    dt_s(&o, " min ")
+    dt_u(&o, cast[uint64](lo))
+    dt_s(&o, " max ")
+    dt_u(&o, cast[uint64](hi))
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def _servo_cmd(c: uint32, s: Ptr[DtIn]) -> int64:
+    ok: uint32 = 0
+    p: Ptr[PwmUnit] = _unit(pwm_servo_unit)
+    if p == cast[Ptr[PwmUnit]](0):
+        return dt_fail(-12, "servo: out of memory")
+    p[0].period = SERVO_PERIOD
+    if dt_word(s, "off") != 0:
+        _take(pwm_servo_unit, p, c, PWM_NOPIN)
+        p[0].high[c] = 0
+        return _apply(pwm_servo_unit, p)
+    if dt_word(s, "pin") != 0:
+        pin: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or pin >= 64:
+            return dt_fail(-22, "servo: pin PIN")
+        r1: int64 = _take(pwm_servo_unit, p, c, cast[uint32](pin))
+        if r1 < 0:
+            return r1
+        return _apply(pwm_servo_unit, p)
+    lim: uint32 = 0
+    if dt_word(s, "min") != 0:
+        lim = 1
+    elif dt_word(s, "max") != 0:
+        lim = 2
+    if lim != 0:
+        v: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or v < 100 or v > 10000:
+            return dt_fail(-22, "servo: a limit is 100..10000 microseconds")
+        if lim == 1:
+            p[0].smin[c] = cast[uint16](v)
+        else:
+            p[0].smax[c] = cast[uint16](v)
+        return 0
+    us: uint64 = 0
+    lo: uint64 = cast[uint64](p[0].smin[c])
+    hi: uint64 = cast[uint64](p[0].smax[c])
+    if dt_word(s, "deg") != 0:
+        d: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or d > 180 or hi < lo:
+            return dt_fail(-22, "servo: deg 0..180")
+        us = lo + ((hi - lo) * d + 90) / 180
+    else:
+        us = dt_num(s, 0, &ok)
+        if ok == 0:
+            return dt_fail(-22, "servo: pin PIN | US | deg N | min US | max US | off")
+        if us < lo or us > hi:
+            return dt_fail(-34, "servo: the pulse is outside this servo's limits (min, max)")
+    if cast[uint32](p[0].pin[c]) == PWM_NOPIN:
+        return dt_fail(-22, "servo: no pin yet (pin PIN)")
+    p[0].high[c] = cast[uint32](us)
+    return _apply(pwm_servo_unit, p)
+
+
+def _servo_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    mutex_lock(&pwm_lock)
+    r: int64 = _servo_cmd(cast[uint32](arg), &s)
+    if r == 0 and dt_end(&s) == 0:
+        r = dt_fail(-22, "servo: one command a line")
+    mutex_unlock(&pwm_lock)
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+# In-kernel: servo c to `us` microseconds (a driver, a compiled control
+# loop in the kernel); the limits and the pin are the file's.
+def servo_set_us(c: uint32, us: uint32) -> int32:
+    if pwm_set == 0 or c >= PWM_CH or pwm_u[pwm_servo_unit] == 0:
+        return -1
+    p: Ptr[PwmUnit] = _unit(pwm_servo_unit)
+    if cast[uint32](p[0].pin[c]) == PWM_NOPIN or us < cast[uint32](p[0].smin[c]) or us > cast[uint32](p[0].smax[c]):
+        return -1
+    p[0].high[c] = us
+    return pwm_apply_fn(pwm_servo_unit, p[0].period, &p[0].pin[0], &p[0].high[0])
+
+
+# units: bit u = unit u is /dev/pwm/u; servo_unit: the unit the four servos
+# use (not one of those); pins: the board's uint64 of usable pins.
+def pwmfs_init(apply: Fn[int32, uint32, uint32, Ptr[uint8], Ptr[uint32]], units: uint64, servo_unit: uint32, pins: Ptr[uint64]):
+    pwm_apply_fn = apply
+    pwm_units_mask = units
+    pwm_servo_unit = servo_unit
+    pwm_pins = cast[uint64](pins)
+    pwm_set = 1
+    mutex_init(&pwm_lock)
+    mutex_register(&pwm_lock)
+    devtree_add("pwm/#", cast[uint64](&_pwm_rd), cast[uint64](&_pwm_wr), cast[uint64](&pwm_units_mask))
+    devtree_add("servo/#", cast[uint64](&_servo_rd), cast[uint64](&_servo_wr), cast[uint64](&pwm_servo_mask))

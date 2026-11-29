@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- nRF52 SAADC: one conversion at a time.
+# Has NOT run on a chip yet (tests/nrf52/renode/HmNrfRobot.cs, this tree's
+# own model, only).
+#
+# For every conversion: enable, channel 0 single-ended on the wanted input,
+# START, SAMPLE, wait for END (one number in RAM, by DMA), STOP, disable.
+# The converter draws current only while that runs.  The first conversion
+# after a start of the system is preceded by the offset calibration.  With
+# oversampling BURST is set, so that one SAMPLE makes all the conversions
+# of the average.  Every wait is bounded; -5 when one runs out.
+
+from kernel.cpu import mmio_read32, mmio_write32
+from soc.nrf52.delay import delay_us
+
+SAADC_BASE: uint64 = 0x40007000              # hdr: NRF_SAADC_BASE
+SAADC_TASKS_START: uint64 = 0x000            # hdr: NRF_SAADC_Type.TASKS_START
+SAADC_TASKS_SAMPLE: uint64 = 0x004           # hdr: NRF_SAADC_Type.TASKS_SAMPLE
+SAADC_TASKS_STOP: uint64 = 0x008             # hdr: NRF_SAADC_Type.TASKS_STOP
+SAADC_TASKS_CALIBRATEOFFSET: uint64 = 0x00C  # hdr: NRF_SAADC_Type.TASKS_CALIBRATEOFFSET
+SAADC_EVENTS_STARTED: uint64 = 0x100         # hdr: NRF_SAADC_Type.EVENTS_STARTED
+SAADC_EVENTS_END: uint64 = 0x104             # hdr: NRF_SAADC_Type.EVENTS_END
+SAADC_EVENTS_CALIBRATEDONE: uint64 = 0x110   # hdr: NRF_SAADC_Type.EVENTS_CALIBRATEDONE
+SAADC_EVENTS_STOPPED: uint64 = 0x114         # hdr: NRF_SAADC_Type.EVENTS_STOPPED
+SAADC_ENABLE: uint64 = 0x500                 # hdr: NRF_SAADC_Type.ENABLE
+SAADC_CH0_PSELP: uint64 = 0x510              # hdr: NRF_SAADC_Type.CH[0].PSELP
+SAADC_CH0_PSELN: uint64 = 0x514              # hdr: NRF_SAADC_Type.CH[0].PSELN
+SAADC_CH0_CONFIG: uint64 = 0x518             # hdr: NRF_SAADC_Type.CH[0].CONFIG
+SAADC_RESOLUTION: uint64 = 0x5F0             # hdr: NRF_SAADC_Type.RESOLUTION
+SAADC_OVERSAMPLE: uint64 = 0x5F4             # hdr: NRF_SAADC_Type.OVERSAMPLE
+SAADC_RESULT_PTR: uint64 = 0x62C             # hdr: NRF_SAADC_Type.RESULT.PTR
+SAADC_RESULT_MAXCNT: uint64 = 0x630          # hdr: NRF_SAADC_Type.RESULT.MAXCNT
+SAADC_ENABLED: uint32 = 1                    # hdr: SAADC_ENABLE_ENABLE_Enabled
+SAADC_PSEL_AIN0: uint32 = 1                  # hdr: SAADC_CH_PSELP_PSELP_AnalogInput0
+SAADC_PSEL_VDD: uint32 = 9                   # hdr: SAADC_CH_PSELP_PSELP_VDD
+SAADC_PSEL_NC: uint32 = 0                    # hdr: SAADC_CH_PSELN_PSELN_NC
+SAADC_GAIN_SHIFT: uint32 = 8                 # hdr: SAADC_CH_CONFIG_GAIN_Pos
+SAADC_GAIN_1_6: uint32 = 0                   # hdr: SAADC_CH_CONFIG_GAIN_Gain1_6
+SAADC_REFSEL_SHIFT: uint32 = 12              # hdr: SAADC_CH_CONFIG_REFSEL_Pos
+SAADC_REFSEL_VDD4: uint32 = 1                # hdr: SAADC_CH_CONFIG_REFSEL_VDD1_4
+SAADC_TACQ_SHIFT: uint32 = 16                # hdr: SAADC_CH_CONFIG_TACQ_Pos
+SAADC_TACQ_10US: uint32 = 2                  # hdr: SAADC_CH_CONFIG_TACQ_10us
+SAADC_BURST_SHIFT: uint32 = 24               # hdr: SAADC_CH_CONFIG_BURST_Pos
+SAADC_RES_12BIT: uint32 = 2                  # hdr: SAADC_RESOLUTION_VAL_12bit
+SAADC_OVER_256: uint32 = 8                   # hdr: SAADC_OVERSAMPLE_OVERSAMPLE_Over256x
+SAADC_POLLS: uint32 = 20000                  # unchecked: this driver's bound, x 2 us: 256 conversions of 40 + 2 us are 11 ms
+
+saadc_result: Array[2, uint16]      # where the converter puts its number (DMA: RAM)
+saadc_calibrated: uint32 = 0
+saadc_timeouts: uint64 = 0          # statistics
+
+
+def _wait(ev: uint64) -> int32:
+    n: uint32 = 0
+    while mmio_read32(SAADC_BASE + ev) == 0:
+        if n >= SAADC_POLLS:
+            saadc_timeouts = saadc_timeouts + 1
+            return -5
+        delay_us(2)
+        n = n + 1
+    return 0
+
+
+def _stop() -> int32:
+    mmio_write32(SAADC_BASE + SAADC_EVENTS_STOPPED, 0)
+    mmio_write32(SAADC_BASE + SAADC_TASKS_STOP, 1)
+    return _wait(SAADC_EVENTS_STOPPED)
+
+
+# psel: SAADC_PSEL_AIN0 + n, or SAADC_PSEL_VDD.  gain, ref, acq, bits: the
+# registers' field values (0..7, 0..1, 0..5, 0..3); over: 0..8.
+# The converter's number (0 when it came out below zero), or -5.
+def nrf_saadc_sample(psel: uint32, gain: uint32, ref: uint32, acq: uint32, bits: uint32, over: uint32) -> int32:
+    b: uint64 = SAADC_BASE
+    r: int32 = 0
+    mmio_write32(b + SAADC_ENABLE, SAADC_ENABLED)
+    if saadc_calibrated == 0:
+        mmio_write32(b + SAADC_EVENTS_CALIBRATEDONE, 0)
+        mmio_write32(b + SAADC_TASKS_CALIBRATEOFFSET, 1)
+        r = _wait(SAADC_EVENTS_CALIBRATEDONE)
+        if r == 0:
+            r = _stop()                 # the calibration leaves the converter started
+        if r == 0:
+            saadc_calibrated = 1
+    if r == 0:
+        cfg: uint32 = (gain << SAADC_GAIN_SHIFT) | (ref << SAADC_REFSEL_SHIFT) | (acq << SAADC_TACQ_SHIFT)
+        if over != 0:
+            cfg = cfg | (cast[uint32](1) << SAADC_BURST_SHIFT)
+        mmio_write32(b + SAADC_CH0_PSELP, psel)
+        mmio_write32(b + SAADC_CH0_PSELN, SAADC_PSEL_NC)
+        mmio_write32(b + SAADC_CH0_CONFIG, cfg)
+        mmio_write32(b + SAADC_RESOLUTION, bits)
+        mmio_write32(b + SAADC_OVERSAMPLE, over)
+        saadc_result[0] = 0
+        mmio_write32(b + SAADC_RESULT_PTR, cast[uint32](cast[uint64](&saadc_result[0])))
+        mmio_write32(b + SAADC_RESULT_MAXCNT, 1)
+        mmio_write32(b + SAADC_EVENTS_STARTED, 0)
+        mmio_write32(b + SAADC_EVENTS_END, 0)
+        mmio_write32(b + SAADC_TASKS_START, 1)
+        r = _wait(SAADC_EVENTS_STARTED)
+        if r == 0:
+            mmio_write32(b + SAADC_TASKS_SAMPLE, 1)
+            r = _wait(SAADC_EVENTS_END)
+        _stop()
+    mmio_write32(b + SAADC_CH0_PSELP, SAADC_PSEL_NC)
+    mmio_write32(b + SAADC_ENABLE, 0)
+    if r < 0:
+        return r
+    v: uint32 = cast[uint32](saadc_result[0])
+    if (v & 0x8000) != 0:
+        return 0                        # a little below zero: noise around ground
+    return cast[int32](v)

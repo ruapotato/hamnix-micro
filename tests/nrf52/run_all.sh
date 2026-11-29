@@ -197,5 +197,9 @@ fwupdate() {
     [ $rc = 0 ] && [ "$(grep -c '^\[fwupdate\] ok: ' $L/fwupdate.out)" = 88 ]
 }
 step fwupdate fwupdate
+# The device files for a robot: pin changes, PWM, servos, the ADC, SPI, a
+# second UART, against Renode's GPIOTE model and this tree's own models of
+# the other four (tests/nrf52/renode_robot.sh; docs/devices.md).
+step renode_robot bash tests/nrf52/renode_robot.sh
 echo "[nrf52] $failed failed steps"
 exit $failed

@@ -11,8 +11,19 @@
 
 from board.board import led_pin, led_heartbeat, PIN_BLUE_LED, PIN_BUTTON
 from soc.nrf52840.soc import P0_BASE, P1_BASE
-from soc.nrf52.gpio import gpio_set, gpio_clear, gpio_out_level, gpio_read, gpio_is_output, gpio_output, gpio_input, DRIVE_S0S1, PULL_NONE, PULL_UP
-from drivers.gpio.gpiofs import gpiofs_set_board, gpiofs_add
+from soc.nrf52.gpio import gpio_set, gpio_clear, gpio_out_level, gpio_read, gpio_is_output, gpio_output, gpio_input, DRIVE_S0S1, PULL_NONE, PULL_UP, PULL_DOWN
+from drivers.gpio.gpiofs import gpiofs_set_board, gpiofs_add, gpiofs_add_pins, gpiofs_add_event, gpiofs_set_watch, gpioev_scan
+from drivers.pins import pin_claim, pin_owner, PIN_SYS
+from soc.nrf52.gpiote import gpio_sense, gpio_input_pull, gpiote_port_enable, gpiote_port_ack, GPIOTE_IRQ
+from soc.nrf52840.soc import nvic_enable
+from drivers.pwm.pwmfs import pwmfs_init
+from soc.nrf52.pwm import nrf_pwm_apply, nrf_pwm_init
+from drivers.adc.adcfs import adcfs_init, ADC_VDD
+from soc.nrf52.saadc import nrf_saadc_sample, SAADC_PSEL_AIN0, SAADC_PSEL_VDD
+from drivers.spi.spifs import spifs_init
+from soc.nrf52.spim import nrf_spim_setup, nrf_spim_xfer, nrf_spim_off
+from drivers.uart.uartfs import uartfs_init, uartfs_rx, uartfs_error
+from soc.nrf52.uarte1 import nrf_uarte1_start, nrf_uarte1_stop, nrf_uarte1_send, nrf_uarte1_irq, nrf_uarte1_set_sink, UARTE1_IRQ
 from soc.nrf52840.soc import QSPI_BASE
 from soc.nrf52.qspi import qspi_init, qspi_jedec, qspi_sr1, qspi_sr2, qspi_ro, qspi_sleep_fn, qspi_sleep_set, NOR_SR2_QE
 from soc.nrf52.delay import delay_us
@@ -79,6 +90,8 @@ def _pin_set(pin: uint32, level: uint32) -> int32:
     p: uint32 = _pin(pin)
     if p == PIN_BUTTON:
         return -1
+    if pin_owner(p) != 0:
+        return -16
     if p == led_pin:
         led_heartbeat = 0               # the LED is the user's now
     gpio_output(_base(p), p, level, DRIVE_S0S1)
@@ -89,6 +102,8 @@ def _pin_dir(pin: uint32, out: uint32) -> int32:
     p: uint32 = _pin(pin)
     if p == PIN_BUTTON:
         return -1
+    if pin_owner(p) != 0:
+        return -16
     if p == led_pin:
         led_heartbeat = 0
     if out != 0:
@@ -96,6 +111,36 @@ def _pin_dir(pin: uint32, out: uint32) -> int32:
     else:
         gpio_input(_base(p), p, PULL_NONE)
     return 0
+
+
+# Pin changes (/dev/gpioev, drivers/gpio/gpiofs.ad; soc/nrf52/gpiote.ad).
+def _pin_watch(pin: uint32, sense: uint32) -> int32:
+    p: uint32 = _pin(pin)
+    gpio_sense(_base(p), p, sense)
+    return 0
+
+
+def _pin_pull(pin: uint32, pull: uint32) -> int32:
+    p: uint32 = _pin(pin)
+    if p == PIN_BUTTON:
+        return -1                       # the switch needs its pull-up
+    v: uint32 = PULL_NONE
+    if pull == 1:
+        v = PULL_DOWN
+    elif pull == 2:
+        v = PULL_UP
+    gpio_input_pull(_base(p), p, v)
+    return 0
+
+
+def board_gpiote_handler():         # IRQ 6: GPIOTE (the PORT event: a watched pin changed)
+    gpiote_port_ack()
+    gpioev_scan()
+
+
+# The header pins that are files (bit n = pin n): 2 3 4 5 6 7 8 10 11 12 13
+# 14 15 26 27 28 30 40 41 42 47.
+feather_pins: uint64 = 0x000087005C00FDFC
 
 
 # ---- the 2 MB flash chip on QSPI (soc/nrf52/qspi.ad; docs/flash.md) -------
@@ -191,34 +236,138 @@ def _usb_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return r
 
 
+# ---- PWM, servos, the ADC, SPI, a second UART (docs/devices.md) ---------
+# None of this has run on a real Feather yet.
+#
+# /dev/pwm/0..2 are PWM0..PWM2; the four servos are PWM3's four channels.
+def _pwm_apply(unit: uint32, period_us: uint32, pins: Ptr[uint8], high: Ptr[uint32]) -> int32:
+    c: uint32 = 0
+    while c < 4:
+        p: uint32 = cast[uint32](pins[c])
+        if p != 0xFF:
+            if p == led_pin:
+                led_heartbeat = 0       # the LED is the PWM's now
+            if gpio_is_output(_base(p), p) == 0:
+                gpio_output(_base(p), p, 0, DRIVE_S0S1)
+        c = c + 1
+    return nrf_pwm_apply(unit, period_us, pins, high)
+
+
+# The analogue inputs: AIN0..AIN7 are P0.02 03 04 05 28 29 30 31 (product
+# specification, pin assignments).  On the header: A4 A5 A0 A1 A3 (2 3 4 5
+# 28) and A2 (30); P0.29 is the battery's divider (two 100 kOhm resistors:
+# half the battery's voltage; Adafruit's variant.h, PIN_VBAT = A6 = P0.29),
+# P0.31 is AREF and not a file.
+feather_adc_pins: uint64 = 0x5000003C
+
+
+def _adc_chan(pin: uint32) -> uint32:
+    if pin == ADC_VDD:
+        return SAADC_PSEL_VDD
+    if pin >= 2 and pin <= 5:
+        return SAADC_PSEL_AIN0 + pin - 2
+    if pin >= 28 and pin <= 31:
+        return SAADC_PSEL_AIN0 + pin - 24
+    return 0
+
+
+def _adc_sample(ch: uint32, gain: uint32, ref: uint32, acq: uint32, bits: uint32, over: uint32) -> int32:
+    return nrf_saadc_sample(ch, gain, ref, acq, bits, over)
+
+
+# SPI: SPIM2; the header's SCK MOSI MISO are P0.14 13 15 (variant.cpp).
+def _spi_setup(sck: uint32, mosi: uint32, miso: uint32, mode: uint32, lsb: uint32, hz: uint32) -> int32:
+    gpio_output(_base(sck), sck, (mode >> 1) & 1, DRIVE_S0S1)
+    gpio_output(_base(mosi), mosi, 0, DRIVE_S0S1)
+    gpio_input(_base(miso), miso, PULL_NONE)
+    return nrf_spim_setup(sck, mosi, miso, mode, lsb, hz)
+
+
+def _spi_xfer(tx: Ptr[uint8], rx: Ptr[uint8], n: uint32) -> int32:
+    return nrf_spim_xfer(tx, rx, n)
+
+
+def _spi_off(x: uint32) -> int32:
+    nrf_spim_off()
+    return 0
+
+
+def _spi_cs(pin: uint32, level: uint32) -> int32:
+    gpio_output(_base(pin), pin, level, DRIVE_S0S1)
+    return 0
+
+
+# The second UART: UARTE1, on any two header pins.
+def _u1_start(tx: uint32, rx: uint32, baud: uint32) -> int32:
+    gpio_output(_base(tx), tx, 1, DRIVE_S0S1)
+    gpio_input(_base(rx), rx, PULL_UP)
+    r: int32 = nrf_uarte1_start(tx, rx, baud)
+    if r == 0:
+        nvic_enable(UARTE1_IRQ, 0x80)
+    return r
+
+
+def _u1_stop(x: uint32) -> int32:
+    nrf_uarte1_stop()
+    return 0
+
+
+def _u1_send(buf: Ptr[uint8], n: uint32) -> int32:
+    return nrf_uarte1_send(buf, n)
+
+
+def _u1_rx(c: uint32) -> int32:
+    uartfs_rx(c)
+    return 0
+
+
+def _u1_err(x: uint32) -> int32:
+    uartfs_error()
+    return 0
+
+
+def board_uarte1_handler():         # IRQ 40: UARTE1 = /dev/uart/1
+    nrf_uarte1_irq()
+
+
+# The pins the board itself uses: no driver may take them, and they are not
+# files.  The console's UART (P0.25 TX, P0.24 RX), the flash chip's six, the
+# NeoPixel's data pin (P0.16), the 32 kHz crystal (P0.00, P0.01), reset
+# (P0.18).
+def _claim_board_pins():
+    pin_claim(24, PIN_SYS)
+    pin_claim(25, PIN_SYS)
+    pin_claim(PIN_QSPI_SCK, PIN_SYS)
+    pin_claim(PIN_QSPI_CS, PIN_SYS)
+    pin_claim(PIN_QSPI_IO0, PIN_SYS)
+    pin_claim(PIN_QSPI_IO1, PIN_SYS)
+    pin_claim(PIN_QSPI_IO2, PIN_SYS)
+    pin_claim(PIN_QSPI_IO3, PIN_SYS)
+    pin_claim(16, PIN_SYS)
+    pin_claim(0, PIN_SYS)
+    pin_claim(1, PIN_SYS)
+    pin_claim(18, PIN_SYS)
+
+
 def board_devices_start() -> int32:
     devtree_add("usb", cast[uint64](&_usb_rd), 0, 0)
     gpiofs_set_board(_pin_get, _pin_set, _pin_dir)
+    gpiofs_set_watch(_pin_watch, _pin_pull)
     gpio_output(P1_BASE, PIN_BLUE_LED, 0, DRIVE_S0S1)
     gpio_input(P1_BASE, PIN_BUTTON, PULL_UP)
     _flash_start()
+    _claim_board_pins()
     gpiofs_add("gpio/red", PIN_RED)
     gpiofs_add("gpio/blue", PIN_BLUE_LED)
     gpiofs_add("gpio/button", PIN_BUTTON)
-    gpiofs_add("gpio/2", 2)
-    gpiofs_add("gpio/3", 3)
-    gpiofs_add("gpio/4", 4)
-    gpiofs_add("gpio/5", 5)
-    gpiofs_add("gpio/6", 6)
-    gpiofs_add("gpio/7", 7)
-    gpiofs_add("gpio/8", 8)
-    gpiofs_add("gpio/10", 10)
-    gpiofs_add("gpio/11", 11)
-    gpiofs_add("gpio/12", 12)
-    gpiofs_add("gpio/13", 13)
-    gpiofs_add("gpio/14", 14)
-    gpiofs_add("gpio/15", 15)
-    gpiofs_add("gpio/26", 26)
-    gpiofs_add("gpio/27", 27)
-    gpiofs_add("gpio/28", 28)
-    gpiofs_add("gpio/30", 30)
-    gpiofs_add("gpio/40", 40)
-    gpiofs_add("gpio/41", 41)
-    gpiofs_add("gpio/42", 42)
-    gpiofs_add("gpio/47", 47)
+    gpiofs_add_event("gpioev/button", PIN_BUTTON)
+    gpiofs_add_pins(&feather_pins)
+    gpiote_port_enable()
+    nvic_enable(GPIOTE_IRQ, 0x80)
+    nrf_pwm_init()
+    pwmfs_init(_pwm_apply, 0x7, 3, &feather_pins)
+    adcfs_init(_adc_sample, _adc_chan, feather_adc_pins, 29)
+    spifs_init(_spi_setup, _spi_xfer, _spi_off, _spi_cs, 14, 13, 15, &feather_pins)
+    nrf_uarte1_set_sink(_u1_rx, _u1_err)
+    uartfs_init(_u1_start, _u1_stop, _u1_send, &feather_pins)
     return 0

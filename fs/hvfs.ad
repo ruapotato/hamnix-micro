@@ -256,7 +256,7 @@ def _canon_part(src: Ptr[uint8], out: Ptr[uint8], o: uint32) -> int32:
 def vfs_canon(path: Ptr[uint8], out: Ptr[uint8]) -> int32:
     o: int32 = 0
     if path[0] != 47:
-        o = _canon_part(&current_thread()[0].cwd[0], out, 0)
+        o = _canon_part(&current_thread()[0].px[0].cwd[0], out, 0)
     if o >= 0:
         o = _canon_part(path, out, cast[uint32](o))
     if o < 0:
@@ -386,7 +386,7 @@ def _rom_read(idx: int32, buf: Ptr[uint8], pos: uint64, n: uint64) -> uint64:
 def _fd_file(fd: int32) -> Ptr[OpenFile]:
     if fd < 0 or fd >= cast[int32](VFS_NR_FDS):
         return cast[Ptr[OpenFile]](0)
-    idx: int32 = current_thread()[0].fd[fd]
+    idx: int32 = current_thread()[0].px[0].fd[fd]
     if idx < 0:
         return cast[Ptr[OpenFile]](0)
     return &ofiles[idx]
@@ -397,7 +397,7 @@ def _fd_file(fd: int32) -> Ptr[OpenFile]:
 def _install(kind: uint32, slot: int32, mode: uint32, dirbuf: uint64, dirlen: uint64) -> int32:
     t: Ptr[Thread] = current_thread()
     fd: int32 = 0
-    while fd < cast[int32](VFS_NR_FDS) and t[0].fd[fd] >= 0:
+    while fd < cast[int32](VFS_NR_FDS) and t[0].px[0].fd[fd] >= 0:
         fd = fd + 1
     i: int32 = 0
     while i < cast[int32](VFS_NR_OPEN) and ofiles[i].refs != 0:
@@ -411,7 +411,7 @@ def _install(kind: uint32, slot: int32, mode: uint32, dirbuf: uint64, dirlen: ui
     ofiles[i].pos = 0
     ofiles[i].dirbuf = dirbuf
     ofiles[i].dirlen = dirlen
-    t[0].fd[fd] = i
+    t[0].px[0].fd[fd] = i
     return fd
 
 
@@ -425,12 +425,17 @@ def _slot_is_open(slot: int32) -> uint32:
         i = i + 1
     i = 0
     while i < THREAD_MAX:
+        # another thread's ProcExt: interrupts off from the test of its
+        # state to the last use (it is freed when the slot is released)
+        irq: uint32 = cpu_irq_save()
         if threads[i].state != T_UNUSED:
             k: uint32 = 0
             while k < DEVFD_SLOTS:
-                if (threads[i].fdn_kind[k] == DEVFD_FILE or threads[i].fdn_kind[k] == DEVFD_FILE_APPEND) and threads[i].fdn_arg[k] == slot:
+                if (threads[i].px[0].fdn_kind[k] == DEVFD_FILE or threads[i].px[0].fdn_kind[k] == DEVFD_FILE_APPEND) and threads[i].px[0].fdn_arg[k] == slot:
+                    cpu_irq_restore(irq)
                     return 1
                 k = k + 1
+        cpu_irq_restore(irq)
         i = i + 1
     return 0
 
@@ -879,7 +884,7 @@ def _list_key(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uin
         num: Array[8, uint8]
         fi: uint32 = 0
         while fi < DEVFD_SLOTS:
-            if current_thread()[0].fdn_kind[fi] != DEVFD_NONE:
+            if current_thread()[0].px[0].fdn_kind[fi] != DEVFD_NONE:
                 num[_put_dec(&num[0], 0, fi)] = 0
                 end = _list_add(buf, cap, end, &num[0])
             fi = fi + 1
@@ -1082,14 +1087,14 @@ def _p9_open(key: Ptr[uint8], mode: uint32) -> int32:
     t: Ptr[Thread] = current_thread()
     mutex_lock(&fs_lock)
     fd: int32 = 0
-    while fd < cast[int32](VFS_NR_FDS) and t[0].fd[fd] >= 0:
+    while fd < cast[int32](VFS_NR_FDS) and t[0].px[0].fd[fd] >= 0:
         fd = fd + 1
     tok: uint64 = 0
     if fd == cast[int32](VFS_NR_FDS):
         tok = _close_index(idx)
         fd = _err(EMFILE, "too many open files")
     else:
-        t[0].fd[fd] = idx
+        t[0].px[0].fd[fd] = idx
     mutex_unlock(&fs_lock)
     _p9_finish(tok, 1)
     return fd
@@ -1139,14 +1144,14 @@ def _fl_open(key: Ptr[uint8], mode: uint32) -> int32:
     t: Ptr[Thread] = current_thread()
     mutex_lock(&fs_lock)
     fd: int32 = 0
-    while fd < cast[int32](VFS_NR_FDS) and t[0].fd[fd] >= 0:
+    while fd < cast[int32](VFS_NR_FDS) and t[0].px[0].fd[fd] >= 0:
         fd = fd + 1
     tok: uint64 = 0
     if fd == cast[int32](VFS_NR_FDS):
         tok = _close_index(idx)
         fd = _err(EMFILE, "too many open files")
     else:
-        t[0].fd[fd] = idx
+        t[0].px[0].fd[fd] = idx
     mutex_unlock(&fs_lock)
     _p9_finish(tok, 1)
     return fd
@@ -1219,6 +1224,20 @@ def _chan_pend_take(tid: uint32, alt: uint32, idx: int32) -> uint32:
     return 0
 
 
+def _chan_pend_add(idx: int32, me: uint32) -> int32:
+    # An entry of the open-file table becomes a channel that waits to be
+    # bound at an /fd name.
+    i: uint32 = 0
+    while i < CHAN_PEND and chan_pend[i].tid != 0:
+        i = i + 1
+    if i == CHAN_PEND:
+        _chan_drop(idx, 1)
+        return _err(EMFILE, "too many redirections waiting to be bound")
+    chan_pend[i].idx = idx
+    chan_pend[i].tid = me
+    return CHAN_INLINE_TAG | CHAN_OF | idx
+
+
 def _p9_openchan(key: Ptr[uint8], mode: int32) -> int32:
     me: uint32 = current_thread()[0].tid
     _chan_pend_reap(me, 1)
@@ -1234,15 +1253,7 @@ def _p9_openchan(key: Ptr[uint8], mode: int32) -> int32:
         idx = _p9_open_idx(key, m)
     if idx < 0:
         return idx
-    i: uint32 = 0
-    while i < CHAN_PEND and chan_pend[i].tid != 0:
-        i = i + 1
-    if i == CHAN_PEND:
-        _chan_drop(idx, 1)
-        return _err(EMFILE, "too many redirections waiting to be bound")
-    chan_pend[i].idx = idx
-    chan_pend[i].tid = me
-    return CHAN_INLINE_TAG | CHAN_OF | idx
+    return _chan_pend_add(idx, me)
 
 
 def _chan_is_of(kind: int32, arg: int32) -> uint32:
@@ -1437,11 +1448,11 @@ def vfs_close(fd: int32) -> int32:
         return _err(EBADF, "close: bad fd")
     t: Ptr[Thread] = current_thread()
     mutex_lock(&fs_lock)
-    idx: int32 = t[0].fd[fd]
+    idx: int32 = t[0].px[0].fd[fd]
     if idx < 0:
         mutex_unlock(&fs_lock)
         return _err(EBADF, "close: bad fd")
-    t[0].fd[fd] = -1
+    t[0].px[0].fd[fd] = -1
     tok: uint64 = _close_index(idx)
     mutex_unlock(&fs_lock)
     _p9_finish(tok, 1)
@@ -1452,8 +1463,8 @@ def vfs_close(fd: int32) -> int32:
 # Read through /fd/<fdn> of the calling process.  fs_lock not held.
 def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
     t: Ptr[Thread] = current_thread()
-    kind: int32 = t[0].fdn_kind[fdn]
-    arg: int32 = t[0].fdn_arg[fdn]
+    kind: int32 = t[0].px[0].fdn_kind[fdn]
+    arg: int32 = t[0].px[0].fdn_arg[fdn]
     if kind == DEVFD_CONS:
         return console_read(buf, n, nonblock)
     if kind == DEVFD_PIPE_R:
@@ -1461,8 +1472,8 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
     got: uint64 = 0
     if kind == DEVFD_FILE or kind == DEVFD_FILE_APPEND:
         mutex_lock(&fs_lock)
-        got = tmpfs_read(arg, buf, t[0].fdn_pos[fdn], n)
-        t[0].fdn_pos[fdn] = t[0].fdn_pos[fdn] + got
+        got = tmpfs_read(arg, buf, t[0].px[0].fdn_pos[fdn], n)
+        t[0].px[0].fdn_pos[fdn] = t[0].px[0].fdn_pos[fdn] + got
         mutex_unlock(&fs_lock)
     elif _chan_is_of(kind, arg) != 0:
         # a file on a 9P server; the position is the open file's, shared by
@@ -1470,6 +1481,18 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
         if of[0].kind == OF_FLASH:
             return _fl_read(of, buf, n, nonblock)
+        if of[0].dirbuf != 0:
+            # a /proc file: its text was made when it was opened
+            mutex_lock(&fs_lock)
+            left: uint64 = 0
+            if of[0].pos < of[0].dirlen:
+                left = of[0].dirlen - of[0].pos
+            if left > n:
+                left = n
+            rt_memcpy(cast[uint64](buf), of[0].dirbuf + of[0].pos, left)
+            of[0].pos = of[0].pos + left
+            mutex_unlock(&fs_lock)
+            return cast[int64](left)
         pr: int64 = p9c_read(cast[uint32](of[0].slot), cast[uint32](of[0].aux0), of[0].pos, buf, n)
         if pr > 0:
             of[0].pos = of[0].pos + cast[uint64](pr)
@@ -1477,17 +1500,17 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
             return -1
         return pr
     elif kind == DEVFD_CHAN and (arg & CHAN_ROM) != 0:
-        got = _rom_read(arg & 0xFFFF, buf, t[0].fdn_pos[fdn], n)
-        t[0].fdn_pos[fdn] = t[0].fdn_pos[fdn] + got
+        got = _rom_read(arg & 0xFFFF, buf, t[0].px[0].fdn_pos[fdn], n)
+        t[0].px[0].fdn_pos[fdn] = t[0].px[0].fdn_pos[fdn] + got
     elif kind == DEVFD_CHAN and (arg & 0xFFFF) == DEV_CONSOLE:
         return console_read(buf, n, nonblock)
     elif kind == DEVFD_CHAN and (arg & 0xFFFF) == DEV_ZERO:
         rt_memset(cast[uint64](buf), 0, n)
         return cast[int64](n)
     elif kind == DEVFD_CHAN and (arg & 0xFFFF) >= DEV_TREE:
-        tr: int64 = _tree_io(arg & 0xFFFF, 0, buf, n, t[0].fdn_pos[fdn])
+        tr: int64 = _tree_io(arg & 0xFFFF, 0, buf, n, t[0].px[0].fdn_pos[fdn])
         if tr > 0:
-            t[0].fdn_pos[fdn] = t[0].fdn_pos[fdn] + cast[uint64](tr)
+            t[0].px[0].fdn_pos[fdn] = t[0].px[0].fdn_pos[fdn] + cast[uint64](tr)
         if tr == 0 and nonblock != 0:
             return -1
         return tr
@@ -1500,8 +1523,8 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
 
 def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64) -> int64:
     t: Ptr[Thread] = current_thread()
-    kind: int32 = t[0].fdn_kind[fdn]
-    arg: int32 = t[0].fdn_arg[fdn]
+    kind: int32 = t[0].px[0].fdn_kind[fdn]
+    arg: int32 = t[0].px[0].fdn_arg[fdn]
     if kind == DEVFD_CONS:
         console_write(buf, n)
         return cast[int64](n)
@@ -1521,9 +1544,9 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64) -> int64:
     if kind == DEVFD_FILE or kind == DEVFD_FILE_APPEND:
         mutex_lock(&fs_lock)
         if kind == DEVFD_FILE_APPEND:
-            t[0].fdn_pos[fdn] = tmpfs_size(arg)
-        w: uint64 = tmpfs_write(arg, buf, t[0].fdn_pos[fdn], n)
-        t[0].fdn_pos[fdn] = t[0].fdn_pos[fdn] + w
+            t[0].px[0].fdn_pos[fdn] = tmpfs_size(arg)
+        w: uint64 = tmpfs_write(arg, buf, t[0].px[0].fdn_pos[fdn], n)
+        t[0].px[0].fdn_pos[fdn] = t[0].px[0].fdn_pos[fdn] + w
         mutex_unlock(&fs_lock)
         if w == 0 and n != 0:
             return cast[int64](_err(ENOSPC, "tmpfs: no space"))
@@ -1532,7 +1555,7 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64) -> int64:
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
         if of[0].kind == OF_FLASH:
             return _fl_write(of, buf, n)
-        if (of[0].mode & 3) == OREAD:
+        if (of[0].mode & 3) == OREAD or of[0].dirbuf != 0:
             return cast[int64](_err(EBADF, "write: not open for writing"))
         pw: int64 = p9c_write(cast[uint32](of[0].slot), cast[uint32](of[0].aux0), of[0].pos, buf, n)
         if pw > 0:
@@ -1542,9 +1565,9 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64) -> int64:
         if (arg & 0xFFFF) == DEV_CONSOLE:
             console_write(buf, n)
         elif (arg & 0xFFFF) >= DEV_TREE:
-            tw: int64 = _tree_io(arg & 0xFFFF, 1, buf, n, t[0].fdn_pos[fdn])
+            tw: int64 = _tree_io(arg & 0xFFFF, 1, buf, n, t[0].px[0].fdn_pos[fdn])
             if tw > 0:
-                t[0].fdn_pos[fdn] = t[0].fdn_pos[fdn] + cast[uint64](tw)
+                t[0].px[0].fdn_pos[fdn] = t[0].px[0].fdn_pos[fdn] + cast[uint64](tw)
             return tw
         return cast[int64](n)
     return cast[int64](_err(EBADF, "write: nothing writable is bound at this /fd name"))
@@ -1555,7 +1578,7 @@ def vfs_fd_is_pipe(fd: int32) -> uint32:
     f: Ptr[OpenFile] = _fd_file(fd)
     if f == cast[Ptr[OpenFile]](0) or f[0].kind != OF_FDNAME:
         return 0
-    k: int32 = current_thread()[0].fdn_kind[f[0].slot]
+    k: int32 = current_thread()[0].px[0].fdn_kind[f[0].slot]
     if k == DEVFD_PIPE_R or k == DEVFD_PIPE_W:
         return 1
     return 0
@@ -1638,8 +1661,8 @@ def _grant_drop(tid: uint32, slot: int32):
 def _fdn_holds(t: Ptr[Thread], pipe: uint32, arg: int32) -> uint32:
     n: uint32 = 0
     while n < DEVFD_SLOTS:
-        k: int32 = t[0].fdn_kind[n]
-        if t[0].fdn_arg[n] == arg:
+        k: int32 = t[0].px[0].fdn_kind[n]
+        if t[0].px[0].fdn_arg[n] == arg:
             if pipe != 0 and (k == DEVFD_PIPE_R or k == DEVFD_PIPE_W):
                 return 1
             if pipe == 0 and (k == DEVFD_FILE or k == DEVFD_FILE_APPEND):
@@ -1677,11 +1700,11 @@ def _may_bind(me: Ptr[Thread], pipe: uint32, arg: int32) -> uint32:
 
 # Drop what /fd/<n> of `t` is bound to.
 def _fdn_release(t: Ptr[Thread], n: uint32, tell: uint32):
-    kind: int32 = t[0].fdn_kind[n]
-    arg: int32 = t[0].fdn_arg[n]
-    t[0].fdn_kind[n] = DEVFD_NONE
-    t[0].fdn_arg[n] = 0
-    t[0].fdn_pos[n] = 0
+    kind: int32 = t[0].px[0].fdn_kind[n]
+    arg: int32 = t[0].px[0].fdn_arg[n]
+    t[0].px[0].fdn_kind[n] = DEVFD_NONE
+    t[0].px[0].fdn_arg[n] = 0
+    t[0].px[0].fdn_pos[n] = 0
     if kind == DEVFD_PIPE_R:
         pipe_close_reader(arg)
     elif kind == DEVFD_PIPE_W:
@@ -1712,9 +1735,9 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
         if arg == fdnum:
             return 0
         src: int32 = arg
-        kind = t[0].fdn_kind[arg]
-        pos = t[0].fdn_pos[arg]
-        arg = t[0].fdn_arg[arg]
+        kind = t[0].px[0].fdn_kind[arg]
+        pos = t[0].px[0].fdn_pos[arg]
+        arg = t[0].px[0].fdn_arg[arg]
         if kind == DEVFD_NONE:
             return _err(EBADF, "fdbind: nothing is bound at the name to duplicate")
         if kind == DEVFD_FILE:
@@ -1723,7 +1746,7 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
             # both names are made to write at the end of the file instead,
             # which is what a shared position amounts to for writers.
             kind = DEVFD_FILE_APPEND
-            t[0].fdn_kind[src] = DEVFD_FILE_APPEND
+            t[0].px[0].fdn_kind[src] = DEVFD_FILE_APPEND
     if (kind == DEVFD_FILE or kind == DEVFD_FILE_APPEND) and (arg & CHAN_INLINE_TAG) != 0:
         # what openchan returned says itself that it is not a tmpfs slot;
         # Hamnix's shell binds an appending redirection of a built-in
@@ -1746,7 +1769,7 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
             # a 9P file: the caller opened it just now (the waiting reference
             # becomes this name's), or holds it at a name already
             oi: int32 = arg & 0xFFFF
-            if oi < cast[int32](VFS_NR_OPEN) and ofiles[oi].refs != 0 and (ofiles[oi].kind == OF_9P or ofiles[oi].kind == OF_FLASH):
+            if oi < cast[int32](VFS_NR_OPEN) and ofiles[oi].refs != 0 and (ofiles[oi].kind == OF_9P or ofiles[oi].kind == OF_FLASH or ofiles[oi].dirbuf != 0):
                 alt: uint32 = 0
                 if (me[0].pflags & PF_VFORK) != 0:
                     alt = me[0].ppid
@@ -1781,9 +1804,9 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
         ofiles[arg & 0xFFFF].refs = ofiles[arg & 0xFFFF].refs + 1
         mutex_unlock(&fs_lock)
     _fdn_release(t, n, 1)
-    t[0].fdn_kind[n] = kind
-    t[0].fdn_arg[n] = arg
-    t[0].fdn_pos[n] = pos
+    t[0].px[0].fdn_kind[n] = kind
+    t[0].px[0].fdn_arg[n] = arg
+    t[0].px[0].fdn_pos[n] = pos
     return 0
 
 
@@ -1797,14 +1820,14 @@ def vfs_fdslot_kind(pid: int32, fdnum: int32) -> int32:
     t: Ptr[Thread] = _fdn_target(pid)
     if t == cast[Ptr[Thread]](0) or fdnum < 0 or fdnum >= cast[int32](DEVFD_SLOTS):
         return DEVFD_NONE
-    return t[0].fdn_kind[fdnum]
+    return t[0].px[0].fdn_kind[fdnum]
 
 
 def vfs_fdslot_arg(pid: int32, fdnum: int32) -> int32:
     t: Ptr[Thread] = _fdn_target(pid)
     if t == cast[Ptr[Thread]](0) or fdnum < 0 or fdnum >= cast[int32](DEVFD_SLOTS):
         return 0
-    return t[0].fdn_arg[fdnum]
+    return t[0].px[0].fdn_arg[fdnum]
 
 
 def vfs_pipechan() -> int32:
@@ -1844,7 +1867,30 @@ def vfs_openchan(path: Ptr[uint8], mode: int32) -> int32:
             return _err(EROFS, "read-only file system")
         return CHAN_INLINE_TAG | CHAN_ROM | idx
     if kind != FS_KIND_TMPFS:
-        return _err(EINVAL, "cannot redirect to this kind of file")
+        # A /proc file read: it is opened as open() opens it (its text is
+        # made then, in a buffer), and the entry of the open-file table is
+        # the channel, as for a file on a 9P server.  (`wc < /proc/version`
+        # was refused here, and Hamnix's shell then left the program on the
+        # console.)  Other kinds, and writing, stay refused: the shell says
+        # so before it starts the program.
+        if mode != 0 or kind != FS_KIND_PROC:
+            return _err(EINVAL, "cannot redirect to this kind of file")
+        gme: uint32 = current_thread()[0].tid
+        _chan_pend_reap(gme, 1)
+        mutex_lock(&fs_lock)
+        gfd: int32 = _open_locked(&canon[0], OREAD)
+        gidx: int32 = -1
+        if gfd >= 0:
+            gt: Ptr[Thread] = current_thread()
+            gidx = gt[0].px[0].fd[gfd]
+            gt[0].px[0].fd[gfd] = -1        # the reference is the channel's now
+            if ofiles[gidx].dirbuf == 0:
+                _close_index(gidx)
+                gfd = _err(EINVAL, "cannot redirect to this kind of file")
+        mutex_unlock(&fs_lock)
+        if gfd < 0:
+            return gfd
+        return _chan_pend_add(gidx, gme)
     mutex_lock(&fs_lock)
     slot: int32 = tmpfs_lookup(_pc(&canon[0]))
     if tmpfs_path_is_dir(_pc(&canon[0])) != 0:
@@ -2107,16 +2153,16 @@ def vfs_dup2(oldfd: int32, newfd: int32) -> int32:
         return _err(EBADF, "dup: bad fd")
     if newfd < 0:
         newfd = 0
-        while newfd < cast[int32](VFS_NR_FDS) and t[0].fd[newfd] >= 0:
+        while newfd < cast[int32](VFS_NR_FDS) and t[0].px[0].fd[newfd] >= 0:
             newfd = newfd + 1
     if newfd >= cast[int32](VFS_NR_FDS):
         mutex_unlock(&fs_lock)
         return _err(EMFILE, "dup: no free fd")
     tok: uint64 = 0
     if newfd != oldfd:
-        if t[0].fd[newfd] >= 0:
-            tok = _close_index(t[0].fd[newfd])
-        t[0].fd[newfd] = t[0].fd[oldfd]
+        if t[0].px[0].fd[newfd] >= 0:
+            tok = _close_index(t[0].px[0].fd[newfd])
+        t[0].px[0].fd[newfd] = t[0].px[0].fd[oldfd]
         f[0].refs = f[0].refs + 1
     mutex_unlock(&fs_lock)
     _p9_finish(tok, 1)
@@ -2451,7 +2497,7 @@ def vfs_chdir(path: Ptr[uint8]) -> int32:
         return _err(ENOTDIR, "not a directory")
     if k == 0 and _ns_synth(&canon[0]) == 0:
         return _err(ENOENT, "directory does not exist")
-    cwd: Ptr[uint8] = &current_thread()[0].cwd[0]
+    cwd: Ptr[uint8] = &current_thread()[0].px[0].cwd[0]
     i: uint32 = 0
     while canon[i] != 0:
         cwd[i] = canon[i]
@@ -2462,7 +2508,7 @@ def vfs_chdir(path: Ptr[uint8]) -> int32:
 
 # Copies the working directory including its NUL; returns the byte count.
 def vfs_getcwd(buf: Ptr[uint8], n: uint64) -> int64:
-    cwd: Ptr[uint8] = &current_thread()[0].cwd[0]
+    cwd: Ptr[uint8] = &current_thread()[0].px[0].cwd[0]
     ln: uint64 = cast[uint64](_slen(cwd)) + 1
     if n < ln:
         return cast[int64](_err(ERANGE, "getcwd: buffer too small"))
@@ -2491,9 +2537,9 @@ def _vfs_thread_exit(tp: uint64) -> int64:
     fd: uint32 = 0
     while fd < VFS_NR_FDS:
         toks[fd] = 0
-        if t[0].fd[fd] >= 0:
-            toks[fd] = _close_index(t[0].fd[fd])
-            t[0].fd[fd] = -1
+        if t[0].px[0].fd[fd] >= 0:
+            toks[fd] = _close_index(t[0].px[0].fd[fd])
+            t[0].px[0].fd[fd] = -1
         fd = fd + 1
     mutex_unlock(&fs_lock)
     # 9P files: the server is told when the thread itself closes them; the
@@ -2526,33 +2572,33 @@ def _vfs_thread_spawn(childp: uint64, parentp: uint64) -> int64:
     mutex_lock(&fs_lock)
     fd: uint32 = 0
     while fd < VFS_NR_FDS:
-        idx: int32 = p[0].fd[fd]
-        c[0].fd[fd] = idx
+        idx: int32 = p[0].px[0].fd[fd]
+        c[0].px[0].fd[fd] = idx
         if idx >= 0:
             ofiles[idx].refs = ofiles[idx].refs + 1
         fd = fd + 1
     mutex_unlock(&fs_lock)
     i: uint32 = 0
-    while p[0].cwd[i] != 0:
-        c[0].cwd[i] = p[0].cwd[i]
+    while p[0].px[0].cwd[i] != 0:
+        c[0].px[0].cwd[i] = p[0].px[0].cwd[i]
         i = i + 1
-    c[0].cwd[i] = 0
+    c[0].px[0].cwd[i] = 0
     # the namespace is shared with the creator (Hamnix: the same Pgrp)
     c[0].nsg = p[0].nsg
     ns_ref(c[0].nsg)
     # the /fd names, each pipe end counted once more
     n: uint32 = 0
     while n < DEVFD_SLOTS:
-        c[0].fdn_kind[n] = p[0].fdn_kind[n]
-        c[0].fdn_arg[n] = p[0].fdn_arg[n]
-        c[0].fdn_pos[n] = p[0].fdn_pos[n]
-        if p[0].fdn_kind[n] == DEVFD_PIPE_R:
-            pipe_inc_reader(p[0].fdn_arg[n])
-        elif p[0].fdn_kind[n] == DEVFD_PIPE_W:
-            pipe_inc_writer(p[0].fdn_arg[n])
-        elif _chan_is_of(p[0].fdn_kind[n], p[0].fdn_arg[n]) != 0:
+        c[0].px[0].fdn_kind[n] = p[0].px[0].fdn_kind[n]
+        c[0].px[0].fdn_arg[n] = p[0].px[0].fdn_arg[n]
+        c[0].px[0].fdn_pos[n] = p[0].px[0].fdn_pos[n]
+        if p[0].px[0].fdn_kind[n] == DEVFD_PIPE_R:
+            pipe_inc_reader(p[0].px[0].fdn_arg[n])
+        elif p[0].px[0].fdn_kind[n] == DEVFD_PIPE_W:
+            pipe_inc_writer(p[0].px[0].fdn_arg[n])
+        elif _chan_is_of(p[0].px[0].fdn_kind[n], p[0].px[0].fdn_arg[n]) != 0:
             mutex_lock(&fs_lock)
-            ofiles[p[0].fdn_arg[n] & 0xFFFF].refs = ofiles[p[0].fdn_arg[n] & 0xFFFF].refs + 1
+            ofiles[p[0].px[0].fdn_arg[n] & 0xFFFF].refs = ofiles[p[0].px[0].fdn_arg[n] & 0xFFFF].refs + 1
             mutex_unlock(&fs_lock)
         n = n + 1
     return 0

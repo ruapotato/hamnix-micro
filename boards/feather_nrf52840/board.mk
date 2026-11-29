@@ -73,7 +73,11 @@ BOARD_IMAGE_MK := boot/nrf52/stage0.mk
 #   4096   tr (2,400); and what was not measured through, or is a test:
 #          cp (-r recurses), vi (1,352 for one short edit), kill, keypress,
 #          ptest, notetest (4,016 of 4,096 in its own stack test)
-#   8192   grep (7,196: its matcher recurses), the shell (below)
+#   4096   also grep: 2,076 since it reads 1 KiB at a time and keeps no
+#          table of file names on its stack (it was 7,196 of 8,192, of
+#          which 2,092 were left for its matcher, which recurses with the
+#          pattern's nesting: 3,000 are left now)
+#   8192   the shell (below)
 STACK_DEFAULT_BOARD := 2048
 STACK_wc := 3072
 STACK_df := 3072
@@ -85,7 +89,7 @@ STACK_kill := 4096
 STACK_keypress := 4096
 STACK_ptest := 4096
 STACK_notetest := 4096
-STACK_grep := 8192
+STACK_grep := 4096
 # The shell: 1,400 bytes for an ordinary command line, 360 more for each
 # level of a function that calls itself (5,676 at the twelve levels the
 # shell allows); it refuses to go deeper when fewer than SH_STACK_RESERVE
@@ -94,3 +98,13 @@ STACK_hamsh := 8192
 # The shell's block may grow to this (its arenas grow and shrink:
 # docs/shell-memory.md): a 128 KiB MPU region at 0x20020000, to the end of RAM.
 GROW_hamsh := 131072
+# sort, vi, cp -r and ls keep their input in a heap that grows with it
+# (hmicro_heap): what each block may become.  32 KiB is the room below the
+# shell; vi with all of its 200 lines is 24 KiB.
+GROW_sort := 32768
+GROW_vi := 32768
+GROW_cp := 16384
+GROW_ls := 8192
+GROW_tail := 32768
+GROW_cut := 16384
+GROW_exportfs := 16384

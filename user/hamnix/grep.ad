@@ -31,7 +31,7 @@
 # on-device runtime and the host thunk in user/linux-runtime.S open
 # %rdi (path) O_RDONLY.
 
-from board.progs import GREP_PATBUF, GREP_LINE_BUF
+from board.progs import GREP_PATBUF, GREP_LINE_BUF, GREP_CHUNK
 from lib.regex import (rx_compile, rx_search, rx_mstart, rx_mend)
 
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -303,12 +303,12 @@ def handle_line(len: uint64, lnum: uint64, fname: Ptr[uint8], multi: int32, cnt:
 
 # Scan an open fd line-by-line.
 def grep_fd(fd: int32, fname: Ptr[uint8], multi: int32):
-    chunk: Array[4096, uint8]
+    chunk: Array[GREP_CHUNK, uint8]        # Hamnix Micro: the board's (it was 4096, on the stack)
     line_pos: uint64 = 0
     lnum: uint64 = 0
     cnt: int32 = 0
     while True:
-        n: int64 = sys_read(fd, &chunk[0], 4096)
+        n: int64 = sys_read(fd, &chunk[0], GREP_CHUNK)
         if n <= 0:
             break
         i: uint64 = 0
@@ -335,7 +335,9 @@ def grep_fd(fd: int32, fname: Ptr[uint8], multi: int32):
 
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    files: Array[256, uint64]
+    # Hamnix Micro: the file operands are moved to the front of argv as they
+    # are found (argv[1 + k]: never ahead of the word being looked at), not
+    # copied to a table of 256 on the stack.
     n_files: int32 = 0
     pat_from_flag: int32 = 0
     have_pat: int32 = 0
@@ -395,9 +397,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 add_pattern(arg)
                 have_pat = 1
             else:
-                if n_files < 256:
-                    files[n_files] = argv[i]
-                    n_files = n_files + 1
+                argv[cast[uint64](1 + n_files)] = argv[i]
+                n_files = n_files + 1
         i = i + 1
 
     if have_pat == 0:
@@ -424,7 +425,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         open_err: int32 = 0
         fi: int32 = 0
         while fi < n_files:
-            path: Ptr[char] = cast[Ptr[char]](files[fi])
+            path: Ptr[char] = cast[Ptr[char]](argv[cast[uint64](1 + fi)])
             fd: int32 = sys_open(path)
             if fd < 0:
                 write_err("grep: cannot open ")

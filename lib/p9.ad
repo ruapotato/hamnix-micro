@@ -1092,6 +1092,18 @@ def p9_diread_close(fd: int32) -> int32:
 _p9_stat_buf: Array[560, uint8]
 
 
+def p9_is_dir_buf(path: Ptr[char], buf: Ptr[uint8], cap: uint64) -> int32:
+    # Hamnix Micro: p9_is_dir with the caller's buffer for the record (at
+    # least 9 bytes are looked at; 560 holds every record), so that a
+    # program which has one need not carry this file's.
+    n: int64 = sys_stat_p9(path, buf, cap)
+    if n < 9:
+        return 0
+    if (buf[8] & P9_QTDIR) != 0:
+        return 1
+    return 0
+
+
 def p9_is_dir(path: Ptr[char]) -> int32:
     # Return 1 iff `path` names a DIRECTORY, 0 for a plain file / a path
     # that does not exist / any stat error.

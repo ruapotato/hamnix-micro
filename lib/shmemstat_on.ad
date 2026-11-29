@@ -23,6 +23,7 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def hmicro_data_lo() -> uint64
 extern def hmicro_heap_lo() -> uint64
+extern def hmicro_brk(end: uint64) -> int64
 
 MS_TOK: uint32 = 0
 MS_COMP: uint32 = 1
@@ -196,5 +197,15 @@ def ms_end():
 
 
 def ms_cmd(name: Ptr[uint8]):
+    # `brkfail-N` typed as a command: the kernel refuses every N-th growth of
+    # a block from now on (kernel/ustat_on.ad; tests/shell/oom_inject.sh).
+    if name[0] == 98 and name[1] == 114 and name[2] == 107 and name[3] == 102 and name[4] == 97 and name[5] == 105 and name[6] == 108 and name[7] == 45:
+        n: uint64 = 0
+        i: uint64 = 8
+        while name[i] >= 48 and name[i] <= 57:
+            n = n * 10 + cast[uint64](name[i] - 48)
+            i = i + 1
+        hmicro_brk(0xF0000000 + (n & 0xFFFF))
+        return
     if _ms_is(name, "halt") != 0 or _ms_is(name, "/bin/halt") != 0 or _ms_is(name, "memdump") != 0:
         _ms_dump()

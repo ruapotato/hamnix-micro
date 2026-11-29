@@ -144,7 +144,7 @@ that in Hamnix depends on page tables or on its task structure:
 |--|--|--|
 | `kernel/`, `mm/`, `arch/armv7m/` | its x86 kernel | different processor, no MMU |
 | `fs/hvfs.ad` (descriptors, path lookup, device files) | `fs/vfs.ad` and the channel layer | Hamnix's descriptors live in its task structure and every open goes through its Chan layer |
-| `fs/ns.ad` (namespaces) | `sys/src/9/port/chan.ad` | Hamnix's namespace is a fixed 10 KB table copied whole at every `rfork(RFNAMEG)`; the Feather's whole kernel heap is 57 KB |
+| `fs/ns.ad` (namespaces) | `sys/src/9/port/chan.ad` | Hamnix's namespace is a fixed 10 KB table copied whole at every `rfork(RFNAMEG)`; the Feather's whole kernel heap is 67 KB |
 | `fs/p9c.ad` (9P client) | `9p_client.ad` | built on Hamnix's pipes, descriptors and a page cache |
 | `kernel/pipe.ad` | `fs/pipe.ad` | 128 KiB ring per pipe, cooperative yield loops |
 | `fs/procfs.ad`, `fs/devtree.ad`, `fs/srv.ad`, `fs/svcfs.ad` | its procfs and `dev*.ad` | different kernel underneath |
@@ -304,8 +304,8 @@ Addresses of the image built at this commit
 RAM (256 KB)
 0x20040000 +--------------------------------+ end of RAM
            | program arena        160 KB    | one block per process:
-           |   0x2002C000..: 80 KB free     |   stack | argv | data, bss, heap
-           |   0x20020000..: hamsh, 48 KB   |   (code stays in flash)
+           |   0x20026000..: 104 KB free    |   stack | argv | data, bss, heap
+           |   0x20020000..: hamsh, 28 KB   |   (code stays in flash)
            |   0x20018000..: 32 KB free     |   at its prompt; it grows upwards
 0x20018000 +--------------------------------+ __prog_start
            | shared user arena    256 bytes | unused in the system image
@@ -328,11 +328,11 @@ Flash (1 MB)
 0x000F4000  Adafruit's bootloader                         never written
 0x000EA000  the bootloader layout's application-data area never written
 0x000AD000  __uf2_limit: bootloader 0.2.6 writes nothing at or above this
-0x000A76E0  end of the image (22,816 bytes below the limit)
-0x000A6AB8  initial values of .data                3,112 bytes
-0x00060000  /bin: 39 programs, run in place      289,464 bytes
-0x00055258  end of kernel code and constants; unused up to 0x60000
-0x00028000  vector table, image table, kernel    184,920 bytes
+0x000A28C0  end of the image (42,816 bytes below the limit)
+0x000A2870  initial values of .data                   80 bytes
+0x00060000  /bin: 39 programs, run in place      272,496 bytes
+0x00051DC8  end of kernel code and constants; unused up to 0x60000
+0x00028000  vector table, image table, kernel    171,464 bytes
 0x00026000  stage-0 of the firmware update (update.md)  8,192 bytes
 0x00001000  SoftDevice S140 (not used; left as it is)
 0x00000000  MBR
@@ -424,9 +424,10 @@ with the alignment of the size it may reach. It says so in a note in its
 file (`user/rt/grow.S`; `GROW_<name>` in the build), and the arena keeps
 the room behind it as a *reserve*: other programs are placed outside it
 while there is an outside, and from its far end when there is not. The
-shell is the one program that does this: at its prompt on the Feather it
-is a 48 KB block (8 KB of stack, 33 KB of static data, 7 KB of heap) at
-0x20020000, and it may grow to 128 KB. [`shell-memory.md`](shell-memory.md)
+shell does this: at its prompt on the Feather it is a 28 KB block (8 KB
+of stack, 10 KB of static data, 10 KB of heap, of which 2.8 are kept free for its collector) at 0x20020000, and it may
+grow to 128 KB. So do `sort`, `vi`, `ls`, `cp` and `exportfs`, whose
+memory is their input's (`hmicro_heap` in `user/rt/rt.ad`). [`shell-memory.md`](shell-memory.md)
 has the heap and the measurements.
 
 ### 5.4 Loading a program
@@ -717,7 +718,7 @@ has ended is detached and collected by the **reaper thread**, which also
 releases what a thread killed by a fault held (it could not do that
 itself), and frees a zombie's kernel stack as soon as the thread is off
 the processor, not when its parent gets round to collecting it: on the
-Feather that stack is 3.5 KB of a 57 KB heap.
+Feather that stack is 3.5 KB of a 67 KB heap.
 
 ### 6.6 Polling programs
 
@@ -1364,9 +1365,10 @@ These follow from the design above; the README has the full list.
   block is readable, writable and executable throughout.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot.
-* **The shell is the largest user of RAM**: 48 KB at its prompt on the
-  Feather (it was 112 KB in version 0.8), 33 KB of that static buffers;
-  its arenas grow while a command needs more and shrink afterwards
+* **The shell is the largest user of RAM**: 28 KB at its prompt on the
+  Feather (it was 112 KB in version 0.8), 10 KB of that static data and
+  8 KB its stack; its arenas and scratch buffers take memory while a
+  command needs it and give it back when the command is done
   ([`shell-memory.md`](shell-memory.md)). Measured in Renode, not yet on
   the board.
 * **All interrupts have one priority**, console output is polled, and a

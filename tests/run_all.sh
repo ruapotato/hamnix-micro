@@ -35,7 +35,7 @@ OBJCOPY="${OBJCOPY:-llvm-objcopy}"
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
-ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11}"
+ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
 # system reset; -no-reboot turns the reset into the end of the emulator run.
@@ -110,6 +110,11 @@ while IFS='|' read -r _ path _; do
     head -1 "$path" | grep -q '^# Hamnix Micro: copied from Hamnix .* at commit [0-9a-f]\{40\}' || bad "$path does not name its origin in its first line"
 done < docs/PROVENANCE.md
 [ "$nfrom" -ge 30 ] && ok "$nfrom files from Hamnix listed, each present and naming its origin" || bad "$nfrom files listed in docs/PROVENANCE.md, expected at least 30"
+# The shell's line buffers are taken on demand: every use must come after
+# a request for the buffer, on every path (tests/shell/check_linebuf.py).
+python3 -I tests/shell/check_linebuf.py user/hamnix/hamsh.ad > $B/check_linebuf.log 2>&1 \
+    && ok "hamsh: $(tail -1 $B/check_linebuf.log | sed 's/^check_linebuf: //')" \
+    || bad "hamsh: a line buffer is used without a request before it ($B/check_linebuf.log)"
 nheads="$(grep -l '^# Hamnix Micro: copied from Hamnix' $(git ls-files '*.ad' 2>/dev/null || find . -name '*.ad' -not -path './build/*') 2>/dev/null | wc -l)"
 [ "$nheads" = "$nfrom" ] && ok "no file names a Hamnix origin without being listed" || bad "$nheads files name a Hamnix origin, $nfrom are listed"
 npatch="$(find . -name '*.patch' -not -path './build/*' -not -path './third_party/*' | wc -l)"
@@ -494,7 +499,8 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'echo pipeline interrupted $status'
     sh 'cat /proc/tasks > /tmp/tasks2'
     sh 'grep -c ptest < /tmp/tasks2'
-    # there are no here-documents in this hamsh: `cat << EOF` is cat on the console
+    # there are no here-documents in this hamsh: `cat << EOF` reads a file EOF (it was cat on the console
+    # while a redirection that could not be opened was ignored)
     shn 'cat << EOF'; sleep 0.5; say 'not a here-document\r'; sleep 0.3; say '\x03'
     sh 'echo no-heredoc $status'
     # programs copied from Hamnix
@@ -900,7 +906,8 @@ expect "shell: def and a call" $S '^hello world from a function$'
 [ "$(grep -c '^history-probe$' $S)" = 2 ] && ok "shell: up-arrow recalls an earlier line" || bad "shell: history-probe seen $(grep -c '^history-probe$' $S) times, expected 2"
 expect "shell: Tab completes a command name (ec -> echo)" $S '^completed-command$'
 expect "shell: Ctrl-C ends a three-stage pipeline (status 130)" $S '^pipeline interrupted 130$'
-expect "shell: no here-documents: cat << EOF reads the console until Ctrl-C" $S '^no-heredoc 130$'
+expect "shell: no here-documents: cat << EOF is a redirection from a file EOF, which is not there: an error, cat is not started" $S '^hamsh: cannot open EOF for reading: file does not exist$'
+expect "shell: ... with status 127" $S '^no-heredoc 127$'
 expect "shell: seq, sort -r, head" $S '^5$'
 expect "shell: sort | uniq -c" $S '^ *2 pear$'
 expect "shell: tr" $S '^SHOUT$'
@@ -1143,8 +1150,12 @@ echo "[test] info: with / full: file data $fd kB, largest free block of the kern
 after still-starts '^200000 200000 1288895$' 3 && ok "memory: ... and a program still starts (the reserve: one process): wc < /tmp/a" || bad "memory: wc did not run with / full"
 after refilled '^5000 5000 23893$' 3 && ok "memory: rm gives the memory back: the file that was refused can be written" || bad "memory: after rm the file was not written"
 nref="$(grep -c '^hamsh: cannot start: sleep$' $M)"; njob="$(grep -cE '^\[[0-9]+\] [0-9]+$' $M)"
-[ "$nref" -ge 1 ] && [ $((nref + njob)) = 34 ] && ok "memory: 34 background jobs at once: $njob started, $nref refused, each with a message" || bad "memory: $njob jobs started and $nref refused, of 34"
-expect "memory: ... and the kernel's reason on the shell's descriptor 2" $M 'hamsh: out of memory: no new process \(rfork: out of process slots or memory\)$'
+# Since the shell collects ended jobs before it starts a program, the first
+# `sleep 3` may have ended and made room before the last is started: all 34
+# can start.  (Refusals and their message: the Feather session,
+# tests/nrf52/renode_mem.sh, where fourteen do not fit.)
+[ $((nref + njob)) = 34 ] && ok "memory: 34 background jobs in a row: $njob started, $nref refused, each with a message" || bad "memory: $njob jobs started and $nref refused, of 34"
+[ "$nref" = 0 ] || expect "memory: ... and the kernel's reason on the shell's descriptor 2" $M 'hamsh: out of memory: no new process \(rfork: out of process slots or memory\)$'
 after after-bomb "^$NPROG $NPROG [0-9]+\$" 40 && ok "memory: when the jobs have ended, commands start again" || bad "memory: no pipeline after the burst of jobs"
 grep -q 'fault\|FAULT\|ended:' $M && bad "memory: a fault was reported during the session" || ok "memory: no fault, no hang: every command was answered"
 nmark="$(grep -c '^she-[0-9]*-done$' $M)"
@@ -1163,6 +1174,36 @@ python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$
 cat $B/flash-session.txt
 nf="$(grep -c '^\[flash\] ok: ' $B/flash-session.txt)"
 [ $frc -eq 0 ] && [ "$nf" = 61 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 61 checks ok"
+fi
+if want 12; then
+echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"
+if [ "$MACHINE" = mps2-an500 ]; then
+# Four sessions (the language, the shell, every program, the system from the
+# prompt) typed at this image and compared, command by command, with what
+# 0.8 printed (tests/shell/diff/expected, recorded on this QEMU machine);
+# the differences that are meant are listed in tests/shell/diff/intended.
+bash tests/shell/diff/run.sh check $B/hmicro.elf $B/shelldiff > $B/shelldiff.log 2>&1; drc=$?
+grep '^\[shelldiff\]' $B/shelldiff.log
+nsame="$(sed -n 's/^\[shelldiff\] [a-z]*: [0-9]* commands, \([0-9]*\) the same.*/\1/p' $B/shelldiff.log | paste -sd+ | bc)"
+[ $drc -eq 0 ] && ok "as 0.8: ${nsame:-?} commands answered exactly as 0.8 answered them, the rest are the listed intended differences" \
+    || { bad "as 0.8: a command is answered differently ($B/shelldiff.log)"; grep -A12 '^compare: #' $B/shelldiff.log | head -60; }
+# Every limit (words of a command, variables, functions, depth ...) at a
+# ladder of sizes: none is lower than what 0.8 managed (expected/limits.min).
+bash tests/shell/diff/run.sh limits $B/hmicro.elf $B/shelllimits > $B/shelllimits.log 2>&1; lrc=$?
+cat $B/shelllimits.log
+[ $lrc -eq 0 ] && ok "limits: $(grep -c . tests/shell/diff/expected/limits.min) limits tried at a ladder of sizes, none lower than in 0.8" || bad "limits: a limit is lower than in 0.8 ($B/shelllimits.log)"
+# Memory refused on purpose (an instrumented image of its own, build/oom).
+ADDER=$ADDER bash tests/shell/oom_inject.sh > $B/oom_inject.log 2>&1; orc=$?
+cat $B/oom_inject.log
+[ $orc -eq 0 ] && ok "memory refused: $(grep -c '^\[oom\] ok' $B/oom_inject.log) runs; errors are reported, nothing faults, what was defined stays; with no growth at all the everyday commands still work" || bad "memory refused: $(grep -c '^\[oom\] FAIL' $B/oom_inject.log) runs failed ($B/oom_inject.log)"
+# A long session: 17 jobs in another order every round; nothing leaks, every
+# command prints what it printed the first time (tests/shell/soak.py).
+python3 -I tests/shell/soak.py $B/hmicro.elf $B/soak 5 1 qemu > $B/soak.log 2>&1; src=$?
+cat $B/soak.log
+[ $src -eq 0 ] && ok "soak: $(sed -n 's/^soak: \([0-9]* rounds of [0-9]* jobs ([0-9]* commands)\).*/\1/p' $B/soak.log): the same answers every round, the shell's heap and the kernel's heap do not grow" || bad "soak: $(grep -c PROBLEM $B/soak.log) problems ($B/soak.log)"
+else
+echo "[test] (recorded on the Cortex-M7 QEMU machine; not repeated on $MACHINE)"
+fi
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

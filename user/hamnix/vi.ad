@@ -51,6 +51,8 @@
 
 from board.progs import VI_MAX_LINES, VI_MAX_COLS
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def hmicro_heap(bytes: uint64) -> uint64
+extern def hmicro_heap_size() -> uint64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_write(path: Ptr[char]) -> int32
@@ -68,7 +70,13 @@ SCREEN_COLS: uint64 = 80        # visible columns (for horizontal clamp)
 # Line storage: lines[i][0..len[i]) is the live content of line i.
 # Flattened into one big buffer so the global stays a simple Array.
 # 4096 * 1024 = 4 MiB of .bss — sized for editing real source files.
-lines: Array[VI_MAX_LINES * VI_MAX_COLS, uint8]    # flattened
+# Hamnix Micro: the lines lie in the program's heap, VI_MAX_COLS bytes each,
+# and the heap grows as lines are added (rows_have; GROW_vi in the Makefile
+# says how far the block may go): an editor with a short file is a small
+# program.  In Hamnix the pool is static, VI_MAX_LINES lines whatever is
+# edited.  No memory for another line is the same as a full buffer.
+lines_base: uint64 = 0          # the heap: line i at lines_base + i * VI_MAX_COLS
+rows_cap: uint64 = 0            # lines the heap holds now
 line_len: Array[VI_MAX_LINES, uint64]   # live byte count of each line
 num_lines: uint64 = 1           # number of lines in the buffer (>=1)
 
@@ -144,7 +152,28 @@ def render_uint(v: uint64) -> Ptr[uint8]:
 
 # Pointer to the first byte of line `i` inside the flattened pool.
 def line_ptr(i: uint64) -> Ptr[uint8]:
-    return cast[Ptr[uint8]](cast[uint64](&lines[0]) + i * VI_MAX_COLS)
+    return cast[Ptr[uint8]](lines_base + i * VI_MAX_COLS)
+
+
+def rows_have(n: uint64) -> int32:
+    # 1 when the heap holds n lines (it is made larger if it has to be:
+    # eight lines more than asked, so that not every new line is a system
+    # call), 0 when the system has no memory for them.
+    if n <= rows_cap:
+        return 1
+    want: uint64 = n + 8
+    if want > VI_MAX_LINES:
+        want = VI_MAX_LINES
+    if want < n:
+        want = n
+    b: uint64 = hmicro_heap(want * VI_MAX_COLS)
+    if b == 0:
+        b = hmicro_heap(n * VI_MAX_COLS)
+        if b == 0:
+            return 0
+    lines_base = b
+    rows_cap = hmicro_heap_size() / VI_MAX_COLS
+    return 1
 
 
 # ====================================================================
@@ -192,7 +221,7 @@ def load_file(path: Ptr[char]):
             c: uint8 = chunk[i]
             if c == 10:                       # newline -> next line
                 line_len[li] = col
-                if li + 1 >= VI_MAX_LINES:
+                if li + 1 >= VI_MAX_LINES or rows_have(li + 2) == 0:
                     truncated = 1
                     sys_close(fd)
                     num_lines = li + 1
@@ -292,7 +321,7 @@ def delete_char_at():
 
 def open_line_below():
     # Insert a fresh empty line after cur_row, shifting lines down.
-    if num_lines + 1 > VI_MAX_LINES:
+    if num_lines + 1 > VI_MAX_LINES or rows_have(num_lines + 1) == 0:
         return
     i: uint64 = num_lines
     while i > cur_row + 1:
@@ -340,7 +369,7 @@ def split_line():
     # Enter in INSERT mode: split the current line at cur_col. The tail
     # (cur_col..end) becomes a new line below; the cursor moves to its
     # start.
-    if num_lines + 1 > VI_MAX_LINES:
+    if num_lines + 1 > VI_MAX_LINES or rows_have(num_lines + 1) == 0:
         return
     # Make room for one new line below cur_row.
     i: uint64 = num_lines
@@ -672,7 +701,7 @@ def handle_normal(c: uint8):
 
 def open_line_above_first():
     # 'O' on the first line: shift every line down by one and clear row 0.
-    if num_lines + 1 > VI_MAX_LINES:
+    if num_lines + 1 > VI_MAX_LINES or rows_have(num_lines + 1) == 0:
         return
     i: uint64 = num_lines
     while i > 0:
@@ -808,6 +837,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         write_cstr(2, cast[Ptr[uint8]]("vi: usage: vi FILE\n"))
         return 1
     fname = cast[Ptr[char]](argv[1])
+    if rows_have(1) == 0:
+        write_cstr(2, cast[Ptr[uint8]]("vi: out of memory\n"))
+        return 1
     load_file(fname)
     cur_row = 0
     cur_col = 0

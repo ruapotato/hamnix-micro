@@ -28,6 +28,27 @@ Emulators only when written (QEMU M7 and M4, the Feather image in Renode).
   (`boards/<board>/config.ad`, `progs.ad`, `shell.ad`), which the sources
   import; an array length may be a named constant for that (Adder).
   [`PROVENANCE.md`](PROVENANCE.md) records where each file came from.
+- **Checked against 0.8, command by command** (`tests/shell/diff`,
+  `docs/shell-memory.md` section 9): 1,119 commands in four sessions, 30
+  limits, memory refused on purpose, a long session. Where smaller had
+  cost function the memory went back: the shell keeps room for its
+  collector (28 KB at the prompt, not 24), `ls` lists without asking for
+  memory, `tail` and `cut` handle what 0.8's did and more, `tail` now prints the
+  end of an input of any length (Hamnix's printed the end of the first
+  8 KB).
+- **A second pass over memory: the shell on the Feather is 24 KB at its
+  prompt.** Its 34 scratch buffers are taken from the string arena while
+  a command line uses them; the environment, job texts and service
+  command lines are strings the collector keeps; the collection runs when
+  a line is done, so the prompt comes back at the idle size. The named
+  constants of the sources are constants (one LLVM step in the build:
+  3 KB of kernel RAM, 20 KB of flash in the image). `sort`, `vi`, `ls`,
+  `cp -r` and `exportfs` keep their input in a heap that grows with it
+  (`sort` is no longer limited to 48 lines, and says so when it has no
+  memory). A thread's file state is a block of the kernel heap, not
+  512 bytes of each of 16 slots. `MemFree` at the first prompt is 176 kB
+  (it was 144), and the same 39 programs and built-in commands are there.
+  [`shell-memory.md`](shell-memory.md), section 7. Emulators only.
 - **The shell on the Feather is 48 KB at its prompt, not 112.** Its
   arenas (strings, syntax nodes, values, list elements, variables, tokens)
   were static arrays sized by guess; they are one heap that starts at

@@ -11,7 +11,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 BOARD="${1:-qemu-mps2}"; SESSION="${2:-tests/shell/heavy_session.txt}"
 ADDER="${ADDER:-../adder}"
 B=build/shmem/$BOARD; mkdir -p build/shmem
-make -s BOARD=$BOARD SHMEM_STAT=1 B=$B ADDER=$ADDER $B/hmicro.elf > $B.build.log 2>&1 || { tail -5 $B.build.log; echo "[shmem] FAIL: build"; exit 1; }
+make -s BOARD=$BOARD SHMEM_STAT=1 B=$B ADDER=$ADDER > $B.build.log 2>&1 || { tail -5 $B.build.log; echo "[shmem] FAIL: build"; exit 1; }
 PORT=$(( 20000 + RANDOM % 20000 ))
 case "$BOARD" in
 qemu-mps2|qemu-m4)

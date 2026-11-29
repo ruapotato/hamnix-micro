@@ -45,6 +45,7 @@
 
 from board.progs import EXPORTFS_MSIZE, EXPORTFS_NFID, EXPORTFS_DLIST
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def hmicro_heap(bytes: uint64) -> uint64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -81,7 +82,11 @@ f_fd: Array[EXPORTFS_NFID, int32]              # -1: not open
 f_dir: Array[EXPORTFS_NFID, uint32]
 f_doff: Array[EXPORTFS_NFID, uint64]           # where the next directory read must start
 f_dent: Array[EXPORTFS_NFID, uint32]           # ... and which entry that is
-f_path: Array[EXPORTFS_NFID * PATHMAX, uint8]
+# Hamnix Micro: the paths lie in the program's heap, PATHMAX bytes for each
+# fid slot, and the heap is made long enough for a slot when it is first
+# used (fid_new; hmicro_heap, GROW_exportfs in the Makefile): a server with
+# two fids open does not hold the paths of sixteen.
+f_path_base: uint64 = 0
 
 rfd: int32 = 0
 wfd: int32 = 1
@@ -133,7 +138,7 @@ def p32(o: uint32, v: uint32) -> uint32:
 
 
 def path_of(i: uint32) -> Ptr[uint8]:
-    return &f_path[i * PATHMAX]
+    return cast[Ptr[uint8]](f_path_base + cast[uint64](i * PATHMAX))
 
 
 def read_exact(buf: Ptr[uint8], n: uint32) -> int32:
@@ -196,6 +201,10 @@ def fid_new(fid: uint32) -> int32:
     i: uint32 = 0
     while i < EXPORTFS_NFID:
         if f_used[i] == 0:
+            hb: uint64 = hmicro_heap(cast[uint64]((i + 1) * PATHMAX))
+            if hb == 0:
+                return -1                   # no memory for its path: as when every slot is taken
+            f_path_base = hb
             f_used[i] = 1
             f_fid[i] = fid
             f_fd[i] = -1

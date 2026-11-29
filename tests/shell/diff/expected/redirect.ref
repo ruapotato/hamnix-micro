@@ -1,0 +1,182 @@
+=== mkdir /tmp/g
+hamsh$ mkdir /tmp/g
+--- status 0
+=== echo 1 > /tmp/g/a1
+hamsh$ echo 1 > /tmp/g/a1
+--- status 0
+=== cat < /nonexistent
+hamsh$ cat < /nonexistent
+hamsh: cannot open /nonexistent for reading: file does not exist
+--- status 127
+=== echo after missing input $status
+hamsh$ echo after missing input $status
+after missing input 0
+--- status 0
+=== wc < /tmp
+hamsh$ wc < /tmp
+hamsh: cannot open /tmp for reading: is a directory
+--- status 127
+=== echo status $status
+hamsh$ echo status $status
+status 0
+--- status 0
+=== ls /bin > /nonexistent/dir/f
+hamsh$ ls /bin > /nonexistent/dir/f
+hamsh: cannot open /nonexistent/dir/f for writing: directory does not exist
+--- status 127
+=== echo status $status
+hamsh$ echo status $status
+status 0
+--- status 0
+=== ls /bin >> /nonexistent/dir/f
+hamsh$ ls /bin >> /nonexistent/dir/f
+hamsh: cannot open /nonexistent/dir/f for writing: directory does not exist
+--- status 127
+=== echo status $status
+hamsh$ echo status $status
+status 0
+--- status 0
+=== cat /nonexistent 2> /nonexistent/dir/e
+hamsh$ cat /nonexistent 2> /nonexistent/dir/e
+hamsh: cannot open /nonexistent/dir/e for writing: directory does not exist
+--- status 127
+=== echo status $status
+hamsh$ echo status $status
+status 0
+--- status 0
+=== ls /bin > /bin/readonly
+hamsh$ ls /bin > /bin/readonly
+hamsh: cannot open /bin/readonly for writing: file does not exist
+--- status 127
+=== echo status $status
+hamsh$ echo status $status
+status 0
+--- status 0
+=== echo builtin > /nonexistent/dir/f
+hamsh$ echo builtin > /nonexistent/dir/f
+echo: redirect: cannot open output file
+--- status 1
+=== echo status $status
+hamsh$ echo status $status
+status 0
+--- status 0
+=== cat < /nonexistent | wc -l
+hamsh$ cat < /nonexistent | wc -l
+hamsh: cannot open /nonexistent for reading: file does not exist
+0
+--- status 0
+=== ls /tmp/g | wc -l > /nonexistent/dir/f
+hamsh$ ls /tmp/g | wc -l > /nonexistent/dir/f
+hamsh: cannot open /nonexistent/dir/f for writing: directory does not exist
+--- status 0
+=== cat < /nonexistent > /tmp/g/keepme
+hamsh$ cat < /nonexistent > /tmp/g/keepme
+hamsh: cannot open /nonexistent for reading: file does not exist
+--- status 127
+=== ls /tmp/g
+hamsh$ ls /tmp/g
+a1
+--- status 0
+=== sleep 5 < /nonexistent &
+hamsh$ sleep N < /nonexistent &
+hamsh: cannot open /nonexistent for reading: file does not exist
+--- status 0
+=== jobs
+hamsh$ jobs
+--- status 0
+=== x = $(cat < /nonexistent) ; echo "[$x]"
+hamsh$ x = $(cat < /nonexistent) ; echo "[$x]"
+hamsh: cannot open /nonexistent for reading: file does not exist
+[]
+--- status 0
+=== wc < /proc/version
+hamsh$ wc < /proc/version
+1 5 35
+--- status 0
+=== cat < /proc/version
+hamsh$ cat < /proc/version
+Hamnix Micro 0.8 (QEMU mps2-an500)
+--- status 0
+=== cat < /proc/self/ns | wc -l
+hamsh$ cat < /proc/self/ns | wc -l
+6
+--- status 0
+=== grep -c Mem < /proc/meminfo
+hamsh$ grep -c Mem < /proc/meminfo
+2
+--- status 0
+=== wc -c < /dev/null
+hamsh$ wc -c < /dev/null
+0
+--- status 0
+=== wc -c < /bin/hello | wc -l
+hamsh$ wc -c < /bin/hello | wc -l
+1
+--- status 0
+=== head -1 < /tmp/g/a1
+hamsh$ head -1 < /tmp/g/a1
+1
+--- status 0
+=== echo data > /tmp/g/x ; wc < /tmp/g/x
+hamsh$ echo data > /tmp/g/x ; wc < /tmp/g/x
+1 1 5
+--- status 0
+=== ls /bin > /tmp/g/list ; grep -c hello < /tmp/g/list
+hamsh$ ls /bin > /tmp/g/list ; grep -c hello < /tmp/g/list
+1
+--- status 0
+=== echo more >> /tmp/g/list ; tail -1 < /tmp/g/list
+hamsh$ echo more >> /tmp/g/list ; tail -1 < /tmp/g/list
+more
+--- status 0
+=== cat /nonexistent 2> /tmp/g/err ; cat < /tmp/g/err
+hamsh$ cat /nonexistent 2> /tmp/g/err ; cat < /tmp/g/err
+cat: cannot open /nonexistent: file does not exist
+--- status 0
+=== mkdir /tmp/ex ; echo nine > /tmp/ex/a
+hamsh$ mkdir /tmp/ex ; echo nine > /tmp/ex/a
+--- status 0
+=== exportfs -s ex /tmp/ex &
+hamsh$ exportfs -s ex /tmp/ex &
+[N] N
+--- status 0
+=== mount /srv/ex /n/ex
+hamsh$ mount /srv/ex /n/ex
+--- status 0
+=== wc < /n/ex/a
+hamsh$ wc < /n/ex/a
+1 1 5
+--- status 0
+=== cat < /n/ex/missing
+hamsh$ cat < /n/ex/missing
+hamsh: cannot open /n/ex/missing for reading: file does not exist
+--- status 127
+=== echo status $status
+hamsh$ echo status $status
+status 0
+--- status 0
+=== echo out > /n/ex/out ; cat < /n/ex/out
+hamsh$ echo out > /n/ex/out ; cat < /n/ex/out
+out
+--- status 0
+=== echo more >> /n/ex/out ; tail -1 < /n/ex/out
+hamsh$ echo more >> /n/ex/out ; tail -1 < /n/ex/out
+more
+--- status 0
+=== cat /nonexistent 2> /n/ex/err ; cat < /n/ex/err
+hamsh$ cat /nonexistent 2> /n/ex/err ; cat < /n/ex/err
+cat: cannot open /nonexistent: file does not exist
+--- status 0
+=== unmount /n/ex
+hamsh$ unmount /n/ex
+--- status 0
+=== rm /srv/ex
+hamsh$ rm /srv/ex
+--- status 0
+=== echo the server has ended
+--- status 0
+=== echo oom-none ; echo redirect-session-end
+hamsh$ echo oom-none ; echo redirect-session-end
+oom-none
+redirect-session-end
+--- status 0

@@ -54,7 +54,8 @@ def main(argv):
         (ok if out == committed else bad)('tests/imxrt/teensy41_pins.txt is what extract_t41_pins.py gets from PJRC\'s core_pins.h (%d pins)' % len(pins))
     else:
         print('[pins] note: PJRC core_pins.h not given; the committed pin table is used as it is')
-    board = open(os.path.join(ROOT, 'boards/teensy41/board.ad')).read()
+    # every file of the port that muxes pins: the board, its devices, PSRAM
+    board = ''.join(open(os.path.join(ROOT, f)).read() for f in ('boards/teensy41/board.ad', 'boards/teensy41/devices.ad', 'soc/imxrt1062/psram.ad'))
     # pad constants
     masks = dict((k[len('IOMUXC_SW_PAD_CTL_PAD_'):-len('_MASK')], v) for k, v in h.macros.items()
                  if k.startswith('IOMUXC_SW_PAD_CTL_PAD_') and k.endswith('_MASK'))
@@ -86,6 +87,8 @@ def main(argv):
         if tpin:
             want = pins.get(int(tpin), ('?',))[0]
             (ok if want == pad else bad)('  Teensy pin %s is pad %s (PJRC: %s)' % (tpin, pad, want))
+        elif macro == 'IOMUXC_GPIO_EMC_23_FLEXSPI2_A_DQS':
+            ok('  %s: the DQS pad has no Teensy pin (it only loops the clock back)' % macro)
         elif 'USDHC1' in macro:
             sig = 'SD_' + macro.rsplit('_', 1)[1].replace('DATA', 'DAT')
             (ok if sd.get(sig) == pad else bad)('  %s is pad %s (SdFat\'s Teensy 4.1 SD socket: %s)' % (sig, pad, sd.get(sig)))
@@ -130,6 +133,12 @@ def main(argv):
         'LED: pin 13 is %s, bit %d of %s (fast alias of GPIO2), and the board drives GPIO2 bit %s' % (pad13, bit13, port13, m.group(1) if m else '?'))
     m = re.search(r'movs\s+r1, #(0x[0-9A-Fa-f]+)\s+/\* DSE = 7', vs)
     (ok if m and int(m.group(1), 16) == padval.get('PAD_LED') else bad)('vectors.S: LED pad control 0x%s = PAD_LED' % (m.group(1)[2:] if m else '?'))
+    # the panel's control lines (boards/teensy41/devices.ad): GPIO2 bits
+    # that must be the Teensy pins named in their comments
+    for name, tpin in (('PANEL_DC_BIT', 9), ('PANEL_RST_BIT', 8), ('PANEL_BL_BIT', 7)):
+        m = re.search(r'^' + name + r': uint32 = (\d+)', board, re.M)
+        pad_, port_, bit_ = pins[tpin]
+        (ok if m and int(m.group(1)) == bit_ and port_ == 'GPIO7' else bad)('%s %s = GPIO2 bit %d: Teensy pin %d is %s, %s bit %d (fast alias of GPIO2)' % ('devices.ad', name, int(m.group(1)) if m else -1, tpin, pad_, port_, bit_))
     print('[pins] %d failures' % fails)
     return fails
 

@@ -28,6 +28,7 @@ from soc.imxrt.delay import delay_init, DWT_CYCCNT
 LPUART6_BASE: uint64 = 0x40198000
 GPIO2_BASE: uint64 = 0x401BC000
 LPI2C1_BASE: uint64 = 0x403F0000
+LPSPI3_BASE: uint64 = 0x4039C000
 LPSPI4_BASE: uint64 = 0x403A0000
 USDHC1_BASE: uint64 = 0x402C0000
 CCM_BASE: uint64 = 0x400FC000
@@ -40,6 +41,7 @@ RTWDOG_BASE: uint64 = 0x400BC000
 
 LPUART6_IRQ: uint32 = 25
 LPI2C1_IRQ: uint32 = 28
+LPSPI3_IRQ: uint32 = 34
 LPSPI4_IRQ: uint32 = 35
 USDHC1_IRQ: uint32 = 110
 IMXRT1062_IRQS: uint32 = 158        # unchecked: NUMBER_OF_INT_VECTORS 174 - 16 (checked separately)
@@ -116,6 +118,7 @@ CCM_ANALOG_PFD_528_PFD0_CLKGATE: uint32 = 0x80
 CCM_GATE_LPUART6: uint32 = 0x0306   # kCLOCK_Lpuart6
 CCM_GATE_GPIO2: uint32 = 0x001E     # kCLOCK_Gpio2
 CCM_GATE_LPI2C1: uint32 = 0x0206    # kCLOCK_Lpi2c1
+CCM_GATE_LPSPI3: uint32 = 0x0104    # kCLOCK_Lpspi3
 CCM_GATE_LPSPI4: uint32 = 0x0106    # kCLOCK_Lpspi4
 CCM_GATE_USDHC1: uint32 = 0x0602    # kCLOCK_Usdhc1
 CCM_GATE_IOMUXC: uint32 = 0x0402    # kCLOCK_Iomuxc
@@ -361,11 +364,20 @@ def clk_lpi2c_root_osc() -> uint32:
     return clk_freq[F_LPI2C]
 
 
-# LPSPI: PLL2 / 8 (66 MHz when PLL2 runs at 528 MHz).
+# LPSPI: PLL2 / 4 (132 MHz when PLL2 runs at 528 MHz).
 def clk_lpspi_root_pll2() -> uint32:
+    # LPSPI_CLK_ROOT = PLL2 (528 MHz) / 4 = 132 MHz: the highest the
+    # reference manual allows (table 14-5, "System Clock Frequency Values":
+    # LPSPI_CLK_ROOT 132 MHz), shared by all four LPSPIs.  Their clock gates
+    # are off while the divider changes (reference manual, CCM: change a root
+    # only with its consumers gated).  SCK = root / (SCKDIV + 2), so 66, 44,
+    # 33, 26.4 MHz ...; the data sheet's absolute maximum for LPSPI is 30 MHz
+    # (IMXRT1060CEC table 57, note 1) and drivers choose within it unless
+    # told otherwise (docs/boards/teensy41.md).
+    ccm_gate_off(CCM_GATE_LPSPI3)
     ccm_gate_off(CCM_GATE_LPSPI4)
     v: uint32 = reg_rd(CCM_BASE + CCM_CBCMR) & (0xFFFFFFFF ^ (CCM_CBCMR_LPSPI_CLK_SEL | CCM_CBCMR_LPSPI_PODF))
-    reg_wr(CCM_BASE + CCM_CBCMR, v | (2 << CCM_CBCMR_LPSPI_CLK_SEL_SHIFT) | (7 << CCM_CBCMR_LPSPI_PODF_SHIFT))
+    reg_wr(CCM_BASE + CCM_CBCMR, v | (2 << CCM_CBCMR_LPSPI_CLK_SEL_SHIFT) | (3 << CCM_CBCMR_LPSPI_PODF_SHIFT))
     clk_read()
     return clk_freq[F_LPSPI]
 

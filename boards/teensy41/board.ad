@@ -19,7 +19,7 @@
 # and the Teensy pin in its comment; tests/imxrt/check_pins.py compares the
 # numbers with the macro and the pad with PJRC's Teensy 4.1 pin table.
 
-from kernel.cpu import mmio_read32, mmio_write32
+from kernel.cpu import mmio_read32, mmio_write32, cpu_isb
 from kernel.print import kputs, kput_u64, kput_hex32
 from kernel.block.blk import register_blockdev
 from kernel.sched.core import thread_create, thread_sleep
@@ -32,9 +32,15 @@ from soc.imxrt.lpi2c import lpi2c_init
 from soc.imxrt.lpspi import lpspi_init
 from soc.imxrt1062.soc import LPUART6_BASE, LPUART6_IRQ, GPIO2_BASE, USDHC1_BASE, LPI2C1_BASE, LPSPI4_BASE, IOMUXC_GPR_BASE, IOMUXC_GPR_GPR14, IOMUXC_GPR_GPR16, IOMUXC_GPR_GPR17, CCM_GATE_LPUART6, CCM_GATE_GPIO2, CCM_GATE_USDHC1, CCM_GATE_LPI2C1, CCM_GATE_LPSPI4, CCM_GATE_IOMUXC, CCM_GATE_IOMUXC_GPR, ccm_gate_on, nvic_enable, imxrt1062_system_init, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, clk_read, clk_freq, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI, icache_invalidate, measure_core_hz, SYST_CALIB
 from drivers.sd.sd import sd_init, sd_read, sd_write, sd_capacity, sd_last_cmd, sd_last_error, sd_hc
+from drivers.display.ccon import ccon_putc
+from soc.imxrt1062.psram import psram_init, psram_test, psram_chips, psram_mb, psram_id, psram_bytes, psram_timeouts, PSRAM_BASE
+from mm.slab import kmem_add_data_ram
+from mm.parena import parena_add_range
 
 extern def __xbss_start()
 extern def __xbss_end()
+extern def __romfs_start()
+extern def __romfs_end()
 
 LED_GPIO: uint64 = 0x401BC000       # unchecked: = GPIO2_BASE (checked in soc.ad)
 LED_BIT: uint32 = 3                 # unchecked: GPIO2_IO03, compared with PJRC's CORE_PIN13_BIT by check_pins.py
@@ -86,12 +92,54 @@ def board_init_early():
     ccm_gate_on(CCM_GATE_GPIO2)
     iomuxc_pin(0x401F8148, 0x5, 0, 0, 0x401F8338, PAD_LED, 0)   # IOMUXC_GPIO_B0_03_GPIO2_IO03, Teensy pin 13
     gpio_output(LED_GPIO, LED_BIT, 1)
+    t41_stage(2)
+
+
+# ---- first-boot stages on the LED (docs/boards/teensy41-first-boot.md) ----
+# Before the console works the LED is the only sign of how far a boot got,
+# so each early stage flashes it a number of times and leaves it ON:
+#   on, steady                 stage 1: the boot ROM started our image
+#                              (vectors.S, the first instruction)
+#   2 flashes, then on         stage 2: RAM set up, watchdogs off, caches on
+#   3 flashes, then on         stage 3: the console UART is configured
+#                              (the banner should follow)
+#   4 flashes, then on         stage 4: the kernel is up, before the
+#                              scheduler; then blinking once a second
+# A boot that stops shows the last stage reached as a steady LED.  A fatal
+# error instead repeats its code forever (N flashes, a 1.5 s pause; board_halt).
+# T41_STAGE_FLASHES = 0 leaves only the steady LED and the heartbeat (the
+# flashes cost about 2.5 s of boot time).
+T41_STAGE_FLASHES: uint32 = 1     # unchecked: board policy (first-boot LED stage flashes on)
+
+
+def t41_stage(n: uint32):
+    if T41_STAGE_FLASHES == 0:
+        return
+    gpio_clear(LED_GPIO, LED_BIT)
+    delay_us(300000)
+    i: uint32 = 0
+    while i < n:
+        gpio_set(LED_GPIO, LED_BIT)
+        delay_us(100000)
+        gpio_clear(LED_GPIO, LED_BIT)
+        delay_us(150000)
+        i = i + 1
+    gpio_set(LED_GPIO, LED_BIT)
 
 
 # ---- console: LPUART6 on pins 0 (RX) and 1 (TX) ---------------------------
-# No display on this board: the console is the UART alone.
+# ... and, once devices.ad started it, the ST7796 panel's text console
+# (drivers/display/ccon.ad): every byte of console output goes to both.
+t41_panel: uint32 = 0
+
+
+def t41_panel_on():
+    t41_panel = 1
+
+
 def board_console_tee(c: uint32):
-    return
+    if t41_panel != 0:
+        ccon_putc(c)
 
 
 # The console has one line on this board (drivers/tty/console.ad asks for
@@ -106,6 +154,7 @@ def board_console_init():
     iomuxc_pin(0x401F80C8, 0x2, 0x401F8550, 0x1, 0x401F82B8, PAD_UART_RX, 0)   # IOMUXC_GPIO_AD_B0_03_LPUART6_RX, Teensy pin 0
     iomuxc_pin(0x401F80C4, 0x2, 0x401F8554, 0x1, 0x401F82B4, PAD_UART_TX, 0)   # IOMUXC_GPIO_AD_B0_02_LPUART6_TX, Teensy pin 1
     lpuart_init(LPUART6_BASE, hz, 115200)
+    t41_stage(3)
 
 
 def board_console_putc(c: uint32):
@@ -177,22 +226,56 @@ def board_tick_start(hz: uint32):
     mmio_write32(0xE000E010, board_systick_csr())
 
 
-# Programs are copied whole into RAM here (PROG_ABI=pie): no flash window
-# for running code in place (kernel/mpu.ad region 4, kernel/uaccess.ad).
-def board_mpu_xip_rbar() -> uint32:
-    return 0
-
-
-def board_mpu_xip_rasr() -> uint32:
-    return 0
-
-
+# Programs are RWPI (board.mk): their code runs in place from the ROM table
+# at __romfs_start (link.ld), which MPU region 4 opens to processes while one
+# runs: read-only for everyone, executable, normal memory, write-through
+# cacheable (the flash is only read; the I-cache is on).  The region is the
+# smallest power of two whose base is a multiple of its size, in which the
+# table starts on a sub-region boundary and ends inside; the sub-regions
+# outside the table are disabled, so the kernel's own code is not opened.
 def board_xip_lo() -> uint64:
-    return 0
+    return cast[uint64](&__romfs_start)
 
 
 def board_xip_hi() -> uint64:
-    return 0
+    return cast[uint64](&__romfs_end)
+
+
+def _xip_size() -> uint32:
+    lo: uint32 = cast[uint32](board_xip_lo())
+    hi: uint32 = cast[uint32](board_xip_hi())
+    s: uint32 = 256
+    while s < 0x80000000:
+        base: uint32 = lo & ~(s - 1)
+        if ((lo - base) % (s / 8)) == 0 and hi <= base + s:
+            return s
+        s = s << 1
+    return s
+
+
+def board_mpu_xip_rbar() -> uint32:
+    s: uint32 = _xip_size()
+    return (cast[uint32](board_xip_lo()) & ~(s - 1)) | 0x14     # VALID | region 4
+
+
+def board_mpu_xip_rasr() -> uint32:
+    s: uint32 = _xip_size()
+    lo: uint32 = cast[uint32](board_xip_lo())
+    hi: uint32 = cast[uint32](board_xip_hi())
+    base: uint32 = lo & ~(s - 1)
+    sub: uint32 = s / 8
+    first: uint32 = (lo - base) / sub
+    last: uint32 = (hi - base + sub - 1) / sub          # one past the last sub-region in use
+    srd: uint32 = 0
+    k: uint32 = 0
+    while k < 8:
+        if k < first or k >= last:
+            srd = srd | (cast[uint32](1) << k)
+        k = k + 1
+    n: uint32 = 0
+    while (cast[uint32](1) << n) < s:
+        n = n + 1
+    return (6 << 24) | 0x00020000 | (srd << 8) | ((n - 1) << 1) | 1
 
 
 # ---- MPU plan (kernel/mpu.ad) ---------------------------------------------
@@ -315,7 +398,73 @@ def _led_main(arg: uint64) -> int64:
     return 0
 
 
+# ---- PSRAM (soc/imxrt1062/psram.ad) -----------------------------------------
+# Found at start; when there is some, after a quick test of every 4 KB:
+#   the first half holds FILE DATA (mm/slab.ad kmem_add_data_ram: files in /
+#   no longer share the 170 KB kernel heap with kernel stacks), and
+#   the second half is a second program arena (mm/parena.ad), used only when
+#   on-chip RAM cannot hold a process's block (it is slower: the D-cache is
+#   off, so every access is a FlexSPI2 transaction).
+# MPU: region 8 (board_mpu_extra) closes the whole FlexSPI2 window at boot;
+# with PSRAM found its first 32 MB sub-region is opened to the default map
+# (the kernel; a process reaches only its own block, through its own region,
+# kernel/mpu.ad) and FlexSPI2 answers all of those 32 MB (psram.ad).
+t41_psram_ok: uint32 = 0
+
+
+def _mpu_region(rnr: uint32, base: uint32, rasr: uint32):
+    mmio_write32(0xE000ED98, rnr)                                # MPU_RNR
+    mmio_write32(0xE000ED9C, base)                               # MPU_RBAR
+    mmio_write32(0xE000EDA0, rasr)                               # MPU_RASR
+
+
+def _psram_start():
+    n: uint64 = psram_init()
+    if n == 0:
+        kputs("psram: none found on FlexSPI2 (pads 48-54)")
+        if psram_timeouts != 0:
+            kputs(", FlexSPI2 timed out")
+        kputs("\n")
+        return
+    kputs("psram: ")
+    kput_u64(cast[uint64](psram_chips))
+    kputs(" chip(s): ")
+    kput_u64(cast[uint64](psram_mb[0]))
+    kputs(" MB (id ")
+    kput_hex32(psram_id[0])
+    kputs(")")
+    if psram_chips > 1:
+        kputs(" + ")
+        kput_u64(cast[uint64](psram_mb[1]))
+        kputs(" MB (id ")
+        kput_hex32(psram_id[1])
+        kputs(")")
+    kputs(" at 0x70000000\n")
+    # region 8 (no access over the whole FlexSPI2 window, board_mpu_extra)
+    # now leaves its first 32 MB sub-region to the default map: the chips
+    _mpu_region(8, 0x70000000, 0x10000000 | (1 << 8) | (27 << 1) | 1)     # XN, AP 0, SRD bit 0, 256 MB
+    cpu_isb()
+    bad: uint32 = psram_test(PSRAM_BASE, n)
+    if bad != 0:
+        kputs("psram: ")
+        kput_u64(cast[uint64](bad))
+        kputs(" words read back wrong in the start-up test; not used\n")
+        _mpu_region(8, 0x70000000, 0x10000000 | (27 << 1) | 1)            # closed again, as at boot
+        return
+    half: uint64 = n / 2
+    kmem_add_data_ram(PSRAM_BASE, PSRAM_BASE + half)
+    parena_add_range(PSRAM_BASE + half, PSRAM_BASE + n)
+    t41_psram_ok = 1
+    kputs("psram: test passed; ")
+    kput_u64(half >> 20)
+    kputs(" MB for file data, ")
+    kput_u64((n - half) >> 20)
+    kputs(" MB as a second program arena\n")
+
+
 def board_late_init():
+    t41_stage(4)
+    _psram_start()
     clk_read()
     core_hz_measured = measure_core_hz(10)
     kputs("clocks as the boot ROM left them (computed from CCM registers):\n")

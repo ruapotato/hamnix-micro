@@ -183,7 +183,7 @@ usbtest() {
     python3 -I tests/nrf52/usb_test.py $B $L/usb > $L/usb.out 2>&1; rc=$?
     [ $rc = 77 ] && { tail -1 $L/usb.out; return 77; }
     grep -v '^\[usb\] ok: ' $L/usb.out
-    [ $rc = 0 ] && [ "$(grep -c '^\[usb\] ok: ' $L/usb.out)" = 49 ]
+    [ $rc = 0 ] && [ "$(grep -c '^\[usb\] ok: ' $L/usb.out)" = 59 ]
 }
 step renode_usb usbtest
 # The image built with the one-byte UARTE driver boots too (the way back).

@@ -185,6 +185,58 @@ def hostlog():
     return [l.split("HmNrfUsbd host: ", 1)[1].strip() for l in open(logf, errors="replace") if "HmNrfUsbd host: " in l]
 
 
+def tty_echo(b):
+    """What a Linux terminal line in its default mode (icrnl echo echoctl
+    onlcr) sends back for the bytes b it receives."""
+    o = bytearray()
+    for c in b:
+        if c in (13, 10): o += b"\r\n"
+        elif c == 9: o.append(9)
+        elif c < 32: o += bytes([94, c ^ 64])
+        elif c == 127: o += b"^?"
+        else: o.append(c)
+    return bytes(o)
+
+
+def typed(line, other, cmd, echo_other, timeout=60):
+    """Type cmd on `line` a key at a time (as a person does: the line editor
+    redraws after every key), then a marker; while waiting, the `other`
+    line's host echoes back whatever it receives if echo_other.  Returns
+    the output between the command and the marker."""
+    line.n += 1
+    mark = "%s-mark-%d" % (line.name, line.n)
+    line.pump(0.3); other.pump(0.0)
+    seen = len(other.buf)
+    start = len(line.buf)
+
+    def pump():
+        nonlocal seen
+        line.pump(0.02); other.pump(0.0)
+        if len(other.buf) > seen:
+            if echo_other:
+                other.send(tty_echo(other.buf[seen:]))
+            seen = len(other.buf)
+    for ch in cmd.encode() + b"\r":
+        line.send(bytes([ch]))
+        for _ in range(2):
+            pump()
+    quiet, last, end = time.monotonic(), len(line.buf), time.monotonic() + timeout
+    while time.monotonic() - quiet < 0.5 and time.monotonic() < end:     # until the command's output has stopped
+        pump()
+        if len(line.buf) != last:
+            last, quiet = len(line.buf), time.monotonic()
+    cut = len(line.buf)
+    line.send(b"echo " + mark.encode() + b"\r")
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        pump()
+        if re.search(r"^%s$" % mark, line.text(start), re.M):
+            break
+    if mark not in line.text(start):
+        return None
+    return line.buf[start:cut]           # the bytes the line got for the command: its echo, redraws and output
+
+
 def usbfile(line):
     t = line.sh("cat /dev/usb")
     return t or ""
@@ -295,6 +347,55 @@ try:
     uart.pump(1.0)
     t = usb.sh("echo after-reopen")
     check(t is not None and "\nafter-reopen\n" in t, "port opened again: the USB line works")
+    # ---- a host that echoes: the line it is on is muted, the other one works as if it were not there ----
+    session = ["echo during-echo", "ls /bin | wc", "seq 1 12", "echo a \"quoted\" word", "x = 6 ; echo $x"]
+    cmd("sysbus.usbd Dtr false")
+    uart.pump(1.0)
+    ref = [typed(uart, usb, c, False) for c in session]
+    cmd("sysbus.usbd Dtr true")
+    uart.pump(1.0); usb.pump(0.5)
+    p0 = len(usb.buf)
+    got = [typed(uart, usb, c, True) for c in session]
+    echoed = len(usb.buf) - p0
+    same = all(r is not None for r in ref) and got == ref
+    check(same, "USB host echoing everything back (a port in its default mode): the UART session answers byte for byte as with the port closed (%d commands)" % len(session))
+    if not same:
+        for r, g in zip(ref, got):
+            if r != g:
+                print("    with the port closed: %r\n    with it echoing:      %r" % (r, g))
+    f = usbfile(uart)
+    check(re.search(r"^console_muted 1$", f, re.M) is not None, "... /dev/usb: the echoing line is muted (it got %d bytes before that)" % echoed)
+    pc = uart.sh("cat /proc/console") or ""
+    check(re.search(r"^echo_muted_usb:\s+1$", pc, re.M) is not None and re.search(r"^echo_muted_uart:\s+0$", pc, re.M) is not None,
+          "... /proc/console: the USB line muted, the UART not")
+    t = uart.sh("ps")
+    check(t is not None and len(re.findall(r"\bproc\b.*\bhamsh$", t, re.M)) == 1, "... one shell: nothing printed was run")
+    # the host opens the port again, raw this time (DTR 0 then 1)
+    cmd("sysbus.usbd Dtr false")
+    cmd("sysbus.usbd Dtr true")
+    uart.pump(1.5)
+    t = usb.sh("echo heard-again-after-reopen")
+    check(t is not None and "\nheard-again-after-reopen\n" in t, "the port opened afresh: the USB line is heard again and gets output")
+    f = usbfile(uart)
+    check(re.search(r"^console_muted 0$", f, re.M) is not None, "... /dev/usb: not muted")
+    # the other way round: the UART's host echoes, commands are typed on USB
+    ref = [typed(usb, uart, c, False) for c in session]
+    uart.pump(1.0)
+    got = [typed(usb, uart, c, True) for c in session]
+    same = all(r is not None for r in ref) and got == ref
+    check(same, "UART host echoing everything back: the USB session answers byte for byte as without it (%d commands)" % len(session))
+    if not same:
+        for r, g in zip(ref, got):
+            if r != g:
+                print("    without the echo: %r\n    with it:          %r" % (r, g))
+    pc = usb.sh("cat /proc/console") or ""
+    check(re.search(r"^echo_muted_uart:\s+1$", pc, re.M) is not None, "... /proc/console: the UART muted")
+    # the UART has no 'opened afresh' signal: after half a second of silence a typed byte is input
+    uart.pump(1.0)
+    t = uart.sh("echo uart-heard-again")
+    check(t is not None and "\nuart-heard-again\n" in t, "the UART silent for a while, then typed on: heard again")
+    t = usb.sh("ps")
+    check(t is not None and len(re.findall(r"\bproc\b.*\bhamsh$", t, re.M)) == 1, "... one shell")
     # ---- the cable pulled ----
     cmd("sysbus.power Vbus false")
     uart.pump(1.0)

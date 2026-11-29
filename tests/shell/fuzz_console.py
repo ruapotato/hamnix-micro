@@ -18,6 +18,11 @@ be quiet, types Ctrl-C and `echo`, and wants: the answer, and exactly one
   mm         what ModemManager sends to a port it does not know: "AT\\r"
              (mm-port-probe.c, twenty times, three seconds apart there) and
              its QCDM probe 7E 00 78 F0 7E, twice.
+  echo-redraw  the same, started by one typed letter: the line editor redraws
+             the line with a leading CR, whose echo (CR LF) must not act as
+             Enter (on the real Feather it ran the letter as a command)
+  unmute     after an echo the line is muted; Ctrl-Q makes it heard again
+             at once, and a command typed then runs
   repeat     a typed line that begins with what a program just printed:
              input, not an echo
   switch     `echofilter off` and `on` written to /dev/consctl
@@ -102,6 +107,24 @@ def run_echo(e, first):
     return "%d bytes echoed back" % n
 
 
+def run_redraw(e):
+    p0 = len(e.buf)
+    r = run_echo(e, b"e")
+    if re.search(rb"(not found|cannot start): e\b", e.buf[p0:]):
+        return "REDRAW-RAN"
+    return r + ", the letter was not run"
+
+
+def run_unmute(e):
+    run_echo(e, b"\r")
+    e.send(b"\x11")                               # Ctrl-Q: heard again, no waiting
+    p0 = len(e.buf)
+    e.send(b"echo heard-again\r")
+    if not e.wait(rb"\nheard-again\r?\n", 4, p0):
+        return "UNMUTE-BAD"
+    return "Ctrl-Q, then a command at once"
+
+
 def run_mm(e):
     for i in range(20):
         e.send(b"AT\r"); e.pump(0.15)
@@ -156,6 +179,8 @@ CASES = [
     ("echo-enter", lambda e: run_echo(e, b"\r")),
     ("echo-ctrl-c", lambda e: run_echo(e, b"\x03")),
     ("echo-command", lambda e: run_echo(e, b"ls /bin\r")),
+    ("echo-redraw", run_redraw),
+    ("unmute", run_unmute),
     ("mm", run_mm),
     # typed text that repeats what was just printed is input, not an echo:
     # the shell must run it (the echo canceller once dropped such a line)
@@ -181,6 +206,12 @@ for name, fn in CASES:
         what = fn(e)
         if what == "SWITCH-BAD":
             print("[fuzz] FAIL: %s: echofilter off/on through /dev/consctl not taken or not shown in /proc/console" % name); bad += 1
+            continue
+        if what == "REDRAW-RAN":
+            print("[fuzz] FAIL: %s: the echo of the line editor's redraw ran the typed letter as a command" % name); bad += 1
+            continue
+        if what == "UNMUTE-BAD":
+            print("[fuzz] FAIL: %s: after Ctrl-Q a command typed at once did not run" % name); bad += 1
             continue
         if what == "REPEAT-LOST":
             print("[fuzz] FAIL: %s: a typed line that repeats the output just printed was dropped" % name); bad += 1
@@ -214,7 +245,7 @@ for name, fn in CASES:
         base = [int(l.split()[0]) for l in shells][0] if shells else 0
         # the echo cases: nothing may have been started but what was typed
         # (`ls` in one of them) and this `ps`
-        limit = {"echo-enter": 1, "echo-ctrl-c": 1, "echo-command": 2}.get(name)
+        limit = {"echo-enter": 1, "echo-ctrl-c": 1, "echo-command": 2, "echo-redraw": 1}.get(name)
         if limit is not None and len(shells) == 1 and pspid - base > limit:
             print("[fuzz] FAIL: %s (%s): %d processes were started (%d expected): the echo was taken as commands"
                   % (name, what, pspid - base, limit)); bad += 1

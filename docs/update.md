@@ -315,6 +315,23 @@ controller is in write or erase mode).
 
 ## What is proven and what is assumed
 
+**On the real Feather nRF52840 Express, 2026-11-28** (bootloader 0.2.6,
+PL2303 cable at 115200, image of commit `8db6a6b` installed once through
+the UF2 drive):
+
+* the image starts through stage-0; the shell is 48 KB, `MemFree` 142 kB,
+  the QSPI flash mounts with the files of the earlier build;
+* `hmflash.py --tty /dev/ttyUSB0 --dry-run FILE`: the flasher is entered
+  from the prompt, reports `valid, confirmed` and the image's CRC, lists
+  pages, writes nothing, and the system starts again;
+* `hmflash.py --tty /dev/ttyUSB0 FILE` with the same image: the table page
+  and the page at the image's end rewritten, five stale pages behind the
+  image erased (7 pages), the flasher's CRC check, the start on trial, the
+  confirmation and the watchdog's restart: 21 s, no request repeated.
+
+Not yet done on the board: an update to a different, full image; a power
+cut; a bad image; `--update-stage0`.
+
 Shown in the emulator and on the PC, with the models named above: the
 rows of the table in "What a power cut or a bad image does", except the
 last (a cut during `--update-stage0` was not tried) and except that of the

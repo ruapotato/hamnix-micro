@@ -434,8 +434,10 @@ and copy their UF2 in the same way.
 flasher) and behind it the system image at 0x28000, with a CRC that
 stage-0 checks at every start. Once such an image is on the board, later
 ones can be installed over the console cable with `tools/hmflash.py`, with
-a trial start and a watchdog behind it. That has run in the emulator only;
-the drive above stays the way that is known to work, and the last resort.
+a trial start and a watchdog behind it. On 2026-11-28 that ran on the real
+board (a dry run, then an update of 7 pages with trial and confirmation, 21 s:
+[`../update.md`](../update.md)); a full different image, a power cut and a bad
+image have run in the emulator only. The drive above stays the last resort.
 
 Each later flash through the drive needs a double-tap, and the copy has to be made within
 five minutes of it (bootloader 0.2.6 closes the drive after 300 s; "What

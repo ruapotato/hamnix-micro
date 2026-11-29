@@ -695,3 +695,24 @@ every round, its block 28 KB, the kernel's free heap 42 kB, `MemFree`
   N-th refusal happens to fall there.
 * A kernel test of its own for a thread slot released and claimed again
   while another thread looks at it: the soak does it from the prompt.
+
+## 10. On the real Feather, 2026-11-28
+
+The image of this commit's tree (identical, byte for byte, to the one the
+suites built) was installed on a real Feather nRF52840 Express over the
+console cable with `tools/hmflash.py` and tried by hand:
+
+* `ps`: `hamsh` 28 KB; `/proc/meminfo`: `MemFree` 166 kB of 225 (version
+  0.8 on the same board: the shell 112 KB);
+* a script with a function written with indentation and one written with
+  braces, the blue LED switched through `/dev/gpio/blue`;
+* two bursts of fourteen `sleep 2 &`: the line typed next starts programs
+  (`ls /bin | wc ; wc < /proc/version`), and `ps` shows no ended process
+  left over (both were faults found on the board with the first image of
+  this pass, and fixed);
+* `cat < /proc/version`, `wc < /proc/meminfo`, `wc < /n/flash/hello`,
+  `cat < /dev/gpio/button`: answered (the first two hung on the keyboard
+  before the fix); `cat < /nope`: an error, status 127, `cat` not started.
+
+Not tried on the board: the limits table, out of memory, the soak, `vi`,
+`sort` of a large input, 9P with this image.

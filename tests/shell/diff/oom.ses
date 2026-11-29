@@ -1,0 +1,150 @@
+# The session of tests/shell/oom_inject.sh.  `brkfail-N` (a command only the
+# instrumented shell knows) makes the kernel refuse every N-th growth of a
+# block.  The commands between two `echo --group` lines stand on their own:
+# a group in which nothing reported "out of memory" must give exactly what
+# it gives with nothing refused.
+brkfail-0
+keep = 4242 ; keepl = [1, 2, 3] ; keepd = {"a": 1}
+def keepf(a) { return a * 3 }
+alias keepa='echo alias kept'
+seq 1 300 > /tmp/keepfile
+brkfail-@N@
+echo --group loop
+t = 0 ; for i in range(300) { t = t + i } ; echo L1 $t
+t = 0 ; for i in range(900) { t = t + i * 2 } ; echo L2 $t
+echo --group comprehension
+x = [i * i for i in range(200)] ; n = len(x) ; echo C1 $n $(x[199])
+x = [i for i in range(600) if i % 3 == 0] ; n = len(x) ; echo C2 $n
+echo --group list
+x = list(range(500)) ; n = len(x) ; echo R1 $n
+x = sorted([9, 3, 7, 1, 8, 2, 6, 4, 5, 0] * 20) ; n = len(x) ; echo R2 $n $(x[0]) $(x[199])
+echo --group dict
+d = {} ; for i in range(150) { d[i] = i * 2 } ; n = len(d) ; echo D1 $n
+echo --group string
+s = "ab" * 400 ; n = len(s) ; echo S1 $n
+x = "-".join([str(i) for i in range(120)]) ; n = len(x) ; echo S2 $n
+x = "The quick brown fox".upper().replace("QUICK", "slow").split(" ") ; echo S3 $x
+x = f"{keep} and {len(keepl)}" ; echo S4 $x
+echo --group function
+def f1(n) { if n == 0 { return 0 } ; return f1(n - 1) + 1 } ; r = f1(10) ; echo F1 $r
+def f2(a, b) { l = [a * i for i in range(b)] ; return sum(l) } ; r = f2(3, 100) ; echo F2 $r
+r = (lambda v: v * 7)(6) ; echo F3 $r
+echo --group capture
+x = $(seq 1 400) ; n = len(x) ; echo CAP $n
+c = $(ls /bin | grep -v flash | wc -l) ; echo CAP2 $c
+echo --group glob
+echo /bin/* | wc -w
+echo /bin/*e* /bin/s* /bin/[a-m]* | wc -w
+echo --group pipeline
+ls /bin | sort | uniq | grep -v flash | wc -l
+seq 1 200 | grep 1 | sort -r | head -30 | tr 0-9 a-j | wc
+echo --group sort
+seq 1 2000 | sort -r | head -3
+seq 1 3000 | sort -n | tail -1
+sort -n < /tmp/keepfile | tail -1
+echo --group ls
+ls /bin | grep -v flash | wc -l
+ls -l /bin | grep -v flash | wc -l
+echo --group grep
+grep -c 1 /tmp/keepfile
+grep -n '^2[0-9]$' /tmp/keepfile | wc -l
+echo --group cp
+!nout
+rm /tmp/t2/a/leaf /tmp/t2/top /tmp/t2/copy /tmp/t1/a/leaf /tmp/t1/top
+!nout
+rm /tmp/t2/a /tmp/t1/a
+!nout
+rm /tmp/t2 /tmp/t1
+mkdir /tmp/t1 ; mkdir /tmp/t1/a ; echo leaf > /tmp/t1/a/leaf ; echo top > /tmp/t1/top
+cp -r /tmp/t1 /tmp/t2
+cat /tmp/t2/a/leaf /tmp/t2/top
+cp /tmp/keepfile /tmp/t2/copy ; cat /tmp/t2/copy | wc -l
+rm /tmp/t2/a/leaf /tmp/t2/top /tmp/t2/copy /tmp/t1/a/leaf /tmp/t1/top
+rm /tmp/t2/a /tmp/t1/a
+rm /tmp/t2 /tmp/t1
+echo --group script
+!nout
+rm /tmp/sc.hsh
+for i in range(150) { echo 'x = x + 1' >> /tmp/sc.hsh }
+x = 0 ; source /tmp/sc.hsh ; echo SRC $x
+rm /tmp/sc.hsh
+echo --group vars
+a0 = 0 ; a1 = 1 ; a2 = 2 ; a3 = 3 ; a4 = 4 ; a5 = 5 ; a6 = 6 ; a7 = 7 ; a8 = 8 ; a9 = 9 ; b0 = 0 ; b1 = 1 ; b2 = 2 ; b3 = 3 ; b4 = 4 ; b5 = 5 ; b6 = 6 ; b7 = 7 ; b8 = 8 ; b9 = 9 ; echo V $a9 $b9
+c0 = 0 ; c1 = 1 ; c2 = 2 ; c3 = 3 ; c4 = 4 ; c5 = 5 ; c6 = 6 ; c7 = 7 ; c8 = 8 ; c9 = 9 ; e0 = 0 ; e1 = 1 ; e2 = 2 ; e3 = 3 ; e4 = 4 ; e5 = 5 ; e6 = 6 ; e7 = 7 ; e8 = 8 ; e9 = 9 ; echo V $c9 $e9
+echo --group editor
+!keys echo hist\x15ec\tho tab completed\r
+!keys ls /bi\t | grep -v flash | wc -l\r
+!keys \x12tab comp\r
+!keys echo one two\x17\x17\x01\x0bechoed\r
+echo editor done
+echo --group ninep
+!nout
+rm /tmp/ex/a /tmp/ex/new
+!nout
+rm /tmp/ex
+mkdir /tmp/ex ; echo one > /tmp/ex/a
+!mask
+exportfs -s ex /tmp/ex &
+mount /srv/ex /n/ex
+cat /n/ex/a
+echo through 9P > /n/ex/new ; cat /tmp/ex/new
+ls /n/ex
+unmount /n/ex
+rm /srv/ex
+!sleep 1
+!nout
+echo the server has ended
+rm /tmp/ex/a /tmp/ex/new
+rm /tmp/ex
+echo --group vi
+!nout
+rm /tmp/vf
+seq 1 300 > /tmp/vf
+!nowait vi /tmp/vf
+!sleep 0.7
+!keys Gonew last line\e
+!keys :wq\r
+!sleep 0.7
+!keys \e:q!\r
+!sleep 0.3
+cat /tmp/vf | tail -1
+cat /tmp/vf | wc -l
+rm /tmp/vf
+echo --group jobs
+!mask
+sleep 1 &
+!mask
+sleep 1 &
+wait
+echo jobs done
+echo --group service
+mkdir /etc/services.d
+echo "name: nap" > /etc/services.d/nap.svc
+echo "exec: /bin/sleep 100" >> /etc/services.d/nap.svc
+!mask
+svc start nap
+!mask
+svc status
+!mask
+svc stop nap
+rm /etc/services.d/nap.svc
+echo --group namespace
+mkdir /tmp/nb ; cat /bin/hello > /tmp/nb/seq
+ns { bind -b /tmp/nb /bin ; seq 3 }
+seq 3
+x = mounts() ; n = len(x) ; echo NS $n
+rm /tmp/nb/seq
+rm /tmp/nb
+brkfail-0
+echo --group after
+echo $keep $keepl $keepd
+r = keepf(14) ; echo $r
+keepa
+wc -l < /tmp/keepfile
+t = 0 ; for i in range(300) { t = t + i } ; echo L1 $t
+x = [i * i for i in range(200)] ; n = len(x) ; echo C1 $n
+seq 1 2000 | sort -r | head -3
+ls /bin | sort | uniq | grep -v flash | wc -l
+x = $(seq 1 400) ; n = len(x) ; echo CAP $n
+ls /tmp
+echo oom-session-end

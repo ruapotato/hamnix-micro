@@ -88,6 +88,12 @@ SHMEM_STAT ?= 0
 ifeq ($(SHMEM_STAT),1)
 BOARD_SWAPS += lib/shmemstat.ad=lib/shmemstat_on.ad kernel/ustat.ad=kernel/ustat_on.ad
 endif
+# SHMEM_SMALL=1 (QEMU board): the shell starts with the Feather's small
+# arenas, so that it has to grow as it does there (tests/shell/oom_inject.sh).
+SHMEM_SMALL ?= 0
+ifeq ($(SHMEM_SMALL),1)
+BOARD_SWAPS += boards/$(BOARD_DIR)/shell.ad=tests/shell/shell_small.ad
+endif
 ifeq ($(BOARD_SHT4X),1)
 COBJS_hmicro = $(COBJS_SHT4X)
 endif

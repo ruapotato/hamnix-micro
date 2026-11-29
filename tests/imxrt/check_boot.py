@@ -243,6 +243,37 @@ def main(argv):
     check(same, 'HEX bytes equal the binary at the same addresses (%d bytes)' % len(hx))
     holes = [a for a in range(FLASH, FLASH + 0x2000) if a not in hx and img[a - FLASH] != 0xFF]
     check(not holes, 'boot header present in the HEX file')
+    # What PJRC's loader does with the file (teensy_loader_cli.c, the same
+    # rules as the Teensy Loader app): addresses are taken from extended
+    # LINEAR address records (type 4), and those in 0x60000000.. have the
+    # FlexSPI base taken off; a type 2 (segment) record is NOT translated.
+    # It writes 1024-byte blocks, always the first one (that write erases
+    # the chip), then skips blocks with no data or only 0xFF bytes.
+    types, uppers = set(), set()
+    for line in open(hexf):
+        line = line.strip()
+        if line:
+            r = bytes.fromhex(line[1:])
+            types.add(r[3])
+            if r[3] == 4:
+                uppers.add(int.from_bytes(r[4:6], 'big'))
+    check(types <= {0, 1, 4, 5} and 1 in types and 2 not in types, 'HEX has only data, end-of-file, extended linear address and start address records, no segment records (types %s; the loader ignores type 5, as in the HEX files PJRC\'s own build makes)' % sorted(types))
+    check(uppers and all(0x6000 <= u < 0x6000 + (7936 * 1024 >> 16) + 1 for u in uppers), 'every extended linear address is in the FlexSPI window the loader translates (0x%s)' % ', 0x'.join('%04X' % u for u in sorted(uppers)))
+    check(any(img[i] != 0xFF for i in range(1024)), 'the first 1024-byte block (the one that erases the chip) holds data: the FCB')
+    blocks = sum(1 for b in range(0, len(img), 1024) if any(x != 0xFF for x in img[b:b + 1024]))
+    print('[boot] note: the loader will write %d blocks of 1024 bytes (%d KB of %d KB)' % (blocks, blocks, len(img) // 1024))
+
+    # ---- /bin in place (RWPI): the window the MPU opens to processes
+    rs, re_ = syms.get('__romfs_start'), syms.get('__romfs_end')
+    if rs is not None:
+        check(rs % 0x20000 == 0 and FLASH < rs < re_ <= end, '/bin (the ROM table) at 0x%08X..0x%08X, on a 128 KB boundary inside the image' % (rs, re_))
+        s_ = 256
+        while True:
+            base = rs & ~(s_ - 1)
+            if (rs - base) % (s_ // 8) == 0 and re_ <= base + s_:
+                break
+            s_ <<= 1
+        check(base >= FLASH and base + s_ <= FLASH + 8 * 1024 * 1024, 'its MPU region: %d KB at 0x%08X, sub-regions %d..%d open (inside the 8 MB flash)' % (s_ // 1024, base, (rs - base) // (s_ // 8), (re_ - base - 1) // (s_ // 8)))
 
     # ---- ELF load addresses
     ph = subprocess.run(['llvm-readelf', '-lW', elf], capture_output=True, text=True, check=True).stdout

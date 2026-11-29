@@ -474,8 +474,10 @@ is what is left of the 96 KB below the program arena, from 57,488 to
 * Emulators only. The real Feather has run none of this, neither the first
   pass nor the second.
 * The second pass changed how every image is built (the LLVM step of
-  section 7) and where a thread's file state lies. All four test suites
-  pass; the kernel's largest stack in the Feather session is 1,752 bytes
+  section 7) and where a thread's file state lies. The test suites pass
+  except for timing checks of the 9P-over-serial test in Renode, which
+  failed in the same way for the tree before this pass on the same busy
+  host; the kernel's largest stack in the Feather session is 1,752 bytes
   of 2,560 (1,768 before), the shell's 5,724 of 8,192.
 * A line buffer is found by rule, not by the compiler: a function that
   used one without asking for it first would write through a null
@@ -483,6 +485,10 @@ is what is left of the 96 KB below the program arena, from 57,488 to
   a script that puts the request before the first use on every path, and
   the sessions run every converted function that the tests reach; a path
   no session takes is not proven.
+* More background jobs start than before (ten `sleep 3 &` of fourteen
+  where eight did): the kernel heap no longer gives out first, the thread
+  table (16) does. The shell collects ended jobs when a command line is
+  done, so the line typed right after such a burst may find no slot.
 * `arenas gc` in the middle of a line leaves the strings where they are
   while a line buffer is in use (it counts as `gcstrskip`).
 * `sort`, `vi`, `ls`, `cp -r` and `exportfs` were tested with small inputs

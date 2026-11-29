@@ -27,6 +27,11 @@ from soc.nrf52.uarte1 import nrf_uarte1_start, nrf_uarte1_stop, nrf_uarte1_send,
 from soc.nrf52840.soc import QSPI_BASE
 from soc.nrf52.qspi import qspi_init, qspi_jedec, qspi_sr1, qspi_sr2, qspi_ro, qspi_sleep_fn, qspi_sleep_set, NOR_SR2_QE
 from soc.nrf52.delay import delay_us
+from soc.nrf52.twim import nrf_twim_init, nrf_twim_write, nrf_twim_read
+from drivers.i2c.bus import i2c_set_controller
+from drivers.input.cardkb import cardkb_start
+from drivers.pins import PIN_I2C
+from kernel.cpu import mmio_write32
 from kernel.sched.core import sched_running, sched_in_handler, thread_sleep, thread_dying
 from kernel.print import kputs, kput_hex
 from fs.devtree import devtree_add, devtree_text, DtOut, dt_s, dt_u
@@ -38,8 +43,41 @@ def board_display_start() -> int32:
     return -1
 
 
+# ---- I2C: TWIM0 on SDA P0.12 and SCL P0.11 (the Feather's SDA/SCL pins,
+# Adafruit variant.cpp D22/D23), 100 kHz, open drain with the chip's own
+# pull-ups (13 k; the Feather has none on the board).  The controller behind
+# /dev/i2c/0, and the bus of the CardKB keyboard (drivers/input/cardkb.ad).
+# UNTESTED ON HARDWARE: no emulator here models TWIM (in Renode the
+# peripheral does not answer, and the board carries on without I2C).
+PIN_SDA: uint32 = 12
+PIN_SCL: uint32 = 11
+feather_i2c: uint32 = 0
+
+
+def _i2c_pins():
+    # PIN_CNF: input connected, pull-up, drive S0D1 (standard 0, disconnected
+    # 1: open drain), as the product specification asks for TWIM's pins
+    mmio_write32(P0_BASE + 0x700 + cast[uint64](PIN_SDA) * 4, (6 << 8) | (3 << 2))
+    mmio_write32(P0_BASE + 0x700 + cast[uint64](PIN_SCL) * 4, (6 << 8) | (3 << 2))
+
+
+def _feather_i2c_start():
+    if pin_claim(PIN_SDA, PIN_I2C) != 0 or pin_claim(PIN_SCL, PIN_I2C) != 0:
+        return
+    _i2c_pins()
+    if nrf_twim_init(PIN_SCL, PIN_SDA) != 0:
+        return
+    i2c_set_controller(nrf_twim_write, nrf_twim_read)
+    feather_i2c = 1
+
+
+# The CardKB keyboard, when the bus is there: polled on I2C at 0x5F; what it
+# types is console input beside the UART and USB (docs/devices.md).
 def board_input_start() -> int32:
-    return -1
+    if feather_i2c == 0:
+        return -1
+    cardkb_start()
+    return 0
 
 
 # ---- device files of this board (docs/devices.md) -------------------------
@@ -370,4 +408,5 @@ def board_devices_start() -> int32:
     spifs_init(_spi_setup, _spi_xfer, _spi_off, _spi_cs, 14, 13, 15, &feather_pins)
     nrf_uarte1_set_sink(_u1_rx, _u1_err)
     uartfs_init(_u1_start, _u1_stop, _u1_send, &feather_pins)
+    _feather_i2c_start()
     return 0

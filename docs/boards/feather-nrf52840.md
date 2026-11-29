@@ -35,7 +35,7 @@ and is even less tested than the Express: it has never run on a Sense.
 |--|--|
 | Build | `make BOARD=feather-nrf52840 ADDER=../adder` → `build/feather-nrf52840/hmicro.uf2` (and `.hex`, `.bin`, `.elf`) |
 | Flash | double-tap reset, copy the `.uf2` to the `FTHR840BOOT` drive (section 3). Once an image with a stage-0 is on the board: `tools/hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2` over the console cable, no button ([`../update.md`](../update.md); emulator-tested only) |
-| Console | UARTE0 on the header pins: **GND**, board **RX = P0.24**, board **TX = P0.25**; 115200 baud, 8N1, 3.3 V (section 2). No USB console |
+| Console | UARTE0 on the header pins: **GND**, board **RX = P0.24**, board **TX = P0.25**; 115200 baud, 8N1, 3.3 V (section 2). The USB socket is a second console line (CDC-ACM, `/dev/ttyACM0`): **emulator only so far**, [`../usb.md`](../usb.md) |
 | Flow control | XON/XOFF sent by default (`picocom --flow x`); an RTS line is optional ("Build options") |
 | LEDs, button | red P1.15 (`/dev/gpio/red`; the heartbeat until something writes to it), blue P1.10 (`/dev/gpio/blue`), user switch P1.02 (`/dev/gpio/button`) |
 | Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
@@ -338,9 +338,10 @@ The pins as files (`/dev/gpio/red`, `blue`, `button`, 21 header pins):
 
 ## 1. What you need
 
-- The Feather nRF52840 Express and a USB cable. USB only powers the board
-  and talks to the bootloader. Hamnix Micro has no USB driver, so its console is
-  the TX/RX header pins, not the USB port.
+- The Feather nRF52840 Express and a USB cable. USB powers the board and
+  talks to the bootloader. Hamnix Micro's USB serial line
+  ([`../usb.md`](../usb.md)) has not run on a board yet, so the console to
+  rely on is the TX/RX header pins, not the USB port.
 - A 3.3 V USB-to-serial adapter, the main console method (section 2). A
   Raspberry Pi 3 can stand in for it.
 - On the PC: `make BOARD=feather-nrf52840` output, and `picocom` or `screen`.

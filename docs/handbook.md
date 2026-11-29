@@ -921,6 +921,9 @@ EOF
   removed when the statement has ended (for a background job: at a prompt
   once no job is left). Nothing is reserved for it: a here-document costs
   its length in the arena, and its length in `/` while the command runs.
+* The end word starts with a letter, `_` or a quote, and `<<` in an
+  assignment (`x = a << b`) is not a here-document (the language has no
+  shift operator; that line is the parse error it was).
 * Not there: a here-document inside `$( )`; at the prompt the whole
   statement with its bodies is one input line, at most `LINE_MAX` bytes
   (510 on the Feather; a script has no such limit), and a `{` or `}` in a
@@ -1133,7 +1136,12 @@ a real service has not been confirmed there.
 ## 12. The console and the serial path
 
 `drivers/tty/console.ad` is the console; the board supplies the UART
-(`board_console_*`).
+(`board_console_*`). A board may supply a second line: on the Feather the
+chip's USB port is a CDC-ACM serial port (`soc/nrf52/usbd.ad`,
+[`usb.md`](usb.md); emulator only so far). Plain output goes to both
+lines and input comes from either (`console_line_input`); while a host
+tool shares the line, only the line it is on is used
+(`board_console_line`).
 
 **Output** is polled: `console_write` holds a mutex for its whole buffer
 so that messages do not interleave, and sends byte by byte through

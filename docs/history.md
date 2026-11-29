@@ -16,6 +16,24 @@ run on a real board since: version 0.7 ran on a Feather nRF52840 on
 files, `bind` and 9P over the serial cable. For how the system works
 now, read the handbook; for the commands, [`tour.md`](tour.md).
 
+## After version 0.8: USB, here-documents
+
+Emulators only when written.
+
+- **The Feather's USB socket is a second console line**: a CDC-ACM serial
+  port (`/dev/ttyACM0`) driven by a new driver for the nRF52840's USB
+  controller (`soc/nrf52/usbd.ad`). The console, the host tool's shared
+  line and 9P in both directions work over it as over the UART. Tested
+  against this tree's own model of the controller with a host on its bus
+  (`tests/nrf52/usb_test.py`); not run on a chip. `/dev/usb` shows its
+  state. [`usb.md`](usb.md).
+- **Here-documents** in the shell (`cmd << WORD`, `<<-`, quoted `WORD`), at
+  the prompt and in scripts, for programs, built-in commands and pipeline
+  stages (handbook 8.5).
+- **A redirection that cannot be opened** gives status 1 in every kind of
+  statement (it was 127 for a program and 0 in a pipeline, for a
+  background job and in `$( )`).
+
 ## After version 0.8: a fork, and the shell's diet
 
 Emulators only when written (QEMU M7 and M4, the Feather image in Renode).

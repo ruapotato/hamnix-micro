@@ -34,14 +34,18 @@ hmicro_vectors:
         .word   0                       /* 13 reserved                    */
         .word   pendsv_handler          /* 14 PendSV                      */
         .word   systick_handler         /* 15 SysTick (not started here)  */
-        .word   irq_default_handler     /* IRQ 0: CLOCK_POWER             */
+        .word   board_power_handler     /* IRQ 0: CLOCK_POWER: the USB supply */
         .word   irq_default_handler     /* IRQ 1: RADIO                   */
         .word   uart0_rx_handler        /* IRQ 2: UARTE0 = the console    */
         .rept   14                      /* IRQ 3..16                      */
         .word   irq_default_handler
         .endr
         .word   board_rtc1_handler      /* IRQ 17: RTC1 = scheduler tick  */
-        .rept   30                      /* IRQ 18..47                     */
+        .rept   21                      /* IRQ 18..38                     */
+        .word   irq_default_handler
+        .endr
+        .word   board_usbd_handler      /* IRQ 39: USBD = the console's USB line */
+        .rept   8                       /* IRQ 40..47                     */
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors

@@ -77,7 +77,7 @@ from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_ru
 from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kmsg_take, kmsg_pending, kputs, kput_u64
 from drivers.tty.conmux import mux_init, mux_on, mux_leave_req, mux_work, mux_session, mux_idle, mux_last_rx, mux_share_want, mux_share_on, mux_grace_until, mux_fbuf, mux_rxn, mux_echo_n, mux_rx_byte, mux_frame_out, mux_ctl_out, mux_hello_out, mux_flags, mux_ack_due, mux_ack_out, mux_used0, mux_ring_get, mux_reset_take, mux_reset_set, mux_reader, mux_touch, mux_work_done, mux_echo_put, mux_echo_take, mux_enter_state, mux_leave_state, mux_request_leave, mux_wq, MUX_MAXP, MUX_WK_HELLO, MUX_WK_PONG, MUX_WK_SHARE, MUX_END_QUIT, MUX_END_SILENCE, MUX_END_GARBAGE, MUX_SQUELCH
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
-from board.board import board_console_putc, board_console_rx_ready, board_console_getc, board_console_rx_irq_enable, board_console_rx_irq_ack, board_console_rx_throttle, board_console_tee
+from board.board import board_console_putc, board_console_rx_ready, board_console_getc, board_console_rx_irq_enable, board_console_rx_irq_ack, board_console_rx_throttle, board_console_tee, board_console_line
 
 CON_RING: uint32 = 1024
 CON_LINE: uint32 = 256
@@ -118,6 +118,8 @@ con_hw_lost: uint64 = 0
 con_hw_resyncs: uint64 = 0
 con_throttles: uint64 = 0          # how often that happened
 con_ring_max: uint32 = 0           # the fullest the ring has been
+con_src: uint32 = 0                # the line the last input byte came on: 0 the UART, 1 a second line (USB)
+con_mux_src: uint32 = 0            # the line the host tool is on while the line is shared
 con_magic_n: uint32 = 0            # bytes of the host tool's handshake seen so far
 con_squelch: uint32 = 0            # the shared mode broke: input is dropped until the line is quiet
 con_squelch_t: uint64 = 0
@@ -338,6 +340,7 @@ def _mux_leave():
     if mux_share_on != 0 and con_mux_hook_set != 0:
         con_mux_hook(0)
     r: uint32 = mux_leave_state()
+    board_console_line(0)
     if r >= MUX_END_GARBAGE:
         irq: uint32 = cpu_irq_save()
         con_squelch_t = sched_now()
@@ -651,6 +654,10 @@ def _mux_enter():
     if con_throttled != 0:
         con_throttled = 0
         board_console_rx_throttle(0)
+    # the host tool is on the line its handshake came on: frames go there
+    # only, and the other line is not listened to until the tool has left
+    con_mux_src = con_src
+    board_console_line(con_src + 1)
     mux_enter_state()
     kmsg_hold()
     wq_wake_all(&con_wq)
@@ -702,6 +709,30 @@ def console_uart_input(ch: uint32):
     console_input(c)
 
 
+# One byte from line `src` of the console (0 the UART, 1 a second line: a
+# board with USB).  Both are the console: what is typed on either is input,
+# and plain output goes to both.  While a host tool shares the line
+# (conmux.ad) only its line is listened to.  Interrupts masked.
+def console_line_input(src: uint32, ch: uint32):
+    if mux_on != 0 and src != con_mux_src:
+        return
+    con_src = src
+    console_uart_input(ch)
+
+
+# A packet of bytes from a second line (USB): any context.
+def console_line_rx(src: uint32, buf: Ptr[uint8], n: uint32):
+    irq: uint32 = cpu_irq_save()
+    i: uint32 = 0
+    while i < n:
+        console_line_input(src, cast[uint32](buf[i]))
+        i = i + 1
+    if mux_on != 0 and _mux_pending() != 0:
+        wq_wake_all(&con_wq)
+        sched_poll_wake()
+    cpu_irq_restore(irq)
+
+
 # IRQ 0: UART0 receive.
 def uart0_rx_handler():
     irq: uint32 = cpu_irq_save()
@@ -710,7 +741,7 @@ def uart0_rx_handler():
     # raises the interrupt again instead of being acknowledged unseen.
     board_console_rx_irq_ack()
     while board_console_rx_ready() != 0:
-        console_uart_input(board_console_getc())
+        console_line_input(0, board_console_getc())
     if mux_on != 0 and _mux_pending() != 0:
         wq_wake_all(&con_wq)            # a thread has frames to send for us
         sched_poll_wake()

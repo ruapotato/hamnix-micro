@@ -125,10 +125,10 @@ check(0x20000000 <= sp <= 0x20040000 and sp % 4 == 0 and sp == syms['__stack_top
       f"the image's word 0 = initial MSP 0x{sp:08x} = __stack_top, in RAM, aligned (stage-0 checks it)")
 check(rst & 1 and main <= rst < hi and (rst & ~1) == syms['Reset_Handler'],
       f"the image's word 1 = Reset_Handler|1 = 0x{rst:08x}, inside the image (stage-0 checks it)")
-for i, s in ((11, 'svc_handler'), (14, 'pendsv_handler'), (16 + 2, 'uart0_rx_handler'), (16 + 17, 'board_rtc1_handler')):
+for i, s in ((11, 'svc_handler'), (14, 'pendsv_handler'), (16 + 0, 'board_power_handler'), (16 + 2, 'uart0_rx_handler'), (16 + 17, 'board_rtc1_handler'), (16 + 39, 'board_usbd_handler')):
     check(w(main + 4 * i) == syms[s] | 1, f"vector {i} = {s}")
-others = [w(main + 4 * i) for i in range(16, 64) if i not in (18, 33)]
-check(all(x == syms['irq_default_handler'] | 1 for x in others), "the other 46 interrupt vectors are the default handler")
+others = [w(main + 4 * i) for i in range(16, 64) if i not in (16, 18, 33, 55)]
+check(all(x == syms['irq_default_handler'] | 1 for x in others), "the other 44 interrupt vectors are the default handler")
 magic, off = facts['BL_SINGLE_TAP_MAGIC'].split('@')
 check(w(app + int(off, 0)) != int(magic, 0), f"no {magic} at 0x{app + int(off, 0):x} (it would make one reset enter the bootloader)")
 rlo, rhi = syms['__romfs_start'], syms['__romfs_end']

@@ -26,6 +26,8 @@
 #   renodemem    the same image out of memory (renode_mem.sh)
 #   renodeshellmem  the shell's memory: size at the prompt, growth, give-back,
 #                out of memory and deep recursion as errors (renode_shellmem.sh)
+#   renode_usb   the USB serial line against this tree's model of the USB
+#                controller and of a host (usb_test.py; docs/usb.md)
 #   fwhost       the firmware update without an emulator: the flasher's C
 #                compiled for the PC (the range check of the two functions
 #                that change flash), hmflash.py's protocol code against it
@@ -172,6 +174,18 @@ step renodeshellmem bash tests/nrf52/renode_shellmem.sh
 # The flash in the Feather image: Renode with this tree's QSPI and flash
 # chip model added, two runs on one chip file (tests/nrf52/renode_flash.sh).
 step renode_flash bash tests/nrf52/renode_flash.sh
+# The USB serial line (soc/nrf52/usbd.ad) against this tree's model of the
+# USB controller with a host on its bus (tests/nrf52/renode/HmNrfUsbd.cs):
+# enumeration, the console on that line, flow control, suspend, the port
+# closed, the cable pulled, and the host tool's shared line and 9P over it
+# (tests/nrf52/usb_test.py; docs/usb.md says what that is worth).
+usbtest() {
+    python3 -I tests/nrf52/usb_test.py $B $L/usb > $L/usb.out 2>&1; rc=$?
+    [ $rc = 77 ] && { tail -1 $L/usb.out; return 77; }
+    grep -v '^\[usb\] ok: ' $L/usb.out
+    [ $rc = 0 ] && [ "$(grep -c '^\[usb\] ok: ' $L/usb.out)" = 49 ]
+}
+step renode_usb usbtest
 # The image built with the one-byte UARTE driver boots too (the way back).
 step renode_onebyte bash tests/nrf52/renode_onebyte.sh
 # The firmware self-update (docs/update.md).

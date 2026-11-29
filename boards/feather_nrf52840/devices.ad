@@ -18,6 +18,9 @@ from soc.nrf52.qspi import qspi_init, qspi_jedec, qspi_sr1, qspi_sr2, qspi_ro, q
 from soc.nrf52.delay import delay_us
 from kernel.sched.core import sched_running, sched_in_handler, thread_sleep, thread_dying
 from kernel.print import kputs, kput_hex
+from fs.devtree import devtree_add, devtree_text, DtOut, dt_s, dt_u
+from mm.slab import kmalloc, kfree
+from soc.nrf52.usbd import usbd_state, usbd_suspended, usbd_dtr, usbd_n_attach, usbd_n_reset, usbd_n_setup, usbd_n_stall, usbd_n_rx, usbd_n_tx, usbd_n_dropped, usbd_n_suspend, usbd_n_nomem, usbd_ready_fail, usbd_buf
 
 
 def board_display_start() -> int32:
@@ -146,7 +149,50 @@ def _flash_start():
     kputs("\n")
 
 
+# /dev/usb: what the USB line is doing (read-only text; docs/usb.md).
+def _usb_line(o: Ptr[DtOut], a: Ptr[uint8], v: uint64):
+    dt_s(o, a)
+    dt_u(o, v)
+    dt_s(o, "\n")
+
+
+def _usb_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: uint64 = kmalloc(400)
+    if t == 0:
+        return -12
+    o: DtOut
+    o.p = cast[Ptr[uint8]](t)
+    o.n = 0
+    o.cap = 400
+    dt_s(&o, "state ")
+    if usbd_state == 0:
+        dt_s(&o, "off (no VBUS)\n")
+    elif usbd_state == 1:
+        dt_s(&o, "powered (waiting for the regulator)\n")
+    elif usbd_state == 2:
+        dt_s(&o, "attached (not configured by a host)\n")
+    else:
+        dt_s(&o, "configured\n")
+    _usb_line(&o, "port_open ", cast[uint64](usbd_dtr))
+    _usb_line(&o, "suspended ", cast[uint64](usbd_suspended))
+    _usb_line(&o, "attaches ", usbd_n_attach)
+    _usb_line(&o, "bus_resets ", usbd_n_reset)
+    _usb_line(&o, "setups ", usbd_n_setup)
+    _usb_line(&o, "stalls ", usbd_n_stall)
+    _usb_line(&o, "suspends ", usbd_n_suspend)
+    _usb_line(&o, "bytes_in ", usbd_n_rx)
+    _usb_line(&o, "bytes_out ", usbd_n_tx)
+    _usb_line(&o, "dropped_out ", usbd_n_dropped)
+    _usb_line(&o, "ready_timeouts ", usbd_ready_fail)
+    _usb_line(&o, "no_memory ", usbd_n_nomem)
+    _usb_line(&o, "buffer_bytes ", cast[uint64](usbd_buf != 0) * 448)
+    r: int64 = devtree_text(cast[Ptr[uint8]](t), o.n, buf, n, pos)
+    kfree(t)
+    return r
+
+
 def board_devices_start() -> int32:
+    devtree_add("usb", cast[uint64](&_usb_rd), 0, 0)
     gpiofs_set_board(_pin_get, _pin_set, _pin_dir)
     gpio_output(P1_BASE, PIN_BLUE_LED, 0, DRIVE_S0S1)
     gpio_input(P1_BASE, PIN_BUTTON, PULL_UP)

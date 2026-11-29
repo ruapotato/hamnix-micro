@@ -129,8 +129,11 @@ that address, and the link fails if it ever does not, so the same file
 works with old and new bootloaders. This limit is why the Feather is
 built with `-Oz` and why its `/bin` leaves three programs out.
 
-**Console.** Hamnix Micro has no USB driver; USB only powers the board
-and talks to the bootloader. The console is the UART on the header pins,
+**Console.** The console is the UART on the header pins (below). The
+board's USB socket is a second line of the same console, a CDC-ACM serial
+port (`/dev/ttyACM0`), but that driver has run in an emulator only
+([`docs/usb.md`](docs/usb.md)): until it has been tried on a board, use
+the UART,
 **115200 baud, 8N1, 3.3 V logic**:
 
 | Feather pin | nRF52840 | Connect to |

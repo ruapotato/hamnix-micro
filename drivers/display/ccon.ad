@@ -1,0 +1,603 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the console on a colour panel (ST7796: drivers/display/
+# st7796.ad): 80 x 24 character cells of 6 x 13 pixels (the public-domain
+# misc-fixed 6x13 font, third_party/misc-fixed-6x13) on 480 x 320.
+#
+# No frame buffer: the panel keeps the picture.  Console output only changes
+# the cell table (two bytes a cell: the character and its colours, 3,840
+# bytes from the kernel heap) and marks the changed span of each row; the
+# "display" thread then draws the dirty cells, a run of cells of one row as
+# one window.  A burst of output becomes one update (CC_SETTLE_MS); typing
+# redraws the cell that changed and the cursor.  Scrolling redraws all rows
+# (the ST7796's hardware scroll runs along the 480-pixel side, which is the
+# width in landscape).
+#
+# The VT100 / ANSI subset the shell and vi use (as drivers/display/textcon.ad
+# has, plus colours):
+#     CR LF BS TAB BEL(ignored)
+#     ESC [ r ; c H  (and f)     cursor to row r, column c (from 1)
+#     ESC [ n A B C D            cursor up, down, right, left
+#     ESC [ J, 2 J               clear to the end of the screen, all of it
+#     ESC [ K, 2 K               clear to the end of the line, all of it
+#     ESC [ ... m                0 reset, 1 bold (bright), 7 inverse, 22,
+#                                27, 30-37 / 90-97 foreground, 39, 40-47 /
+#                                100-107 background, 49
+#     ESC [ ? 25 h / l           cursor shown / hidden
+# Anything else beginning with ESC is swallowed up to its final byte.
+#
+# The cell table can be read as text (/dev/screen/text, /proc/screen), so a
+# PC sees what the panel shows over 9P without pixels.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_create, thread_sleep, sched_running, WAIT_FOREVER
+from mm.slab import kmalloc, kfree
+from fs.procfs import proc_screen_fn, proc_screen_set
+from fs.devtree import devtree_add, devtree_text, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
+from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_fill, st7796_apply, st_w, st_h, st_madctl, st_invert, st_windows, st_bytes, st_errors
+
+extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
+
+CC_CW: uint32 = 6
+CC_CH: uint32 = 13
+CC_COLS_MAX: uint32 = 80
+CC_ROWS_MAX: uint32 = 24
+CC_SETTLE_MS: uint64 = 15
+CC_RUN: uint32 = 16                 # cells a window holds at most (CC_RUN * 6 * 13 * 2 bytes of scratch)
+CC_INV: uint32 = 0x80               # attribute bits: inverse
+CC_BOLD: uint32 = 0x40              # ... bright foreground
+CC_DEF_ATTR: uint32 = 0x07          # foreground 7 (light grey) on background 0 (black)
+
+# RGB565 of the 16 ANSI colours: 0-7 normal, 8-15 bright
+cc_pal: Array[16, uint32]
+
+cc_cols: uint32 = 0
+cc_rows: uint32 = 0
+cc_cells: uint64 = 0                # rows * cols * 2 bytes: character, attribute
+cc_d0: Array[24, uint8]             # dirty span of each row: [d0, d1); d1 == 0: clean
+cc_d1: Array[24, uint8]
+cc_x: uint32 = 0
+cc_y: uint32 = 0
+cc_attr: uint32 = 0x07
+cc_state: uint32 = 0                # 0 text, 1 after ESC, 2 in CSI
+cc_priv: uint32 = 0
+cc_par: Array[6, uint32]
+cc_npar: uint32 = 0
+cc_cursor_on: uint32 = 1
+cc_cur_x: uint32 = 0xFFFF           # where the cursor was last drawn
+cc_cur_y: uint32 = 0xFFFF
+cc_on: uint32 = 0
+cc_wq: WaitQueue
+cc_pending: uint32 = 0
+cc_full: uint32 = 0                 # redraw everything (after a scroll or a setting)
+cc_updates: uint64 = 0
+cc_scrolls: uint64 = 0
+cc_chars: uint64 = 0
+cc_pix: uint64 = 0                  # the scratch of one window (CC_RUN cells)
+
+
+def _pal():
+    cc_pal[0] = 0x0000
+    cc_pal[1] = 0xA800              # red
+    cc_pal[2] = 0x0540              # green
+    cc_pal[3] = 0xAD40              # yellow (brown)
+    cc_pal[4] = 0x0015              # blue
+    cc_pal[5] = 0xA815              # magenta
+    cc_pal[6] = 0x0555              # cyan
+    cc_pal[7] = 0xAD55              # light grey
+    cc_pal[8] = 0x52AA              # dark grey
+    cc_pal[9] = 0xFAAA
+    cc_pal[10] = 0x57EA
+    cc_pal[11] = 0xFFEA
+    cc_pal[12] = 0x52BF
+    cc_pal[13] = 0xFABF
+    cc_pal[14] = 0x57FF
+    cc_pal[15] = 0xFFFF
+
+
+def _cell(x: uint32, y: uint32) -> Ptr[uint8]:
+    return cast[Ptr[uint8]](cc_cells + cast[uint64]((y * cc_cols + x) * 2))
+
+
+def _dirty(x0: uint32, x1: uint32, y: uint32):
+    if cc_d1[y] == 0:
+        cc_d0[y] = cast[uint8](x0)
+        cc_d1[y] = cast[uint8](x1)
+        return
+    if x0 < cast[uint32](cc_d0[y]):
+        cc_d0[y] = cast[uint8](x0)
+    if x1 > cast[uint32](cc_d1[y]):
+        cc_d1[y] = cast[uint8](x1)
+
+
+def _put(x: uint32, y: uint32, ch: uint32, at: uint32):
+    p: Ptr[uint8] = _cell(x, y)
+    if cast[uint32](p[0]) == ch and cast[uint32](p[1]) == at:
+        return
+    p[0] = cast[uint8](ch)
+    p[1] = cast[uint8](at)
+    _dirty(x, x + 1, y)
+
+
+def _clear(x0: uint32, y0: uint32, x1: uint32, y1: uint32):
+    # cells [x0, x1) of row y0 .. through row y1 - 1 (whole rows between)
+    y: uint32 = y0
+    while y < y1:
+        xa: uint32 = 0
+        xb: uint32 = cc_cols
+        if y == y0:
+            xa = x0
+        if y == y1 - 1:
+            xb = x1
+        x: uint32 = xa
+        while x < xb:
+            _put(x, y, 32, cc_attr & 0x38)
+            x = x + 1
+        y = y + 1
+
+
+def _scroll():
+    n: uint64 = cast[uint64]((cc_rows - 1) * cc_cols * 2)
+    src: Ptr[uint8] = cast[Ptr[uint8]](cc_cells + cast[uint64](cc_cols * 2))
+    dst: Ptr[uint8] = cast[Ptr[uint8]](cc_cells)
+    i: uint64 = 0
+    while i < n:
+        dst[i] = src[i]
+        i = i + 1
+    x: uint32 = 0
+    while x < cc_cols:
+        p: Ptr[uint8] = _cell(x, cc_rows - 1)
+        p[0] = 32
+        p[1] = cast[uint8](cc_attr & 0x38)
+        x = x + 1
+    cc_full = 1
+    cc_scrolls = cc_scrolls + 1
+
+
+def _newline():
+    if cc_y + 1 >= cc_rows:
+        _scroll()
+    else:
+        cc_y = cc_y + 1
+
+
+def _p(i: uint32, dflt: uint32) -> uint32:
+    if i >= cc_npar or cc_par[i] == 0:
+        return dflt
+    return cc_par[i]
+
+
+def _sgr():
+    if cc_npar == 0:
+        cc_attr = CC_DEF_ATTR
+        return
+    i: uint32 = 0
+    while i < cc_npar:
+        v: uint32 = cc_par[i]
+        if v == 0:
+            cc_attr = CC_DEF_ATTR
+        elif v == 1:
+            cc_attr = cc_attr | CC_BOLD
+        elif v == 7:
+            cc_attr = cc_attr | CC_INV
+        elif v == 22:
+            cc_attr = cc_attr & (0xFF ^ CC_BOLD)
+        elif v == 27:
+            cc_attr = cc_attr & (0xFF ^ CC_INV)
+        elif v >= 30 and v <= 37:
+            cc_attr = (cc_attr & 0xF8) | (v - 30)
+        elif v >= 90 and v <= 97:
+            cc_attr = (cc_attr & 0xF8) | (v - 90) | CC_BOLD
+        elif v == 39:
+            cc_attr = (cc_attr & 0xF8) | 7
+        elif v >= 40 and v <= 47:
+            cc_attr = (cc_attr & 0xC7) | ((v - 40) << 3)
+        elif v >= 100 and v <= 107:
+            cc_attr = (cc_attr & 0xC7) | ((v - 100) << 3)
+        elif v == 49:
+            cc_attr = cc_attr & 0xC7
+        i = i + 1
+
+
+def _csi(f: uint32):
+    if f == 72 or f == 102:                     # H f
+        r: uint32 = _p(0, 1)
+        c: uint32 = _p(1, 1)
+        if r > cc_rows:
+            r = cc_rows
+        if c > cc_cols:
+            c = cc_cols
+        cc_y = r - 1
+        cc_x = c - 1
+    elif f == 65:                               # A
+        n: uint32 = _p(0, 1)
+        if n > cc_y:
+            n = cc_y
+        cc_y = cc_y - n
+    elif f == 66:                               # B
+        cc_y = cc_y + _p(0, 1)
+        if cc_y >= cc_rows:
+            cc_y = cc_rows - 1
+    elif f == 67:                               # C
+        cc_x = cc_x + _p(0, 1)
+        if cc_x >= cc_cols:
+            cc_x = cc_cols - 1
+    elif f == 68:                               # D
+        n2: uint32 = _p(0, 1)
+        if n2 > cc_x:
+            n2 = cc_x
+        cc_x = cc_x - n2
+    elif f == 74:                               # J
+        if cc_npar > 0 and cc_par[0] == 2:
+            _clear(0, 0, cc_cols, cc_rows)
+        else:
+            _clear(cc_x, cc_y, cc_cols, cc_rows)
+    elif f == 75:                               # K
+        if cc_npar > 0 and cc_par[0] == 2:
+            _clear(0, cc_y, cc_cols, cc_y + 1)
+        else:
+            _clear(cc_x, cc_y, cc_cols, cc_y + 1)
+    elif f == 109:                              # m
+        _sgr()
+    elif (f == 104 or f == 108) and cc_priv != 0 and cc_npar > 0 and cc_par[0] == 25:
+        if f == 104:
+            cc_cursor_on = 1
+        else:
+            cc_cursor_on = 0
+
+
+def _putc(ch: uint32):
+    c: uint32 = ch & 0xFF
+    cc_chars = cc_chars + 1
+    if cc_state == 1:
+        if c == 91:
+            cc_state = 2
+            cc_priv = 0
+            cc_npar = 0
+            cc_par[0] = 0
+        else:
+            cc_state = 0
+        return
+    if cc_state == 2:
+        if c == 63:
+            cc_priv = 1
+            return
+        if c >= 48 and c <= 57:
+            if cc_npar == 0:
+                cc_npar = 1
+                cc_par[0] = 0
+            cc_par[cc_npar - 1] = cc_par[cc_npar - 1] * 10 + (c - 48)
+            return
+        if c == 59:
+            if cc_npar == 0:
+                cc_npar = 1
+                cc_par[0] = 0
+            if cc_npar < 6:
+                cc_par[cc_npar] = 0
+                cc_npar = cc_npar + 1
+            return
+        if c >= 64 and c <= 126:
+            _csi(c)
+            cc_state = 0
+        return
+    if c == 27:
+        cc_state = 1
+    elif c == 13:
+        cc_x = 0
+    elif c == 10:
+        _newline()
+    elif c == 8:
+        if cc_x > 0:
+            cc_x = cc_x - 1
+    elif c == 9:
+        cc_x = (cc_x + 8) & 0xFFFFFFF8
+        if cc_x >= cc_cols:
+            cc_x = cc_cols - 1
+    elif c == 7:
+        return
+    elif c >= 32 and c < 127:
+        if cc_x >= cc_cols:
+            cc_x = 0
+            _newline()
+        _put(cc_x, cc_y, c, cc_attr)
+        cc_x = cc_x + 1
+
+
+# One byte of console output.  Any context.
+def ccon_putc(c: uint32):
+    if cc_on == 0:
+        return
+    irq: uint32 = cpu_irq_save()
+    _putc(c)
+    if cc_pending == 0:
+        cc_pending = 1
+        if sched_running != 0:
+            wq_wake_all(&cc_wq)
+    cpu_irq_restore(irq)
+
+
+# ---- drawing (the display thread) -----------------------------------------
+def _colours(at: uint32, flip: uint32, fg: Ptr[uint32], bg: Ptr[uint32]):
+    f: uint32 = at & 7
+    if (at & CC_BOLD) != 0:
+        f = f + 8
+    b: uint32 = (at >> 3) & 7
+    inv: uint32 = (at >> 7) & 1
+    if flip != 0:
+        inv = inv ^ 1
+    if inv != 0:
+        fg[0] = cc_pal[b]
+        bg[0] = cc_pal[f]
+    else:
+        fg[0] = cc_pal[f]
+        bg[0] = cc_pal[b]
+
+
+# Cells [x0, x1) of row y (at most CC_RUN) as one window.
+def _draw_run(x0: uint32, x1: uint32, y: uint32):
+    n: uint32 = x1 - x0
+    wpx: uint32 = n * CC_CW
+    pix: Ptr[uint8] = cast[Ptr[uint8]](cc_pix)
+    fg: Array[1, uint32]
+    bg: Array[1, uint32]
+    k: uint32 = 0
+    while k < n:
+        x: uint32 = x0 + k
+        p: Ptr[uint8] = _cell(x, y)
+        flip: uint32 = 0
+        if cc_cursor_on != 0 and x == cc_x and y == cc_y:
+            flip = 1
+        _colours(cast[uint32](p[1]), flip, &fg[0], &bg[0])
+        ch: uint32 = cast[uint32](p[0])
+        if ch < 32 or ch > 126:
+            ch = 32
+        g: Ptr[uint8] = hmicro_font6x13(ch)
+        r: uint32 = 0
+        while r < CC_CH:
+            bits: uint32 = cast[uint32](g[r])
+            o: uint32 = (r * wpx + k * CC_CW) * 2
+            b: uint32 = 0
+            while b < CC_CW:
+                v: uint32 = bg[0]
+                if (bits & (0x80 >> b)) != 0:
+                    v = fg[0]
+                pix[o] = cast[uint8](v >> 8)
+                pix[o + 1] = cast[uint8](v)
+                o = o + 2
+                b = b + 1
+            r = r + 1
+        k = k + 1
+    st7796_window(x0 * CC_CW, y * CC_CH, wpx, CC_CH)
+    st7796_pixels(pix, wpx * CC_CH * 2)
+
+
+def _draw_span(x0: uint32, x1: uint32, y: uint32):
+    x: uint32 = x0
+    while x < x1:
+        e: uint32 = x + CC_RUN
+        if e > x1:
+            e = x1
+        _draw_run(x, e, y)
+        x = e
+
+
+# One update: what changed since the last.  The dirty spans and the cursor
+# are taken under masked interrupts; the cells themselves are read while
+# drawing, with interrupts on: a cell changed meanwhile marks its row dirty
+# again, so the next update draws it (nothing shown stays stale).
+def ccon_update():
+    irq: uint32 = cpu_irq_save()
+    cc_pending = 0
+    full: uint32 = cc_full
+    cc_full = 0
+    d0: Array[24, uint8]
+    d1: Array[24, uint8]
+    y: uint32 = 0
+    while y < cc_rows:
+        d0[y] = cc_d0[y]
+        d1[y] = cc_d1[y]
+        cc_d1[y] = 0
+        y = y + 1
+    cx: uint32 = cc_x
+    cy: uint32 = cc_y
+    if cx >= cc_cols:
+        cx = cc_cols - 1
+    ox: uint32 = cc_cur_x
+    oy: uint32 = cc_cur_y
+    cpu_irq_restore(irq)
+    if full != 0:
+        y = 0
+        while y < cc_rows:
+            _draw_span(0, cc_cols, y)
+            y = y + 1
+    else:
+        y = 0
+        while y < cc_rows:
+            if d1[y] != 0:
+                _draw_span(cast[uint32](d0[y]), cast[uint32](d1[y]), y)
+            y = y + 1
+        # the cursor moved: the old cell without it, the new one with it
+        if ox != cx or oy != cy:
+            if ox < cc_cols and oy < cc_rows:
+                _draw_span(ox, ox + 1, oy)
+            _draw_span(cx, cx + 1, cy)
+    cc_cur_x = cx
+    cc_cur_y = cy
+    cc_updates = cc_updates + 1
+
+
+def _cc_main(arg: uint64) -> int64:
+    while 1 == 1:
+        if cc_pending == 0:
+            wq_wait(&cc_wq, WAIT_FOREVER)
+        thread_sleep(CC_SETTLE_MS)
+        ccon_update()
+    return 0
+
+
+# The cell table as text: a line per row, trailing blanks dropped.
+def ccon_text(out: Ptr[uint8], cap: uint64) -> uint64:
+    o: uint64 = 0
+    y: uint32 = 0
+    while y < cc_rows:
+        e: uint32 = cc_cols
+        while e > 0 and _cell(e - 1, y)[0] == 32:
+            e = e - 1
+        x: uint32 = 0
+        while x < e and o + 2 < cap:
+            out[o] = _cell(x, y)[0]
+            o = o + 1
+            x = x + 1
+        if o + 1 < cap:
+            out[o] = 10
+            o = o + 1
+        y = y + 1
+    return o
+
+
+# ---- /dev/screen ------------------------------------------------------------
+#   /dev/screen/ctl   read:  "size 480 320 depth 16 text 80 24 madctl 0x28
+#                            invert 1 updates N windows N errors N\n"
+#                     write: "refresh", "clear", "invert on|off",
+#                            "madctl N" (the controller's orientation and
+#                            colour order byte, e.g. 0x28 or 0xe8 landscape,
+#                            0x20/0xe0 the same with RGB order), "rgb", "bgr"
+#   /dev/screen/text  read:  the cells as text; write: text shown as if
+#                     printed (it does not go to the UART)
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[160, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 160
+    dt_s(&o, "size ")
+    dt_u(&o, cast[uint64](st_w))
+    dt_c(&o, 32)
+    dt_u(&o, cast[uint64](st_h))
+    dt_s(&o, " depth 16 text ")
+    dt_u(&o, cast[uint64](cc_cols))
+    dt_c(&o, 32)
+    dt_u(&o, cast[uint64](cc_rows))
+    dt_s(&o, " madctl ")
+    dt_u(&o, cast[uint64](st_madctl))
+    dt_s(&o, " invert ")
+    dt_u(&o, cast[uint64](st_invert))
+    dt_s(&o, " updates ")
+    dt_u(&o, cc_updates)
+    dt_s(&o, " windows ")
+    dt_u(&o, st_windows)
+    dt_s(&o, " errors ")
+    dt_u(&o, cast[uint64](st_errors))
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def ccon_refresh():
+    irq: uint32 = cpu_irq_save()
+    cc_full = 1
+    cc_pending = 1
+    if sched_running != 0:
+        wq_wake_all(&cc_wq)
+    cpu_irq_restore(irq)
+
+
+def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    ok: Array[1, uint32]
+    if dt_word(&s, "refresh") != 0:
+        ccon_refresh()
+    elif dt_word(&s, "clear") != 0:
+        irq: uint32 = cpu_irq_save()
+        _clear(0, 0, cc_cols, cc_rows)
+        cc_x = 0
+        cc_y = 0
+        cpu_irq_restore(irq)
+        ccon_refresh()
+    elif dt_word(&s, "invert") != 0:
+        if dt_word(&s, "on") != 0:
+            st_invert = 1
+        elif dt_word(&s, "off") != 0:
+            st_invert = 0
+        else:
+            return -22
+        st7796_apply()
+        ccon_refresh()
+    elif dt_word(&s, "madctl") != 0:
+        v: uint64 = dt_num(&s, 0, &ok[0])
+        if ok[0] == 0 or v > 255 or (cast[uint32](v) & 0x20) == 0:
+            return -22                  # landscape only: the console is 80 x 24
+        st_madctl = cast[uint32](v)
+        st7796_apply()
+        ccon_refresh()
+    elif dt_word(&s, "rgb") != 0:
+        st_madctl = st_madctl & 0xF7
+        st7796_apply()
+        ccon_refresh()
+    elif dt_word(&s, "bgr") != 0:
+        st_madctl = st_madctl | 0x08
+        st7796_apply()
+        ccon_refresh()
+    else:
+        return -22
+    return cast[int64](n)
+
+
+def _text_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    cap: uint64 = cast[uint64]((cc_cols + 1) * cc_rows + 16)
+    t: uint64 = kmalloc(cap)
+    if t == 0:
+        return -12
+    l: uint64 = ccon_text(cast[Ptr[uint8]](t), cap)
+    r: int64 = devtree_text(cast[Ptr[uint8]](t), l, buf, n, pos)
+    kfree(t)
+    return r
+
+
+def _text_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    i: uint64 = 0
+    while i < n:
+        if buf[i] == 10:
+            ccon_putc(13)
+        ccon_putc(cast[uint32](buf[i]))
+        i = i + 1
+    return cast[int64](n)
+
+
+# Start the console on an initialised ST7796 (st7796_init returned 0).
+# 0, or -1 (no memory).
+def ccon_start() -> int32:
+    cc_cols = st_w / CC_CW
+    cc_rows = st_h / CC_CH
+    if cc_cols > CC_COLS_MAX:
+        cc_cols = CC_COLS_MAX
+    if cc_rows > CC_ROWS_MAX:
+        cc_rows = CC_ROWS_MAX
+    cc_cells = kmalloc(cast[uint64](cc_cols * cc_rows * 2))
+    cc_pix = kmalloc(cast[uint64](CC_RUN * CC_CW * CC_CH * 2))
+    if cc_cells == 0 or cc_pix == 0:
+        return -1
+    _pal()
+    cc_attr = CC_DEF_ATTR
+    i: uint32 = 0
+    while i < cc_cols * cc_rows:
+        p: Ptr[uint8] = cast[Ptr[uint8]](cc_cells + cast[uint64](i * 2))
+        p[0] = 32
+        p[1] = cast[uint8](CC_DEF_ATTR)
+        i = i + 1
+    st7796_fill(0x0000, cast[Ptr[uint8]](cc_pix), CC_RUN * CC_CW * CC_CH * 2)
+    wq_init(&cc_wq)
+    cc_x = 0
+    cc_y = 0
+    cc_full = 1
+    cc_pending = 1
+    cc_on = 1
+    proc_screen_fn = ccon_text
+    proc_screen_set = 1
+    devtree_add("screen/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
+    devtree_add("screen/text", cast[uint64](&_text_rd), cast[uint64](&_text_wr), 0)
+    # above the processes (priority 4), as the e-paper console's thread
+    thread_create("display", cast[uint64](&_cc_main), 0, 3, 2048, 0)
+    return 0

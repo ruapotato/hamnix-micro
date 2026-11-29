@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the M5Stack CardKB (and its clones, "50 key card keyboard"):
+# a 50-key board with its own microcontroller that answers on I2C at 0x5F.
+# Reading one byte gives the key pressed since the last read, or 0 when there
+# is none.  There is no interrupt line and no key release: the keyboard is
+# polled (every CK_POLL_MS) by a kernel thread, and what it gives is typed on
+# the console, as the UART's bytes are.
+#
+# Its codes (M5Stack's firmware, Unit/CARDKB/firmware_328p/CardKeyBoard.ino,
+# the KeyMap table: modes normal, shift, sym, fn):
+#     printable ASCII as printed on the keys; Shift for capitals; Sym for the
+#     symbols printed above the keys
+#     Esc 27, Tab 9, Enter 13, Del 8 (Shift+Del 127), Space 32
+#     arrows: left 180, up 181, down 182, right 183
+#     Fn + a key: 128 + the key's place, Esc 128, 1..0 129..138, Del 139,
+#     Tab 140, q..p 141..150, left 152, up 153, a..l 154..162, Enter 163,
+#     down 164, right 165, z..m 166..172, ',' 173, '.' 174, Space 175
+# The CardKB has no Ctrl key.  So here (docs/boards/teensy41.md, the key
+# table):
+#     Fn + a letter          Ctrl + that letter (Fn+C = Ctrl-C, interrupt;
+#                            Fn+D = Ctrl-D; Fn+Z = Ctrl-Z; Fn+R = Ctrl-R ...)
+#     arrows                 ESC [ A/B/C/D, as a terminal sends them
+#     Fn + left / right      Home / End  (ESC [ H, ESC [ F)
+#     Fn + up / down         Page up / down (ESC [ 5 ~, ESC [ 6 ~)
+#     Fn + Del               Delete forward (ESC [ 3 ~)
+#     Fn + Esc               ESC (as Esc)
+#     Fn + 1 .. 0            F1 .. F10 (ESC O P/Q/R/S, ESC [ 15 ~ ...)
+#     Fn + Enter             Ctrl-J (newline)
+#     Fn + ',' / '.'         '<' / '>'  ... Fn + Space: Ctrl-@ is not sent
+#     Del                    8 (Backspace, what the shell's editor erases with)
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import thread_create, thread_sleep
+from drivers.i2c.bus import i2c_read
+from drivers.tty.console import console_input
+
+CK_ADDR: uint32 = 0x5F
+CK_POLL_MS: uint64 = 20
+
+ck_on: uint32 = 0
+ck_keys: uint64 = 0                 # key codes read
+ck_errors: uint64 = 0               # reads that failed (NACK: no keyboard, or not yet)
+ck_last: uint32 = 0                 # the last code read
+ck_present: uint32 = 0              # 1 once a read has been answered
+
+
+def _send(c: uint32):
+    irq: uint32 = cpu_irq_save()        # console_input is written for interrupt context
+    console_input(c)
+    cpu_irq_restore(irq)
+
+
+def _csi(s: Ptr[uint8]):
+    _send(27)
+    _send(91)
+    i: uint32 = 0
+    while s[i] != 0:
+        _send(cast[uint32](s[i]))
+        i = i + 1
+
+
+# The letter of an Fn code (Fn+q .. Fn+m), or 0.
+def ck_fn_letter(code: uint32) -> uint32:
+    row: Ptr[uint8] = cast[Ptr[uint8]](0)
+    i: uint32 = 0
+    if code >= 141 and code <= 150:
+        row = "qwertyuiop"
+        i = code - 141
+    elif code >= 154 and code <= 162:
+        row = "asdfghjkl"
+        i = code - 154
+    elif code >= 166 and code <= 172:
+        row = "zxcvbnm"
+        i = code - 166
+    else:
+        return 0
+    return cast[uint32](row[i])
+
+
+# What one code types.  Public for the driver test.
+def cardkb_key(code: uint32):
+    if code == 0 or code == 0xFF:
+        return
+    if code < 128:
+        _send(code)
+        return
+    if code == 180:
+        _csi("D")
+    elif code == 181:
+        _csi("A")
+    elif code == 182:
+        _csi("B")
+    elif code == 183:
+        _csi("C")
+    elif code == 152:
+        _csi("H")
+    elif code == 165:
+        _csi("F")
+    elif code == 153:
+        _csi("5~")
+    elif code == 164:
+        _csi("6~")
+    elif code == 139:
+        _csi("3~")
+    elif code == 128:
+        _send(27)
+    elif code == 163:
+        _send(10)
+    elif code == 173:
+        _send(60)
+    elif code == 174:
+        _send(62)
+    elif code >= 129 and code <= 132:   # F1..F4: ESC O P..S
+        _send(27)
+        _send(79)
+        _send(80 + code - 129)
+    elif code >= 133 and code <= 138:   # F5..F10: ESC [ 15 ~, 17, 18, 19, 20, 21
+        f: uint32 = code - 133
+        if f == 0:
+            _csi("15~")
+        elif f == 1:
+            _csi("17~")
+        elif f == 2:
+            _csi("18~")
+        elif f == 3:
+            _csi("19~")
+        elif f == 4:
+            _csi("20~")
+        else:
+            _csi("21~")
+    else:
+        l: uint32 = ck_fn_letter(code)
+        if l != 0:
+            _send(l - 96)               # 'a' -> 1 ... 'z' -> 26
+    return
+
+
+def _ck_main(arg: uint64) -> int64:
+    b: Array[1, uint8]
+    while 1 == 1:
+        b[0] = 0
+        if i2c_read(CK_ADDR, &b[0], 1) == 0:
+            ck_present = 1
+            c: uint32 = cast[uint32](b[0])
+            if c != 0 and c != 0xFF:
+                ck_keys = ck_keys + 1
+                ck_last = c
+                cardkb_key(c)
+        else:
+            ck_errors = ck_errors + 1
+        thread_sleep(CK_POLL_MS)
+    return 0
+
+
+# Start polling.  The keyboard need not be there yet: reads that are not
+# answered are counted (ck_errors) and polling goes on, so it can be plugged
+# in later.  0.
+def cardkb_start() -> int32:
+    if ck_on != 0:
+        return 0
+    ck_on = 1
+    thread_create("cardkb", cast[uint64](&_ck_main), 0, 5, 1024, 0)
+    return 0

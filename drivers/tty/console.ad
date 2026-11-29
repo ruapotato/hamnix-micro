@@ -73,7 +73,7 @@
 # the second level exists.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32, mmio_write8
-from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, thread_yield, tty_fg_pgid, WAIT_FOREVER, WAKE_TIMEOUT, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set, sched_periodic_soon
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, thread_yield, tty_fg_pgid, WAIT_FOREVER, WAKE_TIMEOUT, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set
 from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kmsg_take, kmsg_pending, kputs, kput_u64
 from drivers.tty.conmux import mux_init, mux_on, mux_leave_req, mux_work, mux_session, mux_idle, mux_last_rx, mux_share_want, mux_share_on, mux_grace_until, mux_fbuf, mux_rxn, mux_echo_n, mux_rx_byte, mux_frame_out, mux_ctl_out, mux_hello_out, mux_flags, mux_ack_due, mux_ack_out, mux_used0, mux_ring_get, mux_reset_take, mux_reset_set, mux_reader, mux_touch, mux_work_done, mux_echo_put, mux_echo_take, mux_enter_state, mux_leave_state, mux_request_leave, mux_wq, MUX_MAXP, MUX_WK_HELLO, MUX_WK_PONG, MUX_WK_SHARE, MUX_END_QUIT, MUX_END_SILENCE, MUX_END_GARBAGE, MUX_SQUELCH
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
@@ -151,7 +151,8 @@ con_tmp: Array[64, uint8]          # ... and echo or held messages on their way 
 # thrown away and input is dropped until the line has been quiet for
 # MUX_SQUELCH ms (the squelch of the shared mode), which ends the loop.
 # Anything else gives the held bytes back in order, EC_HOLD ms late at the
-# most.  The echo expected for a byte is what that line discipline sends:
+# most for a reader that waits (a program that polls, as the shell does,
+# gets them at its next poll: at most IDLE_POLL_TICKS later).  The echo expected for a byte is what that line discipline sends:
 # CR LF for a CR or an LF, ^X for a control character, the byte otherwise.
 # Only process output is remembered (console_write), not the echo this
 # console itself makes of typed characters: text pasted twice is not an echo.
@@ -287,7 +288,6 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
     if ec_pos[l] < ec_len and c == _ec_expect(l):
         if ec_n[l] == 0:
             ec_ht[l] = now
-            sched_periodic_soon(EC_HOLD)
         _ec_step(l)
         if _ec_is_echo(l, EC_K) != 0:
             _ec_confirm(l)
@@ -297,13 +297,14 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
     _ec_flush(l)
     if ec_len != 0 and c == _ec_expect(l):
         ec_ht[l] = now
-        sched_periodic_soon(EC_HOLD)
         _ec_step(l)
         return 1
     return 0
 
 
-# From the reaper thread: held bytes that nothing followed.
+# Held bytes that nothing followed for EC_HOLD ms: from a reader of the
+# console that would otherwise wait (console_read), and once a second from
+# the reaper thread.
 def _ec_timeout():
     irq: uint32 = cpu_irq_save()
     now: uint64 = sched_now()
@@ -315,8 +316,6 @@ def _ec_timeout():
                     _ec_confirm(l)
                 else:
                     _ec_flush(l)
-            else:
-                sched_periodic_soon(EC_HOLD - (now - ec_ht[l]))
         l = l + 1
     cpu_irq_restore(irq)
 
@@ -972,6 +971,12 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
             if nonblock != 0:
                 return -1
             return 0
+        if ec_n[0] != 0 or ec_n[1] != 0:
+            cpu_irq_restore(irq)
+            _ec_timeout()               # held bytes: given back once EC_HOLD has passed
+            irq = cpu_irq_save()
+            if con_count != 0:
+                continue
         if nonblock != 0:
             cpu_irq_restore(irq)
             return 0
@@ -983,7 +988,10 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
             irq = cpu_irq_save()
             continue
         serviced = 0
-        wq_wait(&con_wq, WAIT_FOREVER)
+        if ec_n[0] != 0 or ec_n[1] != 0:
+            wq_wait(&con_wq, EC_HOLD)   # until the held bytes are due
+        else:
+            wq_wait(&con_wq, WAIT_FOREVER)
         if thread_killed() != 0:
             cpu_irq_restore(irq)
             return -4
@@ -1012,7 +1020,7 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
         # one of the openings it takes the rest itself.
         k: uint32 = 0
         while con_throttled == 0 and board_console_rx_ready() != 0:
-            console_uart_input(board_console_getc())
+            console_line_input(0, board_console_getc())     # the interrupt's path: past the echo filter, in order
             k = k + 1
             if (k & 31) == 0:
                 cpu_irq_restore(irq)

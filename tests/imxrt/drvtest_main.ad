@@ -25,7 +25,7 @@ from tests.imxrt.models.lpuart_model import mu_reset_all, mu_rx_inject, mu_irq, 
 from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_mem, mi_busy, mi_log, mi_log_n, mi_nack_autostop, mi_arb_lose, mi_stall, mi_mcr, mi_mccr0, mi_cfg, mi_starts, mi_stops, mi_txn, mi_tx_lost
 from tests.imxrt.models.lpspi_model import ms_reset_all, ms_sck_hz, ms_win_n, ms_win_pcs, ms_win_len, ms_win_bytes, ms_pcs, ms_rx_lost, ms_tx_lost, ms_bad_frames, ms_cfgr1, ms_tcr
 from tests.imxrt.models.gpio_model import mg_reset, mg_dr, mg_gdir, mg_ext, mg_dr_writes
-from soc.imxrt.lpuart import lpuart_baud_value, lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_tx_timeouts, LPUART_TX_TIMEOUT_US
+from soc.imxrt.lpuart import lpuart_baud_value, lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_tx_timeouts, LPUART_TX_TIMEOUT_US, lpuart_rx_hold, lpuart_rx_overruns
 from soc.imxrt.lpi2c import lpi2c_timing, lpi2c_init, lpi2c_write, lpi2c_read, I2C_OK, I2C_NACK, I2C_ARB_LOST, I2C_TIMEOUT, I2C_BAD_ARG, LPI2C_TIMEOUT_US
 from soc.imxrt.lpspi import lpspi_divider, lpspi_init, lpspi_transfer
 from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, gpio_read
@@ -150,6 +150,26 @@ def test_lpuart():
     while lpuart_rx_ready(LPUART6_T) != 0:
         got = (got << 8) | (lpuart_getc(LPUART6_T) & 0xFF)
     check(cast[uint32](irq1 == 1 and mu_irq() == 0 and got == 0x3132 and (mu_ctrl & 0x8200000) == 0x8200000), "lpuart: RIE and ORIE on; the request is raised by data and dropped once the handler has drained the FIFO")
+    # the console holds the sender off (board_console_rx_throttle(2)): with
+    # bytes waiting and more arriving than the FIFO holds, the request stays
+    # down (no storm of interrupts nobody serves), rx_ready says nothing
+    lpuart_rx_hold(LPUART6_T, 1)
+    i = 0
+    while i < 6:
+        mu_rx_inject(cast[uint32](65 + i), 0)
+        i = i + 1
+    held_irq: uint32 = mu_irq()
+    held_ready: uint32 = lpuart_rx_ready(LPUART6_T)
+    ov0: uint32 = lpuart_rx_overruns
+    lpuart_rx_hold(LPUART6_T, 0)
+    rel_irq: uint32 = mu_irq()
+    lpuart_clear_errors(LPUART6_T)
+    got = 0
+    n = 0
+    while lpuart_rx_ready(LPUART6_T) != 0 and n < 10:
+        got = (got << 8) | (lpuart_getc(LPUART6_T) & 0xFF)
+        n = n + 1
+    check(cast[uint32](held_irq == 0 and held_ready == 0 and (mu_ctrl & 0x8200000) == 0x8200000 and rel_irq == 1 and n == 4 and got == 0x41424344 and lpuart_rx_overruns == ov0 + 1 and mu_irq() == 0), "lpuart: held, the request stays down and rx_ready says 0 though bytes wait; let go, RIE and ORIE are back, the request rises, the 4 bytes the FIFO kept are drained in order, the 2 beyond are counted as an overrun")
     mu_stuck = 1
     t0 = model_time_us
     before: uint32 = lpuart_tx_timeouts

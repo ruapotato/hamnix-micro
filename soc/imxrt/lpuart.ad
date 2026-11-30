@@ -64,6 +64,8 @@ LPUART_TX_TIMEOUT_US: uint32 = 10000      # unchecked: driver policy (a byte at 
 
 lpuart_tx_timeouts: uint32 = 0
 lpuart_rx_errors: uint32 = 0
+lpuart_rx_overruns: uint32 = 0          # of them: OR (a byte arrived with the 4-word RX FIFO full and was lost)
+lpuart_rx_held: uint32 = 0              # lpuart_rx_hold: the receive interrupt is off and rx_ready says nothing (one instance: the console's)
 
 
 # BAUD register value for `baud` from a module clock of `clk_hz`: the
@@ -145,8 +147,10 @@ def lpuart_flush(base: uint64):
         waited = waited + 1
 
 
-# 1 if a received byte is waiting.
+# 1 if a received byte is waiting (0 while held: lpuart_rx_hold).
 def lpuart_rx_ready(base: uint64) -> uint32:
+    if lpuart_rx_held != 0:
+        return 0
     if (reg_rd(base + LPUART_WATER) & LPUART_WATER_RXCOUNT) != 0:
         return 1
     if (reg_rd(base + LPUART_STAT) & LPUART_STAT_RDRF) != 0:
@@ -171,10 +175,29 @@ def lpuart_clear_errors(base: uint64) -> uint32:
     if errs != 0:
         reg_wr(base + LPUART_STAT, keep | errs)
         lpuart_rx_errors = lpuart_rx_errors + 1
+        if (errs & LPUART_STAT_OR) != 0:
+            lpuart_rx_overruns = lpuart_rx_overruns + 1
     return errs
 
 
 # Receive interrupt on: RDRF (the FIFO holds more than RXWATER = 0 words)
 # and overrun.
 def lpuart_rx_irq_enable(base: uint64):
+    reg_wr(base + LPUART_CTRL, reg_rd(base + LPUART_CTRL) | LPUART_CTRL_RIE | LPUART_CTRL_ORIE)
+
+
+# Stop taking bytes (1) or take them again (0); interrupts masked.  Held:
+# RIE and ORIE are off, so the request (level-triggered on RDRF, and on OR)
+# does not fire again and again with nobody reading, and rx_ready says 0, so
+# that a handler already draining stops too.  What arrives meanwhile waits
+# in the 4-word RX FIFO; more is lost with OR, which clear_errors counts when
+# reception resumes.  Without RTS on the wire this is the most the UART can
+# do: the console asks the sender to stop first (XOFF), with room in its
+# ring for what a sender still sends after that (drivers/tty/console.ad).
+def lpuart_rx_hold(base: uint64, on: uint32):
+    if on != 0:
+        lpuart_rx_held = 1
+        reg_wr(base + LPUART_CTRL, reg_rd(base + LPUART_CTRL) & (0xFFFFFFFF ^ (LPUART_CTRL_RIE | LPUART_CTRL_ORIE)))
+        return
+    lpuart_rx_held = 0
     reg_wr(base + LPUART_CTRL, reg_rd(base + LPUART_CTRL) | LPUART_CTRL_RIE | LPUART_CTRL_ORIE)

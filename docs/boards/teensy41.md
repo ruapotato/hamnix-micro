@@ -218,8 +218,10 @@ The image is 463,944 bytes of text, 2,400 of data, 101,424 of bss; 33
 programs. `vi` holds 1024 lines of 127 characters here and `sort` 256 lines
 (`boards/teensy41/progs.ad`). Not on this board yet: tickless idle and suspend (the hooks
 say "not supported": SysTick here counts a 100 kHz reference; a GPT would be
-the time base), console flow control (no pins: a full input ring drops and
-counts), the display and keyboard stacks (no driver for a real panel or the
+the time base), hardware console flow control (no RTS on the three-wire
+cable; since 2026-11-29 the console sends XOFF when its input ring is half
+full and, nearly full, stops taking bytes from the LPUART without leaving
+its interrupt asserting: tested against the LPUART register model only), the display and keyboard stacks (no driver for a real panel or the
 scanner's bus). Nothing new was exercised for this board beyond the build
 and its existing checks.
 

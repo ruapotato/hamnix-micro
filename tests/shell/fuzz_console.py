@@ -38,6 +38,13 @@ be quiet, types Ctrl-C and `echo`, and wants: the answer, and exactly one
              to /dev/consctl first: the window is 300 ms wide, so the case
              does not depend on luck).  mux_test.py once found a ')' of a
              broken frame at the start of the shell's next line.
+  paste-big  120 command lines (4 KB) in one write while the receive
+             interrupt is slow (`rxirqspin 3000` to /dev/consctl: the sender
+             is always ahead of it): every line must run, nothing may be
+             thrown away (/proc/console `dropped` 0).  A pasted block once
+             lost about 1 KB in make test, a few runs in a hundred, because
+             the interrupt kept draining past the point where the console
+             had asked to be held off, until its ring overflowed.
   random-S   2,000 random bytes, seed S (no Ctrl-D: an empty line's Ctrl-D
              is the end of the shell's input and init starts another).
 """
@@ -157,6 +164,24 @@ def run_mux_leave(e):
     return "200 bytes after the handshake, the leaving thread 300 ms slow: none reached the shell"
 
 
+def run_paste_big(e):
+    p0 = len(e.buf)
+    e.send(b"echo rxirqspin 3000 > /dev/consctl\r")
+    if not e.wait(rb"hamsh\$ ", 5, p0 + 10):
+        return "PASTE-SETUP"
+    e.pump(0.5)
+    p1 = len(e.buf)
+    e.send(b"".join(b"echo paste line x%03d >> /tmp/pb\r" % i for i in range(1, 121)))
+    e.send(b"echo rxirqspin 0 > /dev/consctl ; wc < /tmp/pb ; grep '^dropped' /proc/console\r")
+    if not e.wait(rb"\ndropped: +\d+", 120, p1):
+        return "PASTE-LOST"
+    e.pump(0.3)
+    t = bytes(e.buf[p1:])
+    if not re.search(rb"\n120 360 1920\r?\n", t) or not re.search(rb"\ndropped: +0\r?\n", t):
+        return "PASTE-LOST"
+    return "120 lines in one write, a slow receive interrupt: every line ran, nothing dropped"
+
+
 def run_mm(e):
     for i in range(20):
         e.send(b"AT\r"); e.pump(0.15)
@@ -220,6 +245,7 @@ CASES = [
     ("switch", lambda e: run_switch(e)),
     ("mux-short", lambda e: run_bytes(e, b"\x1eHMX" + b"ls\r" + b"\x1eHM" + b"\x1e\x1eHMXX\r")),
     ("mux-leave", run_mux_leave),
+    ("paste-big", run_paste_big),
     ("mux-garbage", lambda e: run_bytes(e, b"\x1eHMX1" + bytes(range(256)) * 2 + b"\x7e\x00\x78\xf0\x7e" * 8)),
     ("random-1", lambda e: run_bytes(e, rnd(1))),
     ("random-2", lambda e: run_bytes(e, rnd(2))),
@@ -245,6 +271,11 @@ for name, fn in CASES:
             continue
         if what == "UNMUTE-BAD":
             print("[fuzz] FAIL: %s: after Ctrl-Q a command typed at once did not run" % name); bad += 1
+            continue
+        if what in ("PASTE-LOST", "PASTE-SETUP"):
+            print("[fuzz] FAIL: %s: a pasted block lost bytes (%s)" % (name, what)); bad += 1
+            tail = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", bytes(e.buf[-300:]))
+            print("        last output: %r" % tail)
             continue
         if what in ("LEAVE-LEAK", "LEAVE-SETUP"):
             print("[fuzz] FAIL: %s: bytes that ended the shared mode, or came after them, reached the shell (%s)" % (name, what)); bad += 1

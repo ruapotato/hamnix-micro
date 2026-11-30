@@ -1190,6 +1190,23 @@ second, both in one step, so no byte of the broken frame or of the tool's
 next one reaches the shell.  (`echo muxleavedelay N > /dev/consctl` makes
 the thread that ends the mode wait N ms afterwards; it is for
 `tests/shell/fuzz_console.py`, which streams bytes through that window.)
+
+**No rule may eat a pasted block.**  Every place the console throws input
+away is counted in `/proc/console` (`dropped` for a full ring,
+`squelch_dropped`, `echo_muted_bytes`, `echo_bytes_held`,
+`line_full_dropped`, `echo_given_back_lost`, `mux_leave_dropped`), and at
+the end of a run the kernel prints one line with all of them if any is not
+zero (`console: input thrown away: ...`).  The two rules that drop a run of
+bytes have hard limits: the squelch after a broken shared line ends after
+3 s at the most, and a muted line takes input again after 2 s at the most,
+however long bytes keep coming.  The ring itself is held off before it is
+full (at 512 bytes the sender is asked to wait, at 760 the board takes no
+more); on QEMU's boards the receive interrupt also stops draining at that
+point.  It did not, and a pasted block of 2 KB lost about a kilobyte in a
+few runs of a hundred of `make test` (the ring overflowed while QEMU kept
+the receive register full); `fuzz_console.py` case `paste-big` makes that
+happen every time on the old code (`rxirqspin N` written to
+`/dev/consctl` slows the receive interrupt down; tests only).
 **The clean fix is on the PC**: open the port in raw mode (`picocom`,
 `tools/hmterm.py`, or `stty -F /dev/ttyACM0 raw -echo` first), and keep
 ModemManager away from the port (`tools/99-hamnix-micro.rules`, a udev

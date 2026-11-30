@@ -19,9 +19,17 @@ from board.board import board_halt
 from kernel.irqstat import irqstat_report
 
 
+# A driver's last words before the status line (drivers/tty/console.ad: input
+# it threw away, if any).
+exit_report_hook: Fn[int64, uint64]
+exit_report_set: uint32 = 0
+
+
 def hmicro_exit(code: uint32):
     cpu_irq_disable()
     kmsg_release()
+    if exit_report_set != 0:
+        exit_report_hook(0)
     irqstat_report()                    # nothing, except in a measuring image (kernel/irqstat.ad)
     kputs("\n[hmicro] exit status ")
     kput_u64(cast[uint64](code))

@@ -405,7 +405,7 @@ def group_trouble(A, B):
     try:
         check(prompt(m), "the built image at its prompt")
         s0crc = m.crc(A.base, A.s0_size)
-        C = variant(A, "C", b"9.1", gap_pages=6)    # more than the 4 the host dies after; the gap below /bin has 6 pages since the robot drivers
+        C = variant(A, "C", b"9.1", gap_pages=5)    # more than the 4 the host dies after; the gap below /bin has 5 whole pages since the console's discard counters
         D = variant(A, "D", b"9.2", gap_pages=4)
 
         # the host dies in the middle of a frame

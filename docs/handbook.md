@@ -1194,7 +1194,7 @@ the thread that ends the mode wait N ms afterwards; it is for
 **No rule may eat a pasted block.**  Every place the console throws input
 away is counted in `/proc/console` (`dropped` for a full ring,
 `squelch_dropped`, `echo_muted_bytes`, `echo_bytes_held`,
-`line_full_dropped`, `echo_given_back_lost`, `mux_leave_dropped`), and at
+`line_full_dropped`, `echo_overflow`, `mux_leave_dropped`), and at
 the end of a run the kernel prints one line with all of them if any is not
 zero (`console: input thrown away: ...`).  The two rules that drop a run of
 bytes have hard limits: the squelch after a broken shared line ends after

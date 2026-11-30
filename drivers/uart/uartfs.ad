@@ -65,9 +65,11 @@ def uartfs_rx(c: uint32):
     wq_wake_all(&uart_wq)
 
 
-# ... a framing, parity or overrun error.
-def uartfs_error():
+# ... a framing, parity or overrun error; `lost` bytes the driver knows it
+# lost (counted as dropped too).
+def uartfs_error(lost: uint32):
     uart_rx_errors = uart_rx_errors + 1
+    uart_rx_dropped = uart_rx_dropped + cast[uint64](lost)
 
 
 def _pin_ok(pin: uint64) -> uint32:
@@ -112,11 +114,14 @@ def _on() -> int64:
     uart_head = 0
     uart_count = 0
     uart_ring = r
-    if uart_start_fn(uart_tx_pin, uart_rx_pin, uart_baud) < 0:
+    sr: int32 = uart_start_fn(uart_tx_pin, uart_rx_pin, uart_baud)
+    if sr < 0:
         uart_ring = 0
         kfree(r)
         pin_release(uart_tx_pin, PIN_UART)
         pin_release(uart_rx_pin, PIN_UART)
+        if sr == -12:
+            return dt_fail(-12, "uart: out of memory (the receive buffers)")
         return dt_fail(-22, "uart: no such rate here (1200 ... 115200 ... 1000000)")
     uart_on = 1
     return 0

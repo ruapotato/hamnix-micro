@@ -79,6 +79,7 @@ sh echo 1 > /dev/gpio/14 ; echo gpio-while-spi status $status
 sh echo off > /dev/spi/0/ctl
 sh echo 0 > /dev/gpio/14 ; echo gpio-after-spi status $status
 # ---- the second UART: the model wires TX to RX
+mon sysbus.uarte1 Loopback true
 sh echo 'pins 7 8' > /dev/uart/1/ctl
 sh echo on > /dev/uart/1/ctl
 shn head -1 /dev/uart/1/data > /tmp/u1 &
@@ -94,12 +95,35 @@ sh echo U2 ; head -1 /dev/uart/1/data
 shn cat /dev/uart/1/data &
 sleep 1
 killbg
-# two bytes before the handler ran: the model reports the overrun
-mon sysbus.uarte1 Late true
-sh echo ab > /dev/uart/1/data
-sleep 0.5
-mon sysbus.uarte1 Late false
+# a late handler: every UARTE1 interrupt reaches the processor 3 ms after
+# its cause (35 characters at 115200): the bytes wait in the DMA buffers
+mon sysbus.uarte1 IrqDelayMicroseconds 3000
+sh echo abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-late > /dev/uart/1/data
+sh echo U3 ; head -1 /dev/uart/1/data
+mon sysbus.uarte1 IrqDelayMicroseconds 0
 sh echo UARTLATE ; cat /dev/uart/1/ctl
+# thousands of bytes, every one checked: 3,893 bytes (seq 1 1000) sent while
+# a reader copies what comes back, at 115200 and at 1 Mbaud, with the
+# interrupt on time and 1 ms late; the copy must equal the original
+sh seq 1 1000 > /tmp/us
+shn cat /dev/uart/1/data > /tmp/ur &
+sleep 1
+sh cat /tmp/us > /dev/uart/1/data
+sleep 1
+killbg
+sh echo S1 ; cat /tmp/us /tmp/ur | sort | uniq -u | wc ; wc < /tmp/ur
+sh echo baud 1000000 > /dev/uart/1/ctl
+mon sysbus.uarte1 IrqDelayMicroseconds 1000
+shn cat /dev/uart/1/data > /tmp/ur &
+sleep 1
+sh cat /tmp/us > /dev/uart/1/data
+sleep 1
+killbg
+mon sysbus.uarte1 IrqDelayMicroseconds 0
+sh echo S2 ; cat /tmp/us /tmp/ur | sort | uniq -u | wc ; wc < /tmp/ur
+sh echo UARTSTRESS ; cat /dev/uart/1/ctl
+sh rm /tmp/us /tmp/ur
+sh echo baud 115200 > /dev/uart/1/ctl
 sh echo 'baud 300' > /dev/uart/1/ctl ; echo uart-baud status $status
 sh echo off > /dev/uart/1/ctl
 sh echo x > /dev/uart/1/data ; echo uart-off status $status

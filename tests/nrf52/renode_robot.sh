@@ -89,12 +89,21 @@ expect "a read with nothing kept is a transfer of 'count' bytes" $S '^0 1 3$|^ *
 expect "the bus's pins are refused to the gpio files" $S '^gpio-while-spi status 1$'
 expect "... until 'off'" $S '^gpio-after-spi status 0$'
 # the second UART
-grep -q 'HmNrfUarteLoop: BAUDRATE 0x00275000, TX pin 7, RX pin 8' $M && ok "UARTE1: 9600 baud on pins 7 and 8" || bad "UARTE1: the first set-up"
+grep -q 'HmNrfUarte: BAUDRATE 0x00275000, TX pin 7, RX pin 8' $M && ok "UARTE1: 9600 baud on pins 7 and 8" || bad "UARTE1: the first set-up"
 is "what is sent comes back (TX wired to RX in the model)" U1 hello-loop
 expect "the counters: 11 in, 11 out, none dropped" $S '^rx 11 dropped 0 errors 0 tx 11$'
-grep -q 'HmNrfUarteLoop: BAUDRATE 0x01D60000' $M && ok "baud 115200 while on: restarted at the new rate" || bad "UARTE1: 115200"
-is "41 bytes at 115200, a byte an interrupt" U2 abcdefghijklmnopqrstuvwxyzabcdefghijklmn
-expect "two bytes before the handler ran: an error is counted" $S '^rx [0-9]+ dropped 0 errors [1-9][0-9]* tx [0-9]+$'
+grep -q 'HmNrfUarte: BAUDRATE 0x01D60000' $M && ok "baud 115200 while on: restarted at the new rate" || bad "UARTE1: 115200"
+is "41 bytes at 115200" U2 abcdefghijklmnopqrstuvwxyzabcdefghijklmn
+is "71 bytes at 115200 with every interrupt 3 ms late: all there, in order" U3 abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-late
+[ "$(sed -n '/^UARTLATE$/{n;n;p;}' $S | head -1 | sed 's/^rx [0-9]* //;s/ tx [0-9]*$//')" = "dropped 0 errors 0" ] && ok "... nothing dropped, no error" || bad "the late handler: '$(sed -n '/^UARTLATE$/{n;n;p;}' $S | head -1)'"
+grep -q 'HmNrfUarte: BAUDRATE 0x10000000' $M && ok "1 Mbaud: restarted at the new rate" || bad "UARTE1: 1 Mbaud"
+for k in S1 S2; do
+    sed -n "/^$k\$/{n;p;n;p;}" $S > $B/$k.txt
+    [ "$(sed -n 1p $B/$k.txt | tr -s ' ' | sed 's/^ //')" = "0 0 0" ] && [ "$(sed -n 2p $B/$k.txt | tr -s ' ' | sed 's/^ //')" = "1000 1000 3893" ] \
+        && ok "$k: 3,893 bytes came back, every line equal to what was sent ($( [ $k = S1 ] && echo '115200, interrupts on time' || echo '1 Mbaud, every interrupt 1 ms late'))" \
+        || bad "$k: what came back differs: $(tr '\n' '|' < $B/$k.txt)"
+done
+[ "$(sed -n '/^UARTSTRESS$/{n;n;p;}' $S | head -1 | sed 's/^rx [0-9]* //;s/ tx [0-9]*$//')" = "dropped 0 errors 0" ] && ok "the stress runs: nothing dropped, no error" || bad "the stress runs: '$(sed -n '/^UARTSTRESS$/{n;n;p;}' $S | head -1)'"
 expect "a rate the UARTE has not is refused" $S '^uart-baud status 1$'
 expect "writing to the port when it is off is an error" $S '^uart-off status 1$'
 # the walkthrough

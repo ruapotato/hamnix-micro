@@ -52,7 +52,11 @@
 // With IrqDelayMicroseconds set, every interrupt of the UARTE reaches the
 // processor that much late (tests/nrf52/renode_9p.sh runs the 9P session a
 // second time that way, 20 ms late).
-// Not modelled: pins, RTS/CTS, parity, the baud rate register, break.
+// With Loopback set the UARTE's TX is wired to its own RX: what it sends
+// arrives one character time later, the character time following the
+// BAUDRATE register (UARTE1 in tests/nrf52/renode_robot.sh).
+// Not modelled: pins, RTS/CTS, parity, the baud rate register (except in
+// loopback), break.
 using System;
 using System.Collections.Generic;
 using Antmicro.Renode.Core;
@@ -91,7 +95,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 rxActive = false; rxPtr = 0; rxMax = 0; rxCount = 0; rxAmount = 0;
                 rxPtrReg = 0; rxMaxReg = 0; txPtrReg = 0; txMaxReg = 0; txAmount = 0;
                 fifo.Clear(); host.Clear(); paused = false; lagLeft = 0;
-                Lost = 0; Received = 0;
+                Lost = 0; Received = 0; Sent = 0;
                 pace.Enabled = false;
                 late.Enabled = false;
             }
@@ -329,7 +333,17 @@ namespace Antmicro.Renode.Peripherals.UART
                 case 0x538: rxMaxReg = value; break;
                 case 0x544: txPtrReg = value; break;
                 case 0x548: txMaxReg = value; break;
-                case 0x524: baud = value; break;
+                case 0x524:
+                    baud = value;
+                    if(Loopback)
+                    {
+                        // BAUDRATE = baud * 2^32 / 16 MHz; a character is ten bits
+                        double bd = (double)value * 16000000.0 / 4294967296.0;
+                        ulong us = bd > 0 ? (ulong)Math.Max(1.0, Math.Round(10000000.0 / bd)) : 87;
+                        pace.Limit = us;
+                        this.Log(LogLevel.Info, "HmNrfUarte: BAUDRATE 0x{0:X8}, TX pin {1}, RX pin {2}, {3} us a character", value, psel[1] & 0x3F, psel[3] & 0x3F, us);
+                    }
+                    break;
                 case 0x56C: config = value; break;
                 default:
                     if(offset >= 0x508 && offset <= 0x514) psel[(offset - 0x508) / 4] = value;
@@ -356,6 +370,13 @@ namespace Antmicro.Renode.Peripherals.UART
                     paused = false;
                     continue;
                 }
+                if(Loopback)
+                {
+                    host.Enqueue(b);            // TX wired to RX: it comes back a character time later
+                    pace.Enabled = true;
+                    Sent++;
+                    continue;
+                }
                 TransmitCharacter(b);
             }
             txAmount = txMaxReg;
@@ -372,6 +393,8 @@ namespace Antmicro.Renode.Peripherals.UART
         public override uint BaudRate { get { return 115200; } }
         public ulong IrqDelayMicroseconds { get; set; } // every interrupt this late (set from the Renode script)
         public bool XonXoff { get; set; }               // play a terminal that honours XON/XOFF (set from the Renode script)
+        public bool Loopback { get; set; }              // TX wired to RX (UARTE1 in tests/nrf52/renode_robot.sh); the character time then follows BAUDRATE
+        public ulong Sent { get; private set; }         // bytes sent back to itself in loopback
         public uint Lost { get; private set; }          // bytes lost to an overrun
         public uint Received { get; private set; }      // bytes that arrived while the UARTE was enabled
 

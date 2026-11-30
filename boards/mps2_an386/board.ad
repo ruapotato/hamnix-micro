@@ -183,6 +183,11 @@ def board_console_line(which: uint32):
     return
 
 
+# One line, with no signal that it was opened afresh (drivers/tty/console.ad).
+def board_console_epoch(l: uint32) -> uint32:
+    return 0
+
+
 def board_console_init():
     # 25 MHz / 115200 = 217
     mmio_write32(0x40004010, 217)
@@ -205,6 +210,8 @@ def board_console_rx_irq_enable():
 
 
 def board_console_rx_ready() -> uint32:
+    if con_rx_held != 0:
+        return 0
     return (mmio_read32(0x40004004) >> 1) & 1
 
 
@@ -217,10 +224,20 @@ def board_console_getc() -> uint32:
 # model stops taking bytes from its input until it is read again: the
 # emulator's own back-pressure.  (A real CMSDK UART has no flow control and
 # would overrun; this board exists only in QEMU.)
+# While the console holds the sender off, nothing is taken from the UART:
+# the receive interrupt is off, and rx_ready says "nothing" so that a
+# handler already draining stops too (QEMU refills the receive register as
+# fast as it is read: a pasted block once overran the console's ring that
+# way, tests/shell/fuzz_console.py case paste-big).  QEMU keeps the rest.
+con_rx_held: uint32 = 0
+
+
 def board_console_rx_throttle(on: uint32):
     if on != 0:
+        con_rx_held = 1
         mmio_write32(0x40004008, 0x3)    # TX_EN | RX_EN
     else:
+        con_rx_held = 0
         mmio_write32(0x40004008, 0xB)    # ... | RX_INTEN
 
 

@@ -220,15 +220,24 @@ emulator the same loop ran every name that `ls /bin` printed.
 
 What the console does about it now (`drivers/tty/console.ad`, "the echo of
 the other end"): input that is exactly the echo of what a process has just
-written is held back, and after eight such bytes input is dropped until the
-line has been quiet for half a second, and the line being typed is
-thrown away.  Only an echo that carries the line discipline's mark (CR LF
-for a line end, `^X` for a control character) counts: typed text never
-has it.  `/proc/console` counts it (`echo_recognised`); `echo echofilter
+written is held back (its first byte included, a CR too), and after eight
+such bytes the line it came on is **muted**: no more output goes to it,
+and what comes on it is ignored, until its host opens the port afresh
+(DTR raised again, a bus reset, the cable), Ctrl-Q comes on it, or it has
+been silent for half a second.  The other line, the shell and the line
+being typed are not touched.  Only an echo that carries the line
+discipline's mark (CR LF for a line end, `^X` for a control character)
+counts: typed text never has it.  `/proc/console` counts it
+(`echo_recognised`, `echo_muted_usb`, `echo_unmutes`, `echo_muted_bytes`),
+`/dev/usb` shows `console_muted`; `echo echofilter
 off > /dev/consctl` turns it off ([`handbook.md`](handbook.md), section 12).  `tests/shell/fuzz_console.py` (in `make test`) plays
 such a PC, ModemManager's probes, a broken handshake of the host tool and
 random bytes; afterwards the shell must answer, there must be one shell and
-nothing may have been started.  **Emulator only so far.**  It recognises
+nothing may have been started.  `tests/nrf52/usb_test.py` has a USB host
+that echoes everything back while commands are typed key by key on the
+UART (and the other way round): every command answers byte for byte as
+with the port closed, the echoing line is muted, one shell; opened afresh
+it is heard again.  **Emulator only so far.**  It recognises
 the echo of Linux's default line settings (CR as CR LF, a control character
 as `^X`); a line set up otherwise is not recognised, so: open the port in
 raw mode (`picocom`, `hmterm.py`, `stty -F /dev/ttyACM0 raw -echo`).

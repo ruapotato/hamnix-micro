@@ -197,9 +197,14 @@ def unit():
 def sim_tests():
     A = hmflash.load_image(os.path.join(BUILD, "hmicro.bin"))
     B = hmflash.Image(A.base, A.data, "B")
-    # six pages of the unused space below /bin (which starts at 0x60000):
-    # blank in A, so they are only written, not erased
-    for k in range(6):
+    # up to six pages of the unused space below /bin (which starts at
+    # 0x60000): blank in A, so they are only written, not erased.  How many
+    # there are depends on how big the kernel is.
+    nb = 0
+    while nb < 6 and A.page(0x60000 - (nb + 1) * 0x1000) == b"\xff" * 0x1000:
+        nb += 1
+    assert nb >= 2, "fewer than 2 blank pages below /bin"
+    for k in range(nb):
         struct.pack_into("<I", B.data, 0x60000 - A.base - (k + 1) * 0x1000 + 8, 0xB0B0B0B0)
     struct.pack_into("<I", B.data, 0x3000 + 0x400, 0x12345678)
     B.fix_crc()
@@ -247,8 +252,8 @@ def sim_tests():
     s.link.boot(B.crc)
     rc, out, st = s.output_until_exit()
     x = stats(st)
-    check(n == 8 and region(flash_of(fl), B, CONFIRMED) and x["erases"] == 2 and x["third"] == 0 and x["range"] == 0 and x["refused"] == 0,
-          "A -> B (7 pages differ + the table's): 8 pages sent; 2 erases (the table's page, one changed page; six were blank and only written)")
+    check(n == nb + 2 and region(flash_of(fl), B, CONFIRMED) and x["erases"] == 2 and x["third"] == 0 and x["range"] == 0 and x["refused"] == 0,
+          "A -> B (%d pages differ + the table's): %d pages sent; 2 erases (the table's page, one changed page; %d were blank and only written)" % (nb + 1, nb + 2, nb))
 
     # rules
     s = Sim(fl, 1)

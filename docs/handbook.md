@@ -1161,15 +1161,52 @@ recognises such an echo and drops it (`drivers/tty/console.ad`, "the echo
 of the other end"): input that is exactly the echo of what a program
 printed within the last 200 ms, **and** that carries the line
 discipline's mark (a line end that came back as CR LF, or a control
-character as `^X`) is held back; after eight such bytes it is an echo, and
-input is ignored until the line has been quiet for half a second.  The
-line being typed when it happened is thrown away (cooked mode), or the
-shell at its prompt gets a Ctrl-C (raw mode), so nothing that was echoed
-can become part of a command.  Text a person types never has the mark, and
-is never held for more than a moment (0.03 s for a reader that waits, up
-to 0.25 s for the shell, which polls).  `/proc/console` shows
-`echo_recognised`, `echo_bytes_held` and `echo_filter`;
+character as `^X`) is held back; after eight such bytes it is an echo.
+The output that starts it may begin with a CR (the shell's line editor
+redraws its line with one): its echo, CR LF, is recognised too, and on a
+line other than the one being typed on it never acts as Enter.  On the
+line being typed on, a CR there is that person's Enter and is given at
+once (no delay); on a board with one line the CR of such an echo may
+therefore end the line being typed, but nothing the device printed runs.  **Then the line it came on is muted**: the console sends
+no more output to that line and ignores what comes on it, so the loop ends
+at once.  Nothing else is touched: the other line, the shell and the line
+being typed go on exactly as if the echoing port were closed (on the
+Feather: a `cat /dev/ttyACM0` left open does not disturb the UART
+console).  A muted line is heard again when its host opens it afresh
+(USB: the port opened again, which raises DTR; a bus reset; the cable),
+when Ctrl-Q comes on it, or when something comes on it after it has been
+silent for half a second (nothing is sent to a muted line, so nothing can
+be an echo by then).  On a board with one line (QEMU, the Teensy) the
+output goes on and only the line's input is ignored while it echoes.
+Text a person types never has the mark, and is never held for more than a
+moment (0.03 s for a reader that waits, up to 0.25 s for the shell, which
+polls).  `/proc/console` shows `echo_recognised`, `echo_bytes_held`,
+`echo_filter`, `echo_muted_uart`, `echo_muted_usb`, `echo_unmutes` and
+`echo_muted_bytes`; `/dev/usb` shows `console_muted`;
 `echo echofilter off > /dev/consctl` turns it off (`on` again).
+When the line shared with the host tool breaks (a damaged frame), the
+mode ends and input is dropped until the line has been quiet for half a
+second, both in one step, so no byte of the broken frame or of the tool's
+next one reaches the shell.  (`echo muxleavedelay N > /dev/consctl` makes
+the thread that ends the mode wait N ms afterwards; it is for
+`tests/shell/fuzz_console.py`, which streams bytes through that window.)
+
+**No rule may eat a pasted block.**  Every place the console throws input
+away is counted in `/proc/console` (`dropped` for a full ring,
+`squelch_dropped`, `echo_muted_bytes`, `echo_bytes_held`,
+`line_full_dropped`, `echo_overflow`, `mux_leave_dropped`), and at
+the end of a run the kernel prints one line with all of them if any is not
+zero (`console: input thrown away: ...`).  The two rules that drop a run of
+bytes have hard limits: the squelch after a broken shared line ends after
+3 s at the most, and a muted line takes input again after 2 s at the most,
+however long bytes keep coming.  The ring itself is held off before it is
+full (at 512 bytes the sender is asked to wait, at 760 the board takes no
+more); on QEMU's boards the receive interrupt also stops draining at that
+point.  It did not, and a pasted block of 2 KB lost about a kilobyte in a
+few runs of a hundred of `make test` (the ring overflowed while QEMU kept
+the receive register full); `fuzz_console.py` case `paste-big` makes that
+happen every time on the old code (`rxirqspin N` written to
+`/dev/consctl` slows the receive interrupt down; tests only).
 **The clean fix is on the PC**: open the port in raw mode (`picocom`,
 `tools/hmterm.py`, or `stty -F /dev/ttyACM0 raw -echo` first), and keep
 ModemManager away from the port (`tools/99-hamnix-micro.rules`, a udev

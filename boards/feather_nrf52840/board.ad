@@ -29,7 +29,7 @@ from kernel.print import kputs, kput_u64, kput_hex32
 from kernel.sched.core import Thread, threads, thread_create, thread_sleep, systick_handler, sched_tick_n, proc_ustack_used, thread_kstack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, THREAD_MAX, T_UNUSED, TF_PROC, TF_DETACHED
 from mm.slab import kheap
 from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con_ring_max, console_hw_errors, console_hw_detail, console_line_rx
-from soc.nrf52.usbd import usbd_init, usbd_cdc_putc, usbd_rx_hold, usbd_rx_n, usbd_state, usbd_irq_handler, usbd_power_irq_handler, USBD_IRQ
+from soc.nrf52.usbd import usbd_init, usbd_cdc_putc, usbd_rx_hold, usbd_rx_n, usbd_opens, usbd_state, usbd_irq_handler, usbd_power_irq_handler, USBD_IRQ
 from mm.heap import heap_last_fail_size
 from mm.parena import pa_peak, pa_n_fail
 from soc.nrf52840.soc import UARTE0_BASE, UARTE0_IRQ, RTC1_BASE, RTC1_IRQ, TIMER1_BASE, PPI_BASE, P0_BASE, P1_BASE, FICR_INFO_PART, FICR_INFO_VARIANT, FICR_INFO_RAM, FICR_INFO_FLASH, FICR_DEVICEID0, FICR_DEVICEID1, CLOCK_POWER_IRQ, nvic_enable, nrf52840_system_init, nrf52840_clocks_start, nrf52840_hfxo_release, nrf52840_hfxo_request, hfxo_ok, lfclk_ok, ficr, reset_reason, reset_reason_clear
@@ -161,18 +161,27 @@ def board_console_init():
 # The console's two lines: the UART, and the chip's own USB port as a
 # CDC-ACM serial line (soc/nrf52/usbd.ad, docs/usb.md).  Output goes to
 # both (the USB side drops it while no host has the port open); while a host
-# tool shares the console line (hmterm.py), to the line that tool is on.
-cons_only: uint32 = 0               # 0 both, 1 the UART, 2 USB
+# tool shares the console line (hmterm.py), to the line that tool is on; a
+# line whose host echoes the output back is muted by the console (3: neither).
+cons_only: uint32 = 0               # 0 both, 1 the UART, 2 USB, 3 neither
 
 
 def board_console_line(which: uint32):
     cons_only = which
 
 
+# How often line l has been opened afresh: the console hears a muted line
+# again when this changes.  The UART has no such signal.
+def board_console_epoch(l: uint32) -> uint32:
+    if l == 1 and CONSOLE_USB != 0:
+        return usbd_opens
+    return 0
+
+
 def board_console_putc(c: uint32):
-    if cons_only != 2:
+    if cons_only == 0 or cons_only == 1:
         uarte_putc(UARTE0_BASE, c)
-    if cons_only != 1 and CONSOLE_USB != 0:
+    if (cons_only == 0 or cons_only == 2) and CONSOLE_USB != 0:
         usbd_cdc_putc(c)
 
 

@@ -54,8 +54,8 @@ from mm.parena import pa_start, pa_end, pa_used, pa_peak, pa_n_fail, parena_larg
 from drivers.rtc.cmos import rtc_read_unix_time, rtc_set_unix_time, rtc_is_set
 from board.board import board_name
 from kernel.power import power_render
-from drivers.tty.console import con_rx_bytes, con_rx_irqs, con_rx_dropped, con_ring_max, con_throttles, con_hw_overruns, con_hw_errors, con_hw_lost, con_hw_resyncs, con_wire_sessions, con_wire_timeouts, con_wire_orphans, con_mode, con_echo_squelches, con_echo_dropped, ec_on
-from drivers.tty.conmux import mux_on, mux_sessions, mux_errors, mux_last_end, mux_frames_in, mux_frames_out
+from drivers.tty.console import con_rx_bytes, con_rx_irqs, con_rx_dropped, con_ring_max, con_throttles, con_hw_overruns, con_hw_errors, con_hw_lost, con_hw_resyncs, con_wire_sessions, con_wire_timeouts, con_wire_orphans, con_mode, con_echo_squelches, con_echo_dropped, ec_on, ec_muted, con_echo_unmutes, con_echo_mute_drops, con_squelch_drops, con_line_drops, con_ec_overflow
+from drivers.tty.conmux import mux_on, mux_sessions, mux_errors, mux_leave_drops, mux_last_end, mux_frames_in, mux_frames_out
 from kernel.print import kmsg_held_total, kmsg_lost_total
 from fs.norfs import nf_nsect, nf_D, nf_avail
 
@@ -438,6 +438,13 @@ def _render_console(b: Ptr[PBuf]):
     _cl(b, "echo_recognised:", con_echo_squelches)
     _cl(b, "echo_bytes_held:", con_echo_dropped)
     _cl(b, "echo_filter:", cast[uint64](ec_on))
+    _cl(b, "echo_muted_uart:", cast[uint64](ec_muted[0]))
+    _cl(b, "echo_muted_usb:", cast[uint64](ec_muted[1]))
+    _cl(b, "echo_unmutes:", con_echo_unmutes)
+    _cl(b, "echo_muted_bytes:", con_echo_mute_drops)
+    _cl(b, "echo_overflow:", con_ec_overflow)
+    _cl(b, "squelch_dropped:", con_squelch_drops)
+    _cl(b, "line_full_dropped:", con_line_drops)
     _cl(b, "uart_overruns:", con_hw_overruns)
     _cl(b, "uart_other_errors:", con_hw_errors)
     _cl(b, "uart_bytes_lost:", con_hw_lost)
@@ -450,6 +457,7 @@ def _render_console(b: Ptr[PBuf]):
     _cl(b, "mux_on:", cast[uint64](mux_on))
     _cl(b, "mux_sessions:", mux_sessions)
     _cl(b, "mux_errors:", mux_errors)
+    _cl(b, "mux_leave_dropped:", mux_leave_drops)
     _cl(b, "mux_last_end:", cast[uint64](mux_last_end))
     _cl(b, "mux_frames_in:", mux_frames_in)
     _cl(b, "mux_frames_out:", mux_frames_out)

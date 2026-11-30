@@ -18,11 +18,33 @@ be quiet, types Ctrl-C and `echo`, and wants: the answer, and exactly one
   mm         what ModemManager sends to a port it does not know: "AT\\r"
              (mm-port-probe.c, twenty times, three seconds apart there) and
              its QCDM probe 7E 00 78 F0 7E, twice.
+  echo-redraw  the same, started by one typed letter: the line editor redraws
+             the line with a leading CR, and its echo comes back on the same
+             line.  On one line a CR there counts as the Enter of what was
+             typed (the letter may run); nothing the device printed may.  (With
+             two lines the CR's echo on the other line is not Enter:
+             tests/nrf52/usb_test.py.)
+  unmute     after an echo the line is muted; Ctrl-Q makes it heard again
+             at once, and a command typed then runs
   repeat     a typed line that begins with what a program just printed:
              input, not an echo
   switch     `echofilter off` and `on` written to /dev/consctl
   mux-*      the host tool's handshake cut short, and a whole handshake
              followed by bytes that are no frames.
+  mux-leave  the host tool's handshake, then bytes that are no frame, one
+             every 5 ms for a second: the first ends the shared mode, the
+             rest must be dropped (none may reach the shell), also while the
+             thread that ends the mode is slow (`muxleavedelay 300` written
+             to /dev/consctl first: the window is 300 ms wide, so the case
+             does not depend on luck).  mux_test.py once found a ')' of a
+             broken frame at the start of the shell's next line.
+  paste-big  120 command lines (4 KB) in one write while the receive
+             interrupt is slow (`rxirqspin 3000` to /dev/consctl: the sender
+             is always ahead of it): every line must run, nothing may be
+             thrown away (/proc/console `dropped` 0).  A pasted block once
+             lost about 1 KB in make test, a few runs in a hundred, because
+             the interrupt kept draining past the point where the console
+             had asked to be held off, until its ring overflowed.
   random-S   2,000 random bytes, seed S (no Ctrl-D: an empty line's Ctrl-D
              is the end of the shell's input and init starts another).
 """
@@ -102,6 +124,64 @@ def run_echo(e, first):
     return "%d bytes echoed back" % n
 
 
+def run_redraw(e):
+    p0 = len(e.buf)
+    r = run_echo(e, b"e")
+    ran = re.findall(rb"(?:not found|cannot start): (\S+)", e.buf[p0:])
+    if any(w != b"e" for w in ran):
+        return "REDRAW-RAN"
+    return r + ", nothing printed was run"
+
+
+def run_unmute(e):
+    run_echo(e, b"\r")
+    e.send(b"\x11")                               # Ctrl-Q: heard again, no waiting
+    p0 = len(e.buf)
+    e.send(b"echo heard-again\r")
+    if not e.wait(rb"\nheard-again\r?\n", 4, p0):
+        return "UNMUTE-BAD"
+    return "Ctrl-Q, then a command at once"
+
+
+def run_mux_leave(e):
+    p0 = len(e.buf)
+    e.send(b"echo muxleavedelay 300 > /dev/consctl\r")
+    if not e.wait(rb"hamsh\$ ", 5, p0 + 10):
+        return "LEAVE-SETUP"
+    e.pump(0.3)
+    e.send(b"\x1eHMX1")
+    e.pump(0.3)
+    p1 = len(e.buf)
+    for i in range(200):
+        e.send(b")"); e.pump(0.005)
+    e.pump(1.5)                                     # longer than the squelch
+    e.send(b"echo muxleavedelay 0 > /dev/consctl ; echo leave-ok\r")
+    if not e.wait(rb"\nleave-ok\r?\n", 5, p1):
+        return "LEAVE-LEAK"
+    out = bytes(e.buf[p1:])
+    if re.search(rb"parse error|not found|cannot start|\)echo", out):
+        return "LEAVE-LEAK"
+    return "200 bytes after the handshake, the leaving thread 300 ms slow: none reached the shell"
+
+
+def run_paste_big(e):
+    p0 = len(e.buf)
+    e.send(b"echo rxirqspin 3000 > /dev/consctl\r")
+    if not e.wait(rb"hamsh\$ ", 5, p0 + 10):
+        return "PASTE-SETUP"
+    e.pump(0.5)
+    p1 = len(e.buf)
+    e.send(b"".join(b"echo paste line x%03d >> /tmp/pb\r" % i for i in range(1, 121)))
+    e.send(b"echo rxirqspin 0 > /dev/consctl ; wc < /tmp/pb ; grep '^dropped' /proc/console\r")
+    if not e.wait(rb"\ndropped: +\d+", 120, p1):
+        return "PASTE-LOST"
+    e.pump(0.3)
+    t = bytes(e.buf[p1:])
+    if not re.search(rb"\n120 360 1920\r?\n", t) or not re.search(rb"\ndropped: +0\r?\n", t):
+        return "PASTE-LOST"
+    return "120 lines in one write, a slow receive interrupt: every line ran, nothing dropped"
+
+
 def run_mm(e):
     for i in range(20):
         e.send(b"AT\r"); e.pump(0.15)
@@ -156,12 +236,16 @@ CASES = [
     ("echo-enter", lambda e: run_echo(e, b"\r")),
     ("echo-ctrl-c", lambda e: run_echo(e, b"\x03")),
     ("echo-command", lambda e: run_echo(e, b"ls /bin\r")),
+    ("echo-redraw", run_redraw),
+    ("unmute", run_unmute),
     ("mm", run_mm),
     # typed text that repeats what was just printed is input, not an echo:
     # the shell must run it (the echo canceller once dropped such a line)
     ("repeat", lambda e: run_repeat(e)),
     ("switch", lambda e: run_switch(e)),
     ("mux-short", lambda e: run_bytes(e, b"\x1eHMX" + b"ls\r" + b"\x1eHM" + b"\x1e\x1eHMXX\r")),
+    ("mux-leave", run_mux_leave),
+    ("paste-big", run_paste_big),
     ("mux-garbage", lambda e: run_bytes(e, b"\x1eHMX1" + bytes(range(256)) * 2 + b"\x7e\x00\x78\xf0\x7e" * 8)),
     ("random-1", lambda e: run_bytes(e, rnd(1))),
     ("random-2", lambda e: run_bytes(e, rnd(2))),
@@ -181,6 +265,22 @@ for name, fn in CASES:
         what = fn(e)
         if what == "SWITCH-BAD":
             print("[fuzz] FAIL: %s: echofilter off/on through /dev/consctl not taken or not shown in /proc/console" % name); bad += 1
+            continue
+        if what == "REDRAW-RAN":
+            print("[fuzz] FAIL: %s: the echo of the line editor's redraw ran something the device printed" % name); bad += 1
+            continue
+        if what == "UNMUTE-BAD":
+            print("[fuzz] FAIL: %s: after Ctrl-Q a command typed at once did not run" % name); bad += 1
+            continue
+        if what in ("PASTE-LOST", "PASTE-SETUP"):
+            print("[fuzz] FAIL: %s: a pasted block lost bytes (%s)" % (name, what)); bad += 1
+            tail = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", bytes(e.buf[-300:]))
+            print("        last output: %r" % tail)
+            continue
+        if what in ("LEAVE-LEAK", "LEAVE-SETUP"):
+            print("[fuzz] FAIL: %s: bytes that ended the shared mode, or came after them, reached the shell (%s)" % (name, what)); bad += 1
+            tail = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", bytes(e.buf[-300:]))
+            print("        last output: %r" % tail)
             continue
         if what == "REPEAT-LOST":
             print("[fuzz] FAIL: %s: a typed line that repeats the output just printed was dropped" % name); bad += 1
@@ -214,7 +314,7 @@ for name, fn in CASES:
         base = [int(l.split()[0]) for l in shells][0] if shells else 0
         # the echo cases: nothing may have been started but what was typed
         # (`ls` in one of them) and this `ps`
-        limit = {"echo-enter": 1, "echo-ctrl-c": 1, "echo-command": 2}.get(name)
+        limit = {"echo-enter": 1, "echo-ctrl-c": 1, "echo-command": 2, "echo-redraw": 2}.get(name)
         if limit is not None and len(shells) == 1 and pspid - base > limit:
             print("[fuzz] FAIL: %s (%s): %d processes were started (%d expected): the echo was taken as commands"
                   % (name, what, pspid - base, limit)); bad += 1

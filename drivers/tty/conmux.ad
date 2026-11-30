@@ -115,6 +115,7 @@ mux_echo_n: uint32 = 0
 
 mux_sessions: uint64 = 0            # statistics (/proc/console)
 mux_errors: uint64 = 0
+mux_leave_drops: uint64 = 0         # bytes that came while the mode was ending (dropped)
 mux_last_end: uint32 = 0
 mux_frames_in: uint64 = 0
 mux_frames_out: uint64 = 0
@@ -203,6 +204,7 @@ def _frame() -> uint32:
 # console input are now in mux_fbuf (0 almost always).  Interrupt context.
 def mux_rx_byte(c: uint32) -> uint32:
     if mux_leave_req != 0:
+        mux_leave_drops = mux_leave_drops + 1
         return 0                                        # the mode is ending: what still comes is nobody's
     now: uint64 = sched_now()
     if mux_st != 0 and now > mux_last_rx and now - mux_last_rx > MUX_GAP:

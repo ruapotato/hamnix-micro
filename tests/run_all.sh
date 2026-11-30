@@ -840,6 +840,8 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     paste=""; for i in $(seq -w 1 60); do paste="${paste}echo paste line x$i >> /tmp/paste\\r"; done
     say "$paste"
     sh 'wc < /tmp/paste'
+    sh 'cat /proc/console'          # printed below if the paste lost something: which rule ate it
+    sh 'wc < /tmp/paste'            # (again: the display check wants the count in the last frame)
     say 'halt 0\r'
 else
     bad "the shell never printed its prompt"
@@ -948,6 +950,7 @@ expect "shell: suspend, ended by a key after about 1.5 s" $S '^woke: console aft
 expect "shell: suspend 2 -n, ended by its timer after 2000 ms" $S '^woke: timer after 2000 ms, processor woken [0-9]+ times in all suspends$'
 [ "$(grep -c '^persistent-history-probe$' $S)" = 2 ] && ok "shell: history survives exit: the next shell recalls a line of the previous one" || bad "shell: persistent-history-probe seen $(grep -c '^persistent-history-probe$' $S) times, expected 2"
 expect "shell: a pasted block of 60 command lines (2 KB in one write): every line ran, in order" $S '^60 180 900$'
+grep -q '^60 180 900$' $S || { echo "[test]   /proc/console after the paste:"; tac $S | sed -n '/^mux_frames_out:/,/^mode:/p' | tac | sed 's/^/[test]     /'; grep -a '^console: input thrown away' $S | sed 's/^/[test]   at the end: /'; }
 [ "$(grep -c '^hist-03$' $S)" = 2 ] && [ "$(grep -c '^hist-02$' $S)" = 1 ] && [ "$(grep -c '^hist-12$' $S)" = 1 ] \
     && ok "shell: history: twelve commands typed, ten Up keys recall the tenth-previous (echo hist-03), Enter runs it again" \
     || bad "shell: history: ten Up keys did not recall the tenth-previous command (hist-03 printed $(grep -c '^hist-03$' $S) times)"

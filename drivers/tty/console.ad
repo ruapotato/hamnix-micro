@@ -74,10 +74,11 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32, mmio_write8
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, thread_yield, tty_fg_pgid, WAIT_FOREVER, WAKE_TIMEOUT, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set
+from kernel.exit import exit_report_hook, exit_report_set
 from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kmsg_take, kmsg_pending, kputs, kput_u64
-from drivers.tty.conmux import mux_init, mux_on, mux_leave_req, mux_work, mux_session, mux_idle, mux_last_rx, mux_share_want, mux_share_on, mux_grace_until, mux_fbuf, mux_rxn, mux_echo_n, mux_rx_byte, mux_frame_out, mux_ctl_out, mux_hello_out, mux_flags, mux_ack_due, mux_ack_out, mux_used0, mux_ring_get, mux_reset_take, mux_reset_set, mux_reader, mux_touch, mux_work_done, mux_echo_put, mux_echo_take, mux_enter_state, mux_leave_state, mux_request_leave, mux_wq, MUX_MAXP, MUX_WK_HELLO, MUX_WK_PONG, MUX_WK_SHARE, MUX_END_QUIT, MUX_END_SILENCE, MUX_END_GARBAGE, MUX_SQUELCH
+from drivers.tty.conmux import mux_leave_drops, mux_init, mux_on, mux_leave_req, mux_work, mux_session, mux_idle, mux_last_rx, mux_share_want, mux_share_on, mux_grace_until, mux_fbuf, mux_rxn, mux_echo_n, mux_rx_byte, mux_frame_out, mux_ctl_out, mux_hello_out, mux_flags, mux_ack_due, mux_ack_out, mux_used0, mux_ring_get, mux_reset_take, mux_reset_set, mux_reader, mux_touch, mux_work_done, mux_echo_put, mux_echo_take, mux_enter_state, mux_leave_state, mux_request_leave, mux_wq, MUX_MAXP, MUX_WK_HELLO, MUX_WK_PONG, MUX_WK_SHARE, MUX_END_QUIT, MUX_END_SILENCE, MUX_END_GARBAGE, MUX_SQUELCH
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
-from board.board import board_console_putc, board_console_rx_ready, board_console_getc, board_console_rx_irq_enable, board_console_rx_irq_ack, board_console_rx_throttle, board_console_tee, board_console_line
+from board.board import board_console_putc, board_console_rx_ready, board_console_getc, board_console_rx_irq_enable, board_console_rx_irq_ack, board_console_rx_throttle, board_console_tee, board_console_line, board_console_epoch
 
 CON_RING: uint32 = 1024
 CON_LINE: uint32 = 256
@@ -123,6 +124,9 @@ con_mux_src: uint32 = 0            # the line the host tool is on while the line
 con_magic_n: uint32 = 0            # bytes of the host tool's handshake seen so far
 con_squelch: uint32 = 0            # the shared mode broke: input is dropped until the line is quiet
 con_squelch_t: uint64 = 0
+con_squelch_t0: uint64 = 0          # ... since when: it never lasts longer than CON_SQUELCH_MAX
+CON_SQUELCH_MAX: uint64 = 3000      # ms: the most input a squelch may drop, however long bytes keep coming
+EC_MUTE_MAX: uint64 = 2000          # ms: the most input a muted line may drop, however long bytes keep coming
 con_mux_hook: Fn[int64, uint64]    # drivers/tty/muxfs.ad: 1 = post /srv/pc, 0 = take it away
 con_mux_hook_set: uint32 = 0
 con_stage: Array[120, uint8]       # a frame of console text being put together (under con_lock)
@@ -150,12 +154,30 @@ con_tmp: Array[64, uint8]          # ... and echo or held messages on their way 
 # number the shell printed) has neither, and is input: the held bytes are
 # thrown away and input is dropped until the line has been quiet for
 # MUX_SQUELCH ms (the squelch of the shared mode), which ends the loop.
+#
+# What happens when it is an echo: the line it came on is MUTED.  The
+# console stops sending output to that line and ignores what comes on it,
+# so the loop ends at once; the other line, the shell and the line being
+# typed are not touched (no Ctrl-C, nothing thrown away but the held echo).
+# The line is heard again when its host opens it afresh (USB: the port
+# opened again, DTR from 0 to 1, a bus reset, the cable; the board says so
+# through board_console_epoch), when Ctrl-Q comes on it, or when a byte
+# comes on it after it has been silent for MUX_SQUELCH ms: nothing is sent
+# to a muted line, so after that silence nothing can be an echo any more,
+# and that byte is input.
 # Anything else gives the held bytes back in order, EC_HOLD ms late at the
 # most for a reader that waits (a program that polls, as the shell does,
 # gets them at its next poll: at most IDLE_POLL_TICKS later).  The echo expected for a byte is what that line discipline sends:
 # CR LF for a CR or an LF, ^X for a control character, the byte otherwise.
 # Only process output is remembered (console_write), not the echo this
 # console itself makes of typed characters: text pasted twice is not an echo.
+# The head begins with the first byte written, a CR or an LF included: the
+# shell's line editor redraws with a leading CR, and its echo (CR LF) must
+# be recognised, not taken as Enter when it comes on another line than the
+# one being typed on (a command typed on the UART, its redraw echoed by a
+# USB port left in its default mode).  On the line being typed on, a CR
+# there is Enter and is given at once (no delay for a person who types
+# Enter just after a key); the matching goes on from the LF of its echo.
 # Not while a host tool shares the line, and not in wire mode.
 EC_HEAD: uint32 = 24
 EC_WINDOW: uint64 = 200
@@ -170,9 +192,22 @@ ec_sub: Array[2, uint32]            # ... and which of its two echo bytes
 ec_n: Array[2, uint32]              # ... and how many bytes are held
 ec_ht: Array[2, uint64]             # ... since when
 ec_marks: Array[2, uint32]          # ... and how many of them were the two-byte echo of a CR, an LF or a control character
+ec_skip: Array[2, uint32]           # ... 1: the head's first byte (a CR or LF) came as a typed Enter and was given; matching goes on from its LF
+ec_typed: uint32 = 0                # the line the last input byte came on (held and muted bytes not counted)
 ec_on: uint32 = 1                   # `echofilter off` > /dev/consctl: 0
 con_echo_squelches: uint64 = 0      # statistics: how often an echo was recognised
 con_echo_dropped: uint64 = 0        # ... and the held bytes thrown away with it
+ec_muted: Array[2, uint32]          # per line: 1 = muted (an echoing host on it)
+ec_mute_t: Array[2, uint64]         # ... the tick of the last byte that came on it
+ec_mute_ep: Array[2, uint32]        # ... the board's open count for it when it was muted
+ec_mute_t0: Array[2, uint64]        # ... when it was muted: its input is dropped for EC_MUTE_MAX at the most
+con_echo_unmutes: uint64 = 0        # statistics: lines heard again
+con_echo_mute_drops: uint64 = 0     # ... bytes ignored on muted lines
+con_squelch_drops: uint64 = 0       # input bytes dropped by the squelch after a broken shared line
+con_line_drops: uint64 = 0          # ... typed into a full cooked line
+con_ec_overflow: uint64 = 0         # ... held as an echo, then given back, but more than the give-back buffer holds
+con_test_rx_spin: uint32 = 0        # tests: register reads after each byte in the receive interrupt (`rxirqspin N`)
+con_test_leave_ms: uint64 = 0       # tests: ms the thread waits just after the shared mode has ended (`muxleavedelay N`)
 
 
 def _ec_two(e: uint32) -> uint32:
@@ -225,43 +260,70 @@ def _ec_tx(c: uint32):
         if sched_now() - ec_t > EC_WINDOW:
             ec_len = 0
     if ec_len == 0:
-        if c == 13 or c == 10:
-            cpu_irq_restore(irq)
-            return                      # a head begins with something that can be told apart
         ec_t = sched_now()
         ec_pos[0] = 0
         ec_sub[0] = 0
         ec_pos[1] = 0
         ec_sub[1] = 0
+        ec_skip[0] = 0
+        ec_skip[1] = 0
     if ec_len < EC_HEAD:
         ec_head[ec_len] = cast[uint8](c)
         ec_len = ec_len + 1
     cpu_irq_restore(irq)
 
 
-# It was an echo.  Interrupts masked.
+# Which lines get output: the host tool's line while it shares the console,
+# otherwise every line that is not muted (3 = none).  Any context.
+def _lines_apply():
+    if mux_on != 0:
+        board_console_line(con_mux_src + 1)
+        return
+    w: uint32 = 0
+    if ec_muted[0] != 0 and ec_muted[1] != 0:
+        w = 3
+    elif ec_muted[0] != 0:
+        w = 2
+    elif ec_muted[1] != 0:
+        w = 1
+    board_console_line(w)
+
+
+# Line l is heard again.  Interrupts masked.
+def _ec_unmute(l: uint32):
+    if ec_muted[l] == 0:
+        return
+    ec_muted[l] = 0
+    con_echo_unmutes = con_echo_unmutes + 1
+    _lines_apply()
+
+
+# Has the host of a muted line opened it afresh?  Interrupts masked.
+def _ec_reopened(l: uint32) -> uint32:
+    if board_console_epoch(l) != ec_mute_ep[l]:
+        _ec_unmute(l)
+        return 1
+    return 0
+
+
+# It was an echo: line l is muted and what it held is thrown away.  The
+# other line, the line being typed and the shell are not touched.
+# Interrupts masked.
 def _ec_confirm(l: uint32):
     con_echo_squelches = con_echo_squelches + 1
     con_echo_dropped = con_echo_dropped + cast[uint64](ec_n[l])
-    ec_n[0] = 0
-    ec_n[1] = 0
-    ec_marks[0] = 0
-    ec_marks[1] = 0
-    ec_len = 0
-    con_squelch = 1
-    con_squelch_t = sched_now()
-    # What of the echo got in before it was recognised may be the start of
-    # a line (an `rm ...` that `ls` printed): it must not become part of a
-    # command when somebody types Enter later.  Cooked mode: the line being
-    # gathered is thrown away.  Raw mode with the shell at its prompt (no
-    # foreground group): a Ctrl-C for it, which abandons the whole line it
-    # is editing, open blocks included.  A program in the foreground is not
-    # sent one (it would be ended); what it has read it has read.
-    con_line_len = 0
-    if con_mode == CON_RAW and tty_fg_pgid <= 1:
-        _ring_put(3)
-        wq_wake_all(&con_wq)
-        sched_poll_wake()
+    ec_n[l] = 0
+    ec_marks[l] = 0
+    ec_pos[l] = 0
+    ec_sub[l] = 0
+    ec_skip[l] = 0
+    if ec_n[1 - l] == 0:
+        ec_len = 0                      # (the other line's held bytes are told by the head)
+    ec_muted[l] = 1
+    ec_mute_t[l] = sched_now()
+    ec_mute_t0[l] = ec_mute_t[l]
+    ec_mute_ep[l] = board_console_epoch(l)
+    _lines_apply()
 
 
 # It was not: the held bytes are input after all.  Interrupts masked.
@@ -269,7 +331,7 @@ def _ec_flush(l: uint32):
     tmp: Array[48, uint8]
     n: uint32 = ec_n[l]
     ec_pos[l] = 0
-    ec_sub[l] = 0
+    ec_sub[l] = ec_skip[l]              # the CR of a typed Enter was given already
     ec_n[l] = 0
     ec_marks[l] = 0
     k: uint32 = 0
@@ -277,10 +339,13 @@ def _ec_flush(l: uint32):
         tmp[k] = cast[uint8](_ec_expect(l))
         _ec_step(l)
         k = k + 1
+    if n > k:
+        con_ec_overflow = con_ec_overflow + cast[uint64](n - k)
     ec_pos[l] = 0
     ec_sub[l] = 0
     ec_n[l] = 0
     ec_marks[l] = 0
+    ec_skip[l] = 0
     j: uint32 = 0
     while j < k:
         console_uart_input(cast[uint32](tmp[j]))
@@ -301,6 +366,12 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
             return 1
         _ec_flush(l)                    # the whole head matched, and no line-discipline mark in it: input
     if ec_pos[l] < ec_len and c == _ec_expect(l):
+        if ec_n[l] == 0 and ec_pos[l] == 0 and ec_sub[l] == 0 and c == 13 and l == ec_typed:
+            # Enter on the line being typed on: given at once; an echo
+            # would go on with the LF of its CR LF
+            ec_sub[l] = 1
+            ec_skip[l] = 1
+            return 0
         if ec_n[l] == 0:
             ec_ht[l] = now
         _ec_step(l)
@@ -308,6 +379,9 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
             _ec_confirm(l)
         return 1
     if ec_n[l] == 0:
+        if ec_skip[l] != 0:
+            ec_skip[l] = 0              # the Enter was an Enter
+            ec_sub[l] = 0
         return 0
     _ec_flush(l)
     if ec_len != 0 and c == _ec_expect(l):
@@ -351,6 +425,13 @@ def _wire_off():
 def _con_watchdog(arg: uint64) -> int64:
     if ec_n[0] != 0 or ec_n[1] != 0:
         _ec_timeout()
+    if ec_muted[0] != 0 or ec_muted[1] != 0:
+        irqe: uint32 = cpu_irq_save()
+        if ec_muted[0] != 0:
+            _ec_reopened(0)
+        if ec_muted[1] != 0:
+            _ec_reopened(1)
+        cpu_irq_restore(irqe)
     if mux_on != 0:
         irqm: uint32 = cpu_irq_save()
         nowm: uint64 = sched_now()
@@ -409,7 +490,36 @@ def console_hw_detail(lost: uint64, resyncs: uint64):
     con_hw_resyncs = resyncs
 
 
+# At the end of a run (kernel/exit.ad): every place that threw input away,
+# if any did.  One line, only when something was lost, so that a run that
+# lost nothing prints what it always printed.
+def _con_exit_report(arg: uint64) -> int64:
+    t: uint64 = con_rx_dropped + con_squelch_drops + con_echo_mute_drops + con_echo_dropped + con_line_drops + con_ec_overflow + mux_leave_drops
+    if t == 0:
+        return 0
+    kputs("\nconsole: input thrown away: ring-full ")
+    kput_u64(con_rx_dropped)
+    kputs(" squelch ")
+    kput_u64(con_squelch_drops)
+    kputs(" muted ")
+    kput_u64(con_echo_mute_drops)
+    kputs(" echo-held ")
+    kput_u64(con_echo_dropped)
+    kputs(" (echoes ")
+    kput_u64(con_echo_squelches)
+    kputs(") line-full ")
+    kput_u64(con_line_drops)
+    kputs(" giveback ")
+    kput_u64(con_ec_overflow)
+    kputs(" mux-leave ")
+    kput_u64(mux_leave_drops)
+    kputs("\n")
+    return 0
+
+
 def console_init():
+    exit_report_hook = _con_exit_report
+    exit_report_set = 1
     mux_init()
     sched_periodic_hook = _con_watchdog
     sched_periodic_hook_set = 1
@@ -474,6 +584,24 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
         cpu_irq_restore(irq)
     elif _ctl_is(msg, n, "wireoff") != 0:
         _wire_off()
+    elif _ctl_is(msg, n, "rxirqspin") != 0:
+        v2: uint32 = 0
+        j2: uint64 = 9
+        while j2 < n and msg[j2] == 32:
+            j2 = j2 + 1
+        while j2 < n and msg[j2] >= 48 and msg[j2] <= 57 and v2 < 1000000:
+            v2 = v2 * 10 + cast[uint32](msg[j2] - 48)
+            j2 = j2 + 1
+        con_test_rx_spin = v2
+    elif _ctl_is(msg, n, "muxleavedelay") != 0:
+        v: uint64 = 0
+        j: uint64 = 13
+        while j < n and msg[j] == 32:
+            j = j + 1
+        while j < n and msg[j] >= 48 and msg[j] <= 57 and v < 10000:
+            v = v * 10 + cast[uint64](msg[j] - 48)
+            j = j + 1
+        con_test_leave_ms = v
     elif _ctl_is(msg, n, "echofilter on") != 0:
         ec_on = 1
     elif _ctl_is(msg, n, "echofilter off") != 0:
@@ -485,6 +613,8 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
                 _ec_flush(l)            # what it held is input
             l = l + 1
         ec_len = 0
+        _ec_unmute(0)
+        _ec_unmute(1)
         cpu_irq_restore(irq2)
     else:
         return -22
@@ -557,13 +687,26 @@ def _mux_leave():
     mux_ctl_out(66, mux_leave_req, 0, 2)                # 'B' reason
     if mux_share_on != 0 and con_mux_hook_set != 0:
         con_mux_hook(0)
+    # The mode ends and, after a broken frame, the squelch starts in one
+    # critical section: a byte of the broken frame (or of the host tool's
+    # next one) that comes in between would otherwise reach the shell as a
+    # keystroke (seen in mux_test.py: a ')' at the start of the next line).
+    irql: uint32 = cpu_irq_save()
     r: uint32 = mux_leave_state()
-    board_console_line(0)
     if r >= MUX_END_GARBAGE:
-        irq: uint32 = cpu_irq_save()
         con_squelch_t = sched_now()
+        con_squelch_t0 = con_squelch_t
         con_squelch = 1
-        cpu_irq_restore(irq)
+    if ec_muted[con_mux_src] != 0:
+        _ec_unmute(con_mux_src)         # the tool's line answered handshakes: no echo there
+    _lines_apply()
+    cpu_irq_restore(irql)
+    if con_test_leave_ms != 0:
+        # tests only (`muxleavedelay N` > /dev/consctl): the thread is slow
+        # here, while bytes keep coming (tests/shell/fuzz_console.py)
+        t0: uint64 = sched_now()
+        while sched_now() - t0 < con_test_leave_ms:
+            thread_yield()
     kmsg_release()
     if r == MUX_END_SILENCE:
         kputs("console: nothing from the host tool for ")
@@ -864,10 +1007,13 @@ def console_input(ch: uint32):
             con_line_len = con_line_len + 1
         _commit_line()
         return
-    if c >= 32 and c < 127 and con_line_len + 1 < CON_LINE:
-        con_line[con_line_len] = cast[uint8](c)
-        con_line_len = con_line_len + 1
-        _con_out(c)
+    if c >= 32 and c < 127:
+        if con_line_len + 1 < CON_LINE:
+            con_line[con_line_len] = cast[uint8](c)
+            con_line_len = con_line_len + 1
+            _con_out(c)
+        else:
+            con_line_drops = con_line_drops + 1
 
 
 # The shared mode starts (the handshake's last byte).  Interrupt context.
@@ -899,8 +1045,9 @@ def console_uart_input(ch: uint32):
     c: uint32 = ch & 255
     if con_squelch != 0:
         now: uint64 = sched_now()
-        if now - con_squelch_t < MUX_SQUELCH:
+        if now - con_squelch_t < MUX_SQUELCH and now - con_squelch_t0 < CON_SQUELCH_MAX:
             con_squelch_t = now
+            con_squelch_drops = con_squelch_drops + 1
             return
         con_squelch = 0
     if mux_on != 0:
@@ -937,10 +1084,23 @@ def console_uart_input(ch: uint32):
 def console_line_input(src: uint32, ch: uint32):
     if mux_on != 0 and src != con_mux_src:
         return
+    if src < 2 and ec_muted[src] != 0 and _ec_reopened(src) == 0:
+        now: uint64 = sched_now()
+        quiet: uint64 = now - ec_mute_t[src]
+        ec_mute_t[src] = now
+        if (ch & 255) == 17:
+            _ec_unmute(src)             # Ctrl-Q on a muted line: heard again, and the byte is used up
+            return
+        if quiet < MUX_SQUELCH and now - ec_mute_t0[src] < EC_MUTE_MAX:
+            con_echo_mute_drops = con_echo_mute_drops + 1
+            return
+        _ec_unmute(src)                 # silent long enough, or muted long enough: input again (an echo that
+                                        # goes on is recognised again, and only its held bytes are dropped)
     con_src = src
     if ec_on != 0 and mux_on == 0 and con_mode != CON_WIRE and con_squelch == 0 and src < 2:
         if _ec_filter(src, ch & 255) != 0:
             return
+        ec_typed = src
     console_uart_input(ch)
 
 
@@ -966,6 +1126,10 @@ def uart0_rx_handler():
     board_console_rx_irq_ack()
     while board_console_rx_ready() != 0:
         console_line_input(0, board_console_getc())
+        k: uint32 = 0
+        while k < con_test_rx_spin:     # tests only (`rxirqspin N`): a slow handler, the sender always ahead
+            board_console_rx_ready()
+            k = k + 1
     if mux_on != 0 and _mux_pending() != 0:
         wq_wake_all(&con_wq)            # a thread has frames to send for us
         sched_poll_wake()

@@ -186,13 +186,26 @@ Drivers in the kernel use `spi_begin`, `spi_transfer`, `spi_end`
 while the port is on, filled by the hardware one after the other, with
 TIMER2 counting the bytes through PPI, so the interrupt may be late by a
 buffer's time (11 ms at 115200, 1.3 ms at 1 Mbaud) without a byte being
-lost.  Bytes the driver knows it lost (a handler later than that) and bytes
-that found the file's 256-byte ring full are counted as `dropped`; framing
-and overrun errors as `errors`.  Until 2026-11-29 it received a byte per
+lost.  The file keeps received bytes in a ring of 1,024 bytes (from the
+heap while the port is on) for its reader, which may be away that many
+character times: 10 ms at 1 Mbaud, 89 ms at 115200; a writer to the port
+lets a waiting reader in between its 32-byte chunks.  So, with no flow
+control on the wire:
+
+| | 115200 | 1 Mbaud |
+|--|--:|--:|
+| an interrupt may be late by (one DMA buffer, 128 characters) | 11 ms | 1.28 ms |
+| a reader may be away for (the ring, 1,024 characters) | 89 ms | 10 ms |
+
+Beyond that bytes are lost and counted: bytes the driver knows it lost (a
+late handler) as `dropped` with an `error` each time, bytes that found the
+ring full as `dropped`; framing and overrun errors as `errors`.  Until 2026-11-29 it received a byte per
 interrupt into a one-byte buffer, and a handler late by one character time
 read the next byte twice (tests/nrf52/renode_robot.sh caught it now and
 then).  The emulator test sends 3,893 bytes at 115200 and at 1 Mbaud, the
-second time with every interrupt 1 ms late, and checks every line.  This
+second time with every interrupt 1 ms late, and checks every line; and a
+third time 5 ms late at 1 Mbaud, past the limit, where the loss must be
+counted.  This
 driver has not run on a chip.
 
 ## On the real Feather, 2026-11-29

@@ -26,13 +26,16 @@
 
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, thread_yield, WAIT_FOREVER
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
 from kernel.rt import rt_memcpy
 from mm.slab import kmalloc, kfree
 from drivers.pins import pin_claim, pin_release, PIN_UART
 
-UARTFS_RING: uint32 = 256
+# The receive ring, from the heap while the port is on.  A reader may be
+# away this many character times without a byte being dropped: 1024 is
+# 10 ms at 1 Mbaud (one scheduler time slice), 89 ms at 115200.
+UARTFS_RING: uint32 = 1024
 UARTFS_NOPIN: uint32 = 0xFF
 
 uart_baud: uint32 = 9600
@@ -225,6 +228,13 @@ def _data_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         else:
             done = done + k
             uart_tx_bytes = uart_tx_bytes + k
+            # The sender polls the transmitter, so a reader of the same
+            # priority (a device answering, or this port wired back to
+            # itself) would run only when the sender's time slice ends: 10
+            # ms, a thousand characters at 1 Mbaud, more than the ring.  When
+            # received bytes wait, let the reader take them between chunks.
+            if uart_count != 0:
+                thread_yield()
     mutex_unlock(&uart_lock)
     if r < 0 and done == 0:
         return r

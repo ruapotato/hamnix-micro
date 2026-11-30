@@ -104,6 +104,11 @@ for k in S1 S2; do
         || bad "$k: what came back differs: $(tr '\n' '|' < $B/$k.txt)"
 done
 [ "$(sed -n '/^UARTSTRESS$/{n;n;p;}' $S | head -1 | sed 's/^rx [0-9]* //;s/ tx [0-9]*$//')" = "dropped 0 errors 0" ] && ok "the stress runs: nothing dropped, no error" || bad "the stress runs: '$(sed -n '/^UARTSTRESS$/{n;n;p;}' $S | head -1)'"
+past=$(sed -n '/^UARTPAST$/{n;n;p;}' $S | head -1)
+[[ "$past" =~ ^rx\ ([0-9]+)\ dropped\ ([0-9]+)\ errors\ ([0-9]+)\ tx\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[2]}" -gt 0 ] && [ "${BASH_REMATCH[3]}" -ge 1 ] \
+    && [ $(( BASH_REMATCH[1] + BASH_REMATCH[2] )) = "${BASH_REMATCH[4]}" ] \
+    && ok "past the limit (every interrupt 5 ms late at 1 Mbaud): bytes are lost and every one is accounted for: received + dropped = sent ($past)" \
+    || bad "past the limit: the loss was not reported ('$past')"
 expect "a rate the UARTE has not is refused" $S '^uart-baud status 1$'
 expect "writing to the port when it is off is an error" $S '^uart-off status 1$'
 # the walkthrough

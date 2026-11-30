@@ -104,7 +104,10 @@ mon sysbus.uarte1 IrqDelayMicroseconds 0
 sh echo UARTLATE ; cat /dev/uart/1/ctl
 # thousands of bytes, every one checked: 3,893 bytes (seq 1 1000) sent while
 # a reader copies what comes back, at 115200 and at 1 Mbaud, with the
-# interrupt on time and 1 ms late; the copy must equal the original
+# interrupt on time and 1 ms late; the copy must equal the original.  The
+# limits (docs/devices.md): the DMA buffers take a handler late by one
+# buffer, 128 characters (1.28 ms at 1 Mbaud); the file's ring takes a
+# reader away for 1024 (10 ms at 1 Mbaud).  1 ms late is inside both.
 sh seq 1 1000 > /tmp/us
 shn cat /dev/uart/1/data > /tmp/ur &
 sleep 1
@@ -122,6 +125,16 @@ killbg
 mon sysbus.uarte1 IrqDelayMicroseconds 0
 sh echo S2 ; cat /tmp/us /tmp/ur | sort | uniq -u | wc ; wc < /tmp/ur
 sh echo UARTSTRESS ; cat /dev/uart/1/ctl
+# past the limit on purpose: every interrupt 5 ms late at 1 Mbaud (500
+# characters, four buffers): bytes are lost, and the driver must say so
+mon sysbus.uarte1 IrqDelayMicroseconds 5000
+shn cat /dev/uart/1/data > /tmp/ur &
+sleep 1
+sh cat /tmp/us > /dev/uart/1/data
+sleep 1
+killbg
+mon sysbus.uarte1 IrqDelayMicroseconds 0
+sh echo UARTPAST ; cat /dev/uart/1/ctl
 sh rm /tmp/us /tmp/ur
 sh echo baud 115200 > /dev/uart/1/ctl
 sh echo 'baud 300' > /dev/uart/1/ctl ; echo uart-baud status $status

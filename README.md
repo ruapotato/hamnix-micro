@@ -81,8 +81,10 @@ work there (`halt uf2` with the old bootloader), is in
 The full table is in the handbook, "State of things".
 
 Does not exist: threads inside a process, shared libraries, a way to
-compile on the device, USB, a driver for a real display or keyboard,
-radio, audio.
+compile on the device, radio, audio, USB host. The Feather's USB socket is
+a console and 9P line (run on the real board); a driver for the Teensy
+kit's ST7796 panel and a CardKB keyboard exists but has run only against
+emulator models (the kit has not arrived).
 
 ## Quick start: QEMU
 
@@ -132,9 +134,9 @@ built with `-Oz` and why its `/bin` leaves three programs out.
 
 **Console.** The console is the UART on the header pins (below). The
 board's USB socket is a second line of the same console, a CDC-ACM serial
-port (`/dev/ttyACM0`), but that driver has run in an emulator only
-([`docs/usb.md`](docs/usb.md)): until it has been tried on a board, use
-the UART,
+port (`/dev/ttyACM0`), run on the real board on 2026-11-29 including 9P
+and a Linux mount ([`docs/usb.md`](docs/usb.md)). Firmware updates still go
+over the UART, which is
 **115200 baud, 8N1, 3.3 V logic**:
 
 | Feather pin | nRF52840 | Connect to |
@@ -400,8 +402,8 @@ linked. A C file works the same way (`user/progs/crel.c`).
 - A union is only what was bound at a name (Hamnix's rule): `bind -a` onto
   a directory with nothing bound hides the directory's own files.
 - A process is one thread. 32 threads and processes in all, 16 descriptors
-  and 16 `/fd` names each, 16 pipes. hamsh quirks seen: no here-documents
-  (`cat << EOF` is `cat` on the console); a word ending in `:` starts a
+  and 16 `/fd` names each, 16 pipes. hamsh quirks seen: no here-document inside
+  `$( )`; a word ending in `:` starts a
   block, so `cut -d:` must be written `cut -d ":"`; `kill %1` does not
   parse, `kill PID` does; a number such as `01` is printed as `1`.
 - The shell is the largest program: on the Feather a 28 KB block of RAM
@@ -409,8 +411,8 @@ linked. A C file works the same way (`user/progs/crel.c`).
   buffers are a heap that grows while a command needs more and shrinks
   when it is done), 10 KB of that static data and 8 KB its stack; a 371 KB file and a 768 KB block (it was
   2 MB) on the QEMU boards, where its code is in RAM too. Measured in emulators
-  ([`docs/shell-memory.md`](docs/shell-memory.md)); the real Feather has
-  not run it yet.
+  and on the real Feather, where `ps` shows the shell at 28 KB with 166 kB
+  free ([`docs/shell-memory.md`](docs/shell-memory.md)).
 - FAT: FAT32 only, new names 8.3 only, no `mkdir`, no rename, no redirection
   to a file on it, one volume.
 - A thread that faults while it holds a kernel lock no longer blocks the

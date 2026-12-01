@@ -56,7 +56,7 @@ PY
 bash scripts/mkroot.sh $B/root mps2_an500 boards/mps2_an500/config.ad=boards/teensy41/config.ad boards/mps2_an500/board.ad=$B/board_xip.ad || exit 1
 (cd $B/root && "$AC" --backend=llvm --target=thumbv7em-none-eabihf init/main.ad "$(pwd)/../hmicro.ll") > $B/compile.log 2>&1 || { cat $B/compile.log; exit 1; }
 clang $CPU -O2 -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-override-module -c $B/hmicro.ll -o $B/hmicro.o || exit 1
-PROGS="hello ptest halt echo cat ls cp rm mkdir wc head grep ps hamsh"
+PROGS="hello ptest halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname cmp"
 bash scripts/mkromfs.sh $B/romfs.S $(for p in $PROGS; do echo $T/user/$p; done) || exit 1
 clang $CPU -ffreestanding -c $B/romfs.S -o $B/romfs.o || exit 1
 python3 - boards/mps2_an500/link.ld $B/link.ld $heap $arena <<'PY'
@@ -160,6 +160,11 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'ls /tmp | wc'
     sh 'cat /proc/meminfo'
     sh 'ps'
+    # the everyday commands of 2026-12-01
+    sh 'uptime'
+    sh 'uname -a'
+    sh 'which uptime history'
+    sh 'echo same start > /tmp/c1 ; echo same > /tmp/c2 ; cmp /tmp/c1 /tmp/c2'
     say 'halt 0\r'
 else
     bad "the shell never printed its prompt"
@@ -198,6 +203,11 @@ expect "a second shell (hamsh FILE) runs a script beside the first and ends with
 shkb="$(awk '$NF=="hamsh" && $5=="proc" {print $6; exit}' $S)"
 [ -n "$shkb" ] && [ "$shkb" -lt 256 ] && ok "the shell's block is ${shkb} KB at the prompt (its code is not in it: run in place)" || bad "the shell's block is '${shkb}' KB (expected under 256 with its code in flash)"
 
+expect "uptime" $S '^up [0-9]+ (sec|min), [0-9]+ processes, idle [0-9]+\.[0-9]%$'
+expect "uname -a" $S '^Hamnix Micro 0\.[0-9]+ '
+expect "which: a program" $S '^/bin/uptime$'
+expect "which: a built-in" $S '^history: shell built-in$'
+expect "cmp" $S '^/tmp/c1 /tmp/c2 differ: byte 5, line 1$'
 n12="$(grep -cE '^1 2 [78]$' $S)"
 [ "$n12" = 12 ] && ok "a loop of 12 pipelines, 24 processes one after another (the shell's arenas and collector at the Teensy sizes)" || bad "the loop of 12 pipelines printed $n12 counts"
 nmark="$(grep -c '^0 0 0$' $S)"

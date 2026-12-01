@@ -507,7 +507,10 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     shn 'hd = $(tr a-z A-Z << EOF'; sleep 0.3; shn 'inside (the) body'; sleep 0.3; shn 'EOF'; sleep 0.3; shn ')'
     sh 'echo got $hd'
     # the everyday commands of 2026-12-01: built-ins (history env which clear
-    # printf basename dirname, mount alone)
+    # printf basename dirname, mount alone) and programs (uptime uname cmp)
+    sh 'uptime'
+    sh 'uname'
+    sh 'uname -a'
     sh 'which ls cd exit nosuchcmd'
     sh 'which nosuchcmd ; echo which-status $status'
     sh 'env | grep PATH'
@@ -545,6 +548,12 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'echo date-unset $status'
     sh 'setdate 1795780800'
     sh 'date'
+    sh 'uptime'
+    sh 'seq 5 > /tmp/n2 ; cmp /tmp/n /tmp/n2 ; echo cmp-same $status'
+    sh 'echo 6 >> /tmp/n2 ; cmp /tmp/n /tmp/n2'
+    sh 'seq 4 > /tmp/n3 ; echo 9 >> /tmp/n3 ; cmp /tmp/n /tmp/n3'
+    sh 'cmp -s /tmp/n /tmp/n3 ; echo cmp-s $status'
+    sh 'cmp /tmp/n /tmp/nothing-here ; echo cmp-missing $status'
     sh 'sleep 2'
     sh 'cat /proc/uptime'
     # the keyboard: text typed on the emulated key matrix (TCA8418 model ->
@@ -929,6 +938,10 @@ expect "shell: Tab completes a command name (ec -> echo)" $S '^completed-command
 expect "shell: Ctrl-C ends a three-stage pipeline (status 130)" $S '^pipeline interrupted 130$'
 expect "shell: a here-document typed at the prompt is the command's input" $S '^a here-document line$'
 expect "shell: a here-document inside \$( ), typed at the prompt" $S '^got INSIDE \(THE\) BODY$'
+expect "uptime: up, processes, idle share (no load average: there is none)" $S '^up [0-9]+ (sec|min), [0-9]+ processes, idle [0-9]+\.[0-9]%$'
+expect "uptime: with the clock set, the time first" $S '^12:0[0-9]:[0-9][0-9] UTC up [0-9]+ (sec|min), [0-9]+ processes, idle [0-9]+\.[0-9]%$'
+expect "uname" $S '^Hamnix Micro$'
+expect "uname -a: name, release, board" $S '^Hamnix Micro 0\.[0-9]+ QEMU mps2-an[0-9]+$'
 expect "which: a program" $S '^/bin/ls$'
 expect "which: a built-in" $S '^cd: shell built-in$'
 expect "which: a verb of the shell itself" $S '^exit: shell built-in$'
@@ -943,6 +956,11 @@ expect "history lists the typed lines, numbered" $S '^ +[0-9]+  echo history-mar
 expect "clear: cursor home, erase the screen" $S '^1b 5b 48 1b 5b 32 4a$'
 awk '$0=="mount-list"{on=1;next} $0=="mount-list-end"{on=0} on' $S | grep -qx "bind '#r' /bin" \
     && ok "mount alone lists the namespace" || bad "mount alone did not list bind '#r' /bin"
+expect "cmp: the same: no output, status 0" $S '^cmp-same 0$'
+expect "cmp: one file ends first" $S '^cmp: EOF on /tmp/n after byte 10$'
+expect "cmp: the first byte that differs" $S '^/tmp/n /tmp/n3 differ: byte 9, line 5$'
+expect "cmp -s: the status only" $S '^cmp-s 1$'
+expect "cmp: a file that cannot be opened: status 2" $S '^cmp-missing 2$'
 expect "shell: ... with status 0" $S '^heredoc 0$'
 expect "shell: a redirection from a file that is not there: an error, the program is not started" $S '^hamsh: cannot open /no/such/file for reading: file does not exist$'
 expect "shell: ... with status 1" $S '^no-input 1$'

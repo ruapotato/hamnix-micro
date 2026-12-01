@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- uname [-srma]: the system's name (-s, alone the default),
+# its release (-r), the board it runs on (-m) or all three (-a), taken from
+# /proc/version ("Hamnix Micro 0.8 (Adafruit Feather nRF52840 Express ...)").
+# There is no host name to print (-n): nothing names the machine.
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+
+def usage() -> int32:
+    sys_write(2, "usage: uname [-srma]\n", 21)
+    return 1
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    want: uint32 = 0                    # 1 = name, 2 = release, 4 = board
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if a[0] != 45 or a[1] == 0:
+            return usage()
+        k: uint64 = 1
+        while a[k] != 0:
+            c: uint8 = a[k]
+            if c == 115:
+                want = want | 1
+            elif c == 114:
+                want = want | 2
+            elif c == 109:
+                want = want | 4
+            elif c == 97:
+                want = 7
+            else:
+                return usage()
+            k = k + 1
+        i = i + 1
+    if want == 0:
+        want = 1
+    b: Array[160, uint8]
+    n: uint64 = 0
+    fd: int32 = sys_open("/proc/version")
+    if fd >= 0:
+        while n + 1 < 160:
+            got: int64 = sys_read(fd, &b[n], 159 - n)
+            if got <= 0:
+                break
+            n = n + cast[uint64](got)
+        sys_close(fd)
+    if n == 0:
+        sys_write(2, "uname: cannot read /proc/version\n", 33)
+        return 1
+    while n > 0 and b[n - 1] == 10:
+        n = n - 1
+    # "NAME VERSION (BOARD)": the board in the parentheses, the version the
+    # word before them, the name everything before that
+    par: uint64 = 0
+    while par < n and b[par] != 40:
+        par = par + 1
+    bend: uint64 = n
+    if bend > par and b[bend - 1] == 41:
+        bend = bend - 1
+    vend: uint64 = par
+    while vend > 0 and b[vend - 1] == 32:
+        vend = vend - 1
+    vs: uint64 = vend
+    while vs > 0 and b[vs - 1] != 32:
+        vs = vs - 1
+    nend: uint64 = vs
+    while nend > 0 and b[nend - 1] == 32:
+        nend = nend - 1
+    o: Array[160, uint8]
+    on: uint64 = 0
+    if (want & 1) != 0:
+        k = 0
+        while k < nend:
+            o[on] = b[k]
+            on = on + 1
+            k = k + 1
+    if (want & 2) != 0:
+        if on > 0:
+            o[on] = 32
+            on = on + 1
+        k = vs
+        while k < vend:
+            o[on] = b[k]
+            on = on + 1
+            k = k + 1
+    if (want & 4) != 0 and par < n:
+        if on > 0:
+            o[on] = 32
+            on = on + 1
+        k = par + 1
+        while k < bend:
+            o[on] = b[k]
+            on = on + 1
+            k = k + 1
+    o[on] = 10
+    sys_write(1, &o[0], on + 1)
+    return 0

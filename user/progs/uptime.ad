@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- uptime: how long the system has been up, in the shape of
+# Linux's uptime, with what this system has to say:
+#
+#   14:03:22 UTC up 1 day, 21:42, 3 processes, idle 97.4%
+#
+# The clock comes from /proc/realtime and is left out while it is not set
+# (setdate).  There is no load average: the kernel does not keep one.  In
+# its place, the processes now running (`proc` lines of /proc/tasks, this
+# one among them) and the share of the time since start that the processor
+# was idle (the second field of /proc/uptime over the first).
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+
+def read_file(path: Ptr[char], buf: Ptr[uint8], cap: uint64) -> uint64:
+    # The first cap - 1 bytes of the file, NUL-terminated; 0 when unreadable.
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        buf[0] = 0
+        return 0
+    n: uint64 = 0
+    while n + 1 < cap:
+        got: int64 = sys_read(fd, &buf[n], cap - 1 - n)
+        if got <= 0:
+            break
+        n = n + cast[uint64](got)
+    sys_close(fd)
+    buf[n] = 0
+    return n
+
+
+def hundredths(s: Ptr[uint8], i: Ptr[uint64]) -> uint64:
+    # "123.45" at s[i[0]] -> 12345; i[0] is left after it and its blanks.
+    p: uint64 = i[0]
+    v: uint64 = 0
+    while s[p] >= 48 and s[p] <= 57:
+        v = v * 10 + cast[uint64](s[p] - 48)
+        p = p + 1
+    v = v * 100
+    if s[p] == 46:
+        p = p + 1
+        scale: uint64 = 10
+        while s[p] >= 48 and s[p] <= 57:
+            v = v + cast[uint64](s[p] - 48) * scale
+            scale = scale / 10
+            p = p + 1
+    while s[p] == 32:
+        p = p + 1
+    i[0] = p
+    return v
+
+
+def put_s(o: Ptr[uint8], n: Ptr[uint64], s: Ptr[uint8]):
+    k: uint64 = 0
+    while s[k] != 0:
+        o[n[0]] = s[k]
+        n[0] = n[0] + 1
+        k = k + 1
+
+
+def put_u(o: Ptr[uint8], n: Ptr[uint64], v: uint64, width: uint64):
+    # v in decimal, at least `width` digits (zeros in front).
+    d: Array[20, uint8]
+    k: uint64 = 0
+    while k == 0 or v != 0 or k < width:
+        d[k] = cast[uint8](v % 10) + 48
+        v = v / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        o[n[0]] = d[k]
+        n[0] = n[0] + 1
+
+
+def count_procs() -> uint64:
+    # Lines of /proc/tasks whose KIND column is "proc", read in pieces:
+    # the last six bytes seen are kept, a line counts once.
+    fd: int32 = sys_open("/proc/tasks")
+    if fd < 0:
+        return 0
+    w: Array[6, uint8]
+    k: uint64 = 0
+    while k < 6:
+        w[k] = 0
+        k = k + 1
+    hit: uint64 = 0
+    total: uint64 = 0
+    b: Array[128, uint8]
+    while True:
+        got: int64 = sys_read(fd, &b[0], 128)
+        if got <= 0:
+            break
+        i: uint64 = 0
+        while i < cast[uint64](got):
+            c: uint8 = b[i]
+            k = 0
+            while k < 5:
+                w[k] = w[k + 1]
+                k = k + 1
+            w[5] = c
+            if w[0] == 32 and w[1] == 112 and w[2] == 114 and w[3] == 111 and w[4] == 99 and w[5] == 32:
+                hit = 1                                  # " proc "
+            if c == 10:
+                total = total + hit
+                hit = 0
+            i = i + 1
+    sys_close(fd)
+    return total + hit
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc > 1:
+        sys_write(2, "usage: uptime\n", 14)
+        return 1
+    b: Array[64, uint8]
+    if read_file("/proc/uptime", &b[0], 64) == 0:
+        sys_write(2, "uptime: cannot read /proc/uptime\n", 33)
+        return 1
+    at: Array[1, uint64]
+    at[0] = 0
+    up: uint64 = hundredths(&b[0], &at[0])
+    idle: uint64 = hundredths(&b[0], &at[0])
+    o: Array[128, uint8]
+    on: Array[1, uint64]
+    on[0] = 0
+    # the clock, when it is set: "YYYY-MM-DDTHH:MM:SSZ <seconds>"
+    if read_file("/proc/realtime", &b[0], 64) >= 20 and b[10] == 84:
+        b[19] = 0
+        put_s(&o[0], &on[0], &b[11])
+        put_s(&o[0], &on[0], " UTC ")
+    put_s(&o[0], &on[0], "up ")
+    t: uint64 = up / 100
+    days: uint64 = t / 86400
+    if days > 0:
+        put_u(&o[0], &on[0], days, 0)
+        if days == 1:
+            put_s(&o[0], &on[0], " day, ")
+        else:
+            put_s(&o[0], &on[0], " days, ")
+    hours: uint64 = (t % 86400) / 3600
+    mins: uint64 = (t % 3600) / 60
+    if hours > 0:
+        put_u(&o[0], &on[0], hours, 0)
+        put_s(&o[0], &on[0], ":")
+        put_u(&o[0], &on[0], mins, 2)
+    elif days > 0 or mins > 0:
+        put_u(&o[0], &on[0], mins, 0)
+        put_s(&o[0], &on[0], " min")
+    else:
+        put_u(&o[0], &on[0], t, 0)
+        put_s(&o[0], &on[0], " sec")
+    np: uint64 = count_procs()
+    put_s(&o[0], &on[0], ", ")
+    put_u(&o[0], &on[0], np, 0)
+    if np == 1:
+        put_s(&o[0], &on[0], " process")
+    else:
+        put_s(&o[0], &on[0], " processes")
+    if up > 0:
+        if idle > up:
+            idle = up
+        pm: uint64 = (idle * 1000 + up / 2) / up       # per mille, rounded
+        put_s(&o[0], &on[0], ", idle ")
+        put_u(&o[0], &on[0], pm / 10, 0)
+        put_s(&o[0], &on[0], ".")
+        put_u(&o[0], &on[0], pm % 10, 0)
+        put_s(&o[0], &on[0], "%")
+    put_s(&o[0], &on[0], "\n")
+    sys_write(1, &o[0], on[0])
+    return 0

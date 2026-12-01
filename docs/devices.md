@@ -248,10 +248,18 @@ To see whether it answers: `echo "r 5f 1" > /dev/i2c/0/ctl ; cat /dev/i2c/0/ctl`
 (`nack` when nothing is there).
 
 **Neither has run on a chip.** The Teensy's LPI2C driver was tested against
-a register model (`tests/imxrt/drvtest.sh`); the Feather's TWIM driver has
-no emulator model at all (Renode's nRF52840 models used here have no TWIM:
-there the peripheral does not answer and the board starts without I2C, as
-before). The key mapping is tested (`tests/imxrt/kittest.sh`).
+a register model (`tests/imxrt/drvtest.sh`), and the CardKB's polling and the
+touch controller through it (`tests/imxrt/kittest.sh`). The Feather's TWIM
+driver runs in Renode against this tree's TWIM model
+(`tests/nrf52/renode/HmNrfTwim.cs`: a CardKB at 0x5F and a 256-byte memory
+at 0x50 on its bus; in `tests/nrf52/renode_robot.sh` only, the other
+Renode machines have no TWIM and start without I2C, as before): register
+reads and writes, a NACK, 32-byte transfers, keys typed on the CardKB
+reaching the shell (a command, the up arrow, Fn+C as Ctrl-C), unplugging
+and plugging it in again, and the shell using the bus while the CardKB is
+polled. That last one found a bug: two threads on the bus interleaved their
+transfers (the TWIM model saw a read started while the other thread's NACK
+was unhandled); the bus now has a lock (`drivers/i2c/bus.ad`).
 
 ## A robot's brain: a walkthrough
 

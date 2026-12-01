@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # The Feather nRF52840 image's device files for a robot (docs/devices.md):
-# pin changes, PWM, servos, the ADC, SPI, a second UART, in Renode.  The
-# unchanged image (build/feather-nrf52840/hmicro.elf) with, added to the
-# machine: Renode's own GPIOTE model, and this tree's models of the PWM
-# units, the SAADC, SPIM2 with a device that answers, and UARTE1 wired back
-# to itself (tests/nrf52/renode/HmNrfRobot.cs, which says what each is).
-# EMULATOR ONLY: those four models are this tree's reading of Nordic's
+# pin changes, PWM, servos, the ADC, SPI, a second UART, I2C and the CardKB,
+# in Renode.  The unchanged image (build/feather-nrf52840/hmicro.elf) with,
+# added to the machine: Renode's own GPIOTE model, and this tree's models of
+# the PWM units, the SAADC, SPIM2 with a device that answers (or MOSI wired
+# to MISO), UARTE1 wired back to itself (tests/nrf52/renode/HmNrfRobot.cs,
+# which says what each is), and TWIM0 with a CardKB and a memory on its bus
+# (tests/nrf52/renode/HmNrfTwim.cs).
+# EMULATOR ONLY: those models are this tree's reading of Nordic's
 # product specification, the same reading as the drivers'.  None of the
 # drivers has run on a chip.
 set -uo pipefail
@@ -25,7 +27,7 @@ expect() { if grep -Eq -- "$3" "$2"; then ok "$1"; else bad "$1 (no match for /$
 PORT=$(( 20000 + RANDOM % 20000 ))
 # (the USB controller is not in this machine: its registers, which the
 # image polls once at its start, are silenced, or the log is theirs)
-{ echo "include @$(pwd)/tests/nrf52/renode/HmNrfRobot.cs"; bash tests/nrf52/renode_resc.sh $E $PORT $B/feather_robot.repl | sed 's/^start$/sysbus SilenceRange <0x40027000 0x1000>\nstart/'; } > $B/session.resc
+{ echo "include @$(pwd)/tests/nrf52/renode/HmNrfRobot.cs"; echo "include @$(pwd)/tests/nrf52/renode/HmNrfTwim.cs"; bash tests/nrf52/renode_resc.sh $E $PORT $B/feather_robot.repl | sed 's/^start$/sysbus SilenceRange <0x40027000 0x1000>\nstart/'; } > $B/session.resc
 rm -f $B/stdin; mkfifo $B/stdin
 ( "$RENODE" --disable-gui --console -e "include @$(pwd)/$B/session.resc" < $B/stdin 2>&1 | { head -c 4000000; cat > /dev/null; } > $B/renode.log ) &
 exec 8>$B/stdin
@@ -48,11 +50,31 @@ grep -q 'RULE' $M && { bad "a model reports a broken rule"; grep -o 'HmNrf.*RULE
 expect "the files are there" $S '^gpioev$'
 [ "$(grep -c '^\(pwm\|servo\|adc\|spi\|uart\|ticks\)$' $S)" -ge 6 ] && ok "/dev has pwm, servo, adc, spi, uart, ticks" || bad "/dev lacks one of pwm servo adc spi uart ticks"
 expect "/dev/ticks is a number" $S '^[0-9]{3,}$'
-# pin changes
+# I2C (TWIM0) and the CardKB
+grep -q 'HmNrfTwim: RULE' $M && bad "the TWIM model saw a rule broken: $(grep -o 'HmNrfTwim: RULE.*' $M | sort | uniq -c | head -3 | tr '\n' ';')" || ok "TWIM: no rule broken (no START during a transfer or before STOP after an error, buffers in RAM, pins set while disabled)"
+is "I2C: the CardKB answers 0 when no key is waiting" I2CK 00
+is "I2C: a write of 5 bytes to the memory at 0x50 is acknowledged" I2CW ok
+is "I2C: ... and reads back (pointer write, then a read of 4)" I2CR "de ad be ef"
+is "I2C: an address nobody answers is a NACK" I2CNACK nack
+is "I2C: after a NACK the bus works again" I2CAFTER de
+is "I2C: 32 bytes, the most a transfer takes, written (pointer + 31) and read back" I2C32 "00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff 01 12 23 34 45 56 67 78 89 9a ab bc cd de ef 00"
+grep -q 'HmNrfTwim: write 0x50 32 bytes: 40 00 11' $M && grep -q 'HmNrfTwim: read 0x50 32 bytes: 00 11' $M && ok "... the model saw one 32-byte write and one 32-byte read" || bad "the 32-byte write and read are not in the model's log"
+expect "a 33-byte write is refused" $S '^i2c-33 status 1$'
+[ "$(grep -c '^typed-on-cardkb$' $S)" -ge 2 ] && ok "CardKB: a command typed on it runs, and up arrow + Enter runs it again from the history" || bad "CardKB: 'typed-on-cardkb' printed $(grep -c '^typed-on-cardkb$' $S) times, expected 2 (typed, then up arrow + Enter)"
+expect "CardKB: Fn+C is Ctrl-C: the running sleep was ended" $S '^after-ctrl-c$'
+is "CardKB unplugged: its address is not acknowledged" I2CUNPLUG nack
+expect "CardKB plugged in again: it types again (polling went on)" $S '^replugged$'
+[ "$(sed -n '/^I2CSHARE$/{n;p;n;p;}' $S | tr -s ' ' | sed 's/^ //' | tr '\n' '/')" = "100 300 900/100/" ] \
+    && ok "the bus shared: 100 rounds of the shell on the memory while the CardKB was polled, every read right" \
+    || bad "the bus shared: '$(sed -n '/^I2CSHARE$/{n;p;n;p;}' $S | tr '\n' '/')', expected 100 lines all '5a a5 c3'"
+expect "... and what was typed on the CardKB meanwhile ran after it" $S '^cardkb-during-loop$'
 expect "a pin driven high from outside: the waiting reader gets 'level clock count'" $S '^1 [0-9]+ 1$'
 [ "$(after EV7A | tr -s ' ')" = "0 0 0" ] && ok "falling only: the rising edge is not reported" || bad "falling only: the rising edge was reported ($(after EV7A))"
 [[ "$(after EV7B)" =~ ^0\ [0-9]+\ 1$ ]] && ok "... and the falling edge is" || bad "the falling edge: '$(after EV7B)'"
-[[ "$(after EVB)" =~ ^[01]\ [0-9]+\ [12]$ ]] && ok "the user switch reports a change too" || bad "the user switch: '$(after EVB)'"
+ev1=$(sed -n '/^EVB$/{n;p;}' $S | head -1); ev2=$(sed -n '/^EVB$/{n;n;p;}' $S | head -1); ev3=$(sed -n '/^EVB$/{n;n;n;p;}' $S | head -1)
+[[ "$ev1" =~ ^0\ ([0-9]+)\ 1$ ]] && t1=${BASH_REMATCH[1]} && [[ "$ev2" =~ ^1\ ([0-9]+)\ 2$ ]] && [ "${BASH_REMATCH[1]}" -gt "$t1" ] \
+    && ok "the user switch: a press (0) and its release (1), in order, the second later ($ev1 / $ev2)" || bad "the user switch: '$ev1' / '$ev2', expected '0 T 1' then '1 T2 2'"
+[ "$ev3" = 1 ] && ok "... and the switch's gpio file reads 1 (released) afterwards" || bad "the switch's gpio file after release: '$ev3'"
 # PWM
 pwm "PWM0, 1 kHz, a quarter on the red LED's pin" "HmNrfPwm0: period 1000 us; ch0 pin 47 high 250 us"
 is "the unit's file reads the setting back" PWM0 "period 1000"
@@ -70,6 +92,9 @@ pwm "deg 180 the upper" "HmNrfPwm3: period 20000 us; ch0 pin 5 high 2500 us"
 expect "a pulse outside the limits is refused" $S '^servo-limit status 1$'
 pwm "two servos at once: 2500 and 1500 us (deg 90)" "HmNrfPwm3: period 20000 us; ch0 pin 5 high 2500 us ch1 pin 27 high 1500 us"
 expect "a servo's file reads back pin, pulse and limits" $S '^pin 27 us 1500 min 500 max 2500$'
+pwm "four servos on PWM3's four channels; servo 2 with limits 1000..2000 at deg 45 is 1250 us" "HmNrfPwm3: period 20000 us; ch0 pin 5 high 1000 us ch1 pin 27 high 1500 us ch2 pin 26 high 1250 us ch3 pin 41 high 2500 us"
+expect "a pulse below a servo's own lower limit is refused" $S '^servo-own-limit status 1$'
+is "... and its file still reads 1250" SERVO2 "pin 26 us 1250 min 1000 max 2000"
 # the ADC
 is "1650 mV at P0.04 reads 1650" ADC4 1650
 is "the battery behind its divider: 2050 mV at the pin is 4100" BAT 4100
@@ -87,6 +112,12 @@ expect "... what came back (the model inverts) is kept" $S '^rx 9e 9d 9c f5$'
 expect "a read of data returns the kept bytes" $S '^0 1 4$|^ *0 +1 +4$'
 expect "a read with nothing kept is a transfer of 'count' bytes" $S '^0 1 3$|^ *0 +[01] +3$'
 expect "the bus's pins are refused to the gpio files" $S '^gpio-while-spi status 1$'
+is "SPI loopback (MOSI wired to MISO): 8 bytes come back as sent" SPILOOP "rx 01 02 a5 5a ff 00 80 7f"
+grep -q 'HmNrfSpim: 2 bytes, 2000000 Hz, mode 2, lsb, pins 14 13 15' $M && ok "... mode 2, LSB first, programmed as asked" || bad "SPI: mode 2 lsb not seen by the model"
+is "... and come back in LSB order too" SPILSB "rx c3 3c"
+grep -q 'HmNrfSpim: 256 bytes, 2000000 Hz, mode 0' $M && grep -q 'HmNrfSpim: 33 bytes, 2000000 Hz, mode 0' $M && ok "a 289-byte write is two DMA chunks, 256 + 33" || bad "SPI: the 289-byte write was not 256 + 33"
+[ "$(after SPIBIG | tr -s ' ' | sed 's/^ //')" = "0 1 256" ] && ok "... the 256 bytes kept read back from data" || bad "SPI: the kept bytes: '$(after SPIBIG)'"
+[ "$(sed -n '/^SPIBIG$/{n;n;p;}' $S | head -1 | tr -s ' ' | sed 's/^ //')" = "0 0 0" ] && ok "... equal to the first 256 sent" || bad "SPI: the kept 256 bytes differ from what was sent"
 expect "... until 'off'" $S '^gpio-after-spi status 0$'
 # the second UART
 grep -q 'HmNrfUarte: BAUDRATE 0x00275000, TX pin 7, RX pin 8' $M && ok "UARTE1: 9600 baud on pins 7 and 8" || bad "UARTE1: the first set-up"

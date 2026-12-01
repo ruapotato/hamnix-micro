@@ -244,6 +244,11 @@ and its existing checks.
 * **Panel and keyboard**: the ST7796 on LPSPI3 as a second console (80 x 24,
   colour), `/dev/screen/ctl` and `/dev/screen/text`; the CardKB on LPI2C1 as
   console input; LPI2C1 is now the controller behind `/dev/i2c/0`.
+  What the panel model shows is saved as a picture: `make test-teensy`
+  writes every `dump_panel("tag")` of `tests/imxrt/kittest_main.ad` as
+  `build/imxrt/kit/<tag>.png` (`tests/display/rgb565png.py`), for example
+
+  ![the console on the ST7796 model](../img/teensy-panel-console.png)
 * **LPSPI clock root**: 132 MHz (was 66), the reference manual's limit.
 * **First-boot LED stages**: 2, 3, 4 flashes after the RAM set-up, the
   console and the kernel.

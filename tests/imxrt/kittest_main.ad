@@ -182,6 +182,7 @@ def test_panel():
             same = 0
         i = i + 1
     check(same, "console: /dev/screen/text gives the four lines")
+    dump_panel("console")
     # scroll: 30 lines on a 24-row screen leave lines 7..30 and the prompt
     k: uint32 = 1
     while k <= 30:
@@ -198,8 +199,18 @@ def test_panel():
     ms_hook = 0
 
 
-def dump_panel():
+# What the screen shows now, for tests/display/rgb565png.py (kittest.sh writes
+# build/imxrt/kit/<tag>.png): a FRAME line, then the model's frame memory as
+# rows of RGB565 words in hex.  Call it wherever a picture helps.
+def dump_panel(tag: Ptr[uint8]):
     hx: Ptr[uint8] = "0123456789abcdef"
+    kputs("FRAME ")
+    kputs(tag)
+    kputs(" ")
+    kput_u64(cast[uint64](SM_W))
+    kputs(" ")
+    kput_u64(cast[uint64](SM_H))
+    kputc(10)
     y: uint32 = 0
     while y < SM_H:
         kputs("PIX ")
@@ -281,5 +292,5 @@ def main() -> int32:
         kput_hex32(cast[uint32](m_unmodelled_addr))
         kputc(10)
     info("model microseconds in all", model_time_us)
-    dump_panel()
+    dump_panel("scrolled")
     return cast[int32](failures)

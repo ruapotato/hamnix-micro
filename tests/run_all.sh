@@ -513,6 +513,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'uname -a'
     sh 'which ls cd exit nosuchcmd'
     sh 'which nosuchcmd ; echo which-status $status'
+    sh 'which "" ; echo which-empty $status'
     sh 'env | grep PATH'
     sh "printf '%%s=%%03d|%%-3s|%%x %%c\\\\n' n 7 ab 255 zed"
     sh "printf '%%s,' one two three ; echo"
@@ -947,6 +948,7 @@ expect "which: a built-in" $S '^cd: shell built-in$'
 expect "which: a verb of the shell itself" $S '^exit: shell built-in$'
 expect "which: a name that is nothing" $S '^which: nosuchcmd: not found$'
 expect "which: ... status 1" $S '^which-status 1$'
+expect "which: an empty name is not found" $S '^which-empty 1$'
 expect "env lists the environment" $S '^PATH=/bin'
 expect "printf: %s, %03d, %-3s, %x, %c" $S '^n=007\|ab \|ff z$'
 expect "printf: the format again while arguments are left" $S '^one,two,three,$'

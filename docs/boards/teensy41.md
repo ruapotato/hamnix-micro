@@ -244,6 +244,28 @@ and its existing checks.
 * **Panel and keyboard**: the ST7796 on LPSPI3 as a second console (80 x 24,
   colour), `/dev/screen/ctl` and `/dev/screen/text`; the CardKB on LPI2C1 as
   console input; LPI2C1 is now the controller behind `/dev/i2c/0`.
+  What the panel model shows is saved as a picture: `make test-teensy`
+  writes every `dump_panel("tag")` of `tests/imxrt/kittest_main.ad` as
+  `build/imxrt/kit/<tag>.png` (`tests/display/rgb565png.py`), for example
+
+  ![the console on the ST7796 model](../img/teensy-panel-console.png)
+* **Touch**: the panel's FT6336U (I2C 0x38, on pins 18/19 with the CardKB),
+  polled every 20 ms by a thread (`drivers/input/ft6336.ad`; its INT pin is
+  not wired on the kit). `/dev/mouse` gives one line an event, in Hamnix's
+  absolute form `X Y BUTTONS 0 1` (screen pixels, 1 while touched, 0 at
+  the lift), and waits when there is none; `/dev/touchctl` shows the chip
+  and maps the touch's portrait frame to the landscape screen (`swap 1` by
+  default; `flipx`, `flipy` if the glass turns out mirrored on the board).
+  Tested against a register model of the chip on the LPI2C model
+  (`tests/imxrt/models/ft6336_model.ad`), not on a chip.
+* **`/dev/draw`** (graphics stage b, first step: [`../graphics-plan.md`](../graphics-plan.md)
+  4.4): a display list in Hamnix's scene grammar (`fill`/`rect`, `stroke`,
+  `text`, `glyphs`, colours `#RRGGBB`) written to `/dev/draw/scene` and
+  shown at `echo commit > /dev/draw/ctl`, drawn into the panel's own memory
+  in bands of 16 rows; only the ops that changed are drawn again; `echo
+  console > /dev/draw/ctl` gives the screen back to the console. 26 KB of
+  kernel heap from the first use. Tested in the kit test, picture
+  `build/imxrt/kit/draw.png`.
 * **LPSPI clock root**: 132 MHz (was 66), the reference manual's limit.
 * **First-boot LED stages**: 2, 3, 4 flashes after the RAM set-up, the
   console and the kernel.

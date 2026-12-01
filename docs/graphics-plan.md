@@ -379,6 +379,16 @@ are not for it.
 
 ### 4.4 Stage b: the draw device and touch
 
+**Status (2026-12-01):** a first step exists, in the kit test only (not on a
+panel): `drivers/display/draw.ad` (`/dev/draw/scene` and `ctl` with
+`commit`, `console`, `noconsole`; `fill`/`rect`, `stroke`, `text`,
+`glyphs`; bands of 16 rows; damage as the bounding box of the ops that
+changed, compared by position in the list) and `drivers/input/ft6336.ad`
+(polled, not on INT: the kit leaves INT unwired). The touch file is
+`/dev/mouse` in Hamnix's absolute-pointer line (`X Y BUTTONS 0 1`, a read
+waits) rather than the `/dev/touch` below; the event file, `clip`, `line`,
+alpha, images and rotation are not done.
+
 A kernel driver in `#c`, the scene grammar as its protocol:
 
 | File | Read | Write |

@@ -27,17 +27,25 @@ from tests.imxrt.models.gpio_model import mg_reset
 from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H
 from drivers.display.st7796 import st7796_init, st_w, st_h
 from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, cc_pal, CC_RUN
-from drivers.input.cardkb import cardkb_key, cardkb_set_output
+from drivers.display.draw import draw_setup, draw_commit, draw_scene_write, draw_console, draw_ctl, draw_ctl_text, draw_scene_text, draw_mem_size, dr_nops
+from drivers.input.cardkb import cardkb_key, cardkb_set_output, cardkb_poll, ck_errors
+from soc.imxrt.lpi2c import lpi2c_init, lpi2c_write, lpi2c_read
+from drivers.i2c.bus import i2c_set_controller
+from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_ck_key, mi_ck_present, mi_ck_reads, mi_tx_lost
+from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_touch2, ftm_lift, ftm_present, ftm_reg, ftm_bad_writes, ftm_writes
+from drivers.input.ft6336 import ft6336_probe, ft6336_poll, ft6336_event_text, ft6336_ctl, ft6336_ctl_text, ft6336_pending, ft_chip, ft_vendor, ft_present, ft_dropped
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 
 LPSPI3_T: uint64 = 0x4039C000
+LPI2C1_T: uint64 = 0x403F0000
 GPIO2_T: uint64 = 0x401BC000
 
 failures: uint32 = 0
 ram: Array[16384, uint32]           # a stand-in for the PSRAM window (64 KB)
 cells: Array[3840, uint8]
 pix: Array[2496, uint8]
+drawmem: Array[27000, uint8]        # /dev/draw's memory (draw_mem_size)
 txt: Array[2048, uint8]
 typed: Array[64, uint8]
 ntyped: uint32 = 0
@@ -121,7 +129,7 @@ def _ms(ms: uint32) -> int32:
     return 0                            # the model needs no time
 
 
-def _cell_ok(cx: uint32, cy: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint32:
+def _glyph_at(x: uint32, y: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint32:
     g: Ptr[uint8] = hmicro_font6x13(ch)
     r: uint32 = 0
     while r < 13:
@@ -130,10 +138,23 @@ def _cell_ok(cx: uint32, cy: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint
             want: uint32 = bg
             if (cast[uint32](g[r]) & (0x80 >> b)) != 0:
                 want = fg
-            if sm_px(cx * 6 + b, cy * 13 + r) != want:
+            if sm_px(x + b, y + r) != want:
                 return 0
             b = b + 1
         r = r + 1
+    return 1
+
+
+def _cell_ok(cx: uint32, cy: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint32:
+    return _glyph_at(cx * 6, cy * 13, ch, fg, bg)
+
+
+def _str_at(x: uint32, y: uint32, s: Ptr[uint8], fg: uint32, bg: uint32) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0:
+        if _glyph_at(x + i * 6, y, cast[uint32](s[i]), fg, bg) == 0:
+            return 0
+        i = i + 1
     return 1
 
 
@@ -182,6 +203,7 @@ def test_panel():
             same = 0
         i = i + 1
     check(same, "console: /dev/screen/text gives the four lines")
+    dump_panel("console")
     # scroll: 30 lines on a 24-row screen leave lines 7..30 and the prompt
     k: uint32 = 1
     while k <= 30:
@@ -198,8 +220,18 @@ def test_panel():
     ms_hook = 0
 
 
-def dump_panel():
+# What the screen shows now, for tests/display/rgb565png.py (kittest.sh writes
+# build/imxrt/kit/<tag>.png): a FRAME line, then the model's frame memory as
+# rows of RGB565 words in hex.  Call it wherever a picture helps.
+def dump_panel(tag: Ptr[uint8]):
     hx: Ptr[uint8] = "0123456789abcdef"
+    kputs("FRAME ")
+    kputs(tag)
+    kputs(" ")
+    kput_u64(cast[uint64](SM_W))
+    kputs(" ")
+    kput_u64(cast[uint64](SM_H))
+    kputc(10)
     y: uint32 = 0
     while y < SM_H:
         kputs("PIX ")
@@ -213,6 +245,98 @@ def dump_panel():
             x = x + 1
         kputc(10)
         y = y + 1
+
+
+# ---- /dev/draw ---------------------------------------------------------------
+def scene(t: Ptr[uint8]) -> int64:
+    n: uint64 = 0
+    while t[n] != 0:
+        n = n + 1
+    return draw_scene_write(t, n, 0)
+
+
+def dctl(t: Ptr[uint8]) -> int64:
+    n: uint64 = 0
+    while t[n] != 0:
+        n = n + 1
+    return draw_ctl(t, n)
+
+
+def scene1() -> Ptr[uint8]:
+    return "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #ff0000\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\n"
+
+
+def scene2() -> Ptr[uint8]:
+    return "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #00ff00\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\n"
+
+
+def scene3() -> Ptr[uint8]:
+    return "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #00ff00\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\nfill 300 150 10 10 #ff00ff\n"
+
+
+
+
+def test_draw():
+    ms_hook = 1
+    check(cast[uint32](draw_mem_size() <= 27000), "draw: its memory is at most 27000 bytes")
+    draw_setup(cast[uint64](&drawmem[0]))
+    p0: uint32 = sm_pixels
+    r1: int64 = scene(scene1())
+    r2: int64 = dctl("commit")
+    check(cast[uint32](r1 > 0 and r2 > 0), "draw: a scene of 6 ops (and a comment, an empty line) is committed")
+    check(cast[uint32](sm_pixels - p0 == 480 * 320 and sm_errors == 0 and sm_overrun == 0), "draw: the first commit draws the whole screen once, in bands, every pixel inside its window")
+    check(cast[uint32](sm_px(0, 0) == 0x0010 and sm_px(240, 160) == 0x0010), "draw: fill #000080 is RGB565 0x0010 where nothing else is")
+    check(cast[uint32](sm_px(20, 20) == 0xF800 and sm_px(219, 119) == 0xF800 and sm_px(220, 120) == 0x0010 and sm_px(19, 20) == 0x0010), "draw: fill 20 20 200 100 #ff0000: exactly (20,20)..(219,119)")
+    check(cast[uint32](sm_px(10, 10) == 0xFFFF and sm_px(11, 160) == 0xFFFF and sm_px(12, 160) == 0x0010 and sm_px(469, 160) == 0xFFFF and sm_px(240, 309) == 0xFFFF and sm_px(240, 307) == 0x0010), "draw: stroke 2 pixels thick on all four sides")
+    check(_str_at(18, 130, "Hello from /dev/draw", 0xFFE0, 0x0010), "draw: glyphs: the 20 characters at (18,130), pixel for pixel, ink only")
+    check(_str_at(240, 200, "baseline 211", 0x07E0, 0x0010), "draw: text: y is the baseline (cell top 11 above); an alpha byte is ignored")
+    check(cast[uint32](sm_px(470, 310) == 0x07E0 and sm_px(479, 319) == 0x07E0 and sm_px(469, 309) == 0xFFFF), "draw: a fill off the edge is clipped to the screen")
+    t: Array[128, uint8]
+    l: uint64 = draw_ctl_text(&t[0], 128)
+    check(same_str(&t[0], l, "size 480 320 depth 16 gen 1 ops 6 pixels 153600 bands 20 console 0\n"), "draw: ctl: size, 1 commit, 6 ops, 153600 pixels in 20 bands of 16 rows, console off")
+    sl: Array[1, uint64]
+    sp: Ptr[uint8] = draw_scene_text(&sl[0])
+    check(cast[uint32](dr_nops == 6) & same_str(sp, sl[0], scene1()), "draw: the scene file reads back the committed list")
+    p0 = sm_pixels
+    scene(scene2())
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 200 * 100 and sm_px(20, 20) == 0x07E0 and sm_px(219, 119) == 0x07E0), "draw: one op's colour changed: only its 200 x 100 pixels are sent again")
+    p0 = sm_pixels
+    scene(scene3())
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 100 and sm_px(305, 155) == 0xF81F), "draw: an op added: its 10 x 10 pixels only")
+    p0 = sm_pixels
+    scene(scene2())
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 100 and sm_px(305, 155) == 0x0010), "draw: the op removed: its 10 x 10 pixels drawn again from what is under it")
+    p0 = sm_pixels
+    scene(scene2())
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 0), "draw: the same list again: nothing sent")
+    dump_panel("draw")
+    p0 = sm_pixels
+    scene("fill 0 0 480 320 #ffffff\nfill 1 2 3\n")
+    check(cast[uint32](draw_commit() == -22 and sm_pixels == p0 and dr_nops == 6 and sm_px(0, 0) == 0x0010), "draw: a line that is not an op (fill with 3 numbers): EINVAL, the screen and the list as they were")
+    scene("blink 1 2\n")
+    check(cast[uint32](draw_commit() == -22), "draw: an unknown op: EINVAL")
+    scene("glyphs 0 0 \"unterminated #ffffff\n")
+    check(cast[uint32](draw_commit() == -22), "draw: an unterminated string: EINVAL")
+    scene("fill 0 0 1 1 #fff\n")
+    check(cast[uint32](draw_commit() == -22 and dctl("blink") == -22), "draw: a 3-digit colour, an unknown ctl word: EINVAL")
+    i: uint32 = 0
+    big: int64 = 0
+    while i < 33:
+        big = draw_scene_write("fill 0 0 1 1 #000000 # ......................................\n", 64, cast[uint64](i * 64))
+        i = i + 1
+    check(cast[uint32](big == -27), "draw: a list longer than 2048 bytes is refused (EFBIG)")
+    p0 = sm_pixels
+    say("x\x08 \x08")
+    ccon_update()
+    check(cast[uint32](sm_pixels == p0 and sm_px(0, 0) == 0x0010), "draw: while the scene is shown the console draws nothing")
+    draw_console(1)
+    ccon_update()
+    check(cast[uint32](sm_pixels - p0 == 480 * 320 and sm_px(479, 319) == 0 and sm_px(240, 315) == 0) & _cell_ok(5, 0, 48, cc_pal[7], cc_pal[0]), "draw: 'console' gives the screen back: its 24 rows redrawn, the 8 pixel rows below them cleared (no scene left there)")
+    ms_hook = 0
 
 
 # ---- the CardKB ------------------------------------------------------------
@@ -270,16 +394,160 @@ def test_cardkb():
     check(cast[uint32](ntyped == 0), "cardkb: 0xFF (bus idle) types nothing")
 
 
+# ---- the I2C bus of the kit: CardKB (0x5F) and FT6336U touch (0x38) ---------
+evbuf: Array[64, uint8]
+
+
+def _i2w(addr: uint32, data: Ptr[uint8], n: uint32) -> int32:
+    if lpi2c_write(LPI2C1_T, addr, data, n) != 0:
+        return -1
+    return 0
+
+
+def _i2r(addr: uint32, data: Ptr[uint8], n: uint32) -> int32:
+    if lpi2c_read(LPI2C1_T, addr, data, n) != 0:
+        return -1
+    return 0
+
+
+def same_str(a: Ptr[uint8], n: uint64, b: Ptr[uint8]) -> uint32:
+    i: uint64 = 0
+    while b[i] != 0:
+        if i >= n or a[i] != b[i]:
+            return 0
+        i = i + 1
+    return cast[uint32](i == n)
+
+
+# The next /dev/mouse line is `want`.
+def ev(want: Ptr[uint8]) -> uint32:
+    l: uint64 = ft6336_event_text(&evbuf[0])
+    r: uint32 = same_str(&evbuf[0], l, want)
+    if r == 0:
+        kputs("    got: ")
+        i: uint64 = 0
+        while i < l:
+            kputc(cast[uint32](evbuf[i]))
+            i = i + 1
+        kputc(10)
+    return r
+
+
+def ctl(s: Ptr[uint8]) -> int64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return ft6336_ctl(s, n)
+
+
+def tap(x: uint32, y: uint32):
+    ftm_touch(x, y)
+    ft6336_poll()
+    ftm_lift()
+    ft6336_poll()
+
+
+def test_bus():
+    mi_reset_all()
+    ftm_reset()
+    check(cast[uint32](lpi2c_init(LPI2C1_T, 24000000, 100000) == 0), "kit bus: LPI2C1 at 100 kHz (register model)")
+    i2c_set_controller(_i2w, _i2r)
+    # the CardKB through the bus, as its polling thread reads it
+    cardkb_set_output(_rec)
+    ntyped = 0
+    cardkb_poll()
+    check(cast[uint32](ntyped == 0 and mi_ck_reads == 1), "cardkb on the bus: a poll with no key reads one byte, 0, and types nothing")
+    mi_ck_key(97)
+    mi_ck_key(181)
+    cardkb_poll()
+    check(got("a"), "cardkb on the bus: a queued 'a' is typed by the next poll")
+    ntyped = 0
+    cardkb_poll()
+    check(got("\x1b[A"), "cardkb on the bus: the up arrow by the poll after (one key a poll)")
+    e0: uint64 = ck_errors
+    mi_ck_present = 0
+    ntyped = 0
+    cardkb_poll()
+    check(cast[uint32](ntyped == 0 and ck_errors == e0 + 1), "cardkb unplugged: the poll is refused and counted, nothing typed")
+    mi_ck_present = 1
+    # the touch controller
+    check(cast[uint32](ft6336_probe() == 0 and ft_chip == 0x64 and ft_vendor == 0x11 and ft_present == 1), "touch: FT6336U found at 0x38 (chip 0x64, FocalTech 0x11)")
+    check(cast[uint32](ftm_reg[0xA4] == 0 and ftm_reg[0] == 0 and ftm_bad_writes == 0 and ftm_writes == 2), "touch: put in working mode and polling mode, no write to a read-only register")
+    check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: nothing touched, no event")
+    ftm_touch(100, 400)
+    check(cast[uint32](ft6336_poll() == 1) & ev("400 100 1 0 1\n"), "touch: a press at native (100, 400) is screen (400, 100), button 1 (swap: landscape)")
+    check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: the finger still, no event")
+    ftm_touch(110, 390)
+    check(cast[uint32](ft6336_poll() == 1) & ev("390 110 1 0 1\n"), "touch: a move")
+    ftm_lift()
+    check(cast[uint32](ft6336_poll() == 1) & ev("390 110 0 0 1\n"), "touch: the lift, at the last place, button 0")
+    check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: lifted, no event")
+    ftm_touch(10, 20)
+    ft6336_poll()
+    ftm_touch(11, 21)
+    ft6336_poll()
+    ftm_touch(12, 22)
+    ft6336_poll()
+    ftm_lift()
+    ft6336_poll()
+    check(cast[uint32](ft6336_pending() == 3) & ev("20 10 1 0 1\n") & ev("22 12 1 0 1\n") & ev("22 12 0 0 1\n"), "touch: moves nobody read are merged: press, the latest place, lift")
+    ftm_touch2(50, 60, 200, 300)
+    check(cast[uint32](ft6336_poll() == 1) & ev("60 50 1 0 1\n"), "touch: two fingers: the first one is used")
+    ftm_lift()
+    ft6336_poll()
+    ev("60 50 0 0 1\n")
+    k: uint32 = 0
+    while k < 10:
+        tap(k, 100 + k)
+        k = k + 1
+    check(cast[uint32](ft6336_pending() == 16 and ft_dropped == 4) & ev("102 2 1 0 1\n"), "touch: 20 events unread: the ring keeps the last 16, 4 dropped and counted")
+    while ft6336_pending() > 0:
+        ft6336_event_text(&evbuf[0])
+    check(cast[uint32](ctl("flipx 1") > 0 and ctl("flipy 1") > 0), "touchctl: flipx 1, flipy 1 taken")
+    ftm_touch(10, 20)
+    check(cast[uint32](ft6336_poll() == 1) & ev("459 309 1 0 1\n"), "touch: mirrored both ways: native (10, 20) is (459, 309)")
+    ftm_lift()
+    ft6336_poll()
+    ev("459 309 0 0 1\n")
+    check(cast[uint32](ctl("swap 0") > 0 and ctl("flipx 0") > 0 and ctl("flipy 0") > 0), "touchctl: swap 0, no flips")
+    ftm_touch(10, 20)
+    ft6336_poll()
+    ok: uint32 = ev("10 20 1 0 1\n")
+    ftm_lift()
+    ft6336_poll()
+    ev("10 20 0 0 1\n")
+    ctl("swap 1")
+    check(ok, "touch: without swap, native = screen")
+    check(cast[uint32](ctl("swap 2") == -22 and ctl("tilt 1") == -22 and ctl("flipx") == -22), "touchctl: a value other than 0/1, an unknown word, a missing value: EINVAL")
+    ftm_touch(4000, 4000)
+    check(cast[uint32](ft6336_poll() == 1) & ev("479 319 1 0 1\n"), "touch: a point off the panel is clipped to the last pixel")
+    ftm_lift()
+    ft6336_poll()
+    ev("479 319 0 0 1\n")
+    ftm_reg[2] = 0x0F
+    check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: TD_STATUS of 15 points (no report) is ignored")
+    ftm_reg[2] = 0
+    ftm_present = 0
+    check(cast[uint32](ft6336_poll() == -1 and ft_present == 0 and ft6336_probe() == -1), "touch: the controller gone: poll and probe fail, present 0")
+    ftm_present = 1
+    check(cast[uint32](ft6336_probe() == 0 and ft_present == 1), "touch: back: found again")
+    l: uint64 = ft6336_ctl_text(&evbuf[0], 64)
+    check(cast[uint32](l > 30 and evbuf[0] == 99 and evbuf[5] == 54 and evbuf[6] == 52), "touchctl reads 'chip 64 vendor 11 ...'")
+    check(cast[uint32](mi_tx_lost == 0), "kit bus: no command lost in the LPI2C FIFO")
+
+
 def main() -> int32:
     kputs("\nHamnix Micro Teensy kit test (register models, QEMU mps2-an500)\n")
     test_psram()
     test_panel()
+    test_draw()
     test_cardkb()
+    test_bus()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:
         kputs("unmodelled access at ")
         kput_hex32(cast[uint32](m_unmodelled_addr))
         kputc(10)
     info("model microseconds in all", model_time_us)
-    dump_panel()
+    dump_panel("scrolled")
     return cast[int32](failures)

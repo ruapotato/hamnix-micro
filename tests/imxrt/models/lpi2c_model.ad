@@ -23,6 +23,12 @@
 #            the pointer, later bytes are stored there, reads return from it
 #            (an EEPROM-like register file).  0x44: acknowledges its address
 #            and one data byte, then refuses the next (NACK on data).
+#            0x38: an FT6336U touch controller (ft6336_model.ad).  0x5F: a
+#            CardKB: a read gives the next queued key code (mi_ck_key), or
+#            0; further bytes of the same read 0xFF; writes are ignored;
+#            mi_ck_present = 0 unplugs it.
+
+from tests.imxrt.models.ft6336_model import ftm_answers, ftm_start, ftm_write, ftm_read
 
 mi_mcr: uint32 = 0
 mi_flags: uint32 = 0
@@ -51,6 +57,17 @@ mi_stops: uint32 = 0
 mi_tx_lost: uint32 = 0
 mi_log: Array[64, uint32]     # bus events: 0x1AA start(addr<<1|rw), 0x2DD byte, 0x300 stop
 mi_log_n: uint32 = 0
+mi_ck_q: Array[32, uint8]
+mi_ck_n: uint32 = 0
+mi_ck_present: uint32 = 1
+mi_ck_reads: uint32 = 0
+mi_rd_index: uint32 = 0       # bytes read since the START
+
+
+def mi_ck_key(code: uint32):
+    if mi_ck_n < 32:
+        mi_ck_q[mi_ck_n] = cast[uint8](code)
+        mi_ck_n = mi_ck_n + 1
 
 
 def _mi_log(e: uint32):
@@ -157,6 +174,10 @@ def mi_wr(off: uint64, v: uint32):
 def _mi_present(a: uint32) -> uint32:
     if a == 0x50 or a == 0x44:
         return 1
+    if a == 0x38:
+        return ftm_answers()
+    if a == 0x5F:
+        return mi_ck_present
     return 0
 
 
@@ -181,6 +202,11 @@ def _mi_dev_write(b: uint32) -> uint32:
             mi_mem[mi_ptr & 255] = cast[uint8](b)
             mi_ptr = mi_ptr + 1
         return 1
+    if mi_addr == 0x38:
+        ftm_write(b)
+        return 1
+    if mi_addr == 0x5F:
+        return 1
     mi_44_count = mi_44_count + 1
     if mi_44_count > 1:
         return 0
@@ -188,10 +214,26 @@ def _mi_dev_write(b: uint32) -> uint32:
 
 
 def _mi_dev_read() -> uint32:
+    mi_rd_index = mi_rd_index + 1
     if mi_addr == 0x50:
         b: uint32 = cast[uint32](mi_mem[mi_ptr & 255])
         mi_ptr = mi_ptr + 1
         return b
+    if mi_addr == 0x38:
+        return ftm_read()
+    if mi_addr == 0x5F:
+        if mi_rd_index > 1:
+            return 0xFF
+        mi_ck_reads = mi_ck_reads + 1
+        if mi_ck_n == 0:
+            return 0
+        k: uint32 = cast[uint32](mi_ck_q[0])
+        i: uint32 = 1
+        while i < mi_ck_n:
+            mi_ck_q[i - 1] = mi_ck_q[i]
+            i = i + 1
+        mi_ck_n = mi_ck_n - 1
+        return k
     return 0x44
 
 
@@ -234,6 +276,9 @@ def mi_tick():
         mi_read = d & 1
         mi_first = 1
         mi_44_count = 0
+        mi_rd_index = 0
+        if mi_addr == 0x38:
+            ftm_start()
         _mi_log(0x100 | d)
         if _mi_present(mi_addr) == 0:
             _mi_nack()

@@ -19,6 +19,13 @@
 # A register read is a write of the register number followed by a read; a
 # controller that can do a repeated START between the two may; nothing here
 # depends on it.
+# One transfer at a time: the controller's transfers are serialised by
+# i2c_lock.  Without it two threads (the CardKB's poller and a shell writing
+# /dev/i2c/0/ctl, or the touch poller) interleaved their register writes on
+# the controller: tests/nrf52/renode_robot.sh caught a read started while
+# the other thread's NACK was still unhandled (the TWIM model's RULE).
+
+from kernel.sync import Mutex, mutex_lock, mutex_unlock
 
 I2C_MAX_DEV: uint32 = 8
 I2C_OK: int32 = 0
@@ -38,6 +45,7 @@ i2c_ctl_wr: Fn[int32, uint32, Ptr[uint8], uint32]
 i2c_ctl_rd: Fn[int32, uint32, Ptr[uint8], uint32]
 i2c_ctl_set: uint32 = 0
 i2c_ctl_transfers: uint64 = 0       # transfers that went to the controller
+i2c_lock: Mutex
 
 
 # The board's real bus (see the top of the file).
@@ -84,9 +92,12 @@ def i2c_write(addr: uint32, data: Ptr[uint8], n: uint32) -> int32:
     if d < 0:
         if i2c_ctl_set == 0:
             return I2C_NACK
-        i2c_ctl_transfers = i2c_ctl_transfers + 1
         cw: Fn[int32, uint32, Ptr[uint8], uint32] = i2c_ctl_wr
-        return cw(addr, data, n)
+        mutex_lock(&i2c_lock)
+        i2c_ctl_transfers = i2c_ctl_transfers + 1
+        rw: int32 = cw(addr, data, n)
+        mutex_unlock(&i2c_lock)
+        return rw
     i2c_transfers = i2c_transfers + 1
     f: Fn[int32, Ptr[uint8], uint32] = cast[Fn[int32, Ptr[uint8], uint32]](i2c_devs[d].wr)
     return f(data, n)
@@ -97,9 +108,12 @@ def i2c_read(addr: uint32, data: Ptr[uint8], n: uint32) -> int32:
     if d < 0:
         if i2c_ctl_set == 0:
             return I2C_NACK
-        i2c_ctl_transfers = i2c_ctl_transfers + 1
         cr: Fn[int32, uint32, Ptr[uint8], uint32] = i2c_ctl_rd
-        return cr(addr, data, n)
+        mutex_lock(&i2c_lock)
+        i2c_ctl_transfers = i2c_ctl_transfers + 1
+        rr: int32 = cr(addr, data, n)
+        mutex_unlock(&i2c_lock)
+        return rr
     i2c_transfers = i2c_transfers + 1
     f: Fn[int32, Ptr[uint8], uint32] = cast[Fn[int32, Ptr[uint8], uint32]](i2c_devs[d].rd)
     return f(data, n)

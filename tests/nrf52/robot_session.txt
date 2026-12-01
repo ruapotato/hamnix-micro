@@ -5,6 +5,46 @@ sh ls /dev/gpio | wc
 sh ls /dev/gpioev
 sh ls /dev/pwm /dev/servo /dev/adc /dev/spi/0 /dev/uart/1
 sh cat /dev/ticks
+# ---- I2C: TWIM0 with the model's CardKB (0x5F) and 256-byte memory (0x50)
+sh echo 'r 5f 1' > /dev/i2c/0/ctl ; echo I2CK ; cat /dev/i2c/0/ctl | tail -1
+sh echo 'w 50 10 de ad be ef' > /dev/i2c/0/ctl ; echo I2CW ; cat /dev/i2c/0/ctl | tail -1
+sh echo 'w 50 10' > /dev/i2c/0/ctl ; echo 'r 50 4' > /dev/i2c/0/ctl ; echo I2CR ; cat /dev/i2c/0/ctl | tail -1
+sh echo 'r 33 1' > /dev/i2c/0/ctl ; echo I2CNACK ; cat /dev/i2c/0/ctl | tail -1
+sh echo 'w 50 10' > /dev/i2c/0/ctl ; echo 'r 50 1' > /dev/i2c/0/ctl ; echo I2CAFTER ; cat /dev/i2c/0/ctl | tail -1
+# 32 bytes, the most a transfer takes (the pointer and 31), written and read back
+sh echo 'w 50 40 00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff 01 12 23 34 45 56 67 78 89 9a ab bc cd de ef' > /dev/i2c/0/ctl
+sh echo 'w 50 40' > /dev/i2c/0/ctl ; echo 'r 50 32' > /dev/i2c/0/ctl ; echo I2C32 ; cat /dev/i2c/0/ctl | tail -1
+sh echo 'w 50 40 00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff 01 12 23 34 45 56 67 78 89 9a ab bc cd de ef f0' > /dev/i2c/0/ctl ; echo i2c-33 status $status
+# keys typed on the CardKB reach the shell: a command, the up arrow (history)
+# and Enter again, then Fn+C (Ctrl-C) ends a running command
+mon sysbus.twim0 CardKbType "echo typed-on-cardkb"
+mon sysbus.twim0 CardKbKey 13
+sleep 2
+mon sysbus.twim0 CardKbKey 181
+mon sysbus.twim0 CardKbKey 13
+sleep 2
+sh echo CKHIST
+shn sleep 20
+sleep 1
+mon sysbus.twim0 CardKbKey 168
+sleep 1
+sh echo after-ctrl-c
+# unplugged: reads are refused, polling goes on; plugged in again, it types
+mon sysbus.twim0 CardKbPresent false
+sleep 1
+sh echo 'r 5f 1' > /dev/i2c/0/ctl ; echo I2CUNPLUG ; cat /dev/i2c/0/ctl | tail -1
+mon sysbus.twim0 CardKbPresent true
+mon sysbus.twim0 CardKbType "echo replugged"
+mon sysbus.twim0 CardKbKey 13
+sleep 2
+# the bus shared: the shell loops on the memory while the CardKB is polled,
+# and typed on meanwhile (typeahead: its command runs after the loop)
+shn for i in range(100) { echo 'w 50 80 5a a5 c3' > /dev/i2c/0/ctl ; echo 'w 50 80' > /dev/i2c/0/ctl ; echo 'r 50 3' > /dev/i2c/0/ctl ; cat /dev/i2c/0/ctl | tail -1 >> /tmp/i2cs } ; echo I2CSHARE ; wc < /tmp/i2cs ; grep -c '^5a a5 c3$' /tmp/i2cs
+sleep 1
+mon sysbus.twim0 CardKbType "echo cardkb-during-loop"
+mon sysbus.twim0 CardKbKey 13
+sleep 3
+sh echo I2CDONE ; rm /tmp/i2cs
 # ---- a pin change: pin 6 driven high from outside while a reader waits
 shn head -1 /dev/gpioev/6 > /tmp/ev6 &
 sleep 1
@@ -20,14 +60,17 @@ sh echo EV7A ; wc < /tmp/ev7
 mon sysbus.gpio0 OnGPIO 7 false
 sleep 1
 sh echo EV7B ; cat /tmp/ev7
-# the user switch (P1.02, pulled up: pressed is low)
-shn head -1 /dev/gpioev/button > /tmp/evb &
-sleep 1
+# the user switch (P1.02, pulled up: pressed is low).  Released (high)
+# first, then a reader for two changes: a press and its release
 mon sysbus.gpio1 OnGPIO 2 true
-sleep 0.3
-mon sysbus.gpio1 OnGPIO 2 false
+sleep 0.5
+shn head -2 /dev/gpioev/button > /tmp/evb &
 sleep 1
-sh echo EVB ; cat /tmp/evb
+mon sysbus.gpio1 OnGPIO 2 false
+sleep 0.3
+mon sysbus.gpio1 OnGPIO 2 true
+sleep 1
+sh echo EVB ; cat /tmp/evb ; cat /dev/gpio/button
 # a reader that a note ends
 shn cat /dev/gpioev/10 &
 sleep 1
@@ -56,6 +99,13 @@ sh echo 'deg 180' > /dev/servo/0
 sh echo 3000 > /dev/servo/0 ; echo servo-limit status $status
 sh echo 'pin 27' > /dev/servo/1 ; echo 'deg 90' > /dev/servo/1
 sh echo SERVO ; cat /dev/servo/0 /dev/servo/1
+# all four servos of PWM3 at once, one with its own limits
+sh echo 'pin 26' > /dev/servo/2 ; echo 'min 1000' > /dev/servo/2 ; echo 'max 2000' > /dev/servo/2 ; echo 'deg 45' > /dev/servo/2
+sh echo 'pin 41' > /dev/servo/3 ; echo 'deg 180' > /dev/servo/3
+sh echo 1000 > /dev/servo/0
+sh echo 900 > /dev/servo/2 ; echo servo-own-limit status $status
+sh echo SERVO2 ; cat /dev/servo/2
+sh echo off > /dev/servo/2 ; echo off > /dev/servo/3
 sh echo off > /dev/servo/0 ; echo off > /dev/servo/1
 # ---- the ADC: 1650 mV at AIN2 (P0.04), 2050 mV at AIN5 (P0.29: half the battery)
 mon sysbus.saadc SetMillivolts 2 1650
@@ -76,6 +126,20 @@ sh echo SPI2 ; cat /dev/spi/0/ctl
 sh cat /dev/spi/0/data | wc
 sh echo 'count 3' > /dev/spi/0/ctl ; cat /dev/spi/0/data | wc
 sh echo 1 > /dev/gpio/14 ; echo gpio-while-spi status $status
+# a jumper from MOSI (13) to MISO (15): what goes out comes back
+mon sysbus.spim2 Loopback true
+sh echo 'cs none' > /dev/spi/0/ctl ; echo 'mode 0' > /dev/spi/0/ctl ; echo 'x 01 02 a5 5a ff 00 80 7f' > /dev/spi/0/ctl
+sh echo SPILOOP ; cat /dev/spi/0/ctl | tail -1
+sh echo 'order lsb' > /dev/spi/0/ctl ; echo 'mode 2' > /dev/spi/0/ctl ; echo 'x c3 3c' > /dev/spi/0/ctl
+sh echo SPILSB ; cat /dev/spi/0/ctl | tail -1
+sh echo 'order msb' > /dev/spi/0/ctl ; echo 'mode 0' > /dev/spi/0/ctl
+# 289 bytes in one write (the shell's echo writes its line at once): two
+# chunks (256 + 33) in one transfer; the first 256 are kept and must equal
+# what was sent
+sh a = "0123456789abcdef" ; b = "$a$a$a$a$a$a$a$a$a$a$a$a$a$a$a$a" ; echo "$b$a$a" > /dev/spi/0/data
+sh echo SPIBIG ; cat /dev/spi/0/data > /tmp/sr ; wc < /tmp/sr ; echo $b > /tmp/sq ; cat /tmp/sq /tmp/sr | sort | uniq -u | wc
+sh rm /tmp/sr /tmp/sq
+mon sysbus.spim2 Loopback false
 sh echo off > /dev/spi/0/ctl
 sh echo 0 > /dev/gpio/14 ; echo gpio-after-spi status $status
 # ---- the second UART: the model wires TX to RX

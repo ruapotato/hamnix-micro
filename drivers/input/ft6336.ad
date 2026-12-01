@@ -1,0 +1,334 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- FocalTech FT6336U capacitive touch controller (I2C 0x38),
+# the touch panel of the Hosyond 3.5" ST7796U board, on the same I2C bus as
+# the CardKB (Teensy 4.1: SDA pin 18, SCL pin 19).
+#
+# Written from FocalTech's FT6336U data sheet and its register application
+# note (tests/imxrt/models/ft6336_model.ad is the same reading, and lists
+# the registers).  UNTESTED ON HARDWARE.  The chip's INT line is not wired
+# on the kit, so the panel is polled (every FT_POLL_MS) by a kernel thread:
+# one read of TD_STATUS and the first point, 5 bytes.  Only the first point
+# is used; a second finger is ignored.
+#
+# Touches are a file in Hamnix's /dev/mouse style (Hamnix's devmouse.ad,
+# its absolute-pointer form):
+#
+#     /dev/mouse      each read waits for the next event and returns one
+#                     line: "X Y BUTTONS 0 1": screen pixels, BUTTONS 1
+#                     while the finger is down (a press, then moves) and 0
+#                     at the lift (at the last place), wheel 0, "1" for
+#                     absolute.  (Hamnix's read returns 0 when nothing is
+#                     waiting; here it waits, as /dev/gpioev does.)
+#     /dev/touchctl   reads "chip 64 vendor 11 present 1 down 0 x 0 y 0
+#                     swap 1 flipx 0 flipy 0 events N dropped N errors N";
+#                     takes "swap 0|1", "flipx 0|1", "flipy 0|1"
+#
+# Screen coordinates: the controller reports in the panel's native portrait
+# frame (X 0..319, Y 0..479).  The console draws landscape (MADCTL MV), in
+# which a native point (x, y) shows at (y, x): so "swap 1" by default.  If
+# the glass is mounted the other way round on a board, flipx / flipy mirror
+# it; which one a board needs can only be found on the board.
+#
+# Events wait in a ring of FT_RING; moves while a reader is away are merged
+# into the last queued move (a reader gets where the finger is now), and a
+# full ring drops the oldest event (counted).
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import thread_create, thread_sleep, WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2
+from drivers.i2c.bus import i2c_write, i2c_read
+
+FT_ADDR: uint32 = 0x38
+FT_REG_DEV_MODE: uint32 = 0x00
+FT_REG_TD_STATUS: uint32 = 0x02
+FT_REG_G_MODE: uint32 = 0xA4
+FT_REG_CHIP: uint32 = 0xA3
+FT_REG_VENDOR: uint32 = 0xA8
+FT_POLL_MS: uint64 = 20
+FT_PROBE_MS: uint64 = 1000          # while no chip answers, look again this often
+FT_RING: uint32 = 16
+
+ft_w: uint32 = 480                  # the screen, in the orientation drawn
+ft_h: uint32 = 320
+ft_swap: uint32 = 1
+ft_flipx: uint32 = 0
+ft_flipy: uint32 = 0
+ft_chip: uint32 = 0
+ft_vendor: uint32 = 0
+ft_present: uint32 = 0
+ft_down: uint32 = 0
+ft_x: uint32 = 0                    # the last place, screen pixels
+ft_y: uint32 = 0
+ft_events: uint64 = 0
+ft_dropped: uint64 = 0
+ft_errors: uint64 = 0               # polls the chip did not answer
+ft_on: uint32 = 0
+
+# the ring: x, y, buttons (bit 0), kind (1 press, 2 move, 3 lift) per entry
+ft_ex: Array[16, uint16]
+ft_ey: Array[16, uint16]
+ft_eb: Array[16, uint8]
+ft_head: uint32 = 0                 # next to read
+ft_n: uint32 = 0
+ft_wq: WaitQueue
+
+
+def ft6336_set_screen(w: uint32, h: uint32):
+    ft_w = w
+    ft_h = h
+
+
+def _rd_regs(reg: uint32, out: Ptr[uint8], n: uint32) -> int32:
+    r: Array[1, uint8]
+    r[0] = cast[uint8](reg)
+    if i2c_write(FT_ADDR, &r[0], 1) != 0:
+        return -1
+    if i2c_read(FT_ADDR, out, n) != 0:
+        return -1
+    return 0
+
+
+def _wr_reg(reg: uint32, v: uint32) -> int32:
+    b: Array[2, uint8]
+    b[0] = cast[uint8](reg)
+    b[1] = cast[uint8](v)
+    return i2c_write(FT_ADDR, &b[0], 2)
+
+
+# Look for the chip: its id registers, then working mode and polling mode
+# (INT, if it were wired, stays low while touched).  0, or -1 when nothing
+# answers at 0x38.  Another FocalTech chip of the family (FT6206 06, FT6236
+# 36) is taken too: the registers used are the same.
+def ft6336_probe() -> int32:
+    b: Array[1, uint8]
+    if _rd_regs(FT_REG_CHIP, &b[0], 1) != 0:
+        ft_present = 0
+        return -1
+    ft_chip = cast[uint32](b[0])
+    if _rd_regs(FT_REG_VENDOR, &b[0], 1) == 0:
+        ft_vendor = cast[uint32](b[0])
+    _wr_reg(FT_REG_DEV_MODE, 0)
+    _wr_reg(FT_REG_G_MODE, 0)
+    ft_present = 1
+    return 0
+
+
+def _queue(x: uint32, y: uint32, kind: uint32):
+    irq: uint32 = cpu_irq_save()
+    if kind == 2 and ft_n > 0:
+        last: uint32 = (ft_head + ft_n - 1) % FT_RING
+        if ft_eb[last] == 2 + 4:        # a move nobody has read yet: now here
+            ft_ex[last] = cast[uint16](x)
+            ft_ey[last] = cast[uint16](y)
+            cpu_irq_restore(irq)
+            wq_wake_all(&ft_wq)
+            return
+    if ft_n == FT_RING:
+        ft_head = (ft_head + 1) % FT_RING
+        ft_n = ft_n - 1
+        ft_dropped = ft_dropped + 1
+    i: uint32 = (ft_head + ft_n) % FT_RING
+    ft_ex[i] = cast[uint16](x)
+    ft_ey[i] = cast[uint16](y)
+    b: uint32 = 0
+    if kind != 3:
+        b = 4                           # bit 2: the finger is down
+    ft_eb[i] = cast[uint8](kind | b)
+    ft_n = ft_n + 1
+    ft_events = ft_events + 1
+    cpu_irq_restore(irq)
+    wq_wake_all(&ft_wq)
+
+
+# Native panel coordinates -> the screen's.
+def ft6336_map(nx: uint32, ny: uint32, sx: Ptr[uint32], sy: Ptr[uint32]):
+    x: uint32 = nx
+    y: uint32 = ny
+    if ft_swap != 0:
+        x = ny
+        y = nx
+    if x >= ft_w:
+        x = ft_w - 1
+    if y >= ft_h:
+        y = ft_h - 1
+    if ft_flipx != 0:
+        x = ft_w - 1 - x
+    if ft_flipy != 0:
+        y = ft_h - 1 - y
+    sx[0] = x
+    sy[0] = y
+
+
+# One poll: read TD_STATUS and the first point, queue what changed.
+# 1 when an event was queued, 0 when none, -1 when the chip did not answer.
+def ft6336_poll() -> int32:
+    d: Array[5, uint8]
+    if _rd_regs(FT_REG_TD_STATUS, &d[0], 5) != 0:
+        ft_errors = ft_errors + 1
+        ft_present = 0
+        return -1
+    pts: uint32 = cast[uint32](d[0]) & 15
+    if pts > 2:
+        return 0                        # not a report (the chip busy, or noise on the bus)
+    if pts == 0:
+        if ft_down == 0:
+            return 0
+        ft_down = 0
+        _queue(ft_x, ft_y, 3)
+        return 1
+    nx: uint32 = ((cast[uint32](d[1]) & 15) << 8) | cast[uint32](d[2])
+    ny: uint32 = ((cast[uint32](d[3]) & 15) << 8) | cast[uint32](d[4])
+    x: uint32 = 0
+    y: uint32 = 0
+    ft6336_map(nx, ny, &x, &y)
+    if ft_down == 0:
+        ft_down = 1
+        ft_x = x
+        ft_y = y
+        _queue(x, y, 1)
+        return 1
+    if x == ft_x and y == ft_y:
+        return 0
+    ft_x = x
+    ft_y = y
+    _queue(x, y, 2)
+    return 1
+
+
+# The next event as a /dev/mouse line, taken off the ring: its length, or 0
+# when none is waiting.  `out` holds at least 32 bytes.
+def ft6336_event_text(out: Ptr[uint8]) -> uint64:
+    irq: uint32 = cpu_irq_save()
+    if ft_n == 0:
+        cpu_irq_restore(irq)
+        return 0
+    x: uint32 = cast[uint32](ft_ex[ft_head])
+    y: uint32 = cast[uint32](ft_ey[ft_head])
+    b: uint32 = (cast[uint32](ft_eb[ft_head]) >> 2) & 1
+    ft_head = (ft_head + 1) % FT_RING
+    ft_n = ft_n - 1
+    cpu_irq_restore(irq)
+    o: DtOut
+    o.p = out
+    o.n = 0
+    o.cap = 32
+    dt_u(&o, cast[uint64](x))
+    dt_c(&o, 32)
+    dt_u(&o, cast[uint64](y))
+    dt_c(&o, 32)
+    dt_u(&o, cast[uint64](b))
+    dt_s(&o, " 0 1\n")
+    return o.n
+
+
+def ft6336_pending() -> uint32:
+    return ft_n
+
+
+def _mouse_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[32, uint8]
+    irq: uint32 = cpu_irq_save()
+    while ft_n == 0:
+        wq_wait(&ft_wq, WAIT_FOREVER)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+    cpu_irq_restore(irq)
+    l: uint64 = ft6336_event_text(&text[0])
+    return devtree_text(&text[0], l, buf, n, 0)
+
+
+def ft6336_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
+    o: DtOut
+    o.p = out
+    o.n = 0
+    o.cap = cap
+    dt_s(&o, "chip ")
+    dt_x2(&o, ft_chip)
+    dt_s(&o, " vendor ")
+    dt_x2(&o, ft_vendor)
+    dt_s(&o, " present ")
+    dt_u(&o, cast[uint64](ft_present))
+    dt_s(&o, " down ")
+    dt_u(&o, cast[uint64](ft_down))
+    dt_s(&o, " x ")
+    dt_u(&o, cast[uint64](ft_x))
+    dt_s(&o, " y ")
+    dt_u(&o, cast[uint64](ft_y))
+    dt_s(&o, " swap ")
+    dt_u(&o, cast[uint64](ft_swap))
+    dt_s(&o, " flipx ")
+    dt_u(&o, cast[uint64](ft_flipx))
+    dt_s(&o, " flipy ")
+    dt_u(&o, cast[uint64](ft_flipy))
+    dt_s(&o, " events ")
+    dt_u(&o, ft_events)
+    dt_s(&o, " dropped ")
+    dt_u(&o, ft_dropped)
+    dt_s(&o, " errors ")
+    dt_u(&o, ft_errors)
+    dt_c(&o, 10)
+    return o.n
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    text: Array[160, uint8]
+    l: uint64 = ft6336_ctl_text(&text[0], 160)
+    return devtree_text(&text[0], l, buf, n, pos)
+
+
+# "swap 0|1", "flipx 0|1", "flipy 0|1".  0 or -22.
+def ft6336_ctl(buf: Ptr[uint8], n: uint64) -> int64:
+    s: DtIn
+    ok: uint32 = 0
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    which: uint32 = 0
+    if dt_word(&s, "swap") != 0:
+        which = 1
+    elif dt_word(&s, "flipx") != 0:
+        which = 2
+    elif dt_word(&s, "flipy") != 0:
+        which = 3
+    else:
+        return dt_fail(-22, "touch: swap, flipx or flipy, then 0 or 1")
+    v: uint64 = dt_num(&s, 0, &ok)
+    if ok == 0 or v > 1 or dt_end(&s) == 0:
+        return dt_fail(-22, "touch: the value is 0 or 1")
+    if which == 1:
+        ft_swap = cast[uint32](v)
+    elif which == 2:
+        ft_flipx = cast[uint32](v)
+    else:
+        ft_flipy = cast[uint32](v)
+    return cast[int64](n)
+
+
+def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return ft6336_ctl(buf, n)
+
+
+def _ft_main(arg: uint64) -> int64:
+    while 1 == 1:
+        if ft_present == 0:
+            if ft6336_probe() != 0:
+                thread_sleep(FT_PROBE_MS)
+                continue
+        ft6336_poll()
+        thread_sleep(FT_POLL_MS)
+    return 0
+
+
+# The files, and the thread that polls.  The chip need not be there: it is
+# looked for every FT_PROBE_MS until it answers.  0.
+def ft6336_start() -> int32:
+    if ft_on != 0:
+        return 0
+    ft_on = 1
+    wq_init(&ft_wq)
+    devtree_add("mouse", cast[uint64](&_mouse_rd), 0, 0)
+    devtree_add("touchctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
+    thread_create("touch", cast[uint64](&_ft_main), 0, 5, 1024, 0)
+    return 0

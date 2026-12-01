@@ -214,7 +214,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
     // first byte is 0x9F is answered like a flash chip's "read id"
     // (FF C8 40 15, then FF); any other transfer gets every byte back
     // inverted (so that the test sees that bytes went out and came in, in
-    // order).  Each transfer is logged:
+    // order).  With `sysbus.spim2 Loopback true` there is no device and MOSI
+    // is wired to MISO (a jumper from pin 13 to pin 15): every byte comes
+    // back as it went out.  Each transfer is logged:
     //   HmNrfSpim: 4 bytes, 1000000 Hz, mode 0, msb, pins 14 13 15
     public class HmNrfSpim : IDoubleWordPeripheral, IKnownSize
     {
@@ -231,6 +233,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         }
 
         public ulong Transfers { get; private set; }
+        public bool Loopback { get; set; }
 
         public uint ReadDoubleWord(long offset)
         {
@@ -296,7 +299,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             var rx = new byte[rxn];
             for(var i = 0; i < rx.Length; i++)
             {
-                if(tx.Length > 0 && tx[0] == 0x9F)
+                if(Loopback)
+                {
+                    rx[i] = i < tx.Length ? tx[i] : (byte)orc;
+                }
+                else if(tx.Length > 0 && tx[0] == 0x9F)
                 {
                     byte[] id = { 0xFF, 0xC8, 0x40, 0x15 };
                     rx[i] = i < id.Length ? id[i] : (byte)0xFF;

@@ -34,7 +34,8 @@ from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_c
 from mm.slab import kmalloc, kfree
 from fs.procfs import proc_screen_fn, proc_screen_set
 from fs.devtree import devtree_add, devtree_text, DtOut, dt_c, dt_s, dt_u, dt_x2, DtIn, dt_in, dt_end, dt_word, dt_num
-from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_fill, st7796_apply, st_w, st_h, st_madctl, st_invert, st_windows, st_bytes, st_errors
+from kernel.sync import mutex_lock, mutex_unlock
+from drivers.display.st7796 import st_lock, st7796_window, st7796_pixels, st7796_fill, st7796_apply, st_w, st_h, st_madctl, st_invert, st_windows, st_bytes, st_errors
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 
@@ -74,6 +75,7 @@ cc_updates: uint64 = 0
 cc_scrolls: uint64 = 0
 cc_chars: uint64 = 0
 cc_pix: uint64 = 0                  # the scratch of one window (CC_RUN cells)
+cc_hold: uint32 = 0                 # the screen lent to /dev/draw: the cells change, nothing is drawn
 
 
 def _pal():
@@ -386,8 +388,13 @@ def _draw_span(x0: uint32, x1: uint32, y: uint32):
 # drawing, with interrupts on: a cell changed meanwhile marks its row dirty
 # again, so the next update draws it (nothing shown stays stale).
 def ccon_update():
+    mutex_lock(&st_lock)
     irq: uint32 = cpu_irq_save()
     cc_pending = 0
+    if cc_hold != 0:
+        cpu_irq_restore(irq)
+        mutex_unlock(&st_lock)
+        return
     full: uint32 = cc_full
     cc_full = 0
     d0: Array[24, uint8]
@@ -424,6 +431,7 @@ def ccon_update():
     cc_cur_x = cx
     cc_cur_y = cy
     cc_updates = cc_updates + 1
+    mutex_unlock(&st_lock)
 
 
 def _cc_main(arg: uint64) -> int64:
@@ -499,6 +507,14 @@ def ccon_refresh():
     if sched_running != 0:
         wq_wake_all(&cc_wq)
     cpu_irq_restore(irq)
+
+
+# The screen lent to another driver (drivers/display/draw.ad): while held
+# the console keeps its cells but draws nothing; given back, it redraws all.
+def ccon_hold(on: uint32):
+    cc_hold = on
+    if on == 0:
+        ccon_refresh()
 
 
 def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:

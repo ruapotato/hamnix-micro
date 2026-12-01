@@ -58,6 +58,10 @@ exist depends on the board, below.)
 | `/dev/screen/text` | the characters on the text cells, a line per row | text for the screen, as the console would print it |
 | `/dev/screen/data` | the frame buffer (800 x 480 at 1 bit: 48000 bytes, most significant bit left); seekable | pixels, shown at the next refresh, which the write requests |
 | `/dev/keys` | | text, typed key by key on the emulated key matrix |
+| `/dev/mouse` | Teensy 4.1: the panel's touch (FT6336U), Hamnix's absolute-pointer line: each read waits for the next touch event and returns `X Y BUTTONS 0 1` (screen pixels; BUTTONS 1 at the press and while moving, 0 at the lift, at the last place) | |
+| `/dev/touchctl` | `chip 64 vendor 11 present 1 down 0 x 0 y 0 swap 1 flipx 0 flipy 0 events N dropped N errors N` | `swap 0\|1`, `flipx 0\|1`, `flipy 0\|1`: how the touch's native portrait frame maps to the screen |
+| `/dev/draw/scene` | the display list on the screen | a display list, a line an op (`fill`, `rect`, `stroke`, `text`, `glyphs`; [`graphics-plan.md`](graphics-plan.md) 4.4); a write at offset 0 starts a new one; shown at `commit` |
+| `/dev/draw/ctl` | `size 480 320 depth 16 gen N ops N pixels N bands N console 0\|1` | `commit` (the list written becomes the screen; the console stops drawing), `console` (the screen back to the console), `noconsole` |
 | `/dev/flash` | the raw flash device, seekable ([`flash.md`](flash.md)) | only after `rawon` and with no file system mounted: a write that begins on a sector boundary erases the sector first |
 | `/dev/flashctl` | geometry, JEDEC id, whether a file system is mounted and if not why, sector and erase counts | `mount`, `unmount`, `format`, `format force`, `sync`, `check`, `rawon`, `rawoff` |
 | `/dev/model/sht4x` | `ticks 26214 32768 writes 4 reads 4` | `ticks T RH`: what the emulated sensor measures, in the data sheet's raw units (T = -45 + 175 * ticks / 65535 C, RH = -6 + 125 * ticks / 65535 %) |
@@ -91,6 +95,8 @@ there and behave as in milestone 4 (Hamnix's `date` reads
 | `pwm/*`, `servo/*` | | | `pwm/0`..`2` (PWM0..2), `servo/0`..`3` (PWM3's four channels) | |
 | `adc/*` | | | AIN on P0.02 03 04 05 28 30 (A4 A5 A0 A1 A3 A2), `vdd`, `battery` (P0.29 behind its 1:2 divider) | |
 | `spi/0/*` | | | SPIM2, default pins SCK 14 MOSI 13 MISO 15 (the header's) | |
+| `mouse`, `touchctl` | | | | the FT6336U touch on the panel (I2C 0x38, polled) |
+| `draw/*` | | | | the ST7796 panel ([`graphics-plan.md`](graphics-plan.md) stage b, first step) |
 | `uart/1/*` | | | UARTE1 on any two header pins | |
 | `model/*` | | yes | | |
 
@@ -248,10 +254,18 @@ To see whether it answers: `echo "r 5f 1" > /dev/i2c/0/ctl ; cat /dev/i2c/0/ctl`
 (`nack` when nothing is there).
 
 **Neither has run on a chip.** The Teensy's LPI2C driver was tested against
-a register model (`tests/imxrt/drvtest.sh`); the Feather's TWIM driver has
-no emulator model at all (Renode's nRF52840 models used here have no TWIM:
-there the peripheral does not answer and the board starts without I2C, as
-before). The key mapping is tested (`tests/imxrt/kittest.sh`).
+a register model (`tests/imxrt/drvtest.sh`), and the CardKB's polling and the
+touch controller through it (`tests/imxrt/kittest.sh`). The Feather's TWIM
+driver runs in Renode against this tree's TWIM model
+(`tests/nrf52/renode/HmNrfTwim.cs`: a CardKB at 0x5F and a 256-byte memory
+at 0x50 on its bus; in `tests/nrf52/renode_robot.sh` only, the other
+Renode machines have no TWIM and start without I2C, as before): register
+reads and writes, a NACK, 32-byte transfers, keys typed on the CardKB
+reaching the shell (a command, the up arrow, Fn+C as Ctrl-C), unplugging
+and plugging it in again, and the shell using the bus while the CardKB is
+polled. That last one found a bug: two threads on the bus interleaved their
+transfers (the TWIM model saw a read started while the other thread's NACK
+was unhandled); the bus now has a lock (`drivers/i2c/bus.ad`).
 
 ## A robot's brain: a walkthrough
 

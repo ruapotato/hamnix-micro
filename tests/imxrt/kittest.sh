@@ -45,4 +45,8 @@ mapfile -t C < <(sed -n '/^text console:/,/^frame /p' $B/frames.txt | sed -n '2,
 [ "${C[0]:-}" = "hamsh\$ cat /proc/version" ] && [ "${C[2]:-}" = "green inverse bright red" ] && [ "${C[3]:-}" = "hamsh\$" ] \
     && echo "ok: the coloured console frame reads back the same lines ($B/console.png)" \
     || { echo "FAIL: the console frame reads: ${C[*]:-}"; rc=1; }
+mapfile -t D < <(sed -n '/^text draw:/,/^frame /p' $B/frames.txt | sed -n '2,25p' | sed 's/^    |//')
+[[ "${D[10]:-}" == *"Hello from /dev/draw"* ]] \
+    && echo "ok: the /dev/draw frame: the glyphs op reads back from its pixels ($B/draw.png)" \
+    || { echo "FAIL: the draw frame's row 10 reads '${D[10]:-}'"; rc=1; }
 exit $rc

@@ -11,7 +11,8 @@
 #           pin 27 SCK, pin 26 MOSI, pin 39 MISO (not needed), pin 38 CS
 #           (LPSPI3_PCS0); pin 9 D/C, pin 8 RESET, and the backlight from
 #           pin 7 (on).  The console is drawn on it (drivers/display/ccon.ad)
-#           as well as sent to the UART.  SPI1 rather than SPI (pins 10-13)
+#           as well as sent to the UART; /dev/draw draws display lists on
+#           it (drivers/display/draw.ad).  SPI1 rather than SPI (pins 10-13)
 #           because pin 13 is the LED, the only thing that shows a boot that
 #           fails before the console works.
 #   keys    the CardKB, polled on I2C; what it types is console input
@@ -31,6 +32,7 @@ from soc.imxrt1062.soc import LPSPI3_BASE, LPI2C1_BASE, CCM_GATE_LPSPI3, ccm_gat
 from drivers.i2c.bus import i2c_set_controller
 from drivers.display.st7796 import st7796_init
 from drivers.display.ccon import ccon_start
+from drivers.display.draw import draw_start
 from drivers.input.cardkb import cardkb_start
 from drivers.input.ft6336 import ft6336_start
 from board.board import t41_i2c_init, t41_panel_on
@@ -117,6 +119,7 @@ def board_display_start() -> int32:
     if ccon_start() != 0:
         kputs("panel: no memory for the text cells; no panel\n")
         return -1
+    draw_start()                        # /dev/draw (drivers/display/draw.ad)
     panel_up = 1
     t41_panel_on()
     kputs("panel: ST7796 480 x 320 on LPSPI3 (pins 26/27/38, D/C 9, reset 8) at ")

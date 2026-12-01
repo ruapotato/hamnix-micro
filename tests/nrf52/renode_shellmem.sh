@@ -38,7 +38,7 @@ idle="$(shell_kb idle-ps)"; trimmed="$(shell_kb trimmed-ps)"; final="$(shell_kb 
 LIMIT_KB=28      # 24 before the room for the collector was kept in the block (docs/shell-memory.md, 9)
 [ -n "$idle" ] && [ "$idle" -le $LIMIT_KB ] && ok "the shell at its first prompt is a block of $idle KB (stack, data and heap; the limit here is $LIMIT_KB)" || bad "the shell at its first prompt: '$idle' KB, want at most $LIMIT_KB"
 expect "the arenas at the prompt, and the heap behind them" $S '^arenas nodes=[0-9]+/[0-9]+ .* heap=[0-9]+/[0-9]+ peak=[0-9]+ grows=[0-9]+ nomem=0$'
-expect "a loop of 300 iterations in one line (more values than the arena of 256 held before it could grow)" $S '^grown 44850$'
+expect "a loop of 300 iterations and a list of 300 numbers in one line (more values than the arena of 256 held before it could grow)" $S '^grown 45150$'
 g="$(awk '$0=="grown-arenas"{on=1} on && /^arenas /{print; exit}' $S | sed -n 's/.* grows=\([0-9]*\) .*/\1/p')"
 [ -n "$g" ] && [ "$g" -ge 1 ] && ok "... the arenas grew for it ($g times)" || bad "the arenas did not grow (grows='$g')"
 [ -n "$trimmed" ] && [ "$trimmed" -le $LIMIT_KB ] && ok "... and at the next prompt the shell is $trimmed KB again: the memory went back to the system" || bad "after the loop the shell is '$trimmed' KB, want at most $LIMIT_KB"

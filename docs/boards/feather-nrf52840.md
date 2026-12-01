@@ -244,7 +244,9 @@ in `tests/nrf52/check_image.py`. Newer Adafruit bootloaders raise the
 limit to 0xED000; updating the bootloader is the board owner's decision,
 and the image does not depend on it.
 
-Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`):
+Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`; the
+everyday commands of 2026-12-01 took 11,408 bytes of the 32,056 that were
+spare: [`../handbook.md`](../handbook.md), section 8.6):
 
 | | address | bytes |
 |--|--|--|
@@ -252,9 +254,9 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`):
 | stage-0 of the firmware self-update: reset stub and flasher, 4,900 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
 | vector table, image table, kernel code and constants (flash storage, USB, the robot drivers included) | 0x28000..0x596D0 | 202,448 |
 | unused (the `/bin` window starts on a 128 KB boundary for the MPU; kernel code may grow into it) | 0x596D0..0x60000 | 26,928 |
-| `/bin`: 40 programs, run in place | 0x60000..0xA5240 | 283,200 |
-| `.data` initial values | 0xA5240..0xA52C8 | 136 |
-| **spare below 0xAD000** | 0xA52C8..0xAD000 | **32,056** |
+| `/bin`: 43 programs, run in place | 0x60000..0xA7ED0 | 294,608 |
+| `.data` initial values | 0xA7ED0..0xA7F58 | 136 |
+| **spare below 0xAD000** | 0xA7F58..0xAD000 | **20,648** |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
 
 RAM, at this commit:

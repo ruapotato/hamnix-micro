@@ -946,6 +946,59 @@ EOF
   with `/` full, the command is not started (the error is that of a
   redirection from a file that cannot be opened).
 
+### 8.6 The commands at the prompt
+
+`help` prints the index. What a Unix user types first is either part of
+the shell (no process is started, and nothing of it is in RAM until it
+runs) or a program in `/bin` (its code runs from flash; a block of RAM
+while it runs: [`shell-memory.md`](shell-memory.md), section 6).
+`which NAME` says which.
+
+* **Built into hamsh:** `cd pushd popd dirs pwd echo export unset alias
+  unalias source read exit true false jobs fg bg wait kill bind mount
+  unmount ns enter svc`, and since 2026-12-01 `history` (the lines Up
+  brings back, numbered), `env` (the exported variables, as a program
+  gets them; `env CMD` is not there: `export` sets a variable), `which`,
+  `printf FORMAT ARGS` (`%s %c %d %i %u %x %X %o %%`, a width, `-` and `0`;
+  `\n \t \r \a \e \\ \NNN`; the format again while arguments are left;
+  one write, as `echo`, for a device file), `clear`, `basename PATH
+  [SUFFIX]`, `dirname PATH`, and `mount` alone, which lists this process's
+  namespace (`/proc/self/ns`).
+* **Programs:** `cat cp cut date df echo free grep head kill ls mkdir mv od
+  ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix), `sleep
+  setdate halt suspend idlestat mkflashfs exportfs help`, and since
+  2026-12-01 `uptime` (`12:00:05 UTC up 1 day, 21:42, 3 processes, idle
+  97.4%`: the clock when it is set, the processes now running and the share
+  of the time the processor was idle, from `/proc/uptime`; there is no load
+  average to print), `uname [-srma]` (from `/proc/version`; `-m` is the
+  board) and `cmp [-s] A B` (the first byte that differs, POSIX's output).
+
+Their cost in the Feather's flash, measured as the end of the image
+(which must stay below 0xAD000): the seven built-ins, `mount` alone and
+the here-document in `$( )` 4.4 KB of shell code (`printf` 1.6 KB, `which`
+1 KB, `history` 0.4 KB, `basename` and `dirname` 0.6 KB together, `env`
+and `clear` 0.3 KB), `help`'s new lines 0.3 KB, `uptime` 3.0 KB, `uname`
+1.6 KB, `cmp` 2.0 KB; 11.4 KB in all, 20.6 KB left. The shell's static
+data went down by 96 bytes (the list of verbs Tab offers is read from
+flash now, not copied into RAM); each program's block is 2.5 KB while it
+runs (stack used in the Renode session: `uptime` 680, `uname` 608, `cmp`
+880 bytes of 2,048).
+
+Looked at and left out, with the reason:
+
+| Command | Why not |
+|--|--|
+| `whoami`, `id` | one user, uid 1, and no names (`setuid` alone prints the uid; the kernel refuses a change: "there is one user") |
+| `dmesg` | the kernel keeps no log: its messages go to the console as they happen; a ring for them would be kernel RAM taken for good |
+| `test`, `[` | the shell's `if` takes expressions (`if n == 42 { }`, `if $(cat /dev/gpio/26) == "0"`); `[` starts a list in its language |
+| `xargs` | `for w in $(cmd) { ... }` does it in the shell, without a process per batch |
+| `find`, `du` | a walk of the tree with a table of names per level: 2-3 KB each of the 20 KB left; `ls -l` gives sizes, `df` the totals |
+| `diff` | a line diff needs both files in RAM and a table between them; `cmp` answers "are they the same, and where not" |
+| `xxd`, `hexdump` | `od` prints hex bytes, 16 a line |
+| `yes` | writes until the reader of its pipe has gone; seldom wanted here, and `for i in range(N) { echo y }` does it in the shell |
+| `top` | a screen that redraws: `ps` and `uptime` give the snapshot, `idlestat N` the idle share over N seconds |
+| `env NAME=V CMD` | `export NAME=V` then `CMD`, or `ns { }` for a namespace of its own |
+
 ## 9. Namespaces
 
 A namespace is the table that says which server stands behind which

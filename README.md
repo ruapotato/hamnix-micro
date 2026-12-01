@@ -338,6 +338,24 @@ the two-instruction system-call stub of user programs. The kernel is Adder.
 The only C is third-party driver code, its small library shim and test
 fixtures.
 
+## Commands
+
+`help` at the prompt is the index; `which NAME` says what a name runs.
+
+- **Built into the shell:** `cd pushd popd dirs pwd echo printf export
+  unset env alias unalias source read history which clear basename dirname
+  exit true false jobs fg bg wait kill bind mount unmount svc`, and the
+  blocks `ns { }`, `ns clean { }`, `enter NAME { }`. `mount` alone lists
+  the namespace.
+- **In `/bin`:** `cat cp cut date df echo free grep head kill ls mkdir mv
+  od ps rm seq sort tail tee touch tr uniq vi wc` (Hamnix's), `uptime
+  uname cmp sleep setdate halt suspend idlestat mkflashfs exportfs help`,
+  and test and board programs (`ptest`, `notetest`, `keypress`,
+  `servosweep` on the Feather).
+- **Not there, on purpose:** `whoami`/`id` (one user), `dmesg` (no kernel
+  log), `test`/`[` (the shell's `if` takes expressions), `find`, `du`,
+  `diff`, `xargs`, `top`; the handbook, section 8.6, says why for each.
+
 ## Writing a program
 
 ```python

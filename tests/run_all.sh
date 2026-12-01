@@ -506,6 +506,19 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # for lines until the end word and the `)` (a `)` in the body is the body's)
     shn 'hd = $(tr a-z A-Z << EOF'; sleep 0.3; shn 'inside (the) body'; sleep 0.3; shn 'EOF'; sleep 0.3; shn ')'
     sh 'echo got $hd'
+    # the everyday commands of 2026-12-01: built-ins (history env which clear
+    # printf basename dirname, mount alone)
+    sh 'which ls cd exit nosuchcmd'
+    sh 'which nosuchcmd ; echo which-status $status'
+    sh 'env | grep PATH'
+    sh "printf '%%s=%%03d|%%-3s|%%x %%c\\\\n' n 7 ab 255 zed"
+    sh "printf '%%s,' one two three ; echo"
+    sh 'basename /tmp/some-dir/my-file.txt .txt'
+    sh 'dirname /tmp/some-dir/my-file.txt'
+    sh 'echo history-mark-xyz'
+    sh 'history | grep mark-xyz'
+    sh 'clear | od'
+    sh 'echo mount-list ; mount ; echo mount-list-end'
     # a redirection that cannot be opened: an error, status 1, the program not started
     shn 'cat < /no/such/file'
     sh 'echo no-input $status'
@@ -916,6 +929,20 @@ expect "shell: Tab completes a command name (ec -> echo)" $S '^completed-command
 expect "shell: Ctrl-C ends a three-stage pipeline (status 130)" $S '^pipeline interrupted 130$'
 expect "shell: a here-document typed at the prompt is the command's input" $S '^a here-document line$'
 expect "shell: a here-document inside \$( ), typed at the prompt" $S '^got INSIDE \(THE\) BODY$'
+expect "which: a program" $S '^/bin/ls$'
+expect "which: a built-in" $S '^cd: shell built-in$'
+expect "which: a verb of the shell itself" $S '^exit: shell built-in$'
+expect "which: a name that is nothing" $S '^which: nosuchcmd: not found$'
+expect "which: ... status 1" $S '^which-status 1$'
+expect "env lists the environment" $S '^PATH=/bin'
+expect "printf: %s, %03d, %-3s, %x, %c" $S '^n=007\|ab \|ff z$'
+expect "printf: the format again while arguments are left" $S '^one,two,three,$'
+expect "basename PATH SUFFIX" $S '^my-file$'
+expect "dirname" $S '^/tmp/some-dir$'
+expect "history lists the typed lines, numbered" $S '^ +[0-9]+  echo history-mark-xyz$'
+expect "clear: cursor home, erase the screen" $S '^1b 5b 48 1b 5b 32 4a$'
+awk '$0=="mount-list"{on=1;next} $0=="mount-list-end"{on=0} on' $S | grep -qx "bind '#r' /bin" \
+    && ok "mount alone lists the namespace" || bad "mount alone did not list bind '#r' /bin"
 expect "shell: ... with status 0" $S '^heredoc 0$'
 expect "shell: a redirection from a file that is not there: an error, the program is not started" $S '^hamsh: cannot open /no/such/file for reading: file does not exist$'
 expect "shell: ... with status 1" $S '^no-input 1$'

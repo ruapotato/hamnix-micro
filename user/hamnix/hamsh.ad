@@ -10425,6 +10425,21 @@ def builtin_mount(argc: int32) -> int32:
     # this branch and `unmount LABEL` peels exactly it. A failed mount
     # pulls the kernel's errstr through — which `try { mount … }
     # except { }` keys off (§16). Returns 0 on success, 1 on failure.
+    if argc == 1:
+        # Hamnix Micro: `mount` alone lists what is mounted and bound here,
+        # this process's namespace (/proc/self/ns), as Unix's lists mounts.
+        fd: int32 = sys_open(cast[Ptr[char]]("/proc/self/ns"))
+        if fd < 0:
+            errstr_pull_kernel()
+            return 1
+        b: Array[128, uint8]
+        while True:
+            got: int64 = sys_read(fd, &b[0], 128)
+            if got <= 0:
+                break
+            sys_write(1, &b[0], cast[uint64](got))
+        sys_close(fd)
+        return 0
     i: int32 = 1
     flag: int32 = MREPL_FLAG
     if i < argc:
@@ -11950,6 +11965,388 @@ def builtin_setuid(argc: int32) -> int32:
     return 0
 
 
+# ---- everyday commands (Hamnix Micro) --------------------------------
+# history, env, which, clear, printf, basename, dirname: small enough to be
+# part of the shell, and no process has to start for them.  Nothing static:
+# what they need is on the stack.
+
+def _word_in_list(list: Ptr[uint8], w: Ptr[uint8]) -> int32:
+    # 1 when `w` is one of the space-separated words of `list`.
+    i: uint64 = 0
+    while list[i] != 0:
+        k: uint64 = 0
+        while list[i + k] != 0 and list[i + k] != 32 and w[k] == list[i + k]:
+            k = k + 1
+        if w[k] == 0 and (list[i + k] == 0 or list[i + k] == 32):
+            return 1
+        while list[i] != 0 and list[i] != 32:
+            i = i + 1
+        while list[i] == 32:
+            i = i + 1
+    return 0
+
+
+def builtin_history(argc: int32) -> int32:
+    # The lines the Up key can bring back, oldest first, numbered from the
+    # first line of the session (the ring keeps HIST_MAX lines of at most
+    # HIST_BYTES bytes in all).
+    first: uint64 = hist_count - hist_live
+    k: uint64 = 0
+    while k < hist_live:
+        slot: uint64 = (first + k) % HIST_MAX
+        num: Ptr[uint8] = render_int(cast[int64](first + k + 1))
+        pad: uint64 = cstr_len(num)
+        while pad < 5:
+            write_cstr1(" ")
+            pad = pad + 1
+        write_cstr1(num)
+        write_cstr1("  ")
+        off: uint64 = cast[uint64](hist_off[slot])
+        n: uint64 = cast[uint64](hist_len[slot])
+        if off + n > HIST_BYTES:
+            sys_write(1, &hist_buf[off], HIST_BYTES - off)
+            sys_write(1, &hist_buf[0], off + n - HIST_BYTES)
+        else:
+            sys_write(1, &hist_buf[off], n)
+        write_cstr1("\n")
+        k = k + 1
+    return 0
+
+
+def builtin_env(argc: int32) -> int32:
+    # The exported variables, NAME=value, as a program started now gets them.
+    if argc > 1:
+        errstr_set("only lists the environment; set a variable with export NAME=VALUE")
+        return 1
+    i: uint64 = 0
+    while i < env_count:
+        if env_used[i] != 0:
+            write_cstr1(str_ptr(cast[uint64](env_ref[i])))
+            write_cstr1("\n")
+        i = i + 1
+    return 0
+
+
+def _which_found(path: Ptr[uint8]) -> int32:
+    if _path_execable(path) == 0:
+        return 0
+    write_cstr1(path)
+    write_cstr1("\n")
+    return 1
+
+
+def _which_path(cmd: Ptr[uint8]) -> int32:
+    sb_spawn_path: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
+    # Print the file spawn_resolved would start for `cmd`, searched the same
+    # way: a name with '/' as it is, else the $PATH directories, then the
+    # fixed prefixes.  0 when there is none.
+    i: uint64 = 0
+    while cmd[i] != 0:
+        if cmd[i] == 47:
+            return _which_found(cmd)
+        i = i + 1
+    pv: Ptr[uint8] = env_get(cast[Ptr[uint8]]("PATH"))
+    if cast[uint64](pv) != 0:
+        seg: uint64 = 0
+        j: uint64 = 0
+        while 1 != 0:
+            c: uint8 = pv[j]
+            if c == 58 or c == 0:
+                if j > seg:
+                    _build_path_dir(cast[Ptr[uint8]](cast[uint64](pv) + seg), j - seg, cmd)
+                    sb_spawn_path = cast[Ptr[uint8]](sb_need(SB_SPAWN_PATH))
+                    if _which_found(&sb_spawn_path[0]) != 0:
+                        return 1
+                seg = j + 1
+            if c == 0:
+                break
+            j = j + 1
+    pi: int32 = 0
+    while pi < 4:
+        _build_path(_path_prefix(pi), cmd)
+        sb_spawn_path = cast[Ptr[uint8]](sb_need(SB_SPAWN_PATH))
+        if _which_found(&sb_spawn_path[0]) != 0:
+            return 1
+        pi = pi + 1
+    return 0
+
+
+def builtin_which(argc: int32) -> int32:
+    # What each name runs: a built-in command, a function, an alias, or the
+    # file in /bin (or elsewhere on $PATH).  Status 1 when one is none.
+    rc: int32 = 0
+    i: int32 = 1
+    while i < argc:
+        w: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])
+        fi: uint64 = 0
+        isfn: int32 = 0
+        while fi < fn_count:
+            if cstr_eq(str_ptr(cast[uint64](fn_nameref[fi])), w) != 0:
+                isfn = 1
+            fi = fi + 1
+        ai: int32 = _alias_find(w)
+        # (the second list: the verbs exec_statement runs itself)
+        if _builtin_dispatch_kind_check(w) != 0 or _word_in_list("exit true false kill wait jobs fg bg arenas alias unalias unset", w) != 0:
+            write_cstr1(w)
+            write_cstr1(": shell built-in\n")
+        elif isfn != 0:
+            write_cstr1(w)
+            write_cstr1(": function\n")
+        elif ai >= 0:
+            write_cstr1(w)
+            write_cstr1(": alias for ")
+            write_cstr1(str_ptr(cast[uint64](alias_val[cast[uint64](ai)])))
+            write_cstr1("\n")
+        elif _which_path(w) == 0:
+            msg: Array[96, uint8]
+            k: uint64 = 0
+            while w[k] != 0 and k < 60:
+                msg[k] = w[k]
+                k = k + 1
+            tail: Ptr[uint8] = ": not found"
+            t: uint64 = 0
+            while tail[t] != 0:
+                msg[k] = tail[t]
+                k = k + 1
+                t = t + 1
+            msg[k] = 0
+            errstr_set(&msg[0])
+            rc = 1
+        i = i + 1
+    return rc
+
+
+def builtin_clear(argc: int32) -> int32:
+    # Cursor home, erase the screen (VT100; what every serial terminal and
+    # tools/hmterm.py understand).
+    sys_write(1, "\x1b[H\x1b[2J", 7)
+    return 0
+
+
+def builtin_basename(argc: int32) -> int32:
+    # basename PATH [SUFFIX]: the last part of PATH, without SUFFIX (POSIX).
+    if argc < 2:
+        errstr_set("usage: basename PATH [SUFFIX]")
+        return 1
+    p: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[1])
+    n: uint64 = cstr_len(p)
+    while n > 1 and p[n - 1] == 47:
+        n = n - 1
+    s: uint64 = n
+    while s > 0 and p[s - 1] != 47:
+        s = s - 1
+    if s == n and n > 0:
+        s = n - 1                       # "/" alone
+    if argc >= 3:
+        suf: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[2])
+        sl: uint64 = cstr_len(suf)
+        if sl > 0 and sl < n - s:
+            k: uint64 = 0
+            while k < sl and p[n - sl + k] == suf[k]:
+                k = k + 1
+            if k == sl:
+                n = n - sl
+    sys_write(1, &p[s], n - s)
+    write_cstr1("\n")
+    return 0
+
+
+def builtin_dirname(argc: int32) -> int32:
+    # dirname PATH: PATH without its last part; "." when there is no '/'.
+    if argc < 2:
+        errstr_set("usage: dirname PATH")
+        return 1
+    p: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[1])
+    n: uint64 = cstr_len(p)
+    while n > 1 and p[n - 1] == 47:
+        n = n - 1
+    while n > 0 and p[n - 1] != 47:
+        n = n - 1
+    if n == 0:
+        write_cstr1(".\n")
+        return 0
+    while n > 1 and p[n - 1] == 47:
+        n = n - 1
+    sys_write(1, p, n)
+    write_cstr1("\n")
+    return 0
+
+
+# printf's output is gathered in a buffer on the stack (st[0] bytes in it,
+# st[1] = a write failed) and written in as few writes as it fits in, so a
+# device file gets its command in one piece, as from echo.
+PF_BUF: uint64 = 256
+
+
+def _pf_flush(b: Ptr[uint8], st: Ptr[uint64]):
+    if st[0] != 0:
+        if sys_write(1, b, st[0]) < 0:
+            st[1] = 1
+        st[0] = 0
+
+
+def _pf_put(b: Ptr[uint8], st: Ptr[uint64], c: uint8):
+    if st[0] == PF_BUF:
+        _pf_flush(b, st)
+    b[st[0]] = c
+    st[0] = st[0] + 1
+
+
+def _pf_num(v: int64, conv: uint8, out: Ptr[uint8]):
+    # v as %d %i %u %x %X %o would print it, into out (24 bytes).
+    base: uint64 = 10
+    if conv == 120 or conv == 88:
+        base = 16
+    elif conv == 111:
+        base = 8
+    neg: int32 = 0
+    uv: uint64 = cast[uint64](v)
+    if v < 0 and (conv == 100 or conv == 105):
+        neg = 1
+        uv = cast[uint64](-v)
+    digs: Array[24, uint8]
+    di: uint64 = 0
+    while di == 0 or uv != 0:
+        d: uint8 = cast[uint8](uv % base)
+        if d < 10:
+            digs[di] = d + 48
+        elif conv == 88:
+            digs[di] = d + 55
+        else:
+            digs[di] = d + 87
+        uv = uv / base
+        di = di + 1
+    o: uint64 = 0
+    if neg != 0:
+        out[0] = 45
+        o = 1
+    while di > 0:
+        di = di - 1
+        out[o] = digs[di]
+        o = o + 1
+    out[o] = 0
+
+
+def builtin_printf(argc: int32) -> int32:
+    # printf FORMAT [ARG ...]: \n \t \r \a \e \\ \NNN (octal) in FORMAT;
+    # %s %c %d %i %u %x %X %o %% with a width and the flags - and 0.
+    # FORMAT is used again while arguments are left (POSIX); a missing
+    # argument is "" or 0.  No trailing newline unless FORMAT has one.
+    if argc < 2:
+        errstr_set("usage: printf FORMAT [ARG ...]")
+        return 1
+    fmt: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[1])
+    b: Array[256, uint8]
+    st: Array[2, uint64]
+    st[0] = 0
+    st[1] = 0
+    tmp: Array[24, uint8]
+    ai: int32 = 2
+    while 1 != 0:
+        took: int32 = 0
+        i: uint64 = 0
+        while fmt[i] != 0:
+            c: uint8 = fmt[i]
+            if c == 92 and fmt[i + 1] != 0:                 # '\'
+                i = i + 1
+                e: uint8 = fmt[i]
+                i = i + 1
+                if e == 110:
+                    e = 10
+                elif e == 116:
+                    e = 9
+                elif e == 114:
+                    e = 13
+                elif e == 97:
+                    e = 7
+                elif e == 101:
+                    e = 27
+                elif e >= 48 and e <= 55:
+                    ov: uint32 = cast[uint32](e - 48)
+                    nd: int32 = 1
+                    while nd < 3 and fmt[i] >= 48 and fmt[i] <= 55:
+                        ov = ov * 8 + cast[uint32](fmt[i] - 48)
+                        i = i + 1
+                        nd = nd + 1
+                    e = cast[uint8](ov & 255)
+                elif e != 92:
+                    _pf_put(&b[0], &st[0], 92)
+                _pf_put(&b[0], &st[0], e)
+                continue
+            if c != 37 or fmt[i + 1] == 0:                  # not '%'
+                _pf_put(&b[0], &st[0], c)
+                i = i + 1
+                continue
+            i = i + 1
+            if fmt[i] == 37:
+                _pf_put(&b[0], &st[0], 37)
+                i = i + 1
+                continue
+            left: int32 = 0
+            zero: int32 = 0
+            while fmt[i] == 45 or fmt[i] == 48:
+                if fmt[i] == 45:
+                    left = 1
+                else:
+                    zero = 1
+                i = i + 1
+            width: uint64 = 0
+            while fmt[i] >= 48 and fmt[i] <= 57:
+                width = width * 10 + cast[uint64](fmt[i] - 48)
+                i = i + 1
+            conv: uint8 = fmt[i]
+            if conv == 0:
+                break
+            i = i + 1
+            arg: Ptr[uint8] = ""
+            if ai < argc:
+                arg = cast[Ptr[uint8]](argv_ptr[cast[uint64](ai)])
+                ai = ai + 1
+                took = 1
+            s: Ptr[uint8] = arg
+            if conv == 99:                                  # %c
+                tmp[0] = arg[0]
+                tmp[1] = 0
+                s = &tmp[0]
+            elif conv == 100 or conv == 105 or conv == 117 or conv == 120 or conv == 88 or conv == 111:
+                _pf_num(_parse_dec(arg), conv, &tmp[0])
+                s = &tmp[0]
+            elif conv != 115:                               # unknown: as it was written
+                zero = 0
+                tmp[0] = 37
+                tmp[1] = conv
+                tmp[2] = 0
+                s = &tmp[0]
+            else:
+                zero = 0
+            sl: uint64 = cstr_len(s)
+            k: uint64 = 0
+            if left == 0 and zero != 0 and s[0] == 45 and sl < width:
+                _pf_put(&b[0], &st[0], 45)                  # the sign before the zeros
+                k = 1
+            while left == 0 and sl < width:
+                if zero != 0:
+                    _pf_put(&b[0], &st[0], 48)
+                else:
+                    _pf_put(&b[0], &st[0], 32)
+                width = width - 1
+            while s[k] != 0:
+                _pf_put(&b[0], &st[0], s[k])
+                k = k + 1
+            while left != 0 and sl < width:
+                _pf_put(&b[0], &st[0], 32)
+                width = width - 1
+        if took == 0 or ai >= argc:
+            break
+    _pf_flush(&b[0], &st[0])
+    if st[1] != 0:
+        errstr_pull_kernel()
+        if errstr_buf[0] == 0:
+            errstr_set("write error")
+        return 1
+    return 0
+
+
 # Builtin dispatch — returns -1 if `cmd` is not a builtin, else exit
 # status.
 #
@@ -12018,6 +12415,21 @@ def _builtin_dispatch(cmd: Ptr[uint8], argc: int32) -> int32:
         return builtin_setuid(argc)
     if cstr_eq(cmd, "source") != 0:
         return builtin_source(argc)
+    # Hamnix Micro: everyday commands (above)
+    if cstr_eq(cmd, "history") != 0:
+        return builtin_history(argc)
+    if cstr_eq(cmd, "env") != 0:
+        return builtin_env(argc)
+    if cstr_eq(cmd, "which") != 0:
+        return builtin_which(argc)
+    if cstr_eq(cmd, "clear") != 0:
+        return builtin_clear(argc)
+    if cstr_eq(cmd, "printf") != 0:
+        return builtin_printf(argc)
+    if cstr_eq(cmd, "basename") != 0:
+        return builtin_basename(argc)
+    if cstr_eq(cmd, "dirname") != 0:
+        return builtin_dirname(argc)
     return -1
 
 
@@ -12069,6 +12481,8 @@ def _builtin_dispatch_kind_check(cmd: Ptr[uint8]) -> int32:
     if cstr_eq(cmd, "setuid") != 0:
         return 1
     if cstr_eq(cmd, "source") != 0:
+        return 1
+    if _word_in_list("history env which clear printf basename dirname", cmd) != 0:
         return 1
     return 0
 
@@ -18589,31 +19003,20 @@ def _cmp_offer_if_prefix(name: Ptr[uint8], nlen: uint64,
 # with _builtin_dispatch / the exec_statement keyword arm. `help` is
 # included because it's a frequent prompt verb (now /bin/help, an
 # external binary), so tab-completion should still offer it.
-_CMP_BUILTINS: Array[96, uint8]
-
-
-def _cmp_init_builtins():
-    # Seed _CMP_BUILTINS at startup (global initialisers must be integer
-    # constants, so the string is filled in here from a literal).
-    src: Ptr[uint8] = cast[Ptr[uint8]]("cd pushd popd dirs bind mount unmount import export echo source true false kill wait exit help")
-    i: uint64 = 0
-    while src[i] != 0 and i + 1 < 96:
-        _CMP_BUILTINS[i] = src[i]
-        i = i + 1
-    _CMP_BUILTINS[i] = 0
-
-
+# (Hamnix Micro: read from the literal in flash; it was copied into a
+# 96-byte static array at start-up.)
 def _cmp_offer_builtins(pfx: Ptr[uint8], plen: uint64):
     # Walk the space-separated builtin list, offering each verb.
+    v: Ptr[uint8] = cast[Ptr[uint8]]("cd pushd popd dirs bind mount unmount import export echo source true false kill wait exit help history env which clear printf basename dirname")
     i: uint64 = 0
-    while _CMP_BUILTINS[i] != 0:
+    while v[i] != 0:
         s: uint64 = i
-        while _CMP_BUILTINS[i] != 0 and _CMP_BUILTINS[i] != 32:
+        while v[i] != 0 and v[i] != 32:
             i = i + 1
         wlen: uint64 = i - s
         if wlen > 0:
-            _cmp_offer_if_prefix(&_CMP_BUILTINS[s], wlen, pfx, plen, 0)
-        while _CMP_BUILTINS[i] == 32:
+            _cmp_offer_if_prefix(&v[s], wlen, pfx, plen, 0)
+        while v[i] == 32:
             i = i + 1
 
 
@@ -19026,7 +19429,6 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     str_arena_init()
     scope_reset()
     errstr_clear()
-    _cmp_init_builtins()        # seed the Tab-completion builtin table
     # TEMP_DEBUG_HAMSH_BRINGUP — arenas and builtin table initialised.
     _dbg_stage(cast[Ptr[uint8]]("[hamsh:stage-02] arenas-ready\n"))
     # Seed a minimal environment so $PATH resolves.

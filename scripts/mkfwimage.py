@@ -22,7 +22,8 @@ import zlib
 S0_SIZE, S0_OFF, S0_MAGIC = 0x2000, 0x40, 0x30534D48
 HDR_OFF, HDR_MAGIC, HDR_VERSION = 0x100, 0x57464D48, 1
 W_LEN, W_CRC, W_TRIED, W_CONFIRMED = 2, 3, 4, 5
-LIMIT = 0xAD000
+BASE_END = 0xAD000                 # the base image ends below it (FW_BASE_END: bootloader 0.2.6's UF2 limit)
+WRITE_END = 0xEA000                # nothing at or above is ever written (FW_WRITE_END)
 
 
 def image_crc(main):
@@ -55,8 +56,8 @@ def main():
     m = bytearray(open(a[3], 'rb').read())
     if len(s0) > S0_SIZE:
         sys.exit(f"mkfwimage: stage-0 is {len(s0)} bytes, more than its {S0_SIZE}")
-    w = struct.unpack_from('<10I', s0, S0_OFF)
-    if w[0] != S0_MAGIC or w[7] != S0_SIZE or w[8] != LIMIT:
+    w = struct.unpack_from('<11I', s0, S0_OFF)
+    if w[0] != S0_MAGIC or w[7] != S0_SIZE or w[8] != BASE_END or w[10] != WRITE_END:
         sys.exit("mkfwimage: no stage-0 table in " + a[2])
     if struct.unpack_from('<I', s0, 0x200 if len(s0) >= 0x204 else 0)[0] == 0x87EEB07C:
         sys.exit("mkfwimage: stage-0 has the bootloader's single-tap magic at +0x200")
@@ -67,8 +68,8 @@ def main():
         sys.exit("mkfwimage: no image table at +0x100 of " + a[3])
     if length != len(m):
         sys.exit(f"mkfwimage: the image's table says {length} bytes, the file has {len(m)}")
-    if app + S0_SIZE + len(m) > LIMIT:
-        sys.exit(f"mkfwimage: the image ends at 0x{app + S0_SIZE + len(m):x}, above 0x{LIMIT:x}")
+    if app + S0_SIZE + len(m) > BASE_END:
+        sys.exit(f"mkfwimage: the image ends at 0x{app + S0_SIZE + len(m):x}, above 0x{BASE_END:x}")
     struct.pack_into('<I', m, HDR_OFF + 4 * W_CRC, image_crc(m))
     out = s0 + b'\xff' * (S0_SIZE - len(s0)) + bytes(m)
     open(a[4], 'wb').write(out)

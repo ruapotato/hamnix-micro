@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the overflow part of the nRF52840 image (docs/update.md,
+# "The overflow part"): more programs for /bin in the flash from 0xAD000 to
+# at most 0xEA000, which Adafruit's bootloader 0.2.6 cannot write from a UF2
+# file and only the firmware update's flasher installs.
+#
+# At boot (board_late_init, before init starts the shell) ovf_init reads
+# the part's header (boot/nrf52/fwimage.h, FW_OVF_*) and uses the part only
+# when ALL of this holds:
+#   * the magic word and the format version are the ones this kernel reads;
+#   * the length lies inside 0xAD000..0xEA000;
+#   * the base image CRC and length it names are those of the running base
+#     image (its table at hmicro_fwhdr, filled in by scripts/mkfwimage.py):
+#     the part was built with this very base;
+#   * the CRC-32 over the whole part is right (a write that stopped
+#     half-way, a damaged page);
+#   * every entry of its program table lies inside the part, names and
+#     files, the files on 8-byte boundaries.
+# Then its programs follow the base's in /bin (fs/hvfs.ad, rom_x_*), and
+# the /bin MPU window grows to cover it (board_xip_hi).  Otherwise the base
+# system runs exactly as it would with the area erased, and /proc/overflow
+# and the boot report say why.  Nothing here writes flash; nothing in the
+# base system needs the part (the shell, halt, ls, cat and what an update
+# needs are in the base: boards/feather_nrf52840/board.mk, PROGS_BASE).
+
+from kernel.print import kputs, kput_u64, kput_hex32
+from fs.hvfs import rom_x_table, rom_x_count, rom_count
+from fs.procfs import proc_overflow_fn, proc_overflow_set, PBuf, pb_c, pb_s, pb_u
+
+extern def hmicro_fwhdr()
+
+OVF_START: uint64 = 0x000AD000       # unchecked: boot/nrf52/fwimage.h FW_OVF_START (tests/nrf52/check_image.py compares)
+OVF_WRITE_END: uint64 = 0x000EA000   # unchecked: same, FW_WRITE_END (the part ends at or below it)
+OVF_MAGIC: uint32 = 0x564F4D48       # unchecked: same, FW_OVF_MAGIC ("HMOV")
+OVF_VERSION: uint32 = 1              # unchecked: same, FW_OVF_VERSION
+OVF_WORDS: uint32 = 8                # unchecked: same, FW_OVF_WORDS
+OVF_MAX_PROGS: uint32 = 64           # unchecked: same, FW_OVF_MAX_PROGS
+OVF_NAME_MAX: uint32 = 64            # unchecked: policy -- a program's name, NUL included
+
+# ovf_state
+OVF_UNCHECKED: uint32 = 0
+OVF_OK: uint32 = 1
+OVF_NONE: uint32 = 2                 # the area is erased: no part installed
+OVF_IGNORED: uint32 = 3              # something is there and is not used
+# ovf_why (with OVF_IGNORED)
+WHY_MAGIC: uint32 = 1
+WHY_VERSION: uint32 = 2
+WHY_LENGTH: uint32 = 3
+WHY_BASE: uint32 = 4
+WHY_CRC: uint32 = 5
+WHY_TABLE: uint32 = 6
+WHY_PARTIAL: uint32 = 7              # the header without its magic word: an install that stopped
+
+ovf_state: uint32 = 0
+ovf_why: uint32 = 0
+ovf_len: uint32 = 0
+ovf_crc: uint32 = 0                  # the header's CRC word
+ovf_crc_found: uint32 = 0            # what the contents give (WHY_CRC)
+ovf_base_crc: uint32 = 0             # the base the part names
+ovf_base_len: uint32 = 0
+ovf_count: uint32 = 0
+ovf_bad_entry: uint32 = 0            # WHY_TABLE: which entry
+ovf_word0: uint32 = 0
+ovf_end: uint64 = 0                  # one past the part while it is used, else 0
+ovf_crc_tab: Array[16, uint32]
+
+
+def _w(addr: uint64) -> uint32:
+    return cast[Ptr[uint32]](addr)[0]
+
+
+def _hdr(word: uint32) -> uint32:
+    return _w(OVF_START + cast[uint64](word) * 4)
+
+
+def _base_crc() -> uint32:
+    return _w(cast[uint64](&hmicro_fwhdr) + 12)
+
+
+def _base_len() -> uint32:
+    return _w(cast[uint64](&hmicro_fwhdr) + 8)
+
+
+# CRC-32 as zlib's, four bits at a time (64 bytes of table), over flash
+# [OVF_START, OVF_START + len) without the CRC word (word 3).  About 50 ms
+# for the whole area at 64 MHz, by arithmetic.
+def _crc_part(len: uint32) -> uint32:
+    i: uint32 = 0
+    while i < 16:
+        c: uint32 = i
+        k: uint32 = 0
+        while k < 4:
+            if (c & 1) != 0:
+                c = (c >> 1) ^ 0xEDB88320
+            else:
+                c = c >> 1
+            k = k + 1
+        ovf_crc_tab[i] = c
+        i = i + 1
+    p: Ptr[uint8] = cast[Ptr[uint8]](OVF_START)
+    crc: uint32 = 0xFFFFFFFF
+    n: uint32 = 0
+    while n < len:
+        if n < 12 or n >= 16:
+            crc = crc ^ cast[uint32](p[n])
+            crc = (crc >> 4) ^ ovf_crc_tab[crc & 15]
+            crc = (crc >> 4) ^ ovf_crc_tab[crc & 15]
+        n = n + 1
+    return crc ^ 0xFFFFFFFF
+
+
+# 0 when every entry of the table lies inside the part, else 1 + the entry.
+def _table_check(table: uint64, count: uint32, lo: uint64, end: uint64) -> uint32:
+    i: uint32 = 0
+    while i < count:
+        e: Ptr[uint32] = cast[Ptr[uint32]](table + cast[uint64](i) * 16)
+        name: uint64 = cast[uint64](e[0])
+        data: uint64 = cast[uint64](e[1])
+        size: uint64 = cast[uint64](e[2])
+        if name < lo or name >= end or data < lo or data > end or (data & 7) != 0 or size > end - data or e[3] != 0:
+            return i + 1
+        p: Ptr[uint8] = cast[Ptr[uint8]](name)
+        k: uint64 = 0
+        while name + k < end and k < cast[uint64](OVF_NAME_MAX) and p[k] != 0:
+            k = k + 1
+        if k == 0 or name + k >= end or p[k] != 0:
+            return i + 1
+        i = i + 1
+    return 0
+
+
+def _ignore(why: uint32):
+    ovf_state = OVF_IGNORED
+    ovf_why = why
+
+
+# Once, before init starts the shell.
+def ovf_init():
+    proc_overflow_fn = ovf_render
+    proc_overflow_set = 1
+    ovf_end = 0
+    ovf_word0 = _hdr(0)
+    if ovf_word0 == 0xFFFFFFFF and _hdr(1) == 0xFFFFFFFF and _hdr(2) == 0xFFFFFFFF:
+        ovf_state = OVF_NONE
+        return
+    if ovf_word0 == 0xFFFFFFFF:
+        _ignore(WHY_PARTIAL)            # the magic is written last: the rest of the page came, or some of it
+        return
+    if ovf_word0 != OVF_MAGIC:
+        _ignore(WHY_MAGIC)
+        return
+    if _hdr(1) != OVF_VERSION:
+        _ignore(WHY_VERSION)
+        return
+    ovf_len = _hdr(2)
+    ovf_crc = _hdr(3)
+    ovf_base_crc = _hdr(4)
+    ovf_base_len = _hdr(5)
+    toff: uint32 = _hdr(6)
+    ovf_count = _hdr(7)
+    if ovf_len < OVF_WORDS * 4 or (ovf_len & 3) != 0 or cast[uint64](ovf_len) > OVF_WRITE_END - OVF_START:
+        _ignore(WHY_LENGTH)
+        return
+    if ovf_base_crc != _base_crc() or ovf_base_len != _base_len():
+        _ignore(WHY_BASE)
+        return
+    ovf_crc_found = _crc_part(ovf_len)
+    if ovf_crc_found != ovf_crc:
+        _ignore(WHY_CRC)
+        return
+    end: uint64 = OVF_START + cast[uint64](ovf_len)
+    if ovf_count > OVF_MAX_PROGS or toff < OVF_WORDS * 4 or (toff & 3) != 0 or cast[uint64](toff) + cast[uint64](ovf_count) * 16 > cast[uint64](ovf_len):
+        ovf_bad_entry = 0
+        _ignore(WHY_TABLE)
+        return
+    lo: uint64 = OVF_START + cast[uint64](toff) + cast[uint64](ovf_count) * 16
+    bad: uint32 = _table_check(OVF_START + cast[uint64](toff), ovf_count, lo, end)
+    if bad != 0:
+        ovf_bad_entry = bad - 1
+        _ignore(WHY_TABLE)
+        return
+    rom_x_table = OVF_START + cast[uint64](toff)
+    rom_x_count = ovf_count
+    ovf_end = end
+    ovf_state = OVF_OK
+
+
+# One past the part while /bin uses it, else 0 (board_xip_hi).
+def ovf_used_end() -> uint64:
+    return ovf_end
+
+
+def _why_text() -> Ptr[uint8]:
+    if ovf_why == WHY_MAGIC:
+        return "no overflow header (the area holds something else)"
+    if ovf_why == WHY_VERSION:
+        return "an overflow header of another format version"
+    if ovf_why == WHY_LENGTH:
+        return "the header's length is out of range"
+    if ovf_why == WHY_BASE:
+        return "built for another base image"
+    if ovf_why == WHY_CRC:
+        return "CRC mismatch: the part is incomplete or damaged"
+    if ovf_why == WHY_TABLE:
+        return "its program table is not sound"
+    if ovf_why == WHY_PARTIAL:
+        return "incomplete: its header has no magic word (an install stopped before the header was finished)"
+    return "not checked"
+
+
+# The boot report's line.
+def ovf_report():
+    kputs("overflow: ")
+    if ovf_state == OVF_OK:
+        kputs("ok, ")
+        kput_u64(cast[uint64](ovf_count))
+        kputs(" programs in /bin from ")
+        kput_hex32(cast[uint32](OVF_START))
+        kputs("..")
+        kput_hex32(cast[uint32](ovf_end))
+        kputs(", CRC ")
+        kput_hex32(ovf_crc)
+        kputs("\n")
+        return
+    if ovf_state == OVF_NONE:
+        kputs("none (the area at ")
+        kput_hex32(cast[uint32](OVF_START))
+        kputs(" is erased); /bin has the base image's programs only\n")
+        return
+    kputs("IGNORED: ")
+    kputs(_why_text())
+    if ovf_why == WHY_BASE:
+        kputs(" (base CRC ")
+        kput_hex32(ovf_base_crc)
+        kputs(", this base ")
+        kput_hex32(_base_crc())
+        kputs(")")
+    kputs("; the base system runs without it (cat /proc/overflow)\n")
+
+
+# ---- /proc/overflow ----------------------------------------------------------
+def _x(b: Ptr[PBuf], v: uint32):
+    hexd: Ptr[uint8] = "0123456789abcdef"
+    i: uint32 = 8
+    while i > 0:
+        i = i - 1
+        pb_c(b, cast[uint32](hexd[(v >> (i * 4)) & 15]))
+
+
+def _kx(b: Ptr[PBuf], key: Ptr[uint8], v: uint32):
+    pb_s(b, key)
+    _x(b, v)
+    pb_c(b, 10)
+
+
+def _ku(b: Ptr[PBuf], key: Ptr[uint8], v: uint64):
+    pb_s(b, key)
+    pb_u(b, v, 0, 32)
+    pb_c(b, 10)
+
+
+# "key: value" lines, the first two always there:
+#   state: ok | none | ignored
+#   reason: ok | erased | <why it is ignored>
+# then what the header says and what this base is.
+def ovf_render(buf: Ptr[uint8], cap: uint64) -> uint64:
+    ob: PBuf
+    ob.p = buf
+    ob.n = 0
+    ob.cap = cap
+    b: Ptr[PBuf] = &ob
+    pb_s(b, "state: ")
+    if ovf_state == OVF_OK:
+        pb_s(b, "ok\nreason: ok\n")
+    elif ovf_state == OVF_NONE:
+        pb_s(b, "none\nreason: erased (no overflow part installed)\n")
+    else:
+        pb_s(b, "ignored\nreason: ")
+        pb_s(b, _why_text())
+        pb_c(b, 10)
+    _kx(b, "area: ", cast[uint32](OVF_START))
+    _kx(b, "area_end: ", cast[uint32](OVF_WRITE_END))
+    _kx(b, "this_base_crc: ", _base_crc())
+    _ku(b, "this_base_length: ", cast[uint64](_base_len()))
+    _ku(b, "base_programs: ", cast[uint64](rom_count() - rom_x_count))
+    if ovf_state == OVF_OK or (ovf_state == OVF_IGNORED and ovf_why != WHY_MAGIC and ovf_why != WHY_VERSION and ovf_why != WHY_PARTIAL):
+        _ku(b, "length: ", cast[uint64](ovf_len))
+        _kx(b, "crc: ", ovf_crc)
+        _kx(b, "base_crc: ", ovf_base_crc)
+        _ku(b, "base_length: ", cast[uint64](ovf_base_len))
+        _ku(b, "programs: ", cast[uint64](ovf_count))
+    elif ovf_state == OVF_IGNORED:
+        _kx(b, "word0: ", ovf_word0)
+        _kx(b, "version: ", _hdr(1))
+    if ovf_state == OVF_IGNORED and ovf_why == WHY_CRC:
+        _kx(b, "crc_found: ", ovf_crc_found)
+    if ovf_state == OVF_IGNORED and ovf_why == WHY_TABLE:
+        _ku(b, "bad_entry: ", cast[uint64](ovf_bad_entry))
+    if ovf_state == OVF_OK:
+        _kx(b, "end: ", cast[uint32](ovf_end))
+        _ku(b, "used: ", cast[uint64](ovf_count))
+    else:
+        _ku(b, "used: ", 0)
+    return ob.n

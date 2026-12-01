@@ -14,6 +14,10 @@
 #                             starts at NRF_APP_START
 #   $(B)/hmicro.hex           the same at its addresses; the .uf2 is made
 #                             from it
+#   $(B)/hmicro-overflow.bin  the overflow part (from 0xAD000): the
+#                             programs not in PROGS_BASE, a header that
+#                             names hmicro.bin's base image
+#                             (scripts/mkoverflow.py); .hex beside it
 # hmicro.elf is the system image alone, with a table that has no CRC yet:
 # it is for symbols and listings, not for flashing.
 S0 := $(B)/stage0
@@ -55,4 +59,10 @@ $(B)/hmicro.bin: $(B)/hmicro.elf $(S0)/stage0.bin scripts/mkfwimage.py
 	python3 -I scripts/mkfwimage.py --app-start $(NRF_APP_START) $(S0)/stage0.bin $(B)/hmicro.main.bin $@ $(B)/hmicro.hex
 
 $(B)/hmicro.hex: $(B)/hmicro.bin
+	@test -f $@
+
+$(B)/hmicro-overflow.bin: $(B)/hmicro.bin $(OVF_BINS) scripts/mkoverflow.py
+	python3 -I scripts/mkoverflow.py $(B)/hmicro.bin $@ $(B)/hmicro-overflow.hex $(OVF_BINS)
+
+$(B)/hmicro-overflow.hex: $(B)/hmicro-overflow.bin
 	@test -f $@

@@ -24,6 +24,9 @@
 #                       peak, flow control, bytes dropped, the UART's overruns
 #                       and other errors where the board counts them, wire
 #                       (9P) sessions and how they ended, messages held
+#   /proc/overflow      the board's overflow part of /bin (the Feather
+#                       nRF52840: soc/nrf52/overflow.ad): whether it is
+#                       used and, if not, why; "state: none" elsewhere
 #   /proc/stacks        the high-water mark of every stack: the handler
 #                       stack, each thread's kernel stack, each process's own
 #                       (what a board's stack sizes are chosen from)
@@ -79,6 +82,10 @@ proc_screen_set: uint32 = 0
 PROC_KEYS: uint32 = 9
 PROC_CONSOLE: uint32 = 10
 PROC_STACKS: uint32 = 11
+PROC_OVERFLOW: uint32 = 12
+# /proc/overflow: rendered by the board that has an overflow part
+proc_overflow_fn: Fn[uint64, Ptr[uint8], uint64]
+proc_overflow_set: uint32 = 0
 proc_keys_fn: Fn[int32, Ptr[uint8], uint64]
 proc_keys_set: uint32 = 0
 
@@ -175,6 +182,8 @@ def proc_lookup(rel: Ptr[uint8]) -> uint32:
         return PROC_CONSOLE
     if _streq(rel, "stacks") != 0:
         return PROC_STACKS
+    if _streq(rel, "overflow") != 0:
+        return PROC_OVERFLOW
     return 0
 
 
@@ -499,6 +508,11 @@ def proc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
         _render_console(b)
     elif which == PROC_STACKS:
         _render_stacks(b)
+    elif which == PROC_OVERFLOW:
+        if proc_overflow_set != 0:
+            pb.n = proc_overflow_fn(buf, cap)
+        else:
+            pb_s(b, "state: none\nreason: this board has no overflow part\n")
     elif which == PROC_SCREEN:
         if proc_screen_set != 0:
             pb.n = proc_screen_fn(buf, cap)
@@ -513,7 +527,7 @@ def proc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
     pb.p = buf
     pb.n = 0
     pb.cap = cap
-    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\nsvc\n")
+    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\noverflow\nsvc\n")
     i: uint32 = 0
     while i < THREAD_MAX:
         if threads[i].state != T_UNUSED and (threads[i].flags & TF_PROC) != 0:

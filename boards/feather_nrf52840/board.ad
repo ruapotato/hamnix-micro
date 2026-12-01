@@ -38,6 +38,7 @@ from soc.nrf52.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_t
 from soc.nrf52.rtc import rtc_tick_start, rtc_tick_ack, rtc_tick_stop_for, rtc_tick_resume, rtc_suspend, rtc_stops
 from soc.nrf52.delay import delay_init, delay_us
 from soc.nrf52.fwupdate import fw_enter, fw_report, FW_HALT_UPDATE, FW_HALT_CONFIRM, FW_MODE_UPDATE, FW_MODE_CONFIRM
+from soc.nrf52.overflow import ovf_init, ovf_report, ovf_used_end
 
 extern def __xbss_start()
 extern def __xbss_end()
@@ -350,12 +351,20 @@ def board_mpu_extra():
 # power-of-two region whose base is a multiple of its size, in which the
 # table starts on a sub-region boundary and ends inside; the sub-regions
 # outside the table are disabled, so nothing else (the kernel's code below
-# it in particular) is opened to processes.
+# it in particular) is opened to processes.  While the overflow part is
+# used (soc/nrf52/overflow.ad: checked at boot, before any process runs)
+# the window reaches to its end: 0x60000 to at most 0xEA000, one 1 MB
+# region with 128 KB sub-regions 3..6 (or 7, for a part longer than
+# 0xE0000), which opens the rest of the base's /bin, its .data values and
+# the erased flash before 0xAD000 too, read-only.
 def board_xip_lo() -> uint64:
     return cast[uint64](&__romfs_start)
 
 
 def board_xip_hi() -> uint64:
+    e: uint64 = ovf_used_end()
+    if e != 0:
+        return e
     return cast[uint64](&__romfs_end)
 
 
@@ -448,6 +457,8 @@ def board_late_init():
         kputs(", LFCLK from the RC oscillator\n")
     else:
         kputs(", LFCLK did NOT start: no scheduler tick\n")
+    ovf_init()
+    ovf_report()
     kputs("/bin in place at ")
     kput_hex32(cast[uint32](board_xip_lo()))
     kputs("..")

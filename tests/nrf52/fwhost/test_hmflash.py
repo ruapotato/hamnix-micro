@@ -259,14 +259,29 @@ def sim_tests():
     s = Sim(fl, 1)
     data = bytes(255 - (i & 255) for i in range(PAGE))
     before = flash_of(fl)
-    bad = [0, 0x1000, 0x25000, 0xAD000, 0xEA000, 0xF4000, 0xFF000, 0x100000, 0x10001000, 0xFFFFF000, 0x28004, 0x26000, 0x27000]
+    bad = [0, 0x1000, 0x25000, 0xEA000, 0xEB000, 0xF3000, 0xF4000, 0xFF000, 0x100000, 0x10001000, 0xFFFFF000, 0x28004, 0xAD004, 0x26000, 0x27000]
     st = [s.link.request(hmflash.PAGE_CMD, a, data)[0] for a in bad] + [s.link.request(hmflash.ERASE, a)[0] for a in bad]
     check(all(x == hmflash.E_RANGE for x in st), "PAGE and ERASE at %d addresses outside the area, unaligned, or in locked stage-0: 'range'" % len(bad))
     st = [s.link.request(hmflash.PAGE_CMD, 0x60000, data)[0], s.link.request(hmflash.ERASE, 0x61000)[0]]
     check(all(x == hmflash.E_ORDER for x in st), "a page of a valid image before its table is erased: 'order'")
     check(s.link.request(hmflash.PAGE_CMD, 0x60000, B.page(0x60000))[1] == 1, "... but a page that is identical already is accepted as 'same'")
     check(s.link.request(hmflash.BOOT, B.crc ^ 1)[0] == hmflash.E_IMAGE, "BOOT with a CRC that is not the image's: refused")
-    check(s.link.request(hmflash.CRCS, 0xAC000, struct.pack("<I", 2))[0] == hmflash.E_RANGE, "CRCs past the limit: refused")
+    check(s.link.request(hmflash.CRCS, 0xE9000, struct.pack("<I", 2))[0] == hmflash.E_RANGE
+          and s.link.request(hmflash.CRCS, 0xE9000, struct.pack("<I", 1))[0] == hmflash.OK, "CRCs past the bound 0xEA000: refused (up to it: answered)")
+    check(s.link.request(hmflash.READ, 0xEA000, struct.pack("<I", 4))[0] == hmflash.E_RANGE and s.link.request(hmflash.READ, 0xE9C04, struct.pack("<I", 1024))[0] == hmflash.E_RANGE
+          and s.link.request(hmflash.READ, 0x25FFC, struct.pack("<I", 4))[0] == hmflash.E_RANGE and s.link.request(hmflash.READ, 0x28000, struct.pack("<I", 2048))[0] == hmflash.E_RANGE
+          and s.link.read(0x28000, PAGE) == before[0x28000:0x29000] and s.link.read(0xE9C00, 1024) == before[0xE9C00:0xEA000],
+          "READ: a page of the image as it is in flash, and up to the bound; past the bound, below stage-0 or more than 1 KB at once: refused")
+    seq = s.link.seq
+    refused = []
+    for a in (0xEA000, 0xF4000, 0xFF000, 0x25000, 0x1000):
+        for f in (lambda: s.link.page(a, data), lambda: s.link.erase(a)):
+            try:
+                f()
+                refused.append(False)
+            except hmflash.FlashError as e:
+                refused.append(e.status == 1 and "0xea000" in str(e))
+    check(all(refused) and s.link.seq == seq, "hmflash's own Link.page/erase refuse 0xEA000 and up (and below the application area) without sending a frame")
     rc, st_ = s.end()
     x = stats(st_)
     check(flash_of(fl) == before and x["erases"] == 0 and x["words"] == 0 and x["range"] == 0, "none of it changed flash or reached the flash controller")
@@ -318,6 +333,161 @@ def sim_tests():
           "after everything above: not a bit changed below 0x%x or from 0x%x on" % (S.base, S.limit))
 
 
+# ---- the overflow part ----------------------------------------------------------
+def kernel_view(flash, base_crc, base_len):
+    """What soc/nrf52/overflow.ad decides about the area, in Python: "ok",
+    "none" or "ignored: why" (the same rules, in the same order)."""
+    O = hmflash.OVF_START
+    w = struct.unpack_from("<8I", flash, O)
+    if w[0] == w[1] == w[2] == 0xFFFFFFFF:
+        return "none"
+    if w[0] == 0xFFFFFFFF:
+        return "ignored: incomplete"
+    if w[0] != hmflash.OVF_MAGIC or w[1] != hmflash.OVF_VERSION:
+        return "ignored: header"
+    n = w[2]
+    if n < 32 or n % 4 or O + n > hmflash.WRITE_END:
+        return "ignored: length"
+    if (w[4], w[5]) != (base_crc, base_len):
+        return "ignored: another base"
+    d = flash[O:O + n]
+    if zlib.crc32(d[16:], zlib.crc32(d[:12])) & 0xFFFFFFFF != w[3]:
+        return "ignored: crc"
+    return "ok"
+
+
+def ovf_install(sim, ovf, erase=False, trial_base=None):
+    info = info_of(sim)
+    dev = sim.link.crcs(info["app"], (hmflash.WRITE_END - info["app"]) // PAGE)
+    op = hmflash.plan_overflow(ovf, info, dev, erase)
+    n = hmflash.install(sim.link, None, info, None, lambda s: None, False, None, ovf, op, trial_base)
+    return info, op, n
+
+
+def overflow_tests():
+    A = hmflash.load_image(os.path.join(BUILD, "hmicro.bin"))
+    O = hmflash.load_overflow(os.path.join(BUILD, "hmicro-overflow.bin"))
+    Oh = hmflash.load_overflow(os.path.join(BUILD, "hmicro-overflow.hex"))
+    check(O.data == Oh.data and (O.base_crc, O.base_len) == (A.crc, A.length) and O.end() <= hmflash.WRITE_END
+          and isinstance(hmflash.load_file(os.path.join(BUILD, "hmicro-overflow.bin")), hmflash.Overflow)
+          and isinstance(hmflash.load_file(os.path.join(BUILD, "hmicro.uf2")), hmflash.Image),
+          "hmicro-overflow.bin and .hex load to the same part (0x%x..0x%x, %d programs), which names hmicro.bin's base image; load_file tells the two kinds apart"
+          % (hmflash.OVF_START, O.end(), O.count))
+    d = bytearray(O.data)
+    d[600] ^= 1
+    p = os.path.join(OUT, "damaged-ovf.bin")
+    open(p, "wb").write(d)
+    try:
+        hmflash.load_overflow(p)
+        ok = False
+    except hmflash.FlashError as e:
+        ok = e.status == 1 and "CRC" in str(e)
+    check(ok, "an overflow file with one flipped bit is refused before anything is sent")
+    # O2: the same part with other contents in its last page
+    d2 = bytearray(O.data + b"\0" * 4096)
+    struct.pack_into("<I", d2, 8, len(d2))
+    struct.pack_into("<I", d2, len(O.data) + 100, 0xC0FFEE)
+    struct.pack_into("<I", d2, 12, zlib.crc32(bytes(d2[16:]), zlib.crc32(bytes(d2[:12]))) & 0xFFFFFFFF)
+    O2 = hmflash.Overflow(d2, "O2")
+    fl = os.path.join(OUT, "ovf.flash")
+    empty(fl, A)
+    s = Sim(fl)
+    do_install(s, A, trial=False)
+    info, op, n = ovf_install(s, O)
+    npages = (O.end() - hmflash.OVF_START + PAGE - 1) // PAGE
+    check(op["head"] and len(op["pages"]) == npages - 1 and not op["blank"] and n == npages,
+          "an overflow part into the erased area: %d pages, the header's page last" % n)
+    st = [s.link.request(hmflash.PAGE_CMD, hmflash.OVF_START + PAGE, bytes(PAGE))[0],
+          s.link.request(hmflash.ERASE, hmflash.OVF_START + 2 * PAGE)[0]]
+    check(all(x == hmflash.E_ORDER for x in st), "a page of the part behind a valid overflow header: 'order' (the header must go first)")
+    s.link.boot(A.crc)
+    rc, out, st = s.output_until_exit()
+    f = flash_of(fl)
+    check(rc == 0 and f[hmflash.OVF_START:O.end()] == bytes(O.data) and kernel_view(f, A.crc, A.length) == "ok" and region(f, A, CONFIRMED)
+          and stats(st)["range"] == 0 and stats(st)["third"] == 0, "the part is in flash bit for bit, the base untouched; the kernel's rules accept it")
+
+    # a part for another base is ignored; a longer one; erasing
+    Ox = O.for_base(A.crc ^ 0x5A5A, A.length, "Ox")
+    s = Sim(fl, 1)
+    ovf_install(s, Ox)
+    rc, _ = s.end()
+    check(kernel_view(flash_of(fl), A.crc, A.length) == "ignored: another base", "a part built for another base, written whole: the kernel's rules ignore it")
+    s = Sim(fl, 1)
+    info, op, n = ovf_install(s, O2)
+    rc, _ = s.end()
+    check(flash_of(fl)[hmflash.OVF_START:O2.end()] == bytes(O2.data) and kernel_view(flash_of(fl), A.crc, A.length) == "ok",
+          "a part one page longer over the ignored one: written (%d pages), accepted" % n)
+    s = Sim(fl, 1)
+    info, op, n = ovf_install(s, O)
+    rc, _ = s.end()
+    f = flash_of(fl)
+    check(op["blank"] == [hmflash.OVF_START + (npages) * PAGE] and f[O.end():hmflash.WRITE_END] == b"\xff" * (hmflash.WRITE_END - O.end())
+          and kernel_view(f, A.crc, A.length) == "ok", "back to the shorter part: the page behind it is erased, nothing is left behind it")
+    s = Sim(fl, 1)
+    info, op, n = ovf_install(s, None, erase=True)
+    rc, st = s.end()
+    f = flash_of(fl)
+    check(op["head_erase"] and f[hmflash.OVF_START:hmflash.WRITE_END] == b"\xff" * (hmflash.WRITE_END - hmflash.OVF_START) and kernel_view(f, A.crc, A.length) == "none"
+          and region(f, A, CONFIRMED), "erasing the overflow area: every page of it blank, the header's first; the base untouched")
+
+    # power cuts while the part is written: the base always starts, and the
+    # part is either whole or ignored
+    nw = lambda pg: sum(1 for k in range(0, PAGE, 4) if pg[k:k + 4] != b"\xff" * 4)
+    body = sum(nw(O.page(a)) for a in range(hmflash.OVF_START + PAGE, O.end(), PAGE))
+    hdr = nw(O.page(hmflash.OVF_START))
+    results = []
+    for start, opt in (("Ox", "cut-erase=1"), ("blank", "cut-write=1"), ("blank", "cut-write=%d" % (body // 2)), ("blank", "cut-write=%d" % (body - 3)),
+                       ("blank", "cut-write=%d" % (body + 5)), ("blank", "cut-write=%d" % (body + hdr - 1)), ("blank", "cut-write=%d" % (body + hdr))):
+        s = Sim(fl, 1)
+        ovf_install(s, Ox if start == "Ox" else None, erase=start == "blank")
+        s.end()
+        s = Sim(fl, 1, opt)
+        try:
+            ovf_install(s, O)
+            cut = False
+        except (hmflash.FlashError, hm9p.P9Error, OSError):
+            cut = True
+        if cut:
+            rc = s.p.wait(timeout=20)
+            s.p.stdin.close()
+            s.p.stdout.close()
+            s.err.close()
+        else:
+            rc, _ = s.end()
+        f = flash_of(fl)
+        view = kernel_view(f, A.crc, A.length)
+        s = Sim(fl)
+        rc2, out, st = s.output_until_exit()
+        results.append((start + ", " + opt, cut and rc == 3, view, rc2 == 0 and "[sim] start image" in out and region(f, A, CONFIRMED)))
+    for what, cut, view, boots in results:
+        check(cut and boots and view != "ok",
+              "power cut in the overflow write (%s): the base image starts at the next reset; the kernel would ignore the part (%s)" % (what, view))
+    check([v for _, _, v, _ in results[1:]] == ["none"] * 3 + ["ignored: incomplete"] * 3,
+          "... a cut in the pages behind the header leaves the header's page erased ('none'); a cut in the header's page leaves it without "
+          "its magic word, which is written last ('incomplete')")
+    s = Sim(fl, 1)
+    ovf_install(s, O)
+    rc, st = s.end()
+    check(kernel_view(flash_of(fl), A.crc, A.length) == "ok" and stats(st)["third"] == 0, "after the cuts a new run completes the part")
+
+    # the base's table page read back and rewritten fresh: a trial for an
+    # update of the overflow part alone
+    s = Sim(fl, 1)
+    page = s.link.read(A.main, PAGE)
+    t = bytearray(page)
+    struct.pack_into("<2I", t, hmflash.HDR_OFF + 4 * hmflash.W_TRIED, *hmflash.STATE_WORDS[FRESH])
+    info, op, n = ovf_install(s, Ox, trial_base=bytes(t))
+    s.link.boot(A.crc)
+    rc, out, st = s.output_until_exit()
+    s = Sim(fl)
+    rc2, out2, st2 = s.output_until_exit()
+    check(page == bytes(A.page(A.main, CONFIRMED)) and region(flash_of(fl), A, TRYING) and "[sim] start image" in out2 and "watchdog running" in st2,
+          "an overflow part alone with a trial: the base's table page read back (READ) and rewritten 'fresh'; the next start is the trial, with the watchdog")
+    f = flash_of(fl)
+    check(f[:A.base] == b"\xff" * A.base and f[hmflash.WRITE_END:] == b"\xff" * (0x100000 - hmflash.WRITE_END),
+          "after all of the overflow tests: not a bit changed below 0x%x or from 0x%x on" % (A.base, hmflash.WRITE_END))
+
+
 # ---- the command line -------------------------------------------------------------
 def cli_tests():
     A = hmflash.load_image(os.path.join(BUILD, "hmicro.bin"))
@@ -338,6 +508,26 @@ def cli_tests():
     rc, out = run("--cmd", "%s run %s 1" % (FWSIM, fl), "--dry-run", "--no-wait", os.path.join(BUILD, "hmicro.bin"))
     check(rc == 0 and "differing: 0 of them (the same image, confirmed)" in out and "nothing written" in out and flash_of(fl) == before,
           "... --dry-run hmicro.bin against it: nothing differs, nothing written, status 0")
+    O = hmflash.load_overflow(os.path.join(BUILD, "hmicro-overflow.bin"))
+    rc, out = run("--cmd", "%s run %s 1" % (FWSIM, fl), "--no-wait", "--no-trial", os.path.join(BUILD, "hmicro.uf2"), os.path.join(BUILD, "hmicro-overflow.bin"))
+    f = flash_of(fl)
+    check(rc == 0 and f[hmflash.OVF_START:O.end()] == bytes(O.data) and region(f, A, CONFIRMED),
+          "hmflash.py ... hmicro.uf2 hmicro-overflow.bin: both parts in flash, status 0")
+    rc, out = run("--cmd", "%s run %s 1" % (FWSIM, fl), "--no-wait", os.path.join(BUILD, "hmicro-overflow.bin"))
+    f = flash_of(fl)
+    check(rc == 0 and "differing: 0 pages" in out and region(f, A, CONFIRMED), "... the overflow part alone again: nothing differs, nothing written (no trial)")
+    Ox = O.for_base(0x12345678, A.length)
+    px = os.path.join(OUT, "other-ovf.bin")
+    open(px, "wb").write(Ox.data)
+    rc, out = run("--cmd", "%s run %s 1" % (FWSIM, fl), "--no-wait", px)
+    check(rc == 1 and "belongs to the base image with CRC 12345678" in out and flash_of(fl) == f,
+          "an overflow part of another build, alone: refused (status 1), nothing written")
+    rc, out = run("--cmd", "%s run %s 1" % (FWSIM, fl), "--no-wait", os.path.join(BUILD, "hmicro.uf2"), px)
+    check(rc == 1 and "not two parts of one build" in out, "... and beside this build's base image: refused before the line is opened")
+    rc, out = run("--cmd", "%s run %s 1" % (FWSIM, fl), "--no-wait", "--erase-overflow")
+    f = flash_of(fl)
+    check(rc == 0 and f[hmflash.OVF_START:hmflash.WRITE_END] == b"\xff" * (hmflash.WRITE_END - hmflash.OVF_START) and region(f, A, CONFIRMED),
+          "hmflash.py --erase-overflow: the area is blank, the base untouched")
     rc, out = run("--cmd", "%s run %s 1" % (FWSIM, fl), "--no-wait", os.path.join(OUT, "damaged.bin"))
     check(rc == 1 and "FAILED" in out, "a file that is not an image: status 1")
     rc, out = run("--cmd", "sleep 60", os.path.join(BUILD, "hmicro.bin"))
@@ -348,6 +538,7 @@ def cli_tests():
 
 unit()
 sim_tests()
+overflow_tests()
 cli_tests()
 print("test_hmflash: %d checks, %d failures" % (checks, fails))
 sys.exit(min(fails, 100))

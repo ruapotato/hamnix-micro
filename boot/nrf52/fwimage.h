@@ -9,9 +9,21 @@
  *                               +0x40, a reset stub, and the flasher (a
  *                               blob that runs from RAM).  FW_STAGE0_SIZE
  *                               bytes.  A normal update never writes it.
- *   FW_MAIN_START               the system image: its vector table, the
- *                               FW_HDR_* table at +FW_HDR_OFF, kernel, /bin
- *   FW_LIMIT                    nothing at or above this is ever written
+ *   FW_MAIN_START               the system image (the "base"): its vector
+ *                               table, the FW_HDR_* table at +FW_HDR_OFF,
+ *                               kernel, /bin; it ends below FW_BASE_END
+ *   FW_BASE_END = FW_OVF_START  the overflow part: the FW_OVF_* header and a
+ *                               second program table for /bin.  Only the
+ *                               flasher writes it (bootloader 0.2.6 drops
+ *                               UF2 blocks from FW_BASE_END on)
+ *   FW_WRITE_END                THE BOUND: nothing at or above this is ever
+ *                               written (0xEA000 the Arduino/CircuitPython
+ *                               data area, 0xF4000 the bootloader, then its
+ *                               settings).  This is the one definition;
+ *                               scripts/mkfwimage.py, scripts/mkoverflow.py,
+ *                               tools/hmflash.py, soc/nrf52/overflow.ad and
+ *                               the tests carry copies that
+ *                               tests/nrf52/check_image.py compares with it.
  */
 #ifndef HMICRO_FWIMAGE_H
 #define HMICRO_FWIMAGE_H
@@ -21,13 +33,15 @@
 #endif
 #define FW_STAGE0_SIZE  0x00002000u
 #define FW_MAIN_START   (FW_APP_START + FW_STAGE0_SIZE)
-#define FW_LIMIT        0x000AD000u     /* bootloader 0.2.6's USER_FLASH_END */
+#define FW_BASE_END     0x000AD000u     /* bootloader 0.2.6's USER_FLASH_END: the base image ends below it */
+#define FW_OVF_START    FW_BASE_END     /* the overflow part */
+#define FW_WRITE_END    0x000EA000u     /* nothing at or above is ever written (David's rule of 2026-12-01; was FW_BASE_END) */
 #define FW_PAGE         4096u
 
 /* stage-0's table, at FW_APP_START + FW_S0_OFF (words) */
 #define FW_S0_OFF       0x40u
 #define FW_S0_MAGIC     0x30534D48u     /* "HMS0" */
-#define FW_S0_VERSION   1u
+#define FW_S0_VERSION   2u              /* 2: writes up to FW_WRITE_END (the overflow part) */
 #define FW_S0_W_MAGIC   0
 #define FW_S0_W_VERSION 1               /* of stage-0 */
 #define FW_S0_W_PROTO   2               /* of the wire protocol */
@@ -36,8 +50,9 @@
 #define FW_S0_W_LOAD    5               /* where it runs (RAM) */
 #define FW_S0_W_ENTRY   6               /* its entry (Thumb): entry(mode) */
 #define FW_S0_W_S0SIZE  7               /* FW_STAGE0_SIZE */
-#define FW_S0_W_LIMIT   8               /* FW_LIMIT */
+#define FW_S0_W_LIMIT   8               /* FW_BASE_END */
 #define FW_S0_W_WDT     9               /* seconds a trial boot has */
+#define FW_S0_W_WRITE_END 10            /* FW_WRITE_END (0 in a version-1 stage-0, which wrote below FW_BASE_END only) */
 
 /* how the flasher is entered: entry(mode) */
 #define FW_MODE_BOOT    0u              /* reset: start the image if it is good */
@@ -68,6 +83,35 @@
 
 #define FW_WDT_SECONDS  15u
 
+/* The overflow part's header, at FW_OVF_START (words).  The kernel
+ * (soc/nrf52/overflow.ad) uses the part only when all of it holds;
+ * otherwise the base system runs without it and says why in
+ * /proc/overflow.  Stage-0 never looks at it.
+ *   magic, version   FW_OVF_MAGIC, FW_OVF_VERSION
+ *   length           bytes from FW_OVF_START, this header included; a
+ *                    multiple of 4, at most FW_WRITE_END - FW_OVF_START
+ *   CRC-32           of those bytes without this word
+ *   base CRC, length the CRC and length words of the base image's table it
+ *                    was built with: the part belongs to that base only
+ *   table, count     where its program table lies (offset from
+ *                    FW_OVF_START) and how many entries it has; an entry is
+ *                    four words, {name address, data address, size, 0}, as
+ *                    in the base's table (scripts/mkromfs.sh)
+ * Its magic word is written last when the flasher writes the header's
+ * page, and that page goes first (erased) and comes back last.           */
+#define FW_OVF_MAGIC        0x564F4D48u /* "HMOV" */
+#define FW_OVF_VERSION      1u
+#define FW_OVF_W_MAGIC      0
+#define FW_OVF_W_VERSION    1
+#define FW_OVF_W_LEN        2
+#define FW_OVF_W_CRC        3
+#define FW_OVF_W_BASE_CRC   4
+#define FW_OVF_W_BASE_LEN   5
+#define FW_OVF_W_TABLE      6
+#define FW_OVF_W_COUNT      7
+#define FW_OVF_WORDS        8
+#define FW_OVF_MAX_PROGS    64u
+
 /* ---- the wire protocol (version FW_PROTO) --------------------------------
  * A frame, both ways, little-endian:
  *     4 bytes   FW_SYNC_HOST or FW_SYNC_DEV
@@ -87,13 +131,16 @@
 #define FW_MAX_PAYLOAD  4096u
 
 #define FW_CMD_HELLO    1   /* -> the FW_HI_* words, then a line of text */
-#define FW_CMD_CRCS     2   /* arg = address of a page, payload = u32 count (<= FW_MAX_CRCS)
+#define FW_CMD_CRCS     2   /* arg = address of a page, payload = u32 count (<= FW_MAX_CRCS); below FW_WRITE_END
                                -> count CRC-32s of whole pages */
 #define FW_CMD_PAGE     3   /* arg = address of a page, payload = its 4096 bytes */
 #define FW_CMD_ERASE    4   /* arg = address of a page */
 #define FW_CMD_BOOT     5   /* arg = the image's CRC: check the image, then reset */
 #define FW_CMD_UNLOCK   6   /* arg = FW_UNLOCK_KEY: stage-0 may be written until the reset */
+#define FW_CMD_READ     7   /* arg = a word address below FW_WRITE_END, payload = u32 count (a multiple of 4,
+                               <= FW_MAX_READ) -> those bytes of flash (stage-0 version 2) */
 #define FW_MAX_CRCS     256u
+#define FW_MAX_READ     1024u
 #define FW_UNLOCK_KEY   0x53304B59u
 
 /* status, low byte */
@@ -130,7 +177,7 @@
 #define FW_HI_PAGE      2
 #define FW_HI_APP       3   /* FW_APP_START */
 #define FW_HI_MAIN      4   /* FW_MAIN_START */
-#define FW_HI_LIMIT     5
+#define FW_HI_LIMIT     5   /* FW_BASE_END */
 #define FW_HI_MAXP      6
 #define FW_HI_REASON    7
 #define FW_HI_IMAGE     8   /* 0, or FW_BAD_* */
@@ -140,6 +187,7 @@
 #define FW_HI_WDT       12  /* 1: the watchdog is running */
 #define FW_HI_UNLOCKED  13
 #define FW_HI_RXERR     14  /* UART errors and frames dropped so far */
+#define FW_HI_WRITE_END 15  /* FW_WRITE_END (0 from a version-1 stage-0) */
 #define FW_HI_WORDS     16
 
 #endif

@@ -1,34 +1,59 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-"""hmflash.py -- install a Hamnix Micro system image over the console line
-of a board that has a stage-0 (the Feather nRF52840; docs/update.md), and
+"""hmflash.py -- install a Hamnix Micro system over the console line of a
+board that has a stage-0 (the Feather nRF52840; docs/update.md), and
 restart the board into it.  Nobody has to press a button.  Python standard
 library only.
 
     hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2
+    hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2 build/feather-nrf52840/hmicro-overflow.bin
+    hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro-overflow.bin
+    hmflash.py --tty /dev/ttyUSB0 --erase-overflow
     hmflash.py --tty /dev/ttyUSB0 --dry-run build/feather-nrf52840/hmicro.hex
 
-IMAGE is the build's hmicro.uf2, hmicro.hex (both carry their addresses) or
-hmicro.bin (accepted because it begins with stage-0, whose table says
-where it belongs).  All three hold stage-0 and the system image; only the
-system image is installed unless --update-stage0 is given.
+FILES are one or two of:
+  the base image   the build's hmicro.uf2, hmicro.hex (both carry their
+                   addresses) or hmicro.bin (accepted because it begins with
+                   stage-0, whose table says where it belongs).  All three
+                   hold stage-0 and the system image below 0xAD000; only the
+                   system image is installed unless --update-stage0 is given
+  the overflow     the build's hmicro-overflow.bin or .hex: more programs for
+                   /bin at 0xAD000..0xEA000, which the bootloader's UF2 drive
+                   cannot write.  It belongs to the base image of the same
+                   build (its header names that image's CRC); alone, it is
+                   installed only when the board runs that base image.  The
+                   board's stage-0 must be version 2 (the build's: copy
+                   hmicro.uf2 to the bootloader's drive once)
+Nothing at or above 0xEA000 (the Arduino data area, the bootloader, its
+settings) and nothing below the application start is ever sent: this tool
+refuses such an address itself, and the flasher refuses it again.
 
 What it does:
   1. finds out where the board is: at a shell prompt (then it types
      `halt fwupdate`), or in the flasher already (after an interrupted
      update, a failed trial, or with nothing bootable in flash);
   2. asks the flasher for the CRC of every page and sends only the pages
-     that differ: first the page with the image's table is erased (from
-     then on a reset stays in the flasher), then the other pages, last the
-     table's page; every page is checked by the flasher against the CRC it
-     came with and read back from flash after writing;
+     that differ.  The overflow part first, while the old base image is
+     still whole (the old base ignores a part that is not its own, and a
+     power cut leaves it bootable): its header's page is erased, then the
+     other pages, last the header's page.  Then the base image: the page
+     with the image's table is erased (from then on a reset stays in the
+     flasher), then the other pages, last the table's page.  Every page is
+     checked by the flasher against the CRC it came with and read back
+     from flash after writing;
   3. tells the flasher to check the whole image and reset;
   4. waits for the new system's prompt, checks that the image CRC it
-     reports is the file's, and types `halt fwconfirm`: the new system was
+     reports is the file's (and, when an overflow part was sent, that the
+     system took it), and types `halt fwconfirm`: the new system was
      started ON TRIAL, and without this confirmation the next reset (the
-     trial's watchdog, 15 s) would end in the flasher again;
+     trial's watchdog, 15 s) would end in the flasher again.  An update of
+     the overflow part alone puts the base on trial too: its table's page
+     is read back and rewritten as "fresh";
   5. waits for the restart that ends the trial, and for the prompt.
+A base system that works is confirmed even when it did not take the
+overflow part; the exit status is then 3 and the message gives the
+reason the system reported (/proc/overflow).
 Run it again after anything went wrong: it carries on where the flash is.
 
 --tty DEV [--baud N]    a serial port (115200)
@@ -36,6 +61,8 @@ Run it again after anything went wrong: it carries on where the flash is.
 --cmd 'PROG ARGS'       start PROG and use its stdin/stdout as the line
 --dry-run               report which pages differ, write nothing, and let
                         the board start its system again
+--erase-overflow        erase the overflow part (no FILES, or a base image
+                        only): the base system runs without it
 --no-trial              install the image as confirmed: no trial start, no
                         watchdog, no confirmation (and no way back if it
                         does not start, short of running this again)
@@ -49,13 +76,15 @@ Run it again after anything went wrong: it carries on where the flash is.
 --quiet                 only problems and the result
 
 Exit status: 0 the board runs the image (or, for --dry-run, was read);
-1 a problem with the arguments or the file; 2 the board did not answer;
+1 a problem with the arguments or the files; 2 the board did not answer;
 3 the update or the trial failed (the board is in its flasher, or still
-runs its old system: the message says which).
+runs its old system, or runs the new base without the overflow part: the
+message says which).
 
-As a module: load_image(path) -> Image; Link(transport) speaks the
-protocol (hello, crcs, page, erase, boot, unlock); tests/nrf52/fwhost/ and
-tests/nrf52/fwupdate_test.py use both.
+As a module: load_image(path) -> Image, load_overflow(path) -> Overflow,
+load_file(path) -> either; Link(transport) speaks the protocol (hello,
+crcs, page, erase, boot, unlock, read); tests/nrf52/fwhost/ and
+tests/nrf52/fwupdate_test.py use them.
 """
 import os
 import re
@@ -71,14 +100,21 @@ import hm9p    # noqa: E402  (the transports: a tty, a TCP socket, a command)
 PAGE = 4096
 S0_OFF, S0_MAGIC = 0x40, 0x30534D48
 HDR_OFF, HDR_MAGIC, HDR_VERSION = 0x100, 0x57464D48, 1
+BASE_END = 0xAD000                  # FW_BASE_END: the base image ends below it
+OVF_START = 0xAD000                 # FW_OVF_START: the overflow part
+WRITE_END = 0xEA000                 # FW_WRITE_END: THE BOUND, nothing at or above is ever sent
+APP_LOWEST = 0x26000                # no application area starts lower (S140 6.1.1)
+OVF_MAGIC, OVF_VERSION = 0x564F4D48, 1
+OVF_W_CRC, OVF_WORDS = 3, 8
 W_LEN, W_CRC, W_TRIED, W_CONFIRMED = 2, 3, 4, 5
 FRESH, TRYING, CONFIRMED = 0xFFFFFFFF, 0xFFFF0000, 0       # an image's state, as HELLO reports it
 STATE_WORDS = {FRESH: (0xFFFFFFFF, 0xFFFFFFFF), TRYING: (0, 0xFFFFFFFF), CONFIRMED: (0, 0)}    # (tried, confirmed) in the table
 PROTO = 1
 SYNC_HOST, SYNC_DEV = b"\xa5HF\x5a", b"\xa5hf\x5a"
 MAX_PAYLOAD = 4096
-HELLO, CRCS, PAGE_CMD, ERASE, BOOT, UNLOCK = 1, 2, 3, 4, 5, 6
+HELLO, CRCS, PAGE_CMD, ERASE, BOOT, UNLOCK, READ = 1, 2, 3, 4, 5, 6, 7
 MAX_CRCS = 256
+MAX_READ = 1024
 UNLOCK_KEY = 0x53304B59
 OK, E_CRC, E_CMD, E_RANGE, E_ORDER, E_ERASE, E_VERIFY, E_NVMC, E_IMAGE, E_KEY = range(10)
 ERRORS = {E_CRC: "the frame arrived damaged", E_CMD: "command not understood", E_RANGE: "address outside what the flasher may touch",
@@ -89,7 +125,7 @@ BAD = {0: "valid", 1: "no image table", 2: "bad length", 3: "CRC mismatch", 4: "
 WHY = {1: "the system asked for an update", 2: "no valid system image in flash", 3: "the image was started on trial and did not confirm",
        4: "the image could not be marked as tried"}
 STATES = {FRESH: "fresh", TRYING: "tried, not confirmed", CONFIRMED: "confirmed"}
-HI = ("proto", "s0ver", "page", "app", "main", "limit", "maxp", "reason", "image", "state", "len", "crc", "wdt", "unlocked", "rxerr", "spare")
+HI = ("proto", "s0ver", "page", "app", "main", "limit", "maxp", "reason", "image", "state", "len", "crc", "wdt", "unlocked", "rxerr", "write_end")
 PROMPT = b"hamsh$ "
 FLASHER_TEXT = b"[fw] Hamnix Micro stage-0 flasher: "
 BLANK_CRC = zlib.crc32(b"\xff" * PAGE)
@@ -150,8 +186,8 @@ class Image:
         self.base, self.data, self.name = base, bytearray(data), name
         if len(data) < 0x80 or struct.unpack_from("<I", data, S0_OFF)[0] != S0_MAGIC:
             raise FlashError("%s: no stage-0 at its start (not a Hamnix Micro image with self-update)" % name, 1)
-        w = struct.unpack_from("<10I", data, S0_OFF)
-        self.s0_version, self.proto, self.s0_size, self.limit, self.wdt = w[1], w[2], w[7], w[8], w[9]
+        w = struct.unpack_from("<11I", data, S0_OFF)
+        self.s0_version, self.proto, self.s0_size, self.limit, self.wdt, self.write_end = w[1], w[2], w[7], w[8], w[9], w[10]
         self.main = base + self.s0_size
         h = self.main - base + HDR_OFF
         if len(data) < h + 32 or struct.unpack_from("<2I", data, h) != (HDR_MAGIC, HDR_VERSION):
@@ -191,6 +227,83 @@ class Image:
         if state is not None and addr == self.main:
             struct.pack_into("<2I", d, HDR_OFF + 4 * W_TRIED, *STATE_WORDS[state])
         return bytes(d)
+
+
+class Overflow:
+    """The overflow part: `data` from OVF_START, and what its header says
+    (boot/nrf52/fwimage.h, FW_OVF_*)."""
+
+    def __init__(self, data, name="overflow"):
+        self.name, self.data, self.base = name, bytearray(data), OVF_START
+        if len(data) < 4 * OVF_WORDS or struct.unpack_from("<2I", data, 0) != (OVF_MAGIC, OVF_VERSION):
+            raise FlashError("%s: no overflow header at its start (not a Hamnix Micro overflow part)" % name, 1)
+        (_, _, self.length, self.crc, self.base_crc, self.base_len, self.table, self.count) = struct.unpack_from("<8I", data, 0)
+        if self.length != len(data) or self.length % 4 or OVF_START + self.length > WRITE_END:
+            raise FlashError("%s: the header says %d bytes, the file holds %d (or it would pass 0x%x)" % (name, self.length, len(data), WRITE_END), 1)
+        if self.compute_crc() != self.crc:
+            raise FlashError("%s: the overflow part's CRC is wrong (the file is damaged, or was not made by the build)" % name, 1)
+
+    def compute_crc(self):
+        at = 4 * OVF_W_CRC
+        return zlib.crc32(bytes(self.data[at + 4:]), zlib.crc32(bytes(self.data[:at]))) & 0xFFFFFFFF
+
+    def fix_crc(self):
+        self.crc = self.compute_crc()
+        struct.pack_into("<I", self.data, 4 * OVF_W_CRC, self.crc)
+
+    def for_base(self, crc, length, name=None):
+        """A copy that names another base image (tests: a part for a variant)."""
+        o = Overflow(self.data, name or self.name)
+        struct.pack_into("<2I", o.data, 16, crc, length)
+        o.base_crc, o.base_len = crc, length
+        o.fix_crc()
+        return o
+
+    def end(self):
+        return OVF_START + len(self.data)
+
+    def page(self, addr):
+        o = addr - OVF_START
+        d = bytearray(self.data[o:o + PAGE]) if 0 <= o < len(self.data) else bytearray()
+        return bytes(d + b"\xff" * (PAGE - len(d)))
+
+
+def _read_mem(path):
+    low = path.lower()
+    mem = _read_hex(path) if low.endswith(".hex") else _read_uf2(path)
+    if not mem:
+        raise FlashError("%s: empty" % path, 1)
+    base = min(mem)
+    data = bytearray(b"\xff" * (max(mem) + 1 - base))
+    for a, b in mem.items():
+        data[a - base] = b
+    return base, data
+
+
+def load_overflow(path):
+    low = path.lower()
+    if low.endswith(".hex") or low.endswith(".uf2"):
+        base, data = _read_mem(path)
+        if base != OVF_START:
+            raise FlashError("%s: begins at 0x%x, not at the overflow part's 0x%x" % (path, base, OVF_START), 1)
+        if len(data) >= 12:
+            n = struct.unpack_from("<I", data, 8)[0]
+            if n <= len(data) and all(b == 0xFF for b in data[n:]):
+                del data[n:]
+        return Overflow(data, path)
+    return Overflow(open(path, "rb").read(), path)
+
+
+def load_file(path):
+    """An Image (stage-0 and a base image) or an Overflow, by content."""
+    low = path.lower()
+    if low.endswith(".hex") or low.endswith(".uf2"):
+        base, _ = _read_mem(path)
+        return load_overflow(path) if base == OVF_START else load_image(path)
+    head = open(path, "rb").read(8)
+    if len(head) >= 4 and struct.unpack_from("<I", head, 0)[0] == OVF_MAGIC:
+        return load_overflow(path)
+    return load_image(path)
 
 
 def load_image(path):
@@ -270,6 +383,7 @@ class Link:
         self.note = note or (lambda s: None)
         self.retries = 0                # requests sent again
         self.tx_filter = None           # tests: what a bad line does to a frame
+        self.lo, self.hi = APP_LOWEST, WRITE_END    # what page/erase may name (narrowed by the board's hello)
 
     def _pump(self, timeout):
         if self.tr.pending:
@@ -335,6 +449,8 @@ class Link:
             raise FlashError("bad answer to hello (status %d, %d bytes)" % (st, len(p)), 2)
         info = dict(zip(HI, struct.unpack_from("<%dI" % len(HI), p)))
         info["note"] = p[4 * len(HI):].decode("ascii", "replace")
+        self.lo = max(APP_LOWEST, info["app"])
+        self.hi = WRITE_END if info["write_end"] == WRITE_END else min(WRITE_END, info["limit"])
         return info
 
     def crcs(self, addr, count):
@@ -350,6 +466,10 @@ class Link:
         return out
 
     def _checked(self, what, addr, cmd, payload, tries=6):
+        if not (self.lo <= addr < self.hi) or addr >= WRITE_END:
+            # never sent: the flasher would refuse it too (and does: tests)
+            raise FlashError("%s 0x%x: outside 0x%x..0x%x, which is all this tool writes (nothing at or above 0x%x, ever)"
+                             % (what, addr, self.lo, self.hi, WRITE_END), 1)
         last = None
         for _ in range(tries):
             st, detail, _ = self.request(cmd, addr, payload, timeout=6.0)
@@ -368,6 +488,17 @@ class Link:
 
     def erase(self, addr):
         return self._checked("erase", addr, ERASE, b"")
+
+    def read(self, addr, n):
+        """n bytes of flash (stage-0 version 2)."""
+        out = b""
+        while len(out) < n:
+            k = min(MAX_READ, n - len(out))
+            st, _, p = self.request(READ, addr + len(out), struct.pack("<I", k), timeout=5.0)
+            if st != OK or len(p) != k:
+                raise FlashError("read at 0x%x: %s" % (addr + len(out), ERRORS.get(st, st)))
+            out += p
+        return out
 
     def unlock(self):
         st, _, _ = self.request(UNLOCK, UNLOCK_KEY)
@@ -477,11 +608,45 @@ def plan(image, info, dev, trial=True, stage0=False):
     return p
 
 
-def install(link, image, info, p, say, stage0=False, progress=None):
-    """Carries the plan out.  Returns the number of pages written or erased."""
+def plan_overflow(ovf, info, dev, erase=False):
+    """What has to change in the overflow area [OVF_START, WRITE_END).
+    `ovf` the part to install, or None with `erase`.  Returns a dict:
+       head         the header's page must be written (it is erased first
+                    whenever anything in the area changes)
+       head_erase   (erase) the header's page is not blank
+       pages        other pages of the part to write
+       blank        pages behind the part (or, erasing, all) to erase
+       changes      anything at all"""
+    idx = lambda a: (a - info["app"]) // PAGE
+    o = {"pages": [], "blank": [], "head": False, "head_erase": False}
+    if erase:
+        o["head_erase"] = dev[idx(OVF_START)] != BLANK_CRC
+        o["blank"] = [a for a in range(OVF_START + PAGE, WRITE_END, PAGE) if dev[idx(a)] != BLANK_CRC]
+    else:
+        for a in range(OVF_START + PAGE, WRITE_END, PAGE):
+            if a < ovf.end():
+                if dev[idx(a)] != zlib.crc32(ovf.page(a)):
+                    o["pages"].append(a)
+            elif dev[idx(a)] != BLANK_CRC:
+                o["blank"].append(a)
+        o["head"] = dev[idx(OVF_START)] != zlib.crc32(ovf.page(OVF_START)) or bool(o["pages"] or o["blank"])
+    o["changes"] = bool(o["pages"] or o["blank"] or o["head"] or o["head_erase"])
+    return o
+
+
+def install(link, image, info, p, say, stage0=False, progress=None, ovf=None, op=None, retrial=None):
+    """Carries the plans out: the overflow part first, then the base image
+    (or, `retrial`, the base's own table page rewritten as fresh).  Returns
+    the number of pages written or erased."""
     main = info["main"]
     done = 0
-    total = len(p["pages"]) + len(p["blank"]) + (1 if p["head"] else 0) + (len(p["stage0"]) if stage0 else 0)
+    total = 0
+    if p:
+        total += len(p["pages"]) + len(p["blank"]) + (1 if p["head"] else 0) + (len(p["stage0"]) if stage0 else 0)
+    if op:
+        total += len(op["pages"]) + len(op["blank"]) + (1 if op["head"] else 0)
+    if retrial:
+        total += 1
 
     def step(what, addr, how):
         nonlocal done
@@ -489,22 +654,37 @@ def install(link, image, info, p, say, stage0=False, progress=None):
         if progress:
             progress(done, total, what, addr, how)
 
-    if stage0 and p["stage0"]:
+    if p and stage0 and p["stage0"]:
         say("writing stage-0 (%d pages): do not cut the power" % len(p["stage0"]))
         link.unlock()
         for a in reversed(p["stage0"]):
             step("stage-0 page", a, link.page(a, image.page(a)))
-    if p["pages"] or p["blank"] or p["head"]:
+    if op and op["changes"]:
+        # The base image in flash is not touched yet: it boots, and ignores
+        # a part whose header is missing or names another base.
+        how = link.erase(OVF_START)
+        if how != "same":
+            say("the overflow part's header is erased: the base system ignores the area until the new part is complete")
+        for a in op["pages"]:
+            step("overflow page", a, link.page(a, ovf.page(a)))
+        for a in op["blank"]:
+            step("overflow blank", a, link.erase(a))
+        if op["head"]:
+            step("overflow header page", OVF_START, link.page(OVF_START, ovf.page(OVF_START)))
+    if p and (p["pages"] or p["blank"] or p["head"]):
         # From here until the table's page is back, a reset ends in the flasher.
         how = link.erase(main)
         if how != "same":
             say("the old image's table is erased: the board stays in its flasher until the new image is complete")
-    for a in p["pages"]:
-        step("page", a, link.page(a, image.page(a)))
-    for a in p["blank"]:
-        step("blank", a, link.erase(a))
-    if p["head"]:
-        step("table page", main, link.page(main, image.page(main, p["state"])))
+        for a in p["pages"]:
+            step("page", a, link.page(a, image.page(a)))
+        for a in p["blank"]:
+            step("blank", a, link.erase(a))
+        if p["head"]:
+            step("table page", main, link.page(main, image.page(main, p["state"])))
+    if retrial:
+        link.erase(main)
+        step("table page", main, link.page(main, retrial))
     return done
 
 
@@ -513,9 +693,25 @@ def version_of(text):
     return m.group(0).decode("ascii", "replace").strip() if m else None
 
 
-def wait_system(link, image, say, timeout):
+def overflow_of(text):
+    """The boot report's overflow line: ("ok", crc), ("none", None),
+    ("ignored", reason) or (None, None) when there is none."""
+    m = re.findall(rb"overflow: ([^\r\n]*)", text)
+    if not m:
+        return None, None
+    line = m[-1].decode("ascii", "replace")
+    if line.startswith("ok"):
+        c = re.search(r"CRC (?:0x)?([0-9a-fA-F]{8})", line)
+        return "ok", int(c.group(1), 16) if c else None
+    if line.startswith("none"):
+        return "none", None
+    return "ignored", line.split(":", 1)[-1].strip()
+
+
+def wait_system(link, crc, say, timeout):
     """After a reset: the new system's prompt.  Returns the console text;
-    FlashError when the flasher comes up instead, or nothing does."""
+    FlashError when the flasher comes up instead, or nothing does, or the
+    system reports another base image CRC than `crc`."""
     k, text = link.wait_text([PROMPT, FLASHER_TEXT], timeout)
     if k == 1:
         _, rest = link.wait_text([b"\n"], 2.0)
@@ -525,42 +721,95 @@ def wait_system(link, image, say, timeout):
     m = re.search(rb"image CRC ([0-9a-fA-Fx]+)", text)
     if m is None:
         raise FlashError("the system that started does not report an image CRC (not the image that was sent?): %r" % text[-300:])
-    if int(m.group(1), 16) != image.crc:
-        raise FlashError("the system that started reports image CRC %s, the file's is %08x" % (m.group(1).decode(), image.crc))
+    if int(m.group(1), 16) != crc:
+        raise FlashError("the system that started reports image CRC %s, the file's is %08x" % (m.group(1).decode(), crc))
     return text
 
 
-def update(tr, image, dry_run=False, trial=True, confirm=True, wait=True, stage0=False, say=print, progress=None):
-    """The whole procedure on an open transport.  Returns a dict of what
-    happened; raises FlashError."""
+def _restart(link, info, typed, say):
+    """Before anything was written: let a board that was at its prompt
+    start its system again."""
+    if typed and info["image"] == 0:
+        link.boot(info["crc"])
+        say("nothing written; the board is starting its system again")
+
+
+def update(tr, image, dry_run=False, trial=True, confirm=True, wait=True, stage0=False, say=print, progress=None,
+           overflow=None, erase_overflow=False):
+    """The whole procedure on an open transport.  `image` the base image
+    (or None), `overflow` the overflow part (or None), `erase_overflow`
+    to erase the area.  Returns a dict of what happened; raises
+    FlashError."""
     link = Link(tr, note=say)
-    res = {"written": 0, "retries": 0, "version": None, "trial": False}
+    res = {"written": 0, "retries": 0, "version": None, "trial": False, "overflow": (None, None)}
+    if image is None and overflow is None and not erase_overflow:
+        raise FlashError("nothing to install", 1)
+    if overflow is not None and erase_overflow:
+        raise FlashError("an overflow part to install and --erase-overflow: one or the other", 1)
+    if image is not None and overflow is not None and (image.crc, image.length) != (overflow.base_crc, overflow.base_len):
+        raise FlashError("%s belongs to the base image with CRC %08x, %s is CRC %08x: not two parts of one build"
+                         % (overflow.name, overflow.base_crc, image.name, image.crc), 1)
     info, typed = find_device(link, say)
     if info["proto"] != PROTO or info["page"] != PAGE:
         raise FlashError("the board's flasher speaks protocol %d, page size %d; this tool %d, %d" % (info["proto"], info["page"], PROTO, PAGE))
-    if (info["app"], info["main"]) != (image.base, image.main) or image.end() > info["limit"]:
+    if image is not None and ((info["app"], info["main"]) != (image.base, image.main) or image.end() > info["limit"]):
         raise FlashError("the file is for 0x%x (image at 0x%x..0x%x), the board's flasher for 0x%x (image at 0x%x, limit 0x%x)"
                          % (image.base, image.main, image.end(), info["app"], info["main"], info["limit"]), 1)
     say("flasher: stage-0 v%d; image in flash: %s%s%s" % (
         info["s0ver"], BAD.get(info["image"], info["image"]),
         (", " + STATES.get(info["state"], "state %08x" % info["state"]) + ", CRC %08x" % info["crc"]) if info["image"] == 0 else "",
         "; watchdog running" if info["wdt"] else ""))
-    dev = link.crcs(info["app"], (info["limit"] - info["app"]) // PAGE)
-    p = plan(image, info, dev, trial, stage0)
-    res["plan"] = p
-    n_img = (image.end() - image.main + PAGE - 1) // PAGE
-    say("file: image CRC %08x, %d pages; differing: %d of them%s, %d pages behind it to erase%s" % (
-        image.crc, n_img, len(p["pages"]) + (1 if p["head"] else 0),
-        " (the same image, %s)" % STATES.get(p["flash_state"], "?") if p["same_image"] else "", len(p["blank"]),
-        "; stage-0 differs in %d pages (%s)" % (len(p["stage0"]), "will be written" if stage0 else "NOT written: --update-stage0")
-        if p["stage0"] else ""))
+    want_ovf = overflow is not None or erase_overflow
+    if want_ovf and info["write_end"] != WRITE_END:
+        _restart(link, info, typed, say)
+        raise FlashError("the board's stage-0 (v%d) writes only below 0x%x: it cannot install or erase the overflow part. Copy the build's "
+                         "hmicro.uf2 to the bootloader's drive once (or install it with --update-stage0), then run this again"
+                         % (info["s0ver"], info["limit"]), 3)
+    if overflow is not None and image is None and (info["image"] != 0 or (info["crc"], info["len"]) != (overflow.base_crc, overflow.base_len)):
+        _restart(link, info, typed, say)
+        raise FlashError("%s belongs to the base image with CRC %08x; the board's is %s: give the base image of the same build too"
+                         % (overflow.name, overflow.base_crc, ("CRC %08x" % info["crc"]) if info["image"] == 0 else "not valid"), 1)
+    top = WRITE_END if want_ovf else info["limit"]
+    dev = link.crcs(info["app"], (top - info["app"]) // PAGE)
+    p = plan(image, info, dev, trial, stage0) if image is not None else None
+    op = plan_overflow(overflow, info, dev, erase_overflow) if want_ovf else None
+    retrial = None
+    if op and op["changes"] and overflow is not None and trial:
+        # a new overflow part: the base starts on trial with it
+        if p is not None:
+            p["head"], p["final_state"] = True, FRESH
+        elif not dry_run:
+            page = link.read(info["main"], PAGE)
+            if zlib.crc32(page) != dev[(info["main"] - info["app"]) // PAGE]:
+                raise FlashError("the base image's table page did not read back as its CRC says")
+            retrial = bytearray(page)
+            struct.pack_into("<2I", retrial, HDR_OFF + 4 * W_TRIED, *STATE_WORDS[FRESH])
+            retrial = bytes(retrial)
+    res["plan"], res["oplan"] = p, op
+    if p is not None:
+        n_img = (image.end() - image.main + PAGE - 1) // PAGE
+        say("file: image CRC %08x, %d pages; differing: %d of them%s, %d pages behind it to erase%s" % (
+            image.crc, n_img, len(p["pages"]) + (1 if p["head"] else 0),
+            " (the same image, %s)" % STATES.get(p["flash_state"], "?") if p["same_image"] else "", len(p["blank"]),
+            "; stage-0 differs in %d pages (%s)" % (len(p["stage0"]), "will be written" if stage0 else "NOT written: --update-stage0")
+            if p["stage0"] else ""))
+    if op is not None:
+        if erase_overflow:
+            say("overflow area: %d pages not blank, to erase" % (len(op["blank"]) + (1 if op["head_erase"] else 0)))
+        else:
+            say("overflow part: CRC %08x, %d programs, 0x%x..0x%x; differing: %d pages, %d behind it to erase" % (
+                overflow.crc, overflow.count, OVF_START, overflow.end(), len(op["pages"]) + (1 if op["head"] else 0), len(op["blank"])))
     if dry_run:
-        for a in p["pages"] + ([info["main"]] if p["head"] else []):
+        for a in (p["pages"] + ([info["main"]] if p["head"] else [])) if p else []:
             say("  differs: 0x%05x" % a)
-        for a in p["blank"]:
+        for a in p["blank"] if p else []:
             say("  not blank: 0x%05x" % a)
-        for a in p["stage0"]:
+        for a in p["stage0"] if p else []:
             say("  stage-0 differs: 0x%05x" % a)
+        for a in (([OVF_START] if op["head"] or op["head_erase"] else []) + op["pages"]) if op else []:
+            say("  overflow differs: 0x%05x" % a)
+        for a in op["blank"] if op else []:
+            say("  overflow not blank: 0x%05x" % a)
         if typed and info["image"] == 0:
             link.boot(info["crc"])
             say("dry run: nothing written; the board is starting its system again")
@@ -572,43 +821,60 @@ def update(tr, image, dry_run=False, trial=True, confirm=True, wait=True, stage0
             say("dry run: nothing written; the board stays in its flasher")
         res["retries"] = link.retries
         return res
-    res["written"] = install(link, image, info, p, say, stage0, progress)
+    res["written"] = install(link, image, info, p, say, stage0, progress, overflow, op, retrial)
     res["retries"] = link.retries
     link.drain(0.05)
     del link.text[:]
-    link.boot(image.crc)
-    say("the flasher checked the whole image (CRC %08x) and is resetting the board" % image.crc)
+    crc = image.crc if image is not None else info["crc"]
+    if image is None and info["image"] != 0:
+        raise FlashError("the overflow area is %s, but the board has no valid base image to start: install one"
+                         % ("erased" if erase_overflow else "written"))
+    link.boot(crc)
+    say("the flasher checked the whole image (CRC %08x) and is resetting the board" % crc)
     if not wait:
         return res
-    on_trial = p["final_state"] == FRESH
-    text = wait_system(link, image, say, 40.0)
+    on_trial = (p is not None and p["final_state"] == FRESH) or retrial is not None
+    if image is None and retrial is None:
+        on_trial = info["state"] == FRESH       # the base was left as it was
+    text = wait_system(link, crc, say, 40.0)
     res["version"] = version_of(text)
+    res["overflow"] = overflow_of(text)
     res["trial"] = on_trial
     say("the new system is at its prompt: %s%s" % (res["version"] or "(no version line seen)", " -- on trial" if on_trial else ""))
-    if not on_trial or not confirm:
-        return res
-    link.drain(0.2)
-    del link.text[:]
-    link.tr.write(b"halt fwconfirm\r")
-    k, text = link.wait_text([b"[fw] confirm: ", FLASHER_TEXT], 20.0)
-    line = b""
-    if k == 0:
-        _, line = link.wait_text([b"\n"], 5.0)
-    if not (line.startswith(b"image confirmed") or line.startswith(b"this image is confirmed already")):
-        raise FlashError("the new system did not confirm itself: %r" % (text[-200:] + line))
-    say("confirmed; waiting for the restart that ends the trial (its watchdog: up to %d s)" % image.wdt)
-    text = wait_system(link, image, say, image.wdt + 40.0)
-    if b"confirmed" not in text.split(b"image CRC")[-1]:
-        raise FlashError("after the confirmation the system does not report itself confirmed: %r" % text[-300:])
-    res["version"] = version_of(text) or res["version"]
-    res["trial"] = False
-    say("the board runs the new system, confirmed: %s" % res["version"])
+    if on_trial and confirm:
+        link.drain(0.2)
+        del link.text[:]
+        link.tr.write(b"halt fwconfirm\r")
+        k, text = link.wait_text([b"[fw] confirm: ", FLASHER_TEXT], 20.0)
+        line = b""
+        if k == 0:
+            _, line = link.wait_text([b"\n"], 5.0)
+        if not (line.startswith(b"image confirmed") or line.startswith(b"this image is confirmed already")):
+            raise FlashError("the new system did not confirm itself: %r" % (text[-200:] + line))
+        say("confirmed; waiting for the restart that ends the trial (its watchdog: up to %d s)" % (image.wdt if image else 15))
+        text = wait_system(link, crc, say, (image.wdt if image else 15) + 40.0)
+        if b"confirmed" not in text.split(b"image CRC")[-1]:
+            raise FlashError("after the confirmation the system does not report itself confirmed: %r" % text[-300:])
+        res["version"] = version_of(text) or res["version"]
+        res["overflow"] = overflow_of(text)
+        res["trial"] = False
+        say("the board runs the new system, confirmed: %s" % res["version"])
+    state, what = res["overflow"]
+    if overflow is not None and (state != "ok" or what != overflow.crc):
+        raise FlashError("the base system runs%s, but it did not take the overflow part (%s): %s"
+                         % ("" if res["trial"] else " (confirmed)", state, what))
+    if erase_overflow and state != "none":
+        raise FlashError("the overflow area was erased, but the system reports: %s %s" % (state, what))
+    if overflow is not None:
+        say("the system took the overflow part: CRC %08x, %d programs in /bin" % (overflow.crc, overflow.count))
+    elif state == "ignored":
+        say("note: the overflow part in flash is ignored by this base (%s); install the overflow part of the same build" % what)
     return res
 
 
 def main(argv):
-    opts = {"dry": False, "trial": True, "confirm": True, "wait": True, "stage0": False, "quiet": False, "baud": 115200}
-    line, path = None, None
+    opts = {"dry": False, "trial": True, "confirm": True, "wait": True, "stage0": False, "quiet": False, "baud": 115200, "erase_ovf": False}
+    line, paths = None, []
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -620,6 +886,8 @@ def main(argv):
             i += 1
         elif a == "--dry-run":
             opts["dry"] = True
+        elif a == "--erase-overflow":
+            opts["erase_ovf"] = True
         elif a == "--no-trial":
             opts["trial"] = False
         elif a == "--no-confirm":
@@ -630,13 +898,13 @@ def main(argv):
             opts["stage0"] = True
         elif a == "--quiet":
             opts["quiet"] = True
-        elif a.startswith("-") or path is not None:
+        elif a.startswith("-") or len(paths) >= 2:
             sys.stderr.write(__doc__)
             return 1
         else:
-            path = a
+            paths.append(a)
         i += 1
-    if line is None or path is None:
+    if line is None or not (paths or opts["erase_ovf"]):
         sys.stderr.write(__doc__)
         return 1
     say = (lambda s: None) if opts["quiet"] else (lambda s: print("hmflash: " + s, flush=True))
@@ -656,8 +924,20 @@ def main(argv):
 
     tr = None
     try:
-        image = load_image(path)
-        say("%s: stage-0 v%d at 0x%x, system image 0x%x..0x%x, CRC %08x" % (path, image.s0_version, image.base, image.main, image.end(), image.crc))
+        image = overflow = None
+        for path in paths:
+            f = load_file(path)
+            if isinstance(f, Overflow):
+                if overflow is not None:
+                    raise FlashError("two overflow parts given", 1)
+                overflow = f
+                say("%s: overflow part 0x%x..0x%x, %d programs, CRC %08x, for base image CRC %08x" % (
+                    path, OVF_START, f.end(), f.count, f.crc, f.base_crc))
+            else:
+                if image is not None:
+                    raise FlashError("two base images given", 1)
+                image = f
+                say("%s: stage-0 v%d at 0x%x, system image 0x%x..0x%x, CRC %08x" % (path, f.s0_version, f.base, f.main, f.end(), f.crc))
         if line[0] == "--tty":
             tr = hm9p.Transport.tty(line[1], opts["baud"])
         elif line[0] == "--tcp":
@@ -665,7 +945,8 @@ def main(argv):
         else:
             tr = hm9p.Transport.command(line[1].split())
         t0 = time.monotonic()
-        res = update(tr, image, opts["dry"], opts["trial"], opts["confirm"], opts["wait"], opts["stage0"], say, progress)
+        res = update(tr, image, opts["dry"], opts["trial"], opts["confirm"], opts["wait"], opts["stage0"], say, progress,
+                     overflow=overflow, erase_overflow=opts["erase_ovf"])
         if not opts["dry"]:
             print("hmflash: done in %.0f s: %d pages written or erased, %d requests repeated%s" % (
                 time.monotonic() - t0, res["written"], res["retries"],

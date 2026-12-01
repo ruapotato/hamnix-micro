@@ -70,6 +70,10 @@ endif
 #                 its device files).
 #   GROW_<prog>   bytes the program's block may grow to while it runs (it moves
 #                 its end with hmicro_brk; user/rt/grow.S).  Only the shell.
+#   PROGS_BASE    when set, only these programs go into the image's own /bin
+#                 table; every other one goes into OVF_BINS, which the
+#                 board's BOARD_IMAGE_MK puts into a part of its own (the
+#                 Feather nRF52840's overflow part: docs/update.md)
 LINK_LD       := boards/$(BOARD_DIR)/link.ld
 IMAGES        := hmicro
 PROG_AFLAGS   :=
@@ -79,6 +83,7 @@ SOFT_DOUBLE   := 0
 PROG_ABI      := pie
 PROGS_SKIP    :=
 PROGS_BOARD   :=
+PROGS_BASE    :=
 BOARD_COBJS   :=
 BOARD_SHT4X   := 0
 BOARD_SWAPS   :=
@@ -153,6 +158,13 @@ GROW_cut     ?= 131072
 GROW_exportfs ?= 65536
 PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_BOARD) $(PROGS_HAMNIX))
 PROG_BINS    := $(PROGS:%=$(B)/user/%)
+ifneq ($(PROGS_BASE),)
+ROMFS_BINS   := $(filter $(PROGS_BASE:%=$(B)/user/%),$(PROG_BINS))
+OVF_BINS     := $(filter-out $(ROMFS_BINS),$(PROG_BINS))
+else
+ROMFS_BINS   := $(PROG_BINS)
+OVF_BINS     :=
+endif
 SRC_USER     := $(wildcard user/progs/*.ad user/hamnix/*.ad user/rt/*.ad lib/*.ad lib/*/*.ad kernel/rt.ad)
 ifeq ($(PROG_ABI),rwpi)
 UPIC    := -fropi -frwpi
@@ -327,9 +339,9 @@ $(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o user/rt/prog.ld user/rt/p
 $(B)/user/%: $(B)/user/%.elf
 	$(STRIP) --strip-all -o $@ $<
 
-# The ROM file table: every program, under /bin.
-$(B)/romfs.S: $(PROG_BINS) scripts/mkromfs.sh
-	bash scripts/mkromfs.sh $@ $(PROG_BINS)
+# The ROM file table: every program (or those of PROGS_BASE), under /bin.
+$(B)/romfs.S: $(ROMFS_BINS) scripts/mkromfs.sh
+	bash scripts/mkromfs.sh $@ $(ROMFS_BINS)
 
 $(B)/romfs.o: $(B)/romfs.S
 	$(CLANG) $(ASFLAGS) -c $< -o $@
@@ -411,7 +423,7 @@ $(B)/hmicro.uf2: $(B)/hmicro.hex scripts/mkuf2.py
 # (tests/nrf52/run_all.sh).
 test-nrf52:
 	$(MAKE) BOARD=feather-nrf52840 ADDER=$(ADDER)
-	$(MAKE) BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte B=build/feather-onebyte ADDER=$(ADDER) build/feather-onebyte/hmicro.elf build/feather-onebyte/hmicro.bin
+	$(MAKE) BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte B=build/feather-onebyte ADDER=$(ADDER) build/feather-onebyte/hmicro.elf build/feather-onebyte/hmicro.bin build/feather-onebyte/hmicro-overflow.bin
 	$(MAKE) ADDER=$(ADDER) build/startup.o build/aeabi.o
 	ADDER=$(ADDER) bash tests/nrf52/run_all.sh
 

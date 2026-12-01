@@ -32,8 +32,9 @@
 //   * each word's writes since its page was erased are counted; more than
 //     two is against the specification (n_WRITE) and counted (Overwrites);
 //   * OutOfRange counts every write and erase outside [allowedLo,
-//     allowedHi): the tests want 0 (the model itself carries it out, as
-//     the chip would).
+//     allowedHi), by default 0x26000..0xEA000 (stage-0, the base image and
+//     the overflow part; the rule since 2026-12-01, docs/update.md): the
+//     tests want 0 (the model itself carries it out, as the chip would).
 //   * for the power-cut tests: CutAfterErases = N and CutAfterWrites = N
 //     make the N-th erase from now (just started: the page is rubbish) or
 //     the N-th word write the last thing that happens before the power
@@ -63,7 +64,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 {
     public class HmNrfNvmc : IDoubleWordPeripheral, IKnownSize
     {
-        public HmNrfNvmc(IMachine machine, MappedMemory flash, HmNrfWdt wdt = null, ulong allowedLo = 0x26000, ulong allowedHi = 0xAD000,
+        public HmNrfNvmc(IMachine machine, MappedMemory flash, HmNrfWdt wdt = null, ulong allowedLo = 0x26000, ulong allowedHi = 0xEA000,
                          ulong eraseMicroseconds = 85000, ulong writeMicroseconds = 41)
         {
             this.machine = machine;

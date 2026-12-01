@@ -340,8 +340,9 @@ def group_install(A, B):
         res = run_update(m, A, "dry run", dry_run=True)
         after2 = m.counters()
         p = res.get("plan") if isinstance(res, dict) else None
-        check(p is not None and after2 == after and 1 <= len(p["pages"]) <= 12 and p["head"] and not p["blank"],
-              "--dry-run against A: reports %s differing pages plus the table's page, writes nothing" % (len(p["pages"]) if p else "?"))
+        check(p is not None and after2 == after and 1 <= len(p["pages"]) <= 12 and p["head"] and len(p["blank"]) == 5,
+              "--dry-run against A: reports %s differing pages plus the table's page, and B's 5 marked pages behind A's end to erase; writes nothing"
+              % (len(p["pages"]) if p else "?"))
         flash_is(m, B, hmflash.CONFIRMED, "after the dry run")
         check(prompt(m), "... and the board is at its prompt again")
 

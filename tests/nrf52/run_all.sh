@@ -32,7 +32,9 @@
 #                compiled for the PC (the range check of the two functions
 #                that change flash), hmflash.py's protocol code against it
 #   fwupdate     the firmware update in Renode: install, update, resume,
-#                damaged frames, power cuts, a bad image, the trial
+#                damaged frames, power cuts, a bad image, the trial; the
+#                overflow part at 0xAD000: both parts, mismatched and
+#                damaged parts ignored, erasing, power cuts in its write
 #                (fwupdate_test.py; docs/update.md)
 # Every Renode step starts the image the way the board does since the
 # firmware update: a stand-in for the bootloader, stage-0, its check of the
@@ -194,7 +196,7 @@ fwupdate() {
     python3 -I tests/nrf52/fwupdate_test.py $B $L/fwupdate > $L/fwupdate.out 2>&1; rc=$?
     [ $rc = 77 ] && { tail -1 $L/fwupdate.out; return 77; }
     cat $L/fwupdate.out
-    [ $rc = 0 ] && [ "$(grep -c '^\[fwupdate\] ok: ' $L/fwupdate.out)" = 88 ]
+    [ $rc = 0 ] && [ "$(grep -c '^\[fwupdate\] ok: ' $L/fwupdate.out)" = 129 ]
 }
 step fwupdate fwupdate
 # The device files for a robot: pin changes, PWM, servos, the ADC, SPI, a

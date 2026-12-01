@@ -327,12 +327,16 @@ RAM (256 KB)
 Flash (1 MB)
 0x000F4000  Adafruit's bootloader                         never written
 0x000EA000  the bootloader layout's application-data area never written
-0x000AD000  __uf2_limit: bootloader 0.2.6 writes nothing at or above this
-0x000A52C8  end of the image (32,056 bytes below the limit)
-0x000A5240  initial values of .data                  136 bytes
-0x00060000  /bin: 40 programs, run in place      283,200 bytes
-0x000596D0  end of kernel code and constants; unused up to 0x60000
-0x00028000  vector table, image table, kernel    202,448 bytes
+            (nothing at or above 0xEA000 is ever written: update.md)
+0x000C6680  end of the overflow part
+0x000AD000  overflow part: header + 32 programs  104,064 bytes
+            (hmflash.py only; also __uf2_limit: bootloader 0.2.6
+            writes nothing at or above this)
+0x0008BC70  end of the base image (136,080 bytes below the limit)
+0x0008BBE0  initial values of .data                  144 bytes
+0x00060000  /bin of the base: 8 programs         179,168 bytes
+0x0005BE90  end of kernel code and constants; unused up to 0x60000
+0x00028000  vector table, image table, kernel    212,624 bytes
 0x00026000  stage-0 of the firmware update (update.md)  8,192 bytes
 0x00001000  SoftDevice S140 (not used; left as it is)
 0x00000000  MBR

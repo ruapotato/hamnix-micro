@@ -127,10 +127,27 @@ writes `build/feather-nrf52840/hmicro.uf2`.
    lights, then blinks once a second.
 
 **Old bootloaders.** Adafruit's bootloader 0.2.6 (2018) silently drops
-every UF2 block at or above 0xAD000. The image is laid out to end below
-that address, and the link fails if it ever does not, so the same file
-works with old and new bootloaders. This limit is why the Feather is
-built with `-Oz` and why its `/bin` leaves three programs out.
+every UF2 block at or above 0xAD000. The base image (what the `.uf2`
+holds: stage-0, the kernel, the shell and a few programs) is laid out to
+end below that address, and the link fails if it ever does not, so the
+same file works with old and new bootloaders. The other programs of `/bin`
+are in an **overflow part** at 0xAD000..0xEA000
+(`build/feather-nrf52840/hmicro-overflow.bin`), which only the update
+tool installs, over the console cable:
+
+```sh
+tools/hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2 build/feather-nrf52840/hmicro-overflow.bin
+```
+
+The base runs alone without it (the shell, `halt`, `ls`, `cat`, `echo`,
+`ps`, `kill`, `rm`), and ignores an overflow part that does not belong to
+it; `cat /proc/overflow` says which. Nothing at or above 0xEA000 (the
+Arduino data area and the bootloader) is ever written. Approved by David
+on 2026-12-01: "That rule exists so we don't make a bad image this would
+be the solution to allow for that rule to change. Go ahead and implement
+it however you see fit." ([`docs/update.md`](docs/update.md), "The
+overflow part".) The Feather is built with `-Oz`, and its `/bin` leaves
+three programs out.
 
 **Console.** The console is the UART on the header pins (below). The
 board's USB socket is a second line of the same console, a CDC-ACM serial

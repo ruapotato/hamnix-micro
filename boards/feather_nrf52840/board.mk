@@ -9,14 +9,14 @@
 # Flashing: double-tap reset, copy hmicro.uf2 to the FTHR840BOOT drive
 # (docs/boards/feather-nrf52840.md).
 IMAGES := hmicro
-BOARD_ALL := $(B)/hmicro.uf2 $(B)/hmicro.hex $(B)/hmicro.bin
+BOARD_ALL := $(B)/hmicro.uf2 $(B)/hmicro.hex $(B)/hmicro.bin $(B)/hmicro-overflow.bin
 CPU := cortex-m4
 FPU := fpv4-sp-d16
 SOFT_DOUBLE := 1
 # Programs' code stays in flash (/bin), only their data goes to RAM.
 PROG_ABI := rwpi
 PROG_AFLAGS := --llvm-optsize
-# Everything is compiled for size: the image must end below 0xAD000 (link.ld)
+# Everything is compiled for size: the base image must end below 0xAD000 (link.ld)
 # and /bin starts at 0x60000, so the kernel has 232 KB and /bin 308 KB.  At
 # -O2 the milestone-5 kernel alone is 228 KB and /bin 323 KB; at -Oz they
 # are 123 KB and 271 KB (docs/boards/feather-nrf52840.md, size).  -Oz makes
@@ -35,6 +35,13 @@ OPT ?= -Oz
 PROGS_SKIP := crel p9srv_demo srv
 # servosweep drives /dev/servo, which this board has (docs/devices.md)
 PROGS_BOARD := servosweep
+# The programs that stay in the base image's /bin (below 0xAD000, what a UF2
+# copy installs): the shell, and what is needed to look around, update and
+# recover with the base system alone.  Every other program goes into the
+# overflow part at 0xAD000 (hmicro-overflow.bin, installed by
+# tools/hmflash.py only; docs/update.md, "The overflow part"), and is in
+# /bin only while that part is installed and belongs to this base.
+PROGS_BASE := hamsh halt ls cat echo ps kill rm
 # Sizes of kernel tables, program buffers and the shell's arenas on this
 # board: config.ad, progs.ad and shell.ad here.
 # The UARTE's receive path (the console).

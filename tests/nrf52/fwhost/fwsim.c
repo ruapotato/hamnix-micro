@@ -63,9 +63,17 @@ static void stop(const char *why, int status)
     }
 }
 
+/* The model's own statement of the rule (David, 2026-12-01): stage-0,
+ * the base image and the overflow part, nothing from the Arduino data area
+ * at 0xEA000 on.  Written out here, not taken from the flasher's header,
+ * and checked against it, so that a wrong bound in fwimage.h fails.     */
+#define MODEL_WRITE_END 0x000EA000u
+_Static_assert(FW_WRITE_END == MODEL_WRITE_END, "fwimage.h's FW_WRITE_END is not the rule's 0xEA000");
+_Static_assert(FW_BASE_END == 0x000AD000u && FW_OVF_START == FW_BASE_END, "the base ends, and the overflow starts, at 0xAD000");
+
 static int allowed(uint32_t a)
 {
-    return a >= FW_APP_START && a < FW_LIMIT;
+    return a >= FW_APP_START && a < MODEL_WRITE_END;
 }
 
 uint32_t flash_rd(uint32_t a)
@@ -218,16 +226,17 @@ static int unit_tests(void)
 {
     static uint8_t before[FLASH_SIZE];
     /* addresses a host might send: the MBR, the SoftDevice, just below and
-     * inside stage-0, the limit, the bootloader's data, the bootloader, its
-     * settings, the end of flash, the UICR, RAM, peripherals, wrap-around */
-    static const uint32_t bad[] = { 0, 0x1000, 0x25000, FW_APP_START - 0x1000, FW_APP_START - 4, FW_LIMIT, FW_LIMIT + 0x1000, 0xEA000, 0xF4000,
+     * inside stage-0, the bound (the Arduino data area at 0xEA000), the
+     * bootloader, its settings, the end of flash, the UICR, RAM,
+     * peripherals, wrap-around */
+    static const uint32_t bad[] = { 0, 0x1000, 0x25000, FW_APP_START - 0x1000, FW_APP_START - 4, FW_WRITE_END, FW_WRITE_END - 4 + 0x1000, 0xEA000, 0xEB000, 0xF3000, 0xF4000,
                                     0xFD800, 0xFE000, 0xFF000, 0xFFFFC, 0x100000, 0x10001000, 0x10001208, 0x20000000, 0x4001E504, 0xFFFFF000, 0xFFFFFFFC };
     static const uint32_t stage0[] = { FW_APP_START, FW_APP_START + 0x40, FW_APP_START + 0x1000, FW_MAIN_START - 0x1000, FW_MAIN_START - 4 };
-    static const uint32_t good[] = { FW_MAIN_START, FW_MAIN_START + 0x1000, 0x60000, FW_LIMIT - 0x1000 };
+    static const uint32_t good[] = { FW_MAIN_START, FW_MAIN_START + 0x1000, 0x60000, FW_BASE_END - 0x1000, FW_OVF_START, FW_OVF_START + 0x1000, 0xC0000, FW_WRITE_END - 0x1000 };
     unit = 1;
     for (uint32_t i = 0; i < FLASH_SIZE; i++)
         flash[i] = (uint8_t)(i * 13 + (i >> 8));
-    memset(flash + FW_APP_START, 0xFF, FW_LIMIT - FW_APP_START);
+    memset(flash + FW_APP_START, 0xFF, FW_WRITE_END - FW_APP_START);
     memcpy(before, flash, FLASH_SIZE);
     for (int pass = 0; pass < 2; pass++) {
         unlocked = pass ? FW_UNLOCK_KEY : 0;

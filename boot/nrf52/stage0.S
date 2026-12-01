@@ -36,9 +36,10 @@ s0_table:
         .word   __fl_start
         .word   fl_entry
         .word   FW_STAGE0_SIZE
-        .word   FW_LIMIT
+        .word   FW_BASE_END
         .word   FW_WDT_SECONDS
-        .word   0, 0, 0, 0, 0, 0
+        .word   FW_WRITE_END
+        .word   0, 0, 0, 0, 0
 
         .section .s0text, "ax", %progbits
         .global s0_reset

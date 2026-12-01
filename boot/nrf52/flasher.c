@@ -26,10 +26,17 @@
  *
  * THE ONLY TWO PLACES THAT CHANGE FLASH are fl_erase_page and
  * fl_write_word.  Both refuse, before touching the flash controller, any
- * address outside [FW_APP_START, FW_LIMIT), and outside [FW_MAIN_START,
- * FW_LIMIT) unless stage-0 was unlocked for this run: the bootloader, its
- * settings, the MBR, the SoftDevice and the UICR cannot be reached from
- * here whatever the host sends.                                           */
+ * address outside [FW_APP_START, FW_WRITE_END), and outside [FW_MAIN_START,
+ * FW_WRITE_END) unless stage-0 was unlocked for this run: the Arduino data
+ * area, the bootloader, its settings, the MBR, the SoftDevice and the UICR
+ * cannot be reached from here whatever the host sends.
+ *
+ * Two parts are written: the base image [FW_MAIN_START, FW_BASE_END), the
+ * one this flasher checks and starts, and the overflow part [FW_OVF_START,
+ * FW_WRITE_END), which only the kernel reads (it checks the part's own
+ * header and ignores a part that does not belong to it).  Each part has a
+ * header page that goes first and comes back last (order_ok), with its
+ * magic word written last (cmd_page).                                     */
 #include "fwimage.h"
 #ifdef FL_HOST
 #include "hw_host.h"
@@ -58,7 +65,7 @@
 
 static uint32_t crc_table[256];
 static uint8_t  page[FW_PAGE];                  /* a frame's payload */
-static uint8_t  txbuf[12 + FW_MAX_CRCS * 4 + 4 + 4];
+static uint8_t  txbuf[12 + (FW_MAX_CRCS * 4 > FW_MAX_READ ? FW_MAX_CRCS * 4 : FW_MAX_READ) + 4 + 4];
 static uint32_t unlocked;                       /* stage-0 may be written */
 static uint32_t why;                            /* FW_WHY_* */
 static uint32_t rx_trouble;                     /* frames dropped, UART errors */
@@ -114,7 +121,7 @@ static void wdt_feed(void)
 static uint32_t fl_writable(uint32_t addr)
 {
     uint32_t lo = unlocked == FW_UNLOCK_KEY ? FW_APP_START : FW_MAIN_START;
-    if (addr < FW_APP_START || addr >= FW_LIMIT)
+    if (addr < FW_APP_START || addr >= FW_WRITE_END)
         return 0;
     return addr >= lo;
 }
@@ -190,7 +197,7 @@ static uint32_t image_check(void)
     uint32_t c;
     if (hdr(FW_HDR_W_MAGIC) != FW_HDR_MAGIC || hdr(FW_HDR_W_VERSION) != FW_HDR_VERSION)
         return FW_BAD_MAGIC;
-    if (len < FW_HDR_OFF + 4 * FW_HDR_WORDS || (len & 3) != 0 || len > FW_LIMIT - FW_MAIN_START)
+    if (len < FW_HDR_OFF + 4 * FW_HDR_WORDS || (len & 3) != 0 || len > FW_BASE_END - FW_MAIN_START)
         return FW_BAD_LENGTH;
     c = crc_flash(0xFFFFFFFFu, FW_MAIN_START, skip - FW_MAIN_START);
     wdt_feed();
@@ -276,18 +283,24 @@ static int rx_byte(uint32_t wait)
 /* ---- the commands ----------------------------------------------------------- */
 static uint32_t page_ok(uint32_t addr)
 {
-    return (addr & (FW_PAGE - 1)) == 0 && addr >= FW_APP_START && addr < FW_LIMIT;
+    return (addr & (FW_PAGE - 1)) == 0 && addr >= FW_APP_START && addr < FW_WRITE_END;
 }
 
 /* A page of the system image other than the one that holds its table may
  * only change while that table is not valid: so the flasher itself, not
  * only the host tool, keeps the rule "the table goes first and comes back
- * last", and a half-written image never has a valid table.               */
+ * last", and a half-written image never has a valid table.  The same for
+ * the overflow part and its header: a page behind the header's page may
+ * only change while the header's magic is not in flash.                  */
 static uint32_t order_ok(uint32_t addr)
 {
     if (addr < FW_MAIN_START + FW_PAGE)
         return 1;
-    return hdr(FW_HDR_W_MAGIC) != FW_HDR_MAGIC;
+    if (addr < FW_BASE_END)
+        return hdr(FW_HDR_W_MAGIC) != FW_HDR_MAGIC;
+    if (addr < FW_OVF_START + FW_PAGE)
+        return 1;
+    return flash_rd(FW_OVF_START + 4 * FW_OVF_W_MAGIC) != FW_OVF_MAGIC;
 }
 
 static uint32_t status_of(int r)
@@ -349,11 +362,12 @@ static uint32_t cmd_page(uint32_t addr)
     wdt_feed();
     /* The image's table lies in the first page of the image, and its
      * magic word is written LAST of that page: until the whole page is
-     * there the table is not valid, whatever stops the writing.          */
+     * there the table is not valid, whatever stops the writing.  The same
+     * for the overflow part's header.                                    */
     for (uint32_t pass = 0; pass < 2; pass++) {
         for (uint32_t i = 0; i < FW_PAGE; i += 4) {
             uint32_t want = get32(page + i);
-            uint32_t magic = addr + i == FW_MAIN_START + FW_HDR_OFF;
+            uint32_t magic = addr + i == FW_MAIN_START + FW_HDR_OFF || addr + i == FW_OVF_START + 4 * FW_OVF_W_MAGIC;
             if (magic != pass || want == 0xFFFFFFFFu || flash_rd(addr + i) == want)
                 continue;
             r = fl_write_word(addr + i, want);
@@ -430,7 +444,7 @@ static void serve(void)
             put32(p + 4 * FW_HI_PAGE, FW_PAGE);
             put32(p + 4 * FW_HI_APP, FW_APP_START);
             put32(p + 4 * FW_HI_MAIN, FW_MAIN_START);
-            put32(p + 4 * FW_HI_LIMIT, FW_LIMIT);
+            put32(p + 4 * FW_HI_LIMIT, FW_BASE_END);
             put32(p + 4 * FW_HI_MAXP, FW_MAX_PAYLOAD);
             put32(p + 4 * FW_HI_REASON, why);
             put32(p + 4 * FW_HI_IMAGE, bad);
@@ -440,14 +454,14 @@ static void serve(void)
             put32(p + 4 * FW_HI_WDT, wdt_running());
             put32(p + 4 * FW_HI_UNLOCKED, unlocked == FW_UNLOCK_KEY);
             put32(p + 4 * FW_HI_RXERR, rx_trouble);
-            put32(p + 4 * 15, 0);
+            put32(p + 4 * FW_HI_WRITE_END, FW_WRITE_END);
             for (out = 0; note[out]; out++)
                 p[4 * FW_HI_WORDS + out] = (uint8_t)note[out];
             out += 4 * FW_HI_WORDS;
             st = FW_OK;
         } else if (cmd == FW_CMD_CRCS && n == 4) {
             uint32_t count = get32(page);
-            if (count < 1 || count > FW_MAX_CRCS || !page_ok(arg) || count > (FW_LIMIT - arg) / FW_PAGE) {
+            if (count < 1 || count > FW_MAX_CRCS || !page_ok(arg) || count > (FW_WRITE_END - arg) / FW_PAGE) {
                 st = FW_E_RANGE;
             } else {
                 for (uint32_t i = 0; i < count; i++) {
@@ -455,6 +469,20 @@ static void serve(void)
                     wdt_feed();
                 }
                 out = 4 * count;
+                st = FW_OK;
+            }
+        } else if (cmd == FW_CMD_READ && n == 4) {
+            /* reading changes nothing; it lets the host rewrite the base's
+             * table page with the state of a new trial (an update of the
+             * overflow part alone) without having the base's file */
+            uint32_t count = get32(page);
+            if (count < 4 || count > FW_MAX_READ || (count & 3) != 0 || (arg & 3) != 0 || arg < FW_APP_START || arg >= FW_WRITE_END
+                    || count > FW_WRITE_END - arg) {
+                st = FW_E_RANGE;
+            } else {
+                for (uint32_t i = 0; i < count; i += 4)
+                    put32(txbuf + 12 + i, flash_rd(arg + i));
+                out = count;
                 st = FW_OK;
             }
         } else if (cmd == FW_CMD_PAGE && n == FW_PAGE) {

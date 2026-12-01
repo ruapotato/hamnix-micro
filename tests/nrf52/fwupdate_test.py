@@ -28,6 +28,13 @@ Each group starts a fresh machine:
             is in its flasher, a good image is installed; an image that
             resets itself: the watchdog runs on, the flasher feeds it;
             stage-0 itself updated on request
+  overflow  the overflow part at 0xAD000: the base alone; base and part in
+            one run with the trial; a base-only update to another base
+            (the part is ignored); the matching part alone (a trial of the
+            base); a part of another build and a damaged one written past
+            hmflash (ignored); erasing it; power cuts in its write (the
+            base starts by itself and ignores it); a part with a broken
+            program (the system stays usable); nothing from 0xEA000 on
 Prints one line per check, "[fwupdate] ok: ..." or "[fwupdate] FAIL: ...";
 exit status = number of failures.
 """
@@ -69,11 +76,13 @@ def quiet(s):
 class Machine:
     """A Renode process: its monitor on one socket, the UART on another."""
 
-    def __init__(self, out, name, image):
+    def __init__(self, out, name, image, ovf=None):
         self.out = out
         self.mport = 20000 + (os.getpid() * 7 + len(name) * 131 + int(time.time())) % 20000
         self.uport = self.mport + 1
         env = dict(os.environ, MONITOR_ONLY="1", XONXOFF="0", FW_IMAGE=image, NVMC_STRICT=os.environ.get("NVMC_STRICT", "true"))
+        if ovf is not None:
+            env["OVF_IMAGE"] = ovf          # else the build's hmicro-overflow.bin (renode_resc.sh)
         resc = subprocess.run(["bash", "tests/nrf52/renode_resc.sh", os.path.join(BUILD, "hmicro.elf"), str(self.uport)],
                               cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
         self.resc = os.path.join(out, name + ".resc")
@@ -168,12 +177,19 @@ def variant(base, name, banner=None, gap_pages=0, hang=False, s0_spare=None, res
         while i >= 0:
             d[i + 13:i + 13 + len(banner)] = banner
             i = d.find(old)
-    # the topmost page of the gap (the gap ends where /bin starts, 0x60000)
-    gap = 0x60000 - img.base - 0x1000
-    for k in range(gap_pages):
-        o = gap - k * 0x1000
-        assert all(b == 0xFF for b in d[o:o + 0x1000]), "the unused space before /bin is smaller than %d pages" % gap_pages
-        struct.pack_into("<2I", d, o + 16, 0x4D415247, k)
+    # `gap_pages` pages with a mark each, appended behind the image (the
+    # image's length grows; the base has room up to 0xAD000, and nothing
+    # reads the bytes behind .data's values).  They used to be the unused
+    # pages below /bin, which kernel growth keeps eating.
+    if gap_pages:
+        d += b"\xff" * ((-len(d)) % 0x1000)
+        for k in range(gap_pages):
+            pg = bytearray(b"\xff" * 0x1000)
+            struct.pack_into("<2I", pg, 16, 0x4D415247, k)
+            d += pg
+        img.length = len(d) - img.s0_size
+        struct.pack_into("<I", d, img.s0_size + hmflash.HDR_OFF + 4 * hmflash.W_LEN, img.length)
+        assert img.end() <= hmflash.BASE_END
     if hang:
         reset = struct.unpack_from("<I", d, img.s0_size + 4)[0] & ~1
         struct.pack_into("<H", d, reset - img.base, 0xE7FE)        # b .
@@ -205,7 +221,7 @@ def clean(m, what, cuts=0):
     c = m.counters()
     return check(c["WritesRefused"] == 0 and c["Busy"] == 0 and c["OutOfRange"] == 0 and c["Unaligned"] == 0 and c["Overwrites"] == 0
                  and c["PowerCuts"] == cuts,
-                 "%s: the flash controller saw no write without WEN, none while busy, none outside 0x26000..0xAD000, no word written a "
+                 "%s: the flash controller saw no write without WEN, none while busy, none outside 0x26000..0xEA000, no word written a "
                  "third time (%d words, %d page erases so far)" % (what, c["WordsWritten"], c["PagesErased"]))
 
 
@@ -278,7 +294,7 @@ def shell(m, command, marker, timeout=30.0):
 def group_install(A, B):
     s0only = os.path.join(OUT, "stage0only.bin")
     open(s0only, "wb").write(bytes(A.data[:A.s0_size]))
-    m = Machine(OUT, "install", s0only)
+    m = Machine(OUT, "install", s0only, "none")
     try:
         s0crc = m.crc(A.base, A.s0_size)
         check(s0crc == zlib.crc32(bytes(A.data[:A.s0_size])), "stage-0 alone in an otherwise erased flash")
@@ -324,8 +340,9 @@ def group_install(A, B):
         res = run_update(m, A, "dry run", dry_run=True)
         after2 = m.counters()
         p = res.get("plan") if isinstance(res, dict) else None
-        check(p is not None and after2 == after and 1 <= len(p["pages"]) <= 12 and p["head"] and not p["blank"],
-              "--dry-run against A: reports %s differing pages plus the table's page, writes nothing" % (len(p["pages"]) if p else "?"))
+        check(p is not None and after2 == after and 1 <= len(p["pages"]) <= 12 and p["head"] and len(p["blank"]) == 5,
+              "--dry-run against A: reports %s differing pages plus the table's page, and B's 5 marked pages behind A's end to erase; writes nothing"
+              % (len(p["pages"]) if p else "?"))
         flash_is(m, B, hmflash.CONFIRMED, "after the dry run")
         check(prompt(m), "... and the board is at its prompt again")
 
@@ -366,22 +383,26 @@ def group_refuse(A, B):
         link = hmflash.Link(tr)
         info, typed = hmflash.find_device(link, quiet)
         data = bytes(range(256)) * 16
-        bad = [0, 0x1000, 0x25000, 0xAD000, 0xAE000, 0xEA000, 0xF4000, 0xFE000, 0xFF000, 0x100000, 0x10001000, 0x20000000, 0xFFFFF000, 0x28800, 0x28001]
+        bad = [0, 0x1000, 0x25000, 0xEA000, 0xEB000, 0xF3000, 0xF4000, 0xFE000, 0xFF000, 0x100000, 0x10001000, 0x20000000, 0xFFFFF000, 0x28800, 0x28001,
+               0xAD800, 0xE9FFC]
         st = []
         for a in bad:
             st.append(link.request(hmflash.PAGE_CMD, a, data)[0])
             st.append(link.request(hmflash.ERASE, a)[0])
-        check(all(s == hmflash.E_RANGE for s in st), "PAGE and ERASE for %d addresses outside the area (MBR, SoftDevice, the limit, bootloader, "
+        check(all(s == hmflash.E_RANGE for s in st), "PAGE and ERASE for %d addresses outside the area (MBR, SoftDevice, the Arduino data area at the bound 0xEA000, bootloader, "
               "settings, UICR, RAM, unaligned): all refused with 'range'" % len(bad))
         st = [link.request(hmflash.PAGE_CMD, a, data)[0] for a in (0x26000, 0x27000)] + [link.request(hmflash.ERASE, a)[0] for a in (0x26000, 0x27000)]
         check(all(s == hmflash.E_RANGE for s in st), "stage-0's two pages without the unlock: refused")
         check(link.request(hmflash.UNLOCK, 0x12345678)[0] == hmflash.E_KEY and link.request(hmflash.PAGE_CMD, 0x26000, data)[0] == hmflash.E_RANGE,
               "a wrong unlock key: refused, and stage-0 stays locked")
-        check(link.request(hmflash.CRCS, 0xAD000, struct.pack("<I", 1))[0] == hmflash.E_RANGE
-              and link.request(hmflash.CRCS, 0xAC000, struct.pack("<I", 2))[0] == hmflash.E_RANGE
+        check(link.request(hmflash.CRCS, 0xEA000, struct.pack("<I", 1))[0] == hmflash.E_RANGE
+              and link.request(hmflash.CRCS, 0xE9000, struct.pack("<I", 2))[0] == hmflash.E_RANGE
+              and link.request(hmflash.READ, 0xEA000, struct.pack("<I", 4))[0] == hmflash.E_RANGE
               and link.request(hmflash.CRCS, 0x25000, struct.pack("<I", 1))[0] == hmflash.E_RANGE, "page CRCs outside the area: refused")
         st = [link.request(hmflash.PAGE_CMD, 0x60000, data)[0], link.request(hmflash.ERASE, 0x60000)[0], link.request(hmflash.PAGE_CMD, 0xAC000, data)[0]]
         check(all(s == hmflash.E_ORDER for s in st), "pages of the image while its table is valid: refused with 'order' (the table must go first)")
+        st = [link.request(hmflash.PAGE_CMD, 0xAE000, data)[0], link.request(hmflash.ERASE, 0xB0000)[0], link.request(hmflash.PAGE_CMD, 0xE9000, data)[0]]
+        check(all(s == hmflash.E_ORDER for s in st), "pages of the overflow part while its header is valid: refused with 'order' (the header must go first)")
         check(link.request(hmflash.PAGE_CMD, 0x60000, data[:100])[0] == hmflash.E_CMD and link.request(99, 0)[0] == hmflash.E_CMD,
               "a short page and an unknown command: refused")
         check(link.request(hmflash.BOOT, 0x12345678)[0] == hmflash.E_IMAGE, "BOOT with another CRC than the image's: refused")
@@ -405,7 +426,7 @@ def group_trouble(A, B):
     try:
         check(prompt(m), "the built image at its prompt")
         s0crc = m.crc(A.base, A.s0_size)
-        C = variant(A, "C", b"9.1", gap_pages=5)    # more than the 4 the host dies after; the gap below /bin has 5 whole pages since the console's discard counters
+        C = variant(A, "C", b"9.1", gap_pages=5)    # more than the 4 the host dies after
         D = variant(A, "D", b"9.2", gap_pages=4)
 
         # the host dies in the middle of a frame
@@ -640,6 +661,229 @@ def group_badimage(A, B):
         m.close()
 
 
+# ---------------------------------------------------------------------------
+# The overflow part (docs/update.md, "The overflow part").
+def ovf_is(m, ovf, what):
+    """Flash from 0xAD000 holds exactly `ovf` (None: nothing), erased behind it up to 0xEA000."""
+    if ovf is None:
+        ok = m.crc(hmflash.OVF_START, hmflash.WRITE_END - hmflash.OVF_START) == zlib.crc32(b"\xff" * (hmflash.WRITE_END - hmflash.OVF_START))
+        return check(ok, "%s: the overflow area 0xAD000..0xEA000 is erased" % what)
+    end = (ovf.end() + 0xFFF) & ~0xFFF
+    ok = m.crc(hmflash.OVF_START, len(ovf.data)) == zlib.crc32(bytes(ovf.data))
+    ok2 = m.crc(end, hmflash.WRITE_END - end) == zlib.crc32(b"\xff" * (hmflash.WRITE_END - end))
+    return check(ok and ok2, "%s: flash holds exactly that overflow part (0x%x..0x%x) and nothing behind it" % (what, hmflash.OVF_START, ovf.end()))
+
+
+def proc_overflow(m):
+    tr = m.line()
+    try:
+        link = hmflash.Link(tr)
+        link.drain(0.3)
+        del link.text[:]
+        tr.write(b"cat /proc/overflow\r")
+        k, t = link.wait_text([b"used: "], 30.0)
+        k2, t2 = link.wait_text([b"\n"], 5.0)
+        if k != 0:
+            return {}
+        t = (t + t2).decode("ascii", "replace")
+    finally:
+        tr.close()
+    d = {}
+    for line in t.replace("\r", "").split("\n"):
+        if ": " in line and not line.startswith("hamsh"):
+            k, v = line.split(": ", 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+def moved_program(m):
+    """'ran' when /bin/seq (a program of the overflow part) runs, 'absent'
+    when the shell does not find it, else what came."""
+    tr = m.line()
+    try:
+        link = hmflash.Link(tr)
+        link.drain(0.3)
+        del link.text[:]
+        tr.write(b"seq 7 9\r")
+        k, text = link.wait_text([b"8\r\n9", b"command not found: seq"], 30.0)
+        return "ran" if k == 0 else "absent" if k == 1 else text[-200:]
+    finally:
+        tr.close()
+
+
+def raw_overflow(m, ovf):
+    """Writes `ovf` (an Overflow, possibly patched without its CRC fixed)
+    with the protocol directly, past hmflash.update's checks, and restarts
+    the system."""
+    tr = m.line()
+    try:
+        link = hmflash.Link(tr)
+        info, typed = hmflash.find_device(link, quiet)
+        dev = link.crcs(info["app"], (hmflash.WRITE_END - info["app"]) // hmflash.PAGE)
+        op = hmflash.plan_overflow(ovf, info, dev)
+        hmflash.install(link, None, info, None, quiet, False, None, ovf, op)
+        link.boot(info["crc"])
+    finally:
+        tr.close()
+    return prompt(m)
+
+
+def patched_program(ovf, name, fill):
+    """A copy of `ovf` whose program `name` has its code segment overwritten
+    with `fill` (2 bytes), the CRC made right again: a part that passes
+    every check and holds a broken program."""
+    o = hmflash.Overflow(ovf.data, ovf.name + "-bad")
+    for i in range(o.count):
+        na, da, sz, _ = struct.unpack_from("<4I", o.data, o.table + 16 * i)
+        nm = bytes(o.data[na - hmflash.OVF_START:o.data.index(b"\0", na - hmflash.OVF_START)]).decode()
+        if nm != name:
+            continue
+        e = da - hmflash.OVF_START
+        phoff, = struct.unpack_from("<I", o.data, e + 28)
+        phnum, = struct.unpack_from("<H", o.data, e + 44)
+        for k in range(phnum):
+            ptype, poff, _, _, pfs = struct.unpack_from("<5I", o.data, e + phoff + 32 * k)
+            if ptype == 1:
+                o.data[e + poff:e + poff + pfs] = fill * (pfs // 2) + fill[:pfs % 2]
+                break
+    o.fix_crc()
+    return o
+
+
+def group_overflow(A, B):
+    O = hmflash.load_overflow(os.path.join(BUILD, "hmicro-overflow.bin"))
+    OB = O.for_base(B.crc, B.length, "OB")
+    m = Machine(OUT, "overflow", os.path.join(BUILD, "hmicro.bin"), "none")
+    try:
+        s0crc = m.crc(A.base, A.s0_size)
+        check(prompt(m), "the base image alone (the overflow area erased, as after a first UF2 copy) starts and reaches its prompt")
+        po = proc_overflow(m)
+        check(po.get("state") == "none" and po.get("used") == "0" and po.get("base_programs") == "8" and moved_program(m) == "absent",
+              "/proc/overflow: state none (%s); /bin has the base's 8 programs, and seq (a program of the overflow part) is not found"
+              % po.get("reason"))
+        t = shell(m, "ls /bin", "kill")
+        check(t is not None and shell(m, "cat /proc/version", "Hamnix Micro " + VERSION) is not None,
+              "... the base system alone is usable: ls, cat, the shell")
+
+        # both parts, from the shell, with the trial
+        res = run_update(m, B, "base and overflow", overflow=OB)
+        check(isinstance(res, dict) and (res.get("version") or "").startswith("Hamnix Micro 9.9") and not res["trial"]
+              and res["overflow"] == ("ok", OB.crc) and res["plan"]["head"] and res["oplan"]["head"],
+              "base B and its overflow part in one run: the part first, then the base; trial, confirmed; the system reports the part taken (%s)"
+              % (str(res.get("overflow")) if isinstance(res, dict) else res))
+        flash_is(m, B, hmflash.CONFIRMED, "after base + overflow")
+        ovf_is(m, OB, "after base + overflow")
+        po = proc_overflow(m)
+        check(po.get("state") == "ok" and po.get("crc") == "%08x" % OB.crc and po.get("base_crc") == "%08x" % B.crc and po.get("programs") == str(O.count)
+              and moved_program(m) == "ran",
+              "/proc/overflow: ok, CRC %08x, for base %08x, %s programs; seq runs (in place, from 0xAD000 on)" % (OB.crc, B.crc, po.get("programs")))
+        check(m.num("sysbus.wdt Bites") == 1, "... one trial, one watchdog restart")
+        clean(m, "base + overflow")
+
+        # the same again: nothing
+        before = m.counters()
+        res = run_update(m, B, "both again", overflow=OB)
+        check(isinstance(res, dict) and res["written"] == 0 and m.counters() == before and not res["trial"] and res["overflow"] == ("ok", OB.crc),
+              "both parts again: nothing written, no trial")
+
+        # a base-only update to another base (as a UF2 copy would do): the
+        # part in flash belongs to B and is ignored
+        C = variant(A, "C", b"9.1", gap_pages=3)
+        res = run_update(m, C, "base only, C")
+        po = proc_overflow(m)
+        check(isinstance(res, dict) and (res.get("version") or "").startswith("Hamnix Micro 9.1") and res["overflow"][0] == "ignored"
+              and po.get("state") == "ignored" and po.get("reason") == "built for another base image" and po.get("base_crc") == "%08x" % B.crc
+              and po.get("this_base_crc") == "%08x" % C.crc and moved_program(m) == "absent",
+              "base C alone over B + B's part: C runs; the part is ignored, /proc/overflow says why (built for base %s, this base %s); seq is not found"
+              % (po.get("base_crc"), po.get("this_base_crc")))
+        ovf_is(m, OB, "the base-only update left the overflow area alone")
+        check(prompt(m), "... and the base system is at its prompt")
+
+        # the matching part alone: a trial of the base it belongs to
+        OC = O.for_base(C.crc, C.length, "OC")
+        bites = m.num("sysbus.wdt Bites")
+        res = run_update(m, None, "overflow alone", overflow=OC)
+        check(isinstance(res, dict) and res["overflow"] == ("ok", OC.crc) and not res["trial"] and m.num("sysbus.wdt Bites") == bites + 1
+              and moved_program(m) == "ran",
+              "C's overflow part alone: written, the base's table page read back and rewritten fresh, trial, confirmed; seq runs (%s pages)"
+              % (res.get("written") if isinstance(res, dict) else res))
+        flash_is(m, C, hmflash.CONFIRMED, "after the overflow alone")
+        ovf_is(m, OC, "after the overflow alone")
+        res = run_update(m, None, "an overflow of another build alone", expect_ok=False, overflow=OB)
+        check(isinstance(res, hmflash.FlashError) and res.status == 1 and prompt(m), "B's part alone on C: refused before anything is written; C runs on")
+
+        # a mismatched part written past hmflash's checks: ignored, base fine
+        check(raw_overflow(m, OB), "B's part written into the area by the protocol directly")
+        po = proc_overflow(m)
+        check(po.get("state") == "ignored" and po.get("reason") == "built for another base image" and moved_program(m) == "absent",
+              "... C ignores it (/proc/overflow: %s) and runs without it" % po.get("reason"))
+        # a damaged one: the right base, a wrong CRC
+        Obad = O.for_base(C.crc, C.length, "Obad")
+        Obad.data[len(Obad.data) // 2] ^= 0x10
+        check(raw_overflow(m, Obad), "C's part with one flipped bit (its CRC no longer right) written the same way")
+        po = proc_overflow(m)
+        check(po.get("state") == "ignored" and po.get("reason", "").startswith("CRC mismatch") and po.get("crc_found") != po.get("crc") and moved_program(m) == "absent",
+              "... ignored: %s" % po.get("reason"))
+
+        # erase it
+        res = run_update(m, None, "erase the overflow", erase_overflow=True)
+        po = proc_overflow(m)
+        check(isinstance(res, dict) and res["overflow"][0] == "none" and po.get("state") == "none" and moved_program(m) == "absent",
+              "hmflash --erase-overflow: the area erased, the system reports none, the base runs")
+        ovf_is(m, None, "after the erase")
+        flash_is(m, C, hmflash.CONFIRMED, "after the erase")
+
+        # power cuts while the part is written: the base starts, the part is ignored
+        nw = lambda pg: sum(1 for k in range(0, hmflash.PAGE, 4) if pg[k:k + 4] != b"\xff" * 4)
+        body = sum(nw(OC.page(a)) for a in range(hmflash.OVF_START + hmflash.PAGE, OC.end(), hmflash.PAGE))
+        hdr = nw(OC.page(hmflash.OVF_START))
+        cuts = 0
+        for what, arm, pre in (("in the middle of the part (word 3000)", "CutAfterWrites 3000", None),
+                               ("in its last page", "CutAfterWrites %d" % (body - 20), None),
+                               ("in the header's page, at its magic word (written last)", "CutAfterWrites %d" % (body + hdr), None),
+                               ("in the erase of the header's page", "CutAfterErases 1", OB)):
+            if pre is not None:
+                raw_overflow(m, pre)
+            else:
+                run_update(m, None, "erase", erase_overflow=True)
+            tr = m.line()
+            link = hmflash.Link(tr)
+            hmflash.find_device(link, quiet)
+            m.cmd("sysbus.nvmc " + arm)
+            tr.close()
+            res = run_update(m, None, "overflow, cut " + what, expect_ok=False, overflow=OC)
+            cuts += 1
+            ok = isinstance(res, hmflash.FlashError) and m.num("sysbus.nvmc PowerCuts") == cuts
+            up = prompt(m)
+            po = proc_overflow(m)
+            check(ok and up and po.get("state") in ("none", "ignored") and moved_program(m) == "absent",
+                  "power cut %s: the board starts the base system by itself (no host), which ignores the part: %s (%s)"
+                  % (what, po.get("state"), po.get("reason")))
+            flash_is(m, C, hmflash.CONFIRMED, "the base after the cut " + what)
+        res = run_update(m, None, "after the cuts", overflow=OC)
+        check(isinstance(res, dict) and res["overflow"] == ("ok", OC.crc) and moved_program(m) == "ran", "hmflash again after the cuts: the part complete, taken")
+        ovf_is(m, OC, "after the cuts")
+        clean(m, "overflow cuts", cuts=cuts)
+
+        # a part that passes every check and holds a broken program: the
+        # trial still ends in a working, confirmed system
+        D = variant(A, "D", b"9.2", gap_pages=2)
+        OD = patched_program(O.for_base(D.crc, D.length), "seq", b"\xde\xde")
+        res = run_update(m, D, "base + a part with a broken program", overflow=OD)
+        check(isinstance(res, dict) and (res.get("version") or "").startswith("Hamnix Micro 9.2") and not res["trial"] and res["overflow"] == ("ok", OD.crc),
+              "base D with a part whose seq is all undefined instructions: trial, confirmed (the shell is in the base)")
+        r = moved_program(m)
+        check(r != "ran" and shell(m, "cat /proc/version", "Hamnix Micro 9.2") is not None and prompt(m),
+              "running that seq faults the program, not the system: the shell and cat go on")
+        res = run_update(m, None, "the good part for D", overflow=O.for_base(D.crc, D.length))
+        check(isinstance(res, dict) and moved_program(m) == "ran", "the good part installed over it, seq runs")
+        check(m.crc(A.base, A.s0_size) == s0crc and m.crc(hmflash.WRITE_END, 0x100000 - hmflash.WRITE_END) == zlib.crc32(b"\xff" * (0x100000 - hmflash.WRITE_END)),
+              "stage-0 bit for bit as it was; nothing from 0xEA000 on was ever written (still erased)")
+        clean(m, "group overflow", cuts=cuts)
+    finally:
+        m.close()
+
+
 def main():
     global BUILD, OUT
     if len(sys.argv) < 3:
@@ -657,7 +901,7 @@ def main():
         X = hmflash.load_image(os.path.join(BUILD, "hmicro." + ext))
         check(X.base == A.base and X.data == A.data, "hmicro.%s holds the same bytes at the same addresses as hmicro.bin" % ext)
     B = variant(A, "B", b"9.9", gap_pages=5)
-    groups = {"install": group_install, "refuse": group_refuse, "trouble": group_trouble, "badimage": group_badimage}
+    groups = {"install": group_install, "refuse": group_refuse, "trouble": group_trouble, "badimage": group_badimage, "overflow": group_overflow}
     for g in (sys.argv[3:] or list(groups)):
         t0 = time.monotonic()
         try:

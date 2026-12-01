@@ -34,13 +34,13 @@ and is even less tested than the Express: it has never run on a Sense.
 | | |
 |--|--|
 | Build | `make BOARD=feather-nrf52840 ADDER=../adder` → `build/feather-nrf52840/hmicro.uf2` (and `.hex`, `.bin`, `.elf`) |
-| Flash | double-tap reset, copy the `.uf2` to the `FTHR840BOOT` drive (section 3). Once an image with a stage-0 is on the board: `tools/hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2` over the console cable, no button ([`../update.md`](../update.md); emulator-tested only) |
+| Flash | double-tap reset, copy the `.uf2` to the `FTHR840BOOT` drive (section 3): the base. Once an image with a stage-0 (version 2 for the overflow part) is on the board: `tools/hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2 build/feather-nrf52840/hmicro-overflow.bin` over the console cable, no button ([`../update.md`](../update.md)) |
 | Console | UARTE0 on the header pins: **GND**, board **RX = P0.24**, board **TX = P0.25**; 115200 baud, 8N1, 3.3 V (section 2). The USB socket is a second console line (CDC-ACM, `/dev/ttyACM0`): **emulator only so far**, [`../usb.md`](../usb.md) |
 | Flow control | XON/XOFF sent by default (`picocom --flow x`); an RTS line is optional ("Build options") |
 | LEDs, button | red P1.15 (`/dev/gpio/red`; the heartbeat until something writes to it), blue P1.10 (`/dev/gpio/blue`), user switch P1.02 (`/dev/gpio/button`) |
 | Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
-| Programs | `/bin` runs in place from flash (RWPI); 40 programs |
-| Image | stage-0 at 0x26000 (8 KB), the system at 0x28000..0xA28C0; must end below **0xAD000** ("Layout and the size limit") |
+| Programs | `/bin` runs in place from flash (RWPI); 40 programs: 8 in the base image, 32 in the overflow part at 0xAD000 (installed by `hmflash.py` only; without it the base runs alone) |
+| Image | stage-0 at 0x26000 (8 KB), the base image at 0x28000..0x8BC70, which must end below **0xAD000**; the overflow part at 0xAD000..0xC6680; nothing is ever written at or above **0xEA000** ("Layout and the size limit") |
 | RAM | kernel heap 67 KB, program arena 160 KB; the shell at its prompt is a 28 KB block of it |
 | Checks without the board | `make test-nrf52 ADDER=../adder` (section 6) |
 | Storage | none: no card socket; the 2 MB QSPI flash is not used |
@@ -238,26 +238,53 @@ downloaded.
 **Adafruit's bootloader 0.2.6 silently drops every UF2 block at or above
 0xAD000.** An image that runs past it is flashed without any error and
 then crashes at its first use of an initialised global (the first board's
-reset loop; "History"). So the whole image must end below 0xAD000:
-`__uf2_limit`, an ASSERT in `boards/feather_nrf52840/link.ld` and a check
-in `tests/nrf52/check_image.py`. Newer Adafruit bootloaders raise the
-limit to 0xED000; updating the bootloader is the board owner's decision,
-and the image does not depend on it.
+reset loop; "History"). So the **base image** (stage-0, the kernel, the
+base's `/bin`, `.data`'s values: everything a UF2 copy installs) must end
+below 0xAD000: `__uf2_limit`, an ASSERT in
+`boards/feather_nrf52840/link.ld` and a check in
+`tests/nrf52/check_image.py`. Newer Adafruit bootloaders raise the limit to
+0xED000; updating the bootloader is the board owner's decision, and the
+image does not depend on it.
 
-Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`; the
-everyday commands of 2026-12-01 took 11,408 bytes of the 32,056 that were
-spare: [`../handbook.md`](../handbook.md), section 8.6):
+**Since 2026-12-01 the 244 KB above it are used too**, by the **overflow
+part**: most of `/bin`, at 0xAD000..0xEA000, which only the self-update's
+flasher writes (`tools/hmflash.py`; [`../update.md`](../update.md), "The
+overflow part"). The rule of the self-update was "never write outside
+0x26000..0xAD000", so that it never wrote what a UF2 copy could not put
+right. It is now **"never write below 0x26000 or at or above 0xEA000"**:
+the Arduino/CircuitPython data area at 0xEA000, the bootloader at 0xF4000
+and its settings stay out of reach (the flasher refuses, `hmflash.py`
+refuses before sending, `check_image.py` checks the bound against the
+bootloader's sources). David, 2026-12-01: "That rule exists so we don't
+make a bad image this would be the solution to allow for that rule to
+change. Go ahead and implement it however you see fit." What keeps the old
+rule's point: the base image is still the whole of a UF2 copy, it boots and
+is usable alone (the shell, `halt`, `ls`, `cat`, `echo`, `ps`, `kill`, `rm`
+stay in it: `PROGS_BASE` in `board.mk`), and the kernel uses the overflow
+part only when its header (magic, version, length, CRC) is right and names
+the running base image's CRC and length. A UF2 copied after an overflow
+install therefore gives the base system, with the part ignored and the
+reason in `/proc/overflow` and the boot report.
+
+Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`;
+`scripts/mkoverflow.py` prints the overflow part's; measured after the everyday commands were merged):
 
 | | address | bytes |
 |--|--|--|
 | MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
-| stage-0 of the firmware self-update: reset stub and flasher, 4,900 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
-| vector table, image table, kernel code and constants (flash storage, USB, the robot drivers included) | 0x28000..0x596D0 | 202,448 |
-| unused (the `/bin` window starts on a 128 KB boundary for the MPU; kernel code may grow into it) | 0x596D0..0x60000 | 26,928 |
-| `/bin`: 43 programs, run in place | 0x60000..0xA7ED0 | 294,608 |
-| `.data` initial values | 0xA7ED0..0xA7F58 | 136 |
-| **spare below 0xAD000** | 0xA7F58..0xAD000 | **20,648** |
+| stage-0 of the firmware self-update: reset stub and flasher, 5,156 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
+| vector table, image table, kernel code and constants (flash storage, USB, the robot drivers, the overflow check included) | 0x28000..0x5BEF0 | 212,720 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU; kernel code may grow into it: **the kernel's room**) | 0x5BEF0..0x60000 | 16,656 |
+| base `/bin`: 8 programs (`hamsh halt ls cat echo ps kill rm`), run in place | 0x60000..0x8CD30 | 183,600 |
+| `.data` initial values | 0x8CD30..0x8CDC0 | 144 |
+| **spare below 0xAD000** (was 32,056 before the overflow part) | 0x8CDC0..0xAD000 | **131,648** |
+| **overflow part**: header, program table, 35 programs (110,112 bytes of files), run in place | 0xAD000..0xC81C0 | 111,040 |
+| spare in the overflow area | 0xC81C0..0xEA000 | 138,816 |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
+
+With the overflow part in use the MPU window of `/bin` is one 1 MB region
+with sub-regions 3..6 enabled, 0x60000..0xE0000: the kernel's code below
+it and the bootloader above it stay closed to processes.
 
 RAM, at this commit:
 
@@ -441,9 +468,12 @@ Feather from USB. On the Pi:
    The drive disappears and the board restarts into Hamnix Micro. An error from
    the file manager at that moment is normal.
 
-What the UF2 file touches: only 0x26000 up to the end of the image
-(0xA28C0 at this commit; it must stay below 0xAD000, see "Layout and the
-size limit"). The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
+What the UF2 file touches: only 0x26000 up to the end of the base image
+(0x8BC70 at this commit; it must stay below 0xAD000, see "Layout and the
+size limit"). It does not hold the overflow part (32 of the 40 programs):
+after a first UF2 copy, or with a bootloader that cannot be reached over
+the cable, the system runs with the base's 8 programs until
+`tools/hmflash.py ... hmicro-overflow.bin` installs the rest. The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
 40 KB application-data area at 0xEA000, the bootloader at 0xF4000 and its
 settings stay as they were (`tests/nrf52/check_image.py` checks every
 block's address). To go back to Arduino or CircuitPython, double-tap reset
@@ -654,6 +684,19 @@ The table of section 6 described the driver test as it was in milestone
 | Check | What it covers |
 |--|--|
 | `drvtest.sh` (milestone 6) | `soc/nrf52/rtc.ad` and `uarte.ad`, unchanged, in a QEMU image against register models (`tests/nrf52/models/`) in which time passes at every register access: the tick with the counter moving under the driver, the start after a bootloader that used RTC1, tickless stretches, `suspend`; UARTE receive with a 5-byte hardware FIFO behind the one-byte transfers (a 300-byte burst with the interrupt on time, 0.5 ms late, 0.8 ms late), overrun and recovery, hold and release, off and on, transmit and its time-out. 57 checks. Run twice more against old versions of the RTC driver, which must fail. The models are a reading of the product specification, not the chip |
+
+## The overflow part (2026-12-01)
+
+The base image had 32 KB left below 0xAD000 and every new program ate into
+it. David approved writing the 244 KB from 0xAD000 to 0xEA000 with the
+self-update's flasher (quoted in "Layout and the size limit"). The rule
+went from "never outside 0x26000..0xAD000" to "never below 0x26000 or at
+or above 0xEA000"; stage-0 became version 2 (it has to be copied once
+through the UF2 drive, or installed with `--update-stage0`, before an
+overflow part can be installed). 32 programs, 103 KB, moved; the base's
+spare grew from 32,056 to 136,080 bytes. The kernel's own room (below
+0x60000) is not changed by this: 16,752 bytes at this commit. **Run in
+Renode and on the PC only; not yet on the board.**
 
 ## First run on a real board (2026-11-28) and the old-bootloader limit
 

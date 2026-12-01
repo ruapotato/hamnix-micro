@@ -94,9 +94,10 @@ check(sp == 0x20040000 and w(app) != 0xFFFFFFFF,
 check(rst & 1 and app <= rst < app + 0x1000 and (rst & ~1) == s0syms['s0_reset'],
       f"word 1 = stage-0's reset stub|1 = 0x{rst:08x}, in the first page of the application area")
 check(all(w(app + 4 * i) == (s0syms['s0_fault'] | 1) for i in range(2, 16)), "stage-0's other 14 vectors are its fault stub (reset)")
-t = [w(app + 0x40 + 4 * i) for i in range(10)]
-check(t[0] == 0x30534D48 and t[1] == 1 and t[2] == 1 and t[7] == S0 and t[8] == 0xAD000 and t[9] == 15,
-      f"stage-0's table at 0x{app + 0x40:x}: magic, stage-0 version {t[1]}, protocol {t[2]}, size 0x{t[7]:x}, limit 0x{t[8]:x}, trial {t[9]} s")
+t = [w(app + 0x40 + 4 * i) for i in range(11)]
+check(t[0] == 0x30534D48 and t[1] == 2 and t[2] == 1 and t[7] == S0 and t[8] == 0xAD000 and t[9] == 15 and t[10] == 0xEA000 == user_end,
+      f"stage-0's table at 0x{app + 0x40:x}: magic, stage-0 version {t[1]}, protocol {t[2]}, size 0x{t[7]:x}, base limit 0x{t[8]:x}, trial {t[9]} s, "
+      f"writes below 0x{t[10]:x} = the start of the bootloader's application-data area")
 blob = bytes(mem[a] for a in range(t[3], t[3] + t[4]))
 check(app + 0x80 <= t[3] and t[3] + t[4] <= app + S0 and t[4] % 4 == 0 and blob == open(f'{B}/stage0/flasher.bin', 'rb').read(),
       f"the flasher blob: {t[4]} bytes at 0x{t[3]:x}, inside stage-0 ({app + S0 - t[3] - t[4]} bytes of stage-0 unused), identical to flasher.bin")
@@ -142,7 +143,8 @@ check(wbase % win == 0 and wbase + win <= 0x100000,
       f"its MPU region: {win // 1024} KB at 0x{wbase:x}, sub-regions {first}..{last - 1} of 8 enabled (0x{wbase + first * win // 8:x}..0x{wbase + last * win // 8:x})")
 check(syms['__text_end'] <= wbase + first * (win // 8), f"kernel code ends at 0x{syms['__text_end']:x}, below the part of the region open to processes")
 check(syms['__flash_end'] <= 0xAD000,
-      f"the image ends at 0x{syms['__flash_end']:x}, below 0xAD000 (Adafruit bootloader 0.2.6 silently drops UF2 blocks from there on); {(0xAD000 - syms['__flash_end']) // 1024} KB to spare")
+      f"the base image ends at 0x{syms['__flash_end']:x}, below 0xAD000 (Adafruit bootloader 0.2.6 silently drops UF2 blocks from there on); "
+      f"{0xAD000 - syms['__flash_end']} bytes to spare; kernel code {0x60000 - syms['__text_end']} bytes below the /bin window")
 check(syms['__prog_end'] == 0x20040000 and syms['__heap_end'] <= syms['__prog_start'], "the program arena ends at the end of RAM, after the kernel heap")
 check(syms['__prog_start'] <= 0x20020000 <= syms['__prog_end'] - 0x1C000, "a 112 KB shell block fits at 0x20020000 (its 128 KB boundary)")
 
@@ -219,7 +221,7 @@ fw = cdefs('boot/nrf52/fwimage.h')
 sys.path.insert(0, 'tools')
 import hmflash
 mk = open('scripts/mkfwimage.py').read()
-mkv = lambda name: int(re.search(rf'\b{name}\b[^=\n]*= ([^\n]+)', mk).group(1).split(',')[0], 0)
+mkv = lambda name: int(re.search(rf'\b{name}\b[^=\n]*= ([^\n#]+)', mk).group(1).split(',')[0], 0)
 check((hmflash.PAGE, hmflash.S0_OFF, hmflash.S0_MAGIC, hmflash.HDR_OFF, hmflash.HDR_MAGIC, hmflash.HDR_VERSION, hmflash.PROTO, hmflash.MAX_PAYLOAD,
        hmflash.MAX_CRCS, hmflash.UNLOCK_KEY, hmflash.FRESH, hmflash.TRYING, hmflash.CONFIRMED, hmflash.W_LEN, hmflash.W_CRC, hmflash.W_TRIED, hmflash.W_CONFIRMED)
       == (fw['FW_PAGE'], fw['FW_S0_OFF'], fw['FW_S0_MAGIC'], fw['FW_HDR_OFF'], fw['FW_HDR_MAGIC'], fw['FW_HDR_VERSION'], fw['FW_PROTO'], fw['FW_MAX_PAYLOAD'],
@@ -230,11 +232,26 @@ check((hmflash.PAGE, hmflash.S0_OFF, hmflash.S0_MAGIC, hmflash.HDR_OFF, hmflash.
       == tuple(fw['FW_CMD_' + x] for x in ('HELLO', 'CRCS', 'PAGE', 'ERASE', 'BOOT', 'UNLOCK'))
       and [getattr(hmflash, 'E_' + x) for x in ('CRC', 'CMD', 'RANGE', 'ORDER', 'ERASE', 'VERIFY', 'NVMC', 'IMAGE', 'KEY')]
       == [fw['FW_E_' + x] for x in ('CRC', 'CMD', 'RANGE', 'ORDER', 'ERASE', 'VERIFY', 'NVMC', 'IMAGE', 'KEY')]
-      and list(hmflash.HI[:15]) == [k[6:].lower() for k, v in sorted(((k, v) for k, v in fw.items() if k.startswith('FW_HI_') and k != 'FW_HI_WORDS'), key=lambda kv: kv[1])],
+      and list(hmflash.HI) == [k[6:].lower() for k, v in sorted(((k, v) for k, v in fw.items() if k.startswith('FW_HI_') and k != 'FW_HI_WORDS'), key=lambda kv: kv[1])]
+      and (hmflash.BASE_END, hmflash.OVF_START, hmflash.WRITE_END, hmflash.OVF_MAGIC, hmflash.OVF_VERSION, hmflash.OVF_W_CRC, hmflash.OVF_WORDS)
+      == (fw['FW_BASE_END'], fw['FW_OVF_START'], fw['FW_WRITE_END'], fw['FW_OVF_MAGIC'], fw['FW_OVF_VERSION'], fw['FW_OVF_W_CRC'], fw['FW_OVF_WORDS']),
       "tools/hmflash.py's protocol and layout numbers are boot/nrf52/fwimage.h's")
-check((mkv('S0_SIZE'), mkv('HDR_OFF'), mkv('LIMIT')) == (fw['FW_STAGE0_SIZE'], fw['FW_HDR_OFF'], fw['FW_LIMIT']) and fw['FW_LIMIT'] == syms['__uf2_limit']
+check((mkv('S0_SIZE'), mkv('HDR_OFF'), mkv('BASE_END'), mkv('WRITE_END')) == (fw['FW_STAGE0_SIZE'], fw['FW_HDR_OFF'], fw['FW_BASE_END'], fw['FW_WRITE_END'])
+      and fw['FW_BASE_END'] == syms['__uf2_limit'] == 0xAD000 and fw['FW_OVF_START'] == fw['FW_BASE_END']
       and fw['FW_STAGE0_SIZE'] == S0 and fw['FW_WDT_SECONDS'] == t[9],
-      "scripts/mkfwimage.py's and link.ld's are too (stage-0 size, table offset, the 0xAD000 limit)")
+      "scripts/mkfwimage.py's and link.ld's are too (stage-0 size, table offset, the 0xAD000 base limit, the 0xEA000 bound)")
+check(fw['FW_WRITE_END'] == 0xEA000 == user_end and fw['FW_WRITE_END'] - fw['FW_OVF_START'] == 0x3D000,
+      f"THE BOUND: nothing at or above 0x{fw['FW_WRITE_END']:x} is written = the start of the bootloader's application-data area "
+      f"(0x{bl_start:x} - {num('BL_APP_DATA_RESERVED') // 1024} KB, from its sources); the overflow area 0xAD000..0xEA000 is 244 KB")
+mo = open('scripts/mkoverflow.py').read()
+mov = lambda name: int(re.search(rf'^{name}\b[^=\n]*= ([^\n#]+)', mo, re.M).group(1).split(',')[0], 0)
+check((mov('OVF_START'), mov('WRITE_END'), mov('OVF_MAGIC'), int(re.search(r'^OVF_MAGIC, OVF_VERSION = \w+, (\d+)', mo, re.M).group(1)), mov('W_CRC'), mov('OVF_WORDS'), mov('MAX_PROGS'))
+      == (fw['FW_OVF_START'], fw['FW_WRITE_END'], fw['FW_OVF_MAGIC'], fw['FW_OVF_VERSION'], fw['FW_OVF_W_CRC'], fw['FW_OVF_WORDS'], fw['FW_OVF_MAX_PROGS']),
+      "scripts/mkoverflow.py's overflow numbers are fwimage.h's")
+oa = adconst('soc/nrf52/overflow.ad')
+check((oa['OVF_START'], oa['OVF_WRITE_END'], oa['OVF_MAGIC'], oa['OVF_VERSION'], oa['OVF_WORDS'], oa['OVF_MAX_PROGS'])
+      == (fw['FW_OVF_START'], fw['FW_WRITE_END'], fw['FW_OVF_MAGIC'], fw['FW_OVF_VERSION'], fw['FW_OVF_WORDS'], fw['FW_OVF_MAX_PROGS']),
+      "soc/nrf52/overflow.ad's (the kernel's check of the part) are too")
 ad = adconst('soc/nrf52/fwupdate.ad')
 check((ad['FW_S0_OFF'], ad['FW_S0_MAGIC'], ad['FW_HDR_OFF'], ad['FW_MODE_UPDATE'], ad['FW_MODE_CONFIRM'], ad['FW_HDR_W_CONFIRMED'])
       == (fw['FW_S0_OFF'], fw['FW_S0_MAGIC'], fw['FW_HDR_OFF'], fw['FW_MODE_UPDATE'], fw['FW_MODE_CONFIRM'], fw['FW_HDR_W_CONFIRMED']),
@@ -270,5 +287,57 @@ check((hw['P0_OUTSET'], hw['P0_PIN_CNF0'], hw['P1_OUT'], hw['P1_OUTSET'], hw['P1
       == (soc['CLOCK_BASE'] + soc['CLOCK_TASKS_HFCLKSTART'], soc['CLOCK_BASE'] + soc['CLOCK_EVENTS_HFCLKSTARTED'], soc['CLOCK_BASE'] + soc['CLOCK_HFCLKSTAT'])
       and (hw['PIN_TX'], hw['PIN_RX'], hw['LED_EXPRESS'] + 32, hw['LED_SENSE'] + 32, hw['BOOTCFG']) == (c('PIN_TX'), c('PIN_RX'), c('PIN_LED_EXPRESS'), c('PIN_LED_SENSE'), c('BOOTCFG')),
       "hw_nrf52.h's GPIO and clock registers, the TX, RX and LED pins and the bootloader's configuration address = the kernel's")
+# ---- the overflow part (docs/update.md, "The overflow part") --------------
+import os
+ovf = open(f'{B}/hmicro-overflow.bin', 'rb').read()
+OS, WE = fw['FW_OVF_START'], fw['FW_WRITE_END']
+oh = struct.unpack_from('<8I', ovf, 0)
+ocrc = zlib.crc32(ovf[16:], zlib.crc32(ovf[:12])) & 0xFFFFFFFF
+check(oh[0] == fw['FW_OVF_MAGIC'] and oh[1] == fw['FW_OVF_VERSION'] and oh[2] == len(ovf) and len(ovf) % 8 == 0 and OS + len(ovf) <= WE,
+      f"hmicro-overflow.bin: header magic, version {oh[1]}, length {oh[2]} = the file; 0x{OS:x}..0x{OS + len(ovf):x}, "
+      f"{len(ovf)} of the area's {WE - OS} bytes, ending below the bound 0x{WE:x}")
+check(oh[3] == ocrc and oh[4] == h[3] and oh[5] == h[2],
+      f"its CRC {oh[3]:08x} is that of the part without the CRC word; it names this base image (CRC {oh[4]:08x}, length {oh[5]}), as the kernel requires")
+ohex = {}
+base = 0
+for line in open(f'{B}/hmicro-overflow.hex'):
+    r = bytes.fromhex(line.strip()[1:])
+    c_, a_, t_ = r[0], (r[1] << 8) | r[2], r[3]
+    if t_ == 0:
+        for i in range(c_):
+            ohex[base + a_ + i] = r[4 + i]
+    elif t_ == 4:
+        base = int.from_bytes(r[4:6], 'big') << 16
+check(min(ohex) == OS and max(ohex) + 1 == OS + len(ovf) and bytes(ohex[a] for a in range(OS, OS + len(ovf))) == ovf,
+      "hmicro-overflow.hex holds the same bytes at 0xAD000")
+names, sound = [], True
+toff, cnt = oh[6], oh[7]
+tab_end = toff + 16 * cnt
+for i in range(cnt):
+    na, da, sz, z = struct.unpack_from('<4I', ovf, toff + 16 * i)
+    nm = ovf[na - OS:ovf.index(b'\0', na - OS)].decode() if OS + tab_end <= na < OS + len(ovf) else '?'
+    names.append(nm)
+    if not (OS + tab_end <= da and da % 8 == 0 and da + sz <= OS + len(ovf) and z == 0 and nm != '?'
+            and ovf[da - OS:da - OS + sz] == open(f'{B}/user/{nm}', 'rb').read()):
+        sound = False
+check(sound and 0 < cnt <= fw['FW_OVF_MAX_PROGS'] and toff == 32,
+      f"its program table: {cnt} entries, each name and file inside the part, every file on an 8-byte boundary and identical to build/.../user/NAME")
+rom = re.findall(r'^\.Lname\d+: \.asciz "([^"]+)"', open(f'{B}/romfs.S').read(), re.M)
+pb = re.search(r'^PROGS_BASE := (.+)$', open('boards/feather_nrf52840/board.mk').read(), re.M).group(1).split()
+progs = sorted(f for f in os.listdir(f'{B}/user') if '.' not in f and os.path.isfile(f'{B}/user/{f}'))
+check(sorted(rom) == sorted(pb) and not set(rom) & set(names) and sorted(rom + names) == progs,
+      f"the base's /bin holds exactly PROGS_BASE ({len(rom)}: {' '.join(rom)}), the overflow the other {len(names)}; none in both, none missing")
+check({'hamsh', 'halt', 'ls', 'cat'} <= set(rom), "the shell, halt (which starts an update), ls and cat stay in the base: usable without the overflow part")
+moved = sum(os.path.getsize(f'{B}/user/{x}') for x in names)
+print(f"  moved to the overflow part: {len(names)} programs, {moved} bytes of files; base /bin {syms['__romfs_end'] - syms['__romfs_start']} bytes")
+xhi = OS + len(ovf)
+win = 256
+while not ((rlo - (rlo & ~(win - 1))) % (win // 8) == 0 and xhi <= (rlo & ~(win - 1)) + win):
+    win <<= 1
+wbase = rlo & ~(win - 1)
+first, last = (rlo - wbase) // (win // 8), -(-(xhi - wbase) // (win // 8))
+check(wbase + first * (win // 8) == rlo and syms['__text_end'] <= rlo and wbase + last * (win // 8) <= 0xE0000,
+      f"with the overflow part used, the /bin MPU region is {win // 1024} KB at 0x{wbase:x}, sub-regions {first}..{last - 1} "
+      f"(0x{wbase + first * win // 8:x}..0x{wbase + last * win // 8:x}): no kernel code, and not the bootloader (0xF4000) either")
 print(f"check_image: {n} checks, {fails} failures")
 sys.exit(fails)

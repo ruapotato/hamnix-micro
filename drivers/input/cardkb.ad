@@ -150,19 +150,25 @@ def cardkb_key(code: uint32):
     return
 
 
-def _ck_main(arg: uint64) -> int64:
+# One poll: read a byte, type what it is.  The polling thread's body; public
+# for the kit test.
+def cardkb_poll():
     b: Array[1, uint8]
+    b[0] = 0
+    if i2c_read(CK_ADDR, &b[0], 1) == 0:
+        ck_present = 1
+        c: uint32 = cast[uint32](b[0])
+        if c != 0 and c != 0xFF:
+            ck_keys = ck_keys + 1
+            ck_last = c
+            cardkb_key(c)
+    else:
+        ck_errors = ck_errors + 1
+
+
+def _ck_main(arg: uint64) -> int64:
     while 1 == 1:
-        b[0] = 0
-        if i2c_read(CK_ADDR, &b[0], 1) == 0:
-            ck_present = 1
-            c: uint32 = cast[uint32](b[0])
-            if c != 0 and c != 0xFF:
-                ck_keys = ck_keys + 1
-                ck_last = c
-                cardkb_key(c)
-        else:
-            ck_errors = ck_errors + 1
+        cardkb_poll()
         thread_sleep(CK_POLL_MS)
     return 0
 

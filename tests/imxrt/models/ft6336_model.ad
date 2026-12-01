@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Model of a FocalTech FT6336U capacitive touch controller at I2C 0x38 (the
+# one on the Hosyond 3.5" ST7796U board), on the LPI2C model's bus
+# (tests/imxrt/models/lpi2c_model.ad hands it START, each byte written and
+# each byte read).  My reading of FocalTech's FT6336U data sheet and its
+# register application note: the same reading as drivers/input/ft6336.ad's.
+#
+#   the first byte written after START sets the register pointer; further
+#   bytes are written there (only the writable registers below take them;
+#   a write elsewhere is counted in ftm_bad_writes); a read returns
+#   registers from the pointer on, the pointer moving one each byte
+#
+#   00 DEV_MODE (0 working)  01 GEST_ID  02 TD_STATUS (points, 0..2)
+#   03 P1_XH: event flag in bits 7:6 (0 press down, 1 lift up, 2 contact,
+#      3 none), X 11:8 in bits 3:0;  04 P1_XL;  05 P1_YH: touch id in bits
+#      7:4, Y 11:8 in bits 3:0;  06 P1_YL;  07 P1_WEIGHT;  08 P1_MISC
+#   09..0E the second point, the same way
+#   80 ID_G_THGROUP  86 ID_G_CTRL  87 ID_G_TIMEENTERMONITOR
+#   88 ID_G_PERIODACTIVE  89 ID_G_PERIODMONITOR  (writable)
+#   A3 ID_G_CIPHER_HIGH = 0x64 (FT6336U)  A6 ID_G_FIRMID
+#   A4 ID_G_MODE (0 polling, 1 trigger; writable)
+#   A5 ID_G_PMODE (writable; 3 = hibernate: the chip stops answering until
+#      it is reset, here ftm_reset)
+#   A8 ID_G_FOCALTECH_ID = 0x11
+#
+# Coordinates are the panel's native ones: portrait, X 0..319 along the
+# short side, Y 0..479 along the long one.  The finger: ftm_touch(x, y) for
+# one point (press down at the first report, contact after), ftm_touch2 for
+# two, ftm_lift() (TD_STATUS 0, the last point's flag "lift up").
+
+ftm_reg: Array[256, uint8]
+ftm_ptr: uint32 = 0
+ftm_first: uint32 = 0
+ftm_present: uint32 = 1             # 0: unplugged (no ACK)
+ftm_asleep: uint32 = 0
+ftm_down: uint32 = 0
+ftm_reads: uint32 = 0               # bytes read
+ftm_bad_writes: uint32 = 0
+ftm_writes: uint32 = 0              # bytes written to writable registers
+
+
+def ftm_reset():
+    i: uint32 = 0
+    while i < 256:
+        ftm_reg[i] = 0
+        i = i + 1
+    i = 3
+    while i < 15:
+        ftm_reg[i] = 0xFF
+        i = i + 1
+    ftm_reg[0x80] = 0x16
+    ftm_reg[0x88] = 0x0E
+    ftm_reg[0x89] = 0x28
+    ftm_reg[0xA3] = 0x64
+    ftm_reg[0xA4] = 1
+    ftm_reg[0xA6] = 0x10
+    ftm_reg[0xA8] = 0x11
+    ftm_ptr = 0
+    ftm_present = 1
+    ftm_asleep = 0
+    ftm_down = 0
+    ftm_reads = 0
+    ftm_bad_writes = 0
+    ftm_writes = 0
+
+
+def ftm_answers() -> uint32:
+    if ftm_present != 0 and ftm_asleep == 0:
+        return 1
+    return 0
+
+
+def _point(base: uint32, flag: uint32, id: uint32, x: uint32, y: uint32):
+    ftm_reg[base] = cast[uint8]((flag << 6) | ((x >> 8) & 15))
+    ftm_reg[base + 1] = cast[uint8](x & 255)
+    ftm_reg[base + 2] = cast[uint8]((id << 4) | ((y >> 8) & 15))
+    ftm_reg[base + 3] = cast[uint8](y & 255)
+    ftm_reg[base + 4] = 0x20
+    ftm_reg[base + 5] = 0x10
+
+
+def ftm_touch(x: uint32, y: uint32):
+    flag: uint32 = 2
+    if ftm_down == 0:
+        flag = 0
+    _point(3, flag, 0, x, y)
+    ftm_reg[2] = 1
+    ftm_down = 1
+
+
+def ftm_touch2(x: uint32, y: uint32, x2: uint32, y2: uint32):
+    flag: uint32 = 2
+    if ftm_down == 0:
+        flag = 0
+    _point(3, flag, 0, x, y)
+    _point(9, 0, 1, x2, y2)
+    ftm_reg[2] = 2
+    ftm_down = 1
+
+
+def ftm_lift():
+    ftm_reg[2] = 0
+    ftm_reg[3] = cast[uint8]((1 << 6) | (cast[uint32](ftm_reg[3]) & 15))
+    ftm_reg[9] = 0xFF
+    ftm_down = 0
+
+
+# The bus side (lpi2c_model.ad).
+def ftm_start():
+    ftm_first = 1
+
+
+def ftm_write(b: uint32):
+    if ftm_first != 0:
+        ftm_ptr = b & 255
+        ftm_first = 0
+        return
+    p: uint32 = ftm_ptr & 255
+    if p == 0x00 or p == 0x80 or (p >= 0x86 and p <= 0x89) or p == 0xA4 or p == 0xA5:
+        ftm_reg[p] = cast[uint8](b)
+        ftm_writes = ftm_writes + 1
+        if p == 0xA5 and b == 3:
+            ftm_asleep = 1
+    else:
+        ftm_bad_writes = ftm_bad_writes + 1
+    ftm_ptr = ftm_ptr + 1
+
+
+def ftm_read() -> uint32:
+    v: uint32 = cast[uint32](ftm_reg[ftm_ptr & 255])
+    ftm_ptr = ftm_ptr + 1
+    ftm_reads = ftm_reads + 1
+    return v

@@ -27,11 +27,17 @@ from tests.imxrt.models.gpio_model import mg_reset
 from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H
 from drivers.display.st7796 import st7796_init, st_w, st_h
 from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, cc_pal, CC_RUN
-from drivers.input.cardkb import cardkb_key, cardkb_set_output
+from drivers.input.cardkb import cardkb_key, cardkb_set_output, cardkb_poll, ck_errors
+from soc.imxrt.lpi2c import lpi2c_init, lpi2c_write, lpi2c_read
+from drivers.i2c.bus import i2c_set_controller
+from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_ck_key, mi_ck_present, mi_ck_reads, mi_tx_lost
+from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_touch2, ftm_lift, ftm_present, ftm_reg, ftm_bad_writes, ftm_writes
+from drivers.input.ft6336 import ft6336_probe, ft6336_poll, ft6336_event_text, ft6336_ctl, ft6336_ctl_text, ft6336_pending, ft_chip, ft_vendor, ft_present, ft_dropped
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 
 LPSPI3_T: uint64 = 0x4039C000
+LPI2C1_T: uint64 = 0x403F0000
 GPIO2_T: uint64 = 0x401BC000
 
 failures: uint32 = 0
@@ -121,7 +127,7 @@ def _ms(ms: uint32) -> int32:
     return 0                            # the model needs no time
 
 
-def _cell_ok(cx: uint32, cy: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint32:
+def _glyph_at(x: uint32, y: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint32:
     g: Ptr[uint8] = hmicro_font6x13(ch)
     r: uint32 = 0
     while r < 13:
@@ -130,10 +136,23 @@ def _cell_ok(cx: uint32, cy: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint
             want: uint32 = bg
             if (cast[uint32](g[r]) & (0x80 >> b)) != 0:
                 want = fg
-            if sm_px(cx * 6 + b, cy * 13 + r) != want:
+            if sm_px(x + b, y + r) != want:
                 return 0
             b = b + 1
         r = r + 1
+    return 1
+
+
+def _cell_ok(cx: uint32, cy: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint32:
+    return _glyph_at(cx * 6, cy * 13, ch, fg, bg)
+
+
+def _str_at(x: uint32, y: uint32, s: Ptr[uint8], fg: uint32, bg: uint32) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0:
+        if _glyph_at(x + i * 6, y, cast[uint32](s[i]), fg, bg) == 0:
+            return 0
+        i = i + 1
     return 1
 
 
@@ -281,11 +300,154 @@ def test_cardkb():
     check(cast[uint32](ntyped == 0), "cardkb: 0xFF (bus idle) types nothing")
 
 
+# ---- the I2C bus of the kit: CardKB (0x5F) and FT6336U touch (0x38) ---------
+evbuf: Array[64, uint8]
+
+
+def _i2w(addr: uint32, data: Ptr[uint8], n: uint32) -> int32:
+    if lpi2c_write(LPI2C1_T, addr, data, n) != 0:
+        return -1
+    return 0
+
+
+def _i2r(addr: uint32, data: Ptr[uint8], n: uint32) -> int32:
+    if lpi2c_read(LPI2C1_T, addr, data, n) != 0:
+        return -1
+    return 0
+
+
+def same_str(a: Ptr[uint8], n: uint64, b: Ptr[uint8]) -> uint32:
+    i: uint64 = 0
+    while b[i] != 0:
+        if i >= n or a[i] != b[i]:
+            return 0
+        i = i + 1
+    return cast[uint32](i == n)
+
+
+# The next /dev/mouse line is `want`.
+def ev(want: Ptr[uint8]) -> uint32:
+    l: uint64 = ft6336_event_text(&evbuf[0])
+    r: uint32 = same_str(&evbuf[0], l, want)
+    if r == 0:
+        kputs("    got: ")
+        i: uint64 = 0
+        while i < l:
+            kputc(cast[uint32](evbuf[i]))
+            i = i + 1
+        kputc(10)
+    return r
+
+
+def ctl(s: Ptr[uint8]) -> int64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return ft6336_ctl(s, n)
+
+
+def tap(x: uint32, y: uint32):
+    ftm_touch(x, y)
+    ft6336_poll()
+    ftm_lift()
+    ft6336_poll()
+
+
+def test_bus():
+    mi_reset_all()
+    ftm_reset()
+    check(cast[uint32](lpi2c_init(LPI2C1_T, 24000000, 100000) == 0), "kit bus: LPI2C1 at 100 kHz (register model)")
+    i2c_set_controller(_i2w, _i2r)
+    # the CardKB through the bus, as its polling thread reads it
+    cardkb_set_output(_rec)
+    ntyped = 0
+    cardkb_poll()
+    check(cast[uint32](ntyped == 0 and mi_ck_reads == 1), "cardkb on the bus: a poll with no key reads one byte, 0, and types nothing")
+    mi_ck_key(97)
+    mi_ck_key(181)
+    cardkb_poll()
+    check(got("a"), "cardkb on the bus: a queued 'a' is typed by the next poll")
+    ntyped = 0
+    cardkb_poll()
+    check(got("\x1b[A"), "cardkb on the bus: the up arrow by the poll after (one key a poll)")
+    e0: uint64 = ck_errors
+    mi_ck_present = 0
+    ntyped = 0
+    cardkb_poll()
+    check(cast[uint32](ntyped == 0 and ck_errors == e0 + 1), "cardkb unplugged: the poll is refused and counted, nothing typed")
+    mi_ck_present = 1
+    # the touch controller
+    check(cast[uint32](ft6336_probe() == 0 and ft_chip == 0x64 and ft_vendor == 0x11 and ft_present == 1), "touch: FT6336U found at 0x38 (chip 0x64, FocalTech 0x11)")
+    check(cast[uint32](ftm_reg[0xA4] == 0 and ftm_reg[0] == 0 and ftm_bad_writes == 0 and ftm_writes == 2), "touch: put in working mode and polling mode, no write to a read-only register")
+    check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: nothing touched, no event")
+    ftm_touch(100, 400)
+    check(cast[uint32](ft6336_poll() == 1) & ev("400 100 1 0 1\n"), "touch: a press at native (100, 400) is screen (400, 100), button 1 (swap: landscape)")
+    check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: the finger still, no event")
+    ftm_touch(110, 390)
+    check(cast[uint32](ft6336_poll() == 1) & ev("390 110 1 0 1\n"), "touch: a move")
+    ftm_lift()
+    check(cast[uint32](ft6336_poll() == 1) & ev("390 110 0 0 1\n"), "touch: the lift, at the last place, button 0")
+    check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: lifted, no event")
+    ftm_touch(10, 20)
+    ft6336_poll()
+    ftm_touch(11, 21)
+    ft6336_poll()
+    ftm_touch(12, 22)
+    ft6336_poll()
+    ftm_lift()
+    ft6336_poll()
+    check(cast[uint32](ft6336_pending() == 3) & ev("20 10 1 0 1\n") & ev("22 12 1 0 1\n") & ev("22 12 0 0 1\n"), "touch: moves nobody read are merged: press, the latest place, lift")
+    ftm_touch2(50, 60, 200, 300)
+    check(cast[uint32](ft6336_poll() == 1) & ev("60 50 1 0 1\n"), "touch: two fingers: the first one is used")
+    ftm_lift()
+    ft6336_poll()
+    ev("60 50 0 0 1\n")
+    k: uint32 = 0
+    while k < 10:
+        tap(k, 100 + k)
+        k = k + 1
+    check(cast[uint32](ft6336_pending() == 16 and ft_dropped == 4) & ev("102 2 1 0 1\n"), "touch: 20 events unread: the ring keeps the last 16, 4 dropped and counted")
+    while ft6336_pending() > 0:
+        ft6336_event_text(&evbuf[0])
+    check(cast[uint32](ctl("flipx 1") > 0 and ctl("flipy 1") > 0), "touchctl: flipx 1, flipy 1 taken")
+    ftm_touch(10, 20)
+    check(cast[uint32](ft6336_poll() == 1) & ev("459 309 1 0 1\n"), "touch: mirrored both ways: native (10, 20) is (459, 309)")
+    ftm_lift()
+    ft6336_poll()
+    ev("459 309 0 0 1\n")
+    check(cast[uint32](ctl("swap 0") > 0 and ctl("flipx 0") > 0 and ctl("flipy 0") > 0), "touchctl: swap 0, no flips")
+    ftm_touch(10, 20)
+    ft6336_poll()
+    ok: uint32 = ev("10 20 1 0 1\n")
+    ftm_lift()
+    ft6336_poll()
+    ev("10 20 0 0 1\n")
+    ctl("swap 1")
+    check(ok, "touch: without swap, native = screen")
+    check(cast[uint32](ctl("swap 2") == -22 and ctl("tilt 1") == -22 and ctl("flipx") == -22), "touchctl: a value other than 0/1, an unknown word, a missing value: EINVAL")
+    ftm_touch(4000, 4000)
+    check(cast[uint32](ft6336_poll() == 1) & ev("479 319 1 0 1\n"), "touch: a point off the panel is clipped to the last pixel")
+    ftm_lift()
+    ft6336_poll()
+    ev("479 319 0 0 1\n")
+    ftm_reg[2] = 0x0F
+    check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: TD_STATUS of 15 points (no report) is ignored")
+    ftm_reg[2] = 0
+    ftm_present = 0
+    check(cast[uint32](ft6336_poll() == -1 and ft_present == 0 and ft6336_probe() == -1), "touch: the controller gone: poll and probe fail, present 0")
+    ftm_present = 1
+    check(cast[uint32](ft6336_probe() == 0 and ft_present == 1), "touch: back: found again")
+    l: uint64 = ft6336_ctl_text(&evbuf[0], 64)
+    check(cast[uint32](l > 30 and evbuf[0] == 99 and evbuf[5] == 54 and evbuf[6] == 52), "touchctl reads 'chip 64 vendor 11 ...'")
+    check(cast[uint32](mi_tx_lost == 0), "kit bus: no command lost in the LPI2C FIFO")
+
+
 def main() -> int32:
     kputs("\nHamnix Micro Teensy kit test (register models, QEMU mps2-an500)\n")
     test_psram()
     test_panel()
     test_cardkb()
+    test_bus()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:
         kputs("unmodelled access at ")

@@ -402,8 +402,7 @@ linked. A C file works the same way (`user/progs/crel.c`).
 - A union is only what was bound at a name (Hamnix's rule): `bind -a` onto
   a directory with nothing bound hides the directory's own files.
 - A process is one thread. 32 threads and processes in all, 16 descriptors
-  and 16 `/fd` names each, 16 pipes. hamsh quirks seen: no here-document inside
-  `$( )`; a word ending in `:` starts a
+  and 16 `/fd` names each, 16 pipes. hamsh quirks seen: a word ending in `:` starts a
   block, so `cut -d:` must be written `cut -d ":"`; `kill %1` does not
   parse, `kill PID` does; a number such as `01` is printed as `1`.
 - The shell is the largest program: on the Feather a 28 KB block of RAM

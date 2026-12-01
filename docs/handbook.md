@@ -932,7 +932,14 @@ EOF
 * The end word starts with a letter, `_` or a quote, and `<<` in an
   assignment (`x = a << b`) is not a here-document (the language has no
   shift operator; that line is the parse error it was).
-* Not there: a here-document inside `$( )`; at the prompt the whole
+* Inside `$( )` too (2026-12-01): `x = $(tr a-z A-Z << EOF`, the body,
+  `EOF`, then `)` on a line of its own. The `> ` prompt asks for lines
+  while a here-document's end line or the `)` of a `$(` is missing, and
+  the `)` that ends the `$( )` is looked for outside the bodies and outside
+  quotes, so a body may hold `(`, `)` and quotes (`_hd_walk` in hamsh.ad;
+  it was `<<` in what the line editor took for an assignment, then an
+  unbalanced `$(`: "lexical error").
+* Not there: at the prompt the whole
   statement with its bodies is one input line, at most `LINE_MAX` bytes
   (510 on the Feather; a script has no such limit), and a `{` or `}` in a
   body typed at the prompt is counted as a block's; without `/tmp`, or

@@ -1444,9 +1444,12 @@ def _hd_word(buf: Ptr[uint8], n: uint64, p: uint64, out: Ptr[uint64]) -> uint64:
 def _hd_in_assign(buf: Ptr[uint8], at: uint64) -> int32:
     # Is the `<<` at `at` in an assignment (`name = a << b`)?  Then it is no
     # here-document (the language has no `<<` operator: a parse error, as
-    # before).  The statement starts after the last newline, `;` or `{`.
+    # before).  The statement starts after the last newline, `;` or `{`,
+    # or the `(` of a `$(`.
     s: uint64 = at
     while s > 0 and buf[s - 1] != 10 and buf[s - 1] != 59 and buf[s - 1] != 123:
+        if buf[s - 1] == 40 and s >= 2 and buf[s - 2] == 36:
+            break
         s = s - 1
     while s < at and (buf[s] == 32 or buf[s] == 9):
         s = s + 1
@@ -1494,15 +1497,23 @@ def _hd_body(buf: Ptr[uint8], n: uint64, start: uint64, ws: uint64, wl: uint64,
     return 0
 
 
-def _hd_scan(buf: Ptr[uint8], n: uint64) -> int32:
-    # For the prompt: 0 = no here-document in the text, 1 = every one has
-    # its end line, 2 = one is still open (keep reading lines).
+def _hd_walk(buf: Ptr[uint8], n: uint64, start: uint64, close: int32) -> uint64:
+    # Reads buf[start..n) the way the lexer will: quotes and comments, the
+    # bodies of here-documents skipped, the parentheses of `$( )` counted.
+    # close == 0, for the prompt: 2 = a here-document or a `$(` is still
+    #   open (keep reading lines), 1 = here-documents, every one ended,
+    #   0 = none.
+    # close != 0, for the lexer: buf[start] is the `(` of a `$(`; returns
+    #   the index of the `)` that closes it, n when none does.  A
+    #   here-document inside it is skipped, so its body may hold anything
+    #   (`x = $(cat << EOF` ... `EOF` `)`).
     hw: Array[3, uint64]
     hb: Array[2, uint64]
-    seen: int32 = 0
+    seen: uint64 = 0
     nxt: uint64 = 0
+    depth: uint64 = 0
     in_q: uint8 = 0
-    i: uint64 = 0
+    i: uint64 = start
     while i < n:
         c: uint8 = buf[i]
         if in_q != 0:
@@ -1525,7 +1536,13 @@ def _hd_scan(buf: Ptr[uint8], n: uint64) -> int32:
                 continue
             i = i + 1
             continue
-        if c == 60 and i + 1 < n and buf[i + 1] == 60:
+        if c == 40 and (depth > 0 or (i > 0 and buf[i - 1] == 36)):
+            depth = depth + 1
+        elif c == 41 and depth > 0:
+            depth = depth - 1
+            if depth == 0 and close != 0:
+                return i
+        elif c == 60 and i + 1 < n and buf[i + 1] == 60:
             after: uint64 = 0
             if _hd_in_assign(buf, i) == 0:
                 after = _hd_word(buf, n, i + 2, &hw[0])
@@ -1536,15 +1553,23 @@ def _hd_scan(buf: Ptr[uint8], n: uint64) -> int32:
                     while bs < n and buf[bs] != 10:
                         bs = bs + 1
                     if bs >= n:
+                        if close != 0:
+                            return n
                         return 2            # the line itself is not ended yet
                     bs = bs + 1
                 if _hd_body(buf, n, bs, hw[0], hw[1], hw[2] & 1, &hb[0]) == 0:
+                    if close != 0:
+                        return n
                     return 2
                 seen = 1
                 nxt = hb[1]
                 i = after
                 continue
         i = i + 1
+    if close != 0:
+        return n
+    if depth > 0:
+        return 2
     return seen
 
 
@@ -2082,7 +2107,7 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
             # source. (review P1 #5 — one of the first four things a bash
             # user trips over.)
             if p + 1 < n and buf[p + 1] == 40:          # '$('
-                pclose: uint64 = _scan_balanced(buf, n, p + 1, 40, 41)
+                pclose: uint64 = _hd_walk(buf, n, p + 1, 1)
                 if pclose >= n:
                     lex_error = 1
                     p = n
@@ -19215,9 +19240,10 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     done = 0
             else:
                 done = 1
-            # a here-document whose end line has not been typed yet
+            # a here-document whose end line has not been typed yet, or a
+            # `$(` not closed yet
             hd_open = 0
-            if _hd_scan(&line_buf[0], total) == 2:
+            if _hd_walk(&line_buf[0], total, 0, 0) == 2:
                 hd_open = 1
                 done = 0
             if total + 2 >= LINE_MAX:

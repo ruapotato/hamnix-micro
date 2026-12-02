@@ -90,7 +90,7 @@ place.
 
 ## The gesture shell (2026-12-01)
 
-* Icons: Lucide (lucide-static 0.460.0 on npm), ISC licence; 15 SVG files
+* Icons: Lucide (lucide-static 0.460.0 on npm), ISC licence; 23 SVG files
   kept unmodified in third_party/lucide with the licence and hashes in its
   UPSTREAM (`make test-teensy` checks them). scripts/lucide2mask.py draws
   them into 4-bit alpha masks at build time (drivers/display/icons.c).

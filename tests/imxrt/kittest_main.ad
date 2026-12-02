@@ -612,6 +612,9 @@ def test_draw2():
     scene(P2)
     draw_commit()
     check(cast[uint32](sm_pixels - p0 == 100 and sm_px(205, 255) == 0x0841), "draw: and removed again: the same 100 pixels")
+    p0 = sm_pixels
+    scene("fill 0 0 320 480 #000000\nclip 10 10 20 20\nfill 0 0 100 100 #ff0000\nclip 0 0 320 480\nfill 50 50 5 5 #00ff00\n")
+    check(cast[uint32](draw_commit() == 0 and sm_px(10, 10) == 0xF800 and sm_px(29, 29) == 0xF800 and sm_px(9, 10) == 0 and sm_px(30, 29) == 0 and sm_px(52, 52) == 0x07E0), "draw: clip: a fill drawn inside the clip rectangle only; clip 0 0 320 480 lifts it")
     scene("fill 0 0 10 10 #000000\nicon 0 0 no-such-icon #ffffff\n")
     check(cast[uint32](draw_commit() == -22), "draw: an unknown icon: EINVAL")
     scene("big 0 0 9 \"x\" #ffffff\n")

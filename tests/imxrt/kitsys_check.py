@@ -197,14 +197,43 @@ def main(fdir, font, shell):
               'system: the rows "Uptime" ... "Panel  ST7796U 320 x 480"')
         up = read_cells(f, 136, 146, 8, BG)
         check(re.fullmatch(r'\d:\d\d:\d\d', up) is not None, f'system: the uptime reads "{up}"')
-    f = need('apps')
+    CARD, SW_SP = c565(0x2a2a3c), 90
+
+    def card_box(i, pos):
+        d = i * SW_SP - pos
+        sc = max(768, 1024 - abs(d) * 1024 // SW_SP // 10)
+        w, h = 256 * sc // 1024, 264 * sc // 1024
+        return 160 + d - w // 2, 240 - h // 2, w, h, sc
+
+    def card_title(f, i, pos, name):
+        x, y, w, h, sc = card_box(i, pos)
+        th = 24 * sc // 1024
+        return text_at(f, x + 10, y + (th - 13) // 2, name, TXT)
+
+    def preview_ink(f, i, pos):
+        x, y, w, h, sc = card_box(i, pos)
+        th = 24 * sc // 1024
+        return sum(f.at(xx, yy) not in (BG, CARD) for xx in range(max(0, x + 4), min(320, x + w - 4), 2) for yy in range(y + th, y + h - 4, 2))
+
+    f = need('apps-3')
     if f:
-        check(title(f, 'Open apps') and text_at(f, 80, 52, 'System', TXT) and text_at(f, 80, 136, 'Terminal', TXT),
-              'open apps: two cards, the most recent (System) first, then Terminal')
-        check(text_at(f, 80, 158, 'hamsh$', DIM), 'open apps: the terminal\'s card shows its last line, "hamsh$"')
-    f = need('apps-closed')
+        check(title(f, 'Open apps') and dots(f, 2), 'switcher: from an app, the open apps; the right dot lit')
+        check(card_title(f, 0, 0, 'Clock') and f.at(32, 240) != BG and f.at(160, 107) == BG, 'switcher, three apps: the most recent (Clock) in the middle, a card 256 x 264 at (32, 108), its name in its title strip')
+        check(f.at(300, 130) == CARD and f.at(10, 130) == BG, 'switcher: the next card (System) peeks out on the right, nothing on the left')
+        check(preview_ink(f, 0, 0) > 200, f'switcher: the middle card shows a preview of the clock\'s screen ({preview_ink(f, 0, 0)} pixels of it sampled)')
+    f = need('apps-scroll')
     if f:
-        check(text_at(f, 80, 52, 'Terminal', TXT) and f.at(15, 150) == BG, 'a sideways flick on the System card closes it: one card left')
+        check(card_title(f, 1, 80, 'System'), 'switcher, half way through a scroll: the cards followed the finger (80 pixels: System nearly in the middle, on top, scaled 0.99)')
+    f = need('apps-snap')
+    if f:
+        check(card_title(f, 1, 90, 'System') and f.at(10, 130) == CARD and f.at(300, 130) == CARD,
+              'switcher, the finger lifted: System at rest in the middle, Clock and Terminal peek out on both sides')
+        check(preview_ink(f, 1, 90) > 200, 'switcher: System\'s card shows its screen (text as blocks, the title at its own size)')
+    f = need('apps-2')
+    if f:
+        check(card_title(f, 1, 90, 'Terminal') and f.at(10, 130) == CARD and f.at(300, 130) == BG,
+              'switcher: System flicked up is closed; two cards, Terminal in the middle, Clock peeking left')
+        check(preview_ink(f, 1, 90) > 50, 'switcher: the terminal\'s card shows its lines')
     f = need('terminal-again')
     if f:
         check(title(f, 'Terminal') and 'flick-ok' in term_lines(f), 'tap on the card: the terminal again, as it was')
@@ -212,9 +241,10 @@ def main(fdir, font, shell):
     if f:
         x, y = tile_xy(0)
         check(title(f, 'Home') and f.at(x + 32, y + 69) == BG, 'swipe down from the top: the terminal closed, home, no dot under it')
-    f = need('keys-apps')
+    f = need('apps-1')
     if f:
-        check(title(f, 'Open apps') and text_at(f, textc_x(0, 320, 'No open apps'), 224, 'No open apps', DIM), 'F3: open apps (none)')
+        check(title(f, 'Open apps') and card_title(f, 0, 0, 'Clock') and f.at(300, 130) == BG and f.at(10, 130) == BG,
+              'F3: the switcher with one card (Clock), alone')
     f = need('keys-system')
     if f:
         check(title(f, 'System'), 'Esc, right arrow, Enter: home, System selected, opened')
@@ -249,11 +279,11 @@ def main(fdir, font, shell):
         if m:
             name = m.group(1)
             continue
-        m = re.match(r'size 320 480 .* pixels (\d+) .* last (\d+) rects (\d+)', line)
+        m = re.match(r'size 320 480 depth 16 gen (\d+) .* pixels (\d+) .* last (\d+) rects (\d+)', line)
         if m and name:
-            px[name] = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            px[name] = (int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(1)))
             name = None
-    order = ['home', 'idle-1s', 'pill-start', 'pill-move', 'notifications', 'f1-home', 'terminal', 'terminal-echo', 'apps', 'closed']
+    order = ['home', 'idle-1s', 'notifications', 'f1-home', 'terminal', 'terminal-echo', 'before-switcher', 'switcher', 'scroll-snap', 'closed']
     have = [n for n in order if n in px]
     check(len(have) == len(order), f'counters recorded at {len(have)} of {len(order)} steps')
     print('pixels sent between steps (and the SPI time at 15 MHz, 16 bits a pixel):')
@@ -263,12 +293,18 @@ def main(fdir, font, shell):
     if 'home' in px and 'idle-1s' in px:
         d = px['idle-1s'][0] - px['home'][0]
         check(0 < d <= 2 * 1200, f'a second on home sends only the clock and memory text of the bar: {d} pixels')
-    if 'pill-start' in px and 'pill-move' in px:
-        d = px['pill-move'][0] - px['pill-start'][0]
-        check(0 < d <= 2 * 10 * 80 * 3, f'a step of the pill sends where it was and where it is: {d} pixels')
-    if 'pill-move' in px and 'notifications' in px:
-        d = px['notifications'][0] - px['pill-move'][0]
+    def step(a, b, what, limit):
+        if a not in px or b not in px:
+            check(False, f'{what}: not measured')
+            return
+        d, g = px[b][0] - px[a][0], px[b][3] - px[a][3]
+        print(f'    {what}: {d} px in {g} commits, {d * 16 / 15000:.1f} ms at 15 MHz')
+        check(g >= 1 and 0 < d <= limit * g, f'{what}: {d} pixels in {g} commit(s), at most {limit} each')
+    step('pill-a', 'pill-b', 'one step of the edge-swipe pill', 6000)
+    if 'pill-b' in px and 'notifications' in px:
+        d = px['notifications'][0] - px['pill-b'][0]
         check(d < 320 * 480, f'home -> notifications redraws less than the whole screen: {d} pixels')
+    step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 268)', 320 * 300)
     print(f'{checks - fails} of {checks} checks passed')
     return fails
 

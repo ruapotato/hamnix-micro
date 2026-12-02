@@ -372,7 +372,7 @@ $(B)/c/font6x13.o: drivers/display/font6x13.c $(B)/c/font6x13.h | $(B)
 # The icons of /dev/draw's `icon` op (drivers/display/icons.c): Lucide
 # (third_party/lucide, ISC), drawn into 4-bit alpha masks at build time.
 # NAME is 32 x 32 pixels, NAME:16 makes NAME16 at 16 x 16.
-ICONS := square-terminal info clock calculator bell layers x battery-medium memory-stick house gamepad-2 trash-2 keyboard settings cpu bell:16 layers:16 battery-medium:16 memory-stick:16 x:16
+ICONS := square-terminal info clock calculator bell layers x battery-medium memory-stick house gamepad-2 trash-2 keyboard settings cpu square-terminal:16 info:16 clock:16 calculator:16 bell:16 layers:16 battery-medium:16 memory-stick:16 x:16
 $(B)/c/icons.h: $(wildcard third_party/lucide/*.svg) scripts/lucide2mask.py Makefile | $(B)
 	@mkdir -p $(B)/c
 	python3 -I scripts/lucide2mask.py $@ third_party/lucide $(ICONS)

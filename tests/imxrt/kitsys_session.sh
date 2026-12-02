@@ -18,9 +18,7 @@ pix idle-1s                             # one second: the clock in the bar
 # an edge swipe, photographed half way: the pill follows the finger
 touch_ down 4 240
 touch_ move 30 240
-pix pill-start
-touch_ move 64 244
-pix pill-move
+sh 'echo measure pill-a; cat /dev/draw/ctl; echo move 64 244 > /dev/model/touch; echo measure pill-b; cat /dev/draw/ctl'
 frame pill
 touch_ up
 frame notifications
@@ -46,18 +44,33 @@ frame home-running
 touch_ tap 160 68                       # System
 sh 'sleep 1'
 frame system
-touch_ swipe 316 240 100 240            # open apps: System, Terminal
-frame apps
-pix apps
-touch_ swipe 100 72 260 72              # flick the first card (System) sideways: closed
-frame apps-closed
-touch_ tap 150 72                       # the Terminal card: to the front
+touch_ swipe 160 476 160 300            # home
+touch_ tap 266 68                       # Clock: three apps open
+sh 'sleep 1'
+pix before-switcher
+touch_ swipe 316 240 100 240            # open apps: the cards, Clock in the middle
+pix switcher
+frame apps-3
+# scrolling: the cards follow the finger, photographed half way
+touch_ down 220 240
+touch_ move 180 240
+# one step measured inside one command line: the counters just before and
+# just after (the move is 30 ms; a commit of the once-a-second refresh may
+# fall into it: the gens say how many commits there were)
+sh 'echo measure step-a; cat /dev/draw/ctl; echo move 140 240 > /dev/model/touch; echo measure step-b; cat /dev/draw/ctl'
+frame apps-scroll
+touch_ up                               # they come to rest: System in the middle
+pix scroll-snap
+frame apps-snap
+touch_ swipe 160 240 160 60             # System flicked up: closed
+frame apps-2
+touch_ tap 160 240                      # the card in the middle (Terminal): to the front
 frame terminal-again
 touch_ swipe 160 2 160 200              # down from the top: the terminal is closed
 frame closed
 pix closed
-key f3                                  # F3: open apps (none)
-frame keys-apps
+key f3                                  # F3: open apps: only Clock
+frame apps-1
 key esc right enter                     # Esc: home; right: System selected; Enter: open
 sh 'sleep 1'
 frame keys-system
@@ -72,7 +85,7 @@ touch_ tap 122 302                      # 5
 touch_ tap 236 438                      # =
 frame calc-tap
 key f4
-touch_ tap 266 68                       # Clock
+touch_ tap 266 68                       # Clock (open since before: to the front)
 sh 'sleep 1'
 frame clock
 key f2                                  # F2: notifications

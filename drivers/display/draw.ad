@@ -45,6 +45,8 @@
 #                                    y the top
 #   icon   x y NAME #RRGGBB[AA]      an icon of drivers/display/icons.c in
 #                                    that colour (its mask is the coverage)
+#   clip   x y w h                   the ops after it draw inside this
+#                                    rectangle only (`clip 0 0 W H`: all)
 #   # ...                            a comment; empty lines are skipped
 # Text is ink only (no background); the font is the public-domain misc-fixed
 # 6x13 the console uses.  Whatever no op covers is black.  Ops are drawn in
@@ -64,7 +66,7 @@
 # KB, two op tables of 256 x 24 bytes: 43 KB in all) is taken from the
 # kernel heap at the first use.
 #
-# Not yet: `clip`, `image`, more than DRAW_OPS ops.
+# Not yet: `image`, more than DRAW_OPS ops.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER, current_thread, thread_by_tid, Thread, T_ZOMBIE
@@ -93,6 +95,7 @@ DRAW_RFILL: uint32 = 5
 DRAW_LINE: uint32 = 6
 DRAW_BIG: uint32 = 7
 DRAW_ICON: uint32 = 8
+DRAW_CLIP: uint32 = 9
 
 
 # One op.  Lines keep their second end in w, h.  t: stroke or line
@@ -347,8 +350,30 @@ def _line(txt: Ptr[uint8], a: uint32, b: uint32, o: Ptr[DrawOp]) -> int32:
         k = DRAW_BIG
     elif _word(&s, "icon") != 0:
         k = DRAW_ICON
+    elif _word(&s, "clip") != 0:
+        k = DRAW_CLIP
     else:
         return -1
+    if k == DRAW_CLIP:
+        cx: int32 = _int(&s, &ok[0])
+        cy: int32 = _int(&s, &ok[0])
+        cw: int32 = _int(&s, &ok[0])
+        ch: int32 = _int(&s, &ok[0])
+        if ok[0] == 0 or cw < 0 or ch < 0 or _at_end(&s) == 0:
+            return -1
+        o[0].kind = cast[uint8](k)
+        o[0].t = 0
+        o[0].a = 255
+        o[0].e = 0
+        o[0].x = cast[int16](cx)
+        o[0].y = cast[int16](cy)
+        o[0].w = cast[int16](cw)
+        o[0].h = cast[int16](ch)
+        o[0].rgb = 0
+        o[0].s = 0
+        o[0].n = 0
+        o[0].pad = 0
+        return 1
     x: int32 = _int(&s, &ok[0])
     y: int32 = _int(&s, &ok[0])
     w: int32 = 0
@@ -549,19 +574,48 @@ def _damage(b: Ptr[Box]):
         j = j + 1
 
 
-def _damage_op(o: Ptr[DrawOp]):
+# Op i of a list of n changed: its box is damage.  A clip op draws nothing
+# itself; what changes with it is what the ops after it (to the next clip)
+# draw inside it, so that is its damage.
+def _damage_at(ops: Ptr[DrawOp], i: uint32, n: uint32):
     b: Box
+    o: Ptr[DrawOp] = _op(ops, i)
     _box(o, &b)
-    _damage(&b)
+    if o[0].kind != cast[uint8](DRAW_CLIP):
+        _damage(&b)
+        return
+    u: Box
+    u.x0 = 0x7FFF
+    u.y0 = 0x7FFF
+    u.x1 = -0x7FFF
+    u.y1 = -0x7FFF
+    k: uint32 = i + 1
+    while k < n and _op(ops, k)[0].kind != cast[uint8](DRAW_CLIP):
+        e: Box
+        _box(_op(ops, k), &e)
+        u.x0 = _min(u.x0, e.x0)
+        u.y0 = _min(u.y0, e.y0)
+        u.x1 = _max(u.x1, e.x1)
+        u.y1 = _max(u.y1, e.y1)
+        k = k + 1
+    u.x0 = _max(u.x0, b.x0)
+    u.y0 = _max(u.y0, b.y0)
+    u.x1 = _min(u.x1, b.x1)
+    u.y1 = _min(u.y1, b.y1)
+    if u.x0 < u.x1 and u.y0 < u.y1:
+        _damage(&u)
 
 
 # ---- drawing --------------------------------------------------------------
 # The band window being drawn: columns wx0..wx1, rows by0..by1; the band
 # buffer's rows are wx1 - wx0 pixels.
-bw_x0: int32 = 0
+bw_x0: int32 = 0                    # what may be drawn: the band, cut by the clip
 bw_x1: int32 = 0
 bw_y0: int32 = 0
 bw_y1: int32 = 0
+bo_x0: int32 = 0                    # where the band buffer starts, its row length
+bo_y0: int32 = 0
+b_stride: int32 = 0
 
 
 # RGB565 c over the band pixel at byte offset k, opacity a (0..255).
@@ -592,12 +646,12 @@ def _rect(x: int32, y: int32, w: int32, h: int32, rgb: uint32, a: uint32):
     if x0 >= x1 or y0 >= y1:
         return
     pb: Ptr[uint8] = cast[Ptr[uint8]](dr_band)
-    stride: int32 = bw_x1 - bw_x0
+    stride: int32 = b_stride
     hi: uint8 = cast[uint8](rgb >> 8)
     lo: uint8 = cast[uint8](rgb)
     yy: int32 = y0
     while yy < y1:
-        o: uint32 = cast[uint32](((yy - bw_y0) * stride + (x0 - bw_x0)) * 2)
+        o: uint32 = cast[uint32](((yy - bo_y0) * stride + (x0 - bo_x0)) * 2)
         xx: int32 = x0
         if a >= 255:
             while xx < x1:
@@ -689,7 +743,7 @@ def _text(o: Ptr[DrawOp], txt: Ptr[uint8]):
     if oy + 13 * sc <= bw_y0 or oy >= bw_y1:
         return
     pb: Ptr[uint8] = cast[Ptr[uint8]](dr_band)
-    stride: int32 = bw_x1 - bw_x0
+    stride: int32 = b_stride
     hi: uint8 = cast[uint8](o[0].rgb >> 8)
     lo: uint8 = cast[uint8](o[0].rgb)
     r0: int32 = 0
@@ -714,7 +768,7 @@ def _text(o: Ptr[DrawOp], txt: Ptr[uint8]):
                                 xx: int32 = cx + b
                                 yy: int32 = oy + r
                                 if xx >= bw_x0 and xx < bw_x1 and yy >= bw_y0:
-                                    k: uint32 = cast[uint32](((yy - bw_y0) * stride + (xx - bw_x0)) * 2)
+                                    k: uint32 = cast[uint32](((yy - bo_y0) * stride + (xx - bo_x0)) * 2)
                                     pb[k] = hi
                                     pb[k + 1] = lo
                             else:
@@ -731,7 +785,7 @@ def _icon(o: Ptr[DrawOp]):
     h: int32 = cast[int32](o[0].h)
     bits: Ptr[uint8] = hmicro_icon_bits_of(cast[uint32](o[0].s))
     rb: int32 = (w + 1) / 2
-    stride: int32 = bw_x1 - bw_x0
+    stride: int32 = b_stride
     y0: int32 = _max(oy, bw_y0)
     y1: int32 = _min(oy + h, bw_y1)
     x0: int32 = _max(ox, bw_x0)
@@ -746,13 +800,16 @@ def _icon(o: Ptr[DrawOp]):
                 v = v >> 4
             v = v & 15
             if v != 0:
-                k: uint32 = cast[uint32](((yy - bw_y0) * stride + (xx - bw_x0)) * 2)
+                k: uint32 = cast[uint32](((yy - bo_y0) * stride + (xx - bo_x0)) * 2)
                 _blend(k, cast[uint32](o[0].rgb), (v * 17 * cast[uint32](o[0].a)) / 255)
             xx = xx + 1
         yy = yy + 1
 
 
 def _band(wx0: int32, wx1: int32, by0: int32, by1: int32):
+    bo_x0 = wx0
+    bo_y0 = by0
+    b_stride = wx1 - wx0
     bw_x0 = wx0
     bw_x1 = wx1
     bw_y0 = by0
@@ -763,7 +820,13 @@ def _band(wx0: int32, wx1: int32, by0: int32, by1: int32):
     while i < dr_nops:
         o: Ptr[DrawOp] = _op(_ops(), i)
         _box(o, &bx)
-        if bx.x0 < wx1 and bx.x1 > wx0 and bx.y0 < by1 and bx.y1 > by0:
+        if o[0].kind == cast[uint8](DRAW_CLIP):
+            # what follows is drawn inside this rectangle only
+            bw_x0 = _max(wx0, bx.x0)
+            bw_x1 = _min(wx1, bx.x1)
+            bw_y0 = _max(by0, bx.y0)
+            bw_y1 = _min(by1, bx.y1)
+        elif bx.x0 < bw_x1 and bx.x1 > bw_x0 and bx.y0 < bw_y1 and bx.y1 > bw_y0:
             k: uint32 = cast[uint32](o[0].kind)
             if k == DRAW_FILL:
                 _rect(cast[int32](o[0].x), cast[int32](o[0].y), cast[int32](o[0].w), cast[int32](o[0].h), cast[uint32](o[0].rgb), cast[uint32](o[0].a))
@@ -896,16 +959,16 @@ def draw_commit() -> int64:
             # as many ops as before: compared pair by pair
             while i < no - q:
                 if _same(_op(nw, i), nt, _op(od, i), ot) == 0:
-                    _damage_op(_op(od, i))
-                    _damage_op(_op(nw, i))
+                    _damage_at(od, i, no)
+                    _damage_at(nw, i, un)
                 i = i + 1
         else:
             while i < no - q:
-                _damage_op(_op(od, i))
+                _damage_at(od, i, no)
                 i = i + 1
             i = p
             while i < un - q:
-                _damage_op(_op(nw, i))
+                _damage_at(nw, i, un)
                 i = i + 1
     elif dr_full != 0:
         dr_dmg[0].x0 = 0
@@ -968,6 +1031,9 @@ def _console(give: uint32):
                 bw_x1 = cast[int32](st_w)
                 bw_y0 = y0
                 bw_y1 = cast[int32](st_h)
+                bo_x0 = 0
+                bo_y0 = y0
+                b_stride = cast[int32](st_w)
                 _rect(0, y0, cast[int32](st_w), cast[int32](st_h) - y0, 0, 255)
                 st7796_window(0, cast[uint32](y0), st_w, st_h - cast[uint32](y0))
                 st7796_pixels(cast[Ptr[uint8]](dr_band), st_w * (st_h - cast[uint32](y0)) * 2)

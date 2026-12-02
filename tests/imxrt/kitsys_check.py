@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+"""kitsys_check.py FRAMEDIR FONT_H SHELL_TXT
+
+The checks of the kit system test (tests/imxrt/kitsys.sh): what the panel
+showed at each `frame NAME` of tests/imxrt/kitsys_session.sh, read from
+FRAMEDIR/NAME.rgb565 (tests/display/kitframes.py).  Pixels and regions are
+compared with the colours flick draws (user/progs/flick.ad, Flick's palette),
+and text is read back from the pixels through the font table FONT_H
+(scripts/bdf2c.py's misc-fixed 6x13): every character cell at the place the
+shell puts it must be that glyph in that colour, pixel for pixel.  The
+positions are flick's layout (docs/flick-micro.md, section 2).  SHELL_TXT,
+the session's transcript, gives /dev/draw's counters at each `pix NAME`:
+the pixels each step sent, printed as a table and bounded.
+Standard library only.  Exit status: the number of failed checks.
+"""
+import re
+import struct
+import sys
+
+
+def c565(rgb):
+    return (((rgb >> 19) & 31) << 11) | (((rgb >> 10) & 63) << 5) | ((rgb >> 3) & 31)
+
+
+def blend(c, d, a):
+    na = 255 - a
+    r = (((c >> 11) & 31) * a + ((d >> 11) & 31) * na + 127) // 255
+    g = (((c >> 5) & 63) * a + ((d >> 5) & 63) * na + 127) // 255
+    b = ((c & 31) * a + (d & 31) * na + 127) // 255
+    return (r << 11) | (g << 5) | b
+
+
+BG, BAR, SURF = c565(0x0a0a0f), c565(0x12121a), c565(0x1a1a24)
+PRI, ACC, TXT, DIM = c565(0x4a9eff), c565(0xe94560), c565(0xffffff), c565(0x888899)
+DOT_OFF = c565(0x333344)
+TILES = [c565(0x1e293b), PRI, ACC, c565(0xf59e0b)]
+NAMES = ['Terminal', 'System', 'Clock', 'Calculator']
+
+fails = 0
+checks = 0
+
+
+def check(ok, what):
+    global fails, checks
+    checks += 1
+    print(('ok: ' if ok else 'FAIL: ') + what)
+    if not ok:
+        fails += 1
+
+
+class Frame:
+    def __init__(self, path):
+        d = open(path, 'rb').read()
+        self.w, self.h = struct.unpack('<II', d[:8])
+        self.px = struct.unpack(f'>{self.w * self.h}H', d[8:])
+
+    def at(self, x, y):
+        return self.px[y * self.w + x]
+
+
+def load_font(path):
+    rows = {}
+    for m in re.finditer(r'^\s+\{([^}]*)\},\s+/\* (.*?) \*/', open(path).read(), re.M):
+        rows[eval(m.group(2))] = tuple(int(v, 16) for v in m.group(1).split(','))
+    return rows
+
+
+FONT = None
+
+
+def glyph_at(f, x, y, ch, fg, sc=1):
+    """1 when character ch is at (x, y) in colour fg, scale sc: its ink pixels fg, the others not."""
+    g = FONT[ch]
+    for r in range(13 * sc):
+        bits = g[r // sc]
+        for b in range(6 * sc):
+            ink = bits & (0x80 >> (b // sc))
+            if (f.at(x + b, y + r) == fg) != bool(ink):
+                return False
+    return True
+
+
+def text_at(f, x, y, s, fg, sc=1):
+    return all(glyph_at(f, x + i * 6 * sc, y, c, fg, sc) for i, c in enumerate(s))
+
+
+def textc_x(x, w, s, sc=1):
+    n = len(s) * 6 * sc
+    return x + int((w - n) / 2)
+
+
+def read_cells(f, x, y, n, bg):
+    """n cells from (x, y): each the glyph its non-bg pixels make, or '?'."""
+    inv = {v: k for k, v in FONT.items()}
+    s = ''
+    for i in range(n):
+        bits = tuple(sum(0x80 >> b for b in range(6) if f.at(x + i * 6 + b, y + r) != bg) for r in range(13))
+        s += ' ' if not any(bits) else inv.get(bits, '?')
+    return s.rstrip()
+
+
+def term_lines(f):
+    return [read_cells(f, 1, 22 + r * 13, 53, BG) for r in range(35)]
+
+
+def title(f, s):
+    return text_at(f, textc_x(0, 320, s), 4, s, TXT)
+
+
+def tile_xy(i):
+    return 1 + (i % 3) * 106 + 21, 36 + (i // 3) * 104
+
+
+def dots(f, which):
+    return all(f.at(147 + i * 14, 455) == (PRI if i == which else DOT_OFF) for i in range(3))
+
+
+def main(fdir, font, shell):
+    global FONT
+    FONT = load_font(font)
+    fr = {}
+
+    def F(name):
+        if name not in fr:
+            try:
+                fr[name] = Frame(f'{fdir}/{name}.rgb565')
+            except OSError:
+                fr[name] = None
+        return fr[name]
+
+    def need(name):
+        f = F(name)
+        check(f is not None and (f.w, f.h) == (320, 480), f'frame {name}: taken, 320 x 480 (portrait)')
+        return f
+
+    f = need('home')
+    if f:
+        check(f.at(160, 1) == BAR and f.at(300, 18) == BAR, 'home: the status bar, 20 pixels, #12121a')
+        check(title(f, 'Home'), 'home: the title "Home" in the bar, centred')
+        clock = read_cells(f, 6, 4, 7, BAR)
+        check(re.fullmatch(r'\d:\d\d:\d\d', clock) is not None, f'home: the time up in the bar reads "{clock}" (H:MM:SS)')
+        mems = [read_cells(f, 294 - n * 6, 4, n, BAR) for n in range(7, 1, -1)]
+        mem = next((m for m in mems if re.fullmatch(r'\d+K', m)), mems)
+        check(isinstance(mem, str), f'home: free memory in the bar, right-aligned, reads "{mem}"')
+        for i in range(4):
+            x, y = tile_xy(i)
+            check(f.at(x + 32, y + 4) == TILES[i] and f.at(x + 4, y + 32) == TILES[i] and f.at(x, y) == BG,
+                  f'home: tile {i} ({NAMES[i]}) at ({x}, {y}): 64 x 64, rounded, its colour')
+            check(text_at(f, textc_x(x - 21, 106, NAMES[i]), y + 74, NAMES[i], TXT), f'home: the label "{NAMES[i]}" under tile {i}')
+        x, y = tile_xy(0)
+        check(sum(f.at(x + 16 + i, y + 16 + j) == c565(0x4ade80) for i in range(32) for j in range(32)) > 60,
+              'home: the terminal icon drawn in green on its tile')
+        check(dots(f, 1), 'home: the middle of the three dots is lit (notifications, home, open apps)')
+        check(f.at(160, 469) == c565(0x555566), 'home: the home bar')
+    f = need('pill')
+    if f:
+        check(f.at(55, 260) == blend(PRI, BG, 200) and f.at(45, 260) == BG and f.at(55, 300) == BG,
+              'pill: half way through a swipe from the left edge, a 10 x 64 pill follows the finger (x 50..59)')
+    f = need('notifications')
+    if f:
+        check(title(f, 'Notifications'), 'notifications: the title')
+        check(f.at(14, 60) == SURF and text_at(f, 62, 44, 'Welcome to Flick Micro', TXT), 'notifications: a card, "Welcome to Flick Micro"')
+        check(text_at(f, textc_x(100, 120, 'Clear all'), 421, 'Clear all', ACC), 'notifications: "Clear all"')
+        check(dots(f, 0), 'notifications: the left dot is lit')
+    f = need('home2')
+    if f:
+        check(title(f, 'Home') and dots(f, 1), 'swipe left from the right edge in the notifications: home again')
+    f = need('apps-empty')
+    if f:
+        check(title(f, 'Open apps') and dots(f, 2), 'swipe left from the right edge on home: open apps, the right dot lit')
+        check(text_at(f, textc_x(0, 320, 'No open apps'), 224, 'No open apps', DIM), 'open apps: "No open apps"')
+    f = need('terminal')
+    if f:
+        check(title(f, 'Terminal'), 'tap on the terminal tile: the terminal, its name in the bar')
+        L = term_lines(f)
+        check(any(l.startswith('hamsh$') for l in L), f'terminal: hamsh\'s prompt on the screen (rows: {[l for l in L if l][:4]})')
+    f = need('terminal-echo')
+    if f:
+        L = term_lines(f)
+        k = next((i for i, l in enumerate(L) if l == 'hamsh$ echo flick-ok'), None)
+        check(k is not None and L[k + 1] == 'flick-ok' and L[k + 2].startswith('hamsh$'),
+              'terminal: keys typed on the CardKB reach hamsh: "echo flick-ok", its output, the next prompt')
+    f = need('home-running')
+    if f:
+        x, y = tile_xy(0)
+        x1, _ = tile_xy(1)
+        check(title(f, 'Home') and f.at(x + 32, y + 69) == PRI and f.at(x1 + 32, y + 69) == BG,
+              'swipe up from the bottom: home; a dot under the terminal (it runs), none under System')
+    f = need('system')
+    if f:
+        check(title(f, 'System'), 'tap on System: the system app')
+        check(text_at(f, 72, 34, 'Hamnix Micro', TXT, 2), 'system: "Hamnix Micro" at twice the font size')
+        check(text_at(f, 16, 146, 'Uptime', DIM) and text_at(f, 16, 270, 'Panel', DIM) and text_at(f, 136, 270, 'ST7796U 320 x 480', TXT),
+              'system: the rows "Uptime" ... "Panel  ST7796U 320 x 480"')
+        up = read_cells(f, 136, 146, 8, BG)
+        check(re.fullmatch(r'\d:\d\d:\d\d', up) is not None, f'system: the uptime reads "{up}"')
+    f = need('apps')
+    if f:
+        check(title(f, 'Open apps') and text_at(f, 80, 52, 'System', TXT) and text_at(f, 80, 136, 'Terminal', TXT),
+              'open apps: two cards, the most recent (System) first, then Terminal')
+        check(text_at(f, 80, 158, 'hamsh$', DIM), 'open apps: the terminal\'s card shows its last line, "hamsh$"')
+    f = need('apps-closed')
+    if f:
+        check(text_at(f, 80, 52, 'Terminal', TXT) and f.at(15, 150) == BG, 'a sideways flick on the System card closes it: one card left')
+    f = need('terminal-again')
+    if f:
+        check(title(f, 'Terminal') and 'flick-ok' in term_lines(f), 'tap on the card: the terminal again, as it was')
+    f = need('closed')
+    if f:
+        x, y = tile_xy(0)
+        check(title(f, 'Home') and f.at(x + 32, y + 69) == BG, 'swipe down from the top: the terminal closed, home, no dot under it')
+    f = need('keys-apps')
+    if f:
+        check(title(f, 'Open apps') and text_at(f, textc_x(0, 320, 'No open apps'), 224, 'No open apps', DIM), 'F3: open apps (none)')
+    f = need('keys-system')
+    if f:
+        check(title(f, 'System'), 'Esc, right arrow, Enter: home, System selected, opened')
+    f = need('calc')
+    if f:
+        check(title(f, 'Calculator') and text_at(f, 296 - 3 * 18, 64, '408', TXT, 3), 'calculator: "12*34=" typed reads 408')
+    f = need('calc-tap')
+    if f:
+        check(text_at(f, 296 - 2 * 18, 64, '12', TXT, 3), 'calculator: C 7 + 5 = tapped reads 12')
+    f = need('clock')
+    if f:
+        check(title(f, 'Clock'), 'clock: its name in the bar')
+        t = ''.join(c if glyph_at(f, 16 + i * 36, 170, c, TXT, 6) else '?' for i, c in enumerate('00:00:00') if c == ':')
+        check(t == '::', 'clock: the time at six times the font size (its colons in place)')
+    f = need('notifications-2')
+    if f:
+        texts = [read_cells(f, 62, 32 + i * 62 + 12, 40, SURF) for i in range(6)]
+        check('Terminal closed' in texts and 'Terminal: hamsh started' in texts, f'F2: notifications: {texts[:4]}')
+
+    # the counters at each `pix NAME`
+    px = {}
+    name = None
+    for line in open(shell, errors='replace'):
+        m = re.match(r'measure (\S+)', line)
+        if m:
+            name = m.group(1)
+            continue
+        m = re.match(r'size 320 480 .* pixels (\d+) .* last (\d+) rects (\d+)', line)
+        if m and name:
+            px[name] = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            name = None
+    order = ['home', 'idle-1s', 'pill-start', 'pill-move', 'notifications', 'f1-home', 'terminal', 'terminal-echo', 'apps', 'closed']
+    have = [n for n in order if n in px]
+    check(len(have) == len(order), f'counters recorded at {len(have)} of {len(order)} steps')
+    print('pixels sent between steps (and the SPI time at 15 MHz, 16 bits a pixel):')
+    for a, b in zip(have, have[1:]):
+        d = px[b][0] - px[a][0]
+        print(f'    {a:>14} -> {b:<14} {d:>7} px  {d * 16 / 15000:6.1f} ms')
+    if 'home' in px and 'idle-1s' in px:
+        d = px['idle-1s'][0] - px['home'][0]
+        check(0 < d <= 2 * 1200, f'a second on home sends only the clock and memory text of the bar: {d} pixels')
+    if 'pill-start' in px and 'pill-move' in px:
+        d = px['pill-move'][0] - px['pill-start'][0]
+        check(0 < d <= 2 * 10 * 80 * 3, f'a step of the pill sends where it was and where it is: {d} pixels')
+    if 'pill-move' in px and 'notifications' in px:
+        d = px['notifications'][0] - px['pill-move'][0]
+        check(d < 320 * 480, f'home -> notifications redraws less than the whole screen: {d} pixels')
+    print(f'{checks - fails} of {checks} checks passed')
+    return fails
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    sys.exit(main(*sys.argv[1:]))

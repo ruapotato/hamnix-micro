@@ -1,0 +1,484 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The Teensy 4.1 kit's devices as models, for the whole system in QEMU
+# (tests/imxrt/kitsys.sh puts this file in the place of
+# boards/mps2_an500/devices.ad).  The drivers are the kit's, unchanged:
+#
+#   panel   drivers/display/st7796.ad -> tests/imxrt/models/st7796_model.ad
+#           (every byte the driver sends, D/CX from the GPIO model's bit
+#           11 as on the kit); the console (ccon.ad) and /dev/draw on it
+#   touch   drivers/input/ft6336.ad -> the software I2C bus -> the FT6336U
+#           model (tests/imxrt/models/ft6336_model.ad) at 0x38
+#   keys    drivers/input/cardkb.ad -> the software I2C bus -> a CardKB
+#           model at 0x5F: a read gives the next queued code, or 0
+#
+# The fingers and the camera, as files:
+#
+#   /dev/model/touch   tap X Y | swipe X0 Y0 X1 Y1 [STEPS [MS]] | down X Y |
+#                      move X Y | up | wait MS: the finger on the touch
+#                      model, in the panel's native coordinates (portrait,
+#                      320 x 480: the shell's screen).  A swipe is a press at
+#                      the start, STEPS moves (default 8) MS apart (default
+#                      30 ms: longer than the driver's 20 ms poll, so every
+#                      step is seen), and the lift.  The write returns when
+#                      the gesture is done.  Read: "down 0|1 x X y Y"
+#   /dev/model/cardkb  type TEXT | code N... | key NAME...: CardKB codes
+#                      queued (NAME: f1..f10, up, down, left, right, enter,
+#                      esc, del, tab, space, or a letter after "fn-" for
+#                      Fn + letter = Ctrl); the write returns when the
+#                      driver has read them all
+#   /dev/model/panel   frame NAME: waits until the panel has had no byte for
+#                      150 ms (at most 5 s), then sends its picture over the
+#                      second UART: "FRAME NAME W H\n" and W x H RGB565
+#                      words, big-endian (tests/display/kitframes.py).  Read:
+#                      "pixels N bytes N windows N errors N overrun N
+#                      madctl N"
+
+from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import thread_sleep, sched_now
+from kernel.sync import mutex_lock, mutex_unlock
+from board.board import board_tee_fn, board_tee_set
+from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
+from drivers.i2c.bus import i2c_attach
+from drivers.display.st7796 import st7796_init, st_lock, st_bytes, st_windows
+from drivers.display.ccon import ccon_start, ccon_putc
+from drivers.display.draw import draw_start
+from drivers.input.cardkb import cardkb_start
+from drivers.input.ft6336 import ft6336_start
+from tests.imxrt.models.gpio_model import mg_dr
+from tests.imxrt.models.st7796_model import sm_reset, sm_byte, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H
+from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
+
+panel_up: uint32 = 0
+
+
+# ---- the panel ---------------------------------------------------------------
+def _spi_send(buf: Ptr[uint8], n: uint32) -> int32:
+    i: uint32 = 0
+    while i < n:
+        sm_byte(cast[uint32](buf[i]))
+        i = i + 1
+    return 0
+
+
+def _dc(level: uint32) -> int32:
+    if level != 0:
+        mg_dr = mg_dr | 0x800
+    else:
+        mg_dr = mg_dr & 0xFFFFF7FF
+    return 0
+
+
+def _rst(level: uint32) -> int32:
+    return 0
+
+
+def _ms(ms: uint32) -> int32:
+    return 0
+
+
+def _tee(c: uint32) -> int32:
+    ccon_putc(c)
+    return 0
+
+
+def board_display_start() -> int32:
+    sm_reset()
+    if st7796_init(_spi_send, _dc, _rst, _ms) != 0:
+        return -1
+    if ccon_start() != 0:
+        return -1
+    draw_start()
+    panel_up = 1
+    board_tee_fn = _tee
+    board_tee_set = 1
+    return 0
+
+
+# UART1 (CMSDK APB UART at 0x40005000): the camera's byte sink, written to a
+# file by the test (-serial file:...).
+def _out(c: uint32):
+    while (mmio_read32(0x40005004) & 1) != 0:
+        c = c
+    mmio_write32(0x40005000, c & 255)
+
+
+def _outs(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        _out(cast[uint32](s[i]))
+        i = i + 1
+
+
+def _outu(v: uint32):
+    d: Array[12, uint8]
+    k: uint32 = 0
+    while k == 0 or v != 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        _out(cast[uint32](d[k]))
+
+
+fr_name: Array[40, uint8]
+
+
+def _frame(name: Ptr[uint8], n: uint64) -> int64:
+    if n == 0 or n > 32:
+        return dt_fail(-22, "panel model: frame NAME (1..32 characters)")
+    i: uint64 = 0
+    while i < n:
+        c: uint8 = name[i]
+        if c <= 32 or c > 126:
+            return dt_fail(-22, "panel model: a frame name is printable, no blanks")
+        fr_name[i] = c
+        i = i + 1
+    fr_name[n] = 0
+    # quiet for 150 ms first: whatever is being drawn is finished
+    last: uint64 = st_bytes
+    quiet: uint64 = sched_now()
+    start: uint64 = quiet
+    while sched_now() - quiet < 150 and sched_now() - start < 5000:
+        thread_sleep(10)
+        if st_bytes != last:
+            last = st_bytes
+            quiet = sched_now()
+    mutex_lock(&st_lock)
+    _outs("FRAME ")
+    _outs(&fr_name[0])
+    _out(32)
+    _outu(SM_W)
+    _out(32)
+    _outu(SM_H)
+    _out(10)
+    y: uint32 = 0
+    while y < SM_H:
+        x: uint32 = 0
+        while x < SM_W:
+            v: uint32 = sm_px(x, y)
+            _out(v >> 8)
+            _out(v)
+            x = x + 1
+        y = y + 1
+    mutex_unlock(&st_lock)
+    return 0
+
+
+def _panel_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[128, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 128
+    dt_s(&o, "pixels ")
+    dt_u(&o, cast[uint64](sm_pixels))
+    dt_s(&o, " bytes ")
+    dt_u(&o, st_bytes)
+    dt_s(&o, " windows ")
+    dt_u(&o, st_windows)
+    dt_s(&o, " errors ")
+    dt_u(&o, cast[uint64](sm_errors))
+    dt_s(&o, " overrun ")
+    dt_u(&o, cast[uint64](sm_overrun))
+    dt_s(&o, " madctl ")
+    dt_u(&o, cast[uint64](sm_madctl))
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+def _panel_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    if dt_word(&s, "frame") == 0:
+        return dt_fail(-22, "panel model: frame NAME")
+    # the rest of the line is the name
+    a: uint64 = 0
+    while a < n and buf[a] != 101:      # past "frame" ('e' is its last letter)
+        a = a + 1
+    a = a + 1
+    while a < n and buf[a] == 32:
+        a = a + 1
+    b: uint64 = a
+    while b < n and buf[b] != 10 and buf[b] != 32:
+        b = b + 1
+    r: int64 = _frame(&buf[a], b - a)
+    if r < 0:
+        return r
+    return cast[int64](n)
+
+
+# ---- the touch panel -----------------------------------------------------------
+def _ft_wr(data: Ptr[uint8], n: uint32) -> int32:
+    if ftm_answers() == 0:
+        return -1
+    ftm_start()
+    i: uint32 = 0
+    while i < n:
+        ftm_write(cast[uint32](data[i]))
+        i = i + 1
+    return 0
+
+
+def _ft_rd(data: Ptr[uint8], n: uint32) -> int32:
+    if ftm_answers() == 0:
+        return -1
+    i: uint32 = 0
+    while i < n:
+        data[i] = cast[uint8](ftm_read())
+        i = i + 1
+    return 0
+
+
+tm_x: uint32 = 0
+tm_y: uint32 = 0
+
+
+def _press(x: uint32, y: uint32):
+    irq: uint32 = cpu_irq_save()
+    ftm_touch(x, y)
+    tm_x = x
+    tm_y = y
+    cpu_irq_restore(irq)
+
+
+def _lift():
+    irq: uint32 = cpu_irq_save()
+    ftm_lift()
+    cpu_irq_restore(irq)
+
+
+def _num(s: Ptr[DtIn], ok: Ptr[uint32]) -> int32:
+    v: uint64 = dt_num(s, 0, ok)
+    if v > 4095:
+        ok[0] = 0
+    return cast[int32](v)
+
+
+def _touch_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    ok: Array[1, uint32]
+    ok[0] = 1
+    if dt_word(&s, "tap") != 0:
+        x: int32 = _num(&s, &ok[0])
+        y: int32 = _num(&s, &ok[0])
+        if ok[0] == 0 or dt_end(&s) == 0:
+            return dt_fail(-22, "touch model: tap X Y")
+        _press(cast[uint32](x), cast[uint32](y))
+        thread_sleep(60)
+        _lift()
+        thread_sleep(40)
+    elif dt_word(&s, "swipe") != 0:
+        x0: int32 = _num(&s, &ok[0])
+        y0: int32 = _num(&s, &ok[0])
+        x1: int32 = _num(&s, &ok[0])
+        y1: int32 = _num(&s, &ok[0])
+        steps: int32 = 8
+        ms: int32 = 30
+        if ok[0] != 0 and dt_end(&s) == 0:
+            steps = _num(&s, &ok[0])
+            if ok[0] != 0 and dt_end(&s) == 0:
+                ms = _num(&s, &ok[0])
+        if ok[0] == 0 or dt_end(&s) == 0 or steps < 1 or steps > 100 or ms < 1:
+            return dt_fail(-22, "touch model: swipe X0 Y0 X1 Y1 [STEPS [MS]]")
+        _press(cast[uint32](x0), cast[uint32](y0))
+        thread_sleep(cast[uint64](ms))
+        k: int32 = 1
+        while k <= steps:
+            _press(cast[uint32](x0 + (x1 - x0) * k / steps), cast[uint32](y0 + (y1 - y0) * k / steps))
+            thread_sleep(cast[uint64](ms))
+            k = k + 1
+        _lift()
+        thread_sleep(40)
+    elif dt_word(&s, "down") != 0 or dt_word(&s, "move") != 0:
+        x2: int32 = _num(&s, &ok[0])
+        y2: int32 = _num(&s, &ok[0])
+        if ok[0] == 0 or dt_end(&s) == 0:
+            return dt_fail(-22, "touch model: down X Y, move X Y")
+        _press(cast[uint32](x2), cast[uint32](y2))
+        thread_sleep(30)
+    elif dt_word(&s, "up") != 0:
+        _lift()
+        thread_sleep(40)
+    elif dt_word(&s, "wait") != 0:
+        w: int32 = _num(&s, &ok[0])
+        if ok[0] == 0:
+            return dt_fail(-22, "touch model: wait MS")
+        thread_sleep(cast[uint64](w))
+    else:
+        return dt_fail(-22, "touch model: tap, swipe, down, move, up or wait")
+    return cast[int64](n)
+
+
+def _touch_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[64, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 64
+    dt_s(&o, "down ")
+    dt_u(&o, cast[uint64](ftm_down))
+    dt_s(&o, " x ")
+    dt_u(&o, cast[uint64](tm_x))
+    dt_s(&o, " y ")
+    dt_u(&o, cast[uint64](tm_y))
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+# ---- the CardKB ----------------------------------------------------------------
+ck_q: Array[64, uint8]
+ck_qh: uint32 = 0
+ck_qn: uint32 = 0
+ck_reads: uint64 = 0
+
+
+def _ck_wr(data: Ptr[uint8], n: uint32) -> int32:
+    return 0
+
+
+def _ck_rd(data: Ptr[uint8], n: uint32) -> int32:
+    i: uint32 = 0
+    while i < n:
+        irq: uint32 = cpu_irq_save()
+        v: uint8 = 0
+        if ck_qn > 0:
+            v = ck_q[ck_qh]
+            ck_qh = (ck_qh + 1) % 64
+            ck_qn = ck_qn - 1
+        cpu_irq_restore(irq)
+        data[i] = v
+        i = i + 1
+    ck_reads = ck_reads + 1
+    return 0
+
+
+def _ckput(c: uint32):
+    while ck_qn >= 64:
+        thread_sleep(20)
+    irq: uint32 = cpu_irq_save()
+    ck_q[(ck_qh + ck_qn) % 64] = cast[uint8](c)
+    ck_qn = ck_qn + 1
+    cpu_irq_restore(irq)
+
+
+# A key name -> its CardKB code (cardkb.ad's table), or 0.
+def _keycode(w: Ptr[uint8], n: uint64) -> uint32:
+    if n == 2 and w[0] == 102 and w[1] >= 49 and w[1] <= 57:
+        return 129 + cast[uint32](w[1] - 49)        # f1..f9: Fn + 1..9
+    if n == 3 and w[0] == 102 and w[1] == 49 and w[2] == 48:
+        return 138                                  # f10: Fn + 0
+    if n == 4 and w[0] == 102 and w[1] == 110 and w[2] == 45 and w[3] >= 97 and w[3] <= 122:
+        # fn-LETTER: the Fn layer's code of that letter (cardkb.ad, the top)
+        row1: Ptr[uint8] = "qwertyuiop"
+        row2: Ptr[uint8] = "asdfghjkl"
+        row3: Ptr[uint8] = "zxcvbnm"
+        k: uint32 = 0
+        while k < 10:
+            if row1[k] == w[3]:
+                return 141 + k
+            k = k + 1
+        k = 0
+        while k < 9:
+            if row2[k] == w[3]:
+                return 154 + k
+            k = k + 1
+        k = 0
+        while k < 7:
+            if row3[k] == w[3]:
+                return 166 + k
+            k = k + 1
+        return 0
+    names: Ptr[uint8] = "up:181 down:182 left:180 right:183 enter:13 esc:27 del:8 tab:9 space:32 "
+    i: uint32 = 0
+    while names[i] != 0:
+        j: uint32 = 0
+        while cast[uint64](j) < n and names[i + j] == w[j]:
+            j = j + 1
+        if cast[uint64](j) == n and names[i + j] == 58:
+            v: uint32 = 0
+            i = i + j + 1
+            while names[i] >= 48 and names[i] <= 57:
+                v = v * 10 + cast[uint32](names[i] - 48)
+                i = i + 1
+            return v
+        while names[i] != 32:
+            i = i + 1
+        i = i + 1
+    return 0
+
+
+def _cardkb_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    e: uint64 = n
+    while e > 0 and buf[e - 1] == 10:
+        e = e - 1
+    s: DtIn
+    dt_in(&s, buf, e)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    if dt_word(&s, "type") != 0:
+        a: uint64 = 4
+        while a < e and buf[a] == 32:
+            a = a + 1
+        while a < e:
+            c: uint32 = cast[uint32](buf[a])
+            if c == 92 and a + 1 < e and buf[a + 1] == 114:     # \r: Enter
+                c = 13
+                a = a + 1
+            _ckput(c)
+            a = a + 1
+    elif dt_word(&s, "code") != 0:
+        ok: Array[1, uint32]
+        ok[0] = 1
+        while dt_end(&s) == 0:
+            v: uint64 = dt_num(&s, 0, &ok[0])
+            if ok[0] == 0 or v > 255:
+                return dt_fail(-22, "cardkb model: code N...")
+            _ckput(cast[uint32](v))
+    elif dt_word(&s, "key") != 0:
+        a2: uint64 = 3
+        while a2 < e:
+            while a2 < e and buf[a2] == 32:
+                a2 = a2 + 1
+            b2: uint64 = a2
+            while b2 < e and buf[b2] != 32:
+                b2 = b2 + 1
+            if b2 > a2:
+                kc: uint32 = _keycode(&buf[a2], b2 - a2)
+                if kc == 0:
+                    return dt_fail(-22, "cardkb model: key f1..f10 up down left right enter esc del tab space fn-LETTER")
+                _ckput(kc)
+            a2 = b2
+    else:
+        return dt_fail(-22, "cardkb model: type TEXT, code N..., key NAME...")
+    # back when the driver has read them (it polls every 20 ms)
+    k: uint32 = 0
+    while ck_qn > 0 and k < 500:
+        thread_sleep(10)
+        k = k + 1
+    thread_sleep(40)
+    return cast[int64](n)
+
+
+def board_input_start() -> int32:
+    ftm_reset()
+    i2c_attach(0x38, cast[uint64](&_ft_wr), cast[uint64](&_ft_rd))
+    i2c_attach(0x5F, cast[uint64](&_ck_wr), cast[uint64](&_ck_rd))
+    cardkb_start()
+    ft6336_start()
+    return 0
+
+
+def board_devices_start() -> int32:
+    mmio_write32(0x40005010, 16)         # UART1: the fastest divider the model takes
+    mmio_write32(0x40005008, 1)          # TX_EN
+    devtree_add("model/panel", cast[uint64](&_panel_rd), cast[uint64](&_panel_wr), 0)
+    devtree_add("model/touch", cast[uint64](&_touch_rd), cast[uint64](&_touch_wr), 0)
+    devtree_add("model/cardkb", 0, cast[uint64](&_cardkb_wr), 0)
+    return 0

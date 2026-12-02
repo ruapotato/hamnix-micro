@@ -15,6 +15,9 @@
 #      the size of the Teensy's, programs run in place           (t41mem.sh)
 #   8. the kit's drivers against register models: PSRAM on FlexSPI2, the
 #      ST7796 panel and its colour console, the CardKB's codes   (kittest.sh)
+#   9. the kit as a whole system: the Teensy's memory, the panel, touch and
+#      keyboard as models, the gesture shell flick driven and photographed
+#                                                                (kitsys.sh)
 # PJRC_CORES=<checkout of PaulStoffregen/cores> adds the comparisons with
 # PJRC's files (FCB, pin table); without it they are skipped, with a note.
 # Exit status: number of failed steps.
@@ -44,6 +47,11 @@ hashes() {
         [ ${#sum} = 64 ] || continue
         if [ "$(sha256sum < third_party/misc-fixed-6x13/$fname | cut -d' ' -f1)" = "$sum" ]; then echo "ok: misc-fixed-6x13/$fname"; else echo "FAIL: misc-fixed-6x13/$fname differs from upstream"; bad=1; fi
     done < third_party/misc-fixed-6x13/UPSTREAM
+    # the icons of /dev/draw (third_party/lucide), unmodified
+    while read -r sum fname; do
+        [ ${#sum} = 64 ] || continue
+        if [ "$(sha256sum < third_party/lucide/$fname | cut -d' ' -f1)" = "$sum" ]; then echo "ok: lucide/$fname"; else echo "FAIL: lucide/$fname differs from upstream"; bad=1; fi
+    done < <(sed -n '/^Files (sha256):/,/^$/p' third_party/lucide/UPSTREAM)
     return $bad
 }
 PJ_BOOT=""; PJ_PINS=""
@@ -57,5 +65,6 @@ step usdhc_qemu bash tests/imxrt/usdhc_qemu.sh
 [ -f tests/imxrt/drvtest.sh ] && step drvtest bash tests/imxrt/drvtest.sh
 step kittest bash tests/imxrt/kittest.sh
 [ -f tests/imxrt/t41mem.sh ] && step t41mem bash tests/imxrt/t41mem.sh
+step kitsys bash tests/imxrt/kitsys.sh
 echo "[imxrt] $failed failed steps"
 exit $failed

@@ -34,72 +34,10 @@ bad() { echo "[t41mem] FAIL: $1"; fails=$((fails+1)); }
 expect() { if grep -Eq -- "$3" "$2"; then ok "$1"; else bad "$1 (no match for /$3/)"; fi; }
 for f in $T/hmicro.elf $T/user/hamsh build/startup.o build/sd.img; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
 CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
-heap=$(( 0x$(llvm-nm $T/hmicro.elf | awk '$3=="__heap_end"{print $1}') - 0x$(llvm-nm $T/hmicro.elf | awk '$3=="__heap_start"{print $1}') ))
-arena=$(( 0x$(llvm-nm $T/hmicro.elf | awk '$3=="__prog_end"{print $1}') - 0x$(llvm-nm $T/hmicro.elf | awk '$3=="__prog_start"{print $1}') ))
-echo "[t41mem] Teensy kernel heap $heap bytes, program arena $arena bytes"
-# (The QEMU board's emulated display stays off in this image: its
-# board_display_start refuses with a heap as small as the Teensy's.)
-# The QEMU board with the Teensy's in-place window: its four board_xip /
-# board_mpu_xip functions replaced by the Teensy's (boards/teensy41/board.ad).
-python3 -I - boards/mps2_an500/board.ad boards/teensy41/board.ad $B/board_xip.ad <<'PY' || exit 1
-import sys, re
-q, t, out = (open(sys.argv[1]).read(), open(sys.argv[2]).read(), sys.argv[3])
-def fn(src, name):
-    m = re.search(r'^def ' + name + r'\(.*?(?=^\S)', src, re.S | re.M)
-    return m.group(0)
-for name in ('board_mpu_xip_rbar', 'board_mpu_xip_rasr', 'board_xip_lo', 'board_xip_hi'):
-    q = q.replace(fn(q, name), '')
-add = fn(t, 'board_xip_lo') + fn(t, 'board_xip_hi') + fn(t, '_xip_size') + fn(t, 'board_mpu_xip_rbar') + fn(t, 'board_mpu_xip_rasr')
-q = q + '\n\n# tests/imxrt/t41mem.sh: the Teensy\'s in-place window\nextern def __romfs_start()\nextern def __romfs_end()\n\n\n' + add
-open(out, 'w').write(q)
-PY
-bash scripts/mkroot.sh $B/root mps2_an500 boards/mps2_an500/config.ad=boards/teensy41/config.ad boards/mps2_an500/board.ad=$B/board_xip.ad || exit 1
-(cd $B/root && "$AC" --backend=llvm --target=thumbv7em-none-eabihf init/main.ad "$(pwd)/../hmicro.ll") > $B/compile.log 2>&1 || { cat $B/compile.log; exit 1; }
-clang $CPU -O2 -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-override-module -c $B/hmicro.ll -o $B/hmicro.o || exit 1
+T41_TAG=t41mem; T41_SWAPS=""; T41_OBJS=""
 PROGS="hello ptest halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname cmp"
-bash scripts/mkromfs.sh $B/romfs.S $(for p in $PROGS; do echo $T/user/$p; done) || exit 1
-clang $CPU -ffreestanding -c $B/romfs.S -o $B/romfs.o || exit 1
-python3 - boards/mps2_an500/link.ld $B/link.ld $heap $arena <<'PY'
-import sys
-src, dst, heap, arena = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
-s = open(src).read()
-old = '''    __heap_start = ALIGN(__xbss_end, 16);
-    __prog_end = __user_start;
-    __prog_start = __prog_end - __prog_size;
-    __heap_end = __prog_start;'''
-assert old in s
-s = s.replace(old, '''    /* tests/imxrt/t41mem.sh: the Teensy 4.1's kernel heap and program arena */
-    __heap_start = ALIGN(__xbss_end, 16);
-    __heap_end = __heap_start + %d;
-    __prog_start = 0x60800000;
-    __prog_end = __prog_start + %d;
-    ASSERT(__heap_end <= __prog_start, "heap overlaps the arena")''' % (heap // 16 * 16, arena))
-old = """        *(.text .text.*)
-        *(.rodata .rodata.*)
-        . = ALIGN(8);
-        __text_end = .;
-    } > CODE
-"""
-assert old in s
-s = s.replace(old, """        *(.text .text.*)
-        *(EXCLUDE_FILE(*romfs.o) .rodata EXCLUDE_FILE(*romfs.o) .rodata.*)
-        . = ALIGN(8);
-        __text_end = .;
-    } > CODE
-
-    /* tests/imxrt/t41mem.sh: /bin on a 128 KB boundary, run in place */
-    .romfs ALIGN(0x20000) :
-    {
-        __romfs_start = .;
-        KEEP(*romfs.o(.rodata .rodata.*))
-        . = ALIGN(8);
-        __romfs_end = .;
-    } > CODE
-""")
-open(dst, 'w').write(s)
-PY
-ld.lld -T $B/link.ld --gc-sections -nostdlib -static -o $B/hmicro.elf build/startup.o build/aeabi.o build/cpu.o build/switch.o build/c/font8x8.o build/c/sht4x_i2c.o build/c/sensirion_i2c.o build/c/sensirion_common.o build/c/libc.o $B/romfs.o $B/hmicro.o || exit 1
-llvm-nm $B/hmicro.elf | awk '$3 ~ /^__(heap|prog)_(start|end)$/ {print "[t41mem]   " $3 " = 0x" $1}'
+. tests/imxrt/t41image.sh
+t41_image || exit 1
 
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot"
 rm -f $B/uart.in; mkfifo $B/uart.in; : > $B/shell.out

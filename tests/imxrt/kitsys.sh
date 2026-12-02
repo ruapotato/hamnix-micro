@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The Teensy 4.1 kit as a whole system in QEMU: the Teensy's memory (as
+# tests/imxrt/t41mem.sh), the kit's panel, touch panel and keyboard as models
+# under their unchanged drivers (tests/imxrt/kitsys/devices.ad), and the
+# Teensy's programs in /bin, the shell `flick` among them.  Then the gesture
+# shell is driven through the models' files (/dev/model/touch, cardkb) and
+# photographed (/dev/model/panel `frame NAME`, the second UART, written to a
+# file): tests/display/kitframes.py turns the frames into PNGs in
+# build/imxrt/kitsys/frames/ and tests/imxrt/kitsys_check.py checks pixels,
+# regions and text of each (docs/flick-micro.md, section 6).
+#
+#   KITSYS_SCRIPT=FILE   type FILE's lines at the shell instead of the test's
+#                        own session (to look at something by hand); frames
+#                        are converted, nothing is checked
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+ADDER="${ADDER:-../adder}"
+AC="$(cd "$ADDER" && pwd)/build/cutover/host_ac.elf"
+T=build/teensy41
+B=build/imxrt/kitsys; mkdir -p $B
+QEMU="${QEMU:-qemu-system-arm}"
+fails=0
+ok()  { echo "[kitsys] ok: $1"; }
+bad() { echo "[kitsys] FAIL: $1"; fails=$((fails+1)); }
+for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/c/font6x13.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
+CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
+T41_TAG=kitsys
+T41_SWAPS="boards/mps2_an500/devices.ad=tests/imxrt/kitsys/devices.ad"
+T41_OBJS="$T/c/font6x13.o $T/c/icons.o"
+PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick"
+. tests/imxrt/t41image.sh
+t41_image || exit 1
+
+QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot"
+rm -f $B/uart.in $B/frames.bin; mkfifo $B/uart.in; : > $B/shell.out
+timeout 600 "$QEMU" $QFLAGS -serial file:$B/frames.bin -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
+QPID=$!; exec 9>$B/uart.in
+wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 900 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }
+say() { printf '%s' "$1" >&9; }
+m=0
+# a command, then a marker command whose output says the first has finished
+sh() { m=$((m+1)); say "$1"; say $'\r'; say "echo mark-$m-done"; say $'\r'; wait_for "mark-$m-done" 2 || { bad "no answer to command #$m ($1)"; return 1; }; }
+frame() { sh "echo frame $1 > /dev/model/panel"; }
+touch_() { sh "echo $* > /dev/model/touch"; }
+key() { sh "echo key $* > /dev/model/cardkb"; }
+typ() { sh "echo 'type $*' > /dev/model/cardkb"; }
+if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
+    sleep 0.5       # the shell flushes its input once at the start (tests/run_all.sh, section 8)
+    if [ -n "${KITSYS_SCRIPT:-}" ]; then
+        while IFS= read -r line; do sh "$line"; done < "$KITSYS_SCRIPT"
+    else
+        . tests/imxrt/kitsys_session.sh
+    fi
+    say $'halt 0\r'
+else
+    bad "the shell never printed its prompt"
+fi
+wait $QPID; exec 9>&-; rm -f $B/uart.in
+sed 's/\r*$//; s/.*\r//; s/\x1b\[[0-9;?]*[A-Za-z]//g' < $B/shell.out > $B/shell.txt
+sed 's/^/    /' $B/shell.txt | grep -v '^    *$' | tail -60
+rm -rf $B/frames; mkdir -p $B/frames
+python3 -I tests/display/kitframes.py $B/frames.bin $B/frames || bad "the frames could not be read"
+[ -n "${KITSYS_SCRIPT:-}" ] && exit 0
+python3 -I tests/imxrt/kitsys_check.py $B/frames $T/c/font6x13.h $B/shell.txt && ok "frames checked (tests/imxrt/kitsys_check.py)" || bad "frame checks (above)"
+grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
+echo "[kitsys] $fails failed"
+exit $fails

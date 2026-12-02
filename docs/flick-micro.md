@@ -207,9 +207,10 @@ scrolling would fix (section 3).
 
 - Outside apps (the rio trick over `/srv/flick`, section 4): not written;
   the four apps live in flick's process.
-- If flick dies, the panel stays with `/dev/draw` and the CardKB keeps
-  typing into it; `echo console > /dev/draw/ctl` at the serial console
-  gives both back. The driver has no way to see that the reader has gone.
+- If flick dies, the panel keeps its last picture until a key is pressed:
+  the first key after the reader of `/dev/draw/event` has ended gives the
+  screen and the keyboard back to the console (tested: `kill` from the
+  serial shell, then Enter on the CardKB). A touch does not.
 - Ctrl-C (Fn+C) reaches hamsh in the terminal as a byte: it clears the line
   being typed, but a program the terminal's shell runs is not interrupted
   (notes go to the console's process group only). The terminal does not

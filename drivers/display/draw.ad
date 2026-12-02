@@ -28,7 +28,8 @@
 #
 # While the scene is shown the keyboard types into `event` instead of the
 # console (the board sends its bytes through draw_keyin); `console` gives it
-# back.  The UART stays the console's.
+# back, and so does the first key after the program reading `event` has
+# ended.  The UART stays the console's.
 #
 # The ops, Hamnix's scene grammar (docs/de_scene_file_arch.md there) with the
 # same spelling where Hamnix has the op, in screen pixels; colours #RRGGBB
@@ -66,7 +67,7 @@
 # Not yet: `clip`, `image`, more than DRAW_OPS ops.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
+from kernel.sched.core import wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER, current_thread, thread_by_tid, Thread, T_ZOMBIE
 from mm.slab import kmalloc
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
@@ -143,6 +144,7 @@ dr_errmsg: Array[48, uint8]         # dt_fail keeps a pointer: not on the stack
 dr_dmg: Array[4, Box]
 dr_ndmg: uint32 = 0
 dr_timeout: uint64 = 0              # ms a read of event waits; 0: for ever
+dr_reader: uint32 = 0               # the thread that last read `event` (0: none yet)
 
 # the event queue: kind (1 key, 2 touch), a, b, c
 DR_EVQ: uint32 = 64
@@ -996,9 +998,18 @@ def _evput(k: uint32, a: uint32, b: uint32, c: uint32):
 # A key from the keyboard: while the scene is shown it goes into the event
 # queue (1), otherwise it is the console's (0).  The board routes the
 # keyboard's bytes through here (boards/teensy41/devices.ad).
+#
+# A reader of `event` that has ended (a shell that crashed) cannot give the
+# screen back: the first key after that does, and goes to the console.
 def draw_keyin(c: uint32) -> uint32:
     if dr_on == 0:
         return 0
+    if dr_reader != 0:
+        t: Ptr[Thread] = thread_by_tid(dr_reader)
+        if t == cast[Ptr[Thread]](0) or t[0].state == T_ZOMBIE:
+            dr_reader = 0
+            draw_console(1)
+            return 0
     _evput(1, c, 0, 0)
     wq_wake_all(&ft_wq)
     return 1
@@ -1045,6 +1056,7 @@ def draw_event_text(out: Ptr[uint8], cap: uint64) -> uint64:
 
 
 def _event_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    dr_reader = current_thread()[0].tid
     t: Array[256, uint8]
     cap: uint64 = n
     if cap > 256:

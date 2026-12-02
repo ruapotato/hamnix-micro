@@ -9,6 +9,7 @@
 pix() { sh "echo measure $1"; sh 'cat /dev/draw/ctl'; }
 
 sh 'flick &'
+flickpid=$(grep -ao '\[1\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
 sh 'sleep 1'
 frame home
 pix home
@@ -80,3 +81,10 @@ key f1
 sh 'cat /dev/draw/scene | wc'
 sh 'cat /proc/meminfo'
 sh 'ps'
+# flick ended from outside (as a crash would end it): the next key gives the
+# screen back to the console, landscape, redrawn
+sh "kill $flickpid"
+sh 'sleep 1'
+key enter
+sh 'cat /dev/draw/ctl'
+frame console-back

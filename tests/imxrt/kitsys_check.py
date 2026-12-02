@@ -233,6 +233,13 @@ def main(fdir, font, shell):
         texts = [read_cells(f, 62, 32 + i * 62 + 12, 40, SURF) for i in range(6)]
         check('Terminal closed' in texts and 'Terminal: hamsh started' in texts, f'F2: notifications: {texts[:4]}')
 
+    f = F('console-back')
+    check(f is not None and (f.w, f.h) == (480, 320), 'flick killed, a key pressed: the screen is the console\'s again, landscape 480 x 320')
+    if f:
+        lines = [read_cells(f, 0, r * 13, 80, f.at(479, 319)) for r in range(24)]
+        check(any(l.startswith('hamsh$') for l in lines), 'console-back: the console\'s text redrawn (a "hamsh$" prompt on it)')
+    check(re.search(r'size 480 320 .* console 1', open(shell, errors='replace').read()) is not None, 'console-back: /dev/draw/ctl says console 1')
+
     # the counters at each `pix NAME`
     px = {}
     name = None

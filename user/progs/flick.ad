@@ -4,7 +4,7 @@
 # Flick, David's Linux phone shell (ideas and look; no code).  The design is
 # docs/flick-micro.md: a grid of apps; swipe right from the left edge for the
 # notifications, left from the right edge for the open apps (cards: tap to
-# switch, flick sideways to close); swipe down from the top to close the app
+# switch, flick up to close; a row like Flick's switcher); swipe down from the top to close the app
 # in front, up from the bottom to go home.  F1..F4 (Fn + 1..4 on the CardKB)
 # do the same from the keyboard: home, notifications, open apps, close; F10
 # gives the screen back to the console and ends flick.
@@ -18,7 +18,7 @@
 #
 #   flick &        (from the console's shell)
 
-from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
+from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
 from lib.flick.term import term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, tm_ofd, tm_status, tm_dirty, tm_pid
 from lib.flick.apps import sys_refresh, sys_draw, sys_sub, clk_refresh, clk_draw, clk_sub, calc_reset, calc_key, calc_tap, calc_draw, calc_sub, read_file, field, uptime_s, realtime
 
@@ -29,6 +29,7 @@ extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_get_jiffies() -> uint64
+extern def sys_sleep_ms(ms: uint64) -> int32
 
 # Flick's palette
 C_BG: uint32 = 0x0a0a0f
@@ -70,6 +71,22 @@ run_app: Array[4, uint32]           # open apps, the most recent first
 run_n: uint32 = 0
 sel: int32 = 0                      # keyboard selection on home and in the areas
 kbd: uint32 = 0                     # the keyboard was used last (the selection shows)
+
+# the open-apps switcher (after Flick's AppSwitcherPanel): a row of cards
+# SW_SP pixels apart, card i in the middle when sw_pos == i * SW_SP
+SW_W: int32 = 256                   # a card in the middle: 80 % of the width ...
+SW_H: int32 = 264                   # ... and 55 % of the height
+SW_SP: int32 = 90                   # 35 % of its width apart: the neighbours peek out
+SW_CY: int32 = 240                  # the middle of the card row
+SW_TITLE: int32 = 24                # a card's title strip
+sw_pos: int32 = 0
+sw_pos0: int32 = 0                  # sw_pos when the finger went down
+sw_drag: uint32 = 0                 # the finger is scrolling the cards
+an_on: uint32 = 0                   # the entry animation's outline, while it runs
+an_x: int32 = 0
+an_y: int32 = 0
+an_w: int32 = 0
+an_h: int32 = 0
 
 # notifications, the newest first
 NOTE_MAX: uint32 = 6
@@ -231,6 +248,10 @@ def close_run(i: uint32):
         run_app[i] = run_app[i + 1]
         i = i + 1
     run_n = run_n - 1
+    if sw_pos > cast[int32](run_n - 1) * SW_SP and run_n > 0:
+        sw_pos = cast[int32](run_n - 1) * SW_SP
+    if run_n == 0:
+        sw_pos = 0
     dirty = 1
 
 
@@ -241,6 +262,10 @@ def go(s: uint32):
         back = scr
     if s == SCR_NOTIF:
         note_unread = 0
+    if s == SCR_APPS and scr != SCR_APPS:
+        sw_pos = 0
+        if scr == SCR_APP:
+            enter_anim()
     scr = s
     sel = 0
     dirty = 1
@@ -360,10 +385,6 @@ def draw_notif():
         op_stroke(98, 410, 124, 34, 2, C_PRI)
 
 
-def card_y(i: uint32) -> int32:
-    return 34 + cast[int32](i) * 84
-
-
 def app_sub(a: uint32, out: Ptr[uint8]):
     if a == A_TERM:
         term_lastline(out, 44)
@@ -379,47 +400,144 @@ def app_sub(a: uint32, out: Ptr[uint8]):
         calc_sub(out)
 
 
+# Card i of the switcher: its box and its scale (of 1024): the further from
+# the middle, the smaller (1 - 0.1 x distance, at least 0.75).
+def card_box(i: uint32, bx: Ptr[int32]):
+    d: int32 = cast[int32](i) * SW_SP - sw_pos
+    ad: int32 = d
+    if ad < 0:
+        ad = 0 - ad
+    sc: int32 = 1024 - ad * 1024 / SW_SP / 10
+    if sc < 768:
+        sc = 768
+    w: int32 = SW_W * sc / 1024
+    h: int32 = SW_H * sc / 1024
+    bx[0] = W / 2 + d - w / 2
+    bx[1] = SW_CY - h / 2
+    bx[2] = w
+    bx[3] = h
+    bx[4] = sc
+
+
+# The cards in drawing order, the furthest from the middle first.
+def card_order(out: Ptr[uint32]) -> uint32:
+    n: uint32 = 0
+    while n < run_n:
+        out[n] = n
+        n = n + 1
+    i: uint32 = 1
+    while i < n:
+        j: uint32 = i
+        while j > 0 and card_dist(out[j - 1]) < card_dist(out[j]):
+            t: uint32 = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j = j - 1
+        i = i + 1
+    return n
+
+
+def card_dist(i: uint32) -> int32:
+    d: int32 = cast[int32](i) * SW_SP - sw_pos
+    if d < 0:
+        return 0 - d
+    return d
+
+
+# What app a draws in its window, at (x0, y0) (or scaled, sb_xform).
+def app_draw(a: uint32, x0: int32, y0: int32, focus: uint32):
+    if a == A_TERM:
+        term_draw(x0 + 1, y0 + 2, focus)
+        if tm_ofd < 0 and tm_pid <= 0:
+            op_rfilla(x0 + 40, y0 + 180, 240, 60, 12, C_SURF, 230)
+            op_textc(x0 + 40, 240, y0 + 194, "hamsh has ended", C_TXT)
+            op_textc(x0 + 40, 240, y0 + 214, "swipe down to close", C_DIM)
+    elif a == A_SYS:
+        sys_draw(x0, y0)
+    elif a == A_CLOCK:
+        clk_draw(x0, y0)
+    else:
+        calc_draw(x0, y0)
+
+
+def draw_card(i: uint32):
+    bx: Array[5, int32]
+    card_box(i, &bx[0])
+    x: int32 = bx[0]
+    y: int32 = bx[1]
+    w: int32 = bx[2]
+    h: int32 = bx[3]
+    a: uint32 = run_app[i]
+    th: int32 = SW_TITLE * bx[4] / 1024
+    op_rfill(x - 2, y - 2, w + 4, h + 4, 16, C_BG)      # a dark rim: the cards apart
+    op_rfill(x, y, w, h, 14, 0x2a2a3c)
+    op_clip(x, y, w, th)
+    op_text(x + 10, y + (th - 13) / 2, ap_name[a], C_TXT)
+    op_icon(x + w - 22, y + (th - 16) / 2, "x16", C_DIM)
+    # the app's screen, scaled to the card's width, its top part
+    px: int32 = x + 4
+    py: int32 = y + th
+    pw: int32 = w - 8
+    ph: int32 = h - th - 4
+    op_clip(px, py, pw, ph)
+    op_fill(px, py, pw, ph, C_BG)
+    sb_xform(px, py, pw * 1024 / W)
+    app_draw(a, 0, 0, 0)
+    sb_xform(0, 0, 0)
+    op_clip(0, 0, W, H)
+    if kbd != 0 and cast[int32](i) * SW_SP == sw_pos:
+        op_stroke(x - 2, y - 2, w + 4, h + 4, 2, C_PRI)
+
+
 def draw_apps():
     if run_n == 0:
         op_icon(144, 180, "layers", 0x333344)
         op_textc(0, W, 224, "No open apps", C_DIM)
         op_textc(0, W, 242, "tap an app on the home screen", C_DIM)
         return
-    i: uint32 = 0
-    while i < run_n:
-        y: int32 = card_y(i)
-        a: uint32 = run_app[i]
-        op_rfill(10, y, 300, 76, 12, C_SURF)
-        draw_tile(20, y + 14, a, 48)
-        op_text(80, y + 18, ap_name[a], C_TXT)
-        app_sub(a, &line[0])
-        n: uint32 = slen(&line[0])
-        if n > 32:
-            n = 32
-        op_textn(80, y + 40, &line[0], n, C_DIM)
-        op_icon(284, y + 30, "x16", C_DIM)
-        if kbd != 0 and sel == cast[int32](i):
-            op_stroke(8, y - 2, 304, 80, 2, C_PRI)
-        if pressed(10, y, 300, 76) != 0:
-            op_rfilla(10, y, 300, 76, 12, C_TXT, 30)
-        i = i + 1
-    op_textc(0, W, 34 + 4 * 84 + 8, "tap to switch, flick sideways to close", C_DIM)
+    order: Array[4, uint32]
+    n: uint32 = card_order(&order[0])
+    k: uint32 = 0
+    while k < n:
+        draw_card(order[k])
+        k = k + 1
+    op_textc(0, W, 396, "tap to switch, flick up to close", C_DIM)
 
 
 def draw_app():
-    a: uint32 = run_app[0]
-    if a == A_TERM:
-        term_draw(1, BAR_H + 2, cast[uint32](g_down == 0 or g_edge == 0))
-        if tm_ofd < 0 and tm_pid <= 0:
-            op_rfilla(40, 200, 240, 60, 12, C_SURF, 230)
-            op_textc(40, 240, 214, "hamsh has ended", C_TXT)
-            op_textc(40, 240, 234, "swipe down to close", C_DIM)
-    elif a == A_SYS:
-        sys_draw(0, BAR_H)
-    elif a == A_CLOCK:
-        clk_draw(0, BAR_H)
-    else:
-        calc_draw(0, BAR_H)
+    app_draw(run_app[0], 0, BAR_H, cast[uint32](g_down == 0 or g_edge == 0))
+    if an_on != 0:
+        # the entry animation: the app's corners closing in on its card
+        # (corners, not the whole outline: four small damage rectangles)
+        r: int32 = an_x + an_w
+        b: int32 = an_y + an_h
+        op_fill(an_x, an_y, 28, 3, C_PRI)
+        op_fill(an_x, an_y, 3, 28, C_PRI)
+        op_fill(r - 28, an_y, 28, 3, C_PRI)
+        op_fill(r - 3, an_y, 3, 28, C_PRI)
+        op_fill(an_x, b - 3, 28, 3, C_PRI)
+        op_fill(an_x, b - 28, 3, 28, C_PRI)
+        op_fill(r - 28, b - 3, 28, 3, C_PRI)
+        op_fill(r - 3, b - 28, 3, 28, C_PRI)
+
+
+# From an app to the switcher: the four corners of the app's window move
+# in three steps, 30 ms apart, to the middle card's (only the corners are
+# sent: docs/flick-micro.md, section 7, for the pixels a step).
+def enter_anim():
+    k: int32 = 1
+    while k <= 3:
+        an_on = 1
+        cw: int32 = SW_W
+        ch: int32 = SW_H
+        an_w = W + (cw - W) * k / 4
+        an_h = (H - BAR_H) + (ch - (H - BAR_H)) * k / 4
+        an_x = (W - an_w) / 2
+        an_y = BAR_H + ((SW_CY - ch / 2 - BAR_H) * k / 4)
+        render()
+        sys_sleep_ms(30)
+        k = k + 1
+    an_on = 0
 
 
 # The edge swipe in progress: a pill that follows the finger.
@@ -517,6 +635,41 @@ def render():
 
 
 # ---- gestures -----------------------------------------------------------------
+# The card under (x, y), the one on top first; -1 for none.
+def card_at(x: int32, y: int32) -> int32:
+    order: Array[4, uint32]
+    n: uint32 = card_order(&order[0])
+    while n > 0:
+        n = n - 1
+        bx: Array[5, int32]
+        card_box(order[n], &bx[0])
+        if x >= bx[0] and x < bx[0] + bx[2] and y >= bx[1] and y < bx[1] + bx[3]:
+            return cast[int32](order[n])
+    return -1
+
+
+# The cards come to rest with the nearest one in the middle (one frame half
+# way there, then the last).
+def snap():
+    if run_n == 0:
+        sw_pos = 0
+        return
+    i: int32 = (sw_pos + SW_SP / 2) / SW_SP
+    if sw_pos < 0:
+        i = 0
+    if i > cast[int32](run_n) - 1:
+        i = cast[int32](run_n) - 1
+    t: int32 = i * SW_SP
+    if t != sw_pos:
+        d: int32 = t - sw_pos
+        if d > 8 or d < -8:
+            sw_pos = sw_pos + d / 2
+            render()
+        sw_pos = t
+    sel = i
+    dirty = 1
+
+
 def tap(x: int32, y: int32):
     if scr == SCR_HOME:
         i: uint32 = 0
@@ -529,18 +682,17 @@ def tap(x: int32, y: int32):
                 return
             i = i + 1
     elif scr == SCR_APPS:
-        j: uint32 = 0
-        while j < run_n:
-            cy: int32 = card_y(j)
-            if y >= cy and y < cy + 76:
-                if x >= 270:
-                    close_run(j)
-                else:
-                    run_front(j)
-                    scr = SCR_APP
-                dirty = 1
-                return
-            j = j + 1
+        j: int32 = card_at(x, y)
+        if j >= 0:
+            bx: Array[5, int32]
+            card_box(cast[uint32](j), &bx[0])
+            if y < bx[1] + SW_TITLE * bx[4] / 1024 and x >= bx[0] + bx[2] - 34:
+                close_run(cast[uint32](j))     # its x
+            else:
+                run_front(cast[uint32](j))
+                scr = SCR_APP
+            dirty = 1
+            return
     elif scr == SCR_NOTIF:
         k: uint32 = 0
         while k < note_n:
@@ -562,19 +714,7 @@ def tap(x: int32, y: int32):
 
 # A sideways flick that did not start at an edge: closes a card.
 def flick_side(x: int32, y: int32):
-    if scr == SCR_APPS:
-        j: uint32 = 0
-        while j < run_n:
-            cy: int32 = card_y(j)
-            if y >= cy and y < cy + 76:
-                close_run(j)
-                if run_n == 0:
-                    go(SCR_HOME)
-                return
-            j = j + 1
-        if x > g_x0:
-            go(back)                    # a swipe right beside the cards: back
-    elif scr == SCR_NOTIF:
+    if scr == SCR_NOTIF:
         if x < g_x0:
             go(back)
 
@@ -615,7 +755,9 @@ def touch(x: int32, y: int32, b: uint32):
         elif y >= H - EDGE:
             g_edge = 4
         kbd = 0
-        if g_edge == 0 and scr != SCR_APP:
+        sw_pos0 = sw_pos
+        sw_drag = 0
+        if g_edge == 0 and scr != SCR_APP and scr != SCR_APPS:
             dirty = 1                   # show what is pressed
         return
     if g_down == 0:
@@ -625,6 +767,24 @@ def touch(x: int32, y: int32, b: uint32):
         was = pressed(0, 0, W, H)
     g_x = x
     g_y = y
+    if b != 0 and scr == SCR_APPS and g_edge == 0 and run_n > 0:
+        mx: int32 = x - g_x0
+        my: int32 = y - g_y0
+        if mx < 0:
+            mx = 0 - mx
+        if my < 0:
+            my = 0 - my
+        if sw_drag != 0 or (mx > TAP and mx > my):
+            sw_drag = 1
+            np: int32 = sw_pos0 - (x - g_x0)
+            if np < -40:
+                np = -40
+            if np > cast[int32](run_n - 1) * SW_SP + 40:
+                np = cast[int32](run_n - 1) * SW_SP + 40
+            if np != sw_pos:
+                sw_pos = np
+                dirty = 1               # the cards follow the finger
+        return
     if b != 0:
         if g_edge != 0:
             dirty = 1                   # the pill follows
@@ -634,6 +794,12 @@ def touch(x: int32, y: int32, b: uint32):
     if scr != SCR_APP:
         dirty = 1                       # the pressed look goes
     # lifted
+    if sw_drag != 0:
+        g_down = 0
+        g_edge = 0
+        sw_drag = 0
+        snap()
+        return
     g_down = 0
     dx: int32 = x - g_x0
     dy: int32 = y - g_y0
@@ -652,6 +818,13 @@ def touch(x: int32, y: int32, b: uint32):
             return
     if adx < TAP and ady < TAP:
         tap(g_x0, g_y0)
+        return
+    if scr == SCR_APPS and 0 - dy >= SWIPE and ady > adx:
+        # a card flicked up: closed
+        j: int32 = card_at(g_x0, g_y0)
+        if j >= 0:
+            close_run(cast[uint32](j))
+            snap()
         return
     if adx >= SWIPE and adx > ady:
         flick_side(x, g_y0)
@@ -709,6 +882,16 @@ def key(c: uint32, seq: Ptr[uint8], n: uint32):
         kbd = 1
         dirty = 1
     m: int32 = nsel()
+    if scr == SCR_APPS:
+        sel = sw_pos / SW_SP
+    if scr == SCR_APPS and (c == 256 + 67 or c == 256 + 68):
+        if c == 256 + 67 and sel + 1 < m:
+            sel = sel + 1
+        if c == 256 + 68 and sel > 0:
+            sel = sel - 1
+        sw_pos = sel * SW_SP
+        dirty = 1
+        return
     if c == 256 + 67 or c == 256 + 66:  # right, down
         step: int32 = 1
         if c == 256 + 66 and scr == SCR_HOME:
@@ -740,8 +923,7 @@ def key(c: uint32, seq: Ptr[uint8], n: uint32):
     elif c == 8 or c == 127:
         if scr == SCR_APPS and sel < m:
             close_run(cast[uint32](sel))
-            if sel > 0 and sel >= cast[int32](run_n):
-                sel = sel - 1
+            sel = sw_pos / SW_SP
         elif scr == SCR_NOTIF and sel < m - 1:
             note_del(cast[uint32](sel))
         dirty = 1
@@ -876,8 +1058,15 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             elif scr == SCR_APP and run_app[0] == A_CLOCK:
                 clk_refresh()
                 dirty = 1
-            elif scr == SCR_NOTIF or scr == SCR_APPS:
-                dirty = 1               # "12 s ago", the cards' lines
+            elif scr == SCR_APPS:
+                # the cards are live: their apps' state read again
+                if run_find(A_SYS) >= 0:
+                    sys_refresh()
+                if run_find(A_CLOCK) >= 0:
+                    clk_refresh()
+                dirty = 1
+            elif scr == SCR_NOTIF:
+                dirty = 1               # "12 s ago"
         if dirty != 0:
             render()
     if run_find(A_TERM) >= 0:

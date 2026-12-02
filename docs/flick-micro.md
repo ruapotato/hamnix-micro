@@ -28,8 +28,9 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | swipe down, from the top edge | an app | **close** the app (its process ends) | F4 |
 | swipe up, from the bottom edge | an app, an area | **home**; the app keeps running (not in David's description; Flick has a bottom-edge gesture, and without it an app could only be left by closing it or through an area) | F1 |
 | the opposite swipe | notifications, open apps | back where it came from | Esc (in an area) |
-| tap a card | open apps | switch to that app | arrows + Enter |
-| flick a card sideways (started away from an edge) | open apps | close that app | Del |
+| drag sideways | open apps | scroll the row of cards; on lifting they come to rest with the nearest in the middle | left, right |
+| tap a card | open apps | switch to that app (its ✕: close it) | Enter |
+| flick a card up | open apps | close that app | Del |
 | tap a notification | notifications | dismiss it; "Clear all" dismisses all | Del, Enter |
 | (none) | anywhere | F10 gives the screen back to the console and ends flick | F10 |
 
@@ -62,12 +63,27 @@ onto F1..F4 in `keymap.ad`.
 
 Pictures from the emulator (the panel model's memory, `tests/imxrt/kitsys.sh`):
 [home](img/flick-home.png), [notifications](img/flick-notifications.png),
-[open apps](img/flick-apps.png), [terminal](img/flick-terminal-echo.png).
+[open apps](img/flick-apps.png), [open apps while scrolling](img/flick-apps-scroll.png),
+[terminal](img/flick-terminal-echo.png).
 
 An app gets 320 x 460 below the status bar (whose title is then the app's
-name). The terminal is 53 x 35 cells of 6 x 13. Notifications and open
-apps are full-height lists: a header row, then cards 300 x 64, 8 pixels
-apart (six visible).
+name). The terminal is 53 x 35 cells of 6 x 13. Notifications are a list
+of cards 300 x 54, 8 pixels apart (six visible).
+
+**Open apps** is Flick's switcher (`AppSwitcherPanel` in Flick's
+`shell.slint`), small: a row of cards, the middle one 256 x 264 (80 % of
+the width, 55 % of the height) at (32, 108), the others 90 pixels apart (35
+% of a card) and smaller the further out they are (1 - 0.1 x distance, at
+least 0.75), drawn furthest first so the middle one is on top and its
+neighbours peek out at the sides. A card is a title strip (the app's name,
+✕) over a **preview of the app's screen**: the app's own display list drawn
+again at the card's scale (0.78 in the middle) through a transform in the
+scene builder, `clip`ped to the card. Text that would come out smaller than
+the font is drawn as a block of its colour; larger text (the clock, the
+calculator's display, titles) keeps a whole scale; icons use their 16-pixel
+versions. The previews are live (the clock ticks in its card). Coming from
+an app, its window's four corners close in on the middle card in three
+steps (only the corners are sent).
 
 ## 3. Frame buffer or bands
 
@@ -197,10 +213,15 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 | home to the terminal | about 126,000 | 135 ms |
 | 14 keys typed into the terminal and the command's output | 17,940 | 19 ms |
 | a terminal line scrolled (computed: the whole terminal is redrawn) | 320 x 455 = 145,600 | 155 ms |
+| open apps: one scroll step (only the band of the cards, rows 106..374) | 91,769 | 98 ms |
+| open apps: the entry animation, one step of the four corners (a separate run) | about 13,600 | 15 ms |
+| an app to open apps: the animation and the switcher | about 155,000 | 166 ms |
 
 So the shell is idle-cheap and every gesture's feedback is a few
 milliseconds; switching screens costs most of a full frame, about 0.13 s at
-the panel's rated clock. Scrolling the terminal is the case hardware
+the panel's rated clock. Scrolling the switcher runs at about 10 steps a
+second at 15 MHz (20 at 30 MHz): each step redraws the whole card band,
+because every card moves. Scrolling the terminal is the case hardware
 scrolling would fix (section 3).
 
 ## 8. Not done, and open points

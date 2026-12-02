@@ -307,7 +307,10 @@ def mux_hello_out():
 
 # Is an 'A' frame for channel ch (0..2) due?
 def mux_ack_due(ch: uint32) -> uint32:
-    if mux_used[ch] - mux_acked[ch] >= MUX_WIN / 2:
+    # The counters are uint32 and wrap: their distance is taken mod 2^32
+    # (Adder computes on 64-bit words, so without the cast a wrapped mux_used
+    # looked 2^64 - 2^32 + d ahead of mux_acked instead of d).
+    if cast[uint32](mux_used[ch] - mux_acked[ch]) >= MUX_WIN / 2:
         return 1
     return 0
 

@@ -167,6 +167,9 @@ OVF_BINS     :=
 endif
 SRC_USER     := $(wildcard user/progs/*.ad user/hamnix/*.ad user/rt/*.ad lib/*.ad lib/*/*.ad kernel/rt.ad)
 ifeq ($(PROG_ABI),rwpi)
+# Adder refuses what can't be right in a program run in place from flash
+# (a global pointer set to a string literal holds an absolute address)
+PROG_AFLAGS += --ropi
 UPIC    := -fropi -frwpi
 UAFLAGS := $(CPUFLAGS) -ffreestanding -DHMICRO_RWPI
 ULDFLAGS := -static -T user/rt/prog_rwpi.ld --gc-sections -nostdlib -z max-page-size=16 --no-rosegment

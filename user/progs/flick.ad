@@ -5,7 +5,7 @@
 # docs/flick-micro.md: a grid of apps; swipe right from the left edge for the
 # notifications, left from the right edge for the open apps (cards: tap to
 # switch, flick up to close; a row like Flick's switcher); swipe down from the top to close the app
-# in front, up from the bottom to go home.  F1..F4 (Fn + 1..4 on the CardKB)
+# in front, up from the bottom: a short swipe brings up the keyboard, a full one goes home.  F1..F4 (Fn + 1..4 on the CardKB)
 # do the same from the keyboard: home, notifications, open apps, close; F10
 # gives the screen back to the console and ends flick.
 #
@@ -47,6 +47,7 @@ H: int32 = 480
 BAR_H: int32 = 20
 EDGE: int32 = 24                    # an edge swipe starts this close to the edge
 SWIPE: int32 = 60                   # ... and counts after this far
+HOME_SWIPE: int32 = 200             # up from the bottom: short (SWIPE..) the keyboard, this far home
 TAP: int32 = 14                     # a tap moves less than this
 
 SCR_HOME: uint32 = 0
@@ -290,6 +291,7 @@ def osk_set(on: uint32):
     osk_on = on
     osk_set_down(-1)
     if on != 0:
+        osk_reset()                     # it comes up on the letters, no shift or ctrl
         term_rows(OSK_ROWS)
     else:
         term_rows(35)
@@ -602,11 +604,16 @@ def draw_pill():
         d = g_y0 - g_y
     if d < 4:
         return
-    if d > SWIPE + 20:
-        d = SWIPE + 20
+    lim: int32 = SWIPE + 20
+    if g_edge == 4:
+        lim = HOME_SWIPE + 20
+    if d > lim:
+        d = lim
     c: uint32 = C_DIM
     if d >= SWIPE:
-        c = C_PRI
+        c = C_PRI                       # far enough: lifting does it
+    if g_edge == 4 and d >= HOME_SWIPE:
+        c = C_OK                        # up from the bottom, far enough to go home
     yy: int32 = g_y - 32
     if yy < BAR_H:
         yy = BAR_H
@@ -787,8 +794,15 @@ def edge_done(e: uint32):
         if scr == SCR_APP:
             close_run(0)
             go(SCR_HOME)
-    elif e == 4:                        # from the bottom, up
+    elif e == 4:                        # from the bottom, up: a full swipe goes home
         go(SCR_HOME)
+
+
+# A short swipe up from the bottom (as in Flick): the keyboard, in an app that
+# takes text.
+def edge_short_up():
+    if scr == SCR_APP and run_n > 0 and run_app[0] == A_TERM and osk_on == 0:
+        osk_set(1)
 
 
 def touch(x: int32, y: int32, b: uint32):
@@ -871,7 +885,13 @@ def touch(x: int32, y: int32, b: uint32):
     g_edge = 0
     if e != 0:
         dirty = 1                       # the pill goes
-        if (e == 1 and dx >= SWIPE and adx > ady) or (e == 2 and 0 - dx >= SWIPE and adx > ady) or (e == 3 and dy >= SWIPE and ady > adx) or (e == 4 and 0 - dy >= SWIPE and ady > adx):
+        if e == 4 and 0 - dy >= SWIPE and ady > adx:
+            if 0 - dy >= HOME_SWIPE:
+                edge_done(e)
+            else:
+                edge_short_up()
+            return
+        if (e == 1 and dx >= SWIPE and adx > ady) or (e == 2 and 0 - dx >= SWIPE and adx > ady) or (e == 3 and dy >= SWIPE and ady > adx):
             edge_done(e)
             return
     if adx < TAP and ady < TAP:
@@ -883,6 +903,9 @@ def touch(x: int32, y: int32, b: uint32):
         if j >= 0:
             close_run(cast[uint32](j))
             snap()
+        return
+    if osk_shown() != 0 and g_y0 >= KB_Y and dy >= SWIPE and ady > adx:
+        osk_set(0)                      # the keyboard swiped down: hidden
         return
     if adx >= SWIPE and adx > ady:
         flick_side(x, g_y0)

@@ -310,6 +310,12 @@ def main(fdir, font, shell):
         L = term_lines(f)
         check(not kb_shown(f) and kb_icon(f, DIM) and any(l.startswith('hamsh$') for l in L[:20]) and all(l == '' for l in L[20:]),
               'keyboard: its hide key: gone, the terminal\'s 35 rows back (blank below the prompt)')
+    f = need('keyboard-swipe-up')
+    if f:
+        check(title(f, 'Terminal') and kb_shown(f), 'a short swipe up from the bottom in the terminal: the keyboard (still the terminal, not home)')
+    f = need('keyboard-swipe-down')
+    if f:
+        check(title(f, 'Terminal') and not kb_shown(f), 'a swipe down on the keyboard: hidden, still the terminal')
     f = need('closed')
     if f:
         x, y = tile_xy(0)

@@ -26,7 +26,8 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | swipe right, from the left edge | home or an app | **notifications** slide in from the left | F2 |
 | swipe left, from the right edge | home or an app | **open apps** slide in from the right | F3 |
 | swipe down, from the top edge | an app | **close** the app (its process ends) | F4 |
-| swipe up, from the bottom edge | an app, an area | **home**; the app keeps running (not in David's description; Flick has a bottom-edge gesture, and without it an app could only be left by closing it or through an area) | F1 |
+| swipe up, from the bottom edge, a full swipe (200 px or more) | an app, an area | **home**; the app keeps running (not in David's description; Flick has a bottom-edge gesture, and without it an app could only be left by closing it or through an area) | F1 |
+| swipe up, from the bottom edge, a short swipe (60 to 199 px) | the terminal | **the on-screen keyboard** comes up (as in Flick; David, 2026-12-02); the pill turns blue at 60 px and green at 200 px, so the finger can tell which it will get | |
 | the opposite swipe | notifications, open apps | back where it came from | Esc (in an area) |
 | drag sideways | open apps | scroll the row of cards; on lifting they come to rest with the nearest in the middle | left, right |
 | tap a card | open apps | switch to that app (its ✕: close it) | Enter |
@@ -205,7 +206,9 @@ layer; the `#+=` layer; the commands the test typed; also
   for the 40 ms idle like a CardKB Esc.
 - **When.** It is up while the terminal is in front. Its own `hide` key
   (chevron) or the keyboard key in the status bar hides it; the status bar
-  key brings it back (lit while it is up). A key typed on a real keyboard
+  key brings it back (lit while it is up). A short swipe up from the
+  bottom edge brings it up too, and a swipe down that starts on it hides
+  it, as in Flick. A key typed on a real keyboard
   while it is up hides it: a CardKB is there. While it is up the terminal
   has 20 rows (it ends at y 282); going to 20 rows scrolls lines above the
   cursor out of the grid if the cursor was lower (there is no scrollback),
@@ -214,7 +217,7 @@ layer; the `#+=` layer; the commands the test typed; also
   for a character, a balloon above it with the character twice as large);
   the key is typed when the finger lifts without having moved more than the
   tap distance; moving away cancels it. The gaps belong to the nearest key.
-  Edge swipes still work over the keyboard (a swipe from the bottom edge
+  Edge swipes still work over the keyboard (a full swipe from the bottom edge
   goes home, from the side edges to the areas); a tap at an edge (`q`,
   `esc`, `123`) is still a tap.
 - **Damage only.** The keyboard is always the same number of display-list

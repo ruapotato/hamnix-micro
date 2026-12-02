@@ -39,12 +39,12 @@ frame terminal-echo
 pix terminal-echo
 sh 'cat /proc/meminfo'
 sh 'ps'
-touch_ swipe 160 476 160 300            # up from the bottom: home, the terminal runs on
+touch_ swipe 160 476 160 200            # a full swipe up from the bottom: home, the terminal runs on
 frame home-running
 touch_ tap 160 68                       # System
 sh 'sleep 1'
 frame system
-touch_ swipe 160 476 160 300            # home
+touch_ swipe 160 476 160 200            # home (a full swipe up)
 touch_ tap 266 68                       # Clock: three apps open
 sh 'sleep 1'
 pix before-switcher
@@ -164,6 +164,10 @@ frame keyboard-sym
 okey hide                               # the keyboard's own key: hidden
 sh 'sleep 1'
 frame keyboard-hidden
+touch_ swipe 160 476 160 400            # a short swipe up from the bottom (as in Flick): the keyboard
+frame keyboard-swipe-up
+touch_ swipe 160 300 160 420            # swiped down on the keyboard: hidden again
+frame keyboard-swipe-down
 touch_ swipe 160 2 160 200              # down from the top: the terminal is closed
 frame closed
 pix closed

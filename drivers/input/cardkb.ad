@@ -55,7 +55,26 @@ def cardkb_set_output(f: Fn[int32, uint32]):
     ck_out_set = 1
 
 
+# Who has the keyboard: while a grab is set (drivers/display/draw.ad, while
+# its scene is shown) the bytes go there instead of the console.
+ck_grab: Array[1, Fn[int32, uint32]]
+ck_grab_set: uint32 = 0
+
+
+def cardkb_grab(f: Fn[int32, uint32]):
+    ck_grab[0] = f
+    ck_grab_set = 1
+
+
+def cardkb_release():
+    ck_grab_set = 0
+
+
 def _send(c: uint32):
+    if ck_grab_set != 0:
+        g: Fn[int32, uint32] = ck_grab[0]
+        g(c)
+        return
     if ck_out_set != 0:
         f: Fn[int32, uint32] = ck_out[0]
         f(c)

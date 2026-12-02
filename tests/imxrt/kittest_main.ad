@@ -27,7 +27,8 @@ from tests.imxrt.models.gpio_model import mg_reset
 from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H
 from drivers.display.st7796 import st7796_init, st_w, st_h
 from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, cc_pal, CC_RUN
-from drivers.display.draw import draw_setup, draw_commit, draw_scene_write, draw_console, draw_ctl, draw_ctl_text, draw_scene_text, draw_mem_size, dr_nops
+from drivers.display.draw import draw_setup, draw_commit, draw_scene_write, draw_console, draw_ctl, draw_ctl_text, draw_scene_text, draw_mem_size, dr_nops, draw_event_text, draw_event_inject, dr_last_px, dr_last_rects
+from drivers.input.ft6336 import ft_swap
 from drivers.input.cardkb import cardkb_key, cardkb_set_output, cardkb_poll, ck_errors
 from soc.imxrt.lpi2c import lpi2c_init, lpi2c_write, lpi2c_read
 from drivers.i2c.bus import i2c_set_controller
@@ -45,7 +46,7 @@ failures: uint32 = 0
 ram: Array[16384, uint32]           # a stand-in for the PSRAM window (64 KB)
 cells: Array[3840, uint8]
 pix: Array[2496, uint8]
-drawmem: Array[27000, uint8]        # /dev/draw's memory (draw_mem_size)
+drawmem: Array[44100, uint8]        # /dev/draw's memory (draw_mem_size)
 txt: Array[2048, uint8]
 typed: Array[64, uint8]
 ntyped: uint32 = 0
@@ -275,7 +276,8 @@ SCENE3: Ptr[uint8] = "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 10
 
 def test_draw():
     ms_hook = 1
-    check(cast[uint32](draw_mem_size() <= 27000), "draw: its memory is at most 27000 bytes")
+    info("draw memory bytes", draw_mem_size())
+    check(cast[uint32](draw_mem_size() <= 44100), "draw: its memory is at most 44100 bytes")
     draw_setup(cast[uint64](&drawmem[0]))
     p0: uint32 = sm_pixels
     r1: int64 = scene(SCENE1)
@@ -288,9 +290,9 @@ def test_draw():
     check(_str_at(18, 130, "Hello from /dev/draw", 0xFFE0, 0x0010), "draw: glyphs: the 20 characters at (18,130), pixel for pixel, ink only")
     check(_str_at(240, 200, "baseline 211", 0x07E0, 0x0010), "draw: text: y is the baseline (cell top 11 above); an alpha byte is ignored")
     check(cast[uint32](sm_px(470, 310) == 0x07E0 and sm_px(479, 319) == 0x07E0 and sm_px(469, 309) == 0xFFFF), "draw: a fill off the edge is clipped to the screen")
-    t: Array[128, uint8]
-    l: uint64 = draw_ctl_text(&t[0], 128)
-    check(same_str(&t[0], l, "size 480 320 depth 16 gen 1 ops 6 pixels 153600 bands 20 console 0\n"), "draw: ctl: size, 1 commit, 6 ops, 153600 pixels in 20 bands of 16 rows, console off")
+    t: Array[160, uint8]
+    l: uint64 = draw_ctl_text(&t[0], 160)
+    check(same_str(&t[0], l, "size 480 320 depth 16 gen 1 ops 6 pixels 153600 bands 20 console 0 last 153600 rects 1\n"), "draw: ctl: size, 1 commit, 6 ops, 153600 pixels in 20 bands of 16 rows, console off, the last commit 1 rectangle")
     sl: Array[1, uint64]
     sp: Ptr[uint8] = draw_scene_text(&sl[0])
     check(cast[uint32](dr_nops == 6) & same_str(sp, sl[0], SCENE1), "draw: the scene file reads back the committed list")
@@ -322,10 +324,10 @@ def test_draw():
     check(cast[uint32](draw_commit() == -22 and dctl("blink") == -22), "draw: a 3-digit colour, an unknown ctl word: EINVAL")
     i: uint32 = 0
     big: int64 = 0
-    while i < 33:
+    while i < 129:
         big = draw_scene_write("fill 0 0 1 1 #000000 # ......................................\n", 64, cast[uint64](i * 64))
         i = i + 1
-    check(cast[uint32](big == -27), "draw: a list longer than 2048 bytes is refused (EFBIG)")
+    check(cast[uint32](big == -27), "draw: a list longer than 8192 bytes is refused (EFBIG)")
     p0 = sm_pixels
     say("x\x08 \x08")
     ccon_update()
@@ -533,6 +535,106 @@ def test_bus():
     check(cast[uint32](mi_tx_lost == 0), "kit bus: no command lost in the LPI2C FIFO")
 
 
+# ---- /dev/draw in portrait: the ops of the shell, damage, the event file ------
+P1: Ptr[uint8] = "fill 0 0 320 480 #0a0a0f\nrfill 20 20 64 64 12 #4a9eff\nicon 36 36 square-terminal #ffffff\nbig 10 200 3 \"12:04\" #ffffff\nline 0 300 319 310 2 #e94560\nfill 0 400 320 80 #ffffff80\nglyphs 200 150 \"portrait\" #ffff00\n"
+P2: Ptr[uint8] = "fill 0 0 320 480 #0a0a0f\nrfill 20 20 64 64 12 #e94560\nicon 36 36 square-terminal #ffffff\nbig 10 200 3 \"12:04\" #ffffff\nline 0 300 319 310 2 #e94560\nfill 0 400 320 80 #ffffff80\nglyphs 200 150 \"PORTRAIT\" #ffff00\n"
+P3: Ptr[uint8] = "fill 0 0 320 480 #0a0a0f\nrfill 20 20 64 64 12 #e94560\nicon 36 36 square-terminal #ffffff\nfill 200 250 10 10 #00ff00\nbig 10 200 3 \"12:04\" #ffffff\nline 0 300 319 310 2 #e94560\nfill 0 400 320 80 #ffffff80\nglyphs 200 150 \"PORTRAIT\" #ffff00\n"
+
+
+# A glyph s times as large at (x, y): every font pixel an s x s block.
+def _big_at(x: uint32, y: uint32, ch: uint32, s: uint32, fg: uint32, bg: uint32) -> uint32:
+    g: Ptr[uint8] = hmicro_font6x13(ch)
+    r: uint32 = 0
+    while r < 13 * s:
+        b: uint32 = 0
+        while b < 6 * s:
+            want: uint32 = bg
+            if (cast[uint32](g[r / s]) & (0x80 >> (b / s))) != 0:
+                want = fg
+            if sm_px(x + b, y + r) != want:
+                return 0
+            b = b + 1
+        r = r + 1
+    return 1
+
+
+def evtext(want: Ptr[uint8]) -> uint32:
+    l: uint64 = draw_event_text(&evbuf[0], 64)
+    r: uint32 = same_str(&evbuf[0], l, want)
+    if r == 0:
+        kputs("    got: ")
+        i: uint64 = 0
+        while i < l:
+            kputc(cast[uint32](evbuf[i]))
+            i = i + 1
+        kputc(10)
+    return r
+
+
+def test_draw2():
+    ms_hook = 1
+    check(cast[uint32](dctl("portrait") > 0 and st_w == 320 and st_h == 480 and sm_madctl == 0x08 and ft_swap == 0), "draw: portrait: MADCTL 0x08, 320 x 480, touch not swapped")
+    p0: uint32 = sm_pixels
+    scene(P1)
+    check(cast[uint32](draw_commit() == 0 and sm_pixels - p0 == 320 * 480 and sm_errors == 0 and sm_overrun == 0), "draw: portrait: the first commit draws the whole 320 x 480 screen, every pixel inside its window")
+    check(cast[uint32](sm_px(20, 20) == 0x0841 and sm_px(52, 20) == 0x4CFF and sm_px(20, 52) == 0x4CFF and sm_px(83, 83) == 0x0841 and sm_px(70, 70) == 0x4CFF), "draw: rfill: rounded corners (corner pixels background, edges and middle #4a9eff)")
+    check(cast[uint32](sm_px(39, 52) == 0xFFFF and sm_px(40, 52) == 0xFFFF and sm_px(37, 52) == 0x4CFF), "draw: icon: the terminal icon's left side fully covered, white, outside it the tile")
+    check(_big_at(10, 200, 49, 3, 0xFFFF, 0x0841) & _big_at(10 + 36, 200, 58, 3, 0xFFFF, 0x0841), "draw: big: '1' and ':' at 3 times the font, pixel for pixel")
+    check(cast[uint32](sm_px(0, 400) == 0x8430 and sm_px(319, 479) == 0x8430), "draw: fill #ffffff80 blended half over #0a0a0f (RGB565 0x8430)")
+    hit: uint32 = 0
+    yy: uint32 = 300
+    while yy < 312:
+        if sm_px(160, yy) == 0xEA2C:
+            hit = hit + 1
+        yy = yy + 1
+    check(cast[uint32](hit >= 2 and hit <= 3 and sm_px(0, 300) == 0xEA2C and sm_px(319, 310) == 0xEA2C), "draw: line 2 pixels thick from (0,300) to (319,310)")
+    check(_str_at(200, 150, "portrait", 0xFFE0, 0x0841), "draw: glyphs in portrait")
+    dump_panel("portrait")
+    p0 = sm_pixels
+    scene(P2)
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 64 * 64 + 48 * 13 and dr_last_rects == 2 and dr_last_px == 64 * 64 + 48 * 13 and sm_px(70, 70) == 0xEA2C), "draw: two changes far apart: two rectangles, 64 x 64 + 48 x 13 pixels")
+    check(_str_at(200, 150, "PORTRAIT", 0xFFE0, 0x0841), "draw: the changed text drawn again")
+    p0 = sm_pixels
+    scene(P3)
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 100 and sm_px(205, 255) == 0x07E0), "draw: an op inserted in the middle: only its 10 x 10 pixels (the ops after it are matched from the end)")
+    p0 = sm_pixels
+    scene(P2)
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 100 and sm_px(205, 255) == 0x0841), "draw: and removed again: the same 100 pixels")
+    scene("fill 0 0 10 10 #000000\nicon 0 0 no-such-icon #ffffff\n")
+    check(cast[uint32](draw_commit() == -22), "draw: an unknown icon: EINVAL")
+    scene("big 0 0 9 \"x\" #ffffff\n")
+    check(cast[uint32](draw_commit() == -22), "draw: big at scale 9: EINVAL")
+    # the event file
+    while draw_event_text(&evbuf[0], 64) != 0:
+        p0 = p0
+    check(cast[uint32](draw_event_inject("k 65\nt 10 20 1\n", 15) == 15) & evtext("k 65\nt 10 20 1\n"), "draw event: injected lines come back in order")
+    ftm_touch(100, 400)
+    ft6336_poll()
+    ftm_touch(120, 380)
+    ft6336_poll()
+    ftm_lift()
+    ft6336_poll()
+    check(evtext("t 100 400 1\nt 120 380 1\nt 120 380 0\n"), "draw event: a touch through the FT6336 model, in portrait the panel's own coordinates")
+    ntyped = 0
+    cardkb_key(97)
+    cardkb_key(181)
+    check(cast[uint32](ntyped == 0) & evtext("k 97\nk 27\nk 91\nk 65\n"), "draw event: the keyboard types into the event file while the scene is shown (up arrow: ESC [ A)")
+    check(cast[uint32](draw_event_inject("k 300\n", 6) == -22 and draw_event_inject("t 1 2 3\n", 8) == -22 and draw_event_inject("x\n", 2) == -22), "draw event: a byte over 255, a button other than 0/1, an unknown line: EINVAL")
+    t: Array[160, uint8]
+    l: uint64 = draw_ctl_text(&t[0], 160)
+    check(cast[uint32](l > 16 and t[5] == 51 and t[6] == 50 and t[7] == 48 and t[9] == 52), "draw: ctl reads 'size 320 480' in portrait")
+    draw_console(1)
+    ccon_update()
+    ntyped = 0
+    cardkb_key(97)
+    check(cast[uint32](st_w == 480 and st_h == 320 and ft_swap == 1 and sm_madctl == 0x28 and ntyped == 1) & _cell_ok(5, 0, 48, cc_pal[7], cc_pal[0]), "draw: 'console': landscape again, touch swapped, the keyboard the console's, the console redrawn")
+    check(cast[uint32](sm_errors == 0 and sm_overrun == 0 and ms_bad_frames == 0), "draw: portrait and back: every pixel inside its window, no bad SPI frame")
+    ms_hook = 0
+
+
 def main() -> int32:
     kputs("\nHamnix Micro Teensy kit test (register models, QEMU mps2-an500)\n")
     test_psram()
@@ -540,6 +642,7 @@ def main() -> int32:
     test_draw()
     test_cardkb()
     test_bus()
+    test_draw2()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:
         kputs("unmodelled access at ")

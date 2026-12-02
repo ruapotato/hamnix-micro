@@ -13,8 +13,9 @@
 IMAGES := hmicro
 BOARD_ALL := $(B)/hmicro.hex $(B)/hmicro.bin
 PROG_ABI := rwpi
-# The glyphs of the panel's text console (drivers/display/ccon.ad).
-BOARD_COBJS := $(B)/c/font6x13.o
+# The glyphs of the panel's text console (drivers/display/ccon.ad) and the
+# icons of /dev/draw (drivers/display/icons.c).
+BOARD_COBJS := $(B)/c/font6x13.o $(B)/c/icons.o
 PROG_AFLAGS := --llvm-optsize
 # crel is a test of PIE relocations (an RWPI program cannot have them).
 PROGS_SKIP := crel

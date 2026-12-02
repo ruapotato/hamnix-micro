@@ -4,7 +4,7 @@
 # there: sh, frame, touch_, key, typ come from it).  Every `frame NAME` is a
 # picture tests/imxrt/kitsys_check.py looks at; every `pix NAME` records
 # /dev/draw's counters (the pixels sent so far) for the numbers in
-# docs/flick-micro.md, section 7.  Touch coordinates are the panel's
+# docs/flick-micro.md, section 8.  Touch coordinates are the panel's
 # (portrait 320 x 480).
 pix() { sh "echo measure $1"; sh 'cat /dev/draw/ctl'; }
 
@@ -66,6 +66,104 @@ touch_ swipe 160 240 160 60             # System flicked up: closed
 frame apps-2
 touch_ tap 160 240                      # the card in the middle (Terminal): to the front
 frame terminal-again
+# The on-screen keyboard (lib/flick/osk.ad).  Typing on the CardKB above hid
+# it; the keyboard key in the status bar brings it back.  Keys are tapped
+# where flick draws them (osk_init): rows at y 303 341 379 417 455.
+olayer=0                                # the layer flick shows (0 letters, 1 123, 2 #+=)
+ocaps=0
+L1='1234567890|><&;$~"'"'"'()*?!=_'
+L2='[]{}#@%^+\`,:<>|&;$()'"'"'"~!?'
+oslot() {                               # tap character key N (0..25: rows 1, 2, 3)
+    local s=$1
+    if [ $s -lt 10 ]; then touch_ tap $((s * 32 + 16)) 341
+    elif [ $s -lt 19 ]; then touch_ tap $((32 + (s - 10) * 32)) 379
+    else touch_ tap $((64 + (s - 19) * 32)) 417; fi
+}
+okey() {                                # tap a named key
+    case $1 in
+        esc) touch_ tap 20 303 ;; tab) touch_ tap 60 303 ;; ctrl) touch_ tap 100 303 ;;
+        left) touch_ tap 140 303 ;; down) touch_ tap 180 303 ;; up) touch_ tap 220 303 ;;
+        right) touch_ tap 260 303 ;; hide) touch_ tap 300 303 ;;
+        shift) touch_ tap 24 417 ;; bksp) touch_ tap 296 417 ;;
+        layer) touch_ tap 22 455 ;; minus) touch_ tap 60 455 ;; space) touch_ tap 134 455 ;;
+        dot) touch_ tap 208 455 ;; slash) touch_ tap 240 455 ;; enter) touch_ tap 288 455 ;;
+    esac
+}
+olay() {                                # bring layer $1 up, as a person would
+    while [ $olayer -ne $1 ]; do
+        if [ $1 -eq 0 ] || [ $olayer -eq 0 ]; then okey layer; [ $olayer -eq 0 ] && olayer=1 || olayer=0
+        else okey shift; olayer=$((3 - olayer)); fi
+    done
+}
+otype() {                               # type TEXT on the keyboard
+    local t="$1" i c k pre
+    for ((i = 0; i < ${#t}; i++)); do
+        c="${t:i:1}"
+        case "$c" in
+            ' ') okey space ;; -) okey minus ;; .) okey dot ;; /) okey slash ;;
+            [[:lower:]]) olay 0; pre="${L0%%"$c"*}"; oslot ${#pre} ;;
+            [[:upper:]]) olay 0; [ $ocaps -eq 1 ] || okey shift
+                   k="$(printf '%s' "$c" | tr A-Z a-z)"; pre="${L0%%"$k"*}"; oslot ${#pre} ;;
+            *) if [[ "$L1" == *"$c"* ]]; then olay 1; pre="${L1%%"$c"*}"
+               else olay 2; pre="${L2%%"$c"*}"; fi
+               oslot ${#pre} ;;
+        esac
+    done
+}
+L0=qwertyuiopasdfghjklzxcvbnm
+touch_ tap 216 8                        # the keyboard key in the status bar
+sh 'sleep 1'
+frame keyboard
+pix osk-0
+touch_ down 80 341                      # 'e' held: pressed, and its balloon
+sh 'sleep 1'
+pix osk-down
+frame keyboard-press
+touch_ up                               # lifted: 'e' typed, echoed
+sh 'sleep 1'
+pix osk-up
+okey bksp
+otype 'echo hi'
+okey enter
+sh 'sleep 1'
+frame keyboard-echo
+otype 'echo '
+pix osk-preshift
+okey shift                              # shift: the next letter a capital
+sh 'sleep 1'
+pix osk-shift
+frame keyboard-shift
+oslot 15                                # H
+otype 'i;'
+frame keyboard-123
+otype 'echo a_b=x'
+okey bksp                               # the x erased
+# caps lock: shift twice within 0.4 s (one command line, the taps are 0.1 s)
+olay 0
+sh 'echo tap 24 417 > /dev/model/touch; echo tap 24 417 > /dev/model/touch'
+ocaps=1
+otype 'OK'
+okey shift                              # caps lock off
+ocaps=0
+okey enter
+otype 'echo bad'
+okey ctrl                               # Ctrl + c: the line is dropped
+otype 'c'
+okey up                                 # the arrow: the last command again
+okey enter
+sh 'sleep 1'
+frame keyboard-ctrl
+otype "echo '|><&;\$~/\\-_=\"\`*?[]{}()#!@%^+"
+frame keyboard-sym2                     # the last of them is on the #+= layer
+otype "'"
+okey enter
+otype 'echo "it'"'"'s"'
+okey enter
+sh 'sleep 1'
+frame keyboard-sym
+okey hide                               # the keyboard's own key: hidden
+sh 'sleep 1'
+frame keyboard-hidden
 touch_ swipe 160 2 160 200              # down from the top: the terminal is closed
 frame closed
 pix closed

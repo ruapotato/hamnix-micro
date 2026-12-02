@@ -9,7 +9,7 @@
 # photographed (/dev/model/panel `frame NAME`, the second UART, written to a
 # file): tests/display/kitframes.py turns the frames into PNGs in
 # build/imxrt/kitsys/frames/ and tests/imxrt/kitsys_check.py checks pixels,
-# regions and text of each (docs/flick-micro.md, section 6).
+# regions and text of each (docs/flick-micro.md, section 7).
 #
 #   KITSYS_SCRIPT=FILE   type FILE's lines at the shell instead of the test's
 #                        own session (to look at something by hand); frames

@@ -4,8 +4,8 @@
 
 Status (2026-12-01): implemented and emulator-tested (`make test-teensy`,
 step `kitsys`); **never run on the kit**. Written first as the design note;
-section 7 has the measured numbers. Kit and handheld only (Teensy 4.1 / i.MX RT1062, ST7796U 320 x 480, FT6336U
-touch, CardKB or a built-in keyboard). The Feather nRF52840 build does not
+section 8 has the measured numbers. Kit and handheld only (Teensy 4.1 / i.MX RT1062, ST7796U 320 x 480, FT6336U
+touch, CardKB, a built-in keyboard or the on-screen keyboard of section 6). The Feather nRF52840 build does not
 get any of it.
 
 Flick (David's Linux phone shell) gives the ideas and the look: a grid of
@@ -32,6 +32,7 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | tap a card | open apps | switch to that app (its ✕: close it) | Enter |
 | flick a card up | open apps | close that app | Del |
 | tap a notification | notifications | dismiss it; "Clear all" dismisses all | Del, Enter |
+| tap the keyboard key in the status bar | the terminal | show or hide the on-screen keyboard (section 6) | (typing on the CardKB hides it) |
 | (none) | anywhere | F10 gives the screen back to the console and ends flick | F10 |
 
 In an app every key goes to the app (the terminal needs Esc, the arrows and
@@ -64,10 +65,11 @@ onto F1..F4 in `keymap.ad`.
 Pictures from the emulator (the panel model's memory, `tests/imxrt/kitsys.sh`):
 [home](img/flick-home.png), [notifications](img/flick-notifications.png),
 [open apps](img/flick-apps.png), [open apps while scrolling](img/flick-apps-scroll.png),
-[terminal](img/flick-terminal-echo.png).
+[terminal](img/flick-terminal-echo.png), [terminal with the on-screen keyboard](img/flick-keyboard.png).
 
 An app gets 320 x 460 below the status bar (whose title is then the app's
-name). The terminal is 53 x 35 cells of 6 x 13. Notifications are a list
+name). The terminal is 53 x 35 cells of 6 x 13 (53 x 20 while the on-screen
+keyboard is up). Notifications are a list
 of cards 300 x 54, 8 pixels apart (six visible).
 
 **Open apps** is Flick's switcher (`AppSwitcherPanel` in Flick's
@@ -108,7 +110,7 @@ shell keeps it small: the display list is diffed op by op (common head and
 tail, so inserting or removing one op only damages that op), up to four
 damage rectangles are kept and only they are re-rasterized and sent. A
 frame buffer in PSRAM stays an option for an image-heavy app; nothing here
-depends on it. *Measured*: section 7.
+depends on it. *Measured*: section 8.
 
 **Animations** are therefore small: during an edge swipe a 6-pixel bar
 follows the finger along the edge (one narrow rectangle a step, about 3
@@ -161,7 +163,82 @@ process. The second shell costs its data and stack only: programs run in
 place from flash on the Teensy (the serial shell's block is 160 KB at the
 prompt, `tests/imxrt/t41mem.sh`).
 
-## 6. Testing in the emulator
+## 6. The on-screen keyboard
+
+Status (2026-12-02): emulator-tested (`kitsys`, 27 checks of its own). The
+handheld may have no CardKB, so the terminal has to be usable by touch alone.
+`lib/flick/osk.ad` is a phone-style keyboard docked at the bottom, portrait
+like everything else: 320 x 198 from y 282, five rows of keys 34 pixels tall.
+
+![the keyboard](img/flick-keyboard.png) ![a key held](img/flick-keyboard-press.png) ![shift](img/flick-keyboard-shift.png)
+![the 123 layer](img/flick-keyboard-123.png) ![the #+= layer](img/flick-keyboard-sym2.png) ![after the session](img/flick-keyboard-sym.png)
+
+(From the emulator: the keyboard; `e` held, its balloon; shift; the `123`
+layer; the `#+=` layer; the commands the test typed; also
+[hidden](img/flick-keyboard-hidden.png).)
+
+```
+ esc  tab  ctrl   <-   v    ^   ->   hide       row 0: 8 keys of 40
+  q  w  e  r  t  y  u  i  o  p                  row 1: 10 of 32
+    a  s  d  f  g  h  j  k  l                   row 2: 9 of 32
+ shift  z  x  c  v  b  n  m  bksp               row 3
+ 123  -     space      .  /  enter              row 4
+```
+
+- **Layers.** Rows 1..3 are 26 character keys; three layers give them
+  their characters: letters; `123` (`1234567890`, `| > < & ; $ ~ " '`,
+  `( ) * ? ! = _`); `#+=` (`[ ] { } # @ % ^ + \`, `` ` , : < > | & ; $ ``,
+  `( ) ' " ~ ! ?`). `-`, `.`, `/` and space are on row 4 in every layer.
+  Every printable character a shell needs is there (the test types
+  `echo '|><&;$~/\-_="`*?[]{}()#!@%^+'` and `echo "it's"`). The `123` key
+  switches letters / symbols (it then reads `abc`); in the symbol layers
+  shift's place switches `123` / `#+=`.
+- **Modifiers.** Shift is one-shot (the next letter is a capital, the
+  labels show capitals); shift twice within 0.4 s is caps lock (the key lit
+  solid). Ctrl is one-shot: the next key goes as Ctrl + that key (a letter
+  1..26, `@[\]^_` likewise, `?` 127).
+- **Bytes.** A key types what the CardKB driver (`drivers/input/cardkb.ad`)
+  makes for the same key: Enter 13, backspace 8, Esc 27, Tab 9, the arrows
+  `ESC [ D B A C`, Ctrl + a letter 1..26. They go into flick's key handling
+  where the keyboard's bytes from `/dev/draw/event` do (`key_byte`), so the
+  terminal (and any app) cannot tell the two keyboards apart; an Esc waits
+  for the 40 ms idle like a CardKB Esc.
+- **When.** It is up while the terminal is in front. Its own `hide` key
+  (chevron) or the keyboard key in the status bar hides it; the status bar
+  key brings it back (lit while it is up). A key typed on a real keyboard
+  while it is up hides it: a CardKB is there. While it is up the terminal
+  has 20 rows (it ends at y 282); going to 20 rows scrolls lines above the
+  cursor out of the grid if the cursor was lower (there is no scrollback),
+  going back to 35 adds blank rows.
+- **Touch.** A finger down on a key shows it pressed (a lighter key and,
+  for a character, a balloon above it with the character twice as large);
+  the key is typed when the finger lifts without having moved more than the
+  tap distance; moving away cancels it. The gaps belong to the nearest key.
+  Edge swipes still work over the keyboard (a swipe from the bottom edge
+  goes home, from the side edges to the areas); a tap at an edge (`q`,
+  `esc`, `123`) is still a tap.
+- **Damage only.** The keyboard is always the same number of display-list
+  ops (one background, two a key, two for the balloon, which are empty
+  fills while nothing is pressed) in the same order, so `/dev/draw` diffs it
+  pair by pair (section 3) and a keypress damages only the key and its
+  balloon: 3,440 pixels, **3.7 ms** of SPI at 15 MHz, for the press, about
+  the same for the release with the echoed character. Shift or a layer
+  change redraws only the labels (they merge into a strip a row): about
+  16,600 pixels, 18 ms. The keys' shapes are the same in every layer, so
+  they are never redrawn. With the keyboard and a full terminal the scene is
+  about 100 ops of the 256 `/dev/draw` takes.
+- **Cost.** flick grows by 4.5 KB of code (run in place from flash) and
+  0.4 KB of data; nine 16-pixel icons (Lucide: arrows, delete,
+  corner-down-left, arrow-big-up, chevron-down, keyboard) are 1.2 KB of
+  flash in the kernel. The arena block is unchanged (24 KB), so is the
+  kernel heap.
+
+Not done: key repeat (holding backspace types one), long-press accents,
+landscape (by design: never), a `"` in the terminal's text still shows as
+`'` (the scene grammar has no escape for `"`; on its key it is drawn as two
+ticks).
+
+## 7. Testing in the emulator
 
 `tests/imxrt/kitsys.sh` builds the whole system for QEMU's Cortex-M7 board
 with the Teensy's kernel heap and program arena, and the kit's three devices
@@ -184,7 +261,7 @@ Renode is used for the Feather only). The panel model takes bytes as fast
 as the driver sends them, so times below are computed from what was sent,
 not measured.
 
-## 7. Numbers (measured in the emulator, `tests/imxrt/kitsys.sh`)
+## 8. Numbers (measured in the emulator, `tests/imxrt/kitsys.sh`)
 
 Memory, with the Teensy's kernel heap (180 KB) and program arena (704 KB):
 
@@ -210,8 +287,11 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 | one second on home: the clock and free memory in the bar | 858 | 0.9 ms |
 | one step of the edge-swipe pill | 2,992 | 3.2 ms |
 | home to notifications | 125,058 | 133 ms |
-| home to the terminal | about 126,000 | 135 ms |
-| 14 keys typed into the terminal and the command's output | 17,940 | 19 ms |
+| home to the terminal (with the on-screen keyboard) | about 158,000 | 169 ms |
+| 14 keys typed on the CardKB and the command's output (the on-screen keyboard hides: the terminal redrawn where it was) | 88,500 | 94 ms |
+| a key of the on-screen keyboard pressed (the key and its balloon) | 3,440 | 3.7 ms |
+| ... lifted, and its character echoed by the terminal | about 5,000 | 5 ms |
+| shift (the 26 letter labels) | about 16,600 | 18 ms |
 | a terminal line scrolled (computed: the whole terminal is redrawn) | 320 x 455 = 145,600 | 155 ms |
 | open apps: one scroll step (only the band of the cards, rows 106..374) | 91,769 | 98 ms |
 | open apps: the entry animation, one step of the four corners (a separate run) | about 13,600 | 15 ms |
@@ -224,7 +304,7 @@ second at 15 MHz (20 at 30 MHz): each step redraws the whole card band,
 because every card moves. Scrolling the terminal is the case hardware
 scrolling would fix (section 3).
 
-## 8. Not done, and open points
+## 9. Not done, and open points
 
 - Outside apps (the rio trick over `/srv/flick`, section 4): not written;
   the four apps live in flick's process.

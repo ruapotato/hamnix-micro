@@ -101,8 +101,29 @@ def read_cells(f, x, y, n, bg):
     return s.rstrip()
 
 
-def term_lines(f):
-    return [read_cells(f, 1, 22 + r * 13, 53, BG) for r in range(35)]
+def term_lines(f, rows=35):
+    return [read_cells(f, 1, 22 + r * 13, 53, BG) for r in range(rows)]
+
+
+# the on-screen keyboard (lib/flick/osk.ad)
+KB_BG, KEY_BG, KEY_FN, KEY_DN, KEY_ARM = c565(0x12121a), c565(0x2a2a3c), c565(0x1e1e2c), c565(0x4a4a66), c565(0x24324a)
+
+
+def kb_shown(f):
+    return f.at(1, 341) == KB_BG and f.at(5, 341) == KEY_BG and f.at(5, 303) == KEY_FN
+
+
+def kb_row(f, r, s):
+    # the labels of character row r (1..3) read s; a '"' is drawn as two
+    # ticks, "''" (the scene grammar has no '"' in a string)
+    x0 = {1: 13, 2: 29, 3: 61}[r]
+    y = 286 + r * 38 + 10
+    return all(text_at(f, x0 + i * 32 - 3, y, "''", TXT) if c == '"' else glyph_at(f, x0 + i * 32, y, c, TXT)
+               for i, c in enumerate(s))
+
+
+def kb_icon(f, col):
+    return sum(f.at(x, y) == col for x in range(208, 224) for y in range(2, 18)) > 15
 
 
 def title(f, s):
@@ -177,8 +198,13 @@ def main(fdir, font, shell):
         L = term_lines(f)
         check(any(l.startswith('hamsh$') for l in L), f'terminal: hamsh\'s prompt on the screen (rows: {[l for l in L if l][:4]})')
         check(L[0] == "hamsh - Hamnix shell. Type 'help'.", f'terminal: the banner\'s em dash (UTF-8) shown as "-": "{L[0]}"')
+        check(kb_shown(f) and kb_row(f, 1, 'qwertyuiop') and kb_row(f, 2, 'asdfghjkl') and kb_row(f, 3, 'zxcvbnm'),
+              'terminal: the on-screen keyboard docked at the bottom (y 282..480), its letters')
+        check(text_at(f, 11, 296, 'esc', TXT) and text_at(f, 13, 448, '123', TXT) and kb_icon(f, PRI),
+              'terminal: the keyboard\'s esc and 123 keys; its key in the status bar lit')
     f = need('terminal-echo')
     if f:
+        check(not kb_shown(f) and kb_icon(f, DIM), 'terminal: a key typed on the CardKB hides the on-screen keyboard (its bar key dim)')
         L = term_lines(f)
         k = next((i for i, l in enumerate(L) if l == 'hamsh$ echo flick-ok'), None)
         check(k is not None and L[k + 1] == 'flick-ok' and L[k + 2].startswith('hamsh$'),
@@ -237,6 +263,53 @@ def main(fdir, font, shell):
     f = need('terminal-again')
     if f:
         check(title(f, 'Terminal') and 'flick-ok' in term_lines(f), 'tap on the card: the terminal again, as it was')
+    f = need('keyboard')
+    if f:
+        check(kb_shown(f) and kb_icon(f, PRI), 'keyboard: the bar\'s keyboard key shows it again')
+        L = term_lines(f, 20)
+        check(any(l.startswith('hamsh$') for l in L), 'keyboard: the terminal\'s 20 rows above it, the prompt on them')
+    f = need('keyboard-press')
+    if f:
+        check(f.at(80, 276) == PRI and text_at(f, 68, 283, 'e', TXT, 2) and f.at(69, 341) == KEY_DN,
+              'keyboard: "e" held: the key pressed, a balloon above it with the "e" twice as large')
+    f = need('keyboard-echo')
+    if f:
+        L = term_lines(f, 20)
+        k = next((i for i, l in enumerate(L) if l == 'hamsh$ echo hi'), None)
+        check(k is not None and L[k + 1] == 'hi', f'keyboard: "echo hi" tapped (after an "e" and backspace) runs: "hi" (rows: {[l for l in L if l][-4:]})')
+    f = need('keyboard-shift')
+    if f:
+        check(kb_row(f, 1, 'QWERTYUIOP') and kb_row(f, 3, 'ZXCVBNM') and f.at(6, 417) == KEY_ARM,
+              'keyboard: shift tapped: capitals on the keys, shift lit')
+    f = need('keyboard-123')
+    if f:
+        check(kb_row(f, 1, '1234567890') and kb_row(f, 2, '|><&;$~"\'') and kb_row(f, 3, '()*?!=_')
+              and text_at(f, 13, 448, 'abc', TXT) and text_at(f, 15, 410, '#+=', TXT),
+              'keyboard: the 123 layer: digits and the shell\'s symbols, abc, #+=')
+    f = need('keyboard-sym2')
+    if f:
+        check(kb_row(f, 1, '[]{}#@%^+\\') and kb_row(f, 2, '`,:<>|&;$') and kb_row(f, 3, '()\'"~!?') and text_at(f, 15, 410, '123', TXT),
+              'keyboard: the #+= layer: the rest of the symbols')
+    f = need('keyboard-ctrl')
+    if f:
+        L = term_lines(f, 20)
+        k = next((i for i, l in enumerate(L) if l == 'hamsh$ echo Hi;echo a_b=OK'), None)
+        check(k is not None and L[k + 1] == 'Hi' and L[k + 2] == 'a_b=OK',
+              f'keyboard: shift, the 123 layer, backspace and caps lock: "echo Hi;echo a_b=OK" runs (rows: {[l for l in L if l][-8:]})')
+        check(any(l.startswith('hamsh$ echo bad') for l in L) and 'bad' not in L and L.count('a_b=OK') == 2,
+              'keyboard: Ctrl + c drops the line "echo bad"; the up arrow and Enter run the last command again')
+    f = need('keyboard-sym')
+    if f:
+        L = term_lines(f, 20)
+        sym = "|><&;$~/\\-_='`*?[]{}()#!@%^+"
+        k = next((i for i, l in enumerate(L) if l == "hamsh$ echo '" + sym + "'"), None)
+        check(k is not None and L[k + 1] == sym, f'keyboard: every symbol a shell needs typed and echoed: {sym} (rows: {[l for l in L if l][-6:]})')
+        check("it's" in L, 'keyboard: echo "it\'s": the quotes')
+    f = need('keyboard-hidden')
+    if f:
+        L = term_lines(f)
+        check(not kb_shown(f) and kb_icon(f, DIM) and any(l.startswith('hamsh$') for l in L[:20]) and all(l == '' for l in L[20:]),
+              'keyboard: its hide key: gone, the terminal\'s 35 rows back (blank below the prompt)')
     f = need('closed')
     if f:
         x, y = tile_xy(0)
@@ -304,6 +377,9 @@ def main(fdir, font, shell):
     if 'pill-b' in px and 'notifications' in px:
         d = px['notifications'][0] - px['pill-b'][0]
         check(d < 320 * 480, f'home -> notifications redraws less than the whole screen: {d} pixels')
+    step('osk-0', 'osk-down', 'a key of the on-screen keyboard pressed (the key and its balloon)', 6000)
+    step('osk-down', 'osk-up', 'the key lifted (the key, the balloon gone) and its character echoed', 8000)
+    step('osk-preshift', 'osk-shift', 'shift tapped (the letter labels change, the keys do not)', 24000)
     step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 268)', 320 * 300)
     print(f'{checks - fails} of {checks} checks passed')
     return fails

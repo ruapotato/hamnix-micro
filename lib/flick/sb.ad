@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's scene builder: a display list for /dev/draw
+# (drivers/display/draw.ad has the grammar) written into one buffer, op by
+# op.  Colours are 0xRRGGBB; an opacity 0..255 where an op takes one.  Text
+# is cleaned on the way in: the grammar has no escape for '"', so a '"'
+# becomes '\'', and anything that is not printable ASCII becomes '?'.
+# Shared by user/progs/flick.ad and its apps (lib/flick/*.ad).
+
+SB_CAP: uint32 = 8000               # /dev/draw takes 8192
+sb_buf: Array[8000, uint8]
+sb_n: uint32 = 0
+sb_full: uint32 = 0                 # an op did not fit (it was left out)
+sb_mark: uint32 = 0                 # where the op being written began
+
+
+def sb_reset():
+    sb_n = 0
+    sb_full = 0
+
+
+def sb_c(c: uint32):
+    if sb_n < SB_CAP:
+        sb_buf[sb_n] = cast[uint8](c)
+        sb_n = sb_n + 1
+    else:
+        sb_full = 1
+
+
+def sb_s(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        sb_c(cast[uint32](s[i]))
+        i = i + 1
+
+
+def sb_i(v: int32):
+    if v < 0:
+        sb_c(45)
+        v = 0 - v
+    d: Array[12, uint8]
+    k: uint32 = 0
+    u: uint32 = cast[uint32](v)
+    while k == 0 or u != 0:
+        d[k] = cast[uint8](48 + u % 10)
+        u = u / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        sb_c(cast[uint32](d[k]))
+
+
+def _hx(v: uint32):
+    h: Ptr[uint8] = "0123456789abcdef"
+    sb_c(cast[uint32](h[(v >> 4) & 15]))
+    sb_c(cast[uint32](h[v & 15]))
+
+
+def sb_col(rgb: uint32, a: uint32):
+    sb_c(35)
+    _hx(rgb >> 16)
+    _hx(rgb >> 8)
+    _hx(rgb)
+    if a < 255:
+        _hx(a)
+
+
+def _begin(name: Ptr[uint8]):
+    sb_mark = sb_n
+    sb_s(name)
+
+
+# The op ends here; one that did not fit whole is taken back.
+def _end():
+    if sb_n + 1 >= SB_CAP:
+        sb_n = sb_mark
+        sb_full = 1
+        return
+    sb_c(10)
+
+
+def _sp(v: int32):
+    sb_c(32)
+    sb_i(v)
+
+
+def op_fill(x: int32, y: int32, w: int32, h: int32, rgb: uint32):
+    _begin("fill")
+    _sp(x)
+    _sp(y)
+    _sp(w)
+    _sp(h)
+    sb_c(32)
+    sb_col(rgb, 255)
+    _end()
+
+
+def op_filla(x: int32, y: int32, w: int32, h: int32, rgb: uint32, a: uint32):
+    _begin("fill")
+    _sp(x)
+    _sp(y)
+    _sp(w)
+    _sp(h)
+    sb_c(32)
+    sb_col(rgb, a)
+    _end()
+
+
+def op_rfill(x: int32, y: int32, w: int32, h: int32, r: int32, rgb: uint32):
+    _begin("rfill")
+    _sp(x)
+    _sp(y)
+    _sp(w)
+    _sp(h)
+    _sp(r)
+    sb_c(32)
+    sb_col(rgb, 255)
+    _end()
+
+
+def op_rfilla(x: int32, y: int32, w: int32, h: int32, r: int32, rgb: uint32, a: uint32):
+    _begin("rfill")
+    _sp(x)
+    _sp(y)
+    _sp(w)
+    _sp(h)
+    _sp(r)
+    sb_c(32)
+    sb_col(rgb, a)
+    _end()
+
+
+def op_stroke(x: int32, y: int32, w: int32, h: int32, t: int32, rgb: uint32):
+    _begin("stroke")
+    _sp(x)
+    _sp(y)
+    _sp(w)
+    _sp(h)
+    _sp(t)
+    sb_c(32)
+    sb_col(rgb, 255)
+    _end()
+
+
+def op_line(x1: int32, y1: int32, x2: int32, y2: int32, t: int32, rgb: uint32):
+    _begin("line")
+    _sp(x1)
+    _sp(y1)
+    _sp(x2)
+    _sp(y2)
+    _sp(t)
+    sb_c(32)
+    sb_col(rgb, 255)
+    _end()
+
+
+def _str(s: Ptr[uint8], n: uint32):
+    sb_c(34)
+    i: uint32 = 0
+    while i < n:
+        c: uint32 = cast[uint32](s[i])
+        if c == 34:
+            c = 39
+        elif c < 32 or c > 126:
+            c = 63
+        sb_c(c)
+        i = i + 1
+    sb_c(34)
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+# n characters of s, 6 x 13, (x, y) the top left.
+def op_textn(x: int32, y: int32, s: Ptr[uint8], n: uint32, rgb: uint32):
+    if n == 0:
+        return
+    _begin("glyphs")
+    _sp(x)
+    _sp(y)
+    sb_c(32)
+    _str(s, n)
+    sb_c(32)
+    sb_col(rgb, 255)
+    _end()
+
+
+def op_text(x: int32, y: int32, s: Ptr[uint8], rgb: uint32):
+    op_textn(x, y, s, slen(s), rgb)
+
+
+# Centred in the w pixels from x.
+def op_textc(x: int32, w: int32, y: int32, s: Ptr[uint8], rgb: uint32):
+    n: uint32 = slen(s)
+    op_textn(x + (w - cast[int32](n) * 6) / 2, y, s, n, rgb)
+
+
+def op_big(x: int32, y: int32, sc: int32, s: Ptr[uint8], rgb: uint32):
+    n: uint32 = slen(s)
+    if n == 0:
+        return
+    _begin("big")
+    _sp(x)
+    _sp(y)
+    _sp(sc)
+    sb_c(32)
+    _str(s, n)
+    sb_c(32)
+    sb_col(rgb, 255)
+    _end()
+
+
+def op_bigc(x: int32, w: int32, y: int32, sc: int32, s: Ptr[uint8], rgb: uint32):
+    n: uint32 = slen(s)
+    op_big(x + (w - cast[int32](n) * 6 * sc) / 2, y, sc, s, rgb)
+
+
+def op_icon(x: int32, y: int32, name: Ptr[uint8], rgb: uint32):
+    _begin("icon")
+    _sp(x)
+    _sp(y)
+    sb_c(32)
+    sb_s(name)
+    sb_c(32)
+    sb_col(rgb, 255)
+    _end()
+
+
+# ---- small text helpers for the apps ------------------------------------------
+# Decimal into out at o[0]; out NUL-terminated after it.
+def put_u(out: Ptr[uint8], o: Ptr[uint32], v: uint64, width: uint32):
+    d: Array[24, uint8]
+    k: uint32 = 0
+    while k == 0 or v != 0 or k < width:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        out[o[0]] = d[k]
+        o[0] = o[0] + 1
+    out[o[0]] = 0
+
+
+def put_s(out: Ptr[uint8], o: Ptr[uint32], s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        out[o[0]] = s[i]
+        o[0] = o[0] + 1
+        i = i + 1
+    out[o[0]] = 0
+
+
+# Seconds as H:MM:SS into out.
+def put_hms(out: Ptr[uint8], o: Ptr[uint32], secs: uint64):
+    put_u(out, o, secs / 3600, 1)
+    put_s(out, o, ":")
+    put_u(out, o, (secs / 60) % 60, 2)
+    put_s(out, o, ":")
+    put_u(out, o, secs % 60, 2)

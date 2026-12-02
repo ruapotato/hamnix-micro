@@ -1,0 +1,583 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's terminal: /bin/hamsh as a child process over two
+# pipes, its output fed through a VT subset into a grid of 53 x 35 cells of
+# 6 x 13 (320 x 455 pixels), the grid drawn as display-list ops.
+#
+#   keys -> pipe A -> hamsh's /fd/0          hamsh's /fd/1, /fd/2 -> pipe B -> grid
+#
+# The child is started the way lib/p9.ad's spawn_stdio_pipes starts one:
+# rfork (vfork-like: the child runs on our memory until it execs), the child
+# binds its own /fd/0, 1, 2 to the pipe ends, routes its integer descriptors
+# through those names and execs.  We keep the other ends at /fd/10 (A's write
+# end) and /fd/11 (B's read end) and open those names (a process has 16 /fd
+# names, kernel/sched/core.ad; hamsh keeps its pipeline pins at 12..15).
+#
+# The VT subset is what hamsh and its line editor send, and what vi needs on
+# a small screen: printable characters (wrapping at the right edge; a UTF-8
+# character shows as '?'), CR, LF (a new line, as the console's output
+# does), BS, TAB, BEL (ignored), ESC [ n A B C D (cursor), ESC [ r ; c H /
+# f, ESC [ n G / d (column, row), ESC [ n J / K (erase), ESC [ n P / @
+# (delete / insert characters), ESC [ ... m (colours: 0 1 7 22 27 30-37 39
+# 40-47 49 90-97 100-107), ESC [ ? 25 h / l (cursor on / off), ESC [ s / u,
+# ESC 7 / 8 (save / restore the cursor).  Anything else is read and dropped.
+
+from lib.flick.sb import op_fill, op_filla, op_textn
+
+extern def sys_pipechan() -> int32
+extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_rfork(flags: int32) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_exit(code: uint64)
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
+
+TERM_COLS: uint32 = 53
+TERM_ROWS: uint32 = 35
+TERM_CELLS: uint32 = 1855           # 53 x 35
+TM_DEF: uint32 = 7                  # attribute: fg 7, bg 0 (the window's)
+
+tm_ch: Array[1855, uint8]
+tm_at: Array[1855, uint8]           # fg in bits 3:0, bg in bits 7:4
+tm_x: uint32 = 0
+tm_y: uint32 = 0
+tm_attr: uint32 = 7
+tm_bold: uint32 = 0
+tm_inv: uint32 = 0
+tm_curs: uint32 = 1                 # cursor shown
+tm_sx: uint32 = 0                   # saved cursor
+tm_sy: uint32 = 0
+tm_state: uint32 = 0                # 0 text, 1 after ESC, 2 in CSI, 3 ESC + one more byte
+tm_par: Array[8, uint32]
+tm_np: uint32 = 0
+tm_priv: uint32 = 0                 # CSI began with '?'
+tm_pid: int32 = -1
+tm_kfd: int32 = -1                  # keys: A's write end
+tm_ofd: int32 = -1                  # output: B's read end
+tm_dirty: uint32 = 0
+tm_bytes: uint64 = 0                # bytes read from the shell
+tm_status: int64 = -1               # exit status, once it has ended
+tm_rbuf: Array[256, uint8]
+
+# xterm's 16 colours in Flick's palette
+tm_pal: Array[16, uint32]
+
+
+def _pal():
+    tm_pal[0] = 0x0a0a0f
+    tm_pal[1] = 0xe94560
+    tm_pal[2] = 0x4ade80
+    tm_pal[3] = 0xfacc15
+    tm_pal[4] = 0x4a9eff
+    tm_pal[5] = 0xc084fc
+    tm_pal[6] = 0x22d3ee
+    tm_pal[7] = 0xd1d5db
+    tm_pal[8] = 0x6b7280
+    tm_pal[9] = 0xff6b81
+    tm_pal[10] = 0x86efac
+    tm_pal[11] = 0xfde047
+    tm_pal[12] = 0x93c5fd
+    tm_pal[13] = 0xd8b4fe
+    tm_pal[14] = 0x67e8f9
+    tm_pal[15] = 0xffffff
+
+
+def term_clear():
+    i: uint32 = 0
+    while i < TERM_CELLS:
+        tm_ch[i] = 32
+        tm_at[i] = cast[uint8](TM_DEF)
+        i = i + 1
+    tm_x = 0
+    tm_y = 0
+    tm_attr = TM_DEF
+    tm_bold = 0
+    tm_inv = 0
+    tm_curs = 1
+    tm_state = 0
+    tm_dirty = 1
+
+
+def _eff() -> uint32:
+    # the attribute characters are written with: bold brightens, inverse
+    # swaps (background 0 is the window's own, dark)
+    fg: uint32 = tm_attr & 15
+    bg: uint32 = (tm_attr >> 4) & 15
+    if tm_bold != 0 and fg < 8:
+        fg = fg + 8
+    if tm_inv != 0:
+        nb: uint32 = fg
+        if nb == 0:
+            nb = 7
+        fg = bg
+        bg = nb
+    return (bg << 4) | fg
+
+
+def _erase(a: uint32, b: uint32):
+    # cells a .. b-1 blank in the current background
+    bg: uint32 = (tm_attr >> 4) & 15
+    while a < b and a < TERM_CELLS:
+        tm_ch[a] = 32
+        tm_at[a] = cast[uint8]((bg << 4) | 7)
+        a = a + 1
+
+
+def _scroll():
+    i: uint32 = 0
+    while i < TERM_CELLS - TERM_COLS:
+        tm_ch[i] = tm_ch[i + TERM_COLS]
+        tm_at[i] = tm_at[i + TERM_COLS]
+        i = i + 1
+    _erase(TERM_CELLS - TERM_COLS, TERM_CELLS)
+
+
+def _lf():
+    if tm_y + 1 >= TERM_ROWS:
+        _scroll()
+    else:
+        tm_y = tm_y + 1
+
+
+def _put(c: uint32):
+    if tm_x >= TERM_COLS:
+        tm_x = 0
+        _lf()
+    k: uint32 = tm_y * TERM_COLS + tm_x
+    tm_ch[k] = cast[uint8](c)
+    tm_at[k] = cast[uint8](_eff())
+    tm_x = tm_x + 1
+
+
+def _p(i: uint32, dflt: uint32) -> uint32:
+    if i >= tm_np or tm_par[i] == 0:
+        return dflt
+    return tm_par[i]
+
+
+def _sgr():
+    if tm_np == 0:
+        tm_np = 1
+        tm_par[0] = 0
+    i: uint32 = 0
+    while i < tm_np:
+        v: uint32 = tm_par[i]
+        if v == 0:
+            tm_attr = TM_DEF
+            tm_bold = 0
+            tm_inv = 0
+        elif v == 1:
+            tm_bold = 1
+        elif v == 7:
+            tm_inv = 1
+        elif v == 22:
+            tm_bold = 0
+        elif v == 27:
+            tm_inv = 0
+        elif v >= 30 and v <= 37:
+            tm_attr = (tm_attr & 0xF0) | (v - 30)
+        elif v == 39:
+            tm_attr = (tm_attr & 0xF0) | 7
+        elif v >= 40 and v <= 47:
+            tm_attr = (tm_attr & 0x0F) | ((v - 40) << 4)
+        elif v == 49:
+            tm_attr = tm_attr & 0x0F
+        elif v >= 90 and v <= 97:
+            tm_attr = (tm_attr & 0xF0) | (v - 82)
+        elif v >= 100 and v <= 107:
+            tm_attr = (tm_attr & 0x0F) | ((v - 92) << 4)
+        i = i + 1
+
+
+def _csi(f: uint32):
+    row0: uint32 = tm_y * TERM_COLS
+    if f == 65:                         # A
+        n: uint32 = _p(0, 1)
+        if n > tm_y:
+            n = tm_y
+        tm_y = tm_y - n
+    elif f == 66:                       # B
+        tm_y = tm_y + _p(0, 1)
+        if tm_y >= TERM_ROWS:
+            tm_y = TERM_ROWS - 1
+    elif f == 67:                       # C
+        tm_x = tm_x + _p(0, 1)
+        if tm_x >= TERM_COLS:
+            tm_x = TERM_COLS - 1
+    elif f == 68:                       # D
+        n2: uint32 = _p(0, 1)
+        if tm_x >= TERM_COLS:
+            tm_x = TERM_COLS - 1
+        if n2 > tm_x:
+            n2 = tm_x
+        tm_x = tm_x - n2
+    elif f == 72 or f == 102:           # H f
+        tm_y = _p(0, 1) - 1
+        tm_x = _p(1, 1) - 1
+        if tm_y >= TERM_ROWS:
+            tm_y = TERM_ROWS - 1
+        if tm_x >= TERM_COLS:
+            tm_x = TERM_COLS - 1
+    elif f == 71:                       # G
+        tm_x = _p(0, 1) - 1
+        if tm_x >= TERM_COLS:
+            tm_x = TERM_COLS - 1
+    elif f == 100:                      # d
+        tm_y = _p(0, 1) - 1
+        if tm_y >= TERM_ROWS:
+            tm_y = TERM_ROWS - 1
+    elif f == 74:                       # J
+        m: uint32 = _p(0, 0)
+        cur: uint32 = row0 + tm_x
+        if tm_np == 0:
+            m = 0
+        if m == 0:
+            _erase(cur, TERM_CELLS)
+        elif m == 1:
+            _erase(0, cur + 1)
+        else:
+            _erase(0, TERM_CELLS)
+    elif f == 75:                       # K
+        m2: uint32 = 0
+        if tm_np > 0:
+            m2 = tm_par[0]
+        x: uint32 = tm_x
+        if x > TERM_COLS:
+            x = TERM_COLS
+        if m2 == 0:
+            _erase(row0 + x, row0 + TERM_COLS)
+        elif m2 == 1:
+            _erase(row0, row0 + x + 1)
+        else:
+            _erase(row0, row0 + TERM_COLS)
+    elif f == 80:                       # P: delete characters
+        n3: uint32 = _p(0, 1)
+        c: uint32 = tm_x
+        while c < TERM_COLS:
+            if c + n3 < TERM_COLS:
+                tm_ch[row0 + c] = tm_ch[row0 + c + n3]
+                tm_at[row0 + c] = tm_at[row0 + c + n3]
+            else:
+                tm_ch[row0 + c] = 32
+                tm_at[row0 + c] = cast[uint8](TM_DEF)
+            c = c + 1
+    elif f == 64:                       # @: insert blanks
+        n4: uint32 = _p(0, 1)
+        c2: uint32 = TERM_COLS
+        while c2 > tm_x:
+            c2 = c2 - 1
+            if c2 >= tm_x + n4:
+                tm_ch[row0 + c2] = tm_ch[row0 + c2 - n4]
+                tm_at[row0 + c2] = tm_at[row0 + c2 - n4]
+            else:
+                tm_ch[row0 + c2] = 32
+                tm_at[row0 + c2] = cast[uint8](TM_DEF)
+    elif f == 109:                      # m
+        _sgr()
+    elif f == 104 or f == 108:          # h l
+        if tm_priv != 0 and tm_np > 0 and tm_par[0] == 25:
+            tm_curs = cast[uint32](f == 104)
+    elif f == 115:                      # s
+        tm_sx = tm_x
+        tm_sy = tm_y
+    elif f == 117:                      # u
+        tm_x = tm_sx
+        tm_y = tm_sy
+
+
+# One byte of the shell's output.
+def term_feed(c: uint32):
+    tm_dirty = 1
+    if tm_state == 1:
+        if c == 91:
+            tm_state = 2
+            tm_np = 0
+            tm_priv = 0
+            tm_par[0] = 0
+        elif c == 55:
+            tm_sx = tm_x
+            tm_sy = tm_y
+            tm_state = 0
+        elif c == 56:
+            tm_x = tm_sx
+            tm_y = tm_sy
+            tm_state = 0
+        elif c == 40 or c == 41 or c == 35:
+            tm_state = 3
+        else:
+            tm_state = 0
+        return
+    if tm_state == 3:
+        tm_state = 0
+        return
+    if tm_state == 2:
+        if c >= 48 and c <= 57:
+            if tm_np == 0:
+                tm_np = 1
+                tm_par[0] = 0
+            if tm_np <= 8:
+                tm_par[tm_np - 1] = tm_par[tm_np - 1] * 10 + (c - 48)
+        elif c == 59:
+            if tm_np == 0:
+                tm_np = 1
+                tm_par[0] = 0
+            if tm_np < 8:
+                tm_par[tm_np] = 0
+                tm_np = tm_np + 1
+        elif c == 63:
+            tm_priv = 1
+        elif c >= 64 and c <= 126:
+            _csi(c)
+            tm_state = 0
+        return
+    if c >= 128:
+        # UTF-8: one '?' a character (a lead byte), continuation bytes dropped
+        if c >= 192:
+            _put(63)
+        return
+    if c == 27:
+        tm_state = 1
+    elif c == 13:
+        tm_x = 0
+    elif c == 10:
+        tm_x = 0                        # the console's onlcr: LF is a new line
+        _lf()
+    elif c == 8:
+        if tm_x >= TERM_COLS:
+            tm_x = TERM_COLS - 1
+        if tm_x > 0:
+            tm_x = tm_x - 1
+    elif c == 9:
+        tm_x = (tm_x + 8) & 0xFFFFFFF8
+        if tm_x >= TERM_COLS:
+            tm_x = TERM_COLS - 1
+    elif c >= 32 and c <= 126:
+        _put(c)
+
+
+def term_feeds(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        term_feed(cast[uint32](s[i]))
+        i = i + 1
+
+
+# The grid as ops at (x0, y0): background runs, then text runs (a run is
+# the cells of one colour; blanks join any run), then the cursor.
+def term_draw(x0: int32, y0: int32, focus: uint32):
+    r: uint32 = 0
+    while r < TERM_ROWS:
+        base: uint32 = r * TERM_COLS
+        yy: int32 = y0 + cast[int32](r * 13)
+        c: uint32 = 0
+        while c < TERM_COLS:
+            bg: uint32 = (cast[uint32](tm_at[base + c]) >> 4) & 15
+            if bg == 0:
+                c = c + 1
+                continue
+            e: uint32 = c + 1
+            while e < TERM_COLS and ((cast[uint32](tm_at[base + e]) >> 4) & 15) == bg:
+                e = e + 1
+            op_fill(x0 + cast[int32](c * 6), yy, cast[int32]((e - c) * 6), 13, tm_pal[bg])
+            c = e
+        c = 0
+        while c < TERM_COLS:
+            if tm_ch[base + c] == 32:
+                c = c + 1
+                continue
+            fg: uint32 = cast[uint32](tm_at[base + c]) & 15
+            e2: uint32 = c + 1
+            last: uint32 = c + 1
+            while e2 < TERM_COLS:
+                if tm_ch[base + e2] != 32:
+                    if (cast[uint32](tm_at[base + e2]) & 15) != fg:
+                        break
+                    last = e2 + 1
+                e2 = e2 + 1
+            op_textn(x0 + cast[int32](c * 6), yy, &tm_ch[base + c], last - c, tm_pal[fg])
+            c = last
+        r = r + 1
+    if tm_curs != 0 and focus != 0:
+        cx: uint32 = tm_x
+        if cx >= TERM_COLS:
+            cx = TERM_COLS - 1
+        op_filla(x0 + cast[int32](cx * 6), y0 + cast[int32](tm_y * 13), 6, 13, 0x4a9eff, 160)
+
+
+# The last row with something on it (for the open-apps card), as text in out.
+def term_lastline(out: Ptr[uint8], cap: uint32):
+    r: int32 = cast[int32](TERM_ROWS) - 1
+    while r >= 0:
+        base: uint32 = cast[uint32](r) * TERM_COLS
+        e: uint32 = TERM_COLS
+        while e > 0 and tm_ch[base + e - 1] == 32:
+            e = e - 1
+        if e > 0:
+            if e > cap - 1:
+                e = cap - 1
+            i: uint32 = 0
+            while i < e:
+                out[i] = tm_ch[base + i]
+                i = i + 1
+            out[e] = 0
+            return
+        r = r - 1
+    out[0] = 0
+
+
+# ---- the shell process ----------------------------------------------------------
+DEVFD_CONS: int32 = 1
+DEVFD_PIPE_R: int32 = 2
+DEVFD_PIPE_W: int32 = 3
+RFPROC: int32 = 0x001
+RFFDG: int32 = 0x004
+RFNAMEG: int32 = 0x008
+
+tm_argv: Array[2, uint64]
+tm_envp: Array[2, uint64]
+
+
+def _route(fdnum: int32, name: Ptr[uint8]):
+    fd: int32 = sys_open(cast[Ptr[char]](name))
+    if fd >= 0 and fd != fdnum:
+        sys_dup2(fd, fdnum)
+        sys_close(fd)
+
+
+# Start hamsh.  0, or -1.
+def term_start() -> int32:
+    _pal()
+    term_clear()
+    tm_status = -1
+    a: int32 = sys_pipechan()
+    b: int32 = sys_pipechan()
+    if a < 0 or b < 0:
+        return -1
+    sys_fdbind(0, 10, DEVFD_PIPE_W, a)
+    sys_fdbind(0, 11, DEVFD_PIPE_R, b)
+    tm_kfd = sys_open_mode("/fd/10", 1)
+    tm_ofd = sys_open(cast[Ptr[char]]("/fd/11"))
+    if tm_kfd < 0 or tm_ofd < 0:
+        term_stop()
+        return -1
+    tm_argv[0] = cast[uint64]("hamsh")
+    tm_argv[1] = 0
+    tm_envp[0] = 0
+    tm_envp[1] = 0
+    pid: int32 = sys_rfork(RFPROC | RFFDG | RFNAMEG)
+    if pid < 0:
+        term_stop()
+        return -1
+    if pid == 0:
+        sys_fdbind(0, 0, DEVFD_PIPE_R, a)
+        sys_fdbind(0, 1, DEVFD_PIPE_W, b)
+        sys_fdbind(0, 2, DEVFD_PIPE_W, b)
+        sys_fdbind(0, 10, DEVFD_CONS, 0)
+        sys_fdbind(0, 11, DEVFD_CONS, 0)
+        _route(0, "/fd/0")
+        _route(1, "/fd/1")
+        _route(2, "/fd/2")
+        k: int32 = 3
+        while k < 64:
+            sys_close(k)
+            k = k + 1
+        sys_execve_env("/bin/hamsh", &tm_argv[0], &tm_envp[0])
+        sys_exit(127)
+    tm_pid = pid
+    return 0
+
+
+# Read what the shell wrote.  1 when something came (or it ended).
+def term_poll() -> uint32:
+    if tm_ofd < 0:
+        return 0
+    got: uint32 = 0
+    k: uint32 = 0
+    while k < 16:
+        n: int64 = sys_read_nb(tm_ofd, &tm_rbuf[0], 256)
+        if n < 0:
+            # end of file: every writer has gone, the shell has ended
+            sys_close(tm_ofd)
+            tm_ofd = -1
+            return 1
+        if n == 0:
+            return got
+        i: int64 = 0
+        while i < n:
+            term_feed(cast[uint32](tm_rbuf[i]))
+            i = i + 1
+        tm_bytes = tm_bytes + cast[uint64](n)
+        got = 1
+        k = k + 1
+    return got
+
+
+def term_key(c: uint32):
+    if tm_kfd < 0:
+        return
+    b: Array[1, uint8]
+    b[0] = cast[uint8](c)
+    sys_write(tm_kfd, &b[0], 1)
+
+
+def term_running() -> uint32:
+    return cast[uint32](tm_pid > 0)
+
+
+# The shell has ended (its output pipe closed) and is reaped: 1, its status
+# in tm_status.
+def term_reap() -> uint32:
+    if tm_pid <= 0:
+        return 0
+    r: int64 = sys_waitpid_nb_raw(tm_pid, 1)
+    if r == -11:
+        return 0
+    tm_status = r
+    tm_pid = -1
+    return 1
+
+
+# Close the pipes and end the shell.
+def term_stop():
+    if tm_pid > 0:
+        p: Array[32, uint8]
+        o: uint32 = 0
+        s: Ptr[uint8] = "/proc/"
+        while s[o] != 0:
+            p[o] = s[o]
+            o = o + 1
+        d: Array[12, uint8]
+        v: uint32 = cast[uint32](tm_pid)
+        k: uint32 = 0
+        while k == 0 or v != 0:
+            d[k] = cast[uint8](48 + v % 10)
+            v = v / 10
+            k = k + 1
+        while k > 0:
+            k = k - 1
+            p[o] = d[k]
+            o = o + 1
+        s2: Ptr[uint8] = "/ctl"
+        i: uint32 = 0
+        while s2[i] != 0:
+            p[o] = s2[i]
+            o = o + 1
+            i = i + 1
+        p[o] = 0
+        fd: int32 = sys_open_mode(&p[0], 1)
+        if fd >= 0:
+            sys_write(fd, "kill", 4)
+            sys_close(fd)
+    if tm_kfd >= 0:
+        sys_close(tm_kfd)
+        tm_kfd = -1
+    if tm_ofd >= 0:
+        sys_close(tm_ofd)
+        tm_ofd = -1
+    sys_fdbind(0, 10, DEVFD_CONS, 0)
+    sys_fdbind(0, 11, DEVFD_CONS, 0)

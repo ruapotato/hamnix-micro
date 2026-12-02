@@ -48,10 +48,10 @@ ST_MX: uint32 = 0x40
 ST_MV: uint32 = 0x20
 ST_BGR: uint32 = 0x08
 
-st_send_fn: Array[1, Fn[int32, Ptr[uint8], uint32]]
-st_dc_fn: Array[1, Fn[int32, uint32]]
-st_rst_fn: Array[1, Fn[int32, uint32]]
-st_delay_fn: Array[1, Fn[int32, uint32]]
+st_send_fn: Fn[int32, Ptr[uint8], uint32]
+st_dc_fn: Fn[int32, uint32]
+st_rst_fn: Fn[int32, uint32]
+st_delay_fn: Fn[int32, uint32]
 st_ready: uint32 = 0
 st_w: uint32 = 480                  # in the orientation chosen
 st_h: uint32 = 320
@@ -65,19 +65,16 @@ st_lock: Mutex                      # one drawer at a time (the console thread, 
 
 
 def _send(buf: Ptr[uint8], n: uint32):
-    f: Fn[int32, Ptr[uint8], uint32] = st_send_fn[0]
-    if f(buf, n) != 0:
+    if st_send_fn(buf, n) != 0:
         st_errors = st_errors + 1
 
 
 def _dc(level: uint32):
-    f: Fn[int32, uint32] = st_dc_fn[0]
-    f(level)
+    st_dc_fn(level)
 
 
 def _ms(ms: uint32):
-    f: Fn[int32, uint32] = st_delay_fn[0]
-    f(ms)
+    st_delay_fn(ms)
 
 
 def _cmd(c: uint32):
@@ -119,12 +116,12 @@ def st7796_apply():
 
 
 def st7796_init(send: Fn[int32, Ptr[uint8], uint32], dc: Fn[int32, uint32], rst: Fn[int32, uint32], delay: Fn[int32, uint32]) -> int32:
-    st_send_fn[0] = send
-    st_dc_fn[0] = dc
-    st_rst_fn[0] = rst
-    st_delay_fn[0] = delay
+    st_send_fn = send
+    st_dc_fn = dc
+    st_rst_fn = rst
+    st_delay_fn = delay
     st_errors = 0
-    r: Fn[int32, uint32] = st_rst_fn[0]
+    r: Fn[int32, uint32] = st_rst_fn
     r(1)
     _ms(5)
     r(0)                                # hardware reset: at least 10 us low

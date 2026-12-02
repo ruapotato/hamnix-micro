@@ -2,9 +2,9 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Flick Micro: a gesture shell for the colour panel
 
-Status: design note (2026-12-01), written before the code; the numbers
-marked *measured* are filled in from the emulator as the stages land. Kit
-and handheld only (Teensy 4.1 / i.MX RT1062, ST7796U 320 x 480, FT6336U
+Status (2026-12-01): implemented and emulator-tested (`make test-teensy`,
+step `kitsys`); **never run on the kit**. Written first as the design note;
+section 7 has the measured numbers. Kit and handheld only (Teensy 4.1 / i.MX RT1062, ST7796U 320 x 480, FT6336U
 touch, CardKB or a built-in keyboard). The Feather nRF52840 build does not
 get any of it.
 
@@ -26,11 +26,12 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | swipe right, from the left edge | home or an app | **notifications** slide in from the left | F2 |
 | swipe left, from the right edge | home or an app | **open apps** slide in from the right | F3 |
 | swipe down, from the top edge | an app | **close** the app (its process ends) | F4 |
-| swipe up, from the bottom edge | an app, an area | **home**; the app keeps running | F1 |
+| swipe up, from the bottom edge | an app, an area | **home**; the app keeps running (not in David's description; Flick has a bottom-edge gesture, and without it an app could only be left by closing it or through an area) | F1 |
 | the opposite swipe | notifications, open apps | back where it came from | Esc (in an area) |
 | tap a card | open apps | switch to that app | arrows + Enter |
 | flick a card sideways (started away from an edge) | open apps | close that app | Del |
-| tap a notification | notifications | dismiss it; "Clear" dismisses all | Del, Enter |
+| tap a notification | notifications | dismiss it; "Clear all" dismisses all | Del, Enter |
+| (none) | anywhere | F10 gives the screen back to the console and ends flick | F10 |
 
 In an app every key goes to the app (the terminal needs Esc, the arrows and
 Ctrl, which the CardKB makes as Fn + a letter), so the shell's own keys are
@@ -59,6 +60,10 @@ onto F1..F4 in `keymap.ad`.
  y 480 └──────────────────────────────┘
 ```
 
+Pictures from the emulator (the panel model's memory, `tests/imxrt/kitsys.sh`):
+[home](img/flick-home.png), [notifications](img/flick-notifications.png),
+[open apps](img/flick-apps.png), [terminal](img/flick-terminal-echo.png).
+
 An app gets 320 x 460 below the status bar (whose title is then the app's
 name). The terminal is 53 x 35 cells of 6 x 13. Notifications and open
 apps are full-height lists: a header row, then cards 300 x 64, 8 pixels
@@ -71,7 +76,7 @@ apart (six visible).
 | full frame, RGB565, 320 x 480 | 307,200 | 44 % of the 704 KB program arena, or PSRAM (not fitted on every kit); it does not fit the 172 KB kernel heap |
 | one band of 16 rows, portrait (320 wide) | 10,240 | kernel heap |
 | one band, landscape (480 wide; the console) | 15,360 | kernel heap (the buffer is sized for this) |
-| `/dev/draw` in all: band 15 KB, two display lists of 8 KB (the new one and the one shown), two op tables of 256 x 16 bytes | 47,104 | kernel heap, taken at the first use |
+| `/dev/draw` in all: band 15 KB, two display lists of 8 KB (the new one and the one shown), two op tables of 256 x 24 bytes | 44,032 | kernel heap, taken at the first use |
 
 What a frame buffer would buy is small: the panel keeps its own picture
 (GRAM), so a frame buffer only saves re-rasterizing the damaged area, and
@@ -105,8 +110,9 @@ section 1.2) carries through:
 
 - **`/dev/draw`** (kernel, `drivers/display/draw.ad`) is the screen: a
   display list in text (`scene`), `commit` in `ctl`, and `event`, one
-  blocking file of input lines (`k BYTE` keys, `t X Y 1|0` touch), which
-  takes the keyboard from the console while it is open. New for the shell:
+  blocking file of input lines (`k BYTE` keys, `t X Y 1|0` touch); while a
+  scene is shown the board sends the keyboard's bytes there instead of to
+  the console (`draw_keyin`, `boards/teensy41/devices.ad`). New for the shell:
   `ctl` takes `portrait` / `landscape`; ops `rfill` (rounded), `line`,
   `big` (scaled text), `icon` (alpha masks in flash) and alpha on `fill`.
 - **`flick`** (a program, `user/progs/flick.ad`) is the window server, in
@@ -157,6 +163,57 @@ drivers). Model files under `/dev/model/`:
 `tests/display/kitframes.py` turns the frames into PNGs and the test checks
 regions and pixels of them (and reads text back through the font).
 
-## 7. Numbers
+The emulator is QEMU's Cortex-M7 board (the kit's chip is not modelled;
+Renode is used for the Feather only). The panel model takes bytes as fast
+as the driver sends them, so times below are computed from what was sent,
+not measured.
 
-(Filled in from the emulator as the stages land.)
+## 7. Numbers (measured in the emulator, `tests/imxrt/kitsys.sh`)
+
+Memory, with the Teensy's kernel heap (180 KB) and program arena (704 KB):
+
+| | |
+|--|--|
+| flick | 25 KB of code (run in place from flash), a 24 KB block in the arena (15 KB of data and buffers, an 8 KB stack) |
+| `/dev/draw` | 44,032 bytes of kernel heap, from the first use on |
+| at the home screen | kernel heap 56 KB free (peak use 143 KB), arena 534 KB free (the console's shell 160 KB, flick 24 KB) |
+| with the terminal open (a second hamsh) | kernel heap **15 KB** free, arena 350 KB free |
+
+The kernel heap is the tight one: each process costs a 16 KB kernel stack
+there, and the files in `/` live in it too. A third process beside two
+shells, or a larger file in `/tmp`, will not fit while the terminal is open.
+Moving `/dev/draw`'s band (15 KB) and op tables (12 KB) to the unused ITCM
+(28 KB) would give back 27 KB; PSRAM would remove the limit.
+
+What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
+15 MHz, 16 bits a pixel; at 30 MHz half):
+
+| Step | Pixels | SPI time |
+|--|--|--|
+| the whole screen (the first frame) | 153,600 | 164 ms |
+| one second on home: the clock and free memory in the bar | 858 | 0.9 ms |
+| one step of the edge-swipe pill | 2,992 | 3.2 ms |
+| home to notifications | 125,058 | 133 ms |
+| home to the terminal | about 126,000 | 135 ms |
+| 14 keys typed into the terminal and the command's output | 17,940 | 19 ms |
+| a terminal line scrolled (computed: the whole terminal is redrawn) | 320 x 455 = 145,600 | 155 ms |
+
+So the shell is idle-cheap and every gesture's feedback is a few
+milliseconds; switching screens costs most of a full frame, about 0.13 s at
+the panel's rated clock. Scrolling the terminal is the case hardware
+scrolling would fix (section 3).
+
+## 8. Not done, and open points
+
+- Outside apps (the rio trick over `/srv/flick`, section 4): not written;
+  the four apps live in flick's process.
+- If flick dies, the panel stays with `/dev/draw` and the CardKB keeps
+  typing into it; `echo console > /dev/draw/ctl` at the serial console
+  gives both back. The driver has no way to see that the reader has gone.
+- Ctrl-C (Fn+C) reaches hamsh in the terminal as a byte: it clears the line
+  being typed, but a program the terminal's shell runs is not interrupted
+  (notes go to the console's process group only). The terminal does not
+  scroll back, and hamsh is not told the terminal is 53 columns wide.
+- The gestures and the key map were tried only in the emulator: edge widths,
+  distances and the touch panel's orientation on the kit (`touchctl`
+  swap/flip, `portrait MADCTL`) are to be set on the real panel.

@@ -32,9 +32,7 @@
 # talks to a busy panel: it reports DISPLAY_BUSY and the caller comes back
 # (the console's display thread sleeps the time the driver gave).
 #
-# Function pointers are kept in arrays beside the table, as in
-# kernel/block/blk.ad (a call through a class field is outside the
-# compiler's subset on this target).
+# Each panel's driver functions are fields of its entry in the table.
 
 from drivers.display.fb import Fb, fb_is_dirty, fb_clean, fb_dirty
 
@@ -60,13 +58,13 @@ class Panel:
     last_ms: uint32                 # ... by the last refresh
     pixels_sent: uint64
     force_full: uint32              # the next flush is a full refresh whatever changed
+    init: Fn[int32]
+    refresh: Fn[int32, uint64, uint32, uint32, uint32, uint32, uint32]
+    busy: Fn[uint32]
+    sleep: Fn[int32]
 
 
 panels: Array[2, Panel]
-panel_init_fn: Array[2, Fn[int32]]
-panel_refresh_fn: Array[2, Fn[int32, uint64, uint32, uint32, uint32, uint32, uint32]]
-panel_busy_fn: Array[2, Fn[uint32]]
-panel_sleep_fn: Array[2, Fn[int32]]
 
 
 # Returns the panel's number, or -1.
@@ -89,10 +87,10 @@ def panel_register(w: uint32, h: uint32, bpp: uint32, partial: uint32, max_parti
     p[0].last_ms = 0
     p[0].pixels_sent = 0
     p[0].force_full = 1             # the first refresh of a panel is a full one
-    panel_init_fn[i] = init
-    panel_refresh_fn[i] = refresh
-    panel_busy_fn[i] = busy
-    panel_sleep_fn[i] = sleep
+    p[0].init = init
+    p[0].refresh = refresh
+    p[0].busy = busy
+    p[0].sleep = sleep
     p[0].used = 1
     if init() != 0:
         p[0].used = 0
@@ -100,16 +98,12 @@ def panel_register(w: uint32, h: uint32, bpp: uint32, partial: uint32, max_parti
     return cast[int32](i)
 
 
-# (A function pointer is copied into a local before the call: a call
-# straight through an array element is outside the compiler's subset.)
 def panel_busy(id: int32) -> uint32:
-    f: Fn[uint32] = panel_busy_fn[id]
-    return f()
+    return panels[id].busy()
 
 
 def panel_sleep(id: int32) -> int32:
-    f: Fn[int32] = panel_sleep_fn[id]
-    return f()
+    return panels[id].sleep()
 
 
 def _send(id: int32, f: Ptr[Fb], x: uint32, y: uint32, w: uint32, h: uint32, kind: uint32) -> int32:
@@ -118,8 +112,7 @@ def _send(id: int32, f: Ptr[Fb], x: uint32, y: uint32, w: uint32, h: uint32, kin
     # console writes from interrupt handlers too) makes the buffer dirty
     # again and is sent next time, instead of being forgotten.
     fb_clean(f)
-    rf: Fn[int32, uint64, uint32, uint32, uint32, uint32, uint32] = panel_refresh_fn[id]
-    ms: int32 = rf(cast[uint64](f), x, y, w, h, kind)
+    ms: int32 = p[0].refresh(cast[uint64](f), x, y, w, h, kind)
     if ms < 0:
         fb_dirty(f, x, y, w, h)
         return DISPLAY_ERR

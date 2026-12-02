@@ -34,12 +34,12 @@ class BlockDev:
     name: Array[16, uint8]
     rd_sectors: uint64              # statistics
     wr_sectors: uint64
+    # The two functions of the device: (lba, count, buffer address) -> 0 or -1.
+    read: Fn[int32, uint64, uint64, uint64]
+    write: Fn[int32, uint64, uint64, uint64]
 
 
 blkdevs: Array[4, BlockDev]
-# The two functions of each device: (lba, count, buffer address) -> 0 or -1.
-blk_read_fn: Array[4, Fn[int32, uint64, uint64, uint64]]
-blk_write_fn: Array[4, Fn[int32, uint64, uint64, uint64]]
 
 
 def _blk_name_eq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
@@ -64,8 +64,8 @@ def register_blockdev(name: Ptr[uint8], capacity_sectors: uint64, read: Fn[int32
         k = k + 1
     blkdevs[i].name[k] = 0
     blkdevs[i].capacity = capacity_sectors
-    blk_read_fn[i] = read
-    blk_write_fn[i] = write
+    blkdevs[i].read = read
+    blkdevs[i].write = write
     blkdevs[i].rd_sectors = 0
     blkdevs[i].wr_sectors = 0
     blkdevs[i].used = 1
@@ -93,16 +93,14 @@ def blk_read_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -
     if _blk_ok(slot, lba, count) == 0:
         return -1
     blkdevs[slot].rd_sectors = blkdevs[slot].rd_sectors + count
-    rd: Fn[int32, uint64, uint64, uint64] = blk_read_fn[slot]
-    return rd(lba, count, cast[uint64](buf))
+    return blkdevs[slot].read(lba, count, cast[uint64](buf))
 
 
 def blk_write_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
     if _blk_ok(slot, lba, count) == 0:
         return -1
     blkdevs[slot].wr_sectors = blkdevs[slot].wr_sectors + count
-    wr: Fn[int32, uint64, uint64, uint64] = blk_write_fn[slot]
-    return wr(lba, count, cast[uint64](buf))
+    return blkdevs[slot].write(lba, count, cast[uint64](buf))
 
 
 def blk_capacity_sectors(slot: int32) -> uint64:

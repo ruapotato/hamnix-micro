@@ -42,8 +42,9 @@ from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt
 from drivers.i2c.bus import i2c_attach
 from drivers.display.st7796 import st7796_init, st_lock, st_bytes, st_windows
 from drivers.display.ccon import ccon_start, ccon_putc
-from drivers.display.draw import draw_start
-from drivers.input.cardkb import cardkb_start
+from drivers.display.draw import draw_start, draw_keyin
+from drivers.input.cardkb import cardkb_start, cardkb_set_output
+from drivers.tty.console import console_input
 from drivers.input.ft6336 import ft6336_start
 from tests.imxrt.models.gpio_model import mg_dr
 from tests.imxrt.models.st7796_model import sm_reset, sm_byte, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H
@@ -466,10 +467,22 @@ def _cardkb_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return cast[int64](n)
 
 
+# The keyboard's bytes: the gesture shell's while /dev/draw shows a scene,
+# else the console's (drivers/display/draw.ad, draw_keyin).
+def _key(c: uint32) -> int32:
+    if draw_keyin(c) != 0:
+        return 0
+    irq: uint32 = cpu_irq_save()        # console_input is written for interrupt context
+    console_input(c)
+    cpu_irq_restore(irq)
+    return 0
+
+
 def board_input_start() -> int32:
     ftm_reset()
     i2c_attach(0x38, cast[uint64](&_ft_wr), cast[uint64](&_ft_rd))
     i2c_attach(0x5F, cast[uint64](&_ck_wr), cast[uint64](&_ck_rd))
+    cardkb_set_output(_key)
     cardkb_start()
     ft6336_start()
     return 0

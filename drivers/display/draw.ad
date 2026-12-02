@@ -26,9 +26,9 @@
 #                    write: lines of the same form, put in the queue
 #                    (injected input: tests, a PC)
 #
-# While the scene is shown the keyboard (drivers/input/cardkb.ad) types into
-# `event` instead of the console; `console` gives it back.  The UART stays
-# the console's.
+# While the scene is shown the keyboard types into `event` instead of the
+# console (the board sends its bytes through draw_keyin); `console` gives it
+# back.  The UART stays the console's.
 #
 # The ops, Hamnix's scene grammar (docs/de_scene_file_arch.md there) with the
 # same spelling where Hamnix has the op, in screen pixels; colours #RRGGBB
@@ -73,7 +73,6 @@ from kernel.sync import mutex_lock, mutex_unlock
 from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_apply, st_w, st_h, st_lock, st_madctl
 from drivers.display.ccon import ccon_hold
 from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft_wq, ft_swap
-from drivers.input.cardkb import cardkb_grab, cardkb_release
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 extern "C" def hmicro_icon_find(s: Ptr[uint8], n: uint32) -> int32
@@ -833,7 +832,6 @@ def _take():
         dr_on = 1
         dr_full = 1
         ccon_hold(1)
-        cardkb_grab(_keyin)
 
 
 # The orientation (call with st_lock held).  Touch follows: in portrait the
@@ -973,7 +971,6 @@ def _console(give: uint32):
                 st7796_pixels(cast[Ptr[uint8]](dr_band), st_w * (st_h - cast[uint32](y0)) * 2)
         dr_on = 0
         dr_full = 1
-        cardkb_release()
         ccon_hold(0)
     else:
         _take()
@@ -996,15 +993,15 @@ def _evput(k: uint32, a: uint32, b: uint32, c: uint32):
     cpu_irq_restore(irq)
 
 
-# A key from the keyboard while the scene is shown (cardkb_grab).
-def _keyin(c: uint32) -> int32:
+# A key from the keyboard: while the scene is shown it goes into the event
+# queue (1), otherwise it is the console's (0).  The board routes the
+# keyboard's bytes through here (boards/teensy41/devices.ad).
+def draw_keyin(c: uint32) -> uint32:
+    if dr_on == 0:
+        return 0
     _evput(1, c, 0, 0)
     wq_wake_all(&ft_wq)
-    return 0
-
-
-def draw_key(c: uint32):
-    _keyin(c)
+    return 1
 
 
 # Touch events of the touch driver into the queue.

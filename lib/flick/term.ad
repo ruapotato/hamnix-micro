@@ -15,7 +15,8 @@
 #
 # The VT subset is what hamsh and its line editor send, and what vi needs on
 # a small screen: printable characters (wrapping at the right edge; a UTF-8
-# character shows as '?'), CR, LF (a new line, as the console's output
+# character shows as the ASCII
+# nearest it, utf8_ascii, or '?'), CR, LF (a new line, as the console's output
 # does), BS, TAB, BEL (ignored), ESC [ n A B C D (cursor), ESC [ r ; c H /
 # f, ESC [ n G / d (column, row), ESC [ n J / K (erase), ESC [ n P / @
 # (delete / insert characters), ESC [ ... m (colours: 0 1 7 22 27 30-37 39
@@ -290,6 +291,52 @@ def _csi(f: uint32):
         tm_y = tm_sy
 
 
+# UTF-8: a character is gathered from its bytes and shown as the ASCII the
+# font has for it (dashes '-', quotes, the ellipsis '.', no-break space ' '),
+# or '?'.
+tm_un: uint32 = 0                   # continuation bytes still to come
+tm_cp: uint32 = 0                   # the character so far
+
+
+def utf8_ascii(cp: uint32) -> uint32:
+    if cp == 0x2010 or cp == 0x2011 or cp == 0x2012 or cp == 0x2013 or cp == 0x2014 or cp == 0x2015 or cp == 0x2212:
+        return 45
+    if cp == 0x2018 or cp == 0x2019 or cp == 0x201A or cp == 0x2032:
+        return 39
+    if cp == 0x201C or cp == 0x201D or cp == 0x201E or cp == 0x2033:
+        return 34
+    if cp == 0x2026 or cp == 0x00B7 or cp == 0x2022:
+        return 46
+    if cp == 0x00A0 or cp == 0x2009 or cp == 0x202F:
+        return 32
+    if cp == 0x00D7:
+        return 120
+    return 63
+
+
+def _utf8(c: uint32):
+    if c >= 0xC0:
+        if tm_un != 0:
+            _put(63)                    # a character cut short
+        if c >= 0xF0:
+            tm_un = 3
+            tm_cp = c & 7
+        elif c >= 0xE0:
+            tm_un = 2
+            tm_cp = c & 15
+        else:
+            tm_un = 1
+            tm_cp = c & 31
+        return
+    if tm_un == 0:
+        _put(63)                        # a stray continuation byte
+        return
+    tm_cp = (tm_cp << 6) | (c & 63)
+    tm_un = tm_un - 1
+    if tm_un == 0:
+        _put(utf8_ascii(tm_cp))
+
+
 # One byte of the shell's output.
 def term_feed(c: uint32):
     tm_dirty = 1
@@ -336,10 +383,9 @@ def term_feed(c: uint32):
             tm_state = 0
         return
     if c >= 128:
-        # UTF-8: one '?' a character (a lead byte), continuation bytes dropped
-        if c >= 192:
-            _put(63)
+        _utf8(c)
         return
+    tm_un = 0
     if c == 27:
         tm_state = 1
     elif c == 13:

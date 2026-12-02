@@ -176,6 +176,7 @@ def main(fdir, font, shell):
         check(title(f, 'Terminal'), 'tap on the terminal tile: the terminal, its name in the bar')
         L = term_lines(f)
         check(any(l.startswith('hamsh$') for l in L), f'terminal: hamsh\'s prompt on the screen (rows: {[l for l in L if l][:4]})')
+        check(L[0] == "hamsh - Hamnix shell. Type 'help'.", f'terminal: the banner\'s em dash (UTF-8) shown as "-": "{L[0]}"')
     f = need('terminal-echo')
     if f:
         L = term_lines(f)

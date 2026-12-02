@@ -1,0 +1,886 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick: a gesture shell for the kit's colour panel, after
+# Flick, David's Linux phone shell (ideas and look; no code).  The design is
+# docs/flick-micro.md: a grid of apps; swipe right from the left edge for the
+# notifications, left from the right edge for the open apps (cards: tap to
+# switch, flick sideways to close); swipe down from the top to close the app
+# in front, up from the bottom to go home.  F1..F4 (Fn + 1..4 on the CardKB)
+# do the same from the keyboard: home, notifications, open apps, close; F10
+# gives the screen back to the console and ends flick.
+#
+# flick owns /dev/draw (drivers/display/draw.ad): it composes one display
+# list from the status bar, the screen it shows and each window's own list,
+# writes it to /dev/draw/scene and commits; the driver diffs it against the
+# one shown and sends only what changed.  Input is one file, /dev/draw/event
+# (keys and touch).  Apps are display-list producers in this process
+# (lib/flick/apps.ad; the terminal, lib/flick/term.ad, runs /bin/hamsh).
+#
+#   flick &        (from the console's shell)
+
+from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
+from lib.flick.term import term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, tm_ofd, tm_status, tm_dirty, tm_pid
+from lib.flick.apps import sys_refresh, sys_draw, sys_sub, clk_refresh, clk_draw, clk_sub, calc_reset, calc_key, calc_tap, calc_draw, calc_sub, read_file, field, uptime_s, realtime
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_get_jiffies() -> uint64
+
+# Flick's palette
+C_BG: uint32 = 0x0a0a0f
+C_BAR: uint32 = 0x12121a
+C_SURF: uint32 = 0x1a1a24
+C_PRI: uint32 = 0x4a9eff
+C_ACC: uint32 = 0xe94560
+C_TXT: uint32 = 0xffffff
+C_DIM: uint32 = 0x888899
+C_OK: uint32 = 0x4ade80
+
+W: int32 = 320
+H: int32 = 480
+BAR_H: int32 = 20
+EDGE: int32 = 24                    # an edge swipe starts this close to the edge
+SWIPE: int32 = 60                   # ... and counts after this far
+TAP: int32 = 14                     # a tap moves less than this
+
+SCR_HOME: uint32 = 0
+SCR_NOTIF: uint32 = 1
+SCR_APPS: uint32 = 2
+SCR_APP: uint32 = 3
+
+A_TERM: uint32 = 0
+A_SYS: uint32 = 1
+A_CLOCK: uint32 = 2
+A_CALC: uint32 = 3
+NAPPS: uint32 = 4
+MAX_RUN: uint32 = 4
+
+ap_name: Array[4, Ptr[uint8]]
+ap_icon: Array[4, Ptr[uint8]]
+ap_tile: Array[4, uint32]
+ap_ink: Array[4, uint32]
+
+scr: uint32 = 0
+back: uint32 = 0                    # where an area returns to (home or the app)
+run_app: Array[4, uint32]           # open apps, the most recent first
+run_n: uint32 = 0
+sel: int32 = 0                      # keyboard selection on home and in the areas
+kbd: uint32 = 0                     # the keyboard was used last (the selection shows)
+
+# notifications, the newest first
+NOTE_MAX: uint32 = 6
+note_txt: Array[288, uint8]         # 6 x 48
+note_t: Array[6, uint64]
+note_n: uint32 = 0
+note_unread: uint32 = 0
+
+# the finger
+g_down: uint32 = 0
+g_x0: int32 = 0
+g_y0: int32 = 0
+g_x: int32 = 0
+g_y: int32 = 0
+g_edge: uint32 = 0                  # 0 none, 1 left, 2 right, 3 top, 4 bottom
+
+# keys: an escape sequence being read
+k_seq: Array[8, uint8]
+k_n: uint32 = 0
+
+fd_ctl: int32 = -1
+fd_scene: int32 = -1
+fd_ev: int32 = -1
+dirty: uint32 = 1
+quit: uint32 = 0
+cur_timeout: uint32 = 0
+last_sec: uint64 = 0
+st_time: Array[16, uint8]
+st_mem: Array[16, uint8]
+frames: uint64 = 0
+evbuf: Array[512, uint8]
+line: Array[64, uint8]
+
+
+def wr(fd: int32, s: Ptr[uint8]):
+    sys_write(fd, s, cast[uint64](slen(s)))
+
+
+def ctl(s: Ptr[uint8]):
+    wr(fd_ctl, s)
+
+
+def apps_init():
+    ap_name[0] = "Terminal"
+    ap_icon[0] = "square-terminal"
+    ap_tile[0] = 0x1e293b
+    ap_ink[0] = C_OK
+    ap_name[1] = "System"
+    ap_icon[1] = "info"
+    ap_tile[1] = C_PRI
+    ap_ink[1] = C_TXT
+    ap_name[2] = "Clock"
+    ap_icon[2] = "clock"
+    ap_tile[2] = C_ACC
+    ap_ink[2] = C_TXT
+    ap_name[3] = "Calculator"
+    ap_icon[3] = "calculator"
+    ap_tile[3] = 0xf59e0b
+    ap_ink[3] = C_TXT
+
+
+# ---- notifications ------------------------------------------------------------
+def notify(s: Ptr[uint8]):
+    i: uint32 = NOTE_MAX - 1
+    while i > 0:
+        k: uint32 = 0
+        while k < 48:
+            note_txt[i * 48 + k] = note_txt[(i - 1) * 48 + k]
+            k = k + 1
+        note_t[i] = note_t[i - 1]
+        i = i - 1
+    k2: uint32 = 0
+    while k2 < 47 and s[k2] != 0:
+        note_txt[k2] = s[k2]
+        k2 = k2 + 1
+    note_txt[k2] = 0
+    note_t[0] = uptime_s()
+    if note_n < NOTE_MAX:
+        note_n = note_n + 1
+    note_unread = note_unread + 1
+    dirty = 1
+
+
+def note_del(i: uint32):
+    while i + 1 < note_n:
+        k: uint32 = 0
+        while k < 48:
+            note_txt[i * 48 + k] = note_txt[(i + 1) * 48 + k]
+            k = k + 1
+        note_t[i] = note_t[i + 1]
+        i = i + 1
+    if note_n > 0:
+        note_n = note_n - 1
+
+
+def notify2(a: Ptr[uint8], b: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&line[0], &o[0], a)
+    put_s(&line[0], &o[0], b)
+    notify(&line[0])
+
+
+# ---- apps -------------------------------------------------------------------------
+def run_find(a: uint32) -> int32:
+    i: uint32 = 0
+    while i < run_n:
+        if run_app[i] == a:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def run_front(i: uint32):
+    a: uint32 = run_app[i]
+    while i > 0:
+        run_app[i] = run_app[i - 1]
+        i = i - 1
+    run_app[0] = a
+
+
+def open_app(a: uint32):
+    i: int32 = run_find(a)
+    if i >= 0:
+        run_front(cast[uint32](i))
+    else:
+        if run_n >= MAX_RUN:
+            notify("Four apps are open: close one first")
+            return
+        if a == A_TERM:
+            if term_start() != 0:
+                notify("Terminal: hamsh could not be started")
+                return
+            notify("Terminal: hamsh started")
+        elif a == A_SYS:
+            sys_refresh()
+        elif a == A_CLOCK:
+            clk_refresh()
+        elif a == A_CALC:
+            calc_reset()
+        k: uint32 = run_n
+        while k > 0:
+            run_app[k] = run_app[k - 1]
+            k = k - 1
+        run_app[0] = a
+        run_n = run_n + 1
+    scr = SCR_APP
+    dirty = 1
+
+
+def close_run(i: uint32):
+    if i >= run_n:
+        return
+    a: uint32 = run_app[i]
+    if a == A_TERM:
+        term_stop()
+        notify("Terminal closed")
+    while i + 1 < run_n:
+        run_app[i] = run_app[i + 1]
+        i = i + 1
+    run_n = run_n - 1
+    dirty = 1
+
+
+def go(s: uint32):
+    if s == SCR_APP and run_n == 0:
+        s = SCR_HOME
+    if (s == SCR_NOTIF or s == SCR_APPS) and (scr == SCR_HOME or scr == SCR_APP):
+        back = scr
+    if s == SCR_NOTIF:
+        note_unread = 0
+    scr = s
+    sel = 0
+    dirty = 1
+
+
+# ---- drawing ------------------------------------------------------------------
+# A finger is down in the box (x, y, w, h), not at an edge and still near
+# where it went down: what it would tap shows pressed.
+def pressed(x: int32, y: int32, w: int32, h: int32) -> uint32:
+    if g_down == 0 or g_edge != 0:
+        return 0
+    dx: int32 = g_x - g_x0
+    dy: int32 = g_y - g_y0
+    if dx > TAP or dx < 0 - TAP or dy > TAP or dy < 0 - TAP:
+        return 0
+    return cast[uint32](g_x0 >= x and g_x0 < x + w and g_y0 >= y and g_y0 < y + h)
+
+
+
+def tile_xy(i: uint32, x: Ptr[int32], y: Ptr[int32]):
+    x[0] = 1 + cast[int32](i % 3) * 106 + 21
+    y[0] = 36 + cast[int32](i / 3) * 104
+
+
+def draw_tile(x: int32, y: int32, a: uint32, sz: int32):
+    op_rfill(x, y, sz, sz, sz / 5, ap_tile[a])
+    op_icon(x + (sz - 32) / 2, y + (sz - 32) / 2, ap_icon[a], ap_ink[a])
+
+
+def draw_bar():
+    op_fill(0, 0, W, BAR_H, C_BAR)
+    op_text(6, 4, &st_time[0], C_TXT)
+    t: Ptr[uint8] = "Home"
+    if scr == SCR_NOTIF:
+        t = "Notifications"
+    elif scr == SCR_APPS:
+        t = "Open apps"
+    elif scr == SCR_APP:
+        t = ap_name[run_app[0]]
+    op_textc(0, W, 4, t, C_TXT)
+    n: int32 = cast[int32](slen(&st_mem[0]))
+    op_text(W - 26 - n * 6, 4, &st_mem[0], C_DIM)
+    op_icon(W - 20, 2, "battery-medium16", C_OK)
+    if note_unread != 0:
+        op_icon(W - 44 - n * 6, 2, "bell16", C_ACC)
+
+
+def draw_home():
+    i: uint32 = 0
+    while i < NAPPS:
+        x: Array[1, int32]
+        y: Array[1, int32]
+        tile_xy(i, &x[0], &y[0])
+        draw_tile(x[0], y[0], i, 64)
+        c: uint32 = C_TXT
+        if run_find(i) >= 0:
+            op_rfill(x[0] + 28, y[0] + 68, 8, 3, 1, C_PRI)   # a dot under an open app
+        op_textc(x[0] - 21, 106, y[0] + 74, ap_name[i], c)
+        if kbd != 0 and sel == cast[int32](i):
+            op_stroke(x[0] - 4, y[0] - 4, 72, 72, 2, C_PRI)
+        if pressed(x[0] - 16, y[0] - 4, 96, 96) != 0:
+            op_rfilla(x[0], y[0], 64, 64, 12, C_TXT, 60)
+        i = i + 1
+    op_textc(0, W, 396, "swipe from an edge: notifications, open apps", C_DIM)
+
+
+def dots(which: uint32):
+    i: uint32 = 0
+    while i < 3:
+        c: uint32 = 0x333344
+        if i == which:
+            c = C_PRI
+        op_rfill(144 + cast[int32](i) * 14, 452, 6, 6, 3, c)
+        i = i + 1
+    op_rfill(120, 468, 80, 4, 2, 0x555566)
+
+
+def ago(t: uint64):
+    o: Array[1, uint32]
+    o[0] = 0
+    d: uint64 = uptime_s() - t
+    if d < 60:
+        put_u(&line[0], &o[0], d, 1)
+        put_s(&line[0], &o[0], " s ago")
+    elif d < 3600:
+        put_u(&line[0], &o[0], d / 60, 1)
+        put_s(&line[0], &o[0], " min ago")
+    else:
+        put_u(&line[0], &o[0], d / 3600, 1)
+        put_s(&line[0], &o[0], " h ago")
+
+
+def note_y(i: uint32) -> int32:
+    return 32 + cast[int32](i) * 62
+
+
+def draw_notif():
+    if note_n == 0:
+        op_icon(144, 180, "bell", 0x333344)
+        op_textc(0, W, 224, "No notifications", C_DIM)
+        return
+    i: uint32 = 0
+    while i < note_n:
+        y: int32 = note_y(i)
+        op_rfill(10, y, 300, 54, 10, C_SURF)
+        op_rfill(20, y + 11, 32, 32, 8, 0x24324a)
+        op_icon(28, y + 19, "bell16", C_PRI)
+        op_text(62, y + 12, &note_txt[i * 48], C_TXT)
+        ago(note_t[i])
+        op_text(62, y + 30, &line[0], C_DIM)
+        if kbd != 0 and sel == cast[int32](i):
+            op_stroke(8, y - 2, 304, 58, 2, C_PRI)
+        i = i + 1
+    op_rfill(100, 412, 120, 30, 15, 0x3a1a24)
+    op_textc(100, 120, 421, "Clear all", C_ACC)
+    if kbd != 0 and sel == cast[int32](note_n):
+        op_stroke(98, 410, 124, 34, 2, C_PRI)
+
+
+def card_y(i: uint32) -> int32:
+    return 34 + cast[int32](i) * 84
+
+
+def app_sub(a: uint32, out: Ptr[uint8]):
+    if a == A_TERM:
+        term_lastline(out, 44)
+        if out[0] == 0:
+            o: Array[1, uint32]
+            o[0] = 0
+            put_s(out, &o[0], "hamsh")
+    elif a == A_SYS:
+        sys_sub(out)
+    elif a == A_CLOCK:
+        clk_sub(out)
+    else:
+        calc_sub(out)
+
+
+def draw_apps():
+    if run_n == 0:
+        op_icon(144, 180, "layers", 0x333344)
+        op_textc(0, W, 224, "No open apps", C_DIM)
+        op_textc(0, W, 242, "tap an app on the home screen", C_DIM)
+        return
+    i: uint32 = 0
+    while i < run_n:
+        y: int32 = card_y(i)
+        a: uint32 = run_app[i]
+        op_rfill(10, y, 300, 76, 12, C_SURF)
+        draw_tile(20, y + 14, a, 48)
+        op_text(80, y + 18, ap_name[a], C_TXT)
+        app_sub(a, &line[0])
+        n: uint32 = slen(&line[0])
+        if n > 32:
+            n = 32
+        op_textn(80, y + 40, &line[0], n, C_DIM)
+        op_icon(284, y + 30, "x16", C_DIM)
+        if kbd != 0 and sel == cast[int32](i):
+            op_stroke(8, y - 2, 304, 80, 2, C_PRI)
+        if pressed(10, y, 300, 76) != 0:
+            op_rfilla(10, y, 300, 76, 12, C_TXT, 30)
+        i = i + 1
+    op_textc(0, W, 34 + 4 * 84 + 8, "tap to switch, flick sideways to close", C_DIM)
+
+
+def draw_app():
+    a: uint32 = run_app[0]
+    if a == A_TERM:
+        term_draw(1, BAR_H + 2, cast[uint32](g_down == 0 or g_edge == 0))
+        if tm_ofd < 0 and tm_pid <= 0:
+            op_rfilla(40, 200, 240, 60, 12, C_SURF, 230)
+            op_textc(40, 240, 214, "hamsh has ended", C_TXT)
+            op_textc(40, 240, 234, "swipe down to close", C_DIM)
+    elif a == A_SYS:
+        sys_draw(0, BAR_H)
+    elif a == A_CLOCK:
+        clk_draw(0, BAR_H)
+    else:
+        calc_draw(0, BAR_H)
+
+
+# The edge swipe in progress: a pill that follows the finger.
+def draw_pill():
+    if g_down == 0 or g_edge == 0:
+        return
+    d: int32 = 0
+    if g_edge == 1:
+        d = g_x - g_x0
+    elif g_edge == 2:
+        d = g_x0 - g_x
+    elif g_edge == 3:
+        d = g_y - g_y0
+    else:
+        d = g_y0 - g_y
+    if d < 4:
+        return
+    if d > SWIPE + 20:
+        d = SWIPE + 20
+    c: uint32 = C_DIM
+    if d >= SWIPE:
+        c = C_PRI
+    yy: int32 = g_y - 32
+    if yy < BAR_H:
+        yy = BAR_H
+    if yy > H - 64:
+        yy = H - 64
+    xx: int32 = g_x - 32
+    if xx < 0:
+        xx = 0
+    if xx > W - 64:
+        xx = W - 64
+    if g_edge == 1:
+        op_rfilla(d - 10, yy, 10, 64, 5, c, 200)
+    elif g_edge == 2:
+        op_rfilla(W - d, yy, 10, 64, 5, c, 200)
+    elif g_edge == 3:
+        op_rfilla(xx, d, 64, 10, 5, c, 200)
+    else:
+        op_rfilla(xx, H - d - 10, 64, 10, 5, c, 200)
+
+
+def status_refresh() -> uint32:
+    # the clock in the bar, and the free memory; 1 when either changed
+    old: Array[32, uint8]
+    i: uint32 = 0
+    while i < 16:
+        old[i] = st_time[i]
+        old[16 + i] = st_mem[i]
+        i = i + 1
+    s: Array[1, uint64]
+    realtime(&st_time[0], &s[0])
+    if s[0] == 0:
+        o: Array[1, uint32]
+        o[0] = 0
+        put_hms(&st_time[0], &o[0], uptime_s())
+    else:
+        st_time[5] = 0                  # HH:MM
+    read_file("/proc/meminfo", &evbuf[0], 512)
+    o2: Array[1, uint32]
+    o2[0] = 0
+    put_u(&st_mem[0], &o2[0], field(&evbuf[0], "MemFree:"), 1)
+    put_s(&st_mem[0], &o2[0], "K")
+    i = 0
+    while i < 16:
+        if old[i] != st_time[i] or old[16 + i] != st_mem[i]:
+            return 1
+        if st_time[i] == 0 and st_mem[i] == 0:
+            return 0
+        i = i + 1
+    return 0
+
+
+def render():
+    sb_reset()
+    op_fill(0, 0, W, H, C_BG)
+    draw_bar()
+    if scr == SCR_HOME:
+        draw_home()
+        dots(1)
+    elif scr == SCR_NOTIF:
+        draw_notif()
+        dots(0)
+    elif scr == SCR_APPS:
+        draw_apps()
+        dots(2)
+    else:
+        draw_app()
+    draw_pill()
+    sys_lseek(fd_scene, 0, 0)
+    sys_write(fd_scene, &sb_buf[0], cast[uint64](sb_n))
+    ctl("commit")
+    frames = frames + 1
+    dirty = 0
+
+
+# ---- gestures -----------------------------------------------------------------
+def tap(x: int32, y: int32):
+    if scr == SCR_HOME:
+        i: uint32 = 0
+        while i < NAPPS:
+            tx: Array[1, int32]
+            ty: Array[1, int32]
+            tile_xy(i, &tx[0], &ty[0])
+            if x >= tx[0] - 16 and x < tx[0] + 80 and y >= ty[0] - 4 and y < ty[0] + 92:
+                open_app(i)
+                return
+            i = i + 1
+    elif scr == SCR_APPS:
+        j: uint32 = 0
+        while j < run_n:
+            cy: int32 = card_y(j)
+            if y >= cy and y < cy + 76:
+                if x >= 270:
+                    close_run(j)
+                else:
+                    run_front(j)
+                    scr = SCR_APP
+                dirty = 1
+                return
+            j = j + 1
+    elif scr == SCR_NOTIF:
+        k: uint32 = 0
+        while k < note_n:
+            ny: int32 = note_y(k)
+            if y >= ny and y < ny + 54:
+                note_del(k)
+                dirty = 1
+                return
+            k = k + 1
+        if note_n > 0 and y >= 412 and y < 442 and x >= 100 and x < 220:
+            note_n = 0
+            dirty = 1
+    elif scr == SCR_APP:
+        a: uint32 = run_app[0]
+        if a == A_CALC:
+            if calc_tap(x, y - BAR_H) != 0:
+                dirty = 1
+
+
+# A sideways flick that did not start at an edge: closes a card.
+def flick_side(x: int32, y: int32):
+    if scr == SCR_APPS:
+        j: uint32 = 0
+        while j < run_n:
+            cy: int32 = card_y(j)
+            if y >= cy and y < cy + 76:
+                close_run(j)
+                if run_n == 0:
+                    go(SCR_HOME)
+                return
+            j = j + 1
+        if x > g_x0:
+            go(back)                    # a swipe right beside the cards: back
+    elif scr == SCR_NOTIF:
+        if x < g_x0:
+            go(back)
+
+
+def edge_done(e: uint32):
+    if e == 1:                          # from the left edge, rightwards
+        if scr == SCR_APPS:
+            go(back)
+        elif scr != SCR_NOTIF:
+            go(SCR_NOTIF)
+    elif e == 2:                        # from the right edge, leftwards
+        if scr == SCR_NOTIF:
+            go(back)
+        elif scr != SCR_APPS:
+            go(SCR_APPS)
+    elif e == 3:                        # from the top, down
+        if scr == SCR_APP:
+            close_run(0)
+            go(SCR_HOME)
+    elif e == 4:                        # from the bottom, up
+        go(SCR_HOME)
+
+
+def touch(x: int32, y: int32, b: uint32):
+    if b != 0 and g_down == 0:
+        g_down = 1
+        g_x0 = x
+        g_y0 = y
+        g_x = x
+        g_y = y
+        g_edge = 0
+        if x < EDGE:
+            g_edge = 1
+        elif x >= W - EDGE:
+            g_edge = 2
+        elif y < EDGE:
+            g_edge = 3
+        elif y >= H - EDGE:
+            g_edge = 4
+        kbd = 0
+        if g_edge == 0 and scr != SCR_APP:
+            dirty = 1                   # show what is pressed
+        return
+    if g_down == 0:
+        return
+    was: uint32 = 0
+    if scr != SCR_APP:
+        was = pressed(0, 0, W, H)
+    g_x = x
+    g_y = y
+    if b != 0:
+        if g_edge != 0:
+            dirty = 1                   # the pill follows
+        elif was != pressed(0, 0, W, H):
+            dirty = 1                   # moved away: no longer pressed
+        return
+    if scr != SCR_APP:
+        dirty = 1                       # the pressed look goes
+    # lifted
+    g_down = 0
+    dx: int32 = x - g_x0
+    dy: int32 = y - g_y0
+    adx: int32 = dx
+    if adx < 0:
+        adx = 0 - adx
+    ady: int32 = dy
+    if ady < 0:
+        ady = 0 - ady
+    e: uint32 = g_edge
+    g_edge = 0
+    if e != 0:
+        dirty = 1                       # the pill goes
+        if (e == 1 and dx >= SWIPE and adx > ady) or (e == 2 and 0 - dx >= SWIPE and adx > ady) or (e == 3 and dy >= SWIPE and ady > adx) or (e == 4 and 0 - dy >= SWIPE and ady > adx):
+            edge_done(e)
+            return
+    if adx < TAP and ady < TAP:
+        tap(g_x0, g_y0)
+        return
+    if adx >= SWIPE and adx > ady:
+        flick_side(x, g_y0)
+
+
+# ---- keys ---------------------------------------------------------------------
+def nsel() -> int32:
+    if scr == SCR_HOME:
+        return cast[int32](NAPPS)
+    if scr == SCR_NOTIF:
+        if note_n == 0:
+            return 0
+        return cast[int32](note_n) + 1
+    if scr == SCR_APPS:
+        return cast[int32](run_n)
+    return 0
+
+
+def app_key(c: uint32):
+    a: uint32 = run_app[0]
+    if a == A_TERM:
+        term_key(c)
+    elif a == A_CALC:
+        if calc_key(c) != 0:
+            dirty = 1
+
+
+# A whole key: c a byte, or 256 + the final byte of ESC [ X / ESC O X.
+def key(c: uint32, seq: Ptr[uint8], n: uint32):
+    # the shell's own keys, everywhere
+    if c == 256 + 80:                   # F1
+        go(SCR_HOME)
+        return
+    if c == 256 + 81:                   # F2
+        go(SCR_NOTIF)
+        return
+    if c == 256 + 82:                   # F3
+        go(SCR_APPS)
+        return
+    if c == 256 + 83:                   # F4
+        if scr == SCR_APP:
+            close_run(0)
+            go(SCR_HOME)
+        return
+    if c == 256 + 126 and n == 5 and seq[2] == 50 and seq[3] == 49:
+        quit = 1                        # F10: ESC [ 2 1 ~
+        return
+    if scr == SCR_APP:
+        i: uint32 = 0
+        while i < n:
+            app_key(cast[uint32](seq[i]))
+            i = i + 1
+        return
+    if kbd == 0:
+        kbd = 1
+        dirty = 1
+    m: int32 = nsel()
+    if c == 256 + 67 or c == 256 + 66:  # right, down
+        step: int32 = 1
+        if c == 256 + 66 and scr == SCR_HOME:
+            step = 3
+        if sel + step < m:
+            sel = sel + step
+        dirty = 1
+    elif c == 256 + 68 or c == 256 + 65:  # left, up
+        step2: int32 = 1
+        if c == 256 + 65 and scr == SCR_HOME:
+            step2 = 3
+        if sel - step2 >= 0:
+            sel = sel - step2
+        dirty = 1
+    elif c == 13 or c == 10:
+        if scr == SCR_HOME and sel < m:
+            open_app(cast[uint32](sel))
+        elif scr == SCR_APPS and sel < m:
+            run_front(cast[uint32](sel))
+            scr = SCR_APP
+            dirty = 1
+        elif scr == SCR_NOTIF and m > 0:
+            if sel == m - 1:
+                note_n = 0
+            else:
+                note_del(cast[uint32](sel))
+            sel = 0
+            dirty = 1
+    elif c == 8 or c == 127:
+        if scr == SCR_APPS and sel < m:
+            close_run(cast[uint32](sel))
+            if sel > 0 and sel >= cast[int32](run_n):
+                sel = sel - 1
+        elif scr == SCR_NOTIF and sel < m - 1:
+            note_del(cast[uint32](sel))
+        dirty = 1
+    elif c == 27:
+        if scr == SCR_NOTIF or scr == SCR_APPS:
+            go(back)
+
+
+# Bytes from the keyboard: escape sequences gathered into one key.
+def key_byte(c: uint32):
+    if k_n == 0:
+        if c == 27:
+            k_seq[0] = 27
+            k_n = 1
+            return
+        k_seq[0] = cast[uint8](c)
+        key(c, &k_seq[0], 1)
+        return
+    if k_n < 8:
+        k_seq[k_n] = cast[uint8](c)
+        k_n = k_n + 1
+    if k_n == 2:
+        if c != 91 and c != 79:
+            # ESC and another key: the two keys
+            n0: uint32 = k_n
+            k_n = 0
+            key(27, &k_seq[0], 1)
+            key_byte(cast[uint32](k_seq[1]))
+            return
+        return
+    if (c >= 64 and c <= 126) or k_n == 8:
+        n: uint32 = k_n
+        k_n = 0
+        key(256 + c, &k_seq[0], n)
+
+
+# The keyboard was quiet after a lone ESC: it was the Esc key.
+def key_idle():
+    if k_n == 1:
+        k_n = 0
+        key(27, &k_seq[0], 1)
+
+
+# ---- the event file -----------------------------------------------------------
+def num(p: Ptr[uint8], i: Ptr[uint32]) -> int32:
+    while p[i[0]] == 32:
+        i[0] = i[0] + 1
+    v: int32 = 0
+    while p[i[0]] >= 48 and p[i[0]] <= 57:
+        v = v * 10 + cast[int32](p[i[0]] - 48)
+        i[0] = i[0] + 1
+    return v
+
+
+def events(n: uint32):
+    i: Array[1, uint32]
+    i[0] = 0
+    while i[0] < n:
+        c: uint8 = evbuf[i[0]]
+        i[0] = i[0] + 1
+        if c == 107:                    # k BYTE
+            key_byte(cast[uint32](num(&evbuf[0], &i[0])))
+        elif c == 116:                  # t X Y B
+            x: int32 = num(&evbuf[0], &i[0])
+            y: int32 = num(&evbuf[0], &i[0])
+            b: int32 = num(&evbuf[0], &i[0])
+            touch(x, y, cast[uint32](b))
+        while i[0] < n and evbuf[i[0]] != 10:
+            i[0] = i[0] + 1
+        i[0] = i[0] + 1
+
+
+def set_timeout(ms: uint32):
+    if ms == cur_timeout:
+        return
+    cur_timeout = ms
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&line[0], &o[0], "timeout ")
+    put_u(&line[0], &o[0], cast[uint64](ms), 1)
+    ctl(&line[0])
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    apps_init()
+    fd_ctl = sys_open_mode("/dev/draw/ctl", 1)
+    fd_scene = sys_open_mode("/dev/draw/scene", 1)
+    fd_ev = sys_open_mode("/dev/draw/event", 0)
+    if fd_ctl < 0 or fd_scene < 0 or fd_ev < 0:
+        wr(2, "flick: no /dev/draw (a board with a colour panel)\n")
+        return 1
+    ctl("portrait")
+    notify("Welcome to Flick Micro")
+    note_unread = 0
+    status_refresh()
+    last_sec = uptime_s()
+    render()
+    while quit == 0:
+        if k_n != 0:
+            set_timeout(40)
+        elif term_running() != 0:
+            set_timeout(30)
+        else:
+            set_timeout(250)
+        n: int64 = sys_read(fd_ev, &evbuf[0], 511)
+        if n > 0:
+            events(cast[uint32](n))
+        else:
+            key_idle()
+        if term_running() != 0:
+            if term_poll() != 0:
+                if run_find(A_TERM) == 0 and scr == SCR_APP:
+                    dirty = 1
+                elif scr == SCR_APPS:
+                    dirty = 1
+            if tm_ofd < 0 and term_reap() != 0:
+                o: Array[1, uint32]
+                o[0] = 0
+                put_s(&line[0], &o[0], "Terminal: hamsh ended, status ")
+                put_u(&line[0], &o[0], cast[uint64](tm_status), 1)
+                notify(&line[0])
+                if scr == SCR_APP and run_find(A_TERM) == 0:
+                    dirty = 1
+        s: uint64 = uptime_s()
+        if s != last_sec:
+            last_sec = s
+            if status_refresh() != 0:
+                dirty = 1
+            if scr == SCR_APP and run_app[0] == A_SYS:
+                sys_refresh()
+                dirty = 1
+            elif scr == SCR_APP and run_app[0] == A_CLOCK:
+                clk_refresh()
+                dirty = 1
+            elif scr == SCR_NOTIF or scr == SCR_APPS:
+                dirty = 1               # "12 s ago", the cards' lines
+        if dirty != 0:
+            render()
+    if run_find(A_TERM) >= 0:
+        term_stop()
+    ctl("console")
+    return 0

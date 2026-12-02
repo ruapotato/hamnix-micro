@@ -222,6 +222,22 @@ def ft6336_event_text(out: Ptr[uint8]) -> uint64:
     return o.n
 
 
+# The next event taken off the ring: 1 and its place and button (1 down,
+# 0 lifted), or 0 when none is waiting (drivers/display/draw.ad's event file).
+def ft6336_take(x: Ptr[uint32], y: Ptr[uint32], b: Ptr[uint32]) -> uint32:
+    irq: uint32 = cpu_irq_save()
+    if ft_n == 0:
+        cpu_irq_restore(irq)
+        return 0
+    x[0] = cast[uint32](ft_ex[ft_head])
+    y[0] = cast[uint32](ft_ey[ft_head])
+    b[0] = (cast[uint32](ft_eb[ft_head]) >> 2) & 1
+    ft_head = (ft_head + 1) % FT_RING
+    ft_n = ft_n - 1
+    cpu_irq_restore(irq)
+    return 1
+
+
 def ft6336_pending() -> uint32:
     return ft_n
 

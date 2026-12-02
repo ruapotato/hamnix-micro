@@ -15,13 +15,15 @@
 #           it (drivers/display/draw.ad).  SPI1 rather than SPI (pins 10-13)
 #           because pin 13 is the LED, the only thing that shows a boot that
 #           fails before the console works.
-#   keys    the CardKB, polled on I2C; what it types is console input
+#   keys    the CardKB, polled on I2C; what it types is console input, or
+#           the gesture shell's while /dev/draw shows a scene (draw_keyin)
 #
 # UNTESTED ON HARDWARE.  Without a panel the drawing goes nowhere (an SPI
 # write is not answered); without a keyboard its reads are refused and
 # counted, and the board boots as before.  T41_PANEL = 0 leaves the panel
 # pins alone.
 
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.print import kputs, kput_u64
 from soc.imxrt.delay import delay_us
 from soc.imxrt.iomuxc import iomuxc_pin
@@ -32,8 +34,9 @@ from soc.imxrt1062.soc import LPSPI3_BASE, LPI2C1_BASE, CCM_GATE_LPSPI3, ccm_gat
 from drivers.i2c.bus import i2c_set_controller
 from drivers.display.st7796 import st7796_init
 from drivers.display.ccon import ccon_start
-from drivers.display.draw import draw_start
-from drivers.input.cardkb import cardkb_start
+from drivers.display.draw import draw_start, draw_keyin
+from drivers.input.cardkb import cardkb_start, cardkb_set_output
+from drivers.tty.console import console_input
 from drivers.input.ft6336 import ft6336_start
 from board.board import t41_i2c_init, t41_panel_on
 
@@ -128,9 +131,21 @@ def board_display_start() -> int32:
     return 0
 
 
+# The keyboard's bytes: the gesture shell's while /dev/draw shows a scene,
+# else the console's (drivers/display/draw.ad, draw_keyin).
+def _key(c: uint32) -> int32:
+    if draw_keyin(c) != 0:
+        return 0
+    irq: uint32 = cpu_irq_save()        # console_input is written for interrupt context
+    console_input(c)
+    cpu_irq_restore(irq)
+    return 0
+
+
 def board_input_start() -> int32:
     if i2c_up == 0:
         return -1
+    cardkb_set_output(_key)
     cardkb_start()
     kputs("keys: CardKB polled at 0x5F on I2C (pins 18/19)\n")
     ft6336_start()

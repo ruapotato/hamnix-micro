@@ -1,115 +1,190 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- /dev/draw, the first step of graphics stage b
-# (docs/graphics-plan.md, section 4.4): a display list in text, drawn into
-# the ST7796's own frame memory (GRAM) in bands.  No frame buffer.
+# Hamnix Micro -- /dev/draw, graphics stage b (docs/graphics-plan.md, section
+# 4.4; the shell on it: docs/flick-micro.md): a display list in text, drawn
+# into the ST7796's own frame memory (GRAM) in bands.  No frame buffer.
 #
 #   /dev/draw/scene  write: the display list, one op a line (a write at
 #                    offset 0 starts a new list; later writes add to it);
 #                    nothing shows until `commit`.  read: the committed list
 #   /dev/draw/ctl    write: `commit` (the list written becomes the screen;
 #                    the console stops drawing), `console` (the screen back
-#                    to the text console, redrawn), `noconsole`
-#                    read: "size 480 320 depth 16 gen N ops N pixels N
-#                    bands N console 0|1"
+#                    to the text console, landscape, redrawn), `noconsole`,
+#                    `portrait [MADCTL]` / `landscape` (the panel's
+#                    orientation while the scene is shown; portrait is 320 x
+#                    480, the touch panel's frame; MADCTL default 0x08),
+#                    `timeout MS` (how long a read of `event` waits; 0: for
+#                    ever)
+#                    read: "size 320 480 depth 16 gen N ops N pixels N
+#                    bands N console 0|1 last N rects N"
+#   /dev/draw/event  read: input while the scene is shown, one event a line,
+#                    as many as are waiting; waits for one (or the timeout:
+#                    then 0 bytes):
+#                        k BYTE        a key, as the console would get it
+#                        t X Y 1       a finger down or moving (screen pixels)
+#                        t X Y 0       lifted, at the last place
+#                    write: lines of the same form, put in the queue
+#                    (injected input: tests, a PC)
 #
-# The ops, a subset of Hamnix's scene grammar (docs/de_scene_file_arch.md
-# there) with the same spelling, in screen pixels; colours #RRGGBB (an
-# alpha byte after them is accepted and ignored):
-#   fill   x y w h #RRGGBB           a solid rectangle (`rect` the same)
+# While the scene is shown the keyboard types into `event` instead of the
+# console (the board sends its bytes through draw_keyin); `console` gives it
+# back, and so does the first key after the program reading `event` has
+# ended.  The UART stays the console's.
+#
+# The ops, Hamnix's scene grammar (docs/de_scene_file_arch.md there) with the
+# same spelling where Hamnix has the op, in screen pixels; colours #RRGGBB
+# or #RRGGBBAA (AA: opacity, blended over what is drawn before; fill, rfill,
+# icon):
+#   fill   x y w h #RRGGBB[AA]       a rectangle (`rect` the same)
+#   rfill  x y w h r #RRGGBB[AA]     a rectangle with corners of radius r
 #   stroke x y w h t #RRGGBB         its outline, t pixels thick
+#   line   x1 y1 x2 y2 t #RRGGBB     a line t pixels thick
 #   text   x y "string" #RRGGBB      6 x 13 text, y the baseline
 #   glyphs x y "string" #RRGGBB      6 x 13 text, y the top of the cells
+#   big    x y s "string" #RRGGBB    the 6 x 13 font s times (2..8) as large,
+#                                    y the top
+#   icon   x y NAME #RRGGBB[AA]      an icon of drivers/display/icons.c in
+#                                    that colour (its mask is the coverage)
 #   # ...                            a comment; empty lines are skipped
 # Text is ink only (no background); the font is the public-domain misc-fixed
 # 6x13 the console uses.  Whatever no op covers is black.  Ops are drawn in
 # order, later ones over earlier ones; everything is clipped to the screen.
 #
 # At `commit` the new list is parsed (a line that is not an op: EINVAL,
-# naming the line, and the screen is left as it was), compared op by op
-# with the one shown, and only the bounding box of the ops that changed is
-# drawn again (the whole screen at the first commit and after `console`):
-# band by band, DRAW_BAND rows at a time, every op clipped to the band,
-# each band sent to the panel as one window.  The memory (the band, 480 x
-# 16 x 2 = 15 KB, and the lists: 26 KB in all) is taken from the kernel heap
-# at the first use.
+# naming the line, and the screen is left as it was) and compared with the
+# one shown: the ops both lists begin with and end with are the same; of the
+# ones between, when both lists have as many, those that differ pair by pair
+# changed, otherwise all of them; the boxes of the changed ones (old and new)
+# are the damage, kept as at most DRAW_RECTS rectangles (two near each other
+# are merged).
+# Only the damage is drawn again (the whole screen at the first commit, after
+# `console` and after a change of orientation): band by band, DRAW_BAND rows
+# at a time, every op clipped to the band, each band sent to the panel as
+# one window.  The memory (the band, 480 x 16 x 2 = 15 KB; two lists of 8
+# KB, two op tables of 256 x 24 bytes: 43 KB in all) is taken from the
+# kernel heap at the first use.
 #
-# Not yet (the plan's later steps): `clip`, `line`, alpha, images, the event
-# file, rotation, more than DRAW_OPS ops.
+# Not yet: `clip`, `image`, more than DRAW_OPS ops.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER, current_thread, thread_by_tid, Thread, T_ZOMBIE
 from mm.slab import kmalloc
-from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word
+from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
-from drivers.display.st7796 import st7796_window, st7796_pixels, st_w, st_h, st_lock
+from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_apply, st_w, st_h, st_lock, st_madctl
 from drivers.display.ccon import ccon_hold
+from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft_wq, ft_swap
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
+extern "C" def hmicro_icon_find(s: Ptr[uint8], n: uint32) -> int32
+extern "C" def hmicro_icon_w(i: uint32) -> uint32
+extern "C" def hmicro_icon_h(i: uint32) -> uint32
+extern "C" def hmicro_icon_bits_of(i: uint32) -> Ptr[uint8]
 
-DRAW_TEXT: uint32 = 2048            # bytes of display list text
-DRAW_OPS: uint32 = 64
+DRAW_TEXT: uint32 = 8192            # bytes of display list text
+DRAW_OPS: uint32 = 256
 DRAW_BAND: uint32 = 16              # rows a band
+DRAW_RECTS: uint32 = 4              # damage rectangles
 DRAW_FILL: uint32 = 1
 DRAW_STROKE: uint32 = 2
 DRAW_TEXTOP: uint32 = 3
 DRAW_GLYPHS: uint32 = 4
+DRAW_RFILL: uint32 = 5
+DRAW_LINE: uint32 = 6
+DRAW_BIG: uint32 = 7
+DRAW_ICON: uint32 = 8
 
 
+# One op.  Lines keep their second end in w, h.  t: stroke or line
+# thickness, rfill radius, big scale.  s, n: text offset and length in the
+# list's text; icon number in s.
 class DrawOp:
-    kind: uint32
-    x: int32
-    y: int32
-    w: int32
-    h: int32
-    t: int32                        # stroke thickness
-    rgb: uint32                     # RGB565
-    s: uint32                       # text: offset in the list's text, length
-    n: uint32
+    kind: uint8
+    t: uint8
+    a: uint8                        # opacity 0..255
+    e: uint8
+    x: int16
+    y: int16
+    w: int16
+    h: int16
+    rgb: uint16                     # RGB565
+    s: uint16
+    n: uint16
+    pad: uint16
+
+
+class Box:
+    x0: int32
+    y0: int32
+    x1: int32
+    y1: int32
 
 
 # All of the memory is one block from the kernel heap, taken at the first
-# use (nothing while /dev/draw is not used): the band (DRAW_BAND rows of
-# the screen, RGB565 big-endian), the list being written, the list shown,
-# a copy being parsed, the ops of the list shown and of the new one.
+# use (nothing while /dev/draw is not used): the band (DRAW_BAND rows of the
+# screen, RGB565 big-endian), two lists and two op tables.  dr_cur says which
+# list (and its ops) is shown; the other takes the next list.
 dr_mem: uint64 = 0
 dr_band: uint64 = 0
+dr_cur: uint32 = 0
 dr_new_n: uint32 = 0
+dr_written: uint32 = 0              # a list was written since the last commit
 dr_cur_n: uint32 = 0
 dr_nops: uint32 = 0
 dr_on: uint32 = 0                   # the screen is ours (the console holds off)
 dr_full: uint32 = 1                 # the next commit draws everything
+dr_portrait: uint32 = 0
 dr_gen: uint64 = 0
 dr_pixels: uint64 = 0
 dr_bands: uint64 = 0
+dr_last_px: uint64 = 0              # pixels the last commit sent
+dr_last_rects: uint32 = 0
 dr_err_line: uint32 = 0
 dr_errmsg: Array[48, uint8]         # dt_fail keeps a pointer: not on the stack
+dr_dmg: Array[4, Box]
+dr_ndmg: uint32 = 0
+dr_timeout: uint64 = 0              # ms a read of event waits; 0: for ever
+dr_reader: uint32 = 0               # the thread that last read `event` (0: none yet)
 
+# the event queue: kind (1 key, 2 touch), a, b, c
+DR_EVQ: uint32 = 64
+dr_ek: Array[64, uint8]
+dr_ea: Array[64, uint16]
+dr_eb: Array[64, uint16]
+dr_ec: Array[64, uint8]
+dr_ehead: uint32 = 0
+dr_en: uint32 = 0
+dr_edropped: uint64 = 0
 
 DRAW_BAND_BYTES: uint32 = 15360      # 480 x DRAW_BAND x 2
 
 
 def draw_mem_size() -> uint64:
-    return cast[uint64](DRAW_BAND_BYTES + 3 * DRAW_TEXT) + cast[uint64](2 * DRAW_OPS) * sizeof(DrawOp)
+    return cast[uint64](DRAW_BAND_BYTES + 2 * DRAW_TEXT) + cast[uint64](2 * DRAW_OPS) * sizeof(DrawOp)
+
+
+def _txt(k: uint32) -> Ptr[uint8]:
+    return cast[Ptr[uint8]](dr_mem + cast[uint64](DRAW_BAND_BYTES + k * DRAW_TEXT))
+
+
+def _opsof(k: uint32) -> Ptr[DrawOp]:
+    return cast[Ptr[DrawOp]](dr_mem + cast[uint64](DRAW_BAND_BYTES + 2 * DRAW_TEXT) + cast[uint64](k * DRAW_OPS) * sizeof(DrawOp))
 
 
 def _new() -> Ptr[uint8]:
-    return cast[Ptr[uint8]](dr_mem + cast[uint64](DRAW_BAND_BYTES))
+    return _txt(1 - dr_cur)
 
 
 def _cur() -> Ptr[uint8]:
-    return cast[Ptr[uint8]](dr_mem + cast[uint64](DRAW_BAND_BYTES + DRAW_TEXT))
-
-
-def _tmptxt() -> Ptr[uint8]:
-    return cast[Ptr[uint8]](dr_mem + cast[uint64](DRAW_BAND_BYTES + 2 * DRAW_TEXT))
+    return _txt(dr_cur)
 
 
 def _ops() -> Ptr[DrawOp]:
-    return cast[Ptr[DrawOp]](dr_mem + cast[uint64](DRAW_BAND_BYTES + 3 * DRAW_TEXT))
+    return _opsof(dr_cur)
 
 
 def _tmp() -> Ptr[DrawOp]:
-    return cast[Ptr[DrawOp]](dr_mem + cast[uint64](DRAW_BAND_BYTES + 3 * DRAW_TEXT) + cast[uint64](DRAW_OPS) * sizeof(DrawOp))
+    return _opsof(1 - dr_cur)
 
 
 # 0, or -12 when the heap has not the block.
@@ -118,7 +193,7 @@ def _mem() -> int64:
         return 0
     m: uint64 = kmalloc(draw_mem_size())
     if m == 0:
-        return dt_fail(-12, "draw: no memory (26 KB)")
+        return dt_fail(-12, "draw: no memory (43 KB)")
     draw_setup(m)
     return 0
 
@@ -167,11 +242,13 @@ def _int(s: Ptr[Scan], ok: Ptr[uint32]) -> int32:
         s[0].i = s[0].i + 1
     v: int32 = 0
     d: uint32 = 0
-    while s[0].i < s[0].n and s[0].p[s[0].i] >= 48 and s[0].p[s[0].i] <= 57 and d < 6:
+    while s[0].i < s[0].n and s[0].p[s[0].i] >= 48 and s[0].p[s[0].i] <= 57 and d < 5:
         v = v * 10 + cast[int32](s[0].p[s[0].i] - 48)
         s[0].i = s[0].i + 1
         d = d + 1
     if d == 0 or (s[0].i < s[0].n and s[0].p[s[0].i] != 32 and s[0].p[s[0].i] != 9):
+        ok[0] = 0
+    if v > 30000:
         ok[0] = 0
     if neg != 0:
         return 0 - v
@@ -188,9 +265,10 @@ def _hex(c: uint32) -> uint32:
     return 99
 
 
-# #RRGGBB or #RRGGBBAA -> RGB565
-def _colour(s: Ptr[Scan], ok: Ptr[uint32]) -> uint32:
+# #RRGGBB or #RRGGBBAA -> RGB565; the opacity in a[0] (255 without AA)
+def _colour(s: Ptr[Scan], ok: Ptr[uint32], a: Ptr[uint32]) -> uint32:
     _blank(s)
+    a[0] = 255
     if s[0].i >= s[0].n or s[0].p[s[0].i] != 35:
         ok[0] = 0
         return 0
@@ -202,6 +280,7 @@ def _colour(s: Ptr[Scan], ok: Ptr[uint32]) -> uint32:
         s[0].i = s[0].i + 1
         d = d + 1
     if d == 8:
+        a[0] = v & 255
         v = v >> 8
     elif d != 6:
         ok[0] = 0
@@ -225,6 +304,17 @@ def _string(s: Ptr[Scan], off: Ptr[uint32], len: Ptr[uint32], ok: Ptr[uint32]):
     s[0].i = s[0].i + 1
 
 
+# A name: letters, digits, '-'; its offset and length.
+def _name(s: Ptr[Scan], off: Ptr[uint32], len: Ptr[uint32], ok: Ptr[uint32]):
+    _blank(s)
+    off[0] = s[0].i
+    while s[0].i < s[0].n and s[0].p[s[0].i] != 32 and s[0].p[s[0].i] != 9:
+        s[0].i = s[0].i + 1
+    len[0] = s[0].i - off[0]
+    if len[0] == 0:
+        ok[0] = 0
+
+
 # One line into op `o`.  1: an op; 0: nothing (blank or comment); -1: not an op.
 def _line(txt: Ptr[uint8], a: uint32, b: uint32, o: Ptr[DrawOp]) -> int32:
     s: Scan
@@ -235,37 +325,83 @@ def _line(txt: Ptr[uint8], a: uint32, b: uint32, o: Ptr[DrawOp]) -> int32:
         return 0
     ok: Array[1, uint32]
     ok[0] = 1
-    o[0].t = 0
-    o[0].s = 0
-    o[0].n = 0
+    al: Array[1, uint32]
+    so: Array[1, uint32]
+    sn: Array[1, uint32]
+    so[0] = 0
+    sn[0] = 0
+    k: uint32 = 0
     if _word(&s, "fill") != 0 or _word(&s, "rect") != 0:
-        o[0].kind = DRAW_FILL
+        k = DRAW_FILL
+    elif _word(&s, "rfill") != 0:
+        k = DRAW_RFILL
     elif _word(&s, "stroke") != 0:
-        o[0].kind = DRAW_STROKE
+        k = DRAW_STROKE
+    elif _word(&s, "line") != 0:
+        k = DRAW_LINE
     elif _word(&s, "text") != 0:
-        o[0].kind = DRAW_TEXTOP
+        k = DRAW_TEXTOP
     elif _word(&s, "glyphs") != 0:
-        o[0].kind = DRAW_GLYPHS
+        k = DRAW_GLYPHS
+    elif _word(&s, "big") != 0:
+        k = DRAW_BIG
+    elif _word(&s, "icon") != 0:
+        k = DRAW_ICON
     else:
         return -1
-    o[0].x = _int(&s, &ok[0])
-    o[0].y = _int(&s, &ok[0])
-    if o[0].kind == DRAW_FILL or o[0].kind == DRAW_STROKE:
-        o[0].w = _int(&s, &ok[0])
-        o[0].h = _int(&s, &ok[0])
-        if o[0].kind == DRAW_STROKE:
-            o[0].t = _int(&s, &ok[0])
-        if o[0].w < 0 or o[0].h < 0 or o[0].t < 0:
+    x: int32 = _int(&s, &ok[0])
+    y: int32 = _int(&s, &ok[0])
+    w: int32 = 0
+    h: int32 = 13
+    t: int32 = 0
+    if k == DRAW_FILL or k == DRAW_STROKE or k == DRAW_RFILL or k == DRAW_LINE:
+        w = _int(&s, &ok[0])
+        h = _int(&s, &ok[0])
+        if k != DRAW_FILL:
+            t = _int(&s, &ok[0])
+        if k != DRAW_LINE and (w < 0 or h < 0):
             ok[0] = 0
+        if t < 0 or t > 64:
+            ok[0] = 0
+    elif k == DRAW_ICON:
+        _name(&s, &so[0], &sn[0], &ok[0])
+        if ok[0] != 0:
+            ic: int32 = hmicro_icon_find(&txt[so[0]], sn[0])
+            if ic < 0:
+                ok[0] = 0
+            else:
+                so[0] = cast[uint32](ic)
+                sn[0] = 0
+                w = cast[int32](hmicro_icon_w(so[0]))
+                h = cast[int32](hmicro_icon_h(so[0]))
     else:
-        _string(&s, &o[0].s, &o[0].n, &ok[0])
-        o[0].w = cast[int32](o[0].n * 6)
-        o[0].h = 13
-        if o[0].kind == DRAW_TEXTOP:
-            o[0].y = o[0].y - 11       # misc-fixed 6x13: ascent 11
-    o[0].rgb = _colour(&s, &ok[0])
+        if k == DRAW_BIG:
+            t = _int(&s, &ok[0])
+            if t < 1 or t > 8:
+                ok[0] = 0
+        else:
+            t = 1
+        _string(&s, &so[0], &sn[0], &ok[0])
+        w = cast[int32](sn[0] * 6) * t
+        h = 13 * t
+        if k == DRAW_TEXTOP:
+            y = y - 11                  # misc-fixed 6x13: ascent 11
+        if k == DRAW_TEXTOP or k == DRAW_GLYPHS:
+            k = DRAW_BIG                # one drawer for all text: scale 1
+    o[0].rgb = cast[uint16](_colour(&s, &ok[0], &al[0]))
     if ok[0] == 0 or _at_end(&s) == 0:
         return -1
+    o[0].kind = cast[uint8](k)
+    o[0].t = cast[uint8](t)
+    o[0].a = cast[uint8](al[0])
+    o[0].e = 0
+    o[0].x = cast[int16](x)
+    o[0].y = cast[int16](y)
+    o[0].w = cast[int16](w)
+    o[0].h = cast[int16](h)
+    o[0].s = cast[uint16](so[0])
+    o[0].n = cast[uint16](sn[0])
+    o[0].pad = 0
     return 1
 
 
@@ -274,12 +410,19 @@ def _parse(txt: Ptr[uint8], n: uint32, ops: Ptr[DrawOp]) -> int32:
     k: uint32 = 0
     a: uint32 = 0
     line: uint32 = 1
+    spare: DrawOp
     while a < n:
         b: uint32 = a
         while b < n and txt[b] != 10:
             b = b + 1
-        r: int32 = _line(txt, a, b, _op(ops, k))
-        if r < 0 or (r == 1 and k >= DRAW_OPS):
+        r: int32 = 0
+        if k < DRAW_OPS:
+            r = _line(txt, a, b, _op(ops, k))
+        else:
+            r = _line(txt, a, b, &spare)
+            if r == 1:
+                r = -1                  # one op too many
+        if r < 0:
             dr_err_line = line
             return -1
         if r == 1:
@@ -289,151 +432,372 @@ def _parse(txt: Ptr[uint8], n: uint32, ops: Ptr[DrawOp]) -> int32:
     return cast[int32](k)
 
 
-# ---- drawing --------------------------------------------------------------
+# ---- damage -----------------------------------------------------------------
 def _same(a: Ptr[DrawOp], at: Ptr[uint8], b: Ptr[DrawOp], bt: Ptr[uint8]) -> uint32:
-    if a[0].kind != b[0].kind or a[0].x != b[0].x or a[0].y != b[0].y or a[0].w != b[0].w or a[0].h != b[0].h or a[0].t != b[0].t or a[0].rgb != b[0].rgb or a[0].n != b[0].n:
+    if a[0].kind != b[0].kind or a[0].x != b[0].x or a[0].y != b[0].y or a[0].w != b[0].w or a[0].h != b[0].h:
         return 0
+    if a[0].t != b[0].t or a[0].rgb != b[0].rgb or a[0].a != b[0].a or a[0].n != b[0].n:
+        return 0
+    if a[0].kind != cast[uint8](DRAW_BIG):
+        return cast[uint32](a[0].s == b[0].s)
     i: uint32 = 0
-    while i < a[0].n:
-        if at[a[0].s + i] != bt[b[0].s + i]:
+    while i < cast[uint32](a[0].n):
+        if at[cast[uint32](a[0].s) + i] != bt[cast[uint32](b[0].s) + i]:
             return 0
         i = i + 1
     return 1
 
 
-def _copy(d: Ptr[DrawOp], s: Ptr[DrawOp]):
-    d[0].kind = s[0].kind
-    d[0].x = s[0].x
-    d[0].y = s[0].y
-    d[0].w = s[0].w
-    d[0].h = s[0].h
-    d[0].t = s[0].t
-    d[0].rgb = s[0].rgb
-    d[0].s = s[0].s
-    d[0].n = s[0].n
-
-
-class Box:
-    x0: int32
-    y0: int32
-    x1: int32
-    y1: int32
-
-
-def _grow(d: Ptr[Box], o: Ptr[DrawOp]):
-    if o[0].w <= 0 or o[0].h <= 0:
+# The pixels op o can touch.
+def _box(o: Ptr[DrawOp], d: Ptr[Box]):
+    x: int32 = cast[int32](o[0].x)
+    y: int32 = cast[int32](o[0].y)
+    w: int32 = cast[int32](o[0].w)
+    h: int32 = cast[int32](o[0].h)
+    if o[0].kind == cast[uint8](DRAW_LINE):
+        t: int32 = cast[int32](o[0].t)
+        d[0].x0 = x
+        d[0].x1 = w
+        if w < x:
+            d[0].x0 = w
+            d[0].x1 = x
+        d[0].y0 = y
+        d[0].y1 = h
+        if h < y:
+            d[0].y0 = h
+            d[0].y1 = y
+        d[0].x0 = d[0].x0 - t
+        d[0].y0 = d[0].y0 - t
+        d[0].x1 = d[0].x1 + t + 1
+        d[0].y1 = d[0].y1 + t + 1
         return
-    if o[0].x < d[0].x0:
-        d[0].x0 = o[0].x
-    if o[0].y < d[0].y0:
-        d[0].y0 = o[0].y
-    if o[0].x + o[0].w > d[0].x1:
-        d[0].x1 = o[0].x + o[0].w
-    if o[0].y + o[0].h > d[0].y1:
-        d[0].y1 = o[0].y + o[0].h
+    d[0].x0 = x
+    d[0].y0 = y
+    d[0].x1 = x + w
+    d[0].y1 = y + h
 
 
-# Pixels of rectangle (x, y, w, h) inside the band window (wx0..wx1,
-# by0..by1) set to rgb.  The band buffer's rows are wx1 - wx0 pixels.
-def _rect(x: int32, y: int32, w: int32, h: int32, rgb: uint32, wx0: int32, wx1: int32, by0: int32, by1: int32):
-    x0: int32 = x
-    y0: int32 = y
-    x1: int32 = x + w
-    y1: int32 = y + h
-    if x0 < wx0:
-        x0 = wx0
-    if y0 < by0:
-        y0 = by0
-    if x1 > wx1:
-        x1 = wx1
-    if y1 > by1:
-        y1 = by1
+def _area(x0: int32, y0: int32, x1: int32, y1: int32) -> int32:
+    return (x1 - x0) * (y1 - y0)
+
+
+def _min(a: int32, b: int32) -> int32:
+    if a < b:
+        return a
+    return b
+
+
+def _max(a: int32, b: int32) -> int32:
+    if a > b:
+        return a
+    return b
+
+
+# Add box b (clipped to the screen) to the damage: merged with a rectangle
+# when the union costs at most a little more than the two, else a new one;
+# when all DRAW_RECTS are in use, merged with the one that grows least.
+def _damage(b: Ptr[Box]):
+    x0: int32 = _max(b[0].x0, 0)
+    y0: int32 = _max(b[0].y0, 0)
+    x1: int32 = _min(b[0].x1, cast[int32](st_w))
+    y1: int32 = _min(b[0].y1, cast[int32](st_h))
+    if x0 >= x1 or y0 >= y1:
+        return
+    best: uint32 = 99
+    bestgrow: int32 = 0x7FFFFFFF
+    i: uint32 = 0
+    while i < dr_ndmg:
+        d: Ptr[Box] = &dr_dmg[i]
+        ua: int32 = _area(_min(d[0].x0, x0), _min(d[0].y0, y0), _max(d[0].x1, x1), _max(d[0].y1, y1))
+        grow: int32 = ua - _area(d[0].x0, d[0].y0, d[0].x1, d[0].y1) - _area(x0, y0, x1, y1)
+        if grow < bestgrow:
+            bestgrow = grow
+            best = i
+        i = i + 1
+    if best == 99 or (bestgrow > 2048 and dr_ndmg < DRAW_RECTS):
+        dr_dmg[dr_ndmg].x0 = x0
+        dr_dmg[dr_ndmg].y0 = y0
+        dr_dmg[dr_ndmg].x1 = x1
+        dr_dmg[dr_ndmg].y1 = y1
+        dr_ndmg = dr_ndmg + 1
+        return
+    d2: Ptr[Box] = &dr_dmg[best]
+    d2[0].x0 = _min(d2[0].x0, x0)
+    d2[0].y0 = _min(d2[0].y0, y0)
+    d2[0].x1 = _max(d2[0].x1, x1)
+    d2[0].y1 = _max(d2[0].y1, y1)
+    # a merge can make two rectangles overlap: fold those together too
+    j: uint32 = 0
+    while j < dr_ndmg:
+        if j != best:
+            e: Ptr[Box] = &dr_dmg[j]
+            if e[0].x0 < d2[0].x1 and d2[0].x0 < e[0].x1 and e[0].y0 < d2[0].y1 and d2[0].y0 < e[0].y1:
+                d2[0].x0 = _min(d2[0].x0, e[0].x0)
+                d2[0].y0 = _min(d2[0].y0, e[0].y0)
+                d2[0].x1 = _max(d2[0].x1, e[0].x1)
+                d2[0].y1 = _max(d2[0].y1, e[0].y1)
+                dr_ndmg = dr_ndmg - 1
+                e[0].x0 = dr_dmg[dr_ndmg].x0
+                e[0].y0 = dr_dmg[dr_ndmg].y0
+                e[0].x1 = dr_dmg[dr_ndmg].x1
+                e[0].y1 = dr_dmg[dr_ndmg].y1
+                if best == dr_ndmg:
+                    best = j
+                    d2 = &dr_dmg[best]
+                j = 0
+                continue
+        j = j + 1
+
+
+def _damage_op(o: Ptr[DrawOp]):
+    b: Box
+    _box(o, &b)
+    _damage(&b)
+
+
+# ---- drawing --------------------------------------------------------------
+# The band window being drawn: columns wx0..wx1, rows by0..by1; the band
+# buffer's rows are wx1 - wx0 pixels.
+bw_x0: int32 = 0
+bw_x1: int32 = 0
+bw_y0: int32 = 0
+bw_y1: int32 = 0
+
+
+# RGB565 c over the band pixel at byte offset k, opacity a (0..255).
+def _blend(k: uint32, c: uint32, a: uint32):
+    pb: Ptr[uint8] = cast[Ptr[uint8]](dr_band)
+    if a >= 255:
+        pb[k] = cast[uint8](c >> 8)
+        pb[k + 1] = cast[uint8](c)
+        return
+    if a == 0:
+        return
+    d: uint32 = (cast[uint32](pb[k]) << 8) | cast[uint32](pb[k + 1])
+    na: uint32 = 255 - a
+    r: uint32 = (((c >> 11) & 31) * a + ((d >> 11) & 31) * na + 127) / 255
+    g: uint32 = (((c >> 5) & 63) * a + ((d >> 5) & 63) * na + 127) / 255
+    b: uint32 = ((c & 31) * a + (d & 31) * na + 127) / 255
+    v: uint32 = (r << 11) | (g << 5) | b
+    pb[k] = cast[uint8](v >> 8)
+    pb[k + 1] = cast[uint8](v)
+
+
+# Rectangle (x, y, w, h) inside the band, colour rgb at opacity a.
+def _rect(x: int32, y: int32, w: int32, h: int32, rgb: uint32, a: uint32):
+    x0: int32 = _max(x, bw_x0)
+    y0: int32 = _max(y, bw_y0)
+    x1: int32 = _min(x + w, bw_x1)
+    y1: int32 = _min(y + h, bw_y1)
     if x0 >= x1 or y0 >= y1:
         return
     pb: Ptr[uint8] = cast[Ptr[uint8]](dr_band)
-    stride: int32 = wx1 - wx0
+    stride: int32 = bw_x1 - bw_x0
     hi: uint8 = cast[uint8](rgb >> 8)
     lo: uint8 = cast[uint8](rgb)
     yy: int32 = y0
     while yy < y1:
-        o: uint32 = cast[uint32](((yy - by0) * stride + (x0 - wx0)) * 2)
+        o: uint32 = cast[uint32](((yy - bw_y0) * stride + (x0 - bw_x0)) * 2)
         xx: int32 = x0
-        while xx < x1:
-            pb[o] = hi
-            pb[o + 1] = lo
-            o = o + 2
-            xx = xx + 1
+        if a >= 255:
+            while xx < x1:
+                pb[o] = hi
+                pb[o + 1] = lo
+                o = o + 2
+                xx = xx + 1
+        else:
+            while xx < x1:
+                _blend(o, rgb, a)
+                o = o + 2
+                xx = xx + 1
         yy = yy + 1
 
 
-def _text(o: Ptr[DrawOp], txt: Ptr[uint8], wx0: int32, wx1: int32, by0: int32, by1: int32):
-    if o[0].y + 13 <= by0 or o[0].y >= by1:
+def _isqrt(v: int32) -> int32:
+    if v <= 0:
+        return 0
+    r: int32 = 0
+    while (r + 1) * (r + 1) <= v:
+        r = r + 1
+    return r
+
+
+# A rounded rectangle: each row inset at the corners by the circle of radius r.
+def _rfill(o: Ptr[DrawOp]):
+    x: int32 = cast[int32](o[0].x)
+    y: int32 = cast[int32](o[0].y)
+    w: int32 = cast[int32](o[0].w)
+    h: int32 = cast[int32](o[0].h)
+    r: int32 = cast[int32](o[0].t)
+    if r * 2 > w:
+        r = w / 2
+    if r * 2 > h:
+        r = h / 2
+    yy: int32 = _max(y, bw_y0)
+    ye: int32 = _min(y + h, bw_y1)
+    while yy < ye:
+        k: int32 = yy - y
+        if k > h - 1 - k:
+            k = h - 1 - k
+        ins: int32 = 0
+        if k < r:
+            dy: int32 = r - k
+            ins = r - _isqrt(r * r - (dy * dy - dy))
+        _rect(x + ins, yy, w - 2 * ins, 1, cast[uint32](o[0].rgb), cast[uint32](o[0].a))
+        yy = yy + 1
+
+
+def _line_draw(o: Ptr[DrawOp]):
+    x0: int32 = cast[int32](o[0].x)
+    y0: int32 = cast[int32](o[0].y)
+    x1: int32 = cast[int32](o[0].w)
+    y1: int32 = cast[int32](o[0].h)
+    t: int32 = cast[int32](o[0].t)
+    if t < 1:
+        t = 1
+    h0: int32 = t / 2
+    dx: int32 = x1 - x0
+    sx: int32 = 1
+    if dx < 0:
+        dx = 0 - dx
+        sx = -1
+    dy: int32 = y1 - y0
+    sy: int32 = 1
+    if dy < 0:
+        dy = 0 - dy
+        sy = -1
+    dy = 0 - dy
+    err: int32 = dx + dy
+    while 1 == 1:
+        if y0 + t - h0 > bw_y0 and y0 - h0 < bw_y1:
+            _rect(x0 - h0, y0 - h0, t, t, cast[uint32](o[0].rgb), 255)
+        if x0 == x1 and y0 == y1:
+            break
+        e2: int32 = 2 * err
+        if e2 >= dy:
+            err = err + dy
+            x0 = x0 + sx
+        if e2 <= dx:
+            err = err + dx
+            y0 = y0 + sy
+
+
+# Text, any scale (t), ink only.
+def _text(o: Ptr[DrawOp], txt: Ptr[uint8]):
+    sc: int32 = cast[int32](o[0].t)
+    oy: int32 = cast[int32](o[0].y)
+    if oy + 13 * sc <= bw_y0 or oy >= bw_y1:
         return
     pb: Ptr[uint8] = cast[Ptr[uint8]](dr_band)
-    stride: int32 = wx1 - wx0
+    stride: int32 = bw_x1 - bw_x0
     hi: uint8 = cast[uint8](o[0].rgb >> 8)
     lo: uint8 = cast[uint8](o[0].rgb)
+    r0: int32 = 0
+    if oy < bw_y0:
+        r0 = (bw_y0 - oy) / sc
     i: uint32 = 0
-    while i < o[0].n:
-        cx: int32 = o[0].x + cast[int32](i * 6)
-        if cx + 6 > wx0 and cx < wx1:
-            ch: uint32 = cast[uint32](txt[o[0].s + i])
+    while i < cast[uint32](o[0].n):
+        cx: int32 = cast[int32](o[0].x) + cast[int32](i * 6) * sc
+        if cx + 6 * sc > bw_x0 and cx < bw_x1:
+            ch: uint32 = cast[uint32](txt[cast[uint32](o[0].s) + i])
             if ch < 32 or ch > 126:
                 ch = 63
             g: Ptr[uint8] = hmicro_font6x13(ch)
-            r: int32 = 0
-            while r < 13:
-                yy: int32 = o[0].y + r
-                if yy >= by0 and yy < by1:
-                    bits: uint32 = cast[uint32](g[r])
+            r: int32 = r0
+            while r < 13 and oy + r * sc < bw_y1:
+                bits: uint32 = cast[uint32](g[r])
+                if bits != 0:
                     b: int32 = 0
                     while b < 6:
-                        xx: int32 = cx + b
-                        if (bits & (cast[uint32](0x80) >> cast[uint32](b))) != 0 and xx >= wx0 and xx < wx1:
-                            k: uint32 = cast[uint32](((yy - by0) * stride + (xx - wx0)) * 2)
-                            pb[k] = hi
-                            pb[k + 1] = lo
+                        if (bits & (cast[uint32](0x80) >> cast[uint32](b))) != 0:
+                            if sc == 1:
+                                xx: int32 = cx + b
+                                yy: int32 = oy + r
+                                if xx >= bw_x0 and xx < bw_x1 and yy >= bw_y0:
+                                    k: uint32 = cast[uint32](((yy - bw_y0) * stride + (xx - bw_x0)) * 2)
+                                    pb[k] = hi
+                                    pb[k + 1] = lo
+                            else:
+                                _rect(cx + b * sc, oy + r * sc, sc, sc, cast[uint32](o[0].rgb), 255)
                         b = b + 1
                 r = r + 1
         i = i + 1
 
 
+def _icon(o: Ptr[DrawOp]):
+    ox: int32 = cast[int32](o[0].x)
+    oy: int32 = cast[int32](o[0].y)
+    w: int32 = cast[int32](o[0].w)
+    h: int32 = cast[int32](o[0].h)
+    bits: Ptr[uint8] = hmicro_icon_bits_of(cast[uint32](o[0].s))
+    rb: int32 = (w + 1) / 2
+    stride: int32 = bw_x1 - bw_x0
+    y0: int32 = _max(oy, bw_y0)
+    y1: int32 = _min(oy + h, bw_y1)
+    x0: int32 = _max(ox, bw_x0)
+    x1: int32 = _min(ox + w, bw_x1)
+    yy: int32 = y0
+    while yy < y1:
+        xx: int32 = x0
+        while xx < x1:
+            px: int32 = xx - ox
+            v: uint32 = cast[uint32](bits[(yy - oy) * rb + px / 2])
+            if (px & 1) == 0:
+                v = v >> 4
+            v = v & 15
+            if v != 0:
+                k: uint32 = cast[uint32](((yy - bw_y0) * stride + (xx - bw_x0)) * 2)
+                _blend(k, cast[uint32](o[0].rgb), (v * 17 * cast[uint32](o[0].a)) / 255)
+            xx = xx + 1
+        yy = yy + 1
+
+
 def _band(wx0: int32, wx1: int32, by0: int32, by1: int32):
-    _rect(wx0, by0, wx1 - wx0, by1 - by0, 0, wx0, wx1, by0, by1)
+    bw_x0 = wx0
+    bw_x1 = wx1
+    bw_y0 = by0
+    bw_y1 = by1
+    _rect(wx0, by0, wx1 - wx0, by1 - by0, 0, 255)
     i: uint32 = 0
+    bx: Box
     while i < dr_nops:
         o: Ptr[DrawOp] = _op(_ops(), i)
-        if o[0].kind == DRAW_FILL:
-            _rect(o[0].x, o[0].y, o[0].w, o[0].h, o[0].rgb, wx0, wx1, by0, by1)
-        elif o[0].kind == DRAW_STROKE:
-            t: int32 = o[0].t
-            _rect(o[0].x, o[0].y, o[0].w, t, o[0].rgb, wx0, wx1, by0, by1)
-            _rect(o[0].x, o[0].y + o[0].h - t, o[0].w, t, o[0].rgb, wx0, wx1, by0, by1)
-            _rect(o[0].x, o[0].y, t, o[0].h, o[0].rgb, wx0, wx1, by0, by1)
-            _rect(o[0].x + o[0].w - t, o[0].y, t, o[0].h, o[0].rgb, wx0, wx1, by0, by1)
-        else:
-            _text(o, _cur(), wx0, wx1, by0, by1)
+        _box(o, &bx)
+        if bx.x0 < wx1 and bx.x1 > wx0 and bx.y0 < by1 and bx.y1 > by0:
+            k: uint32 = cast[uint32](o[0].kind)
+            if k == DRAW_FILL:
+                _rect(cast[int32](o[0].x), cast[int32](o[0].y), cast[int32](o[0].w), cast[int32](o[0].h), cast[uint32](o[0].rgb), cast[uint32](o[0].a))
+            elif k == DRAW_STROKE:
+                t: int32 = cast[int32](o[0].t)
+                x: int32 = cast[int32](o[0].x)
+                y: int32 = cast[int32](o[0].y)
+                w: int32 = cast[int32](o[0].w)
+                h: int32 = cast[int32](o[0].h)
+                c: uint32 = cast[uint32](o[0].rgb)
+                _rect(x, y, w, t, c, 255)
+                _rect(x, y + h - t, w, t, c, 255)
+                _rect(x, y, t, h, c, 255)
+                _rect(x + w - t, y, t, h, c, 255)
+            elif k == DRAW_RFILL:
+                _rfill(o)
+            elif k == DRAW_LINE:
+                _line_draw(o)
+            elif k == DRAW_ICON:
+                _icon(o)
+            else:
+                _text(o, _cur())
         i = i + 1
-    w: uint32 = cast[uint32](wx1 - wx0)
-    h: uint32 = cast[uint32](by1 - by0)
-    st7796_window(cast[uint32](wx0), cast[uint32](by0), w, h)
-    st7796_pixels(cast[Ptr[uint8]](dr_band), w * h * 2)
-    dr_pixels = dr_pixels + cast[uint64](w * h)
+    w2: uint32 = cast[uint32](wx1 - wx0)
+    h2: uint32 = cast[uint32](by1 - by0)
+    st7796_window(cast[uint32](wx0), cast[uint32](by0), w2, h2)
+    st7796_pixels(cast[Ptr[uint8]](dr_band), w2 * h2 * 2)
+    dr_pixels = dr_pixels + cast[uint64](w2 * h2)
+    dr_last_px = dr_last_px + cast[uint64](w2 * h2)
     dr_bands = dr_bands + 1
 
 
-# Draw box d (clipped to the screen) from the current list, band by band.
+# Draw box d (already clipped to the screen) from the current list, band by band.
 def _draw(d: Ptr[Box]):
-    sw: int32 = cast[int32](st_w)
-    sh: int32 = cast[int32](st_h)
-    if d[0].x0 < 0:
-        d[0].x0 = 0
-    if d[0].y0 < 0:
-        d[0].y0 = 0
-    if d[0].x1 > sw:
-        d[0].x1 = sw
-    if d[0].y1 > sh:
-        d[0].y1 = sh
     if d[0].x0 >= d[0].x1 or d[0].y0 >= d[0].y1:
         return
     y: int32 = d[0].y0
@@ -450,6 +814,10 @@ def _draw(d: Ptr[Box]):
 def draw_setup(mem: uint64):
     dr_mem = mem
     dr_band = mem
+    dr_cur = 0
+    dr_cur_n = 0
+    dr_new_n = 0
+    dr_nops = 0
 
 
 # The list shown, as text (the scene file).
@@ -460,68 +828,103 @@ def draw_scene_text(len: Ptr[uint64]) -> Ptr[uint8]:
     return _cur()
 
 
+# The screen taken from the console (call with st_lock held).
+def _take():
+    if dr_on == 0:
+        dr_on = 1
+        dr_full = 1
+        ccon_hold(1)
+
+
+# The orientation (call with st_lock held).  Touch follows: in portrait the
+# screen is the touch panel's own frame.
+def _orient(portrait: uint32, madctl: uint32):
+    if portrait != 0:
+        _take()                         # the console must not draw landscape cells into it
+        st_madctl = madctl & 0xDF
+        ft_swap = 0
+    else:
+        st_madctl = (st_madctl & 0x08) | 0x20
+        ft_swap = 1
+    st7796_apply()
+    ft6336_set_screen(st_w, st_h)
+    dr_portrait = portrait
+    dr_full = 1
+
+
 # The list written becomes the screen.  0, -22 (a line is not an op: the
 # screen is unchanged), -12 (no memory for the band buffer).
 def draw_commit() -> int64:
     if _mem() < 0:
         return -12
-    nw: Ptr[uint8] = _new()
-    tt: Ptr[uint8] = _tmptxt()
-    cu: Ptr[uint8] = _cur()
-    i: uint32 = 0
-    while i < dr_new_n:
-        tt[i] = nw[i]
-        i = i + 1
-    n: int32 = _parse(_tmptxt(), dr_new_n, _op(_tmp(), 0))
-    if n < 0:
-        o: DtOut
-        o.p = &dr_errmsg[0]
-        o.n = 0
-        o.cap = 47
-        dt_s(&o, "draw: line ")
-        dt_u(&o, cast[uint64](dr_err_line))
-        dt_s(&o, " is not an op")
-        dr_errmsg[o.n] = 0
-        return dt_fail(-22, &dr_errmsg[0])
-    d: Box
-    d.x0 = 0x7FFFFFFF
-    d.y0 = 0x7FFFFFFF
-    d.x1 = 0 - 0x7FFFFFFF
-    d.y1 = 0 - 0x7FFFFFFF
-    if dr_full != 0 or dr_on == 0:
-        d.x0 = 0
-        d.y0 = 0
-        d.x1 = cast[int32](st_w)
-        d.y1 = cast[int32](st_h)
-    else:
-        k: uint32 = 0
-        un: uint32 = cast[uint32](n)
-        while k < un or k < dr_nops:
-            if k < un and k < dr_nops:
-                if _same(_op(_tmp(), k), _tmptxt(), _op(_ops(), k), _cur()) == 0:
-                    _grow(&d, _op(_tmp(), k))
-                    _grow(&d, _op(_ops(), k))
-            elif k < un:
-                _grow(&d, _op(_tmp(), k))
-            else:
-                _grow(&d, _op(_ops(), k))
-            k = k + 1
-    i = 0
-    while i < dr_new_n:
-        cu[i] = tt[i]
-        i = i + 1
-    dr_cur_n = dr_new_n
-    i = 0
-    while i < cast[uint32](n):
-        _copy(_op(_ops(), i), _op(_tmp(), i))
-        i = i + 1
-    dr_nops = cast[uint32](n)
+    if dr_written == 0 and dr_on != 0 and dr_full == 0:
+        return 0                        # nothing new
+    un: uint32 = dr_nops
+    if dr_written != 0:
+        n: int32 = _parse(_new(), dr_new_n, _tmp())
+        if n < 0:
+            o: DtOut
+            o.p = &dr_errmsg[0]
+            o.n = 0
+            o.cap = 47
+            dt_s(&o, "draw: line ")
+            dt_u(&o, cast[uint64](dr_err_line))
+            dt_s(&o, " is not an op")
+            dr_errmsg[o.n] = 0
+            return dt_fail(-22, &dr_errmsg[0])
+        un = cast[uint32](n)
     mutex_lock(&st_lock)                # the console finishes what it is drawing first
-    if dr_on == 0:
-        dr_on = 1
-        ccon_hold(1)
+    _take()
+    dr_ndmg = 0
+    if dr_full == 0 and dr_written != 0:
+        nw: Ptr[DrawOp] = _tmp()
+        od: Ptr[DrawOp] = _ops()
+        nt: Ptr[uint8] = _new()
+        ot: Ptr[uint8] = _cur()
+        no: uint32 = dr_nops
+        m: uint32 = un
+        if no < m:
+            m = no
+        p: uint32 = 0
+        while p < m and _same(_op(nw, p), nt, _op(od, p), ot) != 0:
+            p = p + 1
+        q: uint32 = 0
+        while q < m - p and _same(_op(nw, un - 1 - q), nt, _op(od, no - 1 - q), ot) != 0:
+            q = q + 1
+        i: uint32 = p
+        if no == un:
+            # as many ops as before: compared pair by pair
+            while i < no - q:
+                if _same(_op(nw, i), nt, _op(od, i), ot) == 0:
+                    _damage_op(_op(od, i))
+                    _damage_op(_op(nw, i))
+                i = i + 1
+        else:
+            while i < no - q:
+                _damage_op(_op(od, i))
+                i = i + 1
+            i = p
+            while i < un - q:
+                _damage_op(_op(nw, i))
+                i = i + 1
+    elif dr_full != 0:
+        dr_dmg[0].x0 = 0
+        dr_dmg[0].y0 = 0
+        dr_dmg[0].x1 = cast[int32](st_w)
+        dr_dmg[0].y1 = cast[int32](st_h)
+        dr_ndmg = 1
+    if dr_written != 0:
+        dr_cur = 1 - dr_cur
+        dr_cur_n = dr_new_n
+        dr_nops = un
+        dr_written = 0
     dr_full = 0
-    _draw(&d)
+    dr_last_px = 0
+    dr_last_rects = dr_ndmg
+    k: uint32 = 0
+    while k < dr_ndmg:
+        _draw(&dr_dmg[k])
+        k = k + 1
     dr_gen = dr_gen + 1
     mutex_unlock(&st_lock)
     return 0
@@ -534,8 +937,9 @@ def draw_scene_write(buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     nw: Ptr[uint8] = _new()
     if pos == 0:
         dr_new_n = 0
+    dr_written = 1
     if cast[uint64](dr_new_n) + n > cast[uint64](DRAW_TEXT):
-        return dt_fail(-27, "draw: the list is longer than 2048 bytes")
+        return dt_fail(-27, "draw: the list is longer than 8192 bytes")
     i: uint64 = 0
     while i < n:
         nw[dr_new_n] = buf[i]
@@ -553,23 +957,168 @@ def draw_console(give: uint32):
 
 def _console(give: uint32):
     if give != 0:
+        if dr_portrait != 0:
+            _orient(0, 0)
         if dr_on != 0 and dr_band != 0:
             # the console's cells end above the last rows (24 x 13 = 312 of
             # 320): those rows are cleared here, or the scene stays there
             y0: int32 = cast[int32]((st_h / 13) * 13)
             if y0 < cast[int32](st_h):
-                _rect(0, y0, cast[int32](st_w), cast[int32](st_h) - y0, 0, 0, cast[int32](st_w), y0, cast[int32](st_h))
+                bw_x0 = 0
+                bw_x1 = cast[int32](st_w)
+                bw_y0 = y0
+                bw_y1 = cast[int32](st_h)
+                _rect(0, y0, cast[int32](st_w), cast[int32](st_h) - y0, 0, 255)
                 st7796_window(0, cast[uint32](y0), st_w, st_h - cast[uint32](y0))
                 st7796_pixels(cast[Ptr[uint8]](dr_band), st_w * (st_h - cast[uint32](y0)) * 2)
         dr_on = 0
         dr_full = 1
         ccon_hold(0)
     else:
-        dr_on = 1
+        _take()
         dr_full = 1
-        ccon_hold(1)
 
 
+# ---- input --------------------------------------------------------------------
+def _evput(k: uint32, a: uint32, b: uint32, c: uint32):
+    irq: uint32 = cpu_irq_save()
+    if dr_en == DR_EVQ:
+        dr_ehead = (dr_ehead + 1) % DR_EVQ
+        dr_en = dr_en - 1
+        dr_edropped = dr_edropped + 1
+    i: uint32 = (dr_ehead + dr_en) % DR_EVQ
+    dr_ek[i] = cast[uint8](k)
+    dr_ea[i] = cast[uint16](a)
+    dr_eb[i] = cast[uint16](b)
+    dr_ec[i] = cast[uint8](c)
+    dr_en = dr_en + 1
+    cpu_irq_restore(irq)
+
+
+# A key from the keyboard: while the scene is shown it goes into the event
+# queue (1), otherwise it is the console's (0).  The board routes the
+# keyboard's bytes through here (boards/teensy41/devices.ad).
+#
+# A reader of `event` that has ended (a shell that crashed) cannot give the
+# screen back: the first key after that does, and goes to the console.
+def draw_keyin(c: uint32) -> uint32:
+    if dr_on == 0:
+        return 0
+    if dr_reader != 0:
+        t: Ptr[Thread] = thread_by_tid(dr_reader)
+        if t == cast[Ptr[Thread]](0) or t[0].state == T_ZOMBIE:
+            dr_reader = 0
+            draw_console(1)
+            return 0
+    _evput(1, c, 0, 0)
+    wq_wake_all(&ft_wq)
+    return 1
+
+
+# Touch events of the touch driver into the queue.
+def _pull_touch():
+    x: Array[1, uint32]
+    y: Array[1, uint32]
+    b: Array[1, uint32]
+    while ft6336_take(&x[0], &y[0], &b[0]) != 0:
+        _evput(2, x[0], y[0], b[0])
+
+
+# Queued events as lines into out (at most cap bytes, whole lines): the length.
+def draw_event_text(out: Ptr[uint8], cap: uint64) -> uint64:
+    _pull_touch()
+    o: DtOut
+    o.p = out
+    o.n = 0
+    o.cap = cap
+    while dr_en > 0 and o.n + 24 <= cap:
+        irq: uint32 = cpu_irq_save()
+        i: uint32 = dr_ehead
+        k: uint32 = cast[uint32](dr_ek[i])
+        a: uint32 = cast[uint32](dr_ea[i])
+        b: uint32 = cast[uint32](dr_eb[i])
+        c: uint32 = cast[uint32](dr_ec[i])
+        dr_ehead = (dr_ehead + 1) % DR_EVQ
+        dr_en = dr_en - 1
+        cpu_irq_restore(irq)
+        if k == 1:
+            dt_s(&o, "k ")
+            dt_u(&o, cast[uint64](a))
+        else:
+            dt_s(&o, "t ")
+            dt_u(&o, cast[uint64](a))
+            dt_c(&o, 32)
+            dt_u(&o, cast[uint64](b))
+            dt_c(&o, 32)
+            dt_u(&o, cast[uint64](c))
+        dt_c(&o, 10)
+    return o.n
+
+
+def _event_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    dr_reader = current_thread()[0].tid
+    t: Array[256, uint8]
+    cap: uint64 = n
+    if cap > 256:
+        cap = 256
+    l: uint64 = draw_event_text(&t[0], cap)
+    if l == 0:
+        to: uint64 = WAIT_FOREVER
+        if dr_timeout != 0:
+            to = dr_timeout
+        irq: uint32 = cpu_irq_save()
+        _pull_touch()
+        if dr_en == 0:
+            wq_wait(&ft_wq, to)
+        cpu_irq_restore(irq)
+        if thread_killed() != 0:
+            return -4
+        l = draw_event_text(&t[0], cap)
+    i: uint64 = 0
+    while i < l:
+        buf[i] = t[i]
+        i = i + 1
+    return cast[int64](l)
+
+
+# "k BYTE" / "t X Y B" lines into the queue.
+def draw_event_inject(buf: Ptr[uint8], n: uint64) -> int64:
+    a: uint64 = 0
+    while a < n:
+        b: uint64 = a
+        while b < n and buf[b] != 10:
+            b = b + 1
+        s: DtIn
+        dt_in(&s, &buf[a], b - a)
+        ok: Array[1, uint32]
+        ok[0] = 1
+        if dt_end(&s) != 0:
+            a = b + 1
+            continue
+        if dt_word(&s, "k") != 0:
+            v: uint64 = dt_num(&s, 0, &ok[0])
+            if ok[0] == 0 or v > 255 or dt_end(&s) == 0:
+                return dt_fail(-22, "draw event: k BYTE")
+            _evput(1, cast[uint32](v), 0, 0)
+        elif dt_word(&s, "t") != 0:
+            x: uint64 = dt_num(&s, 0, &ok[0])
+            y: uint64 = dt_num(&s, 0, &ok[0])
+            d: uint64 = dt_num(&s, 0, &ok[0])
+            if ok[0] == 0 or x > 4095 or y > 4095 or d > 1 or dt_end(&s) == 0:
+                return dt_fail(-22, "draw event: t X Y 0|1")
+            _evput(2, cast[uint32](x), cast[uint32](y), cast[uint32](d))
+        else:
+            return dt_fail(-22, "draw event: k BYTE or t X Y 0|1")
+        a = b + 1
+    wq_wake_all(&ft_wq)
+    return cast[int64](n)
+
+
+def _event_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return draw_event_inject(buf, n)
+
+
+# ---- the control file ------------------------------------------------------
 def draw_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
     o: DtOut
     o.p = out
@@ -589,6 +1138,10 @@ def draw_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
     dt_u(&o, dr_bands)
     dt_s(&o, " console ")
     dt_u(&o, cast[uint64](1 - dr_on))
+    dt_s(&o, " last ")
+    dt_u(&o, dr_last_px)
+    dt_s(&o, " rects ")
+    dt_u(&o, cast[uint64](dr_last_rects))
     dt_c(&o, 10)
     return o.n
 
@@ -599,22 +1152,42 @@ def draw_ctl(buf: Ptr[uint8], n: uint64) -> int64:
     if dt_end(&s) != 0:
         return cast[int64](n)
     r: int64 = 0
+    ok: Array[1, uint32]
+    ok[0] = 1
     if dt_word(&s, "commit") != 0:
         r = draw_commit()
     elif dt_word(&s, "console") != 0:
         draw_console(1)
     elif dt_word(&s, "noconsole") != 0:
         draw_console(0)
+    elif dt_word(&s, "portrait") != 0:
+        m: uint64 = 0x08
+        if dt_end(&s) == 0:
+            m = dt_num(&s, 1, &ok[0])
+            if ok[0] == 0 or m > 255:
+                return dt_fail(-22, "draw: portrait [MADCTL in hex]")
+        mutex_lock(&st_lock)
+        _orient(1, cast[uint32](m))
+        mutex_unlock(&st_lock)
+    elif dt_word(&s, "landscape") != 0:
+        mutex_lock(&st_lock)
+        _orient(0, 0)
+        mutex_unlock(&st_lock)
+    elif dt_word(&s, "timeout") != 0:
+        v: uint64 = dt_num(&s, 0, &ok[0])
+        if ok[0] == 0:
+            return dt_fail(-22, "draw: timeout MS")
+        dr_timeout = v
     else:
-        return dt_fail(-22, "draw: commit, console or noconsole")
+        return dt_fail(-22, "draw: commit, console, noconsole, portrait, landscape or timeout")
     if r < 0:
         return r
     return cast[int64](n)
 
 
 def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    t: Array[128, uint8]
-    l: uint64 = draw_ctl_text(&t[0], 128)
+    t: Array[160, uint8]
+    l: uint64 = draw_ctl_text(&t[0], 160)
     return devtree_text(&t[0], l, buf, n, pos)
 
 
@@ -635,4 +1208,5 @@ def _scene_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 def draw_start() -> int32:
     devtree_add("draw/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
     devtree_add("draw/scene", cast[uint64](&_scene_rd), cast[uint64](&_scene_wr), 0)
+    devtree_add("draw/event", cast[uint64](&_event_rd), cast[uint64](&_event_wr), 0)
     return 0

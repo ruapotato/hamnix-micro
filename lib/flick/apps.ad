@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's small apps, each a display-list producer drawn into
+# its window (320 x 460, below the status bar; x0, y0 its top left):
+#
+#   System       what the system says about itself: version, uptime,
+#                processes, memory, the panel and what it has drawn
+#                (/proc/version, /proc/uptime, /proc/meminfo, /proc/tasks,
+#                /dev/draw/ctl), read again every second
+#   Clock        the time (the real time once it is set, else the time up)
+#   Calculator   integer arithmetic on 64 bits: + - * / %, tap or type
+
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_get_jiffies() -> uint64
+
+AP_BG: uint32 = 0x0a0a0f
+AP_SURF: uint32 = 0x1a1a24
+AP_PRI: uint32 = 0x4a9eff
+AP_ACC: uint32 = 0xe94560
+AP_TXT: uint32 = 0xffffff
+AP_DIM: uint32 = 0x888899
+
+ap_file: Array[1024, uint8]
+
+
+# The first cap - 1 bytes of a file, NUL-terminated: the length.
+def read_file(path: Ptr[uint8], buf: Ptr[uint8], cap: uint32) -> uint32:
+    fd: int32 = sys_open(cast[Ptr[char]](path))
+    if fd < 0:
+        buf[0] = 0
+        return 0
+    n: uint32 = 0
+    while n + 1 < cap:
+        got: int64 = sys_read(fd, &buf[n], cast[uint64](cap - 1 - n))
+        if got <= 0:
+            break
+        n = n + cast[uint32](got)
+    sys_close(fd)
+    buf[n] = 0
+    return n
+
+
+# The number after `key` in buf (the first digits after it), or 0.
+def field(buf: Ptr[uint8], key: Ptr[uint8]) -> uint64:
+    i: uint32 = 0
+    kl: uint32 = slen(key)
+    while buf[i] != 0:
+        j: uint32 = 0
+        while j < kl and buf[i + j] == key[j]:
+            j = j + 1
+        if j == kl:
+            p: uint32 = i + kl
+            while buf[p] != 0 and (buf[p] < 48 or buf[p] > 57):
+                if buf[p] == 10:
+                    return 0
+                p = p + 1
+            v: uint64 = 0
+            while buf[p] >= 48 and buf[p] <= 57:
+                v = v * 10 + cast[uint64](buf[p] - 48)
+                p = p + 1
+            return v
+        i = i + 1
+    return 0
+
+
+# Seconds since boot.
+def uptime_s() -> uint64:
+    return sys_get_jiffies() / 100
+
+
+# "HH:MM:SS" of the real time, or "" while the clock is not set; secs[0] the
+# seconds since 1970 (0: not set).
+def realtime(out: Ptr[uint8], secs: Ptr[uint64]):
+    t: Array[64, uint8]
+    read_file("/proc/realtime", &t[0], 64)
+    secs[0] = 0
+    out[0] = 0
+    if t[0] < 48 or t[0] > 57:
+        return
+    # YYYY-MM-DDTHH:MM:SSZ <seconds>
+    i: uint32 = 0
+    while i < 8:
+        out[i] = t[11 + i]
+        i = i + 1
+    out[8] = 0
+    secs[0] = field(&t[0], "Z")
+
+
+# ---- System -------------------------------------------------------------------
+sy_ver: Array[96, uint8]
+sy_procs: uint64 = 0
+sy_memtotal: uint64 = 0
+sy_memfree: uint64 = 0
+sy_heapfree: uint64 = 0
+sy_heap: uint64 = 0
+sy_arenafree: uint64 = 0
+sy_gen: uint64 = 0
+sy_pixels: uint64 = 0
+sy_last: uint64 = 0
+sy_up: uint64 = 0
+
+
+def sys_refresh():
+    n: uint32 = read_file("/proc/version", &sy_ver[0], 96)
+    while n > 0 and (sy_ver[n - 1] == 10 or sy_ver[n - 1] == 13):
+        n = n - 1
+        sy_ver[n] = 0
+    read_file("/proc/meminfo", &ap_file[0], 1024)
+    sy_memtotal = field(&ap_file[0], "MemTotal:")
+    sy_memfree = field(&ap_file[0], "MemFree:")
+    sy_heap = field(&ap_file[0], "KernelHeap:")
+    sy_heapfree = field(&ap_file[0], "KernelHeapFree:")
+    sy_arenafree = field(&ap_file[0], "ProgArenaFree:")
+    read_file("/dev/draw/ctl", &ap_file[0], 1024)
+    sy_gen = field(&ap_file[0], " gen ")
+    sy_pixels = field(&ap_file[0], " pixels ")
+    sy_last = field(&ap_file[0], " last ")
+    read_file("/proc/tasks", &ap_file[0], 1024)
+    sy_procs = 0
+    i: uint32 = 0
+    while ap_file[i] != 0:
+        if ap_file[i] == 32 and ap_file[i + 1] == 112 and ap_file[i + 2] == 114 and ap_file[i + 3] == 111 and ap_file[i + 4] == 99 and ap_file[i + 5] == 32:
+            sy_procs = sy_procs + 1
+        i = i + 1
+    sy_up = uptime_s()
+
+
+ap_line: Array[64, uint8]
+
+
+def _row(x0: int32, y: int32, label: Ptr[uint8], value: Ptr[uint8]):
+    op_text(x0 + 16, y, label, AP_DIM)
+    op_text(x0 + 136, y, value, AP_TXT)
+
+
+def _kb(o: Ptr[uint32], kb: uint64):
+    put_u(&ap_line[0], o, kb, 1)
+    put_s(&ap_line[0], o, " KB")
+
+
+def sys_draw(x0: int32, y0: int32):
+    op_rfill(x0 + 12, y0 + 12, 48, 48, 12, AP_PRI)
+    op_icon(x0 + 20, y0 + 20, "info", AP_TXT)
+    op_big(x0 + 72, y0 + 14, 2, "Hamnix Micro", AP_TXT)
+    op_text(x0 + 72, y0 + 44, "Flick Micro shell", AP_DIM)
+    # the version line may be long: two rows of 48 characters
+    vl: uint32 = slen(&sy_ver[0])
+    if vl > 48:
+        op_textn(x0 + 16, y0 + 76, &sy_ver[0], 48, AP_TXT)
+        op_textn(x0 + 16, y0 + 92, &sy_ver[48], vl - 48, AP_TXT)
+    else:
+        op_textn(x0 + 16, y0 + 76, &sy_ver[0], vl, AP_TXT)
+    op_fill(x0 + 16, y0 + 114, 288, 1, AP_SURF)
+    y: int32 = y0 + 126
+    o: Array[1, uint32]
+    o[0] = 0
+    put_hms(&ap_line[0], &o[0], sy_up)
+    _row(x0, y, "Uptime", &ap_line[0])
+    o[0] = 0
+    put_u(&ap_line[0], &o[0], sy_procs, 1)
+    _row(x0, y + 22, "Processes", &ap_line[0])
+    o[0] = 0
+    _kb(&o[0], sy_memfree)
+    put_s(&ap_line[0], &o[0], " of ")
+    _kb(&o[0], sy_memtotal)
+    _row(x0, y + 44, "Memory free", &ap_line[0])
+    o[0] = 0
+    _kb(&o[0], sy_heapfree)
+    put_s(&ap_line[0], &o[0], " of ")
+    _kb(&o[0], sy_heap)
+    _row(x0, y + 66, "Kernel heap", &ap_line[0])
+    o[0] = 0
+    _kb(&o[0], sy_arenafree)
+    put_s(&ap_line[0], &o[0], " free")
+    _row(x0, y + 88, "Program arena", &ap_line[0])
+    op_fill(x0 + 16, y + 112, 288, 1, AP_SURF)
+    _row(x0, y + 124, "Panel", "ST7796U 320 x 480")
+    _row(x0, y + 146, "Touch", "FT6336U, polled")
+    o[0] = 0
+    put_u(&ap_line[0], &o[0], sy_gen, 1)
+    _row(x0, y + 168, "Frames drawn", &ap_line[0])
+    o[0] = 0
+    put_u(&ap_line[0], &o[0], sy_pixels, 1)
+    _row(x0, y + 190, "Pixels sent", &ap_line[0])
+    o[0] = 0
+    put_u(&ap_line[0], &o[0], sy_last, 1)
+    put_s(&ap_line[0], &o[0], " (")
+    # milliseconds on the SPI bus at 15 MHz: pixels x 16 bits / 15000
+    put_u(&ap_line[0], &o[0], sy_last * 16 / 15000, 1)
+    put_s(&ap_line[0], &o[0], " ms)")
+    _row(x0, y + 212, "Last frame", &ap_line[0])
+    op_textc(x0, 320, y0 + 430, "AGPL-3.0-or-later", AP_DIM)
+
+
+def sys_sub(out: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(out, &o[0], "up ")
+    put_hms(out, &o[0], sy_up)
+    put_s(out, &o[0], ", ")
+    put_u(out, &o[0], sy_memfree, 1)
+    put_s(out, &o[0], " KB free")
+
+
+# ---- Clock --------------------------------------------------------------------
+ck_txt: Array[16, uint8]
+ck_real: uint32 = 0
+
+
+def clk_refresh():
+    s: Array[1, uint64]
+    realtime(&ck_txt[0], &s[0])
+    ck_real = cast[uint32](s[0] != 0)
+    if ck_real == 0:
+        o: Array[1, uint32]
+        o[0] = 0
+        u: uint64 = uptime_s()
+        put_u(&ck_txt[0], &o[0], (u / 3600) % 100, 2)
+        put_s(&ck_txt[0], &o[0], ":")
+        put_u(&ck_txt[0], &o[0], (u / 60) % 60, 2)
+        put_s(&ck_txt[0], &o[0], ":")
+        put_u(&ck_txt[0], &o[0], u % 60, 2)
+
+
+def clk_draw(x0: int32, y0: int32):
+    op_icon(x0 + 144, y0 + 60, "clock", AP_ACC)
+    op_bigc(x0, 320, y0 + 150, 6, &ck_txt[0], AP_TXT)
+    if ck_real != 0:
+        op_textc(x0, 320, y0 + 250, "UTC", AP_DIM)
+    else:
+        op_textc(x0, 320, y0 + 250, "time since start (the clock is not set)", AP_DIM)
+        op_textc(x0, 320, y0 + 268, "setdate sets it", AP_DIM)
+
+
+def clk_sub(out: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(out, &o[0], &ck_txt[0])
+    if ck_real == 0:
+        put_s(out, &o[0], " up")
+
+
+# ---- Calculator -----------------------------------------------------------------
+ca_acc: int64 = 0
+ca_cur: int64 = 0
+ca_op: uint32 = 0                   # pending + - * / %
+ca_entry: uint32 = 0                # digits typed into ca_cur
+ca_err: uint32 = 0
+ca_disp: Array[24, uint8]
+
+
+# The buttons, row by row.  (A function, not a global initialised with the
+# string: in a program built RWPI a global cannot hold a literal's address.)
+def ca_keys() -> Ptr[uint8]:
+    return "C<%/789*456-123+00=="
+
+
+def calc_reset():
+    ca_acc = 0
+    ca_cur = 0
+    ca_op = 0
+    ca_entry = 0
+    ca_err = 0
+
+
+def _apply():
+    if ca_op == 43:
+        ca_acc = ca_acc + ca_cur
+    elif ca_op == 45:
+        ca_acc = ca_acc - ca_cur
+    elif ca_op == 42:
+        ca_acc = ca_acc * ca_cur
+    elif ca_op == 47 or ca_op == 37:
+        if ca_cur == 0:
+            ca_err = 1
+        elif ca_op == 47:
+            ca_acc = ca_acc / ca_cur
+        else:
+            ca_acc = ca_acc % ca_cur
+    else:
+        ca_acc = ca_cur
+
+
+# One key: a digit, + - * / %, = or Enter, Backspace (8 or 127), c / C / Esc.
+# 1 when it was one of those.
+def calc_key(c: uint32) -> uint32:
+    if c >= 48 and c <= 57:
+        if ca_err != 0:
+            calc_reset()
+        if ca_entry == 0:
+            ca_cur = 0
+        if ca_cur < 100000000000000000:
+            ca_cur = ca_cur * 10 + cast[int64](c - 48)
+        ca_entry = 1
+        return 1
+    if c == 43 or c == 45 or c == 42 or c == 47 or c == 37:
+        if ca_err != 0:
+            return 1
+        if ca_entry != 0 or ca_op == 0:
+            _apply()
+        ca_op = c
+        ca_entry = 0
+        ca_cur = ca_acc
+        return 1
+    if c == 61 or c == 13 or c == 10:
+        if ca_err == 0:
+            _apply()
+        ca_op = 0
+        ca_entry = 0
+        ca_cur = ca_acc
+        return 1
+    if c == 8 or c == 127 or c == 60:
+        ca_cur = ca_cur / 10
+        return 1
+    if c == 99 or c == 67 or c == 27:
+        calc_reset()
+        return 1
+    return 0
+
+
+def _disp():
+    o: Array[1, uint32]
+    o[0] = 0
+    if ca_err != 0:
+        put_s(&ca_disp[0], &o[0], "error")
+        return
+    v: int64 = ca_cur
+    if v < 0:
+        put_s(&ca_disp[0], &o[0], "-")
+        v = 0 - v
+    put_u(&ca_disp[0], &o[0], cast[uint64](v), 1)
+
+
+# Button k (0..19) of the 4 x 5 grid: its box in the window.
+def _btn(k: uint32, bx: Ptr[int32]):
+    col: int32 = cast[int32](k % 4)
+    row: int32 = cast[int32](k / 4)
+    bx[0] = 12 + col * 76
+    bx[1] = 116 + row * 68
+    bx[2] = 68
+    bx[3] = 60
+
+
+def calc_draw(x0: int32, y0: int32):
+    op_rfill(x0 + 12, y0 + 12, 296, 88, 12, 0x12121a)
+    if ca_op != 0:
+        o: Array[2, uint8]
+        o[0] = cast[uint8](ca_op)
+        o[1] = 0
+        op_text(x0 + 24, y0 + 22, &o[0], AP_ACC)
+    _disp()
+    n: int32 = cast[int32](slen(&ca_disp[0]))
+    op_big(x0 + 296 - n * 18, y0 + 44, 3, &ca_disp[0], AP_TXT)
+    bx: Array[4, int32]
+    k: uint32 = 0
+    while k < 20:
+        c: uint32 = cast[uint32](ca_keys()[k])
+        if k == 17 or k == 19:
+            k = k + 1
+            continue                    # the wide 0 and = take two places
+        _btn(k, &bx[0])
+        w: int32 = bx[2]
+        if k == 16 or k == 18:
+            w = 144
+        col: uint32 = AP_SURF
+        tc: uint32 = AP_TXT
+        if c == 43 or c == 45 or c == 42 or c == 47 or c == 37:
+            col = 0x24324a
+            tc = AP_PRI
+        elif c == 61:
+            col = AP_PRI
+        elif c == 67 or c == 60:
+            col = 0x3a1a24
+            tc = AP_ACC
+        op_rfill(x0 + bx[0], y0 + bx[1], w, bx[3], 10, col)
+        lab: Array[2, uint8]
+        lab[0] = cast[uint8](c)
+        lab[1] = 0
+        op_bigc(x0 + bx[0], w, y0 + bx[1] + 17, 2, &lab[0], tc)
+        k = k + 1
+
+
+# A tap at (x, y) in the window: 1 when it hit a button.
+def calc_tap(x: int32, y: int32) -> uint32:
+    bx: Array[4, int32]
+    k: uint32 = 0
+    while k < 20:
+        _btn(k, &bx[0])
+        if x >= bx[0] and x < bx[0] + bx[2] + 8 and y >= bx[1] and y < bx[1] + bx[3] + 8:
+            return calc_key(cast[uint32](ca_keys()[k]))
+        k = k + 1
+    return 0
+
+
+def calc_sub(out: Ptr[uint8]):
+    _disp()
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(out, &o[0], "= ")
+    put_s(out, &o[0], &ca_disp[0])

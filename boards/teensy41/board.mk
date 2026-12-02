@@ -13,11 +13,14 @@
 IMAGES := hmicro
 BOARD_ALL := $(B)/hmicro.hex $(B)/hmicro.bin
 PROG_ABI := rwpi
-# The glyphs of the panel's text console (drivers/display/ccon.ad).
-BOARD_COBJS := $(B)/c/font6x13.o
+# The glyphs of the panel's text console (drivers/display/ccon.ad) and the
+# icons of /dev/draw (drivers/display/icons.c).
+BOARD_COBJS := $(B)/c/font6x13.o $(B)/c/icons.o
 PROG_AFLAGS := --llvm-optsize
 # crel is a test of PIE relocations (an RWPI program cannot have them).
 PROGS_SKIP := crel
+# The gesture shell on the kit's panel (docs/flick-micro.md).
+PROGS_BOARD := flick
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768

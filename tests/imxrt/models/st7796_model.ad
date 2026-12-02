@@ -4,14 +4,19 @@
 # lpspi_model.ad hands it every byte it shifts out while the hook is on)
 # with D/CX read from the GPIO2 model (bit 11, Teensy pin 9).  My reading
 # of the ST7796S data sheet: commands SWRESET 01, SLPOUT 11, INVOFF/ON
-# 20/21, DISPON 29, CASET 2A, RASET 2B, RAMWR 2C, MADCTL 36, COLMOD 3A; with
-# MADCTL's MV set the frame memory is addressed as 480 columns x 320 rows
-# (only that orientation is modelled; others are counted as errors).  The
-# picture is kept as RGB565, one word per pixel.
+# 20/21, DISPON 29, CASET 2A, RASET 2B, RAMWR 2C, MADCTL 36, COLMOD 3A.
+# The frame memory is the panel's native 320 columns x 480 rows; with
+# MADCTL's MV set it is addressed as 480 columns x 320 rows (column address
+# = native row, row address = native column), without MV natively (portrait).
+# MX and MY (mirroring) are not modelled: pixels sent with either set are
+# counted as errors.  The picture is kept as RGB565, one word per pixel.
+# sm_px(x, y), SM_W and SM_H are in the orientation set now.
 
 from tests.imxrt.models.gpio_model import mg_dr
 
-SM_W: uint32 = 480
+SM_NW: uint32 = 320                 # native
+SM_NH: uint32 = 480
+SM_W: uint32 = 480                  # as addressed now (sm_orient)
 SM_H: uint32 = 320
 sm_fb: Array[153600, uint16]
 sm_cmd: uint32 = 0
@@ -49,6 +54,8 @@ def sm_reset():
     sm_slpout = 0
     sm_dispon = 0
     sm_colmod = 0
+    sm_madctl = 0x20
+    sm_orient()
     sm_madctl = 0
     sm_inv = 0
     sm_pixels = 0
@@ -57,8 +64,24 @@ def sm_reset():
     sm_ncmd = 0
 
 
+def sm_orient():
+    if (sm_madctl & 0x20) != 0:
+        SM_W = SM_NH
+        SM_H = SM_NW
+    else:
+        SM_W = SM_NW
+        SM_H = SM_NH
+
+
+# The native index of (x, y) as addressed now.
+def _at(x: uint32, y: uint32) -> uint32:
+    if (sm_madctl & 0x20) != 0:
+        return x * SM_NW + y
+    return y * SM_NW + x
+
+
 def sm_px(x: uint32, y: uint32) -> uint32:
-    return cast[uint32](sm_fb[y * SM_W + x])
+    return cast[uint32](sm_fb[_at(x, y)])
 
 
 def _pixel(v: uint32):
@@ -66,10 +89,10 @@ def _pixel(v: uint32):
     if sm_y > sm_ye:
         sm_overrun = sm_overrun + 1
         return
-    if (sm_madctl & 0x20) == 0 or sm_x >= SM_W or sm_y >= SM_H:
+    if (sm_madctl & 0xC0) != 0 or sm_x >= SM_W or sm_y >= SM_H:
         sm_errors = sm_errors + 1
     else:
-        sm_fb[sm_y * SM_W + sm_x] = cast[uint16](v)
+        sm_fb[_at(sm_x, sm_y)] = cast[uint16](v)
     sm_x = sm_x + 1
     if sm_x > sm_xe:
         sm_x = sm_xs
@@ -114,6 +137,7 @@ def sm_byte(b: uint32):
         sm_colmod = b
     elif sm_cmd == 0x36 and sm_np == 1:
         sm_madctl = b
+        sm_orient()
     elif sm_cmd == 0x2A and sm_np == 4:
         sm_xs = (sm_par[0] << 8) | sm_par[1]
         sm_xe = (sm_par[2] << 8) | sm_par[3]

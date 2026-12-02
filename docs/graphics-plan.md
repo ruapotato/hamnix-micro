@@ -379,7 +379,11 @@ are not for it.
 
 ### 4.4 Stage b: the draw device and touch
 
-**Status (2026-12-01):** a first step exists, in the kit test only (not on a
+**Status (2026-12-01, later):** the shell of [`flick-micro.md`](flick-micro.md)
+runs on `/dev/draw` in the emulator: portrait, `rfill`, `line`, `big`,
+`icon`, alpha, up to four damage rectangles and the event file
+(`/dev/draw/event`, keys and touch) are done; `clip` and `image` are not.
+**Earlier status (2026-12-01):** a first step exists, in the kit test only (not on a
 panel): `drivers/display/draw.ad` (`/dev/draw/scene` and `ctl` with
 `commit`, `console`, `noconsole`; `fill`/`rect`, `stroke`, `text`,
 `glyphs`; bands of 16 rows; damage as the bounding box of the ops that

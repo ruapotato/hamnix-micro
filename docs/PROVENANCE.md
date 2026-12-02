@@ -87,3 +87,14 @@ place.
   ST7796S data sheet V1.0.
 * The LPSPI and clock-root limits: NXP IMXRT1060CEC rev 0.1 (table 57) and
   the i.MX RT1060 reference manual rev 3 (table 14-5).
+
+## The gesture shell (2026-12-01)
+
+* Icons: Lucide (lucide-static 0.460.0 on npm), ISC licence; 15 SVG files
+  kept unmodified in third_party/lucide with the licence and hashes in its
+  UPSTREAM (`make test-teensy` checks them). scripts/lucide2mask.py draws
+  them into 4-bit alpha masks at build time (drivers/display/icons.c).
+* flick (user/progs/flick.ad, lib/flick/) takes the ideas and the look of
+  Flick, David Hamner's Linux phone shell (GPL-3.0; Rust, Slint, QML): the
+  palette, an app grid, edge gestures, cards for open apps. No Flick code is
+  used. ([`flick-micro.md`](flick-micro.md))

@@ -1260,6 +1260,11 @@ cat $B/oom_inject.log
 python3 -I tests/shell/soak.py $B/hmicro.elf $B/soak 5 1 qemu > $B/soak.log 2>&1; src=$?
 cat $B/soak.log
 [ $src -eq 0 ] && ok "soak: $(sed -n 's/^soak: \([0-9]* rounds of [0-9]* jobs ([0-9]* commands)\).*/\1/p' $B/soak.log): the same answers every round, the shell's heap and the kernel's heap do not grow" || bad "soak: $(grep -c PROBLEM $B/soak.log) problems ($B/soak.log)"
+# Long loops and scripts in one line, in the foreground and in a background
+# shell at once: collected while they run (tests/shell/loops.sh).
+bash tests/shell/loops.sh qemu $B/hmicro.elf > $B/loops.log 2>&1; lprc=$?
+cat $B/loops.log
+[ $lprc -eq 0 ] && ok "loops: $(grep -c '^\[loops\] ok' $B/loops.log) checks: loops of thousands of turns and a sourced script, with a background shell looping 300 times with programs; their garbage collected as they ran" || bad "loops: $(grep -c '^\[loops\] FAIL' $B/loops.log) checks failed ($B/loops.log)"
 # Bytes at the console that nobody typed (tests/shell/fuzz_console.py): the
 # echo of a PC terminal line left in its default mode (the shell must not
 # take its own output as commands), ModemManager's probes, a broken

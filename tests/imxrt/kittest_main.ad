@@ -262,16 +262,13 @@ def dctl(t: Ptr[uint8]) -> int64:
     return draw_ctl(t, n)
 
 
-def scene1() -> Ptr[uint8]:
-    return "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #ff0000\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\n"
+SCENE1: Ptr[uint8] = "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #ff0000\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\n"
 
 
-def scene2() -> Ptr[uint8]:
-    return "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #00ff00\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\n"
+SCENE2: Ptr[uint8] = "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #00ff00\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\n"
 
 
-def scene3() -> Ptr[uint8]:
-    return "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #00ff00\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\nfill 300 150 10 10 #ff00ff\n"
+SCENE3: Ptr[uint8] = "# a test card\nfill 0 0 480 320 #000080\nfill 20 20 200 100 #00ff00\nstroke 10 10 460 300 2 #ffffff\n\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\ntext 240 211 \"baseline 211\" #00ff00ff\nfill 470 310 50 50 #00ff00\nfill 300 150 10 10 #ff00ff\n"
 
 
 
@@ -281,7 +278,7 @@ def test_draw():
     check(cast[uint32](draw_mem_size() <= 27000), "draw: its memory is at most 27000 bytes")
     draw_setup(cast[uint64](&drawmem[0]))
     p0: uint32 = sm_pixels
-    r1: int64 = scene(scene1())
+    r1: int64 = scene(SCENE1)
     r2: int64 = dctl("commit")
     check(cast[uint32](r1 > 0 and r2 > 0), "draw: a scene of 6 ops (and a comment, an empty line) is committed")
     check(cast[uint32](sm_pixels - p0 == 480 * 320 and sm_errors == 0 and sm_overrun == 0), "draw: the first commit draws the whole screen once, in bands, every pixel inside its window")
@@ -296,21 +293,21 @@ def test_draw():
     check(same_str(&t[0], l, "size 480 320 depth 16 gen 1 ops 6 pixels 153600 bands 20 console 0\n"), "draw: ctl: size, 1 commit, 6 ops, 153600 pixels in 20 bands of 16 rows, console off")
     sl: Array[1, uint64]
     sp: Ptr[uint8] = draw_scene_text(&sl[0])
-    check(cast[uint32](dr_nops == 6) & same_str(sp, sl[0], scene1()), "draw: the scene file reads back the committed list")
+    check(cast[uint32](dr_nops == 6) & same_str(sp, sl[0], SCENE1), "draw: the scene file reads back the committed list")
     p0 = sm_pixels
-    scene(scene2())
+    scene(SCENE2)
     draw_commit()
     check(cast[uint32](sm_pixels - p0 == 200 * 100 and sm_px(20, 20) == 0x07E0 and sm_px(219, 119) == 0x07E0), "draw: one op's colour changed: only its 200 x 100 pixels are sent again")
     p0 = sm_pixels
-    scene(scene3())
+    scene(SCENE3)
     draw_commit()
     check(cast[uint32](sm_pixels - p0 == 100 and sm_px(305, 155) == 0xF81F), "draw: an op added: its 10 x 10 pixels only")
     p0 = sm_pixels
-    scene(scene2())
+    scene(SCENE2)
     draw_commit()
     check(cast[uint32](sm_pixels - p0 == 100 and sm_px(305, 155) == 0x0010), "draw: the op removed: its 10 x 10 pixels drawn again from what is under it")
     p0 = sm_pixels
-    scene(scene2())
+    scene(SCENE2)
     draw_commit()
     check(cast[uint32](sm_pixels - p0 == 0), "draw: the same list again: nothing sent")
     dump_panel("draw")

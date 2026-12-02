@@ -1,0 +1,23 @@
+# Long loops and scripts in one command line (tests/shell/loops.sh): the
+# arenas are collected while a loop turns and between a script's lines, so
+# their length is not limited by memory.  A background shell runs a loop of
+# 300 turns with three programs a turn while the foreground one runs its own.
+!limit 900
+arenas gc
+echo 'for i in range(300) { echo w 50 80 5a a5 c3 > /tmp/lx ; v = $(cat /tmp/lx) ; cat /tmp/lx | tail -1 >> /tmp/lo }' > /tmp/l.hsh
+echo 'wc < /tmp/lo > /tmp/lw' >> /tmp/l.hsh
+echo 'echo bg-done $v' >> /tmp/l.hsh
+echo 'arenas' >> /tmp/l.hsh
+echo 'exit 0' >> /tmp/l.hsh
+hamsh /tmp/l.hsh > /tmp/lb.out &
+t = 0 ; for i in range(3000) { t = t + i ; s = "n$i" } ; echo fg-for $t $s ; arenas
+n = 0 ; while n < 2000 { n = n + 1 ; w = [n, "x$n"] } ; echo fg-while $n $w ; arenas
+xs = [] ; for i in range(200) { xs = xs + [i] } ; l = len(xs) ; e = xs[199] ; echo fg-list $l $e ; arenas
+xs = 0
+echo yes > /tmp/ly ; for i in range(40) { u = $(cat /tmp/ly) } ; echo fg-subst $u $i ; arenas
+wait
+cat /tmp/lb.out /tmp/lw
+for i in range(60) { echo "m = [$i, 2, 3] ; k = \"line $i\"" >> /tmp/m.hsh } ; echo 'echo script-done $k' >> /tmp/m.hsh ; echo arenas >> /tmp/m.hsh
+source /tmp/m.hsh
+rm /tmp/lo /tmp/lx /tmp/lw /tmp/ly /tmp/l.hsh /tmp/lb.out /tmp/m.hsh
+arenas gc

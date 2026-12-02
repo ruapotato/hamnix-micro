@@ -8202,6 +8202,25 @@ def _kwarg_node(node: int32, name: Ptr[uint8]) -> int32:
     return 0
 
 
+def _range_args(node: int32, rg: Ptr[int64]):
+    # range(stop) / range(start, stop) / range(start, stop, step): start,
+    # stop and step into rg[0..2].
+    nargs: uint64 = nd_kn[cast[uint64](node)] - cast[uint64](nd_c[cast[uint64](node)])
+    rg[0] = 0
+    rg[2] = 1
+    k: uint64 = 0
+    if nargs >= 2:
+        rg[0] = _val_as_int(eval_expr(nd_kid_at(node, 0)))
+        k = 1
+    rg[1] = 0
+    if nargs >= 1:
+        rg[1] = _val_as_int(eval_expr(nd_kid_at(node, k)))
+    if nargs >= 3:
+        rg[2] = _val_as_int(eval_expr(nd_kid_at(node, 2)))
+    if rg[2] == 0:
+        rg[2] = 1
+
+
 def eval_call(node: int32) -> int32:
     sb_slice_buf: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Built-in expression functions + user-defined functions.
@@ -8602,20 +8621,12 @@ def eval_call(node: int32) -> int32:
         return v_list_begin()
     # range(stop) / range(start, stop) / range(start, stop, step)
     if cstr_eq(fname, "range") != 0:
-        start: int64 = 0
-        stop: int64 = 0
-        step: int64 = 1
-        if nargs == 1:
-            stop = _val_as_int(eval_expr(nd_kid_at(node, 0)))
-        elif nargs >= 2:
-            start = _val_as_int(eval_expr(nd_kid_at(node, 0)))
-            stop = _val_as_int(eval_expr(nd_kid_at(node, 1)))
-            if nargs >= 3:
-                step = _val_as_int(eval_expr(nd_kid_at(node, 2)))
-        if step == 0:
-            step = 1
+        rg: Array[3, int64]
+        _range_args(node, &rg[0])
+        stop: int64 = rg[1]
+        step: int64 = rg[2]
         base: uint64 = comp_out_n
-        r: int64 = start
+        r: int64 = rg[0]
         guard: int64 = 0
         while ((step > 0 and r < stop) or (step < 0 and r > stop)) \
                 and guard < 1000000 and rt_fault == 0:
@@ -13941,6 +13952,8 @@ def exec_block(node: int32) -> int32:
     if node == 0:
         return EX_NORMAL
     nu: uint64 = cast[uint64](node)
+    gf: Array[6, uint32]
+    gc_floor(&gf[0])
     i: uint64 = 0
     while i < nd_kn[node]:
         # IDLE-CPU HANG FIX: a block's statement count can never exceed the
@@ -13972,6 +13985,7 @@ def exec_block(node: int32) -> int32:
             return exf
         if ex != EX_NORMAL:
             return ex
+        gc_point(&gf[0])
         i = i + 1
     return EX_NORMAL
 
@@ -14482,6 +14496,8 @@ def exec_if(node: int32) -> int32:
 def exec_while(node: int32) -> int32:
     nu: uint64 = cast[uint64](node)
     guard: uint64 = 0
+    gf: Array[6, uint32]
+    gc_floor(&gf[0])
     while True:
         cond: int32 = eval_expr(nd_a[nu])
         if v_is_truthy(cond) == 0:
@@ -14492,6 +14508,7 @@ def exec_while(node: int32) -> int32:
         if ex == EX_RETURN or ex == EX_ERROR or ex == EX_EXIT:
             return ex
         # EX_CONTINUE / EX_NORMAL: keep looping
+        gc_point(&gf[0])
         guard = guard + 1
         if guard > 100000:
             break
@@ -14506,12 +14523,32 @@ def exec_for(node: int32) -> int32:
     # snapshot the expanded items into an interned-string list value up
     # front and iterate that.
     nu: uint64 = cast[uint64](node)
+    gf: Array[6, uint32]                # gc_point
     # Expression-iterable / tuple-unpack mode (#110): nd_a is the iterable
     # expression, kids are the target names (>1 = unpack each element).
     if nd_c[nu] != 0:
+        # Hamnix Micro: `for i in range(...)` counts instead of making the
+        # list first (a cell and an element per number: range(5000) was
+        # more values than the shell may have).
+        rn: uint64 = cast[uint64](nd_a[nu])
+        if nd_kind[rn] == ND_CALL and nd_kn[nu] == 1 and cstr_eq(str_ptr(nd_str[rn]), "range") != 0:
+            rg: Array[3, int64]
+            _range_args(nd_a[nu], &rg[0])
+            gc_floor(&gf[0])
+            while rt_fault == 0 and ((rg[2] > 0 and rg[0] < rg[1]) or (rg[2] < 0 and rg[0] > rg[1])):
+                _comp_bind(node, v_int(rg[0]))
+                exr: int32 = exec_block(nd_b[nu])
+                if exr == EX_BREAK:
+                    break
+                if exr == EX_RETURN or exr == EX_ERROR or exr == EX_EXIT:
+                    return exr
+                gc_point(&gf[0])
+                rg[0] = rg[0] + rg[2]
+            return EX_NORMAL
         iter: int32 = eval_expr(nd_a[nu])
         n2: uint64 = _iter_count(iter)
         i2: uint64 = 0
+        gc_floor(&gf[0])
         while i2 < n2:
             _comp_bind(node, _iter_get(iter, i2))
             ex2: int32 = exec_block(nd_b[nu])
@@ -14519,6 +14556,7 @@ def exec_for(node: int32) -> int32:
                 break
             if ex2 == EX_RETURN or ex2 == EX_ERROR or ex2 == EX_EXIT:
                 return ex2
+            gc_point(&gf[0])
             i2 = i2 + 1
         return EX_NORMAL
     var: uint64 = nd_str[nu]
@@ -14536,6 +14574,7 @@ def exec_for(node: int32) -> int32:
             if sv != 0 and val_type[cast[uint64](sv)] == VT_SET:
                 sn: uint64 = _iter_count(sv)
                 si: uint64 = 0
+                gc_floor(&gf[0])
                 while si < sn:
                     scope_set(var, _iter_get(sv, si))
                     exs: int32 = exec_block(nd_b[nu])
@@ -14543,6 +14582,7 @@ def exec_for(node: int32) -> int32:
                         return EX_NORMAL
                     if exs == EX_RETURN or exs == EX_ERROR or exs == EX_EXIT:
                         return exs
+                    gc_point(&gf[0])
                     si = si + 1
                 return EX_NORMAL
     argc: int32 = _argv_build(node)
@@ -14559,6 +14599,7 @@ def exec_for(node: int32) -> int32:
         j = j + 1
     i: uint64 = 0
     n: uint64 = val_ec[cast[uint64](items)]
+    gc_floor(&gf[0])
     while i < n:
         scope_set(var, v_list_get(items, i))
         ex: int32 = exec_block(nd_b[nu])
@@ -14566,6 +14607,7 @@ def exec_for(node: int32) -> int32:
             break
         if ex == EX_RETURN or ex == EX_ERROR or ex == EX_EXIT:
             return ex
+        gc_point(&gf[0])
         i = i + 1
     return EX_NORMAL
 
@@ -17256,6 +17298,13 @@ def _gc_tables() -> int32:
     gc_str_stage_cap = stage
     return 1
 gc_runs:     uint64 = 0          # collections performed this session
+# Hamnix Micro: a collection inside a line (gc_point) has floors: what was
+# made before them -- strings, nodes, kid slots, values, elements -- is
+# taken as live and does not move, because the evaluator's frames that are
+# waiting further up hold its numbers and addresses.  Between lines they
+# are the bottoms of the arenas.
+gc_fl:       Array[5, uint64]     # [1..4]: nodes, kid slots, values, elements
+gc_fl_str:   uint64 = 1           # strings (offset 0 is "" and stays)
 gc_str_skipped: uint64 = 0       # collections whose live strings overflowed
 
 
@@ -17410,8 +17459,8 @@ def _gc_str_take(off: uint64, mode: int32) -> uint64:
     # staging buffer and return its post-blit arena offset. Two slots
     # holding the SAME ref are copied twice — strings are immutable, so a
     # duplicate is only (bounded) waste, never a semantic change.
-    if off == 0:
-        return 0                            # offset 0 == "" stays ""
+    if off < gc_fl_str:
+        return off                          # "" (0), or below the floor
     if off >= STR_ARENA_MAX:
         return 0
     ln: uint64 = str_len(off)
@@ -17427,7 +17476,7 @@ def _gc_str_take(off: uint64, mode: int32) -> uint64:
         i = i + 1
     gc_str_stage[d + ln] = 0
     gc_str_cur = d + ln + 1
-    return d + 1                            # arena offset 0 stays ""
+    return d + gc_fl_str
 
 
 def _gc_str_pass(mode: int32):
@@ -17549,6 +17598,14 @@ def gc_collect():
         si = si + 1
     _gc_push_vl(eval_retval)
     _gc_push_vl(raised_val)
+    fl: int32 = 1
+    while cast[uint64](fl) < gc_fl[1]:
+        _gc_push_nd(fl)
+        fl = fl + 1
+    fl = 1
+    while cast[uint64](fl) < gc_fl[3]:
+        _gc_push_vl(fl)
+        fl = fl + 1
     # --- 3. mark. Values FIRST: a VT_FUNC / VT_NS cell roots a node tree.
     _gc_mark_values()
     _gc_mark_nodes()
@@ -17563,7 +17620,7 @@ def gc_collect():
     newk: uint64 = 1                     # kid slot 0 stays the terminator
     s: uint64 = 1
     while s < nd_kid_cursor:
-        if gc_fwd_kd[s] == GC_MARKED:
+        if gc_fwd_kd[s] == GC_MARKED or s < gc_fl[2]:
             gc_fwd_kd[s] = cast[int32](newk)
             newk = newk + 1
         s = s + 1
@@ -17650,6 +17707,8 @@ def gc_collect():
             p = p + 1
             continue
         ou: uint64 = cast[uint64](ow)
+        if p < gc_fl[4]:
+            dst = p                         # below the floor: stays
         ln: uint64 = val_ec[ou]
         if val_type[ou] == VT_DICT:
             ln = ln * 2
@@ -17660,6 +17719,8 @@ def gc_collect():
         val_es[ou] = dst
         dst = dst + ln
         p = p + ln
+    if dst < gc_fl[4]:
+        dst = gc_fl[4]
     val_elem_cursor = dst
     # An empty list/dict/set has no span; point it at the top so its first
     # append is already contiguous (what v_list_begin would have done).
@@ -17682,7 +17743,25 @@ def gc_collect():
     # --- 10. compact the string arena (measure, then stage + blit back)
     _gc_str_pass(0)
     ms_n(3, gc_str_cur)
-    if sb_live != 0:
+    # Inside a line the line buffers above the floor are given up (whoever
+    # took them has returned); the argument stack only when it is empty.
+    blocked: int32 = 0
+    fla: uint32 = cast[uint32](&str_arena[gc_fl_str])
+    if gc_fl_str > 1:
+        sk: uint64 = 0
+        while sk < SB_NSLOT:
+            if sb_addr[sk] >= fla:
+                if sk == SB_ARGSTK and _argstk_n != 0:
+                    blocked = 1
+                else:
+                    sb_addr[sk] = 0
+                    sb_live = sb_live - 1
+                    if sk == SB_ARGSTK:
+                        _argstk_cap = 0
+            sk = sk + 1
+    elif sb_live != 0:
+        blocked = 1
+    if blocked != 0:
         # Hamnix Micro: in the middle of a line (`arenas gc`) with line
         # buffers in use: the strings stay where they are.
         gc_str_skipped = gc_str_skipped + 1
@@ -17692,11 +17771,69 @@ def gc_collect():
         str_arena[0] = 0
         bi: uint64 = 0
         while bi < total:
-            str_arena[1 + bi] = gc_str_stage[bi]
+            str_arena[gc_fl_str + bi] = gc_str_stage[bi]
             bi = bi + 1
-        str_cursor = 1 + total
+        str_cursor = gc_fl_str + total
     else:
         gc_str_skipped = gc_str_skipped + 1
+
+
+# Hamnix Micro: collection inside a line.  A loop's turns and a script's
+# statements are one line to the collector above, which leaves everything
+# they made in the arenas until the line is done: `for i in range(N)`
+# took about 170 bytes a turn and a long script all it ever made, so a
+# loop of some hundreds of turns ran out of memory on the Feather (0.8 too,
+# sooner: its arenas were fixed).  So at the end of every statement of a
+# block and of every turn of a loop -- where all that the turn's frames made
+# is either reachable from the roots or garbage -- gc_point collects above
+# the floors the block or loop took when it began (gc_floor): what is older
+# may be held by the frames waiting further up and stays where it is.  It
+# collects when GC_STEP more bytes were made since it last looked, so a
+# turn costs one comparison.
+GC_STEP: uint32 = 2048
+
+
+def gc_floor(f: Ptr[uint32]):
+    f[0] = cast[uint32](str_cursor)
+    f[1] = cast[uint32](nd_count)
+    f[2] = cast[uint32](nd_kid_cursor)
+    f[3] = cast[uint32](val_count)
+    f[4] = cast[uint32](val_elem_cursor)
+    f[5] = 0
+
+
+def _gc_made(f: Ptr[uint32]) -> uint32:
+    # Bytes, about, made since the floors; 0xFFFFFFFF when an arena is
+    # below its floor (`arenas gc` collected under them).
+    sc: uint32 = cast[uint32](str_cursor)
+    nc: uint32 = cast[uint32](nd_count)
+    kc: uint32 = cast[uint32](nd_kid_cursor)
+    vc: uint32 = cast[uint32](val_count)
+    ec: uint32 = cast[uint32](val_elem_cursor)
+    if sc < f[0] or nc < f[1] or kc < f[2] or vc < f[3] or ec < f[4]:
+        return 0xFFFFFFFF
+    return sc - f[0] + 37 * (nc - f[1]) + 8 * (kc - f[2]) + 25 * (vc - f[3]) + 4 * (ec - f[4])
+
+
+def gc_point(f: Ptr[uint32]):
+    made: uint32 = _gc_made(f)
+    if made == 0xFFFFFFFF:
+        gc_floor(f)
+        return
+    if made < f[5] + GC_STEP or rt_fault != 0:
+        return
+    gc_fl_str = cast[uint64](f[0])
+    k: uint64 = 1
+    while k < 5:
+        gc_fl[k] = cast[uint64](f[k])
+        k = k + 1
+    gc_collect()
+    gc_fl_str = 1
+    k = 1
+    while k < 5:
+        gc_fl[k] = 0
+        k = k + 1
+    f[5] = _gc_made(f)
 
 
 def _builtin_arenas():

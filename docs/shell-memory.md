@@ -122,7 +122,8 @@ used or not, the collector's tables among them.
 | the collector's tables | 11,264, always | | needed during a collection only | borrowed above the heap while it runs |
 
 "Most one line added" is the number that a static size has to cover,
-because the collector runs between command lines, never inside one:
+because the collector ran between command lines, never inside one (it
+also runs inside a line now, section 11):
 `for i in range(100) { t = t + i * 2 }` needs 402 value cells. With 256
 it ended in "value arena exhausted". On QEMU, where nothing was in the
 way, a recursive `fib(14)` took 2,091 cells in one line.
@@ -719,3 +720,65 @@ console cable with `tools/hmflash.py` and tried by hand:
 
 Not tried on the board: the limits table, out of memory, the soak, `vi`,
 `sort` of a large input, 9P with this image.
+
+## 11. Loops and scripts: collected while they run (2026-12-01)
+
+A loop's turns and a script's lines are one command line to the collector
+of section 5, which runs when the line is done. Everything a turn made
+stayed in the arenas until then: `for i in range(150) { echo ... > f ;
+... }` took about 170 bytes of strings and values a turn, and a script run
+by `hamsh FILE` or `source` kept all its lines made. On the Feather, a
+second shell running such a loop of 150 turns in the background (the
+CardKB/bus test of `renode_robot.sh` at first) ended with
+`hamsh: runtime error: out of memory (strings)`.
+
+**It was not a regression.** Version 0.8 had the same growth (its
+`arenas` show it on QEMU: 4 values and 41 bytes a turn, reclaimed only at
+the next line) and fixed tables: on the Feather its second shell does not
+start at all (`exec: OUT OF MEMORY (ENOMEM) loading /bin/hamsh`), and the
+same loop of 150 turns in the foreground ends with `value arena exhausted
+(VAL_MAX=256 live cells)`. The smaller shell got further (the arenas grow)
+and ran out later.
+
+**Now** the collector also runs inside a line, at the end of every turn of
+a loop (`for`, `while`) and of every statement of a block (a script's
+lines, a function's body), when 2,048 bytes or more were made since it last
+looked there (`gc_point` in `hamsh.ad`). Such a collection has floors: what
+was made before the loop or block began is taken as live and stays where
+it is, because the evaluator frames waiting further up (a function call
+half evaluated, a list being built, the script's text) hold its numbers
+and addresses; only what was made since is marked from the roots and
+moved down. At that point every frame that made something since the
+floor has returned, so whatever is not reachable is garbage. Line
+buffers taken since the floor are given up with it (section 7).
+`for i in range(...)` also counts instead of making the list of numbers
+first (it was a value and an element a number: `range(5000)` was more
+values than the shell may have).
+
+| | before | now |
+|--|--:|--:|
+| `t = 0 ; for i in range(3000) { t = t + i ; s = "n$i" }`, values in use at its end (QEMU) | 9,005 | 37 |
+| the same, string bytes | 24,331 | 1,529 |
+| `while` of 2,000 turns making a list each | 12,008 values | 8 |
+| on the Feather: a background shell, 300 turns of three programs, while the foreground one loops 3,000 times | out of memory at about 150 | runs; 8 values at its end |
+| `for i in range(20000)` | too many values | runs |
+
+The cost: 1,480 bytes of code in the Feather image (20,648 bytes were
+left below the 0xAD000 limit, 19,168 now), 48 bytes of the shell's static
+data, 24 bytes of stack for each block and loop being run (the deepest
+the shell's stack went in `renode_shellmem.sh`, the recursion test: 6,108
+bytes of 8,192, 5,532 before). The shell at its first prompt is the same
+block of 28 KB (`ps`), its heap the same 7,352 bytes.
+
+Tested by `tests/shell/loops.sh` (part 12 of `make test`, and on the
+Feather image in Renode in `make test-nrf52`): loops of thousands of turns
+in the foreground while a background shell runs one of 300 turns with
+three programs a turn, a list that grows in a loop (what is live stays),
+`$( )` in a loop, a sourced script; `arenas` after each shows a few dozen
+values, and at the end the arenas hold what they held at the start.
+
+Not changed: a script is still parsed whole before it runs, so its
+syntax nodes are memory for as long as it runs (about 37 bytes a node, a
+few nodes a line). A comprehension (`[f(x) for x in xs]`) is an
+expression and is not collected inside.
+

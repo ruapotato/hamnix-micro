@@ -26,6 +26,8 @@
 #   renodemem    the same image out of memory (renode_mem.sh)
 #   renodeshellmem  the shell's memory: size at the prompt, growth, give-back,
 #                out of memory and deep recursion as errors (renode_shellmem.sh)
+#   renode_loops long loops and a script in one line, in a background shell and
+#                the foreground at once (tests/shell/loops.sh)
 #   renode_usb   the USB serial line against this tree's model of the USB
 #                controller and of a host (usb_test.py; docs/usb.md)
 #   fwhost       the firmware update without an emulator: the flasher's C
@@ -173,6 +175,10 @@ step renodemem bash tests/nrf52/renode_mem.sh
 # memory back, a long script, deep recursion and out of memory as errors
 # (tests/nrf52/renode_shellmem.sh; docs/shell-memory.md).
 step renodeshellmem bash tests/nrf52/renode_shellmem.sh
+# Long loops and a script in one line, a background shell looping 300 times
+# with programs while the foreground one loops: collected as they run
+# (tests/shell/loops.sh; docs/shell-memory.md, 11).
+step renode_loops bash tests/shell/loops.sh feather
 # The flash in the Feather image: Renode with this tree's QSPI and flash
 # chip model added, two runs on one chip file (tests/nrf52/renode_flash.sh).
 step renode_flash bash tests/nrf52/renode_flash.sh

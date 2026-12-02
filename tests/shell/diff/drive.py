@@ -115,6 +115,18 @@ out = open(outpath, "w")
 if not wait(rb"hamsh\$ ", 120):
     out.write("--- NO PROMPT\n"); sys.exit(2)
 for _ in range(10): pump(0.1)
+# Bytes typed while the shell starts can be lost, all or some of them: a
+# line that came through in part was a history entry of its own, so the
+# history numbers of the session (shell.ses: `history | tail -3`) depended
+# on how the start went.  First wait until the line editor echoes what is
+# typed, without Enter, and kill that line (Ctrl-U: not recorded).
+for _ in range(40):
+    p0 = len(buf)
+    send(b"zq")
+    if wait(rb"zq", 1, p0): break
+    send(b"\x15")
+send(b"\x15")
+for _ in range(3): pump(0.1)
 # the first line typed can be lost while the shell starts: say who the
 # first shell is until it answers
 for _ in range(8):

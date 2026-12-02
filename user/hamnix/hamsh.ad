@@ -698,7 +698,6 @@ def shm_init() -> int32:
     _shm_def(30, G_TOK, 1)
     _shm_def(31, G_TOK, 4)
     _shm_def(32, G_TOK, 8)
-    vf_slot_i = cast[Ptr[int64]](&vf_slot[0])
     shm_base = (hmicro_heap_lo() + 7) & 0xFFFFFFFFFFFFFFF8
     e: int64 = hmicro_brk(0)
     if e < cast[int64](shm_base):
@@ -4642,17 +4641,6 @@ val_pay:   Ptr[int64]    # int / bool / str ref / pid / nsid
 # payload word, never both: VT_FLOAT reads it as val_f; VT_MOUNT and VT_NS
 # as val_aux.  Copying a cell copies the slot twice, which is harmless.
 val_f:     Ptr[float64]
-# (Reading a float64 through a pointer is outside what the compiler's LLVM
-# lane does today -- it loads an integer -- so reads go through _vf: the
-# slot's 8 bytes are copied into a one-element float64 array and read from
-# there.  Stores through val_f are fine.)
-vf_slot:   Array[1, float64]
-vf_slot_i: Ptr[int64]               # the same 8 bytes as an integer (shm_init)
-
-
-def _vf(c: uint64) -> float64:
-    vf_slot_i[0] = val_aux[c]
-    return vf_slot[0]
 
 
 # val_aux is a SECOND payload word per cell. VT_MOUNT uses it for the
@@ -4908,7 +4896,7 @@ def render_float(x: float64) -> Ptr[uint8]:
 def _val_as_float(v: int32) -> float64:
     t: int32 = val_type[cast[uint64](v)]
     if t == VT_FLOAT:
-        return _vf(cast[uint64](v))
+        return val_f[cast[uint64](v)]
     if t == VT_INT or t == VT_BOOL:
         return cast[float64](val_pay[cast[uint64](v)])
     if t == VT_STR:
@@ -4967,7 +4955,7 @@ def v_is_truthy(v: int32) -> int32:
             return 1
         return 0
     if t == VT_FLOAT:
-        if _vf(cast[uint64](v)) != 0.0:
+        if val_f[cast[uint64](v)] != 0.0:
             return 1
         return 0
     if t == VT_STR:
@@ -5405,7 +5393,7 @@ def v_render(v: int32) -> Ptr[uint8]:
         sb_render_buf[pos] = 0
         return &sb_render_buf[0]
     if t == VT_FLOAT:
-        pos: uint64 = _render_append(0, render_float(_vf(cast[uint64](v))))
+        pos: uint64 = _render_append(0, render_float(val_f[cast[uint64](v)]))
         sb_render_buf = cast[Ptr[uint8]](sb_need(SB_RENDER_BUF))
         sb_render_buf[pos] = 0
         return &sb_render_buf[0]
@@ -5557,7 +5545,7 @@ def v_render_str_only(v: int32) -> Ptr[uint8]:
         render_sub[i] = 0
         return &render_sub[0]
     if t == VT_FLOAT:
-        src: Ptr[uint8] = render_float(_vf(cast[uint64](v)))
+        src: Ptr[uint8] = render_float(val_f[cast[uint64](v)])
         i: uint64 = 0
         while src[i] != 0 and i + 1 < 64:
             render_sub[i] = src[i]
@@ -6132,15 +6120,9 @@ def _floordiv_int(a: int64, b: int64) -> int64:
     q: int64 = a / b
     r: int64 = a - q * b
     # Adjust the truncated quotient down when the remainder is nonzero and
-    # the operand signs differ. (Written as explicit sign tests — the
-    # `(a<0) != (b<0)` bool-xor idiom miscompiled under the Adder seed.)
-    if r != 0:
-        if a < 0:
-            if b > 0:
-                q = q - 1
-        else:
-            if b < 0:
-                q = q - 1
+    # the operand signs differ.
+    if r != 0 and (a < 0) != (b < 0):
+        q = q - 1
     return q
 
 
@@ -6152,13 +6134,8 @@ def _floormod_int(a: int64, b: int64) -> int64:
         rt_raise("integer division or modulo by zero")
         return 0
     r: int64 = a % b
-    if r != 0:
-        if r < 0:
-            if b > 0:
-                r = r + b
-        else:
-            if b < 0:
-                r = r + b
+    if r != 0 and (r < 0) != (b < 0):
+        r = r + b
     return r
 
 
@@ -6269,7 +6246,7 @@ def _val_as_int(v: int32) -> int64:
     if t == VT_BOOL:
         return val_pay[cast[uint64](v)]
     if t == VT_FLOAT:
-        return cast[int64](_f_trunc(_vf(cast[uint64](v))))
+        return cast[int64](_f_trunc(val_f[cast[uint64](v)]))
     if t == VT_STR:
         # parse leading decimal
         s: Ptr[uint8] = str_ptr(cast[uint64](val_pay[cast[uint64](v)]))
@@ -7352,16 +7329,15 @@ def v_int_base(n: int64, base: int64, prefix: uint8) -> int32:
 
 
 def _ipow(base: int64, exp: int64) -> int64:
-    # Integer exponentiation for exp >= 0 (fast exponent-by-squaring,
-    # using division rather than a signed shift to avoid the >> quirk).
+    # Integer exponentiation for exp >= 0 (fast exponent-by-squaring).
     r: int64 = 1
     b: int64 = base
     e: int64 = exp
     while e > 0:
-        if e % 2 != 0:
+        if (e & 1) != 0:
             r = r * b
         b = b * b
-        e = e / 2
+        e = e >> 1
     return r
 
 
@@ -8118,7 +8094,7 @@ def _apply_fn_name(nameref: uint64, argval: int32) -> int32:
         return v_str_cstr(v_render_str_only(argval))
     if cstr_eq(np, "abs") != 0:
         if _v_is_float(argval) != 0:
-            return v_float(_f_abs(_vf(cast[uint64](argval))))
+            return v_float(_f_abs(val_f[cast[uint64](argval)]))
         x: int64 = _val_as_int(argval)
         if x < 0:
             return v_int(-x)
@@ -8539,7 +8515,7 @@ def eval_call(node: int32) -> int32:
         if nargs >= 1:
             av: int32 = eval_expr(nd_kid_at(node, 0))
             if _v_is_float(av) != 0:
-                return v_float(_f_abs(_vf(cast[uint64](av))))
+                return v_float(_f_abs(val_f[cast[uint64](av)]))
             x: int64 = _val_as_int(av)
             if x < 0:
                 return v_int(-x)
@@ -8571,7 +8547,7 @@ def eval_call(node: int32) -> int32:
         if nargs >= 1:
             rv: int32 = eval_expr(nd_kid_at(node, 0))
             if _v_is_float(rv) != 0:
-                rx: float64 = _vf(cast[uint64](rv))
+                rx: float64 = val_f[cast[uint64](rv)]
                 if rx >= 0.0:
                     return v_int(cast[int64](rx + 0.5))
                 return v_int(cast[int64](rx - 0.5))
@@ -9474,7 +9450,7 @@ def eval_expr(node: int32) -> int32:
         a: int32 = eval_expr(nd_a[nu])
         if op == OP_MINUS:
             if _v_is_float(a) != 0:
-                return v_float(0.0 - _vf(cast[uint64](a)))
+                return v_float(0.0 - val_f[cast[uint64](a)])
             return v_int(-_val_as_int(a))
         if op == OP_NOT:
             if v_is_truthy(a) != 0:

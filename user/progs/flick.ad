@@ -19,7 +19,8 @@
 #   flick &        (from the console's shell)
 
 from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
-from lib.flick.term import term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, tm_ofd, tm_status, tm_dirty, tm_pid
+from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, tm_ofd, tm_status, tm_dirty, tm_pid
+from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk_set_down, osk_down, KB_Y
 from lib.flick.apps import sys_refresh, sys_draw, sys_sub, clk_refresh, clk_draw, clk_sub, calc_reset, calc_key, calc_tap, calc_draw, calc_sub, read_file, field, uptime_s, realtime
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -102,6 +103,14 @@ g_y0: int32 = 0
 g_x: int32 = 0
 g_y: int32 = 0
 g_edge: uint32 = 0                  # 0 none, 1 left, 2 right, 3 top, 4 bottom
+
+# the on-screen keyboard (lib/flick/osk.ad): wanted (shown while the
+# terminal is in front); a key typed on a real keyboard into the terminal
+# hides it, its key in the status bar or the keyboard's own hide key toggle it
+osk_on: uint32 = 1
+OSK_ROWS: uint32 = 20               # the terminal's rows above the keyboard
+KBD_X: int32 = 196                  # the toggle in the status bar: x 196..235
+KBD_W: int32 = 40
 
 # keys: an escape sequence being read
 k_seq: Array[8, uint8]
@@ -243,6 +252,7 @@ def close_run(i: uint32):
     a: uint32 = run_app[i]
     if a == A_TERM:
         term_stop()
+        osk_reset()                     # shift, ctrl and the layer start afresh
         notify("Terminal closed")
     while i + 1 < run_n:
         run_app[i] = run_app[i + 1]
@@ -269,6 +279,36 @@ def go(s: uint32):
     scr = s
     sel = 0
     dirty = 1
+
+
+# ---- the on-screen keyboard ----------------------------------------------------
+def osk_shown() -> uint32:
+    return cast[uint32](osk_on != 0 and scr == SCR_APP and run_n > 0 and run_app[0] == A_TERM)
+
+
+def osk_set(on: uint32):
+    osk_on = on
+    osk_set_down(-1)
+    if on != 0:
+        term_rows(OSK_ROWS)
+    else:
+        term_rows(35)
+    dirty = 1
+
+
+# Key k of the keyboard tapped: what it types goes in where a keyboard's
+# bytes do (key_byte), so the app gets what the CardKB would send.
+def osk_tap(k: int32):
+    b: Array[4, uint8]
+    n: int32 = osk_press(k, &b[0])
+    if n < 0:
+        osk_set(0)
+        return
+    i: int32 = 0
+    while i < n:
+        key_byte(cast[uint32](b[i]))
+        i = i + 1
+    dirty = 1                           # the modifiers and labels
 
 
 # ---- drawing ------------------------------------------------------------------
@@ -309,6 +349,11 @@ def draw_bar():
     n: int32 = cast[int32](slen(&st_mem[0]))
     op_text(W - 26 - n * 6, 4, &st_mem[0], C_DIM)
     op_icon(W - 20, 2, "battery-medium16", C_OK)
+    if scr == SCR_APP and run_app[0] == A_TERM:
+        kc: uint32 = C_DIM
+        if osk_on != 0:
+            kc = C_PRI
+        op_icon(KBD_X + 12, 2, "keyboard16", kc)
     if note_unread != 0:
         op_icon(W - 44 - n * 6, 2, "bell16", C_ACC)
 
@@ -505,7 +550,9 @@ def draw_apps():
 
 
 def draw_app():
-    app_draw(run_app[0], 0, BAR_H, cast[uint32](g_down == 0 or g_edge == 0))
+    app_draw(run_app[0], 0, BAR_H, cast[uint32](g_down == 0 or g_edge == 0 or osk_down >= 0))
+    if osk_shown() != 0:
+        osk_draw()
     if an_on != 0:
         # the entry animation: the app's corners closing in on its card
         # (corners, not the whole outline: four small damage rectangles)
@@ -523,7 +570,7 @@ def draw_app():
 
 # From an app to the switcher: the four corners of the app's window move
 # in three steps, 30 ms apart, to the middle card's (only the corners are
-# sent: docs/flick-micro.md, section 7, for the pixels a step).
+# sent: docs/flick-micro.md, section 8, for the pixels a step).
 def enter_anim():
     k: int32 = 1
     while k <= 3:
@@ -707,6 +754,12 @@ def tap(x: int32, y: int32):
             dirty = 1
     elif scr == SCR_APP:
         a: uint32 = run_app[0]
+        if a == A_TERM and y < BAR_H + 4 and x >= KBD_X and x < KBD_X + KBD_W:
+            osk_set(1 - osk_on)
+            return
+        if osk_shown() != 0 and y >= KB_Y:
+            osk_tap(osk_hit(x, y))
+            return
         if a == A_CALC:
             if calc_tap(x, y - BAR_H) != 0:
                 dirty = 1
@@ -759,6 +812,8 @@ def touch(x: int32, y: int32, b: uint32):
         sw_drag = 0
         if g_edge == 0 and scr != SCR_APP and scr != SCR_APPS:
             dirty = 1                   # show what is pressed
+        if osk_shown() != 0 and y >= KB_Y and osk_set_down(osk_hit(x, y)) != 0:
+            dirty = 1                   # the key under the finger, pressed
         return
     if g_down == 0:
         return
@@ -785,6 +840,9 @@ def touch(x: int32, y: int32, b: uint32):
                 sw_pos = np
                 dirty = 1               # the cards follow the finger
         return
+    if osk_down >= 0 and (b == 0 or x - g_x0 > TAP or g_x0 - x > TAP or y - g_y0 > TAP or g_y0 - y > TAP):
+        osk_set_down(-1)                # lifted, or moved off: no longer pressed
+        dirty = 1
     if b != 0:
         if g_edge != 0:
             dirty = 1                   # the pill follows
@@ -985,6 +1043,8 @@ def events(n: uint32):
         c: uint8 = evbuf[i[0]]
         i[0] = i[0] + 1
         if c == 107:                    # k BYTE
+            if osk_shown() != 0:
+                osk_set(0)              # a real keyboard is there: the on-screen one goes
             key_byte(cast[uint32](num(&evbuf[0], &i[0])))
         elif c == 116:                  # t X Y B
             x: int32 = num(&evbuf[0], &i[0])
@@ -1009,6 +1069,8 @@ def set_timeout(ms: uint32):
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     apps_init()
+    osk_init()
+    osk_set(1)
     fd_ctl = sys_open_mode("/dev/draw/ctl", 1)
     fd_scene = sys_open_mode("/dev/draw/scene", 1)
     fd_ev = sys_open_mode("/dev/draw/event", 0)

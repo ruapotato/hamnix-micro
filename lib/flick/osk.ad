@@ -1,0 +1,358 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's on-screen keyboard: a phone-style keyboard docked
+# at the bottom of the portrait screen (320 x 198 from y 282), for typing
+# without a CardKB.  docs/flick-micro.md, section 6, has the picture.
+#
+#   esc  tab  ctrl   <   v   ^   >   hide          row 0: 8 keys of 40
+#    q  w  e  r  t  y  u  i  o  p                  row 1: 10 of 32
+#      a  s  d  f  g  h  j  k  l                   row 2: 9 of 32
+#   shift  z  x  c  v  b  n  m  bksp               row 3
+#   123  -     space     .  /  enter                row 4
+#
+# Three layers share the same keys (so a layer change redraws labels, never
+# key shapes): letters, `123` (digits and the shell's commonest symbols) and
+# `#+=` (the rest).  Between them every printable ASCII character a shell
+# needs is reachable.  Shift is one-shot (the next letter is a capital);
+# shift twice within 0.4 s (OK_DOUBLE) is caps lock; in the symbol layers its
+# place switches between `123` and `#+=`.  Ctrl is one-shot too: the next
+# key goes as Ctrl + that key (a letter: 1..26).
+#
+# What a key types is what the CardKB driver (drivers/input/cardkb.ad) makes
+# for that key: Enter 13, Backspace 8, Esc 27, Tab 9, the arrows ESC [ A/B/C/D,
+# Ctrl + a letter 1..26.  osk_press gives the bytes; flick feeds them into
+# its key handling where the CardKB's bytes enter it (key_byte), so the
+# terminal and every other app see the same bytes from either keyboard.
+#
+# The keyboard is a constant number of display-list ops in a constant order
+# (two per key, then the pressed key's balloon, which is a pair of empty
+# fills while nothing is pressed): /dev/draw diffs a new list pair by pair
+# when the count is unchanged, so a keypress damages the one key and its
+# balloon only, and a shift or layer change only the labels.
+
+from lib.flick.sb import op_fill, op_rfill, op_textn, op_textc, op_big, op_icon
+
+extern def sys_get_jiffies() -> uint64
+
+KB_Y: int32 = 282                   # the keyboard's top (the terminal's 20 rows end here)
+KB_H: int32 = 198
+KB_ROW0: int32 = 286                # row 0's top
+KB_PITCH: int32 = 38                # rows apart
+KB_KH: int32 = 34                   # a key's height
+OSK_N: uint32 = 42                  # keys
+OK_DOUBLE: uint64 = 40              # jiffies (10 ms): shift twice within 0.4 s is caps lock
+
+KB_BG: uint32 = 0x12121a
+KEY_BG: uint32 = 0x2a2a3c           # a character key
+KEY_FN: uint32 = 0x1e1e2c           # a function key
+KEY_DN: uint32 = 0x4a4a66           # pressed
+KEY_ARM: uint32 = 0x24324a          # shift or ctrl armed for the next key
+KEY_LOCK: uint32 = 0x4a9eff         # caps lock
+KEY_TXT: uint32 = 0xffffff
+KEY_DIM: uint32 = 0x888899
+KEY_PRI: uint32 = 0x4a9eff
+
+# kinds of key
+K_CHAR: uint32 = 0                  # its character from the layer's table (slot)
+K_FIXED: uint32 = 1                 # the same character in every layer (slot is it)
+K_ESC: uint32 = 2
+K_TAB: uint32 = 3
+K_CTRL: uint32 = 4
+K_LEFT: uint32 = 5
+K_DOWN: uint32 = 6
+K_UP: uint32 = 7
+K_RIGHT: uint32 = 8
+K_HIDE: uint32 = 9
+K_SHIFT: uint32 = 10
+K_BKSP: uint32 = 11
+K_LAYER: uint32 = 12
+K_SPACE: uint32 = 13
+K_ENTER: uint32 = 14
+
+ok_x: Array[42, int16]
+ok_y: Array[42, int16]
+ok_w: Array[42, int16]
+ok_kind: Array[42, uint8]
+ok_slot: Array[42, uint8]
+ok_n: uint32 = 0
+
+# the 26 character keys of rows 1..3 (10, 9, 7) in each layer
+ok_lay: Array[3, Ptr[uint8]]
+
+osk_layer: uint32 = 0               # 0 letters, 1 `123`, 2 `#+=`
+osk_shift: uint32 = 0               # 0, 1 the next letter, 2 caps lock
+osk_ctrl: uint32 = 0                # the next key goes with Ctrl
+osk_down: int32 = -1                # the key under the finger, shown pressed
+osk_shift_t: uint64 = 0             # when shift was last tapped
+osk_keys: uint64 = 0                # keys typed (for the System app, tests)
+
+
+def _key(x: int32, y: int32, w: int32, kind: uint32, slot: uint32):
+    ok_x[ok_n] = cast[int16](x)
+    ok_y[ok_n] = cast[int16](y)
+    ok_w[ok_n] = cast[int16](w)
+    ok_kind[ok_n] = cast[uint8](kind)
+    ok_slot[ok_n] = cast[uint8](slot)
+    ok_n = ok_n + 1
+
+
+def osk_init():
+    ok_lay[0] = "qwertyuiopasdfghjklzxcvbnm"
+    ok_lay[1] = "1234567890|><&;$~\"'()*?!=_"
+    ok_lay[2] = "[]{}#@%^+\\`,:<>|&;$()'\"~!?"
+    ok_n = 0
+    y: int32 = KB_ROW0
+    i: uint32 = 0
+    while i < 8:                        # row 0: esc tab ctrl arrows hide
+        _key(cast[int32](i) * 40 + 2, y, 36, K_ESC + i, 0)
+        i = i + 1
+    y = y + KB_PITCH
+    i = 0
+    while i < 10:
+        _key(cast[int32](i) * 32 + 2, y, 28, K_CHAR, i)
+        i = i + 1
+    y = y + KB_PITCH
+    i = 0
+    while i < 9:
+        _key(16 + cast[int32](i) * 32 + 2, y, 28, K_CHAR, 10 + i)
+        i = i + 1
+    y = y + KB_PITCH
+    _key(2, y, 44, K_SHIFT, 0)
+    i = 0
+    while i < 7:
+        _key(48 + cast[int32](i) * 32 + 2, y, 28, K_CHAR, 19 + i)
+        i = i + 1
+    _key(274, y, 44, K_BKSP, 0)
+    y = y + KB_PITCH
+    _key(2, y, 40, K_LAYER, 0)
+    _key(46, y, 28, K_FIXED, 45)        # -
+    _key(78, y, 112, K_SPACE, 0)
+    _key(194, y, 28, K_FIXED, 46)       # .
+    _key(226, y, 28, K_FIXED, 47)       # /
+    _key(258, y, 60, K_ENTER, 0)
+    osk_reset()
+
+
+def osk_reset():
+    osk_layer = 0
+    osk_shift = 0
+    osk_ctrl = 0
+    osk_down = -1
+
+
+# The key at (x, y), or -1.  The gaps between keys belong to the nearest key
+# in the row (a finger is wide).
+def osk_hit(x: int32, y: int32) -> int32:
+    if y < KB_Y:
+        return -1
+    best: int32 = -1
+    bd: int32 = 0x7FFF
+    k: uint32 = 0
+    while k < ok_n:
+        ky: int32 = cast[int32](ok_y[k])
+        if y >= ky - 2 and y < ky + KB_PITCH - 2:
+            kx: int32 = cast[int32](ok_x[k])
+            d: int32 = 0
+            if x < kx:
+                d = kx - x
+            elif x >= kx + cast[int32](ok_w[k]):
+                d = x - (kx + cast[int32](ok_w[k])) + 1
+            if d < bd:
+                bd = d
+                best = cast[int32](k)
+        k = k + 1
+    return best
+
+
+# The character key k types now (layer, shift), or 0.
+def _char(k: uint32) -> uint32:
+    kind: uint32 = cast[uint32](ok_kind[k])
+    if kind == K_FIXED:
+        return cast[uint32](ok_slot[k])
+    if kind != K_CHAR:
+        return 0
+    c: uint32 = cast[uint32](ok_lay[osk_layer][cast[uint32](ok_slot[k])])
+    if osk_layer == 0 and osk_shift != 0:
+        c = c - 32
+    return c
+
+
+def _csi(out: Ptr[uint8], f: uint32) -> int32:
+    out[0] = 27
+    out[1] = 91
+    out[2] = cast[uint8](f)
+    return 3
+
+
+# Key k tapped: the bytes it types into out (up to 4), their number; -1 when
+# it asks for the keyboard to be hidden.
+def osk_press(k: int32, out: Ptr[uint8]) -> int32:
+    if k < 0 or cast[uint32](k) >= ok_n:
+        return 0
+    u: uint32 = cast[uint32](k)
+    kind: uint32 = cast[uint32](ok_kind[u])
+    osk_keys = osk_keys + 1
+    if kind == K_HIDE:
+        return -1
+    if kind == K_SHIFT:
+        if osk_layer != 0:
+            osk_layer = 3 - osk_layer   # `123` <-> `#+=`
+            return 0
+        now: uint64 = sys_get_jiffies()
+        if osk_shift == 0:
+            osk_shift = 1
+        elif osk_shift == 1 and now - osk_shift_t <= OK_DOUBLE:
+            osk_shift = 2                # the second tap of a quick pair
+        else:
+            osk_shift = 0
+        osk_shift_t = now
+        return 0
+    if kind == K_CTRL:
+        osk_ctrl = 1 - osk_ctrl
+        return 0
+    if kind == K_LAYER:
+        if osk_layer == 0:
+            osk_layer = 1
+        else:
+            osk_layer = 0
+        return 0
+    n: int32 = 1
+    if kind == K_ESC:
+        out[0] = 27
+    elif kind == K_TAB:
+        out[0] = 9
+    elif kind == K_LEFT:
+        n = _csi(out, 68)
+    elif kind == K_DOWN:
+        n = _csi(out, 66)
+    elif kind == K_UP:
+        n = _csi(out, 65)
+    elif kind == K_RIGHT:
+        n = _csi(out, 67)
+    elif kind == K_BKSP:
+        out[0] = 8
+    elif kind == K_SPACE:
+        out[0] = 32
+    elif kind == K_ENTER:
+        out[0] = 13
+    else:
+        c: uint32 = _char(u)
+        if osk_ctrl != 0:
+            if c >= 97 and c <= 122:
+                c = c - 96
+            elif c >= 64 and c <= 95:
+                c = c - 64
+            elif c == 63:
+                c = 127
+        out[0] = cast[uint8](c)
+        if osk_shift == 1 and osk_layer == 0:
+            osk_shift = 0
+    osk_ctrl = 0
+    return n
+
+
+# ---- drawing ------------------------------------------------------------------
+def _label(k: uint32, x: int32, y: int32, w: int32, ink: uint32):
+    kind: uint32 = cast[uint32](ok_kind[k])
+    cy: int32 = y + (KB_KH - 13) / 2
+    iy: int32 = y + (KB_KH - 16) / 2
+    ix: int32 = x + (w - 16) / 2
+    one: Array[1, uint8]
+    if kind == K_CHAR or kind == K_FIXED:
+        one[0] = cast[uint8](_char(k))
+        if one[0] == 34:
+            # the scene grammar has no '"' in a string (lib/flick/sb.ad): two
+            # ticks side by side, still one op
+            op_textn(x + (w - 12) / 2, cy, "''", 2, ink)
+        else:
+            op_textn(x + (w - 6) / 2, cy, &one[0], 1, ink)
+    elif kind == K_ESC:
+        op_textc(x, w, cy, "esc", ink)
+    elif kind == K_TAB:
+        op_textc(x, w, cy, "tab", ink)
+    elif kind == K_CTRL:
+        op_textc(x, w, cy, "ctrl", ink)
+    elif kind == K_LEFT:
+        op_icon(ix, iy, "arrow-left16", ink)
+    elif kind == K_DOWN:
+        op_icon(ix, iy, "arrow-down16", ink)
+    elif kind == K_UP:
+        op_icon(ix, iy, "arrow-up16", ink)
+    elif kind == K_RIGHT:
+        op_icon(ix, iy, "arrow-right16", ink)
+    elif kind == K_HIDE:
+        op_icon(ix, iy, "chevron-down16", ink)
+    elif kind == K_SHIFT:
+        if osk_layer == 1:
+            op_textc(x, w, cy, "#+=", ink)
+        elif osk_layer == 2:
+            op_textc(x, w, cy, "123", ink)
+        else:
+            op_icon(ix, iy, "arrow-big-up16", ink)
+    elif kind == K_BKSP:
+        op_icon(ix, iy, "delete16", ink)
+    elif kind == K_LAYER:
+        if osk_layer == 0:
+            op_textc(x, w, cy, "123", ink)
+        else:
+            op_textc(x, w, cy, "abc", ink)
+    elif kind == K_SPACE:
+        op_textc(x, w, cy, "space", KEY_DIM)
+    else:
+        op_icon(ix, iy, "corner-down-left16", ink)
+
+
+# The keyboard's ops: always 1 + 2 x OSK_N + 2, in the same order.
+def osk_draw():
+    op_fill(0, KB_Y, 320, KB_H, KB_BG)
+    k: uint32 = 0
+    while k < ok_n:
+        x: int32 = cast[int32](ok_x[k])
+        y: int32 = cast[int32](ok_y[k])
+        w: int32 = cast[int32](ok_w[k])
+        kind: uint32 = cast[uint32](ok_kind[k])
+        bg: uint32 = KEY_BG
+        ink: uint32 = KEY_TXT
+        if kind != K_CHAR and kind != K_FIXED and kind != K_SPACE:
+            bg = KEY_FN
+        if kind == K_SHIFT and osk_layer == 0 and osk_shift == 1:
+            bg = KEY_ARM
+            ink = KEY_PRI
+        elif kind == K_SHIFT and osk_layer == 0 and osk_shift == 2:
+            bg = KEY_LOCK
+        elif kind == K_CTRL and osk_ctrl != 0:
+            bg = KEY_ARM
+            ink = KEY_PRI
+        if osk_down == cast[int32](k):
+            bg = KEY_DN
+        op_rfill(x, y, w, KB_KH, 6, bg)
+        _label(k, x, y, w, ink)
+        k = k + 1
+    # the pressed character key's balloon above it, the character twice as large
+    c: uint32 = 0
+    if osk_down >= 0:
+        c = _char(cast[uint32](osk_down))
+    if c > 32:
+        d: uint32 = cast[uint32](osk_down)
+        bx: int32 = cast[int32](ok_x[d]) + cast[int32](ok_w[d]) / 2 - 20
+        if bx < 2:
+            bx = 2
+        if bx > 278:
+            bx = 278
+        by: int32 = cast[int32](ok_y[d]) - 52
+        one: Array[2, uint8]
+        one[0] = cast[uint8](c)
+        one[1] = 0
+        op_rfill(bx, by, 40, 48, 8, KEY_PRI)
+        op_big(bx + 8, by + 11, 2, &one[0], KEY_TXT)
+    else:
+        op_fill(0, 0, 0, 0, KB_BG)
+        op_fill(0, 0, 0, 0, KB_BG)
+
+
+# The key shown pressed (-1: none): 1 when that changed.
+def osk_set_down(k: int32) -> uint32:
+    if k == osk_down:
+        return 0
+    osk_down = k
+    return 1

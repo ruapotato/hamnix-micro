@@ -278,8 +278,15 @@ conversation with a stream 2 KB more; an ssh session (sshd, hamsh, a
 command, four pipes) about 15 KB. With netd up, an ssh session and a
 command, the kernel heap had 10 KB free, of which files in `/` may not take
 the last 8 (`KernelReserve`): writing more than a few KB to `/tmp` then
-fails with "no space". The overflow part ends at 0xDF358, 3.2 KB below the
-end of the `/bin` window (0xE0000).
+fails with "no space". **In an ssh session one command at a time works; a
+pipeline of two programs usually does not**: with netd, netrx, the ssh
+server and the session's hamsh running, about 8 KB of kernel heap is left,
+and two more processes (3.5 KB of kernel stack each) and a pipe do not fit
+(`ls /bin | wc` there: "OUT OF MEMORY (ENOMEM) loading /bin/wc"; on the
+console, with no session, it works). Making room would mean smaller kernel
+stacks or a kernel heap that is not shared with files: kernel work, not
+done here. The Teensy has room. The overflow part ends at 0xDF448, 3.0 KB
+below the end of the `/bin` window (0xE0000).
 
 ## 9. On the real Feather, 2026-12-03
 

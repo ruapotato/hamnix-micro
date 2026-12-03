@@ -307,6 +307,17 @@ second at 15 MHz (20 at 30 MHz): each step redraws the whole card band,
 because every card moves. Scrolling the terminal is the case hardware
 scrolling would fix (section 3).
 
+## 8a. The screen's power
+
+No input for 30 s dims the backlight to 15 %; 60 s turns the screen off
+(`/dev/draw/ctl` `blank`: backlight off, the ST7796 asleep, the touch panel
+in its monitor mode, polled every 100 ms). A touch or a key turns it on and
+does nothing else (a touch is swallowed to its lift); the next one acts.
+While off flick draws nothing and wakes once a second. `flick -d DIM -o OFF`
+sets the two times in seconds (0: never). The kit system test runs flick
+with `-d 2 -o 6` and checks each state, the waking tap swallowed and the
+next one opening the terminal ([`power.md`](power.md)).
+
 ## 9. Not done, and open points
 
 - Outside apps (the rio trick over `/srv/flick`, section 4): not written;

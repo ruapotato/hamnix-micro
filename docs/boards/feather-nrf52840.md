@@ -136,6 +136,13 @@ private namespace.
 The record of the first 0.7 run does not include pipelines or the fault test
 (`ptest peek 20000000`); those were seen with the milestone-3 image only.
 
+**Power, 2026-12-02** (the build of `aebe106`, installed with
+`hmflash.py`'s trial): REG1's DC/DC converter on (read back 1; programs
+run on it and, after `dcdc 0`, on the LDO), the crystal held because USB
+is attached, the CardKB's poll backed off to 250 ms with no keyboard: 10.9
+processor wake-ups a second at the shell instead of 54
+([`../power.md`](../power.md), "Feather nRF52840").
+
 ## What does not work, and what has not been tried
 
 **Does not work with bootloader 0.2.6: `halt uf2`.** The system restarts

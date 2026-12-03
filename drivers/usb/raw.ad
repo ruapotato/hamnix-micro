@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- USB functions whose protocol a PROGRAM speaks: the kernel
+# gives the function's bulk endpoints as one data file, and the program
+# reads the host's transfers from it and writes its own (Plan 9's way:
+# the driver is a file, the protocol a process).  docs/usb.md.
+#
+#   /dev/usb/9p      "9p": the data of a second CDC-ACM line (drivers/usb/acm.ad
+#                    answers its requests).  exportfs /dev/usb/9p serves the
+#                    device's files to a PC (tools/hm9p.py --raw, or Linux's
+#                    own 9P client through hm9p.py --listen); `srv
+#                    /dev/usb/9p pc` and `mount` reach a PC's (tools/hm9pd.py)
+#   /dev/usb/drive   "drive": USB mass storage, bulk-only transport (BOT);
+#                    usbdisk speaks SCSI on it for a block device
+#   /dev/usb/mtp     "mtp": the still image class's bulk pipes; mtpd speaks
+#                    MTP 1.1 (PIMA 15740) on it for a directory tree
+#
+# read(fd, buf, n)   one transfer from the host: it ends with a short packet
+#                    or when n bytes are in, and the bytes go straight to
+#                    buf (no copy in the kernel).  A packet longer than what
+#                    is left of n is cut: read whole packets (64 bytes), or
+#                    exactly what the protocol says comes.  On "9p" a read
+#                    returns what is left of the last packet, or the next
+#                    packet's bytes, as many as fit: a serial line has no
+#                    transfers.  Waits while the host has not configured
+#                    the device.
+# write(fd, buf, n)  one transfer to the host, n bytes (no empty packet after
+#                    it; write 0 bytes for one).  Returns when the host has
+#                    taken all of it.
+# Errors: EIO (5) the host reset or reconfigured the device, or the cable
+#         went: the transfer is lost, the program goes on; EPIPE (32) the
+#         host reset the protocol (mass storage reset, MTP cancel or device
+#         reset): start again with its next command; ENODEV (19) the
+#         function is no longer in the list (/dev/usb/ctl): the program
+#         should end; EBUSY (16) at open: another program has the file.
+#
+# The class requests of mass storage (GET_MAX_LUN, the bulk-only reset) and
+# of MTP (GET_DEVICE_STATUS, CANCEL, DEVICE_RESET) are answered here.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
+from fs.devtree import devtree_add, devtree_set_oc, dt_fail, DtOut, dt_s, dt_u
+from drivers.usb.dc import dc_ep_in, dc_ep_out, dc_ep_abort, dc_ep0_status
+from drivers.usb.usb import usb_reply, usb_recv, usb_ep0buf, usb_mask, fn_kind, fn_ein, fn_eout, FN_9P, FN_DRIVE, FN_MTP
+
+r_f: Array[3, uint8]      # per slot (0 9p, 1 drive, 2 mtp): the configured function, 0xFF none
+r_open: Array[3, uint8]   # a program has the data file open
+r_gen: Array[3, uint32]   # changes when a transfer under way is lost
+r_why: Array[3, int8]     # ... and why: -5, -32
+r_rd: Array[3, uint8]     # 1 a read's transfer is posted, 2 it ended
+r_wr: Array[3, uint8]
+r_rn: Array[3, uint32]    # what the read's transfer brought
+r_in: Array[3, uint64]    # bytes from the host
+r_out: Array[3, uint64]   # bytes to the host
+r_wq: Array[3, WaitQueue]
+r9_buf: Array[64, uint8]  # "9p": the last packet, read out of it a piece at a time
+r9_off: uint32 = 0
+r9_len: uint32 = 0
+
+
+def _slot(f: uint32) -> uint32:
+    return cast[uint32](fn_kind[f]) - FN_9P
+
+
+def raw_setup(f: uint32, rt: uint32, rq: uint32, vl: uint32, wl: uint32) -> uint32:
+    k: uint32 = cast[uint32](fn_kind[f])
+    if k == FN_DRIVE and rq == 0xFE and rt == 0xA1:     # GET_MAX_LUN: one unit
+        usb_ep0buf[0] = 0
+        usb_reply(&usb_ep0buf[0], 1, wl)
+        return 1
+    if k == FN_MTP and rq == 0x67 and rt == 0xA1:       # GET_DEVICE_STATUS: OK
+        usb_ep0buf[0] = 4
+        usb_ep0buf[1] = 0
+        usb_ep0buf[2] = 0x01
+        usb_ep0buf[3] = 0x20
+        usb_reply(&usb_ep0buf[0], 4, wl)
+        return 1
+    if k == FN_MTP and rq == 0x64 and rt == 0x21 and wl == 6:   # CANCEL: its 6 bytes first
+        usb_recv(f, rq, 6)
+        return 1
+    if (k == FN_DRIVE and rq == 0xFF and rt == 0x21) or (k == FN_MTP and rq == 0x66 and rt == 0x21):
+        _lose(_slot(f), -32)                # bulk-only reset, MTP device reset
+        dc_ep0_status()
+        return 1
+    return 0
+
+
+def raw_data(f: uint32, rq: uint32, b: Ptr[uint8]):
+    _lose(_slot(f), -32)                    # MTP cancel
+    dc_ep0_status()
+
+
+# The transfers under way on slot s are lost: abort them, wake the program.
+def _lose(s: uint32, why: int32):
+    f: uint32 = cast[uint32](r_f[s])
+    if f != 0xFF:
+        if r_rd[s] == 1:
+            dc_ep_abort(cast[uint32](fn_eout[f]))
+        if r_wr[s] == 1:
+            dc_ep_abort(0x80 | cast[uint32](fn_ein[f]))
+    r_rd[s] = 0
+    r_wr[s] = 0
+    if s == 0:
+        r9_off = 0
+        r9_len = 0
+    r_gen[s] = r_gen[s] + 1
+    r_why[s] = cast[int8](why)
+    wq_wake_all(&r_wq[s])
+
+
+# The 9p line's port was opened or closed on the host (DTR): what is left of
+# the last packet is dropped and a read under way ends with EIO, so that
+# exportfs starts reading a new message with the next byte.
+def raw_reopen():
+    _lose(0, -5)
+
+
+def raw_config(f: uint32, on: uint32):
+    s: uint32 = _slot(f)
+    _lose(s, -5)
+    r_f[s] = 0xFF
+    if on != 0:
+        r_f[s] = cast[uint8](f)
+
+
+def raw_in_done(f: uint32, ep: uint32):
+    s: uint32 = _slot(f)
+    if ep == (0x80 | cast[uint32](fn_ein[f])) and r_wr[s] == 1:
+        r_wr[s] = 2
+        wq_wake_all(&r_wq[s])
+
+
+def raw_out_done(f: uint32, n: uint32):
+    s: uint32 = _slot(f)
+    if r_rd[s] == 1:
+        r_rn[s] = n
+        r_rd[s] = 2
+        r_in[s] = r_in[s] + cast[uint64](n)
+        wq_wake_all(&r_wq[s])
+
+
+# One transfer on slot s: out = 1 from the host into buf, else to the host.
+def _xfer(s: uint32, out: uint32, buf: Ptr[uint8], n: uint64) -> int64:
+    irq: uint32 = cpu_irq_save()
+    while r_f[s] == 0xFF:
+        if (usb_mask & (cast[uint32](1) << (s + FN_9P))) == 0:
+            cpu_irq_restore(irq)
+            return dt_fail(-19, "usb: the function is not in the list (/dev/usb/ctl)")
+        wq_wait(&r_wq[s], WAIT_FOREVER)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+    f: uint32 = cast[uint32](r_f[s])
+    g: uint32 = r_gen[s]
+    c: uint32 = cast[uint32](n)
+    if n > 0x100000:
+        c = 0x100000
+    if out != 0 and s == 0 and r9_off < r9_len:
+        r9: int64 = _r9_take(buf, c)
+        cpu_irq_restore(irq)
+        return r9
+    if out != 0:
+        r_rd[s] = 1
+        if s == 0:                          # a serial line: a packet, into r9_buf
+            dc_ep_out(cast[uint32](fn_eout[f]), cast[uint64](&r9_buf[0]), 64)
+        else:
+            dc_ep_out(cast[uint32](fn_eout[f]), cast[uint64](buf), c)
+    else:
+        r_wr[s] = 1
+        dc_ep_in(0x80 | cast[uint32](fn_ein[f]), cast[uint64](buf), c, 0)
+    while (out != 0 and r_rd[s] == 1) or (out == 0 and r_wr[s] == 1):
+        if r_gen[s] != g:
+            break
+        wq_wait(&r_wq[s], WAIT_FOREVER)
+        if thread_killed() != 0 and r_gen[s] == g:
+            _lose(s, -4)
+            cpu_irq_restore(irq)
+            return -4
+    r: int64 = 0
+    if r_gen[s] != g:
+        r = cast[int64](r_why[s])
+    elif out != 0:
+        r = cast[int64](r_rn[s])
+        r_rd[s] = 0
+        if s == 0:
+            r9_off = 0
+            r9_len = r_rn[s]
+            r = _r9_take(buf, c)
+    else:
+        r = cast[int64](c)
+        r_wr[s] = 0
+        r_out[s] = r_out[s] + cast[uint64](c)
+    cpu_irq_restore(irq)
+    if r == -32:
+        return dt_fail(-32, "usb: the host reset the protocol")
+    if r == -5:
+        return dt_fail(-5, "usb: the host reset or reconfigured the device")
+    return r
+
+
+# Up to c bytes of what is left of the 9p line's last packet.
+def _r9_take(buf: Ptr[uint8], c: uint32) -> int64:
+    k: uint32 = 0
+    while k < c and r9_off < r9_len:
+        buf[k] = r9_buf[r9_off]
+        r9_off = r9_off + 1
+        k = k + 1
+    return cast[int64](k)
+
+
+def _rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return _xfer(cast[uint32](arg), 1, buf, n)
+
+
+def _wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return _xfer(cast[uint32](arg), 0, buf, n)
+
+
+# One program at a time has a data file (the open and close of the file).
+def _oc(arg: uint64, open: uint32) -> int64:
+    s: uint32 = cast[uint32](arg)
+    if open != 0:
+        if r_open[s] != 0:
+            return dt_fail(-16, "usb: another program has this function's file")
+        r_open[s] = 1
+        return 0
+    irq: uint32 = cpu_irq_save()
+    if r_rd[s] == 1 or r_wr[s] == 1:
+        _lose(s, -5)
+    r_open[s] = 0
+    cpu_irq_restore(irq)
+    return 0
+
+
+def raw_render(f: uint32, o: Ptr[DtOut]):
+    s: uint32 = _slot(f)
+    if r_open[s] != 0:
+        dt_s(o, "program attached")
+    else:
+        dt_s(o, "no program")
+    dt_s(o, ", in ")
+    dt_u(o, r_in[s])
+    dt_s(o, " out ")
+    dt_u(o, r_out[s])
+
+
+def raw_init():
+    s: uint32 = 0
+    while s < 3:
+        r_f[s] = 0xFF
+        wq_init(&r_wq[s])
+        s = s + 1
+    devtree_set_oc(devtree_add("usb/9p", cast[uint64](&_rd), cast[uint64](&_wr), 0), cast[uint64](&_oc))
+    devtree_set_oc(devtree_add("usb/drive", cast[uint64](&_rd), cast[uint64](&_wr), 1), cast[uint64](&_oc))
+    devtree_set_oc(devtree_add("usb/mtp", cast[uint64](&_rd), cast[uint64](&_wr), 2), cast[uint64](&_oc))

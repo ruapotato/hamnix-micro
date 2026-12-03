@@ -141,3 +141,19 @@ place.
 * Eight more Lucide icons (book-headphones, chevron-left, gauge, list,
   moon, rotate-ccw, rotate-cw, skip-back) for the Audiobooks app, same
   version and licence.
+* No MP3 decoder is included.  If one is wanted: minimp3 (CC0) fits the
+  licence; Helix (RealNetworks RPSL/RCSL) does not ([`audio.md`](audio.md),
+  section 3).
+* The USB device stack (drivers/usb/, soc/nrf52/usbd.ad, user/progs/usb.ad,
+  usbdisk.ad, mtpd.ad, pingd.ad; docs/usb.md): written from the
+  specifications, no code copied: USB 2.0 (chapter 9) and the Interface
+  Association ECN; CDC 1.2 with PSTN 1.2 (ACM), ECM 1.2 and NCM 1.0 (the
+  NTB16 layout, GET_NTB_PARAMETERS, the notifications); USB Mass Storage
+  Class Bulk-Only Transport 1.0 and the SCSI commands of SPC/SBC; MTP 1.1 /
+  PIMA 15740 (containers, the operations, datasets and property codes);
+  RFC 826 (ARP), 792 (ICMP), 4861 and 4443 (neighbour discovery, ICMPv6)
+  and 4291 (the EUI-64 interface identifier) for pingd.  How Linux's
+  cdc_ncm, usbnet and libmtp use those (the NTB sizes they accept, the
+  connection notification, the interface string "MTP") was read in their
+  sources as documentation.  The nRF52840 errata writes as before (Nordic's
+  errata document, nrfx_usbd.c read, not copied).

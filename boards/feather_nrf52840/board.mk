@@ -33,8 +33,10 @@ OPT ?= -Oz
 # go if room is needed: ptest (12 KB, a test program), vi (9 KB), sort, cut,
 # tr, idlestat (docs/boards/feather-nrf52840.md, size).
 PROGS_SKIP := crel p9srv_demo srv
-# servosweep drives /dev/servo, which this board has (docs/devices.md)
-PROGS_BOARD := servosweep
+# servosweep drives /dev/servo, which this board has (docs/devices.md); usb,
+# pingd, usbdisk and mtpd are the USB port's programs (docs/usb.md): only this
+# board has a USB device controller driver so far
+PROGS_BOARD := servosweep usb pingd usbdisk mtpd
 # The programs that stay in the base image's /bin (below 0xAD000, what a UF2
 # copy installs): the shell, and what is needed to look around, update and
 # recover with the base system alone.  Every other program goes into the
@@ -54,8 +56,14 @@ PROGS_BASE := hamsh halt ls cat echo ps kill rm
 #             (`make test-nrf52` builds that image too, as
 #             build/feather-onebyte/, and boots it in Renode.)
 NRF_UARTE_RX ?= dma
+# The USB device controller (drivers/usb/dc.ad, the interface the portable
+# USB core is compiled against) is the nRF52840's USBD driver.
+BOARD_SWAPS := drivers/usb/dc.ad=soc/nrf52/usbd.ad
+# No block device on this board (board_storage_init: -1): the FAT file
+# system, 17 KB of kernel code that could never run, is a stub here.
+BOARD_SWAPS += fs/fat.ad=fs/fat_none.ad
 ifeq ($(NRF_UARTE_RX),onebyte)
-BOARD_SWAPS := soc/nrf52/uarte.ad=soc/nrf52/uarte_onebyte.ad
+BOARD_SWAPS += soc/nrf52/uarte.ad=soc/nrf52/uarte_onebyte.ad
 else ifneq ($(NRF_UARTE_RX),dma)
 $(error NRF_UARTE_RX=$(NRF_UARTE_RX): dma or onebyte)
 endif
@@ -91,6 +99,7 @@ STACK_DEFAULT_BOARD := 2048
 STACK_wc := 3072
 STACK_df := 3072
 STACK_exportfs := 3072
+STACK_mtpd := 3072
 STACK_tr := 4096
 STACK_cp := 4096
 STACK_vi := 4096

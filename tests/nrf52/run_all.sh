@@ -194,6 +194,17 @@ usbtest() {
     [ $rc = 0 ] && [ "$(grep -c '^\[usb\] ok: ' $L/usb.out)" = 59 ]
 }
 step renode_usb usbtest
+# The USB functions (drivers/usb/, docs/usb.md) against the same model: a
+# composite device of serial, drive, mtp and net (usbdisk's RAM disk over
+# mass storage, mtpd on /tmp, NTBs to pingd), 9P on the second ACM line,
+# refused lists, and back to serial (tests/nrf52/usb_fn_test.py).
+usbfntest() {
+    python3 -I tests/nrf52/usb_fn_test.py $B $L/usbfn > $L/usbfn.out 2>&1; rc=$?
+    [ $rc = 77 ] && { tail -1 $L/usbfn.out; return 77; }
+    grep -v '^\[usbfn\] ok: ' $L/usbfn.out
+    [ $rc = 0 ] && [ "$(grep -c '^\[usbfn\] ok: ' $L/usbfn.out)" = 56 ]
+}
+step renode_usbfn usbfntest
 # The image built with the one-byte UARTE driver boots too (the way back).
 step renode_onebyte bash tests/nrf52/renode_onebyte.sh
 # The firmware self-update (docs/update.md).

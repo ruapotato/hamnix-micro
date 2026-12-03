@@ -1497,6 +1497,21 @@ def test_fat():
     n = vfs_read(fd, &fat_io[0], 100, 0)
     vfs_close(fd)
     check(cast[uint32](n == 10 and fat_io[9] == pat(39999) and kheap.n_live == klive0 and vfs_open_count() == open0), "fat: the other files are untouched; nothing left open or allocated")
+    # the card exported (/dev/sd/data, what the USB drive function's usbdisk
+    # opens; docs/usb.md): the device stops using its file system meanwhile
+    held: int32 = vfs_open("/sd/README.TXT", OREAD)
+    ex: int32 = vfs_open("/dev/sd/data", ORDWR)
+    check(cast[uint32](held >= 0 and ex == -16), "sd export: refused while a file on /sd is open")
+    vfs_close(held)
+    ex = vfs_open("/dev/sd/data", ORDWR)
+    n = vfs_read(ex, &fat_io[0], 512, 0)
+    r2: int32 = vfs_open("/sd/README.TXT", OREAD)
+    check(cast[uint32](ex >= 0 and n == 512 and fat_io[510] == 0x55 and fat_io[511] == 0xAA and fat_mounted == 0 and r2 < 0), "sd export: /dev/sd/data open: its sectors read raw, /sd is not used")
+    vfs_close(ex)
+    fd = vfs_open("/sd/README.TXT", OREAD)
+    n = vfs_read(fd, &fat_io[0], 4096, 0)
+    vfs_close(fd)
+    check(cast[uint32](fat_mounted == 1 and n == 101 and vfs_open_count() == open0), "sd export: closed: the volume is read afresh and /sd works again")
     printk2("   block device ram0: %d sectors read, %d written\n", blkdevs[0].rd_sectors, blkdevs[0].wr_sectors)
 
 
@@ -2047,8 +2062,8 @@ def ns_thread(arg: uint64) -> int64:
     check(cast[uint32](vfs_bind("/tmp/nsu", "/tmp/nsa", MRDONLY) == 0 and ns_is("/tmp/nsu/onlya", "A") == 1 and ns_put("/tmp/nsu/x", "X") == -30 and vfs_unlink("/tmp/nsu/onlya") == -30 and vfs_mkdir("/tmp/nsu/d") == -30 and ns_is("/tmp/nsa/onlya", "A") == 1), "bind MRDONLY: reads pass, create, remove and mkdir through the binding fail with EROFS")
     vfs_unmount(cast[Ptr[uint8]](0), "/tmp/nsu")
     # servers by name, and a label
-    check(cast[uint32](ns_is("#c", "console\nnull\nzero\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and ns_is("#t/tmp/nsa/onlya", "A") == 1 and vfs_open("#q/x", OREAD) == -2 and ns_put("#q/x", "X") == -2), "a server can be named directly (#c, #t/...); an unknown one does not exist")
-    check(cast[uint32](vfs_bind("/n/devices", "#c", MREPL) == 0 and ns_is("/n", "devices\n") == 1 and ns_is("/n/devices", "console\nnull\nzero\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and vfs_chdir("/n") == 0 and vfs_stat("devices", &ns_io[0], 256) > 0 and vfs_chdir("/") == 0), "a mount point shows up in its parent's listing though no file system holds the parent; cd and stat work there")
+    check(cast[uint32](ns_is("#c", "console\nnull\nzero\nsd\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and ns_is("#t/tmp/nsa/onlya", "A") == 1 and vfs_open("#q/x", OREAD) == -2 and ns_put("#q/x", "X") == -2), "a server can be named directly (#c, #t/...); an unknown one does not exist")
+    check(cast[uint32](vfs_bind("/n/devices", "#c", MREPL) == 0 and ns_is("/n", "devices\n") == 1 and ns_is("/n/devices", "console\nnull\nzero\nsd\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and vfs_chdir("/n") == 0 and vfs_stat("devices", &ns_io[0], 256) > 0 and vfs_chdir("/") == 0), "a mount point shows up in its parent's listing though no file system holds the parent; cd and stat work there")
     check(cast[uint32](vfs_nslabel(0, "devs", "/n/devices") == 0 and vfs_nslabel(1, "nolabel", cast[Ptr[uint8]](0)) == -2 and vfs_nslabel(1, "devs", cast[Ptr[uint8]](0)) == 0 and vfs_open("/n/devices/null", OREAD) == -2), "nslabel: a binding is labelled and then removed by its label")
     # the namespace as text
     vfs_bind("/tmp/nsu", "/tmp/nsa", MREPL)
@@ -2099,7 +2114,7 @@ def test_ns():
     base: uint32 = ns_entries()
     nt: Ptr[Thread] = thread_create("ns", cast[uint64](&ns_thread), 0, 2, 8192, 0)
     join(nt[0].tid)
-    check(cast[uint32](ns_entries() == base and vfs_open("/tmp/nsu/onlya", OREAD) == -2 and ns_is("/tmp/nsa/onlya", "A") == 1 and ns_is("/dev", "console\nnull\nzero\nticks\nconsctl\npower\ni2c\nmux\n") == 1), "ns: none of that thread's binds reached the boot namespace")
+    check(cast[uint32](ns_entries() == base and vfs_open("/tmp/nsu/onlya", OREAD) == -2 and ns_is("/tmp/nsa/onlya", "A") == 1 and ns_is("/dev", "console\nnull\nzero\nsd\nticks\nconsctl\npower\ni2c\nmux\n") == 1), "ns: none of that thread's binds reached the boot namespace")
     check(cast[uint32](ns_tabs_live == tabs0), "ns: a group's table is freed with its last thread")
     code: int64 = run_prog("/bin/ptest", "ns", nul, nul)
     printk1("   ptest ns -> %d\n", cast[uint64](code))
@@ -2128,13 +2143,14 @@ def test_devfiles():
     open0: uint32 = vfs_open_count()
     live0: uint32 = kheap.n_live
     n0: uint32 = dt_count
-    # every board has these (drivers/devfiles.ad); the emulated sensor and
-    # pins are what the QEMU boards' system image adds (board.devices)
-    check(cast[uint32](n0 == 7 and ns_is("/dev", "console\nnull\nzero\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and ns_is("/dev/i2c", "0\n") == 1 and ns_is("/dev/i2c/0", "ctl\ndata\n") == 1), "devtree: /dev lists the built-in devices and the drivers' directories; directories exist because files lie below them")
+    # every board has these (drivers/devfiles.ad), a board with a card its
+    # sd/data and sd/ctl (fs/hvfs.ad); the emulated sensor and pins are
+    # what the QEMU boards' system image adds (board.devices)
+    check(cast[uint32](n0 == 9 and ns_is("/dev", "console\nnull\nzero\nsd\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and ns_is("/dev/i2c", "0\n") == 1 and ns_is("/dev/i2c/0", "ctl\ndata\n") == 1), "devtree: /dev lists the built-in devices and the drivers' directories; directories exist because files lie below them")
     sht4x_model_attach()
     sht4xfs_init()
     gpio_model_attach()
-    check(cast[uint32](ns_is("/dev", "console\nnull\nzero\nticks\nconsctl\npower\ni2c\nmux\nmodel\nsht4x\ngpio\ngpioev\n") == 1 and ns_is("/dev/sht4x", "temperature\nhumidity\nserial\n") == 1 and vfs_chdir("/dev/gpio") == 0 and vfs_stat("7", &ns_io[0], 256) > 0 and vfs_stat("8", &ns_io[0], 256) == -2 and vfs_chdir("/") == 0 and vfs_open("/dev/gpio", OWRITE) == -21), "devtree: a driver's files appear when it registers them; cd, stat, a directory cannot be written")
+    check(cast[uint32](ns_is("/dev", "console\nnull\nzero\nsd\nticks\nconsctl\npower\ni2c\nmux\nmodel\nsht4x\ngpio\ngpioev\n") == 1 and ns_is("/dev/sht4x", "temperature\nhumidity\nserial\n") == 1 and vfs_chdir("/dev/gpio") == 0 and vfs_stat("7", &ns_io[0], 256) > 0 and vfs_stat("8", &ns_io[0], 256) == -2 and vfs_chdir("/") == 0 and vfs_open("/dev/gpio", OWRITE) == -21), "devtree: a driver's files appear when it registers them; cd, stat, a directory cannot be written")
     # the sensor as text files, through the vendor's C driver and the I2C bus
     check(cast[uint32](ns_put("/dev/model/sht4x", "ticks 26214 32768\n") == 0 and ns_is("/dev/sht4x/temperature", "24.998\n") == 1 and ns_is("/dev/sht4x/humidity", "56.500\n") == 1 and ns_is("/dev/sht4x/serial", "0f3a9b2c\n") == 1), "sht4x: temperature and humidity read as text (25 C, 56.5 %RH set in the model), the serial number")
     check(cast[uint32](ns_put("/dev/model/sht4x", "ticks 4096 1024") == 0 and ns_is("/dev/sht4x/temperature", "-34.063\n") == 1 and ns_is("/dev/sht4x/humidity", "-4.047\n") == 1), "sht4x: negative values")

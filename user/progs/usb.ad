@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- usb: what the USB port offers a host, and the programs
+# behind it (docs/usb.md).
+#
+#     usb                       the state: /dev/usb/ctl
+#     usb set FUNCTION...       offer these functions (in this order), for
+#                               example `usb set serial net mtp`; the device
+#                               leaves the bus and comes back as the new
+#                               device, and the programs the functions need
+#                               are started
+#     usb set -n FUNCTION...    the same, starting no programs (start your own,
+#                               e.g. `mtpd -r /n/flash &`, before or after)
+#     usb start                 start the programs that are missing
+#     usb reenumerate           leave the bus and come back
+#     usb detach | attach       the pull-up off (the host sees no device) / on
+#     usb boot                  what /etc/usb.conf says (at start-up)
+#
+# Functions: serial (the console's line; the default), 9p (a second serial
+# line with exportfs on it), drive (USB mass storage: usbdisk), mtp (files
+# for Android-style hosts: mtpd), net (CDC-NCM: /net/ether0, pingd answers
+# ARP and ping until there is a TCP/IP stack), ecm (the same as CDC-ECM).
+# Without serial the USB line is no console; the UART stays one.
+#
+# /etc/usb.conf (put it in /n/flash/etc to keep it; # starts a comment):
+#     functions serial net mtp
+#     mtp /n/flash              mtpd's arguments (the directory it shows)
+#     drive 32                  usbdisk's arguments (KiB of RAM disk, or a device)
+#     9p /                      the directory exportfs serves
+#     net 192.168.7.2           pingd's arguments; "net none": no program
+# The Flick hook (lib/usbmode.ad) runs `usb set ...` too.
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+
+ctl: Array[512, uint8]
+conf: Array[400, uint8]
+cmd: Array[96, uint8]
+args: Array[5, uint32]      # per program (9p drive mtp net ecm): offset of its arguments in conf + 1
+argbuf: Array[80, uint8]
+av: Array[8, uint64]
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def say(s: Ptr[uint8]):
+    sys_write(1, s, cast[uint64](slen(s)))
+
+
+def readf(path: Ptr[uint8], buf: Ptr[uint8], cap: uint32) -> int32:
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        buf[0] = 0
+        return -1
+    n: uint32 = 0
+    while n + 1 < cap:
+        g: int64 = sys_read(fd, &buf[n], cast[uint64](cap - 1 - n))
+        if g <= 0:
+            break
+        n = n + cast[uint32](g)
+    sys_close(fd)
+    buf[n] = 0
+    return cast[int32](n)
+
+
+# Does buf hold w at i, followed by a blank or the end of the word list?
+def word_at(buf: Ptr[uint8], i: uint32, w: Ptr[uint8]) -> uint32:
+    k: uint32 = 0
+    while w[k] != 0:
+        if buf[i + k] != w[k]:
+            return 0
+        k = k + 1
+    c: uint8 = buf[i + k]
+    return cast[uint32](c == 32 or c == 10 or c == 0 or c == 58 or c == 9)
+
+
+def ctl_write(s: Ptr[uint8]) -> int32:
+    fd: int32 = sys_open_mode("/dev/usb/ctl", 1)
+    if fd < 0:
+        say("usb: no /dev/usb/ctl (this board has no USB device port)\n")
+        return 1
+    r: int64 = sys_write(fd, s, cast[uint64](slen(s)))
+    sys_close(fd)
+    if r < 0:
+        e: Array[96, uint8]
+        sys_errstr(&e[0], 96)
+        say(&e[0])
+        say("\n")
+        return 1
+    return 0
+
+
+NPROG: uint32 = 5
+
+
+def prog_name(k: uint32) -> Ptr[uint8]:
+    if k == 0:
+        return "9p"
+    if k == 1:
+        return "drive"
+    if k == 2:
+        return "mtp"
+    if k == 3:
+        return "net"
+    return "ecm"
+
+
+# Start the program of function k with its arguments from the configuration.
+def start(k: uint32):
+    path: Ptr[uint8] = "/bin/pingd"
+    n: uint32 = 1
+    if k == 0:
+        path = "/bin/exportfs"
+        av[1] = cast[uint64]("/dev/usb/9p")
+        n = 2
+    elif k == 1:
+        path = "/bin/usbdisk"
+    elif k == 2:
+        path = "/bin/mtpd"
+    av[0] = cast[uint64](path)
+    a: uint32 = args[k]
+    o: uint32 = 0
+    if a != 0:
+        s: Ptr[uint8] = &conf[a - 1]
+        if word_at(s, 0, "none") != 0:
+            return
+        i: uint32 = 0
+        while s[i] != 0 and s[i] != 10 and o < 79 and n < 7:
+            while s[i] == 32 or s[i] == 9:
+                i = i + 1
+            if s[i] == 0 or s[i] == 10 or s[i] == 35:
+                break
+            av[n] = cast[uint64](&argbuf[o])
+            n = n + 1
+            while s[i] > 32 and o < 79:
+                argbuf[o] = s[i]
+                o = o + 1
+                i = i + 1
+            argbuf[o] = 0
+            o = o + 1
+    av[n] = 0
+    pid: int32 = sys_spawn(path, &av[0])
+    say("usb: ")
+    say(prog_name(k))
+    if pid < 0:
+        say(": cannot start ")
+        say(path)
+        say("\n")
+        return
+    say(": started ")
+    say(path)
+    say("\n")
+
+
+# Start what is missing: a function whose line in /dev/usb/ctl says "no program".
+def start_missing():
+    readf("/dev/usb/ctl", &ctl[0], 512)
+    i: uint32 = 0
+    while ctl[i] != 0:
+        k: uint32 = 0
+        while k < NPROG:
+            if word_at(&ctl[0], i, prog_name(k)) != 0 and ctl[i + slen(prog_name(k))] == 58:
+                j: uint32 = i
+                while ctl[j] != 0 and ctl[j] != 10:
+                    if ctl[j] == 110 and ctl[j + 1] == 111 and ctl[j + 2] == 32 and ctl[j + 3] == 112 and ctl[j + 4] == 114:     # "no pr(ogram)"
+                        start(k)
+                        break
+                    j = j + 1
+            k = k + 1
+        while ctl[i] != 0 and ctl[i] != 10:
+            i = i + 1
+        if ctl[i] == 10:
+            i = i + 1
+
+
+# Read /etc/usb.conf: the functions line into cmd ("functions ..."), the
+# programs' arguments into args[].  0 if there is no file.
+def read_conf() -> uint32:
+    if readf("/etc/usb.conf", &conf[0], 400) < 0:
+        return 0
+    i: uint32 = 0
+    while conf[i] != 0:
+        while conf[i] == 32 or conf[i] == 9:
+            i = i + 1
+        if word_at(&conf[0], i, "functions") != 0:
+            o: uint32 = 0
+            while conf[i] != 0 and conf[i] != 10 and conf[i] != 35 and o < 94:
+                cmd[o] = conf[i]
+                o = o + 1
+                i = i + 1
+            cmd[o] = 0
+        k: uint32 = 0
+        while k < NPROG:
+            if word_at(&conf[0], i, prog_name(k)) != 0:
+                args[k] = i + slen(prog_name(k)) + 1
+            k = k + 1
+        while conf[i] != 0 and conf[i] != 10:
+            i = i + 1
+        if conf[i] == 10:
+            conf[i] = 0                     # each line its own string
+            i = i + 1
+    return 1
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc < 2:
+        readf("/dev/usb/ctl", &ctl[0], 512)
+        say(&ctl[0])
+        return 0
+    a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    if word_at(a, 0, "boot") != 0:
+        if read_conf() == 0 or cmd[0] == 0:
+            return 0
+        if ctl_write(&cmd[0]) != 0:
+            return 1
+        sys_sleep_ms(500)
+        start_missing()
+        return 0
+    if word_at(a, 0, "set") != 0:
+        read_conf()
+        o: uint32 = 0
+        p: Ptr[uint8] = "functions"
+        while p[o] != 0:
+            cmd[o] = p[o]
+            o = o + 1
+        i: int32 = 2
+        quiet: uint32 = 0
+        if argc > 2 and word_at(cast[Ptr[uint8]](argv[2]), 0, "-n") != 0:
+            quiet = 1                       # start no programs: the caller starts its own
+            i = 3
+        while i < argc:
+            w: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+            if o + slen(w) + 2 > 95:
+                break
+            cmd[o] = 32
+            o = o + 1
+            k: uint32 = 0
+            while w[k] != 0:
+                cmd[o] = w[k]
+                o = o + 1
+                k = k + 1
+            i = i + 1
+        cmd[o] = 0
+        if ctl_write(&cmd[0]) != 0:
+            return 1
+        if quiet == 0:
+            sys_sleep_ms(500)
+            start_missing()
+        return 0
+    if word_at(a, 0, "start") != 0:
+        read_conf()
+        start_missing()
+        return 0
+    if word_at(a, 0, "reenumerate") != 0 or word_at(a, 0, "detach") != 0 or word_at(a, 0, "attach") != 0:
+        return ctl_write(a)
+    say("usage: usb [set [-n] FUNCTION... | start | reenumerate | detach | attach | boot]\n  functions: serial 9p drive mtp net ecm\n")
+    return 2

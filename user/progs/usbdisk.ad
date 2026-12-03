@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- usbdisk [-r] [DEVICE]: the USB "drive" function's program.
+# It speaks USB mass storage, bulk-only transport, SCSI transparent command
+# set, on /dev/usb/drive (drivers/usb/raw.ad) for a block device, so that
+# every PC can mount it as a disk (docs/usb.md, "drive").
+#
+#   usbdisk            a RAM disk of USBDISK_KB KiB (boards/*/progs.ad), with
+#                      a FAT12 file system made at start (label HAMNIX-RAM,
+#                      one file README.TXT): a disk to try the function with;
+#                      what the PC writes is gone when usbdisk ends
+#   usbdisk DEVICE     a block device of the kernel, e.g. /dev/sd/data (the
+#                      Teensy's microSD card): DEVICE's ctl file (the same
+#                      directory, "ctl") says how many sectors it has.
+#                      Opening DEVICE takes its file system away from the
+#                      device (the kernel unmounts it, or refuses while
+#                      files on it are open) until usbdisk closes it: a
+#                      PC and the device never use one file system at once.
+#   -r                 read-only (the PC sees a write-protected disk)
+#
+# The flash chip of the Feather (/n/flash) is NOT exported this way: its
+# file system is not FAT, and a PC writing raw blocks to it could ruin it
+# (use mtp for its files).
+#
+# SCSI commands answered: TEST UNIT READY, REQUEST SENSE, INQUIRY, MODE
+# SENSE (6 and 10), PREVENT ALLOW MEDIUM REMOVAL, START STOP UNIT, READ
+# CAPACITY (10), READ FORMAT CAPACITIES, READ (10), WRITE (10), VERIFY (10),
+# SYNCHRONIZE CACHE (10); anything else fails with ILLEGAL REQUEST, INVALID
+# COMMAND OPERATION CODE, which is how a PC learns what a disk cannot do.
+
+from board.progs import USBDISK_KB
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+
+disk: Array[USBDISK_KB * 1024, uint8]
+cbw: Array[64, uint8]
+rsp: Array[64, uint8]
+sec: Array[512, uint8]
+nsec: uint32 = 0
+ro: uint32 = 0
+dev: int32 = -1           # the block device, or -1: the RAM disk
+sense: Array[3, uint8]    # key, ASC, ASCQ of the last failed command
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(2, s, n)
+
+
+def be32(b: Ptr[uint8], o: uint32) -> uint32:
+    return (cast[uint32](b[o]) << 24) | (cast[uint32](b[o + 1]) << 16) | (cast[uint32](b[o + 2]) << 8) | cast[uint32](b[o + 3])
+
+
+def pbe32(b: Ptr[uint8], o: uint32, v: uint32):
+    b[o] = cast[uint8](v >> 24)
+    b[o + 1] = cast[uint8]((v >> 16) & 0xFF)
+    b[o + 2] = cast[uint8]((v >> 8) & 0xFF)
+    b[o + 3] = cast[uint8](v & 0xFF)
+
+
+def ple(b: Ptr[uint8], o: uint32, v: uint32, n: uint32):
+    i: uint32 = 0
+    while i < n:
+        b[o + i] = cast[uint8]((v >> (8 * i)) & 0xFF)
+        i = i + 1
+
+
+def put(b: Ptr[uint8], o: uint32, s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        b[o + i] = s[i]
+        i = i + 1
+
+
+# A FAT12 file system on the RAM disk: boot sector, one FAT of one sector, a
+# root directory of 16 entries, clusters of one sector.
+def mkfs():
+    b: Ptr[uint8] = &disk[0]
+    i: uint32 = 0
+    while i < nsec * 512:
+        b[i] = 0
+        i = i + 1
+    put(b, 0, "\xEB\x3C\x90HAMNIX  ")
+    ple(b, 11, 512, 2)          # bytes per sector
+    b[13] = 1                   # sectors per cluster
+    ple(b, 14, 1, 2)            # reserved sectors
+    b[16] = 1                   # FATs
+    ple(b, 17, 16, 2)           # root directory entries
+    ple(b, 19, nsec, 2)         # sectors
+    b[21] = 0xF8                # media: fixed
+    ple(b, 22, 1, 2)            # sectors per FAT
+    ple(b, 24, 32, 2)           # sectors per track, heads (CHS: meaningless)
+    ple(b, 26, 2, 2)
+    b[36] = 0x80
+    b[38] = 0x29                # extended boot signature
+    ple(b, 39, 0x484D4958, 4)   # volume id
+    put(b, 43, "HAMNIX-RAM FAT12   ")
+    b[510] = 0x55
+    b[511] = 0xAA
+    f: Ptr[uint8] = &disk[512]  # FAT: media, end of chain; cluster 2 is README.TXT's (one sector)
+    f[0] = 0xF8
+    f[1] = 0xFF
+    f[2] = 0xFF
+    f[3] = 0xFF
+    f[4] = 0x0F
+    d: Ptr[uint8] = &disk[1024]
+    put(d, 0, "HAMNIX-RAM")
+    d[11] = 0x08                # volume label
+    put(d, 32, "README  TXT")
+    d[43] = 0x20
+    t: Ptr[uint8] = "A RAM disk on Hamnix Micro (usbdisk). What is written here is gone when usbdisk ends.\r\n"
+    n: uint32 = 0
+    while t[n] != 0:
+        disk[1536 + n] = t[n]
+        n = n + 1
+    ple(d, 32 + 26, 2, 2)       # first cluster
+    ple(d, 32 + 28, n, 4)       # size
+
+
+def fail(key: uint32, asc: uint32) -> uint32:
+    sense[0] = cast[uint8](key)
+    sense[1] = cast[uint8](asc)
+    sense[2] = 0
+    return 1
+
+
+# Data to the host: n bytes of buf (the host asked for want; never more).
+def send(fd: int32, buf: Ptr[uint8], n: uint32, want: uint32) -> uint32:
+    if n > want:
+        n = want
+    if n > 0:
+        sys_write(fd, buf, cast[uint64](n))
+    return n
+
+
+# Blocks lba.. to the host (count of them), from the RAM disk or the device.
+def rd_blocks(fd: int32, lba: uint32, count: uint32) -> uint32:
+    if dev < 0:
+        sys_write(fd, &disk[lba * 512], cast[uint64](count) * 512)
+        return 0
+    i: uint32 = 0
+    while i < count:
+        sys_lseek(dev, cast[int64](lba + i) * 512, 0)
+        if sys_read(dev, &sec[0], 512) != 512:
+            return i + 1
+        sys_write(fd, &sec[0], 512)
+        i = i + 1
+    return 0
+
+
+def wr_blocks(fd: int32, lba: uint32, count: uint32) -> uint32:
+    if dev < 0:
+        if sys_read(fd, &disk[lba * 512], cast[uint64](count) * 512) < 0:
+            return 1
+        return 0
+    bad: uint32 = 0
+    i: uint32 = 0
+    while i < count:
+        if sys_read(fd, &sec[0], 512) < 0:
+            return 1
+        sys_lseek(dev, cast[int64](lba + i) * 512, 0)
+        if sys_write(dev, &sec[0], 512) != 512:
+            bad = 1
+        i = i + 1
+    return bad
+
+
+# Bytes of an OUT data stage nobody wants.
+def drain(fd: int32, n: uint32):
+    while n > 0:
+        c: uint32 = n
+        if c > 512:
+            c = 512
+        if sys_read(fd, &sec[0], cast[uint64](c)) <= 0:
+            return
+        n = n - c
+
+
+# Zeros to the host: what is left of an IN data stage the command did not
+# fill (the residue in the CSW says how much of it means nothing).
+def pad(fd: int32, n: uint32):
+    i: uint32 = 0
+    while i < 512:
+        sec[i] = 0
+        i = i + 1
+    while n > 0:
+        c: uint32 = n
+        if c > 512:
+            c = 512
+        sys_write(fd, &sec[0], cast[uint64](c))
+        n = n - c
+
+
+# One command.  Returns the CSW status (0 passed, 1 failed); *done is the
+# number of data bytes moved.
+def command(fd: int32, dlen: uint32, din: uint32, done: Ptr[uint32]) -> uint32:
+    c: Ptr[uint8] = &cbw[15]
+    op: uint32 = cast[uint32](c[0])
+    r: Ptr[uint8] = &rsp[0]
+    i: uint32 = 0
+    while i < 64:
+        r[i] = 0
+        i = i + 1
+    done[0] = 0
+    if op == 0x00 or op == 0x1E or op == 0x1B or op == 0x2F or op == 0x35:
+        return 0                            # TEST UNIT READY, PREVENT ALLOW, START STOP, VERIFY, SYNCHRONIZE
+    if op == 0x03:                          # REQUEST SENSE (fixed format)
+        r[0] = 0x70
+        r[2] = sense[0]
+        r[7] = 10
+        r[12] = sense[1]
+        r[13] = sense[2]
+        sense[0] = 0
+        sense[1] = 0
+        done[0] = send(fd, r, 18, dlen)
+        return 0
+    if op == 0x12:                          # INQUIRY
+        r[1] = 0x80                         # removable
+        r[2] = 4                            # SPC-2
+        r[3] = 2
+        r[4] = 31
+        put(r, 8, "Hamnix  ")
+        if dev < 0:
+            put(r, 16, "RAM disk        ")
+        else:
+            put(r, 16, "block device    ")
+        put(r, 32, "0.8 ")
+        done[0] = send(fd, r, 36, dlen)
+        return 0
+    if op == 0x1A or op == 0x5A:            # MODE SENSE: a header, no pages
+        n: uint32 = 4
+        if op == 0x5A:
+            r[1] = 6
+            r[3] = cast[uint8](ro * 0x80)
+            n = 8
+        else:
+            r[0] = 3
+            r[2] = cast[uint8](ro * 0x80)
+        done[0] = send(fd, r, n, dlen)
+        return 0
+    if op == 0x25:                          # READ CAPACITY (10)
+        pbe32(r, 0, nsec - 1)
+        pbe32(r, 4, 512)
+        done[0] = send(fd, r, 8, dlen)
+        return 0
+    if op == 0x23:                          # READ FORMAT CAPACITIES
+        r[3] = 8
+        pbe32(r, 4, nsec)
+        r[8] = 2                            # formatted media
+        r[10] = 2                           # 512
+        done[0] = send(fd, r, 12, dlen)
+        return 0
+    if op == 0x28 or op == 0x2A:            # READ (10), WRITE (10)
+        lba: uint32 = be32(c, 2)
+        cnt: uint32 = (cast[uint32](c[7]) << 8) | cast[uint32](c[8])
+        if lba + cnt > nsec or lba + cnt < lba or cnt * 512 > dlen:
+            if din == 0:
+                drain(fd, dlen)
+            return fail(5, 0x21)            # ILLEGAL REQUEST, LOGICAL BLOCK ADDRESS OUT OF RANGE
+        if op == 0x28:
+            if din == 0:
+                return fail(5, 0x24)
+            if rd_blocks(fd, lba, cnt) != 0:
+                return fail(3, 0x11)        # MEDIUM ERROR, UNRECOVERED READ ERROR
+            done[0] = cnt * 512
+            return 0
+        if ro != 0 or din != 0:
+            if din == 0:
+                drain(fd, dlen)
+            return fail(7, 0x27)            # DATA PROTECT, WRITE PROTECTED
+        e: uint32 = wr_blocks(fd, lba, cnt)
+        done[0] = cnt * 512
+        if e != 0:
+            return fail(3, 0x0C)            # MEDIUM ERROR, WRITE ERROR
+        return 0
+    if din == 0:
+        drain(fd, dlen)
+    return fail(5, 0x20)                    # ILLEGAL REQUEST, INVALID COMMAND OPERATION CODE
+
+
+def open_device(path: Ptr[uint8]) -> uint32:
+    # DEVICE's ctl, beside it: "sectors N"
+    t: Array[160, uint8]
+    l: uint32 = 0
+    while path[l] != 0 and l < 140:
+        t[l] = path[l]
+        l = l + 1
+    while l > 0 and t[l - 1] != 47:
+        l = l - 1
+    put(&t[0], l, "ctl\x00")
+    fd: int32 = sys_open(&t[0])
+    if fd < 0:
+        return 0
+    b: Array[160, uint8]
+    n: int64 = sys_read(fd, &b[0], 159)
+    sys_close(fd)
+    if n <= 0:
+        return 0
+    b[n] = 0
+    i: uint32 = 0
+    while b[i] != 0:
+        if b[i] == 115 and b[i + 1] == 101 and b[i + 2] == 99 and b[i + 3] == 116 and b[i + 7] == 32:     # "sectors "
+            k: uint32 = i + 8
+            v: uint32 = 0
+            while b[k] >= 48 and b[k] <= 57:
+                v = v * 10 + cast[uint32](b[k] - 48)
+                k = k + 1
+            nsec = v
+        i = i + 1
+    mode: int32 = 2
+    if ro != 0:
+        mode = 0
+    dev = sys_open_mode(path, mode)
+    if dev < 0:
+        return 0
+    return nsec
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    a: int32 = 1
+    while a < argc:
+        s: Ptr[uint8] = cast[Ptr[uint8]](argv[a])
+        if s[0] == 45 and s[1] == 114 and s[2] == 0:
+            ro = 1
+        elif s[0] == 47:
+            if open_device(s) == 0:
+                say("usbdisk: cannot open the device or read its size (sectors N in its ctl): ")
+                say(s)
+                say("\n")
+                return 1
+        else:
+            say("usage: usbdisk [-r] [DEVICE]\n")
+            return 2
+        a = a + 1
+    if dev < 0:
+        nsec = USBDISK_KB * 2
+        mkfs()
+    fd: int32 = sys_open_mode("/dev/usb/drive", 2)
+    if fd < 0:
+        say("usbdisk: cannot open /dev/usb/drive (usb set serial drive; one usbdisk at a time)\n")
+        return 1
+    while 1 == 1:
+        n: int64 = sys_read(fd, &cbw[0], 64)
+        if n == -19:
+            return 0                        # the function is gone
+        if n != 31 or cbw[0] != 0x55 or cbw[1] != 0x53 or cbw[2] != 0x42 or cbw[3] != 0x43:
+            if n < 0:
+                sys_sleep_ms(50)
+            continue                        # not a command block: wait for the host's reset
+        dlen: uint32 = cast[uint32](cbw[8]) | (cast[uint32](cbw[9]) << 8) | (cast[uint32](cbw[10]) << 16) | (cast[uint32](cbw[11]) << 24)
+        din: uint32 = cast[uint32]((cbw[12] & 0x80) != 0)
+        done: uint32 = 0
+        st: uint32 = command(fd, dlen, din, &done)
+        if din != 0 and done < dlen and (done % 64) == 0:
+            pad(fd, dlen - done)            # no short packet ended the data stage: fill it (BOT 6.7.2)
+        rsp[0] = 0x55                       # CSW: "USBS", the tag, the residue, the status
+        rsp[1] = 0x53
+        rsp[2] = 0x42
+        rsp[3] = 0x53
+        i: uint32 = 4
+        while i < 8:
+            rsp[i] = cbw[i]
+            i = i + 1
+        ple(&rsp[0], 8, dlen - done, 4)
+        rsp[12] = cast[uint8](st)
+        sys_write(fd, &rsp[0], 13)
+    return 0

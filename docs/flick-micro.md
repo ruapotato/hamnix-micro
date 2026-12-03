@@ -509,3 +509,10 @@ next one opening the terminal ([`power.md`](power.md)).
 - The gestures and the key map were tried only in the emulator: edge widths,
   distances and the touch panel's orientation on the kit (`touchctl`
   swap/flip, `portrait MADCTL`) are to be set on the real panel.
+- A settings tile for the USB port: `lib/usbmode.ad` is the hook
+  ([`usb.md`](usb.md), section 1): `usbmode_has("mtp")` lights a toggle,
+  `usbmode_toggle("mtp")` turns the function on or off (`usb set ...`
+  underneath; the port leaves the bus for about a second). Flick has no
+  settings app to put it in yet; "Files to PC" (mtp), "USB network" (net)
+  and "USB disk" (drive) are the three tiles it is made for. The Teensy
+  needs its USB controller driver first.

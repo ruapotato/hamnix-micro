@@ -91,8 +91,9 @@ What it is not:
   `mmap` of files, no users or permissions (one user, uid 1), no sockets;
 * not a real-time kernel: all interrupts share one priority and some
   critical sections are long (section 17);
-* not finished for any real product: no USB, no
-  radio, no driver for a real display or keyboard on the Feather; sound
+* not finished for any real product: USB is device-only, full speed and
+  on the Feather only ([`usb.md`](usb.md)); no TCP/IP yet (USB networking
+  gives Ethernet frames, `/net/ether0`); no radio, no driver for a real display or keyboard on the Feather; sound
   only on the Teensy 4.1 (MQS, [`audio.md`](audio.md), emulator-tested);
 * not proven on hardware beyond what the Feather page lists. The Teensy 4.1
   port has never been on a Teensy.
@@ -1209,8 +1210,9 @@ a real service has not been confirmed there.
 
 `drivers/tty/console.ad` is the console; the board supplies the UART
 (`board_console_*`). A board may supply a second line: on the Feather the
-chip's USB port is a CDC-ACM serial port (`soc/nrf52/usbd.ad`,
-[`usb.md`](usb.md); emulator only so far). Plain output goes to both
+chip's USB port is a CDC-ACM serial port (the `serial` function of the
+USB device stack, `drivers/usb/acm.ad`, [`usb.md`](usb.md); run on the real
+Feather). Plain output goes to both
 lines and input comes from either (`console_line_input`); while a host
 tool shares the line, only the line it is on is used
 (`board_console_line`).
@@ -1529,7 +1531,9 @@ this board. Words instead of a letter say what the situation is.
 | Namespaces: unions, `ns { }`, `rfork` with a private namespace, `/proc/<pid>/ns` | E | E | untested | E; **not confirmed on the board** |
 | 9P: a server on the device (`exportfs -s`, `mount /srv/...`) | E | E | untested | E, **H** (two users of one mount) |
 | 9P: the device's tree from a PC over the console (`hm9p.py`) | E | E | untested | E, **H** (`ls`, `cat`, `write`, `put`, `get`; both UART drivers; the `exportfs -t 3` silence timeout) |
-| 9P: a PC directory mounted on the device (`hm9pd.py`) | E | E | – (no second serial file) | – (no second serial file) |
+| 9P: a PC directory mounted on the device (`hm9pd.py`) | E | E | – (no second serial file) | over the USB `9p` line (`/dev/usb/9p`): not tried |
+| USB device functions ([`usb.md`](usb.md)): serial, 9p, drive (mass storage), mtp, net (CDC-NCM), ecm; `/dev/usb/ctl`, `usb`, `/etc/usb.conf` | – | – | – (no controller driver yet; the core is portable, section 7 of usb.md) | E (Renode: this tree's controller and host model), **H** (2026-12-02: every function with the PC's own tools: lsusb, a mounted disk, gvfs MTP, `ping` over NCM and ECM, `hm9p.py` on the 9P line) |
+| A card exported over USB (`/dev/sd/data`: `/sd` taken away while open) | E (kernel tests) | E | builds; no USB yet | – (no card) |
 | Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |

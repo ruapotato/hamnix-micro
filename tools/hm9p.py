@@ -31,6 +31,21 @@ Several commands can be given in one session, separated by a lone `--`.
                line between its terminal and this: nothing is typed, the
                shell there is not disturbed.
 --no-start     exportfs is already serving (do not type the command)
+--raw          the line carries nothing but 9P: the USB port's 9P line of a
+               device whose USB functions include 9p (`usb set serial 9p`;
+               exportfs serves on /dev/usb/9p, docs/usb.md):
+                   hm9p.py --tty /dev/ttyACM1 --raw ls /dev
+               (which ttyACM is it: the second, or the one whose interface
+               string is "Hamnix Micro 9P": ls /dev/serial/by-id/)
+--listen tcp:PORT | PATH
+               with --raw: no commands; relay 9P between the line and the
+               clients of a socket, one at a time, for Linux's own 9P client:
+                   hm9p.py --tty /dev/ttyACM1 --raw --listen tcp:5640 &
+                   mount -t 9p -o trans=tcp,port=5640,version=9p2000,msize=8192,cache=none,access=any 127.0.0.1 /mnt/hm
+               (mount needs root.)  A device whose server takes messages
+               shorter than 4096 bytes (the Feather's: 1048) is announced
+               as 4096, which Linux insists on; its I/O unit in Ropen keeps
+               the client's reads and writes short enough.
 --idle N       seconds this program may stay silent before the device takes
                its console back (exportfs -t N; the device's default is 30,
                0 = no limit)
@@ -368,9 +383,65 @@ def run_commands(c, words, out=sys.stdout):
             raise SystemExit("hm9p: unknown command %r (ls cat write put get rm mkdir stat)" % op)
 
 
+def listen(tr, where):
+    """Relay 9P between the transport and a socket's clients, one at a time
+    (--raw --listen): whole messages, the device's message size shown as at
+    least 4096 (Linux's 9P client refuses less), a request too long for the
+    device answered here with an error."""
+    import socket
+    if where.startswith("tcp:"):
+        ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", int(where[4:])))
+    else:
+        if os.path.exists(where):
+            os.unlink(where)
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ls.bind(where)
+        os.chmod(where, 0o600)
+    ls.listen(4)
+    dev_msize = 1 << 20
+    while True:
+        cl, _ = ls.accept()
+        sys.stderr.write("hm9p: a 9P client connected\n")
+        cbuf = b""
+        while True:
+            r, _, _ = select.select([cl, tr.rfd], [], [], 1.0)
+            if cl in r:
+                d = cl.recv(65536)
+                if not d:
+                    break
+                cbuf += d
+                while len(cbuf) >= 7 and len(cbuf) >= struct.unpack_from("<I", cbuf)[0]:
+                    n = struct.unpack_from("<I", cbuf)[0]
+                    m, cbuf = cbuf[:n], cbuf[n:]
+                    if m[4] == TVERSION:
+                        dev_msize = 1 << 20
+                    elif n > dev_msize:
+                        e = b"the message is longer than this device takes"
+                        cl.sendall(struct.pack("<IBHH", 9 + len(e), RERROR, struct.unpack_from("<H", m, 5)[0], len(e)) + e)
+                        continue
+                    tr.write(m)
+            if tr.rfd in r:
+                tr._fill(0)
+                while len(tr.pending) >= 7 and len(tr.pending) >= struct.unpack_from("<I", tr.pending)[0]:
+                    n = struct.unpack_from("<I", tr.pending)[0]
+                    m, tr.pending = tr.pending[:n], tr.pending[n:]
+                    if m[4] == TVERSION + 1 and n >= 11:
+                        dev_msize, = struct.unpack_from("<I", m, 7)
+                        if dev_msize < 4096:
+                            m = m[:7] + struct.pack("<I", 4096) + m[11:]
+                    try:
+                        cl.sendall(m)
+                    except OSError:
+                        break
+        cl.close()
+        sys.stderr.write("hm9p: the client left\n")
+
+
 def main(argv):
-    tty = cmd = tcp = unix = None
-    baud, root, start, idle = 115200, "/", True, None
+    tty = cmd = tcp = unix = where = None
+    baud, root, start, idle, raw = 115200, "/", True, None, False
     i = 0
     while i < len(argv) and argv[i].startswith("--") and argv[i] != "--":
         if argv[i] == "--tty":
@@ -397,10 +468,31 @@ def main(argv):
         elif argv[i] == "--idle":
             idle = int(argv[i + 1])
             i += 2
+        elif argv[i] == "--raw":
+            raw = True
+            i += 1
+        elif argv[i] == "--listen":
+            where = argv[i + 1]
+            i += 2
         else:
             raise SystemExit(__doc__)
-    if [tty, cmd, tcp, unix].count(None) != 3 or i >= len(argv):
+    if [tty, cmd, tcp, unix].count(None) != 3 or (i >= len(argv) and not where) or (where and not raw):
         raise SystemExit(__doc__)
+    if raw:
+        # nothing but 9P on the line (the USB port's 9P line): no session to start or end
+        try:
+            tr = Transport.tty(tty, baud) if tty else Transport.command(cmd) if cmd else Transport.tcp(tcp)
+            if where:
+                listen(tr, where)
+                return 0
+            run_commands(Client(tr), argv[i:])
+            tr.close()
+            return 0
+        except (OSError, P9Error) as e:
+            sys.stderr.write("hm9p: %s\n" % e)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     if unix:
         # a 9P server is at the other end already (hmterm.py's socket)
         try:

@@ -62,13 +62,13 @@ from mm.slab import kmalloc, kfree
 from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
 from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete
-from kernel.block.blk import blk_init
+from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
 from fs.ns import ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
 from fs.p9c import p9c_init, p9c_connect, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
 from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_name, SRV_MAX, SRV_DEVICE
 from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUNT
 from kernel.pipe import pipe_readers, pipe_writers
-from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, devtree_valid, devtree_take_err, dt_errmsg
+from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, devtree_valid, devtree_take_err, dt_errmsg, devtree_open, devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_s, dt_u
 from fs.svcfs import svc_lookup, svc_render, svc_listdir, svc_ctl_text
 from fs.procfs import proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_REALTIME, PROC_POWER, PROC_KEYS
 from kernel.power import power_ctl
@@ -516,21 +516,109 @@ def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
 
 
 # Mount the FAT32 volume on block device "ram0" at /sd, if there is one.
-# Returns 1 when mounted.
+# Returns 1 when mounted.  The block device itself is /dev/sd/data (and
+# /dev/sd/ctl) whether or not it holds a FAT volume.
 def vfs_fat_mount() -> uint32:
     slot: int32 = board_storage_init()
     if slot < 0:
         return 0
-    if fat_init(slot) != 0:
+    fat_slot = slot
+    devtree_set_oc(devtree_add("sd/data", cast[uint64](&_sd_rd), cast[uint64](&_sd_wr), 0), cast[uint64](&_sd_oc))
+    devtree_add("sd/ctl", cast[uint64](&_sd_ctl_rd), 0, 0)
+    return _fat_attach()
+
+
+def _fat_attach() -> uint32:
+    if fat_init(fat_slot) != 0:
         return 0
-    # fat_init registers Hamnix's mount point, /mnt; Hamnix Micro wants /sd
-    hm: int32 = vfs_mount("/mnt", FS_KIND_FAT, 5, 0)
-    if hm >= 0:
-        vfs_umount(hm)
-    vfs_mount("/#f", FS_KIND_FAT, 4, 0)
-    ns_add(0, "/sd", "#f", 0, NS_BIND)
+    if fat_named == 0:
+        # fat_init registers Hamnix's mount point, /mnt; Hamnix Micro wants /sd
+        hm: int32 = vfs_mount("/mnt", FS_KIND_FAT, 5, 0)
+        if hm >= 0:
+            vfs_umount(hm)
+        vfs_mount("/#f", FS_KIND_FAT, 4, 0)
+        ns_add(0, "/sd", "#f", 0, NS_BIND)
+        fat_named = 1
     fat_mounted = 1
     return 1
+
+
+# ---- the card as a block device: /dev/sd/data, /dev/sd/ctl -------------------
+# Opening /dev/sd/data EXPORTS the card (the USB drive function's usbdisk
+# does, docs/usb.md): its file system is taken away from the device first
+# (refused while a file on /sd is open), so that a PC and the device never
+# write one FAT volume at once; /sd then answers "no FAT volume" until the
+# file is closed, when the volume is read afresh (the PC may have changed
+# or reformatted it).  Reads and writes are of whole 512-byte sectors at
+# offsets that are multiples of 512.
+fat_slot: int32 = -1
+fat_named: uint32 = 0                   # /sd is in the boot namespace
+fat_exported: uint32 = 0
+
+
+def _sd_oc(arg: uint64, open: uint32) -> int64:
+    if open == 0:
+        fat_exported = 0
+        _fat_attach()
+        return 0
+    if fat_exported != 0:
+        return dt_fail(-16, "sd: the card is exported already")
+    i: uint32 = 0
+    while i < VFS_NR_OPEN:
+        if ofiles[i].refs != 0 and (ofiles[i].kind == OF_FAT or ofiles[i].kind == OF_FATW):
+            return dt_fail(-16, "sd: files on /sd are open; close them before exporting the card")
+        i = i + 1
+    fat_mounted = 0
+    fat_exported = 1
+    return 0
+
+
+def _sd_io(write: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if fat_exported == 0:                   # (a redirection's device channel does not open it)
+        return dt_fail(-16, "sd: the card's file system is in use here: open /dev/sd/data to export it")
+    if ((n | pos) & 511) != 0:
+        return dt_fail(-22, "sd: whole sectors of 512 bytes at multiples of 512")
+    lba: uint64 = pos / 512
+    cnt: uint64 = n / 512
+    cap: uint64 = blk_capacity_sectors(fat_slot)
+    if lba >= cap:
+        return 0
+    if lba + cnt > cap:
+        cnt = cap - lba
+    r: int32 = 0
+    if write != 0:
+        r = blk_write_sectors(fat_slot, lba, cnt, buf)
+    else:
+        r = blk_read_sectors(fat_slot, lba, cnt, buf)
+    if r != 0:
+        return -5
+    return cast[int64](cnt * 512)
+
+
+def _sd_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return _sd_io(0, buf, n, pos)
+
+
+def _sd_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return _sd_io(1, buf, n, pos)
+
+
+def _sd_ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[96, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 96
+    dt_s(&o, "sectors ")
+    dt_u(&o, blk_capacity_sectors(fat_slot))
+    dt_s(&o, "\nstate ")
+    if fat_exported != 0:
+        dt_s(&o, "exported (the file system is not used here)\n")
+    elif fat_mounted != 0:
+        dt_s(&o, "mounted at /sd\n")
+    else:
+        dt_s(&o, "no FAT volume\n")
+    return devtree_text(&t[0], o.n, buf, n, pos)
 
 
 # "/N" with N in 0..15 -> N, else -1.
@@ -860,7 +948,7 @@ def _list_key(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uin
         mutex_unlock(&fs_lock)
         if n > 0:
             end = off + cast[uint64](n)
-    elif kind == FS_KIND_FAT:
+    elif kind == FS_KIND_FAT and fat_mounted != 0:
         mutex_lock(&fs_lock)
         n = fat_listdir(_pc(rel), at, cap - off)
         mutex_unlock(&fs_lock)
@@ -1346,7 +1434,15 @@ def _open_locked(canon: Ptr[uint8], mode: uint32) -> int32:
         dev: int32 = _dev_lookup(rel)
         if dev == 0:
             return _err(ENOENT, "file does not exist")
-        return _install(OF_DEV, dev, mode & 3, 0, 0)
+        if dev >= DEV_TREE:
+            dt_errmsg = 0
+            oc: int64 = devtree_open(cast[uint32](dev - DEV_TREE), 1)
+            if oc < 0:
+                return _err(cast[int32](oc), devtree_take_err())
+        dfd: int32 = _install(OF_DEV, dev, mode & 3, 0, 0)
+        if dfd < 0 and dev >= DEV_TREE:
+            devtree_open(cast[uint32](dev - DEV_TREE), 0)
+        return dfd
     if kind == FS_KIND_ROM:
         rrel: Ptr[uint8] = cast[Ptr[uint8]](vfs_fs_rel(_pc(canon)))
         if rrel[0] == 0:
@@ -1443,6 +1539,8 @@ def _close_index(idx: int32) -> uint64:
             tok = _p9_token(ofiles[idx].slot, ofiles[idx].aux0)
         elif ofiles[idx].kind == OF_FLASH:
             tok = (cast[uint64](1) << 63) | cast[uint64](ofiles[idx].slot)
+        elif ofiles[idx].kind == OF_DEV and ofiles[idx].slot >= DEV_TREE:
+            devtree_open(cast[uint32](ofiles[idx].slot - DEV_TREE), 0)
         ofiles[idx].kind = 0
     return tok
 

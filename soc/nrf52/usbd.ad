@@ -1,45 +1,45 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- the nRF52840's USB device controller (USBD) as a CDC-ACM
-# serial line: a second line for the console (docs/usb.md).
+# Hamnix Micro -- the nRF52840's USB device controller (USBD): the chip's side
+# of the USB device stack, behind the controller interface of drivers/usb/dc.ad
+# (this file is swapped in under that name: BOARD_SWAPS in board.mk).  The
+# descriptors, requests and classes are the portable core's
+# (drivers/usb/usb.ad and its class drivers); docs/usb.md.
 #
-# NOT YET RUN ON A CHIP.  Written from Nordic's product specification
-# (nRF52840 PS v1.x, chapters USBD and POWER), the errata document of the
-# nRF52840 and the USB 2.0 and CDC 1.2 (PSTN 1.2) specifications; the
-# register names and offsets are checked against Nordic's device header
-# (tests/nrf52/check_regs.py), the behaviour only against this tree's own
-# model of the controller and of a host (tests/nrf52/renode/HmNrfUsbd.cs),
-# which is the same reading of the same documents.
-#
-# What it is on the bus: one configuration, a CDC communications interface
-# (ACM, one interrupt IN endpoint that never has anything to say) and a CDC
-# data interface (bulk OUT 1, bulk IN 1, 64 bytes).  Full speed.
+# Written from Nordic's product specification (nRF52840 PS v1.x, chapters
+# USBD and POWER), the errata document of the nRF52840 and the USB 2.0
+# specification; the register names and offsets are checked against
+# Nordic's device header (tests/nrf52/check_regs.py), the behaviour against
+# this tree's model of the controller (tests/nrf52/renode/HmNrfUsbd.cs) and,
+# since 2026-11-29, on the real Feather (docs/usb.md, 5a).
 #
 # How the controller is driven:
 #   power     POWER's USBDETECTED / USBREMOVED / USBPWRRDY events (IRQ 0)
-#             switch the controller on and off.  Nothing is allocated and
-#             the controller is disabled until VBUS is there.
-#   EasyDMA   every transfer between an endpoint and RAM is a DMA transfer
-#             started by a task (STARTEPIN/STARTEPOUT) and ended by an
-#             event; only ONE may run at a time on this controller, so they
-#             are queued here (usbd_want) and started one after the other
-#             (_dma_kick).  The buffers are in RAM (EasyDMA cannot read
-#             flash): descriptors are copied into the endpoint-0 buffer.
+#             switch the controller on and off; usb_ev_power() tells the
+#             core, which decides when the pull-up goes on (dc_attach).
+#   EasyDMA   every move between an endpoint and RAM is a DMA transfer of
+#             one packet (at most 64 bytes) started by a task
+#             (STARTEPIN/STARTEPOUT) and ended by an event; only ONE may run
+#             at a time on this controller, so they are queued (dc_want, a
+#             bit per endpoint and direction) and started one after the
+#             other (_kick), endpoint 0 first.  The interface's transfers
+#             are cut into packets here.  EasyDMA reads and writes RAM only:
+#             a packet whose data is in flash (a program that writes a
+#             string constant to /dev/usb/9p) is copied to dc_bounce first.
 #   endpoint 0   EP0SETUP: the request is in registers.  Data to the host:
 #             a DMA transfer per packet, EP0DATADONE when the host has
-#             taken it, TASKS_EP0STATUS after the last.  Data from the host
-#             (SET_LINE_CODING): TASKS_EP0RCVOUT, EP0DATADONE, a DMA
-#             transfer out of the endpoint, TASKS_EP0STATUS.  SET_ADDRESS
-#             is done by the controller itself.
-#   bulk OUT  EPDATA with the endpoint's EPDATASTATUS bit: a packet waits in
-#             the endpoint; a DMA transfer brings it to RAM and the endpoint
-#             takes the next one.  While the console cannot take more
-#             (usbd_rx_hold) the packet is left there: the host is NAKed,
-#             which is USB's own flow control, and nothing is lost.
-#   bulk IN   bytes wait in a ring; a packet is loaded by DMA, EPDATA says
-#             when the host has taken it.  A packet of exactly 64 bytes
-#             that ends the data is followed by an empty one, or the host's
-#             read would wait for more.
+#             taken it, TASKS_EP0STATUS after the last.  Data from the host:
+#             TASKS_EP0RCVOUT, EP0DATADONE, a DMA transfer out of the
+#             endpoint, and again until all of it is in.  SET_ADDRESS is
+#             done by the controller itself.
+#   bulk / interrupt IN   a packet is loaded by DMA (ENDEPIN[n]); EPDATA
+#             with the endpoint's EPDATASTATUS bit says that the host has
+#             taken it; then the next.
+#   bulk OUT  EPDATA with the endpoint's bit: a packet waits in the
+#             endpoint.  It is fetched by DMA only while a transfer is
+#             posted (dc_ep_out); until then the host is NAKed, which is
+#             USB's own flow control.  The endpoint takes the next packet
+#             after the DMA transfer that emptied it.
 #
 # Errata of the nRF52840 applied (Nordic's errata document; the register
 # writes are the ones Nordic's own driver, nrfx_usbd.c, makes -- read as
@@ -52,8 +52,8 @@
 # Nordic's driver also leaves to an option that is off by default).
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32
-from mm.slab import kmalloc, kfree
 from soc.nrf52.delay import delay_us
+from drivers.usb.usb import usb_ev_power, usb_ev_reset, usb_ev_suspend, usb_ev_setup, usb_ev_ep0_out_done, usb_ev_in_done, usb_ev_out_done
 
 USBD_BASE: uint64 = 0x40027000           # hdr: NRF_USBD_BASE
 USBD_IRQ: uint32 = 39                    # hdr: USBD_IRQn
@@ -115,10 +115,8 @@ USBD_EP_STEP: uint64 = 0x14                  # unchecked: the distance of EPIN[1
 
 USBD_INT_USBRESET: uint32 = 0x1              # hdr: USBD_INTENSET_USBRESET_Msk
 USBD_INT_ENDEPIN0: uint32 = 0x4              # hdr: USBD_INTENSET_ENDEPIN0_Msk
-USBD_INT_ENDEPIN1: uint32 = 0x8              # hdr: USBD_INTENSET_ENDEPIN1_Msk
 USBD_INT_EP0DATADONE: uint32 = 0x400         # hdr: USBD_INTENSET_EP0DATADONE_Msk
 USBD_INT_ENDEPOUT0: uint32 = 0x1000          # hdr: USBD_INTENSET_ENDEPOUT0_Msk
-USBD_INT_ENDEPOUT1: uint32 = 0x2000          # hdr: USBD_INTENSET_ENDEPOUT1_Msk
 USBD_INT_USBEVENT: uint32 = 0x400000         # hdr: USBD_INTENSET_USBEVENT_Msk
 USBD_INT_EP0SETUP: uint32 = 0x800000         # hdr: USBD_INTENSET_EP0SETUP_Msk
 USBD_INT_EPDATA: uint32 = 0x1000000          # hdr: USBD_INTENSET_EPDATA_Msk
@@ -139,65 +137,38 @@ ERRATA_187_REG: uint64 = 0x4006ED14          # unchecked: Nordic errata 187 (3 w
 ERRATA_199_REG: uint64 = 0x40027C1C          # unchecked: Nordic errata 199 (0x82 while a DMA transfer runs, then 0)
 CHIP_REV_REG: uint64 = 0x10000134            # unchecked: the revision word Nordic's errata tests read (0 = engineering A)
 
+
 USB_EP_SIZE: uint32 = 64                 # unchecked: full-speed bulk and control packet size (USB 2.0, 5.5.3, 5.8.3)
-USB_TXRING: uint32 = 256                 # unchecked: this driver's choice (a power of two)
 READY_SPINS: uint32 = 200000             # unchecked: this driver's bound on the wait for EVENTCAUSE.READY ("a few microseconds")
-TX_WAIT_STEPS: uint32 = 400              # unchecked: this driver's choice: x 50 us = 20 ms for the host to take a packet
+DMA_SPINS: uint32 = 20000                # unchecked: this driver's bound on the wait for a DMA transfer to end (dc_ep_abort; one takes about 1 us per 64 bytes)
+RAM_START: uint32 = 0x20000000           # unchecked: the Data RAM's start (product specification, memory map); EasyDMA reaches nothing else
+DC_EP_MAX: uint32 = 7                    # unchecked: endpoints 1..7 in each direction (product specification, USBD; 8 is isochronous)
 
-# Offsets in the one block of memory (allocated when VBUS appears).
-BUF_EP0: uint64 = 0                      # unchecked: this driver's own -- 64: endpoint 0, both directions
-BUF_RX: uint64 = 64                      # unchecked: this driver's own -- 64: a packet from bulk OUT
-BUF_TX: uint64 = 128                     # unchecked: this driver's own -- 64: a packet for bulk IN
-BUF_RING: uint64 = 192                   # unchecked: this driver's own -- USB_TXRING: bytes waiting to be sent
-BUF_SIZE: uint64 = 448    # unchecked: this driver's own (the length of the descriptor below)
+# The DMA transfers wanted (dc_want): bit n loads a packet into IN endpoint
+# n, bit 8 + n fetches one from OUT endpoint n.
+WANT_OUT: uint32 = 8                     # unchecked: this driver's own -- the OUT bits start here
 
-# DMA transfers wanted (usbd_want), in the order they are started.
-WANT_EP0IN: uint32 = 1    # unchecked: this driver's own (the length of the descriptor below)
-WANT_EP0OUT: uint32 = 2    # unchecked: this driver's own (the length of the descriptor below)
-WANT_RX: uint32 = 4    # unchecked: this driver's own (the length of the descriptor below)
-WANT_TX: uint32 = 8    # unchecked: this driver's own (the length of the descriptor below)
-
-USBD_OFF: uint32 = 0                     # unchecked: this driver's own -- no VBUS: the controller is disabled
-USBD_POWERED: uint32 = 1                 # unchecked: this driver's own -- enabled, waiting for the regulator
-USBD_ATTACHED: uint32 = 2                # unchecked: this driver's own -- pull-up on: the host can see the device
-USBD_CONFIGURED: uint32 = 3              # unchecked: this driver's own -- SET_CONFIGURATION(1) done: the bulk endpoints run
-
-usbd_state: uint32 = 0
-usbd_suspended: uint32 = 0
-usbd_dtr: uint32 = 0                     # the host has the port open (SET_CONTROL_LINE_STATE bit 0)
-usbd_opens: uint32 = 0                   # times the port was opened afresh (DTR 0 -> 1), and bus resets and cable changes: the console hears a muted line again (drivers/tty/console.ad)
-usbd_buf: uint64 = 0                     # the block, 0 = none
-usbd_want: uint32 = 0
-usbd_dma: uint32 = 0                     # the transfer that runs (a WANT_ value), 0 = none
-usbd_ep0_src: uint64 = 0                 # data to the host: what is left of it
-usbd_ep0_left: uint32 = 0
-usbd_ep0_zlp: uint32 = 0                 # ... and an empty packet after it
-usbd_ep0_in: uint32 = 0                  # the data stage of the request is to the host
-usbd_ep0_out_n: uint32 = 0               # bytes of a data stage from the host
-usbd_ep0_len: uint32 = 0                 # the packet in the endpoint-0 buffer
-usbd_rx_waiting: uint32 = 0              # a packet waits in bulk OUT
-usbd_rx_held: uint32 = 0                 # the console cannot take more
-usbd_tx_head: uint32 = 0                 # ring: oldest byte
-usbd_tx_count: uint32 = 0
-usbd_tx_len: uint32 = 0                  # the packet loaded or being loaded
-usbd_tx_busy: uint32 = 0                 # a packet is on its way (from WANT_TX to the host's ACK)
-usbd_tx_zlp: uint32 = 0                  # the last packet was full: an empty one is owed
-usbd_tx_stalled: uint32 = 0              # the host did not take a packet for TX_WAIT: output is dropped until it does
-usbd_line: Array[8, uint8]               # line coding: 115200 8N1 until the host says otherwise
-usbd_rx_fn: Fn[int64, uint64]            # the console's: a packet's bytes at the address, usbd_rx_n of them
-usbd_rx_fn_set: uint32 = 0
-usbd_rx_n: uint32 = 0
-# statistics (/proc/usb)
-usbd_n_reset: uint64 = 0
-usbd_n_setup: uint64 = 0
-usbd_n_stall: uint64 = 0
-usbd_n_rx: uint64 = 0                    # bytes from the host
-usbd_n_tx: uint64 = 0                    # bytes to the host
-usbd_n_dropped: uint64 = 0               # output bytes dropped (port closed, or the host stopped reading)
-usbd_n_suspend: uint64 = 0
-usbd_n_attach: uint64 = 0
-usbd_n_nomem: uint64 = 0
-usbd_ready_fail: uint64 = 0              # ENABLE without EVENTCAUSE.READY in time
+dc_on: uint32 = 0                        # the controller is enabled (VBUS)
+dc_rdy: uint32 = 0                       # ... and the regulator ready: usb_ev_power(1) was said
+dc_want: uint32 = 0
+dc_dma: uint32 = 0                       # 1 + the bit of the transfer that runs, 0 = none
+dc_ready_fail: uint64 = 0
+dc_dma_wait: uint64 = 0
+dc_setup: Array[8, uint8]
+dc_bounce: Array[64, uint8]              # a packet whose data is in flash, for its DMA transfer
+# per IN endpoint 0..7: what is left of the transfer
+in_buf: Array[8, uint32]
+in_left: Array[8, uint32]
+in_pkt: Array[8, uint32]                 # the packet loaded or being loaded
+in_busy: Array[8, uint8]                 # a transfer runs
+in_zlp: Array[8, uint8]                  # an empty packet after a full last one
+# per OUT endpoint 0..7
+out_buf: Array[8, uint32]
+out_max: Array[8, uint32]
+out_got: Array[8, uint32]
+out_busy: Array[8, uint8]                # a transfer is posted
+out_wait: Array[8, uint8]                # a packet waits in the endpoint
+ep0_dir: uint32 = 0                      # the data stage under way: 1 to the host, 2 from it, 0 none
 
 
 def _wr(off: uint64, v: uint32):
@@ -208,358 +179,212 @@ def _rd(off: uint64) -> uint32:
     return mmio_read32(USBD_BASE + off)
 
 
-def _b(off: uint64) -> Ptr[uint8]:
-    return cast[Ptr[uint8]](usbd_buf + off)
-
-
-# ---- descriptors (USB 2.0 chapter 9, CDC 1.2 chapter 5) ----------------------
-# The vendor and product numbers are pid.codes' test pair 0x1209:0x0001,
-# which anyone may use for development and nobody may ship; a number of the
-# product's own is the owner's to ask for (docs/usb.md).
-DESC_DEVICE_LEN: uint32 = 18    # unchecked: this driver's own (the length of the descriptor below)
-DESC_CONFIG_LEN: uint32 = 67    # unchecked: this driver's own (the length of the descriptor below)
-
-
-def _desc_device() -> Ptr[uint8]:
-    #       len type bcdUSB    class sub proto ep0  vendor    product   bcdDevice  iMan iProd iSer nConf
-    d: Ptr[uint8] = "\x12\x01\x00\x02\x02\x00\x00\x40\x09\x12\x01\x00\x00\x01\x01\x02\x03\x01"
-    return d
-
-
-def _desc_config() -> Ptr[uint8]:
-    # configuration: 67 bytes, 2 interfaces, number 1, bus powered, 100 mA
-    # interface 0: CDC communications, ACM, no protocol; one endpoint
-    #   header 1.10; call management: none, data interface 1; ACM: line
-    #   coding and control line state; union: 0 controls 1
-    #   endpoint 0x82: interrupt IN, 8 bytes, every 16 ms
-    # interface 1: CDC data; two endpoints
-    #   endpoint 0x01: bulk OUT, 64 bytes; endpoint 0x81: bulk IN, 64 bytes
-    d: Ptr[uint8] = "\x09\x02\x43\x00\x02\x01\x00\x80\x32\x09\x04\x00\x00\x01\x02\x02\x00\x00\x05\x24\x00\x10\x01\x05\x24\x01\x00\x01\x04\x24\x02\x02\x05\x24\x06\x00\x01\x07\x05\x82\x03\x08\x00\x10\x09\x04\x01\x00\x02\x0A\x00\x00\x00\x07\x05\x01\x02\x40\x00\x00\x07\x05\x81\x02\x40\x00\x00"
-    return d
-
-
-# A string descriptor made in the endpoint-0 buffer: UTF-16LE of `s`.
-def _desc_string(s: Ptr[uint8]) -> uint32:
-    b: Ptr[uint8] = _b(BUF_EP0)
-    n: uint32 = 0
-    while s[n] != 0 and n < 30:
-        b[2 + 2 * n] = s[n]
-        b[3 + 2 * n] = 0
-        n = n + 1
-    b[0] = cast[uint8](2 + 2 * n)
-    b[1] = 3
-    return 2 + 2 * n
-
-
-def _hex(v: uint32) -> uint8:
-    if v < 10:
-        return cast[uint8](48 + v)
-    return cast[uint8](55 + v)
-
-
-# The serial number: the chip's device id (FICR DEVICEID[1], DEVICEID[0]), 16 hex digits.
-def _desc_serial() -> uint32:
-    b: Ptr[uint8] = _b(BUF_EP0)
-    hi: uint32 = mmio_read32(0x10000064)    # unchecked: FICR.DEVICEID[1] (soc/nrf52840/soc.ad has the checked name)
-    lo: uint32 = mmio_read32(0x10000060)    # unchecked: FICR.DEVICEID[0]
-    i: uint32 = 0
-    while i < 16:
-        w: uint32 = hi
-        if i >= 8:
-            w = lo
-        sh: uint32 = 28 - 4 * (i & 7)
-        b[2 + 2 * i] = _hex((w >> sh) & 15)
-        b[3 + 2 * i] = 0
-        i = i + 1
-    b[0] = 34
-    b[1] = 3
-    return 34
+def _o(n: uint32) -> uint64:
+    return cast[uint64](n) * USBD_EP_STEP
 
 
 # ---- DMA transfers, one at a time --------------------------------------------
-def _dma_kick():
-    if usbd_dma != 0 or usbd_want == 0 or usbd_buf == 0:
+def _kick():
+    if dc_dma != 0 or dc_want == 0 or dc_on == 0:
         return
-    task: uint64 = 0
-    if (usbd_want & WANT_EP0IN) != 0:
-        usbd_dma = WANT_EP0IN
-        _wr(USBD_EPIN_PTR, cast[uint32](usbd_buf + BUF_EP0))
-        _wr(USBD_EPIN_MAXCNT, usbd_ep0_len)
-        task = USBD_TASKS_STARTEPIN
-    elif (usbd_want & WANT_EP0OUT) != 0:
-        usbd_dma = WANT_EP0OUT
-        _wr(USBD_EPOUT_PTR, cast[uint32](usbd_buf + BUF_EP0))
-        _wr(USBD_EPOUT_MAXCNT, usbd_ep0_out_n)
-        task = USBD_TASKS_STARTEPOUT
-    elif (usbd_want & WANT_RX) != 0:
-        usbd_dma = WANT_RX
-        n: uint32 = _rd(USBD_SIZE_EPOUT + 4)
-        if n > USB_EP_SIZE:
-            n = USB_EP_SIZE
-        _wr(USBD_EPOUT_PTR + USBD_EP_STEP, cast[uint32](usbd_buf + BUF_RX))
-        _wr(USBD_EPOUT_MAXCNT + USBD_EP_STEP, n)
-        task = USBD_TASKS_STARTEPOUT + 4
+    b: uint32 = 0
+    if (dc_want & 1) != 0:
+        b = 0
+    elif (dc_want & (1 << WANT_OUT)) != 0:
+        b = WANT_OUT
     else:
-        usbd_dma = WANT_TX
-        _wr(USBD_EPIN_PTR + USBD_EP_STEP, cast[uint32](usbd_buf + BUF_TX))
-        _wr(USBD_EPIN_MAXCNT + USBD_EP_STEP, usbd_tx_len)
-        task = USBD_TASKS_STARTEPIN + 4
-    usbd_want = usbd_want & (0xFFFFFFFF ^ usbd_dma)
+        while (dc_want & (cast[uint32](1) << b)) == 0:
+            b = b + 1
+    dc_want = dc_want & ~(cast[uint32](1) << b)
+    dc_dma = b + 1
+    task: uint64 = 0
+    if b < WANT_OUT:
+        src: uint32 = in_buf[b]
+        if src < RAM_START:                 # EasyDMA reads RAM only: a packet from flash goes through dc_bounce
+            k: uint32 = 0
+            while k < in_pkt[b]:
+                dc_bounce[k] = cast[Ptr[uint8]](cast[uint64](src))[k]
+                k = k + 1
+            src = cast[uint32](cast[uint64](&dc_bounce[0]))
+        _wr(USBD_EPIN_PTR + _o(b), src)
+        _wr(USBD_EPIN_MAXCNT + _o(b), in_pkt[b])
+        task = USBD_TASKS_STARTEPIN + 4 * cast[uint64](b)
+    else:
+        n: uint32 = b - WANT_OUT
+        c: uint32 = _rd(USBD_SIZE_EPOUT + 4 * cast[uint64](n))
+        if n == 0:
+            c = USB_EP_SIZE
+        if c > out_max[n] - out_got[n]:
+            c = out_max[n] - out_got[n]
+        _wr(USBD_EPOUT_PTR + _o(n), out_buf[n] + out_got[n])
+        _wr(USBD_EPOUT_MAXCNT + _o(n), c)
+        task = USBD_TASKS_STARTEPOUT + 4 * cast[uint64](n)
     mmio_write32(ERRATA_199_REG, 0x82)
     _wr(task, 1)
 
 
 def _dma_done():
     mmio_write32(ERRATA_199_REG, 0)
-    usbd_dma = 0
+    dc_dma = 0
 
 
-# ---- endpoint 0 ---------------------------------------------------------------
-def _ep0_stall():
-    usbd_n_stall = usbd_n_stall + 1
-    usbd_ep0_left = 0
-    usbd_ep0_zlp = 0
+# ---- IN: one packet after the other ----------------------------------------------
+# The next packet of IN endpoint n, or the end of its transfer.
+def _in_next(n: uint32):
+    if in_left[n] == 0:
+        if in_zlp[n] == 0 or in_pkt[n] != USB_EP_SIZE:
+            in_busy[n] = 0
+            if n == 0:
+                ep0_dir = 0
+                _wr(USBD_TASKS_EP0STATUS, 1)
+            else:
+                usb_ev_in_done(0x80 | n)
+            return
+        in_zlp[n] = 0                   # the empty packet after a full last one
+    c: uint32 = in_left[n]
+    if c > USB_EP_SIZE:
+        c = USB_EP_SIZE
+    in_pkt[n] = c
+    dc_want = dc_want | (cast[uint32](1) << n)
+    _kick()
+
+
+def _in_start(n: uint32, buf: uint64, c: uint32, zlp: uint32):
+    in_buf[n] = cast[uint32](buf)
+    in_left[n] = c
+    in_zlp[n] = cast[uint8](zlp)
+    in_busy[n] = 1
+    in_pkt[n] = USB_EP_SIZE
+    if c == 0:
+        in_zlp[n] = 1                   # a transfer of nothing: one empty packet
+    _in_next(n)
+
+
+def dc_ep0_in(buf: uint64, c: uint32, zlp: uint32):
+    ep0_dir = 1
+    _in_start(0, buf, c, zlp)
+
+
+def dc_ep0_out(buf: uint64, c: uint32):
+    ep0_dir = 2
+    out_buf[0] = cast[uint32](buf)
+    out_max[0] = c
+    out_got[0] = 0
+    out_busy[0] = 1
+    _wr(USBD_TASKS_EP0RCVOUT, 1)
+
+
+def dc_ep0_status():
+    ep0_dir = 0
+    _wr(USBD_TASKS_EP0STATUS, 1)
+
+
+def dc_ep0_stall():
+    ep0_dir = 0
+    in_busy[0] = 0
+    out_busy[0] = 0
+    dc_want = dc_want & ~(cast[uint32](1) | (cast[uint32](1) << WANT_OUT))
     _wr(USBD_TASKS_EP0STALL, 1)
 
 
-# The next packet of data to the host, or the status stage.
-def _ep0_in_next():
-    if usbd_ep0_left == 0 and usbd_ep0_zlp == 0:
-        _wr(USBD_TASKS_EP0STATUS, 1)
+def dc_set_address(a: uint32):
+    return                              # the controller answers SET_ADDRESS by itself
+
+
+def dc_ep_in(ep: uint32, buf: uint64, c: uint32, zlp: uint32):
+    _in_start(ep & 7, buf, c, zlp)
+
+
+def dc_ep_out(ep: uint32, buf: uint64, mx: uint32):
+    n: uint32 = ep & 7
+    out_buf[n] = cast[uint32](buf)
+    out_max[n] = mx
+    out_got[n] = 0
+    out_busy[n] = 1
+    _out_go(n)
+
+
+def _out_go(n: uint32):
+    if out_busy[n] != 0 and out_wait[n] != 0:
+        out_wait[n] = 0
+        dc_want = dc_want | (cast[uint32](1) << (WANT_OUT + n))
+        _kick()
+
+
+# Forget the transfer of ep.  A DMA transfer that runs for it is waited for
+# (it ends by itself within microseconds) so that the buffer is free.
+def dc_ep_abort(ep: uint32):
+    n: uint32 = ep & 7
+    b: uint32 = n
+    if (ep & 0x80) == 0:
+        b = WANT_OUT + n
+    dc_want = dc_want & ~(cast[uint32](1) << b)
+    if dc_dma == b + 1:
+        dc_dma_wait = dc_dma_wait + 1
+        ev: uint64 = USBD_EVENTS_ENDEPIN + 4 * cast[uint64](n)
+        if b >= WANT_OUT:
+            ev = USBD_EVENTS_ENDEPOUT + 4 * cast[uint64](n)
+        k: uint32 = 0
+        while k < DMA_SPINS and _rd(ev) == 0:
+            k = k + 1
+        _wr(ev, 0)
+        if b >= WANT_OUT:
+            out_wait[n] = 0             # the packet was taken out of the endpoint (and is dropped)
+        _dma_done()
+    if (ep & 0x80) != 0:
+        in_busy[n] = 0
+    else:
+        out_busy[n] = 0
+    _kick()
+
+
+def dc_ep_stall(ep: uint32, on: uint32):
+    n: uint32 = ep & 7
+    io: uint32 = 0
+    if (ep & 0x80) != 0:
+        io = USBD_EPSTALL_IO_IN
+    if on != 0:
+        _wr(USBD_EPSTALL, USBD_EPSTALL_STALL | io | n)
         return
-    n: uint32 = usbd_ep0_left
-    if n > USB_EP_SIZE:
-        n = USB_EP_SIZE
-    if n == 0:
-        usbd_ep0_zlp = 0
-    b: Ptr[uint8] = _b(BUF_EP0)
-    s: Ptr[uint8] = cast[Ptr[uint8]](usbd_ep0_src)
-    if usbd_ep0_src != usbd_buf + BUF_EP0:      # a string or a reply is already there
-        i: uint32 = 0
-        while i < n:
-            b[i] = s[i]
-            i = i + 1
-        usbd_ep0_src = usbd_ep0_src + cast[uint64](n)
-    usbd_ep0_left = usbd_ep0_left - n
-    usbd_ep0_len = n
-    usbd_want = usbd_want | WANT_EP0IN
-    _dma_kick()
+    _wr(USBD_EPSTALL, io | n)
+    _wr(USBD_DTOGGLE, io | n)
+    _wr(USBD_DTOGGLE, USBD_DTOGGLE_DATA0 | io | n)
 
 
-# Data to the host: `len` bytes at `src`, cut to what the host asked for.
-def _ep0_reply(src: uint64, count: uint32, wlength: uint32):
-    usbd_ep0_zlp = 0
-    if count > wlength:
-        count = wlength
-    elif count < wlength and (count % USB_EP_SIZE) == 0:
-        usbd_ep0_zlp = 1                    # shorter than asked and a whole number of packets: an empty one ends it
-    if src == usbd_buf + BUF_EP0 and count > USB_EP_SIZE:
-        count = USB_EP_SIZE                 # what is made in the buffer is one packet
-    usbd_ep0_src = src
-    usbd_ep0_left = count
-    usbd_ep0_in = 1
-    _ep0_in_next()
-
-
-def _ep_reset_bulk():
-    # the bulk endpoints as after a configuration: toggles at DATA0, not
-    # halted, nothing on its way, bulk OUT ready for a packet
-    _wr(USBD_EPSTALL, 1)                                # endpoint OUT 1: not stalled
-    _wr(USBD_EPSTALL, USBD_EPSTALL_IO_IN | 1)
-    _wr(USBD_DTOGGLE, 1)
-    _wr(USBD_DTOGGLE, USBD_DTOGGLE_DATA0 | 1)
-    _wr(USBD_DTOGGLE, USBD_DTOGGLE_IO_IN | 1)
-    _wr(USBD_DTOGGLE, USBD_DTOGGLE_DATA0 | USBD_DTOGGLE_IO_IN | 1)
-    usbd_want = usbd_want & (0xFFFFFFFF ^ (WANT_RX | WANT_TX))
-    usbd_rx_waiting = 0
-    usbd_tx_busy = 0
-    usbd_tx_zlp = 0
-    usbd_tx_stalled = 0
-    usbd_tx_head = 0
-    usbd_tx_count = 0
-    _wr(USBD_EPDATASTATUS, USBD_EPDATASTATUS_EPIN1 | USBD_EPDATASTATUS_EPOUT1)
-    _wr(USBD_SIZE_EPOUT + 4, 0)                         # bulk OUT takes a packet from now on
-
-
-def _set_config(cfg: uint32):
-    if cfg == 0:
-        _wr(USBD_EPINEN, 1)
-        _wr(USBD_EPOUTEN, 1)
-        if usbd_state == USBD_CONFIGURED:
-            usbd_state = USBD_ATTACHED
-        usbd_dtr = 0
+def dc_ep_config(ep: uint32, typ: uint32, maxpkt: uint32):
+    n: uint32 = ep & 7
+    bit: uint32 = cast[uint32](1) << n
+    if (ep & 0x80) != 0:
+        dc_ep_abort(ep)
+        if typ == 0:
+            _wr(USBD_EPINEN, _rd(USBD_EPINEN) & ~bit)
+            return
+        _wr(USBD_EPINEN, _rd(USBD_EPINEN) | bit)
+        dc_ep_stall(ep, 0)
+        _wr(USBD_EPDATASTATUS, USBD_EPDATASTATUS_EPIN1 << (n - 1))
         return
-    _wr(USBD_EPINEN, 7)                                 # 0, bulk IN 1, interrupt IN 2
-    _wr(USBD_EPOUTEN, 3)                                # 0, bulk OUT 1
-    _ep_reset_bulk()
-    usbd_state = USBD_CONFIGURED
-
-
-def _setup():
-    usbd_n_setup = usbd_n_setup + 1
-    rt: uint32 = _rd(USBD_BMREQUESTTYPE) & 0xFF
-    rq: uint32 = _rd(USBD_BREQUEST) & 0xFF
-    vl: uint32 = _rd(USBD_WVALUEL) & 0xFF
-    vh: uint32 = _rd(USBD_WVALUEH) & 0xFF
-    ix: uint32 = _rd(USBD_WINDEXL) & 0xFF
-    wl: uint32 = (_rd(USBD_WLENGTHL) & 0xFF) | ((_rd(USBD_WLENGTHH) & 0xFF) << 8)
-    usbd_ep0_left = 0
-    usbd_ep0_zlp = 0
-    usbd_ep0_in = 0
-    usbd_want = usbd_want & (0xFFFFFFFF ^ (WANT_EP0IN | WANT_EP0OUT))
-    b: Ptr[uint8] = _b(BUF_EP0)
-    kind: uint32 = rt & 0x60                # 0 standard, 0x20 class
-    if kind == 0:
-        if rq == 6 and rt == 0x80:          # GET_DESCRIPTOR
-            if vh == 1:
-                _ep0_reply(cast[uint64](_desc_device()), DESC_DEVICE_LEN, wl)
-                return
-            if vh == 2:
-                _ep0_reply(cast[uint64](_desc_config()), DESC_CONFIG_LEN, wl)
-                return
-            if vh == 3:
-                n: uint32 = 0
-                if vl == 0:
-                    b[0] = 4
-                    b[1] = 3
-                    b[2] = 9
-                    b[3] = 4                # English (United States)
-                    n = 4
-                elif vl == 1:
-                    n = _desc_string("Hamnix Micro")
-                elif vl == 2:
-                    n = _desc_string("Hamnix Micro console")
-                elif vl == 3:
-                    n = _desc_serial()
-                if n != 0:
-                    _ep0_reply(usbd_buf + BUF_EP0, n, wl)
-                    return
-            _ep0_stall()                    # a device qualifier (full speed only), anything else
-            return
-        if rq == 5 and rt == 0:             # SET_ADDRESS: the controller does it, status stage included
-            return
-        if rq == 9 and rt == 0:             # SET_CONFIGURATION
-            if vl > 1:
-                _ep0_stall()
-                return
-            _set_config(vl)
-            _wr(USBD_TASKS_EP0STATUS, 1)
-            return
-        if rq == 8 and rt == 0x80:          # GET_CONFIGURATION
-            b[0] = 0
-            if usbd_state == USBD_CONFIGURED:
-                b[0] = 1
-            _ep0_reply(usbd_buf + BUF_EP0, 1, wl)
-            return
-        if rq == 0 and (rt & 0x80) != 0:    # GET_STATUS: device, interface, endpoint
-            b[0] = 0
-            b[1] = 0
-            _ep0_reply(usbd_buf + BUF_EP0, 2, wl)
-            return
-        if rq == 11 and rt == 1:            # SET_INTERFACE: only alternate setting 0 exists
-            if vl != 0:
-                _ep0_stall()
-                return
-            _wr(USBD_TASKS_EP0STATUS, 1)
-            return
-        if rq == 10 and rt == 0x81:         # GET_INTERFACE
-            b[0] = 0
-            _ep0_reply(usbd_buf + BUF_EP0, 1, wl)
-            return
-        if (rq == 1 or rq == 3) and rt == 2 and vl == 0:    # CLEAR_FEATURE / SET_FEATURE (ENDPOINT_HALT)
-            if (ix & 0x7F) == 1 and usbd_state == USBD_CONFIGURED:
-                io: uint32 = 0
-                if (ix & 0x80) != 0:
-                    io = USBD_EPSTALL_IO_IN
-                if rq == 3:
-                    _wr(USBD_EPSTALL, USBD_EPSTALL_STALL | io | 1)
-                else:
-                    _wr(USBD_EPSTALL, io | 1)
-                    _wr(USBD_DTOGGLE, io | 1)
-                    _wr(USBD_DTOGGLE, USBD_DTOGGLE_DATA0 | io | 1)
-                    if io == 0:
-                        _wr(USBD_SIZE_EPOUT + 4, 0)
-                _wr(USBD_TASKS_EP0STATUS, 1)
-                return
-            _ep0_stall()
-            return
-        if (rq == 1 or rq == 3) and rt == 0:        # device features (remote wake-up): none, accepted
-            _wr(USBD_TASKS_EP0STATUS, 1)
-            return
-        _ep0_stall()
+    dc_ep_abort(ep)
+    out_wait[n] = 0
+    if typ == 0:
+        _wr(USBD_EPOUTEN, _rd(USBD_EPOUTEN) & ~bit)
         return
-    if kind == 0x20 and (rt & 0x1F) == 1 and ix == 0:       # class request to interface 0 (CDC PSTN 6.3)
-        if rq == 0x20 and rt == 0x21 and wl == 7:           # SET_LINE_CODING
-            usbd_ep0_out_n = 7
-            _wr(USBD_TASKS_EP0RCVOUT, 1)
-            return
-        if rq == 0x21 and rt == 0xA1:                       # GET_LINE_CODING
-            i: uint32 = 0
-            while i < 7:
-                b[i] = usbd_line[i]
-                i = i + 1
-            _ep0_reply(usbd_buf + BUF_EP0, 7, wl)
-            return
-        if rq == 0x22 and rt == 0x21:                       # SET_CONTROL_LINE_STATE
-            if usbd_dtr == 0 and (vl & 1) != 0:
-                usbd_opens = usbd_opens + 1
-            usbd_dtr = vl & 1
-            if usbd_dtr != 0:
-                usbd_tx_stalled = 0
-            _wr(USBD_TASKS_EP0STATUS, 1)
-            return
-        if rq == 0x23 and rt == 0x21:                       # SEND_BREAK
-            _wr(USBD_TASKS_EP0STATUS, 1)
-            return
-    _ep0_stall()
-
-
-# ---- bulk IN -------------------------------------------------------------------
-def _tx_start():
-    if usbd_state != USBD_CONFIGURED or usbd_tx_busy != 0 or usbd_suspended != 0:
-        return
-    n: uint32 = usbd_tx_count
-    if n == 0 and usbd_tx_zlp == 0:
-        return
-    if n > USB_EP_SIZE:
-        n = USB_EP_SIZE
-    t: Ptr[uint8] = _b(BUF_TX)
-    r: Ptr[uint8] = _b(BUF_RING)
-    i: uint32 = 0
-    while i < n:
-        t[i] = r[(usbd_tx_head + i) & (USB_TXRING - 1)]
-        i = i + 1
-    usbd_tx_head = (usbd_tx_head + n) & (USB_TXRING - 1)
-    usbd_tx_count = usbd_tx_count - n
-    usbd_tx_len = n
-    usbd_tx_zlp = 0
-    if n == USB_EP_SIZE and usbd_tx_count == 0:
-        usbd_tx_zlp = 1
-    usbd_tx_busy = 1
-    usbd_n_tx = usbd_n_tx + cast[uint64](n)
-    usbd_want = usbd_want | WANT_TX
-    _dma_kick()
+    _wr(USBD_EPOUTEN, _rd(USBD_EPOUTEN) | bit)
+    dc_ep_stall(ep, 0)
+    _wr(USBD_EPDATASTATUS, USBD_EPDATASTATUS_EPOUT1 << (n - 1))
+    _wr(USBD_SIZE_EPOUT + 4 * cast[uint64](n), 0)      # the endpoint takes a packet from now on
 
 
 # ---- the controller's events -----------------------------------------------------
-def _bus_reset():
-    usbd_n_reset = usbd_n_reset + 1
+def _forget():
     _dma_done()
-    usbd_want = 0
-    usbd_ep0_left = 0
-    usbd_ep0_zlp = 0
-    usbd_suspended = 0
-    usbd_dtr = 0
-    usbd_opens = usbd_opens + 1
-    _wr(USBD_EPINEN, 1)
-    _wr(USBD_EPOUTEN, 1)
-    usbd_rx_waiting = 0
-    usbd_tx_busy = 0
-    usbd_tx_zlp = 0
-    usbd_tx_head = 0
-    usbd_tx_count = 0
-    if usbd_state == USBD_CONFIGURED:
-        usbd_state = USBD_ATTACHED
+    dc_want = 0
+    ep0_dir = 0
+    i: uint32 = 0
+    while i < 8:
+        in_busy[i] = 0
+        out_busy[i] = 0
+        out_wait[i] = 0
+        i = i + 1
 
 
 def _event(off: uint64) -> uint32:
@@ -571,71 +396,83 @@ def _event(off: uint64) -> uint32:
 
 # Everything the controller has to say.  Interrupts masked (the handler, or
 # a writer that waits for room with interrupts off).
-def usbd_poll():
-    if usbd_state == USBD_OFF or usbd_buf == 0:
+def dc_poll():
+    if dc_on == 0:
         return
     if _event(USBD_EVENTS_USBRESET) != 0:
-        _bus_reset()
+        _forget()
+        _wr(USBD_EPINEN, 1)
+        _wr(USBD_EPOUTEN, 1)
+        usb_ev_reset()
     if _event(USBD_EVENTS_USBEVENT) != 0:
         cause: uint32 = _rd(USBD_EVENTCAUSE)
         _wr(USBD_EVENTCAUSE, cause)
         if (cause & USBD_EVENTCAUSE_SUSPEND) != 0:
-            usbd_suspended = 1
-            usbd_n_suspend = usbd_n_suspend + 1
+            usb_ev_suspend(1)
         if (cause & USBD_EVENTCAUSE_RESUME) != 0:
-            usbd_suspended = 0
-    if _event(USBD_EVENTS_ENDEPIN) != 0:            # endpoint 0: the packet is in the controller
-        if usbd_dma == WANT_EP0IN:
+            usb_ev_suspend(0)
+    n: uint32 = 0
+    while n < 8:
+        if _event(USBD_EVENTS_ENDEPIN + 4 * cast[uint64](n)) != 0 and dc_dma == n + 1:
+            _dma_done()                 # the packet is in the endpoint: the host takes it next
+            in_buf[n] = in_buf[n] + in_pkt[n]
+            in_left[n] = in_left[n] - in_pkt[n]
+        if _event(USBD_EVENTS_ENDEPOUT + 4 * cast[uint64](n)) != 0 and dc_dma == WANT_OUT + n + 1:
+            c: uint32 = _rd(USBD_EPOUT_AMOUNT + _o(n))
             _dma_done()
-    if _event(USBD_EVENTS_ENDEPOUT) != 0:           # endpoint 0: the host's data is in RAM
-        if usbd_dma == WANT_EP0OUT:
-            _dma_done()
-            if usbd_ep0_out_n == 7:
-                i: uint32 = 0
-                s: Ptr[uint8] = _b(BUF_EP0)
-                while i < 7:
-                    usbd_line[i] = s[i]
-                    i = i + 1
-            usbd_ep0_out_n = 0
-            _wr(USBD_TASKS_EP0STATUS, 1)
-    if _event(USBD_EVENTS_ENDEPIN + 4) != 0:        # bulk IN: loaded
-        if usbd_dma == WANT_TX:
-            _dma_done()
-    if _event(USBD_EVENTS_ENDEPOUT + 4) != 0:       # bulk OUT: a packet is in RAM
-        if usbd_dma == WANT_RX:
-            n: uint32 = _rd(USBD_EPOUT_AMOUNT + USBD_EP_STEP)
-            _dma_done()
-            if n > USB_EP_SIZE:
-                n = USB_EP_SIZE
-            usbd_n_rx = usbd_n_rx + cast[uint64](n)
-            if n != 0 and usbd_rx_fn_set != 0:
-                usbd_rx_n = n
-                usbd_rx_fn(usbd_buf + BUF_RX)
+            out_got[n] = out_got[n] + c
+            if n == 0:
+                if out_got[0] < out_max[0]:
+                    _wr(USBD_TASKS_EP0RCVOUT, 1)
+                else:
+                    out_busy[0] = 0
+                    ep0_dir = 0
+                    usb_ev_ep0_out_done()
+            elif out_busy[n] != 0 and (c < USB_EP_SIZE or out_got[n] >= out_max[n]):
+                out_busy[n] = 0
+                usb_ev_out_done(n, out_got[n])
+        n = n + 1
     if _event(USBD_EVENTS_EP0SETUP) != 0:
-        _setup()
+        _forget_ep0()
+        i: uint32 = 0
+        while i < 8:
+            dc_setup[i] = cast[uint8](_rd(USBD_BMREQUESTTYPE + 4 * cast[uint64](i)) & 0xFF)
+            i = i + 1
+        usb_ev_setup(&dc_setup[0])
     if _event(USBD_EVENTS_EP0DATADONE) != 0:
-        if usbd_ep0_out_n != 0:                     # the host's data is in the endpoint
-            usbd_want = usbd_want | WANT_EP0OUT
-        elif usbd_ep0_in != 0:                      # the host took a packet
-            _ep0_in_next()
+        if ep0_dir == 2:                # the host's data is in the endpoint
+            dc_want = dc_want | (cast[uint32](1) << WANT_OUT)
+        elif ep0_dir == 1 and in_busy[0] != 0:  # the host took a packet
+            _in_next(0)
     if _event(USBD_EVENTS_EPDATA) != 0:
         st: uint32 = _rd(USBD_EPDATASTATUS)
         _wr(USBD_EPDATASTATUS, st)
-        if (st & USBD_EPDATASTATUS_EPIN1) != 0:     # the host took the packet
-            usbd_tx_busy = 0
-            usbd_tx_stalled = 0
-        if (st & USBD_EPDATASTATUS_EPOUT1) != 0:
-            usbd_rx_waiting = 1
-    if usbd_rx_waiting != 0 and usbd_rx_held == 0 and usbd_state == USBD_CONFIGURED:
-        usbd_rx_waiting = 0
-        usbd_want = usbd_want | WANT_RX
-    _tx_start()
-    _dma_kick()
+        n = 1
+        while n < 8:
+            if (st & (USBD_EPDATASTATUS_EPIN1 << (n - 1))) != 0 and in_busy[n] != 0:
+                _in_next(n)             # the host took the packet
+            if (st & (USBD_EPDATASTATUS_EPOUT1 << (n - 1))) != 0:
+                out_wait[n] = 1
+                _out_go(n)
+            n = n + 1
+    _kick()
+
+
+# A new SETUP ends whatever endpoint 0 was doing.
+def _forget_ep0():
+    dc_want = dc_want & ~(cast[uint32](1) | (cast[uint32](1) << WANT_OUT))
+    in_busy[0] = 0
+    out_busy[0] = 0
+    ep0_dir = 0
+
+
+def dc_delay_us(us: uint32):
+    delay_us(us)
 
 
 def usbd_irq_handler():
     irq: uint32 = cpu_irq_save()
-    usbd_poll()
+    dc_poll()
     cpu_irq_restore(irq)
 
 
@@ -655,7 +492,7 @@ def _enable():
     while n < READY_SPINS and (_rd(USBD_EVENTCAUSE) & USBD_EVENTCAUSE_READY) == 0:
         n = n + 1
     if n >= READY_SPINS:
-        usbd_ready_fail = usbd_ready_fail + 1
+        dc_ready_fail = dc_ready_fail + 1
     _wr(USBD_EVENTCAUSE, USBD_EVENTCAUSE_READY)
     _wr(USBD_EVENTS_USBEVENT, 0)
     mmio_write32(ERRATA_KEY, 0x9375)
@@ -665,49 +502,40 @@ def _enable():
         mmio_write32(ERRATA_KEY, 0x9375)
         mmio_write32(ERRATA_187_REG, 0)
         mmio_write32(ERRATA_KEY, 0x9375)
+    dc_on = 1
 
 
 def _disable():
     _wr(USBD_USBPULLUP, 0)
     _wr(USBD_INTENCLR, 0xFFFFFFFF)
     _wr(USBD_ENABLE, 0)
-    mmio_write32(ERRATA_199_REG, 0)
-    usbd_dma = 0
-    usbd_want = 0
-    usbd_state = USBD_OFF
-    usbd_suspended = 0
-    usbd_dtr = 0
-    usbd_opens = usbd_opens + 1
-    usbd_tx_busy = 0
-    usbd_tx_count = 0
-    usbd_rx_waiting = 0
+    _forget()
+    dc_on = 0
+    dc_rdy = 0
 
 
 # What the supply says now.  Interrupts masked.
 def _power_update():
     st: uint32 = mmio_read32(POWER_USB_BASE + POWER_USBREGSTATUS)
     if (st & POWER_USBREGSTATUS_VBUSDETECT) == 0:
-        if usbd_state != USBD_OFF:
+        if dc_on != 0:
             _disable()
-        if usbd_buf != 0:
-            kfree(usbd_buf)
-            usbd_buf = 0
+            usb_ev_power(0)
         return
-    if usbd_state == USBD_OFF:
-        if usbd_buf == 0:
-            usbd_buf = kmalloc(BUF_SIZE)
-            if usbd_buf == 0:
-                usbd_n_nomem = usbd_n_nomem + 1
-                return
+    if dc_on == 0:
         _enable()
-        usbd_state = USBD_POWERED
-    if usbd_state == USBD_POWERED and (st & POWER_USBREGSTATUS_OUTPUTRDY) != 0:
+    if dc_rdy == 0 and (st & POWER_USBREGSTATUS_OUTPUTRDY) != 0:
         _wr(USBD_EPINEN, 1)
         _wr(USBD_EPOUTEN, 1)
-        _wr(USBD_INTENSET, USBD_INT_USBRESET | USBD_INT_ENDEPIN0 | USBD_INT_ENDEPIN1 | USBD_INT_EP0DATADONE | USBD_INT_ENDEPOUT0 | USBD_INT_ENDEPOUT1 | USBD_INT_USBEVENT | USBD_INT_EP0SETUP | USBD_INT_EPDATA)
-        _wr(USBD_USBPULLUP, 1)
-        usbd_state = USBD_ATTACHED
-        usbd_n_attach = usbd_n_attach + 1
+        _wr(USBD_INTENSET, USBD_INT_USBRESET | USBD_INT_ENDEPIN0 * 0xFF | USBD_INT_EP0DATADONE | USBD_INT_ENDEPOUT0 * 0xFF | USBD_INT_USBEVENT | USBD_INT_EP0SETUP | USBD_INT_EPDATA)     # every endpoint's END event (0..7)
+        dc_rdy = 1
+        usb_ev_power(1)
+
+
+def dc_attach(on: uint32):
+    if dc_rdy == 0:
+        return
+    _wr(USBD_USBPULLUP, on & 1)
 
 
 # IRQ 0 (POWER and CLOCK share it; this system uses no CLOCK interrupt).
@@ -722,72 +550,16 @@ def usbd_power_irq_handler():
 
 # Once, with the scheduler's memory ready.  Whatever a bootloader left of the
 # controller is switched off first; it comes on again if VBUS is there.
-def usbd_init(rx: Fn[int64, uint64]):
+def dc_start():
     irq: uint32 = cpu_irq_save()
-    usbd_rx_fn = rx
-    usbd_rx_fn_set = 1
-    usbd_line[0] = 0x00                     # 115200, little-endian
-    usbd_line[1] = 0xC2
-    usbd_line[2] = 0x01
-    usbd_line[3] = 0x00
-    usbd_line[4] = 0                        # one stop bit
-    usbd_line[5] = 0                        # no parity
-    usbd_line[6] = 8                        # eight data bits
     _wr(USBD_USBPULLUP, 0)
     _wr(USBD_INTENCLR, 0xFFFFFFFF)
     _wr(USBD_ENABLE, 0)
-    usbd_state = USBD_OFF
+    dc_on = 0
+    dc_rdy = 0
     mmio_write32(POWER_USB_BASE + POWER_EVENTS_USBDETECTED, 0)
     mmio_write32(POWER_USB_BASE + POWER_EVENTS_USBREMOVED, 0)
     mmio_write32(POWER_USB_BASE + POWER_EVENTS_USBPWRRDY, 0)
     mmio_write32(POWER_USB_BASE + POWER_INTENSET, POWER_INT_USBDETECTED | POWER_INT_USBREMOVED | POWER_INT_USBPWRRDY)
     _power_update()
-    cpu_irq_restore(irq)
-
-
-# ---- the serial line -------------------------------------------------------------
-# 1 when a byte written now reaches a host: configured and the port is open.
-def usbd_cdc_ready() -> uint32:
-    if usbd_state == USBD_CONFIGURED and usbd_dtr != 0 and usbd_suspended == 0:
-        return 1
-    return 0
-
-
-# One byte to the host.  Dropped (and counted) when no host has the port
-# open, or when the host has stopped taking data for 20 ms; never waits
-# longer than that, in any context.
-def usbd_cdc_putc(c: uint32):
-    if usbd_state != USBD_CONFIGURED or usbd_dtr == 0 or usbd_suspended != 0 or usbd_buf == 0:
-        if usbd_state == USBD_CONFIGURED:
-            usbd_n_dropped = usbd_n_dropped + 1
-        return
-    irq: uint32 = cpu_irq_save()
-    if usbd_tx_count >= USB_TXRING:
-        if usbd_tx_stalled == 0:
-            n: uint32 = 0
-            while usbd_tx_count >= USB_TXRING and n < TX_WAIT_STEPS and usbd_state == USBD_CONFIGURED:
-                usbd_poll()
-                if usbd_tx_count >= USB_TXRING:
-                    delay_us(50)
-                n = n + 1
-            if usbd_tx_count >= USB_TXRING:
-                usbd_tx_stalled = 1
-        if usbd_tx_count >= USB_TXRING or usbd_state != USBD_CONFIGURED:
-            usbd_n_dropped = usbd_n_dropped + 1
-            cpu_irq_restore(irq)
-            return
-    r: Ptr[uint8] = _b(BUF_RING)
-    r[(usbd_tx_head + usbd_tx_count) & (USB_TXRING - 1)] = cast[uint8](c)
-    usbd_tx_count = usbd_tx_count + 1
-    if usbd_tx_count >= USB_EP_SIZE or c == 10 or usbd_tx_busy == 0:
-        _tx_start()
-    cpu_irq_restore(irq)
-
-
-# The console can take no more input (1) / can again (0).
-def usbd_rx_hold(on: uint32):
-    irq: uint32 = cpu_irq_save()
-    usbd_rx_held = on
-    if on == 0:
-        usbd_poll()
     cpu_irq_restore(irq)

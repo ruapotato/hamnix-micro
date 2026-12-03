@@ -52,6 +52,17 @@
 //   sysbus.usbd Suspend / Resume       the bus goes idle / wakes
 //   sysbus.usbd Probe                  more requests: status, configuration, clear halt, one that must stall
 //   sysbus.usbd HostPacket 7           the host sends bulk packets of at most 7 bytes (short packets)
+// Any configuration (drivers/usb/usb.ad builds composite ones): the host
+// reads the configuration descriptor's length first, then all of it, and
+// takes the first CDC-ACM pair it finds as the console (the UART side of
+// this peripheral); with none there is no console.  For the other
+// functions a test drives the endpoints itself:
+//   sysbus.usbd HostSend EP "hex"      queue a transfer to OUT endpoint EP
+//   sysbus.usbd HostSendZlp EP "hex"   ... ended by an empty packet when it is whole packets
+//   sysbus.usbd HostRecv EP            what IN endpoint EP has sent since the last call (hex)
+//   sysbus.usbd HostCtl BM REQ VAL IDX LEN "hex"   a control request (data: to the device)
+//   sysbus.usbd HostCtlResult          "pending", "stall", or the data the device sent ("" for none)
+//   sysbus.usbd ConfigDesc             the configuration descriptor last read (hex)
 using System;
 using System.Collections.Generic;
 using Antmicro.Renode.Core;
@@ -417,10 +428,12 @@ namespace Antmicro.Renode.Peripherals.UART
             Add("GET_DESCRIPTOR device, 18 asked", 0x80, 6, 0x0100, 0, 18, c => Say((c.In.Count == 18 ? "ok" : "BAD") + ": device descriptor again at the new address: " + c.In.Count + " bytes"));
             Add("GET_DESCRIPTOR configuration, 9 asked", 0x80, 6, 0x0200, 0, 9, c =>
             {
-                var total = c.In.Count == 9 ? c.In[2] | c.In[3] << 8 : -1;
-                Say((c.In.Count == 9 && total == 67 ? "ok" : "BAD") + ": configuration descriptor header: " + c.In.Count + " bytes, total length " + total);
+                cfgTotal = c.In.Count == 9 ? c.In[2] | c.In[3] << 8 : -1;
+                Say((c.In.Count == 9 && cfgTotal >= 9 ? "ok" : "BAD") + ": configuration descriptor header: " + c.In.Count + " bytes, total length " + cfgTotal);
+                if(cfgTotal > 255)
+                    queue.Enqueue(new Ctl { Name = "GET_DESCRIPTOR configuration, all", Bm = 0x80, Req = 6, Val = 0x0200, Len = (ushort)cfgTotal, Then = d => CheckConfig(d.In) });
             });
-            Add("GET_DESCRIPTOR configuration, 255 asked", 0x80, 6, 0x0200, 0, 255, c => CheckConfig(c.In));
+            Add("GET_DESCRIPTOR configuration, 255 asked", 0x80, 6, 0x0200, 0, 255, c => { if(cfgTotal <= 255) CheckConfig(c.In); });
             Add("GET_DESCRIPTOR string 0", 0x80, 6, 0x0300, 0, 255, c => Say((c.In.Count == 4 && c.In[2] == 9 && c.In[3] == 4 ? "ok" : "BAD") + ": language ids: " + Hex(c.In)));
             for(var i = 1; i <= 3; i++)
             {
@@ -437,16 +450,19 @@ namespace Antmicro.Renode.Peripherals.UART
             Add("SET_CONFIGURATION 1", 0x00, 9, 1, 0, 0, c =>
             {
                 configured = !c.Stalled;
-                Say((configured && (epinen & 2) != 0 && (epouten & 2) != 0 ? "ok" : "BAD") + ": configuration 1 set; EPINEN " + epinen.ToString("x") + ", EPOUTEN " + epouten.ToString("x"));
+                var need = consIn > 0 ? (epinen & (1u << consIn)) != 0 && (epouten & (1u << consOut)) != 0 : true;
+                Say((configured && need ? "ok" : "BAD") + ": configuration 1 set; EPINEN " + epinen.ToString("x") + ", EPOUTEN " + epouten.ToString("x"));
+                if(consIn == 0) return;
+                queue.Enqueue(new Ctl { Name = "SET_LINE_CODING 115200 8N1", Bm = 0x21, Req = 0x20, Idx = (ushort)consIf, Len = 7, Then = d => Say((d.Stalled ? "BAD" : "ok") + ": line coding set"), Out = new byte[] { 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 } });
+                queue.Enqueue(new Ctl { Name = "GET_LINE_CODING", Bm = 0xA1, Req = 0x21, Idx = (ushort)consIf, Len = 7, Then = d => Say((Hex(d.In) == "00 c2 01 00 00 00 08" ? "ok" : "BAD") + ": line coding read back: " + Hex(d.In)) });
+                if(Dtr) OpenPort(true);
             });
-            Add("SET_LINE_CODING 115200 8N1", 0x21, 0x20, 0, 0, 7, c => Say((c.Stalled ? "BAD" : "ok") + ": line coding set"), new byte[] { 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 });
-            Add("GET_LINE_CODING", 0xA1, 0x21, 0, 0, 7, c => Say((Hex(c.In) == "00 c2 01 00 00 00 08" ? "ok" : "BAD") + ": line coding read back: " + Hex(c.In)));
-            if(Dtr) OpenPort(true);
         }
 
         private void OpenPort(bool on)
         {
-            Add("SET_CONTROL_LINE_STATE " + (on ? "DTR RTS" : "none"), 0x21, 0x22, (ushort)(on ? 3 : 0), 0, 0, c =>
+            if(consIn == 0) return;
+            Add("SET_CONTROL_LINE_STATE " + (on ? "DTR RTS" : "none"), 0x21, 0x22, (ushort)(on ? 3 : 0), (ushort)consIf, 0, c =>
             {
                 portOpen = on && !c.Stalled;
                 Say((c.Stalled ? "BAD" : "ok") + ": the port is " + (on ? "open" : "closed"));
@@ -455,17 +471,70 @@ namespace Antmicro.Renode.Peripherals.UART
 
         private void CheckConfig(List<byte> d)
         {
-            var eps = new List<string>(); var ifs = 0; var cdc = 0; var ok = d.Count == 67;
+            var eps = new List<string>(); var ifs = 0; var cdc = 0; var ok = d.Count == cfgTotal;
+            cfg = d.ToArray();
+            consIf = -1; consIn = 0; consOut = 0;
+            var acm = -1; var inAcmData = false;
             for(var i = 0; i + 1 < d.Count && d[i] != 0; i += d[i])
             {
-                if(d[i + 1] == 4) ifs++;
+                if(d[i + 1] == 4 && i + 7 < d.Count)
+                {
+                    ifs++;
+                    if(d[i + 5] == 2 && d[i + 6] == 2 && consIf < 0) acm = d[i + 2];
+                    inAcmData = d[i + 5] == 0x0A && acm >= 0 && consIf < 0 && d[i + 4] == 2;
+                    if(inAcmData) consIf = acm;
+                }
                 if(d[i + 1] == 0x24) cdc++;
-                if(d[i + 1] == 5 && i + 6 < d.Count) eps.Add(d[i + 2].ToString("x2") + (d[i + 3] == 2 ? " bulk " : d[i + 3] == 3 ? " interrupt " : " ? ") + (d[i + 4] | d[i + 5] << 8));
+                if(d[i + 1] == 5 && i + 6 < d.Count)
+                {
+                    eps.Add(d[i + 2].ToString("x2") + (d[i + 3] == 2 ? " bulk " : d[i + 3] == 3 ? " interrupt " : " ? ") + (d[i + 4] | d[i + 5] << 8));
+                    if(inAcmData && d[i + 3] == 2) { if((d[i + 2] & 0x80) != 0) consIn = d[i + 2] & 7; else consOut = d[i + 2] & 7; }
+                }
                 if(i + d[i] > d.Count) ok = false;
             }
-            ok = ok && ifs == 2 && cdc == 4 && eps.Count == 3 && eps.Contains("01 bulk 64") && eps.Contains("81 bulk 64") && eps.Contains("82 interrupt 8");
+            if(d.Count == 67)
+                ok = ok && ifs == 2 && cdc == 4 && eps.Count == 3 && eps.Contains("01 bulk 64") && eps.Contains("81 bulk 64") && eps.Contains("82 interrupt 8");
             Say((ok ? "ok" : "BAD") + ": configuration descriptor: " + d.Count + " bytes, " + ifs + " interfaces, " + cdc + " CDC descriptors, endpoints " + string.Join(", ", eps));
+            Say("console: " + (consIn > 0 ? "interface " + consIf + ", IN " + consIn + ", OUT " + consOut : "none"));
         }
+
+        // ---- endpoints for a test (the functions other than the console) ----
+        private static byte[] Unhex(string h)
+        {
+            h = h.Replace(" ", "");
+            var b = new byte[h.Length / 2];
+            for(var i = 0; i < b.Length; i++) b[i] = Convert.ToByte(h.Substring(2 * i, 2), 16);
+            return b;
+        }
+
+        public void HostSend(int ep, string hex) { lock(sync) { hostTx[ep & 7].Enqueue(new Xfer { Data = Unhex(hex), Zlp = false }); } }
+        public void HostSendZlp(int ep, string hex) { lock(sync) { hostTx[ep & 7].Enqueue(new Xfer { Data = Unhex(hex), Zlp = true }); } }
+
+        public string HostRecv(int ep)
+        {
+            lock(sync)
+            {
+                var r = BitConverter.ToString(hostRx[ep & 7].ToArray()).Replace("-", "").ToLower();
+                hostRx[ep & 7].Clear();
+                return r.Length == 0 ? "none" : r;
+            }
+        }
+
+        public void HostCtl(int bm, int req, int val, int idx, int len, string hex)
+        {
+            lock(sync)
+            {
+                ctlResult = "pending";
+                var data = hex.Length > 0 && hex != "-" ? Unhex(hex) : null;
+                queue.Enqueue(new Ctl { Name = "test request " + req.ToString("x2"), Bm = (byte)bm, Req = (byte)req, Val = (ushort)val, Idx = (ushort)idx, Len = (ushort)len,
+                    Out = data, WantStall = true, Then = c => { ctlResult = c.Stalled ? "stall" : (BitConverter.ToString(c.In.ToArray()).Replace("-", "").ToLower()); } });
+            }
+        }
+
+        public string HostCtlResult() { lock(sync) { return ctlResult.Length == 0 ? "empty" : ctlResult; } }
+        public string ConfigDesc() { lock(sync) { return BitConverter.ToString(cfg).Replace("-", "").ToLower(); } }
+
+        private class Xfer { public byte[] Data; public bool Zlp; public int Sent; }
 
         public void Probe()
         {
@@ -527,25 +596,47 @@ namespace Antmicro.Renode.Peripherals.UART
                 if(cur == null && queue.Count > 0) cur = queue.Dequeue();
                 if(cur != null) { Control(); return; }
                 if(!configured) return;
+                var co = consOut; var ci = consIn;
                 for(var k = 0; k < 8; k++)
                 {
                     var did = false;
-                    if(hostOut.Count > 0 && (epouten & 2) != 0 && outArmed[1] && !outHeld[1] && !outStall[1])
+                    if(ci > 0 && hostOut.Count > 0 && (epouten & (1u << co)) != 0 && outArmed[co] && !outHeld[co] && !outStall[co])
                     {
                         var n = Math.Min(Math.Min(hostOut.Count, 64), (int)Math.Max(HostPacket, 1u));
-                        for(var i = 0; i < n; i++) outBuf[1, i] = hostOut.Dequeue();
-                        outLen[1] = n; outHeld[1] = true; outArmed[1] = false;
-                        epdatastatus |= 1u << 17; Raise(0x160);
+                        for(var i = 0; i < n; i++) outBuf[co, i] = hostOut.Dequeue();
+                        outLen[co] = n; outHeld[co] = true; outArmed[co] = false;
+                        epdatastatus |= 1u << (16 + co); Raise(0x160);
                         BytesToDevice += (uint)n; did = true;
                     }
-                    if(portOpen && (epinen & 2) != 0 && inValid[1] && !inStall[1])
+                    if(ci > 0 && portOpen && (epinen & (1u << ci)) != 0 && inValid[ci] && !inStall[ci])
                     {
-                        for(var i = 0; i < inLen[1]; i++) TransmitCharacter(inBuf[1, i]);
-                        BytesFromDevice += (uint)inLen[1];
-                        if(inLen[1] == 0) EmptyPackets++;
-                        inValid[1] = false;
-                        epdatastatus |= 1u << 1; Raise(0x160);
+                        for(var i = 0; i < inLen[ci]; i++) TransmitCharacter(inBuf[ci, i]);
+                        BytesFromDevice += (uint)inLen[ci];
+                        if(inLen[ci] == 0) EmptyPackets++;
+                        inValid[ci] = false;
+                        epdatastatus |= 1u << ci; Raise(0x160);
                         did = true;
+                    }
+                    for(var e = 1; e < 8; e++)
+                    {
+                        if(e != co && hostTx[e].Count > 0 && (epouten & (1u << e)) != 0 && outArmed[e] && !outHeld[e] && !outStall[e])
+                        {
+                            var x = hostTx[e].Peek();
+                            var n = Math.Min(x.Data.Length - x.Sent, 64);
+                            for(var i = 0; i < n; i++) outBuf[e, i] = x.Data[x.Sent + i];
+                            x.Sent += n;
+                            if(x.Sent >= x.Data.Length && (n < 64 || !x.Zlp || x.Data.Length == 0 || n == 0)) hostTx[e].Dequeue();
+                            outLen[e] = n; outHeld[e] = true; outArmed[e] = false;
+                            epdatastatus |= 1u << (16 + e); Raise(0x160);
+                            did = true;
+                        }
+                        if(e != ci && inValid[e] && (epinen & (1u << e)) != 0 && !inStall[e])
+                        {
+                            for(var i = 0; i < inLen[e]; i++) hostRx[e].Add(inBuf[e, i]);
+                            inValid[e] = false;
+                            epdatastatus |= 1u << e; Raise(0x160);
+                            did = true;
+                        }
                     }
                     if(!did) break;
                 }
@@ -638,6 +729,11 @@ namespace Antmicro.Renode.Peripherals.UART
         private readonly Queue<byte> hostOut = new Queue<byte>();
         private readonly Queue<Ctl> queue = new Queue<Ctl>();
         private Ctl cur;
+        private int cfgTotal = 67, consIf = 0, consIn = 1, consOut = 1;
+        private byte[] cfg = new byte[0];
+        private string ctlResult = "";
+        private readonly Queue<Xfer>[] hostTx = { new Queue<Xfer>(), new Queue<Xfer>(), new Queue<Xfer>(), new Queue<Xfer>(), new Queue<Xfer>(), new Queue<Xfer>(), new Queue<Xfer>(), new Queue<Xfer>() };
+        private readonly List<byte>[] hostRx = { new List<byte>(), new List<byte>(), new List<byte>(), new List<byte>(), new List<byte>(), new List<byte>(), new List<byte>(), new List<byte>() };
         private uint enable, pullup, epinen, epouten, inten, eventcause, epdatastatus, usbaddr, lowpower, errata199;
         private int dmaKind, dmaEp, host, settle;
         private bool ep0Rcv, ep0Status, ep0Stall, configured, portOpen, suspended, dtr;

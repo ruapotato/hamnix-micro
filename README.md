@@ -152,7 +152,11 @@ three programs out.
 **Console.** The console is the UART on the header pins (below). The
 board's USB socket is a second line of the same console, a CDC-ACM serial
 port (`/dev/ttyACM0`), run on the real board on 2026-11-29 including 9P
-and a Linux mount ([`docs/usb.md`](docs/usb.md)). Firmware updates still go
+and a Linux mount. Since 2026-12-02 the port offers a chosen list of
+functions (`usb set serial drive mtp net`, or `/etc/usb.conf`): the
+console line, a disk, the device's files over MTP, Ethernet over USB
+(CDC-NCM/ECM as `/net/ether0`) and a 9P line, all run on the real board
+with a Linux PC's own tools ([`docs/usb.md`](docs/usb.md)). Firmware updates still go
 over the UART, which is
 **115200 baud, 8N1, 3.3 V logic**:
 

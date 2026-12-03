@@ -22,6 +22,12 @@
 #                                 server ends (the default is the console's:
 #                                 30 s; 0 = no limit).  A client that died is
 #                                 thus forgotten without a reset.
+#     exportfs /dev/usb/9p [DIR]
+#                                 serve DIR on the USB port's 9P line (the
+#                                 "9p" function: usb set serial 9p); a
+#                                 client that goes away is forgotten and the
+#                                 next one served, until the function is
+#                                 taken off the port (docs/usb.md)
 #     exportfs /dev/mux/export [DIR]
 #                                 serve DIR to the host tool that shares
 #                                 the console line (tools/hmterm.py; the
@@ -95,6 +101,7 @@ served: uint64 = 0
 max_msize: uint32 = 0               # the same
 wire: int32 = -1                    # /dev/consctl, when the console is the transport
 muxdev: uint32 = 0                  # the transport is /dev/mux/export
+usbdev: uint32 = 0                  # ... /dev/usb/9p, the USB port's 9P line (docs/usb.md)
 last_read: int64 = 1                # what the last read of the transport returned
 wfail: uint32 = 0                   # a reply could not be written
 
@@ -762,6 +769,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         wfd = fd
         if str_eq(a1, "/dev/mux/export") != 0:
             muxdev = 1                  # flow-controlled by the frames' windows: any message size
+        elif str_eq(a1, "/dev/usb/9p") != 0:
+            usbdev = 1                  # USB holds the host off itself: any message size
         else:
             max_msize = DEV_MSIZE
         if str_eq(a1, "/dev/console") != 0:
@@ -805,6 +814,18 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 if f_used[fi] != 0:
                     fid_drop(fi)
                 fi = fi + 1
+            r = 1
+        elif r <= 0 and usbdev != 0 and last_read != -19 and last_read != -4:
+            # the host went (a reset, the cable, the port closed and opened:
+            # the kernel ends the read under way, so the next byte starts a
+            # message), or what came was not 9P (ModemManager's probes of a
+            # new serial port): forget the fids and serve the next client.
+            # ENODEV: the 9p function was taken off the USB port: the end.
+            fu: uint32 = 0
+            while fu < EXPORTFS_NFID:
+                if f_used[fu] != 0:
+                    fid_drop(fu)
+                fu = fu + 1
             r = 1
     if muxdev != 0 and r == 0:
         if served == 0 and last_read < 0:

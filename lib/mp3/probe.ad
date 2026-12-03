@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- what an MP3 file is, without decoding it: the ID3v2 tag
+# (title, artist, album, chapters), the first frame (rate, channels,
+# samples a frame, bitrate), a Xing/Info or VBRI header (the number of
+# frames: the length of a VBR file), the length.  Used by play and by
+# flick's apps (lib/flick/books.ad); a few KB of reads, no decoder state.
+#
+#   mp3_probe(fd, size, p) -> 0, or -1 (no MPEG audio frame found)
+#
+# The first frame is where two valid headers follow each other (minimp3's
+# test, one match); a Xing/Info/VBRI frame is not audio: p.data is the
+# frame after it, where decoding starts.  The length is exact when the
+# number of frames is known (a Xing/VBRI header, or an index file:
+# lib/mp3/seek.ad), else from the bitrate of the first frame (exact for
+# CBR).  ID3v2.3 and 2.4 text frames TIT2, TPE1, TALB and the chapter
+# frames CHAP (with their TIT2) are read, as ASCII: ISO-8859-1 and UTF-8
+# bytes above 127 and UTF-16 characters above 255 become '?'.  An ID3v1 tag
+# at the end is not read (play stops at it).
+
+from lib.mp3.minimp3 import hdr_valid, hdr_compare, hdr_frame_bytes, hdr_padding, hdr_frame_samples, hdr_sample_rate_hz, hdr_bitrate_kbps, hdr_is_mono, hdr_is_crc, hdr_test_mpeg1
+
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+
+MP3_TXT: uint32 = 48                 # bytes of a title/artist/album, NUL included
+MP3_CHAPS: uint32 = 32               # chapters kept from CHAP frames
+MP3_CHTXT: uint32 = 32               # bytes of a chapter's title
+
+
+class Mp3Probe:
+    size: uint32                     # the file's length
+    id3_end: uint32                  # where the ID3v2 tag ends (0: none)
+    first: uint32                    # the first frame
+    data: uint32                     # the first audio frame (after a Xing/Info/VBRI frame)
+    rate: uint32
+    channels: uint32
+    spf: uint32                      # samples a frame, a channel
+    kbps: uint32                     # the first audio frame's bitrate
+    frames: uint32                   # audio frames, 0 unknown
+    vbr: uint32                      # 1: a Xing (not Info) or VBRI header
+    ms: uint32                       # the length
+    title: Array[48, uint8]
+    artist: Array[48, uint8]
+    album: Array[48, uint8]
+    nchap: uint32
+    chap_ms: Array[32, uint32]
+    chap_title: Array[1024, uint8]   # MP3_CHAPS x MP3_CHTXT
+
+
+pb_buf: Array[4096, uint8]
+
+
+def _be32(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 24) | (cast[uint32](p[1]) << 16) | (cast[uint32](p[2]) << 8) | cast[uint32](p[3])
+
+
+def _syncsafe(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0] & 127) << 21) | (cast[uint32](p[1] & 127) << 14) | (cast[uint32](p[2] & 127) << 7) | cast[uint32](p[3] & 127)
+
+
+# Up to n bytes at offset off into dst; how many there were.
+def _pread(fd: int32, off: uint32, dst: Ptr[uint8], n: uint32) -> uint32:
+    if sys_lseek(fd, cast[int64](off), 0) < 0:
+        return 0
+    got: uint32 = 0
+    while got < n:
+        r: int64 = sys_read(fd, &dst[got], cast[uint64](n - got))
+        if r <= 0:
+            break
+        got = got + cast[uint32](r)
+    return got
+
+
+# An ID3 text frame's bytes (an encoding byte, then the text) as ASCII into
+# out[0..cap).
+def _text(src: Ptr[uint8], n: uint32, out: Ptr[uint8], cap: uint32):
+    o: uint32 = 0
+    if n == 0:
+        out[0] = 0
+        return
+    enc: uint8 = src[0]
+    i: uint32 = 1
+    wide: uint32 = 0
+    be: uint32 = 0
+    if enc == 1 or enc == 2:
+        wide = 1
+        if enc == 2:
+            be = 1
+        if enc == 1 and i + 1 < n and src[i] == 0xFE and src[i + 1] == 0xFF:
+            be = 1
+            i = i + 2
+        elif enc == 1 and i + 1 < n and src[i] == 0xFF and src[i + 1] == 0xFE:
+            i = i + 2
+    while i < n and o + 1 < cap:
+        c: uint32 = 0
+        if wide != 0:
+            if i + 1 >= n:
+                break
+            lo: uint32 = cast[uint32](src[i])
+            hi: uint32 = cast[uint32](src[i + 1])
+            if be != 0:
+                lo = cast[uint32](src[i + 1])
+                hi = cast[uint32](src[i])
+            i = i + 2
+            c = lo
+            if hi != 0:
+                c = 63
+        else:
+            c = cast[uint32](src[i])
+            i = i + 1
+        if c == 0:
+            break
+        if c < 32 or c > 126:
+            c = 63
+        out[o] = cast[uint8](c)
+        o = o + 1
+    out[o] = 0
+
+
+def _id(p: Ptr[uint8], s: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0] == s[0] and p[1] == s[1] and p[2] == s[2] and p[3] == s[3])
+
+
+# The frames of an ID3v2 tag in [a, b) of the file (a CHAP's sub-frames
+# too: chap >= 0 is the chapter they belong to).
+def _id3_frames(fd: int32, a: uint32, b: uint32, ver: uint32, p: Ptr[Mp3Probe], chap: int32):
+    h: Array[10, uint8]
+    pos: uint32 = a
+    while pos + 10 <= b:
+        if _pread(fd, pos, &h[0], 10) != 10 or h[0] == 0:
+            return
+        sz: uint32 = _be32(&h[4])
+        if ver >= 4:
+            sz = _syncsafe(&h[4])
+        if sz > b - pos - 10:
+            return
+        body: uint32 = pos + 10
+        if chap < 0 and _id(&h[0], "CHAP") != 0 and p[0].nchap < MP3_CHAPS:
+            # element id (a string), start ms, end ms, start, end offset, sub-frames
+            n: uint32 = sz
+            if n > 300:
+                n = 300
+            got: uint32 = _pread(fd, body, &pb_buf[0], n)
+            e: uint32 = 0
+            while e < got and pb_buf[e] != 0:
+                e = e + 1
+            if e + 17 <= got:
+                k: uint32 = p[0].nchap
+                p[0].chap_ms[k] = _be32(&pb_buf[e + 1])
+                p[0].chap_title[k * MP3_CHTXT] = 0
+                p[0].nchap = k + 1
+                _id3_frames(fd, body + e + 17, body + sz, ver, p, cast[int32](k))
+        elif _id(&h[0], "TIT2") != 0 or (chap < 0 and (_id(&h[0], "TPE1") != 0 or _id(&h[0], "TALB") != 0)):
+            n2: uint32 = sz
+            if n2 > 200:
+                n2 = 200
+            got2: uint32 = _pread(fd, body, &pb_buf[0], n2)
+            if chap >= 0:
+                _text(&pb_buf[0], got2, &p[0].chap_title[cast[uint32](chap) * MP3_CHTXT], MP3_CHTXT)
+            elif h[1] == 73:                # TIT2
+                _text(&pb_buf[0], got2, &p[0].title[0], MP3_TXT)
+            elif h[1] == 80:                # TPE1
+                _text(&pb_buf[0], got2, &p[0].artist[0], MP3_TXT)
+            else:
+                _text(&pb_buf[0], got2, &p[0].album[0], MP3_TXT)
+        pos = body + sz
+
+
+# Sort the chapters by start time (the tag need not list them in order).
+def _chap_sort(p: Ptr[Mp3Probe]):
+    i: uint32 = 1
+    while i < p[0].nchap:
+        j: uint32 = i
+        while j > 0 and p[0].chap_ms[j - 1] > p[0].chap_ms[j]:
+            t: uint32 = p[0].chap_ms[j]
+            p[0].chap_ms[j] = p[0].chap_ms[j - 1]
+            p[0].chap_ms[j - 1] = t
+            k: uint32 = 0
+            while k < MP3_CHTXT:
+                c: uint8 = p[0].chap_title[j * MP3_CHTXT + k]
+                p[0].chap_title[j * MP3_CHTXT + k] = p[0].chap_title[(j - 1) * MP3_CHTXT + k]
+                p[0].chap_title[(j - 1) * MP3_CHTXT + k] = c
+                k = k + 1
+            j = j - 1
+        i = i + 1
+
+
+# The number of frames a Xing/Info or VBRI header in the frame at buf says
+# (n bytes of it read), or 0 (not such a frame).  vbr: 1 Xing or VBRI.
+def mp3_xing_frames(buf: Ptr[uint8], n: uint32, vbr: Ptr[uint32]) -> uint32:
+    vbr[0] = 0
+    side: uint32 = 17
+    if hdr_test_mpeg1(buf) != 0:
+        if hdr_is_mono(buf) == 0:
+            side = 32
+    elif hdr_is_mono(buf) != 0:
+        side = 9
+    o: uint32 = 4 + side
+    if hdr_is_crc(buf) != 0:
+        o = o + 2
+    if o + 12 <= n and (_id(&buf[o], "Xing") != 0 or _id(&buf[o], "Info") != 0):
+        if buf[o] == 88:
+            vbr[0] = 1
+        if (_be32(&buf[o + 4]) & 1) != 0:
+            return _be32(&buf[o + 8])
+        return 0xFFFFFFFF                # a Xing frame without a count: still not audio
+    if 54 <= n and _id(&buf[36], "VBRI") != 0:
+        vbr[0] = 1
+        return _be32(&buf[50])
+    return 0
+
+
+def mp3_probe(fd: int32, size: uint32, p: Ptr[Mp3Probe]) -> int32:
+    p[0].size = size
+    p[0].id3_end = 0
+    p[0].first = 0
+    p[0].data = 0
+    p[0].rate = 0
+    p[0].channels = 0
+    p[0].spf = 0
+    p[0].kbps = 0
+    p[0].frames = 0
+    p[0].vbr = 0
+    p[0].ms = 0
+    p[0].title[0] = 0
+    p[0].artist[0] = 0
+    p[0].album[0] = 0
+    p[0].nchap = 0
+    h: Array[10, uint8]
+    if _pread(fd, 0, &h[0], 10) == 10 and h[0] == 73 and h[1] == 68 and h[2] == 51 and h[3] >= 3 and h[3] <= 4:
+        tag: uint32 = _syncsafe(&h[6])
+        end: uint32 = 10 + tag
+        if (h[5] & 0x10) != 0:
+            end = end + 10                  # a footer
+        a: uint32 = 10
+        if (h[5] & 0x40) != 0:              # an extended header: skipped
+            if _pread(fd, 10, &h[0], 4) == 4:
+                if h[3] == 3:
+                    a = a + 4 + _be32(&h[0])
+                else:
+                    a = a + _syncsafe(&h[0])
+        _id3_frames(fd, a, 10 + tag, cast[uint32](h[3]), p, -1)
+        _chap_sort(p)
+        p[0].id3_end = end
+    elif h[0] == 73 and h[1] == 68 and h[2] == 51:
+        p[0].id3_end = 10 + _syncsafe(&h[6])    # ID3v2.2 or later: skipped, not read
+    # the first frame: a valid header whose successor is one too (or that
+    # ends the file); a frame is at most 1441 bytes
+    pos: uint32 = p[0].id3_end
+    tries: uint32 = 0
+    found: int32 = -1
+    while found < 0:
+        tries = tries + 1
+        if tries > 64:
+            return -1
+        n: uint32 = _pread(fd, pos, &pb_buf[0], 4096)
+        if n < 4:
+            return -1
+        again: uint32 = 0
+        i: uint32 = 0
+        while i + 4 <= n:
+            q: Ptr[uint8] = &pb_buf[i]
+            if hdr_valid(q) != 0:
+                fb: uint32 = cast[uint32](hdr_frame_bytes(q, 0) + hdr_padding(q))
+                if fb > 4:
+                    if pos + i + fb >= size:
+                        found = cast[int32](i)
+                        break
+                    if i + fb + 4 <= n:
+                        if hdr_compare(q, &pb_buf[i + fb]) != 0:
+                            found = cast[int32](i)
+                            break
+                    elif i > 0:
+                        again = 1           # its successor is past this read: read from it
+                        break
+            i = i + 1
+        if found >= 0:
+            p[0].first = pos + cast[uint32](found)
+        elif again != 0:
+            pos = pos + i
+        else:
+            pos = pos + n - 3
+    if _pread(fd, p[0].first, &pb_buf[0], 2900) < 4:
+        return -1
+    f: Ptr[uint8] = &pb_buf[0]
+    p[0].rate = cast[uint32](hdr_sample_rate_hz(f))
+    p[0].channels = 2
+    if hdr_is_mono(f) != 0:
+        p[0].channels = 1
+    p[0].spf = cast[uint32](hdr_frame_samples(f))
+    p[0].kbps = cast[uint32](hdr_bitrate_kbps(f))
+    fbytes: uint32 = cast[uint32](hdr_frame_bytes(f, 0) + hdr_padding(f))
+    p[0].data = p[0].first
+    vbr: Array[1, uint32]
+    xf: uint32 = mp3_xing_frames(f, 2900, &vbr[0])
+    if xf != 0:
+        p[0].data = p[0].first + fbytes     # the Xing/Info frame is not audio
+        p[0].vbr = vbr[0]
+        if xf != 0xFFFFFFFF:
+            p[0].frames = xf
+        if _pread(fd, p[0].data, &pb_buf[0], 4) == 4 and hdr_valid(&pb_buf[0]) != 0:
+            p[0].kbps = cast[uint32](hdr_bitrate_kbps(&pb_buf[0]))
+    mp3_set_length(p)
+    return 0
+
+
+# p.ms from p.frames (or, unknown, from the bitrate).
+def mp3_set_length(p: Ptr[Mp3Probe]):
+    if p[0].frames != 0 and p[0].rate != 0:
+        p[0].ms = cast[uint32](cast[uint64](p[0].frames) * cast[uint64](p[0].spf) * 1000 / cast[uint64](p[0].rate))
+    elif p[0].kbps != 0 and p[0].size > p[0].data:
+        p[0].ms = cast[uint32](cast[uint64](p[0].size - p[0].data) * 8 / cast[uint64](p[0].kbps))

@@ -57,6 +57,14 @@ hashes() {
         [ ${#sum} = 64 ] || continue
         if [ "$(sha256sum < third_party/lucide/$fname | cut -d' ' -f1)" = "$sum" ]; then echo "ok: lucide/$fname"; else echo "FAIL: lucide/$fname differs from upstream"; bad=1; fi
     done < <(sed -n '/^Files (sha256):/,/^$/p' third_party/lucide/UPSTREAM)
+    # minimp3 (third_party/minimp3), unmodified, and the decoder's tables
+    # (lib/mp3/tables.ad) as scripts/mp3tables.py makes them from it
+    while read -r sum fname; do
+        [ ${#sum} = 64 ] || continue
+        if [ "$(sha256sum < third_party/minimp3/$fname | cut -d' ' -f1)" = "$sum" ]; then echo "ok: minimp3/$fname"; else echo "FAIL: minimp3/$fname differs from upstream"; bad=1; fi
+    done < <(sed -n '/^Files taken/,/^$/p' third_party/minimp3/UPSTREAM)
+    python3 -I scripts/mp3tables.py third_party/minimp3/minimp3.h $B/mp3tables.ad || bad=1
+    if cmp -s $B/mp3tables.ad lib/mp3/tables.ad; then echo "ok: lib/mp3/tables.ad is what scripts/mp3tables.py makes"; else echo "FAIL: lib/mp3/tables.ad differs from scripts/mp3tables.py's output"; bad=1; fi
     return $bad
 }
 PJ_BOOT=""; PJ_PINS=""

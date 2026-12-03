@@ -42,6 +42,12 @@ if wait_for 'hamsh$ ' && wait_for ed-readline-first; then
     for f in bad-24bit bad-24bit sine-marker adpcm low-8bit high-96k; do
         sh "echo T-$f; cat /dev/ticks; play -q -o /dev/null /sd/music/$f.wav; cat /dev/ticks"
     done
+    for f in s44 s44 st48 m22v m8; do
+        sh "echo T-$f; cat /dev/ticks; play -q -o /dev/null /sd/mp3/$f.mp3; cat /dev/ticks"
+    done
+    sh "echo T-book; cat /dev/ticks; play -q -o /dev/null '/sd/books/Short Stories/1 Opening.mp3'; cat /dev/ticks"
+    sh "echo T-seek; cat /dev/ticks; play -q -o /dev/null -t 39000 '/sd/books/Short Stories/2 Middle.mp3'; cat /dev/ticks"
+    sh "echo T-seek2; cat /dev/ticks; play -q -o /dev/null -t 39000 '/sd/books/Short Stories/2 Middle.mp3'; cat /dev/ticks"
     sh 'echo vol 100 > /dev/audioctl; echo bench 2000 > /dev/model/audio; echo B-unity; cat /dev/model/audio'
     sh 'echo vol 60 > /dev/audioctl; echo bench 2000 > /dev/model/audio; echo B-vol60; cat /dev/model/audio'
     printf 'halt 0\r' >&9
@@ -54,7 +60,10 @@ python3 -I - $O/out.txt <<'PY' || fails=$((fails+1))
 import re, sys
 t = open(sys.argv[1], errors='replace').read()
 frames = {'sine-marker': (50500, 44100, '44.1 kHz 16-bit stereo PCM'), 'adpcm': (44100, 44100, '44.1 kHz IMA ADPCM stereo'),
-          'low-8bit': (13073, 22050, '22.05 kHz 8-bit mono PCM'), 'high-96k': (52096, 96000, '96 kHz 16-bit mono, resampled to 48 kHz')}
+          'low-8bit': (13073, 22050, '22.05 kHz 8-bit mono PCM'), 'high-96k': (52096, 96000, '96 kHz 16-bit mono, resampled to 48 kHz'),
+          's44': (67968, 44100, 'MP3 44.1 kHz joint stereo 128 kbps'), 'st48': (49536, 48000, 'MP3 48 kHz stereo 160 kbps'),
+          'm22v': (34560, 22050, 'MP3 22.05 kHz mono VBR'), 'm8': (9216, 8000, 'MP3 8 kHz mono 16 kbps'),
+          'book': (None, 8000, 'MP3 8 kHz mono 8 kbps (a book chapter)')}
 ms = {}
 for m in re.finditer(r'T-(\S+)\s*\n(\d+)\s*\n(?:.*\n)*?(\d+)\s*\n', t):
     ms.setdefault(m.group(1), []).append(int(m.group(3)) - int(m.group(2)))
@@ -65,13 +74,21 @@ base = min(ms['bad-24bit'])
 print('[audioload] start-up and header of a refused file: %d ms = %.1f M instructions (subtracted below)' % (base, base))
 rc = 0
 for name, (n, rate, what) in frames.items():
-    d = ms[name][0] - base
+    if name not in ms:
+        print('[audioload] FAIL: no timing for ' + name)
+        rc = 1
+        continue
+    d = min(ms[name]) - base
+    if n is None:
+        n = 40 * rate                   # 40 s (the encoder's delay and padding add a few frames)
     secs = n / rate
     mips = d / secs                 # ms of icount time per second of sound = M instructions per second
     print('[audioload] ok: decoding %-42s %6.1f M instructions per second of sound = %5.2f %% of 600 MHz' % (what, mips, mips / 6))
     if mips > 60:
         print('[audioload] FAIL: %s needs more than 10 %% of the processor' % what)
         rc = 1
+if 'seek' in ms and 'seek2' in ms:
+    print('[audioload] ok: play -t 39000 into a 40 s chapter: %.1f M instructions with the index written first, %.1f M with it there (both include decoding the last second and the start-up)' % (ms['seek'][0], ms['seek2'][0]))
 for tag, what in (('B-unity', 'gain 1 (vol 100)'), ('B-vol60', 'vol 60 (a multiply a sample)')):
     m = re.search(tag + r'\s*\n.* bench (\d+)', t)
     if not m:

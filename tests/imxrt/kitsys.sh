@@ -38,6 +38,17 @@ t41_image || exit 1
 rm -rf $B/music; python3 -I tests/imxrt/audio_gen.py $B/music || exit 1
 rm -f $B/card.img && truncate -s 2M $B/card.img && mformat -i $B/card.img -F -c 1 -v KIT :: && mmd -i $B/card.img ::music || exit 1
 for f in $B/music/*; do mcopy -i $B/card.img "$f" "::music/$(basename "$f")" || exit 1; done
+# MP3s (tests/imxrt/mp3_gen.py): /sd/mp3 for the decoder's tests, /sd/books
+# for the Audiobooks app, one in /sd/music; and their reference decodes by
+# minimp3 itself on the host (tests/imxrt/mp3ref.c)
+rm -rf $B/gen $B/mp3ref; python3 -I tests/imxrt/mp3_gen.py $B/gen || exit 1
+mmd -i $B/card.img ::mp3 ::books "::books/Short Stories" || exit 1
+for f in $B/gen/mp3/*; do mcopy -i $B/card.img "$f" "::mp3/$(basename "$f")" || exit 1; done
+for f in "$B/gen/books/Short Stories"/*; do mcopy -i $B/card.img "$f" "::books/Short Stories/$(basename "$f")" || exit 1; done
+mcopy -i $B/card.img "$B/gen/books/One File.mp3" "::books/One File.mp3" || exit 1
+mcopy -i $B/card.img "$B/gen/music/Tone mp3.mp3" "::music/Tone mp3.mp3" || exit 1
+mkdir -p $B/mp3ref && ${HOSTCC:-cc} -O2 -Ithird_party/minimp3 -o $B/mp3ref/mp3ref tests/imxrt/mp3ref.c || exit 1
+for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .mp3).raw > /dev/null || exit 1; done
 
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot"
 rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
@@ -70,7 +81,7 @@ rm -rf $B/frames; mkdir -p $B/frames
 python3 -I tests/display/kitframes.py $B/frames.bin $B/frames || bad "the frames could not be read"
 [ -n "${KITSYS_SCRIPT:-}" ] && exit 0
 python3 -I tests/imxrt/kitsys_check.py $B/frames $T/c/font6x13.h $B/shell.txt && ok "frames checked (tests/imxrt/kitsys_check.py)" || bad "frame checks (above)"
-python3 -I tests/imxrt/audio_check.py $B/audio.bin $B/shell.txt && ok "sound checked (tests/imxrt/audio_check.py)" || bad "sound checks (above)"
+python3 -I tests/imxrt/audio_check.py $B/audio.bin $B/shell.txt $B/mp3ref && ok "sound checked (tests/imxrt/audio_check.py)" || bad "sound checks (above)"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"
 exit $fails

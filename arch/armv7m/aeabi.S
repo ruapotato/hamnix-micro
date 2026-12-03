@@ -159,6 +159,32 @@
         bl      rt_f64_to_u64
         pop     {r4, pc}
 
+/* The same for float: a float travels in r0 (the base standard), s0 in and
+ * out of the Adder helpers.                                            */
+        func    __aeabi_l2f             /* float(int64 r0:r1)              */
+        push    {r4, lr}
+        bl      rt_i64_to_f32
+        vmov    r0, s0
+        pop     {r4, pc}
+
+        func    __aeabi_ul2f            /* float(uint64 r0:r1)             */
+        push    {r4, lr}
+        bl      rt_u64_to_f32
+        vmov    r0, s0
+        pop     {r4, pc}
+
+        func    __aeabi_f2lz            /* int64(float r0), truncating     */
+        push    {r4, lr}
+        vmov    s0, r0
+        bl      rt_f32_to_i64
+        pop     {r4, pc}
+
+        func    __aeabi_f2ulz           /* uint64(float r0)                */
+        push    {r4, lr}
+        vmov    s0, r0
+        bl      rt_f32_to_u64
+        pop     {r4, pc}
+
 /* 64-bit shifts by a variable count, which LLVM calls instead of expanding
  * them when it optimises for size (-Os/-Oz: the Feather nRF52840 build).
  * value = r1:r0 (high:low), count = r2 (0..63); result in r1:r0.  A

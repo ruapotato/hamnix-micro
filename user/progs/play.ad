@@ -1,11 +1,26 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- play [-q] [-o OUT] FILE...: play WAV files on /dev/audio.
+# Hamnix Micro -- play [-q] [-o OUT] [-t MS] FILE...: play WAV and MP3 files
+# on /dev/audio.  play -i FILE...: what they are; play -x FILE...: index MP3s.
 #
-# Formats: PCM 8-bit (unsigned) and 16-bit (signed), mono or stereo, and
-# IMA ADPCM (WAV format 0x11, "DVI ADPCM": 4 bits a sample, a quarter of
-# 16-bit PCM), mono or stereo.  Anything else (24/32-bit, float, other
-# codecs, more than two channels) is refused with a message.
+# Formats: WAV PCM 8-bit (unsigned) and 16-bit (signed), mono or stereo,
+# and IMA ADPCM (WAV format 0x11, "DVI ADPCM": 4 bits a sample, a quarter
+# of 16-bit PCM), mono or stereo; MP3 (MPEG-1, 2 and 2.5 Layer III, CBR or
+# VBR, mono or stereo: lib/mp3/minimp3.ad, a port of minimp3).  Anything
+# else (24/32-bit, float, other codecs, more than two channels, Layer I/II)
+# is refused with a message.  A file is MP3 when it is not RIFF/WAVE and
+# an ID3v2 tag or two MPEG audio frames in a row are found in it.
+#
+# MP3: an ID3v2 tag is skipped (its title, and artist, are what `title`
+# says), and so is a Xing/Info/VBRI frame (it is not sound).  Encoder
+# delay and padding are not trimmed (no gapless playback).
+#
+# -t MS starts MS milliseconds into the file, to the sample: WAV by
+# seeking; MP3 by finding the frame (lib/mp3/seek.ad: an index file beside
+# the MP3, written the first time) and decoding from 10 frames before it
+# (the bit reservoir and the filter banks), the samples before MS dropped.
+# A start past the end plays nothing.  -i prints the format, the length
+# and the ID3 tags (chapters too) instead of playing; -x writes the index.
 #
 # Rates: /dev/audio makes every rate from 8000 to 48000 Hz exactly (the
 # Teensy's audio PLL), so such a file goes out as it is: `rate N` to
@@ -30,6 +45,11 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+
+from lib.mp3.minimp3 import Mp3Dec, Mp3Info, mp3dec_init, mp3dec_decode_frame
+from lib.mp3.probe import Mp3Probe, mp3_probe, MP3_CHTXT
+from lib.mp3.seek import mp3_seek, mp3_index_path, mp3_index_build, mp3_index_frames
 
 OUT_RATE_MIN: uint32 = 8000
 OUT_RATE_MAX: uint32 = 48000
@@ -79,6 +99,19 @@ blk: Array[4096, uint8]
 
 line: Array[160, uint8]
 ln: uint32 = 0
+
+start_ms: uint64 = 0                 # -t
+mode: uint32 = 0                     # 0 play, 1 -i, 2 -x
+drop: uint64 = 0                     # output frames still to drop (the start of -t)
+
+# MP3: the decoder, its input window on the file, a frame's samples
+pr: Mp3Probe
+dec: Mp3Dec
+mb: Array[8192, uint8]
+mb_pos: uint32 = 0
+mb_len: uint32 = 0
+pcm: Array[2304, int16]
+ipath: Array[96, uint8]
 
 
 def slen(s: Ptr[uint8]) -> uint32:
@@ -277,6 +310,9 @@ def put(l: int32, r: int32):
 
 # One decoded frame: out, or through the resampler.
 def frame(l: int32, r: int32):
+    if drop > 0:
+        drop = drop - 1
+        return
     if rs_on == 0:
         put(l, r)
         return
@@ -488,10 +524,256 @@ def title(path: Ptr[uint8], out: Ptr[uint8]):
     out[n] = 0
 
 
+# 1 when the file is RIFF/WAVE (the reader is then back at its start).
+def is_wav() -> uint32:
+    h: Array[12, uint8]
+    n: uint32 = rd_bytes(&h[0], 12)
+    sys_lseek(rd_fd, 0, 0)
+    rd_pos = 0
+    rd_len = 0
+    rd_eof = 0
+    return cast[uint32](n == 12 and tag(&h[0], "RIFF") != 0 and tag(&h[8], "WAVE") != 0)
+
+
+def ms_line(ms: uint64):
+    lu(ms / 60000)
+    ls(":")
+    sec: uint64 = ms / 1000 % 60
+    if sec < 10:
+        ls("0")
+    lu(sec)
+    ls(".")
+    lu(ms / 100 % 10)
+
+
+# -t on a WAV file: skip to the frame, by seeking (the reader is at the
+# data chunk, w_data bytes of it).
+def wav_seek():
+    want: uint64 = start_ms * cast[uint64](w_rate) / 1000
+    here: int64 = sys_lseek(rd_fd, 0, 1) - cast[int64](rd_len - rd_pos)
+    skip: uint64 = 0
+    if w_fmt == 0x11:
+        blocks: uint64 = want / cast[uint64](w_spb)
+        skip = blocks * cast[uint64](w_align)
+        drop = want - blocks * cast[uint64](w_spb)
+    else:
+        skip = want * cast[uint64](w_ch * (w_bits / 8))
+    if skip >= cast[uint64](w_data):
+        skip = cast[uint64](w_data)
+        drop = 0
+    sys_lseek(rd_fd, here + cast[int64](skip), 0)
+    rd_pos = 0
+    rd_len = 0
+    rd_eof = 0
+    w_data = w_data - cast[uint32](skip)
+
+
+# The MP3 decoder's window on the file: at least 4 KB ahead of mb_pos (or
+# the rest of the file) after this.
+def mb_fill():
+    if mb_len - mb_pos >= 4096 or rd_eof != 0:
+        return
+    k: uint32 = 0
+    while mb_pos + k < mb_len:
+        mb[k] = mb[mb_pos + k]
+        k = k + 1
+    mb_len = k
+    mb_pos = 0
+    while mb_len < 8192:
+        r: int64 = sys_read(rd_fd, &mb[mb_len], cast[uint64](8192 - mb_len))
+        if r <= 0:
+            rd_eof = 1
+            break
+        mb_len = mb_len + cast[uint32](r)
+
+
+# Decode from byte `off`; the frames before `skipf` (counted from there)
+# are decoded but not played.
+def mp3_decode(off: uint32, skipf: uint32):
+    sys_lseek(rd_fd, cast[int64](off), 0)
+    rd_eof = 0
+    mb_pos = 0
+    mb_len = 0
+    mp3dec_init(&dec)
+    info: Mp3Info
+    nf: uint32 = 0
+    while wr_fail == 0:
+        mb_fill()
+        if mb_pos >= mb_len:
+            break
+        info.hz = 0
+        n: int32 = mp3dec_decode_frame(&dec, &mb[mb_pos], cast[int32](mb_len - mb_pos), &pcm[0], &info)
+        if info.frame_bytes <= 0:
+            break
+        mb_pos = mb_pos + cast[uint32](info.frame_bytes)
+        if info.hz == 0:
+            continue                    # garbage skipped, no frame
+        nf = nf + 1
+        if nf <= skipf or n <= 0:
+            continue
+        i: int32 = 0
+        if info.channels == 1:
+            while i < n:
+                v: int32 = cast[int32](pcm[i])
+                frame(v, v)
+                i = i + 1
+        else:
+            while i < n:
+                frame(cast[int32](pcm[2 * i]), cast[int32](pcm[2 * i + 1]))
+                i = i + 1
+
+
+def mp3_info(path: Ptr[uint8]):
+    mp3_index_path(path, &ipath[0], 96)
+    mp3_index_frames(&pr, &ipath[0])
+    ls(path)
+    ls(": MP3 ")
+    lu(cast[uint64](pr.rate))
+    ls(" Hz ")
+    if pr.channels == 1:
+        ls("mono ")
+    else:
+        ls("stereo ")
+    lu(cast[uint64](pr.kbps))
+    if pr.vbr != 0:
+        ls(" kbps VBR, ")
+    else:
+        ls(" kbps, ")
+    ms_line(cast[uint64](pr.ms))
+    if pr.frames != 0:
+        ls(", ")
+        lu(cast[uint64](pr.frames))
+        ls(" frames")
+    ls("\n")
+    lflush(1)
+    if pr.title[0] != 0:
+        ls("  title ")
+        ls(&pr.title[0])
+        ls("\n")
+    if pr.artist[0] != 0:
+        ls("  artist ")
+        ls(&pr.artist[0])
+        ls("\n")
+    if pr.album[0] != 0:
+        ls("  album ")
+        ls(&pr.album[0])
+        ls("\n")
+    lflush(1)
+    c: uint32 = 0
+    while c < pr.nchap:
+        ls("  chapter ")
+        ms_line(cast[uint64](pr.chap_ms[c]))
+        ls(" ")
+        ls(&pr.chap_title[c * MP3_CHTXT])
+        ls("\n")
+        lflush(1)
+        c = c + 1
+
+
+def play_mp3(path: Ptr[uint8]) -> int32:
+    size: int64 = sys_lseek(rd_fd, 0, 2)
+    if size <= 0 or mp3_probe(rd_fd, cast[uint32](size), &pr) != 0:
+        say(2, path, ": ", "not a WAV or MP3 file")
+        return 1
+    if mode == 1:
+        mp3_info(path)
+        return 0
+    mp3_index_path(path, &ipath[0], 96)
+    if mode == 2:
+        nfr: uint32 = mp3_index_build(rd_fd, &pr, &ipath[0])
+        ls("play: ")
+        ls(&ipath[0])
+        ls(": ")
+        lu(cast[uint64](nfr))
+        ls(" frames, ")
+        ms_line(cast[uint64](pr.ms))
+        ls("\n")
+        lflush(1)
+        return 0
+    nm: Array[48, uint8]
+    if pr.title[0] != 0:
+        k: uint32 = 0
+        if pr.artist[0] != 0:
+            while pr.artist[k] != 0 and k < 20:
+                nm[k] = pr.artist[k]
+                k = k + 1
+            nm[k] = 32
+            nm[k + 1] = 45
+            nm[k + 2] = 32
+            k = k + 3
+        j: uint32 = 0
+        while pr.title[j] != 0 and k < 47:
+            nm[k] = pr.title[j]
+            k = k + 1
+            j = j + 1
+        nm[k] = 0
+    else:
+        title(path, &nm[0])
+    ctl("rate ", cast[uint64](pr.rate), cast[Ptr[uint8]](0))
+    ctl("title ", 0, &nm[0])
+    if quiet == 0:
+        ls("play: ")
+        ls(&nm[0])
+        ls(": ")
+        lu(cast[uint64](pr.rate))
+        ls(" Hz MP3 ")
+        lu(cast[uint64](pr.kbps))
+        ls(" kbps")
+        if pr.vbr != 0:
+            ls(" VBR")
+        if pr.channels == 2:
+            ls(" stereo")
+        else:
+            ls(" mono")
+        if start_ms != 0:
+            ls(", from ")
+            ms_line(start_ms)
+        ls("\n")
+        lflush(1)
+    out_frames = 0
+    wr_fail = 0
+    rs_on = 0
+    off: uint32 = pr.data
+    skipf: uint32 = 0
+    drop = 0
+    if start_ms != 0:
+        want: uint64 = start_ms * cast[uint64](pr.rate) / 1000
+        f: uint32 = cast[uint32](want / cast[uint64](pr.spf))
+        s0: uint32 = 0
+        if f > 10:
+            s0 = f - 10
+        o: int64 = mp3_seek(rd_fd, &pr, &ipath[0], s0)
+        if o < 0:
+            return 0                    # past the end: nothing to play
+        off = cast[uint32](o)
+        skipf = f - s0
+        drop = want - cast[uint64](f) * cast[uint64](pr.spf)
+    mp3_decode(off, skipf)
+    ob_flush()
+    if wr_fail != 0:
+        say(2, path, ": ", "/dev/audio stopped taking samples")
+        return 1
+    if quiet == 0:
+        ls("play: ")
+        lu(out_frames)
+        ls(" frames, ")
+        lu(out_frames * 10 / cast[uint64](pr.rate) / 10)
+        ls(".")
+        lu(out_frames * 10 / cast[uint64](pr.rate) % 10)
+        ls(" s\n")
+        lflush(1)
+    return 0
+
+
 def play_file(path: Ptr[uint8]) -> int32:
     if rd_open(path) < 0:
         say(2, path, ": ", "cannot open")
         return 1
+    drop = 0
+    if is_wav() == 0:
+        rc0: int32 = play_mp3(path)
+        sys_close(rd_fd)
+        return rc0
     msg: Ptr[uint8] = header()
     if msg == cast[Ptr[uint8]](0):
         if w_ch < 1 or w_ch > 2:
@@ -508,6 +790,21 @@ def play_file(path: Ptr[uint8]) -> int32:
         say(2, path, ": ", msg)
         sys_close(rd_fd)
         return 1
+    if mode != 0:
+        if mode == 1:
+            ls(path)
+            ls(": WAV ")
+            lu(cast[uint64](w_rate))
+            ls(" Hz, ")
+            fpb: uint64 = cast[uint64](w_ch * (w_bits / 8))
+            if w_fmt == 0x11:
+                ms_line(cast[uint64](w_data / w_align) * cast[uint64](w_spb) * 1000 / cast[uint64](w_rate))
+            elif fpb != 0:
+                ms_line(cast[uint64](w_data) / fpb * 1000 / cast[uint64](w_rate))
+            ls("\n")
+            lflush(1)
+        sys_close(rd_fd)
+        return 0
     out: uint32 = w_rate
     rs_on = 0
     if w_rate > OUT_RATE_MAX:
@@ -546,6 +843,8 @@ def play_file(path: Ptr[uint8]) -> int32:
         lflush(1)
     out_frames = 0
     wr_fail = 0
+    if start_ms != 0:
+        wav_seek()
     if w_fmt == 0x11:
         play_ima()
     else:
@@ -567,6 +866,15 @@ def play_file(path: Ptr[uint8]) -> int32:
     return 0
 
 
+def num_arg(s: Ptr[uint8]) -> uint64:
+    v: uint64 = 0
+    i: uint32 = 0
+    while s[i] >= 48 and s[i] <= 57:
+        v = v * 10 + cast[uint64](s[i] - 48)
+        i = i + 1
+    return v
+
+
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     a: int32 = 1
     out: Ptr[uint8] = cast[Ptr[uint8]](0)
@@ -577,12 +885,26 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         elif o == 111 and a + 1 < argc:
             a = a + 1
             out = cast[Ptr[uint8]](argv[a])
+        elif o == 116 and a + 1 < argc:
+            a = a + 1
+            start_ms = num_arg(cast[Ptr[uint8]](argv[a]))
+        elif o == 105:
+            mode = 1
+        elif o == 120:
+            mode = 2
         else:
             break
         a = a + 1
     if a >= argc:
-        wr(2, "usage: play [-q] [-o OUT] FILE.wav...\n")
+        wr(2, "usage: play [-q] [-o OUT] [-t MS] FILE...   play -i | -x FILE...\n")
         return 1
+    if mode != 0:
+        rc0: int32 = 0
+        while a < argc:
+            if play_file(cast[Ptr[uint8]](argv[a])) != 0:
+                rc0 = 1
+            a = a + 1
+        return rc0
     if out != cast[Ptr[uint8]](0):
         fd_audio = sys_open_write(out)
         if fd_audio < 0:

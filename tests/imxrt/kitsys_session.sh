@@ -21,6 +21,18 @@ for f in sine-marker adpcm low-8bit high-96k; do
     sh 'sleep 1'
     seg $f.wav
 done
+# MP3 (lib/mp3/minimp3.ad): four files, and one started 1 s in (play -t)
+for f in s44 m22v m8 st48; do
+    sh 'echo capture on > /dev/model/audio'
+    sh "play /sd/mp3/$f.mp3"
+    sh 'sleep 1'
+    seg $f.mp3
+done
+sh 'echo capture on > /dev/model/audio'
+sh 'play -t 1000 /sd/mp3/s44.mp3'
+sh 'sleep 1'
+seg s44.mp3_t1000
+sh 'play -i /sd/mp3/s44.mp3 /sd/mp3/m22v.mp3 "/sd/books/One File.mp3"'
 # an underrun: the second half written 0.5 s after the first ran out
 sh 'echo capture on > /dev/model/audio'
 sh 'echo rate 44100 > /dev/audioctl; cat /sd/music/part1.raw > /dev/audio; sleep 1; cat /sd/music/part2.raw > /dev/audio; sleep 1'

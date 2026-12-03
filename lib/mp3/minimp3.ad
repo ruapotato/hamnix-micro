@@ -26,7 +26,9 @@
 # a 64-bit word until it is stored or cast, so a uint32 shifted left is
 # cut with cast[uint32] before it is shifted right again; float constants
 # are cast[float32](...) (a bare literal is a float64, as in C without the
-# f suffix); minimp3's pointer walks are indices.
+# f suffix); an integer converted to float is cast to int32 first (it is
+# one: a 64-bit conversion is a library call on the M7); minimp3's pointer
+# walks are indices.
 
 from lib.mp3.tables import t_halfrate, t_scf_long, t_scf_short, t_scf_mixed, t_expfrac, t_scf_partitions, t_scfc_decode, t_mod, t_preamp, t_pow43, t_tabs, t_tab32, t_tab33, t_tabindex, t_linbits, t_pan, t_aa, t_twid9, t_twid3, t_mdct_window, t_sec, t_win
 
@@ -389,7 +391,7 @@ def L3_ldexp_q2(y_in: float32, exp_in: int32) -> float32:
         e: int32 = exp_q2
         if e > 120:
             e = 120
-        y = y * (t_expfrac()[e & 3] * cast[float32](cast[int32](1 << 30) >> (e >> 2)))
+        y = y * (t_expfrac()[e & 3] * cast[float32](cast[int32](cast[int32](1 << 30) >> (e >> 2))))
         exp_q2 = exp_q2 - e
         if exp_q2 <= 0:
             break
@@ -452,7 +454,7 @@ def L3_decode_scalefactors(hdr: Ptr[uint8], ist_pos: Ptr[uint8], bs: Ptr[Mp3Bs],
     gain_exp: int32 = gr[0].global_gain - 4 - 210
     if hdr_is_ms_stereo(hdr) != 0:
         gain_exp = gain_exp - 2
-    gain: float32 = L3_ldexp_q2(cast[float32](1 << 11), MAX_SCFI - gain_exp)
+    gain: float32 = L3_ldexp_q2(f32(2048.0), MAX_SCFI - gain_exp)
     n: int32 = gr[0].n_long_sfb + gr[0].n_short_sfb
     i = 0
     while i < n:
@@ -470,8 +472,8 @@ def L3_pow_43(x_in: int32) -> float32:
         mult = 16
         x = x << 3
     sign: int32 = 2 * x & 64
-    frac: float32 = cast[float32]((x & 63) - sign) / cast[float32]((x & ~63) + sign)
-    return pow43[16 + ((x + sign) >> 6)] * (f32(1.0) + frac * ((f32(4.0) / f32(3.0)) + frac * (f32(2.0) / f32(9.0)))) * cast[float32](mult)
+    frac: float32 = cast[float32](cast[int32]((x & 63) - sign)) / cast[float32](cast[int32]((x & ~63) + sign))
+    return pow43[16 + ((x + sign) >> 6)] * (f32(1.0) + frac * ((f32(4.0) / f32(3.0)) + frac * (f32(2.0) / f32(9.0)))) * cast[float32](cast[int32](mult))
 
 
 # ---- Huffman decoding of the spectrum -------------------------------------------

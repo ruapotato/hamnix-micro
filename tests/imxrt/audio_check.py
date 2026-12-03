@@ -4,7 +4,7 @@
 """What the SAI model sent while the kit system test played its files
 (tests/imxrt/kitsys.sh, the sound part of kitsys_session.sh).
 
-    python3 -I tests/imxrt/audio_check.py CAPTURE SHELL_TXT
+    python3 -I tests/imxrt/audio_check.py CAPTURE SHELL_TXT [MP3REF_DIR]
 
 CAPTURE is every frame the SAI3 model sent while `capture on`, 4 bytes
 each (left, right, s16le).  The session ends each part with a line
@@ -21,10 +21,15 @@ the frames between the previous count and N.  Checked per part:
   * the underrun part: both halves arrive whole, with silence between, and
     /dev/audioctl counts exactly one underrun;
   * the model saw no FIFO underflow, no request unserved, no frame sent
-    with the SAI set up wrongly.
+    with the SAI set up wrongly;
+  * MP3 parts (seg-FILE.mp3, seg-FILE.mp3_tMS for play -t MS): the samples
+    against minimp3's own decode on the host (MP3REF_DIR/FILE.raw, made by
+    tests/imxrt/mp3ref.c), bit for bit (or at least 90 dB SNR), from the end
+    of the output's fade-in to the end of the file, and play's count of
+    the frames it wrote.
 Exit status: the number of failures.
 """
-import os, re, struct, sys
+import math, os, re, struct, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import audio_gen  # noqa: E402
@@ -72,7 +77,61 @@ def find(seg, want, n=16):
     return -1
 
 
+MP3REF = None
+MP3_RATES = {'s44': 44100, 'm22v': 22050, 'm8': 8000, 'st48': 48000}
+FADE = 1280             # the output's fade-in at a start: 4 blocks of 256 (and a block spare)
+
+
+def snr(a, b):
+    """dB of b over the difference a - b (both lists of frames)."""
+    sig = sum(x * x + y * y for x, y in b) or 1
+    err = sum((x - u) ** 2 + (y - v) ** 2 for (x, y), (u, v) in zip(a, b))
+    return float('inf') if err == 0 else 10 * math.log10(sig / err)
+
+
+def mp3_part(name, seg, fs, rem, txt):
+    """An MP3 part (seg-FILE.mp3, or seg-FILE.mp3_tMS for play -t MS): the
+    captured frames against minimp3's own decode on the host (mp3ref.c),
+    from the end of the output's fade-in to the end of the file; and play's
+    count of the frames it wrote, which with that shows the start is to
+    the frame (a frame more or less would shift where the file ends)."""
+    base, _, at = name.partition('_t')
+    stem = base[:-4]
+    ms = int(at or 0)
+    raw = open(os.path.join(MP3REF, stem + '.raw'), 'rb').read()
+    ref = [struct.unpack_from('<hh', raw, i) for i in range(0, len(raw) - 3, 4)]
+    rate = MP3_RATES[stem]
+    if fs != rate or rem != 0:
+        bad('%s: the clock registers make %d Hz + %d millionths, the file is %d Hz' % (name, fs, rem, rate))
+    else:
+        ok('%s: the clock registers make exactly %d Hz' % (name, fs))
+    off = ms * rate // 1000
+    want = ref[off + FADE:]
+    i = find(seg, want)
+    got = seg[i:i + len(want)] if i >= 0 else []
+    if i >= 0 and got == want and all(f == (0, 0) for f in seg[i + len(want):]):
+        ok('%s: %d frames bit for bit against minimp3 (host), to the end of the file (SNR inf)' % (name, len(want)))
+    elif i >= 0 and len(got) == len(want) and snr(got, want) >= 90:
+        ok('%s: %d frames, SNR %.1f dB against minimp3 (host), %d differ' % (name, len(want), snr(got, want), sum(1 for a, b in zip(got, want) if a != b)))
+    else:
+        n = 0
+        while i >= 0 and n < len(want) and i + n < len(seg) and seg[i + n] == want[n]:
+            n += 1
+        bad('%s: the reference decode was not found whole (start %d, %d of %d frames match%s)' % (name, i, n, len(want), (', SNR %.1f dB' % snr(got, want)) if got else ''))
+    # play's last count before this part's line
+    k = txt.find('\nseg-' + name + '\n')
+    m = None
+    for m in re.finditer(r'play: (\d+) frames', txt[:max(k, 0)]):
+        pass
+    if m and int(m.group(1)) == len(ref) - off:
+        ok('%s: play wrote %d frames, the reference\'s %d%s' % (name, int(m.group(1)), len(ref), (' less the %d before %d ms' % (off, ms)) if ms else ''))
+    else:
+        bad('%s: play wrote %s frames, want %d' % (name, m.group(1) if m else '?', len(ref) - off))
+
+
 def main(argv):
+    global MP3REF
+    MP3REF = argv[3] if len(argv) > 3 else None
     cap = open(argv[1], 'rb').read()
     txt = open(argv[2], errors='replace').read()
     frames = [struct.unpack_from('<hh', cap, i) for i in range(0, len(cap) - 3, 4)]
@@ -119,6 +178,9 @@ def main(argv):
                 ok('sine-marker: the output began with the DC ramp: 4608 frames from -32768 (0 V) up to %d, then silence' % r[-1][0])
             else:
                 bad('sine-marker: no DC ramp at the start (%s ... %s)' % (r[:2], r[-2:]))
+        if '.mp3' in name:
+            mp3_part(name, seg, fs, rem, txt)
+            continue
         blob, exp, rate = want[name]
         if fs != rate or rem != 0:
             bad('%s: the clock registers make %d Hz + %d millionths, the file wants %d' % (name, fs, rem, rate))

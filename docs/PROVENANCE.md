@@ -141,6 +141,12 @@ place.
 * Eight more Lucide icons (book-headphones, chevron-left, gauge, list,
   moon, rotate-ccw, rotate-cw, skip-back) for the Audiobooks app, same
   version and licence.
+* Eleven more (folder, file-text, file-music, file-pen-line, copy,
+  clipboard-paste, scissors, ellipsis-vertical, folder-plus, file-plus,
+  pencil) for flick's Files app and editor, same version and licence.
+* Files' dates (lib/flick/files.ad, fx_date): days since 1970 to a date
+  written from Howard Hinnant's published civil_from_days algorithm
+  ("chrono-Compatible Low-Level Date Algorithms"); no code copied.
 * No MP3 decoder is included.  If one is wanted: minimp3 (CC0) fits the
   licence; Helix (RealNetworks RPSL/RCSL) does not ([`audio.md`](audio.md),
   section 3).

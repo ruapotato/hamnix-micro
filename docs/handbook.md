@@ -1331,8 +1331,16 @@ A board supplies three functions: `board_tick_stop_for`,
 `board_tick_resume`, `board_suspend`. On the Feather the tick is RTC1
 running from the 32 kHz clock, which keeps counting while the processor
 sleeps; the compare register is simply aimed further ahead. On the QEMU
-boards SysTick is reprogrammed. The Teensy keeps its periodic tick and
-has no suspend.
+boards SysTick is reprogrammed. On the Teensy the tick is GPT1 on the
+24 MHz oscillator, and the idle thread's long sleeps are in the RT1062's
+WAIT mode; it has no suspend.
+
+And the core clock: a board with several levels (the Teensy: 600, 396,
+132, 24 MHz) has them chosen by the kernel's governor from the load of the
+last 20 ms; `cpu MHZ` / `cpu auto` in `/dev/power/ctl` pin and release it.
+The Feather runs its REG1 on the DC/DC converter and holds the 32 MHz
+crystal only while USB has a supply. Flick dims and turns off the screen.
+Details, estimated currents and battery hours: [`power.md`](power.md).
 
 What has been measured is how often the processor is woken, in
 emulators: 5 to 7 times a second at an idle shell instead of 1000.
@@ -1505,7 +1513,10 @@ this board. Words instead of a letter say what the situation is.
 | MPU isolation, a faulting process ended (139) | E | E | same MPU code; never on the board | E, **H** (milestone-3 image only) |
 | Ctrl-C | E | E | untested | E; not recorded as run on the board |
 | Timers: `sleep`, background jobs | E | E | untested | E, **H** (0.7) |
-| Tickless idle | E | E | not used (periodic tick) | E; on by default in the image that ran, not measured there |
+| Tickless idle | E | E | M (GPT1 register model), WAIT mode with ERR050143's workaround; never on the board | E, **H** (2026-12-02: 10.9 wake-ups a second at the shell) |
+| CPU clock levels and the governor | E (a recorded four-level table) | E | M (CCM/DCDC model checking every write's order); never on the board | one level (64 MHz) |
+| Screen power (dim, blank, backlight PWM, touch monitor mode) | – | – | M, E (kit system test with Flick) | – |
+| DC/DC, crystal policy | – | – | – | **H** (2026-12-02: DC/DC read back, the crystal held with USB) |
 | `suspend` | E (time-keeping only) | E | not implemented | E; not run on the board |
 | Files in `/` (tmpfs) | E | E | E in QEMU with its sizes | E, **H** |
 | Files on flash: norfs at `/n/flash`, `/dev/flash`, `mkflashfs` | E (RAM chip model, power cuts at every write) | E | – (no driver) | M (QSPI register model), E (Renode with this tree's chip model), **H** with the build before the merge into 0.8 (`5ed0536`): format, persistence across resets and a reflash, 360 rewrites, a full device; a real power cut during a write not tried |

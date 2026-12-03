@@ -234,6 +234,13 @@ pw_idle_sleeps: uint64 = 0          # times the idle thread put the processor to
 pw_idle_long: uint64 = 0            # of them: with the periodic tick stopped
 pw_ticks_skipped: uint64 = 0        # ticks that passed without a tick interrupt
 pw_max_skip: uint64 = 0             # the longest such stretch, in ticks
+# The CPU clock governor (kernel/power.ad) looks at the clock after every
+# tick and every stretch without ticks (interrupts off), and the idle thread
+# tells it how long it is about to sleep before it does (interrupts off).
+sched_tick_hook: Fn[int32, uint64]
+sched_tick_hook_set: uint32 = 0
+sched_idle_hook: Fn[int32, uint64]
+sched_idle_hook_set: uint32 = 0
 # Threads that polled for input, found none and yielded (sys_yield after an
 # empty non-blocking read) wait here instead of spinning: until console
 # input arrives, a pipe is written, a process ends, or IDLE_POLL_TICKS pass.
@@ -544,6 +551,8 @@ def sched_ticks_skipped(n: uint64):
     now: uint64 = sched_ticks
     while timer_head != 0 and thr(timer_head)[0].wake_tick <= now:
         _wake(timer_head, WAKE_TIMEOUT)
+    if sched_tick_hook_set != 0:
+        sched_tick_hook(now)
     cpu_irq_restore(irq)
 
 
@@ -602,6 +611,8 @@ def sched_tick_n(n: uint32):
     thr(cur)[0].cpu_ticks = thr(cur)[0].cpu_ticks + cast[uint64](n)
     while timer_head != 0 and thr(timer_head)[0].wake_tick <= now:
         _wake(timer_head, WAKE_TIMEOUT)
+    if sched_tick_hook_set != 0:
+        sched_tick_hook(now)
     # A process that is to be ended and is running its own code right now
     # (usp == 0: not inside a system call, so it holds nothing of the
     # kernel's) is ended here; one that is inside a system call ends itself
@@ -1486,6 +1497,8 @@ def _idle_main(arg: uint64) -> int64:
     while 1 == 1:
         cpu_irq_disable()
         n: uint64 = _idle_ticks()
+        if n != 0 and sched_idle_hook_set != 0:
+            sched_idle_hook(n)
         if n >= 2 and SCHED_TICKLESS != 0:
             if n > 0xFFFFFF:
                 n = 0xFFFFFF

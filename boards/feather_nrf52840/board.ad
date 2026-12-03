@@ -19,7 +19,11 @@
 #             time from the board id in the bootloader's configuration
 #             (optional, see _led_pin)
 #   tick      RTC1 on LFCLK (soc/nrf52/rtc.ad: SysTick stops in WFI)
-#   clocks    HFXO 32 MHz started (64 MHz core), LFCLK from the RC oscillator
+#   clocks    HFXO 32 MHz while something needs it (USB; `hfxo` in
+#             /dev/power/ctl), else HFINT (64 MHz core either way); LFCLK
+#             from the RC oscillator
+#   power     REG1's DC/DC converter on (FEATHER_DCDC; the module has its
+#             inductor), System ON sleep with RTC1 in idle, /dev/power/ctl
 #   /sd       none (no card socket; the QSPI flash is not used, see the doc)
 #   programs  /bin runs in place from flash (PROG_ABI=rwpi): the MPU window
 #             of the ROM table, board_mpu_xip_*
@@ -32,7 +36,14 @@ from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con
 from soc.nrf52.usbd import usbd_init, usbd_cdc_putc, usbd_rx_hold, usbd_rx_n, usbd_opens, usbd_state, usbd_irq_handler, usbd_power_irq_handler, USBD_IRQ
 from mm.heap import heap_last_fail_size
 from mm.parena import pa_peak, pa_n_fail
-from soc.nrf52840.soc import UARTE0_BASE, UARTE0_IRQ, RTC1_BASE, RTC1_IRQ, TIMER1_BASE, PPI_BASE, P0_BASE, P1_BASE, FICR_INFO_PART, FICR_INFO_VARIANT, FICR_INFO_RAM, FICR_INFO_FLASH, FICR_DEVICEID0, FICR_DEVICEID1, CLOCK_POWER_IRQ, nvic_enable, nrf52840_system_init, nrf52840_clocks_start, nrf52840_hfxo_release, nrf52840_hfxo_request, hfxo_ok, lfclk_ok, ficr, reset_reason, reset_reason_clear
+from soc.nrf52840.soc import UARTE0_BASE, UARTE0_IRQ, RTC1_BASE, RTC1_IRQ, TIMER1_BASE, PPI_BASE, P0_BASE, P1_BASE, FICR_INFO_PART, FICR_INFO_VARIANT, FICR_INFO_RAM, FICR_INFO_FLASH, FICR_DEVICEID0, FICR_DEVICEID1, CLOCK_POWER_IRQ, nvic_enable, nrf52840_system_init, nrf52840_clocks_start, nrf52840_hfxo_release, nrf52840_hfxo_request, hfxo_ok, lfclk_ok, ficr, reset_reason, reset_reason_clear, nrf52840_dcdc_set, nrf52840_dcdc_get, nrf52840_hfclk_xtal, QSPI_BASE
+from soc.nrf52.twim import TWIM0_BASE
+from soc.nrf52.spim import SPIM2_BASE
+from soc.nrf52.pwm import PWM0_BASE, PWM1_BASE, PWM2_BASE, PWM3_BASE
+from soc.nrf52.saadc import SAADC_BASE
+from soc.nrf52.uarte1 import UARTE1_BASE
+from soc.nrf52.usbd import USBD_BASE
+from drivers.input.cardkb import cardkb_period, ck_present
 from soc.nrf52.uarte import uarte_init, uarte_putc, uarte_flush, uarte_rx_irq_enable, uarte_rx_ready, uarte_getc, uarte_clear_errors, uarte_rx_hold, uarte_hwfc, uarte_rx_off, uarte_rx_on, uarte_rx_guard_ok, uarte_rx_overruns, uarte_rx_errors, uarte_rx_counter, uarte_rx_buf_overruns, uarte_rx_lost, uarte_rx_resyncs, uarte_rx_unsettled, UARTE_BAUD_115200
 from soc.nrf52.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, PULL_UP, DRIVE_S0S1
 from soc.nrf52.rtc import rtc_tick_start, rtc_tick_ack, rtc_tick_stop_for, rtc_tick_resume, rtc_suspend, rtc_stops
@@ -194,6 +205,7 @@ def _usb_rx(addr: uint64) -> int64:
 
 def board_power_handler():          # IRQ 0: POWER (the USB supply's events)
     usbd_power_irq_handler()
+    _hfxo_update()                      # USB came or went: the crystal with it
 
 
 def board_usbd_handler():           # IRQ 39: USBD
@@ -296,7 +308,8 @@ def board_suspend(ms: uint64, sources: uint32, res: Ptr[uint64]) -> int32:
             nrf52840_hfxo_release()
     r: int32 = rtc_suspend(RTC1_BASE, ms, irqs, cast[uint32](1) << RTC1_IRQ, res)
     if (sources & 1) == 0:
-        nrf52840_hfxo_request()
+        fe_hfxo_held = 0                # released above (or never held): the policy decides again
+        _hfxo_update()
         uarte_rx_on(UARTE0_BASE)
     return r
 
@@ -314,6 +327,227 @@ def board_systick_csr() -> uint32:
 
 def board_systick_reload(hz: uint32) -> uint32:
     return 64000000 / hz - 1
+
+
+# ---- power (kernel/power.ad) ----------------------------------------------
+# The core clock is 64 MHz, one level (the nRF52840 has no other).
+def board_cpu_levels() -> uint32:
+    return 1
+
+
+def board_cpu_level_hz(level: uint32) -> uint32:
+    return board_cpu_hz()
+
+
+def board_cpu_set_level(level: uint32) -> uint32:
+    if level == 0:
+        return board_cpu_hz()
+    return 0
+
+
+# REG1's DC/DC converter, on at boot.  Its LC filter is inside the Feather's
+# Raytac MDBT50Q-1MV2 module (soc/nrf52840/soc.ad, nrf52840_dcdc_set);
+# Adafruit's bootloader and Arduino core leave the chip on the LDO.  The
+# product specification's CoreMark figures at 64 MHz from flash: 3.3 mA
+# with the DC/DC converter, 6.3 mA with the LDO (ICPU0, ICPU1).
+FEATHER_DCDC: uint32 = 1            # unchecked: policy (0: stay on the LDO; `dcdc 1` in /dev/power/ctl)
+
+# The 32 MHz crystal (HFXO).  The core, the UART and the timers run from
+# HFCLK either way: from the crystal while it is requested, otherwise from
+# the internal oscillator HFINT, which starts in microseconds and stops by
+# itself whenever nothing needs HFCLK.  The crystal is needed by USB, and
+# would be by the radio and by I2S's pitch; the UART at 115200 baud takes
+# HFINT's error (soc/nrf52840/soc.ad: +-1.5 %).  Held, the crystal costs its
+# standby current all the time, the processor asleep or not (70 to 143 uA,
+# PS 5.4.4.2).
+#   auto  (default) held while USB has a supply (VBUS), released otherwise
+#   on    held
+#   off   released; refused while USB has a supply
+FE_HFXO_AUTO: uint32 = 0           # unchecked: policy -- hfxo_mode value
+FE_HFXO_ON: uint32 = 1             # unchecked: policy -- hfxo_mode value
+FE_HFXO_OFF: uint32 = 2            # unchecked: policy -- hfxo_mode value
+fe_hfxo_mode: uint32 = 0
+fe_hfxo_held: uint32 = 1            # nrf52840_clocks_start requested it
+fe_hfxo_changes: uint32 = 0
+
+
+def _hfxo_want() -> uint32:
+    if fe_hfxo_mode == FE_HFXO_ON or usbd_state != 0:
+        return 1
+    return 0
+
+
+# Interrupts may be on or off (the POWER interrupt, the ctl write, suspend).
+def _hfxo_update():
+    w: uint32 = _hfxo_want()
+    if w != 0 and fe_hfxo_held == 0:
+        nrf52840_hfxo_request()
+        fe_hfxo_held = 1
+        fe_hfxo_changes = fe_hfxo_changes + 1
+    elif w == 0 and fe_hfxo_held != 0:
+        nrf52840_hfxo_release()
+        fe_hfxo_held = 0
+        fe_hfxo_changes = fe_hfxo_changes + 1
+
+
+class PtBuf:
+    p: Ptr[uint8]
+    n: uint64
+    cap: uint64
+
+
+def _pc(b: Ptr[PtBuf], c: uint32):
+    if b[0].n < b[0].cap:
+        b[0].p[b[0].n] = cast[uint8](c)
+        b[0].n = b[0].n + 1
+
+
+def _pad(b: Ptr[PtBuf], label: Ptr[uint8]):
+    i: uint32 = 0
+    while label[i] != 0:
+        _pc(b, cast[uint32](label[i]))
+        i = i + 1
+    while i < 20:
+        _pc(b, 32)
+        i = i + 1
+
+
+def _pl(b: Ptr[PtBuf], label: Ptr[uint8], v: uint64):
+    _pad(b, label)
+    d: Array[24, uint8]
+    n: uint32 = 0
+    if v == 0:
+        d[0] = 48
+        n = 1
+    while v != 0:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        _pc(b, cast[uint32](d[n]))
+    _pc(b, 10)
+
+
+def _ps(b: Ptr[PtBuf], label: Ptr[uint8], text: Ptr[uint8]):
+    _pad(b, label)
+    i: uint32 = 0
+    while text[i] != 0:
+        _pc(b, cast[uint32](text[i]))
+        i = i + 1
+    _pc(b, 10)
+
+
+def _en(base: uint64) -> uint64:
+    return cast[uint64](mmio_read32(base + 0x500))     # every peripheral's ENABLE (nrf52840.h: offset 0x500)
+
+
+# A current ESTIMATE from the product specification (v1.8), for the state
+# now: `util` per cent of the last 20 ms running, the rest asleep in System
+# ON with RTC1.  uA at the chip's supply.
+#   running at 64 MHz from flash: 3300 (DC/DC, HFXO; ICPU0), 3100 (DC/DC,
+#   HFINT; ICPU4), 6300 (LDO; ICPU1, used for HFINT too: the PS gives no
+#   LDO + HFINT figure)
+#   asleep: 3.16 (System ON, all RAM, RTC on LFRC; ION_RAMON_RTC) plus the
+#   crystal's standby while held, 80 (ISTBY_X32M for a TSX-3225; the
+#   module's crystal is not named)
+# Not counted: the UARTE's receiver (always on: it is the console; the PS
+# gives no figure), USB, the Feather's regulator (AP2112K), its NeoPixel and
+# LEDs, the QSPI flash.
+def board_power_text(buf: Ptr[uint8], cap: uint64, util: uint64) -> uint64:
+    pb: PtBuf
+    pb.p = buf
+    pb.n = 0
+    pb.cap = cap
+    b: Ptr[PtBuf] = &pb
+    dc: uint32 = nrf52840_dcdc_get()
+    xt: uint32 = nrf52840_hfclk_xtal()
+    _pl(b, "dcdc_reg1:", cast[uint64](dc))
+    _pl(b, "hfclk_from_xtal:", cast[uint64](xt))
+    if fe_hfxo_mode == FE_HFXO_ON:
+        _ps(b, "hfxo_mode:", "on")
+    elif fe_hfxo_mode == FE_HFXO_OFF:
+        _ps(b, "hfxo_mode:", "off")
+    else:
+        _ps(b, "hfxo_mode:", "auto")
+    _pl(b, "hfxo_held:", cast[uint64](fe_hfxo_held))
+    _pl(b, "hfxo_changes:", cast[uint64](fe_hfxo_changes))
+    _pl(b, "usb_state:", cast[uint64](usbd_state))
+    _pl(b, "en_uarte0:", _en(UARTE0_BASE))
+    _pl(b, "en_uarte1:", _en(UARTE1_BASE))
+    _pl(b, "en_twim0:", _en(TWIM0_BASE))
+    _pl(b, "en_spim2:", _en(SPIM2_BASE))
+    _pl(b, "en_qspi:", _en(QSPI_BASE))
+    _pl(b, "en_pwm:", _en(PWM0_BASE) + _en(PWM1_BASE) + _en(PWM2_BASE) + _en(PWM3_BASE))
+    _pl(b, "en_saadc:", _en(SAADC_BASE))
+    _pl(b, "en_usbd:", _en(USBD_BASE))
+    _pl(b, "cardkb_present:", cast[uint64](ck_present))
+    _pl(b, "cardkb_poll_ms:", cardkb_period())
+    if util > 100:
+        util = 100
+    run: uint64 = 6300
+    if dc != 0:
+        run = 3100
+        if xt != 0:
+            run = 3300
+    sleep_nA: uint64 = 3160
+    if xt != 0:
+        sleep_nA = sleep_nA + 80000
+    est_nA: uint64 = run * 1000 * util / 100 + sleep_nA * (100 - util) / 100
+    _ps(b, "est_note:", "ESTIMATE from the nRF52840 PS, not measured; UART receiver, USB, board parts not counted (docs/power.md)")
+    _pl(b, "est_chip_ua:", est_nA / 1000)
+    _pl(b, "est_chip_idle_na:", sleep_nA)
+    _pl(b, "est_chip_run_ua:", run)
+    return pb.n
+
+
+# "dcdc 0|1", "hfxo auto|on|off".  0; -22 a bad value; -2 not this board's.
+def _is(msg: Ptr[uint8], n: uint64, w: Ptr[uint8]) -> uint64:
+    i: uint64 = 0
+    while w[i] != 0:
+        if i >= n or msg[i] != w[i]:
+            return 0
+        i = i + 1
+    if i < n and msg[i] != 32 and msg[i] != 10:
+        return 0
+    while i < n and msg[i] == 32:
+        i = i + 1
+    return i
+
+
+def _rest(msg: Ptr[uint8], n: uint64, at: uint64, w: Ptr[uint8]) -> uint32:
+    if at == 0 or at >= n:
+        return 0
+    if _is(&msg[at], n - at, w) != 0:
+        return 1
+    return 0
+
+
+def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
+    a: uint64 = _is(msg, n, "dcdc")
+    if a != 0:
+        if _rest(msg, n, a, "1") != 0:
+            nrf52840_dcdc_set(1)
+            return 0
+        if _rest(msg, n, a, "0") != 0:
+            nrf52840_dcdc_set(0)
+            return 0
+        return -22
+    a = _is(msg, n, "hfxo")
+    if a != 0:
+        if _rest(msg, n, a, "auto") != 0:
+            fe_hfxo_mode = FE_HFXO_AUTO
+        elif _rest(msg, n, a, "on") != 0:
+            fe_hfxo_mode = FE_HFXO_ON
+        elif _rest(msg, n, a, "off") != 0:
+            if usbd_state != 0:
+                return -22              # USB has a supply and needs the crystal
+            fe_hfxo_mode = FE_HFXO_OFF
+        else:
+            return -22
+        _hfxo_update()
+        return 0
+    return -2
 
 
 # ---- MPU plan (kernel/mpu.ad).  The M4 has 8 regions: 0..7 are all the
@@ -457,6 +691,19 @@ def board_late_init():
         kputs(", LFCLK from the RC oscillator\n")
     else:
         kputs(", LFCLK did NOT start: no scheduler tick\n")
+    if FEATHER_DCDC != 0:
+        nrf52840_dcdc_set(1)
+    _hfxo_update()                      # after usbd_init below too
+    kputs("power: REG1 ")
+    if nrf52840_dcdc_get() != 0:
+        kputs("DC/DC")
+    else:
+        kputs("LDO")
+    kputs(", HFCLK from ")
+    if nrf52840_hfclk_xtal() != 0:
+        kputs("the crystal\n")
+    else:
+        kputs("HFINT (the crystal released until something needs it)\n")
     ovf_init()
     ovf_report()
     kputs("/bin in place at ")
@@ -475,6 +722,7 @@ def board_late_init():
             kputs("usb: VBUS is there: the console is also a USB serial port (CDC-ACM, 1209:0001)\n")
         else:
             kputs("usb: no VBUS: the USB controller is off\n")
+        _hfxo_update()
     thread_create("led", cast[uint64](&_led_main), 0, 6, 1024, TF_DETACHED)    # detached: its stack is freed when a program takes the LED
     kputs("memory: kernel heap ")
     kput_u64(cast[uint64](kheap.used_bytes))

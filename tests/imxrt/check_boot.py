@@ -231,7 +231,9 @@ def main(argv):
     irq = hdr.irqs['LPUART6_IRQn']
     check(vec[16 + irq] == syms['uart0_rx_handler'] | 1, 'IRQ %d (LPUART6_IRQn) is the console receive handler' % irq)
     check(vec[15] == syms['systick_handler'] | 1 and vec[14] == syms['pendsv_handler'] | 1 and vec[11] == syms['svc_handler'] | 1, 'SysTick, PendSV and SVCall are the kernel\'s handlers')
-    others = set(vec[16 + i] for i in range(nvec - 16) if i != irq)
+    girq = hdr.irqs['GPT1_IRQn']
+    check(vec[16 + girq] == syms['board_gpt1_handler'] | 1, 'IRQ %d (GPT1_IRQn) is the scheduler tick (board_gpt1_handler)' % girq)
+    others = set(vec[16 + i] for i in range(nvec - 16) if i != irq and i != girq)
     check(others == {syms['irq_default_handler'] | 1}, 'every other interrupt goes to irq_default_handler (reported as unexpected)')
 
     # ---- HEX file

@@ -8,7 +8,7 @@
 # (portrait 320 x 480).
 pix() { sh "echo measure $1"; sh 'cat /dev/draw/ctl'; }
 
-sh 'flick &'
+sh 'flick -d 0 -o 0 &'                  # the screen stays on here (its timeouts: the end of this file)
 flickpid=$(grep -ao '\[1\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
 sh 'sleep 1'
 frame home
@@ -203,3 +203,27 @@ sh 'sleep 1'
 key enter
 sh 'cat /dev/draw/ctl'
 frame console-back
+
+# The screen's power (docs/power.md): flick with a 2 s dim and a 6 s off
+# timeout.  On, dimmed, off (the panel's controller asleep, the touch panel
+# in monitor mode, the keyboard polled slower), then a tap on the Terminal
+# tile wakes it and does nothing else; the next tap opens the terminal.
+sh 'flick -d 2 -o 6 &'
+flickpid2=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
+sh 'sleep 1'
+sh 'echo pw-on; cat /dev/draw/ctl'
+sh 'sleep 3'
+sh 'echo pw-dim; cat /dev/draw/ctl; cat /dev/model/panel'
+sh 'sleep 4'
+sh 'echo pw-off; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
+touch_ tap 54 68                        # the Terminal tile, while the screen is off
+sh 'sleep 1'
+sh 'echo pw-woken; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
+frame wake-home
+touch_ tap 54 68                        # now it opens
+sh 'sleep 2'
+frame wake-terminal
+sh "kill $flickpid2"
+sh 'sleep 1'
+key enter
+sh 'echo pw-end; cat /dev/draw/ctl'

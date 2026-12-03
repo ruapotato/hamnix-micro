@@ -3,8 +3,8 @@
 # Model of an ST7796 panel on the LPSPI model's bus (tests/imxrt/models/
 # lpspi_model.ad hands it every byte it shifts out while the hook is on)
 # with D/CX read from the GPIO2 model (bit 11, Teensy pin 9).  My reading
-# of the ST7796S data sheet: commands SWRESET 01, SLPOUT 11, INVOFF/ON
-# 20/21, DISPON 29, CASET 2A, RASET 2B, RAMWR 2C, MADCTL 36, COLMOD 3A.
+# of the ST7796S data sheet: commands SWRESET 01, SLPIN 10, SLPOUT 11,
+# INVOFF/ON 20/21, DISPOFF 28, DISPON 29, CASET 2A, RASET 2B, RAMWR 2C, MADCTL 36, COLMOD 3A.
 # The frame memory is the panel's native 320 columns x 480 rows; with
 # MADCTL's MV set it is addressed as 480 columns x 320 rows (column address
 # = native row, row address = native column), without MV natively (portrait).
@@ -33,6 +33,10 @@ sm_half: uint32 = 0
 sm_swreset: uint32 = 0
 sm_slpout: uint32 = 0
 sm_dispon: uint32 = 0
+sm_slpin: uint32 = 0                # SLPIN commands seen
+sm_dispoff: uint32 = 0
+sm_asleep: uint32 = 0               # in sleep mode now (SLPIN .. SLPOUT)
+sm_shown: uint32 = 0                # the display on now (DISPON .. DISPOFF)
 sm_colmod: uint32 = 0
 sm_madctl: uint32 = 0
 sm_inv: uint32 = 0
@@ -53,6 +57,10 @@ def sm_reset():
     sm_swreset = 0
     sm_slpout = 0
     sm_dispon = 0
+    sm_slpin = 0
+    sm_dispoff = 0
+    sm_asleep = 1                   # a controller out of reset is asleep, display off
+    sm_shown = 0
     sm_colmod = 0
     sm_madctl = 0x20
     sm_orient()
@@ -110,10 +118,20 @@ def sm_byte(b: uint32):
         sm_ncmd = sm_ncmd + 1
         if b == 0x01:
             sm_swreset = sm_swreset + 1
+            sm_asleep = 1
+            sm_shown = 0
         elif b == 0x11:
             sm_slpout = sm_slpout + 1
+            sm_asleep = 0
+        elif b == 0x10:
+            sm_slpin = sm_slpin + 1
+            sm_asleep = 1
+        elif b == 0x28:
+            sm_dispoff = sm_dispoff + 1
+            sm_shown = 0
         elif b == 0x29:
             sm_dispon = sm_dispon + 1
+            sm_shown = 1
         elif b == 0x21:
             sm_inv = 1
         elif b == 0x20:

@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- i.MX RT1062 GPT1 as the scheduler's tick and the
+# system's microsecond clock.
+#
+# UNTESTED ON HARDWARE; tested against a register model of the GPT
+# (tests/imxrt/models/gpt_model.ad, tests/imxrt/pwrtest_main.ad).
+#
+# Why not SysTick: SysTick belongs to the core, and the core's clock stops
+# in the RT1062's WAIT mode, so a SysTick tick cannot wake the system from
+# it (NXP's errata sheet names SysTick as an interrupt "not visible to the
+# GPC", ERR050143).  GPT1 is a peripheral the GPC sees, it keeps counting
+# in WAIT when CR.WAITEN is set and its clock gate is "on in run and wait"
+# (3), and it counts PERCLK, which comes from the 24 MHz oscillator
+# (clock.ad, clk_perclk_osc), not from the core clock: the tick and every
+# delay stay right whatever the core clock is.
+#
+# The counter runs free at 1 MHz (PERCLK 24 MHz / PRESCALER 24) and wraps
+# after 71 minutes; compare channel 1 is set to the next tick's count.  The
+# tick handler counts how many tick periods the counter has passed since
+# the last one it accounted for (one, unless interrupts were held off), so
+# the kernel's clock never drifts from the counter.  Tickless idle moves
+# the compare to the n-th tick instead (gpt_tick_stop_for) and afterwards
+# counts what passed (gpt_tick_resume).
+#
+#   CR    EN, ENMOD (counter cleared at enable), WAITEN, CLKSRC 1 (the
+#         peripheral clock = PERCLK), FRR (free run: compare does not
+#         reset the counter), SWR (software reset)
+#   PR    PRESCALER: counts every PRESCALER + 1 input clocks
+#   SR    OF1: compare 1 matched (write 1 to clear)
+#   IR    OF1IE
+
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt1062.soc import ccm_gate_on
+
+GPT1_BASE: uint64 = 0x401EC000
+GPT1_IRQ: uint32 = 100
+GPT_CR: uint64 = 0x0
+GPT_PR: uint64 = 0x4
+GPT_SR: uint64 = 0x8
+GPT_IR: uint64 = 0xC
+GPT_OCR: uint64 = 0x10
+GPT_CNT: uint64 = 0x24
+GPT_CR_EN: uint32 = 0x1
+GPT_CR_ENMOD: uint32 = 0x2
+GPT_CR_WAITEN: uint32 = 0x8
+GPT_CR_CLKSRC: uint32 = 0x1C0
+GPT_CR_CLKSRC_SHIFT: uint32 = 6
+GPT_CR_FRR: uint32 = 0x200
+GPT_CR_SWR: uint32 = 0x8000
+GPT_PR_PRESCALER: uint32 = 0xFFF
+GPT_SR_OF1: uint32 = 0x1
+GPT_IR_OF1IE: uint32 = 0x1
+CCM_GATE_GPT1: uint32 = 0x0114     # kCLOCK_Gpt1
+CCM_GATE_GPT1S: uint32 = 0x0116    # kCLOCK_Gpt1S
+
+GPT_IN_HZ: uint32 = 24000000       # unchecked: PERCLK = the 24 MHz oscillator / 1 (clock.ad, clk_perclk_osc)
+GPT_HZ: uint32 = 1000000           # unchecked: policy -- the counter's rate
+GPT_MAX_TICKS: uint32 = 1000000    # unchecked: policy -- a stop of at most 1000 s, well inside the 32-bit wrap at 1 MHz
+NVIC_ISPR0: uint64 = 0xE000E200   # unchecked: ARMv7-M architecture (set-pending)
+GPT_SPINS: uint32 = 100000         # unchecked: policy -- the software reset polled this often
+
+gpt_base: uint64 = 0
+gpt_period: uint32 = 1000          # counts per tick
+gpt_last: uint32 = 0               # the count of the last tick accounted for
+gpt_running: uint32 = 0
+gpt_late: uint32 = 0               # compares set to a count already passed (caught by the re-check)
+
+
+# Start GPT1 counting at GPT_HZ with compare 1 at the first tick; `hz`
+# ticks a second.  The interrupt is the caller's to enable (NVIC).
+def gpt_tick_init(base: uint64, hz: uint32):
+    gpt_base = base
+    ccm_gate_on(CCM_GATE_GPT1)
+    ccm_gate_on(CCM_GATE_GPT1S)
+    reg_wr(base + GPT_CR, 0)
+    reg_wr(base + GPT_IR, 0)
+    reg_wr(base + GPT_CR, GPT_CR_SWR)
+    n: uint32 = 0
+    while (reg_rd(base + GPT_CR) & GPT_CR_SWR) != 0 and n < GPT_SPINS:
+        n = n + 1
+    reg_wr(base + GPT_PR, GPT_IN_HZ / GPT_HZ - 1)
+    gpt_period = GPT_HZ / hz
+    gpt_last = 0
+    reg_wr(base + GPT_OCR, gpt_period)
+    reg_wr(base + GPT_SR, 0x3F)
+    reg_wr(base + GPT_CR, (1 << GPT_CR_CLKSRC_SHIFT) | GPT_CR_FRR | GPT_CR_WAITEN | GPT_CR_ENMOD)
+    reg_wr(base + GPT_IR, GPT_IR_OF1IE)
+    reg_wr(base + GPT_CR, reg_rd(base + GPT_CR) | GPT_CR_EN)
+    gpt_running = 1
+
+
+# The free-running count (microseconds).
+def gpt_now() -> uint32:
+    return reg_rd(gpt_base + GPT_CNT)
+
+
+# Account for every whole tick period the counter has passed and aim the
+# compare at the next one; returns how many.  Interrupts off.  After the
+# compare is written the counter is read again: if it already passed the
+# new compare (the match would then come only after the 71-minute wrap)
+# that tick is accounted for too and the compare moved on.
+def _catch_up() -> uint32:
+    n: uint32 = 0
+    while 1 == 1:
+        k: uint32 = (reg_rd(gpt_base + GPT_CNT) - gpt_last) / gpt_period
+        n = n + k
+        gpt_last = gpt_last + k * gpt_period
+        reg_wr(gpt_base + GPT_OCR, gpt_last + gpt_period)
+        if reg_rd(gpt_base + GPT_CNT) - gpt_last < gpt_period:
+            return n
+        gpt_late = gpt_late + 1
+
+
+# The tick interrupt: clear the flag first (a match after this is a new
+# interrupt, not lost), then count.  0 for an interrupt whose tick was
+# already counted (by gpt_tick_resume or the re-check).
+def gpt_tick_ack() -> uint32:
+    reg_wr(gpt_base + GPT_SR, GPT_SR_OF1)
+    return _catch_up()
+
+
+# Tickless idle: the next interrupt at the `ticks`-th tick from the last
+# one accounted for (at most GPT_MAX_TICKS).  1; 0 when a tick is already
+# due (the sleep must not start: its interrupt is pending or about to be).
+# If the counter crossed the next tick while the compare was being moved,
+# that tick's match may have been skipped: the compare goes back to it and
+# the interrupt is pended by hand, so its handler counts it.
+def gpt_tick_stop_for(ticks: uint32) -> uint32:
+    if ticks > GPT_MAX_TICKS:
+        ticks = GPT_MAX_TICKS
+    if reg_rd(gpt_base + GPT_CNT) - gpt_last >= gpt_period:
+        return 0
+    reg_wr(gpt_base + GPT_OCR, gpt_last + ticks * gpt_period)
+    if reg_rd(gpt_base + GPT_CNT) - gpt_last >= gpt_period:
+        reg_wr(gpt_base + GPT_OCR, gpt_last + gpt_period)
+        reg_wr(NVIC_ISPR0 + cast[uint64](GPT1_IRQ / 32) * 4, cast[uint32](1) << (GPT1_IRQ % 32))
+        gpt_late = gpt_late + 1
+        return 0
+    return 1
+
+
+# After the sleep: the tick periods that passed (the periodic compare is
+# back).  A match that ended the sleep has left OF1 set; it is cleared
+# here, before counting, for the same reason as in gpt_tick_ack.
+def gpt_tick_resume() -> uint32:
+    reg_wr(gpt_base + GPT_SR, GPT_SR_OF1)
+    return _catch_up()

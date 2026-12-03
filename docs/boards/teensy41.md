@@ -96,7 +96,13 @@ In this order. Each step tells you how far the boot got:
    ```
    The two core-clock numbers should agree (one comes from the clock
    registers, the other from counting cycles against SysTick's 100 kHz
-   reference). GPR17 should read `555AAAAB`.
+   reference). GPR17 should read `555AAAAB`. Then the core is taken
+   through its four clock levels, each measured the same way, and left at
+   600 MHz ([`../power.md`](../power.md)):
+   `clock levels, measured (DWT cycles per SysTick ms): 6000 3960 1320 240 (x 0.1 MHz); core at 1250 mV`.
+   Other numbers there, `TIME-OUTS`, or `clock: scaling off` mean the
+   clock code met something the models did not have: the board still runs
+   (at whatever clock the line names).
 5. **The LED starts blinking once a second**: the scheduler runs (a kernel
    thread toggles it every 500 ms).
 6. **The shell**: `hamsh — Hamnix shell. Type 'help'.` and the prompt
@@ -287,3 +293,18 @@ CCGRs and CSCDRs), IOMUXC pad names and pad-control bits, FlexRAM control
 (GPR registers differ), the watchdog set, the boot header's flash
 configuration, the vector table length, and the M7's maximum clock for
 `delay_init` (1000 MHz).
+
+
+### Power (2026-12-02; emulator only)
+
+[`../power.md`](../power.md) has it all. In short: the core clock in four
+levels (600, 396, 132, 24 MHz; PJRC's `set_arm_clock` order with the
+DCDC), chosen by the kernel's governor; **GPT1 is the scheduler's tick**
+and the delays' microsecond clock (SysTick stops in WAIT mode), with
+tickless idle and WAIT mode (ERR050143's workaround) in idle; the
+backlight on pin 7 is now FlexPWM1's output (dimming), the panel's
+controller sleeps when Flick blanks the screen, the touch panel goes to
+its monitor mode. Checked against register models that check the order of
+every write (`tests/imxrt/pwrtest.sh`), never on a board. The boot report
+gains the measured clock of each level; `cat /dev/power/ctl` shows the
+clock, WAIT entries and an estimated current.

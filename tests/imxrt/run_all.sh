@@ -11,6 +11,9 @@
 #   5. the uSDHC + SD card driver against QEMU's models          (usdhc_qemu.sh)
 #   6. LPUART, LPI2C, LPSPI, GPIO, clock arithmetic against register models
 #      in a QEMU mps2-an500 image                                (drvtest.sh)
+#   6a. the power code: core clock levels, the GPT tick, WAIT mode, the
+#      backlight's PWM, against register models that check the order of
+#      every write                                               (pwrtest.sh)
 #   7. the Teensy's programs and kernel table sizes, in QEMU, in a memory map
 #      the size of the Teensy's, programs run in place           (t41mem.sh)
 #   8. the kit's drivers against register models: PSRAM on FlexSPI2, the
@@ -63,6 +66,7 @@ step pins python3 -I tests/imxrt/check_pins.py $NXP $PJ_PINS
 step boot python3 -I tests/imxrt/check_boot.py $B/hmicro.elf $B/hmicro.bin $B/hmicro.hex $NXP $PJ_BOOT
 step usdhc_qemu bash tests/imxrt/usdhc_qemu.sh
 [ -f tests/imxrt/drvtest.sh ] && step drvtest bash tests/imxrt/drvtest.sh
+step pwrtest bash tests/imxrt/pwrtest.sh
 step kittest bash tests/imxrt/kittest.sh
 [ -f tests/imxrt/t41mem.sh ] && step t41mem bash tests/imxrt/t41mem.sh
 step kitsys bash tests/imxrt/kitsys.sh

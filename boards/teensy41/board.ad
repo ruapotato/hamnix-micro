@@ -12,8 +12,13 @@
 #             instruction (vectors.S), blinking 1 Hz once the scheduler runs,
 #             a pattern of N flashes after a fatal error with code N
 #   /sd       the built-in microSD socket (uSDHC1, pads GPIO_SD_B0_00..05)
-#   clocks    as the boot ROM left them, see soc/imxrt1062/soc.ad; the boot
-#             report prints what they are
+#   clocks    the boot report prints what the boot ROM left (soc/imxrt1062/
+#             soc.ad); then the core goes to 600 MHz and the kernel's
+#             governor moves it between 600, 396, 132 and 24 MHz
+#             (soc/imxrt1062/clock.ad, kernel/power.ad); the peripherals
+#             use roots that do not move (docs/power.md)
+#   tick      GPT1 at 1 MHz from the oscillator (soc/imxrt1062/gpt.ad):
+#             tickless idle, and WAIT mode while idle (soc/imxrt1062/lpm.ad)
 #
 # Pin multiplexing: every iomuxc_pin call names NXP's fsl_iomuxc.h macro
 # and the Teensy pin in its comment; tests/imxrt/check_pins.py compares the
@@ -22,9 +27,16 @@
 from kernel.cpu import mmio_read32, mmio_write32, cpu_isb
 from kernel.print import kputs, kput_u64, kput_hex32
 from kernel.block.blk import register_blockdev
-from kernel.sched.core import thread_create, thread_sleep
+from kernel.sched.core import thread_create, thread_sleep, sched_tick_n
 from soc.imxrt.reg import reg_rd, reg_wr
-from soc.imxrt.delay import delay_us
+from soc.imxrt.delay import delay_us, delay_use_ref
+from soc.imxrt.reg import reg_rd16
+from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
+from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_level, clk_lv_hz, clk_switches, clk_timeouts, clk_last_err, CLK_NLEV
+from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_late, GPT1_BASE, GPT1_IRQ
+from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits
+from drivers.display.st7796 import st_asleep, st_ready
+from drivers.input.ft6336 import ft_pmode, ft_present
 from soc.imxrt.iomuxc import iomuxc_pin
 from soc.imxrt.lpuart import lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_rx_hold, lpuart_rx_errors, lpuart_rx_overruns
 from drivers.tty.console import console_hw_errors
@@ -71,6 +83,10 @@ def board_cpu_name() -> Ptr[uint8]:
 
 
 def board_cpu_hz() -> uint32:
+    if clk_level < CLK_NLEV:
+        return clk_lv_hz[clk_level]
+    if T41_SCALING != 0 and clk_scaling_ok() != 0:
+        return clk_lv_hz[0]             # what board_late_init sets before the scheduler runs
     if core_hz_measured != 0:
         return core_hz_measured
     return 600000000
@@ -88,6 +104,7 @@ def board_init_early():
         p[i] = 0
         i = i + 1
     imxrt1062_system_init()
+    clk_levels_init()
     ccm_gate_on(CCM_GATE_IOMUXC)
     ccm_gate_on(CCM_GATE_IOMUXC_GPR)
     ccm_gate_on(CCM_GATE_GPIO2)
@@ -214,9 +231,11 @@ def board_console_rx_irq_ack():
     console_hw_errors(cast[uint64](lpuart_rx_overruns), cast[uint64](lpuart_rx_errors - lpuart_rx_overruns))
 
 
-# ---- scheduler tick: SysTick on its 100 kHz reference ---------------------
-# CLKSOURCE = 0 (the external reference, 100 kHz on the RT1062, as PJRC's
-# start-up uses it), TICKINT, ENABLE.  Independent of the core clock.
+# ---- scheduler tick: GPT1 --------------------------------------------------
+# SysTick stays as the vector table's exception 15 and as the reference the
+# boot report measures the core clock with (its 100 kHz external reference,
+# independent of the core clock), but it is not the tick: it stops with the
+# core's clock in WAIT mode.  The tick is GPT1 (soc/imxrt1062/gpt.ad).
 def board_systick_csr() -> uint32:
     return 3
 
@@ -225,34 +244,46 @@ def board_systick_reload(hz: uint32) -> uint32:
     return 100000 / hz - 1
 
 
-# The scheduler's tick: SysTick, `hz` times a second, calling the kernel's
-# systick_handler (exception 15) directly.
-# Tickless idle (kernel/sched/core.ad) is NOT used on this board: its
-# SysTick counts the 100 kHz reference, so stopping and restarting it
-# (kernel/tickless.ad) could lose up to 10 us each time, and whether that
-# clock keeps running in the chip's low-power modes has not been tried on a
-# board.  Returning 0 keeps the periodic tick.  A real implementation would
-# count time on a GPT and wake from its compare.
+# WAIT mode in the idle thread's long sleeps (0: a plain WFI in RUN mode,
+# for comparison: `wait 0` in /dev/power/ctl).
+T41_WAIT: uint32 = 1                # unchecked: policy
+
+
+# Tickless idle (kernel/sched/core.ad): GPT1's compare aimed at the n-th
+# tick, and the chip into WAIT mode for the WFI that follows; any interrupt
+# the GPC lets through ends it (GPT1, the console's LPUART6, ...).
 def board_tick_stop_for(ticks: uint32) -> uint32:
-    return 0
+    if gpt_tick_stop_for(ticks) == 0:
+        return 0
+    if T41_WAIT != 0:
+        lpm_wait_arm()
+    return 1
 
 
 def board_tick_resume() -> uint32:
-    return 0
+    lpm_run()
+    return gpt_tick_resume()
+
+
+# IRQ 100: the kernel's tick, for as many tick periods as have passed.
+def board_gpt1_handler():
+    sched_tick_n(gpt_tick_ack())
 
 
 # Suspend (kernel/power.ad) is not implemented on this board (it would be
-# the RT1062's low-power modes with a GPT or the SNVS clock as the wake
-# timer; nothing of that has been written or could be tried).
+# STOP mode with the GPT or the SNVS clock as the wake timer, and the
+# erratum work that power gating brings; not written).
 def board_suspend(ms: uint64, sources: uint32, res: Ptr[uint64]) -> int32:
     return 0
 
 
 def board_tick_start(hz: uint32):
-    mmio_write32(0xE000E010, 0)
-    mmio_write32(0xE000E014, board_systick_reload(hz))
-    mmio_write32(0xE000E018, 0)
-    mmio_write32(0xE000E010, board_systick_csr())
+    mmio_write32(0xE000E010, 0)         # SysTick off: GPT1 is the tick
+    clk_perclk_osc()
+    gpt_tick_init(GPT1_BASE, hz)
+    delay_use_ref(gpt_now)              # delays on the 1 MHz count from now on (soc/imxrt/delay.ad)
+    lpm_init(GPT1_IRQ)
+    nvic_enable(GPT1_IRQ, 0x80)
 
 
 # Programs are RWPI (board.mk): their code runs in place from the ROM table
@@ -305,6 +336,287 @@ def board_mpu_xip_rasr() -> uint32:
     while (cast[uint32](1) << n) < s:
         n = n + 1
     return (6 << 24) | 0x00020000 | (srd << 8) | ((n - 1) << 1) | 1
+
+
+# ---- power (kernel/power.ad) ----------------------------------------------
+# The core clock levels of soc/imxrt1062/clock.ad, when the core clock may
+# change at all (T41_SCALING, and FlexSPI's root independent of it).
+T41_SCALING: uint32 = 1             # unchecked: policy (0: the core stays at 600 MHz)
+t41_lv_measured: Array[4, uint32]   # each level's core clock, measured at boot (DWT against SysTick's 100 kHz)
+
+
+t41_clk_broken: uint32 = 0          # a change timed out: no more changes (the governor would retry every 20 ms, spinning in the tick)
+
+
+def _scaling() -> uint32:
+    if T41_SCALING != 0 and t41_clk_broken == 0 and clk_scaling_ok() != 0:
+        return 1
+    return 0
+
+
+def board_cpu_levels() -> uint32:
+    if _scaling() != 0:
+        return CLK_NLEV
+    return 1
+
+
+def board_cpu_level_hz(level: uint32) -> uint32:
+    if _scaling() != 0 and level < CLK_NLEV:
+        return clk_lv_hz[level]
+    return board_cpu_hz()
+
+
+# Interrupts are off (the governor runs in the tick and the idle thread).
+# The new clock, or 0 if the level did not come out as asked.
+def board_cpu_set_level(level: uint32) -> uint32:
+    if _scaling() == 0 or level >= CLK_NLEV:
+        if level == 0:
+            return board_cpu_hz()
+        return 0
+    t0: uint32 = clk_timeouts
+    hz: uint32 = clk_set_level(level)
+    if clk_timeouts != t0:
+        t41_clk_broken = 1
+    if hz != clk_lv_hz[level]:
+        return 0
+    return clk_lv_hz[level]
+
+
+# ---- the panel's backlight: pin 7 = FlexPWM1 submodule 3, channel B ---------
+CCM_GATE_PWM1: uint32 = 0x0410      # kCLOCK_Pwm1
+PAD_PWM: uint32 = 0x00038           # pad: DSE=7 (PJRC analogWrite)
+T41_BL_HZ: uint32 = 20000           # unchecked: policy -- above hearing and flicker at any core clock (3.2 kHz at 24 MHz)
+t41_bl: uint32 = 0                  # per mille, as last set
+t41_bl_up: uint32 = 0
+
+
+def t41_backlight_init():
+    ccm_gate_on(CCM_GATE_PWM1)
+    iomuxc_pin(0x401F8180, 0x6, 0x401F8464, 0x4, 0x401F8370, PAD_PWM, 0)   # IOMUXC_GPIO_B1_01_FLEXPWM1_PWMB03, Teensy pin 7
+    clk_read()
+    pwm_b_init(PWM1_BASE, 3, clk_freq[F_IPG], T41_BL_HZ)
+    t41_bl_up = 1
+    t41_backlight(1000)
+
+
+def t41_backlight(permille: uint32):
+    if t41_bl_up == 0:
+        return
+    t41_bl = permille
+    pwm_b_duty(PWM1_BASE, 3, permille)
+
+
+# ---- /dev/power/ctl: this board's lines ------------------------------------
+# A current ESTIMATE, from data-sheet figures, for the state the system is in
+# now (the clock level, how busy the last 20 ms were, the panel, backlight
+# and touch panel).  Nothing here was measured.  Currents in uA at the 3.3 V
+# rail (the Teensy's regulator is linear, so this is also the battery's).
+#   MCU running, DCDC_IN (AN12245 rev 1 table 8, code in place in flash, on
+#   NXP's RT1060 board): 600 MHz 44.6 mA; 528 32.5; 132 11.8; 24 2.43.
+#   396 MHz interpolated between 528 and 132 (25.6).
+#   MCU in WAIT, DCDC_IN: 5.65 mA (AN12245 table 9, "System Idle"), but no
+#   more than running at that level (at 24 MHz the two sources disagree:
+#   their set-ups differ; the lower is taken).
+#   VDD_HIGH_IN (PLLs and analog): 20.4 mA with the ARM PLL running
+#   (AN12245, 600 and 528 MHz rows); 7.66 mA at the 132 and 24 MHz levels,
+#   where the ARM PLL is off and PLL2 and PLL3 still run (IMXRT1060CEC
+#   table 13, SYSTEM IDLE).
+#   Panel controller: 12 mA on, 0.025 mA asleep (ST7796S data sheet 7.3).
+#   Backlight: 95 mA at full (the LCDwiki rating of these modules) times
+#   the PWM duty.  Touch: 4.32 mA active, 0.22 mA monitor (FT6336U table 3-2).
+#   Not counted: the QSPI flash and PSRAM, the CardKB, an audio amplifier,
+#   the regulator's own current, the LED.
+est_run: Array[4, uint32]
+est_high: Array[4, uint32]
+
+
+def _est_init():
+    est_run[0] = 44600
+    est_run[1] = 25600
+    est_run[2] = 11800
+    est_run[3] = 2430
+    est_high[0] = 20400
+    est_high[1] = 20400
+    est_high[2] = 7660
+    est_high[3] = 7660
+
+
+EST_WAIT: uint32 = 5650             # unchecked: AN12245 table 9, System Idle DCDC_IN (uA)
+
+
+class PtBuf:
+    p: Ptr[uint8]
+    n: uint64
+    cap: uint64
+
+
+def _pc(b: Ptr[PtBuf], c: uint32):
+    if b[0].n < b[0].cap:
+        b[0].p[b[0].n] = cast[uint8](c)
+        b[0].n = b[0].n + 1
+
+
+def _pl(b: Ptr[PtBuf], label: Ptr[uint8], v: uint64):
+    i: uint32 = 0
+    while label[i] != 0:
+        _pc(b, cast[uint32](label[i]))
+        i = i + 1
+    while i < 20:
+        _pc(b, 32)
+        i = i + 1
+    d: Array[24, uint8]
+    n: uint32 = 0
+    if v == 0:
+        d[0] = 48
+        n = 1
+    while v != 0:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        _pc(b, cast[uint32](d[n]))
+    _pc(b, 10)
+
+
+def _ps(b: Ptr[PtBuf], label: Ptr[uint8], text: Ptr[uint8]):
+    i: uint32 = 0
+    while label[i] != 0:
+        _pc(b, cast[uint32](label[i]))
+        i = i + 1
+    while i < 20:
+        _pc(b, 32)
+        i = i + 1
+    i = 0
+    while text[i] != 0:
+        _pc(b, cast[uint32](text[i]))
+        i = i + 1
+    _pc(b, 10)
+
+
+def board_power_text(buf: Ptr[uint8], cap: uint64, util: uint64) -> uint64:
+    pb: PtBuf
+    pb.p = buf
+    pb.n = 0
+    pb.cap = cap
+    b: Ptr[PtBuf] = &pb
+    clk_read()
+    _pl(b, "core_hz_registers:", cast[uint64](clk_freq[F_CORE]))
+    _pl(b, "ipg_hz:", cast[uint64](clk_freq[F_IPG]))
+    _pl(b, "core_mv:", cast[uint64](clk_dcdc_mv()))
+    _pl(b, "clock_scaling:", cast[uint64](_scaling()))
+    _pl(b, "clock_switches:", cast[uint64](clk_switches))
+    _pl(b, "clock_timeouts:", cast[uint64](clk_timeouts))
+    _pl(b, "clock_last_error:", cast[uint64](clk_last_err))
+    i: uint32 = 0
+    while i < CLK_NLEV:
+        lab: Array[24, uint8]
+        _lab(&lab[0], "measured_hz_", i)
+        _pl(b, &lab[0], cast[uint64](t41_lv_measured[i]))
+        i = i + 1
+    _pl(b, "wait_mode:", cast[uint64](T41_WAIT))
+    _pl(b, "wait_entries:", lpm_waits)
+    _pl(b, "gpt_late:", cast[uint64](gpt_late))
+    _pl(b, "backlight_permille:", cast[uint64](t41_bl))
+    _pl(b, "panel_asleep:", cast[uint64](st_asleep))
+    _pl(b, "touch_pmode:", cast[uint64](ft_pmode))
+    # the estimate
+    lv: uint32 = clk_level
+    if lv >= CLK_NLEV:
+        lv = 0
+    if util > 100:
+        util = 100
+    wait: uint64 = cast[uint64](EST_WAIT)
+    if wait > cast[uint64](est_run[lv]):
+        wait = cast[uint64](est_run[lv])
+    mcu: uint64 = (cast[uint64](est_run[lv]) * util + wait * (100 - util)) / 100 + cast[uint64](est_high[lv])
+    panel: uint64 = 0
+    touch: uint64 = 0
+    if st_ready != 0:
+        panel = 12000
+        if st_asleep != 0:
+            panel = 25
+    if ft_present != 0:
+        touch = 4320
+        if ft_pmode == 1:
+            touch = 220
+    bl: uint64 = 95000 * cast[uint64](t41_bl) / 1000
+    total: uint64 = mcu + panel + touch + bl
+    _ps(b, "est_note:", "ESTIMATE from data sheets, not measured (docs/power.md)")
+    _pl(b, "est_mcu_ua:", mcu)
+    _pl(b, "est_panel_ua:", panel)
+    _pl(b, "est_backlight_ua:", bl)
+    _pl(b, "est_touch_ua:", touch)
+    _pl(b, "est_total_ua:", total)
+    if total != 0:
+        _pl(b, "est_hours_1100mah:", 1100000 / total)
+    return pb.n
+
+
+# "measured_hz_<level>:"
+def _lab(out: Ptr[uint8], pre: Ptr[uint8], i: uint32):
+    k: uint32 = 0
+    while pre[k] != 0:
+        out[k] = pre[k]
+        k = k + 1
+    out[k] = cast[uint8](48 + i)
+    out[k + 1] = 58
+    out[k + 2] = 0
+
+
+# "wait 0|1": WAIT mode in idle on or off.  0, -22 bad value, -2 not ours.
+def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
+    w: Ptr[uint8] = "wait "
+    i: uint64 = 0
+    while w[i] != 0:
+        if i >= n or msg[i] != w[i]:
+            return -2
+        i = i + 1
+    while i < n and msg[i] == 32:
+        i = i + 1
+    if i >= n or (msg[i] != 48 and msg[i] != 49):
+        return -22
+    T41_WAIT = cast[uint32](msg[i] - 48)
+    return 0
+
+
+# Before the scheduler: the core to each level in turn, measured against
+# SysTick's 100 kHz reference (a check of the whole sequence on the board),
+# and left at 600 MHz.  Interrupts are still off.
+def _clock_start():
+    _est_init()
+    clk_perclk_osc()
+    if _scaling() == 0:
+        kputs("clock: scaling off (")
+        if T41_SCALING == 0:
+            kputs("T41_SCALING 0")
+        else:
+            kputs("FlexSPI's clock root follows the core's")
+        kputs("); the core stays as it is\n")
+        return
+    i: uint32 = CLK_NLEV
+    while i > 0:
+        i = i - 1
+        clk_set_level(i)
+        t41_lv_measured[i] = measure_core_hz(10)
+    if clk_timeouts != 0:
+        t41_clk_broken = 1              # the governor leaves the clock where it is
+    kputs("clock levels, measured (DWT cycles per SysTick ms):")
+    i = 0
+    while i < CLK_NLEV:
+        kputs(" ")
+        kput_u64(cast[uint64](t41_lv_measured[i] / 100000))
+        i = i + 1
+    kputs(" (x 0.1 MHz); core at ")
+    kput_u64(cast[uint64](clk_dcdc_mv()))
+    kputs(" mV")
+    if clk_timeouts != 0:
+        kputs(", ")
+        kput_u64(cast[uint64](clk_timeouts))
+        kputs(" TIME-OUTS (last error ")
+        kput_u64(cast[uint64](clk_last_err))
+        kputs(")")
+    kputs("\n")
 
 
 # ---- MPU plan (kernel/mpu.ad) ---------------------------------------------
@@ -516,6 +828,7 @@ def board_late_init():
     kputs(" GPR14 ")
     kput_hex32(reg_rd(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR14))
     kputs("\n")
+    _clock_start()
     thread_create("led", cast[uint64](&_led_main), 0, 6, 2048, 0)
 
 

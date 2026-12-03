@@ -164,3 +164,32 @@ def rt_f64_to_i64(d: float64) -> int64:
     if d >= two63:
         return cast[int64](0x7FFFFFFFFFFFFFFF)
     return cast[int64](rt_f64_to_u64(d))
+
+
+# uint64 -> float32, rounded once: below 2^53 the float64 is exact and the
+# narrowing rounds; above, the low 11 bits are folded into a sticky bit
+# first (a float32 keeps 24 bits, so the rounding is the same), the rest is
+# exact in a float64, and the scaling by 2^11 is exact.
+def rt_u64_to_f32(v: uint64) -> float32:
+    if (v >> 53) == 0:
+        return cast[float32](rt_u64_to_f64(v))
+    w: uint64 = v >> 11
+    if (v & 0x7FF) != 0:
+        w = w | 1
+    return cast[float32](rt_u64_to_f64(w) * 2048.0)
+
+
+def rt_i64_to_f32(v: int64) -> float32:
+    if v < 0:
+        m: uint64 = cast[uint64](0) - cast[uint64](v)
+        return -rt_u64_to_f32(m)
+    return rt_u64_to_f32(cast[uint64](v))
+
+
+# float32 -> 64-bit integer, truncating (a float32 widens to float64 exactly).
+def rt_f32_to_i64(f: float32) -> int64:
+    return rt_f64_to_i64(cast[float64](f))
+
+
+def rt_f32_to_u64(f: float32) -> uint64:
+    return rt_f64_to_u64(cast[float64](f))

@@ -1,0 +1,223 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- what flick's sound apps share (lib/flick/music.ad,
+# lib/flick/books.ad): one /dev/audio, so one of them has the sound at a
+# time, and the plumbing around /bin/play.
+#
+#   md_claim(who)       before an app starts a play process: the other one
+#                       (if it has the sound) pauses first (its md_yield_*
+#                       function, set by flick: it keeps its place)
+#   md_src              who has the sound now: 0 nobody, MD_MUSIC, MD_BOOKS
+#   md_readctl()        /dev/audioctl into md_dev (its state word), md_vol,
+#                       md_rate, md_played; 0, or -1
+#   md_ctl(cmd)         one command to /dev/audioctl
+#   md_play(path, ms, pct)  spawn `play -q [-t MS] [-s PCT] PATH`; its pid, or -1
+#   md_kill(pid)        end a play process (reaped later by md_reap)
+#   md_probe(path)      the length (and tags) of an MP3 or WAV file: md_pr
+
+from lib.flick.sb import put_u, put_s, slen
+from lib.mp3.probe import Mp3Probe, mp3_probe
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32
+extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
+
+MD_MUSIC: uint32 = 1
+MD_BOOKS: uint32 = 2
+
+md_src: uint32 = 0
+md_yield_music: Fn[int32]
+md_yield_books: Fn[int32]
+md_hooks: uint32 = 0                 # flick has set the two functions
+
+md_dev: Array[16, uint8]
+md_vol: uint32 = 60
+md_rate: uint32 = 44100
+md_played: uint64 = 0
+md_buf: Array[512, uint8]
+md_argv: Array[8, uint64]
+md_targ: Array[24, uint8]
+md_sarg: Array[8, uint8]
+md_zomb: Array[4, int32]
+md_pr: Mp3Probe
+
+
+def md_claim(who: uint32):
+    if md_src != 0 and md_src != who and md_hooks != 0:
+        if md_src == MD_MUSIC:
+            f: Fn[int32] = md_yield_music
+            f()
+        else:
+            g: Fn[int32] = md_yield_books
+            g()
+    md_src = who
+
+
+def md_ctl(s: Ptr[uint8]):
+    fd: int32 = sys_open_mode("/dev/audioctl", 1)
+    if fd < 0:
+        return
+    sys_write(fd, s, cast[uint64](slen(s)))
+    sys_close(fd)
+
+
+def md_num_after(buf: Ptr[uint8], key: Ptr[uint8]) -> uint64:
+    kl: uint32 = slen(key)
+    i: uint32 = 0
+    while buf[i] != 0:
+        j: uint32 = 0
+        while j < kl and buf[i + j] == key[j]:
+            j = j + 1
+        if j == kl and (i == 0 or buf[i - 1] == 10 or buf[i - 1] == 32):
+            p: uint32 = i + kl
+            v: uint64 = 0
+            while buf[p] >= 48 and buf[p] <= 57:
+                v = v * 10 + cast[uint64](buf[p] - 48)
+                p = p + 1
+            return v
+        i = i + 1
+    return 0
+
+
+def md_readctl() -> int32:
+    fd: int32 = sys_open(cast[Ptr[char]]("/dev/audioctl"))
+    if fd < 0:
+        return -1
+    n: int64 = sys_read(fd, &md_buf[0], 511)
+    sys_close(fd)
+    if n <= 6:
+        return -1
+    md_buf[n] = 0
+    k: uint32 = 0
+    while k < 15 and md_buf[6 + k] != 10 and md_buf[6 + k] != 0:
+        md_dev[k] = md_buf[6 + k]       # "state WORD"
+        k = k + 1
+    md_dev[k] = 0
+    md_vol = cast[uint32](md_num_after(&md_buf[0], "vol "))
+    md_rate = cast[uint32](md_num_after(&md_buf[0], "rate "))
+    md_played = md_num_after(&md_buf[0], "played ")
+    return 0
+
+
+# 1 when the device has played out what it was given (idle or off).
+def md_drained() -> uint32:
+    return cast[uint32](md_dev[0] == 105 or md_dev[0] == 111)
+
+
+def md_reap():
+    k: uint32 = 0
+    while k < 4:
+        if md_zomb[k] > 0 and sys_waitpid_nb_raw(md_zomb[k], 1) != -11:
+            md_zomb[k] = 0
+        k = k + 1
+
+
+def md_kill(pid: int32):
+    if pid <= 0:
+        return
+    k: uint32 = 0
+    while k < 3 and md_zomb[k] > 0:
+        k = k + 1
+    md_zomb[k] = pid
+    p: Array[24, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&p[0], &o[0], "/proc/")
+    put_u(&p[0], &o[0], cast[uint64](pid), 1)
+    put_s(&p[0], &o[0], "/ctl")
+    fd: int32 = sys_open_mode(&p[0], 1)
+    if fd >= 0:
+        sys_write(fd, "kill", 4)
+        sys_close(fd)
+
+
+# `play -q [-t MS] [-s PCT] PATH`: its pid, or -1.
+def md_play(path: Ptr[uint8], ms: uint64, pct: uint32) -> int32:
+    md_argv[0] = cast[uint64]("play")
+    md_argv[1] = cast[uint64]("-q")
+    k: uint32 = 2
+    if ms != 0:
+        o: Array[1, uint32]
+        o[0] = 0
+        put_u(&md_targ[0], &o[0], ms, 1)
+        md_argv[2] = cast[uint64]("-t")
+        md_argv[3] = cast[uint64](&md_targ[0])
+        k = 4
+    if pct != 100:
+        o2: Array[1, uint32]
+        o2[0] = 0
+        put_u(&md_sarg[0], &o2[0], cast[uint64](pct), 1)
+        md_argv[k] = cast[uint64]("-s")
+        md_argv[k + 1] = cast[uint64](&md_sarg[0])
+        k = k + 2
+    md_argv[k] = cast[uint64](path)
+    md_argv[k + 1] = 0
+    pid: int32 = sys_spawn("/bin/play", &md_argv[0])
+    if pid <= 0:
+        return -1
+    return pid
+
+
+# A WAV file's length in ms from its header (buf: its first n bytes), or 0.
+def _wav_ms(buf: Ptr[uint8], n: int64) -> uint32:
+    rate: uint64 = 0
+    align: uint64 = 0
+    spb: uint64 = 0
+    fmt: uint32 = 0
+    i: uint32 = 12
+    while cast[int64](i) + 8 <= n:
+        sz: uint64 = cast[uint64](buf[i + 4]) | (cast[uint64](buf[i + 5]) << 8) | (cast[uint64](buf[i + 6]) << 16) | (cast[uint64](buf[i + 7]) << 24)
+        if buf[i] == 102 and buf[i + 1] == 109 and buf[i + 2] == 116:      # "fmt "
+            fmt = cast[uint32](buf[i + 8])
+            rate = cast[uint64](buf[i + 12]) | (cast[uint64](buf[i + 13]) << 8) | (cast[uint64](buf[i + 14]) << 16)
+            align = cast[uint64](buf[i + 20]) | (cast[uint64](buf[i + 21]) << 8)
+            if fmt == 0x11 and sz >= 20:
+                spb = cast[uint64](buf[i + 26]) | (cast[uint64](buf[i + 27]) << 8)
+        elif buf[i] == 100 and buf[i + 1] == 97 and buf[i + 2] == 116:     # "data"
+            if rate == 0 or align == 0:
+                return 0
+            fr: uint64 = sz / align
+            if fmt == 0x11:
+                fr = fr * spb
+            return cast[uint32](fr * 1000 / rate)
+        i = i + 8 + cast[uint32](sz + (sz & 1))
+    return 0
+
+
+# The length of an audio file in ms (md_pr has the MP3's tags and chapters;
+# md_pr.nchap is 0 for a WAV); 0 when it cannot tell.
+def md_probe(path: Ptr[uint8]) -> uint32:
+    md_pr.nchap = 0
+    md_pr.title[0] = 0
+    md_pr.artist[0] = 0
+    fd: int32 = sys_open(cast[Ptr[char]](path))
+    if fd < 0:
+        return 0
+    n: int64 = sys_read(fd, &md_buf[0], 256)
+    ms: uint32 = 0
+    if n >= 12 and md_buf[0] == 82 and md_buf[1] == 73 and md_buf[8] == 87 and md_buf[9] == 65:     # RIFF....WAVE
+        ms = _wav_ms(&md_buf[0], n)
+    else:
+        size: int64 = sys_lseek(fd, 0, 2)
+        if size > 0 and mp3_probe(fd, cast[uint32](size), &md_pr) == 0:
+            ms = md_pr.ms
+    sys_close(fd)
+    return ms
+
+
+# m:ss (h:mm:ss from an hour) of ms into out at o.
+def md_time(out: Ptr[uint8], o: Ptr[uint32], ms: uint64):
+    s: uint64 = ms / 1000
+    if s >= 3600:
+        put_u(out, o, s / 3600, 1)
+        put_s(out, o, ":")
+        put_u(out, o, s / 60 % 60, 2)
+    else:
+        put_u(out, o, s / 60, 1)
+    put_s(out, o, ":")
+    put_u(out, o, s % 60, 2)

@@ -122,6 +122,22 @@ place.
   standard's.  No code copied.
 * Seven more Lucide icons (music, play, pause, skip-forward, volume-2,
   minus, plus) for the Music app, same version and licence as above.
-* No MP3 decoder is included.  If one is wanted: minimp3 (CC0) fits the
-  licence; Helix (RealNetworks RPSL/RCSL) does not ([`audio.md`](audio.md),
-  section 3).
+* The MP3 decoder lib/mp3/minimp3.ad is a port to Adder of minimp3
+  (lieff/minimp3, commit 48e3a085f0e1a99446b34614e1e7f17f09dc2e82, CC0 1.0:
+  a public-domain dedication; the port is CC0 too), the Layer III path
+  without SIMD, function for function; lib/mp3/tables.ad is generated from
+  its header (scripts/mp3tables.py).  The header is kept unmodified in
+  third_party/minimp3 (UPSTREAM: hashes, checked by `make test-teensy`)
+  and compiled only on the host, as the tests' reference decoder.  Helix
+  (RealNetworks RPSL/RCSL) was not used ([`audio.md`](audio.md), A.10).
+* lib/mp3/probe.ad (ID3v2, Xing/Info/VBRI), lib/mp3/seek.ad (the frame
+  index), play's WSOLA (-s) and lib/flick/books.ad: written here from the
+  ID3v2.3/2.4 and ID3 chapter-frame specifications (id3.org), the Xing and
+  VBRI header layouts as LAME and Fraunhofer publish them, and WSOLA as
+  described by Verhelst and Roelands (ICASSP 1993).  No code copied.
+* The test MP3s (tests/imxrt/mp3_gen.py, tests/imxrt/mp3vec): synthetic
+  tones and noise made by the script, encoded by ffmpeg/libmp3lame; no
+  third-party recordings.
+* Eight more Lucide icons (book-headphones, chevron-left, gauge, list,
+  moon, rotate-ccw, rotate-cw, skip-back) for the Audiobooks app, same
+  version and licence.

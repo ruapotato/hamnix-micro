@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- frame-accurate seeking in an MP3 file, with an index
+# cached beside it.
+#
+#   mp3_seek(fd, p, path, frame) -> the byte offset of audio frame `frame`
+#                                  (0 = the frame at p.data), or -1 past the end
+#
+# Frames are found by walking the headers from p.data (each header says the
+# frame's length).  The walk is done once a file: mp3_index_build writes
+# the offset of every IDX_K-th frame to an index file, and a seek then
+# reads one entry and walks at most IDX_K - 1 headers.  The index is
+# DIR/XXXXXXXX.idx, XXXXXXXX the FNV-1a hash of the file's name (an 8.3
+# name: the FAT driver creates no long names), and is trusted only if it
+# names the file's length and first audio frame.  Where it cannot be
+# written (a read-only directory), every seek walks from the start.
+#
+# The index file, all numbers 32-bit little-endian:
+#   "HMI1" size data spf rate K frames n, then n offsets (frame i*K).
+# Free-format streams (no length in the header) are not indexed.
+
+from lib.mp3.minimp3 import hdr_valid, hdr_compare, hdr_frame_bytes, hdr_padding
+from lib.mp3.probe import Mp3Probe, pb_buf, mp3_set_length
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_close(fd: int32) -> int32
+
+IDX_K: uint32 = 64
+IDX_HDR: uint32 = 32
+
+# the walk's window on the file: pb_buf holds [sk_base, sk_base + sk_len)
+sk_base: uint32 = 0
+sk_len: uint32 = 0
+sk_ent: Array[256, uint32]           # entries waiting to be written
+sk_built: uint32 = 0                 # frames counted by the last build
+
+
+def _le32(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8) | (cast[uint32](p[2]) << 16) | (cast[uint32](p[3]) << 24)
+
+
+def _put32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v & 255)
+    p[1] = cast[uint8]((v >> 8) & 255)
+    p[2] = cast[uint8]((v >> 16) & 255)
+    p[3] = cast[uint8](v >> 24)
+
+
+# The 4 header bytes at off (through the window), or 0 past the end.
+def _hdr_at(fd: int32, off: uint32) -> Ptr[uint8]:
+    if off < sk_base or off + 4 > sk_base + sk_len:
+        if sys_lseek(fd, cast[int64](off), 0) < 0:
+            return cast[Ptr[uint8]](0)
+        got: uint32 = 0
+        while got < 4096:
+            r: int64 = sys_read(fd, &pb_buf[got], cast[uint64](4096 - got))
+            if r <= 0:
+                break
+            got = got + cast[uint32](r)
+        sk_base = off
+        sk_len = got
+        if got < 4:
+            return cast[Ptr[uint8]](0)
+    return &pb_buf[off - sk_base]
+
+
+# The frame at off: its length, or 0 when there is no valid frame of the
+# stream (first: the stream's first header) there or it does not fit.
+def _frame_len(fd: int32, off: uint32, first: Ptr[uint8], size: uint32) -> uint32:
+    h: Ptr[uint8] = _hdr_at(fd, off)
+    if h == cast[Ptr[uint8]](0) or hdr_compare(first, h) == 0:
+        return 0
+    n: int32 = hdr_frame_bytes(h, 0) + hdr_padding(h)
+    if n <= 4 or off + cast[uint32](n) > size:
+        return 0
+    return cast[uint32](n)
+
+
+def mp3_index_path(file: Ptr[uint8], out: Ptr[uint8], cap: uint32):
+    s: uint32 = 0
+    slash: uint32 = 0
+    i: uint32 = 0
+    while file[i] != 0:
+        if file[i] == 47:
+            s = i
+            slash = 1
+        i = i + 1
+    h: uint32 = 2166136261
+    k: uint32 = s
+    if slash != 0:
+        k = k + 1
+    while file[k] != 0:
+        h = (h ^ cast[uint32](file[k])) * 16777619
+        k = k + 1
+    o: uint32 = 0
+    while o < s and o + 14 < cap:
+        out[o] = file[o]
+        o = o + 1
+    if o + 14 > cap:
+        out[0] = 0
+        return
+    if slash != 0:
+        out[o] = 47
+        o = o + 1
+    d: uint32 = 0
+    while d < 8:
+        v: uint32 = (h >> (28 - d * 4)) & 15
+        if v < 10:
+            out[o] = cast[uint8](48 + v)
+        else:
+            out[o] = cast[uint8](87 + v)
+        o = o + 1
+        d = d + 1
+    out[o] = 46
+    out[o + 1] = 105
+    out[o + 2] = 100
+    out[o + 3] = 120
+    out[o + 4] = 0
+
+
+# The index file's header, checked against the file.  Its fd (open at the
+# entries), or -1.
+def _idx_open(p: Ptr[Mp3Probe], ipath: Ptr[uint8], h: Ptr[uint8]) -> int32:
+    fd: int32 = sys_open(cast[Ptr[char]](ipath))
+    if fd < 0:
+        return -1
+    if sys_read(fd, h, cast[uint64](IDX_HDR)) != cast[int64](IDX_HDR) or h[0] != 72 or h[1] != 77 or h[2] != 73 or h[3] != 49 or _le32(&h[4]) != p[0].size or _le32(&h[8]) != p[0].data or _le32(&h[20]) != IDX_K:
+        sys_close(fd)
+        return -1
+    return fd
+
+
+# Walk every frame from p.data, write the index (when ipath is not empty)
+# and set p.frames and p.ms.  The number of frames.
+def mp3_index_build(fd: int32, p: Ptr[Mp3Probe], ipath: Ptr[uint8]) -> uint32:
+    sk_len = 0
+    first: Array[4, uint8]
+    h0: Ptr[uint8] = _hdr_at(fd, p[0].data)
+    if h0 == cast[Ptr[uint8]](0) or hdr_valid(h0) == 0:
+        return 0
+    first[0] = h0[0]
+    first[1] = h0[1]
+    first[2] = h0[2]
+    first[3] = h0[3]
+    wfd: int32 = -1
+    hdr: Array[32, uint8]
+    if ipath[0] != 0:
+        wfd = sys_open_write(ipath)
+        if wfd >= 0:
+            i: uint32 = 0
+            while i < IDX_HDR:
+                hdr[i] = 0
+                i = i + 1
+            sys_write(wfd, &hdr[0], cast[uint64](IDX_HDR))
+    off: uint32 = p[0].data
+    nf: uint32 = 0
+    ne: uint32 = 0
+    nw: uint32 = 0
+    while 1 == 1:
+        n: uint32 = _frame_len(fd, off, &first[0], p[0].size)
+        if n == 0:
+            break
+        if nf % IDX_K == 0:
+            sk_ent[nw] = off
+            nw = nw + 1
+            ne = ne + 1
+            if nw == 256:
+                if wfd >= 0:
+                    sys_write(wfd, cast[Ptr[uint8]](&sk_ent[0]), 1024)
+                nw = 0
+        nf = nf + 1
+        off = off + n
+    if wfd >= 0:
+        if nw > 0:
+            sys_write(wfd, cast[Ptr[uint8]](&sk_ent[0]), cast[uint64](nw * 4))
+        hdr[0] = 72
+        hdr[1] = 77
+        hdr[2] = 73
+        hdr[3] = 49
+        _put32(&hdr[4], p[0].size)
+        _put32(&hdr[8], p[0].data)
+        _put32(&hdr[12], p[0].spf)
+        _put32(&hdr[16], p[0].rate)
+        _put32(&hdr[20], IDX_K)
+        _put32(&hdr[24], nf)
+        _put32(&hdr[28], ne)
+        sys_lseek(wfd, 0, 0)
+        sys_write(wfd, &hdr[0], cast[uint64](IDX_HDR))
+        sys_close(wfd)
+    p[0].frames = nf
+    mp3_set_length(p)
+    sk_built = nf
+    return nf
+
+
+# The number of frames from an existing index (p.frames, p.ms set), or 0.
+def mp3_index_frames(p: Ptr[Mp3Probe], ipath: Ptr[uint8]) -> uint32:
+    h: Array[32, uint8]
+    fd: int32 = _idx_open(p, ipath, &h[0])
+    if fd < 0:
+        return 0
+    sys_close(fd)
+    p[0].frames = _le32(&h[24])
+    mp3_set_length(p)
+    return p[0].frames
+
+
+# The byte offset of audio frame `frame`, or -1 past the end.  ipath: the
+# index's path ("" for none).
+def mp3_seek(fd: int32, p: Ptr[Mp3Probe], ipath: Ptr[uint8], frame: uint32) -> int64:
+    h: Array[32, uint8]
+    ifd: int32 = -1
+    if ipath[0] != 0:
+        ifd = _idx_open(p, ipath, &h[0])
+        if ifd < 0:
+            mp3_index_build(fd, p, ipath)
+            ifd = _idx_open(p, ipath, &h[0])
+    off: uint32 = p[0].data
+    f: uint32 = 0
+    if ifd >= 0:
+        if frame >= _le32(&h[24]):
+            sys_close(ifd)
+            return -1
+        e: uint32 = frame / IDX_K
+        b: Array[4, uint8]
+        sys_lseek(ifd, cast[int64](IDX_HDR + e * 4), 0)
+        if sys_read(ifd, &b[0], 4) == 4:
+            off = _le32(&b[0])
+            f = e * IDX_K
+        sys_close(ifd)
+    sk_len = 0
+    first: Array[4, uint8]
+    h0: Ptr[uint8] = _hdr_at(fd, p[0].data)
+    if h0 == cast[Ptr[uint8]](0):
+        return -1
+    first[0] = h0[0]
+    first[1] = h0[1]
+    first[2] = h0[2]
+    first[3] = h0[3]
+    while f < frame:
+        n: uint32 = _frame_len(fd, off, &first[0], p[0].size)
+        if n == 0:
+            return -1
+        off = off + n
+        f = f + 1
+    if _frame_len(fd, off, &first[0], p[0].size) == 0:
+        return -1
+    return cast[int64](off)

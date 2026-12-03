@@ -246,8 +246,8 @@ ticks).
 
 Status (2026-12-02): emulator-tested (`kitsys`, 16 checks of its own);
 never heard. A fifth tile, **Music** (violet, Lucide's `music`), opens
-`lib/flick/music.ad`: the WAV files of `/sd/music` and `/music`, sorted,
-played by `/bin/play` as a child process on `/dev/audio`
+`lib/flick/music.ad`: the WAV and MP3 files of `/sd/music` and `/music`,
+sorted, played by `/bin/play` as a child process on `/dev/audio`
 ([`audio.md`](audio.md)).
 
 ![the list](img/flick-music.png) ![playing](img/flick-music-playing.png) ![at home](img/flick-music-home.png)
@@ -297,8 +297,125 @@ the card; the next file.)
   1.7 KB of data; the new icons (7 at 32 pixels, 5 at 16) add 3.9 KB to the
   kernel's flash. No kernel heap.
 
+- **MP3** (2026-12-02): `.mp3` files are listed and played like WAVs, their
+  length from the Xing header or the bitrate.
+- **Sharing the sound with Audiobooks** (6c): starting a book pauses Music
+  where it is (its play process ends; the play button starts one there,
+  `play -t`), and starting Music pauses the book. The now-playing card is
+  the one of whichever has the sound.
+- **flick ending** (F10) stops Music (before, its play process went on
+  with nobody to stop it).
+
 Not done: a previous button, seeking, shuffle, folders below `/sd/music`,
-more than 16 files, MP3.
+more than 16 files.
+
+## 6c. The Audiobooks app
+
+Status (2026-12-02): emulator-tested (`kitsys`, 37 checks of its own; the
+MP3 decoding, `-t` and `-s` under it in `audio_check.py`); never heard. A sixth tile,
+**Audiobooks** (teal, Lucide's `book-headphones`), opens
+`lib/flick/books.ad`: the books in `/sd/books`, played by `/bin/play`
+([`audio.md`](audio.md), A.5, A.10).
+
+![the library](img/flick-books.png) ![a book](img/flick-books-player.png) ![playing](img/flick-books-playing.png)
+![the chapters](img/flick-books-chapters.png) ![the sleep timer](img/flick-books-sleep.png) ![now playing](img/flick-books-notification.png)
+![after a restart](img/flick-books-relaunch.png) ![taken up again](img/flick-books-resume.png)
+
+(From the emulator: the library; a folder book opened; playing; the
+chapter list in natural order; the sleep timer counting down; the book's
+now-playing card; the library after flick was killed and started again,
+with the place; the book opened there.)
+
+```
+ ┌──────────────────────────────┐
+ │ (<)  Short Stories           │  back to the library; the book,
+ │      Chapter 2 of 3  Playing │  the chapter, the state
+ │          ┌──────┐            │
+ │          │  🎧  │            │
+ │          └──────┘            │
+ │           2 Middle           │  the chapter's title
+ │ ━━━━━━━━━━──────────────────  │  its time and what is left
+ │ 0:17                   -0:23 │
+ │ (|<) (↺)  ( ▶ )  (↻) (>|)    │  previous chapter, -30 s, play/pause,
+ │     -30s          +30s       │  +30 s, next chapter
+ │ [-10s] [☾ Sleep: off] [+10s] │  the small skip, the sleep timer
+ │ [≡ Chapters]   [⏲ 1.0x]      │  the chapter list, the speed
+ │ (-)  🔈 ━━━━━━━──────   (+)   │  the volume
+ └──────────────────────────────┘
+```
+
+- **A book** is a folder of MP3 or WAV files, its chapters, in natural
+  order ("2 Two" before "10 Ten", case ignored), or one file. One file
+  with ID3 chapter frames (CHAP, which ffmpeg and audiobook tools write)
+  has those chapters (their titles, their start times). Up to 12 books, 48
+  chapters each. The library lists each with its place ("Chapter 3 of 3 at
+  0:15, 2:00 in all") or "Not started"; tap one to open it.
+- **The place** (chapter and time) of every book is kept on the card in
+  `/sd/books/RESUME0.TXT` and `RESUME1.TXT`, written in turn, each with a
+  sequence number and a checksum: a write cut by a power loss leaves the
+  other one, a little older. It is written at every pause, skip, chapter
+  change, speed change, at the end of a book and **every 10 s while it
+  plays**, so a power cut loses at most 10 s. Opening a book takes up its
+  place; play goes on from there (`play -t`, to the sample).
+- **Controls**: play/pause; -30 s and +30 s, -10 s and +10 s (the small
+  skip: `small N` in the resume file sets it, 5 to 60 s), across chapter
+  and file boundaries (the book is one timeline); previous chapter (its
+  start, or the one before within 3 s of it) and next; the chapter list
+  (tap one to play it); the volume. Keys: space, left/right (30 s), `,`
+  and `.` (the small skip), `[` and `]` (chapters), `s` sleep, `c` the
+  list, `x` speed, `+`/`-`, Esc back.
+- **The sleep timer**: off, 15, 30, 45, 60 minutes, end of chapter (tap to
+  go round). The last 10 s fade out (the volume stepped down each second),
+  then it pauses, puts the volume back and posts "Audiobooks: sleep timer,
+  paused". At the end of a chapter that ends a file it stops when the file
+  has played out, and the place is the next chapter's start. `flick -m MS`
+  makes the timer's minute MS milliseconds (the test uses 0.4 s).
+- **Speed** 0.8, 1.0, 1.2, 1.5, 1.75, 2.0 (tap to go round): `play -s`,
+  WSOLA, the pitch kept ([`audio.md`](audio.md), A.5). Changing it while
+  playing starts again at the place. The place then moves by the frames
+  played times the speed (WSOLA takes its input at that pace, give or take
+  8 ms). The test checks the frame count and the pitch of a tone at 1.5x,
+  not how speech sounds: that is for the ear.
+- **While away**: the sound goes on at home, in other apps and with the
+  screen off. flick now calls the sound apps once a second whatever the
+  screen does (before, Music's next file started only with the screen on):
+  the next chapter starts, the place is saved, the timer runs. A
+  now-playing card in the notifications (the book and chapter, -30 s,
+  play/pause, +30 s) and the bar's icon (a book while the book has the
+  sound).
+- **Music and books** share `/dev/audio` through `lib/flick/media.ad`:
+  `md_claim` before a play process starts; the one that had the sound
+  pauses at its place.
+- **Seeking**: through the MP3's frame index (`lib/mp3/seek.ad`), written
+  beside it on the first seek into a file (`/sd/books/XXXXXXXX.idx`). A
+  seek in a chapter of 40 s costs 7 M instructions, 11 M the first time.
+- **Closing** the app (swipe down, F4) stops the sound and keeps the place;
+  F10 (flick ending) the same. A flick killed from outside leaves its play
+  process running (paused or playing on); the test ends it as a power cut
+  would.
+- **Cost**: flick's code grows by about 14 KB (lib/flick/books.ad and
+  media.ad, the MP3 probe), its data to 31 KB (the lists, a 2 KB listing
+  buffer, the probe's 5.4 KB); its arena block is 40 KB. 11 new icons (3
+  at 32 or 24 pixels, 8 at 16) in the kernel's flash.
+
+Tested in `kitsys` (`tests/imxrt/kitsys_session.sh`, the Audiobooks part;
+checks in `kitsys_check.py`): the tile and the library (a file and a
+folder, "Not started"); opening a folder book; playing (`/dev/audioctl`:
+the chapter's file at 8 kHz); +30 s twice, the second across into chapter
+2, and the place in the resume file; -10 s; the chapter list in natural
+order, the chapter playing marked, a tap playing chapter 3; the sleep
+timer counting down, then paused with the volume back and the
+notification; Music started while the book plays (Music has the sound),
+the book paused by it, play again (the book has it back); the now-playing
+card and pause from it; the place written; flick killed (and its play) and
+started again: the library shows the place, the book opens at it to the
+second, play goes on from there; closing stops the sound; with the screen
+off (flick -o 2) chapter 1 runs out and chapter 2 starts by itself.
+
+Not done: bookmarks, more than one place per book, sorting the library by
+last played, a book's cover art (ID3 APIC), M4B/AAC files, chapters of
+files in subfolders, a scroll gesture for long lists (keys and taps on
+the visible rows only).
 
 ## 7. Testing in the emulator
 
@@ -380,7 +497,7 @@ next one opening the terminal ([`power.md`](power.md)).
 ## 9. Not done, and open points
 
 - Outside apps (the rio trick over `/srv/flick`, section 4): not written;
-  the four apps live in flick's process.
+  the apps live in flick's process.
 - If flick dies, the panel keeps its last picture until a key is pressed:
   the first key after the reader of `/dev/draw/event` has ended gives the
   screen and the keyboard back to the console (tested: `kill` from the

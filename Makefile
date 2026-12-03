@@ -375,7 +375,7 @@ $(B)/c/font6x13.o: drivers/display/font6x13.c $(B)/c/font6x13.h | $(B)
 # The icons of /dev/draw's `icon` op (drivers/display/icons.c): Lucide
 # (third_party/lucide, ISC), drawn into 4-bit alpha masks at build time.
 # NAME is 32 x 32 pixels, NAME:16 makes NAME16 at 16 x 16.
-ICONS := square-terminal info clock calculator bell layers x battery-medium memory-stick house gamepad-2 trash-2 keyboard settings cpu music play pause skip-forward minus plus music:16 play:16 pause:16 skip-forward:16 volume-2:16 square-terminal:16 info:16 clock:16 calculator:16 bell:16 layers:16 battery-medium:16 memory-stick:16 x:16 keyboard:16 arrow-left:16 arrow-right:16 arrow-up:16 arrow-down:16 delete:16 corner-down-left:16 arrow-big-up:16 chevron-down:16
+ICONS := square-terminal info clock calculator bell layers x battery-medium memory-stick house gamepad-2 trash-2 keyboard settings cpu music play pause skip-forward minus plus music:16 play:16 pause:16 skip-forward:16 volume-2:16 square-terminal:16 info:16 clock:16 calculator:16 bell:16 layers:16 battery-medium:16 memory-stick:16 x:16 keyboard:16 arrow-left:16 arrow-right:16 arrow-up:16 arrow-down:16 delete:16 corner-down-left:16 arrow-big-up:16 chevron-down:16 book-headphones book-headphones:16 skip-back skip-back:16 rotate-ccw:24 rotate-cw:24 rotate-ccw:16 rotate-cw:16 list:16 moon:16 chevron-left:16 gauge:16
 $(B)/c/icons.h: $(wildcard third_party/lucide/*.svg) scripts/lucide2mask.py Makefile | $(B)
 	@mkdir -p $(B)/c
 	python3 -I scripts/lucide2mask.py $@ third_party/lucide $(ICONS)

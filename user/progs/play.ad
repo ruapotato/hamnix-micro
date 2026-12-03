@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- play [-q] FILE...: play WAV files on /dev/audio.
+# Hamnix Micro -- play [-q] [-o OUT] FILE...: play WAV files on /dev/audio.
 #
 # Formats: PCM 8-bit (unsigned) and 16-bit (signed), mono or stereo, and
 # IMA ADPCM (WAV format 0x11, "DVI ADPCM": 4 bits a sample, a quarter of
@@ -19,6 +19,9 @@
 # extension) so the shell can show what plays, then the samples; it
 # returns when the last of them is in the device's ring (about 0.1 s
 # before the sound ends).  Without -q it prints a line about each file.
+# -o OUT writes the samples (s16le stereo, at the rate printed) to OUT
+# instead, as fast as they decode (`play -o /dev/null x.wav` times the
+# decoder; `play -o x.raw x.wav; cat x.raw > /dev/audio` plays it later).
 # Exit status: 0, or 1 if a file could not be played.
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -26,6 +29,7 @@ extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
 
 OUT_RATE_MIN: uint32 = 8000
 OUT_RATE_MAX: uint32 = 48000
@@ -308,22 +312,43 @@ def play_pcm():
     b: Array[4, uint8]
     left: uint32 = w_data
     while left >= fsz and wr_fail == 0:
-        if rd_bytes(&b[0], fsz) != fsz:
+        a: uint32 = rd_fill()
+        if a == 0:
             break
-        left = left - fsz
-        l: int32 = 0
-        r: int32 = 0
-        if w_bits == 8:
-            l = s8(b[0])
-            r = l
-            if w_ch == 2:
-                r = s8(b[1])
-        else:
-            l = s16(&b[0])
-            r = l
-            if w_ch == 2:
-                r = s16(&b[2])
-        frame(l, r)
+        if a < fsz:
+            # a frame split by the buffer's end: byte by byte
+            if rd_bytes(&b[0], fsz) != fsz:
+                break
+            left = left - fsz
+            pcm_frame(&b[0])
+            continue
+        # the whole frames in the buffer, read where they are
+        n: uint32 = a / fsz
+        if n > left / fsz:
+            n = left / fsz
+        p: Ptr[uint8] = &rd_buf[rd_pos]
+        i: uint32 = 0
+        while i < n:
+            pcm_frame(&p[i * fsz])
+            i = i + 1
+        rd_pos = rd_pos + n * fsz
+        left = left - n * fsz
+
+
+def pcm_frame(p: Ptr[uint8]):
+    l: int32 = 0
+    r: int32 = 0
+    if w_bits == 8:
+        l = s8(p[0])
+        r = l
+        if w_ch == 2:
+            r = s8(p[1])
+    else:
+        l = s16(&p[0])
+        r = l
+        if w_ch == 2:
+            r = s16(&p[2])
+    frame(l, r)
 
 
 class Ima:
@@ -430,6 +455,8 @@ def play_ima():
 
 # ---- a file ------------------------------------------------------------------------
 def ctl(a: Ptr[uint8], v: uint64, b: Ptr[uint8]):
+    if fd_ctl < 0:
+        return
     ls(a)
     if b == cast[Ptr[uint8]](0):
         lu(v)
@@ -542,17 +569,31 @@ def play_file(path: Ptr[uint8]) -> int32:
 
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     a: int32 = 1
-    if a < argc and slen(cast[Ptr[uint8]](argv[a])) == 2 and cast[Ptr[uint8]](argv[a])[0] == 45 and cast[Ptr[uint8]](argv[a])[1] == 113:
-        quiet = 1
+    out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    while a < argc and cast[Ptr[uint8]](argv[a])[0] == 45 and slen(cast[Ptr[uint8]](argv[a])) == 2:
+        o: uint8 = cast[Ptr[uint8]](argv[a])[1]
+        if o == 113:
+            quiet = 1
+        elif o == 111 and a + 1 < argc:
+            a = a + 1
+            out = cast[Ptr[uint8]](argv[a])
+        else:
+            break
         a = a + 1
     if a >= argc:
-        wr(2, "usage: play [-q] FILE.wav...\n")
+        wr(2, "usage: play [-q] [-o OUT] FILE.wav...\n")
         return 1
-    fd_audio = sys_open_mode("/dev/audio", 1)
-    fd_ctl = sys_open_mode("/dev/audioctl", 1)
-    if fd_audio < 0 or fd_ctl < 0:
-        wr(2, "play: no /dev/audio on this board\n")
-        return 1
+    if out != cast[Ptr[uint8]](0):
+        fd_audio = sys_open_write(out)
+        if fd_audio < 0:
+            say(2, out, ": ", "cannot write")
+            return 1
+    else:
+        fd_audio = sys_open_mode("/dev/audio", 1)
+        fd_ctl = sys_open_mode("/dev/audioctl", 1)
+        if fd_audio < 0 or fd_ctl < 0:
+            wr(2, "play: no /dev/audio on this board\n")
+            return 1
     ima_init()
     rc: int32 = 0
     while a < argc:

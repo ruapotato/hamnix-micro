@@ -38,12 +38,22 @@
 # so a WFI idle does not stop playback; a STOP-mode suspend would
 # (audio_busy() in drivers/audio/audio.ad says when not to).
 #
+# Clicks: the MQS pins idle low (0 V) while MQS is off, and silence is a
+# 50 % duty cycle (1.65 V on average), so switching on or off would put a
+# 1.65 V step into the jack's coupling capacitor: a thump in the ears.  So
+# a start begins with a ramp of the DC from full negative (0 V) up to zero
+# (1.65 V) over MQS_RAMP_MS before any sound, and a stop ramps it back
+# down and holds it there for a block or two before the clocks go off.  The sound
+# itself fades in and out in drivers/audio/audio.ad.  How much of the
+# thump is left is for the kit to tell (docs/audio.md).
+#
 # UNTESTED ON HARDWARE.  Tested against register models
 # (tests/imxrt/models/sai_model.ad, edma_model.ad), which compute the
 # sample rate from the clock registers on their own and capture what the
 # SAI would send.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import thread_sleep, sched_running, sched_in_handler
 from soc.imxrt.reg import reg_rd, reg_wr
 from soc.imxrt.sai import sai_tx_setup, sai_tx_enable, sai_tx_stop, sai_tx_underflowed, I2S_TDR
 from soc.imxrt.edma import edma_ring16, edma_start, edma_stop, edma_saddr, edma_ack
@@ -100,6 +110,7 @@ MQS_RATE_MAX: uint32 = 48000         # unchecked: policy, the highest (MCLK 12.2
 MQS_BLOCK: uint32 = 256              # unchecked: policy, frames a DMA half (5.8 ms at 44.1 kHz)
 MQS_FIFO_WM: uint32 = 1              # unchecked: PJRC's TCR1 watermark for MQS
 PLL4_LOCK_SPINS: uint32 = 100000     # unchecked: policy, register reads to wait for the lock (lock time is under 1 ms)
+MQS_RAMP_MS: uint32 = 100            # unchecked: policy, the DC ramp at a start and a stop
 
 # what the last mqs_clock_plan chose
 mp_n1: uint32 = 0
@@ -117,6 +128,10 @@ mqs_irqs: uint64 = 0
 mqs_fifo_errors: uint64 = 0          # the SAI FIFO ran empty (the DMA was late)
 mqs_dma_errors: uint64 = 0
 mqs_lock_fails: uint32 = 0
+mqs_phase: uint32 = 0                # 0 sound, 1 ramp up, 2 ramp down, 3 and 4 hold at 0 V, 5 off now
+mqs_rk: uint32 = 0                   # ramp blocks done
+mqs_rn: uint32 = 0                   # ramp blocks in all
+mqs_down_req: uint32 = 0             # a thread asks for the ramp down
 
 
 # The dividers and PLL4 setting for sample rate fs (pure arithmetic, into
@@ -227,10 +242,13 @@ def mqs_start(fs: uint32) -> int32:
     v2: uint32 = reg_rd(g + IOMUXC_GPR_GPR2) & (0xFFFFFFFF ^ (IOMUXC_GPR_GPR2_MQS_OVERSAMPLE | IOMUXC_GPR_GPR2_MQS_CLK_DIV | IOMUXC_GPR_GPR2_MQS_EN))
     reg_wr(g + IOMUXC_GPR_GPR2, v2 | IOMUXC_GPR_GPR2_MQS_SW_RST)
     reg_wr(g + IOMUXC_GPR_GPR2, v2 | IOMUXC_GPR_GPR2_MQS_EN)
-    # both halves filled before the DMA starts: the first samples are not
-    # held back by 2 blocks of silence
-    mqs_fill_fn(mqs_buf, MQS_BLOCK)
-    mqs_fill_fn(cast[Ptr[uint32]](cast[uint64](mqs_buf) + cast[uint64](MQS_BLOCK) * 4), MQS_BLOCK)
+    # the ramp up: its first two blocks in the two halves before the DMA starts
+    mqs_rn = (fs * MQS_RAMP_MS / 1000 + MQS_BLOCK - 1) / MQS_BLOCK
+    mqs_rk = 0
+    mqs_phase = 1
+    mqs_down_req = 0
+    _block(mqs_buf)
+    _block(cast[Ptr[uint32]](cast[uint64](mqs_buf) + cast[uint64](MQS_BLOCK) * 4))
     sai_tx_setup(SAI3_BASE, 1, 3, MQS_FIFO_WM)
     edma_ring16(DMA0_BASE, DMAMUX_BASE, 0, DMA_SRC_SAI3_TX, cast[uint64](mqs_buf), 2 * MQS_BLOCK * 4, SAI3_BASE + I2S_TDR)
     mqs_rate = mqs_rate_now()
@@ -240,11 +258,71 @@ def mqs_start(fs: uint32) -> int32:
     return cast[int32](mqs_rate)
 
 
-# Stop: SAI, DMA, MQS, PLL4 off (the MQS pins go low: a click on the line;
-# docs/audio.md).
+# One block of the DC ramp into dst: up from -32768 (phase 1) or down to it
+# (phase 2), the same on both pins.
+def _ramp(dst: Ptr[uint32]):
+    total: uint32 = mqs_rn * MQS_BLOCK
+    i: uint32 = 0
+    while i < MQS_BLOCK:
+        pos: uint32 = mqs_rk * MQS_BLOCK + i
+        if mqs_phase == 2:
+            pos = total - 1 - pos
+        v: uint32 = cast[uint32](cast[int32](pos * 32768 / total) - 32768) & 0xFFFF
+        dst[i] = v | (v << 16)
+        i = i + 1
+    mqs_rk = mqs_rk + 1
+    if mqs_rk >= mqs_rn:
+        if mqs_phase == 1:
+            mqs_phase = 0
+        else:
+            mqs_phase = 3
+
+
+# The next block for the DMA, whatever the phase.
+def _block(dst: Ptr[uint32]):
+    if mqs_phase == 0 and mqs_down_req != 0:
+        mqs_phase = 2
+        mqs_rk = 0
+    if mqs_phase == 1 or mqs_phase == 2:
+        _ramp(dst)
+        return
+    if mqs_phase >= 3:
+        # 0 V on both pins, two blocks: the DMA has to play out the ramp's
+        # last block (queued at the interrupt before) and the first of these
+        i: uint32 = 0
+        while i < MQS_BLOCK:
+            dst[i] = 0x80008000
+            i = i + 1
+        mqs_phase = mqs_phase + 1       # 5: off at the next interrupt
+        return
+    if mqs_fill_fn(dst, MQS_BLOCK) != 0:
+        mqs_phase = 2                   # silence for the idle time: down, then off
+        mqs_rk = 0
+
+
+# Ask for the ramp down; the interrupt switches everything off after it.
+def mqs_ramp_down():
+    mqs_down_req = 1
+
+
+# Stop: the ramp down (waited for, when called by a thread), then SAI, DMA,
+# MQS and PLL4 off.
 def mqs_stop() -> int32:
+    if mqs_on != 0 and sched_running != 0 and sched_in_handler() == 0 and mqs_phase != 5:
+        mqs_down_req = 1
+        k: uint32 = 0
+        while mqs_on != 0 and k < 100:  # the ramp is ~0.1 s; at most 0.5 s
+            thread_sleep(5)
+            k = k + 1
+    _off()
+    return 0
+
+
+def _off():
     irq: uint32 = cpu_irq_save()
     mqs_on = 0
+    mqs_phase = 0
+    mqs_down_req = 0
     cpu_irq_restore(irq)
     sai_tx_stop(SAI3_BASE)
     edma_stop(DMA0_BASE, DMAMUX_BASE, 0)
@@ -253,7 +331,6 @@ def mqs_stop() -> int32:
     ccm_gate_off(CCM_GATE_SAI3)
     reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_AUDIO_SET, CCM_ANALOG_PLL_AUDIO_POWERDOWN)
     mqs_rate = 0
-    return 0
 
 
 # eDMA channel 0 (IRQ 0 on the RT1062): the DMA has finished one half of the
@@ -268,9 +345,10 @@ def dma0_irq_handler():
         half: Ptr[uint32] = mqs_buf
         if cast[uint64](s) < cast[uint64](mqs_buf) + cast[uint64](MQS_BLOCK) * 4:
             half = cast[Ptr[uint32]](cast[uint64](mqs_buf) + cast[uint64](MQS_BLOCK) * 4)
-        stop: int32 = mqs_fill_fn(half, MQS_BLOCK)
-        if sai_tx_underflowed(SAI3_BASE) != 0:
-            mqs_fifo_errors = mqs_fifo_errors + 1
-        if stop != 0:
-            mqs_stop()                  # silence for the idle time: the clocks off
+        if mqs_phase == 5:
+            _off()                      # the ramp is down and 0 V playing: off
+        else:
+            _block(half)
+            if sai_tx_underflowed(SAI3_BASE) != 0:
+                mqs_fifo_errors = mqs_fifo_errors + 1
     cpu_irq_restore(irq)

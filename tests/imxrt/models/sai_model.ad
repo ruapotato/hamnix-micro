@@ -90,7 +90,6 @@ def msa_wr(off: uint64, v: uint32):
             fef = 0                     # FEF is write-one-to-clear
         # the control bits as written (TE, BCE, FRDE, FWDE, the interrupt enables)
         msa_tcsr = (v & 0xF0000F03) | fef
-        msa_tcsr = msa_tcsr & (0xFFFFFFFF ^ 0x03000000)
         msa_serve()
     elif off >= 0xC and off <= 0x1C:
         msa_tcr[(off - 0x8) >> 2] = v
@@ -148,7 +147,7 @@ def msa_tick(frames: uint32):
         return
     ok: uint32 = msa_mqs_ok()
     i: uint32 = 0
-    while i < frames:
+    while i < frames and (msa_tcsr & 0x80000000) != 0:      # an interrupt may switch it off between frames
         l: uint32 = _pop()
         msa_serve()
         r: uint32 = _pop()

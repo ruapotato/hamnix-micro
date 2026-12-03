@@ -19,8 +19,10 @@
 #   8. the kit's drivers against register models: PSRAM on FlexSPI2, the
 #      ST7796 panel and its colour console, the CardKB's codes   (kittest.sh)
 #   9. the kit as a whole system: the Teensy's memory, the panel, touch and
-#      keyboard as models, the gesture shell flick driven and photographed
-#                                                                (kitsys.sh)
+#      keyboard as models, the gesture shell flick driven and photographed;
+#      sound through the real driver into SAI3/eDMA models, captured and
+#      checked bit for bit; the Music app                        (kitsys.sh)
+#  10. what playback costs, in instructions under -icount     (audioload.sh)
 # PJRC_CORES=<checkout of PaulStoffregen/cores> adds the comparisons with
 # PJRC's files (FCB, pin table); without it they are skipped, with a note.
 # Exit status: number of failed steps.
@@ -70,5 +72,6 @@ step pwrtest bash tests/imxrt/pwrtest.sh
 step kittest bash tests/imxrt/kittest.sh
 [ -f tests/imxrt/t41mem.sh ] && step t41mem bash tests/imxrt/t41mem.sh
 step kitsys bash tests/imxrt/kitsys.sh
+step audioload bash tests/imxrt/audioload.sh
 echo "[imxrt] $failed failed steps"
 exit $failed

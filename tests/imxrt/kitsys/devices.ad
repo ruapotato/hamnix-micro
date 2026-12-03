@@ -34,13 +34,18 @@
 #                      esc, del, tab, space, or a letter after "fn-" for
 #                      Fn + letter = Ctrl); the write returns when the
 #                      driver has read them all
-#   /dev/model/audio   capture on | capture off: while on, every frame the
+#   /dev/model/audio   bench N: audio_fill (the DMA interrupt's work) for N
+#                      blocks of 256 frames from a full ring, timed by TIMER1
+#                      with interrupts held off (under QEMU's -icount shift=0
+#                      a count is 40 instructions: tests/imxrt/audioload.sh);
+#                      only while the output is off.
+#                      capture on | capture off: while on, every frame the
 #                      SAI model sends goes to the third UART (UART2, a file:
 #                      tests/imxrt/kitsys.sh), 4 bytes, left then right,
 #                      little-endian.  Read: "fs F rem R te 0|1 mqs 0|1
 #                      frames N empty N unserved N overflow N badcfg N
 #                      dmairqs N irqs N fifoerr N dmaerr N captured N
-#                      ticks N": fs is the rate the clock registers make by
+#                      ticks N bench N": fs is the rate the clock registers make by
 #                      the model's own arithmetic (rem: millionths of a Hz
 #                      over), mqs 1 when the SAI, GPR2 (MQS on, divider 0)
 #                      and the clock gates are as MQS needs
@@ -71,7 +76,7 @@ from tests.imxrt.models.st7796_model import sm_reset, sm_byte, sm_px, sm_pixels,
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
 from soc.imxrt.reg import reg_rd
 from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
-from drivers.audio.audio import audio_init, audio_fill
+from drivers.audio.audio import audio_init, audio_fill, au_head, au_tail, au_cap, au_on
 from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_fn, msa_out_set, msa_tcsr, msa_frames, msa_empty, msa_unserved, msa_overflow, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
 
@@ -546,6 +551,7 @@ kau_fs: uint32 = 0
 kau_cap: uint32 = 0
 kau_captured: uint64 = 0
 kau_ticks: uint64 = 0
+kau_bench: uint64 = 0                   # TIMER1 counts (25 MHz) the last bench took
 
 
 def _nvic_on(irq: uint32):
@@ -644,6 +650,8 @@ def _audio_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         i = i + 1
     dt_s(&o, "ticks ")
     dt_u(&o, kau_ticks)
+    dt_s(&o, " bench ")
+    dt_u(&o, kau_bench)
     dt_c(&o, 10)
     return devtree_text(&t[0], o.n, buf, n, pos)
 
@@ -653,8 +661,36 @@ def _audio_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     dt_in(&s, buf, n)
     if dt_end(&s) != 0:
         return cast[int64](n)
+    ok: uint32 = 0
+    if dt_word(&s, "bench") != 0:
+        nb: uint64 = dt_num(&s, 0, &ok)
+        if ok == 0 or nb == 0 or nb > 100000 or au_on != 0:
+            return dt_fail(-22, "audio model: bench N (1..100000), with the output off")
+        h: uint32 = au_head
+        t: uint32 = au_tail
+        # timed by TIMER1 counting down at 25 MHz, with interrupts held off
+        # (nothing else runs meanwhile): under -icount shift=0 a count is
+        # 40 instructions
+        irq: uint32 = cpu_irq_save()
+        mmio_write32(0x40001000, 0)
+        mmio_write32(0x40001008, 0xFFFFFFFF)
+        mmio_write32(0x40001004, 0xFFFFFFFF)
+        mmio_write32(0x40001000, 1)
+        c0: uint32 = mmio_read32(0x40001004)
+        k: uint64 = 0
+        while k < nb:
+            au_tail = au_head + au_cap  # a full ring of whatever it holds
+            audio_fill(&kau_dmabuf[0], 256)
+            k = k + 1
+        c1: uint32 = mmio_read32(0x40001004)
+        mmio_write32(0x40001000, 0)
+        cpu_irq_restore(irq)
+        kau_bench = cast[uint64](c0 - c1)
+        au_head = h
+        au_tail = t
+        return cast[int64](n)
     if dt_word(&s, "capture") == 0:
-        return dt_fail(-22, "audio model: capture on|off")
+        return dt_fail(-22, "audio model: capture on|off, bench N")
     if dt_word(&s, "on") != 0:
         kau_cap = 1
     elif dt_word(&s, "off") != 0:

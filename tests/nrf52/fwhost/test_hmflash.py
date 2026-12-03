@@ -199,11 +199,11 @@ def sim_tests():
     B = hmflash.Image(A.base, A.data, "B")
     # up to six pages of the unused space below /bin (which starts at
     # 0x60000): blank in A, so they are only written, not erased.  How many
-    # there are depends on how big the kernel is.
+    # there are depends on how big the kernel is (one since the USB stack).
     nb = 0
     while nb < 6 and A.page(0x60000 - (nb + 1) * 0x1000) == b"\xff" * 0x1000:
         nb += 1
-    assert nb >= 2, "fewer than 2 blank pages below /bin"
+    assert nb >= 1, "no blank page below /bin (the kernel fills its room: append pages behind the image instead, as fwupdate_test.py does)"
     for k in range(nb):
         struct.pack_into("<I", B.data, 0x60000 - A.base - (k + 1) * 0x1000 + 8, 0xB0B0B0B0)
     struct.pack_into("<I", B.data, 0x3000 + 0x400, 0x12345678)

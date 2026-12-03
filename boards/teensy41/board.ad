@@ -345,8 +345,11 @@ T41_SCALING: uint32 = 1             # unchecked: policy (0: the core stays at 60
 t41_lv_measured: Array[4, uint32]   # each level's core clock, measured at boot (DWT against SysTick's 100 kHz)
 
 
+t41_clk_broken: uint32 = 0          # a change timed out: no more changes (the governor would retry every 20 ms, spinning in the tick)
+
+
 def _scaling() -> uint32:
-    if T41_SCALING != 0 and clk_scaling_ok() != 0:
+    if T41_SCALING != 0 and t41_clk_broken == 0 and clk_scaling_ok() != 0:
         return 1
     return 0
 
@@ -370,7 +373,11 @@ def board_cpu_set_level(level: uint32) -> uint32:
         if level == 0:
             return board_cpu_hz()
         return 0
-    if clk_set_level(level) != clk_lv_hz[level]:
+    t0: uint32 = clk_timeouts
+    hz: uint32 = clk_set_level(level)
+    if clk_timeouts != t0:
+        t41_clk_broken = 1
+    if hz != clk_lv_hz[level]:
         return 0
     return clk_lv_hz[level]
 
@@ -592,6 +599,8 @@ def _clock_start():
         i = i - 1
         clk_set_level(i)
         t41_lv_measured[i] = measure_core_hz(10)
+    if clk_timeouts != 0:
+        t41_clk_broken = 1              # the governor leaves the clock where it is
     kputs("clock levels, measured (DWT cycles per SysTick ms):")
     i = 0
     while i < CLK_NLEV:

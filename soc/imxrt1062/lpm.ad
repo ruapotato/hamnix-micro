@@ -18,7 +18,12 @@
 #
 # What wakes it: any interrupt among IRQ 0..31 (the GPC cannot mask those;
 # the console's LPUART6 is 25, LPI2C1 28) and any of IRQ 32..159 the GPC's
-# IMR1..4 leave unmasked; GPT1 (IRQ 100, the tick) is unmasked here.  Not
+# IMR1..4 leave unmasked.  All of them are unmasked here but IRQ 41 (the
+# erratum's, below), so that WAIT is woken by whatever would end a plain
+# WFI: a driver that waits for its interrupt (a SAI, a DMA channel) needs
+# nothing of its own.  An unmasked line whose interrupt the NVIC has
+# disabled can then restart the clocks without waking the core: the sleep
+# goes on as a plain WFI, which costs current, not correctness.  Not
 # SysTick: it is the core's, and stops with it.
 #
 # Erratum ERR050143 (IMXRT1060CE, "CCM: SoC will enter low power mode
@@ -75,9 +80,14 @@ def _gpc_mask(irq: uint32, masked: uint32):
 
 
 # Once, before the first WAIT: IRQ 41 pending for ever and masked in the
-# GPC; the given wake-up interrupt (>= 32) unmasked; CLPCR in RUN.
+# GPC, every other interrupt unmasked (the tick's, `wake_irq`, among them);
+# CLPCR in RUN.
 def lpm_init(wake_irq: uint32):
     reg_wr(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR1, reg_rd(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR1) | IOMUXC_GPR_GPR1_GINT)
+    i: uint64 = 0
+    while i < 4:
+        reg_wr(GPC_BASE + GPC_IMR + i * 4, 0)
+        i = i + 1
     _gpc_mask(GPR_IRQ_IRQ, 1)
     if wake_irq >= 32:
         _gpc_mask(wake_irq, 0)

@@ -218,7 +218,10 @@ CCM_CLPCR is set to WAIT for that WFI and back to RUN after it: the CCM
 then gates the ARM clock at its source; the PLLs, the oscillator and the
 peripherals (their gates set to 3, "on in run and wait") keep running, so
 nothing has to be restored. The GPC wakes it on any interrupt it does not
-mask: IRQ 0 to 31 always (the console's LPUART6 is 25), GPT1 unmasked.
+mask: IRQ 0 to 31 always (the console's LPUART6 is 25), and every other
+one is unmasked but the erratum's IRQ 41, so whatever would end a plain
+WFI ends WAIT (an audio driver waiting for its SAI or DMA interrupt needs
+nothing of its own).
 `/dev/power/ctl` counts `wait_entries`; `wait 0` turns it off for
 comparison.
 

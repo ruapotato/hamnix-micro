@@ -283,8 +283,12 @@ def test_gpt():
 def test_lpm():
     rom_state(3)
     cm_live = 1
+    cm_gpc[3] = 0xFFFFFFFF                              # IMR2..4 as if something had masked them
+    cm_gpc[4] = 0xFFFFFFFF
+    cm_gpc[5] = 0xFFFFFFFF
     lpm_init(GPT1_IRQ)
-    check(cast[uint32]((m_gpr[1] & 0x1000) != 0 and (cm_gpc[2] & (1 << 9)) != 0 and (cm_gpc[4] & (1 << 4)) == 0 and (m_ccm[0x54 >> 2] & 3) == 0), "lpm: GPR1.GINT keeps IRQ 41 pending, the GPC masks it; GPT1 (IRQ 100) unmasked; CLPCR in RUN")
+    check(cast[uint32]((m_gpr[1] & 0x1000) != 0 and cm_gpc[2] == (1 << 9) and (m_ccm[0x54 >> 2] & 3) == 0), "lpm: GPR1.GINT keeps IRQ 41 pending, the GPC masks only it; CLPCR in RUN")
+    check(cast[uint32](cm_gpc[3] == 0 and cm_gpc[4] == 0 and cm_gpc[5] == 0), "lpm: every other interrupt 64..159 unmasked in the GPC (GPT1's 100 among them): whatever ends a WFI ends WAIT")
     lpm_wait_arm()
     clpcr: uint32 = m_ccm[0x54 >> 2]
     check(cast[uint32](cm_viol == 0 and cm_lpm_sets == 1 and lpm_waits == 1), "lpm: CLPCR set to WAIT with IRQ 41 unmasked at that moment (ERR050143)")

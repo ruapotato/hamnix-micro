@@ -100,8 +100,8 @@ expect "mv" $S '^moved-n$'
 expect "Ctrl-C ends a pipeline (cat | wc: both wait, the shell names no group for them)" $S '^pipeline interrupted 130$'
 expect "kill PID ends the background job" $S '^\[1\]\+ Done ptest loop$'
 # milestone 5: namespaces
-[ "$(grep -c '^6 18 87$' $S)" = 1 ] && ok "ns: the boot namespace has six binds (no /sd)" || bad "ns: '6 18 87' seen $(grep -c '^6 18 87$' $S) times, expected 1"
-expect "ns: a bind made inside \`ns { }\` (rfork RFNAMEG, a nested vfork) works there" $S '^7 21 112$'
+[ "$(grep -c '^7 21 106$' $S)" = 1 ] && ok "ns: the boot namespace has seven binds (no /sd; /net since the USB functions)" || bad "ns: '7 21 106' seen $(grep -c '^7 21 106$' $S) times, expected 1"
+expect "ns: a bind made inside \`ns { }\` (rfork RFNAMEG, a nested vfork) works there" $S '^8 24 131$'
 expect "ns: ... and is invisible to the shell" $S '^cat: cannot open /tmp/un/afile: .*file does not exist'
 expect "union: merged listing of two directories" $S '^3 3 19$'
 expect "union: lookup order" $S '^from-a$'

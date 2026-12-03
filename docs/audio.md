@@ -63,9 +63,19 @@ n1 4, n2 15, PJRC's dividers; 48000: 688.128 MHz, 4, 14; 8000: 655.36 MHz,
 clock gates are set to 11 (on in run and wait modes), so a WFI idle does
 not stop playback; a STOP-mode suspend would. `audio_busy()` says when the
 output runs; power code that wants STOP mode should not enter it then.
-The eDMA and the SAI's registers run on the bus clocks, which must stay
-on; how slow they may get was not looked at (the DMA moves 176 KB/s at
-44.1 kHz, a small load at any bus clock the core keeps).
+The eDMA and the SAI's registers run on the bus clocks (IPG), which follow
+the core clock; at the slowest level (24 MHz) the DMA's 176 KB/s at
+44.1 kHz is still a small load. With the power work merged (the kernel's
+governor, 600/396/132/24 MHz, WAIT mode in idle: [`power.md`](power.md)):
+PLL4 is never touched by it; WAIT is woken by the DMA interrupt (the GPC
+masks only IRQ 41), so idle needs nothing from the audio driver; and while
+the output runs `drivers/audio/audio.ad` holds `power_cpu_floor(132 MHz)`
+(given back when the output stops, also when it stops by itself after the
+idle time): decoding 44.1 kHz PCM is about 21 M instructions a second
+(A.7), most of 24 MHz but 16 % of 132 MHz, the level the governor picks
+for that load anyway; the floor spares the ring the governor's 20 ms to
+notice. The kit tests run on QEMU's one clock level, so the floor's effect
+on the Teensy is untried.
 
 ### A.3 Memory
 

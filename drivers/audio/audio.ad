@@ -51,12 +51,20 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed
 from kernel.sync import Mutex, mutex_init, mutex_lock, mutex_unlock, mutex_register
 from kernel.rt import rt_memcpy
+from kernel.power import power_cpu_floor, pw_floor_hz
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 
 AU_UNITY: int32 = 32768              # gain 1.0 (Q15)
 AU_RAMP: int32 = 8192                # the most the gain moves in one block (4 blocks from 0 to 1)
 AU_WAIT_TICKS: uint64 = 100          # a full-ring writer looks again at least this often (ms)
 AU_TITLE: uint32 = 48
+# While the output runs the core clock stays at or above this (kernel/power.ad's
+# governor, docs/power.md): decoding 44.1 kHz 16-bit stereo takes about 21 M
+# instructions a second (docs/audio.md, A.7), most of 24 MHz but 16 % of
+# 132 MHz, the level the governor itself picks for that load; the floor saves
+# the ring from the 20 ms the governor needs to notice.  The sample rate
+# does not depend on it (PLL4).
+AU_CPU_FLOOR_HZ: uint32 = 132000000
 AU_BIG: uint32 = 256                 # a write of this many frames starts the output at once
 
 au_ring: Ptr[uint32]
@@ -190,7 +198,16 @@ def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
         au_dry_frames = 0
         stop = 1
     cpu_irq_restore(irq)
+    if stop != 0:
+        _floor_off()
     return stop
+
+
+# Give the clock floor back (if it is still ours).  Any context: lowering
+# the floor changes no clock, the governor follows the load.
+def _floor_off():
+    if pw_floor_hz == AU_CPU_FLOOR_HZ:
+        power_cpu_floor(0)
 
 
 # ---- starting and stopping the sink -----------------------------------------------
@@ -213,6 +230,7 @@ def _start() -> int32:
         return -5
     au_hw_rate = cast[uint32](r)
     au_starts = au_starts + 1
+    power_cpu_floor(AU_CPU_FLOOR_HZ)
     return 0
 
 
@@ -225,6 +243,7 @@ def _stop():
     au_dry_frames = 0
     cpu_irq_restore(irq)
     au_stop_fn()
+    _floor_off()
 
 
 # Start the sink if there is something to play and nothing holds it back.

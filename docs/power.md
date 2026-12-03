@@ -194,7 +194,7 @@ oscillator at 950 mV, the time-out counted.
 | uSDHC1 (microSD) | PLL2 PFD0 / 2 | no |
 | FlexSPI (the program flash) | whatever the boot ROM chose; refused if it is the core's | must not |
 | FlexSPI2 (PSRAM) | as `soc/imxrt1062/psram.ad` sets it | no |
-| SAI3 / MQS (audio, branch fw-audio) | PLL4, the audio PLL | no |
+| SAI3 / MQS (audio, `soc/imxrt1062/mqs.ad`) | PLL4, the audio PLL | no |
 | FlexPWM1 (backlight) | IPG | **yes**: its frequency, not its duty (20 kHz at 150 MHz IPG, 3.2 kHz at 24 MHz) |
 | every peripheral's registers | IPG (the bus) | yes, which only changes how fast a register access is |
 
@@ -206,6 +206,8 @@ the SAI/MQS roots. The SAI's register bus is IPG and follows the core
 clock; its bit clock does not. If decoding needs a minimum clock, call
 `power_cpu_floor(hz)` (kernel/power.ad) while playing and `power_cpu_floor(0)`
 after; without it the governor goes by load, which decoding counts as.
+(Done, 2026-12-02: the sound output holds a 132 MHz floor while it runs and
+gives it back when it stops; its DMA is IRQ 0: [`audio.md`](audio.md), A.2.)
 GPT1 is IRQ 100 in `boards/teensy41/vectors.S`; the `.rept` blocks around
 it were split, and the checker (`tests/imxrt/check_regs.py`) now expands the
 table and checks each named handler's IRQ number, so a SAI entry can be

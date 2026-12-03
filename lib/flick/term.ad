@@ -22,7 +22,8 @@
 # f, ESC [ n G / d (column, row), ESC [ n J / K (erase), ESC [ n P / @
 # (delete / insert characters), ESC [ ... m (colours: 0 1 7 22 27 30-37 39
 # 40-47 49 90-97 100-107), ESC [ ? 25 h / l (cursor on / off), ESC [ s / u,
-# ESC 7 / 8 (save / restore the cursor).  Anything else is read and dropped.
+# ESC 7 / 8 (save / restore the cursor), ESC ] ... BEL (flick's own: edit,
+# below).  Anything else is read and dropped.
 
 from lib.flick.sb import op_fill, op_filla, op_textn
 
@@ -388,8 +389,14 @@ def term_feed(c: uint32):
             tm_state = 0
         elif c == 40 or c == 41 or c == 35:
             tm_state = 3
+        elif c == 93:                   # ESC ]: an operating system command
+            tm_state = 4
+            tm_on = 0
         else:
             tm_state = 0
+        return
+    if tm_state >= 4:
+        _osc(c)
         return
     if tm_state == 3:
         tm_state = 0
@@ -436,6 +443,49 @@ def term_feed(c: uint32):
             tm_x = TERM_COLS - 1
     elif c >= 32 and c <= 126:
         _put(c)
+
+
+# ESC ] ... BEL (or ESC backslash): xterm's operating system command.  Only flick's
+# own is acted on: "51;edit;PATH", which /bin/edit writes to open PATH in
+# flick's editor (tm_req holds the path, tm_req_new says it came); the rest
+# is read and dropped.
+TM_OSC: uint32 = 136
+tm_osc: Array[136, uint8]
+tm_on: uint32 = 0
+tm_req: Array[128, uint8]
+tm_req_new: uint32 = 0
+
+
+def _osc(c: uint32):
+    if tm_state == 5:                   # ESC inside: the end (ESC backslash), or not
+        tm_state = 0
+        if c == 92:
+            _osc_done()
+        return
+    if c == 7:
+        tm_state = 0
+        _osc_done()
+    elif c == 27:
+        tm_state = 5
+    elif tm_on + 1 < TM_OSC:
+        tm_osc[tm_on] = cast[uint8](c)
+        tm_on = tm_on + 1
+
+
+def _osc_done():
+    tm_osc[tm_on] = 0
+    p: Ptr[uint8] = "51;edit;"
+    i: uint32 = 0
+    while p[i] != 0:
+        if tm_osc[i] != p[i]:
+            return
+        i = i + 1
+    k: uint32 = 0
+    while tm_osc[i + k] != 0 and k < 127:
+        tm_req[k] = tm_osc[i + k]
+        k = k + 1
+    tm_req[k] = 0
+    tm_req_new = 1
 
 
 def term_feeds(s: Ptr[uint8]):
@@ -601,6 +651,17 @@ def term_key(c: uint32):
     b: Array[1, uint8]
     b[0] = cast[uint8](c)
     sys_write(tm_kfd, &b[0], 1)
+
+
+# Type the n bytes of s at the shell (a pasted text: newlines as Enter).
+def term_type(s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        c: uint32 = cast[uint32](s[i])
+        if c == 10:
+            c = 13
+        term_key(c)
+        i = i + 1
 
 
 def term_running() -> uint32:

@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- edit FILE: open FILE in flick's text editor
+# (lib/flick/edit.ad), from the shell in flick's terminal.
+#
+# The editor lives in flick's process, so this program only asks: it writes
+# xterm's operating system command ESC ] 51;edit;PATH BEL to its standard
+# output, which in flick's terminal is the pipe flick reads
+# (lib/flick/term.ad picks the command out of the stream), and ends at once;
+# flick opens PATH and brings the editor to the front.  PATH is made
+# absolute against the shell's directory.  Anywhere else (the serial
+# console: standard output is not a pipe) it says so and fails; vi is there.
+#
+#   edit FILE
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_fdslot_kind(pid: int32, fdnum: int32) -> int32
+
+DEVFD_PIPE_W: int32 = 3
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def wr(fd: int32, s: Ptr[uint8]):
+    sys_write(fd, s, cast[uint64](slen(s)))
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc != 2:
+        wr(2, "usage: edit FILE\n")
+        return 2
+    if sys_fdslot_kind(0, 1) != DEVFD_PIPE_W:
+        wr(2, "edit: opens flick's editor; run it in flick's terminal (here: vi)\n")
+        return 1
+    a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    p: Array[160, uint8]
+    n: uint32 = 0
+    if a[0] != 47:
+        if sys_getcwd(&p[0], 128) <= 0:
+            p[0] = 47
+            p[1] = 0
+        n = slen(&p[0])
+        if n == 0 or p[n - 1] != 47:
+            p[n] = 47
+            n = n + 1
+    k: uint32 = 0
+    while a[k] != 0 and n < 127:
+        p[n] = a[k]
+        n = n + 1
+        k = k + 1
+    p[n] = 0
+    if a[k] != 0:
+        wr(2, "edit: the path is too long\n")
+        return 1
+    wr(1, "\x1b]51;edit;")
+    wr(1, &p[0])
+    wr(1, "\x07")
+    return 0

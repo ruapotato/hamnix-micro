@@ -592,3 +592,41 @@ def mu_sub(out: Ptr[uint8]):
     nm: Array[32, uint8]
     mu_title(&nm[0], 32)
     put_s(out, &o[0], &nm[0])
+
+
+# Play `path` (Files' tap on a sound file): the list becomes the sound
+# files of its folder and that one plays; a file the list cannot hold is
+# listed alone.  0, or -1.
+def mu_open(path: Ptr[uint8]) -> int32:
+    mu_stop()
+    n: uint32 = slen(path)
+    k: uint32 = n
+    while k > 0 and path[k - 1] != 47:
+        k = k - 1
+    mu_n = 0
+    if k > 1 and k < 64:
+        d: Array[64, uint8]
+        j: uint32 = 0
+        while j + 1 < k:
+            d[j] = path[j]
+            j = j + 1
+        d[j] = 0
+        _scan(&d[0])
+    i: uint32 = 0
+    while i < mu_n:
+        p: Ptr[uint8] = _path(i)
+        e: uint32 = 0
+        while p[e] != 0 and p[e] == path[e]:
+            e = e + 1
+        if p[e] == 0 and path[e] == 0:
+            return mu_play(cast[int32](i))
+        i = i + 1
+    if n + 1 > MU_PATH:
+        return -1
+    mu_n = 1
+    q: Ptr[uint8] = _path(0)
+    i = 0
+    while i <= n:
+        q[i] = path[i]
+        i = i + 1
+    return mu_play(0)

@@ -22,8 +22,9 @@ PROGS_SKIP := crel
 # The gesture shell on the kit's panel (docs/flick-micro.md); the WAV player
 # for /dev/audio (docs/audio.md); the TCP/IP stack, its tools and ssh
 # (docs/net.md: they run once the board's USB controller driver gives it
-# /net/ether0) and the crypto's known-answer tests.
-PROGS_BOARD := flick play netd netrx ping nc ssh cryptotest
+# /net/ether0), the crypto's known-answer tests, and edit, which opens
+# flick's editor from its terminal.
+PROGS_BOARD := flick play netd netrx ping nc ssh cryptotest edit
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768
@@ -37,3 +38,7 @@ GROW_ls := 65536
 GROW_tail := 131072
 GROW_cut := 131072
 GROW_exportfs := 65536
+# flick's heap (lib/flick/fheap.ad: Files' tables, the editor's text, the
+# clipboard) behind its 28 KiB: a 64 KiB region, which is where flick lies
+# anyway (between the console shell's 448 KiB and the terminal's shell).
+GROW_flick := 65536

@@ -1049,7 +1049,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, ticks, consctl, eia1, flash, flashctl and nine driver directories and files (mux since milestone 8, gpioev since the robot files)" $S '^17 17 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, ticks, consctl, eia1, flash, flashctl and ten driver directories and files (mux since milestone 8, gpioev since the robot files, sd since the card's export for USB)" $S '^18 18 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P

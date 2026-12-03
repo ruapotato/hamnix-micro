@@ -24,7 +24,8 @@
 #             bit per endpoint and direction) and started one after the
 #             other (_kick), endpoint 0 first.  The interface's transfers
 #             are cut into packets here.  EasyDMA reads and writes RAM only:
-#             the core never hands over flash.
+#             a packet whose data is in flash (a program that writes a
+#             string constant to /dev/usb/9p) is copied to dc_bounce first.
 #   endpoint 0   EP0SETUP: the request is in registers.  Data to the host:
 #             a DMA transfer per packet, EP0DATADONE when the host has
 #             taken it, TASKS_EP0STATUS after the last.  Data from the host:
@@ -140,6 +141,7 @@ CHIP_REV_REG: uint64 = 0x10000134            # unchecked: the revision word Nord
 USB_EP_SIZE: uint32 = 64                 # unchecked: full-speed bulk and control packet size (USB 2.0, 5.5.3, 5.8.3)
 READY_SPINS: uint32 = 200000             # unchecked: this driver's bound on the wait for EVENTCAUSE.READY ("a few microseconds")
 DMA_SPINS: uint32 = 20000                # unchecked: this driver's bound on the wait for a DMA transfer to end (dc_ep_abort; one takes about 1 us per 64 bytes)
+RAM_START: uint32 = 0x20000000           # unchecked: the Data RAM's start (product specification, memory map); EasyDMA reaches nothing else
 DC_EP_MAX: uint32 = 7                    # unchecked: endpoints 1..7 in each direction (product specification, USBD; 8 is isochronous)
 
 # The DMA transfers wanted (dc_want): bit n loads a packet into IN endpoint
@@ -153,6 +155,7 @@ dc_dma: uint32 = 0                       # 1 + the bit of the transfer that runs
 dc_ready_fail: uint64 = 0
 dc_dma_wait: uint64 = 0
 dc_setup: Array[8, uint8]
+dc_bounce: Array[64, uint8]              # a packet whose data is in flash, for its DMA transfer
 # per IN endpoint 0..7: what is left of the transfer
 in_buf: Array[8, uint32]
 in_left: Array[8, uint32]
@@ -196,7 +199,14 @@ def _kick():
     dc_dma = b + 1
     task: uint64 = 0
     if b < WANT_OUT:
-        _wr(USBD_EPIN_PTR + _o(b), in_buf[b])
+        src: uint32 = in_buf[b]
+        if src < RAM_START:                 # EasyDMA reads RAM only: a packet from flash goes through dc_bounce
+            k: uint32 = 0
+            while k < in_pkt[b]:
+                dc_bounce[k] = cast[Ptr[uint8]](cast[uint64](src))[k]
+                k = k + 1
+            src = cast[uint32](cast[uint64](&dc_bounce[0]))
+        _wr(USBD_EPIN_PTR + _o(b), src)
         _wr(USBD_EPIN_MAXCNT + _o(b), in_pkt[b])
         task = USBD_TASKS_STARTEPIN + 4 * cast[uint64](b)
     else:

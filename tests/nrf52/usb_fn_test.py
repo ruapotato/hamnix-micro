@@ -439,7 +439,7 @@ try:
     check(code == 0x2001 and sids == struct.pack("<II", 1, 0x10001), "mtp: GetStorageIDs: one storage")
     si, code, _ = mtp(M, 0x1005, (0x10001,))
     desc = mtp_str(si, 26)[0] if si else ""
-    check(code == 0x2001 and desc == "/tmp", "mtp: GetStorageInfo: read-write, the storage is /tmp")
+    check(code == 0x2001 and desc == "tmp", "mtp: GetStorageInfo: read-write, the storage is named tmp (its directory's last name)")
     hd, code, _ = mtp(M, 0x1007, (0x10001, 0, 0xFFFFFFFF))
     handles = list(struct.unpack_from("<%dI" % struct.unpack_from("<I", hd)[0], hd, 4)) if hd else []
     names = {}

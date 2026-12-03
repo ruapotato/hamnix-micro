@@ -815,10 +815,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     fid_drop(fi)
                 fi = fi + 1
             r = 1
-        elif r == 0 and usbdev != 0 and last_read != -19 and last_read != -4:
-            # the host went (a reset, the cable, the port closed and opened):
-            # forget its fids and serve the next client; ENODEV: the 9p
-            # function was taken off the USB port, and the server ends
+        elif r <= 0 and usbdev != 0 and last_read != -19 and last_read != -4:
+            # the host went (a reset, the cable, the port closed and opened:
+            # the kernel ends the read under way, so the next byte starts a
+            # message), or what came was not 9P (ModemManager's probes of a
+            # new serial port): forget the fids and serve the next client.
+            # ENODEV: the 9p function was taken off the USB port: the end.
             fu: uint32 = 0
             while fu < EXPORTFS_NFID:
                 if f_used[fu] != 0:

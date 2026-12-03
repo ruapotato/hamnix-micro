@@ -574,6 +574,8 @@ def _sd_oc(arg: uint64, open: uint32) -> int64:
 
 
 def _sd_io(write: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if fat_exported == 0:                   # (a redirection's device channel does not open it)
+        return dt_fail(-16, "sd: the card's file system is in use here: open /dev/sd/data to export it")
     if ((n | pos) & 511) != 0:
         return dt_fail(-22, "sd: whole sectors of 512 bytes at multiples of 512")
     lba: uint64 = pos / 512

@@ -9,6 +9,8 @@
 #                               leaves the bus and comes back as the new
 #                               device, and the programs the functions need
 #                               are started
+#     usb set -n FUNCTION...    the same, starting no programs (start your own,
+#                               e.g. `mtpd -r /n/flash &`, before or after)
 #     usb start                 start the programs that are missing
 #     usb reenumerate           leave the bus and come back
 #     usb detach | attach       the pull-up off (the host sees no device) / on
@@ -233,6 +235,10 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             cmd[o] = p[o]
             o = o + 1
         i: int32 = 2
+        quiet: uint32 = 0
+        if argc > 2 and word_at(cast[Ptr[uint8]](argv[2]), 0, "-n") != 0:
+            quiet = 1                       # start no programs: the caller starts its own
+            i = 3
         while i < argc:
             w: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
             if o + slen(w) + 2 > 95:
@@ -248,8 +254,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         cmd[o] = 0
         if ctl_write(&cmd[0]) != 0:
             return 1
-        sys_sleep_ms(500)
-        start_missing()
+        if quiet == 0:
+            sys_sleep_ms(500)
+            start_missing()
         return 0
     if word_at(a, 0, "start") != 0:
         read_conf()
@@ -257,5 +264,5 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return 0
     if word_at(a, 0, "reenumerate") != 0 or word_at(a, 0, "detach") != 0 or word_at(a, 0, "attach") != 0:
         return ctl_write(a)
-    say("usage: usb [set FUNCTION... | start | reenumerate | detach | attach | boot]\n  functions: serial 9p drive mtp net ecm\n")
+    say("usage: usb [set [-n] FUNCTION... | start | reenumerate | detach | attach | boot]\n  functions: serial 9p drive mtp net ecm\n")
     return 2

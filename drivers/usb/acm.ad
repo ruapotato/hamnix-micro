@@ -32,6 +32,7 @@ from fs.devtree import DtOut, dt_c, dt_s, dt_u
 from drivers.usb.dc import dc_ep_in, dc_ep_out, dc_ep0_status, dc_poll, dc_delay_us
 from drivers.usb.usb import usb_reply, usb_recv, usb_ep0buf, usb_state, usb_susp, fn_kind, fn_ein, fn_eout, USB_CONFIGURED, FN_SERIAL
 from drivers.tty.console import ec_muted
+from drivers.usb.raw import raw_reopen
 
 TXRING: uint32 = 256      # unchecked: this driver's choice (a power of two)
 TX_WAIT_STEPS: uint32 = 400   # unchecked: this driver's choice: x 50 us = 20 ms for the host to take a packet
@@ -81,6 +82,8 @@ def acm_setup(f: uint32, rt: uint32, rq: uint32, vl: uint32, wl: uint32) -> uint
                 usb_cons_opens = usb_cons_opens + 1
             if (vl & 1) != 0:
                 cons_stalled = 0
+        elif acm_dtr[1] != cast[uint8](vl & 1):
+            raw_reopen()                    # the 9p line opened or closed: a new session's bytes start afresh
         acm_dtr[l] = cast[uint8](vl & 1)
         dc_ep0_status()
         return 1

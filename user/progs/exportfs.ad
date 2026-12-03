@@ -28,6 +28,14 @@
 #                                 client that goes away is forgotten and the
 #                                 next one served, until the function is
 #                                 taken off the port (docs/usb.md)
+#     exportfs -n [DIR]           serve DIR on a network call: a listener of
+#                                 netd starts it with the call on its
+#                                 descriptors 0 and 1 ("listen tcp 564
+#                                 /bin/exportfs -n /" in /etc/net.conf;
+#                                 docs/net.md): 9P over TCP, which Linux
+#                                 mounts with mount -t 9p -o trans=tcp.  No
+#                                 authentication: whoever reaches the port
+#                                 has DIR
 #     exportfs /dev/mux/export [DIR]
 #                                 serve DIR to the host tool that shares
 #                                 the console line (tools/hmterm.py; the
@@ -50,6 +58,7 @@
 # The server ends when its connection is closed.
 
 from board.progs import EXPORTFS_MSIZE, EXPORTFS_NFID, EXPORTFS_DLIST
+from lib.net.dial import NetConn, net_listen_fd, net_read, net_write
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def hmicro_heap(bytes: uint64) -> uint64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -148,10 +157,18 @@ def path_of(i: uint32) -> Ptr[uint8]:
     return cast[Ptr[uint8]](f_path_base + cast[uint64](i * PATHMAX))
 
 
+netc: NetConn
+netmode: uint32 = 0
+
+
 def read_exact(buf: Ptr[uint8], n: uint32) -> int32:
     got: uint32 = 0
     while got < n:
-        r: int64 = sys_read(rfd, cast[Ptr[uint8]](cast[uint64](buf) + cast[uint64](got)), cast[uint64](n - got))
+        r: int64 = 0
+        if netmode != 0:
+            r = net_read(&netc, cast[Ptr[uint8]](cast[uint64](buf) + cast[uint64](got)), n - got, 0)
+        else:
+            r = sys_read(rfd, cast[Ptr[uint8]](cast[uint64](buf) + cast[uint64](got)), cast[uint64](n - got))
         last_read = r
         if r <= 0:
             return -1
@@ -166,6 +183,11 @@ def reply(t: uint32, end: uint32) -> int32:
     tx[5] = rx[5]
     tx[6] = rx[6]
     done: uint32 = 0
+    if netmode != 0:
+        if net_write(&netc, &tx[0], end) < 0:
+            wfail = 1
+            return -1
+        return 0
     while done < end:
         w: int64 = sys_write(wfd, &tx[done], cast[uint64](end - done))
         if w <= 0:
@@ -723,7 +745,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     msize = EXPORTFS_MSIZE
     max_msize = EXPORTFS_MSIZE
     if argc < 2:
-        say("usage: exportfs -s NAME [DIR]   or   exportfs [-t SECONDS] DEVICE [DIR]\n")
+        say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     a1: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
     dirarg: int32 = 2
@@ -757,8 +779,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         rfd = sv[1]
         wfd = sv[1]
         dirarg = 3
+    elif a1[0] == 45 and a1[1] == 110 and a1[2] == 0:
+        net_listen_fd(&netc, 0)         # a call from netd's listener
+        netmode = 1
     elif a1[0] == 45:
-        say("usage: exportfs -s NAME [DIR]   or   exportfs [-t SECONDS] DEVICE [DIR]\n")
+        say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     else:
         fd: int32 = sys_open_mode(a1, 2)

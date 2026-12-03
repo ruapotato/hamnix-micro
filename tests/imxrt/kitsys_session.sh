@@ -243,7 +243,8 @@ touch_ tap 246 228                      # next: Ab tone
 sh 'sleep 1'
 frame music-next
 sh 'echo music-5; cat /dev/audioctl'
-sh 'sleep 7'                            # Ab tone and adpcm end; bad-24bit is skipped; the rest play on
+touch_ tap 246 228                      # next again: adpcm (1 s)
+sh 'sleep 5'                            # adpcm ends; bad-24bit is skipped; the rest play on
 sh 'echo music-6; cat /dev/audioctl'
 touch_ swipe 160 2 160 200              # close Music: the sound stops
 sh 'sleep 1'

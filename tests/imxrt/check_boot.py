@@ -233,7 +233,9 @@ def main(argv):
     check(vec[15] == syms['systick_handler'] | 1 and vec[14] == syms['pendsv_handler'] | 1 and vec[11] == syms['svc_handler'] | 1, 'SysTick, PendSV and SVCall are the kernel\'s handlers')
     girq = hdr.irqs['GPT1_IRQn']
     check(vec[16 + girq] == syms['board_gpt1_handler'] | 1, 'IRQ %d (GPT1_IRQn) is the scheduler tick (board_gpt1_handler)' % girq)
-    others = set(vec[16 + i] for i in range(nvec - 16) if i != irq and i != girq)
+    dma = hdr.irqs['DMA0_DMA16_IRQn']
+    check(vec[16 + dma] == syms['dma0_irq_handler'] | 1 and syms['dma0_irq_handler'] != syms['irq_default_handler'], 'IRQ %d (DMA0_DMA16_IRQn) is the sound output\'s DMA handler (soc/imxrt1062/mqs.ad)' % dma)
+    others = set(vec[16 + i] for i in range(nvec - 16) if i != irq and i != girq and i != dma)
     check(others == {syms['irq_default_handler'] | 1}, 'every other interrupt goes to irq_default_handler (reported as unexpected)')
 
     # ---- HEX file

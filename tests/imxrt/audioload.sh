@@ -68,7 +68,7 @@ for name, (n, rate, what) in frames.items():
     d = ms[name][0] - base
     secs = n / rate
     mips = d / secs                 # ms of icount time per second of sound = M instructions per second
-    print('[audioload]   decoding %-42s %6.1f M instructions per second of sound = %5.2f %% of 600 MHz' % (what, mips, mips / 6))
+    print('[audioload] ok: decoding %-42s %6.1f M instructions per second of sound = %5.2f %% of 600 MHz' % (what, mips, mips / 6))
     if mips > 60:
         print('[audioload] FAIL: %s needs more than 10 %% of the processor' % what)
         rc = 1
@@ -80,7 +80,7 @@ for tag, what in (('B-unity', 'gain 1 (vol 100)'), ('B-vol60', 'vol 60 (a multip
         continue
     per = int(m.group(1)) * 40 / 2000           # TIMER1 counts x 40 = instructions; per block of 256 frames
     mips = per * 44100 / 256 / 1e6
-    print('[audioload]   interrupt (audio_fill), %-28s %6.0f instructions a block of 256 frames, %4.2f M a second at 44.1 kHz = %5.2f %%' % (what, per, mips, mips / 6))
+    print('[audioload] ok: interrupt (audio_fill), %-28s %6.0f instructions a block of 256 frames, %4.2f M a second at 44.1 kHz = %5.2f %%' % (what, per, mips, mips / 6))
 print('[audioload] the kernel side besides: one eDMA interrupt a block (172 a second at 44.1 kHz), a write() of the ring (memcpy) per 1024 frames')
 sys.exit(rc)
 PY

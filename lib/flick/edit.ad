@@ -1,0 +1,1571 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's text editor: one file at a time, in a gap buffer
+# in flick's heap (lib/flick/fheap.ad).
+#
+#   the window (320 x 460):   a toolbar (the file's name, * when it has
+#                             unsaved changes, and five buttons: Paste, Sel,
+#                             Find, # (line numbers), Save; while text is
+#                             selected: Copy, Cut, Paste, All, Done), the
+#                             find bar when it is open, then the text: the
+#                             terminal's 6 x 13 font, wrapped at a word
+#                             (52 columns, 47 with line numbers), tabs to
+#                             the next multiple of 4
+#   touch:                    tap places the cursor; drag or fling scrolls;
+#                             a long press selects the word under the
+#                             finger, and moving on (before lifting)
+#                             extends the selection; while there is one a
+#                             tap moves its end there
+#   keys:                     the arrows (with a selection: they extend
+#                             it), Enter, Tab, backspace; Esc ends a
+#                             selection or the find bar; Ctrl+S save,
+#                             Ctrl+F find, Ctrl+A all, Ctrl+C / X / V copy,
+#                             cut, paste, Ctrl+L line numbers
+#
+# Closing the window (swipe down from the top, F4, the card's x) with unsaved
+# changes asks Save / Discard / Cancel first: flick asks ed_may_close().
+#
+# The text: at most ED_MAX bytes (and what flick's heap can give: the block
+# grows by brk as the text does).  A larger file is opened read-only, its
+# first part shown and a message saying so.  Device files whose name ends
+# in "ctl" (/dev/power/ctl, /dev/audioctl ...) are read once and a save
+# writes the text to them; other device files are not opened (their reads
+# wait for input, and flick must not wait).  Files without write permission
+# (/bin, /proc) open read-only.
+#
+# The display list is the same number of ops for every keystroke (per row of
+# text: the selection, the line number and the text, each an empty fill when
+# there is none; one op for the cursor, drawn behind the text; the toolbar's
+# ops), so /dev/draw compares the lists op by op and a keystroke damages
+# only the rows it changed and the cursor (docs/flick-micro.md, section 6d,
+# has the numbers).
+
+from lib.flick.sb import op_fill, op_filla, op_rfill, op_text, op_textn, op_textc, put_u, put_s, slen, sb_sc
+from lib.flick.fheap import fh_ed_want, fh_ptr, FH_ED, clip_set, clip_text, clip_n, CLIP_TEXT
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+extern def sys_get_jiffies() -> uint64
+
+EC_BG: uint32 = 0x0a0a0f
+EC_BAR: uint32 = 0x12121a
+EC_SURF: uint32 = 0x1a1a24
+EC_PRI: uint32 = 0x4a9eff
+EC_ACC: uint32 = 0xe94560
+EC_TXT: uint32 = 0xd1d5db
+EC_WHITE: uint32 = 0xffffff
+EC_DIM: uint32 = 0x888899
+EC_LNUM: uint32 = 0x555566
+EC_SEL: uint32 = 0x24406a
+EC_BOX: uint32 = 0x24243a
+
+ED_MAX: uint32 = 16384              # the most text the editor holds (flick's block: 64 KB at most, GROW_flick)
+ED_TB: int32 = 28                   # the toolbar; the find bar is as tall
+ED_LH: int32 = 13                   # a row of text
+ED_ROWS: uint32 = 40                # rows the tables below have room for
+ED_TAP: int32 = 14
+ED_LONG: uint64 = 500
+ED_HDR: uint32 = 1024               # the heap in front of the text: 4 x 40 x 4 + 40 + 40 + 128
+
+ed_on: uint32 = 0                   # a buffer is open
+ed_path: Array[128, uint8]          # "" for a new buffer that has no name yet
+ed_b: Ptr[uint8] = cast[Ptr[uint8]](0)
+ed_cap: uint32 = 0
+ed_gs: uint32 = 0                   # the gap: ed_b[ed_gs .. ed_ge)
+ed_ge: uint32 = 0
+ed_cur: uint32 = 0                  # the cursor (a position in the text)
+ed_anc: int32 = -1                  # the selection's other end, -1 none
+ed_goal: int32 = -1                 # the column up/down keep to
+ed_top: uint32 = 0                  # the first row shown starts here
+ed_topline: uint32 = 1              # the line (from 1) ed_top is in
+ed_follow: uint32 = 1               # the cursor is to be brought into view
+ed_mod: uint32 = 0                  # unsaved changes
+ed_ro: uint32 = 0                   # read-only
+ed_ctl: uint32 = 0                  # a ctl file: saved by writing, not created
+ed_lnum: uint32 = 0                 # line numbers shown
+ed_msg: Array[64, uint8]
+ed_msg_err: uint32 = 0
+ed_want_close: uint32 = 0           # the close prompt was answered: flick closes the window
+ed_saves: uint32 = 0
+
+# the rows shown (_layout)
+ed_nrows: uint32 = 33               # rows of text that fit now
+ed_nr: uint32 = 0                   # rows there are (the text may end sooner)
+# (these tables and the find, replace and Save-as fields are in the heap,
+# in front of the text: ED_HDR bytes; _bind)
+ed_rs: Ptr[uint32] = cast[Ptr[uint32]](0)   # row starts
+ed_re: Ptr[uint32] = cast[Ptr[uint32]](0)   # row ends (the newline, or where it wraps)
+ed_rx: Ptr[uint32] = cast[Ptr[uint32]](0)   # the next row's start (> length: none)
+ed_rl: Ptr[uint32] = cast[Ptr[uint32]](0)   # the line number when the row starts a line, else 0
+ed_ty: int32 = 28                   # the text's top in the window
+
+# find and replace
+ed_find: uint32 = 0                 # 0 closed, 1 find, 2 find and replace
+ed_field: uint32 = 0                # typing goes to 0 the query, 1 the replacement
+ed_fq: Ptr[uint8] = cast[Ptr[uint8]](0)        # 40 bytes
+ed_fqn: uint32 = 0
+ed_rq: Ptr[uint8] = cast[Ptr[uint8]](0)        # 40 bytes
+ed_rqn: uint32 = 0
+
+# the prompt: 1 save changes before closing, 2 a name to save under
+ed_ask: uint32 = 0
+ed_sa: Ptr[uint8] = cast[Ptr[uint8]](0)        # 128 bytes
+ed_san: uint32 = 0
+ed_close_after: uint32 = 0          # Save as came from the close prompt
+
+# the finger
+ed_down: uint32 = 0
+ed_x0: int32 = 0
+ed_y0: int32 = 0
+ed_t0: uint64 = 0
+ed_drag: uint32 = 0
+ed_lp: uint32 = 0
+ed_scrolled: int32 = 0              # rows scrolled by this drag so far
+ed_vy: int32 = 0
+ed_vt: uint64 = 0
+ed_ly: int32 = 0
+ed_vel: int32 = 0                   # the fling, pixels a second
+ed_acc: int32 = 0                   # pixels of fling not yet a whole row
+ed_tick_t: uint64 = 0
+ed_btn: int32 = -1                  # the button under the finger
+
+
+def _now() -> uint64:
+    return sys_get_jiffies() * 10
+
+
+def _cpy(d: Ptr[uint8], s: Ptr[uint8], cap: uint32):
+    i: uint32 = 0
+    while s[i] != 0 and i + 1 < cap:
+        d[i] = s[i]
+        i = i + 1
+    d[i] = 0
+
+
+def _msg(a: Ptr[uint8], b: Ptr[uint8], err: uint32):
+    o: uint32 = 0
+    i: uint32 = 0
+    while a[i] != 0 and o < 62:
+        ed_msg[o] = a[i]
+        o = o + 1
+        i = i + 1
+    i = 0
+    while b[i] != 0 and o < 62:
+        ed_msg[o] = b[i]
+        o = o + 1
+        i = i + 1
+    ed_msg[o] = 0
+    ed_msg_err = err
+
+
+def _fail(what: Ptr[uint8]):
+    e: Array[48, uint8]
+    e[0] = 0
+    sys_errstr(&e[0], 48)
+    e[47] = 0
+    t: Array[64, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], what)
+    put_s(&t[0], &o[0], ": ")
+    _msg(&t[0], &e[0], 1)
+
+
+# s, at most m characters of it.
+def _textm(x: int32, y: int32, s: Ptr[uint8], m: uint32, rgb: uint32):
+    n: uint32 = slen(s)
+    if n > m:
+        n = m
+    op_textn(x, y, s, n, rgb)
+
+
+def _lower(c: uint32) -> uint32:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+
+def _ends(s: Ptr[uint8], t: Ptr[uint8]) -> uint32:
+    a: uint32 = slen(s)
+    b: uint32 = slen(t)
+    if b > a:
+        return 0
+    i: uint32 = 0
+    while i < b:
+        if s[a - b + i] != t[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+# ---- the gap buffer ---------------------------------------------------------------
+# The editor's part of the heap made `bytes` of text long (plus its tables in
+# front): the room for text, or 0.
+def _want(bytes: uint32) -> uint32:
+    r: uint32 = fh_ed_want(bytes + ED_HDR)
+    if r <= ED_HDR:
+        return 0
+    h: Ptr[uint8] = fh_ptr(FH_ED)
+    ed_rs = cast[Ptr[uint32]](h)
+    ed_re = cast[Ptr[uint32]](fh_ptr(FH_ED + 160))
+    ed_rx = cast[Ptr[uint32]](fh_ptr(FH_ED + 320))
+    ed_rl = cast[Ptr[uint32]](fh_ptr(FH_ED + 480))
+    ed_fq = fh_ptr(FH_ED + 640)
+    ed_rq = fh_ptr(FH_ED + 680)
+    ed_sa = fh_ptr(FH_ED + 720)
+    return r - ED_HDR
+
+
+def ed_len() -> uint32:
+    return ed_cap - (ed_ge - ed_gs)
+
+
+def _at(p: uint32) -> uint32:
+    if p < ed_gs:
+        return cast[uint32](ed_b[p])
+    return cast[uint32](ed_b[p + ed_ge - ed_gs])
+
+
+def _gap_to(p: uint32):
+    if p < ed_gs:
+        d: uint32 = ed_gs - p
+        k: uint32 = d
+        while k > 0:
+            k = k - 1
+            ed_b[ed_ge - d + k] = ed_b[p + k]
+        ed_gs = p
+        ed_ge = ed_ge - d
+    elif p > ed_gs:
+        d2: uint32 = p - ed_gs
+        k2: uint32 = 0
+        while k2 < d2:
+            ed_b[ed_gs + k2] = ed_b[ed_ge + k2]
+            k2 = k2 + 1
+        ed_gs = p
+        ed_ge = ed_ge + d2
+
+
+# Room in the gap for n more bytes (the heap grown if need be).  1, or 0 with
+# a message.
+def _room(n: uint32) -> uint32:
+    if ed_ge - ed_gs >= n:
+        return 1
+    if ed_len() + n > ED_MAX:
+        _msg("full: the editor holds 16 KB", "", 1)
+        return 0
+    want: uint32 = ed_cap + n + 2048 + ed_cap / 4
+    if want > ED_MAX:
+        want = ED_MAX
+    r: uint32 = _want(want)
+    if r == 0:
+        r = _want(ed_cap + n)
+    if r == 0:
+        _want(ed_cap)
+        _msg("full: no more memory for the text", "", 1)
+        return 0
+    if r > ED_MAX + 4096:
+        r = ED_MAX + 4096
+    ed_b = fh_ptr(FH_ED + ED_HDR)
+    # the text after the gap moves to the new end
+    tail: uint32 = ed_cap - ed_ge
+    k: uint32 = tail
+    while k > 0:
+        k = k - 1
+        ed_b[r - tail + k] = ed_b[ed_ge + k]
+    ed_ge = r - tail
+    ed_cap = r
+    return 1
+
+
+def _nl_count(a: uint32, b: uint32) -> uint32:
+    n: uint32 = 0
+    while a < b:
+        if _at(a) == 10:
+            n = n + 1
+        a = a + 1
+    return n
+
+
+# ---- rows ---------------------------------------------------------------------------
+def _cols() -> uint32:
+    if ed_lnum != 0:
+        return 47
+    return 52
+
+
+def _w(c: uint32, col: uint32) -> uint32:
+    if c == 9:
+        return 4 - col % 4
+    if c == 13:
+        return 0
+    return 1
+
+
+ed_nx: uint32 = 0                   # _row's second answer: the next row's start
+
+
+# The row starting at s: its end (a newline, the text's end, or where it
+# wraps: after the last space that fits, else at the column limit); the
+# next row's start in ed_nx (ed_len() + 1 when there is none).
+def _row(s: uint32) -> uint32:
+    n: uint32 = ed_len()
+    cols: uint32 = _cols()
+    p: uint32 = s
+    col: uint32 = 0
+    sp: uint32 = 0
+    while p < n:
+        c: uint32 = _at(p)
+        if c == 10:
+            ed_nx = p + 1
+            return p
+        w: uint32 = _w(c, col)
+        if col + w > cols:
+            if sp > s:
+                ed_nx = sp
+                return sp
+            ed_nx = p
+            return p
+        col = col + w
+        if c == 32 or c == 9:
+            sp = p + 1
+        p = p + 1
+    ed_nx = n + 1
+    return n
+
+
+# The start of the row position p is in.
+def _row_of(p: uint32) -> uint32:
+    ls: uint32 = p
+    while ls > 0 and _at(ls - 1) != 10:
+        ls = ls - 1
+    r: uint32 = ls
+    while 1 == 1:
+        _row(r)
+        if ed_nx > p:
+            return r
+        r = ed_nx
+
+
+# The start of the row before the one starting at s.
+def _prev_row(s: uint32) -> uint32:
+    if s == 0:
+        return 0
+    ls: uint32 = s - 1
+    while ls > 0 and _at(ls - 1) != 10:
+        ls = ls - 1
+    r: uint32 = ls
+    while 1 == 1:
+        _row(r)
+        if ed_nx >= s:
+            return r
+        r = ed_nx
+
+
+def _set_top(t: uint32):
+    if t > ed_top:
+        ed_topline = ed_topline + _nl_count(ed_top, t)
+    elif t < ed_top:
+        ed_topline = ed_topline - _nl_count(t, ed_top)
+    ed_top = t
+
+
+# ed_top lost (an edit before it): the row now at or before position t.
+def _retop(t: uint32):
+    if t > ed_len():
+        t = ed_len()
+    ed_top = _row_of(t)
+    ed_topline = 1 + _nl_count(0, ed_top)
+
+
+def _layout():
+    ed_nr = 0
+    n: uint32 = ed_len()
+    s: uint32 = ed_top
+    ln: uint32 = ed_topline
+    while ed_nr < ed_nrows and s <= n:
+        ed_rs[ed_nr] = s
+        ed_re[ed_nr] = _row(s)
+        ed_rx[ed_nr] = ed_nx
+        if s == 0 or _at(s - 1) == 10:
+            ed_rl[ed_nr] = ln
+            ln = ln + 1
+        else:
+            ed_rl[ed_nr] = 0
+        ed_nr = ed_nr + 1
+        s = ed_nx
+
+
+# The row of the layout position p is on, or -1.
+def _row_in(p: uint32) -> int32:
+    r: uint32 = 0
+    while r < ed_nr:
+        if p >= ed_rs[r] and p < ed_rx[r]:
+            return cast[int32](r)
+        r = r + 1
+    return -1
+
+
+# Scroll so that the cursor is on the screen.
+def _follow():
+    ed_follow = 0
+    if ed_cur < ed_top:
+        _set_top(_row_of(ed_cur))
+        _layout()
+        return
+    _layout()
+    if _row_in(ed_cur) >= 0:
+        return
+    t: uint32 = _row_of(ed_cur)
+    k: uint32 = 1
+    while k < ed_nrows and t > ed_top:
+        t = _prev_row(t)
+        k = k + 1
+    if t < ed_top:
+        t = ed_top
+    _set_top(t)
+    _layout()
+
+
+def _col_of(rs: uint32, p: uint32) -> uint32:
+    col: uint32 = 0
+    while rs < p:
+        col = col + _w(_at(rs), col)
+        rs = rs + 1
+    return col
+
+
+# The position at column `col` of the row starting at rs.
+def _pos_in(rs: uint32, col: uint32) -> uint32:
+    e: uint32 = _row(rs)
+    wrapped: uint32 = cast[uint32](ed_nx == e and e > rs)
+    p: uint32 = rs
+    c: uint32 = 0
+    while p < e:
+        w: uint32 = _w(_at(p), c)
+        if c + w > col:
+            break
+        c = c + w
+        p = p + 1
+    if wrapped != 0 and p == e:
+        p = e - 1
+    return p
+
+
+# ---- edits --------------------------------------------------------------------------
+def _sel(a: Ptr[uint32], b: Ptr[uint32]) -> uint32:
+    if ed_anc < 0:
+        return 0
+    x: uint32 = cast[uint32](ed_anc)
+    if x == ed_cur:
+        return 0
+    if x < ed_cur:
+        a[0] = x
+        b[0] = ed_cur
+    else:
+        a[0] = ed_cur
+        b[0] = x
+    return 1
+
+
+def _delete(a: uint32, b: uint32):
+    if b <= a:
+        return
+    if a < ed_top:
+        t: uint32 = ed_top
+        if t >= b:
+            t = t - (b - a)
+        else:
+            t = a
+        _gap_to(a)
+        ed_ge = ed_ge + (b - a)
+        _retop(t)
+    else:
+        _gap_to(a)
+        ed_ge = ed_ge + (b - a)
+    ed_cur = a
+    ed_mod = 1
+    ed_follow = 1
+
+
+def _ro() -> uint32:
+    if ed_ro != 0:
+        _msg("read-only", "", 1)
+        return 1
+    return 0
+
+
+def _del_sel() -> uint32:
+    a: Array[1, uint32]
+    b: Array[1, uint32]
+    if _sel(&a[0], &b[0]) == 0:
+        ed_anc = -1
+        return 0
+    ed_anc = -1
+    _delete(a[0], b[0])
+    return 1
+
+
+def _insert(s: Ptr[uint8], n: uint32):
+    if _ro() != 0:
+        return
+    _del_sel()
+    if n == 0 or _room(n) == 0:
+        return
+    _gap_to(ed_cur)
+    i: uint32 = 0
+    while i < n:
+        ed_b[ed_gs + i] = s[i]
+        i = i + 1
+    if ed_cur < ed_top:
+        _retop(ed_top + n)
+    ed_gs = ed_gs + n
+    ed_cur = ed_cur + n
+    ed_mod = 1
+    ed_follow = 1
+    ed_goal = -1
+
+
+def _insert1(c: uint32):
+    b: Array[1, uint8]
+    b[0] = cast[uint8](c)
+    _insert(&b[0], 1)
+
+
+def _copy() -> uint32:
+    a: Array[1, uint32]
+    b: Array[1, uint32]
+    if _sel(&a[0], &b[0]) == 0:
+        _msg("nothing selected", "", 1)
+        return 0
+    n: uint32 = b[0] - a[0]
+    _gap_to(b[0])                       # the selection in one piece, before the gap
+    if clip_set(&ed_b[a[0]], n, CLIP_TEXT) == 0:
+        _msg("too much to copy: the clipboard holds 2 KB", "", 1)
+        return 0
+    t: Array[24, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], "copied ")
+    put_u(&t[0], &o[0], cast[uint64](n), 1)
+    put_s(&t[0], &o[0], " bytes")
+    _msg(&t[0], "", 0)
+    return 1
+
+
+def _paste():
+    if clip_n == 0:
+        _msg("the clipboard is empty", "", 1)
+        return
+    # (copied out first: the text may grow the heap, which moves nothing,
+    # but the clipboard is copied a piece at a time below the gap anyway)
+    _insert(clip_text(), clip_n)
+
+
+# ---- files ------------------------------------------------------------------------
+def _rd32(b: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](b[o]) | (cast[uint32](b[o + 1]) << 8) | (cast[uint32](b[o + 2]) << 16) | (cast[uint32](b[o + 3]) << 24)
+
+
+def _base(p: Ptr[uint8]) -> Ptr[uint8]:
+    n: uint32 = slen(p)
+    while n > 0 and p[n - 1] != 47:
+        n = n - 1
+    return cast[Ptr[uint8]](cast[uint64](p) + cast[uint64](n))
+
+
+def _reset():
+    ed_cur = 0
+    ed_anc = -1
+    ed_goal = -1
+    ed_top = 0
+    ed_topline = 1
+    ed_follow = 1
+    ed_mod = 0
+    ed_ro = 0
+    ed_ctl = 0
+    ed_find = 0
+    ed_ask = 0
+    ed_fqn = 0
+    ed_rqn = 0
+    ed_want_close = 0
+    ed_msg[0] = 0
+    ed_msg_err = 0
+
+
+# An empty buffer with no name (the editor opened from home).  0, or -1.
+def ed_new() -> int32:
+    r: uint32 = _want(2048)
+    if r == 0:
+        return -1
+    _reset()
+    ed_b = fh_ptr(FH_ED + ED_HDR)
+    ed_cap = r
+    ed_gs = 0
+    ed_ge = r
+    ed_path[0] = 0
+    ed_on = 1
+    return 0
+
+
+# Open `path` (it need not exist: saving creates it).  0; -1 with a message
+# in ed_msg (the editor stays as it was); -2 when the buffer open now has
+# unsaved changes.
+def ed_open(path: Ptr[uint8]) -> int32:
+    if ed_on != 0 and ed_mod != 0:
+        _msg("unsaved changes: save or close first", "", 1)
+        return -2
+    st: Array[128, uint8]
+    size: uint32 = 0
+    mode: uint32 = 0
+    exists: uint32 = cast[uint32](sys_stat_p9(path, &st[0], 128) >= 41)
+    if exists != 0:
+        mode = _rd32(&st[0], 21)
+        size = _rd32(&st[0], 33)
+        if (mode & 0x80000000) != 0:
+            _msg(_base(path), " is a folder", 1)
+            return -1
+        if (mode & 0x00800000) != 0 and _ends(path, "ctl") == 0:
+            _msg(_base(path), " is a device: not opened", 1)
+            return -1
+    cap: uint32 = size + size / 4 + 1024
+    if cap < 2048:
+        cap = 2048
+    if cap > ED_MAX:
+        cap = ED_MAX
+    r: uint32 = _want(cap)
+    if r == 0:
+        r = _want(2048)
+    if r == 0:
+        _msg("no memory for the text", "", 1)
+        return -1
+    if r > ED_MAX:
+        r = ED_MAX
+    _reset()
+    ed_on = 1
+    ed_b = fh_ptr(FH_ED + ED_HDR)
+    ed_cap = r
+    _cpy(&ed_path[0], path, 128)
+    n: uint32 = 0
+    trunc: uint32 = 0
+    if exists != 0:
+        fd: int32 = sys_open(cast[Ptr[char]](path))
+        if fd < 0:
+            ed_gs = 0
+            ed_ge = ed_cap
+            _fail("cannot read")
+            ed_ro = 1
+            return 0
+        while 1 == 1:
+            if n == ed_cap:
+                # full: more room, up to the limit
+                if ed_cap >= ED_MAX:
+                    one: Array[1, uint8]
+                    if sys_read(fd, &one[0], 1) > 0:
+                        trunc = 1
+                    break
+                w: uint32 = ed_cap * 2
+                if w > ED_MAX:
+                    w = ED_MAX
+                g: uint32 = _want(w)
+                if g == 0:
+                    one2: Array[1, uint8]
+                    if sys_read(fd, &one2[0], 1) > 0:
+                        trunc = 1
+                    break
+                if g > ED_MAX:
+                    g = ED_MAX
+                ed_b = fh_ptr(FH_ED + ED_HDR)
+                ed_cap = g
+            got: int64 = sys_read(fd, &ed_b[n], cast[uint64](ed_cap - n))
+            if got <= 0:
+                break
+            n = n + cast[uint32](got)
+        sys_close(fd)
+    ed_gs = n
+    ed_ge = ed_cap
+    ed_ctl = cast[uint32](_ends(path, "ctl") != 0 or (mode & 0x00800000) != 0)
+    if exists != 0 and (mode & 0x92) == 0 and ed_ctl == 0:
+        ed_ro = 1
+        _msg("read-only", "", 0)
+    if trunc != 0:
+        ed_ro = 1
+        t: Array[64, uint8]
+        o: Array[1, uint32]
+        o[0] = 0
+        put_s(&t[0], &o[0], "too big: ")           # (the title then says "(ro)")
+        put_u(&t[0], &o[0], cast[uint64](n / 1024), 1)
+        put_s(&t[0], &o[0], " of ")
+        put_u(&t[0], &o[0], cast[uint64](size / 1024), 1)
+        put_s(&t[0], &o[0], " KB")
+        _msg(&t[0], "", 1)
+    if exists == 0:
+        _msg("new file", "", 0)
+    return 0
+
+
+def _write_all(fd: int32) -> uint32:
+    if ed_gs > 0 and sys_write(fd, &ed_b[0], cast[uint64](ed_gs)) != cast[int64](ed_gs):
+        return 0
+    t: uint32 = ed_cap - ed_ge
+    if t > 0 and sys_write(fd, &ed_b[ed_ge], cast[uint64](t)) != cast[int64](t):
+        return 0
+    return 1
+
+
+# Save the text.  1 when it was written.
+def ed_save() -> uint32:
+    if ed_path[0] == 0:
+        ed_ask = 2                      # it needs a name first
+        _cpy(&ed_sa[0], "/tmp/untitled.txt", 128)
+        ed_san = slen(&ed_sa[0])
+        return 0
+    if ed_ro != 0:
+        _msg("read-only: not saved", "", 1)
+        return 0
+    fd: int32 = -1
+    if ed_ctl != 0:
+        fd = sys_open_mode(&ed_path[0], 1)    # a device's ctl: written, not created
+    else:
+        fd = sys_open_write(&ed_path[0])
+    if fd < 0:
+        _fail("cannot save")
+        return 0
+    ok: uint32 = _write_all(fd)
+    if ok == 0:
+        _fail("save failed")
+    sys_close(fd)
+    if ok == 0:
+        return 0
+    ed_mod = 0
+    ed_saves = ed_saves + 1
+    t: Array[40, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], "saved, ")
+    put_u(&t[0], &o[0], cast[uint64](ed_len()), 1)
+    put_s(&t[0], &o[0], " bytes")
+    _msg(&t[0], "", 0)
+    return 1
+
+
+def ed_close():
+    ed_on = 0
+    ed_mod = 0
+    ed_ask = 0
+    ed_find = 0
+    ed_want_close = 0
+    ed_vel = 0
+    ed_cap = 0
+    ed_gs = 0
+    ed_ge = 0
+    ed_path[0] = 0
+    fh_ed_want(0)
+
+
+# Closing is asked for: 1 when the window may go now; 0 when the text has
+# unsaved changes (the prompt is shown; once it is answered ed_want_close
+# says so).
+def ed_may_close() -> uint32:
+    if ed_on == 0 or ed_mod == 0:
+        return 1
+    ed_ask = 1
+    return 0
+
+
+def ed_kb() -> uint32:
+    return 1
+
+
+# ---- find ---------------------------------------------------------------------------
+def _match(p: uint32) -> uint32:
+    if p + ed_fqn > ed_len():
+        return 0
+    i: uint32 = 0
+    while i < ed_fqn:
+        if _lower(_at(p + i)) != _lower(cast[uint32](ed_fq[i])):
+            return 0
+        i = i + 1
+    return 1
+
+
+def _find_next() -> uint32:
+    if ed_fqn == 0:
+        return 0
+    n: uint32 = ed_len()
+    s: uint32 = ed_cur
+    a: Array[1, uint32]
+    b: Array[1, uint32]
+    if _sel(&a[0], &b[0]) != 0:
+        s = a[0] + 1
+    k: uint32 = 0
+    while k <= n:
+        p: uint32 = (s + k) % (n + 1)
+        if _match(p) != 0:
+            ed_anc = cast[int32](p)
+            ed_cur = p + ed_fqn
+            ed_follow = 1
+            ed_msg[0] = 0
+            return 1
+        k = k + 1
+    _msg("not found", "", 1)
+    return 0
+
+
+def _replace_one() -> uint32:
+    a: Array[1, uint32]
+    b: Array[1, uint32]
+    if _sel(&a[0], &b[0]) == 0 or b[0] - a[0] != ed_fqn or _match(a[0]) == 0:
+        return _find_next()
+    if _ro() != 0:
+        return 0
+    _insert(&ed_rq[0], ed_rqn)
+    if ed_rqn == 0:
+        _del_sel()
+    return _find_next()
+
+
+def _replace_all():
+    if ed_fqn == 0 or _ro() != 0:
+        return
+    k: uint32 = 0
+    p: uint32 = 0
+    while p + ed_fqn <= ed_len():
+        if _match(p) != 0:
+            ed_anc = cast[int32](p)
+            ed_cur = p + ed_fqn
+            l0: uint32 = ed_len()
+            _insert(&ed_rq[0], ed_rqn)
+            if ed_rqn == 0:
+                _del_sel()
+            if ed_len() + ed_fqn != l0 + ed_rqn:
+                break                   # it did not fit
+            p = p + ed_rqn
+            k = k + 1
+        else:
+            p = p + 1
+    ed_anc = -1
+    t: Array[24, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], "replaced ")
+    put_u(&t[0], &o[0], cast[uint64](k), 1)
+    _msg(&t[0], "", 0)
+
+
+# ---- drawing ------------------------------------------------------------------------
+# The toolbar's buttons: 5 of 32 x 22 from x 152.
+def _btn_x(i: int32) -> int32:
+    return 152 + i * 34
+
+
+def _btn_label(i: int32) -> Ptr[uint8]:
+    if ed_anc >= 0:
+        if i == 0:
+            return "Copy"
+        if i == 1:
+            return "Cut"
+        if i == 2:
+            return "Paste"
+        if i == 3:
+            return "All"
+        return "Done"
+    if i == 0:
+        return "Paste"
+    if i == 1:
+        return "Sel"
+    if i == 2:
+        return "Find"
+    if i == 3:
+        return "#"
+    return "Save"
+
+
+def _btn_tap(i: int32):
+    if ed_anc >= 0:
+        if i == 0:
+            if _copy() != 0:
+                ed_anc = -1
+        elif i == 1:
+            if _ro() == 0 and _copy() != 0:
+                _del_sel()
+        elif i == 2:
+            _paste()
+        elif i == 3:
+            ed_anc = 0
+            ed_cur = ed_len()
+        else:
+            ed_anc = -1
+        return
+    if i == 0:
+        _paste()
+    elif i == 1:
+        ed_anc = cast[int32](ed_cur)    # a selection begins at the cursor: arrows and taps extend it
+        _msg("selecting: tap or use the arrows", "", 0)
+    elif i == 2:
+        if ed_find == 0:
+            ed_find = 1
+        else:
+            ed_find = 0
+        ed_field = 0
+        ed_follow = 1
+    elif i == 3:
+        ed_lnum = 1 - ed_lnum
+        _retop(ed_top)
+        ed_follow = 1
+    else:
+        ed_save()
+
+
+def _title(out: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    out[0] = 0
+    if ed_mod != 0:
+        put_s(out, &o[0], "*")
+    if ed_path[0] == 0:
+        put_s(out, &o[0], "untitled")
+    else:
+        put_s(out, &o[0], _base(&ed_path[0]))
+    if ed_ro != 0:
+        put_s(out, &o[0], " (ro)")
+
+
+# A text field at (x, y), w wide: its text (the end of it), the cursor if active.
+def _field(x: int32, y: int32, w: int32, s: Ptr[uint8], n: uint32, act: uint32):
+    c: uint32 = EC_SURF
+    if act != 0:
+        c = 0x2a2a3c
+    op_rfill(x, y, w, 22, 5, c)
+    m: uint32 = cast[uint32]((w - 12) / 6)
+    st: uint32 = 0
+    if n > m:
+        st = n - m
+    op_textn(x + 5, y + 5, &s[st], n - st, EC_WHITE)
+    if act != 0:
+        op_fill(x + 5 + cast[int32](n - st) * 6, y + 3, 2, 16, EC_PRI)
+    else:
+        op_fill(0, 0, 0, 0, EC_BG)
+
+
+def _find_btn(row: uint32, i: int32) -> int32:
+    return 214 + i * 52
+
+
+def _draw_find(x0: int32, y0: int32):
+    y: int32 = y0 + ED_TB
+    op_fill(x0, y, 320, ED_TB, EC_BAR)
+    op_text(x0 + 4, y + 8, "Find", EC_DIM)
+    _field(x0 + 34, y + 3, 176, &ed_fq[0], ed_fqn, cast[uint32](ed_field == 0))
+    op_rfill(x0 + 214, y + 3, 48, 22, 5, EC_SURF)
+    op_textc(x0 + 214, 48, y + 8, "Next", EC_WHITE)
+    op_rfill(x0 + 266, y + 3, 48, 22, 5, EC_SURF)
+    if ed_find == 1:
+        op_textc(x0 + 266, 48, y + 8, "Repl", EC_WHITE)
+        return
+    op_textc(x0 + 266, 48, y + 8, "Close", EC_WHITE)
+    y = y + ED_TB
+    op_fill(x0, y, 320, ED_TB, EC_BAR)
+    op_text(x0 + 4, y + 8, "With", EC_DIM)
+    _field(x0 + 34, y + 3, 176, &ed_rq[0], ed_rqn, cast[uint32](ed_field == 1))
+    op_rfill(x0 + 214, y + 3, 48, 22, 5, EC_SURF)
+    op_textc(x0 + 214, 48, y + 8, "Repl", EC_WHITE)
+    op_rfill(x0 + 266, y + 3, 48, 22, 5, EC_SURF)
+    op_textc(x0 + 266, 48, y + 8, "All", EC_WHITE)
+
+
+def _draw_ask(x0: int32, y0: int32):
+    op_filla(x0, y0, 320, 460, 0x000000, 140)
+    op_rfill(x0 + 20, y0 + 50, 280, 140, 14, EC_BOX)
+    if ed_ask == 1:
+        op_text(x0 + 36, y0 + 66, "Save the changes to", EC_WHITE)
+        t: Array[48, uint8]
+        _title(&t[0])
+        _textm(x0 + 36, y0 + 86, &t[0], 40, EC_WHITE)
+        op_text(x0 + 36, y0 + 106, "before closing?", EC_DIM)
+    else:
+        op_text(x0 + 36, y0 + 66, "Save as", EC_WHITE)
+        _field(x0 + 36, y0 + 90, 248, &ed_sa[0], ed_san, 1)
+    i: int32 = 0
+    while i < 3:
+        bx: int32 = 32 + i * 88
+        c: uint32 = EC_SURF
+        if i == 0:
+            c = EC_PRI
+        elif i == 1 and ed_ask == 1:
+            c = EC_ACC
+        if ed_btn == 100 + i:
+            c = 0x6ab0ff
+        op_rfill(x0 + bx, y0 + 140, 80, 34, 8, c)
+        l: Ptr[uint8] = "Save"
+        if i == 1:
+            l = "Discard"
+            if ed_ask == 2:
+                l = ""
+        elif i == 2:
+            l = "Cancel"
+        op_textc(x0 + bx, 80, y0 + 151, l, EC_WHITE)
+        i = i + 1
+
+
+# The window at (x0, y0), h pixels of it free (above the on-screen keyboard);
+# focus 0: a card's preview (no cursor).
+def ed_draw(x0: int32, y0: int32, focus: uint32, h: int32):
+    t: Array[64, uint8]
+    # the toolbar: always 1 + 1 + 5 x 2 ops
+    op_fill(x0, y0, 320, ED_TB, EC_BAR)
+    if ed_msg[0] != 0:
+        mc: uint32 = EC_DIM
+        if ed_msg_err != 0:
+            mc = EC_ACC
+        _textm(x0 + 6, y0 + 8, &ed_msg[0], 24, mc)
+    else:
+        _title(&t[0])
+        tc: uint32 = EC_WHITE
+        if ed_mod != 0:
+            tc = 0xfacc15
+        _textm(x0 + 6, y0 + 8, &t[0], 24, tc)
+    i: int32 = 0
+    while i < 5:
+        c: uint32 = EC_SURF
+        if ed_btn == i:
+            c = 0x34344a
+        elif ed_anc >= 0 and i == 4:
+            c = 0x24406a
+        op_rfill(x0 + _btn_x(i), y0 + 3, 32, 22, 5, c)
+        op_textc(x0 + _btn_x(i), 32, y0 + 8, _btn_label(i), EC_WHITE)
+        i = i + 1
+    ed_ty = ED_TB
+    if ed_find != 0:
+        _draw_find(x0, y0)
+        ed_ty = ED_TB * cast[int32](1 + ed_find)
+    rows: int32 = (h - ed_ty) / ED_LH
+    if rows < 1:
+        rows = 1
+    if rows > cast[int32](ED_ROWS):
+        rows = cast[int32](ED_ROWS)
+    saved: uint32 = ed_nrows
+    if sb_sc != 0:
+        # a card's preview: the rows that fit there, the view left as it is
+        ed_nrows = cast[uint32](rows)
+        _layout()
+    else:
+        if cast[uint32](rows) != ed_nrows:
+            ed_nrows = cast[uint32](rows)
+            ed_follow = 1
+        if ed_follow != 0:
+            _follow()
+        else:
+            _layout()
+    # the rows: always 3 ops each (selection, line number, text)
+    sa: Array[1, uint32]
+    sb: Array[1, uint32]
+    hs: uint32 = _sel(&sa[0], &sb[0])
+    xt: int32 = x0 + 1
+    if ed_lnum != 0:
+        xt = x0 + 31
+    # the cursor: one op, behind the text
+    cr: int32 = _row_in(ed_cur)
+    if cr >= 0 and focus != 0 and ed_ask == 0:
+        cx: int32 = cast[int32](_col_of(ed_rs[cr], ed_cur))
+        op_fill(xt + cx * 6, y0 + ed_ty + cr * ED_LH, 2, ED_LH, EC_PRI)
+    else:
+        op_fill(0, 0, 0, 0, EC_BG)
+    rb: Array[64, uint8]
+    r: uint32 = 0
+    while r < ed_nrows:
+        y: int32 = y0 + ed_ty + cast[int32](r) * ED_LH
+        if r >= ed_nr:
+            op_fill(0, 0, 0, 0, EC_BG)
+            op_fill(0, 0, 0, 0, EC_BG)
+            op_fill(0, 0, 0, 0, EC_BG)
+            r = r + 1
+            continue
+        rs: uint32 = ed_rs[r]
+        re: uint32 = ed_re[r]
+        # the selection's part of this row (a selected newline: one cell more)
+        if hs != 0 and sa[0] < ed_rx[r] and sb[0] > rs:
+            a: uint32 = sa[0]
+            if a < rs:
+                a = rs
+            b: uint32 = sb[0]
+            extra: int32 = 0
+            if b > re:
+                if ed_rx[r] == re + 1:
+                    extra = 6
+                b = re
+            ca: int32 = cast[int32](_col_of(rs, a))
+            cb: int32 = cast[int32](_col_of(rs, b))
+            op_fill(xt + ca * 6, y, (cb - ca) * 6 + extra, ED_LH, EC_SEL)
+        else:
+            op_fill(0, 0, 0, 0, EC_BG)
+        if ed_lnum != 0 and ed_rl[r] != 0:
+            o: Array[1, uint32]
+            o[0] = 0
+            put_u(&t[0], &o[0], cast[uint64](ed_rl[r] % 10000), 4)
+            k: uint32 = 0
+            while k < 3 and t[k] == 48:
+                t[k] = 32
+                k = k + 1
+            op_textn(x0 + 1, y, &t[0], 4, EC_LNUM)
+        else:
+            op_fill(0, 0, 0, 0, EC_BG)
+        # the row's characters, tabs as spaces
+        n: uint32 = 0
+        col: uint32 = 0
+        p: uint32 = rs
+        while p < re and n < 60:
+            ch: uint32 = _at(p)
+            w: uint32 = _w(ch, col)
+            if ch == 9:
+                while w > 0 and n < 60:
+                    rb[n] = 32
+                    n = n + 1
+                    w = w - 1
+                col = col + _w(9, col)
+            elif ch != 13:
+                rb[n] = cast[uint8](ch)
+                n = n + 1
+                col = col + 1
+            p = p + 1
+        e: uint32 = n
+        while e > 0 and rb[e - 1] == 32:
+            e = e - 1
+        if e > 0:
+            op_textn(xt, y, &rb[0], e, EC_TXT)
+        else:
+            op_fill(0, 0, 0, 0, EC_BG)
+        r = r + 1
+    if ed_ask != 0:
+        _draw_ask(x0, y0)
+    if sb_sc != 0:
+        ed_nrows = saved                # the preview's rows were for the card only
+
+
+# The card's line in the switcher.
+def ed_sub(out: Ptr[uint8]):
+    _title(out)
+
+
+# ---- touch ---------------------------------------------------------------------
+# The position at window (x, y) in the text.
+def _pos_at(x: int32, y: int32) -> uint32:
+    _layout()
+    if ed_nr == 0:
+        return 0
+    r: int32 = (y - ed_ty) / ED_LH
+    if y < ed_ty:
+        r = 0
+    if r >= cast[int32](ed_nr):
+        if ed_rx[ed_nr - 1] > ed_len():
+            return ed_len()
+        return ed_re[ed_nr - 1]
+    xt: int32 = 1
+    if ed_lnum != 0:
+        xt = 31
+    c: int32 = (x - xt + 3) / 6
+    if c < 0:
+        c = 0
+    return _pos_in(ed_rs[r], cast[uint32](c))
+
+
+def _word_at(p: uint32):
+    n: uint32 = ed_len()
+    a: uint32 = p
+    while a > 0 and _wordch(_at(a - 1)) != 0:
+        a = a - 1
+    b: uint32 = p
+    while b < n and _wordch(_at(b)) != 0:
+        b = b + 1
+    if b == a and b < n:
+        b = b + 1                       # not in a word: the one character
+    ed_anc = cast[int32](a)
+    ed_cur = b
+
+
+def _wordch(c: uint32) -> uint32:
+    return cast[uint32]((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45 or c == 46 or c == 47)
+
+
+# Scroll by n rows (negative: up).  1 when it moved.
+def _scroll(n: int32) -> uint32:
+    t: uint32 = ed_top
+    while n > 0:
+        _row(t)
+        if ed_nx > ed_len():
+            break
+        t = ed_nx
+        n = n - 1
+    while n < 0 and t > 0:
+        t = _prev_row(t)
+        n = n + 1
+    if t == ed_top:
+        return 0
+    _set_top(t)
+    return 1
+
+
+# The toolbar or find-bar button at (x, y): 0..4 toolbar, 10..13 find bar
+# (Next, Repl/Close, Repl, All), 20/21 a find field, 100..102 the prompt's;
+# -1 none.
+def _hit(x: int32, y: int32) -> int32:
+    if ed_ask != 0:
+        if y >= 136 and y < 180:
+            i: int32 = 0
+            while i < 3:
+                bx: int32 = 32 + i * 88
+                if x >= bx and x < bx + 80:
+                    return 100 + i
+                i = i + 1
+        return -1
+    if y < ED_TB:
+        if x >= 148:
+            k: int32 = (x - 150) / 34
+            if k > 4:
+                k = 4
+            if k < 0:
+                k = 0
+            return k
+        return -1
+    if ed_find != 0 and y < ED_TB * cast[int32](1 + ed_find):
+        row: int32 = (y - ED_TB) / ED_TB
+        if x < 212:
+            return 20 + row
+        if x < 264:
+            return 10 + row * 2
+        return 11 + row * 2
+    return -1
+
+
+def _act(h: int32):
+    if h >= 0 and h <= 4:
+        _btn_tap(h)
+    elif h == 10:
+        _find_next()
+    elif h == 11:
+        if ed_find == 1:
+            ed_find = 2
+            ed_field = 1
+        else:
+            ed_find = 0
+        ed_follow = 1
+    elif h == 12:
+        _replace_one()
+    elif h == 13:
+        _replace_all()
+    elif h == 20 or h == 21:
+        ed_field = cast[uint32](h - 20)
+    elif h >= 100:
+        _ask_answer(h - 100)
+
+
+# The prompt's button i: 0 Save, 1 Discard (close prompt only), 2 Cancel.
+def _ask_answer(i: int32):
+    a: uint32 = ed_ask
+    if i == 2:
+        ed_ask = 0
+        ed_close_after = 0
+        return
+    if a == 1:
+        ed_ask = 0
+        if i == 1:
+            ed_mod = 0
+            ed_want_close = 1
+            return
+        if ed_path[0] == 0:
+            ed_close_after = 1
+            ed_save()                   # asks for a name
+            return
+        if ed_save() != 0:
+            ed_want_close = 1
+        return
+    if i == 0:
+        ed_sa[ed_san] = 0
+        if ed_san == 0 or ed_sa[0] != 47:
+            _msg("a path from / please", "", 1)
+            return
+        ed_ask = 0
+        _cpy(&ed_path[0], &ed_sa[0], 128)
+        ed_ctl = 0
+        if ed_save() != 0 and ed_close_after != 0:
+            ed_want_close = 1
+        ed_close_after = 0
+
+
+def ed_touch(x: int32, y: int32, b: uint32) -> uint32:
+    now: uint64 = _now()
+    if b != 0 and ed_down == 0:
+        ed_down = 1
+        ed_x0 = x
+        ed_y0 = y
+        ed_ly = y
+        ed_t0 = now
+        ed_drag = 0
+        ed_lp = 0
+        ed_scrolled = 0
+        ed_vy = y
+        ed_vt = now
+        ed_vel = 0
+        ed_btn = _hit(x, y)
+        return cast[uint32](ed_btn >= 0)
+    if ed_down == 0:
+        return 0
+    dx: int32 = x - ed_x0
+    dy: int32 = y - ed_y0
+    moved: uint32 = cast[uint32](dx > ED_TAP or dx < 0 - ED_TAP or dy > ED_TAP or dy < 0 - ED_TAP)
+    if b != 0:
+        if ed_btn >= 0:
+            if moved != 0:
+                ed_btn = -1
+                return 1
+            return 0
+        if ed_lp != 0:
+            # the selection follows the finger
+            p: uint32 = _pos_at(x, y)
+            if p != ed_cur:
+                ed_cur = p
+                return 1
+            return 0
+        if ed_ask != 0 or y < ed_ty:
+            return 0
+        if ed_drag == 0 and (dy > ED_TAP or dy < 0 - ED_TAP):
+            ed_drag = 1
+        if ed_drag != 0:
+            if now - ed_vt >= 40:
+                ed_vy = ed_ly
+                ed_vt = now
+            ed_ly = y
+            want: int32 = (ed_y0 - y) / ED_LH
+            if want != ed_scrolled:
+                d: int32 = want - ed_scrolled
+                ed_scrolled = want
+                return _scroll(d)
+        return 0
+    # lifted
+    ed_down = 0
+    h: int32 = ed_btn
+    ed_btn = -1
+    if ed_lp != 0:
+        return 1
+    if ed_drag != 0:
+        dt: uint64 = now - ed_vt
+        if dt < 10:
+            dt = 10
+        v: int32 = (ed_vy - y) * 1000 / cast[int32](dt)
+        if (v > 300 or v < -300) and dt < 200:
+            ed_vel = v
+            ed_acc = 0
+            ed_tick_t = now
+        return 1
+    if moved != 0:
+        return 0
+    if h >= 0:
+        _act(h)
+        return 1
+    if ed_ask != 0:
+        return 0
+    if y >= ed_ty:
+        p2: uint32 = _pos_at(x, y)
+        if ed_anc < 0:
+            ed_cur = p2
+        else:
+            ed_cur = p2                 # with a selection: its end moves here
+        ed_goal = -1
+        ed_msg[0] = 0
+        return 1
+    return 0
+
+
+def ed_tick() -> uint32:
+    now: uint64 = _now()
+    if ed_down != 0 and ed_drag == 0 and ed_lp == 0 and ed_btn < 0 and ed_ask == 0 and ed_y0 >= ed_ty and now - ed_t0 >= ED_LONG:
+        ed_lp = 1
+        _word_at(_pos_at(ed_x0, ed_y0))
+        return 1
+    if ed_vel != 0 and ed_down == 0:
+        dt: uint64 = now - ed_tick_t
+        if dt == 0:
+            return 0
+        ed_tick_t = now
+        ed_acc = ed_acc + ed_vel * cast[int32](dt) / 1000
+        n: int32 = ed_acc / ED_LH
+        ed_acc = ed_acc - n * ED_LH
+        ed_vel = ed_vel - ed_vel * cast[int32](dt) / 250
+        if ed_vel < 120 and ed_vel > -120:
+            ed_vel = 0
+        if n != 0:
+            if _scroll(n) == 0:
+                ed_vel = 0
+            return 1
+    return 0
+
+
+# The finger was taken back (an edge swipe): nothing happens at its lift.
+def ed_cancel():
+    ed_down = 0
+    ed_drag = 0
+    ed_btn = -1
+
+
+def ed_busy() -> uint32:
+    return cast[uint32](ed_down != 0 or ed_vel != 0)
+
+
+# ---- keys ---------------------------------------------------------------------------
+def _field_key(s: Ptr[uint8], n: Ptr[uint32], cap: uint32, c: uint32) -> uint32:
+    if c == 8 or c == 127:
+        if n[0] > 0:
+            n[0] = n[0] - 1
+        return 1
+    if c >= 32 and c < 127 and n[0] + 1 < cap:
+        s[n[0]] = cast[uint8](c)
+        n[0] = n[0] + 1
+        return 1
+    return 0
+
+
+def _move_v(d: int32):
+    rs: uint32 = _row_of(ed_cur)
+    if ed_goal < 0:
+        ed_goal = cast[int32](_col_of(rs, ed_cur))
+    if d < 0:
+        if rs == 0:
+            ed_cur = 0
+            return
+        ed_cur = _pos_in(_prev_row(rs), cast[uint32](ed_goal))
+    else:
+        _row(rs)
+        if ed_nx > ed_len():
+            ed_cur = ed_len()
+            return
+        ed_cur = _pos_in(ed_nx, cast[uint32](ed_goal))
+
+
+# A key (256 + the final byte for an arrow or Home/End).  1 when the window
+# changed.
+def ed_key(c: uint32) -> uint32:
+    if ed_on == 0:
+        return 0
+    if ed_ask == 2:
+        n: Array[1, uint32]
+        n[0] = ed_san
+        if c == 13:
+            _ask_answer(0)
+        elif c == 27:
+            _ask_answer(2)
+        else:
+            _field_key(&ed_sa[0], &n[0], 128, c)
+            ed_san = n[0]
+        return 1
+    if ed_ask == 1:
+        if c == 115 or c == 13:         # s, Enter
+            _ask_answer(0)
+        elif c == 100:                  # d
+            _ask_answer(1)
+        elif c == 27:
+            _ask_answer(2)
+        return 1
+    if ed_find != 0 and (c < 256 or c == 27):
+        if c == 27:
+            ed_find = 0
+            ed_follow = 1
+            return 1
+        if c == 13:
+            if ed_field == 0:
+                _find_next()
+            else:
+                _replace_one()
+            return 1
+        if c == 9:
+            if ed_find == 2:
+                ed_field = 1 - ed_field
+            return 1
+        if c >= 32 or c == 8:
+            m: Array[1, uint32]
+            if ed_field == 0:
+                m[0] = ed_fqn
+                _field_key(&ed_fq[0], &m[0], 40, c)
+                ed_fqn = m[0]
+            else:
+                m[0] = ed_rqn
+                _field_key(&ed_rq[0], &m[0], 40, c)
+                ed_rqn = m[0]
+            return 1
+    ed_msg[0] = 0
+    if c == 256 + 65:
+        _move_v(-1)
+        ed_follow = 1
+        return 1
+    if c == 256 + 66:
+        _move_v(1)
+        ed_follow = 1
+        return 1
+    ed_goal = -1
+    if c == 256 + 68:
+        if ed_cur > 0:
+            ed_cur = ed_cur - 1
+        ed_follow = 1
+        return 1
+    if c == 256 + 67:
+        if ed_cur < ed_len():
+            ed_cur = ed_cur + 1
+        ed_follow = 1
+        return 1
+    if c == 256 + 72:                   # Home: the line's start
+        while ed_cur > 0 and _at(ed_cur - 1) != 10:
+            ed_cur = ed_cur - 1
+        ed_follow = 1
+        return 1
+    if c == 256 + 70:                   # End
+        while ed_cur < ed_len() and _at(ed_cur) != 10:
+            ed_cur = ed_cur + 1
+        ed_follow = 1
+        return 1
+    if c == 27:
+        ed_anc = -1
+        return 1
+    if c == 19:                         # Ctrl+S
+        ed_save()
+        return 1
+    if c == 6:                          # Ctrl+F
+        ed_find = 1
+        ed_field = 0
+        ed_follow = 1
+        return 1
+    if c == 1:                          # Ctrl+A
+        ed_anc = 0
+        ed_cur = ed_len()
+        return 1
+    if c == 3:                          # Ctrl+C
+        _copy()
+        return 1
+    if c == 24:                         # Ctrl+X
+        if _ro() == 0 and _copy() != 0:
+            _del_sel()
+        return 1
+    if c == 22:                         # Ctrl+V
+        _paste()
+        return 1
+    if c == 12:                         # Ctrl+L
+        ed_lnum = 1 - ed_lnum
+        _retop(ed_top)
+        ed_follow = 1
+        return 1
+    if c == 8 or c == 127:
+        if _ro() != 0:
+            return 1
+        if _del_sel() == 0 and ed_cur > 0:
+            _delete(ed_cur - 1, ed_cur)
+        return 1
+    if c == 13 or c == 10:
+        _insert1(10)
+        return 1
+    if c == 9 or (c >= 32 and c < 127):
+        _insert1(c)
+        return 1
+    return 0

@@ -1,0 +1,1255 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's Files app: the whole namespace from / (the boot
+# namespace's /bin, /dev, /proc, /sd, /n/flash, /tmp ... as the process sees
+# it), one directory at a time.
+#
+#   the window (320 x 460):   a header (back, the path, the number of
+#                             entries or the last message, a menu button),
+#                             then the entries, 40 pixels each: an icon by
+#                             type (folder, text, audio, program, device),
+#                             the name, the size and the date where known
+#   touch:                    drag or fling to scroll; tap opens (a folder
+#                             in place; text and ctl files in the editor;
+#                             .wav and .mp3 in Music; a program runs in the
+#                             terminal); a long press gives the menu (open,
+#                             rename, delete, copy, cut, and for the folder
+#                             new folder, new file, paste here); the menu
+#                             button gives the folder's part of it
+#   keys:                     up/down choose, Enter or the right arrow
+#                             opens, backspace or the left arrow goes up
+#
+# Names are typed in a small dialog, with the on-screen keyboard (flick
+# shows it while fx_kb() says so).  Copy and Cut put the file's path into
+# the clipboard (lib/flick/fheap.ad), Paste here copies or moves it into
+# the folder shown.  A change the folder refuses is refused before it is
+# tried when the folder has no write permission (/, /bin, /dev, /proc: the
+# boot namespace's servers), otherwise the kernel's error string is shown
+# (a FAT volume takes no new folders and no renames: a file is then renamed
+# by copying it).
+#
+# What a tap opens is flick's business: fx_act says what (FX_EDIT, FX_PLAY,
+# FX_RUN) and fx_target the path.
+#
+# The tables (names, sizes, dates, types) are in flick's heap
+# (lib/flick/fheap.ad), there only while the app is open.
+
+from lib.flick.sb import op_fill, op_filla, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_icon, op_clip, put_u, put_s, slen, sb_sc
+from lib.flick.fheap import fh_files_want, fh_ptr, FH_CLIP, clip_set, clip_text, clip_n, clip_kind, clip_clear, CLIP_COPY, CLIP_CUT
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_rename(oldpath: Ptr[uint8], newpath: Ptr[uint8]) -> int32
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+extern def sys_get_jiffies() -> uint64
+
+FC_BG: uint32 = 0x0a0a0f
+FC_SURF: uint32 = 0x1a1a24
+FC_PRI: uint32 = 0x4a9eff
+FC_ACC: uint32 = 0xe94560
+FC_TXT: uint32 = 0xffffff
+FC_DIM: uint32 = 0x888899
+FC_BOX: uint32 = 0x24243a
+
+FX_HDR: int32 = 44                  # the header; the list below it
+FX_ROW: int32 = 40
+FX_LIST_H: int32 = 416              # 460 - 44: ten rows and a bit
+FX_TAP: int32 = 14
+FX_LONG: uint64 = 500               # ms: a long press
+
+# types
+T_DIR: uint32 = 0
+T_TEXT: uint32 = 1
+T_AUDIO: uint32 = 2
+T_PROG: uint32 = 3
+T_DEV: uint32 = 4
+
+# what a tap asks flick to do
+FX_EDIT: uint32 = 1
+FX_PLAY: uint32 = 2
+FX_RUN: uint32 = 3
+
+# the menu's items
+MI_OPEN: uint32 = 1
+MI_RENAME: uint32 = 2
+MI_DELETE: uint32 = 3
+MI_COPY: uint32 = 4
+MI_CUT: uint32 = 5
+MI_PASTE: uint32 = 6
+MI_NEWDIR: uint32 = 7
+MI_NEWFILE: uint32 = 8
+
+# dialogs
+FD_MENU: uint32 = 1
+FD_CONFIRM: uint32 = 2
+FD_NAME: uint32 = 3
+
+# The tables in the heap, FH_CLIP bytes in (FH_FILES of room):
+FL_MAX: uint32 = 64                 # entries listed
+FL_POOL: uint32 = 1216              # bytes of names
+O_NOFF: uint32 = 1216               # uint16 x FL_MAX: where each name starts
+O_SIZE: uint32 = 1344               # uint32 x FL_MAX
+O_TIME: uint32 = 1600               # uint32 x FL_MAX (seconds since 1970; 0 unknown)
+O_TYPE: uint32 = 1856               # uint8 x FL_MAX
+O_RO: uint32 = 1920                 # uint8 x FL_MAX: no write permission
+O_ORD: uint32 = 1984                # uint8 x FL_MAX: the order shown
+O_TMP: uint32 = 2048                # the buffers below (192, 128, 128, 64, 48, 32 bytes), to 2640
+
+fx_path: Array[128, uint8]
+fx_dir_ro: uint32 = 0               # the folder shown takes no changes
+fx_n: uint32 = 0
+fx_pool: uint32 = 0
+fx_more: uint32 = 0                 # entries left out (more than FL_MAX, or no room for names)
+fx_scroll: int32 = 0
+fx_sel: int32 = 0
+fx_kbd: uint32 = 0                  # the keyboard was used last: the selection shows
+fx_msg: Ptr[uint8] = cast[Ptr[uint8]](0)       # (in the heap, as the rest: fx_open)
+fx_msg_err: uint32 = 0
+fx_act: uint32 = 0
+fx_target: Ptr[uint8] = cast[Ptr[uint8]](0)
+fx_tmp: Ptr[uint8] = cast[Ptr[uint8]](0)
+fx_st: Ptr[uint8] = cast[Ptr[uint8]](0)
+
+# the finger
+fx_down: uint32 = 0
+fx_x0: int32 = 0
+fx_y0: int32 = 0
+fx_y: int32 = 0
+fx_t0: uint64 = 0
+fx_drag: uint32 = 0
+fx_lp: uint32 = 0                   # the long press fired: the lift does nothing more
+fx_sc0: int32 = 0
+fx_vy: int32 = 0                    # a sample for the fling's speed
+fx_vt: uint64 = 0
+fx_vel: int32 = 0                   # the fling: pixels a second (0: none)
+fx_tick_t: uint64 = 0
+
+# dialogs
+fx_dlg: uint32 = 0
+fx_ent: int32 = -1                  # the entry the menu or dialog is about (-1: the folder)
+fx_items: Ptr[uint32] = cast[Ptr[uint32]](0)
+fx_ni: uint32 = 0
+fx_in: Ptr[uint8] = cast[Ptr[uint8]](0)        # the name being typed (48 bytes)
+fx_in_n: uint32 = 0
+fx_in_op: uint32 = 0                # MI_RENAME, MI_NEWDIR or MI_NEWFILE
+fx_down_btn: int32 = -1             # a dialog button under the finger
+
+
+def _now() -> uint64:
+    return sys_get_jiffies() * 10
+
+
+def _u16(off: uint32) -> Ptr[uint16]:
+    return cast[Ptr[uint16]](fh_ptr(FH_CLIP + off))
+
+
+def _u32(off: uint32) -> Ptr[uint32]:
+    return cast[Ptr[uint32]](fh_ptr(FH_CLIP + off))
+
+
+def _u8(off: uint32) -> Ptr[uint8]:
+    return fh_ptr(FH_CLIP + off)
+
+
+# Entry k of the list as shown (k: 0 .. fx_n-1).
+def _ix(k: uint32) -> uint32:
+    return cast[uint32](_u8(O_ORD)[k])
+
+
+def fx_name(k: uint32) -> Ptr[uint8]:
+    return fh_ptr(FH_CLIP + cast[uint32](_u16(O_NOFF)[_ix(k)]))
+
+
+def fx_type(k: uint32) -> uint32:
+    return cast[uint32](_u8(O_TYPE)[_ix(k)])
+
+
+def _lower(c: uint8) -> uint8:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+
+def _ends(s: Ptr[uint8], t: Ptr[uint8]) -> uint32:
+    a: uint32 = slen(s)
+    b: uint32 = slen(t)
+    if b > a:
+        return 0
+    i: uint32 = 0
+    while i < b:
+        if _lower(s[a - b + i]) != t[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def _cpy(d: Ptr[uint8], s: Ptr[uint8], cap: uint32):
+    i: uint32 = 0
+    while s[i] != 0 and i + 1 < cap:
+        d[i] = s[i]
+        i = i + 1
+    d[i] = 0
+
+
+# dir + "/" + name into out (cap bytes); 0 when it does not fit.
+def _join(out: Ptr[uint8], cap: uint32, dir: Ptr[uint8], name: Ptr[uint8]) -> uint32:
+    a: uint32 = slen(dir)
+    b: uint32 = slen(name)
+    if a + b + 2 > cap:
+        return 0
+    i: uint32 = 0
+    while i < a:
+        out[i] = dir[i]
+        i = i + 1
+    if a == 0 or dir[a - 1] != 47:
+        out[i] = 47
+        i = i + 1
+    k: uint32 = 0
+    while k < b:
+        out[i] = name[k]
+        i = i + 1
+        k = k + 1
+    out[i] = 0
+    return 1
+
+
+def _msg(a: Ptr[uint8], b: Ptr[uint8], err: uint32):
+    o: Array[1, uint32]
+    o[0] = 0
+    fx_msg[0] = 0
+    i: uint32 = 0
+    while a[i] != 0 and o[0] < 62:
+        fx_msg[o[0]] = a[i]
+        o[0] = o[0] + 1
+        i = i + 1
+    i = 0
+    while b[i] != 0 and o[0] < 62:
+        fx_msg[o[0]] = b[i]
+        o[0] = o[0] + 1
+        i = i + 1
+    fx_msg[o[0]] = 0
+    fx_msg_err = err
+
+
+# The kernel's last error string after `what`.
+def _fail(what: Ptr[uint8]):
+    e: Array[48, uint8]
+    e[0] = 0
+    sys_errstr(&e[0], 48)
+    e[47] = 0
+    t: Array[64, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], what)
+    put_s(&t[0], &o[0], ": ")
+    _msg(&t[0], &e[0], 1)
+
+
+# s, at most m characters of it.
+def _textm(x: int32, y: int32, s: Ptr[uint8], m: uint32, rgb: uint32):
+    n: uint32 = slen(s)
+    if n > m:
+        n = m
+    op_textn(x, y, s, n, rgb)
+
+
+def _cmp(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while a[i] != 0 and _lower(a[i]) == _lower(b[i]):
+        i = i + 1
+    return cast[int32](_lower(a[i])) - cast[int32](_lower(b[i]))
+
+
+def _rd32(b: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](b[o]) | (cast[uint32](b[o + 1]) << 8) | (cast[uint32](b[o + 2]) << 16) | (cast[uint32](b[o + 3]) << 24)
+
+
+# What a stat record says: the type (a name's suffix decides audio), no
+# write permission, size, mtime.  -1 when there is none.
+def fx_stat(path: Ptr[uint8], ty: Ptr[uint32], ro: Ptr[uint32], size: Ptr[uint32], mt: Ptr[uint32]) -> int32:
+    if sys_stat_p9(path, &fx_st[0], 128) < 41:
+        return -1
+    mode: uint32 = _rd32(&fx_st[0], 21)
+    qp: uint32 = _rd32(&fx_st[0], 13)
+    mt[0] = _rd32(&fx_st[0], 29)
+    size[0] = _rd32(&fx_st[0], 33)
+    ro[0] = cast[uint32]((mode & 0x92) == 0)
+    if (mode & 0x80000000) != 0:
+        ty[0] = T_DIR
+    elif (mode & 0x00800000) != 0 or (qp >= 0x7000 and qp < 0x8000):
+        ty[0] = T_DEV                   # a device, a /fd name, a /srv entry
+    elif _ends(path, ".wav") != 0 or _ends(path, ".mp3") != 0:
+        ty[0] = T_AUDIO
+    elif (mode & 0x49) != 0:
+        ty[0] = T_PROG
+    else:
+        ty[0] = T_TEXT
+    return 0
+
+
+def _add(name: Ptr[uint8], n: uint32):
+    if n == 0 or (name[0] == 46 and (n == 1 or (n == 2 and name[1] == 46))):
+        return                          # "." and ".." (a FAT folder lists them): the back button is ".."
+    if fx_n >= FL_MAX or fx_pool + n + 1 > FL_POOL:
+        fx_more = fx_more + 1
+        return
+    p: Ptr[uint8] = fh_ptr(FH_CLIP + fx_pool)
+    i: uint32 = 0
+    while i < n:
+        p[i] = name[i]
+        i = i + 1
+    p[n] = 0
+    k: uint32 = fx_n
+    _u16(O_NOFF)[k] = cast[uint16](fx_pool)
+    fx_pool = fx_pool + n + 1
+    ty: Array[1, uint32]
+    ro: Array[1, uint32]
+    sz: Array[1, uint32]
+    mt: Array[1, uint32]
+    ty[0] = T_TEXT
+    ro[0] = 0
+    sz[0] = 0
+    mt[0] = 0
+    if _join(&fx_tmp[0], 192, &fx_path[0], p) != 0:
+        fx_stat(&fx_tmp[0], &ty[0], &ro[0], &sz[0], &mt[0])
+    _u8(O_TYPE)[k] = cast[uint8](ty[0])
+    _u8(O_RO)[k] = cast[uint8](ro[0])
+    _u32(O_SIZE)[k] = sz[0]
+    _u32(O_TIME)[k] = mt[0]
+    # folders first, then by name (ignoring case)
+    o: Ptr[uint8] = _u8(O_ORD)
+    j: uint32 = k
+    while j > 0:
+        q: uint32 = cast[uint32](o[j - 1])
+        qd: uint32 = cast[uint32](_u8(O_TYPE)[q] == 0)
+        kd: uint32 = cast[uint32](ty[0] == T_DIR)
+        if qd > kd:
+            break
+        if qd == kd and _cmp(fh_ptr(FH_CLIP + cast[uint32](_u16(O_NOFF)[q])), p) <= 0:
+            break
+        o[j] = o[j - 1]
+        j = j - 1
+    o[j] = cast[uint8](k)
+    fx_n = fx_n + 1
+
+
+# The folder fx_path read again.  `keep` the name to show (the folder come
+# back from), or 0.
+def _list(keep: Ptr[uint8]):
+    fx_n = 0
+    fx_pool = 0
+    fx_more = 0
+    fx_scroll = 0
+    fx_sel = 0
+    fx_msg[0] = 0
+    fx_msg_err = 0
+    ty: Array[1, uint32]
+    ro: Array[1, uint32]
+    sz: Array[1, uint32]
+    mt: Array[1, uint32]
+    fx_dir_ro = 0
+    if fx_stat(&fx_path[0], &ty[0], &ro[0], &sz[0], &mt[0]) == 0:
+        fx_dir_ro = ro[0]
+    fd: int32 = sys_open(cast[Ptr[char]](&fx_path[0]))
+    if fd < 0:
+        _fail("cannot list")
+        return
+    rb: Array[256, uint8]
+    nm: Array[64, uint8]
+    nn: uint32 = 0
+    while 1 == 1:
+        got: int64 = sys_read(fd, &rb[0], 256)
+        if got <= 0:
+            break
+        i: int64 = 0
+        while i < got:
+            c: uint8 = rb[i]
+            if c == 10:
+                _add(&nm[0], nn)
+                nn = 0
+            elif nn < 63:
+                nm[nn] = c
+                nn = nn + 1
+            i = i + 1
+    _add(&nm[0], nn)
+    sys_close(fd)
+    if keep != cast[Ptr[uint8]](0):
+        k: uint32 = 0
+        while k < fx_n:
+            if _cmp(fx_name(k), keep) == 0:
+                fx_sel = cast[int32](k)
+                _show_sel()
+                break
+            k = k + 1
+
+
+def _max_scroll() -> int32:
+    m: int32 = cast[int32](fx_n) * FX_ROW - FX_LIST_H
+    if m < 0:
+        return 0
+    return m
+
+
+def _clamp():
+    if fx_scroll > _max_scroll():
+        fx_scroll = _max_scroll()
+    if fx_scroll < 0:
+        fx_scroll = 0
+
+
+def _show_sel():
+    y: int32 = fx_sel * FX_ROW
+    if y < fx_scroll:
+        fx_scroll = y
+    if y + FX_ROW > fx_scroll + FX_LIST_H:
+        fx_scroll = y + FX_ROW - FX_LIST_H
+    _clamp()
+
+
+# ---- the app's life ---------------------------------------------------------------
+# Opened from home: its tables, the folder it was in (/ the first time).  0,
+# or -1 when there is no memory for the tables.
+def fx_open() -> int32:
+    if fh_files_want(1) == 0:
+        return -1
+    fx_tmp = fh_ptr(FH_CLIP + O_TMP)
+    fx_st = fh_ptr(FH_CLIP + O_TMP + 192)
+    fx_target = fh_ptr(FH_CLIP + O_TMP + 320)
+    fx_msg = fh_ptr(FH_CLIP + O_TMP + 448)
+    fx_in = fh_ptr(FH_CLIP + O_TMP + 512)
+    fx_items = cast[Ptr[uint32]](fh_ptr(FH_CLIP + O_TMP + 560))
+    if fx_path[0] == 0:
+        fx_path[0] = 47
+        fx_path[1] = 0
+    fx_dlg = 0
+    fx_n = 0
+    fx_scroll = 0
+    fx_sel = 0
+    return 0                            # listed when it comes to the front (fx_refresh)
+
+
+# The folder read again, where it was scrolled to (Files came to the front:
+# what the editor or the terminal changed shows).
+def fx_refresh():
+    if fx_path[0] == 0:
+        return
+    sc: int32 = fx_scroll
+    keep: Array[64, uint8]
+    keep[0] = 0
+    if fx_sel < cast[int32](fx_n):
+        _cpy(&keep[0], fx_name(cast[uint32](fx_sel)), 64)
+    _list(&keep[0])
+    fx_scroll = sc
+    _clamp()
+
+
+def fx_close():
+    fx_dlg = 0
+    fx_n = 0
+    fx_vel = 0
+    fh_files_want(0)
+
+
+# Go to directory `path` (from outside: the editor's Save as, a test).
+def fx_go(path: Ptr[uint8]):
+    _cpy(&fx_path[0], path, 128)
+    _list(cast[Ptr[uint8]](0))
+
+
+def _up():
+    n: uint32 = slen(&fx_path[0])
+    if n <= 1:
+        return
+    last: Array[64, uint8]
+    k: uint32 = n
+    while k > 0 and fx_path[k - 1] != 47:
+        k = k - 1
+    _cpy(&last[0], &fx_path[k], 64)
+    if k <= 1:
+        fx_path[1] = 0
+    else:
+        fx_path[k - 1] = 0
+    _list(&last[0])
+
+
+# Entry k tapped.
+def _open(k: uint32):
+    t: uint32 = fx_type(k)
+    nm: Ptr[uint8] = fx_name(k)
+    if _join(&fx_target[0], 128, &fx_path[0], nm) == 0:
+        _msg("path too long", "", 1)
+        return
+    if t == T_DIR:
+        _cpy(&fx_path[0], &fx_target[0], 128)
+        _list(cast[Ptr[uint8]](0))
+    elif t == T_AUDIO:
+        fx_act = FX_PLAY
+    elif t == T_PROG:
+        fx_act = FX_RUN
+    elif t == T_DEV and _ends(nm, "ctl") == 0:
+        # reading most devices waits for input (a key, a pin, a pipe), and
+        # flick must not wait: a ctl file answers at once
+        _msg(nm, " is a device: use the terminal", 1)
+    else:
+        fx_act = FX_EDIT
+
+
+# ---- changes ---------------------------------------------------------------------
+def _refuse_ro() -> uint32:
+    if fx_dir_ro != 0:
+        _msg(&fx_path[0], " is read-only", 1)
+        return 1
+    return 0
+
+
+def _copy_file(src: Ptr[uint8], dst: Ptr[uint8]) -> int32:
+    fi: int32 = sys_open(cast[Ptr[char]](src))
+    if fi < 0:
+        return -1
+    fo: int32 = sys_open_write(dst)
+    if fo < 0:
+        sys_close(fi)
+        return -1
+    b: Array[512, uint8]
+    r: int32 = 0
+    while 1 == 1:
+        n: int64 = sys_read(fi, &b[0], 512)
+        if n < 0:
+            r = -1
+            break
+        if n == 0:
+            break
+        if sys_write(fo, &b[0], cast[uint64](n)) != n:
+            r = -1
+            break
+    sys_close(fi)
+    sys_close(fo)
+    return r
+
+
+def _exists(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](sys_stat_p9(p, &fx_st[0], 128) > 0)
+
+
+def _basename(p: Ptr[uint8]) -> Ptr[uint8]:
+    n: uint32 = slen(p)
+    while n > 0 and p[n - 1] != 47:
+        n = n - 1
+    return cast[Ptr[uint8]](cast[uint64](p) + cast[uint64](n))
+
+
+def _paste():
+    if clip_n == 0 or (clip_kind != CLIP_COPY and clip_kind != CLIP_CUT):
+        _msg("nothing to paste: Copy or Cut a file first", "", 1)
+        return
+    if _refuse_ro() != 0:
+        return
+    src: Array[128, uint8]
+    _cpy(&src[0], clip_text(), 128)
+    dst: Array[128, uint8]
+    if _join(&dst[0], 128, &fx_path[0], _basename(&src[0])) == 0:
+        _msg("path too long", "", 1)
+        return
+    if _cmp(&src[0], &dst[0]) == 0 or _exists(&dst[0]) != 0:
+        _msg(_basename(&src[0]), " is here already", 1)
+        return
+    ty: Array[1, uint32]
+    ro: Array[1, uint32]
+    sz: Array[1, uint32]
+    mt: Array[1, uint32]
+    if fx_stat(&src[0], &ty[0], &ro[0], &sz[0], &mt[0]) != 0:
+        _fail("cannot paste")
+        return
+    keep: Array[64, uint8]
+    _cpy(&keep[0], _basename(&src[0]), 64)
+    if clip_kind == CLIP_CUT:
+        if sys_rename(&src[0], &dst[0]) != 0:
+            if ty[0] == T_DIR:
+                _fail("cannot move the folder")
+                return
+            if _copy_file(&src[0], &dst[0]) != 0:
+                _fail("cannot move")
+                sys_remove(&dst[0])
+                return
+            if sys_remove(&src[0]) != 0:
+                _fail("copied; cannot remove the old one")
+                clip_clear()
+                _list(&keep[0])
+                return
+        clip_clear()
+        _list(&keep[0])
+        _msg("moved ", &keep[0], 0)
+        return
+    if ty[0] == T_DIR:
+        _msg("folders cannot be copied (only moved)", "", 1)
+        return
+    if _copy_file(&src[0], &dst[0]) != 0:
+        _fail("cannot copy")
+        sys_remove(&dst[0])
+        return
+    _list(&keep[0])
+    _msg("copied ", &keep[0], 0)
+
+
+def _delete(k: uint32):
+    if _refuse_ro() != 0:
+        return
+    if _join(&fx_tmp[0], 192, &fx_path[0], fx_name(k)) == 0:
+        return
+    if sys_remove(&fx_tmp[0]) != 0:
+        _fail("cannot delete")
+        return
+    keep: Array[64, uint8]
+    _cpy(&keep[0], fx_name(k), 64)
+    _list(cast[Ptr[uint8]](0))
+    if fx_sel >= cast[int32](fx_n):
+        fx_sel = 0
+    _msg("deleted ", &keep[0], 0)
+
+
+# The name dialog's OK: rename, new folder, new file.
+def _name_done():
+    fx_in[fx_in_n] = 0
+    if fx_in_n == 0:
+        _msg("no name given", "", 1)
+        return
+    i: uint32 = 0
+    while i < fx_in_n:
+        if fx_in[i] == 47:
+            _msg("a name cannot have a /", "", 1)
+            return
+        i = i + 1
+    if _refuse_ro() != 0:
+        return
+    dst: Array[128, uint8]
+    if _join(&dst[0], 128, &fx_path[0], &fx_in[0]) == 0:
+        _msg("name too long", "", 1)
+        return
+    if _exists(&dst[0]) != 0:
+        _msg(&fx_in[0], " exists", 1)
+        return
+    if fx_in_op == MI_NEWDIR:
+        if sys_mkdir(&dst[0]) != 0:
+            _fail("cannot make the folder")
+            return
+        _list(&fx_in[0])
+        _msg("new folder ", &fx_in[0], 0)
+    elif fx_in_op == MI_NEWFILE:
+        fd: int32 = sys_open_write(&dst[0])
+        if fd < 0:
+            _fail("cannot make the file")
+            return
+        sys_close(fd)
+        _list(&fx_in[0])
+        _cpy(&fx_target[0], &dst[0], 128)
+        fx_act = FX_EDIT                # a new file opens in the editor
+    elif fx_in_op == MI_RENAME and fx_ent >= 0:
+        src: Array[128, uint8]
+        if _join(&src[0], 128, &fx_path[0], fx_name(cast[uint32](fx_ent))) == 0:
+            return
+        if sys_rename(&src[0], &dst[0]) != 0:
+            if fx_type(cast[uint32](fx_ent)) == T_DIR:
+                _fail("cannot rename")
+                return
+            # a file system without rename (FAT): a copy under the new name
+            if _copy_file(&src[0], &dst[0]) != 0:
+                _fail("cannot rename")
+                sys_remove(&dst[0])
+                return
+            sys_remove(&src[0])
+        _list(&fx_in[0])
+        _msg("renamed to ", &fx_in[0], 0)
+
+
+def _menu(k: int32):
+    fx_ent = k
+    fx_ni = 0
+    if k >= 0:
+        fx_items[0] = MI_OPEN
+        fx_items[1] = MI_RENAME
+        fx_items[2] = MI_DELETE
+        fx_items[3] = MI_COPY
+        fx_items[4] = MI_CUT
+        fx_ni = 5
+    fx_items[fx_ni] = MI_NEWDIR
+    fx_items[fx_ni + 1] = MI_NEWFILE
+    fx_ni = fx_ni + 2
+    if clip_n != 0 and (clip_kind == CLIP_COPY or clip_kind == CLIP_CUT):
+        fx_items[fx_ni] = MI_PASTE
+        fx_ni = fx_ni + 1
+    fx_dlg = FD_MENU
+    if k >= 0:
+        fx_sel = k
+
+
+def _ask_name(op: uint32, init: Ptr[uint8]):
+    fx_in_op = op
+    _cpy(&fx_in[0], init, 48)
+    fx_in_n = slen(&fx_in[0])
+    fx_dlg = FD_NAME
+
+
+def _item(it: uint32):
+    fx_dlg = 0
+    k: int32 = fx_ent
+    if it == MI_OPEN and k >= 0:
+        _open(cast[uint32](k))
+    elif it == MI_RENAME and k >= 0:
+        if _refuse_ro() == 0:
+            _ask_name(MI_RENAME, fx_name(cast[uint32](k)))
+    elif it == MI_DELETE and k >= 0:
+        if _refuse_ro() == 0:
+            fx_dlg = FD_CONFIRM
+    elif (it == MI_COPY or it == MI_CUT) and k >= 0:
+        p: Array[128, uint8]
+        if _join(&p[0], 128, &fx_path[0], fx_name(cast[uint32](k))) == 0:
+            return
+        kind: uint32 = CLIP_COPY
+        if it == MI_CUT:
+            kind = CLIP_CUT
+        if clip_set(&p[0], slen(&p[0]), kind) == 0:
+            _msg("no memory for the clipboard", "", 1)
+            return
+        if it == MI_CUT:
+            _msg("cut: go to a folder, then Paste here", "", 0)
+        else:
+            _msg("copied: go to a folder, then Paste here", "", 0)
+    elif it == MI_PASTE:
+        _paste()
+    elif it == MI_NEWDIR:
+        if _refuse_ro() == 0:
+            _ask_name(MI_NEWDIR, "")
+    elif it == MI_NEWFILE:
+        if _refuse_ro() == 0:
+            _ask_name(MI_NEWFILE, "")
+
+
+# 1 while the app wants the keyboard (a name is being typed).
+def fx_kb() -> uint32:
+    return cast[uint32](fx_dlg == FD_NAME)
+
+
+# ---- drawing -----------------------------------------------------------------------
+def _icon_of(t: uint32) -> Ptr[uint8]:
+    if t == T_DIR:
+        return "folder16"
+    if t == T_AUDIO:
+        return "file-music16"
+    if t == T_PROG:
+        return "square-terminal16"
+    if t == T_DEV:
+        return "cpu16"
+    return "file-text16"
+
+
+def _tile_of(t: uint32) -> uint32:
+    if t == T_DIR:
+        return 0x1e3a5f
+    if t == T_AUDIO:
+        return 0x3b2a5c
+    if t == T_PROG:
+        return 0x1e3b2a
+    if t == T_DEV:
+        return 0x4a3520
+    return 0x2a2a3c
+
+
+def _ink_of(t: uint32) -> uint32:
+    if t == T_DIR:
+        return 0x4a9eff
+    if t == T_AUDIO:
+        return 0xc084fc
+    if t == T_PROG:
+        return 0x4ade80
+    if t == T_DEV:
+        return 0xf59e0b
+    return 0xd1d5db
+
+
+def _size(out: Ptr[uint8], o: Ptr[uint32], v: uint32):
+    if v < 1024:
+        put_u(out, o, cast[uint64](v), 1)
+        put_s(out, o, " B")
+    elif v < 1048576:
+        put_u(out, o, cast[uint64](v / 1024), 1)
+        if v < 10240:
+            put_s(out, o, ".")
+            put_u(out, o, cast[uint64]((v % 1024) * 10 / 1024), 1)
+        put_s(out, o, " KB")
+    else:
+        put_u(out, o, cast[uint64](v / 1048576), 1)
+        put_s(out, o, ".")
+        put_u(out, o, cast[uint64]((v % 1048576) * 10 / 1048576), 1)
+        put_s(out, o, " MB")
+
+
+# Seconds since 1970 as YYYY-MM-DD HH:MM (days to a date: H. Hinnant's
+# civil_from_days).
+def fx_date(out: Ptr[uint8], o: Ptr[uint32], t: uint32):
+    days: uint32 = t / 86400
+    s: uint32 = t % 86400
+    z: uint32 = days + 719468
+    era: uint32 = z / 146097
+    doe: uint32 = z - era * 146097
+    yoe: uint32 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y: uint32 = yoe + era * 400
+    doy: uint32 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp: uint32 = (5 * doy + 2) / 153
+    d: uint32 = doy - (153 * mp + 2) / 5 + 1
+    m: uint32 = mp + 3
+    if mp >= 10:
+        m = mp - 9
+    if m <= 2:
+        y = y + 1
+    put_u(out, o, cast[uint64](y), 4)
+    put_s(out, o, "-")
+    put_u(out, o, cast[uint64](m), 2)
+    put_s(out, o, "-")
+    put_u(out, o, cast[uint64](d), 2)
+    put_s(out, o, " ")
+    put_u(out, o, cast[uint64](s / 3600), 2)
+    put_s(out, o, ":")
+    put_u(out, o, cast[uint64]((s / 60) % 60), 2)
+
+
+def _meta(k: uint32, out: Ptr[uint8]):
+    i: uint32 = _ix(k)
+    t: uint32 = cast[uint32](_u8(O_TYPE)[i])
+    o: Array[1, uint32]
+    o[0] = 0
+    out[0] = 0
+    if t == T_DIR:
+        put_s(out, &o[0], "folder")
+    elif t == T_DEV:
+        put_s(out, &o[0], "device")
+    else:
+        if t == T_PROG:
+            put_s(out, &o[0], "program  ")
+        _size(out, &o[0], _u32(O_SIZE)[i])
+    mt: uint32 = _u32(O_TIME)[i]
+    if mt >= 946684800:                 # a real date (the clock was set when it was written)
+        put_s(out, &o[0], "  ")
+        fx_date(out, &o[0], mt)
+    if _u8(O_RO)[i] != 0 and t == T_TEXT:
+        put_s(out, &o[0], "  read-only")
+
+
+# The window at (x0, y0); focus 0 in a card's preview.
+def fx_draw(x0: int32, y0: int32, focus: uint32):
+    t: Array[64, uint8]
+    o: Array[1, uint32]
+    # header: back, the path, a line of state, the menu button
+    bc: uint32 = FC_SURF
+    if fx_down != 0 and fx_dlg == 0 and fx_y0 < FX_HDR and fx_x0 < 44:
+        bc = 0x2a2a3c
+    op_rfill(x0 + 6, y0 + 6, 32, 32, 8, bc)
+    ac: uint32 = FC_TXT
+    if fx_path[1] == 0:
+        ac = 0x333344                   # at / there is no back
+    op_icon(x0 + 14, y0 + 14, "arrow-left16", ac)
+    n: uint32 = slen(&fx_path[0])
+    if n <= 38:
+        op_text(x0 + 46, y0 + 8, &fx_path[0], FC_TXT)
+    else:
+        o[0] = 0
+        put_s(&t[0], &o[0], "...")
+        put_s(&t[0], &o[0], &fx_path[n - 35])
+        op_text(x0 + 46, y0 + 8, &t[0], FC_TXT)
+    if fx_msg[0] != 0:
+        mc: uint32 = FC_DIM
+        if fx_msg_err != 0:
+            mc = FC_ACC
+        _textm(x0 + 46, y0 + 25, &fx_msg[0], 38, mc)
+    else:
+        o[0] = 0
+        put_u(&t[0], &o[0], cast[uint64](fx_n), 1)
+        if fx_n == 1:
+            put_s(&t[0], &o[0], " item")
+        else:
+            put_s(&t[0], &o[0], " items")
+        if fx_more != 0:
+            put_s(&t[0], &o[0], " (and ")
+            put_u(&t[0], &o[0], cast[uint64](fx_more), 1)
+            put_s(&t[0], &o[0], " more)")
+        if fx_dir_ro != 0:
+            put_s(&t[0], &o[0], ", read-only")
+        op_text(x0 + 46, y0 + 25, &t[0], FC_DIM)
+    op_rfill(x0 + 282, y0 + 6, 32, 32, 8, FC_SURF)
+    op_icon(x0 + 290, y0 + 14, "ellipsis-vertical16", FC_TXT)
+    op_fill(x0, y0 + FX_HDR - 1, 320, 1, FC_SURF)
+    # the entries
+    clipped: uint32 = cast[uint32](sb_sc == 0)
+    if clipped != 0:
+        op_clip(x0, y0 + FX_HDR, 320, FX_LIST_H)
+    if fx_n == 0 and fx_msg_err == 0:
+        op_textc(x0, 320, y0 + 120, "empty folder", FC_DIM)
+    k: int32 = fx_scroll / FX_ROW
+    while k < cast[int32](fx_n):
+        ry: int32 = FX_HDR + k * FX_ROW - fx_scroll
+        if ry >= FX_HDR + FX_LIST_H:
+            break
+        if clipped != 0 or ry >= FX_HDR:
+            u: uint32 = cast[uint32](k)
+            ty: uint32 = fx_type(u)
+            y: int32 = y0 + ry
+            pressed: uint32 = cast[uint32](fx_down != 0 and fx_drag == 0 and fx_lp == 0 and fx_dlg == 0 and fx_y0 >= FX_HDR and (fx_y0 - FX_HDR + fx_scroll) / FX_ROW == k)
+            if pressed != 0 or (fx_kbd != 0 and fx_sel == k) or (fx_dlg != 0 and fx_ent == k):
+                op_rfill(x0 + 4, y + 2, 312, FX_ROW - 4, 8, FC_SURF)
+            op_rfill(x0 + 10, y + 6, 28, 28, 7, _tile_of(ty))
+            op_icon(x0 + 16, y + 12, _icon_of(ty), _ink_of(ty))
+            _textm(x0 + 48, y + 6, fx_name(u), 44, FC_TXT)
+            _meta(u, &t[0])
+            op_text(x0 + 48, y + 22, &t[0], FC_DIM)
+        k = k + 1
+    if clipped != 0:
+        op_clip(0, 0, 320, 480)
+        # the scroll position, while there is more than a screen
+        if fx_n > 10:
+            th: int32 = FX_LIST_H * FX_LIST_H / (cast[int32](fx_n) * FX_ROW)
+            if th < 20:
+                th = 20
+            ty2: int32 = FX_HDR + (FX_LIST_H - th) * fx_scroll / _max_scroll()
+            op_rfilla(x0 + 314, y0 + ty2, 4, th, 2, FC_TXT, 90)
+    if fx_dlg != 0:
+        _draw_dlg(x0, y0)
+
+
+def _item_label(it: uint32) -> Ptr[uint8]:
+    if it == MI_OPEN:
+        return "Open"
+    if it == MI_RENAME:
+        return "Rename"
+    if it == MI_DELETE:
+        return "Delete"
+    if it == MI_COPY:
+        return "Copy"
+    if it == MI_CUT:
+        return "Cut"
+    if it == MI_PASTE:
+        return "Paste here"
+    if it == MI_NEWDIR:
+        return "New folder"
+    return "New file"
+
+
+def _item_icon(it: uint32) -> Ptr[uint8]:
+    if it == MI_OPEN:
+        return "folder16"
+    if it == MI_RENAME:
+        return "pencil16"
+    if it == MI_DELETE:
+        return "trash-216"
+    if it == MI_COPY:
+        return "copy16"
+    if it == MI_CUT:
+        return "scissors16"
+    if it == MI_PASTE:
+        return "clipboard-paste16"
+    if it == MI_NEWDIR:
+        return "folder-plus16"
+    return "file-plus16"
+
+
+# The menu's box: top and height (window coordinates).
+def _menu_y() -> int32:
+    return 60
+
+
+def _dlg_btn(i: int32, b: Ptr[int32]):
+    # the name and confirm dialogs' buttons: 0 Cancel, 1 OK / Delete
+    b[0] = 36 + i * 132
+    b[1] = 140
+    b[2] = 116
+    b[3] = 34
+
+
+def _draw_dlg(x0: int32, y0: int32):
+    op_filla(x0, y0, 320, 460, 0x000000, 140)
+    if fx_dlg == FD_MENU:
+        my: int32 = _menu_y()
+        h: int32 = 40 + cast[int32](fx_ni) * 36
+        op_rfill(x0 + 40, y0 + my, 240, h, 12, FC_BOX)
+        if fx_ent >= 0:
+            _textm(x0 + 56, y0 + my + 14, fx_name(cast[uint32](fx_ent)), 34, FC_DIM)
+        else:
+            _textm(x0 + 56, y0 + my + 14, &fx_path[0], 34, FC_DIM)
+        i: uint32 = 0
+        while i < fx_ni:
+            iy: int32 = y0 + my + 40 + cast[int32](i) * 36
+            if fx_down_btn == cast[int32](i):
+                op_rfill(x0 + 44, iy, 232, 34, 8, 0x34344a)
+            ink: uint32 = FC_TXT
+            if fx_items[i] == MI_DELETE:
+                ink = FC_ACC
+            op_icon(x0 + 56, iy + 9, _item_icon(fx_items[i]), ink)
+            op_text(x0 + 82, iy + 11, _item_label(fx_items[i]), ink)
+            i = i + 1
+        return
+    op_rfill(x0 + 20, y0 + 50, 280, 140, 14, FC_BOX)
+    b: Array[4, int32]
+    if fx_dlg == FD_CONFIRM:
+        op_text(x0 + 36, y0 + 66, "Delete", FC_TXT)
+        if fx_ent >= 0:
+            _textm(x0 + 36, y0 + 86, fx_name(cast[uint32](fx_ent)), 40, FC_TXT)
+        op_text(x0 + 36, y0 + 106, "It cannot be brought back.", FC_DIM)
+    else:
+        t: Ptr[uint8] = "New folder"
+        if fx_in_op == MI_NEWFILE:
+            t = "New file"
+        elif fx_in_op == MI_RENAME:
+            t = "Rename to"
+        op_text(x0 + 36, y0 + 64, t, FC_TXT)
+        op_rfill(x0 + 36, y0 + 88, 248, 32, 6, FC_BG)
+        s: uint32 = 0
+        if fx_in_n > 38:
+            s = fx_in_n - 38
+        op_textn(x0 + 44, y0 + 98, &fx_in[s], fx_in_n - s, FC_TXT)
+        op_fill(x0 + 44 + cast[int32](fx_in_n - s) * 6, y0 + 96, 2, 17, FC_PRI)
+    _dlg_btn(0, &b[0])
+    c0: uint32 = FC_SURF
+    if fx_down_btn == 0:
+        c0 = 0x34344a
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], 8, c0)
+    op_textc(x0 + b[0], b[2], y0 + b[1] + 11, "Cancel", FC_TXT)
+    _dlg_btn(1, &b[0])
+    c1: uint32 = FC_PRI
+    if fx_dlg == FD_CONFIRM:
+        c1 = FC_ACC
+    if fx_down_btn == 1:
+        c1 = 0x6ab0ff
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], 8, c1)
+    if fx_dlg == FD_CONFIRM:
+        op_textc(x0 + b[0], b[2], y0 + b[1] + 11, "Delete", FC_TXT)
+    else:
+        op_textc(x0 + b[0], b[2], y0 + b[1] + 11, "OK", FC_TXT)
+
+
+# The card's line in the switcher.
+def fx_sub(out: Ptr[uint8]):
+    _cpy(out, &fx_path[0], 44)
+
+
+# ---- touch ---------------------------------------------------------------------
+# The dialog's button (or menu item) at (x, y), or -1; -2 outside the box.
+def _dlg_hit(x: int32, y: int32) -> int32:
+    if fx_dlg == FD_MENU:
+        my: int32 = _menu_y()
+        h: int32 = 40 + cast[int32](fx_ni) * 36
+        if x < 40 or x >= 280 or y < my or y >= my + h:
+            return -2
+        if y < my + 40:
+            return -1
+        return (y - my - 40) / 36
+    if x < 20 or x >= 300 or y < 50 or y >= 190:
+        return -2
+    b: Array[4, int32]
+    i: int32 = 0
+    while i < 2:
+        _dlg_btn(i, &b[0])
+        if x >= b[0] - 4 and x < b[0] + b[2] + 4 and y >= b[1] - 6 and y < b[1] + b[3] + 6:
+            return i
+        i = i + 1
+    return -1
+
+
+def _dlg_tap(x: int32, y: int32):
+    h: int32 = _dlg_hit(x, y)
+    if fx_dlg == FD_MENU:
+        if h == -2:
+            fx_dlg = 0                  # outside: the menu goes
+        elif h >= 0 and h < cast[int32](fx_ni):
+            _item(fx_items[h])
+        return
+    if h == -2 and fx_dlg == FD_CONFIRM:
+        fx_dlg = 0
+        return
+    if h == 0:
+        fx_dlg = 0
+    elif h == 1:
+        d: uint32 = fx_dlg
+        fx_dlg = 0
+        if d == FD_CONFIRM and fx_ent >= 0:
+            _delete(cast[uint32](fx_ent))
+        elif d == FD_NAME:
+            _name_done()
+
+
+# The entry at window y, or -1.
+def _row_at(y: int32) -> int32:
+    if y < FX_HDR:
+        return -1
+    k: int32 = (y - FX_HDR + fx_scroll) / FX_ROW
+    if k < 0 or k >= cast[int32](fx_n):
+        return -1
+    return k
+
+
+def _tap(x: int32, y: int32):
+    if fx_dlg != 0:
+        _dlg_tap(x, y)
+        return
+    if y < FX_HDR:
+        if x < 50:
+            _up()
+        elif x >= 270:
+            _menu(-1)
+        return
+    k: int32 = _row_at(y)
+    if k >= 0:
+        fx_sel = k
+        _open(cast[uint32](k))
+
+
+# The finger, in window coordinates: down, moved, lifted.  1 when the
+# window changed.
+def fx_touch(x: int32, y: int32, b: uint32) -> uint32:
+    now: uint64 = _now()
+    if b != 0 and fx_down == 0:
+        fx_down = 1
+        fx_x0 = x
+        fx_y0 = y
+        fx_y = y
+        fx_t0 = now
+        fx_drag = 0
+        fx_lp = 0
+        fx_sc0 = fx_scroll
+        fx_vy = y
+        fx_vt = now
+        fx_vel = 0
+        fx_kbd = 0
+        fx_down_btn = -1
+        if fx_dlg != 0:
+            h: int32 = _dlg_hit(x, y)
+            if h >= 0:
+                fx_down_btn = h
+        return 1
+    if fx_down == 0:
+        return 0
+    dy: int32 = y - fx_y0
+    dx: int32 = x - fx_x0
+    if b != 0:
+        if fx_drag == 0 and fx_lp == 0 and fx_dlg == 0 and fx_y0 >= FX_HDR and (dy > FX_TAP or dy < 0 - FX_TAP):
+            fx_drag = 1
+        if fx_down_btn >= 0 and (dy > FX_TAP or dy < 0 - FX_TAP or dx > FX_TAP or dx < 0 - FX_TAP):
+            fx_down_btn = -1
+            return 1
+        if fx_drag != 0:
+            if now - fx_vt >= 40:
+                fx_vy = fx_y
+                fx_vt = now
+            fx_y = y
+            old: int32 = fx_scroll
+            fx_scroll = fx_sc0 - dy
+            _clamp()
+            return cast[uint32](old != fx_scroll)
+        fx_y = y
+        return 0
+    # lifted
+    fx_down = 0
+    fx_down_btn = -1
+    if fx_lp != 0:
+        return 1
+    if fx_drag != 0:
+        dt: uint64 = now - fx_vt
+        if dt < 10:
+            dt = 10
+        v: int32 = (fx_vy - y) * 1000 / cast[int32](dt)
+        if (v > 300 or v < -300) and dt < 200:
+            fx_vel = v
+            fx_tick_t = now
+        return 1
+    if dx <= FX_TAP and dx >= 0 - FX_TAP and dy <= FX_TAP and dy >= 0 - FX_TAP:
+        _tap(fx_x0, fx_y0)
+    return 1
+
+
+# Called often while fx_busy(): the long press, the fling.  1 when the
+# window changed.
+def fx_tick() -> uint32:
+    now: uint64 = _now()
+    if fx_down != 0 and fx_drag == 0 and fx_lp == 0 and fx_dlg == 0 and now - fx_t0 >= FX_LONG:
+        fx_lp = 1
+        if fx_y0 >= FX_HDR:
+            _menu(_row_at(fx_y0))
+        return 1
+    if fx_vel != 0 and fx_down == 0:
+        dt: uint64 = now - fx_tick_t
+        if dt == 0:
+            return 0
+        fx_tick_t = now
+        old: int32 = fx_scroll
+        fx_scroll = fx_scroll + fx_vel * cast[int32](dt) / 1000
+        _clamp()
+        fx_vel = fx_vel - fx_vel * cast[int32](dt) / 250
+        if (fx_vel < 120 and fx_vel > -120) or fx_scroll == old:
+            fx_vel = 0
+        return cast[uint32](old != fx_scroll)
+    return 0
+
+
+# The finger was taken back (an edge swipe): nothing happens at its lift.
+def fx_cancel():
+    fx_down = 0
+    fx_drag = 0
+    fx_down_btn = -1
+
+
+def fx_busy() -> uint32:
+    return cast[uint32](fx_down != 0 or fx_vel != 0)
+
+
+# ---- keys ------------------------------------------------------------------------
+# A key (256 + the final byte for an arrow).  1 when the window changed.
+def fx_key(c: uint32) -> uint32:
+    if fx_dlg == FD_NAME:
+        if c == 13 or c == 10:
+            fx_dlg = 0
+            _name_done()
+        elif c == 27:
+            fx_dlg = 0
+        elif c == 8 or c == 127:
+            if fx_in_n > 0:
+                fx_in_n = fx_in_n - 1
+        elif c >= 32 and c < 127 and fx_in_n < 47:
+            fx_in[fx_in_n] = cast[uint8](c)
+            fx_in_n = fx_in_n + 1
+        fx_in[fx_in_n] = 0
+        return 1
+    if fx_dlg == FD_CONFIRM:
+        if c == 13 or c == 121:         # Enter, y
+            fx_dlg = 0
+            if fx_ent >= 0:
+                _delete(cast[uint32](fx_ent))
+        elif c == 27 or c == 110:
+            fx_dlg = 0
+        return 1
+    if fx_dlg == FD_MENU:
+        if c == 27:
+            fx_dlg = 0
+        return 1
+    fx_kbd = 1
+    if c == 256 + 65:
+        if fx_sel > 0:
+            fx_sel = fx_sel - 1
+        _show_sel()
+    elif c == 256 + 66:
+        if fx_sel + 1 < cast[int32](fx_n):
+            fx_sel = fx_sel + 1
+        _show_sel()
+    elif c == 13 or c == 10 or c == 256 + 67:
+        if fx_sel < cast[int32](fx_n):
+            _open(cast[uint32](fx_sel))
+    elif c == 8 or c == 127 or c == 256 + 68:
+        _up()
+    elif c == 109:                      # m: the menu of the chosen entry
+        if fx_n > 0:
+            _menu(fx_sel)
+        else:
+            _menu(-1)
+    return 1

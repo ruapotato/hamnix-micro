@@ -352,6 +352,8 @@ frame books-resume-playing
 touch_ swipe 160 2 160 200              # close it: stopped, the place kept
 sh 'sleep 1'
 sh 'echo books-10; cat /dev/audioctl'
+# ---- Files and the editor (tests/imxrt/kitsys_files.sh) --------------------
+. tests/imxrt/kitsys_files.sh
 sh 'cat /dev/draw/scene | wc'
 sh 'cat /proc/meminfo'
 sh 'ps'

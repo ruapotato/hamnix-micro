@@ -27,7 +27,7 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | swipe left, from the right edge | home or an app | **open apps** slide in from the right | F3 |
 | swipe down, from the top edge | an app | **close** the app (its process ends) | F4 |
 | swipe up, from the bottom edge, a full swipe (200 px or more) | an app, an area | **home**; the app keeps running (not in David's description; Flick has a bottom-edge gesture, and without it an app could only be left by closing it or through an area) | F1 |
-| swipe up, from the bottom edge, a short swipe (60 to 199 px) | the terminal | **the on-screen keyboard** comes up (as in Flick; David, 2026-12-02); the pill turns blue at 60 px and green at 200 px, so the finger can tell which it will get | |
+| swipe up, from the bottom edge, a short swipe (60 to 199 px) | an app that takes text (the terminal, the editor, Files while a name is typed) | **the on-screen keyboard** comes up (as in Flick; David, 2026-12-02); the pill turns blue at 60 px and green at 200 px, so the finger can tell which it will get | |
 | the opposite swipe | notifications, open apps | back where it came from | Esc (in an area) |
 | drag sideways | open apps | scroll the row of cards; on lifting they come to rest with the nearest in the middle | left, right |
 | tap a card | open apps | switch to that app (its ✕: close it) | Enter |
@@ -67,7 +67,8 @@ Pictures from the emulator (the panel model's memory, `tests/imxrt/kitsys.sh`):
 [home](img/flick-home.png), [notifications](img/flick-notifications.png),
 [open apps](img/flick-apps.png), [open apps while scrolling](img/flick-apps-scroll.png),
 [terminal](img/flick-terminal-echo.png), [terminal with the on-screen keyboard](img/flick-keyboard.png),
-[Music](img/flick-music.png) (section 6b).
+[Music](img/flick-music.png) (section 6b), [Files](img/flick-files.png) and
+[the editor](img/flick-editor.png) (section 6d).
 
 An app gets 320 x 460 below the status bar (whose title is then the app's
 name). The terminal is 53 x 35 cells of 6 x 13 (53 x 20 while the on-screen
@@ -205,7 +206,8 @@ layer; the `#+=` layer; the commands the test typed; also
   where the keyboard's bytes from `/dev/draw/event` do (`key_byte`), so the
   terminal (and any app) cannot tell the two keyboards apart; an Esc waits
   for the 40 ms idle like a CardKB Esc.
-- **When.** It is up while the terminal is in front. Its own `hide` key
+- **When.** It is up while an app that takes text is in front: the
+  terminal, the editor, Files while a name is typed (section 6d). Its own `hide` key
   (chevron) or the keyboard key in the status bar hides it; the status bar
   key brings it back (lit while it is up). A short swipe up from the
   bottom edge brings it up too, and a swipe down that starts on it hides
@@ -417,6 +419,176 @@ last played, a book's cover art (ID3 APIC), M4B/AAC files, chapters of
 files in subfolders, a scroll gesture for long lists (keys and taps on
 the visible rows only).
 
+## 6d. Files and the editor
+
+Status (2026-12-02): emulator-tested (`kitsys`, the checks of
+`tests/imxrt/kitsys_files_check.py`, driven by touch and the on-screen
+keyboard only: `tests/imxrt/kitsys_files.sh`); never run on the kit. Two
+more tiles: **Files** (sky blue, Lucide's `folder`) and **Editor** (green,
+`file-pen-line`), `lib/flick/files.ad` and `lib/flick/edit.ad`.
+
+![Files at /](img/flick-files.png) ![a long press: the menu](img/flick-files-menu.png) ![a name typed](img/flick-files-name.png)
+![delete asks first](img/flick-files-confirm.png) ![/bin](img/flick-files-bin.png) ![/sd/music](img/flick-files-music.png)
+
+(From the emulator: Files at `/`; the menu of a long press on a file;
+New folder, the name typed on the keyboard; Delete asks; `/bin`, read-only;
+the card's music folder.)
+
+![the editor](img/flick-editor.png) ![a word selected](img/flick-editor-select.png) ![find, line numbers](img/flick-editor-find.png)
+![closing with unsaved changes](img/flick-editor-ask.png) ![a ctl file](img/flick-editor-ctl.png) ![opened from the terminal](img/flick-editor-term.png)
+![a longer text, scrolled](img/flick-editor-scroll.png)
+
+(The editor: text typed, the unsaved-changes marker; a long press selects a
+word, the toolbar turns to Copy Cut Paste All Done; the find bar and line
+numbers; swiping it closed with unsaved changes; `/dev/power/ctl`;
+`edit FILE` typed in the terminal; a longer text dragged, wrapped at words.)
+
+**Files** shows the namespace as flick's process sees it, from `/` (the
+boot namespace's `/bin`, `/dev`, `/fd`, `/proc`, `/sd`, `/srv`, `/tmp`, and
+`/n/flash` where there is one), one folder at a time:
+
+```
+ ┌──────────────────────────────┐
+ │ (<)  /sd/music           (⋮) │  back (up a folder), the path, the menu button
+ │      10 items                │  the number of entries, or the last message
+ │ ──────────────────────────── │
+ │ [♫]  A long tone.wav         │  an entry, 40 pixels: an icon by type
+ │      172 KB                  │  (folder, text, audio, program, device),
+ │ [♫]  Ab tone.wav             │  the name, the size and the date where the
+ │      187 KB  2026-12-02 14:05│  file system keeps one (tmpfs, flash; FAT
+ │ [≡]  note.md                 │  here does not), "read-only" for a file
+ │      23 B                    │  without write permission
+ └──────────────────────────────┘
+```
+
+- **Types** come from the stat record: a folder (`DMDIR`); a device
+  (`DMDEVICE`: `/dev`, `/fd`; and `/srv`'s entries); audio (`.wav`,
+  `.mp3`); a program (an execute bit: `/bin`); else text.
+- **Touch.** Drag scrolls by the pixel, a fling goes on and slows down; a
+  tap opens: a folder in place, a text file or a device's `ctl` file in the
+  editor, a sound file in Music (the list becomes that folder's sound files,
+  `mu_open` in `lib/flick/music.ad`), a program in the terminal (its path is
+  typed at the terminal's shell, which is started if need be). Other device
+  files are not opened ("use the terminal"): their reads wait for input
+  (a key, a pin, a pipe) and flick must never wait. A long press gives the
+  entry's menu (Open, Rename, Delete, Copy, Cut, then the folder's New
+  folder, New file and, with something copied, Paste here); the menu
+  button gives the folder's part. Delete asks first. A name is typed in a
+  small dialog, the keyboard coming up for it. New file opens the new file
+  in the editor.
+- **Copy and paste.** Copy or Cut puts the file's path into the clipboard,
+  marked as a file; Paste here copies it into the folder shown (or moves
+  it: a rename where the file system has one, else a copy and a remove).
+  A folder can be moved but not copied. The clipboard is the editor's too:
+  Paste in the editor types the path.
+- **Refusals.** A folder without write permission (`/`, `/bin`, `/dev`,
+  `/proc`, the boot namespace's servers) refuses a change before it is
+  tried ("/bin is read-only"); otherwise the kernel's error string is shown
+  in red ("cannot make the folder: read-only file system" on the card: the
+  FAT driver makes no folders; it has no rename either, so a rename there
+  is a copy and a remove).
+- **Keys**: up/down choose, Enter or right opens, backspace or left goes
+  up, `m` the menu.
+- The listing holds 64 entries (and says how many more there are).
+
+**The editor** edits one file at a time. Its toolbar holds the file's name
+(yellow, with a `*`, while there are unsaved changes; a message for a few
+moments after an action) and five buttons: Paste, Sel (a selection begins at
+the cursor, for the arrow keys), Find, `#` (line numbers), Save; while text
+is selected Copy, Cut, Paste, All, Done.
+
+- **Text**: the terminal's 6 x 13 font, wrapped at a word (52 columns, 47
+  with line numbers), tabs to the next multiple of 4, a CR before LF not
+  shown. A **gap buffer** in flick's heap (below), at most **16 KB** of
+  text (`ED_MAX`; what flick's 64 KB block leaves): a larger file opens
+  read-only with its first 16 KB and says so ("too big: 16 of 43 KB", the
+  title then "(ro)"); typing past the limit says "full". Files without write permission (`/bin`, `/proc`) open
+  read-only.
+- **Touch**: a tap places the cursor; drag scrolls by whole rows, a fling
+  goes on and slows; a long press selects the word under the finger and,
+  moving on before lifting, the selection follows the finger; while text is
+  selected a tap moves its end. That works on a 3.5-inch screen without
+  handles. The side and bottom edges stay edge swipes once the finger
+  travels; a finger held still there is the editor's (text starts at the
+  left edge).
+- **Keys**: the arrows (they extend a selection), Home, End, Enter, Tab,
+  backspace; Esc ends a selection or the find bar; Ctrl+S save, Ctrl+F
+  find, Ctrl+A all, Ctrl+C / X / V, Ctrl+L line numbers. The on-screen
+  keyboard is up as for the terminal (a short swipe up brings it, a swipe
+  down on it hides it).
+- **Find and replace**: the find bar's field takes the typing; Enter or
+  Next selects the next match (ignoring case, wrapping round); Repl opens a
+  second field: Repl replaces the match and finds the next, All replaces
+  every one.
+- **Saving**: Save (or Ctrl+S) writes the whole text (create and truncate;
+  a device's `ctl` file is written without being created, so editing
+  `/dev/power/ctl` and saving sends it a command). A buffer with no name
+  (the editor opened from home) asks for a path first. Errors are the
+  kernel's string.
+- **Closing** it (swipe down from the top, F4, the card's x or a flick up
+  in the switcher) with unsaved changes brings it to the front and asks
+  Save / Discard / Cancel.
+- **From the terminal**: `edit FILE` (`user/progs/edit.ad`) writes
+  xterm's operating system command `ESC ] 51;edit;PATH BEL` (the path made
+  absolute) to its output and ends; the terminal (`lib/flick/term.ad`) picks
+  it out of the stream and flick opens the file in the editor. On the serial
+  console it says to use flick's terminal (vi is there).
+- **The clipboard** (`lib/flick/fheap.ad`, 2 KB) is shared by the editor,
+  Files and the terminal: a long press in the terminal types it at the
+  shell (a newline as Enter). Copying out of the terminal is not done.
+- **Damage only.** The editor's display list has the same ops in the same
+  order for every keystroke: per row of text a selection fill, a line
+  number and the text (each an empty fill when there is none), one op for
+  the cursor (behind the text) and the toolbar's. `/dev/draw` compares the
+  lists op by op, so a key damages the row it changed and the cursor.
+  Measured (`kitsys`, `/dev/draw/ctl`'s pixel counter):
+
+  | Step | Pixels | SPI at 15 MHz |
+  |--|--|--|
+  | a key of the on-screen keyboard pressed in the editor (the key and its balloon) | about 3,440 | 3.7 ms |
+  | ... lifted: the key, the balloon gone, the character in its row, the cursor moved | about 4,000 | 4.3 ms |
+
+  (The counter read 4,298 and 4,870 pixels over two commits each; one of
+  them was the clock's second in the status bar, 858 pixels.) A character
+  typed on the CardKB costs the row and the cursor alone (computed: the
+  row's text, at most 52 x 6 x 13 = 4,056 pixels, and two 2 x 13 cursors). Scrolling
+  redraws every row (no hardware scrolling yet: section 3).
+
+**Memory.** Files' tables, the editor's text and the clipboard are not in
+flick's `.bss` and not in the kernel heap: they live in a heap behind
+flick's `.bss` in its own block of the program arena, there only while
+used (`lib/flick/fheap.ad`: the block's end moved with `hmicro_brk`). The
+board's `GROW_flick` (64 KB) has the kernel place flick where its block
+can grow to 64 KB, which is where it lay anyway (between the console
+shell's 448 KB and the terminal's shell), so nothing else moves. (96 KB
+would hold 32 KB of text, but flick then needs a 128 KB-aligned place, and
+the terminal's shell is pushed into the room the console's shell keeps to
+grow into: tried, and left.)
+
+| | |
+|--|--|
+| flick's code | 68.1 to 104.8 KB (run in place from flash) |
+| flick's data and .bss | 30.9 to 32.1 KB; its block is still 40 KB at home |
+| Files open | the block 40 to 48 KB (its tables and buffers 2.6 KB, the clipboard's 2 KB) |
+| the editor open | the block grows with the text in 8 KB steps, to 64 KB at the most (16 KB of text; its row tables and fields, 1 KB, in front of it); back when it closes |
+| after both close | 48 KB while the clipboard holds something, else 40 KB |
+| `/bin/edit` | 1.2 KB of flash; a 10 KB block for the moment it runs |
+| icons (2 at 32 pixels, 12 at 16) | 2.9 KB of the kernel's flash |
+| kernel heap | nothing kept. Reading a folder takes the kernel's listing snapshot (8 KB) for a moment; `fs/hvfs.ad` now takes a quarter of that, down to 512 bytes, when the heap has no 8 KB piece (with the terminal open it has a few KB, in pieces), so folders list then too |
+
+Files written to `/tmp` live in the kernel heap: with the terminal open a
+few KB there leave no room for a third process (section 8), so the test
+writes its files on the card.
+
+The FAT driver learnt two things on the way (`fs/fat.ad`): the volume's
+label is no longer listed as a file, and a name typed in small letters
+keeps them (Windows NT's case flags, which its listing already read), so a
+new `note.txt` does not come back as `NOTE.TXT`.
+
+Not done: undo; copying text out of the terminal; folders copied (moved
+only); dates on the card (the FAT driver writes none); a selection by
+handles; more than 64 entries listed; files over 16 KB edited (only read).
+
 ## 7. Testing in the emulator
 
 `tests/imxrt/kitsys.sh` builds the whole system for QEMU's Cortex-M7 board
@@ -433,7 +605,10 @@ drivers). Model files under `/dev/model/`:
   (to a file), and reading it gives the model's counters.
 
 `tests/display/kitframes.py` turns the frames into PNGs and the test checks
-regions and pixels of them (and reads text back through the font).
+regions and pixels of them (and reads text back through the font). Files
+and the editor have their part of the session and of the checks in files of
+their own (`tests/imxrt/kitsys_files.sh`, `kitsys_files_check.py`);
+`KITSYS_SESSION=FILE` runs a part alone (it then checks nothing).
 
 The emulator is QEMU's Cortex-M7 board (the kit's chip is not modelled;
 Renode is used for the Feather only). The panel model takes bytes as fast

@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's memory beyond its block, and the clipboard.
+#
+# The Files app's tables, the editor's text and the clipboard are kept out of
+# flick's .bss (which would cost them for as long as flick runs) and out of
+# the kernel heap (which is the tight one: docs/flick-micro.md, section 8).
+# They live in flick's own block of the program arena, behind its .bss, in a
+# heap that is there only while something needs it: the block's end is moved
+# with hmicro_brk (user/rt/rt.ad) when an app opens or closes, and when the
+# editor's text grows.  GROW_flick (boards/teensy41/board.mk) has the kernel
+# place flick where its block can grow that far (kernel/proc.ad).
+#
+#   heap:  | clipboard FH_CLIP | Files' tables FH_FILES | the editor's buffer ... |
+#
+# Each part is at a fixed place; the heap is as long as the last part in use.
+#
+# The clipboard is shared by the editor (cut, copy, paste), Files (Copy or
+# Cut on a file puts its path here, marked as a file; Paste here copies or
+# moves it) and the terminal (a long press types it): one text, at most
+# FH_CLIP - 1 bytes.
+
+extern def hmicro_heap_lo() -> uint64
+extern def hmicro_brk(end: uint64) -> int64
+
+FH_CLIP: uint32 = 2048              # the clipboard's room
+FH_FILES: uint32 = 2688             # the Files app's tables and buffers (lib/flick/files.ad)
+FH_ED: uint32 = 4736                # the editor's tables and text start here (FH_CLIP + FH_FILES)
+
+fh_base: uint64 = 0                 # the heap's start (the end of .bss, rounded up)
+fh_end: uint64 = 0                  # the block's end now
+fh_files: uint32 = 0                # the Files app is open
+fh_ed: uint32 = 0                   # bytes the editor wants (0: none)
+
+CLIP_TEXT: uint32 = 0
+CLIP_COPY: uint32 = 1               # a file's path, to be copied by Paste here
+CLIP_CUT: uint32 = 2                # ... to be moved
+clip_n: uint32 = 0                  # bytes in the clipboard
+clip_kind: uint32 = 0
+
+
+def _init() -> uint32:
+    if fh_base != 0:
+        return 1
+    lo: uint64 = (hmicro_heap_lo() + 7) & 0xFFFFFFFFFFFFFFF8
+    e: int64 = hmicro_brk(0)
+    if e < cast[int64](lo):
+        return 0
+    fh_base = lo
+    fh_end = cast[uint64](e)
+    return 1
+
+
+# The heap made as long as what is in use asks (longer or shorter).  1 when
+# it is at least that long.
+def fh_fit() -> uint32:
+    if _init() == 0:
+        return 0
+    need: uint64 = 0
+    if fh_ed != 0:
+        need = cast[uint64](FH_ED) + cast[uint64](fh_ed)
+    elif fh_files != 0:
+        need = cast[uint64](FH_CLIP + FH_FILES)
+    elif clip_n != 0:
+        need = cast[uint64](FH_CLIP)
+    r: int64 = hmicro_brk(fh_base + need)
+    if r > 0:
+        fh_end = cast[uint64](r)
+    return cast[uint32](fh_end >= fh_base + need)
+
+
+# Where the part at offset `off` of the heap is.
+def fh_ptr(off: uint32) -> Ptr[uint8]:
+    return cast[Ptr[uint8]](fh_base + cast[uint64](off))
+
+
+# The Files app's tables wanted (1) or given back (0).  1 when they are there.
+def fh_files_want(on: uint32) -> uint32:
+    fh_files = on
+    return fh_fit()
+
+
+# The editor's buffer: `bytes` wanted (0 gives it back).  The room it has
+# (at least bytes; the block grows in steps), or 0 when there is not that
+# much memory (the heap is then as it was).
+def fh_ed_want(bytes: uint32) -> uint32:
+    old: uint32 = fh_ed
+    fh_ed = bytes
+    if fh_fit() == 0:
+        fh_ed = old
+        fh_fit()
+        return 0
+    if bytes == 0:
+        return 0
+    return cast[uint32](fh_end - fh_base) - FH_ED
+
+
+# ---- the clipboard ---------------------------------------------------------------
+def clip_text() -> Ptr[uint8]:
+    return fh_ptr(0)
+
+
+# n bytes of s into the clipboard, of the given kind.  1, or 0 when they do
+# not fit (FH_CLIP - 1 bytes) or there is no memory.
+def clip_set(s: Ptr[uint8], n: uint32, kind: uint32) -> uint32:
+    if n + 1 > FH_CLIP:
+        return 0
+    was: uint32 = clip_n
+    clip_n = 1
+    if fh_fit() == 0:
+        clip_n = was
+        return 0
+    d: Ptr[uint8] = fh_ptr(0)
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+    d[n] = 0
+    clip_n = n
+    clip_kind = kind
+    if n == 0:
+        fh_fit()
+    return 1
+
+
+def clip_clear():
+    clip_n = 0
+    clip_kind = CLIP_TEXT
+    fh_fit()

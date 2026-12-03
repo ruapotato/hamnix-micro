@@ -1003,24 +1003,33 @@ def _list_key(key: Ptr[uint8], buf: Ptr[uint8], cap: uint64, off: uint64) -> uin
 # the directory, in search order, each name once, and then the mount points
 # directly below it (Hamnix lists only the first member; Plan 9 lists all).
 # `key` is then used as scratch space.
+#
+# The snapshot is taken in a VFS_DIRBUF buffer, or, when the kernel heap has
+# no block that large (the kit with flick's terminal open has a few KB
+# free, in small pieces), in a quarter of that, down to 512 bytes: a
+# listing that does not fit is cut short rather than refused.
 def _open_dir(canon: Ptr[uint8], key: Ptr[uint8]) -> int32:
-    buf: uint64 = kmalloc(VFS_DIRBUF)
+    cap: uint64 = VFS_DIRBUF
+    buf: uint64 = kmalloc(cap)
+    while buf == 0 and cap > 512:
+        cap = cap / 4
+        buf = kmalloc(cap)
     if buf == 0:
         return _err(ENOMEM, "out of memory")
     bp: Ptr[uint8] = cast[Ptr[uint8]](buf)
     n: uint64 = 0
     if canon[0] == 0:
-        n = _list_key(key, bp, VFS_DIRBUF, 0)
+        n = _list_key(key, bp, cap, 0)
     else:
         g: uint32 = _nsg()
         nth: uint32 = 0
         while ns_walk(g, canon, key, VFS_PATH_MAX - 4, nth, cast[Ptr[uint32]](0)) == 1:
             if _spec_inplace(key) == 0 and _key_kind(key) == 2:
-                n = _list_key(key, bp, VFS_DIRBUF, n)
+                n = _list_key(key, bp, cap, n)
             nth = nth + 1
-        n = ns_children(g, canon, bp, VFS_DIRBUF, n)
+        n = ns_children(g, canon, bp, cap, n)
     # keep only what the listing needs while the directory is open
-    if n + 256 < VFS_DIRBUF:
+    if n + 256 < cap:
         small: uint64 = kmalloc(n + 1)
         if small != 0:
             rt_memcpy(small, buf, n)

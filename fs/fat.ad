@@ -698,6 +698,8 @@ def fat_listdir(path: Ptr[char], buf: Ptr[uint8],
                 attr: uint8 = entry[11]
                 if first_byte == 0xE5:
                     collected = 0
+                elif attr != 0x0F and (attr & 0x08) != 0:
+                    collected = 0               # the volume's label: not a file
                 elif attr == 0x0F:
                     if collected < 20:
                         memcpy(cast[Ptr[uint8]](cast[uint64](&_lk_lfn_collect[0]) + collected * 32), entry, 32)
@@ -986,8 +988,13 @@ def _fat_write_dir_entry(lba: uint64, off: uint64, name83: Ptr[uint8],
         return -1
     e: uint64 = cast[uint64](&fat_sector_buf[0]) + off
     ep: Ptr[uint8] = cast[Ptr[uint8]](e)
+    # The same name rewritten (a write that grew the file): its case flags
+    # (byte 12, _fat_set_case) stay.
+    keep: uint8 = ep[12]
     i: uint64 = 0
     while i < 11:
+        if ep[i] != name83[i]:
+            keep = 0
         ep[i] = name83[i]
         i = i + 1
     ep[11] = attr
@@ -996,6 +1003,7 @@ def _fat_write_dir_entry(lba: uint64, off: uint64, name83: Ptr[uint8],
     while j < 20:
         ep[j] = 0
         j = j + 1
+    ep[12] = keep & 0x18
     # 0x14: high 16 bits of first cluster.
     _write_u16_le(cast[Ptr[uint8]](e + 20),
                   cast[uint16]((cluster >> 16) & 0xFFFF))
@@ -1137,7 +1145,7 @@ def fat_create(path: Ptr[char]) -> int32:
                                 0x20, new_cluster, 0) != 0:
             _fat_set_cluster(new_cluster, 0)
             return -1
-        return 0
+        return _fat_set_case(ex_lba, ex_off, &leaf[0])
     # Fresh create: find a free directory slot.
     slot_lba: uint64 = 0
     slot_off: uint64 = 0
@@ -1150,7 +1158,45 @@ def fat_create(path: Ptr[char]) -> int32:
                             0x20, new_cluster, 0) != 0:
         _fat_set_cluster(new_cluster, 0)
         return -1
-    return 0
+    return _fat_set_case(slot_lba, slot_off, &leaf[0])
+
+
+# A name typed in small letters keeps them: Windows NT's case flags in byte
+# 12 of the entry at (lba, off) (0x08: the stem is in small letters, 0x10:
+# the extension; _emit_name reads them), set when that part of `name` has a
+# small letter and no capital.  A part in mixed case is stored in capitals
+# (8.3 has no room for more).  0, or -1 on an I/O error.
+def _fat_set_case(lba: uint64, off: uint64, name: Ptr[uint8]) -> int32:
+    f: uint8 = 0
+    lo: uint32 = 0
+    up: uint32 = 0
+    ext: uint32 = 0
+    i: uint32 = 0
+    while 1 == 1:
+        c: uint8 = name[i]
+        if c == 0 or (c == 46 and ext == 0):
+            if lo != 0 and up == 0:
+                if ext == 0:
+                    f = f | 0x08
+                else:
+                    f = f | 0x10
+            if c == 0:
+                break
+            ext = 1
+            lo = 0
+            up = 0
+        elif c >= 97 and c <= 122:
+            lo = 1
+        elif c >= 65 and c <= 90:
+            up = 1
+        i = i + 1
+    if f == 0:
+        return 0
+    if blk_read_sectors(fat_blockdev_slot, lba, 1, &fat_sector_buf[0]) != 0:
+        return -1
+    ep: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + off)
+    ep[12] = f
+    return blk_write_sectors(fat_blockdev_slot, lba, 1, &fat_sector_buf[0])
 
 
 def _fat_chain_nth(first_cluster: uint64, n: uint64) -> uint64:

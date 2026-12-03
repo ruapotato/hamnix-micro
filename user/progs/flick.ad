@@ -23,18 +23,22 @@
 # (keys and touch).  Apps are display-list producers in this process
 # (lib/flick/apps.ad; the terminal, lib/flick/term.ad, runs /bin/hamsh;
 # Music, lib/flick/music.ad, and Audiobooks, lib/flick/books.ad, run
-# /bin/play).
+# /bin/play; Files, lib/flick/files.ad, and the editor, lib/flick/edit.ad,
+# keep their tables and text in flick's heap, lib/flick/fheap.ad).
 #
 #   flick [-d DIM] [-o OFF] [-m MS] &   (from the console's shell; seconds,
 #                                  default 30 and 60; 0: never.  -m: the
 #                                  sleep timer's minute in ms, for tests)
 
-from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
-from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, tm_ofd, tm_status, tm_dirty, tm_pid
+from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, sb_sc, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
+from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, term_type, tm_ofd, tm_status, tm_dirty, tm_pid, tm_req, tm_req_new
 from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk_set_down, osk_down, KB_Y
-from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield
+from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield, mu_open
 from lib.flick.books import bk_scan, bk_refresh, bk_draw, bk_tap, bk_key, bk_sub, bk_stop, bk_toggle, bk_skip, bk_active, bk_playing, bk_title, bk_chtitle, bk_note, bk_note_new, bk_yield, bk_minute
 from lib.flick.media import md_src, md_yield_music, md_yield_books, md_hooks, MD_BOOKS
+from lib.flick.files import fx_open, fx_refresh, fx_close, fx_draw, fx_touch, fx_tick, fx_busy, fx_cancel, fx_lp, fx_key, fx_kb, fx_sub, fx_act, fx_target, FX_EDIT, FX_PLAY, FX_RUN
+from lib.flick.edit import ed_open, ed_new, ed_close, ed_draw, ed_touch, ed_tick, ed_busy, ed_cancel, ed_lp, ed_key, ed_sub, ed_may_close, ed_want_close, ed_on, ed_msg
+from lib.flick.fheap import clip_n, clip_text
 from lib.flick.apps import sys_refresh, sys_draw, sys_sub, clk_refresh, clk_draw, clk_sub, calc_reset, calc_key, calc_tap, calc_draw, calc_sub, read_file, field, uptime_s, realtime
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -75,17 +79,19 @@ A_CLOCK: uint32 = 2
 A_CALC: uint32 = 3
 A_MUSIC: uint32 = 4
 A_BOOKS: uint32 = 5
-NAPPS: uint32 = 6
-MAX_RUN: uint32 = 6
+A_FILES: uint32 = 6
+A_EDIT: uint32 = 7
+NAPPS: uint32 = 8
+MAX_RUN: uint32 = 8
 
-ap_name: Array[6, Ptr[uint8]]
-ap_icon: Array[6, Ptr[uint8]]
-ap_tile: Array[6, uint32]
-ap_ink: Array[6, uint32]
+ap_name: Array[8, Ptr[uint8]]
+ap_icon: Array[8, Ptr[uint8]]
+ap_tile: Array[8, uint32]
+ap_ink: Array[8, uint32]
 
 scr: uint32 = 0
 back: uint32 = 0                    # where an area returns to (home or the app)
-run_app: Array[6, uint32]           # open apps, the most recent first
+run_app: Array[8, uint32]           # open apps, the most recent first
 run_n: uint32 = 0
 sel: int32 = 0                      # keyboard selection on home and in the areas
 kbd: uint32 = 0                     # the keyboard was used last (the selection shows)
@@ -120,6 +126,11 @@ g_y0: int32 = 0
 g_x: int32 = 0
 g_y: int32 = 0
 g_edge: uint32 = 0                  # 0 none, 1 left, 2 right, 3 top, 4 bottom
+g_app: uint32 = 0                   # 1 + the app the finger is given to (Files, the editor), 0 none
+g_t0: uint64 = 0                    # when it went down (ms)
+g_lp: uint32 = 0                    # a long press in the terminal pasted already
+last_front: uint32 = 255            # the app in front at the last turn of the loop (255: none)
+kb_was: uint32 = 0                  # kb_app() as it was (Files' name dialog brings the keyboard)
 
 # the on-screen keyboard (lib/flick/osk.ad): wanted (shown while the
 # terminal is in front); a key typed on a real keyboard into the terminal
@@ -190,6 +201,14 @@ def apps_init():
     ap_icon[5] = "book-headphones"
     ap_tile[5] = 0x0d9488
     ap_ink[5] = C_TXT
+    ap_name[6] = "Files"
+    ap_icon[6] = "folder"
+    ap_tile[6] = 0x0ea5e9
+    ap_ink[6] = C_TXT
+    ap_name[7] = "Editor"
+    ap_icon[7] = "file-pen-line"
+    ap_tile[7] = 0x10b981
+    ap_ink[7] = C_TXT
 
 
 # ---- notifications ------------------------------------------------------------
@@ -277,6 +296,14 @@ def open_app(a: uint32):
         elif a == A_BOOKS:
             bk_scan()
             bk_refresh()
+        elif a == A_FILES:
+            if fx_open() != 0:
+                notify("Files: no memory for its tables")
+                return
+        elif a == A_EDIT:
+            if ed_on == 0 and ed_new() != 0:
+                notify("Editor: no memory for the text")
+                return
         k: uint32 = run_n
         while k > 0:
             run_app[k] = run_app[k - 1]
@@ -303,6 +330,10 @@ def close_run(i: uint32):
         if bk_active() != 0:
             notify("Audiobooks stopped, the place kept")
         bk_stop()
+    if a == A_FILES:
+        fx_close()
+    if a == A_EDIT:
+        ed_close()
     while i + 1 < run_n:
         run_app[i] = run_app[i + 1]
         i = i + 1
@@ -332,7 +363,20 @@ def go(s: uint32):
 
 # ---- the on-screen keyboard ----------------------------------------------------
 def osk_shown() -> uint32:
-    return cast[uint32](osk_on != 0 and scr == SCR_APP and run_n > 0 and run_app[0] == A_TERM)
+    return cast[uint32](osk_on != 0 and kb_app() != 0)
+
+
+# The app in front takes typing from the on-screen keyboard: the terminal,
+# the editor, Files while a name is typed.
+def kb_app() -> uint32:
+    if scr != SCR_APP or run_n == 0:
+        return 0
+    a: uint32 = run_app[0]
+    if a == A_TERM or a == A_EDIT:
+        return 1
+    if a == A_FILES:
+        return fx_kb()
+    return 0
 
 
 def osk_set(on: uint32):
@@ -399,7 +443,7 @@ def draw_bar():
     n: int32 = cast[int32](slen(&st_mem[0]))
     op_text(W - 26 - n * 6, 4, &st_mem[0], C_DIM)
     op_icon(W - 20, 2, "battery-medium16", C_OK)
-    if scr == SCR_APP and run_app[0] == A_TERM:
+    if kb_app() != 0:
         kc: uint32 = C_DIM
         if osk_on != 0:
             kc = C_PRI
@@ -563,6 +607,10 @@ def app_sub(a: uint32, out: Ptr[uint8]):
         mu_sub(out)
     elif a == A_BOOKS:
         bk_sub(out)
+    elif a == A_FILES:
+        fx_sub(out)
+    elif a == A_EDIT:
+        ed_sub(out)
     else:
         calc_sub(out)
 
@@ -627,6 +675,13 @@ def app_draw(a: uint32, x0: int32, y0: int32, focus: uint32):
         mu_draw(x0, y0, focus)
     elif a == A_BOOKS:
         bk_draw(x0, y0, focus)
+    elif a == A_FILES:
+        fx_draw(x0, y0, focus)
+    elif a == A_EDIT:
+        h: int32 = H - BAR_H
+        if sb_sc == 0 and osk_shown() != 0:
+            h = KB_Y - BAR_H            # the text ends above the keyboard
+        ed_draw(x0, y0, focus, h)
     else:
         calc_draw(x0, y0)
 
@@ -666,7 +721,7 @@ def draw_apps():
         op_textc(0, W, 224, "No open apps", C_DIM)
         op_textc(0, W, 242, "tap an app on the home screen", C_DIM)
         return
-    order: Array[6, uint32]
+    order: Array[8, uint32]
     n: uint32 = card_order(&order[0])
     k: uint32 = 0
     while k < n:
@@ -815,7 +870,7 @@ def render():
 # ---- gestures -----------------------------------------------------------------
 # The card under (x, y), the one on top first; -1 for none.
 def card_at(x: int32, y: int32) -> int32:
-    order: Array[6, uint32]
+    order: Array[8, uint32]
     n: uint32 = card_order(&order[0])
     while n > 0:
         n = n - 1
@@ -865,7 +920,8 @@ def tap(x: int32, y: int32):
             bx: Array[5, int32]
             card_box(cast[uint32](j), &bx[0])
             if y < bx[1] + SW_TITLE * bx[4] / 1024 and x >= bx[0] + bx[2] - 34:
-                close_run(cast[uint32](j))     # its x
+                if may_close(cast[uint32](j)) != 0:
+                    close_run(cast[uint32](j))     # its x
             else:
                 run_front(cast[uint32](j))
                 scr = SCR_APP
@@ -899,7 +955,7 @@ def tap(x: int32, y: int32):
             dirty = 1
     elif scr == SCR_APP:
         a: uint32 = run_app[0]
-        if a == A_TERM and y < BAR_H + 4 and x >= KBD_X and x < KBD_X + KBD_W:
+        if kb_app() != 0 and y < BAR_H + 4 and x >= KBD_X and x < KBD_X + KBD_W:
             osk_set(1 - osk_on)
             return
         if osk_shown() != 0 and y >= KB_Y:
@@ -914,6 +970,13 @@ def tap(x: int32, y: int32):
         elif a == A_BOOKS:
             if bk_tap(x, y - BAR_H) != 0:
                 dirty = 1
+        elif a == A_FILES or a == A_EDIT:
+            # a tap that began at an edge (the finger was not given to the
+            # app when it went down): down and up
+            app_touch(a, x, y - BAR_H, 1)
+            app_touch(a, x, y - BAR_H, 0)
+            dirty = 1
+            app_after()
 
 
 # A sideways flick that did not start at an edge: closes a card.
@@ -935,7 +998,7 @@ def edge_done(e: uint32):
         elif scr != SCR_APPS:
             go(SCR_APPS)
     elif e == 3:                        # from the top, down
-        if scr == SCR_APP:
+        if scr == SCR_APP and may_close(0) != 0:
             close_run(0)
             go(SCR_HOME)
     elif e == 4:                        # from the bottom, up: a full swipe goes home
@@ -945,7 +1008,7 @@ def edge_done(e: uint32):
 # A short swipe up from the bottom (as in Flick): the keyboard, in an app that
 # takes text.
 def edge_short_up():
-    if scr == SCR_APP and run_n > 0 and run_app[0] == A_TERM and osk_on == 0:
+    if kb_app() != 0 and osk_on == 0:
         osk_set(1)
 
 
@@ -968,6 +1031,16 @@ def touch(x: int32, y: int32, b: uint32):
         kbd = 0
         sw_pos0 = sw_pos
         sw_drag = 0
+        g_t0 = now_ms()
+        g_lp = 0
+        g_app = 0
+        # Files and the editor get the finger also at a side or the bottom
+        # edge (text starts at the left edge): an edge swipe takes it back
+        # once it travels (app_cancel); a long press there is the app's.
+        if g_edge != 3 and scr == SCR_APP and run_n > 0 and (run_app[0] == A_FILES or run_app[0] == A_EDIT) and (osk_shown() == 0 or y < KB_Y):
+            g_app = 1 + run_app[0]
+            if app_touch(run_app[0], x, y - BAR_H, 1) != 0:
+                dirty = 1
         if g_edge == 0 and scr != SCR_APP and scr != SCR_APPS:
             dirty = 1                   # show what is pressed
         if osk_shown() != 0 and y >= KB_Y and osk_set_down(osk_hit(x, y)) != 0:
@@ -997,6 +1070,19 @@ def touch(x: int32, y: int32, b: uint32):
             if np != sw_pos:
                 sw_pos = np
                 dirty = 1               # the cards follow the finger
+        return
+    if g_app != 0 and g_edge != 0 and (x - g_x0 > TAP or g_x0 - x > TAP or y - g_y0 > TAP or g_y0 - y > TAP):
+        app_cancel(g_app - 1)           # it began at an edge and travels: an edge swipe
+        g_app = 0
+        dirty = 1
+    if g_app != 0:
+        # the finger belongs to the app it went down on
+        if app_touch(g_app - 1, x, y - BAR_H, b) != 0:
+            dirty = 1
+        if b == 0:
+            g_down = 0
+            g_app = 0
+            app_after()
         return
     if osk_down >= 0 and (b == 0 or x - g_x0 > TAP or g_x0 - x > TAP or y - g_y0 > TAP or g_y0 - y > TAP):
         osk_set_down(-1)                # lifted, or moved off: no longer pressed
@@ -1045,6 +1131,8 @@ def touch(x: int32, y: int32, b: uint32):
         # a card flicked up: closed
         j: int32 = card_at(g_x0, g_y0)
         if j >= 0:
+            if may_close(cast[uint32](j)) == 0:
+                return
             close_run(cast[uint32](j))
             snap()
         return
@@ -1068,7 +1156,7 @@ def nsel() -> int32:
     return 0
 
 
-def app_key(c: uint32):
+def term_or_calc_key(c: uint32):
     a: uint32 = run_app[0]
     if a == A_TERM:
         term_key(c)
@@ -1090,7 +1178,7 @@ def key(c: uint32, seq: Ptr[uint8], n: uint32):
         go(SCR_APPS)
         return
     if c == 256 + 83:                   # F4
-        if scr == SCR_APP:
+        if scr == SCR_APP and may_close(0) != 0:
             close_run(0)
             go(SCR_HOME)
         return
@@ -1106,9 +1194,14 @@ def key(c: uint32, seq: Ptr[uint8], n: uint32):
             if bk_key(c) != 0:
                 dirty = 1
             return
+        if run_app[0] == A_FILES or run_app[0] == A_EDIT:
+            if app_key(run_app[0], c) != 0:
+                dirty = 1
+            app_after()
+            return
         i: uint32 = 0
         while i < n:
-            app_key(cast[uint32](seq[i]))
+            term_or_calc_key(cast[uint32](seq[i]))
             i = i + 1
         return
     if kbd == 0:
@@ -1198,6 +1291,122 @@ def key_idle():
     if k_n == 1:
         k_n = 0
         key(27, &k_seq[0], 1)
+
+
+# ---- Files and the editor -------------------------------------------------------
+# They get the finger whole (down, moves, lift: they scroll, fling and know
+# a long press themselves) and their keys as keys; what they ask of flick
+# (open a file in the editor or Music, run a program, close the editor) is
+# done in app_after().
+def app_touch(a: uint32, x: int32, y: int32, b: uint32) -> uint32:
+    if a == A_FILES:
+        return fx_touch(x, y, b)
+    if a == A_EDIT:
+        return ed_touch(x, y, b)
+    return 0
+
+
+def app_cancel(a: uint32):
+    if a == A_FILES:
+        fx_cancel()
+    elif a == A_EDIT:
+        ed_cancel()
+
+
+def app_key(a: uint32, c: uint32) -> uint32:
+    if a == A_FILES:
+        return fx_key(c)
+    return ed_key(c)
+
+
+def app_busy() -> uint32:
+    if scr != SCR_APP or run_n == 0:
+        return 0
+    a: uint32 = run_app[0]
+    if a == A_FILES:
+        return fx_busy()
+    if a == A_EDIT:
+        return ed_busy()
+    return cast[uint32](a == A_TERM and g_down != 0 and g_edge == 0 and g_lp == 0 and clip_n != 0)
+
+
+# Often while app_busy(): the long press and the fling of Files and the
+# editor; a long press in the terminal types the clipboard.  1 when the
+# screen changed.
+def app_tick() -> uint32:
+    if scr != SCR_APP or run_n == 0:
+        return 0
+    a: uint32 = run_app[0]
+    r: uint32 = 0
+    if a == A_FILES:
+        r = fx_tick()
+    elif a == A_EDIT:
+        r = ed_tick()
+    if g_app != 0 and g_edge != 0 and ((a == A_FILES and fx_lp != 0) or (a == A_EDIT and ed_lp != 0)):
+        g_edge = 0                      # a long press at an edge: the app's, no swipe
+    elif a == A_TERM and g_down != 0 and g_edge == 0 and g_lp == 0 and clip_n != 0 and osk_down < 0:
+        dx: int32 = g_x - g_x0
+        dy: int32 = g_y - g_y0
+        if dx <= TAP and dx >= 0 - TAP and dy <= TAP and dy >= 0 - TAP and now_ms() - g_t0 >= 500 and (osk_shown() == 0 or g_y0 < KB_Y):
+            g_lp = 1
+            term_type(clip_text(), clip_n)
+            r = 1
+    app_after()
+    return r
+
+
+def open_editor(path: Ptr[uint8]):
+    r: int32 = ed_open(path)
+    if r == -1:
+        notify2("Editor: ", &ed_msg[0])
+        return
+    if r == -2:
+        notify("Editor: save or close the file open in it first")
+    open_app(A_EDIT)
+
+
+def app_after():
+    if fx_act != 0:
+        dirty = 1
+        act: uint32 = fx_act
+        fx_act = 0
+        if act == FX_EDIT:
+            open_editor(&fx_target[0])
+        elif act == FX_PLAY:
+            if mu_open(&fx_target[0]) != 0:
+                notify("Music: cannot play that file")
+            open_app(A_MUSIC)
+        elif act == FX_RUN:
+            # a program: typed at the terminal's shell (started if need be)
+            open_app(A_TERM)
+            if run_find(A_TERM) == 0:
+                term_type(&fx_target[0], slen(&fx_target[0]))
+                term_key(13)
+    if ed_want_close != 0:
+        ed_want_close = 0
+        dirty = 1
+        i: int32 = run_find(A_EDIT)
+        if i >= 0:
+            close_run(cast[uint32](i))
+            if i == 0:
+                go(SCR_HOME)
+    k: uint32 = kb_app()
+    if k != kb_was:
+        kb_was = k
+        if k != 0 and run_app[0] == A_FILES and osk_on == 0:
+            osk_set(1)                  # a name to type: the keyboard comes up
+        dirty = 1
+
+
+# Closing app i is asked for: 1 when it may close now.  The editor with
+# unsaved changes comes to the front and asks Save / Discard / Cancel first.
+def may_close(i: uint32) -> uint32:
+    if run_app[i] == A_EDIT and ed_may_close() == 0:
+        run_front(i)
+        scr = SCR_APP
+        dirty = 1
+        return 0
+    return 1
 
 
 # ---- the event file -----------------------------------------------------------
@@ -1356,6 +1565,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             set_timeout(1000)
         elif k_n != 0:
             set_timeout(40)
+        elif app_busy() != 0:
+            set_timeout(30)
         elif term_running() != 0:
             set_timeout(30)
         else:
@@ -1366,6 +1577,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 events(cast[uint32](n))
         else:
             key_idle()
+        if app_tick() != 0:
+            dirty = 1
         screen_idle()
         if term_running() != 0:
             if term_poll() != 0:
@@ -1373,6 +1586,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                     dirty = 1
                 elif scr == SCR_APPS:
                     dirty = 1
+            if tm_req_new != 0:
+                tm_req_new = 0          # `edit FILE` in the terminal (/bin/edit)
+                open_editor(&tm_req[0])
             if tm_ofd < 0 and term_reap() != 0:
                 o: Array[1, uint32]
                 o[0] = 0
@@ -1421,6 +1637,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 dirty = 1
             elif scr == SCR_NOTIF:
                 dirty = 1               # "12 s ago"
+        fr: uint32 = 255
+        if scr == SCR_APP and run_n > 0:
+            fr = run_app[0]
+        if fr != last_front:
+            last_front = fr
+            if fr == A_FILES:
+                fx_refresh()            # what changed meanwhile shows
+                dirty = 1
         if dirty != 0 and sc != SC_OFF:
             render()
     if run_find(A_TERM) >= 0:

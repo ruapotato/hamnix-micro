@@ -178,7 +178,7 @@ def main(fdir, font, shell):
         check(f.at(160, 469) == c565(0x555566), 'home: the home bar')
     f = need('pill')
     if f:
-        check(f.at(55, 260) == blend(PRI, BG, 200) and f.at(45, 260) == BG and f.at(55, 300) == BG,
+        check(f.at(55, 236) == blend(PRI, BG, 200) and f.at(45, 236) == BG and f.at(55, 340) == BG,
               'pill: half way through a swipe from the left edge, a 10 x 64 pill follows the finger (x 50..59)')
     f = need('notifications')
     if f:

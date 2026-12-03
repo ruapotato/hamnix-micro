@@ -156,7 +156,10 @@ and a Linux mount. Since 2026-12-02 the port offers a chosen list of
 functions (`usb set serial drive mtp net`, or `/etc/usb.conf`): the
 console line, a disk, the device's files over MTP, Ethernet over USB
 (CDC-NCM/ECM as `/net/ether0`) and a 9P line, all run on the real board
-with a Linux PC's own tools ([`docs/usb.md`](docs/usb.md)). Firmware updates still go
+with a Linux PC's own tools ([`docs/usb.md`](docs/usb.md)). On that Ethernet
+link runs a TCP/IP stack with ssh (netd, a file server in user space as
+Plan 9's `/net`: `ssh hamnix@192.168.7.2` from the PC; [`docs/net.md`](docs/net.md)),
+run on the real board on 2026-12-03. Firmware updates still go
 over the UART, which is
 **115200 baud, 8N1, 3.3 V logic**:
 

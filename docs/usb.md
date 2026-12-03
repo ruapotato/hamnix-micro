@@ -11,7 +11,7 @@ chosen at run time:
 | `9p` | a second serial port | `/dev/usb/9p`; `exportfs` serves the device's files on it | `tools/hm9p.py --raw`, or Linux's own 9P client through `hm9p.py --listen` |
 | `drive` | a disk (USB mass storage, bulk-only, SCSI) | `/dev/usb/drive`; `usbdisk` serves a block device | every OS mounts it: `udisksctl`, the file manager |
 | `mtp` | a "phone" (MTP 1.1) with the device's files | `/dev/usb/mtp`; `mtpd` serves a directory tree | Linux: gvfs (`gio`), `jmtpfs`; Windows: Explorer; macOS: a third-party app |
-| `net` | an Ethernet interface (CDC-NCM) | `/net/ether0` (frames); `pingd` answers ARP and ping until there is a TCP/IP stack | Linux `cdc_ncm` (`enx02...`), Windows 10/11's NCM driver |
+| `net` | an Ethernet interface (CDC-NCM) | `/net/ether0` (frames); `netd`, the TCP/IP stack, on it: ping, TCP, UDP, DHCP for the PC, ssh ([`net.md`](net.md)) | Linux `cdc_ncm` (`enx02...`), Windows 10/11's NCM driver |
 | `ecm` | the same as CDC-ECM | `/net/ether0` | Linux `cdc_ether`, macOS |
 
 A list of several is one **composite** device: `usb set serial drive mtp
@@ -52,7 +52,7 @@ functions serial net mtp
 mtp /n/flash          mtpd's arguments: the directory it shows (-r: read-only)
 drive /dev/sd/data    usbdisk's arguments: a device, or nothing for its RAM disk (-r: read-only)
 9p /                  the directory exportfs serves
-net 192.168.7.2       pingd's arguments (its IPv4 address); "net none": no program
+net 192.168.7.2       netd's arguments (its IPv4 address); "net none": no program
 ```
 
 **From a settings screen** (Flick): `lib/usbmode.ad` is the hook.
@@ -261,7 +261,7 @@ ether device in small. **This is the interface for the TCP/IP stack**
 
 | file | |
 |--|--|
-| `/net/ether0/data` | `read`: one frame per read (destination MAC, source MAC, type, payload: 14..1514 bytes, no FCS; a shorter buffer gets the frame's start), waits for one. `write`: one frame per write, 14..1514 bytes, returns when it is on its way to the host (the next write waits for the one before). While the link is down (no host, or the host has not selected the data interface's alternate setting 1) reads wait and written frames are dropped and counted, like Ethernet without carrier. With `net`/`ecm` not in the function list both fail with ENODEV ("no network function on the USB port"). Several programs may open it; each frame goes to one reader, so one reader at a time (stop `pingd` before a stack reads) |
+| `/net/ether0/data` | `read`: one frame per read (destination MAC, source MAC, type, payload: 14..1514 bytes, no FCS; a shorter buffer gets the frame's start), waits for one. `write`: one frame per write, 14..1514 bytes, returns when it is on its way to the host (the next write waits for the one before). While the link is down (no host, or the host has not selected the data interface's alternate setting 1) reads wait and written frames are dropped and counted, like Ethernet without carrier. With `net`/`ecm` not in the function list both fail with ENODEV ("no network function on the USB port"). Several programs may open it; each frame goes to one reader, so one reader at a time (netd's `netrx` is that reader) |
 | `/net/ether0/addr` | this end's MAC address, 12 hex digits and a newline (`06df068b3e18`) |
 | `/net/ether0/ctl` | read: `link up|down`, `ncm|ecm`, `addr`, `host` (the PC's MAC), `mtu 1514`, counters `in_frames`, `in_bytes`, `in_bad`, `out_frames`, `out_bytes`, `out_dropped`, `no_memory`. Nothing to write yet |
 
@@ -270,13 +270,14 @@ The files are `#c/net/ether0/*`, bound at `/net` in the boot namespace.
 **Addresses.** Both ends get locally administered MACs made from the
 chip's device id: the PC's interface `02:xx:xx:xx:xx:xx` (the descriptors'
 iMACAddress; Linux names it `enx02xxxxxxxxxx`), the device `06:` and the
-same five bytes. `pingd` (user/progs/pingd.ad; started by `usb set ...
-net` unless `/etc/usb.conf` says `net none`) answers ARP and ICMP echo for
-its IPv4 address (default 192.168.7.2) and neighbour solicitations and
-ICMPv6 echo for its link-local address `fe80::` + EUI-64 of the MAC
-(`fe80::4df:6ff:fe8b:3e18` for `06df068b3e18`), and drops the rest. It
-is a placeholder: it has no addresses but its own, no routing, no UDP or
-TCP.
+same five bytes. `netd` (user/progs/netd.ad; started by `usb set ... net`
+unless `/etc/usb.conf` says `net none`) is the TCP/IP stack on this
+interface: IPv4 (default 192.168.7.2/24, and a DHCP server that gives the
+PC 192.168.7.1), TCP, UDP, ICMP, and the neighbour solicitations and ICMPv6
+echo of the link-local address `fe80::` + EUI-64 of the MAC
+(`fe80::4df:6ff:fe8b:3e18` for `06df068b3e18`), with ssh listening on port
+22. [`net.md`](net.md) has all of it. (Until 2026-12-03 a placeholder,
+`pingd`, answered ARP and ping only.)
 
 **NCM, as done here.** Transfers are 16-bit NTBs of at most 2048 bytes
 both ways (`GET_NTB_PARAMETERS`; Linux's minimum), and the device asks
@@ -344,7 +345,7 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
 | kernel code | the USB stack is 16.4 KB (was 5.0 KB for the serial line alone); the image's kernel code grew by 5.5 KB only, because the FAT file system, which this board cannot use (no block device), is now a stub here (`fs/fat_none.ad`, `BOARD_SWAPS`): 4.6 KB left below the `/bin` window (section 10) |
 | static RAM | 1.3 KB more `.bss` (the endpoint-0 and descriptor buffers, the console's 64+64+256 bytes, the controller's state and its bounce buffer), always |
 | kernel heap | 4 KB (two NTB buffers) while a network link is up; nothing else |
-| programs (overflow part) | `usb` 3.5 KB, `usbdisk` 4.3 KB, `mtpd` 8.6 KB, `pingd` 3.2 KB of flash; running: usbdisk 28 KB of RAM (its 24 KiB disk), mtpd 10 KB, pingd 4 KB, exportfs 10 KB |
+| programs (overflow part) | `usb` 3.5 KB, `usbdisk` 4.3 KB, `mtpd` 8.6 KB of flash (and `pingd`, 3.2 KB, until netd replaced it: [`net.md`](net.md)); running: usbdisk 28 KB of RAM (its 24 KiB disk), mtpd 10 KB, pingd 4 KB, exportfs 10 KB |
 | interrupts | POWER (0) and USBD (39), as before |
 
 ## 6. Tests
@@ -365,7 +366,7 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
   objects, GetObject whole and partial, SendObjectInfo/SendObject seen on
   the device, a property, DeleteObject, GET_DEVICE_STATUS); NCM
   (GET_NTB_PARAMETERS, SET_INTERFACE, the two notifications, ARP, an IPv4
-  ping, an IPv6 neighbour solicitation and ping through pingd, the
+  ping, an IPv6 neighbour solicitation and ping through netd, the
   counters, the namespace); refusals; `usb set serial 9p` with
   `tools/hm9p.py`'s client on the second line; `usb boot` with an
   `/etc/usb.conf`; back to `serial`; no broken rule of the model.
@@ -420,7 +421,7 @@ transfers into packets itself.
 Plus `dc_ready_fail`, `dc_dma_wait` (counters for `/dev/usb/stats`) and
 `DC_EP_MAX` (endpoints per direction).
 
-The programs (`usb`, `usbdisk`, `mtpd`, `pingd`) are built for a board
+The programs (`usb`, `usbdisk`, `mtpd`, and netd's) are built for a board
 with a controller driver: `PROGS_BOARD` in its `board.mk` (the Feather's
 now; the Teensy's when it has its driver).
 
@@ -587,9 +588,7 @@ alone (nothing installs it).
 * **A stall for programs**: usbdisk pads instead (allowed by BOT).
 * **Kernel room**: the Feather's kernel code must stay below the `/bin`
   window at 0x60000 (an MPU sub-region boundary); 4.6 KB are left. The
-  TCP/IP stack and SSH will not fit there: moving `/bin` to the next
-  boundary (0x80000) needs the base's `/bin` (184,760 bytes) to end below
-  0xAD000, which it misses by about 440 bytes with `PROGS_BASE` as it is,
-  or programs moved to the overflow part, or the stack in user space.
-  That choice is the owner's.
+  TCP/IP stack and SSH are therefore programs in the overflow part, a file
+  server in user space as Plan 9 has it ([`net.md`](net.md)); the kernel
+  did not grow.
 * **IDs** of the product's own (section 2).

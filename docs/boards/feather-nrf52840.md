@@ -150,7 +150,7 @@ before), and as one composite device of `serial drive mtp net`, then
 disk mounted read-only and read-write by udisks (a file written from the
 PC came back identical after a re-enumeration), gvfs's MTP backend
 listing, reading and (on `/tmp`) writing and deleting files, `ping -6` and
-`ping` over CDC-NCM and CDC-ECM to `pingd`, `hm9p.py --raw` on the second
+`ping` over CDC-NCM and CDC-ECM to `pingd` (since 2026-12-03 netd, the TCP/IP stack with ssh: [`../net.md`](../net.md)), `hm9p.py --raw` on the second
 ttyACM ([`../usb.md`](../usb.md), section 9).
 
 ## What does not work, and what has not been tried

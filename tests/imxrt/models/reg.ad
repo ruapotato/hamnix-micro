@@ -7,7 +7,7 @@
 # behaviour that matters here (IOMUXC, CCM, CCM_ANALOG, IOMUXC_GPR) are plain
 # memory that the tests read back (CCM_ANALOG with its SET/CLR/TOG aliases),
 # unless the power test turns on their behaviour (ccm_model.ad: cm_live).
-# GPT1, FlexPWM1, DCDC and the GPC are models of their own.  An access anywhere else is counted as
+# GPT1, FlexPWM1, DCDC, the GPC and the TRNG are models of their own.  An access anywhere else is counted as
 # unmodelled (a test fails on it) and reads 0; it never reaches the bus.
 
 from tests.imxrt.models.lpuart_model import mu_rd, mu_wr
@@ -19,6 +19,7 @@ from tests.imxrt.models.ccm_model import cm_live, cm_read, cm_write, cm_in_extra
 from tests.imxrt.models.gpt_model import gm_rd, gm_wr, gm_nvic_pend
 from tests.imxrt.models.flexpwm_model import pm_rd16, pm_wr16
 from tests.imxrt.models.sai_model import msa_rd, msa_wr, msa_req_fn, msa_req_set
+from tests.imxrt.models.trng_model import tm_rd, tm_wr
 from tests.imxrt.models.edma_model import mdm_rd, mdm_wr, mdm_rd16, mdm_wr16, mmx_rd, mmx_wr, mdm_request, mdm_wr_fn
 
 M_LPUART6: uint64 = 0x40198000
@@ -37,6 +38,7 @@ M_ISPR: uint64 = 0xE000E200           # NVIC set-pending (the GPT driver pends i
 M_SAI3: uint64 = 0x4038C000
 M_DMA0: uint64 = 0x400E8000
 M_DMAMUX: uint64 = 0x400EC000
+M_TRNG: uint64 = 0x400CC000
 M_PLL_AUDIO: uint64 = 0x400D8070      # reads LOCK while powered and enabled
 M_SRC_SAI3_TX: uint32 = 84            # SAI3's transmit request at the DMAMUX
 
@@ -129,6 +131,8 @@ def reg_rd(addr: uint64) -> uint32:
         return mdm_rd(addr - M_DMA0)
     if addr >= M_DMAMUX and addr < M_DMAMUX + 0x80:
         return mmx_rd(addr - M_DMAMUX)
+    if addr >= M_TRNG and addr < M_TRNG + 0x100:
+        return tm_rd(addr - M_TRNG)
     p: Ptr[uint32] = _mem(addr)
     if addr == M_PLL_AUDIO and (p[0] & 0x3000) == 0x2000:
         return p[0] | 0x80000000        # powered (POWERDOWN 0) and enabled: locked
@@ -180,6 +184,9 @@ def reg_wr(addr: uint64, v: uint32):
         return
     if addr >= M_DMAMUX and addr < M_DMAMUX + 0x80:
         mmx_wr(addr - M_DMAMUX, v)
+        return
+    if addr >= M_TRNG and addr < M_TRNG + 0x100:
+        tm_wr(addr - M_TRNG, v)
         return
     if _analog_alias(addr, v) != 0:
         return

@@ -28,6 +28,7 @@
 #           audio PLL; /dev/audio and /dev/audioctl (drivers/audio/audio.ad,
 #           soc/imxrt1062/mqs.ad, docs/audio.md).  Pins 10 and 12 are also
 #           LPSPI4's CS and MISO: t41_spi_init (board.ad) would take them.
+#   random  the TRNG: /dev/random (soc/imxrt1062/trng.ad, docs/net.md)
 #
 # UNTESTED ON HARDWARE.  Without a panel the drawing goes nowhere (an SPI
 # write is not answered); without a keyboard its reads are refused and
@@ -54,6 +55,8 @@ from board.board import t41_i2c_init, t41_panel_on, t41_backlight_init, t41_back
 from soc.imxrt1062.soc import nvic_enable
 from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX, DMA0_DMA16_IRQ
 from drivers.audio.audio import audio_init, audio_fill
+from soc.imxrt1062.trng import trng_init, trng_rd
+from fs.devtree import devtree_add
 
 extern def __audio_mem_start()
 extern def __audio_mem_end()
@@ -208,9 +211,12 @@ def _audio_start():
 
 # Device files of this board beyond the ones every board has: the I2C
 # controller behind /dev/i2c/0 (drivers/devfiles.ad), /dev/screen/* while
-# the panel runs (drivers/display/ccon.ad), /dev/audio and /dev/audioctl.
+# the panel runs (drivers/display/ccon.ad), /dev/audio and /dev/audioctl,
+# /dev/random.
 def board_devices_start() -> int32:
     _audio_start()
+    trng_init()
+    devtree_add("random", cast[uint64](&trng_rd), 0, 0)
     if t41_i2c_init(T41_I2C_HZ) == 0:
         i2c_set_controller(_i2c_wr, _i2c_rd)
         i2c_up = 1

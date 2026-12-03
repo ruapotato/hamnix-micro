@@ -5,6 +5,9 @@
 # numbers").
 #
 # rand_init(seedfile) gathers entropy into a SHA-512 pool:
+#   * 64 bytes of the kernel's hardware generator, /dev/random (the
+#     nRF52840's RNG with bias correction, the RT1062's TRNG); a board
+#     without one has no such file and the rest below is all there is;
 #   * the noise of the ADC: 768 conversions of the supply voltage in raw
 #     14-bit mode with the shortest acquisition time, whose low bits vary
 #     with thermal and quantisation noise (the Feather's /dev/adc; the
@@ -17,10 +20,10 @@
 # later state), and rand_init writes a fresh seed back at once.
 # rand_mix() stirs in more (public, unique) data such as a peer's nonce.
 #
-# A process cannot reach the nRF52840's hardware generator (the RNG
-# peripheral): that would be a device file of the kernel's, which this
-# work does not add (docs/net.md says what it would take).  rand_quality()
-# says how many ADC samples went in (0: no ADC: clock and seed only).
+# The hardware bytes go into the same pool as everything else, so a
+# generator that were weak or broken would not make the result weaker than
+# the other sources alone.  rand_quality() says how many hardware bytes and
+# ADC samples went in (0: neither: clock and seed only).
 
 from lib.crypto.sha2 import Sha512, sha512_init, sha512_update, sha512_final
 from lib.crypto.chacha import chacha20_block
@@ -80,6 +83,14 @@ def rand_init(seedfile: Ptr[uint8]):
         sys_close(fd)
         if n > 0:
             sha512_update(&h, &b[0], cast[uint64](n))
+    # the hardware generator
+    fd = sys_open("/dev/random")
+    if fd >= 0:
+        n2: int64 = sys_read(fd, &b[0], 64)
+        sys_close(fd)
+        if n2 > 0:
+            sha512_update(&h, &b[0], cast[uint64](n2))
+            _rsamples = _rsamples + cast[uint32](n2)
     # the ADC's noise
     c: int32 = sys_open_mode("/dev/adc/ctl", 2)
     if c >= 0:

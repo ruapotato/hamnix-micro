@@ -37,7 +37,7 @@
 # text: the selection, the line number and the text, each an empty fill when
 # there is none; one op for the cursor, drawn behind the text; the toolbar's
 # ops), so /dev/draw compares the lists op by op and a keystroke damages
-# only the rows it changed and the cursor (docs/flick-micro.md, section 6c,
+# only the rows it changed and the cursor (docs/flick-micro.md, section 6d,
 # has the numbers).
 
 from lib.flick.sb import op_fill, op_filla, op_rfill, op_text, op_textn, op_textc, put_u, put_s, slen, sb_sc
@@ -65,12 +65,13 @@ EC_LNUM: uint32 = 0x555566
 EC_SEL: uint32 = 0x24406a
 EC_BOX: uint32 = 0x24243a
 
-ED_MAX: uint32 = 32768              # the most text the editor holds
+ED_MAX: uint32 = 16384              # the most text the editor holds (flick's block: 64 KB at most, GROW_flick)
 ED_TB: int32 = 28                   # the toolbar; the find bar is as tall
 ED_LH: int32 = 13                   # a row of text
 ED_ROWS: uint32 = 40                # rows the tables below have room for
 ED_TAP: int32 = 14
 ED_LONG: uint64 = 500
+ED_HDR: uint32 = 1024               # the heap in front of the text: 4 x 40 x 4 + 40 + 40 + 128
 
 ed_on: uint32 = 0                   # a buffer is open
 ed_path: Array[128, uint8]          # "" for a new buffer that has no name yet
@@ -96,23 +97,25 @@ ed_saves: uint32 = 0
 # the rows shown (_layout)
 ed_nrows: uint32 = 33               # rows of text that fit now
 ed_nr: uint32 = 0                   # rows there are (the text may end sooner)
-ed_rs: Array[40, uint32]            # row starts
-ed_re: Array[40, uint32]            # row ends (the newline, or where it wraps)
-ed_rx: Array[40, uint32]            # the next row's start (> length: none)
-ed_rl: Array[40, uint32]            # the line number when the row starts a line, else 0
+# (these tables and the find, replace and Save-as fields are in the heap,
+# in front of the text: ED_HDR bytes; _bind)
+ed_rs: Ptr[uint32] = cast[Ptr[uint32]](0)   # row starts
+ed_re: Ptr[uint32] = cast[Ptr[uint32]](0)   # row ends (the newline, or where it wraps)
+ed_rx: Ptr[uint32] = cast[Ptr[uint32]](0)   # the next row's start (> length: none)
+ed_rl: Ptr[uint32] = cast[Ptr[uint32]](0)   # the line number when the row starts a line, else 0
 ed_ty: int32 = 28                   # the text's top in the window
 
 # find and replace
 ed_find: uint32 = 0                 # 0 closed, 1 find, 2 find and replace
 ed_field: uint32 = 0                # typing goes to 0 the query, 1 the replacement
-ed_fq: Array[40, uint8]
+ed_fq: Ptr[uint8] = cast[Ptr[uint8]](0)        # 40 bytes
 ed_fqn: uint32 = 0
-ed_rq: Array[40, uint8]
+ed_rq: Ptr[uint8] = cast[Ptr[uint8]](0)        # 40 bytes
 ed_rqn: uint32 = 0
 
 # the prompt: 1 save changes before closing, 2 a name to save under
 ed_ask: uint32 = 0
-ed_sa: Array[128, uint8]
+ed_sa: Ptr[uint8] = cast[Ptr[uint8]](0)        # 128 bytes
 ed_san: uint32 = 0
 ed_close_after: uint32 = 0          # Save as came from the close prompt
 
@@ -202,6 +205,23 @@ def _ends(s: Ptr[uint8], t: Ptr[uint8]) -> uint32:
 
 
 # ---- the gap buffer ---------------------------------------------------------------
+# The editor's part of the heap made `bytes` of text long (plus its tables in
+# front): the room for text, or 0.
+def _want(bytes: uint32) -> uint32:
+    r: uint32 = fh_ed_want(bytes + ED_HDR)
+    if r <= ED_HDR:
+        return 0
+    h: Ptr[uint8] = fh_ptr(FH_ED)
+    ed_rs = cast[Ptr[uint32]](h)
+    ed_re = cast[Ptr[uint32]](fh_ptr(FH_ED + 160))
+    ed_rx = cast[Ptr[uint32]](fh_ptr(FH_ED + 320))
+    ed_rl = cast[Ptr[uint32]](fh_ptr(FH_ED + 480))
+    ed_fq = fh_ptr(FH_ED + 640)
+    ed_rq = fh_ptr(FH_ED + 680)
+    ed_sa = fh_ptr(FH_ED + 720)
+    return r - ED_HDR
+
+
 def ed_len() -> uint32:
     return ed_cap - (ed_ge - ed_gs)
 
@@ -237,21 +257,21 @@ def _room(n: uint32) -> uint32:
     if ed_ge - ed_gs >= n:
         return 1
     if ed_len() + n > ED_MAX:
-        _msg("full: the editor holds 32 KB", "", 1)
+        _msg("full: the editor holds 16 KB", "", 1)
         return 0
     want: uint32 = ed_cap + n + 2048 + ed_cap / 4
     if want > ED_MAX:
         want = ED_MAX
-    r: uint32 = fh_ed_want(want)
+    r: uint32 = _want(want)
     if r == 0:
-        r = fh_ed_want(ed_cap + n)
+        r = _want(ed_cap + n)
     if r == 0:
-        fh_ed_want(ed_cap)
+        _want(ed_cap)
         _msg("full: no more memory for the text", "", 1)
         return 0
     if r > ED_MAX + 4096:
         r = ED_MAX + 4096
-    ed_b = fh_ptr(FH_ED)
+    ed_b = fh_ptr(FH_ED + ED_HDR)
     # the text after the gap moves to the new end
     tail: uint32 = ed_cap - ed_ge
     k: uint32 = tail
@@ -571,6 +591,8 @@ def _reset():
     ed_ctl = 0
     ed_find = 0
     ed_ask = 0
+    ed_fqn = 0
+    ed_rqn = 0
     ed_want_close = 0
     ed_msg[0] = 0
     ed_msg_err = 0
@@ -578,11 +600,11 @@ def _reset():
 
 # An empty buffer with no name (the editor opened from home).  0, or -1.
 def ed_new() -> int32:
-    r: uint32 = fh_ed_want(2048)
+    r: uint32 = _want(2048)
     if r == 0:
         return -1
     _reset()
-    ed_b = fh_ptr(FH_ED)
+    ed_b = fh_ptr(FH_ED + ED_HDR)
     ed_cap = r
     ed_gs = 0
     ed_ge = r
@@ -616,9 +638,9 @@ def ed_open(path: Ptr[uint8]) -> int32:
         cap = 2048
     if cap > ED_MAX:
         cap = ED_MAX
-    r: uint32 = fh_ed_want(cap)
+    r: uint32 = _want(cap)
     if r == 0:
-        r = fh_ed_want(2048)
+        r = _want(2048)
     if r == 0:
         _msg("no memory for the text", "", 1)
         return -1
@@ -626,7 +648,7 @@ def ed_open(path: Ptr[uint8]) -> int32:
         r = ED_MAX
     _reset()
     ed_on = 1
-    ed_b = fh_ptr(FH_ED)
+    ed_b = fh_ptr(FH_ED + ED_HDR)
     ed_cap = r
     _cpy(&ed_path[0], path, 128)
     n: uint32 = 0
@@ -650,7 +672,7 @@ def ed_open(path: Ptr[uint8]) -> int32:
                 w: uint32 = ed_cap * 2
                 if w > ED_MAX:
                     w = ED_MAX
-                g: uint32 = fh_ed_want(w)
+                g: uint32 = _want(w)
                 if g == 0:
                     one2: Array[1, uint8]
                     if sys_read(fd, &one2[0], 1) > 0:
@@ -658,7 +680,7 @@ def ed_open(path: Ptr[uint8]) -> int32:
                     break
                 if g > ED_MAX:
                     g = ED_MAX
-                ed_b = fh_ptr(FH_ED)
+                ed_b = fh_ptr(FH_ED + ED_HDR)
                 ed_cap = g
             got: int64 = sys_read(fd, &ed_b[n], cast[uint64](ed_cap - n))
             if got <= 0:
@@ -676,11 +698,11 @@ def ed_open(path: Ptr[uint8]) -> int32:
         t: Array[64, uint8]
         o: Array[1, uint32]
         o[0] = 0
-        put_s(&t[0], &o[0], "too big (")
-        put_u(&t[0], &o[0], cast[uint64](size / 1024), 1)
-        put_s(&t[0], &o[0], " KB): its first ")
+        put_s(&t[0], &o[0], "too big: ")           # (the title then says "(ro)")
         put_u(&t[0], &o[0], cast[uint64](n / 1024), 1)
-        put_s(&t[0], &o[0], " KB, read-only")
+        put_s(&t[0], &o[0], " of ")
+        put_u(&t[0], &o[0], cast[uint64](size / 1024), 1)
+        put_s(&t[0], &o[0], " KB")
         _msg(&t[0], "", 1)
     if exists == 0:
         _msg("new file", "", 0)

@@ -98,7 +98,8 @@ O_SIZE: uint32 = 1344               # uint32 x FL_MAX
 O_TIME: uint32 = 1600               # uint32 x FL_MAX (seconds since 1970; 0 unknown)
 O_TYPE: uint32 = 1856               # uint8 x FL_MAX
 O_RO: uint32 = 1920                 # uint8 x FL_MAX: no write permission
-O_ORD: uint32 = 1984                # uint8 x FL_MAX: the order shown (to 2048)
+O_ORD: uint32 = 1984                # uint8 x FL_MAX: the order shown
+O_TMP: uint32 = 2048                # the buffers below (192, 128, 128, 64, 48, 32 bytes), to 2640
 
 fx_path: Array[128, uint8]
 fx_dir_ro: uint32 = 0               # the folder shown takes no changes
@@ -108,12 +109,12 @@ fx_more: uint32 = 0                 # entries left out (more than FL_MAX, or no 
 fx_scroll: int32 = 0
 fx_sel: int32 = 0
 fx_kbd: uint32 = 0                  # the keyboard was used last: the selection shows
-fx_msg: Array[64, uint8]
+fx_msg: Ptr[uint8] = cast[Ptr[uint8]](0)       # (in the heap, as the rest: fx_open)
 fx_msg_err: uint32 = 0
 fx_act: uint32 = 0
-fx_target: Array[128, uint8]
-fx_tmp: Array[192, uint8]
-fx_st: Array[128, uint8]
+fx_target: Ptr[uint8] = cast[Ptr[uint8]](0)
+fx_tmp: Ptr[uint8] = cast[Ptr[uint8]](0)
+fx_st: Ptr[uint8] = cast[Ptr[uint8]](0)
 
 # the finger
 fx_down: uint32 = 0
@@ -132,9 +133,9 @@ fx_tick_t: uint64 = 0
 # dialogs
 fx_dlg: uint32 = 0
 fx_ent: int32 = -1                  # the entry the menu or dialog is about (-1: the folder)
-fx_items: Array[8, uint32]
+fx_items: Ptr[uint32] = cast[Ptr[uint32]](0)
 fx_ni: uint32 = 0
-fx_in: Array[48, uint8]             # the name being typed
+fx_in: Ptr[uint8] = cast[Ptr[uint8]](0)        # the name being typed (48 bytes)
 fx_in_n: uint32 = 0
 fx_in_op: uint32 = 0                # MI_RENAME, MI_NEWDIR or MI_NEWFILE
 fx_down_btn: int32 = -1             # a dialog button under the finger
@@ -417,6 +418,12 @@ def _show_sel():
 def fx_open() -> int32:
     if fh_files_want(1) == 0:
         return -1
+    fx_tmp = fh_ptr(FH_CLIP + O_TMP)
+    fx_st = fh_ptr(FH_CLIP + O_TMP + 192)
+    fx_target = fh_ptr(FH_CLIP + O_TMP + 320)
+    fx_msg = fh_ptr(FH_CLIP + O_TMP + 448)
+    fx_in = fh_ptr(FH_CLIP + O_TMP + 512)
+    fx_items = cast[Ptr[uint32]](fh_ptr(FH_CLIP + O_TMP + 560))
     if fx_path[0] == 0:
         fx_path[0] = 47
         fx_path[1] = 0

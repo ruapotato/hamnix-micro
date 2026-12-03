@@ -8,7 +8,7 @@ lib/flick/edit.ad) in the kit system test: the frames and the transcript of
 tests/imxrt/kitsys_files.sh, read as tests/imxrt/kitsys_check.py reads its
 own (whose helpers this uses: text is read back from the pixels through the
 font, cell by cell).  Positions are the apps' layout (docs/flick-micro.md,
-section 6c).  Standard library only.  Exit status: the number of failed
+section 6d).  Standard library only.  Exit status: the number of failed
 checks.
 """
 import os
@@ -138,7 +138,7 @@ def main(fdir, font, shell):
     check(before('note-end', 2) == ['hello flick', 'second line'], f'editor: the file on the card holds the text ({before("note-end", 2)})')
     f = need('files-saved')
     if f:
-        check(fnames(f, 2) == ['music', 'note.txt'] and fmeta(f, 1) == '23 B', f'files: back in Files, /sd read again: note.txt, 23 B ({fnames(f, 2)}, {fmeta(f, 1)})')
+        check(fnames(f, 4) == ['books', 'mp3', 'music', 'note.txt'] and fmeta(f, 3) == '23 B', f'files: back in Files, /sd read again: note.txt, 23 B ({fnames(f, 4)}, {fmeta(f, 3)})')
     f = need('editor-reopen')
     if f:
         check(erows(f, 2) == ['hello flick', 'second line'] and etitle(f, 'note.txt'), 'editor: note.txt tapped in Files: reopened, the text as saved, no marker')
@@ -149,7 +149,7 @@ def main(fdir, font, shell):
         check(ok and K.text_at(f, 56, 94, 'note.txt', DIM), 'files: a long press on note.txt: its menu (Open Rename Delete Copy Cut New folder New file; Delete in red)')
     f = need('files-renamed')
     if f:
-        check(fnames(f, 2) == ['music', 'note.md'] and fmsg_is(f, 'renamed to note.md', DIM), f'files: Rename, three backspaces and "md": note.md (FAT: by a copy) ({fnames(f, 2)})')
+        check(fnames(f, 4)[3] == 'note.md' and fmsg_is(f, 'renamed to note.md', DIM), f'files: Rename, three backspaces and "md": note.md (FAT: by a copy) ({fnames(f, 4)})')
     f = need('files-pasted')
     if f:
         check(fpath(f) == '/sd/music' and 'note.md' in fnames(f) and fmsg_is(f, 'copied note.md', DIM), 'files: Copy, into music, Paste here: note.md in /sd/music')
@@ -160,8 +160,9 @@ def main(fdir, font, shell):
               'files: Delete asks first: "Delete note.md", a red Delete button')
     f = need('files-deleted')
     if f:
-        check(fnames(f, 2) == ['music', ''] and fmsg_is(f, 'deleted note.md', DIM), 'files: Delete: note.md gone')
-    check(before('ls-end', 2)[-1:] == ['music'], f'files: ls /sd agrees ({before("ls-end", 2)})')
+        check(fnames(f, 4) == ['books', 'mp3', 'music', ''] and fmsg_is(f, 'deleted note.md', DIM), 'files: Delete: note.md gone')
+    ls = before('ls-end', 4)
+    check('music' in ls and 'note.md' not in ls and 'note.txt' not in ls, f'files: ls /sd agrees ({ls})')
     f = need('files-bin')
     if f:
         st = K.read_cells(f, 46, 45, 38, BG)
@@ -223,6 +224,10 @@ def main(fdir, font, shell):
     if f:
         check(K.title(f, 'Home'), 'editor: Discard: closed, home')
     check(before('disc-end', 2) == ['hello flick', 'second line'], 'editor: discarded: the file as it was')
+    f = need('editor-big')
+    if f:
+        m = K.read_cells(f, 6, 28, 24, BAR2)
+        check(m == 'too big: 16 of 43 KB', f'editor: a file larger than it holds (part1.raw, 43 KB): its first 16 KB, read-only, said so ("{m}")')
     f = need('terminal-paste')
     if f:
         L = K.term_lines(f, 20)
@@ -246,8 +251,8 @@ def main(fdir, font, shell):
         return None
     kf, ke, kz = flick_kb('fx-ps'), flick_kb('ed-ps'), flick_kb('files-end')
     print(f'flick\'s block: {kf} KB with Files open, {ke} KB with the editor too, {kz} KB after (the clipboard kept)')
-    check(kf is not None and ke is not None and kz is not None and kf <= 32 and ke <= 64 and kz <= 32,
-          f'memory: flick\'s block grows for Files ({kf} KB) and the editor ({ke} KB), within its 64 KB, and shrinks when they close ({kz} KB)')
+    check(kf is not None and ke is not None and kz is not None and kf <= 48 and ke <= 64 and kz <= 48,
+          f'memory: flick\'s block (40 KB at home) grows for Files ({kf} KB) and the editor ({ke} KB), within its 64 KB, and shrinks when they close ({kz} KB, the clipboard kept)')
     m = re.search(r'files-end\s*\n(?:.*\n){0,40}?ProgArenaFailed:\s+(\d+)', txt)
     check(m is not None and m.group(1) == '0', 'memory: no program arena allocation failed')
 

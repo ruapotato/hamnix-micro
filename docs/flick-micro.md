@@ -68,7 +68,7 @@ Pictures from the emulator (the panel model's memory, `tests/imxrt/kitsys.sh`):
 [open apps](img/flick-apps.png), [open apps while scrolling](img/flick-apps-scroll.png),
 [terminal](img/flick-terminal-echo.png), [terminal with the on-screen keyboard](img/flick-keyboard.png),
 [Music](img/flick-music.png) (section 6b), [Files](img/flick-files.png) and
-[the editor](img/flick-editor.png) (section 6c).
+[the editor](img/flick-editor.png) (section 6d).
 
 An app gets 320 x 460 below the status bar (whose title is then the app's
 name). The terminal is 53 x 35 cells of 6 x 13 (53 x 20 while the on-screen
@@ -207,7 +207,7 @@ layer; the `#+=` layer; the commands the test typed; also
   terminal (and any app) cannot tell the two keyboards apart; an Esc waits
   for the 40 ms idle like a CardKB Esc.
 - **When.** It is up while an app that takes text is in front: the
-  terminal, the editor, Files while a name is typed (section 6c). Its own `hide` key
+  terminal, the editor, Files while a name is typed (section 6d). Its own `hide` key
   (chevron) or the keyboard key in the status bar hides it; the status bar
   key brings it back (lit while it is up). A short swipe up from the
   bottom edge brings it up too, and a swipe down that starts on it hides
@@ -419,7 +419,7 @@ last played, a book's cover art (ID3 APIC), M4B/AAC files, chapters of
 files in subfolders, a scroll gesture for long lists (keys and taps on
 the visible rows only).
 
-## 6c. Files and the editor
+## 6d. Files and the editor
 
 Status (2026-12-02): emulator-tested (`kitsys`, the checks of
 `tests/imxrt/kitsys_files_check.py`, driven by touch and the on-screen
@@ -499,10 +499,10 @@ is selected Copy, Cut, Paste, All, Done.
 
 - **Text**: the terminal's 6 x 13 font, wrapped at a word (52 columns, 47
   with line numbers), tabs to the next multiple of 4, a CR before LF not
-  shown. A **gap buffer** in flick's heap (below), at most **32 KB** of
-  text: a larger file opens read-only with its first 32 KB and says so
-  ("too big (120 KB): its first 32 KB, read-only"); typing past the limit
-  says "full". Files without write permission (`/bin`, `/proc`) open
+  shown. A **gap buffer** in flick's heap (below), at most **16 KB** of
+  text (`ED_MAX`; what flick's 64 KB block leaves): a larger file opens
+  read-only with its first 16 KB and says so ("too big: 16 of 43 KB", the
+  title then "(ro)"); typing past the limit says "full". Files without write permission (`/bin`, `/proc`) open
   read-only.
 - **Touch**: a tap places the cursor; drag scrolls by whole rows, a fling
   goes on and slows; a long press selects the word under the finger and,
@@ -560,15 +560,18 @@ flick's `.bss` in its own block of the program arena, there only while
 used (`lib/flick/fheap.ad`: the block's end moved with `hmicro_brk`). The
 board's `GROW_flick` (64 KB) has the kernel place flick where its block
 can grow to 64 KB, which is where it lay anyway (between the console
-shell's 448 KB and the terminal's shell), so nothing else moves.
+shell's 448 KB and the terminal's shell), so nothing else moves. (96 KB
+would hold 32 KB of text, but flick then needs a 128 KB-aligned place, and
+the terminal's shell is pushed into the room the console's shell keeps to
+grow into: tried, and left.)
 
 | | |
 |--|--|
-| flick's code | 43.7 to 79.9 KB (run in place from flash) |
-| flick's data and .bss | 17.0 to 19.5 KB; its block is still 28 KB at home |
-| Files open | the block 28 to 32 KB (its tables: 2 KB, and the clipboard's 2 KB) |
-| the editor open | the block grows with the text in 8 KB steps, to 64 KB at the most (32 KB of text); back when it closes |
-| after both close | 32 KB while the clipboard holds something, else 28 KB |
+| flick's code | 68.1 to 104.8 KB (run in place from flash) |
+| flick's data and .bss | 30.9 to 32.1 KB; its block is still 40 KB at home |
+| Files open | the block 40 to 48 KB (its tables and buffers 2.6 KB, the clipboard's 2 KB) |
+| the editor open | the block grows with the text in 8 KB steps, to 64 KB at the most (16 KB of text; its row tables and fields, 1 KB, in front of it); back when it closes |
+| after both close | 48 KB while the clipboard holds something, else 40 KB |
 | `/bin/edit` | 1.2 KB of flash; a 10 KB block for the moment it runs |
 | icons (2 at 32 pixels, 12 at 16) | 2.9 KB of the kernel's flash |
 | kernel heap | nothing kept. Reading a folder takes the kernel's listing snapshot (8 KB) for a moment; `fs/hvfs.ad` now takes a quarter of that, down to 512 bytes, when the heap has no 8 KB piece (with the terminal open it has a few KB, in pieces), so folders list then too |
@@ -584,7 +587,7 @@ new `note.txt` does not come back as `NOTE.TXT`.
 
 Not done: undo; copying text out of the terminal; folders copied (moved
 only); dates on the card (the FAT driver writes none); a selection by
-handles; more than 64 entries listed; files over 32 KB edited (only read).
+handles; more than 64 entries listed; files over 16 KB edited (only read).
 
 ## 7. Testing in the emulator
 

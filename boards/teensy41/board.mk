@@ -39,6 +39,6 @@ GROW_tail := 131072
 GROW_cut := 131072
 GROW_exportfs := 65536
 # flick's heap (lib/flick/fheap.ad: Files' tables, the editor's text, the
-# clipboard) behind its 28 KiB: a 64 KiB region, which is where flick lies
+# clipboard) behind its 40 KiB: a 64 KiB region, which is where flick lies
 # anyway (between the console shell's 448 KiB and the terminal's shell).
 GROW_flick := 65536

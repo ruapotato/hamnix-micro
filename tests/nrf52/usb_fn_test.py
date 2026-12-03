@@ -22,7 +22,7 @@ runs are in docs/usb.md.
   * mtp: mtpd on /tmp: device info, storage, the objects of /tmp, a file
     read whole and in part, a file sent and seen on the device, deleted;
   * net: CDC-NCM parameters, the data interface's alternate setting 1, the
-    link notifications, NTBs both ways: pingd answers ARP, an IPv4 ping, an
+    link notifications, NTBs both ways: netd answers ARP, an IPv4 ping, an
     IPv6 neighbour solicitation and an IPv6 ping; /net/ether0's files;
   * `usb set serial 9p`: 9P over the second ACM line with exportfs on it
     (tools/hm9p.py's client through the model);
@@ -375,8 +375,8 @@ try:
     uart.sh("echo 'mtp /tmp' > /etc/usb.conf")
     n0 = opens()
     t = uart.sh("usb set serial drive mtp net", 90)
-    check(t is not None and "usb: drive: started /bin/usbdisk" in t and "usb: mtp: started /bin/mtpd" in t and "usb: net: started /bin/pingd" in t,
-          "usb set serial drive mtp net: the programs started (usbdisk, mtpd, pingd)")
+    check(t is not None and "usb: drive: started /bin/usbdisk" in t and "usb: mtp: started /bin/mtpd" in t and "usb: net: started /bin/netd" in t,
+          "usb set serial drive mtp net: the programs started (usbdisk, mtpd, netd)")
     check(enumerated_again(n0), "... the device left the bus and was enumerated again, the console's port opened")
     cfg = bytes.fromhex(cmd("sysbus.usbd ConfigDesc").split()[-1].strip('"'))
     ifs, iads = interfaces(cfg)
@@ -393,7 +393,7 @@ try:
     t = usb.sh("echo console-on-the-composite-device")
     check(t is not None and "\nconsole-on-the-composite-device\n" in t, "the console works on the USB line of the composite device")
     t = uart.sh("cat /dev/usb/ctl")
-    check(t is not None and "functions serial drive mtp net" in t and t.count("program attached") == 3, "/dev/usb/ctl: the list, usbdisk, mtpd and pingd attached")
+    check(t is not None and "functions serial drive mtp net" in t and t.count("program attached") == 3, "/dev/usb/ctl: the list, usbdisk, mtpd and netd attached")
     # ---- drive ----
     _, din, dout = bulk_eps(ifs, 8)
     msc_if = [f[0] for f in ifs if f[2] == 8][0]
@@ -494,7 +494,7 @@ try:
     Nh.send(ntb(arpq, 1))
     fr = ntb_frames(Nh)
     ok = len(fr) == 1 and fr[0][12:14] == b"\x08\x06" and fr[0][20:22] == b"\x00\x02" and fr[0][22:28] == dmac and fr[0][0:6] == hmac
-    check(ok, "net: an ARP request for 192.168.7.2 in an NTB: pingd's reply comes back in an NTB (is-at %s)" % (fr[0][22:28].hex() if fr else "-"))
+    check(ok, "net: an ARP request for 192.168.7.2 in an NTB: netd's reply comes back in an NTB (is-at %s)" % (fr[0][22:28].hex() if fr else "-"))
     payload = b"hamnix-ping-" * 4
     icmp = struct.pack("!BBHHH", 8, 0, 0, 0x1234, 1) + payload
     icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
@@ -576,15 +576,15 @@ try:
     except Exception as e:
         check(False, "9p: a 9P session over the second ACM line: %s" % e)
     t = uart.sh("ps")
-    check(t is not None and "exportfs" in t and "mtpd" not in t and "usbdisk" not in t and "pingd" not in t, "the programs of functions no longer offered have ended (ps)")
+    check(t is not None and "exportfs" in t and "mtpd" not in t and "usbdisk" not in t and "netd" not in t, "the programs of functions no longer offered have ended (ps)")
     # ---- /etc/usb.conf and `usb boot` (what init runs at start-up when the file is there) ----
     uart.sh("echo 'functions serial net' > /etc/usb.conf ; echo 'net none' >> /etc/usb.conf")
     n0 = opens()
     t = uart.sh("usb boot", 90)
     ok = enumerated_again(n0)
     t2 = uart.sh("cat /dev/usb/ctl ; ps")
-    check(ok and t2 is not None and "functions serial net\n" in t2 and "pingd" not in t2 and "exportfs" not in t2,
-          "usb boot: /etc/usb.conf's functions set ('serial net'), 'net none' starts no pingd, exportfs ended with the 9p function")
+    check(ok and t2 is not None and "functions serial net\n" in t2 and "netd" not in t2 and "exportfs" not in t2,
+          "usb boot: /etc/usb.conf's functions set ('serial net'), 'net none' starts no netd, exportfs ended with the 9p function")
     uart.sh("rm /etc/usb.conf")
     # ---- back to serial ----
     n0 = opens()

@@ -131,6 +131,22 @@ for cf in config progs shell; do
     [ $same = 1 ] && ok "every board's $cf.ad defines the same $nn sizes"
 done
 
+# TweetNaCl, which lib/crypto/c25519.ad ports, kept as it came (docs/PROVENANCE.md)
+ntn=0
+while read -r sum name; do
+    have="$(sha256sum < "third_party/tweetnacl/$name" | cut -d' ' -f1)"
+    [ "$have" = "$sum" ] && ntn=$((ntn+1)) || bad "third_party/tweetnacl/$name differs from the recorded upstream file"
+done < <(sed -n '/^Files taken/,/^$/p' third_party/tweetnacl/UPSTREAM | grep -E '^[0-9a-f]{64}  ')
+[ "$ntn" = 2 ] && ok "third_party/tweetnacl: both files as recorded in its UPSTREAM"
+# The crypto's known-answer tests on this PC (lib/crypto compiled by the
+# Adder LLVM lane for x86-64; the device runs them as `ssh -T`, qemu-m4 as
+# `cryptotest` in section 8)
+if B=$B/crypto-host ADDER=$ADDER bash tests/crypto/host.sh > $B/crypto-host.log 2>&1; then
+    ok "crypto: $(grep -c '^kat: ok' $B/crypto-host.log) known-answer checks (SHA-2, X25519, Ed25519, ChaCha20, Poly1305, the OpenSSH packet) on the PC"
+else
+    bad "crypto: known-answer tests on the PC ($B/crypto-host.log)"; grep -v '^kat: ok' $B/crypto-host.log | tail -5
+fi
+
 echo "[test] === 2b. third-party C code is unmodified, and C and Adder only meet through extern \"C\""
 nthird=0
 while read -r sum name; do
@@ -857,6 +873,9 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sleep 0.5
     say '\x1b[A\x1b[A\x1b[A\r'; sh 'echo after-reload'
     # history: twelve commands, then the tenth-previous one recalled with
+    # the crypto's known-answer tests, on a board that has them (qemu-m4:
+    # the Feather's Cortex-M4F; lib/crypto/kat.ad, docs/net.md)
+    if [ -f $B/user/cryptotest ]; then sh 'cryptotest'; fi
     # ten Up keys and run again
     for i in 01 02 03 04 05 06 07 08 09 10 11 12; do say "echo hist-$i\\r"; sleep 0.15; done
     sleep 0.5
@@ -884,6 +903,9 @@ NPROG="$(echo $(grep -c . <<< "$(ls $B/user | grep -v '\.')"))"
 expect "shell: banner of the system image" $S '^Hamnix Micro 0\.[0-9]+ \(milestone [0-9]+\)'
 expect "shell: hamsh's own banner (it is running as a process)" $S "^hamsh . Hamnix shell"
 expect "shell: a built-in" $S '^hello from hamsh$'
+if [ -f $B/user/cryptotest ]; then
+    expect "crypto: every known-answer test of lib/crypto passes on this machine ($(grep -c '^kat: ok' $S) checks: cryptotest)" $S '^cryptotest: all passed$'
+fi
 expect "shell: ls /bin lists the programs (an external command found through PATH)" $S '^hamsh$'
 expect "shell: ls | wc counts the $NPROG programs" $S "^$NPROG $NPROG [0-9]+\$"
 expect "shell: ls | grep" $S '^halt$'

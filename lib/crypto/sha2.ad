@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- SHA-256 and SHA-512 (FIPS 180-4), streaming.
+#
+# The SHA-512 compression function follows TweetNaCl's crypto_hashblocks
+# (tweetnacl.c 20140427, public domain; docs/PROVENANCE.md).  SHA-256 is
+# written from FIPS 180-4.  The round constants of SHA-256 are the high
+# 32 bits of the first 64 of SHA-512's, and its initial value the high
+# halves of SHA-512's, so one table in flash serves both.
+#
+# Use: sha256_init(&c), sha256_update(&c, p, n) any number of times,
+# sha256_final(&c, out32); the same for sha512 with out64.  No allocation;
+# a context is 108 (SHA-256) or 208 (SHA-512) bytes.
+
+
+class Sha256:
+    h: Array[8, uint32]
+    buf: Array[64, uint8]
+    n: uint32
+    total: uint64
+
+
+class Sha512:
+    h: Array[8, uint64]
+    buf: Array[128, uint8]
+    n: uint32
+    total: uint64
+
+
+# The 80 SHA-512 round constants, big-endian.
+def _k() -> Ptr[uint8]:
+    return (
+            "\x42\x8a\x2f\x98\xd7\x28\xae\x22\x71\x37\x44\x91\x23\xef\x65\xcd\xb5\xc0\xfb\xcf\xec\x4d\x3b\x2f\xe9\xb5\xdb\xa5\x81\x89\xdb\xbc"
+            "\x39\x56\xc2\x5b\xf3\x48\xb5\x38\x59\xf1\x11\xf1\xb6\x05\xd0\x19\x92\x3f\x82\xa4\xaf\x19\x4f\x9b\xab\x1c\x5e\xd5\xda\x6d\x81\x18"
+            "\xd8\x07\xaa\x98\xa3\x03\x02\x42\x12\x83\x5b\x01\x45\x70\x6f\xbe\x24\x31\x85\xbe\x4e\xe4\xb2\x8c\x55\x0c\x7d\xc3\xd5\xff\xb4\xe2"
+            "\x72\xbe\x5d\x74\xf2\x7b\x89\x6f\x80\xde\xb1\xfe\x3b\x16\x96\xb1\x9b\xdc\x06\xa7\x25\xc7\x12\x35\xc1\x9b\xf1\x74\xcf\x69\x26\x94"
+            "\xe4\x9b\x69\xc1\x9e\xf1\x4a\xd2\xef\xbe\x47\x86\x38\x4f\x25\xe3\x0f\xc1\x9d\xc6\x8b\x8c\xd5\xb5\x24\x0c\xa1\xcc\x77\xac\x9c\x65"
+            "\x2d\xe9\x2c\x6f\x59\x2b\x02\x75\x4a\x74\x84\xaa\x6e\xa6\xe4\x83\x5c\xb0\xa9\xdc\xbd\x41\xfb\xd4\x76\xf9\x88\xda\x83\x11\x53\xb5"
+            "\x98\x3e\x51\x52\xee\x66\xdf\xab\xa8\x31\xc6\x6d\x2d\xb4\x32\x10\xb0\x03\x27\xc8\x98\xfb\x21\x3f\xbf\x59\x7f\xc7\xbe\xef\x0e\xe4"
+            "\xc6\xe0\x0b\xf3\x3d\xa8\x8f\xc2\xd5\xa7\x91\x47\x93\x0a\xa7\x25\x06\xca\x63\x51\xe0\x03\x82\x6f\x14\x29\x29\x67\x0a\x0e\x6e\x70"
+            "\x27\xb7\x0a\x85\x46\xd2\x2f\xfc\x2e\x1b\x21\x38\x5c\x26\xc9\x26\x4d\x2c\x6d\xfc\x5a\xc4\x2a\xed\x53\x38\x0d\x13\x9d\x95\xb3\xdf"
+            "\x65\x0a\x73\x54\x8b\xaf\x63\xde\x76\x6a\x0a\xbb\x3c\x77\xb2\xa8\x81\xc2\xc9\x2e\x47\xed\xae\xe6\x92\x72\x2c\x85\x14\x82\x35\x3b"
+            "\xa2\xbf\xe8\xa1\x4c\xf1\x03\x64\xa8\x1a\x66\x4b\xbc\x42\x30\x01\xc2\x4b\x8b\x70\xd0\xf8\x97\x91\xc7\x6c\x51\xa3\x06\x54\xbe\x30"
+            "\xd1\x92\xe8\x19\xd6\xef\x52\x18\xd6\x99\x06\x24\x55\x65\xa9\x10\xf4\x0e\x35\x85\x57\x71\x20\x2a\x10\x6a\xa0\x70\x32\xbb\xd1\xb8"
+            "\x19\xa4\xc1\x16\xb8\xd2\xd0\xc8\x1e\x37\x6c\x08\x51\x41\xab\x53\x27\x48\x77\x4c\xdf\x8e\xeb\x99\x34\xb0\xbc\xb5\xe1\x9b\x48\xa8"
+            "\x39\x1c\x0c\xb3\xc5\xc9\x5a\x63\x4e\xd8\xaa\x4a\xe3\x41\x8a\xcb\x5b\x9c\xca\x4f\x77\x63\xe3\x73\x68\x2e\x6f\xf3\xd6\xb2\xb8\xa3"
+            "\x74\x8f\x82\xee\x5d\xef\xb2\xfc\x78\xa5\x63\x6f\x43\x17\x2f\x60\x84\xc8\x78\x14\xa1\xf0\xab\x72\x8c\xc7\x02\x08\x1a\x64\x39\xec"
+            "\x90\xbe\xff\xfa\x23\x63\x1e\x28\xa4\x50\x6c\xeb\xde\x82\xbd\xe9\xbe\xf9\xa3\xf7\xb2\xc6\x79\x15\xc6\x71\x78\xf2\xe3\x72\x53\x2b"
+            "\xca\x27\x3e\xce\xea\x26\x61\x9c\xd1\x86\xb8\xc7\x21\xc0\xc2\x07\xea\xda\x7d\xd6\xcd\xe0\xeb\x1e\xf5\x7d\x4f\x7f\xee\x6e\xd1\x78"
+            "\x06\xf0\x67\xaa\x72\x17\x6f\xba\x0a\x63\x7d\xc5\xa2\xc8\x98\xa6\x11\x3f\x98\x04\xbe\xf9\x0d\xae\x1b\x71\x0b\x35\x13\x1c\x47\x1b"
+            "\x28\xdb\x77\xf5\x23\x04\x7d\x84\x32\xca\xab\x7b\x40\xc7\x24\x93\x3c\x9e\xbe\x0a\x15\xc9\xbe\xbc\x43\x1d\x67\xc4\x9c\x10\x0d\x4c"
+            "\x4c\xc5\xd4\xbe\xcb\x3e\x42\xb6\x59\x7f\x29\x9c\xfc\x65\x7e\x2a\x5f\xcb\x6f\xab\x3a\xd6\xfa\xec\x6c\x44\x19\x8c\x4a\x47\x58\x17")
+
+
+# SHA-512's initial value, big-endian.
+def _iv() -> Ptr[uint8]:
+    return (
+            "\x6a\x09\xe6\x67\xf3\xbc\xc9\x08\xbb\x67\xae\x85\x84\xca\xa7\x3b\x3c\x6e\xf3\x72\xfe\x94\xf8\x2b\xa5\x4f\xf5\x3a\x5f\x1d\x36\xf1"
+            "\x51\x0e\x52\x7f\xad\xe6\x82\xd1\x9b\x05\x68\x8c\x2b\x3e\x6c\x1f\x1f\x83\xd9\xab\xfb\x41\xbd\x6b\x5b\xe0\xcd\x19\x13\x7e\x21\x79")
+
+
+def _be64(p: Ptr[uint8]) -> uint64:
+    v: uint64 = 0
+    i: uint32 = 0
+    while i < 8:
+        v = (v << 8) | cast[uint64](p[i])
+        i = i + 1
+    return v
+
+
+def _be32(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 24) | (cast[uint32](p[1]) << 16) | (cast[uint32](p[2]) << 8) | cast[uint32](p[3])
+
+
+def _put64(p: Ptr[uint8], v: uint64):
+    i: int32 = 7
+    while i >= 0:
+        p[i] = cast[uint8](v & 0xFF)
+        v = v >> 8
+        i = i - 1
+
+
+def _put32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8]((v >> 24) & 0xFF)
+    p[1] = cast[uint8]((v >> 16) & 0xFF)
+    p[2] = cast[uint8]((v >> 8) & 0xFF)
+    p[3] = cast[uint8](v & 0xFF)
+
+
+# ---------------------------------------------------------------- SHA-256
+
+def _r32(x: uint32, c: uint32) -> uint32:
+    return cast[uint32]((x >> c) | (x << (32 - c)))
+
+
+def _blk256(c: Ptr[Sha256], m: Ptr[uint8]):
+    w: Array[64, uint32]
+    a: Array[8, uint32]
+    i: uint32 = 0
+    while i < 16:
+        w[i] = _be32(&m[4 * i])
+        i = i + 1
+    while i < 64:
+        x: uint32 = w[i - 15]
+        y: uint32 = w[i - 2]
+        s0: uint32 = _r32(x, 7) ^ _r32(x, 18) ^ (x >> 3)
+        s1: uint32 = _r32(y, 17) ^ _r32(y, 19) ^ (y >> 10)
+        w[i] = cast[uint32](w[i - 16] + s0 + w[i - 7] + s1)
+        i = i + 1
+    i = 0
+    while i < 8:
+        a[i] = c[0].h[i]
+        i = i + 1
+    k: Ptr[uint8] = _k()
+    i = 0
+    while i < 64:
+        e: uint32 = a[4]
+        t1: uint32 = cast[uint32](a[7] + (_r32(e, 6) ^ _r32(e, 11) ^ _r32(e, 25)) + ((e & a[5]) ^ (~e & a[6])) + _be32(&k[8 * i]) + w[i])
+        b: uint32 = a[0]
+        t2: uint32 = cast[uint32]((_r32(b, 2) ^ _r32(b, 13) ^ _r32(b, 22)) + ((b & a[1]) ^ (b & a[2]) ^ (a[1] & a[2])))
+        a[7] = a[6]
+        a[6] = a[5]
+        a[5] = a[4]
+        a[4] = cast[uint32](a[3] + t1)
+        a[3] = a[2]
+        a[2] = a[1]
+        a[1] = a[0]
+        a[0] = cast[uint32](t1 + t2)
+        i = i + 1
+    i = 0
+    while i < 8:
+        c[0].h[i] = cast[uint32](c[0].h[i] + a[i])
+        i = i + 1
+
+
+def sha256_init(c: Ptr[Sha256]):
+    iv: Ptr[uint8] = _iv()
+    i: uint32 = 0
+    while i < 8:
+        c[0].h[i] = _be32(&iv[8 * i])
+        i = i + 1
+    c[0].n = 0
+    c[0].total = 0
+
+
+def sha256_update(c: Ptr[Sha256], p: Ptr[uint8], n: uint64):
+    c[0].total = c[0].total + n
+    i: uint64 = 0
+    while i < n:
+        if c[0].n == 0 and n - i >= 64:
+            _blk256(c, &p[i])
+            i = i + 64
+            continue
+        c[0].buf[c[0].n] = p[i]
+        c[0].n = c[0].n + 1
+        i = i + 1
+        if c[0].n == 64:
+            _blk256(c, &c[0].buf[0])
+            c[0].n = 0
+
+
+def sha256_final(c: Ptr[Sha256], out: Ptr[uint8]):
+    bits: uint64 = c[0].total << 3
+    pad: Array[72, uint8]
+    np: uint32 = 64 - c[0].n
+    if np < 9:
+        np = np + 64
+    pad[0] = 0x80
+    i: uint32 = 1
+    while i < np - 8:
+        pad[i] = 0
+        i = i + 1
+    _put64(&pad[np - 8], bits)
+    sha256_update(c, &pad[0], cast[uint64](np))
+    i = 0
+    while i < 8:
+        _put32(&out[4 * i], c[0].h[i])
+        i = i + 1
+
+
+def sha256(out: Ptr[uint8], p: Ptr[uint8], n: uint64):
+    c: Sha256
+    sha256_init(&c)
+    sha256_update(&c, p, n)
+    sha256_final(&c, out)
+
+
+# ---------------------------------------------------------------- SHA-512
+
+def _r64(x: uint64, c: uint64) -> uint64:
+    return (x >> c) | (x << (64 - c))
+
+
+# TweetNaCl's crypto_hashblocks for one block.
+def _blk512(c: Ptr[Sha512], m: Ptr[uint8]):
+    w: Array[16, uint64]
+    a: Array[8, uint64]
+    b: Array[8, uint64]
+    i: uint32 = 0
+    while i < 16:
+        w[i] = _be64(&m[8 * i])
+        i = i + 1
+    i = 0
+    while i < 8:
+        a[i] = c[0].h[i]
+        i = i + 1
+    k: Ptr[uint8] = _k()
+    i = 0
+    while i < 80:
+        j: uint32 = 0
+        while j < 8:
+            b[j] = a[j]
+            j = j + 1
+        e: uint64 = a[4]
+        t: uint64 = a[7] + (_r64(e, 14) ^ _r64(e, 18) ^ _r64(e, 41)) + ((e & a[5]) ^ (~e & a[6])) + _be64(&k[8 * i]) + w[i & 15]
+        x: uint64 = a[0]
+        b[7] = t + (_r64(x, 28) ^ _r64(x, 34) ^ _r64(x, 39)) + ((x & a[1]) ^ (x & a[2]) ^ (a[1] & a[2]))
+        b[3] = b[3] + t
+        j = 0
+        while j < 8:
+            a[(j + 1) & 7] = b[j]
+            j = j + 1
+        if (i & 15) == 15:
+            j = 0
+            while j < 16:
+                u: uint64 = w[(j + 1) & 15]
+                v: uint64 = w[(j + 14) & 15]
+                w[j] = w[j] + w[(j + 9) & 15] + (_r64(u, 1) ^ _r64(u, 8) ^ (u >> 7)) + (_r64(v, 19) ^ _r64(v, 61) ^ (v >> 6))
+                j = j + 1
+        i = i + 1
+    i = 0
+    while i < 8:
+        c[0].h[i] = c[0].h[i] + a[i]
+        i = i + 1
+
+
+def sha512_init(c: Ptr[Sha512]):
+    iv: Ptr[uint8] = _iv()
+    i: uint32 = 0
+    while i < 8:
+        c[0].h[i] = _be64(&iv[8 * i])
+        i = i + 1
+    c[0].n = 0
+    c[0].total = 0
+
+
+def sha512_update(c: Ptr[Sha512], p: Ptr[uint8], n: uint64):
+    c[0].total = c[0].total + n
+    i: uint64 = 0
+    while i < n:
+        if c[0].n == 0 and n - i >= 128:
+            _blk512(c, &p[i])
+            i = i + 128
+            continue
+        c[0].buf[c[0].n] = p[i]
+        c[0].n = c[0].n + 1
+        i = i + 1
+        if c[0].n == 128:
+            _blk512(c, &c[0].buf[0])
+            c[0].n = 0
+
+
+def sha512_final(c: Ptr[Sha512], out: Ptr[uint8]):
+    bits: uint64 = c[0].total << 3
+    hi: uint64 = c[0].total >> 61
+    pad: Array[144, uint8]
+    np: uint32 = 128 - c[0].n
+    if np < 17:
+        np = np + 128
+    pad[0] = 0x80
+    i: uint32 = 1
+    while i < np - 16:
+        pad[i] = 0
+        i = i + 1
+    _put64(&pad[np - 16], hi)
+    _put64(&pad[np - 8], bits)
+    sha512_update(c, &pad[0], cast[uint64](np))
+    i = 0
+    while i < 8:
+        _put64(&out[8 * i], c[0].h[i])
+        i = i + 1
+
+
+def sha512(out: Ptr[uint8], p: Ptr[uint8], n: uint64):
+    c: Sha512
+    sha512_init(&c)
+    sha512_update(&c, p, n)
+    sha512_final(&c, out)

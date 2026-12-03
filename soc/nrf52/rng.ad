@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- nRF52 RNG: /dev/random (docs/net.md, "Random numbers").
+#
+# The generator runs only during a read: bias correction (DERCEN) on,
+# START, one byte from VALUE for every VALRDY, STOP.  With the correction
+# a byte takes about 120 us (product specification, RNG), so 64 bytes are
+# some 8 ms of polling.  VALUE is read before the event is cleared: a byte
+# that arrives in between is skipped, never handed out twice.  A wait that
+# runs out (no generator: an emulator without one) ends the read short;
+# nothing at all is -5.  The file has no position: every read is new bytes.
+
+from kernel.cpu import mmio_read32, mmio_write32
+
+RNG_BASE: uint64 = 0x4000D000               # hdr: NRF_RNG_BASE
+RNG_TASKS_START: uint64 = 0x000             # hdr: NRF_RNG_Type.TASKS_START
+RNG_TASKS_STOP: uint64 = 0x004              # hdr: NRF_RNG_Type.TASKS_STOP
+RNG_EVENTS_VALRDY: uint64 = 0x100           # hdr: NRF_RNG_Type.EVENTS_VALRDY
+RNG_CONFIG: uint64 = 0x504                  # hdr: NRF_RNG_Type.CONFIG
+RNG_VALUE: uint64 = 0x508                   # hdr: NRF_RNG_Type.VALUE
+RNG_DERCEN: uint32 = 1                      # hdr: RNG_CONFIG_DERCEN_Msk
+RNG_SPINS: uint32 = 0x40000                 # unchecked: this driver's bound on one byte's wait, some 30 ms at 64 MHz (a byte takes ~120 us)
+
+
+def nrf_rng_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    ev: uint64 = RNG_BASE + RNG_EVENTS_VALRDY
+    mmio_write32(RNG_BASE + RNG_CONFIG, RNG_DERCEN)
+    mmio_write32(ev, 0)
+    mmio_write32(RNG_BASE + RNG_TASKS_START, 1)
+    m: uint32 = cast[uint32](n)         # a read is never 4 GB
+    i: uint32 = 0
+    w: uint32 = 0
+    while i < m and w < RNG_SPINS:
+        w = w + 1
+        if mmio_read32(ev) != 0:
+            buf[i] = cast[uint8](mmio_read32(RNG_BASE + RNG_VALUE))
+            mmio_write32(ev, 0)
+            i = i + 1
+            w = 0
+    mmio_write32(RNG_BASE + RNG_TASKS_STOP, 1)
+    if i == 0 and m != 0:
+        return -5
+    return cast[int64](i)

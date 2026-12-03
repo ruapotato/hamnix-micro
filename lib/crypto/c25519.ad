@@ -165,18 +165,29 @@ def _Z(o: Ptr[int64], a: Ptr[int64], b: Ptr[int64]):
         i = i + 1
 
 
+# The limbs that reach a multiplication are below 2^18 in size (a
+# carried element, or the sum or difference of two), so each product is
+# one 32x32->64 multiply (SMULL), not a 64x64 one.
 def _M(o: Ptr[int64], a: Ptr[int64], b: Ptr[int64]):
     t: Array[31, int64]
+    aa: Array[16, int32]
+    bb: Array[16, int32]
     i: uint32 = 0
     while i < 31:
         t[i] = 0
         i = i + 1
     i = 0
     while i < 16:
-        ai: int64 = a[i]
+        aa[i] = cast[int32](a[i])
+        bb[i] = cast[int32](b[i])
+        i = i + 1
+    i = 0
+    while i < 16:
         j: uint32 = 0
         while j < 16:
-            t[i + j] = t[i + j] + ai * b[j]
+            # both operands loaded here, in the block of the multiply, so
+            # that it is one SMULL (a hoisted extension makes it three)
+            t[i + j] = t[i + j] + _smul(aa[i], bb[j])
             j = j + 1
         i = i + 1
     i = 0
@@ -189,6 +200,12 @@ def _M(o: Ptr[int64], a: Ptr[int64], b: Ptr[int64]):
         i = i + 1
     _car(o)
     _car(o)
+
+
+# A 32x32->64 product (through a function, so that the compiler sees two
+# sign-extended 32-bit operands and uses one SMULL; inlined).
+def _smul(a: int32, b: int32) -> int64:
+    return cast[int64](a) * cast[int64](b)
 
 
 def _S(o: Ptr[int64], a: Ptr[int64]):

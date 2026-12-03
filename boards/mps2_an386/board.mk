@@ -15,3 +15,7 @@ SOFT_DOUBLE := 1
 BOARD_COBJS := $(B)/c/font8x8.o
 # The emulated SHT4x is read by Sensirion's C driver (devices.ad).
 BOARD_SHT4X := 1
+# The crypto's known-answer tests (lib/crypto/kat.ad), run by the shell
+# session on this Cortex-M4F machine: the Feather's processor, emulated.
+PROGS_BOARD := cryptotest
+STACK_cryptotest := 8192

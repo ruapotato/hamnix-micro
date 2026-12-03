@@ -37,7 +37,7 @@ PROGS_SKIP := crel p9srv_demo srv
 # usbdisk and mtpd are the USB port's programs (docs/usb.md), netd (with netrx),
 # ping and nc the TCP/IP stack and its tools (docs/net.md): only this board has
 # a USB device controller driver so far
-PROGS_BOARD := servosweep usb usbdisk mtpd netd netrx ping nc
+PROGS_BOARD := servosweep usb usbdisk mtpd netd netrx ping nc ssh
 # The programs that stay in the base image's /bin (below 0xAD000, what a UF2
 # copy installs): the shell, and what is needed to look around, update and
 # recover with the base system alone.  Every other program goes into the
@@ -104,6 +104,7 @@ STACK_mtpd := 3072
 STACK_netd := 4096
 STACK_nc := 4096
 STACK_ping := 4096
+STACK_ssh := 8192
 STACK_tr := 4096
 STACK_cp := 4096
 STACK_vi := 4096

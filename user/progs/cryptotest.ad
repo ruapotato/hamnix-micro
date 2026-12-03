@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- cryptotest: every known-answer test of lib/crypto
+# (lib/crypto/kat.ad: SHA-256, SHA-512, X25519, Ed25519, ChaCha20,
+# Poly1305, the OpenSSH chacha20-poly1305 packet) on the machine itself.
+# Exit status: the number of failures.  Built for the boards with room for
+# it; the Feather's ssh carries a subset (`ssh -T`).
+from lib.crypto.kat import kat_run
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    f: int32 = kat_run()
+    if f == 0:
+        sys_write(1, "cryptotest: all passed\n", 23)
+    else:
+        sys_write(1, "cryptotest: FAILURES\n", 21)
+    return f

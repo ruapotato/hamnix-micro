@@ -20,8 +20,10 @@ PROG_AFLAGS := --llvm-optsize
 # crel is a test of PIE relocations (an RWPI program cannot have them).
 PROGS_SKIP := crel
 # The gesture shell on the kit's panel (docs/flick-micro.md); the WAV player
-# for /dev/audio (docs/audio.md).
-PROGS_BOARD := flick play
+# for /dev/audio (docs/audio.md); the TCP/IP stack, its tools and ssh
+# (docs/net.md: they run once the board's USB controller driver gives it
+# /net/ether0) and the crypto's known-answer tests.
+PROGS_BOARD := flick play netd netrx ping nc ssh cryptotest
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768

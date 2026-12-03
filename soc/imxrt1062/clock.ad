@@ -22,19 +22,24 @@
 #   4. IPG_CLK = AHB / IPG_PODF stays at or below 150 MHz, AHB at or below
 #      600 MHz, at every step.
 #
-# The levels (Hz, ARM PLL multiplier, ARM, AHB and IPG dividers, millivolts):
+# The levels (Hz, source, ARM PLL multiplier, ARM, AHB and IPG dividers,
+# millivolts):
 #
 #   600 MHz   24 * 100 / 2 = 1200 / 2 / 1, IPG / 4 = 150 MHz, 1250 mV  (PJRC: > 528 MHz)
 #   396 MHz   24 *  66 / 2 =  792 / 2 / 1, IPG / 3 = 132 MHz, 1150 mV
-#   150 MHz   24 * 100 / 2 = 1200 / 8 / 1, IPG / 1 = 150 MHz, 1150 mV  (IMXRT1060CEC table 10: 1.15 V at 132 MHz; PJRC uses less)
+#   132 MHz   PLL2 (528 MHz, the system PLL) / 4, the ARM PLL powered DOWN,
+#             IPG / 1 = 132 MHz, 1150 mV  (IMXRT1060CEC table 10: 1.15 V at
+#             132 MHz)
 #    24 MHz   the oscillator itself (PERIPH_CLK2), the ARM PLL powered DOWN,
 #             AHB / 1, IPG / 1 = 24 MHz, 950 mV  (PJRC: <= 24 MHz)
 #
-# PJRC's own 24 MHz runs the ARM PLL at 672 MHz divided by 28; here the
-# core stays on the oscillator and the PLL is off, which is the point of
-# the level (the RT1060 reference manual's low-power run uses the same
-# source).  The 150 MHz level shares the 600 MHz level's PLL setting, so a
-# change between those two needs no new lock.
+# PJRC's own slow clocks keep the ARM PLL running (24 MHz is its 672 MHz
+# divided by 28); here the two slow levels leave it off, which is their
+# point: the PLLs are on VDD_HIGH_IN, which AN12245 measures at 20.4 mA
+# with the ARM PLL running.  132 MHz comes from PLL2, which runs anyway
+# (LPSPI and uSDHC1 take their clocks from it), the way NXP's SDK clocks
+# the core from PLL2 (PRE_PERIPH_CLK_SEL 0); 24 MHz from the oscillator,
+# the reference manual's low-power run.
 #
 # What this does NOT move (docs/power.md, "Which peripheral runs from which
 # clock"): LPUART and LPI2C (24 MHz oscillator), LPSPI (PLL2), uSDHC1 (PLL2
@@ -50,7 +55,7 @@
 # says no, and the board then keeps one level.
 
 from soc.imxrt.reg import reg_rd, reg_wr
-from soc.imxrt1062.soc import CCM_BASE, CCM_ANALOG_BASE, CCM_CACRR, CCM_CBCDR, CCM_CBCMR, CCM_CSCMR1, CCM_CACRR_ARM_PODF, CCM_CBCDR_IPG_PODF, CCM_CBCDR_IPG_PODF_SHIFT, CCM_CBCDR_AHB_PODF, CCM_CBCDR_AHB_PODF_SHIFT, CCM_CBCDR_PERIPH_CLK_SEL, CCM_CBCDR_PERIPH_CLK2_PODF, CCM_CBCDR_PERIPH_CLK2_PODF_SHIFT, CCM_CBCMR_PERIPH_CLK2_SEL, CCM_CBCMR_PERIPH_CLK2_SEL_SHIFT, CCM_CBCMR_PRE_PERIPH_CLK_SEL, CCM_CBCMR_PRE_PERIPH_CLK_SEL_SHIFT, CCM_CSCMR1_PERCLK_PODF, CCM_CSCMR1_PERCLK_CLK_SEL, CCM_CSCMR1_FLEXSPI_CLK_SEL, CCM_CSCMR1_FLEXSPI_CLK_SEL_SHIFT, CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_DIV_SELECT, CCM_ANALOG_PLL_ARM_POWERDOWN, CCM_ANALOG_PLL_ARM_ENABLE, CCM_ANALOG_PLL_ARM_BYPASS, CCM_ANALOG_PLL_ARM_LOCK, ccm_gate_on, clk_read, clk_freq, F_CORE, F_IPG
+from soc.imxrt1062.soc import CCM_BASE, CCM_ANALOG_BASE, CCM_CACRR, CCM_CBCDR, CCM_CBCMR, CCM_CSCMR1, CCM_CACRR_ARM_PODF, CCM_CBCDR_IPG_PODF, CCM_CBCDR_IPG_PODF_SHIFT, CCM_CBCDR_AHB_PODF, CCM_CBCDR_AHB_PODF_SHIFT, CCM_CBCDR_PERIPH_CLK_SEL, CCM_CBCDR_PERIPH_CLK2_PODF, CCM_CBCDR_PERIPH_CLK2_PODF_SHIFT, CCM_CBCMR_PERIPH_CLK2_SEL, CCM_CBCMR_PERIPH_CLK2_SEL_SHIFT, CCM_CBCMR_PRE_PERIPH_CLK_SEL, CCM_CBCMR_PRE_PERIPH_CLK_SEL_SHIFT, CCM_CSCMR1_PERCLK_PODF, CCM_CSCMR1_PERCLK_CLK_SEL, CCM_CSCMR1_FLEXSPI_CLK_SEL, CCM_CSCMR1_FLEXSPI_CLK_SEL_SHIFT, CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_DIV_SELECT, CCM_ANALOG_PLL_ARM_POWERDOWN, CCM_ANALOG_PLL_ARM_ENABLE, CCM_ANALOG_PLL_ARM_BYPASS, CCM_ANALOG_PLL_ARM_LOCK, CCM_ANALOG_PLL_SYS, CCM_ANALOG_PLL_SYS_POWERDOWN, CCM_ANALOG_PLL_SYS_BYPASS, CCM_ANALOG_PLL_SYS_LOCK, ccm_gate_on, clk_read, clk_freq, F_CORE, F_IPG
 
 DCDC_BASE: uint64 = 0x40080000
 DCDC_REG0: uint64 = 0x0
@@ -67,10 +72,14 @@ CCM_GATE_DCDC: uint32 = 0x0606      # kCLOCK_Dcdc
 CLK_SPINS: uint32 = 1000000         # unchecked: policy -- a handshake, lock or voltage polled this often before giving up
 CLK_NLEV: uint32 = 4                # unchecked: policy -- the levels below
 CLK_MAX_IPG: uint32 = 150000000     # unchecked: RM table 14-5, IPG_CLK_ROOT at most 150 MHz
+CLK_ARMPLL: uint32 = 0              # unchecked: level source -- the ARM PLL (PRE_PERIPH_CLK 3)
+CLK_PLL2: uint32 = 1                # unchecked: level source -- PLL2 (PRE_PERIPH_CLK 0)
+CLK_OSC: uint32 = 2                 # unchecked: level source -- the oscillator (PERIPH_CLK2 = osc)
 
 # Per level: Hz, ARM PLL DIV_SELECT (0: the oscillator, PLL off), ARM
 # divider, AHB divider, IPG divider, core millivolts.
 clk_lv_hz: Array[4, uint32]
+clk_lv_src: Array[4, uint32]        # CLK_ARMPLL, CLK_PLL2, CLK_OSC
 clk_lv_mult: Array[4, uint32]
 clk_lv_arm: Array[4, uint32]
 clk_lv_ahb: Array[4, uint32]
@@ -79,11 +88,12 @@ clk_lv_mv: Array[4, uint32]
 clk_level: uint32 = 0xFF            # the level set last (0xFF: none yet, the ROM's clock)
 clk_switches: uint32 = 0
 clk_timeouts: uint32 = 0            # handshakes, locks or voltages that never came
-clk_last_err: uint32 = 0            # 1 voltage, 2 mux handshake, 3 PLL lock, 4 divider handshake, 5 FlexSPI root, 6 PERIPH_CLK2 not the oscillator
+clk_last_err: uint32 = 0            # 1 voltage, 2 mux handshake, 3 PLL lock, 4 divider handshake, 5 FlexSPI root, 6 PERIPH_CLK2 not the oscillator, 7 PLL2 not running
 
 
-def _lv(i: uint32, hz: uint32, mult: uint32, arm: uint32, ahb: uint32, ipg: uint32, mv: uint32):
+def _lv(i: uint32, hz: uint32, src: uint32, mult: uint32, arm: uint32, ahb: uint32, ipg: uint32, mv: uint32):
     clk_lv_hz[i] = hz
+    clk_lv_src[i] = src
     clk_lv_mult[i] = mult
     clk_lv_arm[i] = arm
     clk_lv_ahb[i] = ahb
@@ -92,10 +102,10 @@ def _lv(i: uint32, hz: uint32, mult: uint32, arm: uint32, ahb: uint32, ipg: uint
 
 
 def clk_levels_init():
-    _lv(0, 600000000, 100, 2, 1, 4, 1250)
-    _lv(1, 396000000, 66, 2, 1, 3, 1150)
-    _lv(2, 150000000, 100, 8, 1, 1, 1150)
-    _lv(3, 24000000, 0, 1, 1, 1, 950)
+    _lv(0, 600000000, CLK_ARMPLL, 100, 2, 1, 4, 1250)
+    _lv(1, 396000000, CLK_ARMPLL, 66, 2, 1, 3, 1150)
+    _lv(2, 132000000, CLK_PLL2, 0, 1, 4, 1, 1150)
+    _lv(3, 24000000, CLK_OSC, 0, 1, 1, 1, 950)
 
 
 # 1 when the core clock may be changed: FlexSPI's root does not come from
@@ -207,8 +217,21 @@ def clk_set_level(lv: uint32) -> uint32:
         clk_read()
         return clk_freq[F_CORE]
     # the core on the oscillator: AHB = 24 MHz / AHB_PODF, IPG lower still
+    src: uint32 = clk_lv_src[lv]
     mult: uint32 = clk_lv_mult[lv]
-    if mult != 0:
+    if src != CLK_ARMPLL:
+        reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_POWERDOWN)   # nothing uses it now
+    if src == CLK_PLL2:
+        ps: uint32 = reg_rd(CCM_ANALOG_BASE + CCM_ANALOG_PLL_SYS)
+        if (ps & (CCM_ANALOG_PLL_SYS_LOCK | CCM_ANALOG_PLL_SYS_POWERDOWN | CCM_ANALOG_PLL_SYS_BYPASS)) != CCM_ANALOG_PLL_SYS_LOCK:
+            clk_last_err = 7
+            _after(lv, 3)               # stays on the oscillator
+            clk_read()
+            return clk_freq[F_CORE]
+        cbm: uint32 = reg_rd(CCM_BASE + CCM_CBCMR)
+        if (cbm & CCM_CBCMR_PRE_PERIPH_CLK_SEL) != 0:
+            reg_wr(CCM_BASE + CCM_CBCMR, cbm & (0xFFFFFFFF ^ CCM_CBCMR_PRE_PERIPH_CLK_SEL))
+    if src == CLK_ARMPLL:
         pa: uint32 = reg_rd(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM)
         okmask: uint32 = CCM_ANALOG_PLL_ARM_LOCK | CCM_ANALOG_PLL_ARM_BYPASS | CCM_ANALOG_PLL_ARM_ENABLE | CCM_ANALOG_PLL_ARM_POWERDOWN | CCM_ANALOG_PLL_ARM_DIV_SELECT
         if (pa & okmask) != (CCM_ANALOG_PLL_ARM_LOCK | CCM_ANALOG_PLL_ARM_ENABLE | mult):
@@ -242,13 +265,10 @@ def clk_set_level(lv: uint32) -> uint32:
     cbcdr = reg_rd(CCM_BASE + CCM_CBCDR)
     if ((cbcdr & CCM_CBCDR_IPG_PODF) >> CCM_CBCDR_IPG_PODF_SHIFT) != clk_lv_ipg[lv] - 1:
         reg_wr(CCM_BASE + CCM_CBCDR, (cbcdr & (0xFFFFFFFF ^ CCM_CBCDR_IPG_PODF)) | ((clk_lv_ipg[lv] - 1) << CCM_CBCDR_IPG_PODF_SHIFT))
-    if mult != 0:
+    if src != CLK_OSC:
         reg_wr(CCM_BASE + CCM_CBCDR, reg_rd(CCM_BASE + CCM_CBCDR) & (0xFFFFFFFF ^ CCM_CBCDR_PERIPH_CLK_SEL))
         if _wait_clear(CCM_CDHIPR_PERIPH_CLK_SEL_BUSY) == 0:
             clk_last_err = 2
-    else:
-        # the oscillator level: nothing uses the ARM PLL now
-        reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_POWERDOWN)
     _after(lv, lv)
     clk_switches = clk_switches + 1
     clk_level = lv

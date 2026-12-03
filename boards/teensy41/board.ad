@@ -14,7 +14,7 @@
 #   /sd       the built-in microSD socket (uSDHC1, pads GPIO_SD_B0_00..05)
 #   clocks    the boot report prints what the boot ROM left (soc/imxrt1062/
 #             soc.ad); then the core goes to 600 MHz and the kernel's
-#             governor moves it between 600, 396, 150 and 24 MHz
+#             governor moves it between 600, 396, 132 and 24 MHz
 #             (soc/imxrt1062/clock.ad, kernel/power.ad); the peripherals
 #             use roots that do not move (docs/power.md)
 #   tick      GPT1 at 1 MHz from the oscillator (soc/imxrt1062/gpt.ad):
@@ -406,11 +406,14 @@ def t41_backlight(permille: uint32):
 # rail (the Teensy's regulator is linear, so this is also the battery's).
 #   MCU running, DCDC_IN (AN12245 rev 1 table 8, code in place in flash, on
 #   NXP's RT1060 board): 600 MHz 44.6 mA; 528 32.5; 132 11.8; 24 2.43.
-#   396 and 150 MHz interpolated between 528 and 132 (25.6, 12.7).
-#   MCU in WAIT, DCDC_IN: 5.65 mA (AN12245 table 9, "System Idle").
+#   396 MHz interpolated between 528 and 132 (25.6).
+#   MCU in WAIT, DCDC_IN: 5.65 mA (AN12245 table 9, "System Idle"), but no
+#   more than running at that level (at 24 MHz the two sources disagree:
+#   their set-ups differ; the lower is taken).
 #   VDD_HIGH_IN (PLLs and analog): 20.4 mA with the ARM PLL running
-#   (AN12245, 600 and 528 MHz rows); 7.66 mA at the 24 MHz level, where
-#   PLL2 and PLL3 still run (IMXRT1060CEC table 13, SYSTEM IDLE).
+#   (AN12245, 600 and 528 MHz rows); 7.66 mA at the 132 and 24 MHz levels,
+#   where the ARM PLL is off and PLL2 and PLL3 still run (IMXRT1060CEC
+#   table 13, SYSTEM IDLE).
 #   Panel controller: 12 mA on, 0.025 mA asleep (ST7796S data sheet 7.3).
 #   Backlight: 95 mA at full (the LCDwiki rating of these modules) times
 #   the PWM duty.  Touch: 4.32 mA active, 0.22 mA monitor (FT6336U table 3-2).
@@ -423,11 +426,11 @@ est_high: Array[4, uint32]
 def _est_init():
     est_run[0] = 44600
     est_run[1] = 25600
-    est_run[2] = 12700
+    est_run[2] = 11800
     est_run[3] = 2430
     est_high[0] = 20400
     est_high[1] = 20400
-    est_high[2] = 20400
+    est_high[2] = 7660
     est_high[3] = 7660
 
 
@@ -516,7 +519,10 @@ def board_power_text(buf: Ptr[uint8], cap: uint64, util: uint64) -> uint64:
         lv = 0
     if util > 100:
         util = 100
-    mcu: uint64 = (cast[uint64](est_run[lv]) * util + cast[uint64](EST_WAIT) * (100 - util)) / 100 + cast[uint64](est_high[lv])
+    wait: uint64 = cast[uint64](EST_WAIT)
+    if wait > cast[uint64](est_run[lv]):
+        wait = cast[uint64](est_run[lv])
+    mcu: uint64 = (cast[uint64](est_run[lv]) * util + wait * (100 - util)) / 100 + cast[uint64](est_high[lv])
     panel: uint64 = 0
     touch: uint64 = 0
     if st_ready != 0:

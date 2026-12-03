@@ -3,7 +3,7 @@
 # Power test image (QEMU mps2-an500; tests/imxrt/pwrtest.sh): the Teensy's
 # power code, compiled unchanged, against register models:
 #
-#   soc/imxrt1062/clock.ad    the core clock levels (600, 396, 150, 24 MHz)
+#   soc/imxrt1062/clock.ad    the core clock levels (600, 396, 132, 24 MHz)
 #                             against the CCM/DCDC model, which checks the
 #                             order of every write (tests/imxrt/models/
 #                             ccm_model.ad: voltage before frequency, no
@@ -174,11 +174,14 @@ def test_clocks():
     clk_set_level(3)
     check(cast[uint32]((m_analog[0] & 0x1000) != 0 and (m_ccm[0x14 >> 2] & 0x2000000) != 0 and ((m_ccm[0x18 >> 2] >> 12) & 3) == 1), "clock: at 24 MHz the core is on the oscillator and the ARM PLL is powered down")
     clk_set_level(0)
-    pll: uint32 = m_analog[0]
     clk_set_level(2)
-    check(cast[uint32](m_analog[0] == pll and (m_analog[0] & 0x80000000) != 0), "clock: 600 -> 150 MHz keeps the ARM PLL as it was (no new lock, only ARM_PODF)")
     clk_read()
-    check(cast[uint32](clk_freq[F_IPG] == 150000000 and clk_freq[F_CORE] == 150000000), "clock: 150 MHz with IPG / 1 = 150 MHz")
+    check(cast[uint32]((m_analog[0] & 0x1000) != 0 and ((m_ccm[0x18 >> 2] >> 18) & 3) == 0 and (m_ccm[0x14 >> 2] & 0x2000000) == 0 and clk_freq[F_IPG] == 132000000 and clk_freq[F_CORE] == 132000000), "clock: 132 MHz = PLL2 / 4 (pre-periph 0), IPG / 1 = 132 MHz, the ARM PLL powered down")
+    m_analog[0x30 >> 2] = 0x00001001                    # PLL2 powered down: the 132 MHz level is refused
+    clk_set_level(3)
+    hz6: uint32 = clk_set_level(2)
+    check(cast[uint32](hz6 == 24000000 and clk_last_err == 7 and cm_viol == 0 and cm_mv == 950), "clock: with PLL2 not running the 132 MHz level stays on the oscillator at 950 mV (error 7)")
+    m_analog[0x30 >> 2] = 0x80002001
     # from a ROM that runs the core from a PLL2 PFD: PRE_PERIPH moves to the ARM PLL
     rom_state(1)
     cm_live = 1

@@ -1,0 +1,1407 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's Audiobooks app: the books in /sd/books, played by
+# /bin/play (a child process, as Music's songs are) on /dev/audio.
+#
+# A book is a folder of audio files (MP3 or WAV: its chapters, in natural
+# order, "2 Two" before "10 Ten") or one file; one file with ID3 chapter
+# frames (CHAP) has those chapters.  Each book's place (chapter and time)
+# is kept on the card, /sd/books/RESUME0.TXT and RESUME1.TXT written in
+# turn (each with a sequence number and a checksum: a write cut by a
+# power loss leaves the other), at every pause, skip, chapter change and
+# every 10 s while it plays; opening a book takes up its place.
+#
+#   the library               the books, each with its place ("Chapter 2
+#                             of 3, 1:20 of 2:00") or "Not started"; tap one
+#   the player                back, the book and chapter, the chapter's
+#                             time and a bar, previous chapter, -30 s, play
+#                             /pause, +30 s, next chapter, -10 s and +10 s
+#                             (the small skip: `small N` in the resume file
+#                             sets it, 5..60), the sleep timer (off, 15, 30,
+#                             45, 60 min, end of chapter: tap to change; the
+#                             last 10 s fade out, then it pauses), the
+#                             chapter list, the speed (1.0, 1.2, 1.5, 1.75,
+#                             2.0, 0.8: play -s, WSOLA, the pitch kept),
+#                             the volume
+#   the chapter list          tap one to play it
+#   keys                      space play/pause, left/right -/+30 s, , and .
+#                             -/+ the small skip, [ and ] chapters, s sleep,
+#                             c chapters, x speed, + and - volume, Esc back; in the
+#                             library and the list up/down and Enter
+#
+# The sound goes on at home, in other apps and with the screen off (flick
+# calls bk_refresh once a second whatever the screen: the next chapter
+# starts, the place is saved, the sleep timer runs).  Starting a book
+# pauses Music and starting Music pauses the book (lib/flick/media.ad).
+# Seeking is play's -t (frame-accurate, through an index cached beside the
+# MP3: lib/mp3/seek.ad); while a file plays, the place is the start of the
+# play process plus /dev/audioctl's frames played since.
+# At a speed other than 1.0 the place moves by the frames played times the
+# speed (WSOLA takes its input at that pace, give or take 8 ms).
+
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textn, op_textc, op_big, op_icon, put_u, put_s, slen
+from lib.flick.media import md_claim, md_ctl, md_readctl, md_drained, md_reap, md_kill, md_play, md_probe, md_time, md_pr, md_dev, md_vol, md_rate, md_played, md_src, MD_BOOKS
+from lib.mp3.probe import MP3_CHTXT
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_get_jiffies() -> uint64
+extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
+
+BK_MAX: uint32 = 12                  # books
+BK_NM: uint32 = 40                   # bytes of a book's name
+CH_MAX: uint32 = 48                  # chapters (and files) of a book
+FL_NM: uint32 = 48                   # bytes of a chapter file's name
+CH_TT: uint32 = 32                   # bytes of a chapter's title
+LIB_Y: int32 = 100                   # the library's first row
+LIB_ROW: int32 = 58
+LIB_ROWS: int32 = 6
+CL_Y: int32 = 60                     # the chapter list's first row
+CL_ROW: int32 = 40
+CL_ROWS: int32 = 9
+BC_PRI: uint32 = 0x4a9eff
+BC_SURF: uint32 = 0x1a1a24
+BC_TXT: uint32 = 0xffffff
+BC_DIM: uint32 = 0x888899
+BC_TILE: uint32 = 0x0d9488           # the Audiobooks tile's teal
+BC_OK: uint32 = 0x4ade80
+
+# the library
+bk_n: uint32 = 0
+bk_name: Array[480, uint8]           # BK_MAX x BK_NM
+bk_isdir: Array[12, uint8]
+bk_sch: Array[12, uint32]            # saved place: chapter
+bk_sms: Array[12, uint32]            # ... and ms into it
+bk_snch: Array[12, uint32]           # ... the number of chapters, the book's length (as last seen)
+bk_slen: Array[12, uint32]
+bk_sel: int32 = 0
+bk_top: int32 = 0
+bk_view: uint32 = 0                  # 0 library, 1 player, 2 chapters
+bk_cur: int32 = -1                   # the book open (and playing), -1 none
+
+# the book open: its files and chapters
+fl_n: uint32 = 0
+fl_name: Array[2304, uint8]          # CH_MAX x FL_NM
+fl_ms: Array[48, uint32]
+ch_n: uint32 = 0
+ch_file: Array[48, uint32]
+ch_start: Array[48, uint32]          # ms into its file
+ch_len: Array[48, uint32]
+ch_title: Array[1536, uint8]         # CH_MAX x CH_TT
+bk_total: uint32 = 0                 # the book's length, ms
+ch_sel: int32 = 0
+ch_top: int32 = 0
+
+# playing
+bk_state: uint32 = 0                 # 0 stopped, 1 playing, 2 paused
+bk_pid: int32 = -1
+bk_file: uint32 = 0                  # the file playing
+bk_fstart: uint32 = 0                # ms into it where the play process started
+bk_base: uint64 = 0                  # /dev/audioctl's played then
+bk_rate: uint32 = 0
+bk_fed: uint32 = 0                   # play has ended (its file is in the ring)
+bk_pos: uint32 = 0                   # ms into bk_file now
+bk_ch: uint32 = 0                    # the chapter of bk_pos
+bk_small: uint32 = 10                # the small skip, s
+bk_speed: uint32 = 100               # percent
+bk_saved_ms: uint64 = 0              # when the place was last written (ms since boot)
+bk_seq: uint32 = 0                   # the resume files' sequence number
+bk_last: Array[40, uint8]            # the book last opened (in the resume file)
+
+# the sleep timer
+SL_END: uint32 = 5
+bk_sleep: uint32 = 0                 # 0 off, 1..4 15/30/45/60 min, 5 end of chapter
+bk_sleep_at: uint64 = 0              # when it ends (ms since boot), modes 1..4
+bk_minute: uint64 = 60000            # a minute of the timer, ms (flick -m: tests)
+bk_fade_vol: uint32 = 0              # the volume before a fade, 0 none
+
+bk_note: Array[96, uint8]
+bk_note_new: uint32 = 0
+bk_buf: Array[2048, uint8]
+bk_path: Array[128, uint8]
+bk_line: Array[64, uint8]
+
+
+def _now() -> uint64:
+    return sys_get_jiffies() * 10
+
+
+def _bname(i: uint32) -> Ptr[uint8]:
+    return &bk_name[i * BK_NM]
+
+
+def _fname(i: uint32) -> Ptr[uint8]:
+    return &fl_name[i * FL_NM]
+
+
+def _ctitle(i: uint32) -> Ptr[uint8]:
+    return &ch_title[i * CH_TT]
+
+
+def _lower(c: uint8) -> uint8:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+
+def _isdig(c: uint8) -> uint32:
+    return cast[uint32](c >= 48 and c <= 57)
+
+
+# Natural order, ignoring case: runs of digits compare as numbers.
+def bk_natcmp(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    j: uint32 = 0
+    while a[i] != 0 and b[j] != 0:
+        if _isdig(a[i]) != 0 and _isdig(b[j]) != 0:
+            while a[i] == 48 and _isdig(a[i + 1]) != 0:
+                i = i + 1
+            while b[j] == 48 and _isdig(b[j + 1]) != 0:
+                j = j + 1
+            la: uint32 = 0
+            while _isdig(a[i + la]) != 0:
+                la = la + 1
+            lb: uint32 = 0
+            while _isdig(b[j + lb]) != 0:
+                lb = lb + 1
+            if la != lb:
+                return cast[int32](la) - cast[int32](lb)
+            k: uint32 = 0
+            while k < la:
+                if a[i + k] != b[j + k]:
+                    return cast[int32](a[i + k]) - cast[int32](b[j + k])
+                k = k + 1
+            i = i + la
+            j = j + lb
+            continue
+        ca: uint8 = _lower(a[i])
+        cb: uint8 = _lower(b[j])
+        if ca != cb:
+            return cast[int32](ca) - cast[int32](cb)
+        i = i + 1
+        j = j + 1
+    return cast[int32](a[i]) - cast[int32](b[j])
+
+
+# 1 when name (n bytes) ends in .mp3 or .wav.
+def _audio(s: Ptr[uint8], n: uint32) -> uint32:
+    if n < 5 or s[n - 4] != 46:
+        return 0
+    a: uint8 = _lower(s[n - 3])
+    b: uint8 = _lower(s[n - 2])
+    c: uint8 = _lower(s[n - 1])
+    return cast[uint32]((a == 109 and b == 112 and c == 51) or (a == 119 and b == 97 and c == 118))
+
+
+def _copy(dst: Ptr[uint8], src: Ptr[uint8], n: uint32, cap: uint32):
+    k: uint32 = 0
+    while k < n and k + 1 < cap:
+        dst[k] = src[k]
+        k = k + 1
+    dst[k] = 0
+
+
+# A directory's listing into bk_buf ("NAME\n" lines); its length.
+def _list(d: Ptr[uint8]) -> uint32:
+    fd: int32 = sys_open(cast[Ptr[char]](d))
+    if fd < 0:
+        return 0
+    n: uint32 = 0
+    while n < 2047:
+        r: int64 = sys_read(fd, &bk_buf[n], cast[uint64](2047 - n))
+        if r <= 0:
+            break
+        n = n + cast[uint32](r)
+    sys_close(fd)
+    bk_buf[n] = 0
+    return n
+
+
+# /sd/books/NAME[/FILE] into bk_path.
+def _path(book: uint32, file: Ptr[uint8]) -> Ptr[uint8]:
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&bk_path[0], &o[0], "/sd/books/")
+    put_s(&bk_path[0], &o[0], _bname(book))
+    if file != cast[Ptr[uint8]](0):
+        put_s(&bk_path[0], &o[0], "/")
+        put_s(&bk_path[0], &o[0], file)
+    return &bk_path[0]
+
+
+# 1 when directory d holds an audio file.
+def _has_audio(d: Ptr[uint8]) -> uint32:
+    n: uint32 = _list(d)
+    a: uint32 = 0
+    while a < n:
+        b: uint32 = a
+        while bk_buf[b] != 0 and bk_buf[b] != 10:
+            b = b + 1
+        if _audio(&bk_buf[a], b - a) != 0:
+            return 1
+        a = b + 1
+    return 0
+
+
+# ---- the resume files ---------------------------------------------------------
+def _sum(p: Ptr[uint8], n: uint32) -> uint32:
+    s: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        s = (s * 31 + cast[uint32](p[i])) % 65521
+        i = i + 1
+    return s
+
+
+def _num(p: Ptr[uint8], i: Ptr[uint32]) -> uint32:
+    v: uint32 = 0
+    while p[i[0]] >= 48 and p[i[0]] <= 57:
+        v = v * 10 + cast[uint32](p[i[0]] - 48)
+        i[0] = i[0] + 1
+    return v
+
+
+# One resume file read and checked into bk_buf: its sequence number, or 0.
+def _rd_resume(path: Ptr[uint8]) -> uint32:
+    fd: int32 = sys_open(cast[Ptr[char]](path))
+    if fd < 0:
+        return 0
+    n: uint32 = 0
+    while n < 2047:
+        r: int64 = sys_read(fd, &bk_buf[n], cast[uint64](2047 - n))
+        if r <= 0:
+            break
+        n = n + cast[uint32](r)
+    sys_close(fd)
+    bk_buf[n] = 0
+    # the last line is "sum N" over everything before it
+    e: uint32 = n
+    if e > 0 and bk_buf[e - 1] == 10:
+        e = e - 1
+    s: uint32 = e
+    while s > 0 and bk_buf[s - 1] != 10:
+        s = s - 1
+    if e - s < 5 or bk_buf[s] != 115 or bk_buf[s + 1] != 117 or bk_buf[s + 2] != 109:
+        return 0
+    k: Array[1, uint32]
+    k[0] = s + 4
+    if _num(&bk_buf[0], &k[0]) != _sum(&bk_buf[0], s):
+        return 0
+    if bk_buf[0] != 115 or bk_buf[1] != 101 or bk_buf[2] != 113:
+        return 0
+    k[0] = 4
+    return _num(&bk_buf[0], &k[0])
+
+
+def _book_find(nm: Ptr[uint8], n: uint32) -> int32:
+    i: uint32 = 0
+    while i < bk_n:
+        p: Ptr[uint8] = _bname(i)
+        k: uint32 = 0
+        while k < n and p[k] == nm[k]:
+            k = k + 1
+        if k == n and p[k] == 0:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+# The places from the newer good resume file.  Lines: "seq N", "small N",
+# "speed PCT", "last NAME", "b CHAPTER MS NCHAPTERS LENGTH NAME", "sum N".
+def bk_load():
+    s0: uint32 = _rd_resume("/sd/books/RESUME0.TXT")
+    s1: uint32 = _rd_resume("/sd/books/RESUME1.TXT")
+    if s0 == 0 and s1 == 0:
+        return
+    if s1 > s0:
+        _rd_resume("/sd/books/RESUME1.TXT")
+        bk_seq = s1
+    else:
+        _rd_resume("/sd/books/RESUME0.TXT")
+        bk_seq = s0
+    a: uint32 = 0
+    while bk_buf[a] != 0:
+        b: uint32 = a
+        while bk_buf[b] != 0 and bk_buf[b] != 10:
+            b = b + 1
+        k: Array[1, uint32]
+        if bk_buf[a] == 98 and bk_buf[a + 1] == 32:          # "b "
+            k[0] = a + 2
+            c: uint32 = _num(&bk_buf[0], &k[0])
+            k[0] = k[0] + 1
+            ms: uint32 = _num(&bk_buf[0], &k[0])
+            k[0] = k[0] + 1
+            nc: uint32 = _num(&bk_buf[0], &k[0])
+            k[0] = k[0] + 1
+            ln: uint32 = _num(&bk_buf[0], &k[0])
+            k[0] = k[0] + 1
+            if k[0] < b:
+                i: int32 = _book_find(&bk_buf[k[0]], b - k[0])
+                if i >= 0:
+                    bk_sch[i] = c
+                    bk_sms[i] = ms
+                    bk_snch[i] = nc
+                    bk_slen[i] = ln
+        elif bk_buf[a] == 115 and bk_buf[a + 1] == 109:      # "small N"
+            k[0] = a + 6
+            v: uint32 = _num(&bk_buf[0], &k[0])
+            if v >= 5 and v <= 60:
+                bk_small = v
+        elif bk_buf[a] == 115 and bk_buf[a + 1] == 112:      # "speed N"
+            k[0] = a + 6
+            v2: uint32 = _num(&bk_buf[0], &k[0])
+            if v2 >= 80 and v2 <= 200:
+                bk_speed = v2
+        elif bk_buf[a] == 108 and bk_buf[a + 1] == 97:       # "last NAME"
+            _copy(&bk_last[0], &bk_buf[a + 5], b - a - 5, 40)
+        if bk_buf[b] == 0:
+            break
+        a = b + 1
+
+
+# Write the places (to the older of the two files).
+def bk_save():
+    if bk_cur >= 0:
+        bk_sch[bk_cur] = bk_ch
+        cms: uint32 = 0
+        if bk_ch < ch_n and bk_pos >= ch_start[bk_ch]:
+            cms = bk_pos - ch_start[bk_ch]
+        bk_sms[bk_cur] = cms
+        bk_snch[bk_cur] = ch_n
+        bk_slen[bk_cur] = bk_total
+    bk_seq = bk_seq + 1
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&bk_buf[0], &o[0], "seq ")
+    put_u(&bk_buf[0], &o[0], cast[uint64](bk_seq), 1)
+    put_s(&bk_buf[0], &o[0], "\nsmall ")
+    put_u(&bk_buf[0], &o[0], cast[uint64](bk_small), 1)
+    put_s(&bk_buf[0], &o[0], "\nspeed ")
+    put_u(&bk_buf[0], &o[0], cast[uint64](bk_speed), 1)
+    put_s(&bk_buf[0], &o[0], "\nlast ")
+    put_s(&bk_buf[0], &o[0], &bk_last[0])
+    put_s(&bk_buf[0], &o[0], "\n")
+    i: uint32 = 0
+    while i < bk_n and o[0] < 1900:
+        put_s(&bk_buf[0], &o[0], "b ")
+        put_u(&bk_buf[0], &o[0], cast[uint64](bk_sch[i]), 1)
+        put_s(&bk_buf[0], &o[0], " ")
+        put_u(&bk_buf[0], &o[0], cast[uint64](bk_sms[i]), 1)
+        put_s(&bk_buf[0], &o[0], " ")
+        put_u(&bk_buf[0], &o[0], cast[uint64](bk_snch[i]), 1)
+        put_s(&bk_buf[0], &o[0], " ")
+        put_u(&bk_buf[0], &o[0], cast[uint64](bk_slen[i]), 1)
+        put_s(&bk_buf[0], &o[0], " ")
+        put_s(&bk_buf[0], &o[0], _bname(i))
+        put_s(&bk_buf[0], &o[0], "\n")
+        i = i + 1
+    sm: uint32 = _sum(&bk_buf[0], o[0])
+    put_s(&bk_buf[0], &o[0], "sum ")
+    put_u(&bk_buf[0], &o[0], cast[uint64](sm), 1)
+    put_s(&bk_buf[0], &o[0], "\n")
+    p: Ptr[uint8] = "/sd/books/RESUME0.TXT"
+    if (bk_seq & 1) != 0:
+        p = "/sd/books/RESUME1.TXT"
+    fd: int32 = sys_open_write(p)
+    if fd >= 0:
+        sys_write(fd, &bk_buf[0], cast[uint64](o[0]))
+        sys_close(fd)
+    bk_saved_ms = _now()
+
+
+# ---- the library ----------------------------------------------------------------
+def bk_scan():
+    if bk_cur >= 0 and bk_state != 0:
+        return                          # the list stays while a book plays
+    bk_n = 0
+    n: uint32 = _list("/sd/books")
+    # the listing is reused by _has_audio: copy the names first
+    names: Array[1024, uint8]
+    _copy(&names[0], &bk_buf[0], n, 1024)
+    a: uint32 = 0
+    while names[a] != 0 and bk_n < BK_MAX:
+        b: uint32 = a
+        while names[b] != 0 and names[b] != 10:
+            b = b + 1
+        l: uint32 = b - a
+        ok: uint32 = 0
+        isdir: uint8 = 0
+        if l > 0 and l < BK_NM and names[a] != 46:
+            if _audio(&names[a], l) != 0:
+                ok = 1
+            else:
+                dot: uint32 = 0
+                k: uint32 = 0
+                while k < l:
+                    if names[a + k] == 46:
+                        dot = 1
+                    k = k + 1
+                if dot == 0:
+                    _copy(_bname(bk_n), &names[a], l, BK_NM)
+                    if _has_audio(_path(bk_n, cast[Ptr[uint8]](0))) != 0:
+                        ok = 1
+                        isdir = 1
+        if ok != 0:
+            _copy(_bname(bk_n), &names[a], l, BK_NM)
+            bk_isdir[bk_n] = isdir
+            bk_sch[bk_n] = 0
+            bk_sms[bk_n] = 0
+            bk_snch[bk_n] = 0
+            bk_slen[bk_n] = 0
+            # sorted, naturally
+            i: uint32 = bk_n
+            while i > 0 and bk_natcmp(_bname(i), _bname(i - 1)) < 0:
+                t: uint32 = 0
+                while t < BK_NM:
+                    c: uint8 = bk_name[i * BK_NM + t]
+                    bk_name[i * BK_NM + t] = bk_name[(i - 1) * BK_NM + t]
+                    bk_name[(i - 1) * BK_NM + t] = c
+                    t = t + 1
+                d: uint8 = bk_isdir[i]
+                bk_isdir[i] = bk_isdir[i - 1]
+                bk_isdir[i - 1] = d
+                i = i - 1
+            bk_n = bk_n + 1
+        if names[b] == 0:
+            break
+        a = b + 1
+    bk_load()
+    if bk_sel >= cast[int32](bk_n):
+        bk_sel = 0
+
+
+# The book's name for show: no ".mp3".
+def bk_show(i: uint32, out: Ptr[uint8], cap: uint32):
+    p: Ptr[uint8] = _bname(i)
+    n: uint32 = slen(p)
+    if bk_isdir[i] == 0 and n > 4 and p[n - 4] == 46:
+        n = n - 4
+    _copy(out, p, n, cap)
+
+
+# Open book i: its files, their lengths, its chapters, its saved place.
+def bk_open(i: uint32):
+    if bk_cur >= 0 and cast[uint32](bk_cur) != i:
+        bk_stop()
+    bk_cur = cast[int32](i)
+    _copy(&bk_last[0], _bname(i), slen(_bname(i)), 40)
+    fl_n = 0
+    ch_n = 0
+    if bk_isdir[i] != 0:
+        n: uint32 = _list(_path(i, cast[Ptr[uint8]](0)))
+        a: uint32 = 0
+        while a < n and fl_n < CH_MAX:
+            b: uint32 = a
+            while bk_buf[b] != 0 and bk_buf[b] != 10:
+                b = b + 1
+            if _audio(&bk_buf[a], b - a) != 0 and b - a < FL_NM:
+                _copy(_fname(fl_n), &bk_buf[a], b - a, FL_NM)
+                k: uint32 = fl_n
+                while k > 0 and bk_natcmp(_fname(k), _fname(k - 1)) < 0:
+                    t: uint32 = 0
+                    while t < FL_NM:
+                        c: uint8 = fl_name[k * FL_NM + t]
+                        fl_name[k * FL_NM + t] = fl_name[(k - 1) * FL_NM + t]
+                        fl_name[(k - 1) * FL_NM + t] = c
+                        t = t + 1
+                    k = k - 1
+                fl_n = fl_n + 1
+            if bk_buf[b] == 0:
+                break
+            a = b + 1
+        f: uint32 = 0
+        while f < fl_n:
+            fl_ms[f] = md_probe(_path(i, _fname(f)))
+            ch_file[f] = f
+            ch_start[f] = 0
+            ch_len[f] = fl_ms[f]
+            nm: Ptr[uint8] = _fname(f)
+            l: uint32 = slen(nm)
+            if l > 4:
+                l = l - 4
+            _copy(_ctitle(f), nm, l, CH_TT)
+            f = f + 1
+        ch_n = fl_n
+    else:
+        fl_name[0] = 0
+        fl_n = 1
+        fl_ms[0] = md_probe(_path(i, cast[Ptr[uint8]](0)))
+        if md_pr.nchap > 1:
+            c2: uint32 = 0
+            while c2 < md_pr.nchap and c2 < CH_MAX:
+                ch_file[c2] = 0
+                ch_start[c2] = md_pr.chap_ms[c2]
+                _copy(_ctitle(c2), &md_pr.chap_title[c2 * MP3_CHTXT], slen(&md_pr.chap_title[c2 * MP3_CHTXT]), CH_TT)
+                if ch_title[c2 * CH_TT] == 0:
+                    o: Array[1, uint32]
+                    o[0] = 0
+                    put_s(_ctitle(c2), &o[0], "Chapter ")
+                    put_u(_ctitle(c2), &o[0], cast[uint64](c2 + 1), 1)
+                c2 = c2 + 1
+            ch_n = c2
+            k2: uint32 = 0
+            while k2 < ch_n:
+                e: uint32 = fl_ms[0]
+                if k2 + 1 < ch_n:
+                    e = ch_start[k2 + 1]
+                ch_len[k2] = 0
+                if e > ch_start[k2]:
+                    ch_len[k2] = e - ch_start[k2]
+                k2 = k2 + 1
+        else:
+            ch_n = 1
+            ch_file[0] = 0
+            ch_start[0] = 0
+            ch_len[0] = fl_ms[0]
+            bk_show(i, _ctitle(0), CH_TT)
+    bk_total = 0
+    t2: uint32 = 0
+    while t2 < fl_n:
+        bk_total = bk_total + fl_ms[t2]
+        t2 = t2 + 1
+    # the saved place
+    bk_ch = bk_sch[i]
+    if bk_ch >= ch_n:
+        bk_ch = 0
+    bk_file = ch_file[bk_ch]
+    bk_pos = ch_start[bk_ch] + bk_sms[i]
+    if bk_pos > fl_ms[bk_file]:
+        bk_pos = ch_start[bk_ch]
+    bk_state = 0
+    bk_view = 1
+    ch_sel = cast[int32](bk_ch)
+    bk_save()
+
+
+# ---- positions ------------------------------------------------------------------
+# The book-wide ms of (file, ms into it), and back.
+def _abs(f: uint32, ms: uint32) -> uint32:
+    a: uint32 = 0
+    k: uint32 = 0
+    while k < f and k < fl_n:
+        a = a + fl_ms[k]
+        k = k + 1
+    return a + ms
+
+
+def _from_abs(a: uint32, f: Ptr[uint32], ms: Ptr[uint32]):
+    k: uint32 = 0
+    while k + 1 < fl_n and a >= fl_ms[k]:
+        a = a - fl_ms[k]
+        k = k + 1
+    if a > fl_ms[k]:
+        a = fl_ms[k]
+    f[0] = k
+    ms[0] = a
+
+
+def _chapter_of(f: uint32, ms: uint32) -> uint32:
+    c: uint32 = 0
+    k: uint32 = 0
+    while k < ch_n:
+        if ch_file[k] == f and ch_start[k] <= ms:
+            c = k
+        k = k + 1
+    return c
+
+
+# Where the file playing is now (bk_pos, bk_ch), from /dev/audioctl.
+def _update_pos():
+    if bk_pid > 0 or bk_fed != 0:
+        if md_readctl() == 0 and md_rate != 0 and md_played >= bk_base:
+            p: uint64 = cast[uint64](bk_fstart) + (md_played - bk_base) * 10 * cast[uint64](bk_speed) / cast[uint64](md_rate)
+            if p > cast[uint64](fl_ms[bk_file]) and fl_ms[bk_file] != 0:
+                p = cast[uint64](fl_ms[bk_file])
+            bk_pos = cast[uint32](p)
+    bk_ch = _chapter_of(bk_file, bk_pos)
+
+
+def _note(a: Ptr[uint8], b: Ptr[uint8]):
+    if bk_note_new >= 2:
+        return
+    d: Ptr[uint8] = &bk_note[bk_note_new * 48]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(d, &o[0], a)
+    k: uint32 = 0
+    while b[k] != 0 and o[0] < 47:
+        d[o[0]] = b[k]
+        o[0] = o[0] + 1
+        k = k + 1
+    d[o[0]] = 0
+    bk_note_new = bk_note_new + 1
+
+
+# ---- playing ----------------------------------------------------------------------
+def _end_process():
+    if bk_pid > 0:
+        md_kill(bk_pid)
+    bk_pid = -1
+    bk_fed = 0
+
+
+# Play from (file, ms): the play process before ends, the queue is flushed.
+def _start_at(f: uint32, ms: uint32) -> int32:
+    md_claim(MD_BOOKS)
+    _end_process()
+    md_ctl("flush")
+    md_ctl("resume")
+    if bk_fade_vol != 0:
+        t: Array[16, uint8]
+        o: Array[1, uint32]
+        o[0] = 0
+        put_s(&t[0], &o[0], "vol ")
+        put_u(&t[0], &o[0], cast[uint64](bk_fade_vol), 1)
+        md_ctl(&t[0])
+        bk_fade_vol = 0
+    md_readctl()
+    bk_base = md_played
+    bk_file = f
+    bk_fstart = ms
+    bk_pos = ms
+    bk_ch = _chapter_of(f, ms)
+    p: Ptr[uint8] = cast[Ptr[uint8]](0)
+    if bk_isdir[bk_cur] != 0:
+        p = _path(cast[uint32](bk_cur), _fname(f))
+    else:
+        p = _path(cast[uint32](bk_cur), cast[Ptr[uint8]](0))
+    pid: int32 = md_play(p, cast[uint64](ms), bk_speed)
+    if pid <= 0:
+        bk_state = 0
+        _note("Audiobooks: cannot start play", "")
+        return -1
+    bk_pid = pid
+    bk_fed = 0
+    bk_state = 1
+    return 0
+
+
+def bk_play():
+    if bk_cur < 0:
+        return
+    f: uint32 = bk_file
+    ms: uint32 = bk_pos
+    if f >= fl_n:
+        f = 0
+    if ms + 500 >= fl_ms[f] and f + 1 >= fl_n:
+        ms = 0                          # the book was finished: from the start
+        f = 0
+        bk_ch = 0
+    _start_at(f, ms)
+    bk_save()
+
+
+# Pause: the device holds the queue (play waits); the place is saved.
+def bk_pause():
+    if bk_state != 1:
+        return
+    _update_pos()
+    md_ctl("pause")
+    bk_state = 2
+    bk_save()
+
+
+def bk_toggle():
+    if bk_state == 1:
+        bk_pause()
+    elif bk_state == 2 and bk_pid > 0 and md_src == MD_BOOKS:
+        md_ctl("resume")
+        bk_state = 1
+    else:
+        bk_play()
+
+
+# Music takes the sound: the book stops where it is (and plays from there).
+def bk_yield() -> int32:
+    if bk_state != 0:
+        _update_pos()
+        _end_process()
+        bk_state = 0
+        bk_save()
+    return 0
+
+
+def bk_stop():
+    if bk_state != 0:
+        _update_pos()
+    _end_process()
+    if bk_state != 0:
+        md_ctl("flush")
+        md_ctl("resume")
+    bk_state = 0
+    if bk_cur >= 0:
+        bk_save()
+
+
+# Move by d ms (the book's whole length: across chapters and files).
+def bk_skip(d: int32):
+    if bk_cur < 0:
+        return
+    _update_pos()
+    a: int64 = cast[int64](_abs(bk_file, bk_pos)) + cast[int64](d)
+    if a < 0:
+        a = 0
+    if a > cast[int64](bk_total):
+        a = cast[int64](bk_total)
+    f: Array[1, uint32]
+    ms: Array[1, uint32]
+    _from_abs(cast[uint32](a), &f[0], &ms[0])
+    _goto(f[0], ms[0])
+
+
+# To (file, ms): playing goes on playing there, paused or stopped stays.
+def _goto(f: uint32, ms: uint32):
+    if bk_state == 1:
+        _start_at(f, ms)
+    else:
+        _end_process()
+        if bk_state == 2:
+            md_ctl("flush")
+            md_ctl("resume")
+            bk_state = 0
+        bk_file = f
+        bk_pos = ms
+        bk_ch = _chapter_of(f, ms)
+    bk_save()
+
+
+def bk_chapter(c: uint32):
+    if c >= ch_n:
+        return
+    _goto(ch_file[c], ch_start[c])
+
+
+def bk_prev():
+    _update_pos()
+    if bk_pos >= ch_start[bk_ch] + 3000 or bk_ch == 0:
+        bk_chapter(bk_ch)
+    else:
+        bk_chapter(bk_ch - 1)
+
+
+def bk_next():
+    _update_pos()
+    if bk_ch + 1 < ch_n:
+        bk_chapter(bk_ch + 1)
+
+
+def bk_vol(d: int32):
+    md_readctl()
+    v: int32 = cast[int32](md_vol) + d
+    if v < 0:
+        v = 0
+    if v > 100:
+        v = 100
+    t: Array[16, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], "vol ")
+    put_u(&t[0], &o[0], cast[uint64](v), 1)
+    md_ctl(&t[0])
+    md_vol = cast[uint32](v)
+
+
+# The next speed: 1.0, 1.2, 1.5, 1.75, 2.0, 0.8; a book playing goes on
+# from where it is at the new speed.
+def bk_speed_next():
+    if bk_speed == 100:
+        bk_speed = 120
+    elif bk_speed == 120:
+        bk_speed = 150
+    elif bk_speed == 150:
+        bk_speed = 175
+    elif bk_speed == 175:
+        bk_speed = 200
+    elif bk_speed == 200:
+        bk_speed = 80
+    else:
+        bk_speed = 100
+    if bk_state == 1:
+        _update_pos()
+        _start_at(bk_file, bk_pos)
+    bk_save()
+
+
+def bk_sleep_next():
+    bk_sleep = bk_sleep + 1
+    if bk_sleep > SL_END:
+        bk_sleep = 0
+    if bk_sleep >= 1 and bk_sleep <= 4:
+        bk_sleep_at = _now() + cast[uint64](bk_sleep) * 15 * bk_minute
+    if bk_sleep == 0 and bk_fade_vol != 0:
+        _fade_set(bk_fade_vol)
+        bk_fade_vol = 0
+
+
+def _fade_set(v: uint32):
+    t: Array[16, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], "vol ")
+    put_u(&t[0], &o[0], cast[uint64](v), 1)
+    md_ctl(&t[0])
+
+
+# The sleep timer: ms left before it pauses (the chapter's end for "end of
+# chapter"; 0 or less: it has run out).  Only while it is on.
+def _sleep_left() -> int64:
+    if bk_sleep == SL_END:
+        return cast[int64](ch_start[bk_ch] + ch_len[bk_ch]) - cast[int64](bk_pos)
+    return cast[int64](bk_sleep_at) - cast[int64](_now())
+
+
+# The timer ran out: faded out, so pause, and the volume back for next time.
+def _sleep_done():
+    bk_pause()
+    if bk_fade_vol != 0:
+        _fade_set(bk_fade_vol)
+        bk_fade_vol = 0
+    bk_sleep = 0
+    _note("Audiobooks: sleep timer, paused", "")
+
+
+def bk_active() -> uint32:
+    return cast[uint32](bk_state != 0)
+
+
+def bk_playing() -> uint32:
+    return cast[uint32](bk_state == 1)
+
+
+# For the now-playing card: the book, the chapter.
+def bk_title(out: Ptr[uint8], cap: uint32):
+    if bk_cur < 0:
+        out[0] = 0
+        return
+    bk_show(cast[uint32](bk_cur), out, cap)
+
+
+def bk_chtitle(out: Ptr[uint8], cap: uint32):
+    if bk_cur < 0 or bk_ch >= ch_n:
+        out[0] = 0
+        return
+    _copy(out, _ctitle(bk_ch), slen(_ctitle(bk_ch)), cap)
+
+
+# Once a second (and after a gesture): the place, the next chapter at the
+# end of a file, the sleep timer, saving.  1 when what is drawn changed.
+def bk_refresh() -> uint32:
+    md_reap()
+    if bk_state == 0 or bk_cur < 0:
+        return 0
+    old: uint32 = bk_pos / 1000 + bk_ch * 100000 + bk_state * 10000000
+    if bk_pid > 0:
+        r: int64 = sys_waitpid_nb_raw(bk_pid, 1)
+        if r != -11:
+            bk_pid = -1
+            if r != 0:
+                _note("Audiobooks: cannot play ", _ctitle(bk_ch))
+                bk_state = 0
+                bk_save()
+                return 1
+            bk_fed = 1
+    _update_pos()
+    if bk_state == 1:
+        if bk_sleep != 0:
+            left: int64 = _sleep_left()
+            fade: int64 = cast[int64](bk_minute / 6)        # 10 s of a real minute
+            if left <= 0:
+                # the end of a chapter that ends its file waits for the file
+                # to play out (below); any other end pauses now
+                if bk_sleep != SL_END or (bk_ch + 1 < ch_n and ch_file[bk_ch + 1] == bk_file):
+                    _sleep_done()
+                    return 1
+                left = 0
+            if left < fade:
+                if bk_fade_vol == 0:
+                    md_readctl()
+                    bk_fade_vol = md_vol
+                    if bk_fade_vol == 0:
+                        bk_fade_vol = 1
+                _fade_set(cast[uint32](cast[int64](bk_fade_vol) * left / fade))
+        if bk_fed != 0 and md_drained() != 0:
+            # the file has played out: the next one, or the end
+            bk_fed = 0
+            if bk_sleep == SL_END:
+                # stopped at the chapter's end: the place is the next one
+                bk_state = 0
+                if bk_file + 1 < fl_n:
+                    bk_file = bk_file + 1
+                    bk_pos = 0
+                    bk_ch = _chapter_of(bk_file, 0)
+                if bk_fade_vol != 0:
+                    _fade_set(bk_fade_vol)
+                    bk_fade_vol = 0
+                bk_sleep = 0
+                bk_save()
+                _note("Audiobooks: sleep timer, paused", "")
+                return 1
+            if bk_file + 1 < fl_n:
+                _start_at(bk_file + 1, 0)
+                bk_save()
+            else:
+                bk_state = 0
+                bk_pos = fl_ms[bk_file]
+                bk_save()
+                nm: Array[40, uint8]
+                bk_show(cast[uint32](bk_cur), &nm[0], 40)
+                _note("Finished: ", &nm[0])
+            return 1
+        if _now() - bk_saved_ms >= 10000:
+            bk_save()
+    return cast[uint32](old != bk_pos / 1000 + bk_ch * 100000 + bk_state * 10000000)
+
+
+# ---- drawing ------------------------------------------------------------------
+# The places of the player's buttons, in window coordinates: x, y, size.
+BT_PREV: uint32 = 0
+BT_B30: uint32 = 1
+BT_PLAY: uint32 = 2
+BT_F30: uint32 = 3
+BT_NEXT: uint32 = 4
+BT_BS: uint32 = 5
+BT_SLEEP: uint32 = 6
+BT_FS: uint32 = 7
+BT_CHAPS: uint32 = 8
+BT_VDN: uint32 = 9
+BT_VUP: uint32 = 10
+BT_BACK: uint32 = 11
+BT_SPEED: uint32 = 12
+BT_N: uint32 = 13
+
+
+def _btn(k: uint32, b: Ptr[int32]):
+    # x, y, w, h
+    b[3] = 0
+    if k == BT_PREV:
+        b[0] = 16
+        b[1] = 246
+        b[2] = 44
+    elif k == BT_B30:
+        b[0] = 70
+        b[1] = 242
+        b[2] = 52
+    elif k == BT_PLAY:
+        b[0] = 124
+        b[1] = 232
+        b[2] = 72
+    elif k == BT_F30:
+        b[0] = 198
+        b[1] = 242
+        b[2] = 52
+    elif k == BT_NEXT:
+        b[0] = 260
+        b[1] = 246
+        b[2] = 44
+    elif k == BT_BS:
+        b[0] = 16
+        b[1] = 322
+        b[2] = 72
+        b[3] = 34
+    elif k == BT_SLEEP:
+        b[0] = 96
+        b[1] = 322
+        b[2] = 128
+        b[3] = 34
+    elif k == BT_FS:
+        b[0] = 232
+        b[1] = 322
+        b[2] = 72
+        b[3] = 34
+    elif k == BT_CHAPS:
+        b[0] = 16
+        b[1] = 364
+        b[2] = 140
+        b[3] = 34
+    elif k == BT_SPEED:
+        b[0] = 164
+        b[1] = 364
+        b[2] = 140
+        b[3] = 34
+    elif k == BT_VDN:
+        b[0] = 16
+        b[1] = 410
+        b[2] = 36
+    elif k == BT_VUP:
+        b[0] = 268
+        b[1] = 410
+        b[2] = 36
+    else:
+        b[0] = 12
+        b[1] = 10
+        b[2] = 36
+    if b[3] == 0:
+        b[3] = b[2]
+
+
+def _round_btn(x0: int32, y0: int32, k: uint32, icon: Ptr[uint8], isz: int32, bg: uint32):
+    b: Array[4, int32]
+    _btn(k, &b[0])
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], b[2] / 2, bg)
+    op_icon(x0 + b[0] + (b[2] - isz) / 2, y0 + b[1] + (b[3] - isz) / 2, icon, BC_TXT)
+
+
+def _pill(x0: int32, y0: int32, k: uint32, icon: Ptr[uint8], label: Ptr[uint8], fg: uint32):
+    b: Array[4, int32]
+    _btn(k, &b[0])
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], 10, BC_SURF)
+    n: int32 = cast[int32](slen(label)) * 6
+    w: int32 = n
+    if icon != cast[Ptr[uint8]](0):
+        w = w + 22
+    x: int32 = x0 + b[0] + (b[2] - w) / 2
+    if icon != cast[Ptr[uint8]](0):
+        op_icon(x, y0 + b[1] + (b[3] - 16) / 2, icon, fg)
+        x = x + 22
+    op_text(x, y0 + b[1] + (b[3] - 13) / 2, label, fg)
+
+
+def _draw_library(x0: int32, y0: int32, focus: uint32):
+    t: Array[64, uint8]
+    o: Array[1, uint32]
+    op_rfill(x0 + 12, y0 + 12, 296, 72, 14, BC_SURF)
+    op_rfill(x0 + 24, y0 + 20, 56, 56, 12, BC_TILE)
+    op_icon(x0 + 36, y0 + 32, "book-headphones", BC_TXT)
+    op_big(x0 + 96, y0 + 26, 2, "Audiobooks", BC_TXT)
+    o[0] = 0
+    if bk_n == 0:
+        put_s(&t[0], &o[0], "No books in /sd/books")
+    else:
+        put_u(&t[0], &o[0], cast[uint64](bk_n), 1)
+        put_s(&t[0], &o[0], " books")
+    op_text(x0 + 96, y0 + 56, &t[0], BC_DIM)
+    if bk_sel < bk_top:
+        bk_top = bk_sel
+    if bk_sel >= bk_top + LIB_ROWS:
+        bk_top = bk_sel - LIB_ROWS + 1
+    r: int32 = 0
+    while r < LIB_ROWS:
+        i: int32 = bk_top + r
+        if i >= cast[int32](bk_n):
+            break
+        y: int32 = y0 + LIB_Y + r * LIB_ROW
+        bg: uint32 = BC_SURF
+        op_rfill(x0 + 12, y, 296, LIB_ROW - 8, 10, bg)
+        if i == bk_sel and focus != 0:
+            op_stroke(x0 + 12, y, 296, LIB_ROW - 8, 2, BC_PRI)
+        u: uint32 = cast[uint32](i)
+        c: uint32 = BC_TXT
+        if i == bk_cur and bk_state != 0:
+            c = BC_PRI
+        bk_show(u, &t[0], 46)
+        op_text(x0 + 24, y + 8, &t[0], c)
+        o[0] = 0
+        if bk_snch[u] == 0:
+            put_s(&t[0], &o[0], "Not started")
+        else:
+            if bk_snch[u] > 1:
+                put_s(&t[0], &o[0], "Chapter ")
+                put_u(&t[0], &o[0], cast[uint64](bk_sch[u] + 1), 1)
+                put_s(&t[0], &o[0], " of ")
+                put_u(&t[0], &o[0], cast[uint64](bk_snch[u]), 1)
+                put_s(&t[0], &o[0], " at ")
+            else:
+                put_s(&t[0], &o[0], "At ")
+            md_time(&t[0], &o[0], cast[uint64](bk_sms[u]))
+            if bk_slen[u] != 0:
+                put_s(&t[0], &o[0], ", ")
+                md_time(&t[0], &o[0], cast[uint64](bk_slen[u]))
+                put_s(&t[0], &o[0], " in all")
+        op_text(x0 + 24, y + 28, &t[0], BC_DIM)
+        r = r + 1
+
+
+def _draw_player(x0: int32, y0: int32):
+    t: Array[64, uint8]
+    o: Array[1, uint32]
+    _round_btn(x0, y0, BT_BACK, "chevron-left16", 16, BC_SURF)
+    bk_show(cast[uint32](bk_cur), &t[0], 42)
+    op_text(x0 + 58, y0 + 12, &t[0], BC_TXT)
+    o[0] = 0
+    if ch_n > 1:
+        put_s(&t[0], &o[0], "Chapter ")
+        put_u(&t[0], &o[0], cast[uint64](bk_ch + 1), 1)
+        put_s(&t[0], &o[0], " of ")
+        put_u(&t[0], &o[0], cast[uint64](ch_n), 1)
+    if bk_state == 1:
+        put_s(&t[0], &o[0], "  Playing")
+    elif bk_state == 2:
+        put_s(&t[0], &o[0], "  Paused")
+    op_text(x0 + 58, y0 + 30, &t[0], BC_DIM)
+    op_rfill(x0 + 110, y0 + 58, 100, 100, 22, BC_TILE)
+    op_icon(x0 + 144, y0 + 92, "book-headphones", BC_TXT)
+    _copy(&t[0], _ctitle(bk_ch), slen(_ctitle(bk_ch)), 50)
+    op_textc(x0, 320, y0 + 170, &t[0], BC_TXT)
+    # the chapter's time
+    cs: uint32 = ch_start[bk_ch]
+    cl: uint32 = ch_len[bk_ch]
+    el: uint32 = 0
+    if bk_pos > cs:
+        el = bk_pos - cs
+    if el > cl:
+        el = cl
+    op_rfill(x0 + 24, y0 + 196, 272, 6, 3, 0x333344)
+    if cl > 0:
+        w: int32 = cast[int32](cast[uint64](el) * 272 / cast[uint64](cl))
+        if w > 0:
+            op_rfill(x0 + 24, y0 + 196, w, 6, 3, BC_PRI)
+    o[0] = 0
+    md_time(&t[0], &o[0], cast[uint64](el))
+    op_text(x0 + 24, y0 + 210, &t[0], BC_TXT)
+    o[0] = 0
+    put_s(&t[0], &o[0], "-")
+    md_time(&t[0], &o[0], cast[uint64](cl - el))
+    op_text(x0 + 296 - cast[int32](o[0]) * 6, y0 + 210, &t[0], BC_DIM)
+    # the buttons
+    _round_btn(x0, y0, BT_PREV, "skip-back16", 16, BC_SURF)
+    _round_btn(x0, y0, BT_B30, "rotate-ccw24", 24, BC_SURF)
+    if bk_state == 1:
+        _round_btn(x0, y0, BT_PLAY, "pause", 32, BC_PRI)
+    else:
+        _round_btn(x0, y0, BT_PLAY, "play", 32, BC_PRI)
+    _round_btn(x0, y0, BT_F30, "rotate-cw24", 24, BC_SURF)
+    _round_btn(x0, y0, BT_NEXT, "skip-forward16", 16, BC_SURF)
+    op_text(x0 + 78, y0 + 298, "-30s", BC_DIM)
+    op_text(x0 + 212, y0 + 298, "+30s", BC_DIM)
+    o[0] = 0
+    put_s(&t[0], &o[0], "-")
+    put_u(&t[0], &o[0], cast[uint64](bk_small), 1)
+    put_s(&t[0], &o[0], "s")
+    _pill(x0, y0, BT_BS, cast[Ptr[uint8]](0), &t[0], BC_TXT)
+    o[0] = 0
+    put_s(&t[0], &o[0], "+")
+    put_u(&t[0], &o[0], cast[uint64](bk_small), 1)
+    put_s(&t[0], &o[0], "s")
+    _pill(x0, y0, BT_FS, cast[Ptr[uint8]](0), &t[0], BC_TXT)
+    o[0] = 0
+    sc: uint32 = BC_TXT
+    if bk_sleep == 0:
+        put_s(&t[0], &o[0], "Sleep: off")
+        sc = BC_DIM
+    elif bk_sleep == SL_END:
+        put_s(&t[0], &o[0], "End of ch.")
+        sc = BC_OK
+    else:
+        left: int64 = _sleep_left()
+        if left < 0:
+            left = 0
+        md_time(&t[0], &o[0], cast[uint64](left) * 60000 / bk_minute)
+        sc = BC_OK
+    _pill(x0, y0, BT_SLEEP, "moon16", &t[0], sc)
+    _pill(x0, y0, BT_CHAPS, "list16", "Chapters", BC_TXT)
+    o[0] = 0
+    put_u(&t[0], &o[0], cast[uint64](bk_speed / 100), 1)
+    put_s(&t[0], &o[0], ".")
+    if bk_speed % 100 % 10 == 0:
+        put_u(&t[0], &o[0], cast[uint64](bk_speed % 100 / 10), 1)
+    else:
+        put_u(&t[0], &o[0], cast[uint64](bk_speed % 100), 2)
+    put_s(&t[0], &o[0], "x")
+    spc: uint32 = BC_TXT
+    if bk_speed != 100:
+        spc = BC_OK
+    _pill(x0, y0, BT_SPEED, "gauge16", &t[0], spc)
+    # the volume
+    md_readctl()
+    _round_btn(x0, y0, BT_VDN, "minus", 32, BC_SURF)
+    _round_btn(x0, y0, BT_VUP, "plus", 32, BC_SURF)
+    op_icon(x0 + 64, y0 + 420, "volume-216", BC_DIM)
+    op_rfill(x0 + 88, y0 + 425, 168, 6, 3, 0x333344)
+    vw: int32 = cast[int32](md_vol) * 168 / 100
+    if vw > 0:
+        op_rfill(x0 + 88, y0 + 425, vw, 6, 3, BC_PRI)
+
+
+def _draw_chapters(x0: int32, y0: int32, focus: uint32):
+    t: Array[64, uint8]
+    o: Array[1, uint32]
+    _round_btn(x0, y0, BT_BACK, "chevron-left16", 16, BC_SURF)
+    op_big(x0 + 58, y0 + 14, 2, "Chapters", BC_TXT)
+    if ch_sel < ch_top:
+        ch_top = ch_sel
+    if ch_sel >= ch_top + CL_ROWS:
+        ch_top = ch_sel - CL_ROWS + 1
+    r: int32 = 0
+    while r < CL_ROWS:
+        i: int32 = ch_top + r
+        if i >= cast[int32](ch_n):
+            break
+        y: int32 = y0 + CL_Y + r * CL_ROW
+        u: uint32 = cast[uint32](i)
+        if (i == ch_sel and focus != 0) or u == bk_ch:
+            op_rfill(x0 + 12, y, 296, CL_ROW - 4, 8, BC_SURF)
+        c: uint32 = BC_TXT
+        if u == bk_ch:
+            c = BC_PRI
+        o[0] = 0
+        put_u(&t[0], &o[0], cast[uint64](u + 1), 1)
+        put_s(&t[0], &o[0], "  ")
+        k: uint32 = 0
+        tt: Ptr[uint8] = _ctitle(u)
+        while tt[k] != 0 and o[0] < 34:
+            t[o[0]] = tt[k]
+            o[0] = o[0] + 1
+            k = k + 1
+        t[o[0]] = 0
+        op_text(x0 + 24, y + 12, &t[0], c)
+        o[0] = 0
+        md_time(&t[0], &o[0], cast[uint64](ch_len[u]))
+        op_text(x0 + 296 - cast[int32](o[0]) * 6, y + 12, &t[0], BC_DIM)
+        r = r + 1
+
+
+def bk_draw(x0: int32, y0: int32, focus: uint32):
+    if bk_view == 0 or bk_cur < 0:
+        _draw_library(x0, y0, focus)
+    elif bk_view == 1:
+        _draw_player(x0, y0)
+    else:
+        _draw_chapters(x0, y0, focus)
+
+
+def _in(k: uint32, x: int32, y: int32) -> uint32:
+    b: Array[4, int32]
+    _btn(k, &b[0])
+    return cast[uint32](x >= b[0] - 4 and x < b[0] + b[2] + 4 and y >= b[1] - 4 and y < b[1] + b[3] + 4)
+
+
+# A tap at (x, y) in the window: 1 when it did something.
+def bk_tap(x: int32, y: int32) -> uint32:
+    if bk_view == 0 or bk_cur < 0:
+        if y >= LIB_Y and y < LIB_Y + LIB_ROWS * LIB_ROW:
+            i: int32 = bk_top + (y - LIB_Y) / LIB_ROW
+            if i < cast[int32](bk_n):
+                bk_sel = i
+                if bk_cur == i:
+                    bk_view = 1         # back to the book that is open
+                else:
+                    bk_open(cast[uint32](i))
+                return 1
+        return 0
+    if bk_view == 2:
+        if _in(BT_BACK, x, y) != 0:
+            bk_view = 1
+            return 1
+        if y >= CL_Y and y < CL_Y + CL_ROWS * CL_ROW:
+            c: int32 = ch_top + (y - CL_Y) / CL_ROW
+            if c < cast[int32](ch_n):
+                ch_sel = c
+                bk_chapter(cast[uint32](c))
+                if bk_state == 0:
+                    bk_play()
+                bk_view = 1
+                return 1
+        return 0
+    k: uint32 = 0
+    while k < BT_N:
+        if _in(k, x, y) != 0:
+            if k == BT_BACK:
+                bk_view = 0
+            elif k == BT_PREV:
+                bk_prev()
+            elif k == BT_B30:
+                bk_skip(-30000)
+            elif k == BT_PLAY:
+                bk_toggle()
+            elif k == BT_F30:
+                bk_skip(30000)
+            elif k == BT_NEXT:
+                bk_next()
+            elif k == BT_BS:
+                bk_skip(0 - cast[int32](bk_small) * 1000)
+            elif k == BT_FS:
+                bk_skip(cast[int32](bk_small) * 1000)
+            elif k == BT_SLEEP:
+                bk_sleep_next()
+            elif k == BT_CHAPS:
+                ch_sel = cast[int32](bk_ch)
+                bk_view = 2
+            elif k == BT_SPEED:
+                bk_speed_next()
+            elif k == BT_VDN:
+                bk_vol(-10)
+            else:
+                bk_vol(10)
+            return 1
+        k = k + 1
+    return 0
+
+
+# A key (256 + the final byte for an arrow): 1 when it was the app's.
+def bk_key(c: uint32) -> uint32:
+    if bk_view == 0 or bk_cur < 0:
+        if c == 256 + 65 and bk_sel > 0:
+            bk_sel = bk_sel - 1
+            return 1
+        if c == 256 + 66 and bk_sel + 1 < cast[int32](bk_n):
+            bk_sel = bk_sel + 1
+            return 1
+        if (c == 13 or c == 10) and bk_sel < cast[int32](bk_n):
+            if bk_cur == bk_sel:
+                bk_view = 1
+            else:
+                bk_open(cast[uint32](bk_sel))
+            return 1
+        return 0
+    if bk_view == 2:
+        if c == 256 + 65 and ch_sel > 0:
+            ch_sel = ch_sel - 1
+            return 1
+        if c == 256 + 66 and ch_sel + 1 < cast[int32](ch_n):
+            ch_sel = ch_sel + 1
+            return 1
+        if c == 13 or c == 10:
+            bk_chapter(cast[uint32](ch_sel))
+            if bk_state == 0:
+                bk_play()
+            bk_view = 1
+            return 1
+        if c == 27 or c == 8 or c == 127:
+            bk_view = 1
+            return 1
+        return 0
+    if c == 32:
+        bk_toggle()
+    elif c == 256 + 68:
+        bk_skip(-30000)
+    elif c == 256 + 67:
+        bk_skip(30000)
+    elif c == 44:
+        bk_skip(0 - cast[int32](bk_small) * 1000)
+    elif c == 46:
+        bk_skip(cast[int32](bk_small) * 1000)
+    elif c == 91:
+        bk_prev()
+    elif c == 93:
+        bk_next()
+    elif c == 115:
+        bk_sleep_next()
+    elif c == 99:
+        ch_sel = cast[int32](bk_ch)
+        bk_view = 2
+    elif c == 120:
+        bk_speed_next()
+    elif c == 43 or c == 61:
+        bk_vol(10)
+    elif c == 45:
+        bk_vol(-10)
+    elif c == 27 or c == 8 or c == 127:
+        bk_view = 0
+    else:
+        return 0
+    return 1
+
+
+# The card's line in the switcher.
+def bk_sub(out: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    if bk_cur < 0:
+        put_s(out, &o[0], "the library")
+        return
+    nm: Array[32, uint8]
+    bk_show(cast[uint32](bk_cur), &nm[0], 32)
+    put_s(out, &o[0], &nm[0])

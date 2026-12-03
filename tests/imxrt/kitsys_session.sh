@@ -275,7 +275,12 @@ sh 'sleep 3'
 sh 'echo pw-dim; cat /dev/draw/ctl; cat /dev/model/panel'
 sh 'sleep 4'
 sh 'echo pw-off; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
-touch_ tap 54 68                        # the Terminal tile, while the screen is off
+# the Terminal tile, while the screen is off: held 200 ms (the driver polls
+# every 100 ms while the screen is off; the model's `tap` is held only 60 ms,
+# which a poll could miss)
+touch_ down 54 68
+touch_ wait 200
+touch_ up
 sh 'sleep 1'
 sh 'echo pw-woken; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
 frame wake-home

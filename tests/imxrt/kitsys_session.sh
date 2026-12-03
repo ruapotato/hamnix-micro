@@ -8,6 +8,29 @@
 # (portrait 320 x 480).
 pix() { sh "echo measure $1"; sh 'cat /dev/draw/ctl'; }
 
+# ---- sound (docs/audio.md; tests/imxrt/audio_check.py checks the capture) ----
+# Each part: capture on, play, wait for the ring to drain, capture off, then
+# "seg-NAME" and the model's counters, then /dev/audioctl.
+seg() { sh "echo capture off > /dev/model/audio; echo seg-$1; cat /dev/model/audio; cat /dev/audioctl"; }
+sh 'cat /dev/audioctl'
+sh 'ls /sd/music'
+sh 'echo vol 100 > /dev/audioctl'
+for f in sine-marker adpcm low-8bit high-96k; do
+    sh 'echo capture on > /dev/model/audio'
+    sh "play /sd/music/$f.wav"
+    sh 'sleep 1'
+    seg $f.wav
+done
+# an underrun: the second half written 0.5 s after the first ran out
+sh 'echo capture on > /dev/model/audio'
+sh 'echo rate 44100 > /dev/audioctl; cat /sd/music/part1.raw > /dev/audio; sleep 1; cat /sd/music/part2.raw > /dev/audio; sleep 1'
+seg underrun
+sh 'play /sd/music/bad-24bit.wav; echo play-status $status'
+sh 'play /sd/music/none.wav; echo play-status $status'
+sh 'echo rate 96000 > /dev/audioctl'
+sh 'sleep 3'
+sh 'cat /dev/audioctl'                  # off again after the idle time
+
 sh 'flick -d 0 -o 0 &'                  # the screen stays on here (its timeouts: the end of this file)
 flickpid=$(grep -ao '\[1\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
 sh 'sleep 1'

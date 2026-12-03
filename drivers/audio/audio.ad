@@ -7,7 +7,10 @@
 #                   A write copies into the ring and returns; it waits only
 #                   while the ring is full (a program writing a file is paced
 #                   by the sound).  Anyone may write: `cat x.raw > /dev/audio`
-#                   plays it.  Writers take turns, a whole write each.
+#                   plays it.  Writers take turns, a whole write each.  The
+#                   output starts with the first write of 256 frames or
+#                   more, or once a quarter of the ring is queued
+#                   (_kick_after).
 #   /dev/audioctl   read: the state, one item a line:
 #                       state playing|paused|idle|off
 #                       rate 44100
@@ -54,6 +57,7 @@ AU_UNITY: int32 = 32768              # gain 1.0 (Q15)
 AU_RAMP: int32 = 8192                # the most the gain moves in one block (4 blocks from 0 to 1)
 AU_WAIT_TICKS: uint64 = 100          # a full-ring writer looks again at least this often (ms)
 AU_TITLE: uint32 = 48
+AU_BIG: uint32 = 256                 # a write of this many frames starts the output at once
 
 au_ring: Ptr[uint32]
 au_cap: uint32 = 0                   # frames
@@ -78,6 +82,7 @@ au_wwait: uint32 = 0                 # a writer waits for room
 au_dry: uint32 = 0                   # the ring ran dry while playing ...
 au_dry_frames: uint64 = 0            # ... for this many frames so far
 au_low: uint32 = 0                   # the least queued at a block since the start
+au_sbeg: uint32 = 0                  # au_tail when the stream began
 au_cn: uint32 = 0                    # bytes of a frame carried between writes
 au_carry: Array[4, uint8]
 au_title: Array[48, uint8]
@@ -162,9 +167,9 @@ def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
     au_played = au_played + cast[uint64](take)
     if take == n and avail - take < au_low:
         au_low = avail - take
-    if take < n and au_paused == 0:
-        # silence where the ring ran dry: an underrun if a writer of the
-        # same stream comes back with more (_push)
+    if take < n and au_paused == 0 and au_tail != au_sbeg:
+        # silence where the ring ran dry after this stream had begun: an
+        # underrun if its writer comes back with more (_push)
         au_dry = 1
         au_dry_frames = au_dry_frames + cast[uint64](n - take)
     if take == 0:
@@ -228,6 +233,19 @@ def _kick():
     mutex_unlock(&au_slock)
 
 
+# When the output starts: at once after a write of AU_BIG frames or more
+# (a player writes blocks: `play` writes 1024 frames at a time), else once a
+# quarter of the ring is queued (`cat x.raw > /dev/audio` writes 32 frames at
+# a time; starting on the first of them would run dry at once), or when
+# /dev/audioctl is read or written.  (No timer starts it: a thread for that
+# would cost kernel heap, which is the scarce memory on the Teensy.)
+def _kick_after(frames: uint32):
+    if au_on != 0 or au_paused != 0 or au_tail == au_head:
+        return
+    if frames >= AU_BIG or au_tail - au_head >= au_cap / 4:
+        _kick()
+
+
 # ---- /dev/audio --------------------------------------------------------------------
 # frames from src into the ring, waiting for room.  The number taken, or -4
 # when the writer is being killed and nothing was taken.
@@ -272,7 +290,7 @@ def _push(src: uint64, frames: uint32) -> int64:
         au_dry_frames = 0
         cpu_irq_restore(irq)
         k = k + m
-        _kick()
+        _kick_after(frames)
     return cast[int64](k)
 
 
@@ -313,6 +331,7 @@ def _au_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 # is not an underrun.
 def _new_stream():
     irq: uint32 = cpu_irq_save()
+    au_sbeg = au_tail
     au_dry = 0
     au_dry_frames = 0
     au_low = au_cap
@@ -370,6 +389,7 @@ def audio_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
 
 
 def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    _kick()
     text: Array[256, uint8]
     l: uint64 = audio_ctl_text(&text[0], 256)
     return devtree_text(&text[0], l, buf, n, pos)
@@ -396,13 +416,9 @@ def audio_ctl(buf: Ptr[uint8], n: uint64) -> int64:
         _new_stream()
         mutex_lock(&au_slock)
         if cast[uint32](v) != au_rate:
-            was: uint32 = au_on
-            _stop()
+            _stop()                     # _kick starts it at the new rate with the next samples
             au_rate = cast[uint32](v)
-            if was != 0:
-                _start()
         mutex_unlock(&au_slock)
-        _kick()
     elif dt_word(&s, "vol") != 0:
         v2: uint64 = dt_num(&s, 0, &ok)
         if ok == 0 or dt_end(&s) == 0 or v2 > 100:
@@ -412,7 +428,7 @@ def audio_ctl(buf: Ptr[uint8], n: uint64) -> int64:
         au_paused = 1
     elif dt_word(&s, "resume") != 0:
         au_paused = 0
-        _kick()
+        _kick()                         # what was queued plays on at once
     elif dt_word(&s, "flush") != 0:
         irq: uint32 = cpu_irq_save()
         au_head = au_tail
@@ -447,7 +463,9 @@ def audio_ctl(buf: Ptr[uint8], n: uint64) -> int64:
 
 
 def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    return audio_ctl(buf, n)
+    r: int64 = audio_ctl(buf, n)
+    _kick()
+    return r
 
 
 # The files.  ring: `frames` x 4 bytes of the board's memory; block: what

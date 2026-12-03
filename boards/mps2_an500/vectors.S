@@ -40,7 +40,18 @@ hmicro_vectors:
         .word   pendsv_handler          /* 14 PendSV     (weak)           */
         .word   systick_handler         /* 15 SysTick    (Adder, weak)    */
         .word   uart0_rx_handler        /* 16 IRQ 0: UART0 receive (weak) */
-        .rept   31                      /* 17.. external interrupts 1..31 */
+        .rept   7                       /* 17.. external interrupts 1..7  */
+        .word   irq_default_handler
+        .endr
+        .word   model_timer_handler     /* IRQ 8: TIMER0 (weak): the kit
+                                           test's sound clock             */
+        .rept   5                       /* external interrupts 9..13      */
+        .word   irq_default_handler
+        .endr
+        .word   dma0_irq_handler        /* IRQ 14 (weak): the kit test's
+                                           eDMA model raises the Teensy's
+                                           DMA channel 0 interrupt here    */
+        .rept   17                      /* external interrupts 15..31     */
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors

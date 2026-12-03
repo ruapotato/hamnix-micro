@@ -11,6 +11,13 @@
 #           model (tests/imxrt/models/ft6336_model.ad) at 0x38
 #   keys    drivers/input/cardkb.ad -> the software I2C bus -> a CardKB
 #           model at 0x5F: a read gives the next queued code, or 0
+#   sound   drivers/audio/audio.ad and soc/imxrt1062/mqs.ad, the Teensy's
+#           own, against the SAI3, eDMA, CCM and GPR models
+#           (tests/imxrt/models/; soc/imxrt/reg.ad is the models' in this
+#           image): the SAI model's bit clock is QEMU's TIMER0 (IRQ 8, at
+#           2 kHz while the sound runs, each tick the frames that rate
+#           makes in 0.5 ms); the eDMA model raises the Teensy's DMA
+#           interrupt as IRQ 14 (the same handler, dma0_irq_handler)
 #
 # The fingers and the camera, as files:
 #
@@ -27,6 +34,16 @@
 #                      esc, del, tab, space, or a letter after "fn-" for
 #                      Fn + letter = Ctrl); the write returns when the
 #                      driver has read them all
+#   /dev/model/audio   capture on | capture off: while on, every frame the
+#                      SAI model sends goes to the third UART (UART2, a file:
+#                      tests/imxrt/kitsys.sh), 4 bytes, left then right,
+#                      little-endian.  Read: "fs F rem R te 0|1 mqs 0|1
+#                      frames N empty N unserved N overflow N badcfg N
+#                      dmairqs N irqs N fifoerr N dmaerr N captured N
+#                      ticks N": fs is the rate the clock registers make by
+#                      the model's own arithmetic (rem: millionths of a Hz
+#                      over), mqs 1 when the SAI, GPR2 (MQS on, divider 0)
+#                      and the clock gates are as MQS needs
 #   /dev/model/panel   frame NAME: waits until the panel has had no byte for
 #                      150 ms (at most 5 s), then sends its picture over the
 #                      second UART: "FRAME NAME W H\n" and W x H RGB565
@@ -52,6 +69,11 @@ from drivers.input.ft6336 import ft6336_start
 from tests.imxrt.models.gpio_model import mg_dr
 from tests.imxrt.models.st7796_model import sm_reset, sm_byte, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H, sm_asleep, sm_shown
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
+from soc.imxrt.reg import reg_rd
+from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
+from drivers.audio.audio import audio_init, audio_fill
+from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_fn, msa_out_set, msa_tcsr, msa_frames, msa_empty, msa_unserved, msa_overflow, msa_badcfg
+from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
 
 panel_up: uint32 = 0
 
@@ -513,7 +535,151 @@ def board_input_start() -> int32:
     return 0
 
 
+# ---- sound -----------------------------------------------------------------------
+KAU_FRAMES: uint32 = 6144                # the ring, as on the Teensy (24 KB of ITCM there)
+KAU_TICK_HZ: uint32 = 2000               # the bit clock's step: TIMER0 at 2 kHz
+KAU_TIMER_HZ: uint32 = 25000000          # the timer's clock (QEMU mps2-an500 SYSCLK)
+kau_dmabuf: Array[512, uint32]
+kau_ring: Array[6144, uint32]
+kau_acc: uint64 = 0                      # frames owed, in 1/KAU_TICK_HZ units
+kau_fs: uint32 = 0
+kau_cap: uint32 = 0
+kau_captured: uint64 = 0
+kau_ticks: uint64 = 0
+
+
+def _nvic_on(irq: uint32):
+    cast[Ptr[volatile uint8]](cast[uint64](0xE000E400 + irq))[0] = cast[uint8](0x80)
+    mmio_write32(0xE000E100, cast[uint32](1) << irq)
+
+
+# The eDMA model's channel interrupt: pend IRQ 14 (dma0_irq_handler).
+def _dma_irq(ch: uint32) -> int32:
+    mmio_write32(0xE000E200, cast[uint32](1) << 14)
+    return 0
+
+
+def _au_out(v: uint32) -> int32:
+    if kau_cap == 0:
+        return 0
+    k: uint32 = 0
+    while k < 4:
+        while (mmio_read32(0x40006004) & 1) != 0:
+            k = k
+        mmio_write32(0x40006000, (v >> (8 * k)) & 255)
+        k = k + 1
+    kau_captured = kau_captured + 1
+    return 0
+
+
+def _au_fs(rem: Ptr[uint64]) -> uint32:
+    return msa_fs(reg_rd(0x400D8070), reg_rd(0x400D8080), reg_rd(0x400D8090), reg_rd(0x400D8170), reg_rd(0x400FC01C), reg_rd(0x400FC028), rem)
+
+
+# TIMER0, IRQ 8: the frames the bit clock has made since the last tick.
+def model_timer_handler():
+    irq: uint32 = cpu_irq_save()
+    mmio_write32(0x4000000C, 1)         # INTCLEAR
+    kau_ticks = kau_ticks + 1
+    kau_acc = kau_acc + cast[uint64](kau_fs)
+    n: uint32 = cast[uint32](kau_acc / cast[uint64](KAU_TICK_HZ))
+    kau_acc = kau_acc % cast[uint64](KAU_TICK_HZ)
+    msa_tick(n)
+    cpu_irq_restore(irq)
+
+
+def _k_start(rate: uint32) -> int32:
+    r: int32 = mqs_start(rate)
+    if r > 0:
+        rem: Array[1, uint64]
+        kau_fs = _au_fs(&rem[0])
+        kau_acc = 0
+        mmio_write32(0x40000000, 0)
+        mmio_write32(0x40000008, KAU_TIMER_HZ / KAU_TICK_HZ - 1)
+        mmio_write32(0x40000004, KAU_TIMER_HZ / KAU_TICK_HZ - 1)
+        mmio_write32(0x40000000, 9)     # ENABLE, IRQ enable
+    return r
+
+
+def _k_stop() -> int32:
+    mmio_write32(0x40000000, 0)
+    return mqs_stop()
+
+
+def _audio_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[320, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 320
+    rem: Array[1, uint64]
+    fs: uint32 = _au_fs(&rem[0])
+    mq: uint32 = msa_mqs_ok()
+    gpr2: uint32 = reg_rd(0x400AC008)
+    if (gpr2 & 0x2000000) == 0 or (gpr2 & 0x4FF0000) != 0 or (reg_rd(0x400FC068) & 0x30) != 0x30 or (reg_rd(0x400FC07C) & 0xC00CC0) != 0xC000C0:
+        mq = 0
+    v: Array[14, uint64]
+    v[0] = cast[uint64](fs)
+    v[1] = rem[0]
+    v[2] = cast[uint64](msa_tcsr >> 31)
+    v[3] = cast[uint64](mq)
+    v[4] = msa_frames
+    v[5] = msa_empty
+    v[6] = msa_unserved
+    v[7] = msa_overflow
+    v[8] = msa_badcfg
+    v[9] = mdm_irqs
+    v[10] = mqs_irqs
+    v[11] = mqs_fifo_errors
+    v[12] = mqs_dma_errors
+    v[13] = kau_captured
+    names: Ptr[uint8] = "fs  rem  te  mqs  frames  empty  unserved  overflow  badcfg  dmairqs  irqs  fifoerr  dmaerr  captured "
+    i: uint32 = 0
+    k: uint32 = 0
+    while names[i] != 0:
+        dt_c(&o, cast[uint32](names[i]))
+        if names[i] == 32 and (names[i + 1] == 32 or names[i + 1] == 0):
+            dt_u(&o, v[k])
+            k = k + 1
+        i = i + 1
+    dt_s(&o, "ticks ")
+    dt_u(&o, kau_ticks)
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+def _audio_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    if dt_word(&s, "capture") == 0:
+        return dt_fail(-22, "audio model: capture on|off")
+    if dt_word(&s, "on") != 0:
+        kau_cap = 1
+    elif dt_word(&s, "off") != 0:
+        kau_cap = 0
+    else:
+        return dt_fail(-22, "audio model: capture on|off")
+    return cast[int64](n)
+
+
+def _audio_start():
+    msa_out_fn = _au_out
+    msa_out_set = 1
+    mdm_irq_fn = _dma_irq
+    mdm_irq_set = 1
+    mmio_write32(0x40006010, 16)         # UART2: the capture's byte sink
+    mmio_write32(0x40006008, 1)
+    mqs_init(cast[uint64](&kau_dmabuf[0]), audio_fill)
+    audio_init(cast[uint64](&kau_ring[0]), KAU_FRAMES, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX, _k_start, _k_stop)
+    _nvic_on(14)
+    _nvic_on(8)
+    devtree_add("model/audio", cast[uint64](&_audio_rd), cast[uint64](&_audio_wr), 0)
+
+
 def board_devices_start() -> int32:
+    _audio_start()
     mmio_write32(0x40005010, 16)         # UART1: the fastest divider the model takes
     mmio_write32(0x40005008, 1)          # TX_EN
     devtree_add("model/panel", cast[uint64](&_panel_rd), cast[uint64](&_panel_wr), 0)

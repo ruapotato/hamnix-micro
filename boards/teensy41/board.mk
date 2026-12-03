@@ -19,8 +19,9 @@ BOARD_COBJS := $(B)/c/font6x13.o $(B)/c/icons.o
 PROG_AFLAGS := --llvm-optsize
 # crel is a test of PIE relocations (an RWPI program cannot have them).
 PROGS_SKIP := crel
-# The gesture shell on the kit's panel (docs/flick-micro.md).
-PROGS_BOARD := flick
+# The gesture shell on the kit's panel (docs/flick-micro.md); the WAV player
+# for /dev/audio (docs/audio.md).
+PROGS_BOARD := flick play
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768

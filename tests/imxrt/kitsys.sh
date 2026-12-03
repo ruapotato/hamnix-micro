@@ -24,18 +24,24 @@ QEMU="${QEMU:-qemu-system-arm}"
 fails=0
 ok()  { echo "[kitsys] ok: $1"; }
 bad() { echo "[kitsys] FAIL: $1"; fails=$((fails+1)); }
-for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/c/font6x13.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
+for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/user/play $T/c/font6x13.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
 CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
 T41_TAG=kitsys
-T41_SWAPS="boards/mps2_an500/devices.ad=tests/imxrt/kitsys/devices.ad"
+T41_SWAPS="boards/mps2_an500/devices.ad=tests/imxrt/kitsys/devices.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
 T41_OBJS="$T/c/font6x13.o $T/c/icons.o"
-PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick"
+PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick play"
 . tests/imxrt/t41image.sh
 t41_image || exit 1
 
+# The card: the sound files (tests/imxrt/audio_gen.py) in /sd/music, a FAT
+# image in the QEMU board's RAM disk.
+rm -rf $B/music; python3 -I tests/imxrt/audio_gen.py $B/music || exit 1
+rm -f $B/card.img && truncate -s 2M $B/card.img && mformat -i $B/card.img -F -c 1 -v KIT :: && mmd -i $B/card.img ::music || exit 1
+for f in $B/music/*; do mcopy -i $B/card.img "$f" "::music/$(basename "$f")" || exit 1; done
+
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot"
-rm -f $B/uart.in $B/frames.bin; mkfifo $B/uart.in; : > $B/shell.out
-timeout 600 "$QEMU" $QFLAGS -serial file:$B/frames.bin -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
+rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
+timeout 900 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
 wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 900 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }
 say() { printf '%s' "$1" >&9; }
@@ -64,6 +70,7 @@ rm -rf $B/frames; mkdir -p $B/frames
 python3 -I tests/display/kitframes.py $B/frames.bin $B/frames || bad "the frames could not be read"
 [ -n "${KITSYS_SCRIPT:-}" ] && exit 0
 python3 -I tests/imxrt/kitsys_check.py $B/frames $T/c/font6x13.h $B/shell.txt && ok "frames checked (tests/imxrt/kitsys_check.py)" || bad "frame checks (above)"
+python3 -I tests/imxrt/audio_check.py $B/audio.bin $B/shell.txt && ok "sound checked (tests/imxrt/audio_check.py)" || bad "sound checks (above)"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"
 exit $fails

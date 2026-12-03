@@ -22,7 +22,8 @@ the frames between the previous count and N.  Checked per part:
     /dev/audioctl counts exactly one underrun;
   * the model saw no FIFO underflow, no request unserved, no frame sent
     with the SAI set up wrongly;
-  * MP3 parts (seg-FILE.mp3, seg-FILE.mp3_tMS for play -t MS): the samples
+  * MP3 parts (seg-FILE.mp3, seg-FILE.mp3_tMS for play -t MS, seg-FILE.mp3_sPCT
+    for play -s PCT: the number of frames and the tones' pitch): the samples
     against minimp3's own decode on the host (MP3REF_DIR/FILE.raw, made by
     tests/imxrt/mp3ref.c), bit for bit (or at least 90 dB SNR), from the end
     of the output's fade-in to the end of the file, and play's count of
@@ -96,6 +97,7 @@ def mp3_part(name, seg, fs, rem, txt):
     count of the frames it wrote, which with that shows the start is to
     the frame (a frame more or less would shift where the file ends)."""
     base, _, at = name.partition('_t')
+    base, _, sp = base.partition('_s')
     stem = base[:-4]
     ms = int(at or 0)
     raw = open(os.path.join(MP3REF, stem + '.raw'), 'rb').read()
@@ -105,6 +107,29 @@ def mp3_part(name, seg, fs, rem, txt):
         bad('%s: the clock registers make %d Hz + %d millionths, the file is %d Hz' % (name, fs, rem, rate))
     else:
         ok('%s: the clock registers make exactly %d Hz' % (name, fs))
+    k = txt.find('\nseg-' + name + '\n')
+    m = None
+    for m in re.finditer(r'play: (\d+) frames', txt[:max(k, 0)]):
+        pass
+    if sp:
+        # play -s PCT: WSOLA; as many frames as the speed says, the tones' pitch kept
+        pct = int(sp)
+        want_n = len(ref) * 100 / pct
+        n = int(m.group(1)) if m else 0
+        if abs(n - want_n) <= want_n * 0.02:
+            ok('%s: play -s %d wrote %d frames for the file\'s %d (%.3f of them)' % (name, pct, n, len(ref), n / len(ref)))
+        else:
+            bad('%s: play -s %d wrote %d frames, want about %d' % (name, pct, n, want_n))
+        nz = sound(seg)
+        mid = nz[len(nz) // 5:len(nz) * 4 // 5]     # (not the encoder's delay: near-silence)
+        fl = freq([f[0] for f in mid], rate)
+        fr = freq([f[1] for f in mid], rate)
+        wl, wr = {'st48': (660, 990)}.get(stem, (0, 0))
+        if abs(fl - wl) < wl * 0.01 and abs(fr - wr) < wr * 0.01 and len(nz) > want_n * 0.9:
+            ok('%s: the tones still %.1f Hz and %.1f Hz (the file\'s %d and %d): the pitch kept, %d frames of sound' % (name, fl, fr, wl, wr, len(nz)))
+        else:
+            bad('%s: tones %.1f Hz and %.1f Hz (want %d and %d), %d frames of sound' % (name, fl, fr, wl, wr, len(nz)))
+        return
     off = ms * rate // 1000
     want = ref[off + FADE:]
     i = find(seg, want)
@@ -118,11 +143,6 @@ def mp3_part(name, seg, fs, rem, txt):
         while i >= 0 and n < len(want) and i + n < len(seg) and seg[i + n] == want[n]:
             n += 1
         bad('%s: the reference decode was not found whole (start %d, %d of %d frames match%s)' % (name, i, n, len(want), (', SNR %.1f dB' % snr(got, want)) if got else ''))
-    # play's last count before this part's line
-    k = txt.find('\nseg-' + name + '\n')
-    m = None
-    for m in re.finditer(r'play: (\d+) frames', txt[:max(k, 0)]):
-        pass
     if m and int(m.group(1)) == len(ref) - off:
         ok('%s: play wrote %d frames, the reference\'s %d%s' % (name, int(m.group(1)), len(ref), (' less the %d before %d ms' % (off, ms)) if ms else ''))
     else:

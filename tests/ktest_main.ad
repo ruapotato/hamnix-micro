@@ -46,6 +46,7 @@ from fs.devtree import dt_count
 from kernel.sync import mutex_dead_released
 from kernel.sched.core import sched_bad_stacks, pw_tick_irqs, pw_ticks_skipped, pw_idle_sleeps, SCHED_TICKLESS
 from kernel.power import power_suspend, pw_suspend_wakes, WAKE_TIMER, WAKE_CONSOLE
+from kernel.power import power_gov_pick, power_cpu_pin, power_cpu_auto, power_cpu_floor, power_ctl, pw_hz, pw_nlev, pw_level, pw_set_fn, pw_changes, pw_idle_drops, pw_pinned, pw_floor_hz, pw_util, pw_lev_ms
 
 from board.board import board_mpu_xram_base
 from board.devices import board_panel_out, board_panel_port_init
@@ -1562,6 +1563,76 @@ def t_near(a: uint64, b: uint64, tol: uint64) -> uint32:
     return 1
 
 
+# ---- the CPU clock governor (kernel/power.ad) --------------------------------
+# QEMU's clock is fixed, so the governor is given a table like the Teensy's
+# (600, 396, 150, 24 MHz) and a switch function that only records.
+gv_hz: Array[4, uint32]
+gv_calls: uint32 = 0
+gv_last: uint32 = 99
+
+
+def gv_set(level: uint32) -> uint32:
+    gv_calls = gv_calls + 1
+    gv_last = level
+    return pw_hz[level]
+
+
+def gv_spin(ticks: uint64):
+    t0: uint64 = sched_now()
+    while sched_now() - t0 < ticks:
+        pass
+
+
+def test_governor():
+    printk0("-- 14b. power: the CPU clock governor\n")
+    gv_hz[0] = 600000000
+    gv_hz[1] = 396000000
+    gv_hz[2] = 150000000
+    gv_hz[3] = 24000000
+    h: Ptr[uint32] = &gv_hz[0]
+    check(cast[uint32](power_gov_pick(h, 4, 600000000, 95, 0) == 0 and power_gov_pick(h, 4, 24000000, 90, 0) == 0), "governor: 90 % busy or more: the fastest level at once")
+    check(cast[uint32](power_gov_pick(h, 4, 600000000, 0, 0) == 3 and power_gov_pick(h, 4, 600000000, 5, 0) == 2 and power_gov_pick(h, 4, 600000000, 30, 0) == 1 and power_gov_pick(h, 4, 600000000, 50, 0) == 0), "governor: from 600 MHz: idle -> 24, 5 % -> 150, 30 % -> 396, 50 % -> 600 (the slowest that keeps it <= 60 % busy)")
+    check(cast[uint32](power_gov_pick(h, 4, 24000000, 60, 0) == 3 and power_gov_pick(h, 4, 24000000, 80, 0) == 2 and power_gov_pick(h, 4, 150000000, 13, 0) == 2), "governor: stable: 60 % at 24 MHz stays, 80 % goes to 150 MHz, and that load there (13 %) stays at 150")
+    check(cast[uint32](power_gov_pick(h, 4, 600000000, 0, 100000000) == 2 and power_gov_pick(h, 4, 600000000, 0, 500000000) == 0 and power_gov_pick(h, 1, 25000000, 0, 0) == 0), "governor: a floor of 100 MHz keeps 150, of 500 MHz keeps 600; one level is always level 0")
+    # live, with the recording switch
+    sn: uint32 = pw_nlev
+    sh0: uint32 = pw_hz[0]
+    sf: Fn[uint32, uint32] = pw_set_fn
+    i: uint32 = 0
+    while i < 4:
+        pw_hz[i] = gv_hz[i]
+        i = i + 1
+    pw_nlev = 4
+    pw_set_fn = gv_set
+    c0: uint64 = pw_changes
+    gv_spin(100)
+    check(cast[uint32](pw_level == 0 and pw_util >= 90), "governor live: 100 ms of a busy loop: 600 MHz")
+    d0: uint64 = pw_idle_drops
+    thread_sleep(300)
+    check(cast[uint32](pw_level == 3 and gv_last == 3 and pw_idle_drops == d0 + 1), "governor live: a 300 ms sleep starts at 24 MHz (the idle thread's drop before a long sleep)")
+    gv_spin(60)
+    check(cast[uint32](pw_level == 0), "governor live: busy again: back to 600 MHz within 60 ms")
+    check(cast[uint32](power_cpu_pin(150) == 0 and pw_level == 2 and pw_pinned == 1), "governor live: cpu 150 pins 150 MHz")
+    thread_sleep(300)
+    gv_spin(60)
+    check(cast[uint32](pw_level == 2), "governor live: pinned: neither a long sleep nor a busy loop moves it")
+    check(cast[uint32](power_cpu_pin(1000) == -22 and pw_level == 2), "governor live: cpu 1000 (no such level) refused")
+    power_cpu_auto()
+    power_cpu_floor(396000000)
+    thread_sleep(300)
+    check(cast[uint32](pw_level == 1), "governor live: a 396 MHz floor: a long sleep goes no lower than 396")
+    power_cpu_floor(0)
+    check(cast[uint32](power_ctl("cpu floor 0", 11) == 0 and power_ctl("cpu 24", 6) == 0 and pw_level == 3 and power_ctl("cpu auto", 8) == 0 and pw_pinned == 0 and power_ctl("cpu fast", 8) == -22 and power_ctl("cpu 9999", 8) == -22), "governor: the ctl words: cpu floor 0, cpu 24, cpu auto; cpu fast and cpu 9999 refused")
+    check(cast[uint32](pw_changes - c0 == cast[uint64](gv_calls) and pw_lev_ms[0] > 0 and pw_lev_ms[3] > 0), "governor live: every change went through the board's switch; time at each level counted")
+    printk1("INFO governor level changes in the test: %d\n", pw_changes - c0)
+    # back to QEMU's single level
+    pw_set_fn = sf
+    pw_nlev = sn
+    pw_hz[0] = sh0
+    pw_level = 0
+    pw_pinned = 0
+
+
 def test_power():
     printk0("-- 14. power: tickless idle, suspend\n")
     witness_start()
@@ -2129,6 +2200,7 @@ def runner(arg: uint64) -> int64:
     bench_switch()
     bench_proc()
     test_power()
+    test_governor()
     test_display()
     test_keyboard()
     test_console()

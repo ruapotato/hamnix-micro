@@ -57,6 +57,8 @@ CLOCK_LFCLKSRC_SRC_XTAL: uint32 = 1          # hdr: CLOCK_LFCLKSRC_SRC_Xtal
 # ---- POWER (NRF_POWER_Type) ---------------------------------------------------
 POWER_RESETREAS: uint64 = 0x400          # hdr: NRF_POWER_Type.RESETREAS
 POWER_GPREGRET: uint64 = 0x51C           # hdr: NRF_POWER_Type.GPREGRET
+POWER_DCDCEN: uint64 = 0x578             # hdr: NRF_POWER_Type.DCDCEN
+POWER_DCDCEN_DCDCEN_MSK: uint32 = 0x1    # hdr: POWER_DCDCEN_DCDCEN_Msk
 
 # ---- NVMC: the flash instruction cache --------------------------------------------
 NVMC_ICACHECNF: uint64 = 0x540           # hdr: NRF_NVMC_Type.ICACHECNF
@@ -200,3 +202,31 @@ def system_reset():
     mmio_write32(AIRCR, AIRCR_SYSRESETREQ)
     while 1 == 1:
         n: uint32 = 0
+
+
+# REG1's DC/DC converter (VDD -> the 1.3 V core supply) instead of its LDO.
+# Only with the LC filter on DCC/DEC4: "Do not enable the DC/DC regulator
+# without an external LC filter being connected as this will inhibit device
+# operation, including debug access" (nRF52840 PS v1.8, 5.3.1.1).  The
+# Feather's Raytac MDBT50Q-1MV2 module has it inside ("RF (VDD) DC/DC
+# inductor (Reg1) are already inside the module", Raytac spec ver. K,
+# sections 3 and 8); the board's devices decide (boards/feather_nrf52840).
+# The converter takes over by itself when the load allows (the PS: the
+# regulators are switched automatically between LDO and DC/DC).
+def nrf52840_dcdc_set(on: uint32):
+    if on != 0:
+        mmio_write32(POWER_BASE + POWER_DCDCEN, POWER_DCDCEN_DCDCEN_MSK)
+    else:
+        mmio_write32(POWER_BASE + POWER_DCDCEN, 0)
+
+
+def nrf52840_dcdc_get() -> uint32:
+    return mmio_read32(POWER_BASE + POWER_DCDCEN) & POWER_DCDCEN_DCDCEN_MSK
+
+
+# 1 when HFCLK runs from the crystal now (HFCLKSTAT SRC and STATE).
+def nrf52840_hfclk_xtal() -> uint32:
+    st: uint32 = mmio_read32(CLOCK_BASE + CLOCK_HFCLKSTAT)
+    if (st & CLOCK_HFCLKSTAT_SRC_MSK) != 0 and (st & CLOCK_HFCLKSTAT_STATE_MSK) != 0:
+        return 1
+    return 0

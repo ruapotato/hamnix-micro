@@ -14,6 +14,9 @@
 #   KITSYS_SCRIPT=FILE   type FILE's lines at the shell instead of the test's
 #                        own session (to look at something by hand); frames
 #                        are converted, nothing is checked
+#   KITSYS_SESSION=FILE  source FILE instead of tests/imxrt/kitsys_session.sh
+#                        (a part of the session, with its helpers); frames are
+#                        converted, nothing is checked
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ADDER="${ADDER:-../adder}"
@@ -24,12 +27,12 @@ QEMU="${QEMU:-qemu-system-arm}"
 fails=0
 ok()  { echo "[kitsys] ok: $1"; }
 bad() { echo "[kitsys] FAIL: $1"; fails=$((fails+1)); }
-for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/user/play $T/c/font6x13.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
+for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/user/play $T/user/edit $T/c/font6x13.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
 CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
 T41_TAG=kitsys
 T41_SWAPS="boards/mps2_an500/devices.ad=tests/imxrt/kitsys/devices.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
 T41_OBJS="$T/c/font6x13.o $T/c/icons.o"
-PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick play"
+PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick play edit"
 . tests/imxrt/t41image.sh
 t41_image || exit 1
 
@@ -68,7 +71,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     if [ -n "${KITSYS_SCRIPT:-}" ]; then
         while IFS= read -r line; do sh "$line"; done < "$KITSYS_SCRIPT"
     else
-        . tests/imxrt/kitsys_session.sh
+        . "${KITSYS_SESSION:-tests/imxrt/kitsys_session.sh}"
     fi
     say $'halt 0\r'
 else
@@ -79,8 +82,9 @@ sed 's/\r*$//; s/.*\r//; s/\x1b\[[0-9;?]*[A-Za-z]//g' < $B/shell.out > $B/shell.
 sed 's/^/    /' $B/shell.txt | grep -v '^    *$' | tail -60
 rm -rf $B/frames; mkdir -p $B/frames
 python3 -I tests/display/kitframes.py $B/frames.bin $B/frames || bad "the frames could not be read"
-[ -n "${KITSYS_SCRIPT:-}" ] && exit 0
+[ -n "${KITSYS_SCRIPT:-}${KITSYS_SESSION:-}" ] && exit 0
 python3 -I tests/imxrt/kitsys_check.py $B/frames $T/c/font6x13.h $B/shell.txt && ok "frames checked (tests/imxrt/kitsys_check.py)" || bad "frame checks (above)"
+python3 -I tests/imxrt/kitsys_files_check.py $B/frames $T/c/font6x13.h $B/shell.txt && ok "Files and the editor checked (tests/imxrt/kitsys_files_check.py)" || bad "Files and editor checks (above)"
 python3 -I tests/imxrt/audio_check.py $B/audio.bin $B/shell.txt $B/mp3ref && ok "sound checked (tests/imxrt/audio_check.py)" || bad "sound checks (above)"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"

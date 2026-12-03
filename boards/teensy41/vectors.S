@@ -210,7 +210,8 @@ hmicro_vectors:
         .word   0                       /* 13 reserved                    */
         .word   pendsv_handler          /* 14 PendSV                      */
         .word   systick_handler         /* 15 SysTick                     */
-        .rept   25                      /* IRQ 0..24                      */
+        .word   dma0_irq_handler        /* IRQ 0: eDMA channel 0 = audio (MQS) */
+        .rept   24                      /* IRQ 1..24                      */
         .word   irq_default_handler
         .endr
         .word   uart0_rx_handler        /* IRQ 25: LPUART6 = the console  */

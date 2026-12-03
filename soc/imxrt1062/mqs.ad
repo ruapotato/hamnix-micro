@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- i.MX RT1062 MQS ("medium quality sound"): two PWM outputs
+# fed by SAI3's transmitter.  On the Teensy 4.1 they are pin 12 (GPIO_B0_01,
+# MQS_LEFT) and pin 10 (GPIO_B0_00, MQS_RIGHT); the hack tablet's headphone
+# jack hangs off them through an RC filter (docs/audio.md).
+#
+#   samples -> DMA buffer (2 halves of MQS_BLOCK frames, refilled by the
+#   eDMA's half/full interrupt from drivers/audio/audio.ad's ring) -> eDMA
+#   channel 0, 16 bits a request -> SAI3 TDR0 (FIFO of 32 words; a request
+#   while it holds 1 or fewer) -> MQS -> PWM on the two pins
+#
+# The route and the register values are PJRC's Teensy Audio library's
+# AudioOutputMQS (output_mqs.cpp and utility/imxrt_hw.cpp set_audioClock,
+# MIT licence; the values, not code: docs/PROVENANCE.md).
+#
+# Clock tree (every audio clock comes from the audio PLL, PLL4, which runs
+# from the 24 MHz crystal and nothing else: changing the core clock (ARM
+# PLL1, AHB/IPG dividers) does not move the sample rate):
+#
+#   24 MHz osc -> PLL4 = 24 MHz x (DIV + NUM / DENOM), 648..1296 MHz,
+#                 post divider /1, MISC2 audio divider /1
+#              -> CSCMR1.SAI3_CLK_SEL = 2 (PLL4)
+#              -> CS1CDR SAI3 pre-divider n1 (4 or 8) and divider n2 (1..64)
+#              -> SAI3 MCLK = 256 x fs  (MSEL 1; also the MQS's hmclk, GPR2
+#                 MQS_CLK_DIV 0, oversampling 32, as PJRC's)
+#              -> bit clock MCLK / 8 = 32 x fs (TCR2 DIV 3)
+#              -> frame = 2 words of 16 bits = fs
+#
+# For fs, n1 = 4 and n2 = 1 + 648 MHz / (256 fs n1) (n1 = 8 when that is
+# over 64), PLL4 = 256 fs n1 n2, DIV = PLL4 / 24 MHz, NUM = the remainder in
+# Hz, DENOM = 24,000,000: every integer rate from 8000 to 48000 Hz is exact
+# (44100: PLL4 677.376 MHz, n1 4, n2 15; 48000: 688.128 MHz, 4, 14).
+# PJRC's set_audioClock uses DENOM 10000 and a rounded NUM; with 24,000,000
+# the fraction is exact (DENOM is a 30-bit field).
+#
+# The SAI3 and DMA clock gates are set to "on in run and wait mode" (11),
+# so a WFI idle does not stop playback; a STOP-mode suspend would
+# (audio_busy() in drivers/audio/audio.ad says when not to).
+#
+# UNTESTED ON HARDWARE.  Tested against register models
+# (tests/imxrt/models/sai_model.ad, edma_model.ad), which compute the
+# sample rate from the clock registers on their own and capture what the
+# SAI would send.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt.sai import sai_tx_setup, sai_tx_enable, sai_tx_stop, sai_tx_underflowed, I2S_TDR
+from soc.imxrt.edma import edma_ring16, edma_start, edma_stop, edma_saddr, edma_ack
+from soc.imxrt1062.soc import CCM_BASE, CCM_ANALOG_BASE, IOMUXC_GPR_BASE, CCM_CSCMR1, ccm_gate_on, ccm_gate_off
+
+SAI3_BASE: uint64 = 0x4038C000
+DMA0_BASE: uint64 = 0x400E8000
+DMAMUX_BASE: uint64 = 0x400EC000
+DMA0_DMA16_IRQ: uint32 = 0
+DMA_SRC_SAI3_TX: uint32 = 84         # kDmaRequestMuxSai3Tx
+
+CCM_CS1CDR: uint64 = 0x28
+CCM_CSCMR1_SAI3_CLK_SEL: uint32 = 0xC000
+CCM_CSCMR1_SAI3_CLK_SEL_SHIFT: uint32 = 14
+CCM_CS1CDR_SAI3_CLK_PODF: uint32 = 0x3F0000
+CCM_CS1CDR_SAI3_CLK_PODF_SHIFT: uint32 = 16
+CCM_CS1CDR_SAI3_CLK_PRED: uint32 = 0x1C00000
+CCM_CS1CDR_SAI3_CLK_PRED_SHIFT: uint32 = 22
+CCM_GATE_SAI3: uint32 = 0x0516       # kCLOCK_Sai3
+CCM_GATE_MQS: uint32 = 0x0004        # kCLOCK_Mqs
+CCM_GATE_DMA: uint32 = 0x0506        # kCLOCK_Dma
+
+CCM_ANALOG_PLL_AUDIO: uint64 = 0x70
+CCM_ANALOG_PLL_AUDIO_SET: uint64 = 0x74
+CCM_ANALOG_PLL_AUDIO_CLR: uint64 = 0x78
+CCM_ANALOG_PLL_AUDIO_NUM: uint64 = 0x80
+CCM_ANALOG_PLL_AUDIO_DENOM: uint64 = 0x90
+CCM_ANALOG_MISC2: uint64 = 0x170
+CCM_ANALOG_PLL_AUDIO_DIV_SELECT: uint32 = 0x7F
+CCM_ANALOG_PLL_AUDIO_POWERDOWN: uint32 = 0x1000
+CCM_ANALOG_PLL_AUDIO_ENABLE: uint32 = 0x2000
+CCM_ANALOG_PLL_AUDIO_BYPASS_CLK_SRC: uint32 = 0xC000
+CCM_ANALOG_PLL_AUDIO_BYPASS: uint32 = 0x10000
+CCM_ANALOG_PLL_AUDIO_POST_DIV_SELECT: uint32 = 0x180000
+CCM_ANALOG_PLL_AUDIO_POST_DIV_SELECT_SHIFT: uint32 = 19
+CCM_ANALOG_PLL_AUDIO_LOCK: uint32 = 0x80000000
+CCM_ANALOG_MISC2_AUDIO_DIV_LSB: uint32 = 0x8000
+CCM_ANALOG_MISC2_AUDIO_DIV_MSB: uint32 = 0x800000
+
+IOMUXC_GPR_GPR1: uint64 = 0x4
+IOMUXC_GPR_GPR2: uint64 = 0x8
+IOMUXC_GPR_GPR1_SAI3_MCLK3_SEL: uint32 = 0xC00
+IOMUXC_GPR_GPR1_SAI3_MCLK_DIR: uint32 = 0x200000
+IOMUXC_GPR_GPR2_MQS_CLK_DIV: uint32 = 0xFF0000
+IOMUXC_GPR_GPR2_MQS_SW_RST: uint32 = 0x1000000
+IOMUXC_GPR_GPR2_MQS_EN: uint32 = 0x2000000
+IOMUXC_GPR_GPR2_MQS_OVERSAMPLE: uint32 = 0x4000000
+
+OSC_AUDIO_HZ: uint32 = 24000000      # unchecked: the Teensy 4.1's 24 MHz crystal, PLL4's reference (= OSC_HZ in soc.ad)
+PLL4_MIN_HZ: uint64 = 648000000      # unchecked: RT1060 reference manual, PLL4 output range 648..1296 MHz (DIV_SELECT 27..54)
+PLL4_MAX_HZ: uint64 = 1296000000     # unchecked: same
+MQS_RATE_MIN: uint32 = 8000          # unchecked: policy, the lowest rate offered
+MQS_RATE_MAX: uint32 = 48000         # unchecked: policy, the highest (MCLK 12.288 MHz, as PJRC's 48 kHz setting)
+MQS_BLOCK: uint32 = 256              # unchecked: policy, frames a DMA half (5.8 ms at 44.1 kHz)
+MQS_FIFO_WM: uint32 = 1              # unchecked: PJRC's TCR1 watermark for MQS
+PLL4_LOCK_SPINS: uint32 = 100000     # unchecked: policy, register reads to wait for the lock (lock time is under 1 ms)
+
+# what the last mqs_clock_plan chose
+mp_n1: uint32 = 0
+mp_n2: uint32 = 0
+mp_div: uint32 = 0
+mp_num: uint32 = 0
+mp_denom: uint32 = 0
+mp_pll: uint64 = 0
+
+mqs_buf: Ptr[uint32]                 # 2 x MQS_BLOCK frames, L in the low 16 bits
+mqs_fill_fn: Fn[int32, Ptr[uint32], uint32]
+mqs_on: uint32 = 0
+mqs_rate: uint32 = 0
+mqs_irqs: uint64 = 0
+mqs_fifo_errors: uint64 = 0          # the SAI FIFO ran empty (the DMA was late)
+mqs_dma_errors: uint64 = 0
+mqs_lock_fails: uint32 = 0
+
+
+# The dividers and PLL4 setting for sample rate fs (pure arithmetic, into
+# mp_*).  0, or -22 for a rate outside MQS_RATE_MIN..MQS_RATE_MAX.
+def mqs_clock_plan(fs: uint32) -> int32:
+    if fs < MQS_RATE_MIN or fs > MQS_RATE_MAX:
+        return -22
+    mclk: uint64 = cast[uint64](fs) * 256
+    n1: uint64 = 4
+    n2: uint64 = 1 + PLL4_MIN_HZ / (mclk * n1)
+    if n2 > 64:
+        n1 = 8
+        n2 = 1 + PLL4_MIN_HZ / (mclk * n1)
+    pll: uint64 = mclk * n1 * n2
+    if n2 > 64 or pll > PLL4_MAX_HZ:
+        return -22
+    mp_n1 = cast[uint32](n1)
+    mp_n2 = cast[uint32](n2)
+    mp_pll = pll
+    mp_div = cast[uint32](pll / cast[uint64](OSC_AUDIO_HZ))
+    mp_num = cast[uint32](pll % cast[uint64](OSC_AUDIO_HZ))
+    mp_denom = OSC_AUDIO_HZ
+    return 0
+
+
+# The sample rate the clock registers give now (0 when PLL4 is off, not
+# locked or not SAI3's source), computed from the registers alone.
+def mqs_rate_now() -> uint32:
+    a: uint64 = CCM_ANALOG_BASE
+    p: uint32 = reg_rd(a + CCM_ANALOG_PLL_AUDIO)
+    if (p & CCM_ANALOG_PLL_AUDIO_POWERDOWN) != 0 or (p & CCM_ANALOG_PLL_AUDIO_BYPASS) != 0 or (p & CCM_ANALOG_PLL_AUDIO_ENABLE) == 0:
+        return 0
+    if ((reg_rd(CCM_BASE + CCM_CSCMR1) & CCM_CSCMR1_SAI3_CLK_SEL) >> CCM_CSCMR1_SAI3_CLK_SEL_SHIFT) != 2:
+        return 0
+    den: uint64 = cast[uint64](reg_rd(a + CCM_ANALOG_PLL_AUDIO_DENOM) & 0x3FFFFFFF)
+    num: uint64 = cast[uint64](reg_rd(a + CCM_ANALOG_PLL_AUDIO_NUM) & 0x3FFFFFFF)
+    if den == 0:
+        return 0
+    # Hz x DENOM, to keep the fraction exact
+    f: uint64 = cast[uint64](OSC_AUDIO_HZ) * (cast[uint64](p & CCM_ANALOG_PLL_AUDIO_DIV_SELECT) * den + num)
+    post: uint32 = (p & CCM_ANALOG_PLL_AUDIO_POST_DIV_SELECT) >> CCM_ANALOG_PLL_AUDIO_POST_DIV_SELECT_SHIFT
+    d: uint64 = 1
+    if post == 0:
+        d = 4
+    elif post == 1:
+        d = 2
+    m2: uint32 = reg_rd(a + CCM_ANALOG_MISC2)
+    if (m2 & CCM_ANALOG_MISC2_AUDIO_DIV_LSB) != 0:
+        d = d * 2
+        if (m2 & CCM_ANALOG_MISC2_AUDIO_DIV_MSB) != 0:
+            d = d * 2
+    c: uint32 = reg_rd(CCM_BASE + CCM_CS1CDR)
+    d = d * cast[uint64](((c & CCM_CS1CDR_SAI3_CLK_PRED) >> CCM_CS1CDR_SAI3_CLK_PRED_SHIFT) + 1)
+    d = d * cast[uint64](((c & CCM_CS1CDR_SAI3_CLK_PODF) >> CCM_CS1CDR_SAI3_CLK_PODF_SHIFT) + 1)
+    return cast[uint32]((f / (d * den) + 128) / 256)
+
+
+# PLL4 and the SAI3 clock root for fs.  0, -22 (rate), -5 (no lock).
+def _clock_set(fs: uint32) -> int32:
+    if mqs_clock_plan(fs) != 0:
+        return -22
+    a: uint64 = CCM_ANALOG_BASE
+    ccm_gate_off(CCM_GATE_SAI3)
+    # bypassed (on the crystal) while the dividers change, then powered,
+    # locked, and the bypass taken away (PJRC's order)
+    reg_wr(a + CCM_ANALOG_PLL_AUDIO, CCM_ANALOG_PLL_AUDIO_BYPASS | CCM_ANALOG_PLL_AUDIO_ENABLE | CCM_ANALOG_PLL_AUDIO_POWERDOWN | (2 << CCM_ANALOG_PLL_AUDIO_POST_DIV_SELECT_SHIFT) | (mp_div & CCM_ANALOG_PLL_AUDIO_DIV_SELECT))
+    reg_wr(a + CCM_ANALOG_PLL_AUDIO_NUM, mp_num & 0x3FFFFFFF)
+    reg_wr(a + CCM_ANALOG_PLL_AUDIO_DENOM, mp_denom & 0x3FFFFFFF)
+    reg_wr(a + CCM_ANALOG_PLL_AUDIO_CLR, CCM_ANALOG_PLL_AUDIO_POWERDOWN)
+    n: uint32 = 0
+    while (reg_rd(a + CCM_ANALOG_PLL_AUDIO) & CCM_ANALOG_PLL_AUDIO_LOCK) == 0:
+        n = n + 1
+        if n > PLL4_LOCK_SPINS:
+            mqs_lock_fails = mqs_lock_fails + 1
+            return -5
+    reg_wr(a + CCM_ANALOG_MISC2, reg_rd(a + CCM_ANALOG_MISC2) & (0xFFFFFFFF ^ (CCM_ANALOG_MISC2_AUDIO_DIV_LSB | CCM_ANALOG_MISC2_AUDIO_DIV_MSB)))
+    reg_wr(a + CCM_ANALOG_PLL_AUDIO_CLR, CCM_ANALOG_PLL_AUDIO_BYPASS)
+    v: uint32 = reg_rd(CCM_BASE + CCM_CSCMR1) & (0xFFFFFFFF ^ CCM_CSCMR1_SAI3_CLK_SEL)
+    reg_wr(CCM_BASE + CCM_CSCMR1, v | (2 << CCM_CSCMR1_SAI3_CLK_SEL_SHIFT))
+    c: uint32 = reg_rd(CCM_BASE + CCM_CS1CDR) & (0xFFFFFFFF ^ (CCM_CS1CDR_SAI3_CLK_PRED | CCM_CS1CDR_SAI3_CLK_PODF))
+    reg_wr(CCM_BASE + CCM_CS1CDR, c | ((mp_n1 - 1) << CCM_CS1CDR_SAI3_CLK_PRED_SHIFT) | ((mp_n2 - 1) << CCM_CS1CDR_SAI3_CLK_PODF_SHIFT))
+    ccm_gate_on(CCM_GATE_SAI3)
+    return 0
+
+
+# `buf`: 2 x MQS_BLOCK x 4 bytes the eDMA can read (the board's choice of
+# memory); `fill(dst, frames)` writes `frames` stereo frames there (it
+# runs in the DMA interrupt) and returns 1 when the output should stop.  The board muxes the pins and enables the
+# DMA channel's interrupt (DMA0_DMA16_IRQ) itself.
+def mqs_init(buf: uint64, fill: Fn[int32, Ptr[uint32], uint32]):
+    mqs_buf = cast[Ptr[uint32]](buf)
+    mqs_fill_fn = fill
+
+
+# Start at sample rate fs: the clocks, MQS, the SAI, the DMA (from a
+# silent buffer).  Returns the rate the registers give, or -22 / -5.
+def mqs_start(fs: uint32) -> int32:
+    if mqs_on != 0:
+        mqs_stop()
+    rc: int32 = _clock_set(fs)
+    if rc != 0:
+        return rc
+    ccm_gate_on(CCM_GATE_MQS)
+    ccm_gate_on(CCM_GATE_DMA)
+    g: uint64 = IOMUXC_GPR_BASE
+    v1: uint32 = reg_rd(g + IOMUXC_GPR_GPR1) & (0xFFFFFFFF ^ IOMUXC_GPR_GPR1_SAI3_MCLK3_SEL)
+    reg_wr(g + IOMUXC_GPR_GPR1, v1 | IOMUXC_GPR_GPR1_SAI3_MCLK_DIR)
+    v2: uint32 = reg_rd(g + IOMUXC_GPR_GPR2) & (0xFFFFFFFF ^ (IOMUXC_GPR_GPR2_MQS_OVERSAMPLE | IOMUXC_GPR_GPR2_MQS_CLK_DIV | IOMUXC_GPR_GPR2_MQS_EN))
+    reg_wr(g + IOMUXC_GPR_GPR2, v2 | IOMUXC_GPR_GPR2_MQS_SW_RST)
+    reg_wr(g + IOMUXC_GPR_GPR2, v2 | IOMUXC_GPR_GPR2_MQS_EN)
+    # both halves filled before the DMA starts: the first samples are not
+    # held back by 2 blocks of silence
+    mqs_fill_fn(mqs_buf, MQS_BLOCK)
+    mqs_fill_fn(cast[Ptr[uint32]](cast[uint64](mqs_buf) + cast[uint64](MQS_BLOCK) * 4), MQS_BLOCK)
+    sai_tx_setup(SAI3_BASE, 1, 3, MQS_FIFO_WM)
+    edma_ring16(DMA0_BASE, DMAMUX_BASE, 0, DMA_SRC_SAI3_TX, cast[uint64](mqs_buf), 2 * MQS_BLOCK * 4, SAI3_BASE + I2S_TDR)
+    mqs_rate = mqs_rate_now()
+    mqs_on = 1
+    edma_start(DMA0_BASE, 0)
+    sai_tx_enable(SAI3_BASE)
+    return cast[int32](mqs_rate)
+
+
+# Stop: SAI, DMA, MQS, PLL4 off (the MQS pins go low: a click on the line;
+# docs/audio.md).
+def mqs_stop() -> int32:
+    irq: uint32 = cpu_irq_save()
+    mqs_on = 0
+    cpu_irq_restore(irq)
+    sai_tx_stop(SAI3_BASE)
+    edma_stop(DMA0_BASE, DMAMUX_BASE, 0)
+    g: uint64 = IOMUXC_GPR_BASE
+    reg_wr(g + IOMUXC_GPR_GPR2, reg_rd(g + IOMUXC_GPR_GPR2) & (0xFFFFFFFF ^ IOMUXC_GPR_GPR2_MQS_EN))
+    ccm_gate_off(CCM_GATE_SAI3)
+    reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_AUDIO_SET, CCM_ANALOG_PLL_AUDIO_POWERDOWN)
+    mqs_rate = 0
+    return 0
+
+
+# eDMA channel 0 (IRQ 0 on the RT1062): the DMA has finished one half of the
+# buffer and started on the other; the finished half is refilled.
+def dma0_irq_handler():
+    irq: uint32 = cpu_irq_save()
+    mqs_irqs = mqs_irqs + 1
+    s: uint32 = edma_saddr(DMA0_BASE, 0)
+    if edma_ack(DMA0_BASE, 0) != 0:
+        mqs_dma_errors = mqs_dma_errors + 1
+    if mqs_on != 0:
+        half: Ptr[uint32] = mqs_buf
+        if cast[uint64](s) < cast[uint64](mqs_buf) + cast[uint64](MQS_BLOCK) * 4:
+            half = cast[Ptr[uint32]](cast[uint64](mqs_buf) + cast[uint64](MQS_BLOCK) * 4)
+        stop: int32 = mqs_fill_fn(half, MQS_BLOCK)
+        if sai_tx_underflowed(SAI3_BASE) != 0:
+            mqs_fifo_errors = mqs_fifo_errors + 1
+        if stop != 0:
+            mqs_stop()                  # silence for the idle time: the clocks off
+    cpu_irq_restore(irq)

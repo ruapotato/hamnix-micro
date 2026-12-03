@@ -68,6 +68,8 @@
         weak_handler systick_handler, 15
         weak_handler irq_default_handler, 16
         weak_handler uart0_rx_handler, 16
+        weak_handler dma0_irq_handler, 16
+        weak_handler model_timer_handler, 16
 
 /* ------------------------------------------------------------------ */
 /* 2. Reset stub                                                      */

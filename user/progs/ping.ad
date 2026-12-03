@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- ping [-c COUNT] [-s SIZE] [-i MS] ADDRESS: ICMP echo
+# through netd's /net/icmp (docs/net.md).
+#
+# One echo request each MS milliseconds (default 1000), COUNT of them
+# (default 4), SIZE bytes of data (default 56); a reply is waited for up to
+# a second.  Times are in the system's 10 ms ticks, so a quick link shows
+# "<10 ms".  Exit status 0 if any reply came.
+
+from lib.net.dial import NetConn, net_dial, net_read, net_write, net_close, net_err
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_get_jiffies() -> uint64
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_yield() -> int32
+
+buf: Array[1408, uint8]
+rb: Array[1408, uint8]
+ab: Array[40, uint8]
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(1, s, n)
+
+
+def num(v: uint32):
+    d: Array[12, uint8]
+    n: uint32 = 0
+    while n == 0 or v != 0:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    o: Array[12, uint8]
+    k: uint32 = 0
+    while n > 0:
+        n = n - 1
+        o[k] = d[n]
+        k = k + 1
+    o[k] = 0
+    say(&o[0])
+
+
+def atou(s: Ptr[uint8]) -> uint32:
+    v: uint32 = 0
+    i: uint32 = 0
+    while s[i] >= 48 and s[i] <= 57:
+        v = v * 10 + cast[uint32](s[i] - 48)
+        i = i + 1
+    return v
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    count: uint32 = 4
+    size: uint32 = 56
+    gap: uint32 = 1000
+    host: Ptr[uint8] = cast[Ptr[uint8]](0)
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if a[0] == 45 and i + 1 < argc:
+            v: uint32 = atou(cast[Ptr[uint8]](argv[i + 1]))
+            if a[1] == 99:
+                count = v
+            elif a[1] == 115:
+                size = v
+            elif a[1] == 105:
+                gap = v
+            i = i + 2
+            continue
+        host = a
+        i = i + 1
+    if host == cast[Ptr[uint8]](0) or size < 8 or size > 1400:
+        say("usage: ping [-c COUNT] [-s SIZE (8..1400)] [-i MS] ADDRESS\n")
+        return 2
+    k: uint32 = 0
+    o: uint32 = 0
+    pre: Ptr[uint8] = "icmp!"
+    while o < 5:
+        ab[o] = pre[o]
+        o = o + 1
+    while host[k] != 0 and o < 39:
+        ab[o] = host[k]
+        o = o + 1
+        k = k + 1
+    ab[o] = 0
+    c: NetConn
+    if net_dial(&c, &ab[0]) < 0:
+        say("ping: ")
+        say(&net_err[0])
+        say("\n")
+        return 1
+    say("PING ")
+    say(host)
+    say(": ")
+    num(size)
+    say(" data bytes\n")
+    sent: uint32 = 0
+    got: uint32 = 0
+    tmin: uint32 = 0xFFFFFFFF
+    tmax: uint32 = 0
+    tsum: uint32 = 0
+    while sent < count:
+        j: uint32 = 0
+        while j < size:
+            buf[j] = cast[uint8]((j + sent) & 255)
+            j = j + 1
+        t0: uint64 = sys_get_jiffies()
+        if net_write(&c, &buf[0], size) < 0:
+            say("ping: ")
+            say(&net_err[0])
+            say("\n")
+            break
+        sent = sent + 1
+        ok: uint32 = 0
+        while sys_get_jiffies() - t0 < 100:
+            r: int64 = net_read(&c, &rb[0], 1408, 1)
+            if r == -2:
+                sys_sleep_ms(5)
+                continue
+            if r <= 0:
+                say("ping: the conversation ended\n")
+                net_close(&c)
+                return 1
+            n: uint32 = cast[uint32](r) - 2
+            if n != size or rb[2] != buf[0] or rb[2 + size - 1] != buf[size - 1]:
+                continue                    # not this one's reply
+            dt: uint32 = cast[uint32](sys_get_jiffies() - t0) * 10
+            num(n + 8)
+            say(" bytes from ")
+            say(host)
+            say(": icmp_seq=")
+            num((cast[uint32](rb[0]) << 8) | cast[uint32](rb[1]))
+            say(" time=")
+            if dt == 0:
+                say("<10")
+            else:
+                num(dt)
+            say(" ms\n")
+            got = got + 1
+            tsum = tsum + dt
+            if dt < tmin:
+                tmin = dt
+            if dt > tmax:
+                tmax = dt
+            ok = 1
+            break
+        if ok == 0:
+            say("no reply for icmp_seq ")
+            num(sent - 1)
+            say("\n")
+        if sent < count:
+            el: uint32 = cast[uint32](sys_get_jiffies() - t0) * 10
+            if el < gap:
+                sys_sleep_ms(cast[uint64](gap - el))
+    net_close(&c)
+    say("--- ")
+    say(host)
+    say(" ---\n")
+    num(sent)
+    say(" packets transmitted, ")
+    num(got)
+    say(" received, ")
+    if sent > 0:
+        num((sent - got) * 100 / sent)
+    else:
+        say("0")
+    say("% loss")
+    if got > 0:
+        say(", time min/avg/max ")
+        num(tmin)
+        say("/")
+        num(tsum / got)
+        say("/")
+        num(tmax)
+        say(" ms")
+    say("\n")
+    if got == 0:
+        return 1
+    return 0

@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- dial, announce, read and write a network conversation of
+# netd (user/progs/netd.ad; docs/net.md, "Programs").
+#
+#   net_dial(&c, "tcp!192.168.7.1!22")    a call; also udp!A!P, icmp!A
+#   net_announce(&c, "tcp!2222")           wait for one call on a port
+#   net_listen_fd(&c, 0)                   a listener's command: its call
+#                                          is on descriptor 0 (netd's
+#                                          /etc/net.conf "listen" lines)
+#   net_read(&c, buf, n, nb)               > 0 bytes; 0 the other end is done;
+#                                          -1 an error (net_err); with nb set,
+#                                          -2 when nothing has come yet
+#   net_write(&c, buf, n)                  n or -1
+#   net_hangup(&c)                         done sending (TCP: FIN)
+#   net_close(&c)
+#
+# How: the program makes a socketpair, posts one end in /srv, opens
+# /net/<proto>/clone (a new conversation; the open file is its ctl) and
+# writes "connect A!P NAME"; netd takes the end and answers the write when
+# the call is up (or fails it with the reason).  The bytes then travel on
+# the pipe pair as frames: a type byte, a 2-byte length, the payload.
+# netd -> program: 'd' data, 'h' the peer is done, 'x' error (text);
+# program -> netd: 'd' data, 'k' credit (2 bytes: pipe bytes read), 'h'
+# done sending.  netd writes no more than the credit the reader has given
+# back (a pipe's 1024 bytes to start with), so it never waits on a full
+# pipe.  /net is mounted from /srv/net in the caller's namespace when it is
+# not there yet (all mounts of one server share one connection).
+
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_getpid() -> int32
+extern def sys_socketpair(domain: int32, type: int32, protocol: int32, sv: Ptr[int32]) -> int32
+extern def sys_srv_post(name: Ptr[uint8], srvfd: int32) -> int32
+extern def sys_srv_open(name: Ptr[uint8]) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_mount(srvfd: int32, afd: int32, old: Ptr[uint8], flag: int32, spec: Ptr[uint8]) -> int32
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+NET_WIN: uint32 = 1024
+NET_CREDIT_AT: uint32 = 512
+
+
+class NetConn:
+    fd: int32
+    num: int32                  # the conversation's number in /net/<proto>
+    dgram: uint32               # udp or icmp: a read is one datagram
+    eof: uint32
+    used: uint32                # pipe bytes read since the last credit
+    fleft: uint32               # payload of the current frame still to read
+    hn: uint32
+    h: Array[3, uint8]
+
+
+net_err: Array[64, uint8]
+_nseq: uint32 = 0
+
+
+def _nlen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def _ncat(d: Ptr[uint8], o: uint32, s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0:
+        d[o] = s[i]
+        o = o + 1
+        i = i + 1
+    d[o] = 0
+    return o
+
+
+def _nnum(d: Ptr[uint8], o: uint32, v: uint32) -> uint32:
+    t: Array[12, uint8]
+    n: uint32 = 0
+    while n == 0 or v != 0:
+        t[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        d[o] = t[n]
+        o = o + 1
+    d[o] = 0
+    return o
+
+
+def _seterr(s: Ptr[uint8]):
+    o: uint32 = 0
+    while s[o] != 0 and o < 63:
+        net_err[o] = s[o]
+        o = o + 1
+    net_err[o] = 0
+
+
+# /net/tcp visible here: mount /srv/net after #c/net if it is not.  0 or -1.
+def net_mount() -> int32:
+    st: Array[128, uint8]
+    if sys_stat_p9("/net/tcp", &st[0], 128) > 0:
+        return 0
+    fd: int32 = sys_srv_open("net")
+    if fd < 0:
+        _seterr("no /srv/net: netd is not running")
+        return -1
+    if sys_mount(fd, -1, "/net", 2, "") < 0:
+        _seterr("cannot mount /srv/net on /net")
+        return -1
+    return 0
+
+
+def _init(c: Ptr[NetConn], fd: int32):
+    c[0].fd = fd
+    c[0].num = -1
+    c[0].dgram = 0
+    c[0].eof = 0
+    c[0].used = 0
+    c[0].fleft = 0
+    c[0].hn = 0
+
+
+# A listener's command: its call is on descriptor fd.
+def net_listen_fd(c: Ptr[NetConn], fd: int32):
+    _init(c, fd)
+
+
+# verb is "connect" or "announce"; addr "proto!rest".  0 or -1.
+def _call(c: Ptr[NetConn], verb: Ptr[uint8], addr: Ptr[uint8]) -> int32:
+    p: Array[48, uint8]
+    m: Array[96, uint8]
+    nm: Array[16, uint8]
+    k: uint32 = 0
+    while addr[k] != 0 and addr[k] != 33 and k < 8:
+        k = k + 1
+    if addr[k] != 33:
+        _seterr("address: want proto!address[!port]")
+        return -1
+    if net_mount() < 0:
+        return -1
+    o: uint32 = _ncat(&p[0], 0, "/net/")
+    i: uint32 = 0
+    while i < k:
+        p[o] = addr[i]
+        o = o + 1
+        i = i + 1
+    p[o] = 0
+    dg: uint32 = 1
+    if k == 3 and addr[0] == 116 and addr[1] == 99 and addr[2] == 112:     # "tcp"
+        dg = 0
+    _ncat(&p[0], o, "/clone")
+    cfd: int32 = sys_open_mode(&p[0], 2)
+    if cfd < 0:
+        _seterr("cannot open the clone file (netd not running, or no such protocol)")
+        return -1
+    t: Array[16, uint8]
+    r: int64 = sys_read(cfd, &t[0], 15)
+    num: int32 = 0
+    j: int64 = 0
+    while j < r and t[j] >= 48 and t[j] <= 57:
+        num = num * 10 + cast[int32](t[j] - 48)
+        j = j + 1
+    sv: Array[2, int32]
+    if sys_socketpair(0, 0, 0, &sv[0]) < 0:
+        sys_close(cfd)
+        _seterr("no pipe for the call")
+        return -1
+    _nseq = _nseq + 1
+    q: uint32 = _ncat(&nm[0], 0, "nd")
+    q = _nnum(&nm[0], q, cast[uint32](sys_getpid()))
+    q = _ncat(&nm[0], q, ".")
+    _nnum(&nm[0], q, _nseq)
+    if sys_srv_post(&nm[0], sv[1]) < 0:
+        sys_close(sv[0])
+        sys_close(sv[1])
+        sys_close(cfd)
+        _seterr("cannot post the call's pipe in /srv")
+        return -1
+    sys_close(sv[1])
+    o = _ncat(&m[0], 0, verb)
+    o = _ncat(&m[0], o, " ")
+    o = _ncat(&m[0], o, &addr[k + 1])
+    o = _ncat(&m[0], o, " ")
+    o = _ncat(&m[0], o, &nm[0])
+    w: int64 = sys_write(cfd, &m[0], cast[uint64](o))
+    if w < 0:
+        e: Array[64, uint8]
+        e[0] = 0
+        sys_errstr(&e[0], 64)
+        _seterr(&e[0])
+    sys_close(cfd)
+    rp: Array[24, uint8]
+    _ncat(&rp[0], _ncat(&rp[0], 0, "#s/"), &nm[0])
+    sys_remove(&rp[0])                      # netd removes it; not if the write failed early
+    if w < 0:
+        sys_close(sv[0])
+        return -1
+    _init(c, sv[0])
+    c[0].num = num
+    c[0].dgram = dg
+    return 0
+
+
+def net_dial(c: Ptr[NetConn], addr: Ptr[uint8]) -> int32:
+    return _call(c, "connect", addr)
+
+
+# addr "tcp!PORT" (or "tcp!*!PORT"): the next call to PORT.
+def net_announce(c: Ptr[NetConn], addr: Ptr[uint8]) -> int32:
+    b: Array[32, uint8]
+    o: uint32 = 0
+    i: uint32 = 0
+    while addr[i] != 0 and o < 31:
+        if addr[i] == 42 and addr[i + 1] == 33:
+            i = i + 2                       # "*!" means any address: the only one here
+            continue
+        b[o] = addr[i]
+        o = o + 1
+        i = i + 1
+    b[o] = 0
+    return _call(c, "announce", &b[0])
+
+
+def _credit(c: Ptr[NetConn], force: uint32):
+    if c[0].used == 0 or (c[0].used < NET_CREDIT_AT and force == 0):
+        return
+    f: Array[5, uint8]
+    f[0] = 107
+    f[1] = 0
+    f[2] = 2
+    f[3] = cast[uint8]((c[0].used >> 8) & 0xFF)
+    f[4] = cast[uint8](c[0].used & 0xFF)
+    c[0].used = 0
+    sys_write(c[0].fd, &f[0], 5)
+
+
+def _rd(c: Ptr[NetConn], b: Ptr[uint8], n: uint32, nb: uint32) -> int64:
+    r: int64 = 0
+    if nb != 0:
+        r = sys_read_nb(c[0].fd, b, cast[uint64](n))
+        if r == 0:
+            return -2
+    else:
+        r = sys_read(c[0].fd, b, cast[uint64](n))
+        if r == 0:
+            r = -1
+    if r < 0:
+        c[0].eof = 1
+        return -1
+    c[0].used = c[0].used + cast[uint32](r)
+    return r
+
+
+def net_read(c: Ptr[NetConn], buf: Ptr[uint8], n: uint32, nb: uint32) -> int64:
+    while 1 == 1:
+        if c[0].eof != 0:
+            return 0
+        if c[0].fleft == 0:
+            r: int64 = _rd(c, &c[0].h[c[0].hn], 3 - c[0].hn, nb)
+            if r == -2:
+                _credit(c, 1)
+                return -2
+            if r < 0:
+                return 0                    # the pipe ended: netd or the call is gone
+            c[0].hn = c[0].hn + cast[uint32](r)
+            if c[0].hn < 3:
+                continue
+            c[0].hn = 0
+            ty: uint8 = c[0].h[0]
+            ln: uint32 = (cast[uint32](c[0].h[1]) << 8) | cast[uint32](c[0].h[2])
+            if ty == 104:
+                c[0].eof = 1
+                return 0
+            if ty == 120:
+                e: Array[64, uint8]
+                if ln > 63:
+                    ln = 63
+                k: uint32 = 0
+                while k < ln:
+                    r2: int64 = _rd(c, &e[k], ln - k, 0)
+                    if r2 < 0:
+                        break
+                    k = k + cast[uint32](r2)
+                e[k] = 0
+                _seterr(&e[0])
+                c[0].eof = 1
+                return -1
+            c[0].fleft = ln
+            if ln == 0:
+                continue
+        m: uint32 = c[0].fleft
+        if m > n:
+            m = n
+        if c[0].dgram != 0:
+            # a datagram: the whole of it (what does not fit is dropped)
+            got: uint32 = 0
+            while got < m:
+                r3: int64 = _rd(c, &buf[got], m - got, 0)
+                if r3 < 0:
+                    return 0
+                got = got + cast[uint32](r3)
+            c[0].fleft = c[0].fleft - m
+            while c[0].fleft > 0:
+                junk: Array[32, uint8]
+                jn: uint32 = c[0].fleft
+                if jn > 32:
+                    jn = 32
+                r4: int64 = _rd(c, &junk[0], jn, 0)
+                if r4 < 0:
+                    return 0
+                c[0].fleft = c[0].fleft - cast[uint32](r4)
+            _credit(c, 0)
+            return cast[int64](m)
+        r5: int64 = _rd(c, buf, m, nb)
+        if r5 == -2:
+            _credit(c, 1)
+            return -2
+        if r5 < 0:
+            return 0
+        c[0].fleft = c[0].fleft - cast[uint32](r5)
+        _credit(c, 0)
+        return r5
+    return 0
+
+
+def net_write(c: Ptr[NetConn], buf: Ptr[uint8], n: uint32) -> int64:
+    f: Array[1404, uint8]
+    o: uint32 = 0
+    lim: uint32 = 1021
+    if c[0].dgram != 0:
+        lim = 1400
+        if n > lim:
+            _seterr("datagram too long")
+            return -1
+    while o < n or n == 0:
+        k: uint32 = n - o
+        if k > lim:
+            k = lim
+        f[0] = 100
+        f[1] = cast[uint8]((k >> 8) & 0xFF)
+        f[2] = cast[uint8](k & 0xFF)
+        i: uint32 = 0
+        while i < k:
+            f[3 + i] = buf[o + i]
+            i = i + 1
+        if sys_write(c[0].fd, &f[0], cast[uint64](k + 3)) < 0:
+            _seterr("the conversation has ended")
+            return -1
+        o = o + k
+        if n == 0:
+            break
+    return cast[int64](n)
+
+
+def net_hangup(c: Ptr[NetConn]):
+    f: Array[3, uint8]
+    f[0] = 104
+    f[1] = 0
+    f[2] = 0
+    sys_write(c[0].fd, &f[0], 3)
+
+
+def net_close(c: Ptr[NetConn]):
+    if c[0].fd >= 0:
+        sys_close(c[0].fd)
+        c[0].fd = -1

@@ -14,9 +14,13 @@
 #                    orientation while the scene is shown; portrait is 320 x
 #                    480, the touch panel's frame; MADCTL default 0x08),
 #                    `timeout MS` (how long a read of `event` waits; 0: for
-#                    ever)
+#                    ever), and the screen's power: `backlight PERCENT`
+#                    (while on), `dim [PERCENT]`, `blank` (backlight off,
+#                    the controller asleep, the touch panel slow; the
+#                    picture is kept), `unblank`
 #                    read: "size 320 480 depth 16 gen N ops N pixels N
-#                    bands N console 0|1 last N rects N"
+#                    bands N console 0|1 last N rects N screen on|dim|off
+#                    backlight PERCENT"
 #   /dev/draw/event  read: input while the scene is shown, one event a line,
 #                    as many as are waiting; waits for one (or the timeout:
 #                    then 0 bytes):
@@ -73,9 +77,9 @@ from kernel.sched.core import wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER,
 from mm.slab import kmalloc
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
-from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_apply, st_w, st_h, st_lock, st_madctl
+from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_apply, st7796_sleep, st7796_wake, st_w, st_h, st_lock, st_madctl, st_asleep
 from drivers.display.ccon import ccon_hold
-from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft_wq, ft_swap
+from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft6336_idle, ft_wq, ft_swap
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 extern "C" def hmicro_icon_find(s: Ptr[uint8], n: uint32) -> int32
@@ -147,6 +151,22 @@ dr_errmsg: Array[48, uint8]         # dt_fail keeps a pointer: not on the stack
 dr_dmg: Array[4, Box]
 dr_ndmg: uint32 = 0
 dr_timeout: uint64 = 0              # ms a read of event waits; 0: for ever
+# The screen's power (draw_screen): on, dimmed, or off (backlight off, the
+# controller asleep, the touch panel in monitor mode and polled slowly).
+DR_OFF: uint32 = 0
+DR_DIM: uint32 = 1
+DR_ON: uint32 = 2
+dr_screen: uint32 = 2
+dr_bl_on: uint32 = 100              # backlight, per cent, while on (`backlight N`)
+dr_bl_dim: uint32 = 15              # ... while dimmed (`dim N`)
+dr_bl: uint32 = 100                 # ... now
+dr_blanks: uint64 = 0
+# The board's: the backlight in per mille, and its other input devices told
+# that the screen is off (1) or on (0) (the CardKB polls slower).
+dr_bl_fn: Fn[int32, uint32]
+dr_bl_set: uint32 = 0
+dr_idle_fn: Fn[int32, uint32]
+dr_idle_set: uint32 = 0
 dr_reader: uint32 = 0               # the thread that last read `event` (0: none yet)
 
 # the event queue: kind (1 key, 2 touch), a, b, c
@@ -1184,6 +1204,55 @@ def _event_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return draw_event_inject(buf, n)
 
 
+# ---- the screen's power ----------------------------------------------------
+def draw_power_hooks(bl: Fn[int32, uint32], idle: Fn[int32, uint32]):
+    dr_bl_fn = bl
+    dr_bl_set = 1
+    dr_idle_fn = idle
+    dr_idle_set = 1
+
+
+def _bl(pct: uint32):
+    dr_bl = pct
+    if dr_bl_set != 0:
+        dr_bl_fn(pct * 10)
+
+
+def _idle(on: uint32):
+    ft6336_idle(on)
+    if dr_idle_set != 0:
+        dr_idle_fn(on)
+
+
+# On (DR_ON), dimmed (DR_DIM) or off (DR_OFF).  Off: the backlight first,
+# then the controller to sleep (drivers/display/st7796.ad: DISPOFF, SLPIN);
+# on: the controller woken first (SLPOUT, 120 ms, DISPON: the picture in its
+# memory comes back), then the backlight, so nothing half-ready shows.  The
+# scene may be committed while the screen is off: the controller's memory
+# takes it.
+def draw_screen(state: uint32):
+    if state == DR_OFF:
+        if dr_screen == DR_OFF:
+            return
+        _bl(0)
+        mutex_lock(&st_lock)
+        st7796_sleep()
+        mutex_unlock(&st_lock)
+        _idle(1)
+        dr_blanks = dr_blanks + 1
+    else:
+        if dr_screen == DR_OFF:
+            mutex_lock(&st_lock)
+            st7796_wake()
+            mutex_unlock(&st_lock)
+            _idle(0)
+        if state == DR_DIM:
+            _bl(dr_bl_dim)
+        else:
+            _bl(dr_bl_on)
+    dr_screen = state
+
+
 # ---- the control file ------------------------------------------------------
 def draw_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
     o: DtOut
@@ -1208,6 +1277,14 @@ def draw_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
     dt_u(&o, dr_last_px)
     dt_s(&o, " rects ")
     dt_u(&o, cast[uint64](dr_last_rects))
+    if dr_screen == DR_OFF:
+        dt_s(&o, " screen off")
+    elif dr_screen == DR_DIM:
+        dt_s(&o, " screen dim")
+    else:
+        dt_s(&o, " screen on")
+    dt_s(&o, " backlight ")
+    dt_u(&o, cast[uint64](dr_bl))
     dt_c(&o, 10)
     return o.n
 
@@ -1244,16 +1321,34 @@ def draw_ctl(buf: Ptr[uint8], n: uint64) -> int64:
         if ok[0] == 0:
             return dt_fail(-22, "draw: timeout MS")
         dr_timeout = v
+    elif dt_word(&s, "backlight") != 0:
+        b: uint64 = dt_num(&s, 0, &ok[0])
+        if ok[0] == 0 or b > 100:
+            return dt_fail(-22, "draw: backlight PERCENT (0..100)")
+        dr_bl_on = cast[uint32](b)
+        if dr_screen == DR_ON:
+            _bl(dr_bl_on)
+    elif dt_word(&s, "dim") != 0:
+        if dt_end(&s) == 0:
+            d: uint64 = dt_num(&s, 0, &ok[0])
+            if ok[0] == 0 or d > 100:
+                return dt_fail(-22, "draw: dim [PERCENT]")
+            dr_bl_dim = cast[uint32](d)
+        draw_screen(DR_DIM)
+    elif dt_word(&s, "blank") != 0:
+        draw_screen(DR_OFF)
+    elif dt_word(&s, "unblank") != 0:
+        draw_screen(DR_ON)
     else:
-        return dt_fail(-22, "draw: commit, console, noconsole, portrait, landscape or timeout")
+        return dt_fail(-22, "draw: commit, console, noconsole, portrait, landscape, timeout, backlight, dim, blank or unblank")
     if r < 0:
         return r
     return cast[int64](n)
 
 
 def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    t: Array[160, uint8]
-    l: uint64 = draw_ctl_text(&t[0], 160)
+    t: Array[224, uint8]
+    l: uint64 = draw_ctl_text(&t[0], 224)
     return devtree_text(&t[0], l, buf, n, pos)
 
 

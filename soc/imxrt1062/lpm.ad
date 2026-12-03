@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- i.MX RT1062 WAIT mode for the idle thread.
+#
+# UNTESTED ON HARDWARE; the register sequence is tested against a model of
+# the CCM, GPC and IOMUXC_GPR that checks the erratum's order
+# (tests/imxrt/models/ccm_model.ad, tests/imxrt/pwrtest_main.ad).
+#
+# In RUN mode (CCM CLPCR.LPM = 0) a WFI only stops the core's own clock
+# tree.  In WAIT mode (LPM = 1) the CCM also gates the ARM clock at the
+# source (ARM_CLK_DIS_ON_LPM) once the core is in WFI, and turns it back on
+# when the GPC sees an interrupt it does not mask.  The PLLs, the
+# oscillator and the peripheral clocks (gates set to 3, "on in run and
+# wait") keep running; nothing is lost, so the way back is only the
+# clock's restart.  The wake-up latency has no figure in NXP's data sheet
+# or AN12245 (they describe WAIT exit only as short, the deeper modes as
+# longer); it is to be measured on the board (docs/power.md).
+#
+# What wakes it: any interrupt among IRQ 0..31 (the GPC cannot mask those;
+# the console's LPUART6 is 25, LPI2C1 28) and any of IRQ 32..159 the GPC's
+# IMR1..4 leave unmasked; GPT1 (IRQ 100, the tick) is unmasked here.  Not
+# SysTick: it is the core's, and stops with it.
+#
+# Erratum ERR050143 (IMXRT1060CE, "CCM: SoC will enter low power mode
+# before the ARM CPU executes WFI when improper low power sequence is
+# used"): with CLPCR set to WAIT, a wake by an interrupt that the GPC does
+# not see or masks, followed by software setting CLPCR again, can put the
+# chip into WAIT before the core reaches its WFI.  NXP's workaround,
+# followed here:
+#   1. keep IRQ 41 (GPR_IRQ) pending for ever: IOMUXC_GPR_GPR1.GINT = 1
+#      (it stays disabled in the NVIC, so it is never taken);
+#   2. unmask IRQ 41 in the GPC before writing CLPCR's LPM bits;
+#   3. mask it again right after.
+# The CLPCR bits besides LPM are those of NXP's SDK for WAIT
+# (LPM_SetWaitModeConfig in the RT1060 power_mode_switch example):
+# ARM_CLK_DIS_ON_LPM, MASK_SCU_IDLE, MASK_L2CC_IDLE, STBY_COUNT,
+# BYPASS_LPM_HS0, BYPASS_LPM_HS1.  After the wake LPM goes back to RUN and
+# ARM_CLK_DIS_ON_LPM is cleared, so that only the idle thread's WFI ever
+# enters WAIT.
+#
+# Not used: STOP mode and ARM power gating, and so neither ERR006223
+# ("Failure to resume from WAIT/STOP mode with power gating", workaround
+# CCM_CCR.RBC_EN) applies: without power gating there is no PGC sequence
+# for an interrupt to arrive in the middle of.
+
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt1062.soc import CCM_BASE, IOMUXC_GPR_BASE
+
+GPC_BASE: uint64 = 0x400F4000
+GPC_IMR: uint64 = 0x8               # IMR1 (IRQ 32..63); IMR2..4 follow, 4 bytes apart
+GPR_IRQ_IRQ: uint32 = 41
+IOMUXC_GPR_GPR1: uint64 = 0x4
+IOMUXC_GPR_GPR1_GINT: uint32 = 0x1000
+CCM_CLPCR: uint64 = 0x54
+CCM_CLPCR_LPM: uint32 = 0x3
+CCM_CLPCR_ARM_CLK_DIS_ON_LPM: uint32 = 0x20
+CCM_CLPCR_STBY_COUNT: uint32 = 0x600
+CCM_CLPCR_BYPASS_LPM_HS1: uint32 = 0x80000
+CCM_CLPCR_BYPASS_LPM_HS0: uint32 = 0x200000
+CCM_CLPCR_MASK_SCU_IDLE: uint32 = 0x4000000
+CCM_CLPCR_MASK_L2CC_IDLE: uint32 = 0x8000000
+
+lpm_ready: uint32 = 0
+lpm_waits: uint64 = 0               # WAIT entries
+lpm_armed: uint32 = 0               # 1 between lpm_wait_arm and lpm_run
+
+
+def _gpc_mask(irq: uint32, masked: uint32):
+    a: uint64 = GPC_BASE + GPC_IMR + cast[uint64]((irq - 32) / 32) * 4
+    bit: uint32 = cast[uint32](1) << ((irq - 32) % 32)
+    if masked != 0:
+        reg_wr(a, reg_rd(a) | bit)
+    else:
+        reg_wr(a, reg_rd(a) & (0xFFFFFFFF ^ bit))
+
+
+# Once, before the first WAIT: IRQ 41 pending for ever and masked in the
+# GPC; the given wake-up interrupt (>= 32) unmasked; CLPCR in RUN.
+def lpm_init(wake_irq: uint32):
+    reg_wr(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR1, reg_rd(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR1) | IOMUXC_GPR_GPR1_GINT)
+    _gpc_mask(GPR_IRQ_IRQ, 1)
+    if wake_irq >= 32:
+        _gpc_mask(wake_irq, 0)
+    reg_wr(CCM_BASE + CCM_CLPCR, reg_rd(CCM_BASE + CCM_CLPCR) & (0xFFFFFFFF ^ (CCM_CLPCR_LPM | CCM_CLPCR_ARM_CLK_DIS_ON_LPM)))
+    lpm_ready = 1
+
+
+# Another interrupt that must wake the system from WAIT (>= 32; below 32
+# they always do).
+def lpm_wake_source(irq: uint32):
+    if irq >= 32:
+        _gpc_mask(irq, 0)
+
+
+# CLPCR to WAIT, with the erratum's workaround.  The caller's next
+# instruction of consequence is the WFI (interrupts masked by PRIMASK, so
+# an interrupt that arrives now still ends the WFI at once).
+def lpm_wait_arm():
+    if lpm_ready == 0:
+        return
+    _gpc_mask(GPR_IRQ_IRQ, 0)
+    v: uint32 = reg_rd(CCM_BASE + CCM_CLPCR) & (0xFFFFFFFF ^ (CCM_CLPCR_LPM | CCM_CLPCR_ARM_CLK_DIS_ON_LPM))
+    reg_wr(CCM_BASE + CCM_CLPCR, v | 1 | CCM_CLPCR_ARM_CLK_DIS_ON_LPM | CCM_CLPCR_MASK_SCU_IDLE | CCM_CLPCR_MASK_L2CC_IDLE | CCM_CLPCR_STBY_COUNT | CCM_CLPCR_BYPASS_LPM_HS0 | CCM_CLPCR_BYPASS_LPM_HS1)
+    _gpc_mask(GPR_IRQ_IRQ, 1)
+    lpm_armed = 1
+    lpm_waits = lpm_waits + 1
+
+
+# After the WFI: back to RUN.
+def lpm_run():
+    if lpm_armed == 0:
+        return
+    reg_wr(CCM_BASE + CCM_CLPCR, reg_rd(CCM_BASE + CCM_CLPCR) & (0xFFFFFFFF ^ (CCM_CLPCR_LPM | CCM_CLPCR_ARM_CLK_DIS_ON_LPM)))
+    lpm_armed = 0

@@ -135,7 +135,9 @@ def main(argv):
     (ok if m and int(m.group(1), 16) == padval.get('PAD_LED') else bad)('vectors.S: LED pad control 0x%s = PAD_LED' % (m.group(1)[2:] if m else '?'))
     # the panel's control lines (boards/teensy41/devices.ad): GPIO2 bits
     # that must be the Teensy pins named in their comments
-    for name, tpin in (('PANEL_DC_BIT', 9), ('PANEL_RST_BIT', 8), ('PANEL_BL_BIT', 7)):
+    # (the backlight, pin 7, is FlexPWM1's: its iomuxc_pin call in board.ad
+    # is checked with the other calls above)
+    for name, tpin in (('PANEL_DC_BIT', 9), ('PANEL_RST_BIT', 8)):
         m = re.search(r'^' + name + r': uint32 = (\d+)', board, re.M)
         pad_, port_, bit_ = pins[tpin]
         (ok if m and int(m.group(1)) == bit_ and port_ == 'GPIO7' else bad)('%s %s = GPIO2 bit %d: Teensy pin %d is %s, %s bit %d (fast alias of GPIO2)' % ('devices.ad', name, int(m.group(1)) if m else -1, tpin, pad_, port_, bit_))

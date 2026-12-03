@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Model of an i.MX RT1062 GPT (general purpose timer) for the power test.
+# My reading of the RT1060 reference manual's GPT chapter; not an
+# independent oracle.
+#
+#   CR    EN; ENMOD: the counter is cleared when EN goes 0 -> 1; SWR: a
+#         software reset (registers to reset values, the bit reads back 0
+#         at once); FRR (only free-run is modelled: a compare does not
+#         reset the counter; FRR clear is counted in gm_bad); WAITEN
+#         recorded (gm_waiten); CLKSRC must be 1 (the peripheral clock,
+#         taken here as 24 MHz: clock.ad's PERCLK) or the counter stands
+#   PR    PRESCALER: the counter steps every PRESCALER + 1 input clocks
+#   SR    OF1 (write 1 to clear): set when the counter steps ONTO OCR1
+#   IR    OF1IE; gm_irq() = OF1 and OF1IE
+#   OCR1  compare value; CNT read-only
+# Time: gm_tick() is one model microsecond (24 input clocks), called by the
+# models' delay (tests/imxrt/models/delay.ad) or by the test (gm_run).
+# The NVIC set-pending register is answered here too (gm_pended): the
+# driver pends its own interrupt when it moves the compare past a tick.
+
+gm_cr: uint32 = 0
+gm_pr: uint32 = 0
+gm_sr: uint32 = 0
+gm_ir: uint32 = 0
+gm_ocr1: uint32 = 0
+gm_cnt: uint32 = 0
+gm_acc: uint32 = 0
+gm_matches: uint32 = 0
+gm_bad: uint32 = 0
+gm_pended: uint32 = 0              # set-pending writes for IRQ 100
+gm_waiten: uint32 = 0
+
+
+def gm_reset():
+    gm_cr = 0
+    gm_pr = 0
+    gm_sr = 0
+    gm_ir = 0
+    gm_ocr1 = 0xFFFFFFFF
+    gm_cnt = 0
+    gm_acc = 0
+    gm_matches = 0
+    gm_bad = 0
+    gm_pended = 0
+    gm_waiten = 0
+
+
+def gm_irq() -> uint32:
+    if (gm_sr & 1) != 0 and (gm_ir & 1) != 0:
+        return 1
+    return 0
+
+
+def _step():
+    gm_cnt = gm_cnt + 1
+    if gm_cnt == gm_ocr1:
+        gm_sr = gm_sr | 1
+        gm_matches = gm_matches + 1
+
+
+def gm_tick():
+    if (gm_cr & 1) == 0 or ((gm_cr >> 6) & 7) != 1:
+        return
+    gm_acc = gm_acc + 24
+    while gm_acc >= (gm_pr & 0xFFF) + 1:
+        gm_acc = gm_acc - ((gm_pr & 0xFFF) + 1)
+        _step()
+
+
+# n model microseconds at once.
+def gm_run(us: uint32):
+    i: uint32 = 0
+    while i < us:
+        gm_tick()
+        i = i + 1
+
+
+def gm_rd(off: uint64) -> uint32:
+    if off == 0x0:
+        return gm_cr
+    if off == 0x4:
+        return gm_pr
+    if off == 0x8:
+        return gm_sr
+    if off == 0xC:
+        return gm_ir
+    if off == 0x10:
+        return gm_ocr1
+    if off == 0x24:
+        return gm_cnt
+    return 0
+
+
+def gm_wr(off: uint64, v: uint32):
+    if off == 0x0:
+        if (v & 0x8000) != 0:
+            gm_reset()
+            return
+        if (gm_cr & 1) == 0 and (v & 1) != 0 and (v & 2) != 0:
+            gm_cnt = 0
+            gm_acc = 0
+        if (v & 1) != 0 and (v & 0x200) == 0:
+            gm_bad = gm_bad + 1
+        gm_waiten = (v >> 3) & 1
+        gm_cr = v
+    elif off == 0x4:
+        gm_pr = v
+    elif off == 0x8:
+        gm_sr = gm_sr & (0xFFFFFFFF ^ (v & 0x3F))
+    elif off == 0xC:
+        gm_ir = v
+    elif off == 0x10:
+        gm_ocr1 = v
+
+
+def gm_nvic_pend(first_irq: uint32, v: uint32):
+    if first_irq <= 100 and first_irq + 32 > 100 and (v & (cast[uint32](1) << (100 - first_irq))) != 0:
+        gm_pended = gm_pended + 1

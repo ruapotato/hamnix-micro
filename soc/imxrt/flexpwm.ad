@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- FlexPWM: one edge-aligned output (channel B of one
+# submodule), for a backlight.
+#
+# UNTESTED ON HARDWARE; tested against a register model
+# (tests/imxrt/models/flexpwm_model.ad, tests/imxrt/pwrtest_main.ad).  The
+# set-up is PJRC's (teensy4/pwm.c, flexpwm_init and flexpwmWrite): the fault
+# inputs made inactive (FCTRL.FLVL = 1: a fault is a HIGH level, and the
+# inputs are low), the submodule independent (CTRL2.INDEP) and counting in
+# WAIT mode too (WAITEN), reloaded every full cycle (CTRL.FULL), INIT = 0,
+# VAL1 = the period - 1; channel B goes high at VAL4 = 0 and low at VAL5 =
+# the duty.  Values are written with the submodule's LDOK cleared (CLDOK)
+# and take effect at the next reload (the start of a PWM cycle) once LDOK
+# is set; the hardware clears LDOK then.
+#
+# The counter runs on the IPG clock (CTRL2.CLK_SEL = 0), which follows the
+# core clock on the RT1062 (soc/imxrt1062/clock.ad): a change of core
+# clock changes the PWM's FREQUENCY, never its duty (VAL5 / (VAL1 + 1)).
+# pwm_b_init picks the prescaler for the IPG clock it is given; with the
+# 20 kHz asked for at 150 MHz the frequency becomes 3.2 kHz at 24 MHz,
+# still far above flicker.
+#
+# Registers are 16 bits wide.  Per submodule n (offset 0x60 * n, NXP's
+# MIMXRT1062.h PWM_Type.SM[n]): INIT 0x02, CTRL2 0x04, CTRL 0x06, VAL0 0x0A,
+# VAL1 0x0E, VAL2 0x12, VAL3 0x16, VAL4 0x1A, VAL5 0x1E, OCTRL 0x22.
+
+from soc.imxrt.reg import reg_rd16, reg_wr16
+
+PWM1_BASE: uint64 = 0x403DC000
+PWM_OUTEN: uint64 = 0x180    # unchecked: PWM_Type.OUTEN offset 0x180 (header comment; check_regs cannot parse PWM_Type's nested SM[] struct)
+PWM_MCTRL: uint64 = 0x188    # unchecked: PWM_Type.MCTRL offset 0x188 (header comment; check_regs cannot parse PWM_Type's nested SM[] struct)
+PWM_FCTRL: uint64 = 0x18C    # unchecked: PWM_Type.FCTRL offset 0x18C (header comment; check_regs cannot parse PWM_Type's nested SM[] struct)
+PWM_FSTS: uint64 = 0x18E     # unchecked: PWM_Type.FSTS offset 0x18E (header comment; check_regs cannot parse PWM_Type's nested SM[] struct)
+PWM_FFILT: uint64 = 0x190    # unchecked: PWM_Type.FFILT offset 0x190 (header comment; check_regs cannot parse PWM_Type's nested SM[] struct)
+PWM_SM_STEP: uint64 = 0x60          # unchecked: PWM_Type.SM[] array step (header comment)
+PWM_SM_INIT: uint64 = 0x02          # unchecked: PWM_Type.SM[n].INIT array offset (header comment)
+PWM_SM_CTRL2: uint64 = 0x04         # unchecked: PWM_Type.SM[n].CTRL2 (header comment)
+PWM_SM_CTRL: uint64 = 0x06          # unchecked: PWM_Type.SM[n].CTRL (header comment)
+PWM_SM_VAL0: uint64 = 0x0A          # unchecked: PWM_Type.SM[n].VAL0 (header comment)
+PWM_SM_VAL1: uint64 = 0x0E          # unchecked: PWM_Type.SM[n].VAL1 (header comment)
+PWM_SM_VAL2: uint64 = 0x12          # unchecked: PWM_Type.SM[n].VAL2 (header comment)
+PWM_SM_VAL3: uint64 = 0x16          # unchecked: PWM_Type.SM[n].VAL3 (header comment)
+PWM_SM_VAL4: uint64 = 0x1A          # unchecked: PWM_Type.SM[n].VAL4 (header comment)
+PWM_SM_VAL5: uint64 = 0x1E          # unchecked: PWM_Type.SM[n].VAL5 (header comment)
+PWM_SM_OCTRL: uint64 = 0x22         # unchecked: PWM_Type.SM[n].OCTRL (header comment)
+PWM_CTRL2_INDEP: uint32 = 0x2000
+PWM_CTRL2_WAITEN: uint32 = 0x4000
+PWM_CTRL2_DBGEN: uint32 = 0x8000
+PWM_CTRL_FULL: uint32 = 0x400
+PWM_CTRL_PRSC: uint32 = 0x70
+PWM_CTRL_PRSC_SHIFT: uint32 = 4
+PWM_OUTEN_PWMB_EN_SHIFT: uint32 = 4
+PWM_MCTRL_LDOK_SHIFT: uint32 = 0
+PWM_MCTRL_CLDOK_SHIFT: uint32 = 4
+PWM_MCTRL_RUN_SHIFT: uint32 = 8
+PWM_FCTRL_FLVL: uint32 = 0xF000
+PWM_FSTS_FFLAG: uint32 = 0xF
+
+pwm_period: Array[4, uint32]        # VAL1 + 1 per submodule, as set
+
+
+def _sm(base: uint64, sm: uint32, reg: uint64) -> uint64:
+    return base + PWM_SM_STEP * cast[uint64](sm) + reg
+
+
+# MCTRL's LDOK and CLDOK bits act when written as 1, so a read-modify-write
+# must not copy them back: an LDOK still set (the reload has not happened
+# yet) would be written as 1 again next to a CLDOK.  Only `bits` of those
+# are written; RUN and the rest are kept.
+def _mctrl(base: uint64, bits: uint32):
+    reg_wr16(base + PWM_MCTRL, (reg_rd16(base + PWM_MCTRL) & 0xFF00) | bits)
+
+
+# Submodule `sm`'s channel B at about `freq` Hz from an IPG clock of
+# `ipg_hz`, duty 0 (low), running.  Returns the frequency it got.
+def pwm_b_init(base: uint64, sm: uint32, ipg_hz: uint32, freq: uint32) -> uint32:
+    if freq == 0 or sm > 3:
+        return 0
+    prsc: uint32 = 0
+    cnt: uint32 = ipg_hz / freq
+    while cnt > 65535 and prsc < 7:
+        prsc = prsc + 1
+        cnt = cnt / 2
+    if cnt < 2:
+        cnt = 2
+    if cnt > 65535:
+        cnt = 65535
+    m: uint32 = cast[uint32](1) << sm
+    reg_wr16(base + PWM_FCTRL, PWM_FCTRL_FLVL)            # PJRC: logic high = fault
+    reg_wr16(base + PWM_FSTS, PWM_FSTS_FFLAG)             # clear fault flags
+    reg_wr16(base + PWM_FFILT, 0)
+    _mctrl(base, m << PWM_MCTRL_CLDOK_SHIFT)
+    reg_wr16(_sm(base, sm, PWM_SM_CTRL2), PWM_CTRL2_INDEP | PWM_CTRL2_WAITEN | PWM_CTRL2_DBGEN)
+    reg_wr16(_sm(base, sm, PWM_SM_CTRL), PWM_CTRL_FULL | (prsc << PWM_CTRL_PRSC_SHIFT))
+    reg_wr16(_sm(base, sm, PWM_SM_OCTRL), 0)
+    reg_wr16(_sm(base, sm, PWM_SM_INIT), 0)
+    reg_wr16(_sm(base, sm, PWM_SM_VAL0), 0)
+    reg_wr16(_sm(base, sm, PWM_SM_VAL1), cnt - 1)
+    reg_wr16(_sm(base, sm, PWM_SM_VAL2), 0)
+    reg_wr16(_sm(base, sm, PWM_SM_VAL3), 0)
+    reg_wr16(_sm(base, sm, PWM_SM_VAL4), 0)
+    reg_wr16(_sm(base, sm, PWM_SM_VAL5), 0)
+    pwm_period[sm] = cnt
+    reg_wr16(base + PWM_OUTEN, reg_rd16(base + PWM_OUTEN) | (m << PWM_OUTEN_PWMB_EN_SHIFT))
+    _mctrl(base, m << PWM_MCTRL_LDOK_SHIFT)
+    reg_wr16(base + PWM_MCTRL, (reg_rd16(base + PWM_MCTRL) & 0xFF00) | (m << PWM_MCTRL_RUN_SHIFT))
+    return (ipg_hz >> prsc) / cnt
+
+
+# Duty in per mille (0 = always low, 1000 = always high).
+def pwm_b_duty(base: uint64, sm: uint32, permille: uint32):
+    if sm > 3:
+        return
+    if permille > 1000:
+        permille = 1000
+    p: uint32 = pwm_period[sm]
+    v: uint32 = cast[uint32](cast[uint64](p) * cast[uint64](permille) / 1000)
+    m: uint32 = cast[uint32](1) << sm
+    _mctrl(base, m << PWM_MCTRL_CLDOK_SHIFT)
+    reg_wr16(_sm(base, sm, PWM_SM_VAL5), v)
+    _mctrl(base, m << PWM_MCTRL_LDOK_SHIFT)

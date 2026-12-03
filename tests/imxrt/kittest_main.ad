@@ -24,17 +24,17 @@ from soc.imxrt1062.psram import psram_init, psram_test, psram_chips, psram_mb, p
 from tests.imxrt.models.flexspi_model import mf_reset, mf_regs, mf_qpi, mf_resets, mf_locked_writes, mf_bad_cmds, mf_lut
 from tests.imxrt.models.lpspi_model import ms_reset_all, ms_hook, ms_ccr, ms_tcr, ms_bad_frames
 from tests.imxrt.models.gpio_model import mg_reset
-from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H
-from drivers.display.st7796 import st7796_init, st_w, st_h
+from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H, sm_slpin, sm_dispoff, sm_asleep, sm_shown
+from drivers.display.st7796 import st7796_init, st_w, st_h, st_asleep, st_sleeps, st_wakes
 from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, cc_pal, CC_RUN
-from drivers.display.draw import draw_setup, draw_commit, draw_scene_write, draw_console, draw_ctl, draw_ctl_text, draw_scene_text, draw_mem_size, dr_nops, draw_event_text, draw_event_inject, dr_last_px, dr_last_rects, draw_keyin
+from drivers.display.draw import draw_power_hooks, dr_screen, dr_bl, draw_setup, draw_commit, draw_scene_write, draw_console, draw_ctl, draw_ctl_text, draw_scene_text, draw_mem_size, dr_nops, draw_event_text, draw_event_inject, dr_last_px, dr_last_rects, draw_keyin
 from drivers.input.ft6336 import ft_swap
 from drivers.input.cardkb import cardkb_key, cardkb_set_output, cardkb_poll, ck_errors
 from soc.imxrt.lpi2c import lpi2c_init, lpi2c_write, lpi2c_read
 from drivers.i2c.bus import i2c_set_controller
 from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_ck_key, mi_ck_present, mi_ck_reads, mi_tx_lost
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_touch2, ftm_lift, ftm_present, ftm_reg, ftm_bad_writes, ftm_writes
-from drivers.input.ft6336 import ft6336_probe, ft6336_poll, ft6336_event_text, ft6336_ctl, ft6336_ctl_text, ft6336_pending, ft_chip, ft_vendor, ft_present, ft_dropped
+from drivers.input.ft6336 import ft_idle, ft6336_probe, ft6336_poll, ft6336_event_text, ft6336_ctl, ft6336_ctl_text, ft6336_pending, ft_chip, ft_vendor, ft_present, ft_dropped
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 
@@ -126,8 +126,20 @@ def _rst(level: uint32) -> int32:
     return 0
 
 
+# The model needs no time; the delays the driver asks for are logged with
+# how many commands the panel had seen when it asked (the order checks of
+# test_screen).
+ms_log_cmd: Array[16, uint32]
+ms_log_ms: Array[16, uint32]
+ms_log_n: uint32 = 0
+
+
 def _ms(ms: uint32) -> int32:
-    return 0                            # the model needs no time
+    if ms_log_n < 16:
+        ms_log_cmd[ms_log_n] = sm_ncmd
+        ms_log_ms[ms_log_n] = ms
+        ms_log_n = ms_log_n + 1
+    return 0
 
 
 def _glyph_at(x: uint32, y: uint32, ch: uint32, fg: uint32, bg: uint32) -> uint32:
@@ -290,9 +302,9 @@ def test_draw():
     check(_str_at(18, 130, "Hello from /dev/draw", 0xFFE0, 0x0010), "draw: glyphs: the 20 characters at (18,130), pixel for pixel, ink only")
     check(_str_at(240, 200, "baseline 211", 0x07E0, 0x0010), "draw: text: y is the baseline (cell top 11 above); an alpha byte is ignored")
     check(cast[uint32](sm_px(470, 310) == 0x07E0 and sm_px(479, 319) == 0x07E0 and sm_px(469, 309) == 0xFFFF), "draw: a fill off the edge is clipped to the screen")
-    t: Array[160, uint8]
-    l: uint64 = draw_ctl_text(&t[0], 160)
-    check(same_str(&t[0], l, "size 480 320 depth 16 gen 1 ops 6 pixels 153600 bands 20 console 0 last 153600 rects 1\n"), "draw: ctl: size, 1 commit, 6 ops, 153600 pixels in 20 bands of 16 rows, console off, the last commit 1 rectangle")
+    t: Array[224, uint8]
+    l: uint64 = draw_ctl_text(&t[0], 224)
+    check(same_str(&t[0], l, "size 480 320 depth 16 gen 1 ops 6 pixels 153600 bands 20 console 0 last 153600 rects 1 screen on backlight 100\n"), "draw: ctl: size, 1 commit, 6 ops, 153600 pixels in 20 bands of 16 rows, console off, the last commit 1 rectangle, screen on")
     sl: Array[1, uint64]
     sp: Ptr[uint8] = draw_scene_text(&sl[0])
     check(cast[uint32](dr_nops == 6) & same_str(sp, sl[0], SCENE1), "draw: the scene file reads back the committed list")
@@ -647,6 +659,67 @@ def test_draw2():
     ms_hook = 0
 
 
+# ---- the screen's power (draw.ad draw_screen, st7796 sleep/wake) -----------
+bl_last: uint32 = 9999
+bl_calls: uint32 = 0
+idle_last: uint32 = 9
+idle_calls: uint32 = 0
+
+
+def _bl_hook(permille: uint32) -> int32:
+    bl_last = permille
+    bl_calls = bl_calls + 1
+    return 0
+
+
+def _idle_hook(on: uint32) -> int32:
+    idle_last = on
+    idle_calls = idle_calls + 1
+    return 0
+
+
+def _logged(at: uint32, ms: uint32) -> uint32:
+    i: uint32 = 0
+    while i < ms_log_n:
+        if ms_log_cmd[i] == at and ms_log_ms[i] >= ms:
+            return 1
+        i = i + 1
+    return 0
+
+
+def test_screen():
+    ms_hook = 1
+    draw_power_hooks(_bl_hook, _idle_hook)
+    check(cast[uint32](dr_screen == 2 and sm_asleep == 0 and sm_shown == 1), "screen: on after start-up (the controller awake, display on)")
+    check(cast[uint32](dctl("backlight 80") == 12 and bl_last == 800 and dr_bl == 80), "screen: backlight 80 -> the board's PWM at 800 per mille")
+    check(cast[uint32](dctl("dim 25") == 6 and dr_screen == 1 and bl_last == 250 and sm_asleep == 0), "screen: dim 25: the backlight at 25 %, the panel still on")
+    ms_log_n = 0
+    n0: uint32 = sm_ncmd
+    s0: uint32 = sm_slpin
+    p0: uint32 = sm_pixels
+    check(cast[uint32](dctl("blank") == 5 and dr_screen == 0 and bl_last == 0 and idle_last == 1 and ft_idle == 1), "screen: blank: backlight 0, the touch panel and the keyboard told (slow polling, monitor mode)")
+    check(cast[uint32](sm_ncmd == n0 + 2 and sm_dispoff == 1 and sm_slpin == s0 + 1 and sm_asleep == 1 and sm_shown == 0 and st_asleep == 1), "screen: blank: DISPOFF then SLPIN, nothing else, the controller asleep")
+    check(_logged(n0 + 2, 5), "screen: blank: the driver waits 5 ms after SLPIN (ST7796S: before any new command)")
+    check(cast[uint32](sm_pixels == p0), "screen: blank sends no pixels (the picture stays in the controller's memory)")
+    blc: uint32 = bl_calls
+    check(cast[uint32](dctl("blank") == 5 and sm_ncmd == n0 + 2 and bl_calls == blc), "screen: blank again: nothing sent")
+    check(cast[uint32](dctl("backlight 60") == 12 and bl_calls == blc and dr_bl == 0), "screen: backlight while off: remembered, the backlight stays off")
+    ms_log_n = 0
+    n1: uint32 = sm_ncmd
+    check(cast[uint32](dctl("unblank") == 7 and dr_screen == 2 and bl_last == 600 and idle_last == 0 and ft_idle == 0), "screen: unblank: the remembered backlight (60 %), polling fast again")
+    check(cast[uint32](sm_ncmd == n1 + 2 and sm_order[0] == 1 and sm_asleep == 0 and sm_shown == 1 and st_asleep == 0 and st_sleeps == 1 and st_wakes == 1), "screen: unblank: SLPOUT then DISPON, the controller awake")
+    check(_logged(n1 + 1, 120), "screen: unblank: the driver waits 120 ms between SLPOUT and DISPON")
+    check(cast[uint32](sm_pixels == p0), "screen: unblank sends no pixels either: the old picture comes back from the controller's memory")
+    t: Array[224, uint8]
+    l: uint64 = draw_ctl_text(&t[0], 224)
+    want: Ptr[uint8] = " screen on backlight 60\n"
+    k: uint64 = 0
+    while want[k] != 0:
+        k = k + 1
+    check(cast[uint32](l > k) & same_str(&t[l - k], k, want), "screen: the ctl file ends in \"screen on backlight 60\"")
+    ms_hook = 0
+
+
 def main() -> int32:
     kputs("\nHamnix Micro Teensy kit test (register models, QEMU mps2-an500)\n")
     test_psram()
@@ -655,6 +728,7 @@ def main() -> int32:
     test_cardkb()
     test_bus()
     test_draw2()
+    test_screen()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:
         kputs("unmodelled access at ")

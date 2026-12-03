@@ -3,10 +3,10 @@
 # Hamnix Micro -- busy-wait delays for the i.MX RT drivers.
 #
 # Driver code waits for hardware with a time limit, and a few sequences need
-# a minimum delay (an SD card wants 1 ms after power-up).  Hamnix Micro does not
-# set the core clock (it runs on whatever the boot ROM left), so a delay is
-# counted in core cycles at the HIGHEST frequency the part allows: if the
-# core is slower, every delay is longer than asked, never shorter.
+# a minimum delay (an SD card wants 1 ms after power-up).  Until the board
+# has a fixed microsecond counter (delay_use_ref) a delay is counted in
+# core cycles at the HIGHEST frequency the part allows: if the core is
+# slower, every delay is longer than asked, never shorter.
 #
 # The cycle counter is the DWT's CYCCNT.  If it does not count (not
 # implemented, or the trace block is held off), the loop still ends: it also
@@ -35,7 +35,28 @@ def delay_init(max_core_mhz: uint32):
     reg_wr(DWT_CTRL, reg_rd(DWT_CTRL) | 1)       # CYCCNTENA
 
 
+# A microsecond counter that does not follow the core clock (the RT1062's
+# GPT, soc/imxrt1062/gpt.ad), once the board has one: from then on a delay
+# is counted on it, so it stays right when the core clock changes
+# (soc/imxrt1062/clock.ad) -- before, a delay counted in cycles at the
+# highest clock would last 25 times longer at 24 MHz, and one begun at
+# 24 MHz and finished at 600 MHz would be cut short.
+delay_ref: Fn[uint32]
+delay_ref_set: uint32 = 0
+
+
+def delay_use_ref(f: Fn[uint32]):
+    delay_ref = f
+    delay_ref_set = 1
+
+
 def delay_us(us: uint32):
+    if delay_ref_set != 0:
+        r: Fn[uint32] = delay_ref
+        t0: uint32 = r()
+        while r() - t0 < us + 1:        # + 1: a partial first microsecond
+            pass
+        return
     need: uint32 = us * delay_cycles_per_us
     start: uint32 = reg_rd(DWT_CYCCNT)
     spins: uint32 = 0

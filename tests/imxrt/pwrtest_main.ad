@@ -1,0 +1,338 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Power test image (QEMU mps2-an500; tests/imxrt/pwrtest.sh): the Teensy's
+# power code, compiled unchanged, against register models:
+#
+#   soc/imxrt1062/clock.ad    the core clock levels (600, 396, 150, 24 MHz)
+#                             against the CCM/DCDC model, which checks the
+#                             order of every write (tests/imxrt/models/
+#                             ccm_model.ad: voltage before frequency, no
+#                             change to a clock in use, handshakes, IPG
+#                             and AHB limits), and that the roots of the
+#                             LPUART, LPI2C, LPSPI, uSDHC1, PERCLK and
+#                             FlexSPI do not move
+#   soc/imxrt1062/gpt.ad      the tick on GPT1: periodic, late, tickless,
+#                             woken early, the compare races
+#   soc/imxrt1062/lpm.ad      WAIT mode with ERR050143's workaround
+#   soc/imxrt/flexpwm.ad      the backlight's PWM: duty, frequency, the
+#                             buffered registers
+#
+# The models are my reading of the manuals, not an independent oracle; what
+# this proves is that the code does what that reading requires.  Each model
+# check is also shown to catch a wrong sequence (the "oracle" checks).
+#
+# Output: "PASS name" / "FAIL name" per check, then the exit status line.
+
+from kernel.start import hmicro_start
+from kernel.fault import hmicro_fault
+from kernel.print import kputs, kputc, kput_u64, kput_hex32
+from soc.imxrt.reg import m_ccm, m_analog, m_gpr, m_unmodelled, m_unmodelled_addr, reg_wr
+from soc.imxrt.delay import model_time_us
+from tests.imxrt.models.ccm_model import cm_live, cm_reset, cm_viol, cm_first, cm_mv, cm_never_lock, cm_ahb, cm_ipg, cm_max_ahb, cm_max_ipg, cm_core_changes, cm_lpm_sets, cm_gpc, cm_dcdc
+from tests.imxrt.models.gpt_model import gm_reset, gm_run, gm_cnt, gm_cr, gm_pr, gm_sr, gm_ir, gm_ocr1, gm_irq, gm_matches, gm_bad, gm_pended, gm_waiten, gm_tick
+from tests.imxrt.models.flexpwm_model import pm_reset, pm_reload, pm_b_live, pm_b_permille, pm_b_hz, pm_lost, pm_loads, pm_ambig
+from soc.imxrt1062.soc import clk_read, clk_freq, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI, F_PLL1
+from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_last_err, clk_timeouts, clk_level, clk_switches, clk_lv_hz, clk_lv_mv
+from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_last, gpt_late, GPT1_BASE, GPT1_IRQ
+from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits
+from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
+
+failures: uint32 = 0
+roots: Array[6, uint32]
+
+
+def check(ok: uint32, name: Ptr[uint8]):
+    if ok != 0:
+        kputs("PASS ")
+    else:
+        kputs("FAIL ")
+        failures = failures + 1
+    kputs(name)
+    kputc(10)
+
+
+def info(name: Ptr[uint8], v: uint64):
+    kputs("INFO ")
+    kputs(name)
+    kputs(" ")
+    kput_u64(v)
+    kputc(10)
+
+
+# ---- clocks ----------------------------------------------------------------
+# What the boot ROM might leave (the Teensy's real values are for the first
+# boot report): the core at 396 MHz from the ARM PLL (792 / 2), IPG / 4,
+# PLL2 528 and PLL3 480 running with their PFDs, FlexSPI from PLL3 PFD0,
+# LPUART and LPI2C on the oscillator, LPSPI from PLL2 / 4, uSDHC1 from PLL2
+# PFD0, the core at 1150 mV.
+def rom_state(pre_periph: uint32):
+    i: uint32 = 0
+    while i < 64:
+        m_ccm[i] = 0
+        i = i + 1
+    i = 0
+    while i < 128:
+        m_analog[i] = 0
+        i = i + 1
+    i = 0
+    while i < 32:
+        m_gpr[i] = 0
+        i = i + 1
+    m_ccm[0x10 >> 2] = 1                                # CACRR: ARM_PODF /2
+    m_ccm[0x14 >> 2] = (3 << 8)                         # CBCDR: IPG /4, AHB /1, PERIPH_CLK_SEL 0
+    m_ccm[0x18 >> 2] = (pre_periph << 18) | (2 << 4) | (3 << 26)   # CBCMR: PRE_PERIPH, LPSPI = PLL2 /4, PERIPH_CLK2 = PLL3
+    m_ccm[0x1C >> 2] = (3 << 29) | (1 << 16)            # CSCMR1: FlexSPI = PLL3 PFD0, uSDHC1 = PLL2 PFD0, PERCLK = IPG
+    m_ccm[0x24 >> 2] = 0x40 | (1 << 11)                 # CSCDR1: UART = osc, uSDHC1 /2
+    m_ccm[0x38 >> 2] = 0x40000                          # CSCDR2: LPI2C = osc
+    m_ccm[0x80 >> 2] = 0xFFFFFFFF
+    m_analog[0] = 0x80002000 | 66                       # PLL_ARM: LOCK ENABLE, 792 MHz
+    m_analog[0x10 >> 2] = 0x80003000                    # PLL_USB1: LOCK, ENABLE, POWER, 480 MHz
+    m_analog[0x30 >> 2] = 0x80002001                    # PLL_SYS: LOCK, ENABLE, 528 MHz
+    m_analog[0x60 >> 2] = 1
+    m_analog[0xF0 >> 2] = 0x0F1A2318                    # PFD_480: PFD0 frac 24 (360 MHz) ...
+    m_analog[0x100 >> 2] = 0x2018101B                   # PFD_528: PFD0 27 = 352, PFD2 24 = 396 ...
+    cm_reset(&m_ccm[0], &m_analog[0], &m_gpr[0])
+    clk_level = 0xFF                                    # the ROM's clock: no level of ours
+
+
+def save_roots():
+    clk_read()
+    roots[0] = clk_freq[F_UART]
+    roots[1] = clk_freq[F_LPI2C]
+    roots[2] = clk_freq[F_LPSPI]
+    roots[3] = clk_freq[F_USDHC1]
+    roots[4] = clk_freq[F_PERCLK]
+    roots[5] = clk_freq[F_FLEXSPI]
+
+
+def roots_same() -> uint32:
+    clk_read()
+    return cast[uint32](roots[0] == clk_freq[F_UART] and roots[1] == clk_freq[F_LPI2C] and roots[2] == clk_freq[F_LPSPI] and roots[3] == clk_freq[F_USDHC1] and roots[4] == clk_freq[F_PERCLK] and roots[5] == clk_freq[F_FLEXSPI])
+
+
+seq: Array[12, uint32]
+
+
+def test_clocks():
+    clk_levels_init()
+    rom_state(3)
+    cm_live = 1
+    clk_read()
+    check(cast[uint32](clk_freq[F_CORE] == 396000000 and cm_ahb(&m_ccm[0], &m_analog[0]) == 396000000), "clock model: the ROM-like start, 396 MHz by soc.ad's decoding and by the model's own")
+    clk_perclk_osc()
+    clk_read()
+    check(cast[uint32](clk_freq[F_PERCLK] == 24000000 and (m_ccm[0x1C >> 2] & 0x7F) == 0x40 and (m_ccm[0x1C >> 2] & 0xFFFFFF80) == ((3 << 29) | (1 << 16))), "PERCLK (GPT, PIT) on the 24 MHz oscillator / 1, the rest of CSCMR1 unchanged")
+    check(clk_scaling_ok(), "FlexSPI's root (PLL3 PFD0) does not depend on the core clock: scaling allowed")
+    save_roots()
+    info("LPUART root Hz", cast[uint64](roots[0]))
+    info("LPSPI root Hz", cast[uint64](roots[2]))
+    info("uSDHC1 root Hz", cast[uint64](roots[3]))
+    info("FlexSPI root Hz", cast[uint64](roots[5]))
+    # every level after every other
+    seq[0] = 0
+    seq[1] = 1
+    seq[2] = 2
+    seq[3] = 3
+    seq[4] = 0
+    seq[5] = 3
+    seq[6] = 2
+    seq[7] = 1
+    seq[8] = 3
+    seq[9] = 1
+    seq[10] = 0
+    seq[11] = 2
+    allok: uint32 = 1
+    vok: uint32 = 1
+    rok: uint32 = 1
+    i: uint32 = 0
+    while i < 12:
+        lv: uint32 = seq[i]
+        hz: uint32 = clk_set_level(lv)
+        ahb: uint32 = cm_ahb(&m_ccm[0], &m_analog[0])
+        if hz != clk_lv_hz[lv] or ahb != clk_lv_hz[lv] or clk_level != lv:
+            allok = 0
+            kputs("  level ")
+            kput_u64(cast[uint64](lv))
+            kputs(": soc.ad says ")
+            kput_u64(cast[uint64](hz))
+            kputs(", the model ")
+            kput_u64(cast[uint64](ahb))
+            kputc(10)
+        if cm_mv != clk_lv_mv[lv] or clk_dcdc_mv() != clk_lv_mv[lv]:
+            vok = 0
+        if roots_same() == 0:
+            rok = 0
+        i = i + 1
+    check(allok, "clock: 12 changes covering every pair of levels, each lands on its frequency (soc.ad's decoding and the model's agree)")
+    check(vok, "clock: the core voltage after each change is the level's (1250, 1150, 1150, 950 mV)")
+    check(cast[uint32](cm_viol == 0), "clock: no ordering error in any change (voltage before frequency, no live clock touched, handshakes awaited, PLL locked before use)")
+    if cm_viol != 0:
+        info("first model violation code", cast[uint64](cm_first))
+    check(cast[uint32](cm_max_ahb <= 600000000 and cm_max_ipg <= 150000000), "clock: AHB never above 600 MHz, IPG never above 150 MHz at any step")
+    info("highest IPG seen", cast[uint64](cm_max_ipg))
+    check(rok, "clock: the LPUART, LPI2C, LPSPI, uSDHC1, PERCLK and FlexSPI roots are the same after every change")
+    clk_set_level(3)
+    check(cast[uint32]((m_analog[0] & 0x1000) != 0 and (m_ccm[0x14 >> 2] & 0x2000000) != 0 and ((m_ccm[0x18 >> 2] >> 12) & 3) == 1), "clock: at 24 MHz the core is on the oscillator and the ARM PLL is powered down")
+    clk_set_level(0)
+    pll: uint32 = m_analog[0]
+    clk_set_level(2)
+    check(cast[uint32](m_analog[0] == pll and (m_analog[0] & 0x80000000) != 0), "clock: 600 -> 150 MHz keeps the ARM PLL as it was (no new lock, only ARM_PODF)")
+    clk_read()
+    check(cast[uint32](clk_freq[F_IPG] == 150000000 and clk_freq[F_CORE] == 150000000), "clock: 150 MHz with IPG / 1 = 150 MHz")
+    # from a ROM that runs the core from a PLL2 PFD: PRE_PERIPH moves to the ARM PLL
+    rom_state(1)
+    cm_live = 1
+    clk_read()
+    f0: uint32 = clk_freq[F_CORE]
+    hz2: uint32 = clk_set_level(0)
+    check(cast[uint32](f0 == 396000000 and hz2 == 600000000 and ((m_ccm[0x18 >> 2] >> 18) & 3) == 3 and cm_viol == 0), "clock: from the core on PLL2 PFD2 (pre-periph 1): 600 MHz on the ARM PLL, pre-periph switched while not selected")
+    # refusals
+    rom_state(3)
+    cm_live = 1
+    m_ccm[0x1C >> 2] = m_ccm[0x1C >> 2] & (0xFFFFFFFF ^ 0x60000000)     # FlexSPI from semc_clk_root_pre
+    before: uint32 = m_ccm[0x14 >> 2]
+    hz3: uint32 = clk_set_level(0)
+    check(cast[uint32](hz3 == 0 and clk_last_err == 5 and m_ccm[0x14 >> 2] == before and cm_core_changes == 0 and clk_scaling_ok() == 0), "clock: refused when FlexSPI's root could follow the core clock (error 5), nothing written")
+    rom_state(3)
+    cm_live = 1
+    m_ccm[0x14 >> 2] = m_ccm[0x14 >> 2] | 0x2000000                       # the core on PERIPH_CLK2 = PLL3 (not ours)
+    hz4: uint32 = clk_set_level(2)
+    check(cast[uint32](hz4 == 0 and clk_last_err == 6 and cm_viol == 0), "clock: refused when the core is on PERIPH_CLK2 from another source (error 6)")
+    # a PLL that never locks: the core stays on the oscillator, at a voltage for it
+    rom_state(3)
+    cm_live = 1
+    clk_set_level(3)
+    cm_never_lock = 1
+    t0: uint32 = clk_timeouts
+    hz5: uint32 = clk_set_level(0)
+    check(cast[uint32](hz5 <= 24000000 and hz5 != 0 and clk_last_err == 3 and clk_timeouts == t0 + 1 and (m_ccm[0x14 >> 2] & 0x2000000) != 0 and cm_viol == 0 and cm_mv == 950), "clock: an ARM PLL that never locks leaves the core on the oscillator at 950 mV, the time-out counted")
+    cm_never_lock = 0
+    # the oracle catches wrong sequences
+    rom_state(3)
+    cm_live = 1
+    clk_set_level(0)
+    reg_wr(0x4008000C, 6)                               # DCDC to 950 mV at 600 MHz
+    check(cast[uint32](cm_viol != 0 and cm_first == 2), "oracle: the model catches a voltage lowered under a running 600 MHz core")
+    rom_state(3)
+    cm_live = 1
+    reg_wr(0x400D8000, 0x2000 | 80)                     # rewrite the ARM PLL the core runs from
+    check(cast[uint32](cm_viol != 0 and cm_first == 3), "oracle: the model catches the ARM PLL rewritten under the core")
+    rom_state(3)
+    cm_live = 1
+    reg_wr(0x400FC014, m_ccm[0x14 >> 2] & (0xFFFFFFFF ^ 0x300))        # IPG / 1 at 396 MHz
+    check(cast[uint32](cm_viol != 0 and cm_first == 1), "oracle: the model catches IPG above 150 MHz")
+    cm_live = 0
+
+
+# ---- the tick on GPT1 ------------------------------------------------------
+def test_gpt():
+    rom_state(3)
+    clk_perclk_osc()
+    gm_reset()
+    gpt_tick_init(GPT1_BASE, 1000)
+    check(cast[uint32]((gm_pr & 0xFFF) == 23 and ((gm_cr >> 6) & 7) == 1 and (gm_cr & 0x200) != 0 and gm_waiten == 1 and (gm_cr & 3) == 3 and (gm_ir & 1) == 1 and gm_ocr1 == 1000 and gm_bad == 0), "gpt: PERCLK / 24 = 1 MHz, free run, counting in WAIT, compare 1 at the first tick, its interrupt on")
+    check(cast[uint32](((m_ccm[0x6C >> 2] >> 20) & 15) == 15), "gpt: both GPT1 clock gates on in run and wait (CCGR1 CG10, CG11 = 3)")
+    gm_run(999)
+    a0: uint32 = gm_irq()
+    gm_run(1)
+    check(cast[uint32](a0 == 0 and gm_irq() == 1 and gm_cnt == 1000), "gpt: the compare fires exactly at count 1000 (1 ms), not before")
+    n: uint32 = gpt_tick_ack()
+    check(cast[uint32](n == 1 and gm_irq() == 0 and gm_ocr1 == 2000), "gpt: the handler counts 1 tick, clears the flag, aims at 2000")
+    gm_run(3500)                                        # interrupts held off for 3.5 ms
+    n = gpt_tick_ack()
+    check(cast[uint32](n == 3 and gm_ocr1 == 5000 and gpt_last == 4000), "gpt: 3.5 ms late: 3 ticks counted at once, the next at 5000")
+    # tickless: 250 ticks
+    r: uint32 = gpt_tick_stop_for(250)
+    m0: uint32 = gm_matches
+    gm_run(4000 + 250000 - 4500 - 1)
+    early: uint32 = gm_matches - m0
+    gm_run(1)
+    check(cast[uint32](r == 1 and gm_ocr1 == 254000 and early == 0 and gm_irq() == 1), "gpt: stopped for 250 ticks: no interrupt until count 254000, then one")
+    n = gpt_tick_resume()
+    check(cast[uint32](n == 250 and gm_irq() == 0 and gm_ocr1 == 255000), "gpt: resumed: 250 ticks passed, the periodic compare back at the next tick")
+    # woken early by something else
+    gpt_tick_stop_for(100)
+    gm_run(30500)
+    n = gpt_tick_resume()
+    check(cast[uint32](n == 30 and gm_ocr1 == gpt_last + 1000 and gm_cnt - gpt_last == 500), "gpt: woken after 30.5 ms of a 100 ms stop: 30 ticks, the half tick kept for the next")
+    # a tick already due: no long stop
+    gm_run(1200)                                        # past the compare, interrupt pending
+    ocr: uint32 = gm_ocr1
+    r = gpt_tick_stop_for(50)
+    check(cast[uint32](r == 0 and gm_ocr1 == ocr), "gpt: a tick already due: the stop is refused and the compare left alone")
+    n = gpt_tick_ack()
+    check(cast[uint32](n == 1 and gm_cnt - gpt_last == 700), "gpt: ... and the pending tick is counted by the handler")
+    # 10 s of ticks with random interrupt latency: the clock never drifts
+    total: uint64 = 0
+    seed: uint32 = 12345
+    start_last: uint32 = gpt_last
+    k: uint32 = 0
+    while k < 2000:
+        seed = seed * 1103515245 + 12345
+        gm_run(1000 + ((seed >> 16) % 4000))
+        total = total + cast[uint64](gpt_tick_ack())
+        k = k + 1
+    check(cast[uint32](total == cast[uint64]((gm_cnt - start_last) / 1000) and gm_cnt - gpt_last < 1000 and gm_ocr1 == gpt_last + 1000), "gpt: 2000 interrupts each 1 to 5 ms late: ticks counted = counter / 1000 exactly")
+    info("ticks counted in the latency run", total)
+
+
+# ---- WAIT mode -------------------------------------------------------------
+def test_lpm():
+    rom_state(3)
+    cm_live = 1
+    lpm_init(GPT1_IRQ)
+    check(cast[uint32]((m_gpr[1] & 0x1000) != 0 and (cm_gpc[2] & (1 << 9)) != 0 and (cm_gpc[4] & (1 << 4)) == 0 and (m_ccm[0x54 >> 2] & 3) == 0), "lpm: GPR1.GINT keeps IRQ 41 pending, the GPC masks it; GPT1 (IRQ 100) unmasked; CLPCR in RUN")
+    lpm_wait_arm()
+    clpcr: uint32 = m_ccm[0x54 >> 2]
+    check(cast[uint32](cm_viol == 0 and cm_lpm_sets == 1 and lpm_waits == 1), "lpm: CLPCR set to WAIT with IRQ 41 unmasked at that moment (ERR050143)")
+    check(cast[uint32]((clpcr & 3) == 1 and (clpcr & 0x20) != 0 and (clpcr & 0x0C280600) == 0x0C280600), "lpm: WAIT with ARM_CLK_DIS_ON_LPM and NXP's SDK bits (MASK_SCU_IDLE, MASK_L2CC_IDLE, STBY_COUNT, BYPASS_LPM_HS0/1)")
+    check(cast[uint32]((cm_gpc[2] & (1 << 9)) != 0), "lpm: IRQ 41 masked again in the GPC right after")
+    lpm_run()
+    check(cast[uint32]((m_ccm[0x54 >> 2] & 0x23) == 0), "lpm: after the wake CLPCR is back in RUN, ARM_CLK_DIS_ON_LPM clear")
+    # the oracle: LPM set with 41 masked
+    reg_wr(0x400FC054, 1)
+    check(cast[uint32](cm_viol == 1 and cm_first == 8), "oracle: the model catches CLPCR set to WAIT without the erratum's unmask")
+    cm_live = 0
+
+
+# ---- the backlight's PWM ---------------------------------------------------
+def test_pwm():
+    pm_reset()
+    f: uint32 = pwm_b_init(PWM1_BASE, 3, 150000000, 20000)
+    pm_reload()
+    check(cast[uint32](f == 20000 and pm_b_live(3) == 1 and pm_b_permille(3) == 0 and pm_b_hz(3, 150000000) == 20000), "pwm: FlexPWM1 submodule 3 channel B at 20 kHz from a 150 MHz IPG, running, faults inactive, duty 0")
+    pwm_b_duty(PWM1_BASE, 3, 500)
+    pm_reload()
+    d1: uint32 = pm_b_permille(3)
+    pwm_b_duty(PWM1_BASE, 3, 1000)
+    pm_reload()
+    d2: uint32 = pm_b_permille(3)
+    pwm_b_duty(PWM1_BASE, 3, 250)
+    pm_reload()
+    d3: uint32 = pm_b_permille(3)
+    pwm_b_duty(PWM1_BASE, 3, 0)
+    pm_reload()
+    d4: uint32 = pm_b_permille(3)
+    check(cast[uint32](d1 == 500 and d2 == 1000 and d3 == 250 and d4 == 0 and pm_lost == 0 and pm_ambig == 0), "pwm: duty 50 %, 100 %, 25 %, 0 % as asked; no write lost to a set LDOK, never LDOK and CLDOK together")
+    pwm_b_duty(PWM1_BASE, 3, 700)
+    pwm_b_duty(PWM1_BASE, 3, 400)                       # again before the reload: LDOK still set
+    pm_reload()
+    check(cast[uint32](pm_b_permille(3) == 400 and pm_lost == 0 and pm_ambig == 0), "pwm: two changes within one PWM cycle: the second wins, nothing lost or ambiguous")
+    check(cast[uint32](pm_b_hz(3, 24000000) == 3200), "pwm: at a 24 MHz IPG (core at 24 MHz) the same duty at 3.2 kHz")
+    f2: uint32 = pwm_b_init(PWM1_BASE, 0, 150000000, 1000)
+    pm_reload()
+    check(cast[uint32](f2 == 1000 and pm_b_hz(0, 150000000) == 1000), "pwm: 1 kHz needs the prescaler (/4): 1000 Hz")
+
+
+def main() -> int32:
+    kputs("\nHamnix Micro i.MX RT power test (register models, QEMU mps2-an500)\n")
+    test_clocks()
+    test_gpt()
+    test_lpm()
+    test_pwm()
+    check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
+    if m_unmodelled != 0:
+        kputs("unmodelled access at ")
+        kput_hex32(cast[uint32](m_unmodelled_addr))
+        kputc(10)
+    return cast[int32](failures)

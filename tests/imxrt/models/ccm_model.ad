@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Model of the i.MX RT1062 clock controller's moving parts and the core
+# supply, for the power test (tests/imxrt/pwrtest_main.ad): the CCM and
+# CCM_ANALOG registers of tests/imxrt/models/reg.ad (plain memory there)
+# get behaviour, and DCDC, GPC and IOMUXC_GPR's GPR1 are added.  Off
+# (cm_live = 0) nothing changes for the other tests.  My reading of the
+# RT1060 reference manual, NXP's data sheet (IMXRT1060CEC table 10) and
+# errata (IMXRT1060CE, ERR050143); not an independent oracle, except that
+# the core clock is decoded here by code of its own, not soc.ad's.
+#
+# Behaviour (live):
+#   CDHIPR       a write that changes PERIPH_CLK_SEL, PERIPH_CLK2_SEL,
+#                AHB_PODF or ARM_PODF sets its busy bit, which clears after
+#                CM_BUSY_READS reads of CDHIPR
+#   PLL_ARM      LOCK clears on any write and sets after CM_LOCK_READS
+#                reads with ENABLE set and POWERDOWN clear
+#                (cm_never_lock = 1: it never does)
+#   DCDC REG3    a change of TRG clears REG0.STS_DC_OK, which sets after
+#                CM_DC_READS reads of REG0; the core voltage is the new
+#                target only from then on (cm_mv)
+# Checked on every write; each failure counted in cm_viol with the first
+# code in cm_first:
+#   1  AHB above 600 MHz or IPG above 150 MHz
+#   2  the core clock above what the voltage allows (> 528 MHz: 1250 mV,
+#      > 24 MHz: 1150 mV, else 950 mV)
+#   3  the ARM PLL written while the core runs from it
+#   4  PERIPH_CLK2_SEL changed while PERIPH_CLK2 is selected
+#   5  PRE_PERIPH_CLK_SEL changed while PRE_PERIPH_CLK is selected
+#   6  the core switched onto an ARM PLL that is not locked
+#   7  CBCDR, CBCMR or CACRR written while a handshake is in progress
+#   8  CLPCR.LPM set non-zero with IRQ 41 masked in the GPC or GPR1.GINT
+#      clear (ERR050143's workaround not followed)
+
+CM_CCM: uint64 = 0x400FC000
+CM_ANALOG: uint64 = 0x400D8000
+CM_DCDC: uint64 = 0x40080000
+CM_GPC: uint64 = 0x400F4000
+CM_BUSY_READS: uint32 = 3
+CM_LOCK_READS: uint32 = 5
+CM_DC_READS: uint32 = 4
+
+cm_live: uint32 = 0
+cm_never_lock: uint32 = 0
+cm_viol: uint32 = 0
+cm_first: uint32 = 0
+cm_busy: uint32 = 0                 # CDHIPR bits in progress
+cm_busy_left: uint32 = 0
+cm_lock_left: uint32 = 0
+cm_dcdc: Array[4, uint32]
+cm_dc_left: uint32 = 0
+cm_mv: uint32 = 1150                # the core voltage in effect
+cm_gpc: Array[16, uint32]
+cm_max_ahb: uint32 = 0              # the highest AHB and IPG seen
+cm_max_ipg: uint32 = 0
+cm_core_changes: uint32 = 0         # writes that changed the core clock
+cm_lpm_sets: uint32 = 0             # CLPCR LPM written non-zero
+
+
+def cm_reset(ccm: Ptr[uint32], analog: Ptr[uint32], gpr: Ptr[uint32]):
+    cm_viol = 0
+    cm_first = 0
+    cm_busy = 0
+    cm_busy_left = 0
+    cm_lock_left = 0
+    cm_never_lock = 0
+    i: uint32 = 0
+    while i < 16:
+        cm_gpc[i] = 0
+        i = i + 1
+    cm_dcdc[0] = 0x80000000         # STS_DC_OK
+    cm_dcdc[1] = 0
+    cm_dcdc[2] = 0
+    cm_dcdc[3] = 14                 # TRG 14 = 1150 mV
+    cm_dc_left = 0
+    cm_mv = 1150
+    cm_max_ahb = 0
+    cm_max_ipg = 0
+    cm_core_changes = 0
+    cm_lpm_sets = 0
+
+
+def _viol(code: uint32):
+    cm_viol = cm_viol + 1
+    if cm_first == 0:
+        cm_first = code
+
+
+def _pfd(pll: uint32, reg: uint32, n: uint32) -> uint32:
+    f: uint32 = (reg >> (8 * n)) & 0x3F
+    if f == 0 or ((reg >> (8 * n)) & 0x80) != 0:
+        return 0
+    return cast[uint32](cast[uint64](pll) * 18 / cast[uint64](f))
+
+
+# The ARM PLL's output, 0 when it is off or not locked.
+def _pll1(analog: Ptr[uint32]) -> uint32:
+    v: uint32 = analog[0]
+    if (v & 0x1000) != 0 or (v & 0x2000) == 0 or (v & 0x80000000) == 0:
+        return 0
+    if (v & 0x10000) != 0:
+        return 24000000
+    return 12000000 * (v & 0x7F)
+
+
+def _periph(ccm: Ptr[uint32], analog: Ptr[uint32]) -> uint32:
+    cbcdr: uint32 = ccm[0x14 >> 2]
+    cbcmr: uint32 = ccm[0x18 >> 2]
+    if (cbcdr & 0x2000000) != 0:
+        c2: uint32 = (cbcmr >> 12) & 3
+        src: uint32 = 0
+        if c2 == 0:
+            src = 480000000
+        elif c2 == 1:
+            src = 24000000
+        else:
+            src = 528000000
+        return src / (((cbcdr >> 27) & 7) + 1)
+    pp: uint32 = (cbcmr >> 18) & 3
+    if pp == 3:
+        return _pll1(analog) / ((ccm[0x10 >> 2] & 7) + 1)
+    if pp == 0:
+        return 528000000
+    if pp == 1:
+        return _pfd(528000000, analog[0x100 >> 2], 2)
+    return _pfd(528000000, analog[0x100 >> 2], 0)
+
+
+def cm_ahb(ccm: Ptr[uint32], analog: Ptr[uint32]) -> uint32:
+    return _periph(ccm, analog) / (((ccm[0x14 >> 2] >> 10) & 7) + 1)
+
+
+def cm_ipg(ccm: Ptr[uint32], analog: Ptr[uint32]) -> uint32:
+    return cm_ahb(ccm, analog) / (((ccm[0x14 >> 2] >> 8) & 3) + 1)
+
+
+def _need_mv(ahb: uint32) -> uint32:
+    if ahb > 528000000:
+        return 1250
+    if ahb > 24000000:
+        return 1150
+    return 950
+
+
+def _uses_pll1(ccm: Ptr[uint32]) -> uint32:
+    if (ccm[0x14 >> 2] & 0x2000000) == 0 and ((ccm[0x18 >> 2] >> 18) & 3) == 3:
+        return 1
+    return 0
+
+
+def _check(ccm: Ptr[uint32], analog: Ptr[uint32]):
+    ahb: uint32 = cm_ahb(ccm, analog)
+    ipg: uint32 = cm_ipg(ccm, analog)
+    if ahb > cm_max_ahb:
+        cm_max_ahb = ahb
+    if ipg > cm_max_ipg:
+        cm_max_ipg = ipg
+    if ahb > 600000000 or ipg > 150000000:
+        _viol(1)
+    if _need_mv(ahb) > cm_mv:
+        _viol(2)
+
+
+# A read in a live model's range (p: reg.ad's cell): the moving bits.
+def cm_read(addr: uint64, p: Ptr[uint32]) -> uint32:
+    v: uint32 = p[0]
+    if addr == CM_CCM + 0x48:
+        if cm_busy_left > 0:
+            cm_busy_left = cm_busy_left - 1
+            if cm_busy_left == 0:
+                cm_busy = 0
+        return cm_busy
+    if addr == CM_ANALOG:
+        if (v & 0x80000000) == 0 and (v & 0x2000) != 0 and (v & 0x1000) == 0 and cm_never_lock == 0:
+            if cm_lock_left > 0:
+                cm_lock_left = cm_lock_left - 1
+            if cm_lock_left == 0:
+                p[0] = v | 0x80000000
+        return p[0]
+    return v
+
+
+def cm_in_extra(addr: uint64) -> uint32:
+    if addr >= CM_DCDC and addr < CM_DCDC + 16:
+        return 1
+    if addr >= CM_GPC and addr < CM_GPC + 64:
+        return 1
+    return 0
+
+
+def cm_extra_rd(addr: uint64) -> uint32:
+    if addr >= CM_DCDC and addr < CM_DCDC + 16:
+        i: uint64 = (addr - CM_DCDC) >> 2
+        if i == 0 and cm_dc_left > 0:
+            cm_dc_left = cm_dc_left - 1
+            if cm_dc_left == 0:
+                cm_dcdc[0] = cm_dcdc[0] | 0x80000000
+                cm_mv = (cm_dcdc[3] & 0x1F) * 25 + 800
+        return cm_dcdc[i]
+    return cm_gpc[(addr - CM_GPC) >> 2]
+
+
+def cm_extra_wr(addr: uint64, v: uint32, ccm: Ptr[uint32], analog: Ptr[uint32]):
+    if addr >= CM_DCDC and addr < CM_DCDC + 16:
+        i: uint64 = (addr - CM_DCDC) >> 2
+        if i == 3 and (v & 0x1F) != (cm_dcdc[3] & 0x1F):
+            # the voltage moves: OK clears; until it is back the lower of
+            # the two counts (raising) -- lowering takes effect at once
+            nmv: uint32 = (v & 0x1F) * 25 + 800
+            if nmv < cm_mv:
+                cm_mv = nmv
+            cm_dcdc[0] = cm_dcdc[0] & 0x7FFFFFFF
+            cm_dc_left = CM_DC_READS
+        cm_dcdc[i] = v
+        _check(ccm, analog)
+        return
+    cm_gpc[(addr - CM_GPC) >> 2] = v
+
+
+# A write to CCM (ccm[]), CCM_ANALOG register 0 (PLL_ARM, analog[]) or
+# GPR1 (gpr[]), live: checked, stored, the moving bits started.  `p` is
+# where the value goes (the plain-memory cell of reg.ad).
+def cm_write(addr: uint64, v: uint32, p: Ptr[uint32], ccm: Ptr[uint32], analog: Ptr[uint32], gpr: Ptr[uint32]):
+    before: uint32 = cm_ahb(ccm, analog)
+    old: uint32 = p[0]
+    if addr == CM_CCM + 0x14 or addr == CM_CCM + 0x18 or addr == CM_CCM + 0x10:
+        if cm_busy != 0:
+            _viol(7)
+    if addr == CM_ANALOG:
+        if _uses_pll1(ccm) != 0 and (v & 0x307F) != (old & 0x307F):
+            _viol(3)
+        p[0] = v & 0x7FFFFFFF           # LOCK is the hardware's
+        cm_lock_left = CM_LOCK_READS
+        _check(ccm, analog)
+        if cm_ahb(ccm, analog) != before:
+            cm_core_changes = cm_core_changes + 1
+        return
+    if addr == CM_CCM + 0x18:
+        if (ccm[0x14 >> 2] & 0x2000000) != 0 and ((v ^ old) & 0x3000) != 0:
+            _viol(4)
+        if (ccm[0x14 >> 2] & 0x2000000) == 0 and ((v ^ old) & 0xC0000) != 0:
+            _viol(5)
+        if ((v ^ old) & 0x3000) != 0:
+            cm_busy = cm_busy | 0x8
+            cm_busy_left = CM_BUSY_READS
+    if addr == CM_CCM + 0x14:
+        if ((v ^ old) & 0x2000000) != 0:
+            cm_busy = cm_busy | 0x20
+            cm_busy_left = CM_BUSY_READS
+            if (v & 0x2000000) == 0 and ((ccm[0x18 >> 2] >> 18) & 3) == 3 and _pll1(analog) == 0:
+                _viol(6)
+        if ((v ^ old) & 0x1C00) != 0:
+            cm_busy = cm_busy | 0x2
+            cm_busy_left = CM_BUSY_READS
+    if addr == CM_CCM + 0x10 and ((v ^ old) & 7) != 0:
+        cm_busy = cm_busy | 0x10000
+        cm_busy_left = CM_BUSY_READS
+    if addr == CM_CCM + 0x54 and (v & 3) != 0:
+        cm_lpm_sets = cm_lpm_sets + 1
+        if (cm_gpc[2] & (cast[uint32](1) << 9)) != 0 or (gpr[1] & 0x1000) == 0:
+            _viol(8)
+    p[0] = v
+    _check(ccm, analog)
+    if cm_ahb(ccm, analog) != before:
+        cm_core_changes = cm_core_changes + 1

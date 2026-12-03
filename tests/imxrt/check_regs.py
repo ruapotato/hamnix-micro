@@ -114,12 +114,34 @@ def main(argv):
         ok('IMXRT1062_IRQS %s = NUMBER_OF_INT_VECTORS %d - 16' % (m.group(1), nvec))
     else:
         bad('IMXRT1062_IRQS does not match NUMBER_OF_INT_VECTORS')
+    # The interrupt part of the vector table, expanded: every entry after
+    # the SysTick one, `.rept N` blocks counted N times.  Its length must be
+    # the header's, and each named handler must sit at its IRQn.
     vec = open(os.path.join(ROOT, 'boards/teensy41/vectors.S')).read()
-    reps = [int(x) for x in re.findall(r'\.rept\s+(\d+)', vec)]
-    if nvec and sum(reps) + 1 == nvec - 16:
-        ok('vectors.S has %d interrupt entries (%s + 1)' % (nvec - 16, ' + '.join(map(str, reps))))
+    body = vec.split('systick_handler', 1)[1].split('.size hmicro_vectors', 1)[0]
+    irqs = []
+    rep = None
+    for line in body.splitlines()[1:]:
+        t = line.split('/*')[0].strip()
+        m = re.match(r'\.rept\s+(\d+)', t)
+        if m:
+            rep = (int(m.group(1)), [])
+        elif t == '.endr':
+            irqs += rep[1] * rep[0]
+            rep = None
+        elif t.startswith('.word'):
+            names = [w.strip() for w in t[5:].split(',')]
+            (rep[1] if rep else irqs).extend(names)
+    if nvec and len(irqs) == nvec - 16:
+        ok('vectors.S has %d interrupt entries' % len(irqs))
     else:
-        bad('vectors.S interrupt entries %s + 1 != %d' % (reps, nvec - 16))
+        bad('vectors.S has %d interrupt entries, the header %s' % (len(irqs), nvec and nvec - 16))
+    for handler, irqn in (('uart0_rx_handler', 'LPUART6_IRQn'), ('board_gpt1_handler', 'GPT1_IRQn')):
+        at = [i for i, n in enumerate(irqs) if n == handler]
+        if at == [h.irqs.get(irqn)]:
+            ok('vectors.S: %s at IRQ %d = %s' % (handler, at[0], irqn))
+        else:
+            bad('vectors.S: %s at %s, %s is %s' % (handler, at, irqn, h.irqs.get(irqn)))
     print('[regs] NXP\'s documented values of the mux fields soc/imxrt1062/soc.ad decodes:')
     for f in ['CCM_CBCDR_PERIPH_CLK_SEL', 'CCM_CBCMR_PRE_PERIPH_CLK_SEL', 'CCM_CBCMR_PERIPH_CLK2_SEL', 'CCM_CSCMR1_PERCLK_CLK_SEL', 'CCM_CSCDR1_UART_CLK_SEL', 'CCM_CSCDR2_LPI2C_CLK_SEL', 'CCM_CBCMR_LPSPI_CLK_SEL', 'CCM_CSCMR1_USDHC1_CLK_SEL', 'CCM_CSCMR1_FLEXSPI_CLK_SEL']:
         doc = devheader.field_doc(h, f)

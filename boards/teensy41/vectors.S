@@ -214,7 +214,11 @@ hmicro_vectors:
         .word   irq_default_handler
         .endr
         .word   uart0_rx_handler        /* IRQ 25: LPUART6 = the console  */
-        .rept   132                     /* IRQ 26..157                    */
+        .rept   74                      /* IRQ 26..99                     */
+        .word   irq_default_handler
+        .endr
+        .word   board_gpt1_handler      /* IRQ 100: GPT1 = scheduler tick */
+        .rept   57                      /* IRQ 101..157                   */
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors

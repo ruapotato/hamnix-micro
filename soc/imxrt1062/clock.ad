@@ -1,0 +1,266 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- i.MX RT1062 core clock scaling: the ARM PLL, the ARM, AHB
+# and IPG dividers, and the core voltage (DCDC) with them.
+#
+# UNTESTED ON HARDWARE.  The register sequence is PJRC's set_arm_clock()
+# (PaulStoffregen/cores, teensy4/clockspeed.c, MIT licence; the order of
+# operations is taken from it, the code is written here) and it is tested
+# against a model of the CCM, CCM_ANALOG and DCDC that checks the order on
+# every write (tests/imxrt/models/ccm_model.ad, tests/imxrt/pwrtest_main.ad):
+#
+#   1. the core voltage is raised BEFORE a faster clock is selected (DCDC
+#      REG3 TRG, then wait for REG0 STS_DC_OK), and lowered only AFTER a
+#      slower one is in use;
+#   2. the core is moved to PERIPH_CLK2 (the 24 MHz oscillator: PERIPH_CLK2
+#      source 1, divider 1) before the ARM PLL or the dividers change, and
+#      PERIPH_CLK2's own source is only changed while it is not selected;
+#      each mux and divider change waits for its CDHIPR handshake bit;
+#   3. the ARM PLL is powered down, given its DIV_SELECT and enabled while
+#      nothing uses it, and selected again (PRE_PERIPH_CLK = 3, then
+#      PERIPH_CLK_SEL = 0) only after it reports LOCK;
+#   4. IPG_CLK = AHB / IPG_PODF stays at or below 150 MHz, AHB at or below
+#      600 MHz, at every step.
+#
+# The levels (Hz, ARM PLL multiplier, ARM, AHB and IPG dividers, millivolts):
+#
+#   600 MHz   24 * 100 / 2 = 1200 / 2 / 1, IPG / 4 = 150 MHz, 1250 mV  (PJRC: > 528 MHz)
+#   396 MHz   24 *  66 / 2 =  792 / 2 / 1, IPG / 3 = 132 MHz, 1150 mV
+#   150 MHz   24 * 100 / 2 = 1200 / 8 / 1, IPG / 1 = 150 MHz, 1150 mV  (IMXRT1060CEC table 10: 1.15 V at 132 MHz; PJRC uses less)
+#    24 MHz   the oscillator itself (PERIPH_CLK2), the ARM PLL powered DOWN,
+#             AHB / 1, IPG / 1 = 24 MHz, 950 mV  (PJRC: <= 24 MHz)
+#
+# PJRC's own 24 MHz runs the ARM PLL at 672 MHz divided by 28; here the
+# core stays on the oscillator and the PLL is off, which is the point of
+# the level (the RT1060 reference manual's low-power run uses the same
+# source).  The 150 MHz level shares the 600 MHz level's PLL setting, so a
+# change between those two needs no new lock.
+#
+# What this does NOT move (docs/power.md, "Which peripheral runs from which
+# clock"): LPUART and LPI2C (24 MHz oscillator), LPSPI (PLL2), uSDHC1 (PLL2
+# PFD0), the GPT and PIT (PERCLK = oscillator, set by clk_perclk_osc), SAI
+# and MQS (PLL4, the audio PLL), FlexSPI (the boot ROM's root).  What
+# follows the core: AHB and IPG, so every peripheral's register bus, and
+# the FlexPWM counters (IPG: the backlight's PWM frequency, not its duty).
+#
+# FlexSPI, the flash the code runs from, keeps the clock root the boot ROM
+# gave it.  If that root were derived from the core's (FLEXSPI_CLK_SEL 0 =
+# semc_clk_root_pre, which can be periph_clk), changing the core clock
+# would change the flash clock under the running code: clk_scaling_ok()
+# says no, and the board then keeps one level.
+
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt1062.soc import CCM_BASE, CCM_ANALOG_BASE, CCM_CACRR, CCM_CBCDR, CCM_CBCMR, CCM_CSCMR1, CCM_CACRR_ARM_PODF, CCM_CBCDR_IPG_PODF, CCM_CBCDR_IPG_PODF_SHIFT, CCM_CBCDR_AHB_PODF, CCM_CBCDR_AHB_PODF_SHIFT, CCM_CBCDR_PERIPH_CLK_SEL, CCM_CBCDR_PERIPH_CLK2_PODF, CCM_CBCDR_PERIPH_CLK2_PODF_SHIFT, CCM_CBCMR_PERIPH_CLK2_SEL, CCM_CBCMR_PERIPH_CLK2_SEL_SHIFT, CCM_CBCMR_PRE_PERIPH_CLK_SEL, CCM_CBCMR_PRE_PERIPH_CLK_SEL_SHIFT, CCM_CSCMR1_PERCLK_PODF, CCM_CSCMR1_PERCLK_CLK_SEL, CCM_CSCMR1_FLEXSPI_CLK_SEL, CCM_CSCMR1_FLEXSPI_CLK_SEL_SHIFT, CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_DIV_SELECT, CCM_ANALOG_PLL_ARM_POWERDOWN, CCM_ANALOG_PLL_ARM_ENABLE, CCM_ANALOG_PLL_ARM_BYPASS, CCM_ANALOG_PLL_ARM_LOCK, ccm_gate_on, clk_read, clk_freq, F_CORE, F_IPG
+
+DCDC_BASE: uint64 = 0x40080000
+DCDC_REG0: uint64 = 0x0
+DCDC_REG3: uint64 = 0xC
+DCDC_REG0_STS_DC_OK: uint32 = 0x80000000
+DCDC_REG3_TRG: uint32 = 0x1F
+CCM_CDHIPR: uint64 = 0x48
+CCM_CDHIPR_AHB_PODF_BUSY: uint32 = 0x2
+CCM_CDHIPR_PERIPH2_CLK_SEL_BUSY: uint32 = 0x8
+CCM_CDHIPR_PERIPH_CLK_SEL_BUSY: uint32 = 0x20
+CCM_CDHIPR_ARM_PODF_BUSY: uint32 = 0x10000
+CCM_GATE_DCDC: uint32 = 0x0606      # kCLOCK_Dcdc
+
+CLK_SPINS: uint32 = 1000000         # unchecked: policy -- a handshake, lock or voltage polled this often before giving up
+CLK_NLEV: uint32 = 4                # unchecked: policy -- the levels below
+CLK_MAX_IPG: uint32 = 150000000     # unchecked: RM table 14-5, IPG_CLK_ROOT at most 150 MHz
+
+# Per level: Hz, ARM PLL DIV_SELECT (0: the oscillator, PLL off), ARM
+# divider, AHB divider, IPG divider, core millivolts.
+clk_lv_hz: Array[4, uint32]
+clk_lv_mult: Array[4, uint32]
+clk_lv_arm: Array[4, uint32]
+clk_lv_ahb: Array[4, uint32]
+clk_lv_ipg: Array[4, uint32]
+clk_lv_mv: Array[4, uint32]
+clk_level: uint32 = 0xFF            # the level set last (0xFF: none yet, the ROM's clock)
+clk_switches: uint32 = 0
+clk_timeouts: uint32 = 0            # handshakes, locks or voltages that never came
+clk_last_err: uint32 = 0            # 1 voltage, 2 mux handshake, 3 PLL lock, 4 divider handshake, 5 FlexSPI root, 6 PERIPH_CLK2 not the oscillator
+
+
+def _lv(i: uint32, hz: uint32, mult: uint32, arm: uint32, ahb: uint32, ipg: uint32, mv: uint32):
+    clk_lv_hz[i] = hz
+    clk_lv_mult[i] = mult
+    clk_lv_arm[i] = arm
+    clk_lv_ahb[i] = ahb
+    clk_lv_ipg[i] = ipg
+    clk_lv_mv[i] = mv
+
+
+def clk_levels_init():
+    _lv(0, 600000000, 100, 2, 1, 4, 1250)
+    _lv(1, 396000000, 66, 2, 1, 3, 1150)
+    _lv(2, 150000000, 100, 8, 1, 1, 1150)
+    _lv(3, 24000000, 0, 1, 1, 1, 950)
+
+
+# 1 when the core clock may be changed: FlexSPI's root does not come from
+# the core's (soc.ad decodes FLEXSPI_CLK_SEL 1..3 as PLL3, PLL2 PFD2, PLL3
+# PFD0; 0 is semc_clk_root_pre).
+def clk_scaling_ok() -> uint32:
+    fs: uint32 = (reg_rd(CCM_BASE + CCM_CSCMR1) & CCM_CSCMR1_FLEXSPI_CLK_SEL) >> CCM_CSCMR1_FLEXSPI_CLK_SEL_SHIFT
+    if fs == 0:
+        return 0
+    return 1
+
+
+# PERCLK (the GPT and PIT) from the 24 MHz oscillator, divider 1, as PJRC's
+# start-up does: their counts no longer follow the core clock.
+def clk_perclk_osc():
+    v: uint32 = reg_rd(CCM_BASE + CCM_CSCMR1) & (0xFFFFFFFF ^ (CCM_CSCMR1_PERCLK_PODF | CCM_CSCMR1_PERCLK_CLK_SEL))
+    reg_wr(CCM_BASE + CCM_CSCMR1, v | CCM_CSCMR1_PERCLK_CLK_SEL)
+
+
+def _wait_clear(bits: uint32) -> uint32:
+    n: uint32 = 0
+    while (reg_rd(CCM_BASE + CCM_CDHIPR) & bits) != 0:
+        n = n + 1
+        if n >= CLK_SPINS:
+            clk_timeouts = clk_timeouts + 1
+            return 0
+    return 1
+
+
+# DCDC target: TRG = (mV - 800) / 25 (PJRC).  1 when the converter says OK.
+def _trg(mv: uint32) -> uint32:
+    return (mv - 800) / 25
+
+
+def _set_trg(t: uint32) -> uint32:
+    v: uint32 = reg_rd(DCDC_BASE + DCDC_REG3)
+    reg_wr(DCDC_BASE + DCDC_REG3, (v & (0xFFFFFFFF ^ DCDC_REG3_TRG)) | t)
+    n: uint32 = 0
+    while (reg_rd(DCDC_BASE + DCDC_REG0) & DCDC_REG0_STS_DC_OK) == 0:
+        n = n + 1
+        if n >= CLK_SPINS:
+            clk_timeouts = clk_timeouts + 1
+            return 0
+    return 1
+
+
+def clk_dcdc_mv() -> uint32:
+    return (reg_rd(DCDC_BASE + DCDC_REG3) & DCDC_REG3_TRG) * 25 + 800
+
+
+# The core onto PERIPH_CLK2 = the oscillator / 1 (if it is not there yet).
+def _to_osc() -> uint32:
+    cbcdr: uint32 = reg_rd(CCM_BASE + CCM_CBCDR)
+    if (cbcdr & CCM_CBCDR_PERIPH_CLK_SEL) != 0:
+        return 1                        # already on PERIPH_CLK2 = the oscillator (_state_ok)
+    if (cbcdr & CCM_CBCDR_PERIPH_CLK2_PODF) != 0:
+        reg_wr(CCM_BASE + CCM_CBCDR, cbcdr & (0xFFFFFFFF ^ CCM_CBCDR_PERIPH_CLK2_PODF))
+    cbcmr: uint32 = reg_rd(CCM_BASE + CCM_CBCMR)
+    if (cbcmr & CCM_CBCMR_PERIPH_CLK2_SEL) != (1 << CCM_CBCMR_PERIPH_CLK2_SEL_SHIFT):
+        reg_wr(CCM_BASE + CCM_CBCMR, (cbcmr & (0xFFFFFFFF ^ CCM_CBCMR_PERIPH_CLK2_SEL)) | (1 << CCM_CBCMR_PERIPH_CLK2_SEL_SHIFT))
+        if _wait_clear(CCM_CDHIPR_PERIPH2_CLK_SEL_BUSY) == 0:
+            clk_last_err = 2
+            return 0
+    reg_wr(CCM_BASE + CCM_CBCDR, reg_rd(CCM_BASE + CCM_CBCDR) | CCM_CBCDR_PERIPH_CLK_SEL)
+    if _wait_clear(CCM_CDHIPR_PERIPH_CLK_SEL_BUSY) == 0:
+        clk_last_err = 2
+        return 0
+    return 1
+
+
+# The state this code can start from: the core on PRE_PERIPH_CLK (where the
+# boot ROM leaves it), or on PERIPH_CLK2 = the oscillator / 1 (where this
+# code leaves it at 24 MHz).  PERIPH_CLK2 on another source cannot be
+# changed while it is selected: refused (error 6).
+def _state_ok() -> uint32:
+    cbcdr: uint32 = reg_rd(CCM_BASE + CCM_CBCDR)
+    if (cbcdr & CCM_CBCDR_PERIPH_CLK_SEL) == 0:
+        return 1
+    c2: uint32 = (reg_rd(CCM_BASE + CCM_CBCMR) & CCM_CBCMR_PERIPH_CLK2_SEL) >> CCM_CBCMR_PERIPH_CLK2_SEL_SHIFT
+    if c2 == 1 and (cbcdr & CCM_CBCDR_PERIPH_CLK2_PODF) == 0:
+        return 1
+    return 0
+
+
+# Set level `lv`.  Returns the core clock afterwards, computed from the
+# registers (soc.ad, clk_compute); 0 if refused before anything changed.
+# On a failure part-way (a lock that never comes) the core is left on the
+# oscillator, which always runs, at the right voltage for where it is.
+def clk_set_level(lv: uint32) -> uint32:
+    if lv >= CLK_NLEV:
+        return 0
+    if lv == clk_level:
+        clk_read()
+        return clk_freq[F_CORE]
+    if clk_scaling_ok() == 0:
+        clk_last_err = 5
+        return 0
+    if _state_ok() == 0:
+        clk_last_err = 6
+        return 0
+    ccm_gate_on(CCM_GATE_DCDC)
+    want: uint32 = _trg(clk_lv_mv[lv])
+    cur: uint32 = reg_rd(DCDC_BASE + DCDC_REG3) & DCDC_REG3_TRG
+    if cur < want:
+        if _set_trg(want) == 0:
+            clk_last_err = 1
+            return 0                    # nothing else changed: the old clock at the old (or a higher) voltage
+    if _to_osc() == 0:
+        clk_read()
+        return clk_freq[F_CORE]
+    # the core on the oscillator: AHB = 24 MHz / AHB_PODF, IPG lower still
+    mult: uint32 = clk_lv_mult[lv]
+    if mult != 0:
+        pa: uint32 = reg_rd(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM)
+        okmask: uint32 = CCM_ANALOG_PLL_ARM_LOCK | CCM_ANALOG_PLL_ARM_BYPASS | CCM_ANALOG_PLL_ARM_ENABLE | CCM_ANALOG_PLL_ARM_POWERDOWN | CCM_ANALOG_PLL_ARM_DIV_SELECT
+        if (pa & okmask) != (CCM_ANALOG_PLL_ARM_LOCK | CCM_ANALOG_PLL_ARM_ENABLE | mult):
+            reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_POWERDOWN)
+            reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_ENABLE | mult)
+            n: uint32 = 0
+            while (reg_rd(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM) & CCM_ANALOG_PLL_ARM_LOCK) == 0:
+                n = n + 1
+                if n >= CLK_SPINS:
+                    clk_timeouts = clk_timeouts + 1
+                    clk_last_err = 3
+                    reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_POWERDOWN)
+                    _after(lv, 3)
+                    clk_read()
+                    return clk_freq[F_CORE]
+        cbcmr: uint32 = reg_rd(CCM_BASE + CCM_CBCMR)
+        if (cbcmr & CCM_CBCMR_PRE_PERIPH_CLK_SEL) != (3 << CCM_CBCMR_PRE_PERIPH_CLK_SEL_SHIFT):
+            reg_wr(CCM_BASE + CCM_CBCMR, cbcmr | (3 << CCM_CBCMR_PRE_PERIPH_CLK_SEL_SHIFT))
+        if (reg_rd(CCM_BASE + CCM_CACRR) & CCM_CACRR_ARM_PODF) != clk_lv_arm[lv] - 1:
+            reg_wr(CCM_BASE + CCM_CACRR, clk_lv_arm[lv] - 1)
+            if _wait_clear(CCM_CDHIPR_ARM_PODF_BUSY) == 0:
+                clk_last_err = 4
+    # AHB, then IPG (IPG last: while the core is on the oscillator it is
+    # small whatever the divider)
+    cbcdr: uint32 = reg_rd(CCM_BASE + CCM_CBCDR)
+    if ((cbcdr & CCM_CBCDR_AHB_PODF) >> CCM_CBCDR_AHB_PODF_SHIFT) != clk_lv_ahb[lv] - 1:
+        cbcdr = (cbcdr & (0xFFFFFFFF ^ CCM_CBCDR_AHB_PODF)) | ((clk_lv_ahb[lv] - 1) << CCM_CBCDR_AHB_PODF_SHIFT)
+        reg_wr(CCM_BASE + CCM_CBCDR, cbcdr)
+        if _wait_clear(CCM_CDHIPR_AHB_PODF_BUSY) == 0:
+            clk_last_err = 4
+    cbcdr = reg_rd(CCM_BASE + CCM_CBCDR)
+    if ((cbcdr & CCM_CBCDR_IPG_PODF) >> CCM_CBCDR_IPG_PODF_SHIFT) != clk_lv_ipg[lv] - 1:
+        reg_wr(CCM_BASE + CCM_CBCDR, (cbcdr & (0xFFFFFFFF ^ CCM_CBCDR_IPG_PODF)) | ((clk_lv_ipg[lv] - 1) << CCM_CBCDR_IPG_PODF_SHIFT))
+    if mult != 0:
+        reg_wr(CCM_BASE + CCM_CBCDR, reg_rd(CCM_BASE + CCM_CBCDR) & (0xFFFFFFFF ^ CCM_CBCDR_PERIPH_CLK_SEL))
+        if _wait_clear(CCM_CDHIPR_PERIPH_CLK_SEL_BUSY) == 0:
+            clk_last_err = 2
+    else:
+        # the oscillator level: nothing uses the ARM PLL now
+        reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_POWERDOWN)
+    _after(lv, lv)
+    clk_switches = clk_switches + 1
+    clk_level = lv
+    clk_read()
+    return clk_freq[F_CORE]
+
+
+# The voltage down to what level `vlev` needs, if that is lower than now
+# (only once the slower clock is in use).
+def _after(lv: uint32, vlev: uint32):
+    want: uint32 = _trg(clk_lv_mv[vlev])
+    cur: uint32 = reg_rd(DCDC_BASE + DCDC_REG3) & DCDC_REG3_TRG
+    if cur > want:
+        if _set_trg(want) == 0:
+            clk_last_err = 1

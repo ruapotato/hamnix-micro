@@ -37,12 +37,17 @@ from drivers.tty.console import console_input
 
 CK_ADDR: uint32 = 0x5F
 CK_POLL_MS: uint64 = 20
+CK_SLOW_MS: uint64 = 250            # no keyboard answering for CK_GIVE_UP polls in a row: look this often
+CK_GIVE_UP: uint32 = 50             # (one second at CK_POLL_MS)
+CK_IDLE_MS: uint64 = 100            # the screen is off (cardkb_idle): a key still wakes it
 
 ck_on: uint32 = 0
 ck_keys: uint64 = 0                 # key codes read
 ck_errors: uint64 = 0               # reads that failed (NACK: no keyboard, or not yet)
 ck_last: uint32 = 0                 # the last code read
 ck_present: uint32 = 0              # 1 once a read has been answered
+ck_fails: uint32 = 0                # reads refused in a row
+ck_idle: uint32 = 0                 # 1: the screen is off, poll slower
 
 
 # Where the typed bytes go: the console, or (the kit test) a recorder.
@@ -156,6 +161,7 @@ def cardkb_poll():
     b[0] = 0
     if i2c_read(CK_ADDR, &b[0], 1) == 0:
         ck_present = 1
+        ck_fails = 0
         c: uint32 = cast[uint32](b[0])
         if c != 0 and c != 0xFF:
             ck_keys = ck_keys + 1
@@ -163,12 +169,29 @@ def cardkb_poll():
             cardkb_key(c)
     else:
         ck_errors = ck_errors + 1
+        if ck_fails < CK_GIVE_UP:
+            ck_fails = ck_fails + 1
+
+
+# Power: the poll wakes the processor every CK_POLL_MS.  With no keyboard
+# answering for a second it looks only every CK_SLOW_MS (a keyboard plugged
+# in later is found within that); while the screen is off every CK_IDLE_MS.
+def cardkb_idle(on: uint32):
+    ck_idle = on
+
+
+def cardkb_period() -> uint64:
+    if ck_fails >= CK_GIVE_UP:
+        return CK_SLOW_MS
+    if ck_idle != 0:
+        return CK_IDLE_MS
+    return CK_POLL_MS
 
 
 def _ck_main(arg: uint64) -> int64:
     while 1 == 1:
         cardkb_poll()
-        thread_sleep(CK_POLL_MS)
+        thread_sleep(cardkb_period())
     return 0
 
 

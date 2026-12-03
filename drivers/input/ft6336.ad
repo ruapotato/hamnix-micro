@@ -45,7 +45,9 @@ FT_REG_TD_STATUS: uint32 = 0x02
 FT_REG_G_MODE: uint32 = 0xA4
 FT_REG_CHIP: uint32 = 0xA3
 FT_REG_VENDOR: uint32 = 0xA8
+FT_REG_PMODE: uint32 = 0xA5         # ID_G_PMODE: 0 active, 1 monitor, 3 hibernate
 FT_POLL_MS: uint64 = 20
+FT_IDLE_POLL_MS: uint64 = 100       # while the screen is off (ft6336_idle): a touch still wakes it
 FT_PROBE_MS: uint64 = 1000          # while no chip answers, look again this often
 FT_RING: uint32 = 16
 
@@ -57,6 +59,9 @@ ft_flipy: uint32 = 0
 ft_chip: uint32 = 0
 ft_vendor: uint32 = 0
 ft_present: uint32 = 0
+ft_idle: uint32 = 0                 # wanted: 1 = the screen is off (slow polling, monitor mode)
+ft_pmode: uint32 = 0                # what was last written to ID_G_PMODE
+ft_pmode_writes: uint32 = 0
 ft_down: uint32 = 0
 ft_x: uint32 = 0                    # the last place, screen pixels
 ft_y: uint32 = 0
@@ -284,6 +289,8 @@ def ft6336_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
     dt_u(&o, ft_dropped)
     dt_s(&o, " errors ")
     dt_u(&o, ft_errors)
+    dt_s(&o, " pmode ")
+    dt_u(&o, cast[uint64](ft_pmode))
     dt_c(&o, 10)
     return o.n
 
@@ -326,14 +333,34 @@ def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return ft6336_ctl(buf, n)
 
 
+# The screen went off (1) or on (0).  Off: the chip is put in its monitor
+# mode (ID_G_PMODE 1: it scans slowly and goes back to active by itself when
+# touched; FT6336U data sheet table 3-2 at 2.8 V: 220 uA against 4.32 mA
+# active) and polled every FT_IDLE_POLL_MS instead of FT_POLL_MS, so a touch
+# still wakes the screen.  Not hibernate (PMODE 3, 55 uA): only a pulse on
+# its reset line wakes the chip from that, and the kit does not wire the
+# reset line to the Teensy.  The polling thread writes the mode, at its next
+# poll (one I2C user at a time).
+def ft6336_idle(on: uint32):
+    ft_idle = on
+
+
 def _ft_main(arg: uint64) -> int64:
     while 1 == 1:
         if ft_present == 0:
             if ft6336_probe() != 0:
                 thread_sleep(FT_PROBE_MS)
                 continue
+            ft_pmode = 0
+        if ft_idle != ft_pmode:
+            if _wr_reg(FT_REG_PMODE, ft_idle) == 0:
+                ft_pmode = ft_idle
+                ft_pmode_writes = ft_pmode_writes + 1
         ft6336_poll()
-        thread_sleep(FT_POLL_MS)
+        if ft_idle != 0:
+            thread_sleep(FT_IDLE_POLL_MS)
+        else:
+            thread_sleep(FT_POLL_MS)
     return 0
 
 

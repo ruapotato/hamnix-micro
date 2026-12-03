@@ -33,9 +33,11 @@
 from kernel.sync import Mutex
 
 ST_SWRESET: uint32 = 0x01
+ST_SLPIN: uint32 = 0x10
 ST_SLPOUT: uint32 = 0x11
 ST_INVOFF: uint32 = 0x20
 ST_INVON: uint32 = 0x21
+ST_DISPOFF: uint32 = 0x28
 ST_DISPON: uint32 = 0x29
 ST_CASET: uint32 = 0x2A
 ST_RASET: uint32 = 0x2B
@@ -62,6 +64,9 @@ st_windows: uint64 = 0              # windows drawn (statistics)
 st_bytes: uint64 = 0                # pixel bytes sent
 st_cmd: Array[4, uint8]
 st_lock: Mutex                      # one drawer at a time (the console thread, /dev/draw)
+st_asleep: uint32 = 0               # 1 after st7796_sleep, until st7796_wake
+st_sleeps: uint32 = 0
+st_wakes: uint32 = 0
 
 
 def _send(buf: Ptr[uint8], n: uint32):
@@ -175,3 +180,36 @@ def st7796_fill(rgb: uint32, line: Ptr[uint8], cap: uint32):
             k = total
         st7796_pixels(line, k * 2)
         total = total - k
+
+
+# Sleep: DISPOFF (the panel shows nothing; the frame memory is kept), then
+# SLPIN (the controller's DC/DC converter, oscillator and panel scanning
+# stop; the serial interface and the frame memory keep working, so drawing
+# while asleep still lands in memory).  ST7796S data sheet V1.0: after
+# SLPIN wait 5 ms before the next command; SLPIN only 120 ms after an
+# SLPOUT (st7796_wake waits those 120 ms itself, so any later sleep is
+# allowed); IDD in sleep 25 uA typical, against 12 mA in normal mode
+# (section 7.3; the backlight is not the controller's and is switched by
+# the board).  The caller holds st_lock.
+def st7796_sleep():
+    if st_ready == 0 or st_asleep != 0:
+        return
+    _cmd(ST_DISPOFF)
+    _cmd(ST_SLPIN)
+    _ms(5)
+    st_asleep = 1
+    st_sleeps = st_sleeps + 1
+
+
+# Wake: SLPOUT, 120 ms (the data sheet's wait before SLPIN may follow, and
+# what the controller needs to bring its supplies up before it shows
+# anything), DISPON.  The picture in the frame memory comes back as it was.
+# The caller holds st_lock.
+def st7796_wake():
+    if st_ready == 0 or st_asleep == 0:
+        return
+    _cmd(ST_SLPOUT)
+    _ms(120)
+    _cmd(ST_DISPON)
+    st_asleep = 0
+    st_wakes = st_wakes + 1

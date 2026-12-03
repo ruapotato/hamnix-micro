@@ -5,7 +5,9 @@
 # (tests/imxrt/models/*_model.ad) at the RT1062's real addresses, so the
 # drivers run with their production base addresses.  Blocks without
 # behaviour that matters here (IOMUXC, CCM, CCM_ANALOG, IOMUXC_GPR) are plain
-# memory that the tests read back (CCM_ANALOG with its SET/CLR/TOG aliases).  An access anywhere else is counted as
+# memory that the tests read back (CCM_ANALOG with its SET/CLR/TOG aliases),
+# unless the power test turns on their behaviour (ccm_model.ad: cm_live).
+# GPT1, FlexPWM1, DCDC and the GPC are models of their own.  An access anywhere else is counted as
 # unmodelled (a test fails on it) and reads 0; it never reaches the bus.
 
 from tests.imxrt.models.lpuart_model import mu_rd, mu_wr
@@ -13,6 +15,9 @@ from tests.imxrt.models.lpi2c_model import mi_rd, mi_wr
 from tests.imxrt.models.lpspi_model import ms_rd, ms_wr
 from tests.imxrt.models.gpio_model import mg_rd, mg_wr
 from tests.imxrt.models.flexspi_model import mf_rd, mf_wr
+from tests.imxrt.models.ccm_model import cm_live, cm_read, cm_write, cm_in_extra, cm_extra_rd, cm_extra_wr
+from tests.imxrt.models.gpt_model import gm_rd, gm_wr, gm_nvic_pend
+from tests.imxrt.models.flexpwm_model import pm_rd16, pm_wr16
 
 M_LPUART6: uint64 = 0x40198000
 M_LPI2C1: uint64 = 0x403F0000
@@ -24,6 +29,9 @@ M_IOMUXC: uint64 = 0x401F8000
 M_CCM: uint64 = 0x400FC000
 M_ANALOG: uint64 = 0x400D8000
 M_GPR: uint64 = 0x400AC000
+M_GPT1: uint64 = 0x401EC000
+M_PWM1: uint64 = 0x403DC000
+M_ISPR: uint64 = 0xE000E200           # NVIC set-pending (the GPT driver pends its own interrupt)
 
 m_iomuxc: Array[1024, uint32]
 m_ccm: Array[64, uint32]
@@ -76,8 +84,14 @@ def reg_rd(addr: uint64) -> uint32:
         return mf_rd(addr - M_FLEXSPI2)
     if addr >= M_GPIO2 and addr < M_GPIO2 + 0x90:
         return mg_rd(addr - M_GPIO2)
+    if addr >= M_GPT1 and addr < M_GPT1 + 0x28:
+        return gm_rd(addr - M_GPT1)
+    if cm_in_extra(addr) != 0:
+        return cm_extra_rd(addr)
     p: Ptr[uint32] = _mem(addr)
     if cast[uint64](p) != 0:
+        if cm_live != 0:
+            return cm_read(addr, p)
         return p[0]
     m_unmodelled = m_unmodelled + 1
     m_unmodelled_addr = addr
@@ -104,10 +118,22 @@ def reg_wr(addr: uint64, v: uint32):
     if addr >= M_GPIO2 and addr < M_GPIO2 + 0x90:
         mg_wr(addr - M_GPIO2, v)
         return
+    if addr >= M_GPT1 and addr < M_GPT1 + 0x28:
+        gm_wr(addr - M_GPT1, v)
+        return
+    if addr >= M_ISPR and addr < M_ISPR + 32:
+        gm_nvic_pend(cast[uint32](addr - M_ISPR) * 8, v)
+        return
+    if cm_in_extra(addr) != 0:
+        cm_extra_wr(addr, v, &m_ccm[0], &m_analog[0])
+        return
     if _analog_alias(addr, v) != 0:
         return
     p: Ptr[uint32] = _mem(addr)
     if cast[uint64](p) != 0:
+        if cm_live != 0 and (addr == M_ANALOG or (addr >= M_CCM and addr < M_CCM + 256) or (addr >= M_GPR and addr < M_GPR + 128)):
+            cm_write(addr, v, p, &m_ccm[0], &m_analog[0], &m_gpr[0])
+            return
         p[0] = v
         return
     m_unmodelled = m_unmodelled + 1
@@ -115,10 +141,16 @@ def reg_wr(addr: uint64, v: uint32):
 
 
 def reg_rd16(addr: uint64) -> uint32:
+    if addr >= M_PWM1 and addr < M_PWM1 + 0x200:
+        return pm_rd16(addr - M_PWM1)
     return reg_rd(addr) & 0xFFFF
 
 
 def reg_wr16(addr: uint64, v: uint32):
+    if addr >= M_PWM1 and addr < M_PWM1 + 0x200:
+        m_writes = m_writes + 1
+        pm_wr16(addr - M_PWM1, v & 0xFFFF)
+        return
     reg_wr(addr, v & 0xFFFF)
 
 

@@ -92,8 +92,8 @@ What it is not:
 * not a real-time kernel: all interrupts share one priority and some
   critical sections are long (section 17);
 * not finished for any real product: USB is device-only, full speed and
-  on the Feather only ([`usb.md`](usb.md)); no TCP/IP yet (USB networking
-  gives Ethernet frames, `/net/ether0`); no radio, no driver for a real display or keyboard on the Feather; sound
+  on the Feather only ([`usb.md`](usb.md)); TCP/IP and SSH only over that
+  USB link (netd, a user-space file server: [`net.md`](net.md)); no radio, no driver for a real display or keyboard on the Feather; sound
   only on the Teensy 4.1 (MQS, [`audio.md`](audio.md), emulator-tested);
 * not proven on hardware beyond what the Feather page lists. The Teensy 4.1
   port has never been on a Teensy.

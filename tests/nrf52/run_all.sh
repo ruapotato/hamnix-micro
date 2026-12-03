@@ -196,7 +196,7 @@ usbtest() {
 step renode_usb usbtest
 # The USB functions (drivers/usb/, docs/usb.md) against the same model: a
 # composite device of serial, drive, mtp and net (usbdisk's RAM disk over
-# mass storage, mtpd on /tmp, NTBs to pingd), 9P on the second ACM line,
+# mass storage, mtpd on /tmp, NTBs to netd), 9P on the second ACM line,
 # refused lists, and back to serial (tests/nrf52/usb_fn_test.py).
 usbfntest() {
     python3 -I tests/nrf52/usb_fn_test.py $B $L/usbfn > $L/usbfn.out 2>&1; rc=$?
@@ -205,6 +205,17 @@ usbfntest() {
     [ $rc = 0 ] && [ "$(grep -c '^\[usbfn\] ok: ' $L/usbfn.out)" = 56 ]
 }
 step renode_usbfn usbfntest
+# netd, the TCP/IP stack, frames in and out through the same model's NCM
+# function (tests/nrf52/net_test.py, docs/net.md): ARP, ping, DHCP, resets,
+# two calls at once with a lost segment and two out of order, a call out of
+# the device with retransmission, UDP both ways, /net's files.
+nettest() {
+    python3 -I tests/nrf52/net_test.py $B $L/net > $L/net.out 2>&1; rc=$?
+    [ $rc = 77 ] && { tail -1 $L/net.out; return 77; }
+    grep -v '^\[net\] ok: ' $L/net.out
+    [ $rc = 0 ] && [ "$(grep -c '^\[net\] ok: ' $L/net.out)" = 33 ]
+}
+step renode_net nettest
 # The image built with the one-byte UARTE driver boots too (the way back).
 step renode_onebyte bash tests/nrf52/renode_onebyte.sh
 # The firmware self-update (docs/update.md).

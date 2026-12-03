@@ -18,8 +18,8 @@
 #
 # Functions: serial (the console's line; the default), 9p (a second serial
 # line with exportfs on it), drive (USB mass storage: usbdisk), mtp (files
-# for Android-style hosts: mtpd), net (CDC-NCM: /net/ether0, pingd answers
-# ARP and ping until there is a TCP/IP stack), ecm (the same as CDC-ECM).
+# for Android-style hosts: mtpd), net (CDC-NCM: /net/ether0, with netd, the
+# TCP/IP stack, on it: docs/net.md), ecm (the same as CDC-ECM).
 # Without serial the USB line is no console; the UART stays one.
 #
 # /etc/usb.conf (put it in /n/flash/etc to keep it; # starts a comment):
@@ -27,7 +27,7 @@
 #     mtp /n/flash              mtpd's arguments (the directory it shows)
 #     drive 32                  usbdisk's arguments (KiB of RAM disk, or a device)
 #     9p /                      the directory exportfs serves
-#     net 192.168.7.2           pingd's arguments; "net none": no program
+#     net 192.168.7.2           netd's arguments; "net none": no program
 # The Flick hook (lib/usbmode.ad) runs `usb set ...` too.
 
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -118,7 +118,7 @@ def prog_name(k: uint32) -> Ptr[uint8]:
 
 # Start the program of function k with its arguments from the configuration.
 def start(k: uint32):
-    path: Ptr[uint8] = "/bin/pingd"
+    path: Ptr[uint8] = "/bin/netd"
     n: uint32 = 1
     if k == 0:
         path = "/bin/exportfs"

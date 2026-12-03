@@ -1,0 +1,2493 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- netd [ADDRESS]: the TCP/IP stack, a file server in user
+# space, the way Plan 9's /net is (docs/net.md).
+#
+# netd owns /net/ether0 (the USB network function, docs/usb.md) and speaks
+# IPv4 on it: ARP, ICMP echo, UDP, TCP (handshake, retransmission with an
+# RTO as RFC 6298 computes it, the peer's window, FIN and RST, several
+# conversations, an MSS that fits the link), the IPv6 link-local neighbour
+# and echo answers (pingd's, before there was a stack), and a small DHCP server that gives the PC its
+# address with no setup there.  It serves its conversations as files,
+# mounted after #c/net at /net:
+#
+#   /net/ipifc               read: addresses, counters, listeners; write:
+#                            addr, host, dhcp, listen, unlisten lines
+#   /net/tcp/clone           open: a new conversation N; the file is then N's ctl
+#   /net/tcp/N/ctl           read: N; write: connect A!P [S], announce P [S], hangup
+#   /net/tcp/N/data          the bytes (Plan 9's data file, through 9P)
+#   /net/tcp/N/local, remote, status
+#   /net/udp/..., /net/icmp/...   the same for UDP datagrams and ICMP echo
+#
+# A program normally does not move its bytes through 9P: the kernel's 9P
+# client has one request at a time per mount, so one blocked read of a data
+# file would hold up every user of /net.  Instead it posts one end of a
+# socketpair in /srv and names it in its ctl write (S above): netd takes
+# the end, removes the name, and the conversation's bytes travel on that
+# pipe pair as frames (lib/net/dial.ad has both sides of the format and
+# hides it).  netd never waits on such a pipe: what it writes is limited by
+# credit the reader gives back.
+#
+# Listeners from /etc/net.conf ("listen tcp 22 /bin/ssh -D") are Plan 9's
+# listen(8): for each call netd starts the command with the conversation's
+# pipe as its descriptors 0 and 1 and NETDIR=/net/tcp/N in its environment.
+#
+# netd waits on nothing: /net/ether0/data blocks, so a helper (netrx)
+# reads it and passes frames on a pipe; every pipe is polled with read_nb,
+# and an idle round ends in yield, which the kernel turns into a wait for
+# the next pipe write (at most 250 ms: the retransmission clock).
+
+from board.progs import NET_NCONN, NET_TXBUF, NET_RXBUF
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
+extern def sys_yield() -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_get_jiffies() -> uint64
+extern def sys_getpid() -> int32
+extern def sys_socketpair(domain: int32, type: int32, protocol: int32, sv: Ptr[int32]) -> int32
+extern def sys_srv_post(name: Ptr[uint8], srvfd: int32) -> int32
+extern def sys_srv_open(name: Ptr[uint8]) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32
+extern def sys_rfork(flags: int32) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+extern def sys_exit(code: uint64)
+extern def sys_pipechan() -> int32
+extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32
+
+WIN: uint32 = 1024              # credit of a stream: what its pipe holds (lib/net/dial.ad)
+MSS: uint32 = 1460              # 1500 - 40
+P_TCP: uint32 = 0
+P_UDP: uint32 = 1
+P_ICMP: uint32 = 2
+
+# TCP states, in the order of status's names
+S_CLOSED: uint32 = 0
+S_LISTEN: uint32 = 1
+S_SYNSENT: uint32 = 2
+S_SYNRCVD: uint32 = 3
+S_EST: uint32 = 4
+S_FINW1: uint32 = 5
+S_FINW2: uint32 = 6
+S_CLOSEW: uint32 = 7
+S_CLOSING: uint32 = 8
+S_LASTACK: uint32 = 9
+S_TIMEW: uint32 = 10
+S_OPEN: uint32 = 11             # UDP and ICMP: in use
+
+F_SYNU: uint32 = 1              # our SYN is not acknowledged yet
+F_FINREQ: uint32 = 2            # the program is done sending: FIN after the data
+F_FINS: uint32 = 4              # FIN sent
+F_RXFIN: uint32 = 8             # the peer's FIN came
+F_HSENT: uint32 = 16            # ... and the program was told
+F_TIMING: uint32 = 32           # a segment is being timed (rtt_seq, rtt_t)
+
+E_NONE: uint32 = 0
+E_REFUSED: uint32 = 1
+E_TIMEOUT: uint32 = 2
+E_RESET: uint32 = 3
+E_HANGUP: uint32 = 4
+
+
+class Conn:
+    used: uint32
+    proto: uint32
+    state: uint32
+    lport: uint32
+    rport: uint32
+    rip: uint32
+    iss: uint32
+    snd_una: uint32
+    snd_nxt: uint32
+    snd_wnd: uint32
+    rcv_nxt: uint32
+    mss: uint32
+    adv: uint32                 # window last offered
+    txlen: uint32
+    rxlen: uint32
+    flags: uint32
+    rto: uint32
+    srtt: uint32
+    rttvar: uint32
+    rtt_seq: uint32
+    rtt_t: uint64
+    rtx_at: uint64
+    rtx_n: uint32
+    tw_at: uint64
+    dup: uint32
+    sfd: int32                  # the stream's pipe end, or -1
+    credit: uint32
+    ftype: uint32               # the frame being read from the stream: type,
+    fleft: uint32               # ... payload bytes still to come,
+    fhn: uint32                 # ... header bytes read so far
+    fh: Array[3, uint8]
+    refs: uint32                # 9P fids on it
+    lis: int32                  # the listener that made it, or -1
+    err: uint32
+    seq: uint32                 # ICMP: next echo sequence number
+    nrx: uint32                 # bytes received (statistics)
+    ntx: uint32                 # bytes sent
+    nrtx: uint32                # retransmissions
+
+
+conns: Array[NET_NCONN, Conn]
+txb: Array[NET_NCONN * NET_TXBUF, uint8]
+rxb: Array[NET_NCONN * NET_RXBUF, uint8]
+
+myip: uint32 = 0xC0A80702
+mask: uint32 = 0xFFFFFF00
+hostip: uint32 = 0xC0A80701
+dhcp_on: uint32 = 1
+mac: Array[6, uint8]
+hmac: Array[6, uint8]           # the PC's end of the link (every neighbour is the PC)
+ll6: Array[16, uint8]
+efd: int32 = -1
+rxfd: int32 = -1
+p9fd: int32 = -1
+rf: Array[1520, uint8]          # a frame received
+tf: Array[1520, uint8]          # a frame being built
+rxhave: uint32 = 0              # bytes of rf from netrx so far
+rxneed: uint32 = 0              # 0: reading the 2-byte length
+rxhdr: Array[2, uint8]
+ipid: uint32 = 1
+eport: uint32 = 49152
+now: uint64 = 0
+n_in: uint32 = 0
+n_out: uint32 = 0
+n_bad: uint32 = 0
+n_dhcp: uint32 = 0
+n_rst: uint32 = 0
+
+# listeners: port, a command line (in lcmd), proto TCP
+NL: uint32 = 4
+lport: Array[4, uint32]
+lcmd: Array[256, uint8]         # 4 x 64
+lused: Array[4, uint32]
+
+conf: Array[512, uint8]
+tb: Array[640, uint8]           # text being made (a file of the tree)
+tbn: uint32 = 0
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(2, s, n)
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def cpy(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def mmove(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def g16(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 8) | cast[uint32](p[1])
+
+
+def g32(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 24) | (cast[uint32](p[1]) << 16) | (cast[uint32](p[2]) << 8) | cast[uint32](p[3])
+
+
+def p16(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8]((v >> 8) & 0xFF)
+    p[1] = cast[uint8](v & 0xFF)
+
+
+def p32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8]((v >> 24) & 0xFF)
+    p[1] = cast[uint8]((v >> 16) & 0xFF)
+    p[2] = cast[uint8]((v >> 8) & 0xFF)
+    p[3] = cast[uint8](v & 0xFF)
+
+
+# little-endian, for 9P
+def l16(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8)
+
+
+def l32(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8) | (cast[uint32](p[2]) << 16) | (cast[uint32](p[3]) << 24)
+
+
+def s16(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v & 0xFF)
+    p[1] = cast[uint8]((v >> 8) & 0xFF)
+
+
+def s32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v & 0xFF)
+    p[1] = cast[uint8]((v >> 8) & 0xFF)
+    p[2] = cast[uint8]((v >> 16) & 0xFF)
+    p[3] = cast[uint8]((v >> 24) & 0xFF)
+
+
+# a < b in sequence space
+def slt(a: uint32, b: uint32) -> uint32:
+    if (cast[uint32](a - b) & 0x80000000) != 0:
+        return 1
+    return 0
+
+
+def sle(a: uint32, b: uint32) -> uint32:
+    if a == b:
+        return 1
+    return slt(a, b)
+
+
+def tick():
+    now = sys_get_jiffies() * 10
+
+
+# ---------------------------------------------------------------- text
+
+def t_c(c: uint32):
+    if tbn < 639:
+        tb[tbn] = cast[uint8](c)
+        tbn = tbn + 1
+
+
+def t_s(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        t_c(cast[uint32](s[i]))
+        i = i + 1
+
+
+def t_u(v: uint32):
+    d: Array[12, uint8]
+    n: uint32 = 0
+    while n == 0 or v != 0:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        t_c(cast[uint32](d[n]))
+
+
+def t_ip(a: uint32):
+    t_u((a >> 24) & 255)
+    t_c(46)
+    t_u((a >> 16) & 255)
+    t_c(46)
+    t_u((a >> 8) & 255)
+    t_c(46)
+    t_u(a & 255)
+
+
+def t_hex(p: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        t_c(cast[uint32](_hx(cast[uint32](p[i]) >> 4)))
+        t_c(cast[uint32](_hx(cast[uint32](p[i]) & 15)))
+        i = i + 1
+
+
+def _hx(v: uint32) -> uint8:
+    if v < 10:
+        return cast[uint8](48 + v)
+    return cast[uint8](87 + v)
+
+
+# ---------------------------------------------------------------- parsing
+
+def isdig(c: uint8) -> uint32:
+    if c >= 48 and c <= 57:
+        return 1
+    return 0
+
+
+def skipsp(s: Ptr[uint8], i: uint32) -> uint32:
+    while s[i] == 32 or s[i] == 9:
+        i = i + 1
+    return i
+
+
+# A decimal number at s[i..]; *pi moves past it.  0xFFFFFFFF if none.
+def pnum(s: Ptr[uint8], pi: Ptr[uint32]) -> uint32:
+    i: uint32 = pi[0]
+    if isdig(s[i]) == 0:
+        return 0xFFFFFFFF
+    v: uint32 = 0
+    while isdig(s[i]) != 0 and v < 100000000:
+        v = v * 10 + cast[uint32](s[i] - 48)
+        i = i + 1
+    pi[0] = i
+    return v
+
+
+# a.b.c.d at s[i..].  0 if not an address (0.0.0.0 is not one anyone dials).
+def pip(s: Ptr[uint8], pi: Ptr[uint32]) -> uint32:
+    a: uint32 = 0
+    k: uint32 = 0
+    i: uint32 = pi[0]
+    while k < 4:
+        v: uint32 = pnum(s, &i)
+        if v > 255:
+            return 0
+        a = (a << 8) | v
+        k = k + 1
+        if k < 4:
+            if s[i] != 46:
+                return 0
+            i = i + 1
+    pi[0] = i
+    return a
+
+
+def word(s: Ptr[uint8], i: uint32, w: Ptr[uint8]) -> uint32:
+    k: uint32 = 0
+    while w[k] != 0:
+        if s[i + k] != w[k]:
+            return 0
+        k = k + 1
+    if s[i + k] > 32:
+        return 0
+    return 1
+
+
+# ---------------------------------------------------------------- checksums
+
+def csum(p: Ptr[uint8], n: uint32, s: uint32) -> uint32:
+    i: uint32 = 0
+    while i + 1 < n:
+        s = s + ((cast[uint32](p[i]) << 8) | cast[uint32](p[i + 1]))
+        i = i + 2
+    if i < n:
+        s = s + (cast[uint32](p[i]) << 8)
+    return s
+
+
+def fold(s: uint32) -> uint32:
+    while (s >> 16) != 0:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+def pseudo(src: uint32, dst: uint32, proto: uint32, n: uint32) -> uint32:
+    return (src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + proto + n
+
+
+# ---------------------------------------------------------------- output
+
+# Send tf[0..14+n): the Ethernet header is filled in here (to the PC).
+def eth_out(ty: uint32, n: uint32):
+    cpy(&tf[0], &hmac[0], 6)
+    cpy(&tf[6], &mac[0], 6)
+    p16(&tf[12], ty)
+    if n + 14 < 60:
+        i: uint32 = n + 14
+        while i < 60:
+            tf[i] = 0
+            i = i + 1
+        n = 46
+    n_out = n_out + 1
+    sys_write(efd, &tf[0], cast[uint64](n + 14))
+
+
+# IPv4 header in front of tf[34..34+n) and out.
+def ip_out(proto: uint32, src: uint32, dst: uint32, n: uint32):
+    tf[14] = 0x45
+    tf[15] = 0
+    p16(&tf[16], n + 20)
+    p16(&tf[18], ipid)
+    ipid = (ipid + 1) & 0xFFFF
+    p16(&tf[20], 0x4000)
+    tf[22] = 64
+    tf[23] = cast[uint8](proto)
+    p16(&tf[24], 0)
+    p32(&tf[26], src)
+    p32(&tf[30], dst)
+    p16(&tf[24], fold(csum(&tf[14], 20, 0)))
+    eth_out(0x0800, n + 20)
+
+
+def cbuf_tx(i: uint32) -> Ptr[uint8]:
+    return &txb[i * NET_TXBUF]
+
+
+def cbuf_rx(i: uint32) -> Ptr[uint8]:
+    return &rxb[i * NET_RXBUF]
+
+
+def cidx(c: Ptr[Conn]) -> uint32:
+    i: uint32 = 0
+    while i < NET_NCONN:
+        if &conns[i] == c:
+            return i
+        i = i + 1
+    return 0
+
+
+def win(c: Ptr[Conn]) -> uint32:
+    w: uint32 = NET_RXBUF - c[0].rxlen
+    if c[0].proto != P_TCP:
+        return 0
+    if w > 65535:
+        w = 65535
+    return w
+
+
+# One TCP segment of conversation c: flags, sequence number, n bytes of
+# data from txbuf offset off.
+TH_FIN: uint32 = 1
+TH_SYN: uint32 = 2
+TH_RST: uint32 = 4
+TH_PSH: uint32 = 8
+TH_ACK: uint32 = 16
+
+
+def tcp_seg(c: Ptr[Conn], fl: uint32, seq: uint32, off: uint32, n: uint32):
+    h: uint32 = 20
+    if (fl & TH_SYN) != 0:
+        h = 24
+    t: Ptr[uint8] = &tf[34]
+    p16(&t[0], c[0].lport)
+    p16(&t[2], c[0].rport)
+    p32(&t[4], seq)
+    ack: uint32 = 0
+    if (fl & TH_ACK) != 0:
+        ack = c[0].rcv_nxt
+    p32(&t[8], ack)
+    t[12] = cast[uint8]((h / 4) << 4)
+    t[13] = cast[uint8](fl)
+    w: uint32 = win(c)
+    c[0].adv = w
+    p16(&t[14], w)
+    p16(&t[16], 0)
+    p16(&t[18], 0)
+    if h == 24:
+        t[20] = 2
+        t[21] = 4
+        p16(&t[22], MSS)
+    if n > 0:
+        cpy(&t[h], &cbuf_tx(cidx(c))[off], n)
+        c[0].ntx = c[0].ntx + n
+    s: uint32 = pseudo(myip, c[0].rip, 6, h + n)
+    p16(&t[16], fold(csum(t, h + n, s)))
+    ip_out(6, myip, c[0].rip, h + n)
+
+
+# A reset in answer to the segment in rf (no conversation has it).
+def tcp_rst_reply(ihl: uint32, tl: uint32):
+    s: Ptr[uint8] = &rf[14 + ihl]
+    fl: uint32 = cast[uint32](s[13])
+    if (fl & TH_RST) != 0:
+        return
+    src: uint32 = g32(&rf[26])
+    hl: uint32 = (cast[uint32](s[12]) >> 4) * 4
+    dl: uint32 = tl - ihl - hl
+    t: Ptr[uint8] = &tf[34]
+    p16(&t[0], g16(&s[2]))
+    p16(&t[2], g16(&s[0]))
+    if (fl & TH_ACK) != 0:
+        p32(&t[4], g32(&s[8]))
+        p32(&t[8], 0)
+        t[13] = cast[uint8](TH_RST)
+    else:
+        sl: uint32 = dl
+        if (fl & TH_SYN) != 0:
+            sl = sl + 1
+        if (fl & TH_FIN) != 0:
+            sl = sl + 1
+        p32(&t[4], 0)
+        p32(&t[8], cast[uint32](g32(&s[4]) + sl))
+        t[13] = cast[uint8](TH_RST | TH_ACK)
+    t[12] = 0x50
+    p16(&t[14], 0)
+    p16(&t[16], 0)
+    p16(&t[18], 0)
+    p16(&t[16], fold(csum(t, 20, pseudo(myip, src, 6, 20))))
+    n_rst = n_rst + 1
+    ip_out(6, myip, src, 20)
+
+
+# A datagram from conversation c: tf[42..42+n) holds the data.
+def udp_out(c: Ptr[Conn], n: uint32):
+    u: Ptr[uint8] = &tf[34]
+    p16(&u[0], c[0].lport)
+    p16(&u[2], c[0].rport)
+    p16(&u[4], n + 8)
+    p16(&u[6], 0)
+    s: uint32 = fold(csum(u, n + 8, pseudo(myip, c[0].rip, 17, n + 8)))
+    if s == 0:
+        s = 0xFFFF
+    p16(&u[6], s)
+    c[0].ntx = c[0].ntx + n
+    ip_out(17, myip, c[0].rip, n + 8)
+
+
+# An echo request from conversation c: tf[42..42+n) holds the data.
+def icmp_out(c: Ptr[Conn], n: uint32):
+    u: Ptr[uint8] = &tf[34]
+    u[0] = 8
+    u[1] = 0
+    p16(&u[2], 0)
+    p16(&u[4], c[0].lport)
+    p16(&u[6], c[0].seq)
+    c[0].seq = (c[0].seq + 1) & 0xFFFF
+    p16(&u[2], fold(csum(u, n + 8, 0)))
+    c[0].ntx = c[0].ntx + n
+    ip_out(1, myip, c[0].rip, n + 8)
+
+
+# ---------------------------------------------------------------- conversations
+
+def cnew(proto: uint32) -> Ptr[Conn]:
+    i: uint32 = 0
+    while i < NET_NCONN:
+        c: Ptr[Conn] = &conns[i]
+        if c[0].used == 0:
+            b: Ptr[uint8] = cast[Ptr[uint8]](c)
+            k: uint32 = 0
+            while k < sizeof(Conn):
+                b[k] = 0
+                k = k + 1
+            c[0].used = 1
+            c[0].proto = proto
+            c[0].sfd = -1
+            c[0].lis = -1
+            c[0].rto = 1000
+            c[0].mss = 536
+            c[0].credit = WIN
+            if proto != P_TCP:
+                c[0].state = S_OPEN
+            return c
+        i = i + 1
+    return cast[Ptr[Conn]](0)
+
+
+def newport() -> uint32:
+    p: uint32 = eport
+    eport = eport + 1
+    if eport > 65000:
+        eport = 49152
+    return p
+
+
+def isn() -> uint32:
+    return cast[uint32]((now * 2654435761 + cast[uint64](ipid) * 40503 + 0x9E3779B9) & 0xFFFFFFFF)
+
+
+def stream_close(c: Ptr[Conn]):
+    if c[0].sfd >= 0:
+        sys_close(c[0].sfd)
+        c[0].sfd = -1
+
+
+# Free c when nothing refers to it any more.
+def cfree(c: Ptr[Conn]):
+    if c[0].used == 0 or c[0].refs != 0 or c[0].sfd >= 0 or p9pend_conn(c) != 0:
+        return
+    if c[0].proto == P_TCP and c[0].state != S_CLOSED:
+        return
+    c[0].used = 0
+
+
+# Tell the program on the stream (a frame: type, length, payload).
+# Returns 0 when there was not credit enough (nothing written).
+def sframe(c: Ptr[Conn], ty: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    if c[0].sfd < 0 or c[0].credit < n + 3:
+        return 0
+    h: Array[3, uint8]
+    h[0] = cast[uint8](ty)
+    h[1] = cast[uint8]((n >> 8) & 0xFF)
+    h[2] = cast[uint8](n & 0xFF)
+    if n > 0:
+        # header and payload in one write, so a reader never waits between them
+        fb: Array[1024, uint8]
+        cpy(&fb[0], &h[0], 3)
+        cpy(&fb[3], p, n)
+        r: int64 = sys_write(c[0].sfd, &fb[0], cast[uint64](n + 3))
+        if r < 0:
+            stream_close(c)
+            return 0
+    elif sys_write(c[0].sfd, &h[0], 3) < 0:
+        stream_close(c)
+        return 0
+    c[0].credit = c[0].credit - n - 3
+    return 1
+
+
+# The conversation is over with an error: tell, close, free.
+def cabort(c: Ptr[Conn], e: uint32):
+    if c[0].err == E_NONE:
+        c[0].err = e
+    if c[0].proto == P_TCP:
+        c[0].state = S_CLOSED
+    c[0].rtx_at = 0
+    p9pend_fail(c)
+    m: Ptr[uint8] = errname(c[0].err)
+    sframe(c, 120, m, slen(m))
+    stream_close(c)
+    cfree(c)
+
+
+def errname(e: uint32) -> Ptr[uint8]:
+    if e == E_REFUSED:
+        return "connection refused"
+    if e == E_TIMEOUT:
+        return "connection timed out"
+    if e == E_RESET:
+        return "connection reset by peer"
+    if e == E_HANGUP:
+        return "hangup"
+    return "closed"
+
+
+# ---------------------------------------------------------------- TCP
+
+def rtt_sample(c: Ptr[Conn], r: uint32):
+    if c[0].srtt == 0:
+        c[0].srtt = r + 1
+        c[0].rttvar = r / 2 + 1
+    else:
+        d: uint32 = 0
+        if c[0].srtt > r:
+            d = c[0].srtt - r
+        else:
+            d = r - c[0].srtt
+        c[0].rttvar = (3 * c[0].rttvar + d) / 4
+        c[0].srtt = (7 * c[0].srtt + r) / 8
+    v: uint32 = 4 * c[0].rttvar
+    if v < 20:
+        v = 20
+    c[0].rto = c[0].srtt + v
+    if c[0].rto < 200:
+        c[0].rto = 200
+    if c[0].rto > 16000:
+        c[0].rto = 16000
+
+
+def tcp_output(c: Ptr[Conn], force1: uint32):
+    st: uint32 = c[0].state
+    if st != S_EST and st != S_CLOSEW and st != S_FINW1 and st != S_LASTACK and st != S_CLOSING:
+        return
+    if (c[0].flags & F_FINS) == 0:
+        off: uint32 = c[0].snd_nxt - c[0].snd_una
+        off = cast[uint32](off)
+        avail: uint32 = 0
+        if c[0].txlen > off:
+            avail = c[0].txlen - off
+        w: uint32 = c[0].snd_wnd
+        if force1 != 0 and w <= off and avail > 0:
+            w = off + 1                     # a window probe
+        # segments of at most half our buffer: two are in flight, so the
+        # peer's delayed ACK (an ACK every second segment) does not wait
+        seg: uint32 = c[0].mss
+        if seg > NET_TXBUF / 2:
+            seg = NET_TXBUF / 2
+        while avail > 0 and off < w:
+            n: uint32 = avail
+            if n > seg:
+                n = seg
+            if n > w - off:
+                n = w - off
+            tcp_seg(c, TH_ACK | TH_PSH, c[0].snd_nxt, off, n)
+            if (c[0].flags & F_TIMING) == 0:
+                c[0].flags = c[0].flags | F_TIMING
+                c[0].rtt_seq = cast[uint32](c[0].snd_nxt + n)
+                c[0].rtt_t = now
+            c[0].snd_nxt = cast[uint32](c[0].snd_nxt + n)
+            off = off + n
+            avail = avail - n
+        if avail == 0 and (c[0].flags & F_FINREQ) != 0 and (st == S_EST or st == S_CLOSEW):
+            tcp_seg(c, TH_ACK | TH_FIN, c[0].snd_nxt, 0, 0)
+            c[0].snd_nxt = cast[uint32](c[0].snd_nxt + 1)
+            c[0].flags = c[0].flags | F_FINS
+            if st == S_EST:
+                c[0].state = S_FINW1
+            else:
+                c[0].state = S_LASTACK
+        if avail > 0 and c[0].snd_wnd == 0 and c[0].rtx_at == 0:
+            c[0].rtx_at = now + cast[uint64](c[0].rto)      # the persist timer
+    if c[0].snd_nxt != c[0].snd_una and c[0].rtx_at == 0:
+        c[0].rtx_at = now + cast[uint64](c[0].rto)
+
+
+def tcp_timer(c: Ptr[Conn]):
+    if c[0].state == S_TIMEW:
+        if now >= c[0].tw_at:
+            c[0].state = S_CLOSED
+            cfree(c)
+        return
+    if c[0].rtx_at == 0 or now < c[0].rtx_at:
+        return
+    c[0].rtx_at = 0
+    st: uint32 = c[0].state
+    pending: uint32 = 0
+    if c[0].txlen > cast[uint32](c[0].snd_nxt - c[0].snd_una):
+        pending = 1
+    probe: uint32 = 0
+    if c[0].snd_nxt == c[0].snd_una:
+        if pending == 0 or c[0].snd_wnd != 0:
+            return
+        probe = 1                           # a window probe: the peer is alive, it is full
+    if probe == 0:
+        c[0].rtx_n = c[0].rtx_n + 1
+    lim: uint32 = 10
+    if st == S_SYNSENT or st == S_SYNRCVD:
+        lim = 5
+    if c[0].rtx_n > lim:
+        cabort(c, E_TIMEOUT)
+        return
+    c[0].rto = c[0].rto * 2
+    if c[0].rto > 16000:
+        c[0].rto = 16000
+    c[0].flags = c[0].flags & ~F_TIMING
+    c[0].nrtx = c[0].nrtx + 1
+    if st == S_SYNSENT:
+        tcp_seg(c, TH_SYN, c[0].iss, 0, 0)
+    elif st == S_SYNRCVD:
+        tcp_seg(c, TH_SYN | TH_ACK, c[0].iss, 0, 0)
+    else:
+        c[0].snd_nxt = c[0].snd_una         # go back to the first byte not acknowledged
+        if (c[0].flags & F_FINS) != 0:
+            c[0].flags = c[0].flags & ~F_FINS
+            if st == S_FINW1:
+                c[0].state = S_EST
+            elif st == S_LASTACK or st == S_CLOSING:
+                c[0].state = S_CLOSEW
+        tcp_output(c, 1)
+    c[0].rtx_at = now + cast[uint64](c[0].rto)
+
+
+# Data and FIN of a segment that is in order; s points at its TCP header.
+def tcp_data(c: Ptr[Conn], seq: uint32, d: Ptr[uint8], dl: uint32, fin: uint32):
+    if sle(seq, c[0].rcv_nxt) == 0:
+        tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)     # a hole before it: ask again for what is missing
+        return
+    skip: uint32 = cast[uint32](c[0].rcv_nxt - seq)
+    if skip > dl:
+        if fin != 0 and skip == dl + 1:
+            return                          # an old FIN again: the ACK below will do
+        tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)
+        return
+    dl = dl - skip
+    d = &d[skip]
+    st: uint32 = c[0].state
+    if dl > 0 and (st == S_EST or st == S_FINW1 or st == S_FINW2):
+        room: uint32 = NET_RXBUF - c[0].rxlen
+        if dl > room:
+            dl = room
+            fin = 0                         # the FIN comes again behind what did not fit
+        cpy(&cbuf_rx(cidx(c))[c[0].rxlen], d, dl)
+        c[0].rxlen = c[0].rxlen + dl
+        c[0].rcv_nxt = cast[uint32](c[0].rcv_nxt + dl)
+        c[0].nrx = c[0].nrx + dl
+    if fin != 0 and (c[0].flags & F_RXFIN) == 0:
+        c[0].flags = c[0].flags | F_RXFIN
+        c[0].rcv_nxt = cast[uint32](c[0].rcv_nxt + 1)
+        if st == S_EST or st == S_SYNRCVD:
+            c[0].state = S_CLOSEW
+        elif st == S_FINW1:
+            c[0].state = S_CLOSING
+        elif st == S_FINW2:
+            c[0].state = S_TIMEW
+            c[0].tw_at = now + 2000
+    if dl > 0 or fin != 0:
+        tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)
+
+
+def tcp_in(ihl: uint32, tl: uint32):
+    s: Ptr[uint8] = &rf[14 + ihl]
+    n: uint32 = tl - ihl
+    if n < 20:
+        return
+    src: uint32 = g32(&rf[26])
+    if fold(csum(s, n, pseudo(src, myip, 6, n))) != 0:
+        n_bad = n_bad + 1
+        return
+    sp: uint32 = g16(&s[0])
+    dp: uint32 = g16(&s[2])
+    seq: uint32 = g32(&s[4])
+    ack: uint32 = g32(&s[8])
+    hl: uint32 = (cast[uint32](s[12]) >> 4) * 4
+    fl: uint32 = cast[uint32](s[13])
+    wnd: uint32 = g16(&s[14])
+    if hl < 20 or hl > n:
+        return
+    dl: uint32 = n - hl
+    c: Ptr[Conn] = cast[Ptr[Conn]](0)
+    i: uint32 = 0
+    while i < NET_NCONN:
+        x: Ptr[Conn] = &conns[i]
+        if x[0].used != 0 and x[0].proto == P_TCP and x[0].lport == dp and x[0].rport == sp and x[0].rip == src and x[0].state > S_LISTEN:
+            c = x
+        i = i + 1
+    if c == cast[Ptr[Conn]](0):
+        if (fl & (TH_SYN | TH_ACK | TH_RST)) != TH_SYN:
+            tcp_rst_reply(ihl, tl)
+            return
+        # a call: a program's announce (one call) or a listener
+        i = 0
+        while i < NET_NCONN and c == cast[Ptr[Conn]](0):
+            x2: Ptr[Conn] = &conns[i]
+            if x2[0].used != 0 and x2[0].proto == P_TCP and x2[0].state == S_LISTEN and x2[0].lport == dp:
+                c = x2
+            i = i + 1
+        if c == cast[Ptr[Conn]](0):
+            li: uint32 = 0
+            while li < NL:
+                if lused[li] != 0 and lport[li] == dp:
+                    c = cnew(P_TCP)
+                    if c != cast[Ptr[Conn]](0):
+                        c[0].lis = cast[int32](li)
+                        c[0].lport = dp
+                    break
+                li = li + 1
+        if c == cast[Ptr[Conn]](0):
+            tcp_rst_reply(ihl, tl)
+            return
+        c[0].rip = src
+        c[0].rport = sp
+        c[0].rcv_nxt = cast[uint32](seq + 1)
+        c[0].iss = isn()
+        c[0].snd_una = c[0].iss
+        c[0].snd_nxt = cast[uint32](c[0].iss + 1)
+        c[0].snd_wnd = wnd
+        c[0].mss = tcp_mss(s, hl)
+        c[0].flags = F_SYNU
+        c[0].state = S_SYNRCVD
+        c[0].rtx_n = 0
+        tcp_seg(c, TH_SYN | TH_ACK, c[0].iss, 0, 0)
+        c[0].rtx_at = now + cast[uint64](c[0].rto)
+        return
+    st: uint32 = c[0].state
+    if st == S_SYNSENT:
+        if (fl & TH_ACK) != 0 and ack != c[0].snd_nxt:
+            if (fl & TH_RST) == 0:
+                tcp_rst_reply(ihl, tl)
+            return
+        if (fl & TH_RST) != 0:
+            if (fl & TH_ACK) != 0:
+                cabort(c, E_REFUSED)
+            return
+        if (fl & TH_SYN) != 0 and (fl & TH_ACK) != 0:
+            c[0].rcv_nxt = cast[uint32](seq + 1)
+            c[0].snd_una = ack
+            c[0].snd_wnd = wnd
+            c[0].mss = tcp_mss(s, hl)
+            c[0].flags = c[0].flags & ~F_SYNU
+            c[0].state = S_EST
+            c[0].rtx_at = 0
+            c[0].rtx_n = 0
+            if c[0].srtt == 0 and c[0].nrtx == 0:
+                rtt_sample(c, cast[uint32](now - c[0].rtt_t))
+            tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)
+            p9pend_done(c)
+            tcp_output(c, 0)
+        return
+    # synchronised states: is the segment in the window?
+    if (fl & TH_RST) != 0:
+        if slt(cast[uint32](seq - c[0].rcv_nxt), cast[uint32](NET_RXBUF + 1)) != 0 or seq == c[0].rcv_nxt:
+            if st == S_SYNRCVD and c[0].lis < 0:
+                c[0].state = S_LISTEN        # a program's announce goes on listening
+                c[0].rtx_at = 0
+                return
+            cabort(c, E_RESET)
+        return
+    if (fl & TH_SYN) != 0 and st != S_SYNRCVD:
+        if seq == cast[uint32](c[0].rcv_nxt - 1):
+            tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)      # our SYN-ACK's ACK was lost: say again
+            return
+        tcp_rst_reply(ihl, tl)
+        cabort(c, E_RESET)
+        return
+    if (fl & TH_ACK) == 0:
+        return
+    if st == S_SYNRCVD:
+        if ack != c[0].snd_nxt:
+            tcp_rst_reply(ihl, tl)
+            return
+        c[0].snd_una = ack
+        c[0].snd_wnd = wnd
+        c[0].flags = c[0].flags & ~F_SYNU
+        c[0].state = S_EST
+        c[0].rtx_at = 0
+        c[0].rtx_n = 0
+        if c[0].lis >= 0:
+            if spawn_service(c) < 0:
+                tcp_seg(c, TH_RST | TH_ACK, c[0].snd_nxt, 0, 0)
+                cabort(c, E_RESET)
+                return
+        st = S_EST
+    else:
+        # the acknowledgement
+        if slt(c[0].snd_una, ack) != 0 and sle(ack, c[0].snd_nxt) != 0:
+            k: uint32 = cast[uint32](ack - c[0].snd_una)
+            if (c[0].flags & F_FINS) != 0 and ack == c[0].snd_nxt:
+                k = k - 1
+                if st == S_FINW1:
+                    c[0].state = S_FINW2
+                elif st == S_CLOSING:
+                    c[0].state = S_TIMEW
+                    c[0].tw_at = now + 2000
+                elif st == S_LASTACK:
+                    c[0].state = S_CLOSED
+            if k > c[0].txlen:
+                k = c[0].txlen
+            b: Ptr[uint8] = cbuf_tx(cidx(c))
+            mmove(b, &b[k], c[0].txlen - k)
+            c[0].txlen = c[0].txlen - k
+            c[0].snd_una = ack
+            if (c[0].flags & F_TIMING) != 0 and sle(c[0].rtt_seq, ack) != 0:
+                c[0].flags = c[0].flags & ~F_TIMING
+                rtt_sample(c, cast[uint32](now - c[0].rtt_t))
+            c[0].rtx_n = 0
+            c[0].dup = 0
+            c[0].rtx_at = 0
+            if c[0].snd_nxt != c[0].snd_una:
+                c[0].rtx_at = now + cast[uint64](c[0].rto)
+        elif ack == c[0].snd_una and dl == 0 and c[0].snd_nxt != c[0].snd_una and wnd == c[0].snd_wnd:
+            c[0].dup = c[0].dup + 1
+            if c[0].dup == 3:
+                # fast retransmit: the first segment again
+                m: uint32 = c[0].txlen
+                if m > c[0].mss:
+                    m = c[0].mss
+                if m > 0:
+                    tcp_seg(c, TH_ACK | TH_PSH, c[0].snd_una, 0, m)
+                    c[0].nrtx = c[0].nrtx + 1
+                    c[0].flags = c[0].flags & ~F_TIMING
+        if sle(c[0].snd_una, ack) != 0:
+            c[0].snd_wnd = wnd
+        if c[0].state == S_CLOSED:
+            cfree(c)                        # the stream goes when what it has to read is read
+            return
+    tcp_data(c, seq, &s[hl], dl, fl & TH_FIN)
+    tcp_output(c, 0)
+
+
+# The peer's MSS option of a SYN, or 536.
+def tcp_mss(s: Ptr[uint8], hl: uint32) -> uint32:
+    i: uint32 = 20
+    while i + 1 < hl:
+        k: uint32 = cast[uint32](s[i])
+        if k == 0:
+            break
+        if k == 1:
+            i = i + 1
+            continue
+        if k == 2 and i + 3 < hl:
+            m: uint32 = g16(&s[i + 2])
+            if m > MSS:
+                m = MSS
+            if m < 64:
+                m = 64
+            return m
+        if s[i + 1] < 2:
+            break
+        i = i + cast[uint32](s[i + 1])
+    return 536
+
+
+def tcp_connect(c: Ptr[Conn], ip: uint32, port: uint32):
+    c[0].rip = ip
+    c[0].rport = port
+    if c[0].lport == 0:
+        c[0].lport = newport()
+    c[0].iss = isn()
+    c[0].snd_una = c[0].iss
+    c[0].snd_nxt = cast[uint32](c[0].iss + 1)
+    c[0].flags = F_SYNU
+    c[0].state = S_SYNSENT
+    c[0].rtt_t = now
+    tcp_seg(c, TH_SYN, c[0].iss, 0, 0)
+    c[0].rtx_at = now + cast[uint64](c[0].rto)
+
+
+# ---------------------------------------------------------------- UDP, ICMP, DHCP
+
+# A datagram (or echo reply) for conversation c: kept in its receive
+# buffer as a 2-byte length and the bytes (dropped when there is no room).
+def dgram_in(c: Ptr[Conn], p: Ptr[uint8], n: uint32):
+    if n > 1021:
+        n = 1021
+    if c[0].rxlen + n + 2 > NET_RXBUF:
+        return
+    b: Ptr[uint8] = &cbuf_rx(cidx(c))[c[0].rxlen]
+    p16(b, n)
+    cpy(&b[2], p, n)
+    c[0].rxlen = c[0].rxlen + n + 2
+    c[0].nrx = c[0].nrx + n
+
+
+def udp_in(ihl: uint32, tl: uint32):
+    u: Ptr[uint8] = &rf[14 + ihl]
+    n: uint32 = tl - ihl
+    if n < 8:
+        return
+    ul: uint32 = g16(&u[4])
+    if ul < 8 or ul > n:
+        return
+    src: uint32 = g32(&rf[26])
+    dst: uint32 = g32(&rf[30])
+    if g16(&u[6]) != 0 and fold(csum(u, ul, pseudo(src, dst, 17, ul))) != 0:
+        n_bad = n_bad + 1
+        return
+    sp: uint32 = g16(&u[0])
+    dp: uint32 = g16(&u[2])
+    if dp == 67 and dhcp_on != 0:
+        dhcp_in(&u[8], ul - 8)
+        return
+    if dst != myip:
+        return
+    i: uint32 = 0
+    while i < NET_NCONN:
+        c: Ptr[Conn] = &conns[i]
+        if c[0].used != 0 and c[0].proto == P_UDP and c[0].lport == dp:
+            if c[0].rip == 0:
+                c[0].rip = src              # an announced port: the first sender is the peer
+                c[0].rport = sp
+            if c[0].rip == src and c[0].rport == sp:
+                dgram_in(c, &u[8], ul - 8)
+                return
+        i = i + 1
+
+
+def icmp_in(ihl: uint32, tl: uint32):
+    o: uint32 = 14 + ihl
+    n: uint32 = tl - ihl
+    if n < 8 or fold(csum(&rf[o], n, 0)) != 0:
+        return
+    ty: uint32 = cast[uint32](rf[o])
+    src: uint32 = g32(&rf[26])
+    if ty == 8:
+        cpy(&tf[34], &rf[o], n)
+        tf[34] = 0
+        p16(&tf[36], 0)
+        p16(&tf[36], fold(csum(&tf[34], n, 0)))
+        ip_out(1, myip, src, n)
+        return
+    if ty == 0:
+        id: uint32 = g16(&rf[o + 4])
+        i: uint32 = 0
+        while i < NET_NCONN:
+            c: Ptr[Conn] = &conns[i]
+            if c[0].used != 0 and c[0].proto == P_ICMP and c[0].lport == id and c[0].rip == src:
+                dgram_in(c, &rf[o + 6], n - 6)       # the sequence number, then the data
+                return
+            i = i + 1
+
+
+# DHCP (RFC 2131): the PC asks, it is given hostip, with a mask and no
+# router and no DNS server, so that it only learns the way to this link.
+def dhcp_in(p: Ptr[uint8], n: uint32):
+    if n < 240 or p[0] != 1 or g32(&p[236]) != 0x63825363:
+        return
+    mt: uint32 = 0
+    i: uint32 = 240
+    while i + 1 < n and p[i] != 255:
+        if p[i] == 0:
+            i = i + 1
+            continue
+        if p[i] == 53:
+            mt = cast[uint32](p[i + 2])
+        i = i + 2 + cast[uint32](p[i + 1])
+    rt: uint32 = 0
+    if mt == 1:
+        rt = 2                              # DISCOVER: OFFER
+    elif mt == 3:
+        rt = 5                              # REQUEST: ACK
+    else:
+        return
+    d: Ptr[uint8] = &tf[42]
+    k: uint32 = 0
+    while k < 300:
+        d[k] = 0
+        k = k + 1
+    d[0] = 2
+    d[1] = 1
+    d[2] = 6
+    cpy(&d[4], &p[4], 4)                    # xid
+    cpy(&d[10], &p[10], 2)                  # flags
+    p32(&d[16], hostip)
+    p32(&d[20], myip)
+    cpy(&d[28], &p[28], 16)                 # chaddr
+    p32(&d[236], 0x63825363)
+    o: Ptr[uint8] = &d[240]
+    o[0] = 53
+    o[1] = 1
+    o[2] = cast[uint8](rt)
+    o[3] = 54
+    o[4] = 4
+    p32(&o[5], myip)
+    o[9] = 51
+    o[10] = 4
+    p32(&o[11], 86400)
+    o[15] = 1
+    o[16] = 4
+    p32(&o[17], mask)
+    o[21] = 255
+    u: Ptr[uint8] = &tf[34]
+    p16(&u[0], 67)
+    p16(&u[2], 68)
+    p16(&u[4], 308)
+    p16(&u[6], 0)
+    p16(&u[6], fold(csum(u, 308, pseudo(myip, 0xFFFFFFFF, 17, 308))))
+    n_dhcp = n_dhcp + 1
+    ip_out(17, myip, 0xFFFFFFFF, 308)
+
+
+# ---------------------------------------------------------------- ARP, IPv6, frames
+
+def arp_in(n: uint32):
+    if n < 42 or g16(&rf[14]) != 1 or g16(&rf[16]) != 0x0800 or g16(&rf[20]) != 1 or g32(&rf[38]) != myip:
+        return
+    cpy(&tf[14], &rf[14], 28)
+    p16(&tf[20], 2)
+    cpy(&tf[32], &rf[22], 10)
+    cpy(&tf[22], &mac[0], 6)
+    p32(&tf[28], myip)
+    eth_out(0x0806, 28)
+
+
+def sum6(len: uint32) -> uint32:
+    return fold(csum(&tf[54], len, csum(&tf[22], 32, 0) + len + 58))
+
+
+def ip6_in(n: uint32):
+    if n < 62 or (rf[14] >> 4) != 6 or rf[20] != 58:
+        return
+    pl: uint32 = g16(&rf[18])
+    if pl + 54 > n or pl < 8:
+        return
+    t: uint32 = cast[uint32](rf[54])
+    cpy(&tf[14], &rf[14], 40 + pl)
+    if t == 135 and pl >= 24 and eqb(&rf[62], &ll6[0], 16) != 0:
+        z: uint32 = 0
+        i: uint32 = 0
+        while i < 16:
+            z = z | cast[uint32](rf[22 + i])
+            i = i + 1
+        if z == 0:
+            return
+        cpy(&tf[38], &rf[22], 16)
+        cpy(&tf[22], &ll6[0], 16)
+        p16(&tf[18], 32)
+        tf[21] = 255
+        tf[54] = 136
+        tf[55] = 0
+        p16(&tf[56], 0)
+        tf[58] = 0x60
+        tf[59] = 0
+        tf[60] = 0
+        tf[61] = 0
+        cpy(&tf[62], &ll6[0], 16)
+        tf[78] = 2
+        tf[79] = 1
+        cpy(&tf[80], &mac[0], 6)
+        p16(&tf[56], sum6(32))
+        eth_out(0x86DD, 72)
+        return
+    if t == 128 and eqb(&rf[38], &ll6[0], 16) != 0:
+        cpy(&tf[38], &rf[22], 16)
+        cpy(&tf[22], &ll6[0], 16)
+        tf[21] = 64
+        tf[54] = 129
+        p16(&tf[56], 0)
+        p16(&tf[56], sum6(pl))
+        eth_out(0x86DD, 40 + pl)
+
+
+def eqb(a: Ptr[uint8], b: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def ip_in(n: uint32):
+    if n < 34 or (rf[14] >> 4) != 4:
+        return
+    ihl: uint32 = (cast[uint32](rf[14]) & 15) * 4
+    tl: uint32 = g16(&rf[16])
+    if ihl < 20 or tl < ihl or tl > n - 14:
+        n_bad = n_bad + 1
+        return
+    if fold(csum(&rf[14], ihl, 0)) != 0:
+        n_bad = n_bad + 1
+        return
+    if (g16(&rf[20]) & 0x3FFF) != 0:
+        return                              # a fragment: not taken
+    dst: uint32 = g32(&rf[30])
+    pr: uint32 = cast[uint32](rf[23])
+    if dst != myip and not (pr == 17 and (dst == 0xFFFFFFFF or dst == cast[uint32](myip | ~mask))):
+        return
+    if pr == 6:
+        tcp_in(ihl, tl)
+    elif pr == 17:
+        udp_in(ihl, tl)
+    elif pr == 1:
+        icmp_in(ihl, tl)
+
+
+def frame_in(n: uint32):
+    if n < 14:
+        return
+    n_in = n_in + 1
+    ty: uint32 = g16(&rf[12])
+    if (rf[6] & 1) == 0:
+        cpy(&hmac[0], &rf[6], 6)            # the PC's address, as it sends from
+    if ty == 0x0806:
+        arp_in(n)
+    elif ty == 0x0800:
+        ip_in(n)
+    elif ty == 0x86DD:
+        ip6_in(n)
+
+
+# Frames from netrx: a 2-byte length, then the frame.  Returns 1 if something came.
+def rx_poll() -> uint32:
+    got: uint32 = 0
+    k: uint32 = 0
+    while k < 8:
+        if rxneed == 0:
+            r: int64 = sys_read_nb(rxfd, &rxhdr[rxhave], cast[uint64](2 - rxhave))
+            if r < 0:
+                say("netd: netrx has ended\n")
+                sys_exit(1)
+            if r == 0:
+                return got
+            got = 1
+            rxhave = rxhave + cast[uint32](r)
+            if rxhave < 2:
+                continue
+            rxneed = g16(&rxhdr[0])
+            rxhave = 0
+            if rxneed == 0 or rxneed > 1514:
+                rxneed = 0
+            continue
+        r2: int64 = sys_read_nb(rxfd, &rf[rxhave], cast[uint64](rxneed - rxhave))
+        if r2 < 0:
+            sys_exit(1)
+        if r2 == 0:
+            return got
+        got = 1
+        rxhave = rxhave + cast[uint32](r2)
+        if rxhave == rxneed:
+            frame_in(rxneed)
+            rxneed = 0
+            rxhave = 0
+            k = k + 1
+    return got
+
+
+# ---------------------------------------------------------------- streams
+
+# What the program wrote: frames 'd' (data), 'k' (credit), 'h' (done
+# sending).  Only as much data is read as can be taken now.
+def stream_in(c: Ptr[Conn]) -> uint32:
+    got: uint32 = 0
+    while c[0].sfd >= 0:
+        if c[0].fhn < 3:
+            r: int64 = sys_read_nb(c[0].sfd, &c[0].fh[c[0].fhn], cast[uint64](3 - c[0].fhn))
+            if r < 0:
+                stream_close(c)
+                stream_gone(c)
+                return 1
+            if r == 0:
+                return got
+            got = 1
+            c[0].fhn = c[0].fhn + cast[uint32](r)
+            if c[0].fhn < 3:
+                continue
+            c[0].ftype = cast[uint32](c[0].fh[0])
+            c[0].fleft = (cast[uint32](c[0].fh[1]) << 8) | cast[uint32](c[0].fh[2])
+            if c[0].ftype == 104:
+                c[0].fhn = 0
+                stream_hup(c)
+                continue
+            if c[0].fleft == 0:
+                c[0].fhn = 0
+                continue
+        if c[0].ftype == 107:
+            kb: Array[2, uint8]
+            if c[0].fleft != 2:
+                stream_close(c)
+                stream_gone(c)
+                return 1
+            r2: int64 = sys_read(c[0].sfd, &kb[0], 2)
+            if r2 != 2:
+                stream_close(c)
+                stream_gone(c)
+                return 1
+            c[0].credit = c[0].credit + g16(&kb[0])
+            if c[0].credit > WIN:
+                c[0].credit = WIN
+            c[0].fhn = 0
+            got = 1
+            continue
+        # data
+        if c[0].proto == P_TCP:
+            if c[0].state != S_EST and c[0].state != S_CLOSEW and c[0].state != S_SYNSENT and c[0].state != S_SYNRCVD:
+                # nowhere to send it any more: read and drop
+                junk: Array[64, uint8]
+                m: uint32 = c[0].fleft
+                if m > 64:
+                    m = 64
+                r3: int64 = sys_read_nb(c[0].sfd, &junk[0], cast[uint64](m))
+                if r3 <= 0:
+                    return got
+                c[0].fleft = c[0].fleft - cast[uint32](r3)
+            else:
+                room: uint32 = NET_TXBUF - c[0].txlen
+                if room == 0:
+                    return got
+                m2: uint32 = c[0].fleft
+                if m2 > room:
+                    m2 = room
+                r4: int64 = sys_read_nb(c[0].sfd, &cbuf_tx(cidx(c))[c[0].txlen], cast[uint64](m2))
+                if r4 < 0:
+                    stream_close(c)
+                    stream_gone(c)
+                    return 1
+                if r4 == 0:
+                    return got
+                c[0].txlen = c[0].txlen + cast[uint32](r4)
+                c[0].fleft = c[0].fleft - cast[uint32](r4)
+                tcp_output(c, 0)
+            got = 1
+        else:
+            # a datagram: read it whole, then send it
+            if c[0].fleft > 1400:
+                stream_close(c)
+                stream_gone(c)
+                return 1
+            dn: uint32 = c[0].fleft
+            r5: int64 = sys_read(c[0].sfd, &tf[42], cast[uint64](dn))
+            if r5 != cast[int64](dn):
+                stream_close(c)
+                stream_gone(c)
+                return 1
+            c[0].fleft = 0
+            if c[0].rip != 0:
+                if c[0].proto == P_UDP:
+                    udp_out(c, dn)
+                else:
+                    icmp_out(c, dn)
+            got = 1
+        if c[0].fleft == 0:
+            c[0].fhn = 0
+    return got
+
+
+# The program is done sending.
+def stream_hup(c: Ptr[Conn]):
+    if c[0].proto == P_TCP:
+        c[0].flags = c[0].flags | F_FINREQ
+        tcp_output(c, 0)
+
+
+# The program closed its end: send what is left and end the conversation.
+def stream_gone(c: Ptr[Conn]):
+    if c[0].proto != P_TCP:
+        cfree(c)
+        return
+    st: uint32 = c[0].state
+    if st == S_SYNSENT or st == S_LISTEN or st == S_SYNRCVD:
+        if st == S_SYNRCVD:
+            tcp_seg(c, TH_RST | TH_ACK, c[0].snd_nxt, 0, 0)
+        c[0].state = S_CLOSED
+        c[0].rtx_at = 0
+        cfree(c)
+        return
+    c[0].rxlen = 0                          # nobody will read it
+    stream_hup(c)
+    cfree(c)
+
+
+# Received bytes to the program, as far as its credit goes.
+def stream_out(c: Ptr[Conn]) -> uint32:
+    if c[0].sfd < 0:
+        return 0
+    got: uint32 = 0
+    b: Ptr[uint8] = cbuf_rx(cidx(c))
+    if c[0].proto == P_TCP:
+        while c[0].rxlen > 0 and c[0].credit > 3:
+            n: uint32 = c[0].rxlen
+            if n > c[0].credit - 3:
+                n = c[0].credit - 3
+            if n > 1021:
+                n = 1021
+            if sframe(c, 100, b, n) == 0:
+                return got
+            mmove(b, &b[n], c[0].rxlen - n)
+            c[0].rxlen = c[0].rxlen - n
+            got = 1
+        if got != 0 and c[0].state > S_SYNRCVD:
+            w: uint32 = win(c)
+            if w > c[0].adv and (w - c[0].adv >= c[0].mss or w - c[0].adv >= NET_RXBUF / 2):
+                tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)      # the window has opened
+        if c[0].rxlen == 0 and (c[0].flags & (F_RXFIN | F_HSENT)) == F_RXFIN:
+            if sframe(c, 104, b, 0) != 0:
+                c[0].flags = c[0].flags | F_HSENT
+                got = 1
+        if c[0].state == S_CLOSED or c[0].state == S_TIMEW:
+            if c[0].rxlen == 0 and ((c[0].flags & F_HSENT) != 0 or (c[0].flags & F_RXFIN) == 0):
+                stream_close(c)
+                cfree(c)
+        return got
+    while c[0].rxlen > 0:
+        n2: uint32 = g16(b)
+        if sframe(c, 100, &b[2], n2) == 0:
+            return got
+        mmove(b, &b[n2 + 2], c[0].rxlen - n2 - 2)
+        c[0].rxlen = c[0].rxlen - n2 - 2
+        got = 1
+    return got
+
+
+# A socketpair end posted in /srv as `name` becomes c's stream.
+def attach(c: Ptr[Conn], name: Ptr[uint8]) -> int32:
+    if c[0].sfd >= 0:
+        return -1
+    fd: int32 = sys_srv_open(name)
+    if fd < 0:
+        return -1
+    p: Array[40, uint8]
+    cpy(&p[0], "#s/", 3)
+    k: uint32 = 0
+    while name[k] != 0 and k < 30:
+        p[3 + k] = name[k]
+        k = k + 1
+    p[3 + k] = 0
+    sys_remove(&p[0])
+    c[0].sfd = fd
+    c[0].credit = WIN
+    c[0].fhn = 0
+    return 0
+
+
+# Start the listener's command for call c, with the call on its 0 and 1.
+argv: Array[8, uint64]
+envp: Array[2, uint64]
+envbuf: Array[32, uint8]
+cmdbuf: Array[64, uint8]
+
+
+def spawn_service(c: Ptr[Conn]) -> int32:
+    sv: Array[2, int32]
+    if sys_socketpair(0, 0, 0, &sv[0]) < 0:
+        return -1
+    li: uint32 = cast[uint32](c[0].lis)
+    cpy(&cmdbuf[0], &lcmd[li * 64], 64)
+    n: uint32 = 0
+    i: uint32 = 0
+    while n < 7:
+        while cmdbuf[i] == 32:
+            cmdbuf[i] = 0
+            i = i + 1
+        if cmdbuf[i] == 0:
+            break
+        argv[n] = cast[uint64](&cmdbuf[i])
+        n = n + 1
+        while cmdbuf[i] > 32:
+            i = i + 1
+    argv[n] = 0
+    tbn = 0
+    t_s("NETDIR=/net/tcp/")
+    t_u(cidx(c))
+    t_c(0)
+    cpy(&envbuf[0], &tb[0], tbn)
+    envp[0] = cast[uint64](&envbuf[0])
+    envp[1] = 0
+    if n == 0:
+        sys_close(sv[0])
+        sys_close(sv[1])
+        return -1
+    pid: int32 = sys_rfork(0x101)           # RFPROC | RFNOWAIT
+    if pid == 0:
+        sys_fdbind(0, 12, 0, 0)             # not netrx's reader: netd's alone
+        sys_dup2(sv[1], 0)
+        sys_dup2(sv[1], 1)
+        k: int32 = 3
+        while k < 16:
+            sys_close(k)
+            k = k + 1
+        sys_execve_env(cast[Ptr[uint8]](argv[0]), &argv[0], &envp[0])
+        sys_exit(127)
+    sys_close(sv[1])
+    if pid < 0:
+        sys_close(sv[0])
+        return -1
+    c[0].sfd = sv[0]
+    c[0].credit = WIN
+    c[0].fhn = 0
+    return 0
+
+
+# ---------------------------------------------------------------- the file tree (9P)
+# qid path: kind << 16 | proto << 8 | conversation
+Q_ROOT: uint32 = 0
+Q_IFC: uint32 = 1
+Q_PROTO: uint32 = 2
+Q_CLONE: uint32 = 3
+Q_CDIR: uint32 = 4
+Q_CTL: uint32 = 5
+Q_DATA: uint32 = 6
+Q_LOCAL: uint32 = 7
+Q_REMOTE: uint32 = 8
+Q_STATUS: uint32 = 9
+NFID: uint32 = 32
+
+fid_n: Array[32, uint32]
+fid_q: Array[32, uint32]
+fid_use: Array[32, uint32]
+fid_open: Array[32, uint32]
+p9in: Array[1060, uint8]
+p9have: uint32 = 0
+p9out: Array[1060, uint8]
+msize: uint32 = 1048
+# the one request answered later (connect, a read of data)
+pend_tag: uint32 = 0
+pend_kind: uint32 = 0           # 0 none, 1 connect, 2 read
+pend_c: uint32 = 0
+pend_cnt: uint32 = 0
+pend_at: uint64 = 0
+
+
+def qk(q: uint32) -> uint32:
+    return q >> 16
+
+
+def qp(q: uint32) -> uint32:
+    return (q >> 8) & 255
+
+
+def qc(q: uint32) -> uint32:
+    return q & 255
+
+
+def mkq(k: uint32, p: uint32, c: uint32) -> uint32:
+    return (k << 16) | (p << 8) | c
+
+
+def isdir(q: uint32) -> uint32:
+    k: uint32 = qk(q)
+    if k == Q_ROOT or k == Q_PROTO or k == Q_CDIR:
+        return 1
+    return 0
+
+
+def pname(p: uint32) -> Ptr[uint8]:
+    if p == P_TCP:
+        return "tcp"
+    if p == P_UDP:
+        return "udp"
+    return "icmp"
+
+
+def fname(q: uint32) -> Ptr[uint8]:
+    k: uint32 = qk(q)
+    if k == Q_IFC:
+        return "ipifc"
+    if k == Q_PROTO:
+        return pname(qp(q))
+    if k == Q_CLONE:
+        return "clone"
+    if k == Q_CTL:
+        return "ctl"
+    if k == Q_DATA:
+        return "data"
+    if k == Q_LOCAL:
+        return "local"
+    if k == Q_REMOTE:
+        return "remote"
+    if k == Q_STATUS:
+        return "status"
+    return "/"
+
+
+def fidx(f: uint32) -> int32:
+    i: uint32 = 0
+    while i < NFID:
+        if fid_use[i] != 0 and fid_n[i] == f:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def fnew(f: uint32, q: uint32) -> int32:
+    i: uint32 = 0
+    while i < NFID:
+        if fid_use[i] == 0:
+            fid_use[i] = 1
+            fid_n[i] = f
+            fid_q[i] = q
+            fid_open[i] = 0
+            fref(q, 1)
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+# A fid on a conversation's file holds it.
+def fref(q: uint32, up: uint32):
+    k: uint32 = qk(q)
+    if k < Q_CDIR:
+        return
+    c: Ptr[Conn] = &conns[qc(q)]
+    if up != 0:
+        c[0].refs = c[0].refs + 1
+    elif c[0].refs > 0:
+        c[0].refs = c[0].refs - 1
+        if c[0].refs == 0 and c[0].sfd < 0 and c[0].proto == P_TCP and c[0].state != S_CLOSED:
+            # the last file closed and no stream: hang up, as Plan 9 does
+            if c[0].state == S_LISTEN or c[0].state == S_SYNSENT:
+                c[0].state = S_CLOSED
+                c[0].rtx_at = 0
+            else:
+                stream_hup(c)
+        cfree(c)
+
+
+def ffree(i: int32):
+    fid_use[i] = 0
+    fref(fid_q[i], 0)
+
+
+# out: size[4] type[1] tag[2], then the body of n bytes already at p9out[7..]
+def r_send(ty: uint32, tag: uint32, n: uint32):
+    s32(&p9out[0], n + 7)
+    p9out[4] = cast[uint8](ty)
+    s16(&p9out[5], tag)
+    sys_write(p9fd, &p9out[0], cast[uint64](n + 7))
+
+
+def r_err(tag: uint32, m: Ptr[uint8]):
+    n: uint32 = slen(m)
+    s16(&p9out[7], n)
+    cpy(&p9out[9], m, n)
+    r_send(107, tag, n + 2)
+
+
+def putqid(p: Ptr[uint8], q: uint32):
+    p[0] = 0
+    if isdir(q) != 0:
+        p[0] = 0x80
+    s32(&p[1], 0)
+    s32(&p[5], q)
+    s32(&p[9], 0)
+
+
+def putstr(p: Ptr[uint8], s: Ptr[uint8]) -> uint32:
+    n: uint32 = slen(s)
+    s16(p, n)
+    cpy(&p[2], s, n)
+    return n + 2
+
+
+# A stat record of q at p; its length.
+def putstat(p: Ptr[uint8], q: uint32) -> uint32:
+    s16(&p[2], 0)
+    s32(&p[4], 0)
+    putqid(&p[8], q)
+    m: uint32 = 0x1B6
+    if isdir(q) != 0:
+        m = 0x800001ED
+    elif qk(q) == Q_STATUS or qk(q) == Q_LOCAL or qk(q) == Q_REMOTE:
+        m = 0x124
+    s32(&p[21], m)
+    s32(&p[25], 0)
+    s32(&p[29], 0)
+    s32(&p[33], 0)
+    s32(&p[37], 0)
+    o: uint32 = 41
+    o = o + putstr(&p[o], fname(q))
+    o = o + putstr(&p[o], "net")
+    o = o + putstr(&p[o], "net")
+    o = o + putstr(&p[o], "net")
+    s16(p, o - 2)
+    return o
+
+
+# The listing of directory q: stat records into tb.
+def dirlist(q: uint32):
+    tbn = 0
+    k: uint32 = qk(q)
+    if k == Q_ROOT:
+        tbn = tbn + putstat(&tb[tbn], mkq(Q_IFC, 0, 0))
+        p: uint32 = 0
+        while p < 3:
+            tbn = tbn + putstat(&tb[tbn], mkq(Q_PROTO, p, 0))
+            p = p + 1
+    elif k == Q_PROTO:
+        tbn = tbn + putstat(&tb[tbn], mkq(Q_CLONE, qp(q), 0))
+        i: uint32 = 0
+        while i < NET_NCONN:
+            if conns[i].used != 0 and conns[i].proto == qp(q):
+                nm: Array[4, uint8]
+                numstr(i, &nm[0])
+                tbn = tbn + putstat2(&tb[tbn], mkq(Q_CDIR, qp(q), i), &nm[0])
+            i = i + 1
+    elif k == Q_CDIR:
+        f: uint32 = Q_CTL
+        while f <= Q_STATUS:
+            tbn = tbn + putstat(&tb[tbn], mkq(f, qp(q), qc(q)))
+            f = f + 1
+
+
+def numstr(v: uint32, b: Ptr[uint8]):
+    if v >= 10:
+        b[0] = cast[uint8](48 + v / 10)
+        b[1] = cast[uint8](48 + v % 10)
+        b[2] = 0
+    else:
+        b[0] = cast[uint8](48 + v)
+        b[1] = 0
+
+
+def statename(c: Ptr[Conn]) -> Ptr[uint8]:
+    s: uint32 = c[0].state
+    if c[0].proto != P_TCP:
+        return "Open"
+    if s == S_LISTEN:
+        return "Listen"
+    if s == S_SYNSENT:
+        return "Syn_sent"
+    if s == S_SYNRCVD:
+        return "Syn_received"
+    if s == S_EST:
+        return "Established"
+    if s == S_FINW1:
+        return "Finwait1"
+    if s == S_FINW2:
+        return "Finwait2"
+    if s == S_CLOSEW:
+        return "Close_wait"
+    if s == S_CLOSING:
+        return "Closing"
+    if s == S_LASTACK:
+        return "Last_ack"
+    if s == S_TIMEW:
+        return "Time_wait"
+    return "Closed"
+
+
+# The text of a readable file into tb.
+def ftext(q: uint32):
+    tbn = 0
+    k: uint32 = qk(q)
+    c: Ptr[Conn] = &conns[qc(q)]
+    if k == Q_IFC:
+        t_s("addr ")
+        t_ip(myip)
+        t_c(47)
+        m: uint32 = 0
+        while m < 32 and ((mask << m) & 0x80000000) != 0:
+            m = m + 1
+        t_u(m)
+        t_s("\nhost ")
+        t_ip(hostip)
+        t_s("\nmac ")
+        t_hex(&mac[0], 6)
+        t_s("\npeer ")
+        t_hex(&hmac[0], 6)
+        t_s("\ndhcp ")
+        if dhcp_on != 0:
+            t_s("on ")
+        else:
+            t_s("off ")
+        t_u(n_dhcp)
+        t_s("\nmtu 1500\nframes in ")
+        t_u(n_in)
+        t_s(" out ")
+        t_u(n_out)
+        t_s(" bad ")
+        t_u(n_bad)
+        t_s(" resets ")
+        t_u(n_rst)
+        t_c(10)
+        li: uint32 = 0
+        while li < NL:
+            if lused[li] != 0:
+                t_s("listen tcp ")
+                t_u(lport[li])
+                t_c(32)
+                t_s(&lcmd[li * 64])
+                t_c(10)
+            li = li + 1
+    elif k == Q_CTL:
+        t_u(qc(q))
+        t_c(10)
+    elif k == Q_LOCAL:
+        t_ip(myip)
+        t_c(33)
+        t_u(c[0].lport)
+        t_c(10)
+    elif k == Q_REMOTE:
+        t_ip(c[0].rip)
+        t_c(33)
+        t_u(c[0].rport)
+        t_c(10)
+    elif k == Q_STATUS:
+        t_s(statename(c))
+        t_s(" rx ")
+        t_u(c[0].nrx)
+        t_s(" tx ")
+        t_u(c[0].ntx)
+        t_s(" rto ")
+        t_u(c[0].rto)
+        t_s(" srtt ")
+        t_u(c[0].srtt)
+        t_s(" retrans ")
+        t_u(c[0].nrtx)
+        if c[0].sfd >= 0:
+            t_s(" stream")
+        if c[0].err != E_NONE:
+            t_s(" (")
+            t_s(errname(c[0].err))
+            t_c(41)
+        t_c(10)
+
+
+def p9pend_conn(c: Ptr[Conn]) -> uint32:
+    if pend_kind != 0 and &conns[pend_c] == c:
+        return 1
+    return 0
+
+
+def p9pend_done(c: Ptr[Conn]):
+    if pend_kind == 1 and &conns[pend_c] == c:
+        pend_kind = 0
+        s32(&p9out[7], pend_cnt)
+        r_send(119, pend_tag, 4)
+
+
+def p9pend_fail(c: Ptr[Conn]):
+    if pend_kind != 0 and &conns[pend_c] == c:
+        k: uint32 = pend_kind
+        pend_kind = 0
+        if k == 2:
+            s32(&p9out[7], 0)               # end of file
+            r_send(117, pend_tag, 4)
+        else:
+            r_err(pend_tag, errname(c[0].err))
+
+
+# A read of data: from the receive buffer.  1 if answered.
+def data_read(c: Ptr[Conn], tag: uint32, cnt: uint32) -> uint32:
+    b: Ptr[uint8] = cbuf_rx(cidx(c))
+    if c[0].sfd >= 0:
+        r_err(tag, "in use by a stream")
+        return 1
+    if cnt > msize - 24:
+        cnt = msize - 24
+    n: uint32 = 0
+    if c[0].proto == P_TCP:
+        if c[0].rxlen == 0:
+            if (c[0].flags & F_RXFIN) != 0 or c[0].state == S_CLOSED or c[0].state == S_LISTEN:
+                s32(&p9out[7], 0)
+                r_send(117, tag, 4)
+                return 1
+            return 0
+        n = c[0].rxlen
+        if n > cnt:
+            n = cnt
+        cpy(&p9out[11], b, n)
+        mmove(b, &b[n], c[0].rxlen - n)
+        c[0].rxlen = c[0].rxlen - n
+        w: uint32 = win(c)
+        if c[0].state > S_SYNRCVD and w > c[0].adv and w - c[0].adv >= c[0].mss:
+            tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)
+    else:
+        if c[0].rxlen == 0:
+            return 0
+        d: uint32 = g16(b)
+        n = d
+        if n > cnt:
+            n = cnt
+        cpy(&p9out[11], &b[2], n)
+        mmove(b, &b[d + 2], c[0].rxlen - d - 2)
+        c[0].rxlen = c[0].rxlen - d - 2
+    s32(&p9out[7], n)
+    r_send(117, tag, n + 4)
+    return 1
+
+
+def ctl_write(c: Ptr[Conn], tag: uint32, d: Ptr[uint8], n: uint32) -> uint32:
+    line: Array[96, uint8]
+    cnt: uint32 = n
+    if n > 95:
+        n = 95
+    cpy(&line[0], d, n)
+    line[n] = 0
+    while n > 0 and line[n - 1] <= 32:
+        n = n - 1
+        line[n] = 0
+    i: uint32 = 0
+    if word(&line[0], 0, "connect") != 0:
+        i = skipsp(&line[0], 7)
+        ip: uint32 = pip(&line[0], &i)
+        port: uint32 = 0
+        if c[0].proto != P_ICMP:
+            if line[i] != 33:
+                r_err(tag, "connect: want address!port")
+                return 1
+            i = i + 1
+            port = pnum(&line[0], &i)
+            if port == 0 or port > 65535:
+                r_err(tag, "connect: bad port")
+                return 1
+        if ip == 0:
+            r_err(tag, "connect: bad address")
+            return 1
+        i = skipsp(&line[0], i)
+        if line[i] != 0 and attach(c, &line[i]) < 0:
+            r_err(tag, "connect: no such stream in /srv")
+            return 1
+        if c[0].proto == P_TCP:
+            if c[0].state != S_CLOSED:
+                r_err(tag, "connect: already in use")
+                return 1
+            tcp_connect(c, ip, port)
+            pend_tag = tag
+            pend_kind = 1
+            pend_c = cidx(c)
+            pend_cnt = cnt
+            return 1
+        c[0].rip = ip
+        c[0].rport = port
+        if c[0].proto == P_UDP:
+            c[0].lport = newport()
+        else:
+            c[0].lport = 0x4800 + cidx(c)
+    elif word(&line[0], 0, "announce") != 0:
+        i = skipsp(&line[0], 8)
+        port2: uint32 = pnum(&line[0], &i)
+        if port2 == 0 or port2 > 65535:
+            r_err(tag, "announce: bad port")
+            return 1
+        i = skipsp(&line[0], i)
+        if line[i] != 0 and attach(c, &line[i]) < 0:
+            r_err(tag, "announce: no such stream in /srv")
+            return 1
+        c[0].lport = port2
+        if c[0].proto == P_TCP:
+            c[0].state = S_LISTEN
+    elif word(&line[0], 0, "hangup") != 0:
+        if c[0].proto == P_TCP and c[0].state > S_LISTEN:
+            tcp_seg(c, TH_RST | TH_ACK, c[0].snd_nxt, 0, 0)
+        cabort(c, E_HANGUP)
+    elif word(&line[0], 0, "stream") != 0:
+        i = skipsp(&line[0], 6)
+        if attach(c, &line[i]) < 0:
+            r_err(tag, "stream: no such stream in /srv")
+            return 1
+    else:
+        r_err(tag, "unknown control message")
+        return 1
+    s32(&p9out[7], cnt)
+    r_send(119, tag, 4)
+    return 1
+
+
+# A line written to /net/ipifc (or read from /etc/net.conf).  0 if not understood.
+def conf_line(s: Ptr[uint8]) -> uint32:
+    i: uint32 = skipsp(s, 0)
+    if s[i] == 0 or s[i] == 35 or s[i] == 10:
+        return 1
+    if word(s, i, "addr") != 0:
+        i = skipsp(s, i + 4)
+        a: uint32 = pip(s, &i)
+        if a == 0:
+            return 0
+        myip = a
+        if s[i] == 47:
+            i = i + 1
+            b: uint32 = pnum(s, &i)
+            if b >= 8 and b <= 30:
+                mask = cast[uint32](0xFFFFFFFF << (32 - b))
+        return 1
+    if word(s, i, "host") != 0:
+        i = skipsp(s, i + 4)
+        h: uint32 = pip(s, &i)
+        if h == 0:
+            return 0
+        hostip = h
+        return 1
+    if word(s, i, "dhcp") != 0:
+        i = skipsp(s, i + 4)
+        dhcp_on = 0
+        if word(s, i, "on") != 0:
+            dhcp_on = 1
+        return 1
+    if word(s, i, "listen") != 0:
+        i = skipsp(s, i + 6)
+        if word(s, i, "tcp") == 0:
+            return 0
+        i = skipsp(s, i + 3)
+        p: uint32 = pnum(s, &i)
+        if p == 0 or p > 65535:
+            return 0
+        i = skipsp(s, i)
+        li: uint32 = 0
+        while li < NL and lused[li] != 0 and lport[li] != p:
+            li = li + 1
+        if li == NL:
+            return 0
+        k: uint32 = 0
+        while s[i + k] != 0 and s[i + k] != 10 and k < 63:
+            lcmd[li * 64 + k] = s[i + k]
+            k = k + 1
+        lcmd[li * 64 + k] = 0
+        if k == 0:
+            return 0
+        lport[li] = p
+        lused[li] = 1
+        return 1
+    if word(s, i, "unlisten") != 0:
+        i = skipsp(s, i + 8)
+        p2: uint32 = pnum(s, &i)
+        lj: uint32 = 0
+        while lj < NL:
+            if lport[lj] == p2:
+                lused[lj] = 0
+            lj = lj + 1
+        return 1
+    return 0
+
+
+def p9_req(m: Ptr[uint8], sz: uint32):
+    ty: uint32 = cast[uint32](m[4])
+    tag: uint32 = l16(&m[5])
+    if ty == 100:                           # Tversion
+        ms: uint32 = l32(&m[7])
+        if ms < msize:
+            msize = ms
+        if msize < 256:
+            msize = 256
+        s32(&p9out[7], msize)
+        o: uint32 = 11 + putstr(&p9out[11], "9P2000")
+        i: uint32 = 0
+        while i < NFID:
+            if fid_use[i] != 0:
+                ffree(cast[int32](i))
+            i = i + 1
+        r_send(101, tag, o - 7)
+        return
+    if ty == 108:                           # Tflush
+        if pend_kind != 0 and pend_tag == l16(&m[7]):
+            pend_kind = 0
+        r_send(109, tag, 0)
+        return
+    fid: uint32 = l32(&m[7])
+    fi: int32 = fidx(fid)
+    if ty == 104:                           # Tattach
+        if fi >= 0:
+            r_err(tag, "fid in use")
+            return
+        if fnew(fid, mkq(Q_ROOT, 0, 0)) < 0:
+            r_err(tag, "too many fids")
+            return
+        putqid(&p9out[7], 0)
+        r_send(105, tag, 13)
+        return
+    if fi < 0:
+        r_err(tag, "unknown fid")
+        return
+    q: uint32 = fid_q[fi]
+    if ty == 110:                           # Twalk
+        nf: uint32 = l32(&m[11])
+        nw: uint32 = l16(&m[15])
+        o2: uint32 = 17
+        nq: uint32 = 0
+        w: uint32 = q
+        while nq < nw:
+            l: uint32 = l16(&m[o2])
+            nm: Array[24, uint8]
+            if l > 23:
+                l = 23
+            cpy(&nm[0], &m[o2 + 2], l)
+            nm[l] = 0
+            o2 = o2 + 2 + l16(&m[o2])
+            nx: uint32 = walk1(w, &nm[0])
+            if nx == 0xFFFFFFFF:
+                break
+            w = nx
+            putqid(&p9out[9 + 13 * nq], w)
+            nq = nq + 1
+        if nq < nw:
+            if nq == 0:
+                r_err(tag, "file does not exist")
+                return
+            s16(&p9out[7], nq)
+            r_send(111, tag, 2 + 13 * nq)
+            return
+        if nf == fid:
+            fref(w, 1)
+            fref(q, 0)
+            fid_q[fi] = w
+        else:
+            if fidx(nf) >= 0:
+                r_err(tag, "fid in use")
+                return
+            if fnew(nf, w) < 0:
+                r_err(tag, "too many fids")
+                return
+        s16(&p9out[7], nq)
+        r_send(111, tag, 2 + 13 * nq)
+        return
+    if ty == 112:                           # Topen
+        if qk(q) == Q_CLONE:
+            c: Ptr[Conn] = cnew(qp(q))
+            if c == cast[Ptr[Conn]](0):
+                r_err(tag, "no free conversation")
+                return
+            nq2: uint32 = mkq(Q_CTL, qp(q), cidx(c))
+            fref(nq2, 1)
+            fref(q, 0)
+            fid_q[fi] = nq2
+            q = nq2
+        fid_open[fi] = 1
+        putqid(&p9out[7], q)
+        s32(&p9out[20], msize - 24)
+        r_send(113, tag, 17)
+        return
+    if ty == 116:                           # Tread
+        off: uint32 = l32(&m[11])
+        cnt: uint32 = l32(&m[19])
+        if cnt > msize - 24:
+            cnt = msize - 24
+        if qk(q) == Q_DATA:
+            c2: Ptr[Conn] = &conns[qc(q)]
+            if data_read(c2, tag, cnt) == 0:
+                pend_tag = tag
+                pend_kind = 2
+                pend_c = qc(q)
+                pend_cnt = cnt
+                pend_at = now + 30000
+            return
+        if isdir(q) != 0:
+            dirlist(q)
+        else:
+            ftext(q)
+        n: uint32 = 0
+        if off < tbn:
+            n = tbn - off
+            if n > cnt:
+                n = cnt
+            if isdir(q) != 0:
+                # whole records only
+                e: uint32 = off
+                while e < tbn and e + l16(&tb[e]) + 2 - off <= cnt:
+                    e = e + l16(&tb[e]) + 2
+                n = e - off
+            cpy(&p9out[11], &tb[off], n)
+        s32(&p9out[7], n)
+        r_send(117, tag, n + 4)
+        return
+    if ty == 118:                           # Twrite
+        cnt2: uint32 = l32(&m[19])
+        if cnt2 > sz - 23:
+            cnt2 = sz - 23
+        d: Ptr[uint8] = &m[23]
+        k: uint32 = qk(q)
+        if k == Q_CTL:
+            ctl_write(&conns[qc(q)], tag, d, cnt2)
+            return
+        if k == Q_IFC:
+            ln: Array[96, uint8]
+            ll: uint32 = cnt2
+            if ll > 95:
+                ll = 95
+            cpy(&ln[0], d, ll)
+            ln[ll] = 0
+            if conf_line(&ln[0]) == 0:
+                r_err(tag, "bad ipifc message")
+                return
+            s32(&p9out[7], cnt2)
+            r_send(119, tag, 4)
+            return
+        if k == Q_DATA:
+            c3: Ptr[Conn] = &conns[qc(q)]
+            if c3[0].sfd >= 0:
+                r_err(tag, "in use by a stream")
+                return
+            if c3[0].proto == P_TCP:
+                if c3[0].state != S_EST and c3[0].state != S_CLOSEW:
+                    r_err(tag, "not connected")
+                    return
+                room: uint32 = NET_TXBUF - c3[0].txlen
+                if cnt2 > room:
+                    cnt2 = room
+                cpy(&cbuf_tx(qc(q))[c3[0].txlen], d, cnt2)
+                c3[0].txlen = c3[0].txlen + cnt2
+                tcp_output(c3, 0)
+            else:
+                if c3[0].rip == 0 or cnt2 > 1400:
+                    r_err(tag, "not connected")
+                    return
+                cpy(&tf[42], d, cnt2)
+                if c3[0].proto == P_UDP:
+                    udp_out(c3, cnt2)
+                else:
+                    icmp_out(c3, cnt2)
+            s32(&p9out[7], cnt2)
+            r_send(119, tag, 4)
+            return
+        r_err(tag, "permission denied")
+        return
+    if ty == 120 or ty == 122:              # Tclunk, Tremove
+        ffree(fi)
+        if ty == 122:
+            r_err(tag, "permission denied")
+            return
+        r_send(121, tag, 0)
+        return
+    if ty == 124:                           # Tstat
+        sl: uint32 = 0
+        if qk(q) == Q_CDIR:
+            nm2: Array[4, uint8]
+            numstr(qc(q), &nm2[0])
+            sl = putstat2(&p9out[9], q, &nm2[0])         # its name is its number
+        else:
+            sl = putstat(&p9out[9], q)
+        s16(&p9out[7], sl)
+        r_send(125, tag, sl + 2)
+        return
+    if ty == 126:                           # Twstat: nothing to change
+        r_send(127, tag, 0)
+        return
+    r_err(tag, "not supported")
+
+
+def putstat2(p: Ptr[uint8], q: uint32, nm: Ptr[uint8]) -> uint32:
+    keep: Array[8, uint8]
+    k: uint32 = 0
+    while nm[k] != 0 and k < 7:
+        keep[k] = nm[k]
+        k = k + 1
+    keep[k] = 0
+    putstat(p, q)
+    o: uint32 = 41
+    o = o + putstr(&p[o], &keep[0])
+    o = o + putstr(&p[o], "net")
+    o = o + putstr(&p[o], "net")
+    o = o + putstr(&p[o], "net")
+    s16(p, o - 2)
+    return o
+
+
+# The name nm in directory w: its qid, or 0xFFFFFFFF.
+def walk1(w: uint32, nm: Ptr[uint8]) -> uint32:
+    k: uint32 = qk(w)
+    if nm[0] == 46 and nm[1] == 46 and nm[2] == 0:
+        if k == Q_CDIR:
+            return mkq(Q_PROTO, qp(w), 0)
+        return mkq(Q_ROOT, 0, 0)
+    if k == Q_ROOT:
+        if word(nm, 0, "ipifc") != 0:
+            return mkq(Q_IFC, 0, 0)
+        p: uint32 = 0
+        while p < 3:
+            if word(nm, 0, pname(p)) != 0:
+                return mkq(Q_PROTO, p, 0)
+            p = p + 1
+        return 0xFFFFFFFF
+    if k == Q_PROTO:
+        if word(nm, 0, "clone") != 0:
+            return mkq(Q_CLONE, qp(w), 0)
+        i: uint32 = 0
+        n: uint32 = pnum(nm, &i)
+        if nm[i] == 0 and n < NET_NCONN and conns[n].used != 0 and conns[n].proto == qp(w):
+            return mkq(Q_CDIR, qp(w), n)
+        return 0xFFFFFFFF
+    if k == Q_CDIR:
+        f: uint32 = Q_CTL
+        while f <= Q_STATUS:
+            if word(nm, 0, fname(mkq(f, 0, 0))) != 0:
+                return mkq(f, qp(w), qc(w))
+            f = f + 1
+    return 0xFFFFFFFF
+
+
+def p9_poll() -> uint32:
+    got: uint32 = 0
+    k: uint32 = 0
+    while k < 4:
+        want: uint32 = 4
+        if p9have >= 4:
+            want = l32(&p9in[0])
+            if want < 7 or want > 1060:
+                say("netd: bad 9P message\n")
+                sys_exit(1)
+        r: int64 = sys_read_nb(p9fd, &p9in[p9have], cast[uint64](want - p9have))
+        if r < 0:
+            say("netd: /net is gone (its 9P connection was closed)\n")
+            sys_exit(0)
+        if r == 0:
+            return got
+        got = 1
+        p9have = p9have + cast[uint32](r)
+        if p9have >= 4 and p9have == l32(&p9in[0]):
+            p9_req(&p9in[0], p9have)
+            p9have = 0
+            k = k + 1
+    return got
+
+
+# ---------------------------------------------------------------- start
+
+def hexv(c: uint8) -> uint32:
+    if c >= 48 and c <= 57:
+        return cast[uint32](c - 48)
+    if c >= 97 and c <= 102:
+        return cast[uint32](c - 87)
+    if c >= 65 and c <= 70:
+        return cast[uint32](c - 55)
+    return 0
+
+
+def readmac(dst: Ptr[uint8], s: Ptr[uint8]):
+    j: uint32 = 0
+    while j < 6:
+        dst[j] = cast[uint8](hexv(s[2 * j]) * 16 + hexv(s[2 * j + 1]))
+        j = j + 1
+
+
+def readconf():
+    fd: int32 = sys_open("/etc/net.conf")
+    if fd < 0:
+        conf_line("listen tcp 22 /bin/ssh -D")
+        return
+    n: int64 = sys_read(fd, &conf[0], 511)
+    sys_close(fd)
+    if n < 0:
+        n = 0
+    conf[n] = 0
+    i: uint32 = 0
+    while conf[i] != 0:
+        s: uint32 = i
+        while conf[i] != 0 and conf[i] != 10:
+            i = i + 1
+        e: uint8 = conf[i]
+        conf[i] = 0
+        if conf_line(&conf[s]) == 0:
+            say("netd: /etc/net.conf: not understood: ")
+            say(&conf[s])
+            say("\n")
+        conf[i] = e
+        if e != 0:
+            i = i + 1
+
+
+def main(argc: int32, argv0: Ptr[uint64]) -> int32:
+    t: Array[340, uint8]
+    readconf()
+    if argc > 1:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv0[1])
+        i: uint32 = 0
+        ip: uint32 = pip(a, &i)
+        if ip == 0 or a[i] != 0:
+            say("usage: netd [IPv4 address]\n")
+            return 2
+        myip = ip
+    fd: int32 = sys_open("/net/ether0/ctl")
+    if fd < 0:
+        say("netd: no /net/ether0 (usb set serial net)\n")
+        return 1
+    n: int64 = sys_read(fd, &t[0], 339)
+    sys_close(fd)
+    if n < 0:
+        n = 0
+    t[n] = 0
+    k: uint32 = 0
+    while t[k] != 0:
+        if word(&t[0], k, "addr") != 0:
+            readmac(&mac[0], &t[k + 5])
+        if word(&t[0], k, "host") != 0:
+            readmac(&hmac[0], &t[k + 5])
+        while t[k] != 0 and t[k] != 10:
+            k = k + 1
+        if t[k] == 10:
+            k = k + 1
+    ll6[0] = 0xFE
+    ll6[1] = 0x80
+    ll6[8] = mac[0] ^ 2
+    ll6[9] = mac[1]
+    ll6[10] = mac[2]
+    ll6[11] = 0xFF
+    ll6[12] = 0xFE
+    ll6[13] = mac[3]
+    ll6[14] = mac[4]
+    ll6[15] = mac[5]
+    efd = sys_open_mode("/net/ether0/data", 2)
+    if efd < 0:
+        say("netd: cannot open /net/ether0/data (another netd running?)\n")
+        return 1
+    # the 9P server's connection, posted as /srv/net
+    sv: Array[2, int32]
+    sys_remove("#s/net")
+    if sys_socketpair(0, 0, 0, &sv[0]) < 0 or sys_srv_post("net", sv[1]) < 0:
+        say("netd: cannot post /srv/net\n")
+        return 1
+    sys_close(sv[1])
+    p9fd = sv[0]
+    # netrx reads the frames: /net/ether0/data blocks, this loop must not.
+    # One pipe: its read end at our /fd/12, its write end at /fd/13 for
+    # netrx to take (then we let go of it, so that its end is seen)
+    pp: int32 = sys_pipechan()
+    if pp < 0 or sys_fdbind(0, 12, 2, pp) < 0 or sys_fdbind(0, 13, 3, pp) < 0:
+        say("netd: no pipe for netrx\n")
+        return 1
+    rxfd = sys_open("/fd/12")
+    av: Array[4, uint64]
+    av[0] = cast[uint64]("netrx")
+    av[1] = cast[uint64]("/fd/13")
+    av[2] = 0
+    if rxfd < 0 or sys_spawn("/bin/netrx", &av[0]) < 0:
+        say("netd: cannot start /bin/netrx\n")
+        return 1
+    sys_fdbind(0, 13, 0, 0)
+    while 1 == 1:
+        tick()
+        busy: uint32 = rx_poll()
+        busy = busy | p9_poll()
+        i2: uint32 = 0
+        while i2 < NET_NCONN:
+            c: Ptr[Conn] = &conns[i2]
+            if c[0].used != 0:
+                if c[0].sfd >= 0:
+                    busy = busy | stream_in(c)
+                    busy = busy | stream_out(c)
+                if c[0].used != 0 and c[0].proto == P_TCP:
+                    tcp_timer(c)
+            i2 = i2 + 1
+        if pend_kind == 2:
+            pc: Ptr[Conn] = &conns[pend_c]
+            if data_read(pc, pend_tag, pend_cnt) != 0:
+                pend_kind = 0
+            elif now >= pend_at:
+                pend_kind = 0
+                r_err(pend_tag, "no data for 30 s")
+        if busy == 0:
+            sys_yield()
+    return 0

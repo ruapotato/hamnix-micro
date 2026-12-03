@@ -157,3 +157,32 @@ place.
   connection notification, the interface string "MTP") was read in their
   sources as documentation.  The nRF52840 errata writes as before (Nordic's
   errata document, nrfx_usbd.c read, not copied).
+
+## Networking and SSH (2026-12-03)
+
+* lib/crypto/c25519.ad (X25519 and Ed25519) is a port to Adder of
+  TweetNaCl (tweetnacl.cr.yp.to, release 20140427, public domain):
+  crypto_scalarmult, crypto_sign, crypto_sign_open and the field and group
+  code under them, function for function; lib/crypto/sha2.ad's SHA-512
+  compression is its crypto_hashblocks.  The two files are kept unmodified
+  in third_party/tweetnacl (UPSTREAM: hashes; `make test` checks them) and
+  are not compiled.  Hamnix has an Ed25519 verifier ported from the same
+  source (lib/ed25519.ad) and an SSH server with other algorithms; neither
+  was copied: this port follows TweetNaCl directly.
+* lib/crypto/sha2.ad (SHA-256), lib/crypto/chacha.ad (ChaCha20, Poly1305,
+  chacha20-poly1305@openssh.com) and lib/crypto/rand.ad: written from FIPS
+  180-4, RFC 8439 (Poly1305 in the 26-bit-limb form of Andrew Moon's
+  public-domain poly1305-donna, read, not copied) and OpenSSH's
+  PROTOCOL.chacha20poly1305.  The known-answer vectors (lib/crypto/kat.ad,
+  katmini.ad, tests/crypto/kat.json) are those of RFC 6234/FIPS 180, RFC
+  7748, RFC 8032 and RFC 8439, each checked against OpenSSL through Python's
+  `cryptography` when they were generated (tests/crypto/vectors.py), and a
+  few made with it.
+* netd, netrx, ping, nc, lib/net/dial.ad: written from RFC 791 (IPv4), 792
+  (ICMP), 768 (UDP), 9293 and 6298 (TCP and its retransmission timer), 826
+  (ARP), 2131 and 2132 (DHCP), 4861/4443/4291 (as pingd before) and Plan 9's
+  ip(3) for the shape of /net.  No code copied.
+* ssh: written from RFC 4251-4254 (the SSH protocols), 8731 (curve25519-
+  sha256), 8709 (ssh-ed25519) and OpenSSH's PROTOCOL documents (the
+  chacha20-poly1305 cipher, strict key exchange); OpenSSH's sources were
+  read as documentation of what its client sends.  No code copied.

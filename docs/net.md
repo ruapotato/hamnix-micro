@@ -1,0 +1,348 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 David Hamner -->
+# Networking: TCP/IP, SSH and 9P over the USB link
+
+The device's USB port can be an Ethernet interface (the `net` or `ecm`
+function, [`usb.md`](usb.md)); this document is what runs on it:
+
+* **netd**, the TCP/IP stack, as a file server in user space, the way
+  Plan 9's `/net` is (no kernel code: the kernel only has the Ethernet
+  frames, `/net/ether0`);
+* **ping**, **nc**, and a library for programs to dial and listen;
+* **ssh**, an SSH-2 server and client in one program;
+* **exportfs -n**, 9P over TCP (Linux: `mount -t 9p -o trans=tcp`).
+
+It was emulator-tested (Renode, the Feather image, frames through the USB
+controller model: `tests/nrf52/net_test.py`) and **run on the real Feather
+on 2026-12-03** against this PC's own OpenSSH, ping, nc and NetworkManager
+(section 9). The Teensy 4.1 builds every program but has no USB controller
+driver yet, so no `/net/ether0` to run them on.
+
+## Quick start
+
+```sh
+hamsh$ usb set serial net                         # the device: console and Ethernet
+```
+
+On a Linux PC the interface appears as `enx02...`. The device's DHCP
+server gives the PC 192.168.7.1/24 with no router and no DNS server, so
+nothing but the route to this link changes. If NetworkManager leaves the
+interface alone (it did here), a connection that is not saved does it:
+
+```sh
+pc$ nmcli connection add save no type ethernet ifname enx02df068b3e18 con-name hm \
+        ipv4.method auto ipv4.never-default yes ipv6.method link-local
+pc$ nmcli connection up hm                        # ... and later: nmcli connection delete hm
+pc$ ping 192.168.7.2
+```
+
+To log in, put your public key on the device (an ed25519 key: `ssh-keygen
+-t ed25519`), then use the PC's ssh:
+
+```sh
+hamsh$ mkdir /etc/ssh                             # on the flash when /n/flash/etc exists
+hamsh$ echo 'ssh-ed25519 AAAA... you@pc' > /etc/ssh/authorized_keys
+pc$ ssh hamnix@192.168.7.2                        # any user name; the key decides
+pc$ ssh hamnix@192.168.7.2 'ls /bin | wc'
+```
+
+The host key is made at the first login (or with `ssh -K`, which prints
+its fingerprint). A shell on the device sees netd's files after `mount -a
+/srv/net /net`; programs (ssh, nc, ping) mount it themselves.
+
+## 1. How it is built
+
+```
+  PC  <--USB (NCM)-->  /net/ether0  <-- netrx (blocks reading frames)
+                                          | pipe: [length][frame]
+                                         netd  -- TCP/IP, ARP, DHCP, the 9P tree
+                          9P (/srv/net) /    \  a socketpair per conversation (frames, credit)
+                    mount -a /srv/net /net    ssh -D, nc, ping, exportfs -n ...
+```
+
+* **netd** owns `/net/ether0/data`. A read of it waits for a frame, and
+  netd must never wait, so a helper, **netrx**, does that read and passes
+  each frame on a pipe (a 2-byte length, the frame). netd polls every pipe
+  it has with `read_nb`; when a round found nothing it yields, which the
+  kernel turns into a wait for the next pipe write anywhere, at most 250
+  ms: that is the clock of TCP's retransmissions. netd writes frames to
+  `/net/ether0/data` itself.
+* **The file tree.** netd posts a socketpair end as `/srv/net` and serves
+  9P2000 on it. `mount -a /srv/net /net` puts it after `#c/net`, so `/net`
+  holds `ether0` and netd's files. Every mount of `/srv/net` (each program
+  that dials does one in its own namespace) shares one kernel connection.
+
+| file | |
+|--|--|
+| `/net/ipifc` | read: `addr 192.168.7.2/24`, `host 192.168.7.1` (what DHCP gives the PC), `mac`, `peer` (the PC's MAC), `dhcp on N` (offers made), `mtu 1500`, frame counters, the listeners. Write: a line of `/etc/net.conf` (section 3) |
+| `/net/tcp/clone` | opening it makes a conversation N; the open file is then N's `ctl` (Plan 9's clone) |
+| `/net/tcp/N/ctl` | read: `N`. Write: `connect A.B.C.D!PORT [SRV]` (the write is answered when the call is up, or fails with the reason: `connection refused`, `connection timed out`), `announce PORT [SRV]` (the next call to PORT), `stream SRV`, `hangup` |
+| `/net/tcp/N/data` | the bytes, read and written through 9P |
+| `/net/tcp/N/local`, `remote` | `192.168.7.2!22` |
+| `/net/tcp/N/status` | `Established rx 1234 tx 5678 rto 200 srtt 11 retrans 0 stream` |
+| `/net/udp/...` | the same for UDP: a read or write of `data` is one datagram; `announce PORT` takes the first sender as the peer |
+| `/net/icmp/...` | ICMP echo: `connect A.B.C.D`; a write sends an echo request with the data, a read is a reply (its sequence number, then the data) |
+
+A conversation lives while a file of it is open or a stream is attached;
+TCP's ends when the last goes (FIN; a reset for one not yet up).
+
+**Why programs do not move their bytes through 9P.** The kernel's 9P client
+has one request at a time per connection (`9p.md`), so a read of a data file
+that waits for the network would hold up every user of `/net`. `data` works
+(a read waits at most 30 s), and is fine at the shell; programs instead
+attach a **stream**: they make a socketpair, post one end in `/srv` and
+name it after the address (`connect 192.168.7.1!22 nd12.1`); netd takes the
+end and removes the name. The bytes then travel on that pipe pair as
+frames: a type byte, a 2-byte length, the payload. netd to program: `d`
+data, `h` the peer is done (FIN), `x` an error (its text); program to netd:
+`d` data, `k` credit (2 bytes), `h` done sending. A pipe holds 1 KiB, and
+netd never waits on one: it writes no more than the credit the reader has
+given back (the pipe's 1024 bytes to start with; `lib/net/dial.ad` returns
+credit for every 512 bytes it reads). Reading what a program writes is
+limited the other way, by room in the TCP send buffer, which is how a
+program that writes too fast is held: its write waits.
+
+**Listeners** are Plan 9's `listen`: for a call to a listened port netd
+starts the command with the call's stream as descriptors 0 and 1 and
+`NETDIR=/net/tcp/N` in its environment (`ssh -D` for port 22 unless
+`/etc/net.conf` says otherwise). The command speaks the frames through
+`lib/net/dial.ad` (`net_listen_fd`); a program that just reads and writes
+bytes cannot be a listener as it is.
+
+## 2. Programs: lib/net/dial.ad
+
+```
+from lib.net.dial import NetConn, net_dial, net_announce, net_listen_fd, net_read, net_write, net_hangup, net_close, net_err
+c: NetConn
+if net_dial(&c, "tcp!192.168.7.1!22") < 0:      # also udp!A!P, icmp!A; net_announce(&c, "tcp!2222")
+    say(&net_err[0])
+n: int64 = net_read(&c, &buf[0], 1024, nb)       # > 0 bytes, 0 the peer is done, -1 error,
+                                                 # -2 nothing yet (nb = 1: never waits)
+net_write(&c, &buf[0], n)
+```
+
+There is no socket system call and no poll: a program that waits on the
+network and on something else (ssh: the network and its shell) polls both
+with `nb` set and yields when neither had anything.
+
+## 3. /etc/net.conf
+
+Read by netd when it starts (`/n/flash/etc/net.conf` to keep it; lines
+written to `/net/ipifc` take effect at once; `#` starts a comment):
+
+```
+addr 192.168.7.2/24          the device's address (also: netd's argument, /etc/usb.conf's "net" line)
+host 192.168.7.1             what the DHCP server gives the PC
+dhcp on                      or off
+listen tcp 22 /bin/ssh -D    the command started for each call (at most 4 listeners)
+listen tcp 564 /bin/exportfs -n /
+unlisten 564
+```
+
+Without the file: the address above, DHCP on, `listen tcp 22 /bin/ssh -D`.
+
+## 4. The protocols as implemented
+
+* **Ethernet and ARP.** The link has one neighbour, the PC, so every frame
+  goes to the PC's MAC (from `/net/ether0/ctl`, then from what it sends);
+  ARP requests for the device's address are answered; no ARP cache is
+  needed.
+* **IPv4.** One address. Header checksums checked; fragments dropped (the
+  MTU is 1500 and TCP's MSS keeps segments within it); the PC's broadcasts
+  taken for DHCP only.
+* **ICMP.** Echo answered (any size up to 1472 bytes); echo requests sent
+  for `/net/icmp` (ping).
+* **IPv6.** Link-local only, as pingd had it: neighbour solicitations for
+  `fe80::` + EUI-64 of the MAC answered, ICMPv6 echo answered. No IPv6
+  TCP or UDP.
+* **UDP.** Datagrams of up to 1400 bytes (1021 to a program's stream);
+  checksums made and checked. Nothing answers a closed port.
+* **TCP.** The handshake both ways (SYN with an MSS option of 1460; the
+  peer's MSS taken), sequence numbers from a hash of the clock and a
+  counter; the peer's window respected (no window scaling: the device
+  offers at most its 2 KB receive buffer); segments of at most half the
+  send buffer, so that two are in flight and the PC's delayed ACK does not
+  stall the stream; retransmission on a timer computed as RFC 6298 says
+  (srtt, rttvar, Karn: no sample from a retransmitted segment; 1 s to
+  start, at least 200 ms, doubling to 16 s), go-back-N from the first
+  byte not acknowledged, fast retransmit on the third duplicate ACK; a
+  zero window probed; FIN and RST both ways, the states of RFC 9293
+  (TIME_WAIT 2 s: one point-to-point link); a connect fails after 5 SYNs,
+  a conversation after 10 retransmissions of the same data. A segment
+  that arrives out of order is dropped and a duplicate ACK sent (the
+  sender retransmits; with one link reordering is rare). An ACK for every
+  segment that carries data (no delayed ACK). No SACK, no timestamps, no
+  Nagle, no urgent data.
+* **DHCP server** (RFC 2131): DISCOVER gets an OFFER and REQUEST an ACK of
+  `host` (192.168.7.1), with the mask, the server's address and a lease of
+  a day: no router, no DNS server, so a PC that takes it changes nothing but
+  the route to 192.168.7.0/24.
+
+Several conversations at once: 4 on the Feather (TCP, UDP and ICMP
+together; 8 on the boards with more RAM), each with a 2 KB send buffer and
+a 2 KB receive buffer (4 KB on the others): `NET_*` in `boards/*/progs.ad`.
+
+## 5. The tools
+
+* `ping [-c COUNT] [-s SIZE] [-i MS] ADDRESS`: times in the system's 10 ms
+  ticks (`<10 ms` on this link).
+* `nc [-u] [-v] [-t BYTES] ADDRESS PORT`, `nc -l [-u] [-v] PORT`: standard
+  input out, what comes in to standard output; at the end of standard input
+  a TCP nc says it is done (FIN) and reads on until the peer is too. `-t`
+  sends a pattern instead and `-v` reports the rate. In the background give
+  it `< /dev/null`: its standard input is otherwise the console, whose
+  keystrokes it would take.
+* `exportfs -n [DIR]`: a listener's command (`listen tcp 564 /bin/exportfs
+  -n /`); Linux: `mount -t 9p -o trans=tcp,port=564,version=9p2000
+  192.168.7.2 /mnt` (needs root on the PC; `tools/hm9p.py --tcp
+  192.168.7.2:564 --raw ls /` does not). **No authentication**: whoever
+  reaches the port has DIR. Not on by default.
+
+## 6. SSH
+
+`ssh` is one program (37.9 KB of flash): the server is `ssh -D`, started by
+netd's listener for each call; the client is `ssh [-i KEY] [-p PORT] [-l
+USER] [USER@]ADDRESS [COMMAND]`.
+
+* **Algorithms, only these**: key exchange `curve25519-sha256` (RFC 8731;
+  also its `@libssh.org` name) with OpenSSH's strict key exchange
+  (`kex-strict-s/c-v00@openssh.com`: sequence numbers restart at NEWKEYS,
+  nothing else is allowed during the first exchange: the Terrapin attack's
+  fix); host and user keys `ssh-ed25519`; cipher
+  `chacha20-poly1305@openssh.com`; no compression. OpenSSH 10 picks these
+  when talking to it (it notes that the exchange is not post-quantum).
+* **Server**: public keys only, from `/etc/ssh/authorized_keys` (lines
+  `ssh-ed25519 AAAA... comment`; other types and options are ignored); any
+  user name; no passwords, no keyboard-interactive. A query for a key is
+  answered (PK_OK), so OpenSSH tries the right one first; 10 tries per
+  connection; 300 s to open a session. One session channel: `pty-req`
+  (output line ends become CR LF), `shell` (hamsh on two pipes, as Flick's
+  terminal runs it), `exec` (`hamsh -c COMMAND`, which prints nothing of its
+  own), `signal` and Ctrl-C in the data (both interrupt what the session's
+  shell runs: a note to each of its children), `exit-status` sent when the
+  shell ends. Global requests (`hostkeys-00@openssh.com`, ...) refused
+  politely; no forwarding, no X11, no agent, no subsystems (no sftp), no
+  rekeying (OpenSSH asks for it after gigabytes: the session would end).
+* **Client**: the device's key is `/etc/ssh/id_ed25519` (`ssh -k` makes it
+  and prints the public line for the server's `authorized_keys`); a
+  server's host key is taken into `/etc/ssh/known_hosts` the first time
+  (`[host]:port` for a port other than 22, as OpenSSH writes it) and must
+  match after (`THE HOST KEY HAS CHANGED`: no connection). With no command
+  it asks for a pty and a shell; what is typed goes out as it is typed,
+  Ctrl-C at the console is sent along (a note handler), `~.` after a line
+  end leaves. The exit status is the remote command's.
+* **Files** (in `/etc/ssh`, which is on the flash when `/n/flash/etc`
+  exists): `host_ed25519` (the host key: the seed and the public key in
+  hex), `authorized_keys`, `id_ed25519`, `known_hosts`, `seed` (section 7).
+
+**Security notes.** On by default when the `net` function is up: the ssh
+server on port 22 (refuses everyone until `authorized_keys` names a key)
+and the DHCP server; nothing else listens. The host key and the client key
+are files: whoever has the console, the flash (MTP, 9P, `exportfs`) or a
+login can read them; there are no users or permissions on this system. The
+link is USB, point to point: only the PC it is plugged into can reach the
+device, and the PC can only reach the device (no routing). Constant-time
+code where the arithmetic is secret: the X25519 ladder and Ed25519 signing
+(TweetNaCl's discipline), Poly1305's final reduction, tag comparison; key
+material on the stack is not wiped.
+
+## 7. Random numbers
+
+A process cannot reach the nRF52840's hardware random number generator
+(the RNG peripheral; the RT1062 has a TRNG): it would need a device file of
+the kernel's, which this work does not add (the kernel is not to grow; it
+would be about 200 bytes and a line in `drivers/devfiles.ad`, the owner's
+choice). `lib/crypto/rand.ad` therefore gathers what a program can reach:
+768 conversions of the supply voltage by the ADC in raw 14-bit mode with
+the shortest acquisition time (`/dev/adc/vdd`; the converter's noise moves
+the low bits; its settings are put back), the clock between them, the
+process id, and the seed file of the last run (`/etc/ssh/seed`), all into
+SHA-512; a ChaCha20 stream keyed from that, re-keyed after every use; a
+fresh seed written back at once. Each SSH session also stirs in the
+exchange's public values (unique, not secret). `ssh -K` warns when there
+was no ADC. The host key is made from this at the first login.
+
+## 8. Memory and flash (Feather)
+
+| program | flash | RAM while it runs |
+|--|--|--|
+| netd | 25.2 KB | a 28 KB block (24.5 KB of buffers: 4 conversations x 4 KB, two frames, 9P) |
+| netrx | 1.1 KB | 4 KB |
+| ssh (`-D`, a session) | 37.9 KB | 20 KB, plus the session's hamsh (28 KB at its prompt) |
+| nc, ping | 6.4 KB, 6.1 KB | 4 to 8 KB |
+| exportfs (`-n` added) | 12.7 KB (+1.3) | 12 KB |
+
+The kernel: no code added; its heap gives each process a 3.5 KB kernel
+stack and each pipe 1 KiB. netd, netrx and their pipes take 9 KB of it; a
+conversation with a stream 2 KB more; an ssh session (sshd, hamsh, a
+command, four pipes) about 15 KB. With netd up, an ssh session and a
+command, the kernel heap had 10 KB free, of which files in `/` may not take
+the last 8 (`KernelReserve`): writing more than a few KB to `/tmp` then
+fails with "no space". The overflow part ends at 0xDF358, 3.2 KB below the
+end of the `/bin` window (0xE0000).
+
+## 9. On the real Feather, 2026-12-03
+
+The branch build, installed with `tools/hmflash.py` (trial, confirmed);
+this Linux PC (OpenSSH 10.0p2, OpenBSD nc, NetworkManager), no root, a
+NetworkManager connection that was not saved and was deleted afterwards.
+
+* `ssh -T`: the known-answer subset (13 checks) passes on the chip; times:
+  X25519 400 ms, Ed25519 signing 680 ms, verifying 1360 ms (at -Oz).
+* `usb set serial net`: netd starts; the PC's DHCP client (NetworkManager,
+  `ipv4.method auto`) is given 192.168.7.1/24, server 192.168.7.2, lease
+  86400, no gateway: only `192.168.7.0/24 dev enx02df068b3e18` is added.
+* `ping 192.168.7.2`: 0% loss, 1.0 to 1.9 ms; `-s 1400` 8.8 ms; `ping -6
+  fe80::4df:6ff:fe8b:3e18%enx...` 1.2 to 2.0 ms.
+* `ssh -i KEY hamnix@192.168.7.2 'echo hello; uname -a; exit 7'`: OpenSSH's
+  `-v` shows `kex: algorithm: curve25519-sha256`, `host key algorithm:
+  ssh-ed25519`, `chacha20-poly1305@openssh.com MAC: <implicit>`,
+  `Authenticated ... using "publickey"`; the output, and exit status 7.
+  The first login made the host key; a login takes 3.7 to 4.7 s (most of
+  it the crypto). `ssh -tt`: hamsh's prompt and line editor, `ps`, `exit`
+  (status 0); Ctrl-C ends a running `sleep 30` at once.
+* Through ssh: `cat /bin/hamsh` (172,396 bytes) identical to the file, 137
+  KB/s after the login; 60,000 random bytes into `wc -c` counted exactly, 99
+  KB/s; `seq 1 6000` exact.
+* The device's client: `ssh -l nobody 192.168.7.1` against the PC's own
+  sshd (port 22, its configuration untouched): the key exchange and host
+  key check pass (the fingerprint taken, SHA256:+gUeVk...QM, is the PC's
+  ed25519 host key), the key is refused as it must be. Against a sshd run
+  as the user in a scratch directory (loopback only, reached through a small
+  relay on 192.168.7.1:2222): `ssh -p 2222 -l david 192.168.7.1 'echo ...;
+  exit 3'` prints and returns 3; a shell (Debian's login banner, `tty`
+  says `/dev/pts/4`), Ctrl-C at the device's console stops a remote `sleep
+  30`, `exit` comes back to hamsh.
+* nc: PC to device, 200,000 bytes, 300 KB/s (device's `nc -v`: 200000
+  received in 660 ms); device to PC, `cat /bin/hamsh | nc 192.168.7.1
+  9001`: 172 KB in 0.5 s, 345 KB/s, in order.
+* 9P over TCP: `listen tcp 564 /bin/exportfs -n /` written to
+  `/net/ipifc`; `hm9p.py --tcp 192.168.7.2:564 --raw ls / -- cat ...`:
+  the listing and the files; a 4000-byte file put and got back identical.
+* Not on the board, because this PC's firewall (sg-firewall, a "public"
+  profile on new links) drops what it did not start except for programs it
+  allows: ping from the device (no echo reply comes back; the PC's ICMP
+  counters do not move), and calls to ports nobody allowed (no reset comes
+  back). Both work in the emulator. The firewall was not changed.
+
+## 10. Tests
+
+| lane | what |
+|--|--|
+| `make test` (section 2) | the crypto's known-answer tests on the PC (`tests/crypto/host.sh`: lib/crypto compiled by Adder's LLVM lane for x86-64; RFC 6234, 7748, 8032, 8439 vectors and an OpenSSH packet, generated against OpenSSL); TweetNaCl's files as recorded |
+| `make test-m4` (section 8) | `cryptotest`, the whole known-answer set, in the shell session on QEMU's Cortex-M4F |
+| `make test-nrf52` | `tests/nrf52/net_test.py` in Renode: the Feather image, frames through the USB controller model (ARP, ping, DHCP, a reset for a closed port, two calls at once into `nc -l` with a lost segment and two out of order, a call out with retransmission against a small window and MSS, UDP both ways, ping from the device, `/net`'s files); `usb_fn_test.py` with netd in pingd's place |
+| the device | `ssh -T`: one vector of each primitive, and their times |
+
+## 11. Not done
+
+* **Wi-Fi** (version 2), and the **Teensy's USB controller driver**, without
+  which the Teensy has no `/net/ether0` (its build has every program).
+* A **hardware random device** (section 7), the owner's choice.
+* IPv6 beyond link-local echo; DNS; routing beyond the link; window
+  scaling, SACK, keeping out-of-order segments; loopback (a conversation to
+  the device's own address); UDP listeners with many peers.
+* SSH: rekeying, forwarding, sftp/scp, RSA or ECDSA keys, agent; known
+  hosts by name.
+* Plain programs as listeners (a byte-stream adapter); the 9P data file's
+  30 s limit.

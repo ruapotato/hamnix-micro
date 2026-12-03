@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- random bytes for keys: a ChaCha20 generator seeded from
+# what this machine has that a program can reach (docs/net.md, "Random
+# numbers").
+#
+# rand_init(seedfile) gathers entropy into a SHA-512 pool:
+#   * the noise of the ADC: 768 conversions of the supply voltage in raw
+#     14-bit mode with the shortest acquisition time, whose low bits vary
+#     with thermal and quantisation noise (the Feather's /dev/adc; the
+#     settings are put back afterwards);
+#   * the clock between those reads, the process id;
+#   * the seed file of the last run, if there is one (SEED below), so that
+#     what one run gathered helps every later one.
+# The generator's key is the pool's hash; every rand_bytes call ends with a
+# new key from the stream (what was handed out cannot be recomputed from a
+# later state), and rand_init writes a fresh seed back at once.
+# rand_mix() stirs in more (public, unique) data such as a peer's nonce.
+#
+# A process cannot reach the nRF52840's hardware generator (the RNG
+# peripheral): that would be a device file of the kernel's, which this
+# work does not add (docs/net.md says what it would take).  rand_quality()
+# says how many ADC samples went in (0: no ADC: clock and seed only).
+
+from lib.crypto.sha2 import Sha512, sha512_init, sha512_update, sha512_final
+from lib.crypto.chacha import chacha20_block
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_get_jiffies() -> uint64
+extern def sys_getpid() -> int32
+
+_rk: Array[32, uint8]
+_rctr: uint32 = 0
+_rsamples: uint32 = 0
+
+
+def _rnext(b: Ptr[uint8]):
+    iv: Array[16, uint8]
+    i: uint32 = 0
+    while i < 16:
+        iv[i] = 0
+        i = i + 1
+    iv[0] = cast[uint8](_rctr & 255)
+    iv[1] = cast[uint8]((_rctr >> 8) & 255)
+    iv[2] = cast[uint8]((_rctr >> 16) & 255)
+    iv[3] = cast[uint8]((_rctr >> 24) & 255)
+    _rctr = _rctr + 1
+    chacha20_block(b, &_rk[0], &iv[0])
+
+
+def _rlen(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def rand_quality() -> uint32:
+    return _rsamples
+
+
+def rand_init(seedfile: Ptr[uint8]):
+    h: Sha512
+    b: Array[64, uint8]
+    t: Array[24, uint8]
+    old: Array[96, uint8]
+    sha512_init(&h)
+    j: uint64 = sys_get_jiffies()
+    sha512_update(&h, cast[Ptr[uint8]](&j), 8)
+    pid: int32 = sys_getpid()
+    sha512_update(&h, cast[Ptr[uint8]](&pid), 4)
+    fd: int32 = sys_open(seedfile)
+    if fd >= 0:
+        n: int64 = sys_read(fd, &b[0], 64)
+        sys_close(fd)
+        if n > 0:
+            sha512_update(&h, &b[0], cast[uint64](n))
+    # the ADC's noise
+    c: int32 = sys_open_mode("/dev/adc/ctl", 2)
+    if c >= 0:
+        on: int64 = sys_read(c, &old[0], 95)
+        sys_close(c)
+        if on < 0:
+            on = 0
+        old[on] = 0
+        c = sys_open_mode("/dev/adc/ctl", 1)
+        if c >= 0:
+            m: Ptr[uint8] = "raw on bits 14 acq 3 samples 1 gain 1/6"
+            sys_write(c, m, _rlen(m))
+            sys_close(c)
+        k: uint32 = 0
+        while k < 768:
+            a: int32 = sys_open("/dev/adc/vdd")
+            if a < 0:
+                break
+            r: int64 = sys_read(a, &t[0], 16)
+            sys_close(a)
+            if r > 0:
+                sha512_update(&h, &t[0], cast[uint64](r))
+                _rsamples = _rsamples + 1
+            j = sys_get_jiffies()
+            sha512_update(&h, cast[Ptr[uint8]](&j), 8)
+            k = k + 1
+        if on > 0:
+            c = sys_open_mode("/dev/adc/ctl", 1)
+            if c >= 0:
+                sys_write(c, &old[0], cast[uint64](on))
+                sys_close(c)
+    sha512_final(&h, &b[0])
+    i: uint32 = 0
+    while i < 32:
+        _rk[i] = b[i] ^ b[32 + i]
+        i = i + 1
+    _rctr = 0
+    # the next run's seed: from the stream, not the key itself
+    rand_bytes(&b[0], 32)
+    w: int32 = sys_open_write(seedfile)
+    if w >= 0:
+        sys_write(w, &b[0], 32)
+        sys_close(w)
+
+
+def rand_mix(p: Ptr[uint8], n: uint64):
+    h: Sha512
+    b: Array[64, uint8]
+    sha512_init(&h)
+    sha512_update(&h, &_rk[0], 32)
+    sha512_update(&h, p, n)
+    j: uint64 = sys_get_jiffies()
+    sha512_update(&h, cast[Ptr[uint8]](&j), 8)
+    sha512_final(&h, &b[0])
+    i: uint32 = 0
+    while i < 32:
+        _rk[i] = b[i]
+        i = i + 1
+
+
+def rand_bytes(p: Ptr[uint8], n: uint64):
+    b: Array[64, uint8]
+    o: uint64 = 0
+    while o < n:
+        _rnext(&b[0])
+        k: uint64 = 0
+        while k < 64 and o + k < n:
+            p[o + k] = b[k]
+            k = k + 1
+        o = o + 64
+    # a new key, so that this output cannot be found again from what follows
+    _rnext(&b[0])
+    i: uint32 = 0
+    while i < 32:
+        _rk[i] = b[i]
+        b[i] = 0
+        i = i + 1

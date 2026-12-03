@@ -19567,13 +19567,19 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # initialised on first ed_readline idle tick (lazy), so there is no
     # dedicated _hb_init call to mark.
     _dbg_stage(cast[Ptr[uint8]]("[hamsh:stage-04] fd-ns-ready\n"))
-    write_cstr1("hamsh — Hamnix shell. Type 'help'.\n")
+    # Hamnix Micro: `hamsh -c COMMANDS` prints nothing of its own (below)
+    quiet_c: int32 = 0
+    if argc >= 3 and argv != cast[Ptr[uint64]](0) and cstr_eq(cast[Ptr[uint8]](argv[1]), "-c") != 0:
+        quiet_c = 1
+    if quiet_c == 0:
+        write_cstr1("hamsh — Hamnix shell. Type 'help'.\n")
     # Stable readiness marker — the shared scripts/_qemu_drive.sh test
     # harness waits for this exact line before feeding input (the
     # 16550 RX FIFO has no software buffer, so a byte sent too early
     # is dropped). Many test_*.sh scripts pass it as the ready-marker;
     # keep emitting it so they survive the shell rewrite.
-    write_cstr1("[hamsh] M16.35 shell ready\n")
+    if quiet_c == 0:
+        write_cstr1("[hamsh] M16.35 shell ready\n")
     # Show the terminal cursor (DECTCEM). The framebuffer text console
     # (drivers/video/console/fb_text.ad) renders a software cursor as
     # a 2-row underline at the next write position — without this
@@ -19582,7 +19588,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # user without a visible insertion point at the hamsh$ prompt.
     # Safe to emit unconditionally; both the framebuffer console and
     # a real host terminal accept the sequence idempotently.
-    write_cstr1("\x1b[?25h")
+    if quiet_c == 0:
+        write_cstr1("\x1b[?25h")
 
     # rc / init dispatch.
     #
@@ -19610,6 +19617,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if a1 != cast[Ptr[uint8]](0) and cstr_eq(a1, "--no-echo") != 0:
             ed_local_echo = 0
             argbase = 2
+    # Hamnix Micro: `hamsh -c COMMANDS` runs COMMANDS and ends with their
+    # status, printing nothing of its own (ssh's exec requests: docs/net.md).
+    if argc >= argbase + 2 and argv != cast[Ptr[uint64]](0):
+        ac: Ptr[uint8] = cast[Ptr[uint8]](argv[argbase])
+        if ac != cast[Ptr[uint8]](0) and cstr_eq(ac, "-c") != 0:
+            cm: Ptr[uint8] = cast[Ptr[uint8]](argv[argbase + 1])
+            run_source(cm, cast[uint64](cstr_len(cm)))
+            return eval_status
     if argc >= argbase + 1 and argv != cast[Ptr[uint64]](0):
         rc_path: Ptr[char] = cast[Ptr[char]](argv[argbase])
         # DE terminal namespace plumbing: hamUId's daemon_spawn_window_prog

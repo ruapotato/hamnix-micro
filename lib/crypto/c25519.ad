@@ -1,0 +1,549 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- X25519 (RFC 7748) and Ed25519 (RFC 8032) over GF(2^255-19).
+#
+# A port of TweetNaCl (tweetnacl.c 20140427, Bernstein, van Gastel, Janssen,
+# Lange, Schwabe, Smetsers; public domain; docs/PROVENANCE.md):
+# crypto_scalarmult, crypto_sign and crypto_sign_open, with the field and
+# group code they use, line for line.  What differs: signing takes the
+# 32-byte seed and the public key apart (TweetNaCl's sk is the two
+# together) and hashes with the streaming SHA-512 of lib/crypto/sha2.ad,
+# so a message needs no copy; verification takes a detached signature.
+#
+# A field element is 16 limbs of 16 bits held in int64 (TweetNaCl's gf).
+# The code is constant-time as TweetNaCl's is: no branch and no memory
+# index depends on a secret (the ladder swaps by mask, sel25519).  Only
+# verification, whose inputs are public, branches on data.
+#
+# Every temporary is on the stack: about 2 KB at the deepest (signing).
+
+from lib.crypto.sha2 import Sha512, sha512_init, sha512_update, sha512_final
+
+# The curve constants as 16 little-endian 16-bit limbs (TweetNaCl's D, D2,
+# X, Y, I).
+def _cD() -> Ptr[uint8]:
+    return "\xa3\x78\x59\x13\xca\x4d\xeb\x75\xab\xd8\x41\x41\x4d\x0a\x70\x00\x98\xe8\x79\x77\x79\x40\xc7\x8c\x73\xfe\x6f\x2b\xee\x6c\x03\x52"
+
+
+def _cD2() -> Ptr[uint8]:
+    return "\x59\xf1\xb2\x26\x94\x9b\xd6\xeb\x56\xb1\x83\x82\x9a\x14\xe0\x00\x30\xd1\xf3\xee\xf2\x80\x8e\x19\xe7\xfc\xdf\x56\xdc\xd9\x06\x24"
+
+
+def _cX() -> Ptr[uint8]:
+    return "\x1a\xd5\x25\x8f\x60\x2d\x56\xc9\xb2\xa7\x25\x95\x60\xc7\x2c\x69\x5c\xdc\xd6\xfd\x31\xe2\xa4\xc0\xfe\x53\x6e\xcd\xd3\x36\x69\x21"
+
+
+def _cY() -> Ptr[uint8]:
+    return "\x58\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66"
+
+
+def _cI() -> Ptr[uint8]:
+    return "\xb0\xa0\x0e\x4a\x27\x1b\xee\xc4\x78\xe4\x2f\xad\x06\x18\x43\x2f\xa7\xd7\xfb\x3d\x99\x00\x4d\x2b\x0b\xdf\xc1\x4f\x80\x24\x83\x2b"
+
+
+# The group order L, little-endian bytes.
+def _cL() -> Ptr[uint8]:
+    return "\xed\xd3\xf5\x5c\x1a\x63\x12\x58\xd6\x9c\xf7\xa2\xde\xf9\xde\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10"
+
+
+def _ld(o: Ptr[int64], s: Ptr[uint8]):
+    i: uint32 = 0
+    while i < 16:
+        o[i] = cast[int64](s[2 * i]) + (cast[int64](s[2 * i + 1]) << 8)
+        i = i + 1
+
+
+def _set(r: Ptr[int64], a: Ptr[int64]):
+    i: uint32 = 0
+    while i < 16:
+        r[i] = a[i]
+        i = i + 1
+
+
+def _small(r: Ptr[int64], v: int64):
+    i: uint32 = 1
+    r[0] = v
+    while i < 16:
+        r[i] = 0
+        i = i + 1
+
+
+def _car(o: Ptr[int64]):
+    i: uint32 = 0
+    while i < 16:
+        o[i] = o[i] + 65536
+        c: int64 = o[i] >> 16
+        if i < 15:
+            o[i + 1] = o[i + 1] + c - 1
+        else:
+            o[0] = o[0] + 38 * (c - 1)
+        o[i] = o[i] - (c << 16)
+        i = i + 1
+
+
+# Swap p and q when b is 1, leave them when b is 0, without a branch.
+def _sel(p: Ptr[int64], q: Ptr[int64], b: int64):
+    c: int64 = ~(b - 1)
+    i: uint32 = 0
+    while i < 16:
+        t: int64 = c & (p[i] ^ q[i])
+        p[i] = p[i] ^ t
+        q[i] = q[i] ^ t
+        i = i + 1
+
+
+def _pack(o: Ptr[uint8], n: Ptr[int64]):
+    m: Array[16, int64]
+    t: Array[16, int64]
+    _set(&t[0], n)
+    _car(&t[0])
+    _car(&t[0])
+    _car(&t[0])
+    j: uint32 = 0
+    while j < 2:
+        m[0] = t[0] - 0xffed
+        i: uint32 = 1
+        while i < 15:
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+            i = i + 1
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        b: int64 = (m[15] >> 16) & 1
+        m[14] = m[14] & 0xffff
+        _sel(&t[0], &m[0], 1 - b)
+        j = j + 1
+    i2: uint32 = 0
+    while i2 < 16:
+        o[2 * i2] = cast[uint8](t[i2] & 0xff)
+        o[2 * i2 + 1] = cast[uint8]((t[i2] >> 8) & 0xff)
+        i2 = i2 + 1
+
+
+# 0 when the 32-byte strings are equal, -1 when not; constant-time.
+def c25519_verify32(x: Ptr[uint8], y: Ptr[uint8]) -> int32:
+    d: uint32 = 0
+    i: uint32 = 0
+    while i < 32:
+        d = d | (cast[uint32](x[i]) ^ cast[uint32](y[i]))
+        i = i + 1
+    return cast[int32]((1 & ((d - 1) >> 8))) - 1
+
+
+def _neq(a: Ptr[int64], b: Ptr[int64]) -> int32:
+    c: Array[32, uint8]
+    d: Array[32, uint8]
+    _pack(&c[0], a)
+    _pack(&d[0], b)
+    return c25519_verify32(&c[0], &d[0])
+
+
+def _par(a: Ptr[int64]) -> int64:
+    d: Array[32, uint8]
+    _pack(&d[0], a)
+    return cast[int64](d[0] & 1)
+
+
+def _unpack(o: Ptr[int64], n: Ptr[uint8]):
+    i: uint32 = 0
+    while i < 16:
+        o[i] = cast[int64](n[2 * i]) + (cast[int64](n[2 * i + 1]) << 8)
+        i = i + 1
+    o[15] = o[15] & 0x7fff
+
+
+def _A(o: Ptr[int64], a: Ptr[int64], b: Ptr[int64]):
+    i: uint32 = 0
+    while i < 16:
+        o[i] = a[i] + b[i]
+        i = i + 1
+
+
+def _Z(o: Ptr[int64], a: Ptr[int64], b: Ptr[int64]):
+    i: uint32 = 0
+    while i < 16:
+        o[i] = a[i] - b[i]
+        i = i + 1
+
+
+# The limbs that reach a multiplication are below 2^18 in size (a
+# carried element, or the sum or difference of two), so each product is
+# one 32x32->64 multiply (SMULL), not a 64x64 one.
+def _M(o: Ptr[int64], a: Ptr[int64], b: Ptr[int64]):
+    t: Array[31, int64]
+    aa: Array[16, int32]
+    bb: Array[16, int32]
+    i: uint32 = 0
+    while i < 31:
+        t[i] = 0
+        i = i + 1
+    i = 0
+    while i < 16:
+        aa[i] = cast[int32](a[i])
+        bb[i] = cast[int32](b[i])
+        i = i + 1
+    i = 0
+    while i < 16:
+        j: uint32 = 0
+        while j < 16:
+            # both operands loaded here, in the block of the multiply, so
+            # that it is one SMULL (a hoisted extension makes it three)
+            t[i + j] = t[i + j] + _smul(aa[i], bb[j])
+            j = j + 1
+        i = i + 1
+    i = 0
+    while i < 15:
+        t[i] = t[i] + 38 * t[i + 16]
+        i = i + 1
+    i = 0
+    while i < 16:
+        o[i] = t[i]
+        i = i + 1
+    _car(o)
+    _car(o)
+
+
+# A 32x32->64 product (through a function, so that the compiler sees two
+# sign-extended 32-bit operands and uses one SMULL; inlined).
+def _smul(a: int32, b: int32) -> int64:
+    return cast[int64](a) * cast[int64](b)
+
+
+def _S(o: Ptr[int64], a: Ptr[int64]):
+    _M(o, a, a)
+
+
+def _inv(o: Ptr[int64], x: Ptr[int64]):
+    c: Array[16, int64]
+    _set(&c[0], x)
+    a: int32 = 253
+    while a >= 0:
+        _S(&c[0], &c[0])
+        if a != 2 and a != 4:
+            _M(&c[0], &c[0], x)
+        a = a - 1
+    _set(o, &c[0])
+
+
+def _pow2523(o: Ptr[int64], x: Ptr[int64]):
+    c: Array[16, int64]
+    _set(&c[0], x)
+    a: int32 = 250
+    while a >= 0:
+        _S(&c[0], &c[0])
+        if a != 1:
+            _M(&c[0], &c[0], x)
+        a = a - 1
+    _set(o, &c[0])
+
+
+# ---------------------------------------------------------------- X25519
+
+# q = n * p (u-coordinates, 32 bytes each).
+def x25519(q: Ptr[uint8], n: Ptr[uint8], p: Ptr[uint8]):
+    z: Array[32, uint8]
+    x: Array[16, int64]
+    a: Array[16, int64]
+    b: Array[16, int64]
+    c: Array[16, int64]
+    d: Array[16, int64]
+    e: Array[16, int64]
+    f: Array[16, int64]
+    k: Array[16, int64]
+    i: int32 = 0
+    while i < 31:
+        z[i] = n[i]
+        i = i + 1
+    z[31] = (n[31] & 127) | 64
+    z[0] = z[0] & 248
+    _unpack(&x[0], p)
+    _set(&b[0], &x[0])
+    _small(&a[0], 1)
+    _small(&c[0], 0)
+    _small(&d[0], 1)
+    _small(&k[0], 0xDB41)
+    k[1] = 1                                # 121665
+    i = 254
+    while i >= 0:
+        r: int64 = cast[int64]((z[i >> 3] >> cast[uint8](i & 7)) & 1)
+        _sel(&a[0], &b[0], r)
+        _sel(&c[0], &d[0], r)
+        _A(&e[0], &a[0], &c[0])
+        _Z(&a[0], &a[0], &c[0])
+        _A(&c[0], &b[0], &d[0])
+        _Z(&b[0], &b[0], &d[0])
+        _S(&d[0], &e[0])
+        _S(&f[0], &a[0])
+        _M(&a[0], &c[0], &a[0])
+        _M(&c[0], &b[0], &e[0])
+        _A(&e[0], &a[0], &c[0])
+        _Z(&a[0], &a[0], &c[0])
+        _S(&b[0], &a[0])
+        _Z(&c[0], &d[0], &f[0])
+        _M(&a[0], &c[0], &k[0])
+        _A(&a[0], &a[0], &d[0])
+        _M(&c[0], &c[0], &a[0])
+        _M(&a[0], &d[0], &f[0])
+        _M(&d[0], &b[0], &x[0])
+        _S(&b[0], &e[0])
+        _sel(&a[0], &b[0], r)
+        _sel(&c[0], &d[0], r)
+        i = i - 1
+    _inv(&c[0], &c[0])
+    _M(&a[0], &a[0], &c[0])
+    _pack(q, &a[0])
+
+
+def x25519_base(q: Ptr[uint8], n: Ptr[uint8]):
+    nine: Array[32, uint8]
+    i: uint32 = 1
+    nine[0] = 9
+    while i < 32:
+        nine[i] = 0
+        i = i + 1
+    x25519(q, n, &nine[0])
+
+
+# ---------------------------------------------------------------- Ed25519
+# A point is 64 limbs: X, Y, Z, T (extended coordinates), 16 each.
+
+def _padd(p: Ptr[int64], q: Ptr[int64]):
+    a: Array[16, int64]
+    b: Array[16, int64]
+    c: Array[16, int64]
+    d: Array[16, int64]
+    t: Array[16, int64]
+    e: Array[16, int64]
+    f: Array[16, int64]
+    g: Array[16, int64]
+    h: Array[16, int64]
+    _Z(&a[0], p + 16, p)
+    _Z(&t[0], q + 16, q)
+    _M(&a[0], &a[0], &t[0])
+    _A(&b[0], p, p + 16)
+    _A(&t[0], q, q + 16)
+    _M(&b[0], &b[0], &t[0])
+    _M(&c[0], p + 48, q + 48)
+    _ld(&t[0], _cD2())
+    _M(&c[0], &c[0], &t[0])
+    _M(&d[0], p + 32, q + 32)
+    _A(&d[0], &d[0], &d[0])
+    _Z(&e[0], &b[0], &a[0])
+    _Z(&f[0], &d[0], &c[0])
+    _A(&g[0], &d[0], &c[0])
+    _A(&h[0], &b[0], &a[0])
+    _M(p, &e[0], &f[0])
+    _M(p + 16, &h[0], &g[0])
+    _M(p + 32, &g[0], &f[0])
+    _M(p + 48, &e[0], &h[0])
+
+
+def _cswap(p: Ptr[int64], q: Ptr[int64], b: int64):
+    i: uint32 = 0
+    while i < 4:
+        _sel(p + 16 * i, q + 16 * i, b)
+        i = i + 1
+
+
+def _ppack(r: Ptr[uint8], p: Ptr[int64]):
+    tx: Array[16, int64]
+    ty: Array[16, int64]
+    zi: Array[16, int64]
+    _inv(&zi[0], p + 32)
+    _M(&tx[0], p, &zi[0])
+    _M(&ty[0], p + 16, &zi[0])
+    _pack(r, &ty[0])
+    r[31] = r[31] ^ cast[uint8](_par(&tx[0]) << 7)
+
+
+# p = s * q (q is changed).
+def _smult(p: Ptr[int64], q: Ptr[int64], s: Ptr[uint8]):
+    _small(p, 0)
+    _small(p + 16, 1)
+    _small(p + 32, 1)
+    _small(p + 48, 0)
+    i: int32 = 255
+    while i >= 0:
+        b: int64 = cast[int64]((s[i >> 3] >> cast[uint8](i & 7)) & 1)
+        _cswap(p, q, b)
+        _padd(q, p)
+        _padd(p, p)
+        _cswap(p, q, b)
+        i = i - 1
+
+
+def _sbase(p: Ptr[int64], s: Ptr[uint8]):
+    q: Array[64, int64]
+    _ld(&q[0], _cX())
+    _ld(&q[16], _cY())
+    _small(&q[32], 1)
+    _M(&q[48], &q[0], &q[16])
+    _smult(p, &q[0], s)
+
+
+def _modL(r: Ptr[uint8], x: Ptr[int64]):
+    L: Ptr[uint8] = _cL()
+    i: int32 = 63
+    while i >= 32:
+        carry: int64 = 0
+        j: int32 = i - 32
+        while j < i - 12:
+            x[j] = x[j] + carry - 16 * x[i] * cast[int64](L[j - (i - 32)])
+            carry = (x[j] + 128) >> 8
+            x[j] = x[j] - (carry << 8)
+            j = j + 1
+        x[j] = x[j] + carry
+        x[i] = 0
+        i = i - 1
+    carry2: int64 = 0
+    k: uint32 = 0
+    while k < 32:
+        x[k] = x[k] + carry2 - (x[31] >> 4) * cast[int64](L[k])
+        carry2 = x[k] >> 8
+        x[k] = x[k] & 255
+        k = k + 1
+    k = 0
+    while k < 32:
+        x[k] = x[k] - carry2 * cast[int64](L[k])
+        k = k + 1
+    k = 0
+    while k < 32:
+        x[k + 1] = x[k + 1] + (x[k] >> 8)
+        r[k] = cast[uint8](x[k] & 255)
+        k = k + 1
+
+
+# r (64 bytes) = r mod L, in its first 32 bytes.
+def _reduce(r: Ptr[uint8]):
+    x: Array[64, int64]
+    i: uint32 = 0
+    while i < 64:
+        x[i] = cast[int64](r[i])
+        r[i] = 0
+        i = i + 1
+    _modL(r, &x[0])
+
+
+# The clamped scalar and prefix of a seed: d = SHA-512(seed), clamped.
+def _expand(d: Ptr[uint8], seed: Ptr[uint8]):
+    h: Sha512
+    sha512_init(&h)
+    sha512_update(&h, seed, 32)
+    sha512_final(&h, d)
+    d[0] = d[0] & 248
+    d[31] = d[31] & 127
+    d[31] = d[31] | 64
+
+
+# The public key of a 32-byte secret seed.
+def ed25519_pubkey(pk: Ptr[uint8], seed: Ptr[uint8]):
+    d: Array[64, uint8]
+    p: Array[64, int64]
+    _expand(&d[0], seed)
+    _sbase(&p[0], &d[0])
+    _ppack(pk, &p[0])
+
+
+# sig (64 bytes) = the signature of msg[0..n) by seed, whose public key is pk.
+def ed25519_sign(sig: Ptr[uint8], seed: Ptr[uint8], pk: Ptr[uint8], msg: Ptr[uint8], n: uint64):
+    d: Array[64, uint8]
+    r: Array[64, uint8]
+    hh: Array[64, uint8]
+    x: Array[64, int64]
+    p: Array[64, int64]
+    h: Sha512
+    _expand(&d[0], seed)
+    sha512_init(&h)
+    sha512_update(&h, &d[32], 32)
+    sha512_update(&h, msg, n)
+    sha512_final(&h, &r[0])
+    _reduce(&r[0])
+    _sbase(&p[0], &r[0])
+    _ppack(sig, &p[0])
+    sha512_init(&h)
+    sha512_update(&h, sig, 32)
+    sha512_update(&h, pk, 32)
+    sha512_update(&h, msg, n)
+    sha512_final(&h, &hh[0])
+    _reduce(&hh[0])
+    i: uint32 = 0
+    while i < 64:
+        x[i] = 0
+        i = i + 1
+    i = 0
+    while i < 32:
+        x[i] = cast[int64](r[i])
+        i = i + 1
+    i = 0
+    while i < 32:
+        j: uint32 = 0
+        while j < 32:
+            x[i + j] = x[i + j] + cast[int64](hh[i]) * cast[int64](d[j])
+            j = j + 1
+        i = i + 1
+    _modL(sig + 32, &x[0])
+
+
+def _unpackneg(r: Ptr[int64], p: Ptr[uint8]) -> int32:
+    t: Array[16, int64]
+    chk: Array[16, int64]
+    num: Array[16, int64]
+    den: Array[16, int64]
+    den2: Array[16, int64]
+    den4: Array[16, int64]
+    den6: Array[16, int64]
+    k: Array[16, int64]
+    _small(r + 32, 1)
+    _unpack(r + 16, p)
+    _S(&num[0], r + 16)
+    _ld(&k[0], _cD())
+    _M(&den[0], &num[0], &k[0])
+    _Z(&num[0], &num[0], r + 32)
+    _A(&den[0], r + 32, &den[0])
+    _S(&den2[0], &den[0])
+    _S(&den4[0], &den2[0])
+    _M(&den6[0], &den4[0], &den2[0])
+    _M(&t[0], &den6[0], &num[0])
+    _M(&t[0], &t[0], &den[0])
+    _pow2523(&t[0], &t[0])
+    _M(&t[0], &t[0], &num[0])
+    _M(&t[0], &t[0], &den[0])
+    _M(&t[0], &t[0], &den[0])
+    _M(r, &t[0], &den[0])
+    _S(&chk[0], r)
+    _M(&chk[0], &chk[0], &den[0])
+    if _neq(&chk[0], &num[0]) != 0:
+        _ld(&k[0], _cI())
+        _M(r, r, &k[0])
+    _S(&chk[0], r)
+    _M(&chk[0], &chk[0], &den[0])
+    if _neq(&chk[0], &num[0]) != 0:
+        return -1
+    if _par(r) == cast[int64](p[31] >> 7):
+        _small(&k[0], 0)
+        _Z(r, &k[0], r)
+    _M(r + 48, r, r + 16)
+    return 0
+
+
+# 1 when sig (64 bytes) is pk's signature of msg[0..n), else 0.
+def ed25519_verify(sig: Ptr[uint8], pk: Ptr[uint8], msg: Ptr[uint8], n: uint64) -> int32:
+    t: Array[32, uint8]
+    hh: Array[64, uint8]
+    p: Array[64, int64]
+    q: Array[64, int64]
+    h: Sha512
+    if _unpackneg(&q[0], pk) != 0:
+        return 0
+    sha512_init(&h)
+    sha512_update(&h, sig, 32)
+    sha512_update(&h, pk, 32)
+    sha512_update(&h, msg, n)
+    sha512_final(&h, &hh[0])
+    _reduce(&hh[0])
+    _smult(&p[0], &q[0], &hh[0])
+    _sbase(&q[0], sig + 32)
+    _padd(&p[0], &q[0])
+    _ppack(&t[0], &p[0])
+    if c25519_verify32(sig, &t[0]) != 0:
+        return 0
+    return 1

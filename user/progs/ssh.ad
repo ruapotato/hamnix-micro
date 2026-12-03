@@ -1,0 +1,1580 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- ssh: an SSH-2 client and server in one program, so that
+# the crypto is in flash once (docs/net.md, "SSH").
+#
+#   ssh [-i KEY] [-p PORT] [-l USER] [USER@]ADDRESS [COMMAND...]
+#                      log in to ADDRESS (a shell, or run COMMAND)
+#   ssh -D             the server: netd starts it for each call to port 22
+#                      ("listen tcp 22 /bin/ssh -D" in /etc/net.conf), the
+#                      call on its descriptors 0 and 1
+#   ssh -k             make this device's own key for logging in elsewhere
+#                      (/etc/ssh/id_ed25519) and print its public key
+#   ssh -K             make the host key now (the server makes it when it
+#                      first needs it) and print its fingerprint
+#   ssh -T             the crypto's known-answer tests and timings
+#
+# Algorithms, and only these: key exchange curve25519-sha256 (RFC 8731),
+# with OpenSSH's strict key exchange (kex-strict-*-v00@openssh.com: the
+# Terrapin fix); host and user keys ssh-ed25519 (RFC 8709); cipher
+# chacha20-poly1305@openssh.com; no compression.  Users log in with a public
+# key listed in /etc/ssh/authorized_keys (OpenSSH's format); there are no
+# passwords.  The session is hamsh on pipes; with a pty request, line ends
+# go out as CR LF and Ctrl-C interrupts what the shell is running.  The
+# files, in /etc/ssh (on the flash when /n/flash/etc exists): host_ed25519
+# (the host key's seed, hex), authorized_keys, id_ed25519 (the client's
+# key), known_hosts (the client's: a host's key is taken the first time and
+# must match after), seed (the random generator's).  No rekeying (OpenSSH
+# asks for it after gigabytes), no forwarding, no scp or sftp.
+
+from lib.crypto.sha2 import Sha256, sha256_init, sha256_update, sha256_final, sha256
+from lib.crypto.c25519 import x25519, x25519_base, ed25519_pubkey, ed25519_sign, ed25519_verify
+from lib.crypto.chacha import ccp_seal, ccp_open, ccp_length
+from lib.crypto.rand import rand_init, rand_bytes, rand_mix, rand_quality
+from lib.crypto.katmini import kat_mini
+from lib.net.dial import NetConn, net_dial, net_listen_fd, net_read, net_write, net_close, net_err, net_mount
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_yield() -> int32
+extern def sys_get_jiffies() -> uint64
+extern def sys_getpid() -> int32
+extern def sys_pipechan() -> int32
+extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32
+extern def sys_rfork(flags: int32) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+extern def sys_exit(code: uint64)
+extern def sys_waitpid(pid: int32) -> int64
+extern def sys_notify(handler: uint64) -> int32
+extern def sys_noted(action: int32) -> int32
+
+# message numbers
+M_DISCONNECT: uint32 = 1
+M_IGNORE: uint32 = 2
+M_UNIMPL: uint32 = 3
+M_DEBUG: uint32 = 4
+M_SERVICE_REQUEST: uint32 = 5
+M_SERVICE_ACCEPT: uint32 = 6
+M_KEXINIT: uint32 = 20
+M_NEWKEYS: uint32 = 21
+M_ECDH_INIT: uint32 = 30
+M_ECDH_REPLY: uint32 = 31
+M_UA_REQUEST: uint32 = 50
+M_UA_FAILURE: uint32 = 51
+M_UA_SUCCESS: uint32 = 52
+M_UA_BANNER: uint32 = 53
+M_UA_PK_OK: uint32 = 60
+M_GLOBAL_REQUEST: uint32 = 80
+M_REQUEST_FAILURE: uint32 = 82
+M_CH_OPEN: uint32 = 90
+M_CH_OPEN_OK: uint32 = 91
+M_CH_OPEN_FAIL: uint32 = 92
+M_CH_WINDOW: uint32 = 93
+M_CH_DATA: uint32 = 94
+M_CH_EXTDATA: uint32 = 95
+M_CH_EOF: uint32 = 96
+M_CH_CLOSE: uint32 = 97
+M_CH_REQUEST: uint32 = 98
+M_CH_SUCCESS: uint32 = 99
+M_CH_FAILURE: uint32 = 100
+
+LWIN: uint32 = 2048             # the window we give the peer
+LPKT: uint32 = 1024             # the largest data packet we take
+RBMAX: uint32 = 4400
+
+nc: NetConn
+server: uint32 = 0
+rb: Array[4400, uint8]
+rbn: uint32 = 0
+rneed: uint32 = 0
+ob: Array[1300, uint8]
+on_: uint32 = 0                 # payload bytes in ob (from ob[5])
+kin: Array[64, uint8]
+kout: Array[64, uint8]
+encin: uint32 = 0
+encout: uint32 = 0
+seqin: uint32 = 0
+seqout: uint32 = 0
+strict: uint32 = 0
+sess: Array[32, uint8]
+H: Array[32, uint8]
+Kenc: Array[40, uint8]          # the shared secret as mpint (length included)
+Kn: uint32 = 0
+vc: Array[256, uint8]           # the version lines, without CR LF
+vs: Array[256, uint8]
+myki: Array[400, uint8]         # our KEXINIT payload
+mykin: uint32 = 0
+hh: Sha256
+eph: Array[32, uint8]
+qc: Array[32, uint8]
+qs: Array[32, uint8]
+hseed: Array[32, uint8]         # a key: the host's (server) or the user's (client)
+hpk: Array[32, uint8]
+rp: uint32 = 0                  # read position in the payload being parsed
+rlen: uint32 = 0
+user: Array[64, uint8]
+line: Array[600, uint8]
+# the channel
+rch: uint32 = 0                 # the peer's channel number
+rwin: uint32 = 0                # the peer's window
+rmax: uint32 = 0
+lused: uint32 = 0               # bytes of ours taken since the last adjust
+chopen: uint32 = 0
+pty: uint32 = 0
+shpid: int32 = -1
+shin: int32 = -1
+shout: int32 = -1
+gotint: uint32 = 0
+exstat: int32 = -1
+argv2: Array[4, uint64]
+envp2: Array[2, uint64]
+cmdbuf: Array[300, uint8]
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def say(s: Ptr[uint8]):
+    sys_write(2, s, cast[uint64](slen(s)))
+
+
+def out(s: Ptr[uint8]):
+    sys_write(1, s, cast[uint64](slen(s)))
+
+
+def die(s: Ptr[uint8]):
+    if server != 0:
+        say("sshd: ")
+    else:
+        say("ssh: ")
+    say(s)
+    say("\n")
+    if shpid > 0:
+        killproc(shpid)
+    sys_exit(255)
+
+
+def cpy(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def eqn(a: Ptr[uint8], b: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def be32(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 24) | (cast[uint32](p[1]) << 16) | (cast[uint32](p[2]) << 8) | cast[uint32](p[3])
+
+
+def wbe32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8]((v >> 24) & 0xFF)
+    p[1] = cast[uint8]((v >> 16) & 0xFF)
+    p[2] = cast[uint8]((v >> 8) & 0xFF)
+    p[3] = cast[uint8](v & 0xFF)
+
+
+def dec(d: Ptr[uint8], v: uint32) -> uint32:
+    t: Array[12, uint8]
+    n: uint32 = 0
+    while n == 0 or v != 0:
+        t[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    k: uint32 = 0
+    while n > 0:
+        n = n - 1
+        d[k] = t[n]
+        k = k + 1
+    d[k] = 0
+    return k
+
+
+# ---------------------------------------------------------------- base64
+
+def b64c(v: uint32) -> uint8:
+    if v < 26:
+        return cast[uint8](65 + v)
+    if v < 52:
+        return cast[uint8](71 + v)
+    if v < 62:
+        return cast[uint8](v - 4)
+    if v == 62:
+        return 43
+    return 47
+
+
+def b64v(c: uint8) -> uint32:
+    if c >= 65 and c <= 90:
+        return cast[uint32](c - 65)
+    if c >= 97 and c <= 122:
+        return cast[uint32](c - 71)
+    if c >= 48 and c <= 57:
+        return cast[uint32](c + 4)
+    if c == 43:
+        return 62
+    if c == 47:
+        return 63
+    return 99
+
+
+# n bytes of s as base64 into d (padded with '=' when pad != 0); its length.
+def b64enc(d: Ptr[uint8], s: Ptr[uint8], n: uint32, pad: uint32) -> uint32:
+    o: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        v: uint32 = cast[uint32](s[i]) << 16
+        if i + 1 < n:
+            v = v | (cast[uint32](s[i + 1]) << 8)
+        if i + 2 < n:
+            v = v | cast[uint32](s[i + 2])
+        d[o] = b64c((v >> 18) & 63)
+        d[o + 1] = b64c((v >> 12) & 63)
+        o = o + 2
+        if i + 1 < n:
+            d[o] = b64c((v >> 6) & 63)
+            o = o + 1
+        elif pad != 0:
+            d[o] = 61
+            o = o + 1
+        if i + 2 < n:
+            d[o] = b64c(v & 63)
+            o = o + 1
+        elif pad != 0:
+            d[o] = 61
+            o = o + 1
+        i = i + 3
+    d[o] = 0
+    return o
+
+
+# base64 at s (up to a space or the end) into d (at most cap); the bytes.
+def b64dec(d: Ptr[uint8], s: Ptr[uint8], cap: uint32) -> uint32:
+    o: uint32 = 0
+    acc: uint32 = 0
+    bits: uint32 = 0
+    i: uint32 = 0
+    while s[i] > 32:
+        v: uint32 = b64v(s[i])
+        i = i + 1
+        if v == 99:
+            continue
+        acc = ((acc << 6) | v) & 0xFFFFFF
+        bits = bits + 6
+        if bits >= 8:
+            bits = bits - 8
+            if o < cap:
+                d[o] = cast[uint8]((acc >> bits) & 255)
+            o = o + 1
+    return o
+
+
+# ---------------------------------------------------------------- packets
+
+def p_start(t: uint32):
+    ob[5] = cast[uint8](t)
+    on_ = 1
+
+
+def p_u8(v: uint32):
+    ob[5 + on_] = cast[uint8](v)
+    on_ = on_ + 1
+
+
+def p_u32(v: uint32):
+    wbe32(&ob[5 + on_], v)
+    on_ = on_ + 4
+
+
+def p_str(s: Ptr[uint8], n: uint32):
+    p_u32(n)
+    cpy(&ob[5 + on_], s, n)
+    on_ = on_ + n
+
+
+def p_cs(s: Ptr[uint8]):
+    p_str(s, slen(s))
+
+
+def p_send():
+    n: uint32 = on_
+    pad: uint32 = 0
+    if encout != 0:
+        pad = 8 - ((1 + n) % 8)
+    else:
+        pad = 8 - ((5 + n) % 8)
+    if pad < 4:
+        pad = pad + 8
+    pl: uint32 = 1 + n + pad
+    wbe32(&ob[0], pl)
+    ob[4] = cast[uint8](pad)
+    rand_bytes(&ob[5 + n], cast[uint64](pad))
+    tot: uint32 = 4 + pl
+    if encout != 0:
+        ccp_seal(&kout[0], seqout, &ob[0], cast[uint64](pl))
+        tot = tot + 16
+    if net_write(&nc, &ob[0], tot) < 0:
+        die("the connection has ended")
+    seqout = cast[uint32](seqout + 1)
+
+
+# A whole packet in rb: its payload is rb[5..5+n).  n, 0 (not yet; only
+# with nb), or -1 (the connection ended).
+def p_poll(nb: uint32) -> int32:
+    while 1 == 1:
+        tag: uint32 = 0
+        if encin != 0:
+            tag = 16
+        if rneed == 0 and rbn >= 4:
+            l: uint32 = 0
+            if encin != 0:
+                l = ccp_length(&kin[0], seqin, &rb[0])
+            else:
+                l = be32(&rb[0])
+            if l < 8 or l + 4 + tag > RBMAX:
+                die("a packet of a bad length")
+            rneed = 4 + l + tag
+        if rneed != 0 and rbn >= rneed:
+            break
+        want: uint32 = 4 - rbn
+        if rneed != 0:
+            want = rneed - rbn
+        r: int64 = net_read(&nc, &rb[rbn], want, nb)
+        if r == -2:
+            return 0
+        if r <= 0:
+            return -1
+        rbn = rbn + cast[uint32](r)
+    tg: uint32 = 0
+    if encin != 0:
+        tg = 16
+    l2: uint32 = rneed - 4 - tg
+    if encin != 0 and ccp_open(&kin[0], seqin, &rb[0], cast[uint64](l2)) < 0:
+        die("a packet failed its authentication (MAC)")
+    pad: uint32 = cast[uint32](rb[4])
+    rbn = 0
+    rneed = 0
+    seqin = cast[uint32](seqin + 1)
+    if pad + 2 > l2:
+        die("bad padding")
+    rp = 5
+    rlen = 5 + l2 - 1 - pad
+    return cast[int32](l2 - 1 - pad)
+
+
+# Readers of the payload in rb (rp moves); a short packet ends the connection.
+def g_u8() -> uint32:
+    if rp + 1 > rlen:
+        die("a packet too short")
+    rp = rp + 1
+    return cast[uint32](rb[rp - 1])
+
+
+def g_u32() -> uint32:
+    if rp + 4 > rlen:
+        die("a packet too short")
+    rp = rp + 4
+    return be32(&rb[rp - 4])
+
+
+# A string: its bytes stay in rb; returns where, *n its length.
+def g_str(n: Ptr[uint32]) -> Ptr[uint8]:
+    l: uint32 = g_u32()
+    if l > rlen - rp:
+        die("a string too long")
+    p: Ptr[uint8] = &rb[rp]
+    rp = rp + l
+    n[0] = l
+    return p
+
+
+def streq(p: Ptr[uint8], n: uint32, s: Ptr[uint8]) -> uint32:
+    if n != slen(s):
+        return 0
+    return eqn(p, s, n)
+
+
+# Is name in the comma-separated list p[0..n)?
+def nl_has(p: Ptr[uint8], n: uint32, name: Ptr[uint8]) -> uint32:
+    l: uint32 = slen(name)
+    i: uint32 = 0
+    while i < n:
+        j: uint32 = i
+        while j < n and p[j] != 44:
+            j = j + 1
+        if j - i == l and eqn(&p[i], name, l) != 0:
+            return 1
+        i = j + 1
+    return 0
+
+
+# ---------------------------------------------------------------- key exchange
+
+def h_str(p: Ptr[uint8], n: uint32):
+    l: Array[4, uint8]
+    wbe32(&l[0], n)
+    sha256_update(&hh, &l[0], 4)
+    sha256_update(&hh, p, cast[uint64](n))
+
+
+def kexinit_send():
+    p_start(M_KEXINIT)
+    rand_bytes(&ob[6], 16)
+    on_ = on_ + 16
+    if server != 0:
+        p_cs("curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com")
+    else:
+        p_cs("curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com")
+    p_cs("ssh-ed25519")
+    p_cs("chacha20-poly1305@openssh.com")
+    p_cs("chacha20-poly1305@openssh.com")
+    p_cs("hmac-sha2-256")
+    p_cs("hmac-sha2-256")
+    p_cs("none")
+    p_cs("none")
+    p_u32(0)
+    p_u32(0)
+    p_u8(0)
+    p_u32(0)
+    mykin = on_
+    cpy(&myki[0], &ob[5], on_)
+    p_send()
+
+
+# The peer's KEXINIT (in rb): check that it has what we speak; start H.
+def kexinit_take(n: uint32):
+    rp = 22
+    nl: uint32 = 0
+    p: Ptr[uint8] = g_str(&nl)
+    if nl_has(p, nl, "curve25519-sha256") == 0 and nl_has(p, nl, "curve25519-sha256@libssh.org") == 0:
+        die("no common key exchange (curve25519-sha256 only)")
+    if server != 0:
+        strict = nl_has(p, nl, "kex-strict-c-v00@openssh.com")
+    else:
+        strict = nl_has(p, nl, "kex-strict-s-v00@openssh.com")
+    p = g_str(&nl)
+    if nl_has(p, nl, "ssh-ed25519") == 0:
+        die("no common host key type (ssh-ed25519 only)")
+    k: uint32 = 0
+    while k < 2:
+        p = g_str(&nl)
+        if nl_has(p, nl, "chacha20-poly1305@openssh.com") == 0:
+            die("no common cipher (chacha20-poly1305@openssh.com only)")
+        k = k + 1
+    g_str(&nl)
+    g_str(&nl)
+    k = 0
+    while k < 2:
+        p = g_str(&nl)
+        if nl_has(p, nl, "none") == 0:
+            die("the peer wants compression")
+        k = k + 1
+    sha256_init(&hh)
+    h_str(&vc[0], slen(&vc[0]))
+    h_str(&vs[0], slen(&vs[0]))
+    if server != 0:
+        h_str(&rb[5], n)
+        h_str(&myki[0], mykin)
+    else:
+        h_str(&myki[0], mykin)
+        h_str(&rb[5], n)
+
+
+# K = the X25519 result as an mpint (into Kenc); H finished.
+def kex_finish(ks: Ptr[uint8], ksn: uint32, k: Ptr[uint8]):
+    h_str(ks, ksn)
+    h_str(&qc[0], 32)
+    h_str(&qs[0], 32)
+    i: uint32 = 0
+    z: uint32 = 0
+    while i < 32:
+        z = z | cast[uint32](k[i])
+        i = i + 1
+    if z == 0:
+        die("the key exchange gave zero")
+    i = 0
+    while i < 31 and k[i] == 0:
+        i = i + 1
+    o: uint32 = 4
+    if (k[i] & 0x80) != 0:
+        Kenc[4] = 0
+        o = 5
+    cpy(&Kenc[o], &k[i], 32 - i)
+    Kn = o + 32 - i
+    wbe32(&Kenc[0], Kn - 4)
+    sha256_update(&hh, &Kenc[0], cast[uint64](Kn))
+    sha256_final(&hh, &H[0])
+    if encin == 0 and encout == 0:
+        cpy(&sess[0], &H[0], 32)
+    rand_mix(&H[0], 32)
+
+
+# The 64-byte key of direction letter c ('C' client to server, 'D' back).
+def kdf(d: Ptr[uint8], c: uint32):
+    s: Sha256
+    x: Array[1, uint8]
+    x[0] = cast[uint8](c)
+    sha256_init(&s)
+    sha256_update(&s, &Kenc[0], cast[uint64](Kn))
+    sha256_update(&s, &H[0], 32)
+    sha256_update(&s, &x[0], 1)
+    sha256_update(&s, &sess[0], 32)
+    sha256_final(&s, d)
+    sha256_init(&s)
+    sha256_update(&s, &Kenc[0], cast[uint64](Kn))
+    sha256_update(&s, &H[0], 32)
+    sha256_update(&s, d, 32)
+    sha256_final(&s, &d[32])
+
+
+# The key blob "ssh-ed25519" + key, into b; its length (51).
+def keyblob(b: Ptr[uint8], pk: Ptr[uint8]) -> uint32:
+    wbe32(b, 11)
+    cpy(&b[4], "ssh-ed25519", 11)
+    wbe32(&b[15], 32)
+    cpy(&b[19], pk, 32)
+    return 51
+
+
+# A packet of an expected type (anything allowed in between is handled);
+# the payload length.
+def expect(t: uint32) -> uint32:
+    while 1 == 1:
+        n: int32 = p_poll(0)
+        if n <= 0:
+            die("the connection has ended")
+        ty: uint32 = cast[uint32](rb[5])
+        if ty == t:
+            rp = 6
+            return cast[uint32](n)
+        if strict != 0 and encin == 0:
+            die("an unexpected message during the key exchange (strict)")
+        if ty == M_DISCONNECT:
+            rp = 6
+            g_u32()
+            l: uint32 = 0
+            m: Ptr[uint8] = g_str(&l)
+            if l > 200:
+                l = 200
+            cpy(&line[0], m, l)
+            line[l] = 0
+            say("disconnected by the peer: ")
+            die(&line[0])
+        if ty == M_GLOBAL_REQUEST and encin != 0:
+            rp = 6
+            gl: uint32 = 0
+            g_str(&gl)
+            if g_u8() != 0:
+                p_start(M_REQUEST_FAILURE)
+                p_send()
+            continue
+        if ty == M_UA_BANNER and server == 0:
+            rp = 6
+            l2: uint32 = 0
+            m2: Ptr[uint8] = g_str(&l2)
+            sys_write(2, m2, cast[uint64](l2))
+            continue
+        if ty != M_IGNORE and ty != M_DEBUG and ty != M_UNIMPL and ty != 7:
+            die("an unexpected message")
+    return 0
+
+
+def newkeys():
+    p_start(M_NEWKEYS)
+    p_send()
+    encout = 1
+    if strict != 0:
+        seqout = 0
+    expect(M_NEWKEYS)
+    encin = 1
+    if strict != 0:
+        seqin = 0
+    if server != 0:
+        kdf(&kin[0], 67)
+        kdf(&kout[0], 68)
+    else:
+        kdf(&kout[0], 67)
+        kdf(&kin[0], 68)
+
+
+def version(peer: Ptr[uint8]):
+    mine: Ptr[uint8] = "SSH-2.0-HamnixMicro_1.0"
+    if server != 0:
+        cpy(&vs[0], mine, slen(mine) + 1)
+    else:
+        cpy(&vc[0], mine, slen(mine) + 1)
+    m: Array[32, uint8]
+    k: uint32 = slen(mine)
+    cpy(&m[0], mine, k)
+    m[k] = 13
+    m[k + 1] = 10
+    if net_write(&nc, &m[0], k + 2) < 0:
+        die("the connection has ended")
+    # the peer's line (a server may send other lines before it)
+    while 1 == 1:
+        n: uint32 = 0
+        while 1 == 1:
+            r: int64 = net_read(&nc, &line[n], 1, 0)
+            if r <= 0:
+                die("the connection ended before the version line")
+            if line[n] == 10:
+                break
+            if n < 254:
+                n = n + 1
+        if n > 0 and line[n - 1] == 13:
+            n = n - 1
+        line[n] = 0
+        if n >= 8 and eqn(&line[0], "SSH-2.0-", 8) != 0:
+            break
+        if n >= 8 and eqn(&line[0], "SSH-", 4) != 0:
+            die("the peer does not speak SSH 2.0")
+    cpy(peer, &line[0], slen(&line[0]) + 1)
+
+
+# ---------------------------------------------------------------- files
+
+def readfile(path: Ptr[uint8], b: Ptr[uint8], cap: uint32) -> int32:
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        return -1
+    n: uint32 = 0
+    while n < cap - 1:
+        r: int64 = sys_read(fd, &b[n], cast[uint64](cap - 1 - n))
+        if r <= 0:
+            break
+        n = n + cast[uint32](r)
+    sys_close(fd)
+    b[n] = 0
+    return cast[int32](n)
+
+
+def hexv(c: uint8) -> uint32:
+    if c >= 48 and c <= 57:
+        return cast[uint32](c - 48)
+    if c >= 97 and c <= 102:
+        return cast[uint32](c - 87)
+    return 99
+
+
+def hexout(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    hx: Ptr[uint8] = "0123456789abcdef"
+    i: uint32 = 0
+    while i < n:
+        d[2 * i] = hx[(cast[uint32](s[i]) >> 4) & 15]
+        d[2 * i + 1] = hx[cast[uint32](s[i]) & 15]
+        i = i + 1
+    d[2 * n] = 10
+
+
+def keydir():
+    sys_mkdir("/etc/ssh")
+
+
+# 2n hex digits at s into d; 0, or -1 if they are not hex.
+def unhex(d: Ptr[uint8], s: Ptr[uint8], n: uint32) -> int32:
+    i: uint32 = 0
+    while i < n:
+        a: uint32 = hexv(s[2 * i])
+        b: uint32 = hexv(s[2 * i + 1])
+        if a > 15 or b > 15:
+            return -1
+        d[i] = cast[uint8](a * 16 + b)
+        i = i + 1
+    return 0
+
+
+# Load the key in path (a line of 64 hex digits: the seed; a second line:
+# the public key, which takes most of a second to compute), or make one
+# when mk != 0.  0 when there is a key in hseed/hpk.
+def loadkey(path: Ptr[uint8], mk: uint32) -> int32:
+    t: Array[144, uint8]
+    n: int32 = readfile(path, &t[0], 144)
+    if n >= 64:
+        if unhex(&hseed[0], &t[0], 32) < 0:
+            return -1
+        if n >= 129 and unhex(&hpk[0], &t[65], 32) == 0:
+            return 0
+        ed25519_pubkey(&hpk[0], &hseed[0])
+    elif mk == 0:
+        return -1
+    else:
+        keydir()
+        rand_bytes(&hseed[0], 32)
+        ed25519_pubkey(&hpk[0], &hseed[0])
+    hexout(&t[0], &hseed[0], 32)
+    hexout(&t[65], &hpk[0], 32)
+    fd: int32 = sys_open_write(path)
+    if fd < 0:
+        return -1
+    sys_write(fd, &t[0], 130)
+    sys_close(fd)
+    return 0
+
+
+# "ssh-ed25519 AAAA..." of hpk into d; its length.
+def publine(d: Ptr[uint8]) -> uint32:
+    b: Array[52, uint8]
+    keyblob(&b[0], &hpk[0])
+    cpy(d, "ssh-ed25519 ", 12)
+    return 12 + b64enc(&d[12], &b[0], 51, 1)
+
+
+def fingerprint():
+    b: Array[52, uint8]
+    h: Array[32, uint8]
+    t: Array[48, uint8]
+    keyblob(&b[0], &hpk[0])
+    sha256(&h[0], &b[0], 51)
+    b64enc(&t[0], &h[0], 32, 0)
+    out("SHA256:")
+    out(&t[0])
+    out("\n")
+
+
+def rinit():
+    keydir()
+    rand_init("/etc/ssh/seed")
+
+
+# ---------------------------------------------------------------- the server
+
+def killproc(pid: int32):
+    p: Array[24, uint8]
+    o: uint32 = 0
+    cpy(&p[0], "/proc/", 6)
+    o = 6 + dec(&p[6], cast[uint32](pid))
+    cpy(&p[o], "/note", 6)
+    fd: int32 = sys_open_mode(&p[0], 1)
+    if fd >= 0:
+        sys_write(fd, "hangup", 6)
+        sys_close(fd)
+
+
+# Ctrl-C: interrupt what the session's shell runs (its children).
+def interrupt_children():
+    t: Array[1024, uint8]
+    n: int32 = readfile("/proc/tasks", &t[0], 1024)
+    i: int32 = 0
+    while i < n:
+        # a line: id, parent, ...
+        a: uint32 = 0
+        while i < n and t[i] == 32:
+            i = i + 1
+        while i < n and t[i] >= 48 and t[i] <= 57:
+            a = a * 10 + cast[uint32](t[i] - 48)
+            i = i + 1
+        while i < n and t[i] == 32:
+            i = i + 1
+        b: uint32 = 0
+        while i < n and t[i] >= 48 and t[i] <= 57:
+            b = b * 10 + cast[uint32](t[i] - 48)
+            i = i + 1
+        if b == cast[uint32](shpid) and a != 0:
+            p: Array[24, uint8]
+            cpy(&p[0], "/proc/", 6)
+            o: uint32 = 6 + dec(&p[6], a)
+            cpy(&p[o], "/note", 6)
+            fd: int32 = sys_open_mode(&p[0], 1)
+            if fd >= 0:
+                sys_write(fd, "interrupt", 9)
+                sys_close(fd)
+        while i < n and t[i] != 10:
+            i = i + 1
+        i = i + 1
+
+
+def route(fdnum: int32, name: Ptr[uint8]):
+    fd: int32 = sys_open(name)
+    if fd >= 0 and fd != fdnum:
+        sys_dup2(fd, fdnum)
+        sys_close(fd)
+
+
+# hamsh on two pipes; with cmd, `hamsh -c cmd`.
+def shell(cmd: Ptr[uint8]) -> int32:
+    a: int32 = sys_pipechan()
+    b: int32 = sys_pipechan()
+    if a < 0 or b < 0:
+        return -1
+    sys_fdbind(0, 10, 3, a)
+    sys_fdbind(0, 11, 2, b)
+    shin = sys_open_mode("/fd/10", 1)
+    shout = sys_open("/fd/11")
+    if shin < 0 or shout < 0:
+        return -1
+    argv2[0] = cast[uint64]("hamsh")
+    argv2[1] = 0
+    if cmd != cast[Ptr[uint8]](0):
+        argv2[1] = cast[uint64]("-c")
+        argv2[2] = cast[uint64](cmd)
+        argv2[3] = 0
+    envp2[0] = 0
+    pid: int32 = sys_rfork(0x009)           # RFPROC | RFNAMEG
+    if pid < 0:
+        return -1
+    if pid == 0:
+        sys_fdbind(0, 0, 2, a)
+        sys_fdbind(0, 1, 3, b)
+        sys_fdbind(0, 2, 3, b)
+        sys_fdbind(0, 10, 0, 0)
+        sys_fdbind(0, 11, 0, 0)
+        route(0, "/fd/0")
+        route(1, "/fd/1")
+        route(2, "/fd/2")
+        k: int32 = 3
+        while k < 16:
+            sys_close(k)
+            k = k + 1
+        sys_execve_env("/bin/hamsh", &argv2[0], &envp2[0])
+        sys_exit(127)
+    shpid = pid
+    return 0
+
+
+def ch_send(t: uint32):
+    p_start(t)
+    p_u32(rch)
+    p_send()
+
+
+# Output of the shell to the peer, as far as its window goes.
+def pump_shell() -> uint32:
+    if shout < 0:
+        return 0
+    m: uint32 = rwin
+    if m > rmax:
+        m = rmax
+    if m > 1000:
+        m = 1000
+    if pty != 0:
+        m = m / 2                           # room for CR before LF
+    if m == 0:
+        return 0
+    b: Array[1000, uint8]
+    r: int64 = sys_read_nb(shout, &b[0], cast[uint64](m))
+    if r == 0:
+        return 0
+    if r < 0:
+        # the shell and everything it started have closed their output
+        sys_close(shout)
+        shout = -1
+        st: int64 = sys_waitpid(shpid)
+        shpid = -1
+        p_start(M_CH_REQUEST)
+        p_u32(rch)
+        p_cs("exit-status")
+        p_u8(0)
+        p_u32(cast[uint32](st & 255))
+        p_send()
+        ch_send(M_CH_EOF)
+        ch_send(M_CH_CLOSE)
+        return 1
+    p_start(M_CH_DATA)
+    p_u32(rch)
+    lp: uint32 = on_
+    p_u32(0)
+    i: int64 = 0
+    while i < r:
+        if pty != 0 and b[i] == 10:
+            ob[5 + on_] = 13
+            on_ = on_ + 1
+        ob[5 + on_] = b[i]
+        on_ = on_ + 1
+        i = i + 1
+    wbe32(&ob[5 + lp], on_ - lp - 4)
+    rwin = rwin - (on_ - lp - 4)
+    p_send()
+    return 1
+
+
+# Is the key blob p[0..n) in authorized_keys?
+def authorized(p: Ptr[uint8], n: uint32) -> uint32:
+    t: Array[1600, uint8]
+    k: Array[64, uint8]
+    l: int32 = readfile("/etc/ssh/authorized_keys", &t[0], 1600)
+    i: int32 = 0
+    while i < l:
+        # skip options we do not know: only lines that start with the type
+        if l - i > 12 and eqn(&t[i], "ssh-ed25519 ", 12) != 0:
+            got: uint32 = b64dec(&k[0], &t[i + 12], 64)
+            if got == n and eqn(&k[0], p, n) != 0:
+                return 1
+        while i < l and t[i] != 10:
+            i = i + 1
+        i = i + 1
+    return 0
+
+
+def userauth():
+    tries: uint32 = 0
+    while 1 == 1:
+        expect(M_UA_REQUEST)
+        un: uint32 = 0
+        up: Ptr[uint8] = g_str(&un)
+        if un > 63:
+            un = 63
+        cpy(&user[0], up, un)
+        user[un] = 0
+        sn: uint32 = 0
+        sp: Ptr[uint8] = g_str(&sn)
+        mn: uint32 = 0
+        mp: Ptr[uint8] = g_str(&mn)
+        tries = tries + 1
+        if tries > 10:
+            die("too many authentication attempts")
+        if streq(mp, mn, "publickey") != 0 and streq(sp, sn, "ssh-connection") != 0:
+            hs: uint32 = g_u8()
+            an: uint32 = 0
+            ap: Ptr[uint8] = g_str(&an)
+            bn: uint32 = 0
+            bp: Ptr[uint8] = g_str(&bn)
+            if streq(ap, an, "ssh-ed25519") != 0 and bn == 51 and authorized(bp, bn) != 0:
+                if hs == 0:
+                    p_start(M_UA_PK_OK)
+                    p_str(ap, an)
+                    p_str(bp, bn)
+                    p_send()
+                    continue
+                end: uint32 = rp - 5                # the request up to the signature
+                sgn: uint32 = 0
+                sg: Ptr[uint8] = g_str(&sgn)
+                # what was signed: session id, then the request up to the signature
+                m: Array[400, uint8]
+                if end + 36 < 400 and sgn == 83 and eqn(sg, "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x40", 19) != 0:
+                    wbe32(&m[0], 32)
+                    cpy(&m[4], &sess[0], 32)
+                    cpy(&m[36], &rb[5], end)
+                    pk: Array[32, uint8]
+                    cpy(&pk[0], &bp[19], 32)
+                    if ed25519_verify(&sg[19], &pk[0], &m[0], cast[uint64](36 + end)) != 0:
+                        p_start(M_UA_SUCCESS)
+                        p_send()
+                        say("sshd: ")
+                        say(&user[0])
+                        say(" logged in with a key\n")
+                        return
+        p_start(M_UA_FAILURE)
+        p_cs("publickey")
+        p_u8(0)
+        p_send()
+
+
+def server_main() -> int32:
+    server = 1
+    net_listen_fd(&nc, 0)
+    net_mount()
+    rinit()
+    if loadkey("/etc/ssh/host_ed25519", 1) < 0:
+        die("no host key (cannot write /etc/ssh/host_ed25519)")
+    version(&vc[0])
+    t0: uint64 = sys_get_jiffies()
+    kexinit_send()
+    n: uint32 = expect(M_KEXINIT)
+    kexinit_take(n)
+    expect(M_ECDH_INIT)
+    ql: uint32 = 0
+    q: Ptr[uint8] = g_str(&ql)
+    if ql != 32:
+        die("a bad key exchange value")
+    cpy(&qc[0], q, 32)
+    rand_mix(&qc[0], 32)
+    rand_bytes(&eph[0], 32)
+    x25519_base(&qs[0], &eph[0])
+    k: Array[32, uint8]
+    x25519(&k[0], &eph[0], &qc[0])
+    kb: Array[52, uint8]
+    keyblob(&kb[0], &hpk[0])
+    kex_finish(&kb[0], 51, &k[0])
+    sig: Array[64, uint8]
+    ed25519_sign(&sig[0], &hseed[0], &hpk[0], &H[0], 32)
+    p_start(M_ECDH_REPLY)
+    p_str(&kb[0], 51)
+    p_str(&qs[0], 32)
+    p_u32(83)
+    p_cs("ssh-ed25519")
+    p_str(&sig[0], 64)
+    p_send()
+    newkeys()
+    expect(M_SERVICE_REQUEST)
+    sn: uint32 = 0
+    sp: Ptr[uint8] = g_str(&sn)
+    if streq(sp, sn, "ssh-userauth") == 0:
+        die("an unknown service was asked for")
+    p_start(M_SERVICE_ACCEPT)
+    p_cs("ssh-userauth")
+    p_send()
+    userauth()
+    # the connection: one session channel
+    while 1 == 1:
+        busy: uint32 = 0
+        if sys_get_jiffies() - t0 > 30000 and chopen == 0:
+            die("no session after 300 s")
+        r: int32 = p_poll(1)
+        if r < 0:
+            break
+        if r > 0:
+            busy = 1
+            if conn_msg() != 0:
+                break
+        if chopen != 0:
+            busy = busy | pump_shell()
+        if busy == 0:
+            sys_yield()
+    if shpid > 0:
+        killproc(shpid)
+    return 0
+
+
+# One message of the connection protocol (in rb).  1 when the session is over.
+def conn_msg() -> uint32:
+    t: uint32 = cast[uint32](rb[5])
+    rp = 6
+    if t == M_DISCONNECT:
+        return 1
+    if t == M_GLOBAL_REQUEST:
+        l: uint32 = 0
+        g_str(&l)
+        if g_u8() != 0:
+            p_start(M_REQUEST_FAILURE)
+            p_send()
+        return 0
+    if t == M_CH_OPEN:
+        l2: uint32 = 0
+        ty: Ptr[uint8] = g_str(&l2)
+        sch: uint32 = g_u32()
+        w: uint32 = g_u32()
+        mx: uint32 = g_u32()
+        if chopen != 0 or streq(ty, l2, "session") == 0:
+            p_start(M_CH_OPEN_FAIL)
+            p_u32(sch)
+            p_u32(1)
+            p_cs("only one session channel")
+            p_cs("")
+            p_send()
+            return 0
+        rch = sch
+        rwin = w
+        rmax = mx
+        chopen = 1
+        p_start(M_CH_OPEN_OK)
+        p_u32(rch)
+        p_u32(0)
+        p_u32(LWIN)
+        p_u32(LPKT)
+        p_send()
+        return 0
+    if chopen == 0:
+        return 0
+    g_u32()
+    if t == M_CH_REQUEST:
+        l3: uint32 = 0
+        rq: Ptr[uint8] = g_str(&l3)
+        wr: uint32 = g_u8()
+        ok: uint32 = 0
+        if streq(rq, l3, "pty-req") != 0:
+            pty = 1
+            ok = 1
+        elif streq(rq, l3, "shell") != 0 and shpid < 0:
+            if shell(cast[Ptr[uint8]](0)) == 0:
+                ok = 1
+        elif streq(rq, l3, "exec") != 0 and shpid < 0:
+            cl: uint32 = 0
+            cp: Ptr[uint8] = g_str(&cl)
+            if cl > 299:
+                cl = 299
+            cpy(&cmdbuf[0], cp, cl)
+            cmdbuf[cl] = 0
+            if shell(&cmdbuf[0]) == 0:
+                ok = 1
+        elif streq(rq, l3, "signal") != 0 and shpid > 0:
+            interrupt_children()
+            ok = 1
+        if wr != 0:
+            if ok != 0:
+                ch_send(M_CH_SUCCESS)
+            else:
+                ch_send(M_CH_FAILURE)
+        return 0
+    if t == M_CH_DATA:
+        l4: uint32 = 0
+        d: Ptr[uint8] = g_str(&l4)
+        if shin >= 0:
+            i: uint32 = 0
+            while i < l4:
+                if d[i] == 3 and pty != 0:
+                    interrupt_children()
+                i = i + 1
+            sys_write(shin, d, cast[uint64](l4))
+        lused = lused + l4
+        if lused >= LWIN / 2:
+            p_start(M_CH_WINDOW)
+            p_u32(rch)
+            p_u32(lused)
+            p_send()
+            lused = 0
+        return 0
+    if t == M_CH_WINDOW:
+        rwin = rwin + g_u32()
+        return 0
+    if t == M_CH_EOF:
+        if shin >= 0:
+            sys_close(shin)
+            shin = -1
+            sys_fdbind(0, 10, 0, 0)         # the shell's input ends
+        return 0
+    if t == M_CH_CLOSE:
+        if shout >= 0:
+            ch_send(M_CH_CLOSE)
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------- the client
+
+def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
+    if msg[0] == 105:                       # "interrupt": Ctrl-C at the console
+        gotint = 1
+        sys_noted(0)
+    sys_noted(1)
+
+
+# Is host's key hpk2 known?  1 known and equal, 0 unknown (taken now), -1 different.
+def known(host: Ptr[uint8], kpk: Ptr[uint8]) -> int32:
+    t: Array[1200, uint8]
+    k: Array[64, uint8]
+    hl: uint32 = slen(host)
+    l: int32 = readfile("/etc/ssh/known_hosts", &t[0], 1200)
+    i: int32 = 0
+    while i < l:
+        if l - i > cast[int32](hl + 13) and eqn(&t[i], host, hl) != 0 and t[i + cast[int32](hl)] == 32:
+            j: int32 = i + cast[int32](hl) + 1
+            if eqn(&t[j], "ssh-ed25519 ", 12) != 0:
+                got: uint32 = b64dec(&k[0], &t[j + 12], 64)
+                if got == 51 and eqn(&k[19], kpk, 32) != 0:
+                    return 1
+                return -1
+        while i < l and t[i] != 10:
+            i = i + 1
+        i = i + 1
+    if l < 0:
+        l = 0
+    if l > 1000:
+        return 0                            # full: not remembered
+    keydir()
+    o: uint32 = cast[uint32](l)
+    cpy(&t[o], host, hl)
+    o = o + hl
+    t[o] = 32
+    o = o + 1
+    b: Array[52, uint8]
+    cpy(&hpk[0], kpk, 32)
+    keyblob(&b[0], kpk)
+    cpy(&t[o], "ssh-ed25519 ", 12)
+    o = o + 12
+    o = o + b64enc(&t[o], &b[0], 51, 1)
+    t[o] = 10
+    fd: int32 = sys_open_write("/etc/ssh/known_hosts")
+    if fd >= 0:
+        sys_write(fd, &t[0], cast[uint64](o + 1))
+        sys_close(fd)
+    return 0
+
+
+def client_main(host: Ptr[uint8], port: Ptr[uint8], usr: Ptr[uint8], keyf: Ptr[uint8], cmd: Ptr[uint8]) -> int32:
+    a: Array[64, uint8]
+    o: uint32 = 0
+    cpy(&a[0], "tcp!", 4)
+    o = 4
+    k: uint32 = 0
+    while host[k] != 0 and o < 40:
+        a[o] = host[k]
+        o = o + 1
+        k = k + 1
+    a[o] = 33
+    o = o + 1
+    k = 0
+    while port[k] != 0 and o < 62:
+        a[o] = port[k]
+        o = o + 1
+        k = k + 1
+    a[o] = 0
+    rinit()
+    if loadkey(keyf, 0) < 0:
+        die("no key: make one with ssh -k (or give -i FILE)")
+    if net_dial(&nc, &a[0]) < 0:
+        say("ssh: ")
+        say(&a[4])
+        say(": ")
+        say(&net_err[0])
+        say("\n")
+        return 255
+    version(&vs[0])
+    kexinit_send()
+    n: uint32 = expect(M_KEXINIT)
+    kexinit_take(n)
+    rand_bytes(&eph[0], 32)
+    x25519_base(&qc[0], &eph[0])
+    p_start(M_ECDH_INIT)
+    p_str(&qc[0], 32)
+    p_send()
+    expect(M_ECDH_REPLY)
+    kl: uint32 = 0
+    kp: Ptr[uint8] = g_str(&kl)
+    if kl != 51 or eqn(kp, "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20", 19) == 0:
+        die("the server's host key is not ssh-ed25519")
+    kb: Array[52, uint8]
+    cpy(&kb[0], kp, 51)
+    ql: uint32 = 0
+    q: Ptr[uint8] = g_str(&ql)
+    if ql != 32:
+        die("a bad key exchange value")
+    cpy(&qs[0], q, 32)
+    sl: uint32 = 0
+    sg: Ptr[uint8] = g_str(&sl)
+    if sl != 83 or eqn(sg, "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x40", 19) == 0:
+        die("a bad host key signature")
+    sig: Array[64, uint8]
+    cpy(&sig[0], &sg[19], 64)
+    kk: Array[32, uint8]
+    x25519(&kk[0], &eph[0], &qs[0])
+    kex_finish(&kb[0], 51, &kk[0])
+    if ed25519_verify(&sig[0], &kb[19], &H[0], 32) == 0:
+        die("the host key's signature is wrong")
+    mine: Array[32, uint8]
+    cpy(&mine[0], &hpk[0], 32)
+    hk: Array[64, uint8]
+    if port[0] == 50 and port[1] == 50 and port[2] == 0:
+        cpy(&hk[0], host, slen(host) + 1)
+    else:
+        hk[0] = 91
+        o = 1
+        cpy(&hk[1], host, slen(host))
+        o = o + slen(host)
+        hk[o] = 93
+        hk[o + 1] = 58
+        cpy(&hk[o + 2], port, slen(port) + 1)
+    host = &hk[0]
+    kn: int32 = known(host, &kb[19])
+    if kn < 0:
+        die("THE HOST KEY HAS CHANGED (see /etc/ssh/known_hosts): not connecting")
+    if kn == 0:
+        say("ssh: ")
+        say(host)
+        say(": host key taken into /etc/ssh/known_hosts: ")
+        fingerprint()
+    cpy(&hpk[0], &mine[0], 32)
+    newkeys()
+    p_start(M_SERVICE_REQUEST)
+    p_cs("ssh-userauth")
+    p_send()
+    expect(M_SERVICE_ACCEPT)
+    # public key, signed at once
+    ub: Array[52, uint8]
+    keyblob(&ub[0], &hpk[0])
+    p_start(M_UA_REQUEST)
+    p_cs(usr)
+    p_cs("ssh-connection")
+    p_cs("publickey")
+    p_u8(1)
+    p_cs("ssh-ed25519")
+    p_str(&ub[0], 51)
+    m: Array[400, uint8]
+    wbe32(&m[0], 32)
+    cpy(&m[4], &sess[0], 32)
+    cpy(&m[36], &ob[5], on_)
+    us: Array[64, uint8]
+    ed25519_sign(&us[0], &hseed[0], &hpk[0], &m[0], cast[uint64](36 + on_))
+    p_u32(83)
+    p_cs("ssh-ed25519")
+    p_str(&us[0], 64)
+    p_send()
+    t: uint32 = 0
+    while 1 == 1:
+        nn: int32 = p_poll(0)
+        if nn <= 0:
+            die("the connection has ended")
+        t = cast[uint32](rb[5])
+        if t == M_UA_SUCCESS:
+            break
+        if t == M_UA_FAILURE:
+            die("the server refused the key (is it in the server's authorized_keys?)")
+        if t == M_UA_BANNER:
+            rp = 6
+            bl: uint32 = 0
+            bp: Ptr[uint8] = g_str(&bl)
+            sys_write(2, bp, cast[uint64](bl))
+    # a session
+    p_start(M_CH_OPEN)
+    p_cs("session")
+    p_u32(0)
+    p_u32(LWIN)
+    p_u32(LPKT)
+    p_send()
+    expect(M_CH_OPEN_OK)
+    rch = g_u32()
+    g_u32()
+    rwin = g_u32()
+    rmax = g_u32()
+    chopen = 1
+    if cmd == cast[Ptr[uint8]](0):
+        p_start(M_CH_REQUEST)
+        p_u32(rch)
+        p_cs("pty-req")
+        p_u8(0)
+        p_cs("vt100")
+        p_u32(80)
+        p_u32(24)
+        p_u32(0)
+        p_u32(0)
+        p_str("\x00", 1)
+        p_send()
+        p_start(M_CH_REQUEST)
+        p_u32(rch)
+        p_cs("shell")
+        p_u8(0)
+        p_send()
+        pty = 1
+    else:
+        p_start(M_CH_REQUEST)
+        p_u32(rch)
+        p_cs("exec")
+        p_u8(0)
+        p_cs(cmd)
+        p_send()
+    sys_notify(cast[uint64](&on_note))
+    lastcr: uint32 = 1
+    tilde: uint32 = 0
+    while 1 == 1:
+        busy: uint32 = 0
+        r: int32 = p_poll(1)
+        if r < 0:
+            break
+        if r > 0:
+            busy = 1
+            ty: uint32 = cast[uint32](rb[5])
+            rp = 6
+            if ty == M_CH_DATA or ty == M_CH_EXTDATA:
+                g_u32()
+                if ty == M_CH_EXTDATA:
+                    g_u32()
+                dl: uint32 = 0
+                dp: Ptr[uint8] = g_str(&dl)
+                if ty == M_CH_DATA:
+                    sys_write(1, dp, cast[uint64](dl))
+                else:
+                    sys_write(2, dp, cast[uint64](dl))
+                lused = lused + dl
+                if lused >= LWIN / 2:
+                    p_start(M_CH_WINDOW)
+                    p_u32(rch)
+                    p_u32(lused)
+                    p_send()
+                    lused = 0
+            elif ty == M_CH_WINDOW:
+                g_u32()
+                rwin = rwin + g_u32()
+            elif ty == M_CH_REQUEST:
+                g_u32()
+                rl: uint32 = 0
+                rq: Ptr[uint8] = g_str(&rl)
+                wr: uint32 = g_u8()
+                if streq(rq, rl, "exit-status") != 0:
+                    exstat = cast[int32](g_u32())
+                elif wr != 0:
+                    ch_send(M_CH_FAILURE)
+            elif ty == M_CH_CLOSE:
+                ch_send(M_CH_CLOSE)
+                break
+            elif ty == M_DISCONNECT:
+                break
+            elif ty == M_GLOBAL_REQUEST:
+                gl: uint32 = 0
+                g_str(&gl)
+                if g_u8() != 0:
+                    p_start(M_REQUEST_FAILURE)
+                    p_send()
+        if gotint != 0:
+            gotint = 0
+            p_start(M_CH_DATA)
+            p_u32(rch)
+            p_str("\x03", 1)
+            p_send()
+            busy = 1
+        if rwin > 0:
+            ib: Array[256, uint8]
+            m2: uint32 = rwin
+            if m2 > 256:
+                m2 = 256
+            if m2 > rmax:
+                m2 = rmax
+            nr: int64 = sys_read_nb(0, &ib[0], cast[uint64](m2))
+            if nr > 0:
+                # ~. after a line end leaves
+                i: int64 = 0
+                while i < nr:
+                    c: uint8 = ib[i]
+                    if tilde != 0 and c == 46:
+                        say("\nssh: disconnected\n")
+                        return 255
+                    tilde = 0
+                    if lastcr != 0 and c == 126:
+                        tilde = 1
+                    lastcr = 0
+                    if c == 13 or c == 10:
+                        lastcr = 1
+                    i = i + 1
+                p_start(M_CH_DATA)
+                p_u32(rch)
+                p_str(&ib[0], cast[uint32](nr))
+                p_send()
+                rwin = rwin - cast[uint32](nr)
+                busy = 1
+        if busy == 0:
+            sys_yield()
+    net_close(&nc)
+    if exstat < 0:
+        return 255
+    return exstat
+
+
+# ---------------------------------------------------------------- main
+
+def selftest() -> int32:
+    f: int32 = kat_mini()
+    s: Array[32, uint8]
+    p: Array[32, uint8]
+    q: Array[32, uint8]
+    sg: Array[64, uint8]
+    k: uint32 = 0
+    while k < 32:
+        s[k] = cast[uint8](k * 7 + 1)
+        k = k + 1
+    t: Array[16, uint8]
+    t0: uint64 = sys_get_jiffies()
+    x25519_base(&p[0], &s[0])
+    t1: uint64 = sys_get_jiffies()
+    ed25519_pubkey(&q[0], &s[0])
+    t2: uint64 = sys_get_jiffies()
+    ed25519_sign(&sg[0], &s[0], &q[0], &p[0], 32)
+    t3: uint64 = sys_get_jiffies()
+    ok: int32 = ed25519_verify(&sg[0], &q[0], &p[0], 32)
+    t4: uint64 = sys_get_jiffies()
+    out("time (ms): x25519 ")
+    dec(&t[0], cast[uint32](t1 - t0) * 10)
+    out(&t[0])
+    out(", ed25519 key ")
+    dec(&t[0], cast[uint32](t2 - t1) * 10)
+    out(&t[0])
+    out(", sign ")
+    dec(&t[0], cast[uint32](t3 - t2) * 10)
+    out(&t[0])
+    out(", verify ")
+    dec(&t[0], cast[uint32](t4 - t3) * 10)
+    out(&t[0])
+    out("\n")
+    if ok == 0:
+        f = f + 1
+    if f == 0:
+        out("kat: all passed\n")
+        return 0
+    out("kat: FAILURES\n")
+    return 1
+
+
+def usage() -> int32:
+    say("usage: ssh [-i KEY] [-p PORT] [-l USER] [USER@]ADDRESS [COMMAND...] | ssh -D | ssh -k | ssh -K | ssh -T\n")
+    return 2
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    port: Ptr[uint8] = "22"
+    usr: Ptr[uint8] = "hamnix"
+    keyf: Ptr[uint8] = "/etc/ssh/id_ed25519"
+    host: Ptr[uint8] = cast[Ptr[uint8]](0)
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if a[0] != 45:
+            break
+        if a[1] == 68:
+            return server_main()
+        if a[1] == 84:
+            return selftest()
+        if a[1] == 107 or a[1] == 75:
+            rinit()
+            pl: Array[120, uint8]
+            if a[1] == 107:
+                if loadkey("/etc/ssh/id_ed25519", 1) < 0:
+                    die("cannot write /etc/ssh/id_ed25519")
+                n: uint32 = publine(&pl[0])
+                cpy(&pl[n], " hamnix@device\n", 16)
+                out(&pl[0])
+            else:
+                if loadkey("/etc/ssh/host_ed25519", 1) < 0:
+                    die("cannot write /etc/ssh/host_ed25519")
+                n2: uint32 = publine(&pl[0])
+                pl[n2] = 10
+                pl[n2 + 1] = 0
+                out(&pl[0])
+                fingerprint()
+            if rand_quality() == 0:
+                say("ssh: warning: no ADC noise was available; the key comes from the clock and the seed file only\n")
+            return 0
+        if i + 1 >= argc:
+            return usage()
+        if a[1] == 112:
+            port = cast[Ptr[uint8]](argv[i + 1])
+        elif a[1] == 108:
+            usr = cast[Ptr[uint8]](argv[i + 1])
+        elif a[1] == 105:
+            keyf = cast[Ptr[uint8]](argv[i + 1])
+        else:
+            return usage()
+        i = i + 2
+    if i >= argc:
+        return usage()
+    host = cast[Ptr[uint8]](argv[i])
+    k: uint32 = 0
+    while host[k] != 0:
+        if host[k] == 64:
+            host[k] = 0
+            usr = host
+            host = &host[k + 1]
+            break
+        k = k + 1
+    i = i + 1
+    cmd: Ptr[uint8] = cast[Ptr[uint8]](0)
+    if i < argc:
+        o: uint32 = 0
+        while i < argc and o < 290:
+            s: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+            j: uint32 = 0
+            while s[j] != 0 and o < 290:
+                cmdbuf[o] = s[j]
+                o = o + 1
+                j = j + 1
+            if i + 1 < argc:
+                cmdbuf[o] = 32
+                o = o + 1
+            i = i + 1
+        cmdbuf[o] = 0
+        cmd = &cmdbuf[0]
+    return client_main(host, port, usr, keyf, cmd)

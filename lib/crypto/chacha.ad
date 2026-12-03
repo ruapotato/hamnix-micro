@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- ChaCha20 and Poly1305 (RFC 8439), and the AEAD that SSH
+# calls chacha20-poly1305@openssh.com (OpenSSH's PROTOCOL.chacha20poly1305).
+#
+# Written from the RFC.  Poly1305 is the 32-bit form with five 26-bit limbs
+# (as in Andrew Moon's public-domain poly1305-donna); its final reduction
+# selects by mask, and tags are compared in constant time.
+#
+# chacha20_block(out, key, iv): one 64-byte block; iv is the 16 bytes that
+# become state words 12..15, so it serves both layouts: RFC 8439 (a 32-bit
+# counter and a 96-bit nonce) and the original one OpenSSH uses (a 64-bit
+# counter and a 64-bit nonce).  chacha20_xor counts word 12 up (with a carry
+# into word 13, which a 64-bit counter needs and an RFC 8439 counter never
+# reaches in practice).
+
+def _ld32(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8) | (cast[uint32](p[2]) << 16) | (cast[uint32](p[3]) << 24)
+
+
+def _st32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v & 0xFF)
+    p[1] = cast[uint8]((v >> 8) & 0xFF)
+    p[2] = cast[uint8]((v >> 16) & 0xFF)
+    p[3] = cast[uint8]((v >> 24) & 0xFF)
+
+
+def _rl(v: uint32, n: uint32) -> uint32:
+    return cast[uint32]((v << n) | (v >> (32 - n)))
+
+
+def _qr(x: Ptr[uint32], a: uint32, b: uint32, c: uint32, d: uint32):
+    x[a] = cast[uint32](x[a] + x[b])
+    x[d] = _rl(x[d] ^ x[a], 16)
+    x[c] = cast[uint32](x[c] + x[d])
+    x[b] = _rl(x[b] ^ x[c], 12)
+    x[a] = cast[uint32](x[a] + x[b])
+    x[d] = _rl(x[d] ^ x[a], 8)
+    x[c] = cast[uint32](x[c] + x[d])
+    x[b] = _rl(x[b] ^ x[c], 7)
+
+
+def chacha20_block(out: Ptr[uint8], key: Ptr[uint8], iv: Ptr[uint8]):
+    s: Array[16, uint32]
+    x: Array[16, uint32]
+    s[0] = 0x61707865
+    s[1] = 0x3320646e
+    s[2] = 0x79622d32
+    s[3] = 0x6b206574
+    i: uint32 = 0
+    while i < 8:
+        s[4 + i] = _ld32(&key[4 * i])
+        i = i + 1
+    i = 0
+    while i < 4:
+        s[12 + i] = _ld32(&iv[4 * i])
+        i = i + 1
+    i = 0
+    while i < 16:
+        x[i] = s[i]
+        i = i + 1
+    i = 0
+    while i < 10:
+        _qr(&x[0], 0, 4, 8, 12)
+        _qr(&x[0], 1, 5, 9, 13)
+        _qr(&x[0], 2, 6, 10, 14)
+        _qr(&x[0], 3, 7, 11, 15)
+        _qr(&x[0], 0, 5, 10, 15)
+        _qr(&x[0], 1, 6, 11, 12)
+        _qr(&x[0], 2, 7, 8, 13)
+        _qr(&x[0], 3, 4, 9, 14)
+        i = i + 1
+    i = 0
+    while i < 16:
+        _st32(&out[4 * i], cast[uint32](x[i] + s[i]))
+        i = i + 1
+
+
+# data[0..n) ^= the key stream from block iv (iv is not changed).
+def chacha20_xor(key: Ptr[uint8], iv: Ptr[uint8], data: Ptr[uint8], n: uint64):
+    b: Array[64, uint8]
+    v: Array[16, uint8]
+    i: uint32 = 0
+    while i < 16:
+        v[i] = iv[i]
+        i = i + 1
+    o: uint64 = 0
+    while o < n:
+        chacha20_block(&b[0], key, &v[0])
+        k: uint64 = 0
+        while k < 64 and o + k < n:
+            data[o + k] = data[o + k] ^ b[k]
+            k = k + 1
+        o = o + 64
+        c: uint32 = cast[uint32](_ld32(&v[0]) + 1)
+        _st32(&v[0], c)
+        if c == 0:
+            _st32(&v[4], cast[uint32](_ld32(&v[4]) + 1))
+
+
+# ---------------------------------------------------------------- Poly1305
+
+def poly1305(tag: Ptr[uint8], m: Ptr[uint8], n: uint64, key: Ptr[uint8]):
+    # limbs below 2^26 (r*5 below 2^29) in uint32: each product is one
+    # 32x32->64 multiply, five of them summed stay below 2^64
+    r0: uint32 = _ld32(&key[0]) & 0x3ffffff
+    r1: uint32 = (_ld32(&key[3]) >> 2) & 0x3ffff03
+    r2: uint32 = (_ld32(&key[6]) >> 4) & 0x3ffc0ff
+    r3: uint32 = (_ld32(&key[9]) >> 6) & 0x3f03fff
+    r4: uint32 = (_ld32(&key[12]) >> 8) & 0x00fffff
+    s1: uint32 = r1 * 5
+    s2: uint32 = r2 * 5
+    s3: uint32 = r3 * 5
+    s4: uint32 = r4 * 5
+    h: Array[5, uint32] = [0, 0, 0, 0, 0]
+    blk: Array[16, uint8]
+    o: uint64 = 0
+    while o < n:
+        hibit: uint32 = 0x1000000
+        p: Ptr[uint8] = &m[o]
+        if n - o < 16:
+            i: uint64 = 0
+            while i < 16:
+                blk[i] = 0
+                if i < n - o:
+                    blk[i] = m[o + i]
+                i = i + 1
+            blk[n - o] = 1
+            hibit = 0
+            p = &blk[0]
+        h0: uint32 = h[0] + (_ld32(&p[0]) & 0x3ffffff)
+        h1: uint32 = h[1] + ((_ld32(&p[3]) >> 2) & 0x3ffffff)
+        h2: uint32 = h[2] + ((_ld32(&p[6]) >> 4) & 0x3ffffff)
+        h3: uint32 = h[3] + ((_ld32(&p[9]) >> 6) & 0x3ffffff)
+        h4: uint32 = h[4] + ((_ld32(&p[12]) >> 8) | hibit)
+        d0: uint64 = _mul(h0, r0) + _mul(h1, s4) + _mul(h2, s3) + _mul(h3, s2) + _mul(h4, s1)
+        d1: uint64 = _mul(h0, r1) + _mul(h1, r0) + _mul(h2, s4) + _mul(h3, s3) + _mul(h4, s2)
+        d2: uint64 = _mul(h0, r2) + _mul(h1, r1) + _mul(h2, r0) + _mul(h3, s4) + _mul(h4, s3)
+        d3: uint64 = _mul(h0, r3) + _mul(h1, r2) + _mul(h2, r1) + _mul(h3, r0) + _mul(h4, s4)
+        d4: uint64 = _mul(h0, r4) + _mul(h1, r3) + _mul(h2, r2) + _mul(h3, r1) + _mul(h4, r0)
+        d1 = d1 + (d0 >> 26)
+        d2 = d2 + (d1 >> 26)
+        d3 = d3 + (d2 >> 26)
+        d4 = d4 + (d3 >> 26)
+        c: uint32 = cast[uint32](d4 >> 26)
+        h[0] = cast[uint32](d0 & 0x3ffffff) + c * 5
+        h[1] = cast[uint32](d1 & 0x3ffffff) + (h[0] >> 26)
+        h[0] = h[0] & 0x3ffffff
+        h[2] = cast[uint32](d2 & 0x3ffffff)
+        h[3] = cast[uint32](d3 & 0x3ffffff)
+        h[4] = cast[uint32](d4 & 0x3ffffff)
+        o = o + 16
+    # full carry, then h - p, chosen by mask
+    i2: uint32 = 1
+    while i2 < 5:
+        h[i2] = h[i2] + (h[i2 - 1] >> 26)
+        h[i2 - 1] = h[i2 - 1] & 0x3ffffff
+        i2 = i2 + 1
+    h[0] = h[0] + (h[4] >> 26) * 5
+    h[4] = h[4] & 0x3ffffff
+    h[1] = h[1] + (h[0] >> 26)
+    h[0] = h[0] & 0x3ffffff
+    g: Array[5, uint32]
+    cr: uint32 = 5
+    i2 = 0
+    while i2 < 5:
+        t: uint32 = h[i2] + cr
+        cr = t >> 26
+        g[i2] = t & 0x3ffffff
+        i2 = i2 + 1
+    # h + 5 reaches 2^130 exactly when h >= p: then take g (mod 2^130)
+    sel: uint32 = cast[uint32](0 - cr)          # all ones when h >= p
+    i2 = 0
+    while i2 < 5:
+        h[i2] = (h[i2] & ~sel) | (g[i2] & sel)
+        i2 = i2 + 1
+    w0: uint32 = cast[uint32](h[0] | (h[1] << 26))
+    w1: uint32 = cast[uint32]((h[1] >> 6) | (h[2] << 20))
+    w2: uint32 = cast[uint32]((h[2] >> 12) | (h[3] << 14))
+    w3: uint32 = cast[uint32]((h[3] >> 18) | (h[4] << 8))
+    f: uint64 = cast[uint64](w0) + cast[uint64](_ld32(&key[16]))
+    _st32(&tag[0], cast[uint32](f & 0xffffffff))
+    f = cast[uint64](w1) + cast[uint64](_ld32(&key[20])) + (f >> 32)
+    _st32(&tag[4], cast[uint32](f & 0xffffffff))
+    f = cast[uint64](w2) + cast[uint64](_ld32(&key[24])) + (f >> 32)
+    _st32(&tag[8], cast[uint32](f & 0xffffffff))
+    f = cast[uint64](w3) + cast[uint64](_ld32(&key[28])) + (f >> 32)
+    _st32(&tag[12], cast[uint32](f & 0xffffffff))
+
+
+def _mul(a: uint32, b: uint32) -> uint64:
+    return cast[uint64](a) * cast[uint64](b)
+
+
+# 1 when the 16-byte tags are equal; constant-time.
+def tag_eq16(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    d: uint32 = 0
+    i: uint32 = 0
+    while i < 16:
+        d = d | (cast[uint32](a[i]) ^ cast[uint32](b[i]))
+        i = i + 1
+    return cast[uint32](((d - 1) >> 8) & 1)
+
+
+# ------------------------------------------- chacha20-poly1305@openssh.com
+# key: 64 bytes (the main key, then the length key).  A packet is its
+# 4-byte length followed by n bytes; the 16-byte tag follows those.
+
+def _nonce(iv: Ptr[uint8], ctr: uint32, seq: uint32):
+    i: uint32 = 0
+    while i < 16:
+        iv[i] = 0
+        i = i + 1
+    iv[0] = cast[uint8](ctr)
+    iv[12] = cast[uint8]((seq >> 24) & 0xFF)
+    iv[13] = cast[uint8]((seq >> 16) & 0xFF)
+    iv[14] = cast[uint8]((seq >> 8) & 0xFF)
+    iv[15] = cast[uint8](seq & 0xFF)
+
+
+def _polykey(pk: Ptr[uint8], key: Ptr[uint8], seq: uint32):
+    iv: Array[16, uint8]
+    b: Array[64, uint8]
+    _nonce(&iv[0], 0, seq)
+    chacha20_block(&b[0], key, &iv[0])
+    i: uint32 = 0
+    while i < 32:
+        pk[i] = b[i]
+        i = i + 1
+
+
+# Encrypt pkt[0..4+n) in place and append the tag.
+def ccp_seal(key: Ptr[uint8], seq: uint32, pkt: Ptr[uint8], n: uint64):
+    iv: Array[16, uint8]
+    pk: Array[32, uint8]
+    _nonce(&iv[0], 0, seq)
+    chacha20_xor(&key[32], &iv[0], pkt, 4)
+    _nonce(&iv[0], 1, seq)
+    chacha20_xor(key, &iv[0], &pkt[4], n)
+    _polykey(&pk[0], key, seq)
+    poly1305(&pkt[4 + n], pkt, 4 + n, &pk[0])
+
+
+# The length field of an encrypted packet (its first 4 bytes, left as they are).
+def ccp_length(key: Ptr[uint8], seq: uint32, pkt: Ptr[uint8]) -> uint32:
+    iv: Array[16, uint8]
+    l: Array[4, uint8]
+    i: uint32 = 0
+    while i < 4:
+        l[i] = pkt[i]
+        i = i + 1
+    _nonce(&iv[0], 0, seq)
+    chacha20_xor(&key[32], &iv[0], &l[0], 4)
+    return (cast[uint32](l[0]) << 24) | (cast[uint32](l[1]) << 16) | (cast[uint32](l[2]) << 8) | cast[uint32](l[3])
+
+
+# Check the tag behind pkt[0..4+n) and decrypt the n bytes in place.
+# 0, or -1 (the packet is not authentic; nothing was decrypted).
+def ccp_open(key: Ptr[uint8], seq: uint32, pkt: Ptr[uint8], n: uint64) -> int32:
+    iv: Array[16, uint8]
+    pk: Array[32, uint8]
+    t: Array[16, uint8]
+    _polykey(&pk[0], key, seq)
+    poly1305(&t[0], pkt, 4 + n, &pk[0])
+    if tag_eq16(&t[0], &pkt[4 + n]) == 0:
+        return -1
+    _nonce(&iv[0], 1, seq)
+    chacha20_xor(key, &iv[0], &pkt[4], n)
+    return 0

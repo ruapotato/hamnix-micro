@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- nc: netcat through netd (docs/net.md).
+#
+#   nc [-u] [-v] ADDRESS PORT      call; standard input goes out, what comes
+#                                  in goes to standard output
+#   nc -l [-u] [-v] PORT           wait for one call to PORT (UDP: the first
+#                                  datagram's sender is the peer)
+#   nc -t BYTES ...                send BYTES of a test pattern instead of
+#                                  standard input, then report the rate
+#   -v                             say when connected; at the end, the bytes
+#                                  each way and the rate, on standard error
+#
+# When standard input ends (a pipe, a file) nc says it is done sending (TCP:
+# FIN) and goes on reading until the other end is done too.  Ctrl-C ends it.
+
+from lib.net.dial import NetConn, net_dial, net_announce, net_read, net_write, net_hangup, net_close, net_err
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_get_jiffies() -> uint64
+extern def sys_yield() -> int32
+
+ib: Array[1024, uint8]
+ob: Array[1024, uint8]
+ab: Array[48, uint8]
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(2, s, n)
+
+
+def num(v: uint32):
+    d: Array[12, uint8]
+    n: uint32 = 0
+    while n == 0 or v != 0:
+        d[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    o: Array[12, uint8]
+    k: uint32 = 0
+    while n > 0:
+        n = n - 1
+        o[k] = d[n]
+        k = k + 1
+    o[k] = 0
+    say(&o[0])
+
+
+def atou(s: Ptr[uint8]) -> uint32:
+    v: uint32 = 0
+    i: uint32 = 0
+    while s[i] >= 48 and s[i] <= 57:
+        v = v * 10 + cast[uint32](s[i] - 48)
+        i = i + 1
+    return v
+
+
+def cat(o: uint32, s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0 and o < 47:
+        ab[o] = s[i]
+        o = o + 1
+        i = i + 1
+    ab[o] = 0
+    return o
+
+
+def usage() -> int32:
+    say("usage: nc [-u] [-v] [-t BYTES] ADDRESS PORT | nc -l [-u] [-v] [-t BYTES] PORT\n")
+    return 2
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    lis: uint32 = 0
+    udp: uint32 = 0
+    verbose: uint32 = 0
+    test: uint32 = 0
+    tbytes: uint32 = 0
+    pat: uint32 = 0
+    pos: Array[2, uint64]
+    np: uint32 = 0
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if a[0] == 45:
+            k: uint32 = 1
+            while a[k] != 0:
+                if a[k] == 108:
+                    lis = 1
+                elif a[k] == 117:
+                    udp = 1
+                elif a[k] == 118:
+                    verbose = 1
+                elif a[k] == 116 and i + 1 < argc:
+                    test = 1
+                    i = i + 1
+                    tbytes = atou(cast[Ptr[uint8]](argv[i]))
+                else:
+                    return usage()
+                k = k + 1
+        elif np < 2:
+            pos[np] = argv[i]
+            np = np + 1
+        else:
+            return usage()
+        i = i + 1
+    o: uint32 = cat(0, "tcp!")
+    if udp != 0:
+        o = cat(0, "udp!")
+    c: NetConn
+    if lis != 0:
+        if np != 1:
+            return usage()
+        o = cat(o, cast[Ptr[uint8]](pos[0]))
+        if net_announce(&c, &ab[0]) < 0:
+            say("nc: ")
+            say(&net_err[0])
+            say("\n")
+            return 1
+    else:
+        if np != 2:
+            return usage()
+        o = cat(o, cast[Ptr[uint8]](pos[0]))
+        o = cat(o, "!")
+        o = cat(o, cast[Ptr[uint8]](pos[1]))
+        if net_dial(&c, &ab[0]) < 0:
+            say("nc: ")
+            say(&net_err[0])
+            say("\n")
+            return 1
+    if verbose != 0:
+        if lis != 0:
+            say("nc: listening\n")
+        else:
+            say("nc: connected\n")
+    t0: uint64 = sys_get_jiffies()
+    started: uint32 = 0
+    nin: uint32 = 0
+    nout: uint32 = 0
+    indone: uint32 = 0
+    rc: int32 = 0
+    while 1 == 1:
+        busy: uint32 = 0
+        r: int64 = net_read(&c, &ob[0], 1024, 1)
+        if r > 0:
+            if started == 0:
+                started = 1
+                t0 = sys_get_jiffies()
+            nin = nin + cast[uint32](r)
+            if test == 0 or verbose == 0:
+                sys_write(1, &ob[0], cast[uint64](r))
+            busy = 1
+        elif r == 0:
+            break
+        elif r == -1:
+            say("nc: ")
+            say(&net_err[0])
+            say("\n")
+            rc = 1
+            break
+        if indone == 0:
+            if test != 0:
+                k2: uint32 = tbytes - nout
+                if k2 > 1021:
+                    k2 = 1021
+                j: uint32 = 0
+                while j < k2:
+                    ib[j] = cast[uint8](97 + pat)   # a..z over and over
+                    pat = pat + 1
+                    if pat == 26:
+                        pat = 0
+                    j = j + 1
+                if started == 0:
+                    started = 1
+                    t0 = sys_get_jiffies()
+                if k2 > 0 and net_write(&c, &ib[0], k2) < 0:
+                    rc = 1
+                    break
+                nout = nout + k2
+                if nout >= tbytes:
+                    indone = 1
+                    if udp == 0:
+                        net_hangup(&c)
+                busy = 1
+            else:
+                n: int64 = sys_read_nb(0, &ib[0], 1021)
+                if n > 0:
+                    if net_write(&c, &ib[0], cast[uint32](n)) < 0:
+                        say("nc: ")
+                        say(&net_err[0])
+                        say("\n")
+                        rc = 1
+                        break
+                    nout = nout + cast[uint32](n)
+                    busy = 1
+                elif n < 0:
+                    indone = 1
+                    if udp == 0:
+                        net_hangup(&c)
+                    elif lis == 0:
+                        break                       # a datagram sender is done
+                    # (a UDP listener goes on receiving until Ctrl-C)
+        if busy == 0:
+            sys_yield()
+    t1: uint64 = sys_get_jiffies()
+    net_close(&c)
+    if verbose != 0:
+        ms: uint32 = cast[uint32](t1 - t0) * 10
+        say("nc: ")
+        num(nout)
+        say(" bytes sent, ")
+        num(nin)
+        say(" received in ")
+        num(ms)
+        say(" ms")
+        if ms > 0:
+            say(", ")
+            b: uint32 = nin
+            if nout > b:
+                b = nout
+            num(b / ms)
+            say(" KB/s")
+        say("\n")
+    return rc

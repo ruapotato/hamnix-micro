@@ -20,6 +20,9 @@ writes into OUTDIR:
   high-96k.wav     96000 Hz 16-bit mono, 4096 frames of silence, 0.5 s of
                    1000 Hz (resampled to 48000)
   bad-24bit.wav    a 24-bit file (refused)
+  A long tone.wav  22050 Hz 8-bit mono, 8 s of 330 Hz, and
+  Ab tone.wav      16000 Hz 8-bit mono, 4 s of 440 Hz (the Music app's test:
+                   long file names, the first two of the list)
   part1.raw, part2.raw  0.25 s each of raw s16le stereo 44100 Hz (left
                    613 Hz, right 907 Hz), for an underrun between them
 The IMA ADPCM encoder and decoder below are written from the IMA's
@@ -157,6 +160,11 @@ def files():
     out['high-96k.wav'] = (wav(1, 1, 96000, 16, b''.join(struct.pack('<h', v) for v in h)), None, 48000)
     # 24-bit: refused
     out['bad-24bit.wav'] = (wav(1, 2, 44100, 24, bytes(6 * 100)), None, 0)
+    # for the Music app: a long name, 8 s of a soft tone
+    t = [max(0, min(255, 128 + int(round(60 * math.sin(2 * math.pi * 330 * i / 22050))))) for i in range(22050 * 8)]
+    out['A long tone.wav'] = (wav(1, 1, 22050, 8, bytes(t)), None, 22050)
+    t = [max(0, min(255, 128 + int(round(60 * math.sin(2 * math.pi * 440 * i / 16000))))) for i in range(16000 * 4)]
+    out['Ab tone.wav'] = (wav(1, 1, 16000, 8, bytes(t)), None, 16000)
     # raw parts
     L = sine(22050, 44100, 613, 9000)
     R = sine(22050, 44100, 907, 9000)

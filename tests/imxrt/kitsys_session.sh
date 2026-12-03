@@ -28,8 +28,7 @@ seg underrun
 sh 'play /sd/music/bad-24bit.wav; echo play-status $status'
 sh 'play /sd/music/none.wav; echo play-status $status'
 sh 'echo rate 96000 > /dev/audioctl'
-sh 'sleep 3'
-sh 'cat /dev/audioctl'                  # off again after the idle time
+sh 'sleep 3; echo idle-check; cat /dev/audioctl'   # off again after the idle time
 
 sh 'flick -d 0 -o 0 &'                  # the screen stays on here (its timeouts: the end of this file)
 flickpid=$(grep -ao '\[1\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
@@ -215,6 +214,42 @@ sh 'sleep 1'
 frame clock
 key f2                                  # F2: notifications
 frame notifications-2
+key f1
+# ---- the Music app (lib/flick/music.ad): files from /sd/music -------------
+sh 'echo vol 60 > /dev/audioctl'
+touch_ tap 160 172                      # Music
+sh 'sleep 1'
+frame music
+touch_ tap 160 334                      # the first file: "A long tone"
+sh 'sleep 2'
+frame music-playing
+sh 'echo music-1; cat /dev/audioctl'
+touch_ swipe 160 476 160 200            # home (a full swipe up): the sound goes on
+sh 'sleep 1'
+frame music-home
+sh 'echo music-2; cat /dev/audioctl'
+touch_ swipe 4 240 200 240              # notifications: now playing, on top
+frame music-notification
+touch_ tap 248 59                       # its pause button
+sh 'sleep 1'
+frame music-paused
+sh 'echo music-3; cat /dev/audioctl'
+touch_ tap 248 59                       # play again
+touch_ swipe 316 240 100 240            # back home
+touch_ tap 160 172                      # Music: to the front
+touch_ tap 42 290                       # volume down
+sh 'echo music-4; cat /dev/audioctl'
+touch_ tap 246 228                      # next: Ab tone
+sh 'sleep 1'
+frame music-next
+sh 'echo music-5; cat /dev/audioctl'
+sh 'sleep 7'                            # Ab tone and adpcm end; bad-24bit is skipped; the rest play on
+sh 'echo music-6; cat /dev/audioctl'
+touch_ swipe 160 2 160 200              # close Music: the sound stops
+sh 'sleep 1'
+sh 'echo music-7; cat /dev/audioctl'
+key f2
+frame music-notes
 key f1
 sh 'cat /dev/draw/scene | wc'
 sh 'cat /proc/meminfo'

@@ -17,6 +17,7 @@ the frames between the previous count and N.  Checked per part:
     reordered at the DMA's half-buffer boundaries, the ring's wrap or the
     player's writes; for the resampled file, the tone's frequency;
   * each channel's tone has its own frequency (zero crossings);
+  * a start begins with the MQS driver's DC ramp (0 V up to the middle);
   * the underrun part: both halves arrive whole, with silence between, and
     /dev/audioctl counts exactly one underrun;
   * the model saw no FIFO underflow, no request unserved, no frame sent
@@ -45,12 +46,20 @@ def freq(xs, rate):
 
 
 def sound(seg):
-    """seg without the silence before and after it."""
+    """seg without the silence before and after it (and without the DC
+    ramp of a start, which ends in the file's leading silence)."""
     a, b = 0, len(seg)
-    while a < b and seg[a] == (0, 0):
-        a += 1
     while b > a and seg[b - 1] == (0, 0):
         b -= 1
+    # the sound starts after the last stretch of 64 or more silent frames
+    # (a tone has no such stretch inside; ramps and silences lie before it)
+    run = 0
+    for i in range(b):
+        run = run + 1 if seg[i] == (0, 0) else 0
+        if run >= 64:
+            a = i
+    while a < b and seg[a] == (0, 0):
+        a += 1
     return seg[a:b]
 
 
@@ -103,6 +112,13 @@ def main(argv):
             else:
                 bad('underrun: /dev/audioctl says %s' % (str(m.groups()) if m else 'nothing'))
             continue
+        if name == 'sine-marker.wav':
+            # the output started in this part: the DC ramp first
+            r = seg[:4608]
+            if r and r[0] == (-32768, -32768) and all(f[0] == f[1] for f in r) and all(r[i][0] <= r[i + 1][0] for i in range(len(r) - 1)) and -100 < r[-1][0] < 0 and seg[4608] == (0, 0):
+                ok('sine-marker: the output began with the DC ramp: 4608 frames from -32768 (0 V) up to %d, then silence' % r[-1][0])
+            else:
+                bad('sine-marker: no DC ramp at the start (%s ... %s)' % (r[:2], r[-2:]))
         blob, exp, rate = want[name]
         if fs != rate or rem != 0:
             bad('%s: the clock registers make %d Hz + %d millionths, the file wants %d' % (name, fs, rem, rate))
@@ -161,11 +177,11 @@ def main(argv):
         ok('/dev/audioctl refuses rate 96000 with its range')
     else:
         bad('/dev/audioctl took rate 96000')
-    m = re.findall(r'state (\w+)\nrate', txt)
-    if m and m[-1] == 'off':
+    m = re.search(r'idle-check\s*\nstate (\w+)', txt)
+    if m and m.group(1) == 'off':
         ok('the output is off again after the idle time (state off)')
     else:
-        bad('the output did not go off after the idle time: %s' % (m[-1] if m else '?'))
+        bad('the output did not go off after the idle time: %s' % (m.group(1) if m else '?'))
     print('[audio] %d failures' % fails)
     return fails
 

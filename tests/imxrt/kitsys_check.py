@@ -35,8 +35,8 @@ def blend(c, d, a):
 BG, BAR, SURF = c565(0x0a0a0f), c565(0x12121a), c565(0x1a1a24)
 PRI, ACC, TXT, DIM = c565(0x4a9eff), c565(0xe94560), c565(0xffffff), c565(0x888899)
 DOT_OFF = c565(0x333344)
-TILES = [c565(0x1e293b), PRI, ACC, c565(0xf59e0b)]
-NAMES = ['Terminal', 'System', 'Clock', 'Calculator']
+TILES = [c565(0x1e293b), PRI, ACC, c565(0xf59e0b), c565(0x8b5cf6)]
+NAMES = ['Terminal', 'System', 'Clock', 'Calculator', 'Music']
 
 fails = 0
 checks = 0
@@ -165,7 +165,7 @@ def main(fdir, font, shell):
         mems = [read_cells(f, 294 - n * 6, 4, n, BAR) for n in range(7, 1, -1)]
         mem = next((m for m in mems if re.fullmatch(r'\d+K', m)), mems)
         check(isinstance(mem, str), f'home: free memory in the bar, right-aligned, reads "{mem}"')
-        for i in range(4):
+        for i in range(5):
             x, y = tile_xy(i)
             check(f.at(x + 32, y + 4) == TILES[i] and f.at(x + 4, y + 32) == TILES[i] and f.at(x, y) == BG,
                   f'home: tile {i} ({NAMES[i]}) at ({x}, {y}): 64 x 64, rounded, its colour')
@@ -349,6 +349,60 @@ def main(fdir, font, shell):
         lines = [read_cells(f, 0, r * 13, 80, f.at(479, 319)) for r in range(24)]
         check(any(l.startswith('hamsh$') for l in lines), 'console-back: the console\'s text redrawn (a "hamsh$" prompt on it)')
     check(re.search(r'size 480 320 .* console 1', open(shell, errors='replace').read()) is not None, 'console-back: /dev/draw/ctl says console 1')
+
+    # the Music app (lib/flick/music.ad)
+    txt = open(shell, errors='replace').read()
+
+    def ctl(tag):
+        m = re.search(r'\n%s\s*\n((?:[a-z]+ .*\n){8})' % tag, txt)
+        return dict(l.split(' ', 1) for l in m.group(1).splitlines()) if m else {}
+    VIOLET = c565(0x8b5cf6)
+    f = need('music')
+    if f:
+        check(title(f, 'Music'), 'music: tap on the Music tile: its name in the bar')
+        rows = [read_cells(f, 44, 328, 30, SURF)] + [read_cells(f, 44, 328 + r * 32, 30, BG) for r in range(1, 5)]
+        check(rows == ['A long tone', 'Ab tone', 'adpcm', 'bad-24bit', 'high-96k'], f'music: the .wav files of /sd/music (long names, lower case), sorted, without ".wav" (rows: {rows})')
+        check(text_at(f, 100, 82, 'Stopped', DIM) and text_at(f, 24, 158, '7 files', DIM), 'music: "Stopped", "7 files"')
+        check(f.at(30, 60) == VIOLET and f.at(160, 228) == PRI, 'music: the violet tile, the play button')
+    f = need('music-playing')
+    c = ctl('music-1')
+    if f:
+        check(text_at(f, 100, 50, 'A long tone', TXT, 2) and text_at(f, 100, 82, 'Playing', DIM), 'music: tapped "A long tone": its name large, "Playing"')
+        t = read_cells(f, 100, 100, 12, SURF)
+        check(re.fullmatch(r'0:0[1-3] / 0:08', t) is not None, f'music: the time "{t}" (of 0:08)')
+        check(sum(f.at(x, 140) == PRI for x in range(24, 296)) > 10, 'music: the progress bar has moved')
+        check(sum(f.at(20 + i, 326 + j) == PRI for i in range(16) for j in range(16)) > 8 and text_at(f, 44, 328, 'A long tone', PRI), 'music: the file playing marked in the list')
+    check(c.get('state') == 'playing' and c.get('title') == 'A long tone' and c.get('rate') == '22050', f'music: /dev/audioctl: playing "A long tone" at 22050 Hz ({c.get("state")}, {c.get("title")}, {c.get("rate")})')
+    f = need('music-home')
+    c = ctl('music-2')
+    if f:
+        check(title(f, 'Home') and sum(f.at(x, y) == PRI for x in range(200, 280) for y in range(2, 18)) > 8, 'music: home, the music icon lit in the bar')
+    check(c.get('state') == 'playing' and c.get('title') == 'A long tone', 'music: at home the sound goes on (state playing)')
+    f = need('music-notification')
+    if f:
+        check(title(f, 'Notifications') and f.at(14, 36) == c565(0x24243a) and text_at(f, 62, 44, 'A long tone', TXT) and text_at(f, 62, 62, 'Now playing', DIM),
+              'music: notifications: the now-playing card on top ("A long tone", "Now playing")')
+        check(text_at(f, 62, 106, 'Now playing: A long tone', TXT), 'music: the notification "Now playing: A long tone" below it')
+    f = need('music-paused')
+    c = ctl('music-3')
+    if f:
+        check(text_at(f, 62, 62, 'Paused', DIM) and sum(f.at(x, y) == DIM for x in range(200, 280) for y in range(2, 18)) > 8, 'music: its pause button: "Paused", the bar\'s music icon dimmed')
+    check(c.get('state') == 'paused', f'music: /dev/audioctl state paused ({c.get("state")})')
+    c = ctl('music-4')
+    check(c.get('vol') == '50', f'music: volume down: vol 60 -> {c.get("vol")}')
+    f = need('music-next')
+    c = ctl('music-5')
+    if f:
+        check(text_at(f, 100, 50, 'Ab tone', TXT, 2) and text_at(f, 100, 82, 'Playing', DIM), 'music: next: "Ab tone" playing')
+    check(c.get('title') == 'Ab tone' and c.get('state') == 'playing' and c.get('rate') == '16000', f'music: /dev/audioctl: Ab tone playing at 16000 Hz ({c.get("title")}, {c.get("state")}, {c.get("rate")})')
+    c = ctl('music-6')
+    check(c.get('title') in ('high-96k', 'low-8bit', 'sine-marker') and int(c.get('underruns', '0').split()[0]) == 1, f'music: played on to the next files by itself ({c.get("title")}, {c.get("state")}), no underrun added')
+    c = ctl('music-7')
+    check(c.get('state') in ('idle', 'off') and c.get('buffer', '').split()[2] == '0', f'music: closed: the sound stopped, nothing queued ({c.get("state")}, {c.get("buffer")})')
+    f = need('music-notes')
+    if f:
+        notes = [read_cells(f, 62, 44 + i * 62, 40, SURF) for i in range(6)]
+        check('Music: cannot play bad-24bit' in notes, f'music: notifications: the refused file was skipped ({notes})')
 
     # the counters at each `pix NAME`
     px = {}

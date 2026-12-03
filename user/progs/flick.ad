@@ -21,7 +21,8 @@
 # writes it to /dev/draw/scene and commits; the driver diffs it against the
 # one shown and sends only what changed.  Input is one file, /dev/draw/event
 # (keys and touch).  Apps are display-list producers in this process
-# (lib/flick/apps.ad; the terminal, lib/flick/term.ad, runs /bin/hamsh).
+# (lib/flick/apps.ad; the terminal, lib/flick/term.ad, runs /bin/hamsh;
+# Music, lib/flick/music.ad, runs /bin/play).
 #
 #   flick [-d DIM] [-o OFF] &     (from the console's shell; seconds,
 #                                  default 30 and 60; 0: never)
@@ -29,6 +30,7 @@
 from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
 from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, tm_ofd, tm_status, tm_dirty, tm_pid
 from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk_set_down, osk_down, KB_Y
+from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new
 from lib.flick.apps import sys_refresh, sys_draw, sys_sub, clk_refresh, clk_draw, clk_sub, calc_reset, calc_key, calc_tap, calc_draw, calc_sub, read_file, field, uptime_s, realtime
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -67,17 +69,18 @@ A_TERM: uint32 = 0
 A_SYS: uint32 = 1
 A_CLOCK: uint32 = 2
 A_CALC: uint32 = 3
-NAPPS: uint32 = 4
-MAX_RUN: uint32 = 4
+A_MUSIC: uint32 = 4
+NAPPS: uint32 = 5
+MAX_RUN: uint32 = 5
 
-ap_name: Array[4, Ptr[uint8]]
-ap_icon: Array[4, Ptr[uint8]]
-ap_tile: Array[4, uint32]
-ap_ink: Array[4, uint32]
+ap_name: Array[5, Ptr[uint8]]
+ap_icon: Array[5, Ptr[uint8]]
+ap_tile: Array[5, uint32]
+ap_ink: Array[5, uint32]
 
 scr: uint32 = 0
 back: uint32 = 0                    # where an area returns to (home or the app)
-run_app: Array[4, uint32]           # open apps, the most recent first
+run_app: Array[5, uint32]           # open apps, the most recent first
 run_n: uint32 = 0
 sel: int32 = 0                      # keyboard selection on home and in the areas
 kbd: uint32 = 0                     # the keyboard was used last (the selection shows)
@@ -173,6 +176,10 @@ def apps_init():
     ap_icon[3] = "calculator"
     ap_tile[3] = 0xf59e0b
     ap_ink[3] = C_TXT
+    ap_name[4] = "Music"
+    ap_icon[4] = "music"
+    ap_tile[4] = 0x8b5cf6
+    ap_ink[4] = C_TXT
 
 
 # ---- notifications ------------------------------------------------------------
@@ -241,7 +248,7 @@ def open_app(a: uint32):
         run_front(cast[uint32](i))
     else:
         if run_n >= MAX_RUN:
-            notify("Four apps are open: close one first")
+            notify("All apps are open: close one first")
             return
         if a == A_TERM:
             if term_start() != 0:
@@ -254,6 +261,9 @@ def open_app(a: uint32):
             clk_refresh()
         elif a == A_CALC:
             calc_reset()
+        elif a == A_MUSIC:
+            mu_scan()
+            mu_refresh()
         k: uint32 = run_n
         while k > 0:
             run_app[k] = run_app[k - 1]
@@ -272,6 +282,10 @@ def close_run(i: uint32):
         term_stop()
         osk_reset()                     # shift, ctrl and the layer start afresh
         notify("Terminal closed")
+    if a == A_MUSIC:
+        if mu_active() != 0:
+            notify("Music stopped")
+        mu_stop()
     while i + 1 < run_n:
         run_app[i] = run_app[i + 1]
         i = i + 1
@@ -373,8 +387,15 @@ def draw_bar():
         if osk_on != 0:
             kc = C_PRI
         op_icon(KBD_X + 12, 2, "keyboard16", kc)
+    xi: int32 = W - 44 - n * 6
     if note_unread != 0:
-        op_icon(W - 44 - n * 6, 2, "bell16", C_ACC)
+        op_icon(xi, 2, "bell16", C_ACC)
+        xi = xi - 20
+    if mu_active() != 0:
+        mc: uint32 = C_DIM
+        if mu_playing() != 0:
+            mc = C_PRI
+        op_icon(xi, 2, "music16", mc)   # something plays (or is paused)
 
 
 def draw_home():
@@ -423,11 +444,36 @@ def ago(t: uint64):
 
 
 def note_y(i: uint32) -> int32:
+    if mu_active() != 0:
+        return 94 + cast[int32](i) * 62     # below the now-playing card
     return 32 + cast[int32](i) * 62
 
 
+# Now playing: a card above the notifications while Music plays or is
+# paused, with play/pause and next.
+def draw_media():
+    op_rfill(10, 32, 300, 54, 10, 0x24243a)
+    op_rfill(20, 43, 32, 32, 8, 0x8b5cf6)
+    op_icon(28, 51, "music16", C_TXT)
+    mu_title(&line[0], 26)
+    op_text(62, 44, &line[0], C_TXT)
+    if mu_playing() != 0:
+        op_text(62, 62, "Now playing", C_DIM)
+    else:
+        op_text(62, 62, "Paused", C_DIM)
+    op_rfill(232, 43, 32, 32, 16, C_PRI)
+    if mu_playing() != 0:
+        op_icon(240, 51, "pause16", C_TXT)
+    else:
+        op_icon(240, 51, "play16", C_TXT)
+    op_rfill(270, 43, 32, 32, 16, C_SURF)
+    op_icon(278, 51, "skip-forward16", C_TXT)
+
+
 def draw_notif():
-    if note_n == 0:
+    if mu_active() != 0:
+        draw_media()
+    if note_n == 0 and mu_active() == 0:
         op_icon(144, 180, "bell", 0x333344)
         op_textc(0, W, 224, "No notifications", C_DIM)
         return
@@ -460,6 +506,8 @@ def app_sub(a: uint32, out: Ptr[uint8]):
         sys_sub(out)
     elif a == A_CLOCK:
         clk_sub(out)
+    elif a == A_MUSIC:
+        mu_sub(out)
     else:
         calc_sub(out)
 
@@ -520,6 +568,8 @@ def app_draw(a: uint32, x0: int32, y0: int32, focus: uint32):
         sys_draw(x0, y0)
     elif a == A_CLOCK:
         clk_draw(x0, y0)
+    elif a == A_MUSIC:
+        mu_draw(x0, y0, focus)
     else:
         calc_draw(x0, y0)
 
@@ -559,7 +609,7 @@ def draw_apps():
         op_textc(0, W, 224, "No open apps", C_DIM)
         op_textc(0, W, 242, "tap an app on the home screen", C_DIM)
         return
-    order: Array[4, uint32]
+    order: Array[5, uint32]
     n: uint32 = card_order(&order[0])
     k: uint32 = 0
     while k < n:
@@ -708,7 +758,7 @@ def render():
 # ---- gestures -----------------------------------------------------------------
 # The card under (x, y), the one on top first; -1 for none.
 def card_at(x: int32, y: int32) -> int32:
-    order: Array[4, uint32]
+    order: Array[5, uint32]
     n: uint32 = card_order(&order[0])
     while n > 0:
         n = n - 1
@@ -765,6 +815,13 @@ def tap(x: int32, y: int32):
             dirty = 1
             return
     elif scr == SCR_NOTIF:
+        if mu_active() != 0 and y >= 32 and y < 86:
+            if x >= 226 and x < 266:
+                mu_toggle()
+            elif x >= 266:
+                mu_next()
+            dirty = 1
+            return
         k: uint32 = 0
         while k < note_n:
             ny: int32 = note_y(k)
@@ -786,6 +843,9 @@ def tap(x: int32, y: int32):
             return
         if a == A_CALC:
             if calc_tap(x, y - BAR_H) != 0:
+                dirty = 1
+        elif a == A_MUSIC:
+            if mu_tap(x, y - BAR_H) != 0:
                 dirty = 1
 
 
@@ -971,6 +1031,10 @@ def key(c: uint32, seq: Ptr[uint8], n: uint32):
         quit = 1                        # F10: ESC [ 2 1 ~
         return
     if scr == SCR_APP:
+        if run_app[0] == A_MUSIC:
+            if mu_key(c) != 0:
+                dirty = 1
+            return
         i: uint32 = 0
         while i < n:
             app_key(cast[uint32](seq[i]))
@@ -1244,6 +1308,15 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             last_sec = s
             if status_refresh() != 0:
                 dirty = 1
+            was: uint32 = mu_active() + 2 * mu_playing()
+            if mu_refresh() != 0 or was != mu_active() + 2 * mu_playing():
+                if scr == SCR_NOTIF or scr == SCR_APPS or (scr == SCR_APP and run_app[0] == A_MUSIC) or was != mu_active() + 2 * mu_playing():
+                    dirty = 1
+        if mu_note_new != 0:
+            notify(&mu_note[0])
+            if mu_note_new > 1:
+                notify(&mu_note[48])
+            mu_note_new = 0
             if scr == SCR_APP and run_app[0] == A_SYS:
                 sys_refresh()
                 dirty = 1

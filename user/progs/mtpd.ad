@@ -1,0 +1,792 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- mtpd [-r] [DIR]: the USB "mtp" function's program.  It
+# speaks MTP 1.1 (PIMA 15740 with Microsoft's extensions) on /dev/usb/mtp
+# (drivers/usb/raw.ad) for the directory tree DIR, so that a PC sees the
+# device's FILES the way it sees an Android phone's, while the device keeps
+# using them (docs/usb.md, "mtp").
+#
+#   DIR   what is shown as the device's one storage (default /n/flash if
+#         the flash has a file system, else /tmp)
+#   -r    read-only: the PC may copy files off, not change anything
+#
+# Linux: gvfs (the file manager; gio mount -li lists it, gio copy works),
+# jmtpfs, mtp-tools.  Windows: Explorer, as a portable device (its MTP
+# driver binds to the interface class 6/1/1).  macOS has no MTP of its own:
+# a program such as OpenMTP or Android File Transfer is needed.
+#
+# Operations: GetDeviceInfo, OpenSession, CloseSession, GetStorageIDs,
+# GetStorageInfo, GetObjectHandles, GetObjectInfo, GetObject,
+# GetPartialObject, DeleteObject, SendObjectInfo, SendObject,
+# GetDevicePropDesc / Value (the friendly name), and the MTP object
+# properties a Windows host asks for (GetObjectPropsSupported, ...Desc,
+# ...Value: storage, format, protection, size, file name, parent, unique id,
+# name).  No events, no thumbnails, no renames.
+#
+# Objects: handle n is entry n of a table of OBJ_MAX files and directories
+# (their parent, name, size); a directory's entries are made when a host
+# lists it, and those that have gone from it are dropped.  Handles are not
+# kept across a restart of mtpd (MTP allows that between sessions).
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_create(path: Ptr[uint8], flags: uint32, mode: uint32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+
+OBJ_MAX: uint32 = 96
+POOL: uint32 = 1536
+BUF: uint32 = 512
+STORAGE: uint32 = 0x00010001
+
+o_par: Array[96, uint8]       # parent entry (0: the storage's root); entry 0 is unused
+o_name: Array[96, uint16]     # offset of the name in pool + 1 (0: a free entry)
+o_dir: Array[96, uint8]
+o_seen: Array[96, uint8]
+o_size: Array[96, uint32]
+pool: Array[1536, uint8]
+pool_n: uint32 = 0
+np: Array[1536, uint8]        # the pool being packed
+io: Array[512, uint8]         # a container, in or out
+cmd: Array[64, uint8]         # the command container
+root: Array[96, uint8]
+path: Array[192, uint8]
+names: Array[1024, uint8]
+sbuf: Array[128, uint8]
+serial: Array[34, uint8]
+fd: int32 = -1                # /dev/usb/mtp
+ro: uint32 = 0
+tid: uint32 = 0               # the transaction of the command
+pend_par: uint32 = 0          # SendObjectInfo's object, waiting for SendObject: entry, 0 none
+pend: uint32 = 0
+o: uint32 = 0                 # where the next byte of io goes
+total: uint32 = 0             # bytes of the data container sent so far
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def say(s: Ptr[uint8]):
+    sys_write(2, s, cast[uint64](slen(s)))
+
+
+def g16(b: Ptr[uint8], p: uint32) -> uint32:
+    return cast[uint32](b[p]) | (cast[uint32](b[p + 1]) << 8)
+
+
+def g32(b: Ptr[uint8], p: uint32) -> uint32:
+    return g16(b, p) | (g16(b, p + 2) << 16)
+
+
+def p32at(b: Ptr[uint8], p: uint32, v: uint32):
+    b[p] = cast[uint8](v & 0xFF)
+    b[p + 1] = cast[uint8]((v >> 8) & 0xFF)
+    b[p + 2] = cast[uint8]((v >> 16) & 0xFF)
+    b[p + 3] = cast[uint8](v >> 24)
+
+
+# ---- the data container to the host: header, then bytes, in 512-byte writes ----
+# (each write but the last a whole number of 64-byte packets, so that the
+# host sees one transfer; an empty packet ends one of whole packets)
+def d_begin(len: uint32):
+    o = 0
+    total = 0
+    put32(len + 12)
+    put16(2)
+    put16(g16(&cmd[0], 6))
+    put32(tid)
+
+
+def flush():
+    if o > 0:
+        sys_write(fd, &io[0], cast[uint64](o))
+        total = total + o
+        o = 0
+
+
+def put8(v: uint32):
+    if o >= BUF:
+        flush()
+    io[o] = cast[uint8](v)
+    o = o + 1
+
+
+def put16(v: uint32):
+    put8(v & 0xFF)
+    put8((v >> 8) & 0xFF)
+
+
+def put32(v: uint32):
+    put16(v & 0xFFFF)
+    put16(v >> 16)
+
+
+def d_end():
+    if o > 0:
+        sys_write(fd, &io[0], cast[uint64](o))
+        total = total + o
+        o = 0
+    if (total % 64) == 0:
+        sys_write(fd, &io[0], 0)
+
+
+# A PTP string: number of characters with the terminating NUL, UTF-16LE.
+def pstr(s: Ptr[uint8]):
+    n: uint32 = slen(s)
+    if n == 0:
+        put8(0)
+        return
+    if n > 250:
+        n = 250
+    put8(n + 1)
+    i: uint32 = 0
+    while i < n:
+        put16(cast[uint32](s[i]))
+        i = i + 1
+    put16(0)
+
+
+def strlen16(s: Ptr[uint8]) -> uint32:
+    n: uint32 = slen(s)
+    if n == 0:
+        return 1
+    if n > 250:
+        n = 250
+    return 1 + 2 * (n + 1)
+
+
+def respond(code: uint32, np: uint32, a: uint32, b: uint32, c: uint32):
+    r: Array[24, uint8]
+    p32at(&r[0], 0, 12 + 4 * np)
+    r[4] = 3
+    r[5] = 0
+    r[6] = cast[uint8](code & 0xFF)
+    r[7] = cast[uint8](code >> 8)
+    p32at(&r[0], 8, tid)
+    p32at(&r[0], 12, a)
+    p32at(&r[0], 16, b)
+    p32at(&r[0], 20, c)
+    sys_write(fd, &r[0], cast[uint64](12 + 4 * np))
+
+
+# ---- objects ----------------------------------------------------------------
+def name_of(h: uint32) -> Ptr[uint8]:
+    return &pool[cast[uint32](o_name[h]) - 1]
+
+
+def valid(h: uint32) -> uint32:
+    return cast[uint32](h > 0 and h < OBJ_MAX and o_name[h] != 0)
+
+
+# The path of entry h (0: the root) in `path`; 0 if too long.
+def mkpath(h: uint32) -> uint32:
+    chain: Array[10, uint8]
+    d: uint32 = 0
+    while h != 0 and d < 10:
+        chain[d] = cast[uint8](h)
+        h = cast[uint32](o_par[h])
+        d = d + 1
+    n: uint32 = slen(&root[0])
+    i: uint32 = 0
+    while i < n:
+        path[i] = root[i]
+        i = i + 1
+    while d > 0:
+        d = d - 1
+        s: Ptr[uint8] = name_of(cast[uint32](chain[d]))
+        l: uint32 = slen(s)
+        if n + l + 2 >= 192:
+            return 0
+        if n > 1 or path[0] != 47:
+            path[n] = 47
+            n = n + 1
+        i = 0
+        while i < l:
+            path[n + i] = s[i]
+            i = i + 1
+        n = n + l
+    path[n] = 0
+    return 1
+
+
+def obj_free(h: uint32):
+    o_name[h] = 0
+    k: uint32 = 1
+    while k < OBJ_MAX:                      # what was below it
+        if o_name[k] != 0 and cast[uint32](o_par[k]) == h:
+            obj_free(k)
+        k = k + 1
+
+
+# stat path: 1 and sbuf filled, or 0.
+def stat_path() -> uint32:
+    return cast[uint32](sys_stat_p9(&path[0], &sbuf[0], 128) >= 49)
+
+
+def obj_new(par: uint32, s: Ptr[uint8], l: uint32) -> uint32:
+    h: uint32 = 1
+    while h < OBJ_MAX and o_name[h] != 0:
+        h = h + 1
+    if h >= OBJ_MAX:
+        return 0
+    if pool_n + l + 1 > POOL:               # make room: the names still in use, packed
+        q: uint32 = 0
+        k: uint32 = 1
+        while k < OBJ_MAX:
+            if o_name[k] != 0:
+                t: Ptr[uint8] = name_of(k)
+                m: uint32 = slen(t)
+                o_name[k] = cast[uint16](q + 1)
+                i: uint32 = 0
+                while i <= m:
+                    np[q + i] = t[i]
+                    i = i + 1
+                q = q + m + 1
+            k = k + 1
+        i2: uint32 = 0
+        while i2 < q:
+            pool[i2] = np[i2]
+            i2 = i2 + 1
+        pool_n = q
+        if pool_n + l + 1 > POOL:
+            return 0
+    j: uint32 = 0
+    while j < l:
+        pool[pool_n + j] = s[j]
+        j = j + 1
+    pool[pool_n + l] = 0
+    o_name[h] = cast[uint16](pool_n + 1)
+    pool_n = pool_n + l + 1
+    o_par[h] = cast[uint8](par)
+    o_dir[h] = 0
+    o_size[h] = 0
+    o_seen[h] = 1
+    if mkpath(h) != 0 and stat_path() != 0:
+        o_dir[h] = cast[uint8]((sbuf[8] & 0x80) != 0)
+        o_size[h] = g32(&sbuf[0], 33)
+    return h
+
+
+# List directory entry par (0: the root): entries for its names, the gone
+# ones dropped.  0 if it cannot be read.
+def scan(par: uint32) -> uint32:
+    if mkpath(par) == 0:
+        return 0
+    d: int32 = sys_open(&path[0])
+    if d < 0:
+        return 0
+    n: int64 = sys_read(d, &names[0], 1023)
+    sys_close(d)
+    if n < 0:
+        return 0
+    names[n] = 0
+    k: uint32 = 1
+    while k < OBJ_MAX:
+        if o_name[k] != 0 and cast[uint32](o_par[k]) == par:
+            o_seen[k] = 0
+        k = k + 1
+    p: uint32 = 0
+    while p < cast[uint32](n):
+        st: uint32 = p
+        while p < cast[uint32](n) and names[p] != 10:
+            p = p + 1
+        l: uint32 = p - st
+        names[p] = 0
+        p = p + 1
+        if l == 0:
+            continue
+        found: uint32 = 0
+        k = 1
+        while k < OBJ_MAX:
+            if o_name[k] != 0 and cast[uint32](o_par[k]) == par:
+                t: Ptr[uint8] = name_of(k)
+                i: uint32 = 0
+                while i < l and t[i] == names[st + i]:
+                    i = i + 1
+                if i == l and t[l] == 0:
+                    found = k
+                    break
+            k = k + 1
+        if found != 0:
+            o_seen[found] = 1
+            if mkpath(found) != 0 and stat_path() != 0:
+                o_size[found] = g32(&sbuf[0], 33)
+        else:
+            obj_new(par, &names[st], l)
+    k = 1
+    while k < OBJ_MAX:
+        if o_name[k] != 0 and cast[uint32](o_par[k]) == par and o_seen[k] == 0:
+            obj_free(k)
+        k = k + 1
+    return 1
+
+
+def fmt(h: uint32) -> uint32:
+    if o_dir[h] != 0:
+        return 0x3001                       # association (a folder)
+    s: Ptr[uint8] = name_of(h)
+    l: uint32 = slen(s)
+    if l > 4 and s[l - 4] == 46 and (s[l - 3] | 32) == 116 and (s[l - 2] | 32) == 120 and (s[l - 1] | 32) == 116:
+        return 0x3004                       # text
+    return 0x3000                           # undefined
+
+
+# ---- operations -----------------------------------------------------------------
+def ops():
+    c: Ptr[uint8] = "\x01\x10\x02\x10\x03\x10\x04\x10\x05\x10\x07\x10\x08\x10\x09\x10\x0B\x10\x0C\x10\x0D\x10\x14\x10\x15\x10\x1B\x10\x01\x98\x02\x98\x03\x98"
+    put32(17)
+    i: uint32 = 0
+    while i < 17:
+        put16(g16(c, 2 * i))
+        i = i + 1
+
+
+def device_info():
+    d_begin(0)                              # (the length is put right below)
+    put16(100)                                # standard version 1.00
+    put32(6)                                  # Microsoft's vendor extension
+    put16(100)
+    pstr("microsoft.com: 1.0; ")
+    put16(0)                                  # functional mode
+    ops()
+    put32(0)                                  # events
+    put32(1)                                  # device properties: the friendly name
+    put16(0xD402)
+    put32(0)                                  # capture formats
+    put32(3)                                  # formats
+    put16(0x3000)
+    put16(0x3001)
+    put16(0x3004)
+    pstr("Hamnix")
+    pstr("Hamnix Micro")
+    pstr("0.8")
+    pstr(&serial[0])
+    p32at(&io[0], 0, o)                     # it all fits one buffer: the true length
+    d_end()
+
+
+def storage_info():
+    d_begin(0)
+    put16(3)                                  # fixed RAM (what an OS calls internal storage)
+    put16(2)                                  # generic hierarchical
+    put16(ro)                                 # 0 read-write, 1 read-only
+    put32(0x200000)                           # capacity: 2 MiB (the Feather's flash chip), a guess
+    put32(0)
+    put32(0x100000)                           # free: 1 MiB, a guess (this system has no statfs)
+    put32(0)
+    put32(0xFFFFFFFF)
+    pstr(&root[0])
+    pstr("")
+    p32at(&io[0], 0, o)
+    d_end()
+
+
+def handles(par: uint32, all: uint32):
+    n: uint32 = 0
+    k: uint32 = 1
+    while k < OBJ_MAX:
+        if o_name[k] != 0 and (all != 0 or cast[uint32](o_par[k]) == par):
+            n = n + 1
+        k = k + 1
+    d_begin(4 + 4 * n)
+    put32(n)
+    k = 1
+    while k < OBJ_MAX:
+        if o_name[k] != 0 and (all != 0 or cast[uint32](o_par[k]) == par):
+            put32(k)
+        k = k + 1
+    d_end()
+
+
+def object_info(h: uint32):
+    s: Ptr[uint8] = name_of(h)
+    d_begin(52 + strlen16(s) + 3)
+    put32(STORAGE)
+    put16(fmt(h))
+    put16(0)                                  # protection
+    put32(o_size[h])
+    put16(0)                                  # no thumbnail
+    i: uint32 = 0
+    while i < 6:                            # thumbnail size, width, height; image width, height, depth
+        put32(0)
+        i = i + 1
+    put32(cast[uint32](o_par[h]))
+    put16(cast[uint32](o_dir[h]))             # association type: 1 generic folder
+    put32(0)
+    put32(0)                                  # sequence number
+    pstr(s)
+    pstr("")
+    pstr("")
+    pstr("")
+    d_end()
+
+
+# Bytes off..off+n of entry h's file to the host, as one data container.
+def object_data(h: uint32, off: uint32, n: uint32) -> uint32:
+    if mkpath(h) == 0:
+        return 0x2002
+    f: int32 = sys_open(&path[0])
+    if f < 0:
+        return 0x2009
+    if off > o_size[h]:
+        off = o_size[h]
+    if n > o_size[h] - off:
+        n = o_size[h] - off
+    sys_lseek(f, cast[int64](off), 0)
+    d_begin(n)
+    left: uint32 = n
+    while left > 0:
+        c: uint32 = BUF - o
+        if c > left:
+            c = left
+        g: int64 = sys_read(f, &io[o], cast[uint64](c))
+        if g <= 0:                          # the file got shorter: zeros for the rest
+            g = cast[int64](c)
+            i: uint32 = 0
+            while i < c:
+                io[o + i] = 0
+                i = i + 1
+        o = o + cast[uint32](g)
+        left = left - cast[uint32](g)
+        if o >= BUF:
+            flush()
+    sys_close(f)
+    d_end()
+    return 0x2001
+
+
+# The data container of a SendObjectInfo or SendObject from the host: its
+# first part is in io (got bytes); the rest is read into io too, `sink`
+# taking each piece (0: kept in io as far as it fits, 1: written to file f).
+def d_in(got: uint32, sink: uint32, f: int32) -> int32:
+    len: uint32 = g32(&io[0], 0)
+    if got < 12 or g16(&io[0], 4) != 2:
+        return -1
+    if sink != 0 and got > 12:
+        sys_write(f, &io[12], cast[uint64](got - 12))
+    while got < len:
+        c: uint32 = len - got
+        if c > BUF:
+            c = BUF
+        at: uint32 = 0
+        if sink == 0 and got < BUF:
+            at = got
+            if c > BUF - got:
+                c = BUF - got
+        r: int64 = sys_read(fd, &io[at], cast[uint64](c))
+        if r <= 0:
+            return -1
+        if sink != 0:
+            sys_write(f, &io[0], cast[uint64](r))
+        got = got + cast[uint32](r)
+    return cast[int32](len)
+
+
+def prop_type(p: uint32) -> uint32:
+    if p == 0xDC01 or p == 0xDC0B:
+        return 6                            # UINT32
+    if p == 0xDC02 or p == 0xDC03:
+        return 4                            # UINT16
+    if p == 0xDC04:
+        return 8                            # UINT64
+    if p == 0xDC41:
+        return 10                           # UINT128
+    if p == 0xDC07 or p == 0xDC44:
+        return 0xFFFF                       # string
+    return 0
+
+
+def prop_val(p: uint32, h: uint32):
+    t: uint32 = prop_type(p)
+    v: uint32 = 0
+    if p == 0xDC01:
+        v = STORAGE
+    elif p == 0xDC02:
+        v = fmt(h)
+    elif p == 0xDC04:
+        v = o_size[h]
+    elif p == 0xDC0B:
+        v = cast[uint32](o_par[h])
+    elif p == 0xDC41:
+        v = h
+    if t == 0xFFFF:
+        if h == 0:
+            pstr("")
+        else:
+            pstr(name_of(h))
+    elif t == 4:
+        put16(v)
+    else:
+        put32(v)
+        if t >= 8:
+            put32(0)
+        if t == 10:
+            put32(0)
+            put32(0)
+
+
+def command(n: int64):
+    code: uint32 = g16(&cmd[0], 6)
+    tid = g32(&cmd[0], 8)
+    a: uint32 = g32(&cmd[0], 12)
+    b: uint32 = g32(&cmd[0], 16)
+    c: uint32 = g32(&cmd[0], 20)
+    if code == 0x1001:
+        device_info()
+    elif code == 0x1002 or code == 0x1003:
+        if code == 0x1002:
+            k: uint32 = 1
+            while k < OBJ_MAX:
+                o_name[k] = 0
+                k = k + 1
+            pool_n = 0
+            scan(0)
+    elif code == 0x1004:
+        d_begin(8)
+        put32(1)
+        put32(STORAGE)
+        d_end()
+    elif code == 0x1005:
+        if a != STORAGE:
+            respond(0x2008, 0, 0, 0, 0)
+            return
+        storage_info()
+    elif code == 0x1007:
+        if a != STORAGE and a != 0xFFFFFFFF:
+            respond(0x2008, 0, 0, 0, 0)
+            return
+        if c == 0xFFFFFFFF or c == 0:
+            scan(0)
+            handles(0, cast[uint32](c == 0))
+        elif valid(c) != 0 and o_dir[c] != 0:
+            scan(c)
+            handles(c, 0)
+        else:
+            respond(0x201A, 0, 0, 0, 0)
+            return
+    elif code == 0x1008:
+        if valid(a) == 0:
+            respond(0x2009, 0, 0, 0, 0)
+            return
+        object_info(a)
+    elif code == 0x1009 or code == 0x101B:
+        if valid(a) == 0 or o_dir[a] != 0:
+            respond(0x2009, 0, 0, 0, 0)
+            return
+        if mkpath(a) != 0 and stat_path() != 0:
+            o_size[a] = g32(&sbuf[0], 33)
+        off: uint32 = 0
+        cnt: uint32 = o_size[a]
+        if code == 0x101B:
+            off = b
+            cnt = c
+        r: uint32 = object_data(a, off, cnt)
+        if r != 0x2001:
+            respond(r, 0, 0, 0, 0)
+            return
+        if code == 0x101B:
+            respond(0x2001, 1, total - 12, 0, 0)
+            return
+    elif code == 0x100B:
+        if ro != 0:
+            respond(0x200E, 0, 0, 0, 0)
+            return
+        if valid(a) == 0 or mkpath(a) == 0:
+            respond(0x2009, 0, 0, 0, 0)
+            return
+        if sys_remove(&path[0]) < 0:
+            respond(0x2012, 0, 0, 0, 0)     # a directory that is not empty, ...
+            return
+        obj_free(a)
+    elif code == 0x100C:                    # SendObjectInfo: (storage, parent), then the dataset
+        got: int64 = sys_read(fd, &io[0], cast[uint64](BUF))
+        if got < 0 or d_in(cast[uint32](got), 0, -1) < 0:
+            respond(0x2015, 0, 0, 0, 0)
+            return
+        if ro != 0:
+            respond(0x200E, 0, 0, 0, 0)
+            return
+        par: uint32 = b
+        if par == 0xFFFFFFFF:
+            par = 0
+        if par != 0 and (valid(par) == 0 or o_dir[par] == 0):
+            respond(0x201A, 0, 0, 0, 0)
+            return
+        # the dataset at 12: format at +4, size at +8, the file name at +52
+        nl: uint32 = cast[uint32](io[64])
+        if nl < 2 or 65 + 2 * nl > BUF:
+            respond(0x201D, 0, 0, 0, 0)
+            return
+        nm: Array[64, uint8]
+        i: uint32 = 0
+        while i + 1 < nl and i < 63:
+            ch: uint32 = g16(&io[0], 65 + 2 * i)
+            if ch == 47 or ch < 32 or ch > 126:
+                ch = 95                     # '/' and what is not ASCII: '_'
+            nm[i] = cast[uint8](ch)
+            i = i + 1
+        nm[i] = 0
+        h: uint32 = obj_new(par, &nm[0], i)
+        if h == 0:
+            respond(0x200C, 0, 0, 0, 0)
+            return
+        if mkpath(h) == 0:
+            obj_free(h)
+            respond(0x2002, 0, 0, 0, 0)
+            return
+        if g16(&io[0], 16) == 0x3001:
+            if sys_mkdir(&path[0]) < 0:
+                obj_free(h)
+                respond(0x2002, 0, 0, 0, 0)
+                return
+            o_dir[h] = 1
+            pend = 0
+        else:
+            o_size[h] = g32(&io[0], 20)
+            pend = h
+        respond(0x2001, 3, STORAGE, cast[uint32](o_par[h]), h)
+        return
+    elif code == 0x100D:                    # SendObject: the data
+        got2: int64 = sys_read(fd, &io[0], cast[uint64](BUF))
+        if pend == 0 or valid(pend) == 0 or mkpath(pend) == 0:
+            if got2 >= 0:
+                d_in(cast[uint32](got2), 0, -1)
+            respond(0x2015, 0, 0, 0, 0)
+            return
+        f: int32 = sys_create(&path[0], 0, 0)
+        if f < 0 or got2 < 0:
+            if got2 >= 0:
+                d_in(cast[uint32](got2), 0, -1)
+            respond(0x2002, 0, 0, 0, 0)
+            return
+        ln: int32 = d_in(cast[uint32](got2), 1, f)
+        sys_close(f)
+        if ln < 0:
+            respond(0x2007, 0, 0, 0, 0)
+            return
+        o_size[pend] = cast[uint32](ln) - 12
+        pend = 0
+    elif code == 0x1014 or code == 0x1015:
+        if a != 0xD402:
+            respond(0x200A, 0, 0, 0, 0)
+            return
+        d_begin(0)
+        if code == 0x1014:
+            put16(0xD402)
+            put16(0xFFFF)
+            put8(0)
+            pstr("Hamnix Micro")
+        pstr("Hamnix Micro")
+        if code == 0x1014:
+            put8(0)
+        p32at(&io[0], 0, o)
+        d_end()
+    elif code == 0x9801:
+        d_begin(4 + 16)
+        put32(8)
+        put16(0xDC01)
+        put16(0xDC02)
+        put16(0xDC03)
+        put16(0xDC04)
+        put16(0xDC07)
+        put16(0xDC0B)
+        put16(0xDC41)
+        put16(0xDC44)
+        d_end()
+    elif code == 0x9802:
+        t: uint32 = prop_type(a)
+        if t == 0:
+            respond(0xA801, 0, 0, 0, 0)
+            return
+        d_begin(0)
+        put16(a)
+        put16(t)
+        put8(cast[uint32](a == 0xDC07 and ro == 0))   # the file name: get/set (but set is refused: no renames)
+        prop_val(a, 0)
+        put32(0)                              # group
+        put8(0)                               # no form
+        p32at(&io[0], 0, o)
+        d_end()
+    elif code == 0x9803:
+        if valid(a) == 0:
+            respond(0x2009, 0, 0, 0, 0)
+            return
+        if prop_type(b) == 0:
+            respond(0xA801, 0, 0, 0, 0)
+            return
+        d_begin(0)
+        prop_val(b, a)
+        p32at(&io[0], 0, o)
+        d_end()
+    else:
+        respond(0x2005, 0, 0, 0, 0)
+        return
+    respond(0x2001, 0, 0, 0, 0)
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    dir: Ptr[uint8] = cast[Ptr[uint8]](0)
+    a: int32 = 1
+    while a < argc:
+        s: Ptr[uint8] = cast[Ptr[uint8]](argv[a])
+        if s[0] == 45 and s[1] == 114 and s[2] == 0:
+            ro = 1
+        elif s[0] == 47 and slen(s) < 90:
+            dir = s
+        else:
+            say("usage: mtpd [-r] [DIR]\n")
+            return 2
+        a = a + 1
+    if cast[uint64](dir) == 0:
+        dir = "/tmp"
+        if sys_stat_p9("/n/flash", &sbuf[0], 128) >= 49:
+            dir = "/n/flash"
+    i: uint32 = 0
+    while dir[i] != 0:
+        root[i] = dir[i]
+        i = i + 1
+    root[i] = 0
+    # the serial number: the device's (/dev/usb/ctl's "serial" line), 32 digits for MTP
+    i = 0
+    while i < 32:
+        serial[i] = 48
+        i = i + 1
+    serial[32] = 0
+    cf: int32 = sys_open("/dev/usb/ctl")
+    if cf >= 0:
+        n: int64 = sys_read(cf, &names[0], 1023)
+        sys_close(cf)
+        p: uint32 = 0
+        while n > 0 and p + 7 < cast[uint32](n):
+            if names[p] == 115 and names[p + 1] == 101 and names[p + 2] == 114 and names[p + 6] == 32:   # "serial "
+                k: uint32 = 0
+                while k < 16 and names[p + 7 + k] > 32:
+                    serial[16 + k] = names[p + 7 + k]
+                    k = k + 1
+                break
+            p = p + 1
+    fd = sys_open_mode("/dev/usb/mtp", 2)
+    if fd < 0:
+        say("mtpd: cannot open /dev/usb/mtp (usb set serial mtp; one mtpd at a time)\n")
+        return 1
+    while 1 == 1:
+        n2: int64 = sys_read(fd, &cmd[0], 64)
+        if n2 == -19:
+            return 0                        # the function is gone
+        if n2 < 0:
+            pend = 0                        # a reset or a cancel: wait for the next command
+            continue
+        if n2 < 12 or g16(&cmd[0], 4) != 1:
+            continue                        # (the empty packet after a data container of whole packets)
+        command(n2)
+    return 0

@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- USB class CDC-ACM (CDC 1.2, PSTN 1.2): serial lines.
+#
+#   "serial"  the console's second line (/dev/ttyACM0 on a Linux PC): bytes
+#             go between the bulk endpoints and drivers/tty/console.ad
+#             through a ring here
+#   "9p"      a second line whose bytes are /dev/usb/9p (drivers/usb/raw.ad
+#             carries them): exportfs serves the device's files on it, or
+#             the device mounts a PC's (docs/usb.md, "9p")
+#
+# The requests a CDC host sends are answered for both: SET_LINE_CODING,
+# GET_LINE_CODING (stored and given back; they mean nothing to a USB line),
+# SET_CONTROL_LINE_STATE (DTR: a program on the host has the port open) and
+# SEND_BREAK.  The notification endpoint never has anything to say.
+#
+# The console's line:
+#   input   a packet from the host is fetched only while the console can
+#           take more: while its ring is more than half full no transfer is
+#           posted and the host is NAKed (USB's flow control; nothing is
+#           lost on this line, and XON/XOFF is not involved)
+#   output  bytes go into a 256-byte ring and from there in packets of up to
+#           64; a full last packet is followed by an empty one, or the host
+#           would wait for more.  With no program on the host having the
+#           port open (DTR off) output is dropped and counted; if the host
+#           takes nothing for 20 ms the writer stops waiting and output is
+#           dropped until it takes a packet again: a stuck PC program cannot
+#           hang the console or the kernel.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from fs.devtree import DtOut, dt_c, dt_s, dt_u
+from drivers.usb.dc import dc_ep_in, dc_ep_out, dc_ep0_status, dc_poll, dc_delay_us
+from drivers.usb.usb import usb_reply, usb_recv, usb_ep0buf, usb_state, usb_susp, fn_kind, fn_ein, fn_eout, USB_CONFIGURED, FN_SERIAL
+from drivers.tty.console import ec_muted
+
+TXRING: uint32 = 256      # unchecked: this driver's choice (a power of two)
+TX_WAIT_STEPS: uint32 = 400   # unchecked: this driver's choice: x 50 us = 20 ms for the host to take a packet
+
+acm_dtr: Array[2, uint8]  # per line (0 serial, 1 9p): a host program has the port open
+acm_line: Array[14, uint8]    # per line: the line coding, 7 bytes
+usb_cons_opens: uint32 = 0    # times the console's port was opened afresh (DTR 0 -> 1), bus resets and cable changes: the console hears a muted line again (drivers/tty/console.ad)
+cons_f: uint32 = 0xFF     # the function that is the console's line, 0xFF none
+cons_rx: Array[64, uint8]
+cons_tx: Array[64, uint8]
+cons_ring: Array[256, uint8]
+cons_head: uint32 = 0
+cons_count: uint32 = 0
+cons_busy: uint32 = 0     # a packet is on its way
+cons_rx_busy: uint32 = 0  # a transfer from the host is posted
+cons_held: uint32 = 0     # the console can take no more
+cons_stalled: uint32 = 0  # the host did not take a packet for 20 ms: output is dropped until it does
+usb_cons_rx_fn: Fn[int64, uint64]     # the console's: a packet's bytes at the address, usb_cons_rx_n of them
+usb_cons_rx_set: uint32 = 0
+usb_cons_rx_n: uint32 = 0
+cons_n_rx: uint64 = 0
+cons_n_tx: uint64 = 0
+cons_n_dropped: uint64 = 0
+
+
+def _slot(f: uint32) -> uint32:
+    if cast[uint32](fn_kind[f]) == FN_SERIAL:
+        return 0
+    return 1
+
+
+def acm_setup(f: uint32, rt: uint32, rq: uint32, vl: uint32, wl: uint32) -> uint32:
+    l: uint32 = _slot(f)
+    if rq == 0x20 and rt == 0x21 and wl == 7:       # SET_LINE_CODING
+        usb_recv(f, rq, 7)
+        return 1
+    if rq == 0x21 and rt == 0xA1:                   # GET_LINE_CODING
+        i: uint32 = 0
+        while i < 7:
+            usb_ep0buf[i] = acm_line[7 * l + i]
+            i = i + 1
+        usb_reply(&usb_ep0buf[0], 7, wl)
+        return 1
+    if rq == 0x22 and rt == 0x21:                   # SET_CONTROL_LINE_STATE
+        if l == 0:
+            if acm_dtr[0] == 0 and (vl & 1) != 0:
+                usb_cons_opens = usb_cons_opens + 1
+            if (vl & 1) != 0:
+                cons_stalled = 0
+        acm_dtr[l] = cast[uint8](vl & 1)
+        dc_ep0_status()
+        return 1
+    if rq == 0x23 and rt == 0x21:                   # SEND_BREAK
+        dc_ep0_status()
+        return 1
+    return 0
+
+
+def acm_data(f: uint32, rq: uint32, b: Ptr[uint8]):
+    l: uint32 = _slot(f)
+    i: uint32 = 0
+    while i < 7:
+        acm_line[7 * l + i] = b[i]
+        i = i + 1
+    dc_ep0_status()
+
+
+def _rx_post():
+    if cons_f != 0xFF and cons_rx_busy == 0 and cons_held == 0 and usb_state == USB_CONFIGURED:
+        cons_rx_busy = 1
+        dc_ep_out(cast[uint32](fn_eout[cons_f]), cast[uint64](&cons_rx[0]), 64)
+
+
+def acm_config(f: uint32, on: uint32):
+    l: uint32 = _slot(f)
+    acm_dtr[l] = 0
+    if acm_line[7 * l + 6] == 0:            # 115200 8N1 until the host says otherwise
+        acm_line[7 * l + 1] = 0xC2
+        acm_line[7 * l + 2] = 0x01
+        acm_line[7 * l + 6] = 8
+    if l != 0:
+        return
+    usb_cons_opens = usb_cons_opens + 1
+    cons_busy = 0
+    cons_rx_busy = 0
+    cons_head = 0
+    cons_count = 0
+    cons_stalled = 0
+    cons_f = 0xFF
+    if on != 0:
+        cons_f = f
+        _rx_post()
+
+
+def _tx_start():
+    if cons_f == 0xFF or usb_state != USB_CONFIGURED or cons_busy != 0 or usb_susp != 0 or cons_count == 0:
+        return
+    n: uint32 = cons_count
+    if n > 64:
+        n = 64
+    i: uint32 = 0
+    while i < n:
+        cons_tx[i] = cons_ring[(cons_head + i) & (TXRING - 1)]
+        i = i + 1
+    cons_head = (cons_head + n) & (TXRING - 1)
+    cons_count = cons_count - n
+    cons_busy = 1
+    cons_n_tx = cons_n_tx + cast[uint64](n)
+    dc_ep_in(0x80 | cast[uint32](fn_ein[cons_f]), cast[uint64](&cons_tx[0]), n, cast[uint32](n == 64 and cons_count == 0))
+
+
+def acm_in_done(f: uint32, ep: uint32):
+    cons_busy = 0
+    cons_stalled = 0
+    _tx_start()
+
+
+def acm_out_done(f: uint32, n: uint32):
+    cons_rx_busy = 0
+    cons_n_rx = cons_n_rx + cast[uint64](n)
+    if n != 0 and usb_cons_rx_set != 0:
+        usb_cons_rx_n = n
+        usb_cons_rx_fn(cast[uint64](&cons_rx[0]))
+    _rx_post()
+
+
+# 1 when a byte written now reaches a host: configured and the port open.
+def usb_cons_ready() -> uint32:
+    if cons_f != 0xFF and usb_state == USB_CONFIGURED and acm_dtr[0] != 0 and usb_susp == 0:
+        return 1
+    return 0
+
+
+# One byte to the host.  Dropped (and counted) when no host has the port
+# open, or when the host has stopped taking data for 20 ms; never waits
+# longer than that, in any context.
+def usb_cons_putc(c: uint32):
+    if usb_cons_ready() == 0:
+        if cons_f != 0xFF and usb_state == USB_CONFIGURED:
+            cons_n_dropped = cons_n_dropped + 1
+        return
+    irq: uint32 = cpu_irq_save()
+    if cons_count >= TXRING:
+        if cons_stalled == 0:
+            n: uint32 = 0
+            while cons_count >= TXRING and n < TX_WAIT_STEPS and usb_state == USB_CONFIGURED:
+                dc_poll()
+                if cons_count >= TXRING:
+                    dc_delay_us(50)
+                n = n + 1
+            if cons_count >= TXRING:
+                cons_stalled = 1
+        if cons_count >= TXRING or usb_state != USB_CONFIGURED:
+            cons_n_dropped = cons_n_dropped + 1
+            cpu_irq_restore(irq)
+            return
+    cons_ring[(cons_head + cons_count) & (TXRING - 1)] = cast[uint8](c)
+    cons_count = cons_count + 1
+    if cons_count >= 64 or c == 10 or cons_busy == 0:
+        _tx_start()
+    cpu_irq_restore(irq)
+
+
+# The console can take no more input (1) / can again (0).
+def usb_cons_hold(on: uint32):
+    irq: uint32 = cpu_irq_save()
+    cons_held = on
+    _rx_post()
+    cpu_irq_restore(irq)
+
+
+def usb_cons_set_rx(fn: Fn[int64, uint64]):
+    usb_cons_rx_fn = fn
+    usb_cons_rx_set = 1
+
+
+# For /dev/usb/ctl (function f: its port), or with f = 0xFF the console's
+# counters for /dev/usb/stats.
+def acm_render(f: uint32, o: Ptr[DtOut]):
+    if f != 0xFF:
+        dt_s(o, "port ")
+        if acm_dtr[_slot(f)] != 0:
+            dt_s(o, "open")
+        else:
+            dt_s(o, "closed")
+        if _slot(f) == 0 and ec_muted[1] != 0:
+            dt_s(o, ", muted (its host echoed the output back)")
+        return
+    dt_s(o, "port_open ")
+    dt_u(o, cast[uint64](acm_dtr[0]))
+    dt_s(o, "\nconsole_muted ")
+    dt_u(o, cast[uint64](ec_muted[1]))      # its host echoed the output back (drivers/tty/console.ad)
+    dt_s(o, "\nbytes_in ")
+    dt_u(o, cons_n_rx)
+    dt_s(o, "\nbytes_out ")
+    dt_u(o, cons_n_tx)
+    dt_s(o, "\ndropped_out ")
+    dt_u(o, cons_n_dropped)
+    dt_c(o, 10)

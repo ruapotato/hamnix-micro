@@ -20,7 +20,7 @@ from drivers.tty.console import console_rx_enable, console_set_mode, CON_RAW
 from drivers.flash.flashfs import flashfs_start, flashfs_profile
 from fs.hvfs import vfs_open_stdio, vfs_open, vfs_write, vfs_close, vfs_mkdir, OWRITE, OTRUNC, OCREATE
 
-init_argv: Array[2, uint64]
+init_argv: Array[3, uint64]
 
 
 def _put_file(path: Ptr[uint8], text: Ptr[uint8]):
@@ -34,6 +34,23 @@ def _put_file(path: Ptr[uint8], text: Ptr[uint8]):
     vfs_close(fd)
 
 
+# /etc/usb.conf (kept in /n/flash/etc) chooses what the USB port offers: `usb
+# boot` reads it, sets the function list and starts the programs the
+# functions need.  Without the file the port stays as it came up (the
+# console's serial line), and nothing is run.
+def _usb_conf():
+    fd: int32 = vfs_open("/etc/usb.conf", 0)
+    if fd < 0:
+        return
+    vfs_close(fd)
+    init_argv[0] = cast[uint64]("usb")
+    init_argv[1] = cast[uint64]("boot")
+    init_argv[2] = 0
+    pid: int32 = proc_spawn("/bin/usb", 2, &init_argv[0], 4)
+    if pid >= 0:
+        proc_waitpid(pid, 0)
+
+
 def init_main(arg: uint64) -> int64:
     vfs_open_stdio()
     # What the shell looks for at start-up: the user table (one user: the
@@ -41,6 +58,7 @@ def init_main(arg: uint64) -> int64:
     _put_file("/etc/passwd", "live:x:1:1:owner:/home:/bin/hamsh\n")
     vfs_mkdir("/home")
     flashfs_profile()                   # /n/flash/home and /n/flash/etc, if the flash has them (docs/flash.md)
+    _usb_conf()                         # the USB port's functions, if /etc/usb.conf names them (docs/usb.md)
     console_set_mode(CON_RAW)
     while 1 == 1:
         init_argv[0] = cast[uint64]("/bin/hamsh")

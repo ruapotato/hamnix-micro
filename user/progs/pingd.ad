@@ -1,0 +1,248 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- pingd [ADDRESS]: the smallest thing that answers on
+# /net/ether0 (docs/usb.md, "net"), so that a PC on the other end of the
+# USB network can see the device before there is a TCP/IP stack:
+#
+#   ARP      who-has ADDRESS (IPv4; default 192.168.7.2): is-at this MAC
+#   ICMP     echo requests to ADDRESS: echo replies (ping 192.168.7.2)
+#   IPv6     neighbour solicitations for this end's link-local address
+#            fe80::<EUI-64 of the MAC>: advertisements; echo requests to it:
+#            replies (ping fe80::...%enx02...: needs no address set up on
+#            the PC, Linux gives every interface a link-local one)
+#
+# Everything else is read and dropped.  It is a placeholder for the TCP/IP
+# stack, which will read /net/ether0/data itself (one reader at a time:
+# stop pingd first).  `usb set ... net` starts it (/etc/usb.conf: "net
+# ADDRESS", or "net none").
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+
+fr: Array[1516, uint8]
+mac: Array[6, uint8]
+ip4: Array[4, uint8]
+ll6: Array[16, uint8]
+n_arp: uint32 = 0
+n_ping: uint32 = 0
+
+
+def say(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(1, s, n)
+
+
+def hexv(c: uint8) -> uint32:
+    if c >= 48 and c <= 57:
+        return cast[uint32](c - 48)
+    if c >= 97 and c <= 102:
+        return cast[uint32](c - 87)
+    if c >= 65 and c <= 70:
+        return cast[uint32](c - 55)
+    return 99
+
+
+def eq(a: Ptr[uint8], b: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def cpy(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def g16(o: uint32) -> uint32:
+    return (cast[uint32](fr[o]) << 8) | cast[uint32](fr[o + 1])
+
+
+def p16(o: uint32, v: uint32):
+    fr[o] = cast[uint8]((v >> 8) & 0xFF)
+    fr[o + 1] = cast[uint8](v & 0xFF)
+
+
+# The ones' complement sum of fr[o..o+n), added to s (not yet folded).
+def sum(s: uint32, o: uint32, n: uint32) -> uint32:
+    i: uint32 = 0
+    while i + 1 < n:
+        s = s + g16(o + i)
+        i = i + 2
+    if i < n:
+        s = s + (cast[uint32](fr[o + i]) << 8)
+    return s
+
+
+def fold(s: uint32) -> uint32:
+    while (s >> 16) != 0:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+# Ethernet: the reply goes back to where the request came from.
+def eth_back():
+    cpy(&fr[0], &fr[6], 6)
+    cpy(&fr[6], &mac[0], 6)
+
+
+def arp(fd: int32, n: uint32):
+    if n < 42 or g16(14) != 1 or g16(16) != 0x0800 or g16(20) != 1 or eq(&fr[38], &ip4[0], 4) == 0:
+        return
+    eth_back()
+    p16(20, 2)
+    cpy(&fr[32], &fr[22], 10)               # the asker becomes the target
+    cpy(&fr[22], &mac[0], 6)
+    cpy(&fr[28], &ip4[0], 4)
+    n_arp = n_arp + 1
+    sys_write(fd, &fr[0], 42)
+
+
+def ipv4(fd: int32, n: uint32):
+    hl: uint32 = (cast[uint32](fr[14]) & 15) * 4
+    if n < 34 or (fr[14] >> 4) != 4 or fr[23] != 1 or eq(&fr[30], &ip4[0], 4) == 0:
+        return
+    tl: uint32 = g16(16)
+    if tl > n - 14 or tl < hl + 8 or fr[14 + hl] != 8:
+        return
+    eth_back()
+    cpy(&fr[30], &fr[26], 4)                # swap the addresses (the header's sum does not change)
+    cpy(&fr[26], &ip4[0], 4)
+    o: uint32 = 14 + hl
+    fr[o] = 0                               # echo reply
+    p16(o + 2, 0)
+    p16(o + 2, fold(sum(0, o, tl - hl)))
+    n_ping = n_ping + 1
+    sys_write(fd, &fr[0], cast[uint64](14 + tl))
+
+
+# The ICMPv6 checksum of the packet in fr (pseudo-header: addresses, length, 58).
+def sum6(len: uint32) -> uint32:
+    s: uint32 = sum(0, 22, 32)
+    s = s + len + 58
+    return fold(sum(s, 54, len))
+
+
+def ipv6(fd: int32, n: uint32):
+    if n < 62 or (fr[14] >> 4) != 6 or fr[20] != 58:
+        return
+    pl: uint32 = g16(18)
+    if pl + 54 > n or pl < 8:
+        return
+    t: uint8 = fr[54]
+    if t == 135 and pl >= 24 and eq(&fr[62], &ll6[0], 16) != 0:     # neighbour solicitation for us
+        i: uint32 = 0
+        z: uint32 = 0
+        while i < 16:
+            z = z | cast[uint32](fr[22 + i])
+            i = i + 1
+        if z == 0:
+            return                          # duplicate address detection: not ours to answer
+        eth_back()
+        cpy(&fr[38], &fr[22], 16)
+        cpy(&fr[22], &ll6[0], 16)
+        p16(18, 32)
+        fr[21] = 255
+        fr[54] = 136                        # advertisement: solicited, override
+        fr[55] = 0
+        p16(56, 0)
+        fr[58] = 0x60
+        fr[59] = 0
+        fr[60] = 0
+        fr[61] = 0
+        cpy(&fr[62], &ll6[0], 16)
+        fr[78] = 2                          # target link-layer address
+        fr[79] = 1
+        cpy(&fr[80], &mac[0], 6)
+        p16(56, sum6(32))
+        sys_write(fd, &fr[0], 86)
+        return
+    if t == 128 and eq(&fr[38], &ll6[0], 16) != 0:                 # echo request to us
+        eth_back()
+        cpy(&fr[38], &fr[22], 16)
+        cpy(&fr[22], &ll6[0], 16)
+        fr[21] = 64
+        fr[54] = 129
+        p16(56, 0)
+        p16(56, sum6(pl))
+        n_ping = n_ping + 1
+        sys_write(fd, &fr[0], cast[uint64](54 + pl))
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    ip4[0] = 192
+    ip4[1] = 168
+    ip4[2] = 7
+    ip4[3] = 2
+    if argc > 1:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        i: uint32 = 0
+        k: uint32 = 0
+        v: uint32 = 0
+        while k < 4:
+            if a[i] >= 48 and a[i] <= 57:
+                v = v * 10 + cast[uint32](a[i] - 48)
+            elif (a[i] == 46 or a[i] == 0) and v < 256:
+                ip4[k] = cast[uint8](v)
+                v = 0
+                k = k + 1
+                if a[i] == 0:
+                    break
+            else:
+                break
+            i = i + 1
+        if k != 4 or a[i] != 0:
+            say("usage: pingd [IPv4 address]\n")
+            return 2
+    t: Array[16, uint8]
+    fd: int32 = sys_open("/net/ether0/addr")
+    if fd < 0 or sys_read(fd, &t[0], 16) < 12:
+        say("pingd: no /net/ether0 (usb set serial net)\n")
+        return 1
+    sys_close(fd)
+    j: uint32 = 0
+    while j < 6:
+        mac[j] = cast[uint8](hexv(t[2 * j]) * 16 + hexv(t[2 * j + 1]))
+        j = j + 1
+    ll6[0] = 0xFE
+    ll6[1] = 0x80
+    ll6[8] = mac[0] ^ 2
+    ll6[9] = mac[1]
+    ll6[10] = mac[2]
+    ll6[11] = 0xFF
+    ll6[12] = 0xFE
+    ll6[13] = mac[3]
+    ll6[14] = mac[4]
+    ll6[15] = mac[5]
+    fd = sys_open_mode("/net/ether0/data", 2)
+    if fd < 0:
+        say("pingd: cannot open /net/ether0/data\n")
+        return 1
+    while 1 == 1:
+        r: int64 = sys_read(fd, &fr[0], 1514)
+        if r < 0:
+            if r == -19:
+                return 0                    # the network function is gone
+            sys_sleep_ms(200)
+            continue
+        n: uint32 = cast[uint32](r)
+        if n < 14:
+            continue
+        ty: uint32 = g16(12)
+        if ty == 0x0806:
+            arp(fd, n)
+        elif ty == 0x0800:
+            ipv4(fd, n)
+        elif ty == 0x86DD:
+            ipv6(fd, n)
+    return 0

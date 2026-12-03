@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the USB DEVICE CONTROLLER INTERFACE ("dc"): what a chip's
+# controller driver gives the portable USB device core (drivers/usb/usb.ad),
+# and what it calls back.  docs/usb.md, section "The controller interface".
+#
+# This file is the interface's definition and a do-nothing stand-in for a
+# board without a USB device controller.  A board that has one swaps its
+# driver in under this name (BOARD_SWAPS in board.mk), so the core is
+# compiled against the chip's code with no call through a pointer:
+#
+#     Feather nRF52840:  drivers/usb/dc.ad=soc/nrf52/usbd.ad
+#     (Teensy 4.1, to come: an i.MX RT1062 ChipIdea driver, see docs/usb.md)
+#
+# The interface is at the level of TRANSFERS, not packets: the core and the
+# class drivers hand over a buffer and get one call when all of it has gone,
+# as a ChipIdea/EHCI-style controller (queue heads and transfer descriptors)
+# works by itself.  A packet-at-a-time controller such as the nRF52840's
+# splits the transfer itself.
+#
+# Endpoint addresses are USB's: 1..15, with 0x80 for IN (device to host).
+# Buffers are RAM addresses the controller may read or write by DMA until
+# the transfer ends or is aborted (on a chip with a data cache the driver
+# cleans or invalidates them; the core never hands over flash).
+#
+# Calls the core makes (interrupts masked unless said otherwise):
+#
+#   dc_start()                       once, at boot: the controller off and in
+#                                    a known state, its supply events armed;
+#                                    later usb_ev_power(1) when a host's
+#                                    supply (VBUS) is there and the
+#                                    controller is ready to be seen
+#   dc_attach(on)                    the D+ pull-up on (the host sees a device
+#                                    and resets the bus) or off (the host
+#                                    sees it go away); only after
+#                                    usb_ev_power(1)
+#   dc_ep0_in(buf, len, zlp)         the data stage of a control request, to
+#                                    the host, len bytes (any length; zlp 1:
+#                                    end it with an empty packet if the last
+#                                    one is full); the controller does the
+#                                    status stage itself after the last
+#                                    packet was taken
+#   dc_ep0_out(buf, len)             the data stage from the host (len <= 64);
+#                                    usb_ev_ep0_out_done() when it is in buf;
+#                                    the core then calls dc_ep0_status() or
+#                                    dc_ep0_stall()
+#   dc_ep0_status()                  end a request that has no data stage (or
+#                                    whose data from the host was taken)
+#   dc_ep0_stall()                   refuse the request
+#   dc_set_address(a)                SET_ADDRESS: called when the request
+#                                    arrives; a controller that needs the
+#                                    address only after the status stage
+#                                    keeps it until then (the nRF52840
+#                                    does all of it in hardware)
+#   dc_ep_config(ep, type, maxpkt)   enable endpoint ep (type 2 bulk, 3
+#                                    interrupt; 0 disables it), data toggle
+#                                    DATA0, not halted, nothing queued
+#   dc_ep_in(ep, buf, len, zlp)      start an IN transfer of len bytes (0: one
+#                                    empty packet); zlp 1: an empty packet
+#                                    after a full last one.  usb_ev_in_done(ep)
+#                                    when the host has taken all of it
+#   dc_ep_out(ep, buf, max)          take an OUT transfer of at most max
+#                                    bytes: it ends with a short packet or
+#                                    when max bytes are in;
+#                                    usb_ev_out_done(ep, n).  Until it is
+#                                    called the host is NAKed (USB's flow
+#                                    control: nothing is lost).  A packet
+#                                    longer than what is left of max is cut.
+#   dc_ep_abort(ep)                  forget the transfer of ep, if any; no
+#                                    done call follows; buf is free on return
+#   dc_ep_stall(ep, on)              halt the endpoint / clear the halt (then
+#                                    the toggle is DATA0 again)
+#   dc_delay_us(us)                  wait, interrupts as they are (a writer
+#                                    that waits for the host)
+#   dc_poll()                        handle what the controller has to say,
+#                                    as the interrupt handler would (a
+#                                    writer that waits with interrupts off)
+#
+# Calls the controller makes into the core (interrupts masked):
+#
+#   usb_ev_power(on)                 1: VBUS and the controller ready; 0: gone
+#                                    (every transfer forgotten, no done calls)
+#   usb_ev_reset()                   a bus reset (every transfer forgotten,
+#                                    endpoints other than 0 disabled)
+#   usb_ev_suspend(on)               the bus went idle (1) / resumed (0)
+#   usb_ev_setup(p)                  a SETUP packet, 8 bytes at p
+#   usb_ev_ep0_out_done()            the data stage of dc_ep0_out() is in
+#   usb_ev_in_done(ep)               an IN transfer ended
+#   usb_ev_out_done(ep, n)           an OUT transfer ended with n bytes
+#
+# Variables the controller keeps for /dev/usb/stats: dc_ready_fail (enables
+# that did not report ready in time), dc_dma_wait (aborts that had to wait
+# for a DMA transfer).
+
+dc_ready_fail: uint64 = 0
+dc_dma_wait: uint64 = 0
+DC_EP_MAX: uint32 = 0               # endpoints per direction besides 0 (the nRF52840: 7)
+
+
+def dc_start():
+    return
+
+
+def dc_attach(on: uint32):
+    return
+
+
+def dc_ep0_in(buf: uint64, n: uint32, zlp: uint32):
+    return
+
+
+def dc_ep0_out(buf: uint64, n: uint32):
+    return
+
+
+def dc_ep0_status():
+    return
+
+
+def dc_ep0_stall():
+    return
+
+
+def dc_set_address(a: uint32):
+    return
+
+
+def dc_ep_config(ep: uint32, typ: uint32, maxpkt: uint32):
+    return
+
+
+def dc_ep_in(ep: uint32, buf: uint64, n: uint32, zlp: uint32):
+    return
+
+
+def dc_ep_out(ep: uint32, buf: uint64, mx: uint32):
+    return
+
+
+def dc_ep_abort(ep: uint32):
+    return
+
+
+def dc_ep_stall(ep: uint32, on: uint32):
+    return
+
+
+def dc_delay_us(us: uint32):
+    return
+
+
+def dc_poll():
+    return

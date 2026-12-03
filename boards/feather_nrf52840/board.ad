@@ -33,7 +33,11 @@ from kernel.print import kputs, kput_u64, kput_hex32
 from kernel.sched.core import Thread, threads, thread_create, thread_sleep, systick_handler, sched_tick_n, proc_ustack_used, thread_kstack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, THREAD_MAX, T_UNUSED, TF_PROC, TF_DETACHED
 from mm.slab import kheap
 from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con_ring_max, console_hw_errors, console_hw_detail, console_line_rx
-from soc.nrf52.usbd import usbd_init, usbd_cdc_putc, usbd_rx_hold, usbd_rx_n, usbd_opens, usbd_state, usbd_irq_handler, usbd_power_irq_handler, USBD_IRQ
+# The USB controller's driver is soc/nrf52/usbd.ad, swapped in as drivers/usb/dc.ad
+# (board.mk, BOARD_SWAPS): it is imported under that name only.
+from drivers.usb.dc import usbd_irq_handler, usbd_power_irq_handler, USBD_IRQ, USBD_BASE
+from drivers.usb.usb import usb_init, usb_state
+from drivers.usb.acm import usb_cons_putc, usb_cons_hold, usb_cons_rx_n, usb_cons_opens, usb_cons_set_rx
 from mm.heap import heap_last_fail_size
 from mm.parena import pa_peak, pa_n_fail
 from soc.nrf52840.soc import UARTE0_BASE, UARTE0_IRQ, RTC1_BASE, RTC1_IRQ, TIMER1_BASE, PPI_BASE, P0_BASE, P1_BASE, FICR_INFO_PART, FICR_INFO_VARIANT, FICR_INFO_RAM, FICR_INFO_FLASH, FICR_DEVICEID0, FICR_DEVICEID1, CLOCK_POWER_IRQ, nvic_enable, nrf52840_system_init, nrf52840_clocks_start, nrf52840_hfxo_release, nrf52840_hfxo_request, hfxo_ok, lfclk_ok, ficr, reset_reason, reset_reason_clear, nrf52840_dcdc_set, nrf52840_dcdc_get, nrf52840_hfclk_xtal, QSPI_BASE
@@ -42,7 +46,6 @@ from soc.nrf52.spim import SPIM2_BASE
 from soc.nrf52.pwm import PWM0_BASE, PWM1_BASE, PWM2_BASE, PWM3_BASE
 from soc.nrf52.saadc import SAADC_BASE
 from soc.nrf52.uarte1 import UARTE1_BASE
-from soc.nrf52.usbd import USBD_BASE
 from drivers.input.cardkb import cardkb_period, ck_present
 from soc.nrf52.uarte import uarte_init, uarte_putc, uarte_flush, uarte_rx_irq_enable, uarte_rx_ready, uarte_getc, uarte_clear_errors, uarte_rx_hold, uarte_hwfc, uarte_rx_off, uarte_rx_on, uarte_rx_guard_ok, uarte_rx_overruns, uarte_rx_errors, uarte_rx_counter, uarte_rx_buf_overruns, uarte_rx_lost, uarte_rx_resyncs, uarte_rx_unsettled, UARTE_BAUD_115200
 from soc.nrf52.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, PULL_UP, DRIVE_S0S1
@@ -171,7 +174,7 @@ def board_console_init():
 
 
 # The console's two lines: the UART, and the chip's own USB port as a
-# CDC-ACM serial line (soc/nrf52/usbd.ad, docs/usb.md).  Output goes to
+# CDC-ACM serial line (drivers/usb/acm.ad, docs/usb.md).  Output goes to
 # both (the USB side drops it while no host has the port open); while a host
 # tool shares the console line (hmterm.py), to the line that tool is on; a
 # line whose host echoes the output back is muted by the console (3: neither).
@@ -186,7 +189,7 @@ def board_console_line(which: uint32):
 # again when this changes.  The UART has no such signal.
 def board_console_epoch(l: uint32) -> uint32:
     if l == 1 and CONSOLE_USB != 0:
-        return usbd_opens
+        return usb_cons_opens
     return 0
 
 
@@ -194,12 +197,12 @@ def board_console_putc(c: uint32):
     if cons_only == 0 or cons_only == 1:
         uarte_putc(UARTE0_BASE, c)
     if (cons_only == 0 or cons_only == 2) and CONSOLE_USB != 0:
-        usbd_cdc_putc(c)
+        usb_cons_putc(c)
 
 
-# A packet from the USB line (soc/nrf52/usbd.ad calls this, interrupts masked).
+# A packet from the USB line (drivers/usb/acm.ad calls this, interrupts masked).
 def _usb_rx(addr: uint64) -> int64:
-    console_line_rx(1, cast[Ptr[uint8]](addr), usbd_rx_n)
+    console_line_rx(1, cast[Ptr[uint8]](addr), usb_cons_rx_n)
     return 0
 
 
@@ -249,7 +252,7 @@ con_xoff_sent: uint32 = 0
 
 def board_console_rx_throttle(on: uint32):
     if CONSOLE_USB != 0:
-        usbd_rx_hold(cast[uint32](on != 0))     # the host is NAKed: nothing is lost on this line
+        usb_cons_hold(cast[uint32](on != 0))     # the host is NAKed: nothing is lost on this line
     if on == 1:
         if CONSOLE_XONXOFF != 0:
             con_xoff_sent = 1
@@ -304,7 +307,7 @@ def board_suspend(ms: uint64, sources: uint32, res: Ptr[uint64]) -> int32:
         irqs = cast[uint32](1) << UARTE0_IRQ
     else:
         uarte_rx_off(UARTE0_BASE, cast[uint32](1) << UARTE0_IRQ)
-        if usbd_state == 0:             # the USB controller needs the crystal while a host is there
+        if usb_state == 0:             # the USB controller needs the crystal while a host is there
             nrf52840_hfxo_release()
     r: int32 = rtc_suspend(RTC1_BASE, ms, irqs, cast[uint32](1) << RTC1_IRQ, res)
     if (sources & 1) == 0:
@@ -372,7 +375,7 @@ fe_hfxo_changes: uint32 = 0
 
 
 def _hfxo_want() -> uint32:
-    if fe_hfxo_mode == FE_HFXO_ON or usbd_state != 0:
+    if fe_hfxo_mode == FE_HFXO_ON or usb_state != 0:
         return 1
     return 0
 
@@ -472,7 +475,7 @@ def board_power_text(buf: Ptr[uint8], cap: uint64, util: uint64) -> uint64:
         _ps(b, "hfxo_mode:", "auto")
     _pl(b, "hfxo_held:", cast[uint64](fe_hfxo_held))
     _pl(b, "hfxo_changes:", cast[uint64](fe_hfxo_changes))
-    _pl(b, "usb_state:", cast[uint64](usbd_state))
+    _pl(b, "usb_state:", cast[uint64](usb_state))
     _pl(b, "en_uarte0:", _en(UARTE0_BASE))
     _pl(b, "en_uarte1:", _en(UARTE1_BASE))
     _pl(b, "en_twim0:", _en(TWIM0_BASE))
@@ -540,7 +543,7 @@ def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
         elif _rest(msg, n, a, "on") != 0:
             fe_hfxo_mode = FE_HFXO_ON
         elif _rest(msg, n, a, "off") != 0:
-            if usbd_state != 0:
+            if usb_state != 0:
                 return -22              # USB has a supply and needs the crystal
             fe_hfxo_mode = FE_HFXO_OFF
         else:
@@ -693,7 +696,7 @@ def board_late_init():
         kputs(", LFCLK did NOT start: no scheduler tick\n")
     if FEATHER_DCDC != 0:
         nrf52840_dcdc_set(1)
-    _hfxo_update()                      # after usbd_init below too
+    _hfxo_update()                      # after usb_init below too
     kputs("power: REG1 ")
     if nrf52840_dcdc_get() != 0:
         kputs("DC/DC")
@@ -715,10 +718,11 @@ def board_late_init():
     kputs(" KB\n")
     fw_report()
     if CONSOLE_USB != 0:
-        usbd_init(_usb_rx)
+        usb_cons_set_rx(_usb_rx)
+        usb_init()
         nvic_enable(CLOCK_POWER_IRQ, 0x80)
         nvic_enable(USBD_IRQ, 0x80)
-        if usbd_state != 0:
+        if usb_state != 0:
             kputs("usb: VBUS is there: the console is also a USB serial port (CDC-ACM, 1209:0001)\n")
         else:
             kputs("usb: no VBUS: the USB controller is off\n")

@@ -1,0 +1,409 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- USB networking: CDC-NCM 1.0 ("net") and CDC-ECM ("ecm"),
+# Ethernet frames between the PC and the device, as Plan 9's ether device
+# gives them: docs/usb.md, "net", which is the interface for a TCP/IP stack.
+#
+#   /net/ether0/data   read: one frame (destination, source, type, payload:
+#                      14..1514 bytes, no FCS); waits for one.  write: one
+#                      frame of 14..1514 bytes; returns when it is on its
+#                      way.  While the host has not brought the link up
+#                      written frames are dropped and counted (a cable
+#                      without carrier), and reads wait.
+#   /net/ether0/addr   this end's MAC address, 12 hex digits
+#   /net/ether0/ctl    the link, the host's MAC address, counters
+# (registered under /dev/net/ether0 and bound at /net by net_init.)
+#
+# Addresses: both are made from the chip's device id, locally administered:
+# the host's interface gets 02:xx:xx:xx:xx:xx (the iMACAddress string of
+# the descriptors; Linux names it enx02...), this end is 06:xx:...: two
+# ends of one point-to-point Ethernet.
+#
+# NCM: the host's transfers are NTBs (NCM transfer blocks, 16-bit): a header
+# NTH16, one or more datagram pointer tables NDP16 and the datagrams.  The
+# device asks for at most one datagram per NTB from the host and NTBs of up
+# to 2048 bytes both ways (GET_NTB_PARAMETERS), so one transfer buffer of
+# 2048 bytes each way is all the RAM it takes; frames to the host go one
+# per NTB.  While a received NTB holds frames not yet read, no new transfer
+# is posted: the host is NAKed (flow control; no frame is dropped here).
+# ECM: a transfer is a frame.  The link comes up when the host selects the
+# data interface's alternate setting 1; then the device says so on its
+# notification endpoint (CONNECTION_SPEED_CHANGE, NETWORK_CONNECTION),
+# without which Linux keeps the carrier off.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
+from mm.slab import kmalloc, kfree
+from fs.devtree import devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2
+from fs.ns import ns_add, NS_BIND
+from drivers.usb.dc import dc_ep_in, dc_ep_out, dc_ep0_status
+from drivers.usb.usb import usb_reply, usb_recv, usb_ep0buf, usb_mask, usb_devid, usb_fn_endpoints, fn_kind, fn_if, fn_ein, fn_eout, FN_NET, FN_ECM
+
+NTB_MAX: uint32 = 2048    # unchecked: this driver's own -- dwNtbInMaxSize and dwNtbOutMaxSize (NCM 1.0, 6.2.1); Linux's least
+FRAME_MAX: uint32 = 1514  # unchecked: Ethernet without FCS (wMaxSegmentSize in the descriptor)
+RX_MAX: uint32 = 8        # unchecked: this driver's own -- datagrams taken from one NTB
+
+net_f: uint32 = 0xFF      # the configured function, 0xFF none
+net_up: uint32 = 0        # alternate setting 1: the link is up
+net_rxb: uint64 = 0       # the transfer buffers (while the link is up)
+net_txb: uint64 = 0
+net_rx_busy: uint32 = 0   # a transfer from the host is posted
+net_tx_busy: uint32 = 0
+net_rx_off: Array[8, uint16]
+net_rx_len: Array[8, uint16]
+net_rx_i: uint32 = 0      # the next frame to read of the RX_MAX
+net_rx_n: uint32 = 0
+net_seq: uint32 = 0
+net_note: uint32 = 0      # notifications still to send: 2 speed, 1 connection
+net_nb: Array[16, uint8]
+net_wq: WaitQueue
+net_in_frames: uint64 = 0
+net_in_bytes: uint64 = 0
+net_in_bad: uint64 = 0    # NTBs or frames that made no sense, dropped
+net_out_frames: uint64 = 0
+net_out_bytes: uint64 = 0
+net_out_dropped: uint64 = 0   # written while the link was down
+net_nomem: uint64 = 0
+net_opens: uint32 = 0     # descriptors open on /net/ether0/data (`usb start` looks: "no program")
+
+
+def _rd16(b: Ptr[uint8], o: uint32) -> uint32:
+    return cast[uint32](b[o]) | (cast[uint32](b[o + 1]) << 8)
+
+
+def _wr16(b: Ptr[uint8], o: uint32, v: uint32):
+    b[o] = cast[uint8](v & 0xFF)
+    b[o + 1] = cast[uint8]((v >> 8) & 0xFF)
+
+
+def _ncm() -> uint32:
+    return cast[uint32](net_f != 0xFF and cast[uint32](fn_kind[net_f]) == FN_NET)
+
+
+def net_setup(f: uint32, rt: uint32, rq: uint32, vl: uint32, wl: uint32) -> uint32:
+    b: Ptr[uint8] = &usb_ep0buf[0]
+    if rt == 0xA1 and cast[uint32](fn_kind[f]) == FN_NET:
+        if rq == 0x80:                      # GET_NTB_PARAMETERS
+            i: uint32 = 0
+            while i < 28:
+                b[i] = 0
+                i = i + 1
+            b[0] = 28
+            b[2] = 1                        # 16-bit NTBs only
+            _wr16(b, 4, NTB_MAX)            # dwNtbInMaxSize
+            b[8] = 4                        # wNdpInDivisor
+            b[12] = 4                       # wNdpInAlignment
+            _wr16(b, 16, NTB_MAX)           # dwNtbOutMaxSize
+            b[20] = 4                       # wNdpOutDivisor
+            b[24] = 4                       # wNdpOutAlignment
+            b[26] = 1                       # wNtbOutMaxDatagrams: one per NTB
+            usb_reply(b, 28, wl)
+            return 1
+        if rq == 0x85:                      # GET_NTB_INPUT_SIZE
+            b[0] = 0
+            b[1] = 8
+            b[2] = 0
+            b[3] = 0
+            usb_reply(b, 4, wl)
+            return 1
+        if rq == 0x87:                      # GET_MAX_DATAGRAM_SIZE
+            _wr16(b, 0, FRAME_MAX)
+            usb_reply(b, 2, wl)
+            return 1
+        return 0
+    if rt == 0x21:                          # the SETs (packet filter, NTB format and size, ...): accepted
+        if wl == 0:
+            dc_ep0_status()
+        elif wl <= 64:
+            usb_recv(f, rq, wl)
+        else:
+            return 0
+        return 1
+    return 0
+
+
+def net_data(f: uint32, rq: uint32, b: Ptr[uint8]):
+    dc_ep0_status()
+
+
+def _rx_post():
+    if net_up != 0 and net_rx_busy == 0 and net_rx_i >= net_rx_n:
+        net_rx_busy = 1
+        dc_ep_out(cast[uint32](fn_eout[net_f]), net_rxb, NTB_MAX)
+
+
+def _notify():
+    if net_note == 0 or net_up == 0:
+        return
+    b: Ptr[uint8] = &net_nb[0]
+    i: uint32 = 0
+    while i < 16:
+        b[i] = 0
+        i = i + 1
+    b[0] = 0xA1
+    b[4] = fn_if[net_f]
+    n: uint32 = 8
+    if net_note == 2:                       # CONNECTION_SPEED_CHANGE: 12 Mbit/s both ways
+        b[1] = 0x2A
+        b[6] = 8
+        b[9] = 0x1B
+        b[10] = 0xB7
+        b[13] = 0x1B
+        b[14] = 0xB7
+        b[8] = 0
+        b[12] = 0
+        n = 16
+    else:                                   # NETWORK_CONNECTION: connected
+        b[2] = 1
+    net_note = net_note - 1
+    dc_ep_in(0x80 | (cast[uint32](fn_ein[net_f]) + 1), cast[uint64](b), n, 0)
+
+
+def _down():
+    net_up = 0
+    net_rx_busy = 0
+    net_tx_busy = 0
+    net_rx_i = 0
+    net_rx_n = 0
+    net_note = 0
+    if net_rxb != 0:
+        kfree(net_rxb)
+        net_rxb = 0
+    if net_txb != 0:
+        kfree(net_txb)
+        net_txb = 0
+    wq_wake_all(&net_wq)
+
+
+def net_config(f: uint32, on: uint32):
+    if net_up != 0:
+        usb_fn_endpoints(f, 0)
+    _down()
+    net_f = 0xFF
+    if on != 0:
+        net_f = f
+
+
+def net_alt(f: uint32, alt: uint32):
+    if net_up != 0:
+        usb_fn_endpoints(f, 0)
+    _down()
+    if alt == 0:
+        return
+    net_rxb = kmalloc(cast[uint64](NTB_MAX))
+    net_txb = kmalloc(cast[uint64](NTB_MAX))
+    if net_rxb == 0 or net_txb == 0:
+        net_nomem = net_nomem + 1
+        _down()
+        return
+    usb_fn_endpoints(f, 1)
+    net_up = 1
+    net_note = 2
+    _notify()
+    _rx_post()
+    wq_wake_all(&net_wq)
+
+
+def net_in_done(f: uint32, ep: uint32):
+    if ep != (0x80 | cast[uint32](fn_ein[f])):
+        _notify()
+        return
+    net_tx_busy = 0
+    wq_wake_all(&net_wq)
+
+
+# The frames of a received transfer of n bytes: net_rx_off/len[0..net_rx_n).
+def net_out_done(f: uint32, n: uint32):
+    net_rx_busy = 0
+    if net_up == 0:
+        return
+    b: Ptr[uint8] = cast[Ptr[uint8]](net_rxb)
+    net_rx_i = 0
+    net_rx_n = 0
+    if _ncm() == 0:
+        if n >= 14 and n <= FRAME_MAX + 1:  # (usbnet may pad a frame by one byte)
+            net_rx_off[0] = 0
+            net_rx_len[0] = cast[uint16](n)
+            net_rx_n = 1
+    elif n >= 12 and b[0] == 78 and b[1] == 67 and b[2] == 77 and b[3] == 72:      # "NCMH"
+        ndp: uint32 = _rd16(b, 10)
+        hops: uint32 = 0
+        while ndp != 0 and ndp + 8 <= n and hops < 4 and b[ndp] == 78 and b[ndp + 1] == 67 and b[ndp + 2] == 77 and b[ndp + 3] == 48:     # "NCM0"
+            e: uint32 = ndp + 8
+            end: uint32 = ndp + _rd16(b, ndp + 4)
+            while e + 4 <= end and e + 4 <= n and net_rx_n < RX_MAX:
+                o: uint32 = _rd16(b, e)
+                l: uint32 = _rd16(b, e + 2)
+                if o == 0 or l == 0:
+                    break
+                if l >= 14 and l <= FRAME_MAX and o + l <= n:
+                    net_rx_off[net_rx_n] = cast[uint16](o)
+                    net_rx_len[net_rx_n] = cast[uint16](l)
+                    net_rx_n = net_rx_n + 1
+                else:
+                    net_in_bad = net_in_bad + 1
+                e = e + 4
+            ndp = _rd16(b, ndp + 6)
+            hops = hops + 1
+    if net_rx_n == 0:
+        net_in_bad = net_in_bad + 1
+        _rx_post()
+        return
+    wq_wake_all(&net_wq)
+
+
+def _present() -> uint32:
+    return cast[uint32]((usb_mask & ((1 << FN_NET) | (1 << FN_ECM))) != 0)
+
+
+def _data_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    irq: uint32 = cpu_irq_save()
+    while net_up == 0 or net_rx_i >= net_rx_n:
+        if _present() == 0:
+            cpu_irq_restore(irq)
+            return dt_fail(-19, "ether0: no network function on the USB port (usb set serial net)")
+        wq_wait(&net_wq, WAIT_FOREVER)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+    l: uint64 = cast[uint64](net_rx_len[net_rx_i])
+    if l > n:
+        l = n
+    s: Ptr[uint8] = cast[Ptr[uint8]](net_rxb + cast[uint64](net_rx_off[net_rx_i]))
+    i: uint64 = 0
+    while i < l:
+        buf[i] = s[i]
+        i = i + 1
+    net_in_frames = net_in_frames + 1
+    net_in_bytes = net_in_bytes + l
+    net_rx_i = net_rx_i + 1
+    _rx_post()
+    cpu_irq_restore(irq)
+    return cast[int64](l)
+
+
+def _data_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if n < 14 or n > cast[uint64](FRAME_MAX):
+        return dt_fail(-22, "ether0: a frame is 14 to 1514 bytes")
+    irq: uint32 = cpu_irq_save()
+    while net_up != 0 and net_tx_busy != 0:
+        wq_wait(&net_wq, WAIT_FOREVER)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+    if net_up == 0:
+        net_out_dropped = net_out_dropped + 1
+        cpu_irq_restore(irq)
+        if _present() == 0:
+            return dt_fail(-19, "ether0: no network function on the USB port (usb set serial net)")
+        return cast[int64](n)
+    b: Ptr[uint8] = cast[Ptr[uint8]](net_txb)
+    o: uint32 = 0
+    if _ncm() != 0:
+        o = 28                              # NTH16 (12) + NDP16 with one entry and its terminator (16)
+        t: Ptr[uint8] = "NCMH\x0c\x00\x00\x00\x00\x00\x0c\x00NCM0\x10\x00\x00\x00\x1c\x00"
+        i: uint32 = 0
+        while i < 22:
+            b[i] = t[i]
+            i = i + 1
+        _wr16(b, 4, net_seq)
+        net_seq = net_seq + 1
+        _wr16(b, 8, cast[uint32](n) + 28)
+        _wr16(b, 22, cast[uint32](n))
+        _wr16(b, 24, 0)
+        _wr16(b, 26, 0)
+    j: uint64 = 0
+    while j < n:
+        b[cast[uint64](o) + j] = buf[j]
+        j = j + 1
+    net_tx_busy = 1
+    net_out_frames = net_out_frames + 1
+    net_out_bytes = net_out_bytes + n
+    dc_ep_in(0x80 | cast[uint32](fn_ein[net_f]), net_txb, cast[uint32](n) + o, 1)
+    cpu_irq_restore(irq)
+    return cast[int64](n)
+
+
+# The MAC address of this end (dev 1) or of the host's (dev 0), 12 hex
+# digits: 02 or 06, then the serial number's digits 2..11 (usb.ad, string 7).
+def _mac(o: Ptr[DtOut], dev: uint32):
+    h: Ptr[uint8] = "0123456789abcdef"
+    dt_x2(o, 2 + 4 * dev)
+    i: uint32 = 2
+    while i < 12:
+        dt_c(o, cast[uint32](h[(usb_devid(i) >> (28 - 4 * (i & 7))) & 15]))
+        i = i + 1
+
+
+def _addr_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[16, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 16
+    _mac(&o, 1)
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+def _ln(o: Ptr[DtOut], a: Ptr[uint8], v: uint64):
+    dt_s(o, a)
+    dt_u(o, v)
+    dt_c(o, 10)
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[320, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 320
+    net_render(0xFF, &o)
+    dt_s(&o, "\naddr ")
+    _mac(&o, 1)
+    dt_s(&o, "\nhost ")
+    _mac(&o, 0)
+    dt_s(&o, "\nmtu 1514\n")
+    _ln(&o, "in_frames ", net_in_frames)
+    _ln(&o, "in_bytes ", net_in_bytes)
+    _ln(&o, "in_bad ", net_in_bad)
+    _ln(&o, "out_frames ", net_out_frames)
+    _ln(&o, "out_bytes ", net_out_bytes)
+    _ln(&o, "out_dropped ", net_out_dropped)
+    _ln(&o, "no_memory ", net_nomem)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+def _oc(arg: uint64, open: uint32) -> int64:
+    if open != 0:
+        net_opens = net_opens + 1
+    elif net_opens > 0:
+        net_opens = net_opens - 1
+    return 0
+
+
+def net_render(f: uint32, o: Ptr[DtOut]):
+    if f != 0xFF:
+        if net_opens != 0:
+            dt_s(o, "program attached, ")
+        else:
+            dt_s(o, "no program, ")
+    dt_s(o, "link ")
+    if net_up != 0:
+        dt_s(o, "up")
+    else:
+        dt_s(o, "down")
+    if net_f == 0xFF:
+        dt_s(o, ", not configured")
+    elif _ncm() != 0:
+        dt_s(o, ", ncm")
+    else:
+        dt_s(o, ", ecm")
+
+
+def net_init():
+    wq_init(&net_wq)
+    devtree_set_oc(devtree_add("net/ether0/data", cast[uint64](&_data_rd), cast[uint64](&_data_wr), 0), cast[uint64](&_oc))
+    devtree_add("net/ether0/addr", cast[uint64](&_addr_rd), 0, 0)
+    devtree_add("net/ether0/ctl", cast[uint64](&_ctl_rd), 0, 0)
+    ns_add(0, "/net", "#c/net", 0, NS_BIND)

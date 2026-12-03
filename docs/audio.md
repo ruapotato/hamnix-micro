@@ -5,9 +5,11 @@
 Status (2026-12-02): **built for the Teensy 4.1 (the hack tablet, decision
 0011) and tested in the emulator; never heard.** Sound leaves through the
 i.MX RT1062's MQS on pins 12 (left) and 10 (right) into the tablet's
-headphone jack. Part A is what was built and how it is tested. Part B,
-sections 1 to 6, is the design note of 2026-11-27, kept as written (where
-the build went another way, A.9 says so). The nRF52840 has no audio.
+headphone jack. Part A is what was built and how it is tested; A.10 is
+MP3 (added 2026-12-02: minimp3 ported to Adder, bit for bit against the C
+in the emulator). Part B, sections 1 to 6, is the design note of
+2026-11-27, kept as written (where the build went another way, A.9 says
+so). The nRF52840 has no audio.
 
 ## Part A: what is built
 
@@ -27,8 +29,11 @@ buffer, 2 x 256 frames --eDMA channel 0, 16 bits a request--> SAI3 TDR0
 | MQS sink: PLL4, SAI3, eDMA, the DC ramp, the interrupt | `soc/imxrt1062/mqs.ad` | the route and values of PJRC's `AudioOutputMQS` (Teensy Audio library, MIT; values, not code: [`PROVENANCE.md`](PROVENANCE.md)) |
 | SAI transmitter, eDMA channel | `soc/imxrt/sai.ad`, `soc/imxrt/edma.ad` | the IP blocks the RT1062 and RT1170 share |
 | wiring | `boards/teensy41/devices.ad` (pins, `/dev/audio`), `link.ld` (`__audio_mem_*`), `vectors.S` (IRQ 0 = `dma0_irq_handler`) | |
-| player | `user/progs/play.ad` | `play [-q] [-o OUT] FILE.wav...` |
+| player | `user/progs/play.ad` | `play [-q] [-o OUT] [-t MS] [-s PCT] FILE...`, `play -i` / `-x FILE...` |
+| MP3 decoder | `lib/mp3/minimp3.ad`, `lib/mp3/tables.ad` | minimp3 (CC0) in Adder, A.10 |
+| MP3 tags, length, seeking | `lib/mp3/probe.ad`, `lib/mp3/seek.ad` | ID3v2, Xing/VBRI, the frame index |
 | Music app | `lib/flick/music.ad` | [`flick-micro.md`](flick-micro.md), section 6b |
+| Audiobooks app | `lib/flick/books.ad`, `lib/flick/media.ad` | [`flick-micro.md`](flick-micro.md), section 6c |
 
 The DMA moves the samples; the processor touches them once per block of
 256 frames (5.8 ms at 44.1 kHz, 172 interrupts a second), in the interrupt.
@@ -86,8 +91,9 @@ on the Teensy is untried.
 | driver state | about 360 | DTCM .bss |
 | kernel heap | **0** | (the heap is the scarce memory on this board: with the terminal open a 3 KB thread already made `cat` fail to load, so there is none) |
 | kernel code (flash) | 11.6 KB | audio.ad, mqs.ad, sai.ad, edma.ad, the board's part |
-| `play` | 7.1 KB of code (in place from flash); a 21 KB block in the arena while it runs (4 KB file buffer, 4 KB ADPCM block, 4 KB output, 8 KB stack) | |
+| `play` | 40.2 KB of code (in place from flash: 7.1 KB WAV, the rest MP3 and its 9.6 KB of tables, and WSOLA); 71 KB of data and 8 KB of stack in the arena while it runs (was 21 KB): the MP3 decoder's 35.8 KB (A.10), WSOLA's 13.3 KB, the probe's and index walk's 5 KB, and the WAV path's 12 KB | |
 | flick's Music app | 7.8 KB of code, 1.7 KB of data | |
+| flick's Audiobooks app | about 14 KB of code, 11.5 KB of data (lists, chapters, a 2 KB listing buffer, the shared probe's 5.4 KB) | flick's block: 40 KB |
 | 12 icons | 3.9 KB of flash | |
 
 ITCM was otherwise unused. The eDMA reaches the TCMs through the core's AHB
@@ -139,19 +145,36 @@ TEXT`. In the Plan 9 way it needs no program: `echo vol 40 >
 
 ### A.5 play
 
-`play [-q] [-o OUT] FILE.wav...` plays PCM 8-bit (unsigned) and 16-bit,
-mono or stereo, and IMA ADPCM (WAV format 0x11, 4 bits a sample: a file a
-quarter the size of 16-bit PCM), mono or stereo. Mono is doubled. Rates
-from 8000 to 48000 Hz go out as they are (the PLL makes them exactly); a
-file from 4000 to 192000 Hz outside that is resampled to the nearest end
-(48000 or 8000 Hz) by linear interpolation (no filter); others, 24/32-bit,
-float, other codecs and more than two channels are refused with a message
-and status 1. It writes `rate`, then `title` (the file name without
-directory and `.wav`), then the samples in blocks of 1024 frames. `-o OUT`
-writes the samples to a file instead, as fast as they decode.
+`play [-q] [-o OUT] [-t MS] [-s PCT] FILE...` plays WAV PCM 8-bit
+(unsigned) and 16-bit, mono or stereo, IMA ADPCM (WAV format 0x11, 4 bits
+a sample: a file a quarter the size of 16-bit PCM), mono or stereo, and MP3
+(MPEG-1, 2 and 2.5 Layer III, CBR and VBR, mono and stereo: A.10). Mono is
+doubled. Rates from 8000 to 48000 Hz go out as they are (the PLL makes
+them exactly); a WAV file from 4000 to 192000 Hz outside that is resampled
+to the nearest end (48000 or 8000 Hz) by linear interpolation (no filter);
+others, 24/32-bit, float, other codecs, Layer I/II and more than two
+channels are refused with a message and status 1. A file that is not
+RIFF/WAVE is MP3 if an ID3v2 tag or two MPEG audio frames in a row are in
+it. It writes `rate`, then `title` (an MP3's ID3 "artist - title", or the
+file name without directory and extension), then the samples in blocks of
+1024 frames. `-o OUT` writes the samples to a file instead, as fast as they
+decode.
 
-No MP3. If it is wanted, minimp3 (CC0) is the candidate (section 3; Helix
-is excluded by its licence); David decides.
+- `-t MS` starts MS milliseconds in, to the sample: WAV by seeking (an
+  ADPCM block, then the samples before MS dropped); MP3 by the frame index
+  (A.10), decoding from 10 frames before the frame (the bit reservoir and
+  the filter banks fill) and dropping what comes before MS. The samples
+  from there on are those of a decode from the start, bit for bit (tested).
+- `-s PCT` plays at PCT % of the speed, 50 to 200, the pitch kept: WSOLA
+  (waveform-similarity overlap-add) with 20 ms Hann-windowed segments put
+  down every 10 ms, each taken from where the speed says, moved by up to
+  8 ms to where it best continues the one before (normalised
+  cross-correlation of the channels' sum, every 4th frame, every 2nd lag).
+  Not with a resampled WAV. For speech (audiobooks) it is the usual method;
+  for music with strong transients it can smear them slightly.
+- `-i` prints the format, length and tags (ID3 title, artist, album, and
+  the chapters of CHAP frames) instead of playing; `-x` writes an MP3's
+  index and prints its number of frames.
 
 ### A.6 Tests (all in `make test-teensy`, no board)
 
@@ -162,6 +185,9 @@ is excluded by its licence); David decides.
 | `drvtest` (register models) | the PLL4 plan for 8000..48000 Hz; 44.1 kHz = PJRC's dividers; the driver's reading of the clock registers and the **SAI model's own arithmetic** agree exactly at 44100, 48000, 22050, 8000 Hz; GPR1/GPR2, the gates, the SAI set-up and the eDMA TCD; the DC ramp up (18 blocks), 4096 frames through eDMA + SAI models in order with both channels in place and one interrupt a half buffer, the FIFO never empty; the ramp down to 0 V and the switch-off; stop |
 | `kitsys` (the whole system in QEMU) | the real driver and `play` against the SAI3/eDMA models (`tests/imxrt/models/sai_model.ad`, `edma_model.ad`), the SAI model clocked by QEMU's TIMER0 at the rate the registers make, every frame it sends captured to a file through a UART; `tests/imxrt/audio_check.py` checks: 44.1 kHz 16-bit stereo (a marker of 4096 frames whose every sample differs, then a second of 1000 Hz left / 441 Hz right) **bit for bit**; IMA ADPCM stereo bit for bit against a Python decoder; 22.05 kHz 8-bit mono bit for bit; 96 kHz resampled to 48 kHz (the tone's frequency); the rate of each from the clock registers, exactly; no FIFO underflow, every DMA request served; an underrun forced with `cat` (both halves whole, silence between, exactly one underrun counted); the DC ramp at the start; refusals (24-bit, a missing file, rate 96000); the output off after the idle time |
 | `kitsys` Music | 16 checks of frames and of `/dev/audioctl`: the list (long names), playing, home with the sound going on, the now-playing card, pause from the card, volume, next, playing on by itself, skipping a refused file, closing stops it ([`flick-micro.md`](flick-micro.md), 6b; frames in `docs/img/flick-music*.png`) |
+| `kitsys` MP3 | four MP3s captured from the SAI3 model (MPEG-1 44.1 kHz joint stereo 128 kbps with an ID3 tag, MPEG-1 48 kHz plain stereo 160 kbps, MPEG-2 22.05 kHz mono VBR with a Xing header, MPEG-2.5 8 kHz mono) **bit for bit against minimp3 itself** compiled on the host (`tests/imxrt/mp3ref.c`, the same two macros, started where play starts), from the end of the output's fade-in to the end of the file, and play's frame count equal to the reference's; `play -t 1000` the same against the reference from 1 s on (so the start is to the sample); the rate from the clock registers; `play -i` (tags, chapters). The pass mark is bit-exact or at least 90 dB SNR; it is bit-exact. The MP3s are encoded in the test by the host's ffmpeg with libmp3lame (`tests/imxrt/mp3_gen.py`) or, without it, taken from `tests/imxrt/mp3vec/` (80 KB, synthetic, made the same way) |
+| `kitsys` play -s | `play -s 150` on the 44.1 kHz stereo MP3: two thirds of the frames (within 2 %), the left tone still 1000 Hz and the right 441 Hz (WSOLA keeps the pitch) |
+| `kitsys` Audiobooks | 37 checks: [`flick-micro.md`](flick-micro.md), 6c |
 | `tests/imxrt/audioload.sh` | the costs below, under `-icount` |
 
 The data paths that matter (DMA half buffers, the ring's wrap, the
@@ -185,6 +211,12 @@ worse): estimates, not measurements on the chip.
 | `play`, 44.1 kHz IMA ADPCM stereo | 8.0 M a second | 1.3 % |
 | `play`, 22.05 kHz 8-bit mono PCM | 1.7 M a second | 0.3 % |
 | `play`, 96 kHz 16-bit mono, resampled to 48 kHz | 18.4 M a second | 3.1 % |
+| `play`, MP3 44.1 kHz joint stereo 128 kbps | 27.9 M a second | 4.7 % |
+| `play`, MP3 48 kHz stereo 160 kbps | 31.0 M a second | 5.2 % |
+| `play`, MP3 22.05 kHz mono VBR | 12.1 M a second | 2.0 % |
+| `play`, MP3 8 kHz mono 16 kbps | 5.2 M a second | 0.9 % |
+| `play`, MP3 8 kHz mono 8 kbps (an audiobook chapter, 40 s) | 4.0 M a second | 0.7 % |
+| `play -t 39000` into that chapter: the index written (555 frames walked) and the last second decoded | 11 M, once; 7 M with the index there | |
 | interrupt (`audio_fill`), vol 100 (gain 1: a copy) | 5,900 a block of 256 frames, 1.0 M a second at 44.1 kHz | 0.17 % |
 | interrupt (`audio_fill`), vol below 100 (a multiply a sample) | 11,500 a block, 2.0 M a second | 0.33 % |
 
@@ -192,12 +224,26 @@ The decoding figures are the whole run of `play -q -o /dev/null` between
 two reads of /dev/ticks, so they include whatever else ran meanwhile (an
 over-estimate); the interrupt figures are timed with interrupts held off.
 
-So 44.1 kHz stereo 16-bit playback costs about 3.5 % (ADPCM: 1.7 %) of the processor;
+So 44.1 kHz stereo 16-bit playback costs about 3.5 % (ADPCM: 1.7 %, MP3
+5 %) of the processor;
 the panel's drawing, not the sound, is what the CPU spends its time on.
 The kernel's part is the interrupt (above) plus one `write` per 1024
 frames (a memcpy into the ring). Reading the file from the SD card is in
 the decoding figure as QEMU's RAM disk; the real uSDHC driver is polled
 (176 KB/s for 44.1 kHz PCM, a quarter of that for ADPCM) and will add to it.
+
+**The CPU floor while decoding MP3.** The output's 132 MHz floor (A.2) is
+kept: 44.1 kHz stereo MP3 is 28 M instructions a second, 21 % of 132 MHz
+at one instruction a cycle; the worst file the decoder takes (48 kHz
+stereo 320 kbps, extrapolated from the 160 kbps figure by the Huffman
+part's share) stays under 30 %. On the chip the tables are read from the
+flash through the core's cache and the code runs in place from it (as for
+every program): if the measured load at 132 MHz goes above about 50 %, the
+floor in `drivers/audio/audio.ad` (`AU_CPU_FLOOR_HZ`) is the place to raise it
+to 396 MHz; the governor raises the clock by itself above 60 % meanwhile.
+WSOLA at 2x adds about the decoder's cost again (the decoder runs twice as
+fast, plus the correlation search): about 70 M a second for 44.1 kHz
+stereo, 13 % of 600 MHz, which the governor covers by going to 396 MHz.
 
 ### A.8 What needs the real kit
 
@@ -230,6 +276,11 @@ the decoding figure as QEMU's RAM disk; the real uSDHC driver is polled
 5. **Load**: the instruction counts above at the real clock, with the SD
    card's polled reads; the minimum `low` in audioctl while the panel
    redraws (the ring must not run dry while flick sends 164 ms frames).
+6. **MP3 on the chip**: the decode at 132 MHz with the tables and code in
+   the flash (cache misses, wait states), `low` in audioctl while an MP3
+   plays and flick draws; the index walk of a long file over the SD card
+   (a 1-hour 128 kbps file is 58 MB of reads, once); a real audiobook's
+   MP3s (other encoders than LAME, odd ID3 tags).
 
 ### A.9 Where the build differs from the design note (part B)
 
@@ -240,7 +291,57 @@ the decoding figure as QEMU's RAM disk; the real uSDHC driver is polled
 - The output starts by write size and fill level, not at half full.
 - The rate is exact for every integer rate (PLL4 fraction), and `play`
   resamples only outside 8..48 kHz.
-- No MP3 yet; IMA ADPCM is the compact format.
+- MP3 came later (2026-12-02, A.10): minimp3 as recommended in section 3,
+  ported to Adder rather than compiled as C.
+
+### A.10 MP3
+
+`lib/mp3/minimp3.ad` is **minimp3** (lieff/minimp3, CC0 1.0: a
+public-domain dedication, no conditions; `third_party/minimp3/UPSTREAM`
+records commit `48e3a085f0e1a99446b34614e1e7f17f09dc2e82` and the file
+hashes, which `make test-teensy` checks) ported to Adder function for
+function: the code path minimp3 compiles to with `MINIMP3_ONLY_MP3` and
+`MINIMP3_NO_SIMD` (Layer III only, no SIMD), 16-bit output. Helix was not
+used (RPSL/RCSL, section 3.1).
+
+- **Float32 on the FPU**, in minimp3's order of operations (the M7's FPU
+  does single precision in one cycle a multiply; fixed point would have
+  meant a different decoder). Because of that the samples are minimp3's,
+  bit for bit, not merely close: the emulator test compares them with the
+  C header built on the host the same way (`tests/imxrt/mp3ref.c`).
+- **Tables**: `scripts/mp3tables.py` copies each table out of the header,
+  has the host's C compiler compile it (so a float constant gets exactly
+  the bits C gives it) and writes the bytes into `lib/mp3/tables.ad` as
+  read-only literals: 9.6 KB in the flash, none in RAM (a literal of 8
+  bytes or more is 8-byte aligned on thumbv7em, so float and int16 loads
+  from it are aligned). The test makes the file again and compares.
+- **Memory** (the program's own arena block; no kernel heap): the decoder
+  state 6.7 KB (`Mp3Dec`: overlap, filter-bank history, bit reservoir), its
+  scratch 16.5 KB (one per program, in `.bss`; minimp3 puts it on the
+  stack), a frame's samples 4.6 KB, the file window 8 KB: 35.8 KB. Code
+  about 22 KB.
+- **ID3v2** (2.3, 2.4) is skipped; its TIT2/TPE1/TALB and CHAP frames are
+  read (as ASCII: other characters become '?'). A Xing/Info/VBRI frame is
+  skipped (it carries no sound) and gives the number of frames, so a VBR
+  file's length is exact. ID3v1 at the end stops the decoding.
+- **Seeking**: `lib/mp3/seek.ad` walks the frame headers from the first
+  audio frame (each says its length) and writes every 64th frame's offset
+  to an index file beside the MP3, `DIR/XXXXXXXX.idx` (an FNV-1a hash of
+  the name: the FAT driver creates 8.3 names only), with the MP3's length
+  and first frame to check it by. A seek reads one entry and walks at most
+  63 headers. The first seek into a file writes the index (a one-off read
+  of the file); where it cannot be written, every seek walks from the
+  start. Free-format streams are not indexed.
+- **Not done**: Layer I and II, gapless playback (the encoder's delay and
+  padding, about 50 ms, are played), free-format seeking, ID3v2.2 tags
+  (skipped, not read), the LAME tag's ReplayGain.
+- **The compiler** needed one fix for the port (adder `f3adee6`): a float
+  element of a local array, of a 1-D or 2-D array field of a class, or of
+  a `Ptr[float]` field was refused by the LLVM lane or, for a 1-D float32
+  field, loaded as an integer and its bit pattern converted (a silent
+  miscompile). And the run-time got the float32 <-> int64 helpers
+  (`__aeabi_l2f` and the like, `kernel/rt.ad`) that LLVM calls for a
+  64-bit integer conversion.
 
 ## Part B: the design note of 2026-11-27
 

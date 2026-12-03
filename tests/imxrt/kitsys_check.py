@@ -35,8 +35,9 @@ def blend(c, d, a):
 BG, BAR, SURF = c565(0x0a0a0f), c565(0x12121a), c565(0x1a1a24)
 PRI, ACC, TXT, DIM = c565(0x4a9eff), c565(0xe94560), c565(0xffffff), c565(0x888899)
 DOT_OFF = c565(0x333344)
-TILES = [c565(0x1e293b), PRI, ACC, c565(0xf59e0b), c565(0x8b5cf6)]
-NAMES = ['Terminal', 'System', 'Clock', 'Calculator', 'Music']
+TEAL = c565(0x0d9488)
+TILES = [c565(0x1e293b), PRI, ACC, c565(0xf59e0b), c565(0x8b5cf6), TEAL]
+NAMES = ['Terminal', 'System', 'Clock', 'Calculator', 'Music', 'Audiobooks']
 
 fails = 0
 checks = 0
@@ -165,7 +166,7 @@ def main(fdir, font, shell):
         mems = [read_cells(f, 294 - n * 6, 4, n, BAR) for n in range(7, 1, -1)]
         mem = next((m for m in mems if re.fullmatch(r'\d+K', m)), mems)
         check(isinstance(mem, str), f'home: free memory in the bar, right-aligned, reads "{mem}"')
-        for i in range(5):
+        for i in range(6):
             x, y = tile_xy(i)
             check(f.at(x + 32, y + 4) == TILES[i] and f.at(x + 4, y + 32) == TILES[i] and f.at(x, y) == BG,
                   f'home: tile {i} ({NAMES[i]}) at ({x}, {y}): 64 x 64, rounded, its colour')
@@ -362,7 +363,7 @@ def main(fdir, font, shell):
         check(title(f, 'Music'), 'music: tap on the Music tile: its name in the bar')
         rows = [read_cells(f, 44, 328, 30, SURF)] + [read_cells(f, 44, 328 + r * 32, 30, BG) for r in range(1, 5)]
         check(rows == ['A long tone', 'Ab tone', 'adpcm', 'bad-24bit', 'high-96k'], f'music: the .wav files of /sd/music (long names, lower case), sorted, without ".wav" (rows: {rows})')
-        check(text_at(f, 100, 82, 'Stopped', DIM) and text_at(f, 24, 158, '7 files', DIM), 'music: "Stopped", "7 files"')
+        check(text_at(f, 100, 82, 'Stopped', DIM) and text_at(f, 24, 158, '8 files', DIM), 'music: "Stopped", "8 files" (the seven WAVs and an MP3)')
         check(f.at(30, 60) == VIOLET and f.at(160, 228) == PRI, 'music: the violet tile, the play button')
     f = need('music-playing')
     c = ctl('music-1')
@@ -403,6 +404,131 @@ def main(fdir, font, shell):
     if f:
         notes = [read_cells(f, 62, 44 + i * 62, 40, SURF) for i in range(6)]
         check('Music: cannot play bad-24bit' in notes, f'music: notifications: the refused file was skipped ({notes})')
+
+    # the Audiobooks app (lib/flick/books.ad)
+    OK = c565(0x4ade80)
+
+    def mmss(sv):
+        m = re.fullmatch(r'-?(\d+):(\d\d)', sv or '')
+        return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+    def ptime(f):
+        # the chapter's time under the bar, as seconds
+        return mmss(read_cells(f, 24, 230, 6, BG))
+
+    def resume(tag):
+        # the "b ..." lines of the newer resume file printed after tag
+        i = txt.find('\n' + tag + '\n')
+        best = (-1, {})
+        for blk in re.finditer(r'seq (\d+)\n((?:.*\n){1,20}?)sum \d+', txt[i:i + 1500] if i >= 0 else ''):
+            if int(blk.group(1)) > best[0]:
+                best = (int(blk.group(1)), {l.split(' ', 5)[5]: tuple(int(v) for v in l.split(' ')[1:5]) for l in blk.group(2).splitlines() if l.startswith('b ')})
+        return best
+    f = need('books')
+    if f:
+        check(title(f, 'Audiobooks'), 'books: tap on the Audiobooks tile: its name in the bar')
+        check(f.at(40, 50) == TEAL and text_at(f, 96, 46, 'Audiobooks', TXT, 2) and text_at(f, 96, 76, '2 books', DIM), 'books: the teal tile, "Audiobooks", "2 books"')
+        check(text_at(f, 24, 128, 'One File', TXT) and text_at(f, 24, 186, 'Short Stories', TXT), 'books: the library: "One File" (a file, no ".mp3") and "Short Stories" (a folder), in order')
+        check(text_at(f, 24, 148, 'Not started', DIM) and text_at(f, 24, 206, 'Not started', DIM), 'books: both "Not started"')
+    f = need('books-player')
+    if f:
+        check(text_at(f, 58, 32, 'Short Stories', TXT) and text_at(f, 58, 50, 'Chapter 1 of 3', DIM), 'books: the book open: "Short Stories", "Chapter 1 of 3"')
+        check(text_at(f, textc_x(0, 320, '1 Opening'), 190, '1 Opening', TXT) and read_cells(f, 24, 230, 4, BG) == '0:00', 'books: chapter "1 Opening" at 0:00')
+        check(f.at(160, 288) == PRI and f.at(20, 288) == SURF, 'books: the round play button, the chapter buttons')
+    c = ctl('books-1')
+    check(c.get('state') == 'playing' and c.get('title') == '1 Opening' and c.get('rate') == '8000', f'books: play: /dev/audioctl playing "1 Opening" at 8000 Hz ({c.get("state")}, {c.get("title")}, {c.get("rate")})')
+    f = need('books-playing')
+    if f:
+        check(text_at(f, 58, 50, 'Chapter 1 of 3  Playing', DIM), 'books: "Playing"')
+        t = ptime(f)
+        check(t is not None and 0 <= t <= 4, f'books: the time shown, near the start ({t} s)')
+    c = ctl('books-2')
+    check(c.get('state') == 'playing' and c.get('title') == '1 Opening', f'books: +30 s: still chapter 1 ({c.get("title")})')
+    f = need('books-skip')
+    t_skip = None
+    if f:
+        t_skip = ptime(f)
+        check(text_at(f, 58, 50, 'Chapter 2 of 3  Playing', DIM) and t_skip is not None and 18 <= t_skip <= 30, f'books: +30 s again: across into chapter 2, at {t_skip} s')
+    c = ctl('books-3')
+    check(c.get('title') == '2 Middle' and c.get('state') == 'playing', f'books: /dev/audioctl: "2 Middle" ({c.get("title")})')
+    seq, pl = resume('books-3')
+    check('Short Stories' in pl and pl['Short Stories'][0] == 1 and 15000 <= pl['Short Stories'][1] <= 30000 and pl['Short Stories'][2] == 3,
+          f'books: the place on the card (resume file {seq}): chapter index 1, {pl.get("Short Stories")}')
+    f = need('books-back10')
+    if f and t_skip is not None:
+        t = ptime(f)
+        check(t is not None and t_skip - 11 <= t <= t_skip - 7, f'books: -10 s: {t_skip} -> {t} s')
+    f = need('books-chapters')
+    if f:
+        check(text_at(f, 58, 34, 'Chapters', TXT, 2), 'books: the chapter list')
+        rows = [read_cells(f, 24, 92 + r * 40, 30, SURF if r == 1 else BG) for r in range(3)]
+        check(rows[0].startswith('1  1 Opening') and rows[1].startswith('2  2 Middle') and rows[2].startswith('3  10 End'),
+              f'books: chapters in natural order (1, 2, 10), the one playing marked ({rows})')
+        check(text_at(f, 24, 132, '2  2 Middle', PRI), 'books: the chapter playing in blue')
+    c = ctl('books-4')
+    check(c.get('title') == '10 End' and c.get('state') == 'playing', f'books: a chapter tapped in the list plays ({c.get("title")}, {c.get("state")})')
+    vol4 = c.get('vol')
+    f = need('books-sleep')
+    if f:
+        st = ''
+        for x in range(146, 164):
+            v = read_cells(f, x, 352, 5, SURF)
+            if re.fullmatch(r'\d+:\d\d', v) and text_at(f, x, 352, v, OK):
+                st = v
+                break
+        check(st != '', 'books: the sleep timer counting down, in green ("%s")' % st)
+    c = ctl('books-5')
+    check(c.get('state') == 'paused' and c.get('vol') == vol4, f'books: the sleep timer ran out: paused, the volume back to {vol4} after the fade ({c.get("state")}, vol {c.get("vol")})')
+    f = need('books-notes')
+    if f:
+        notes = [read_cells(f, 62, 44 + i * 62, 40, SURF) for i in range(7)] + [read_cells(f, 62, 106 + i * 62, 40, SURF) for i in range(6)]
+        check('Audiobooks: sleep timer, paused' in notes, f'books: a notification says so ({notes[:4]})')
+    c = ctl('books-6')
+    check(c.get('title') in ('A long tone', 'Ab tone', 'adpcm', 'high-96k', 'low-8bit', 'sine-marker', 'Tone mp3') and c.get('state') == 'playing', f'books: Music started while the book played: Music has the sound ({c.get("title")}, {c.get("state")})')
+    f = need('books-yielded')
+    if f:
+        check(text_at(f, 58, 50, 'Chapter 3 of 3', DIM) and not text_at(f, 58, 50, 'Chapter 3 of 3  Playing', DIM), 'books: the book was paused by Music (not "Playing")')
+    c = ctl('books-7')
+    check(c.get('title') == '10 End' and c.get('state') == 'playing', f'books: play again: the book has the sound back ({c.get("title")}, {c.get("state")})')
+    f = need('books-notification')
+    if f:
+        check(f.at(36, 59) != c565(0x24243a) and text_at(f, 62, 44, 'Short Stories', TXT) and text_at(f, 62, 62, '10 End', DIM),
+              'books: the now-playing card is the book\'s: "Short Stories", "10 End"')
+        check(f.at(235, 59) == PRI and f.at(197, 59) == SURF and f.at(273, 59) == SURF, 'books: its -30 s, play/pause and +30 s buttons')
+    c = ctl('books-8')
+    check(c.get('state') == 'paused', f'books: paused from the card ({c.get("state")})')
+    seq8, pl8 = resume('books-8')
+    saved = pl8.get('Short Stories')
+    check(saved is not None and saved[0] == 2, f'books: the place written at the pause: {saved} (resume file {seq8})')
+    f = need('books-relaunch')
+    if f:
+        sub = read_cells(f, 24, 206, 40, SURF)
+        check(sub.startswith('Chapter 3 of 3 at 0:'), f'books: flick started again: the library shows the place ("{sub}")')
+    f = need('books-resume')
+    if f and saved:
+        t = ptime(f)
+        check(text_at(f, 58, 50, 'Chapter 3 of 3', DIM) and t is not None and abs(t - saved[1] // 1000) <= 1, f'books: opened at its place: chapter 3 at {t} s (saved {saved[1]} ms)')
+    c = ctl('books-9')
+    check(c.get('title') == '10 End' and c.get('state') == 'playing', f'books: play goes on from there ({c.get("title")}, {c.get("state")})')
+    f = need('books-resume-playing')
+    if f and saved:
+        t = ptime(f)
+        check(t is not None and saved[1] // 1000 + 1 <= t <= saved[1] // 1000 + 4, f'books: playing on from the place: {t} s')
+    c = ctl('books-10')
+    check(c.get('state') in ('idle', 'off'), f'books: closed: the sound stopped ({c.get("state")})')
+    sl0 = txt.splitlines()
+
+    def after0(marker, pat, n=12):
+        for i, l in enumerate(sl0):
+            if l.strip() == marker:
+                for m in sl0[i + 1:i + n]:
+                    if re.search(pat, m):
+                        return m
+                return None
+        return None
+    check(after0('bk-dark-1', r'screen off') is not None and after0('bk-dark-1', r'^title 1 Opening$') is not None, 'books: the screen off, chapter 1 playing')
+    check(after0('bk-dark-2', r'screen off') is not None and after0('bk-dark-2', r'^title 2 Middle$') is not None and after0('bk-dark-2', r'^state playing$') is not None,
+          'books: with the screen still off, chapter 1 ended and chapter 2 started by itself')
 
     # the counters at each `pix NAME`
     px = {}

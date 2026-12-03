@@ -32,6 +32,10 @@ sh 'echo capture on > /dev/model/audio'
 sh 'play -t 1000 /sd/mp3/s44.mp3'
 sh 'sleep 1'
 seg s44.mp3_t1000
+sh 'echo capture on > /dev/model/audio'
+sh 'play -s 150 /sd/mp3/st48.mp3'
+sh 'sleep 1'
+seg st48.mp3_s150
 sh 'play -i /sd/mp3/s44.mp3 /sd/mp3/m22v.mp3 "/sd/books/One File.mp3"'
 # an underrun: the second half written 0.5 s after the first ran out
 sh 'echo capture on > /dev/model/audio'
@@ -42,7 +46,7 @@ sh 'play /sd/music/none.wav; echo play-status $status'
 sh 'echo rate 96000 > /dev/audioctl'
 sh 'sleep 3; echo idle-check; cat /dev/audioctl'   # off again after the idle time
 
-sh 'flick -d 0 -o 0 &'                  # the screen stays on here (its timeouts: the end of this file)
+sh 'flick -d 0 -o 0 -m 400 &'           # the screen stays on here (its timeouts: the end of this file); a sleep-timer minute of 0.4 s
 flickpid=$(grep -ao '\[1\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
 sh 'sleep 1'
 frame home
@@ -264,6 +268,90 @@ sh 'echo music-7; cat /dev/audioctl'
 key f2
 frame music-notes
 key f1
+# ---- the Audiobooks app (lib/flick/books.ad): books in /sd/books ------------
+# (player buttons, screen coordinates: play 160 288, -30 s 96 288, +30 s
+# 224 288, previous / next chapter 38 / 282 288, -10 s 52 359, sleep 160
+# 359, +10 s 268 359, chapters 86 401, speed 234 401)
+touch_ tap 266 172                      # Audiobooks
+sh 'sleep 1'
+frame books
+touch_ tap 160 203                      # "Short Stories": a folder, three chapters
+sh 'sleep 1'
+frame books-player
+touch_ tap 160 288                      # play
+sh 'sleep 2'
+sh 'echo books-1; cat /dev/audioctl'
+frame books-playing
+touch_ tap 224 288                      # +30 s: past 0:30 of chapter 1 (0:40)
+sh 'sleep 1'
+sh 'echo books-2; cat /dev/audioctl'
+touch_ tap 224 288                      # +30 s again: into chapter 2
+sh 'sleep 1'
+frame books-skip
+sh 'echo books-3; cat /dev/audioctl; cat /sd/books/RESUME0.TXT; cat /sd/books/RESUME1.TXT'
+touch_ tap 52 359                       # -10 s
+sh 'sleep 1'
+frame books-back10
+touch_ tap 86 401                       # the chapter list
+sh 'sleep 1'
+frame books-chapters
+touch_ tap 160 178                      # "10 End"
+sh 'sleep 1'
+sh 'echo books-4; cat /dev/audioctl'
+touch_ tap 160 359                      # the sleep timer: 15 minutes (of 0.4 s: 6 s)
+sh 'sleep 1'
+frame books-sleep
+sh 'sleep 7'
+sh 'echo books-5; cat /dev/audioctl'
+key f2
+frame books-notes
+key f1
+# Music takes the sound: the book pauses at its place; the book again: Music pauses
+touch_ tap 266 172                      # Audiobooks: play
+touch_ tap 160 288
+sh 'sleep 1'
+touch_ swipe 160 476 160 200            # home
+touch_ tap 160 172                      # Music
+touch_ tap 160 334                      # "A long tone"
+sh 'sleep 1'
+sh 'echo books-6; cat /dev/audioctl'
+touch_ swipe 160 476 160 200            # home
+touch_ tap 266 172                      # Audiobooks (open: to the front)
+frame books-yielded
+touch_ tap 160 288                      # play
+sh 'sleep 1'
+sh 'echo books-7; cat /dev/audioctl'
+frame books-resumed
+touch_ swipe 4 240 200 240              # notifications: the book's card
+frame books-notification
+touch_ tap 248 59                       # pause, from the card
+sh 'sleep 1'
+sh 'echo books-8; cat /dev/audioctl; cat /sd/books/RESUME0.TXT; cat /sd/books/RESUME1.TXT'
+touch_ swipe 316 240 100 240            # back
+# flick ended and started again (as after a power cut): the places are kept.
+# Killed from outside, its play process lives on (paused, waiting to
+# write): ended too, as a power cut would
+sh "kill $flickpid"
+sh 'ps'
+for p in $(tr -d '\r' < $B/shell.out | awk '/PID  PPID/{n=0; delete l} {l[n++]=$0} END{for(i=0;i<n;i++) print l[i]}' | awk '$NF=="play"{print $1}'); do sh "kill $p"; done
+sh 'sleep 1'
+key enter
+sh 'flick -d 0 -o 0 -m 400 &'
+flickpid=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
+sh 'sleep 1'
+touch_ tap 266 172                      # Audiobooks: the library, with the places
+sh 'sleep 1'
+frame books-relaunch
+touch_ tap 160 203                      # "Short Stories": where it was
+sh 'sleep 1'
+frame books-resume
+touch_ tap 160 288                      # play, from there
+sh 'sleep 2'
+sh 'echo books-9; cat /dev/audioctl'
+frame books-resume-playing
+touch_ swipe 160 2 160 200              # close it: stopped, the place kept
+sh 'sleep 1'
+sh 'echo books-10; cat /dev/audioctl'
 sh 'cat /dev/draw/scene | wc'
 sh 'cat /proc/meminfo'
 sh 'ps'
@@ -303,3 +391,20 @@ sh "kill $flickpid2"
 sh 'sleep 1'
 key enter
 sh 'echo pw-end; cat /dev/draw/ctl'
+
+# Audiobooks with the screen off: the next chapter starts by itself
+sh 'flick -d 1 -o 2 &'
+flickpid3=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
+sh 'sleep 1'
+touch_ tap 266 172                      # Audiobooks
+touch_ tap 160 203                      # "Short Stories"
+touch_ tap 86 401                       # the chapter list
+touch_ tap 160 98                       # chapter 1: plays from its start
+touch_ tap 224 288                      # +30 s
+sh 'sleep 4'
+sh 'echo bk-dark-1; cat /dev/draw/ctl; cat /dev/audioctl'
+sh 'sleep 9'
+sh 'echo bk-dark-2; cat /dev/draw/ctl; cat /dev/audioctl'
+sh "kill $flickpid3"
+sh 'sleep 1'
+key enter

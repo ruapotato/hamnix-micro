@@ -90,7 +90,7 @@ place.
 
 ## The gesture shell (2026-12-01)
 
-* Icons: Lucide (lucide-static 0.460.0 on npm), ISC licence; 23 SVG files
+* Icons: Lucide (lucide-static 0.460.0 on npm), ISC licence; 30 SVG files
   kept unmodified in third_party/lucide with the licence and hashes in its
   UPSTREAM (`make test-teensy` checks them). scripts/lucide2mask.py draws
   them into 4-bit alpha masks at build time (drivers/display/icons.c).
@@ -98,3 +98,30 @@ place.
   Flick, David Hamner's Linux phone shell (GPL-3.0; Rust, Slint, QML): the
   palette, an app grid, edge gestures, cards for open apps. No Flick code is
   used. ([`flick-micro.md`](flick-micro.md))
+
+## Sound (2026-12-02)
+
+* The MQS route and its register values in soc/imxrt1062/mqs.ad,
+  soc/imxrt/sai.ad and soc/imxrt/edma.ad: PJRC's Teensy Audio library
+  (PaulStoffregen/Audio, output_mqs.cpp AudioOutputMQS::begin/config_i2s
+  and utility/imxrt_hw.cpp set_audioClock; MIT licence): SAI3 feeding MQS,
+  two 16-bit words a frame, bit clock MCLK / 8 from MCLK 1, MCLK 256 fs
+  from PLL4 through the SAI3 pre-divider 4 and divider n2, the GPR1/GPR2
+  settings, the MQS pins' mux (pins 10 and 12, ALT2), eDMA moving 16 bits a
+  request from a double buffer with interrupts at the half and the end.
+  Values and the order of the steps, cited where used; no code copied (the
+  PLL fraction is computed differently: exact, DENOM 24,000,000).  Every
+  register constant is checked against NXP's MIMXRT1062.h
+  (tests/imxrt/check_regs.py, which now also reads the eDMA TCD members and
+  the DMAMUX request numbers from it).
+* The IMA ADPCM decoder of user/progs/play.ad and the encoder/decoder of
+  tests/imxrt/audio_gen.py: written from the IMA's published algorithm (the
+  Interactive Multimedia Association's "Recommended Practices for Enhancing
+  Digital Audio Compatibility in Multimedia Systems", 1992, as used by
+  Microsoft's WAVE format 0x11); the step-size and index tables are that
+  standard's.  No code copied.
+* Seven more Lucide icons (music, play, pause, skip-forward, volume-2,
+  minus, plus) for the Music app, same version and licence as above.
+* No MP3 decoder is included.  If one is wanted: minimp3 (CC0) fits the
+  licence; Helix (RealNetworks RPSL/RCSL) does not ([`audio.md`](audio.md),
+  section 3).

@@ -1,9 +1,243 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- Copyright (C) 2026 David Hamner -->
-# Hamnix Micro audio path: design note (no implementation)
+# Hamnix Micro audio
 
-Status: design only, written 2026-11-27. Nothing here is built or tested.
-There is no audio code in the tree. This note proposes an I2S output path
+Status (2026-12-02): **built for the Teensy 4.1 (the hack tablet, decision
+0011) and tested in the emulator; never heard.** Sound leaves through the
+i.MX RT1062's MQS on pins 12 (left) and 10 (right) into the tablet's
+headphone jack. Part A is what was built and how it is tested. Part B,
+sections 1 to 6, is the design note of 2026-11-27, kept as written (where
+the build went another way, A.9 says so). The nRF52840 has no audio.
+
+## Part A: what is built
+
+### A.1 The path
+
+```
+FILE.wav --play (a process)--> write(/dev/audio) --> ring, 6144 frames (139 ms
+at 44.1 kHz), ITCM --DMA interrupt, audio_fill: volume, fades--> DMA double
+buffer, 2 x 256 frames --eDMA channel 0, 16 bits a request--> SAI3 TDR0
+(FIFO 32 words, a request at 1 or fewer) --> MQS --> PWM on pins 12 / 10
+--> RC filter --> 3.5 mm jack
+```
+
+| Piece | File | |
+|--|--|--|
+| ring, files, volume, fades, underrun count | `drivers/audio/audio.ad` | board-independent; the board gives the memory and a sink (start(rate), stop()) |
+| MQS sink: PLL4, SAI3, eDMA, the DC ramp, the interrupt | `soc/imxrt1062/mqs.ad` | the route and values of PJRC's `AudioOutputMQS` (Teensy Audio library, MIT; values, not code: [`PROVENANCE.md`](PROVENANCE.md)) |
+| SAI transmitter, eDMA channel | `soc/imxrt/sai.ad`, `soc/imxrt/edma.ad` | the IP blocks the RT1062 and RT1170 share |
+| wiring | `boards/teensy41/devices.ad` (pins, `/dev/audio`), `link.ld` (`__audio_mem_*`), `vectors.S` (IRQ 0 = `dma0_irq_handler`) | |
+| player | `user/progs/play.ad` | `play [-q] [-o OUT] FILE.wav...` |
+| Music app | `lib/flick/music.ad` | [`flick-micro.md`](flick-micro.md), section 6b |
+
+The DMA moves the samples; the processor touches them once per block of
+256 frames (5.8 ms at 44.1 kHz, 172 interrupts a second), in the interrupt.
+Playback therefore never blocks the shell: `play x.wav &`, or `play` in a
+terminal and go on with something else; a writer waits only while the ring
+is full.
+
+### A.2 The clock tree, and why the core clock does not matter
+
+Every audio clock comes from the **audio PLL (PLL4)**, which runs from the
+24 MHz crystal and from nothing else; no audio clock is derived from
+ARM_CLK, AHB or IPG. Changing the core clock (PLL1, the AHB/IPG dividers:
+the power work's clock scaling) does not move the sample rate.
+
+```
+24 MHz crystal
+  -> PLL4 = 24 MHz x (DIV + NUM / DENOM), 648..1296 MHz; post divider /1,
+     MISC2 audio divider /1
+  -> CSCMR1.SAI3_CLK_SEL = 2 (PLL4)
+  -> CS1CDR: SAI3 pre-divider n1 (4, or 8 below ~10 kHz), divider n2 (1..64)
+  -> SAI3 MCLK = 256 fs (MSEL 1); also the MQS's hmclk (GPR2 MQS_CLK_DIV 0,
+     oversampling 32, as PJRC's)
+  -> bit clock MCLK / 8 = 32 fs (TCR2.DIV 3)
+  -> frame = 2 words of 16 bits = fs
+```
+
+n2 = 1 + 648 MHz / (256 fs n1), PLL4 = 256 fs n1 n2, DIV = PLL4 / 24 MHz,
+NUM = the remainder in Hz, DENOM = 24,000,000 (a 30-bit field): **every
+integer rate from 8000 to 48000 Hz is exact** (44100: PLL4 677.376 MHz,
+n1 4, n2 15, PJRC's dividers; 48000: 688.128 MHz, 4, 14; 8000: 655.36 MHz,
+8, 40). PJRC uses DENOM 10000 and a rounded NUM. The SAI3, MQS and DMA
+clock gates are set to 11 (on in run and wait modes), so a WFI idle does
+not stop playback; a STOP-mode suspend would. `audio_busy()` says when the
+output runs; power code that wants STOP mode should not enter it then.
+The eDMA and the SAI's registers run on the bus clocks, which must stay
+on; how slow they may get was not looked at (the DMA moves 176 KB/s at
+44.1 kHz, a small load at any bus clock the core keeps).
+
+### A.3 Memory
+
+| | Bytes | Where |
+|--|--|--|
+| DMA double buffer | 2,048 | ITCM 0x1000 (`__audio_mem_start`) |
+| ring, 6144 frames (139 ms at 44.1 kHz) | 24,576 | ITCM, after it (to 0x7800); 2 KB of ITCM stay free |
+| driver state | about 360 | DTCM .bss |
+| kernel heap | **0** | (the heap is the scarce memory on this board: with the terminal open a 3 KB thread already made `cat` fail to load, so there is none) |
+| kernel code (flash) | 11.6 KB | audio.ad, mqs.ad, sai.ad, edma.ad, the board's part |
+| `play` | 7.1 KB of code (in place from flash); a 21 KB block in the arena while it runs (4 KB file buffer, 4 KB ADPCM block, 4 KB output, 8 KB stack) | |
+| flick's Music app | 7.8 KB of code, 1.7 KB of data | |
+| 12 icons | 3.9 KB of flash | |
+
+ITCM was otherwise unused. The eDMA reaches the TCMs through the core's AHB
+slave port; that it reads **ITCM** correctly has not been tried on a chip.
+If it does not, the ring moves to DTCM by giving `audio_init` and
+`mqs_init` a static array instead (costs 26 KB of kernel heap) or to OCRAM.
+Nothing is cached (Hamnix Micro runs with the D-cache off); if the D-cache
+is ever turned on, the DMA buffer must stay out of it (ITCM/DTCM are never
+cached).
+
+### A.4 The files
+
+`/dev/audio` takes PCM, signed 16-bit little-endian, stereo interleaved, at
+`/dev/audioctl`'s rate. `/dev/audioctl` reads a line per item:
+
+```
+state playing          (playing, paused, idle: running on silence, off)
+rate 44100             (the rate the clocks make, read back from the registers)
+vol 60
+buffer 6144 queued 3172 low 1536
+played 441000          (frames sent since boot)
+underruns 0 silence 0
+irqs 1723 errors 0 starts 1
+title A long tone
+```
+
+and takes one command a line: `rate 8000..48000`, `vol 0..100` (a square
+law: 50 is -12 dB), `pause`, `resume`, `flush`, `idle MS` (how long the
+output runs on silence before it is switched off, default 2000), `title
+TEXT`. In the Plan 9 way it needs no program: `echo vol 40 >
+/dev/audioctl`, `cat x.raw > /dev/audio`.
+
+- **Starting.** The output starts after a write of 256 frames or more (a
+  player's blocks), or once a quarter of the ring is queued (`cat` writes
+  32 frames at a time; starting on the first of them ran dry at once), or
+  when audioctl is read or written. There is no timer for a short sound
+  written in small pieces: a thread for it would cost kernel heap.
+- **Underruns** play silence and are counted: an underrun is a silence
+  after which more of the same stream arrives (the writer was late);
+  `silence` counts its frames. A stream begins with the output off or with
+  a `rate`, `flush` or `title` command (every player writes them first), so
+  the end of one file and the start of the next is not an underrun.
+- **Fades.** The gain moves at most a quarter of full scale per block: a
+  start, a resume, a pause and a volume change fade over up to 4 blocks
+  (23 ms); pause fades out and then holds the ring.
+- **Clicks at start and stop** (A.8): the MQS driver ramps the pins' DC
+  level from 0 V to the middle (1.65 V) over 0.1 s before the first sample,
+  and back before switching off.
+
+### A.5 play
+
+`play [-q] [-o OUT] FILE.wav...` plays PCM 8-bit (unsigned) and 16-bit,
+mono or stereo, and IMA ADPCM (WAV format 0x11, 4 bits a sample: a file a
+quarter the size of 16-bit PCM), mono or stereo. Mono is doubled. Rates
+from 8000 to 48000 Hz go out as they are (the PLL makes them exactly); a
+file from 4000 to 192000 Hz outside that is resampled to the nearest end
+(48000 or 8000 Hz) by linear interpolation (no filter); others, 24/32-bit,
+float, other codecs and more than two channels are refused with a message
+and status 1. It writes `rate`, then `title` (the file name without
+directory and `.wav`), then the samples in blocks of 1024 frames. `-o OUT`
+writes the samples to a file instead, as fast as they decode.
+
+No MP3. If it is wanted, minimp3 (CC0) is the candidate (section 3; Helix
+is excluded by its licence); David decides.
+
+### A.6 Tests (all in `make test-teensy`, no board)
+
+| Test | What it shows |
+|--|--|
+| `tests/imxrt/check_regs.py` | every SAI, eDMA, DMAMUX, CCM, CCM_ANALOG (PLL4) and GPR constant against NXP's `MIMXRT1062.h`, the DMA channel's vector, the DMAMUX source number (the checker now reads the TCD array and the request enum too) |
+| `tests/imxrt/check_pins.py` | pins 10 and 12: `IOMUXC_GPIO_B0_00_MQS_RIGHT` / `B0_01_MQS_LEFT` |
+| `drvtest` (register models) | the PLL4 plan for 8000..48000 Hz; 44.1 kHz = PJRC's dividers; the driver's reading of the clock registers and the **SAI model's own arithmetic** agree exactly at 44100, 48000, 22050, 8000 Hz; GPR1/GPR2, the gates, the SAI set-up and the eDMA TCD; the DC ramp up (18 blocks), 4096 frames through eDMA + SAI models in order with both channels in place and one interrupt a half buffer, the FIFO never empty; the ramp down to 0 V and the switch-off; stop |
+| `kitsys` (the whole system in QEMU) | the real driver and `play` against the SAI3/eDMA models (`tests/imxrt/models/sai_model.ad`, `edma_model.ad`), the SAI model clocked by QEMU's TIMER0 at the rate the registers make, every frame it sends captured to a file through a UART; `tests/imxrt/audio_check.py` checks: 44.1 kHz 16-bit stereo (a marker of 4096 frames whose every sample differs, then a second of 1000 Hz left / 441 Hz right) **bit for bit**; IMA ADPCM stereo bit for bit against a Python decoder; 22.05 kHz 8-bit mono bit for bit; 96 kHz resampled to 48 kHz (the tone's frequency); the rate of each from the clock registers, exactly; no FIFO underflow, every DMA request served; an underrun forced with `cat` (both halves whole, silence between, exactly one underrun counted); the DC ramp at the start; refusals (24-bit, a missing file, rate 96000); the output off after the idle time |
+| `kitsys` Music | 16 checks of frames and of `/dev/audioctl`: the list (long names), playing, home with the sound going on, the now-playing card, pause from the card, volume, next, playing on by itself, skipping a refused file, closing stops it ([`flick-micro.md`](flick-micro.md), 6b; frames in `docs/img/flick-music*.png`) |
+| `tests/imxrt/audioload.sh` | the costs below, under `-icount` |
+
+The data paths that matter (DMA half buffers, the ring's wrap, the
+player's writes) are covered by the bit-for-bit checks: a lost, doubled or
+swapped frame anywhere would fail them. What the models cannot show: the
+analogue side, real bus timing, the eDMA reading ITCM, and anything the
+models and the driver both get wrong in the same way (they are the same
+reading of the reference manual and PJRC's code; the rate arithmetic at
+least is computed twice, independently).
+
+### A.7 CPU load
+
+Counted in instructions under QEMU's `-icount shift=0` (`tests/imxrt/
+audioload.sh`), turned into a share of a 600 MHz core at one instruction a
+cycle (the M7 often does better; flash wait states and cache misses
+worse): estimates, not measurements on the chip.
+
+| Work | Instructions | At 600 MHz |
+|--|--|--|
+| `play`, 44.1 kHz 16-bit stereo PCM (read, parse, convert, write) | 19.2 M a second of sound | 3.2 % |
+| `play`, 44.1 kHz IMA ADPCM stereo | 8.0 M a second | 1.3 % |
+| `play`, 22.05 kHz 8-bit mono PCM | 1.7 M a second | 0.3 % |
+| `play`, 96 kHz 16-bit mono, resampled to 48 kHz | 18.4 M a second | 3.1 % |
+| interrupt (`audio_fill`), vol 100 (gain 1: a copy) | 5,900 a block of 256 frames, 1.0 M a second at 44.1 kHz | 0.17 % |
+| interrupt (`audio_fill`), vol below 100 (a multiply a sample) | 11,500 a block, 2.0 M a second | 0.33 % |
+
+The decoding figures are the whole run of `play -q -o /dev/null` between
+two reads of /dev/ticks, so they include whatever else ran meanwhile (an
+over-estimate); the interrupt figures are timed with interrupts held off.
+
+So 44.1 kHz stereo 16-bit playback costs about 3.5 % (ADPCM: 1.7 %) of the processor;
+the panel's drawing, not the sound, is what the CPU spends its time on.
+The kernel's part is the interrupt (above) plus one `write` per 1024
+frames (a memcpy into the ring). Reading the file from the SD card is in
+the decoding figure as QEMU's RAM disk; the real uSDHC driver is polled
+(176 KB/s for 44.1 kHz PCM, a quarter of that for ADPCM) and will add to it.
+
+### A.8 What needs the real kit
+
+1. **That it plays at all**: PLL4 locks, the eDMA reads ITCM, the SAI
+   clocks, MQS drives pins 10/12. `cat /dev/audioctl` shows `irqs` rising
+   and `errors 0` while playing; `rate` is read back from the registers.
+2. **Sound quality**: MQS is a 16-bit PWM (oversampling 32 here, as PJRC
+   ships; GPR2 bit 26 selects 64, untried); expect hiss and some idle tones
+   well below a line-out DAC. A proper headphone DAC/amplifier on SAI1 is
+   the quality route if MQS disappoints.
+3. **The RC filter and the jack.** Suggested starting point, per channel:
+   pin -> 330 ohm -> node; node -> 10 nF to ground (2nd-order behaviour is
+   not needed: with headphones on, the 16-32 ohm load dominates the node and
+   the 330 ohm limits the pin's current to about 5 mA at full scale);
+   node -> 47 uF (electrolytic or X5R, + towards the pin) -> jack tip/ring;
+   jack side -> 10 kohm to ground (bleeds the capacitor, defines the plug's
+   DC). Corners: 1/(2 pi 330 ohm 10 nF) = 48 kHz unloaded (it mainly
+   keeps the PWM carrier, about 350 kHz, off a line input); with 32 ohm
+   headphones the 47 uF gives a 1/(2 pi (330+32) ohm 47 uF) = 9 Hz high
+   pass; level about 0.15 V peak into 32 ohm at full scale (about 0.3 mW,
+   enough for typical 100 dB/mW headphones). For a line input (10 kohm
+   and up) use 1 kohm and 3.3 nF and 4.7 uF. Measure the level, the hiss
+   and the pin's current on the kit before fixing values.
+4. **Pops**: the DC ramp (0.1 s each way) should leave a soft swish
+   instead of a thump; whether 0.1 s is enough with a 47 uF coupling
+   capacitor (time constant with 32 ohm about 17 ms) is for the ear. If
+   not: a longer `MQS_RAMP_MS`, a larger `idle` (the output stays on
+   between files), or a mute switch on the jack. Turning the board on and
+   off still gives the pins' power-up step.
+5. **Load**: the instruction counts above at the real clock, with the SD
+   card's polled reads; the minimum `low` in audioctl while the panel
+   redraws (the ring must not run dry while flick sends 164 ms frames).
+
+### A.9 Where the build differs from the design note (part B)
+
+- MQS straight to a jack instead of an I2S DAC or amplifier (the hack
+  tablet's decision); SAI3 instead of SAI1.
+- eDMA from the start, not FIFO interrupts first.
+- The ring is 6144 frames in ITCM (139 ms), not 64 KB of kernel memory.
+- The output starts by write size and fill level, not at half full.
+- The rate is exact for every integer rate (PLL4 fraction), and `play`
+  resamples only outside 8..48 kHz.
+- No MP3 yet; IMA ADPCM is the compact format.
+
+## Part B: the design note of 2026-11-27
+
+(Written before any code; unchanged below. Status then: design only.)
+
+
+Status then: design only, written 2026-11-27 (nothing was built). This note proposes an I2S output path
 for the nRF52840 and the i.MX RT1062, a `/dev/audio` interface, a first
 decoder, and a staged plan. Section 5 lists what was not verified.
 

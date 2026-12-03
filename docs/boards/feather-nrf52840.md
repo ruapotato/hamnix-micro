@@ -35,7 +35,7 @@ and is even less tested than the Express: it has never run on a Sense.
 |--|--|
 | Build | `make BOARD=feather-nrf52840 ADDER=../adder` → `build/feather-nrf52840/hmicro.uf2` (and `.hex`, `.bin`, `.elf`) |
 | Flash | double-tap reset, copy the `.uf2` to the `FTHR840BOOT` drive (section 3): the base. Once an image with a stage-0 (version 2 for the overflow part) is on the board: `tools/hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2 build/feather-nrf52840/hmicro-overflow.bin` over the console cable, no button ([`../update.md`](../update.md)) |
-| Console | UARTE0 on the header pins: **GND**, board **RX = P0.24**, board **TX = P0.25**; 115200 baud, 8N1, 3.3 V (section 2). The USB socket is a second console line (CDC-ACM, `/dev/ttyACM0`): **emulator only so far**, [`../usb.md`](../usb.md) |
+| Console | UARTE0 on the header pins: **GND**, board **RX = P0.24**, board **TX = P0.25**; 115200 baud, 8N1, 3.3 V (section 2). The USB socket is a second console line (CDC-ACM, `/dev/ttyACM0`), and can offer a disk, MTP, Ethernet over USB and a 9P line besides (`usb set ...`): run on the real board, [`../usb.md`](../usb.md) |
 | Flow control | XON/XOFF sent by default (`picocom --flow x`); an RTS line is optional ("Build options") |
 | LEDs, button | red P1.15 (`/dev/gpio/red`; the heartbeat until something writes to it), blue P1.10 (`/dev/gpio/blue`), user switch P1.02 (`/dev/gpio/button`) |
 | Tick | RTC1 on the 32 kHz RC oscillator (SysTick stops in sleep on this chip); tickless idle on |
@@ -142,6 +142,16 @@ run on it and, after `dcdc 0`, on the LDO), the crystal held because USB
 is attached, the CardKB's poll backed off to 250 ms with no keyboard: 10.9
 processor wake-ups a second at the shell instead of 54
 ([`../power.md`](../power.md), "Feather nRF52840").
+
+**USB functions, 2026-12-02** (the branch `usb`, installed with
+`hmflash.py`'s trial): the USB port as `serial` (the console's line, as
+before), and as one composite device of `serial drive mtp net`, then
+`ecm` and `9p`, each checked with the PC's own tools: `lsusb -v`, the RAM
+disk mounted read-only and read-write by udisks (a file written from the
+PC came back identical after a re-enumeration), gvfs's MTP backend
+listing, reading and (on `/tmp`) writing and deleting files, `ping -6` and
+`ping` over CDC-NCM and CDC-ECM to `pingd`, `hm9p.py --raw` on the second
+ttyACM ([`../usb.md`](../usb.md), section 9).
 
 ## What does not work, and what has not been tried
 
@@ -375,9 +385,10 @@ The pins as files (`/dev/gpio/red`, `blue`, `button`, 21 header pins):
 ## 1. What you need
 
 - The Feather nRF52840 Express and a USB cable. USB powers the board and
-  talks to the bootloader. Hamnix Micro's USB serial line
-  ([`../usb.md`](../usb.md)) has not run on a board yet, so the console to
-  rely on is the TX/RX header pins, not the USB port.
+  talks to the bootloader. Hamnix Micro's USB port is a console line too
+  ([`../usb.md`](../usb.md)), but the firmware update (`hmflash.py`) and
+  the boot messages need the TX/RX header pins, so the console to rely on
+  is the serial cable.
 - A 3.3 V USB-to-serial adapter, the main console method (section 2). A
   Raspberry Pi 3 can stand in for it.
 - On the PC: `make BOARD=feather-nrf52840` output, and `picocom` or `screen`.

@@ -69,6 +69,13 @@ exist depends on the board, below.)
 | `/dev/flashctl` | geometry, JEDEC id, whether a file system is mounted and if not why, sector and erase counts | `mount`, `unmount`, `format`, `format force`, `sync`, `check`, `rawon`, `rawoff` |
 | `/dev/model/sht4x` | `ticks 26214 32768 writes 4 reads 4` | `ticks T RH`: what the emulated sensor measures, in the data sheet's raw units (T = -45 + 175 * ticks / 65535 C, RH = -6 + 125 * ticks / 65535 %) |
 | `/dev/model/gpio` | a line per emulated pin: `5 in 1` | `drive PIN LEVEL`: what the outside drives an input to |
+| `/dev/usb/ctl` | the USB port's function list, its state, the serial number, each function's interfaces, endpoints and program ([`usb.md`](usb.md)) | `functions NAME...` (serial 9p drive mtp net ecm), `reenumerate`, `detach`, `attach`; the `usb` command and `/etc/usb.conf` use it |
+| `/dev/usb/stats` | the counters (attaches, bus resets, setups, stalls, suspends, the console line's bytes and drops) | |
+| `/dev/usb/9p`, `drive`, `mtp` | one transfer from the host per read | one transfer to the host per write: the data of the `9p`, `drive` and `mtp` functions, for `exportfs`, `usbdisk` and `mtpd` (one program each) |
+| `/net/ether0/data` | one Ethernet frame per read (waits) | one frame per write: the `net`/`ecm` function's link ([`usb.md`](usb.md), "net and ecm") |
+| `/net/ether0/addr`, `ctl` | this end's MAC address; the link, the host's MAC, counters | |
+| `/dev/sd/data` | the card's sectors (whole sectors at multiples of 512), only while open: opening it takes `/sd` away from the device (refused while a file on `/sd` is open) until it is closed | the same; for `usbdisk /dev/sd/data` |
+| `/dev/sd/ctl` | `sectors N`, `state exported|mounted at /sd|no FAT volume` | |
 
 A control file takes one command per write. A command it does not
 understand fails with `-EINVAL`; the drivers of the robot files say what
@@ -103,6 +110,8 @@ there and behave as in milestone 4 (Hamnix's `date` reads
 | `draw/*` | | | | the ST7796 panel ([`graphics-plan.md`](graphics-plan.md) stage b, first step) |
 | `uart/1/*` | | | UARTE1 on any two header pins | |
 | `model/*` | | yes | | |
+| `usb/*`, `net/ether0/*` | | | the chip's USB port ([`usb.md`](usb.md)) | (no USB controller driver yet) |
+| `sd/*` | | the RAM disk QEMU loads | | the microSD card |
 
 On hardware: the Feather's `gpio/*` files (the LEDs and the switch were
 tried by hand) and its flash. **None of `gpioev`, `pwm`, `servo`, `adc`,

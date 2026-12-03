@@ -420,6 +420,10 @@ transfers into packets itself.
 Plus `dc_ready_fail`, `dc_dma_wait` (counters for `/dev/usb/stats`) and
 `DC_EP_MAX` (endpoints per direction).
 
+The programs (`usb`, `usbdisk`, `mtpd`, `pingd`) are built for a board
+with a controller driver: `PROGS_BOARD` in its `board.mk` (the Feather's
+now; the Teensy's when it has its driver).
+
 **For the i.MX RT1062 (USB1, ChipIdea "USB OTG" in device mode)**, a
 `soc/imxrt1062/usbdc.ad` would: enable USB1's PLL (PLL3, already running
 for other roots on the Teensy) and the USBPHY1 (clear its power-down and

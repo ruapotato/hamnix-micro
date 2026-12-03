@@ -33,8 +33,10 @@ OPT ?= -Oz
 # go if room is needed: ptest (12 KB, a test program), vi (9 KB), sort, cut,
 # tr, idlestat (docs/boards/feather-nrf52840.md, size).
 PROGS_SKIP := crel p9srv_demo srv
-# servosweep drives /dev/servo, which this board has (docs/devices.md)
-PROGS_BOARD := servosweep
+# servosweep drives /dev/servo, which this board has (docs/devices.md); usb,
+# pingd, usbdisk and mtpd are the USB port's programs (docs/usb.md): only this
+# board has a USB device controller driver so far
+PROGS_BOARD := servosweep usb pingd usbdisk mtpd
 # The programs that stay in the base image's /bin (below 0xAD000, what a UF2
 # copy installs): the shell, and what is needed to look around, update and
 # recover with the base system alone.  Every other program goes into the

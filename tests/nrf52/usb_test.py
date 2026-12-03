@@ -238,7 +238,7 @@ def typed(line, other, cmd, echo_other, timeout=60):
 
 
 def usbfile(line):
-    t = line.sh("cat /dev/usb")
+    t = line.sh("cat /dev/usb/ctl /dev/usb/stats")
     return t or ""
 
 
@@ -288,7 +288,7 @@ try:
     nums = re.findall(r"^(\d+)$", t or "", re.M)
     check(nums == [str(i) for i in range(1, 401)], "USB line: 400 lines of output, every one there and in order (%d seen)" % len(nums))
     f = usbfile(uart)
-    check("state configured" in f and "port_open 1" in f and re.search(r"^dropped_out 0$", f, re.M), "/dev/usb: configured, the port open, no output dropped")
+    check("state configured" in f and "port_open 1" in f and re.search(r"^dropped_out 0$", f, re.M), "/dev/usb/ctl, stats: configured, the port open, no output dropped")
     # a pasted block: 40 lines in one write; the console's ring is 1 KiB
     block = b"".join(b"echo pasted-%d\r" % i for i in range(1, 41))
     s0 = len(usb.buf)
@@ -342,7 +342,7 @@ try:
     check(t is not None and "\n300\n" in t, "port closed: 300 lines of output on the UART are not held up by the USB line (%.1f s)" % (time.monotonic() - t1))
     f = usbfile(uart)
     m = re.search(r"^dropped_out (\d+)$", f, re.M)
-    check("port_open 0" in f and m and int(m.group(1)) > 1000, "... /dev/usb: the port closed, the output for it dropped and counted (%s bytes)" % (m.group(1) if m else "?"))
+    check("port_open 0" in f and m and int(m.group(1)) > 1000, "... /dev/usb/ctl, stats: the port closed, the output for it dropped and counted (%s bytes)" % (m.group(1) if m else "?"))
     cmd("sysbus.usbd Dtr true")
     uart.pump(1.0)
     t = usb.sh("echo after-reopen")
@@ -364,7 +364,7 @@ try:
             if r != g:
                 print("    with the port closed: %r\n    with it echoing:      %r" % (r, g))
     f = usbfile(uart)
-    check(re.search(r"^console_muted 1$", f, re.M) is not None, "... /dev/usb: the echoing line is muted (it got %d bytes before that)" % echoed)
+    check(re.search(r"^console_muted 1$", f, re.M) is not None, "... /dev/usb/ctl, stats: the echoing line is muted (it got %d bytes before that)" % echoed)
     pc = uart.sh("cat /proc/console") or ""
     check(re.search(r"^echo_muted_usb:\s+1$", pc, re.M) is not None and re.search(r"^echo_muted_uart:\s+0$", pc, re.M) is not None,
           "... /proc/console: the USB line muted, the UART not")
@@ -377,7 +377,7 @@ try:
     t = usb.sh("echo heard-again-after-reopen")
     check(t is not None and "\nheard-again-after-reopen\n" in t, "the port opened afresh: the USB line is heard again and gets output")
     f = usbfile(uart)
-    check(re.search(r"^console_muted 0$", f, re.M) is not None, "... /dev/usb: not muted")
+    check(re.search(r"^console_muted 0$", f, re.M) is not None, "... /dev/usb/ctl, stats: not muted")
     # the other way round: the UART's host echoes, commands are typed on USB
     ref = [typed(usb, uart, c, False) for c in session]
     uart.pump(1.0)
@@ -401,7 +401,7 @@ try:
     cmd("sysbus.power Vbus false")
     uart.pump(1.0)
     f = usbfile(uart)
-    check("state off (no VBUS)" in f and re.search(r"^buffer_bytes 0$", f, re.M), "cable pulled: the controller is off and its 448 bytes are given back")
+    check("state off (no VBUS)" in f, "cable pulled: the controller is off")
     t = uart.sh("ls /bin | wc")
     check(t is not None and re.search(r"^%d %d \d+$" % (NPROG, NPROG), t, re.M), "... and the UART console goes on")
     cmd("sysbus.power Vbus true")

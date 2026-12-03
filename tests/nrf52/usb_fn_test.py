@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+"""usb_fn_test.py BUILD_DIR OUT_DIR
+
+The USB functions of the Feather image (drivers/usb/, docs/usb.md) in
+Renode, against this tree's model of the nRF52840's USB controller with a
+host on its bus (tests/nrf52/renode/HmNrfUsbd.cs).  The model's host
+enumerates whatever the device offers and takes the first CDC-ACM pair as
+the console; this script plays the class drivers of a PC on the other
+endpoints (sysbus.usbd HostSend / HostRecv / HostCtl).  EMULATOR ONLY: the
+model is the same reading of the documents as the driver; the real Feather
+runs are in docs/usb.md.
+
+  * `usb set serial drive mtp net`: one composite device, the descriptors
+    (interface association for the CDC pairs, the classes, the endpoints),
+    the console still on the USB line, the programs started;
+  * drive: usbdisk's RAM disk over bulk-only mass storage: GET_MAX_LUN,
+    INQUIRY, READ CAPACITY, the FAT12 boot sector and README.TXT, a WRITE
+    read back, an unknown command failing with the right sense, a failing
+    read padded;
+  * mtp: mtpd on /tmp: device info, storage, the objects of /tmp, a file
+    read whole and in part, a file sent and seen on the device, deleted;
+  * net: CDC-NCM parameters, the data interface's alternate setting 1, the
+    link notifications, NTBs both ways: pingd answers ARP, an IPv4 ping, an
+    IPv6 neighbour solicitation and an IPv6 ping; /net/ether0's files;
+  * `usb set serial 9p`: 9P over the second ACM line with exportfs on it
+    (tools/hm9p.py's client through the model);
+  * refusals (an unknown function, too many endpoints), and back to
+    `usb set serial`: the device of before, the programs ended.
+Exit status 0 when all passed; 77 when there is no Renode.
+"""
+import os, re, socket, struct, subprocess, sys, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import hm9p  # noqa: E402
+
+RENODE = os.environ.get("RENODE", "/var/tmp/hackerslide-agent/tools/dl-renode-1.17.1/renode_1.17.1-portable/renode")
+BUILD, OUT = sys.argv[1], sys.argv[2]
+os.makedirs(OUT, exist_ok=True)
+fails = 0
+nok = 0
+
+
+def check(cond, what):
+    global fails, nok
+    if cond:
+        nok += 1
+        print("[usbfn] ok: " + what, flush=True)
+    else:
+        fails += 1
+        print("[usbfn] FAIL: " + what, flush=True)
+    return cond
+
+
+class Line:
+    def __init__(self, port, name):
+        for _ in range(120):
+            try:
+                self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+                break
+            except OSError:
+                time.sleep(0.25)
+        else:
+            raise SystemExit("no socket for " + name)
+        self.s.setblocking(False)
+        self.buf = b""
+        self.name = name
+        self.n = 0
+
+    def pump(self, t=0.05):
+        end = time.monotonic() + t
+        while True:
+            try:
+                d = self.s.recv(65536)
+                if d:
+                    self.buf += d
+                    continue
+            except (BlockingIOError, socket.timeout):
+                pass
+            if time.monotonic() >= end:
+                return
+            time.sleep(0.01)
+
+    def text(self, start=0):
+        t = self.buf[start:].decode("latin1")
+        t = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", t)
+        return t.replace("\r\n", "\n").replace("\r", "\n")
+
+    def send(self, b):
+        self.s.setblocking(True)
+        self.s.sendall(b)
+        self.s.setblocking(False)
+
+    def wait(self, pattern, timeout=60, start=0):
+        end = time.monotonic() + timeout
+        while True:
+            self.pump(0.05)
+            m = re.search(pattern, self.text(start), re.M)
+            if m or time.monotonic() > end:
+                return m
+
+    def sh(self, cmd, timeout=60):
+        self.n += 1
+        mark = "%s-mark-%d" % (self.name, self.n)
+        start = len(self.buf)
+        self.send(cmd.encode() + b"\r")
+        self.pump(0.2)
+        self.send(b"echo " + mark.encode() + b"\r")
+        m = self.wait(r"^%s$" % mark, timeout, start)
+        t = self.text(start)
+        if not m:
+            return None
+        return t[:t.rindex(mark)]
+
+
+mport = 20000 + (os.getpid() * 7 + int(time.time())) % 20000
+uport, hport = mport + 1, mport + 2
+repl = open(os.path.join(ROOT, "tests/nrf52/feather_nrf52840.repl")).read()
+a = repl.index("clock: Miscellaneous.NRF_CLOCK")
+b = repl.index("\n\n", a)
+repl = repl[:a] + ("power: UART.HmNrfPower @ sysbus 0x40000000\n    -> nvic@0\n\n"
+                   "usbd: UART.HmNrfUsbd @ sysbus 0x40027000\n    power: power\n    -> nvic@39") + repl[b:]
+replf = os.path.join(OUT, "feather_usb.repl")
+open(replf, "w").write(repl)
+env = dict(os.environ, MONITOR_ONLY="1", XONXOFF="0")
+resc = subprocess.run(["bash", "tests/nrf52/renode_resc.sh", os.path.join(BUILD, "hmicro.elf"), str(uport), os.path.relpath(replf, ROOT)],
+                      cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
+resc = "include @%s/tests/nrf52/renode/HmNrfUsbd.cs\n" % ROOT + resc
+resc += 'emulation CreateServerSocketTerminal %d "usbterm" false\nconnector Connect sysbus.usbd usbterm\n' % hport
+rescf = os.path.join(OUT, "usb.resc")
+open(rescf, "w").write(resc)
+if not os.access(RENODE, os.X_OK):
+    print("[usbfn] SKIP: no Renode at %s (set RENODE=)" % RENODE)
+    sys.exit(77)
+logf = os.path.join(OUT, "renode.log")
+log = open(logf, "wb")
+proc = subprocess.Popen([RENODE, "--disable-gui", "--port", str(mport), "-e", "include @" + rescf],
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+mon = None
+for _ in range(240):
+    try:
+        mon = socket.create_connection(("127.0.0.1", mport), timeout=5)
+        break
+    except OSError:
+        time.sleep(0.25)
+if mon is None:
+    raise SystemExit("no Renode monitor")
+mbuf = b""
+
+
+def mprompt(timeout=90, after=None):
+    global mbuf
+    end = time.monotonic() + timeout
+    while True:
+        clean = re.sub(rb"\x1b\[[0-9;]*m", b"", mbuf).replace(b"\r", b"")
+        if re.search(rb"\((monitor|feather)\) $", clean) and (after is None or after in clean):
+            break
+        mon.settimeout(max(0.1, end - time.monotonic()))
+        try:
+            d = mon.recv(65536)
+        except socket.timeout:
+            raise SystemExit("Renode's monitor does not answer: %r" % mbuf[-400:])
+        if not d:
+            raise SystemExit("Renode went away (see %s)" % logf)
+        mbuf += d
+    mbuf = b""
+    return clean
+
+
+def cmd(text):
+    mon.sendall(text.encode() + b"\n")
+    out = mprompt(after=text[:60].encode())
+    out = out[out.rindex(text[:60].encode()) + min(60, len(text)):]
+    if len(text) > 60:
+        out = out[out.find(b"\n"):]
+    return "\n".join(l for l in out.decode("ascii", "replace").split("\n")
+                     if l.strip() and not l.startswith("(") and "Starting emulation" not in l).strip()
+
+
+def num(text):
+    r = cmd(text)
+    return int(r.split()[-1], 0)
+
+
+def hostlog():
+    return [l.split("HmNrfUsbd host: ", 1)[1].strip() for l in open(logf, errors="replace") if "HmNrfUsbd host: " in l]
+
+
+def opens():
+    return sum("the port is open" in l for l in hostlog())
+
+
+class Host:
+    """The PC's side of one function's endpoints, through the model."""
+
+    def __init__(self, ein, eout):
+        self.ein, self.eout = ein, eout
+        self.pending = b""
+
+    def send(self, data, zlp=False):
+        cmd('sysbus.usbd %s %d "%s"' % ("HostSendZlp" if zlp else "HostSend", self.eout, data.hex() or "-"))
+
+    def poll(self):
+        r = cmd("sysbus.usbd HostRecv %d" % self.ein).split()[-1].strip('"')
+        if r != "none":
+            self.pending += bytes.fromhex(r)
+
+    def read(self, n, timeout=30):
+        end = time.monotonic() + timeout
+        while len(self.pending) < n and time.monotonic() < end:
+            self.poll()
+            if len(self.pending) < n:
+                time.sleep(0.1)
+        d, self.pending = self.pending[:n], self.pending[n:]
+        return d
+
+
+def ctl(bm, req, val, idx, ln, data=b"", timeout=20):
+    cmd('sysbus.usbd HostCtl %d %d %d %d %d "%s"' % (bm, req, val, idx, ln, data.hex() or "-"))
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        r = cmd("sysbus.usbd HostCtlResult").split()[-1].strip('"')
+        if r != "pending":
+            return None if r == "stall" else bytes.fromhex("" if r == "empty" else r)
+        time.sleep(0.1)
+    return "timeout"
+
+
+def interfaces(cfg):
+    """[(number, alt, class, subclass, protocol, [endpoint addresses])] and the IADs."""
+    ifs, iads, i = [], [], 0
+    while i + 1 < len(cfg) and cfg[i]:
+        l, t = cfg[i], cfg[i + 1]
+        if t == 4:
+            ifs.append([cfg[i + 2], cfg[i + 3], cfg[i + 5], cfg[i + 6], cfg[i + 7], []])
+        elif t == 5 and ifs:
+            ifs[-1][5].append((cfg[i + 2], cfg[i + 3]))
+        elif t == 11:
+            iads.append((cfg[i + 2], cfg[i + 3], cfg[i + 4], cfg[i + 5]))
+        i += l
+    return ifs, iads
+
+
+def enumerated_again(before, timeout=60):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        uart.pump(0.3)
+        if opens() > before:
+            return True
+    return False
+
+
+def bulk_eps(ifs, cls):
+    for f in ifs:
+        if f[2] == cls and any(t == 2 for _, t in f[5]):
+            ein = [e & 7 for e, t in f[5] if t == 2 and e & 0x80][0]
+            eout = [e for e, t in f[5] if t == 2 and not e & 0x80][0]
+            return f[0], ein, eout
+    return None, None, None
+
+
+# ---- mass storage (bulk-only) ----
+tagn = [0]
+
+
+def bot(h, cb, dlen, din, data=None):
+    tagn[0] += 1
+    cbw = struct.pack("<IIIBBB", 0x43425355, tagn[0], dlen, 0x80 if din else 0, 0, len(cb)) + cb.ljust(16, b"\0")
+    h.send(cbw)
+    if data is not None:
+        h.send(data)
+    got = h.read(dlen) if din else b""
+    csw = h.read(13)
+    if len(csw) < 13:
+        return got, None, None
+    sig, tag, res, st = struct.unpack("<IIIB", csw)
+    if sig != 0x53425355 or tag != tagn[0]:
+        return got, None, None
+    return got, st, res
+
+
+# ---- MTP ----
+mtid = [0]
+
+
+def mtp(h, op, params=(), data=None):
+    mtid[0] += 1
+    h.send(struct.pack("<IHHI", 12 + 4 * len(params), 1, op, mtid[0]) + b"".join(struct.pack("<I", p) for p in params))
+    if data is not None:
+        h.send(struct.pack("<IHHI", 12 + len(data), 2, op, mtid[0]) + data, zlp=True)
+    payload = None
+    while True:
+        hdr = h.read(12)
+        if len(hdr) < 12:
+            return payload, None, []
+        ln, typ, code, tid = struct.unpack("<IHHI", hdr)
+        body = h.read(ln - 12)
+        if typ == 2:
+            payload = body
+            if ln % 64 == 0:
+                pass                    # (the empty packet after it carries nothing)
+            continue
+        return payload, code, [struct.unpack_from("<I", body, 4 * k)[0] for k in range(len(body) // 4)]
+
+
+def mtp_str(b, o):
+    n = b[o]
+    if n == 0:
+        return "", o + 1
+    s = b[o + 1:o + 1 + 2 * n].decode("utf-16-le").rstrip("\0")
+    return s, o + 1 + 2 * n
+
+
+def mtp_pstr(s):
+    if not s:
+        return b"\0"
+    return bytes([len(s) + 1]) + (s + "\0").encode("utf-16-le")
+
+
+# ---- Ethernet in NTBs ----
+def ntb(frame, seq=0):
+    ndp = struct.pack("<IHH", 0x304D434E, 16, 0) + struct.pack("<HHHH", 28, len(frame), 0, 0)
+    return struct.pack("<IHHHH", 0x484D434E, 12, seq, 28 + len(frame), 12) + ndp + frame
+
+
+def ntb_frames(h, timeout=20):
+    hdr = h.read(12, timeout)
+    if len(hdr) < 12:
+        return []
+    sig, hl, seq, blk, ndp = struct.unpack("<IHHHH", hdr)
+    rest = h.read(blk - 12, timeout)
+    b = hdr + rest
+    out = []
+    if sig != 0x484D434E:
+        return [b"BAD NTH " + b[:16]]
+    while ndp:
+        _, nl, nxt = struct.unpack_from("<IHH", b, ndp)
+        for k in range((nl - 8) // 4):
+            off, ln = struct.unpack_from("<HH", b, ndp + 8 + 4 * k)
+            if off == 0 or ln == 0:
+                break
+            out.append(b[off:off + ln])
+        ndp = nxt
+    return out
+
+
+def csum(b):
+    if len(b) % 2:
+        b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+try:
+    mprompt(120)
+    cmd("logLevel 1 sysbus.usbd")
+    cmd("start")
+    uart = Line(uport, "uart")
+    usb = Line(hport, "usb")
+    check(uart.wait(r"hamsh\$ ", 120) is not None, "the system starts; a prompt on the UART")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 30 and opens() == 0:
+        uart.pump(0.2)
+    check(opens() == 1 and cmd("sysbus.usbd ConfigDesc").split()[-1].strip('"').startswith("09024300"), "default: serial alone, the 67-byte device of before")
+    t = uart.sh("cat /dev/usb/ctl")
+    check(t is not None and "functions serial\n" in t and "state configured" in t and re.search(r"serial [0-9A-F]{16}", t), "/dev/usb/ctl: functions serial, configured, the serial number")
+    # ---- serial drive mtp net ----
+    uart.sh("echo hello from the device > /tmp/hello.txt")
+    uart.sh("seq 1 300 > /tmp/numbers")
+    uart.sh("echo 'mtp /tmp' > /etc/usb.conf")
+    n0 = opens()
+    t = uart.sh("usb set serial drive mtp net", 90)
+    check(t is not None and "usb: drive: started /bin/usbdisk" in t and "usb: mtp: started /bin/mtpd" in t and "usb: net: started /bin/pingd" in t,
+          "usb set serial drive mtp net: the programs started (usbdisk, mtpd, pingd)")
+    check(enumerated_again(n0), "... the device left the bus and was enumerated again, the console's port opened")
+    cfg = bytes.fromhex(cmd("sysbus.usbd ConfigDesc").split()[-1].strip('"'))
+    ifs, iads = interfaces(cfg)
+    classes = sorted(set((f[2], f[3], f[4]) for f in ifs))
+    check(cfg[4] == 6 and len(cfg) == cfg[2] | cfg[3] << 8, "configuration: %d bytes, %d interfaces" % (len(cfg), cfg[4]))
+    check((2, 2, 0) in classes and (8, 6, 0x50) in classes and (6, 1, 1) in classes and (2, 13, 0) in classes and (10, 0, 1) in classes,
+          "interfaces: CDC-ACM, mass storage (SCSI, bulk-only), still image (MTP), CDC-NCM with its data interface (classes %s)" % classes)
+    check(len(iads) == 2 and iads[0][:3] == (0, 2, 2) and iads[1][2] == 2, "interface associations for the two CDC pairs: %s" % iads)
+    eps = [e for f in ifs for e, _ in f[5]]
+    check(len(set(eps)) == len(eps) and len([e for e in eps if e & 0x80]) == 7 and len([e for e in eps if not e & 0x80]) == 4,
+          "endpoints: 7 IN, 4 OUT, none used twice: %s" % " ".join("%02x" % e for e in eps))
+    check(any('string 2: "Hamnix Micro"' in l for l in hostlog()[-30:]), "the product string of a composite device: Hamnix Micro")
+    usb.send(b"\r")
+    t = usb.sh("echo console-on-the-composite-device")
+    check(t is not None and "\nconsole-on-the-composite-device\n" in t, "the console works on the USB line of the composite device")
+    t = uart.sh("cat /dev/usb/ctl")
+    check(t is not None and "functions serial drive mtp net" in t and t.count("program attached") == 3, "/dev/usb/ctl: the list, usbdisk, mtpd and pingd attached")
+    # ---- drive ----
+    _, din, dout = bulk_eps(ifs, 8)
+    msc_if = [f[0] for f in ifs if f[2] == 8][0]
+    D = Host(din, dout)
+    r = ctl(0xA1, 0xFE, 0, msc_if, 1)
+    check(r == b"\x00", "drive: GET_MAX_LUN: one unit (%r)" % r)
+    inq, st, res = bot(D, bytes([0x12, 0, 0, 0, 36, 0]), 36, True)
+    check(st == 0 and inq[0] == 0 and inq[1] == 0x80 and inq[8:16] == b"Hamnix  " and inq[16:24] == b"RAM disk", "drive: INQUIRY: a removable direct-access device, Hamnix RAM disk (%r)" % inq[:32])
+    cap, st, _ = bot(D, bytes([0x25] + [0] * 9), 8, True)
+    nblk = struct.unpack(">II", cap)[0] + 1 if len(cap) == 8 else 0
+    check(st == 0 and nblk == 48 and cap[4:] == b"\0\0\x02\0", "drive: READ CAPACITY: 48 blocks of 512 (24 KiB)")
+    b0, st, _ = bot(D, bytes([0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0]), 512, True)
+    check(st == 0 and b0[510:512] == b"\x55\xaa" and b0[54:62] == b"FAT12   " and b0[43:53] == b"HAMNIX-RAM", "drive: READ (10) of block 0: a FAT12 boot sector, label HAMNIX-RAM")
+    b2, st, _ = bot(D, bytes([0x28, 0, 0, 0, 0, 2, 0, 0, 2, 0]), 1024, True)
+    check(st == 0 and b2[32:43] == b"README  TXT" and b2[512:530] == b"A RAM disk on Hamn", "drive: the root directory has README.TXT, and its data reads back (two blocks at once)")
+    pat = bytes((i * 7 + 3) & 0xFF for i in range(1024))
+    _, st, _ = bot(D, bytes([0x2A, 0, 0, 0, 0, 20, 0, 0, 2, 0]), 1024, False, pat)
+    back, st2, _ = bot(D, bytes([0x28, 0, 0, 0, 0, 20, 0, 0, 2, 0]), 1024, True)
+    check(st == 0 and st2 == 0 and back == pat, "drive: WRITE (10) of two blocks, READ (10) gives them back")
+    _, st, _ = bot(D, bytes([0x00] + [0] * 5), 0, False)
+    check(st == 0, "drive: TEST UNIT READY passes")
+    _, st, _ = bot(D, bytes([0xA1] + [0] * 11), 0, False)
+    sn, st2, _ = bot(D, bytes([0x03, 0, 0, 0, 18, 0]), 18, True)
+    check(st == 1 and st2 == 0 and sn[2] == 5 and sn[12] == 0x20, "drive: an unknown command fails, REQUEST SENSE says ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE")
+    pad, st, res = bot(D, bytes([0x28, 0, 0, 0, 0, 60, 0, 0, 1, 0]), 512, True)
+    check(st == 1 and len(pad) == 512 and pad == b"\0" * 512 and res == 512, "drive: a READ past the end fails with its data stage filled with zeros (residue 512)")
+    _, st, _ = bot(D, bytes([0x1A, 0, 0x3F, 0, 4, 0]), 4, True)
+    check(st == 0, "drive: MODE SENSE (6) answered")
+    # ---- mtp ----
+    _, min_, mout = bulk_eps(ifs, 6)
+    M = Host(min_, mout)
+    di, code, _ = mtp(M, 0x1001)
+    ok = code == 0x2001 and di is not None
+    if ok:
+        o = 8
+        ext, o = mtp_str(di, o)
+        o += 2
+        nops = struct.unpack_from("<I", di, o)[0]
+        opsl = struct.unpack_from("<%dH" % nops, di, o + 4)
+    check(ok and "microsoft.com" in ext and 0x1009 in opsl and 0x100D in opsl, "mtp: GetDeviceInfo: Microsoft's extension, %d operations" % (nops if ok else -1))
+    _, code, _ = mtp(M, 0x1002, (1,))
+    check(code == 0x2001, "mtp: OpenSession")
+    sids, code, _ = mtp(M, 0x1004)
+    check(code == 0x2001 and sids == struct.pack("<II", 1, 0x10001), "mtp: GetStorageIDs: one storage")
+    si, code, _ = mtp(M, 0x1005, (0x10001,))
+    desc = mtp_str(si, 26)[0] if si else ""
+    check(code == 0x2001 and desc == "/tmp", "mtp: GetStorageInfo: read-write, the storage is /tmp")
+    hd, code, _ = mtp(M, 0x1007, (0x10001, 0, 0xFFFFFFFF))
+    handles = list(struct.unpack_from("<%dI" % struct.unpack_from("<I", hd)[0], hd, 4)) if hd else []
+    names = {}
+    for hnd in handles:
+        oi, c2, _ = mtp(M, 0x1008, (hnd,))
+        if c2 == 0x2001:
+            names[mtp_str(oi, 52)[0]] = (hnd, struct.unpack_from("<I", oi, 8)[0], struct.unpack_from("<H", oi, 4)[0])
+    check("hello.txt" in names and "numbers" in names and names["hello.txt"][2] == 0x3004, "mtp: GetObjectHandles and GetObjectInfo of /tmp: %s" % sorted(names))
+    data, code, _ = mtp(M, 0x1009, (names.get("numbers", (0,))[0],))
+    want = "".join("%d\n" % i for i in range(1, 301)).encode()
+    check(code == 0x2001 and data == want, "mtp: GetObject of /tmp/numbers: %d bytes, the same as on the device" % len(data or b""))
+    part, code, prm = mtp(M, 0x101B, (names.get("numbers", (0,))[0], 100, 50))
+    check(code == 0x2001 and part == want[100:150] and prm[:1] == [50], "mtp: GetPartialObject: 50 bytes from offset 100")
+    body = b"sent over MTP\n" * 20
+    info = struct.pack("<IHHIHIIIIIIIHII", 0x10001, 0x3000, 0, len(body), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + mtp_pstr("frompc.txt") + b"\0\0\0"
+    _, code, prm = mtp(M, 0x100C, (0x10001, 0xFFFFFFFF), info)
+    newh = prm[2] if len(prm) >= 3 else 0
+    _, code2, _ = mtp(M, 0x100D, (), body)
+    t = uart.sh("cat /tmp/frompc.txt | wc")
+    check(code == 0x2001 and code2 == 0x2001 and t is not None and "20 60 280" in t, "mtp: SendObjectInfo + SendObject: /tmp/frompc.txt on the device (wc: %r)" % (t or "").strip()[-30:])
+    pv, code, _ = mtp(M, 0x9803, (newh, 0xDC07))
+    check(code == 0x2001 and pv is not None and mtp_str(pv, 0)[0] == "frompc.txt", "mtp: GetObjectPropValue (file name) of the new object")
+    _, code, _ = mtp(M, 0x100B, (newh,))
+    t = uart.sh("ls /tmp")
+    check(code == 0x2001 and t is not None and "frompc.txt" not in t, "mtp: DeleteObject: gone from /tmp")
+    st = ctl(0xA1, 0x67, 0, [f[0] for f in ifs if f[2] == 6][0], 4)
+    check(st == b"\x04\x00\x01\x20", "mtp: GET_DEVICE_STATUS: OK (%r)" % st)
+    # ---- net ----
+    ncm_if = [f[0] for f in ifs if f[2] == 2 and f[3] == 13][0]
+    data_if = ncm_if + 1
+    nt = ctl(0xA1, 0x80, 0, ncm_if, 28)
+    check(nt is not None and nt != "timeout" and len(nt) == 28 and struct.unpack_from("<I", nt, 4)[0] == 2048 and struct.unpack_from("<H", nt, 26)[0] == 1,
+          "net: GET_NTB_PARAMETERS: 16-bit NTBs of 2048 bytes, one datagram per NTB from the host")
+    r = ctl(0x01, 11, 1, data_if, 0)
+    check(r == b"", "net: SET_INTERFACE: data interface, alternate setting 1")
+    nif = [f for f in ifs if f[0] == ncm_if][0]
+    notep = [e & 7 for e, t in nif[5] if t == 3][0]
+    N0 = Host(notep, 0)
+    note = N0.read(24, 10)
+    check(len(note) == 24 and note[1] == 0x2A and note[16 + 1] == 0x00 and note[16 + 2] == 1, "net: notifications: CONNECTION_SPEED_CHANGE, NETWORK_CONNECTION (connected)")
+    ndi = [f for f in ifs if f[0] == data_if and f[1] == 1][0]
+    nin = [e & 7 for e, t in ndi[5] if e & 0x80][0]
+    nout = [e for e, t in ndi[5] if not e & 0x80][0]
+    Nh = Host(nin, nout)
+    t = uart.sh("cat /net/ether0/addr ; cat /net/ether0/ctl")
+    m = re.search(r"^(06[0-9a-f]{10})$", t or "", re.M)
+    check(m is not None and "link up, ncm" in t, "net: /net/ether0/addr (%s) and ctl: link up, ncm" % (m.group(1) if m else "?"))
+    dmac = bytes.fromhex(m.group(1)) if m else b"\x06" + b"\0" * 5
+    hmac = bytes.fromhex("02" + (m.group(1)[2:] if m else "0000000000"))
+    arpq = b"\xff" * 6 + hmac + b"\x08\x06" + struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1) + hmac + bytes([192, 168, 7, 1]) + b"\0" * 6 + bytes([192, 168, 7, 2])
+    Nh.send(ntb(arpq, 1))
+    fr = ntb_frames(Nh)
+    ok = len(fr) == 1 and fr[0][12:14] == b"\x08\x06" and fr[0][20:22] == b"\x00\x02" and fr[0][22:28] == dmac and fr[0][0:6] == hmac
+    check(ok, "net: an ARP request for 192.168.7.2 in an NTB: pingd's reply comes back in an NTB (is-at %s)" % (fr[0][22:28].hex() if fr else "-"))
+    payload = b"hamnix-ping-" * 4
+    icmp = struct.pack("!BBHHH", 8, 0, 0, 0x1234, 1) + payload
+    icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), 7, 0, 64, 1, 0, bytes([192, 168, 7, 1]), bytes([192, 168, 7, 2]))
+    ip = ip[:10] + struct.pack("!H", csum(ip)) + ip[12:]
+    Nh.send(ntb(dmac + hmac + b"\x08\x00" + ip + icmp, 2))
+    fr = ntb_frames(Nh)
+    ok = len(fr) == 1 and fr[0][23] == 1 and fr[0][34] == 0 and fr[0][42:] == payload and csum(fr[0][34:]) == 0 and csum(fr[0][14:34]) == 0
+    check(ok, "net: an IPv4 ping to 192.168.7.2: an echo reply with the payload and right checksums")
+    ll = bytes([0xfe, 0x80] + [0] * 6 + [dmac[0] ^ 2, dmac[1], dmac[2], 0xff, 0xfe, dmac[3], dmac[4], dmac[5]])
+    hll = bytes([0xfe, 0x80] + [0] * 7) + b"\0\0\0\0\0\0\1"
+
+    def icmp6(src, dst, body):
+        ph = src + dst + struct.pack("!IxxxB", len(body), 58)
+        body = body[:2] + struct.pack("!H", csum(ph + body)) + body[4:]
+        return b"\x60\0\0\0" + struct.pack("!HBB", len(body), 58, 255) + src + dst + body
+    snm = bytes([0xff, 0x02] + [0] * 9 + [1, 0xff]) + ll[13:]
+    ns = icmp6(hll, snm, struct.pack("!BBHI", 135, 0, 0, 0) + ll + b"\x01\x01" + hmac)
+    Nh.send(ntb(b"\x33\x33\xff" + ll[13:] + hmac + b"\x86\xdd" + ns, 3))
+    fr = ntb_frames(Nh)
+    ok = len(fr) == 1 and fr[0][12:14] == b"\x86\xdd" and fr[0][54] == 136 and fr[0][62:78] == ll and fr[0][80:86] == dmac
+    if ok:
+        p = fr[0][14:]
+        ok = csum(p[8:40] + struct.pack("!IxxxB", len(p) - 40, 58) + p[40:]) == 0
+    check(ok, "net: an IPv6 neighbour solicitation for fe80::%s: an advertisement with the MAC, right checksum" % ll[8:].hex())
+    echo = icmp6(hll, ll, struct.pack("!BBHHH", 128, 0, 0, 7, 1) + payload)
+    Nh.send(ntb(dmac + hmac + b"\x86\xdd" + echo, 4))
+    fr = ntb_frames(Nh)
+    ok = len(fr) == 1 and fr[0][54] == 129 and fr[0][62:] == payload
+    if ok:
+        p = fr[0][14:]
+        ok = csum(p[8:40] + struct.pack("!IxxxB", len(p) - 40, 58) + p[40:]) == 0
+    check(ok, "net: an IPv6 ping to the link-local address: an echo reply")
+    t = uart.sh("cat /net/ether0/ctl")
+    mi = re.search(r"^in_frames (\d+)$", t or "", re.M)
+    mo = re.search(r"^out_frames (\d+)$", t or "", re.M)
+    check(mi and mo and int(mi.group(1)) >= 4 and int(mo.group(1)) >= 4, "net: /net/ether0/ctl counts the frames both ways (in %s, out %s)" % (mi and mi.group(1), mo and mo.group(1)))
+    t = uart.sh("cat /proc/self/ns")
+    check(t is not None and "#c/net" in t and "/net" in t, "net: /net is bound in the namespace (#c/net)")
+    # ---- refusals ----
+    t = uart.sh("usb set serial floppy")
+    check(t is not None and "functions are serial 9p drive mtp net ecm" in t, "usb set with an unknown function: refused, the list unchanged")
+    t = uart.sh("usb set serial 9p drive mtp net")
+    check(t is not None and "not enough endpoints" in t, "usb set with too many functions for 7 IN endpoints: refused")
+    t = uart.sh("usb set serial net ecm")
+    check(t is not None and "name one" in t, "usb set net ecm: refused (one /net/ether0)")
+    # ---- 9p ----
+    n0 = opens()
+    t = uart.sh("usb set serial 9p", 90)
+    check(t is not None and "usb: 9p: started /bin/exportfs" in t and enumerated_again(n0), "usb set serial 9p: re-enumerated, exportfs started on /dev/usb/9p")
+    cfg = bytes.fromhex(cmd("sysbus.usbd ConfigDesc").split()[-1].strip('"'))
+    ifs, iads = interfaces(cfg)
+    datas = [f for f in ifs if f[2] == 10]
+    check(len(datas) == 2 and len(iads) == 2, "two CDC-ACM pairs, each with an interface association")
+    pin = [e & 7 for e, t in datas[1][5] if e & 0x80][0]
+    pout = [e for e, t in datas[1][5] if not e & 0x80][0]
+
+    class P9Tr:
+        def __init__(self):
+            self.h = Host(pin, pout)
+
+        def write(self, d):
+            for k in range(0, len(d), 480):
+                self.h.send(d[k:k + 480])
+
+        def read_exact(self, n, timeout=30):
+            d = self.h.read(n, timeout)
+            if len(d) < n:
+                raise hm9p.P9Error("timeout")
+            return d
+    try:
+        c = hm9p.Client(P9Tr(), msize=8192)
+        v = c.read("/proc/version")
+        ls = c.ls("/bin")
+        c.write("/tmp/via9p", b"written over the 9P line\n")
+        t = uart.sh("cat /tmp/via9p")
+        ok = b"Hamnix Micro" in v and "usb" in [e["name"] for e in ls] and t is not None and "written over the 9P line" in t
+        check(ok, "9p: Tversion (msize %d), /proc/version read, /bin listed, a file written and read on the device" % c.msize)
+    except Exception as e:
+        check(False, "9p: a 9P session over the second ACM line: %s" % e)
+    t = uart.sh("ps")
+    check(t is not None and "exportfs" in t and "mtpd" not in t and "usbdisk" not in t and "pingd" not in t, "the programs of functions no longer offered have ended (ps)")
+    # ---- back to serial ----
+    n0 = opens()
+    t = uart.sh("usb set serial", 90)
+    check(enumerated_again(n0) and cmd("sysbus.usbd ConfigDesc").split()[-1].strip('"').startswith("09024300"), "usb set serial: the 67-byte device of before")
+    usb.send(b"\r")
+    t = usb.sh("echo back-to-serial")
+    check(t is not None and "\nback-to-serial\n" in t, "the console on the USB line works")
+    uart.pump(2.0)
+    t = uart.sh("ps")
+    check(t is not None and "exportfs" not in t, "exportfs ended with its function")
+    h = hostlog()
+    bad = [l for l in h if l.startswith("BAD")]
+    check(not bad, "host: no wrong answer in the whole run (%s)" % (bad[:3] if bad else "%d lines" % len(h)))
+    rules = num("sysbus.usbd Rules")
+    check(rules == 0, "the model saw no broken rule (one DMA transfer at a time, errata 199, buffers in RAM): %d" % rules)
+finally:
+    try:
+        mon.sendall(b"quit\n")
+        proc.wait(timeout=15)
+    except Exception:
+        proc.kill()
+    log.close()
+print("[usbfn] %d checks, %d failures" % (nok + fails, fails))
+sys.exit(1 if fails else 0)

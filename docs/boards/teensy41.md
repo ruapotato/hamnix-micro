@@ -132,6 +132,7 @@ otherwise). `halt` resets the board (exit status 0).
 | 13 | Writing the card | `cp /sd/X /sd/Y`, check on a PC | write path tested against QEMU's card model, written blocks checked from the host |
 | 14 | LPI2C1 on pins 18/19 (`t41_i2c_init`) | a device answering (not used at boot) | driver tested against a model, both NACK behaviours |
 | 15 | LPSPI4 on pins 10-13 (`t41_spi_init`) | a logic analyser (not used at boot; pin 13 is then no longer the LED) | driver tested against a model |
+| 16 | The TRNG behind `/dev/random` (`soc/imxrt1062/trng.ad`, started at boot) | `head -4 /dev/random \| od` prints hex, different every time; `ssh -K` gives no warning | driver tested against a register model (six checks: set-up, ENT word order, block boundaries, ERR, a dead TRNG); sequence as PJRC's core (reset defaults in program mode, then SAMP_MODE 2) |
 
 ## 6. What was checked without the board, and what was not
 
@@ -158,7 +159,8 @@ Checked (`make test-teensy`, logs in `build/imxrt/`):
 - **LPUART, LPI2C, LPSPI, GPIO, IOMUXC, clock arithmetic** (`drvtest.sh`):
   against register models I wrote from the reference manual. That proves
   the drivers do what my reading of the manual requires, not that my reading
-  is right. They found three driver bugs.
+  is right. They found three driver bugs. The TRNG (`/dev/random`) is
+  tested the same way (`tests/imxrt/models/trng_model.ad`).
 - **Memory** (`t41mem.sh`): the exact `/bin` of the Teensy image, the
   Teensy's tmpfs size, in QEMU with the Teensy's kernel heap (176,176 bytes)
   and program arena (704 KB at a 1 MB boundary), through the shell session

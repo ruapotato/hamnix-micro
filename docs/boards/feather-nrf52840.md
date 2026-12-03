@@ -299,6 +299,10 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`;
 | spare in the overflow area | 0xC81C0..0xEA000 | 138,816 |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
 
+`/dev/random` (2026-12-03, `soc/nrf52/rng.ad`) added 248 bytes of kernel
+code: `__text_end` 0x5EE10 -> 0x5EF08, leaving 4,344 bytes of the kernel's
+room (the table above is older).
+
 With the overflow part in use the MPU window of `/bin` is one 1 MB region
 with sub-regions 3..6 enabled, 0x60000..0xE0000: the kernel's code below
 it and the bootloader above it stay closed to processes.

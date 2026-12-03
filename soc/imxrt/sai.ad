@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- NXP SAI (synchronous audio interface), transmitter only.
+#
+# The IP block is the same in the i.MX RT1060 and RT1170 families (NXP's
+# I2S_Type in their device headers).  Used here as the source of the RT1062's
+# MQS (soc/imxrt1062/mqs.ad): SAI3's transmitter, two 16-bit words a frame,
+# its FIFO fed by the eDMA.  The register sequence is the one PJRC's Teensy
+# Audio library uses for the same job (output_mqs.cpp, AudioOutputMQS::
+# config_i2s; MIT licence, a register sequence is a fact of the hardware and
+# no code is copied: docs/PROVENANCE.md); every constant below is checked
+# against MIMXRT1062.h by tests/imxrt/check_regs.py.  UNTESTED ON HARDWARE:
+# it runs against tests/imxrt/models/sai_model.ad.
+
+from soc.imxrt.reg import reg_rd, reg_wr
+
+# registers (offsets in I2S_Type)
+I2S_TCSR: uint64 = 0x8
+I2S_TCR1: uint64 = 0xC
+I2S_TCR2: uint64 = 0x10
+I2S_TCR3: uint64 = 0x14
+I2S_TCR4: uint64 = 0x18
+I2S_TCR5: uint64 = 0x1C
+I2S_TDR: uint64 = 0x20               # TDR[0], the first data channel
+I2S_TMR: uint64 = 0x60
+
+# TCSR
+I2S_TCSR_FRDE: uint32 = 0x1          # FIFO request DMA enable
+I2S_TCSR_FEIE: uint32 = 0x400
+I2S_TCSR_FRF: uint32 = 0x10000       # FIFO request flag (at or below the watermark)
+I2S_TCSR_FWF: uint32 = 0x20000       # FIFO warning flag (empty)
+I2S_TCSR_FEF: uint32 = 0x40000       # FIFO error flag (it ran empty), write 1 to clear
+I2S_TCSR_SR: uint32 = 0x1000000      # software reset
+I2S_TCSR_FR: uint32 = 0x2000000      # FIFO reset
+I2S_TCSR_BCE: uint32 = 0x10000000    # bit clock enable
+I2S_TCSR_TE: uint32 = 0x80000000     # transmitter enable
+# TCR1..TCR5 fields
+I2S_TCR1_TFW: uint32 = 0x1F
+I2S_TCR2_DIV: uint32 = 0xFF
+I2S_TCR2_BCD: uint32 = 0x1000000     # bit clock generated (master)
+I2S_TCR2_MSEL: uint32 = 0xC000000
+I2S_TCR2_MSEL_SHIFT: uint32 = 26
+I2S_TCR2_SYNC: uint32 = 0x40000000
+SAI_TCR3_TCE0: uint32 = 0x10000      # unchecked: bit 0 of TCR3.TCE (MIMXRT1062.h merges the 1- and 4-bit forms of the field into 0xF0000): data channel 0
+I2S_TCR4_FSD: uint32 = 0x1           # frame sync generated (master)
+I2S_TCR4_MF: uint32 = 0x10           # MSB first
+I2S_TCR4_SYWD_SHIFT: uint32 = 8
+I2S_TCR4_FRSZ_SHIFT: uint32 = 16
+I2S_TCR5_FBT_SHIFT: uint32 = 8
+I2S_TCR5_W0W_SHIFT: uint32 = 16
+I2S_TCR5_WNW_SHIFT: uint32 = 24
+
+SAI_SPIN_MAX: uint32 = 200000        # unchecked: policy, register reads to wait for TE to clear (a frame is 23 us at 44.1 kHz)
+
+sai_stuck: uint32 = 0                # times TE did not clear when asked
+
+
+# Stop the transmitter (and the DMA requests), wait until it has finished the
+# frame it is in, then reset its logic and FIFO.  The configuration
+# registers keep their values.
+def sai_tx_stop(base: uint64):
+    reg_wr(base + I2S_TCSR, 0)
+    n: uint32 = 0
+    while (reg_rd(base + I2S_TCSR) & I2S_TCSR_TE) != 0:
+        n = n + 1
+        if n > SAI_SPIN_MAX:
+            sai_stuck = sai_stuck + 1
+            break
+    reg_wr(base + I2S_TCSR, I2S_TCSR_SR)
+    reg_wr(base + I2S_TCSR, 0)
+    reg_wr(base + I2S_TCSR, I2S_TCSR_FR)
+
+
+# The transmitter as a master of its own bit and frame clocks: frames of
+# two 16-bit words (left, then right), MSB first, the bit clock MCLK /
+# ((div + 1) * 2) from MCLK option `msel`, a DMA request while the FIFO
+# holds `wm` words or fewer.  Not enabled (sai_tx_enable).
+def sai_tx_setup(base: uint64, msel: uint32, div: uint32, wm: uint32):
+    sai_tx_stop(base)
+    reg_wr(base + I2S_TMR, 0)
+    reg_wr(base + I2S_TCR1, wm & I2S_TCR1_TFW)
+    reg_wr(base + I2S_TCR2, I2S_TCR2_BCD | ((msel << I2S_TCR2_MSEL_SHIFT) & I2S_TCR2_MSEL) | (div & I2S_TCR2_DIV))
+    reg_wr(base + I2S_TCR3, SAI_TCR3_TCE0)
+    reg_wr(base + I2S_TCR4, (1 << I2S_TCR4_FRSZ_SHIFT) | (15 << I2S_TCR4_SYWD_SHIFT) | I2S_TCR4_MF | I2S_TCR4_FSD)
+    reg_wr(base + I2S_TCR5, (15 << I2S_TCR5_WNW_SHIFT) | (15 << I2S_TCR5_W0W_SHIFT) | (15 << I2S_TCR5_FBT_SHIFT))
+
+
+# Transmitter, bit clock and DMA requests on.
+def sai_tx_enable(base: uint64):
+    reg_wr(base + I2S_TCSR, I2S_TCSR_TE | I2S_TCSR_BCE | I2S_TCSR_FRDE)
+
+
+# 1 when the FIFO ran empty since the last call (the flag is cleared).
+def sai_tx_underflowed(base: uint64) -> uint32:
+    v: uint32 = reg_rd(base + I2S_TCSR)
+    if (v & I2S_TCSR_FEF) == 0:
+        return 0
+    reg_wr(base + I2S_TCSR, (v & (I2S_TCSR_TE | I2S_TCSR_BCE | I2S_TCSR_FRDE)) | I2S_TCSR_FEF)
+    return 1

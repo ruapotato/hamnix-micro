@@ -66,7 +66,8 @@ onto F1..F4 in `keymap.ad`.
 Pictures from the emulator (the panel model's memory, `tests/imxrt/kitsys.sh`):
 [home](img/flick-home.png), [notifications](img/flick-notifications.png),
 [open apps](img/flick-apps.png), [open apps while scrolling](img/flick-apps-scroll.png),
-[terminal](img/flick-terminal-echo.png), [terminal with the on-screen keyboard](img/flick-keyboard.png).
+[terminal](img/flick-terminal-echo.png), [terminal with the on-screen keyboard](img/flick-keyboard.png),
+[Music](img/flick-music.png) (section 6b).
 
 An app gets 320 x 460 below the status bar (whose title is then the app's
 name). The terminal is 53 x 35 cells of 6 x 13 (53 x 20 while the on-screen
@@ -240,6 +241,64 @@ Not done: key repeat (holding backspace types one), long-press accents,
 landscape (by design: never), a `"` in the terminal's text still shows as
 `'` (the scene grammar has no escape for `"`; on its key it is drawn as two
 ticks).
+
+## 6b. The Music app
+
+Status (2026-12-02): emulator-tested (`kitsys`, 16 checks of its own);
+never heard. A fifth tile, **Music** (violet, Lucide's `music`), opens
+`lib/flick/music.ad`: the WAV files of `/sd/music` and `/music`, sorted,
+played by `/bin/play` as a child process on `/dev/audio`
+([`audio.md`](audio.md)).
+
+![the list](img/flick-music.png) ![playing](img/flick-music-playing.png) ![at home](img/flick-music-home.png)
+![now playing in the notifications](img/flick-music-notification.png) ![paused](img/flick-music-paused.png) ![next](img/flick-music-next.png)
+
+(From the emulator: the list; "A long tone" playing; home with the music
+icon in the bar; the notifications with the now-playing card; paused from
+the card; the next file.)
+
+```
+ ┌──────────────────────────────┐
+ │ ┌────┐  A long tone          │  now playing: name (twice the font),
+ │ │ ♪  │  Playing              │  state, time / length, a progress bar
+ │ └────┘  0:02 / 0:08          │
+ │ ━━━━━━━━━━──────────────────  │
+ │ 7 files                      │
+ │            ( ▶ )     (⏭)     │  play/pause, next
+ │ [-]   🔈 ━━━━━━──────   [+]   │  volume (/dev/audioctl's vol)
+ │ ─────────────────────────────│
+ │ ♪ A long tone                │  the files; tap one to play it; the one
+ │   Ab tone                    │  playing is blue, with a note
+ │   adpcm ...                  │
+ └──────────────────────────────┘
+```
+
+- **Playback is not the window's.** The samples come from the play process
+  and leave by DMA, so they go on at home, in another app, in the
+  notifications, and with the screen dark (the screen is not involved; the
+  panel-sleep work that turns it off is elsewhere and was not tried
+  together with this). A music note in the status bar (blue while playing,
+  grey while paused) says something plays.
+- **Notifications.** While Music plays or is paused a now-playing card sits
+  above the notifications with play/pause and next; "Now playing: NAME"
+  is posted at each file, "Music: cannot play NAME" for a file play
+  refuses (it is skipped).
+- **The end of a file**: when play has fed the whole file (it exits) and
+  `/dev/audioctl` says `idle` or `off`, the next file starts; after the last
+  it stops. Closing Music (swipe down from the top, F4) stops the sound and
+  flushes the ring.
+- **Keys** in the app: up/down choose a file, Enter plays it, space pauses
+  or resumes, `n` or the right arrow the next file, `+` / `-` the volume.
+- **Names**: long FAT names are listed as they are ("A long tone.wav"), and
+  8.3 names stored with Windows' lower-case flags as lower case
+  (`fs/fat.ad`'s listing learnt both for this; before, `ls /sd` showed
+  `ALONGT~1.WAV`).
+- **Cost**: flick grows by 7.8 KB of code (run in place from flash) and
+  1.7 KB of data; the new icons (7 at 32 pixels, 5 at 16) add 3.9 KB to the
+  kernel's flash. No kernel heap.
+
+Not done: a previous button, seeking, shuffle, folders below `/sd/music`,
+more than 16 files, MP3.
 
 ## 7. Testing in the emulator
 

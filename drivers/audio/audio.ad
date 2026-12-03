@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- sound out, as files (Plan 9's /dev/audio and /dev/audioctl):
+#
+#   /dev/audio      write: PCM, signed 16-bit little-endian, stereo
+#                   interleaved (left, right), at the rate audioctl says.
+#                   A write copies into the ring and returns; it waits only
+#                   while the ring is full (a program writing a file is paced
+#                   by the sound).  Anyone may write: `cat x.raw > /dev/audio`
+#                   plays it.  Writers take turns, a whole write each.  The
+#                   output starts with the first write of 256 frames or
+#                   more, or once a quarter of the ring is queued
+#                   (_kick_after).
+#   /dev/audioctl   read: the state, one item a line:
+#                       state playing|paused|idle|off
+#                       rate 44100
+#                       vol 60
+#                       buffer 6144 queued 1200 low 900
+#                       played 441000
+#                       underruns 0 silence 0
+#                       irqs 1723 errors 0
+#                       title Some song
+#                   write, one command a line:
+#                       rate N       8000..48000 (the board's range); takes
+#                                    effect at once (the ring is not
+#                                    resampled: set it before writing)
+#                       vol N        0..100 (a square law: 50 is -12 dB)
+#                       pause, resume
+#                       flush        drop what is queued
+#                       title TEXT   what is playing (for the shell's
+#                                    "now playing"; up to 47 bytes)
+#                       idle MS      how long the output runs on silence
+#                                    before it is stopped (default 2000)
+#
+# The board gives the memory (a ring of frames, uint32 each: the left sample
+# in the low 16 bits) and the sink: start(rate) -> the rate it runs at, or
+# a negative errno; stop().  The sink calls audio_fill(dst, frames) from its
+# DMA interrupt for every block it needs: the frames come off the ring with
+# the volume applied; what the ring cannot give is silence.  A silence
+# after which more of the same stream is written (the writer was late: the
+# ring ran dry under it) is an UNDERRUN, counted with its length; the end of
+# a stream is not.  A stream starts with the output off, or with a rate,
+# flush or title command (which every player writes first).  Volume changes, pause and
+# resume and the start of a stream ramp the gain over a few blocks (no
+# clicks inside the stream).
+#
+# Board-independent; the Teensy 4.1's sink is MQS (soc/imxrt1062/mqs.ad).
+# docs/audio.md has the design and the measurements.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed
+from kernel.sync import Mutex, mutex_init, mutex_lock, mutex_unlock, mutex_register
+from kernel.rt import rt_memcpy
+from kernel.power import power_cpu_floor, pw_floor_hz
+from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
+
+AU_UNITY: int32 = 32768              # gain 1.0 (Q15)
+AU_RAMP: int32 = 8192                # the most the gain moves in one block (4 blocks from 0 to 1)
+AU_WAIT_TICKS: uint64 = 100          # a full-ring writer looks again at least this often (ms)
+AU_TITLE: uint32 = 48
+# While the output runs the core clock stays at or above this (kernel/power.ad's
+# governor, docs/power.md): decoding 44.1 kHz 16-bit stereo takes about 21 M
+# instructions a second (docs/audio.md, A.7), most of 24 MHz but 16 % of
+# 132 MHz, the level the governor itself picks for that load; the floor saves
+# the ring from the 20 ms the governor needs to notice.  The sample rate
+# does not depend on it (PLL4).
+AU_CPU_FLOOR_HZ: uint32 = 132000000
+AU_BIG: uint32 = 256                 # a write of this many frames starts the output at once
+
+au_ring: Ptr[uint32]
+au_cap: uint32 = 0                   # frames
+au_head: uint32 = 0                  # free-running: the next frame to play
+au_tail: uint32 = 0                  # ... the next to write
+au_block: uint32 = 256               # frames the sink takes at a time
+au_rmin: uint32 = 8000
+au_rmax: uint32 = 48000
+au_start_fn: Fn[int32, uint32]
+au_stop_fn: Fn[int32]
+
+au_on: uint32 = 0                    # the sink runs
+au_rate: uint32 = 44100              # what was asked
+au_hw_rate: uint32 = 0               # what the sink says it runs at
+au_vol: uint32 = 60
+au_gain: int32 = 11796               # au_vol^2 * 32768 / 10000
+au_gcur: int32 = 0                   # the gain the last block ended with
+au_paused: uint32 = 0
+au_idle_ms: uint32 = 2000
+au_quiet: uint32 = 0                 # blocks of silence in a row
+au_wwait: uint32 = 0                 # a writer waits for room
+au_dry: uint32 = 0                   # the ring ran dry while playing ...
+au_dry_frames: uint64 = 0            # ... for this many frames so far
+au_low: uint32 = 0                   # the least queued at a block since the start
+au_sbeg: uint32 = 0                  # au_tail when the stream began
+au_cn: uint32 = 0                    # bytes of a frame carried between writes
+au_carry: Array[4, uint8]
+au_title: Array[48, uint8]
+
+au_played: uint64 = 0
+au_underruns: uint64 = 0
+au_silence: uint64 = 0
+au_irqs: uint64 = 0
+au_errors: uint64 = 0                # the sink's own (it adds them: audio_hw_error)
+au_starts: uint64 = 0
+
+au_wq: WaitQueue
+au_wlock: Mutex                      # one writer at a time
+au_slock: Mutex                      # starting, stopping, rate changes
+
+
+def audio_hw_error():
+    au_errors = au_errors + 1
+
+
+# The sink runs (a suspend that stops its clocks would cut the sound).
+def audio_busy() -> uint32:
+    return au_on
+
+
+def _queued() -> uint32:
+    return au_tail - au_head
+
+
+# ---- the interrupt side ---------------------------------------------------------
+# `n` frames for the sink at dst.  1 when the sink should stop now (it ran on
+# silence for the idle time and nobody waits to write), else 0.  Interrupt
+# or thread context.
+def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
+    irq: uint32 = cpu_irq_save()
+    au_irqs = au_irqs + 1
+    avail: uint32 = au_tail - au_head
+    tg: int32 = au_gain
+    if au_paused != 0:
+        tg = 0
+    g0: int32 = au_gcur
+    take: uint32 = avail
+    if take > n:
+        take = n
+    if au_paused != 0 and g0 == 0:
+        take = 0                        # paused and faded out: hold the ring
+    g1: int32 = tg
+    if g1 > g0 + AU_RAMP:
+        g1 = g0 + AU_RAMP
+    if g1 < g0 - AU_RAMP:
+        g1 = g0 - AU_RAMP
+    # the gain in 16.16 fixed point, moving linearly from g0 to g1 over the block
+    gq: int64 = cast[int64](g0) * 65536
+    dq: int64 = cast[int64](g1 - g0) * 65536 / cast[int64](n)
+    idx: uint32 = au_head % au_cap
+    i: uint32 = 0
+    while i < take:
+        v: uint32 = au_ring[idx]
+        # (shifts, not divisions: an arithmetic shift of a signed value, as
+        # in C; a division by AU_UNITY is a library call wherever the
+        # variable is not folded into a constant)
+        g: int32 = cast[int32](gq >> 16)
+        if g != AU_UNITY:
+            l: int32 = cast[int32](v & 0xFFFF)
+            if l >= 32768:
+                l = l - 65536
+            r: int32 = cast[int32](v >> 16)
+            if r >= 32768:
+                r = r - 65536
+            l = (l * g) >> 15
+            r = (r * g) >> 15
+            v = (cast[uint32](l) & 0xFFFF) | (cast[uint32](r) << 16)
+        dst[i] = v
+        gq = gq + dq
+        idx = idx + 1
+        if idx == au_cap:
+            idx = 0
+        i = i + 1
+    while i < n:
+        dst[i] = 0
+        i = i + 1
+    if take > 0 or au_paused == 0:
+        au_gcur = g1
+    au_head = au_head + take
+    au_played = au_played + cast[uint64](take)
+    if take == n and avail - take < au_low:
+        au_low = avail - take
+    if take < n and au_paused == 0 and au_tail != au_sbeg:
+        # silence where the ring ran dry after this stream had begun: an
+        # underrun if its writer comes back with more (_push)
+        au_dry = 1
+        au_dry_frames = au_dry_frames + cast[uint64](n - take)
+    if take == 0:
+        au_quiet = au_quiet + 1
+    else:
+        au_quiet = 0
+    if au_wwait != 0 and au_cap - (au_tail - au_head) >= au_cap / 2:
+        au_wwait = 0
+        wq_wake_all(&au_wq)
+    stop: int32 = 0
+    # how many blocks make the idle time: rate * ms / 1000 / block
+    if au_quiet > 0 and (au_wwait == 0 or au_paused != 0) and cast[uint64](au_quiet) * cast[uint64](n) * 1000 >= cast[uint64](au_idle_ms) * cast[uint64](au_hw_rate):
+        au_on = 0
+        au_dry = 0
+        au_dry_frames = 0
+        stop = 1
+    cpu_irq_restore(irq)
+    if stop != 0:
+        _floor_off()
+    return stop
+
+
+# Give the clock floor back (if it is still ours).  Any context: lowering
+# the floor changes no clock, the governor follows the load.
+def _floor_off():
+    if pw_floor_hz == AU_CPU_FLOOR_HZ:
+        power_cpu_floor(0)
+
+
+# ---- starting and stopping the sink -----------------------------------------------
+# With au_slock held.
+def _start() -> int32:
+    if au_on != 0:
+        return 0
+    irq: uint32 = cpu_irq_save()
+    au_gcur = 0                         # the stream fades in over the first blocks
+    au_quiet = 0
+    au_dry = 0
+    au_dry_frames = 0
+    au_low = au_cap
+    au_on = 1                           # before the sink fills its first blocks
+    cpu_irq_restore(irq)
+    r: int32 = au_start_fn(au_rate)
+    if r <= 0:
+        au_on = 0
+        au_errors = au_errors + 1
+        return -5
+    au_hw_rate = cast[uint32](r)
+    au_starts = au_starts + 1
+    power_cpu_floor(AU_CPU_FLOOR_HZ)
+    return 0
+
+
+def _stop():
+    if au_on == 0:
+        return
+    irq: uint32 = cpu_irq_save()
+    au_on = 0
+    au_dry = 0
+    au_dry_frames = 0
+    cpu_irq_restore(irq)
+    au_stop_fn()
+    _floor_off()
+
+
+# Start the sink if there is something to play and nothing holds it back.
+def _kick():
+    if au_on != 0 or au_paused != 0 or au_tail == au_head:
+        return
+    mutex_lock(&au_slock)
+    _start()
+    mutex_unlock(&au_slock)
+
+
+# When the output starts: at once after a write of AU_BIG frames or more
+# (a player writes blocks: `play` writes 1024 frames at a time), else once a
+# quarter of the ring is queued (`cat x.raw > /dev/audio` writes 32 frames at
+# a time; starting on the first of them would run dry at once), or when
+# /dev/audioctl is read or written.  (No timer starts it: a thread for that
+# would cost kernel heap, which is the scarce memory on the Teensy.)
+def _kick_after(frames: uint32):
+    if au_on != 0 or au_paused != 0 or au_tail == au_head:
+        return
+    if frames >= AU_BIG or au_tail - au_head >= au_cap / 4:
+        _kick()
+
+
+# ---- /dev/audio --------------------------------------------------------------------
+# frames from src into the ring, waiting for room.  The number taken, or -4
+# when the writer is being killed and nothing was taken.
+def _push(src: uint64, frames: uint32) -> int64:
+    k: uint32 = 0
+    while k < frames:
+        irq: uint32 = cpu_irq_save()
+        free: uint32 = au_cap - (au_tail - au_head)
+        while free == 0:
+            if au_on == 0 and au_paused == 0:
+                cpu_irq_restore(irq)
+                _kick()
+                irq = cpu_irq_save()
+                if au_on == 0:
+                    cpu_irq_restore(irq)
+                    return -5           # the sink does not start
+            au_wwait = 1
+            wq_wait(&au_wq, AU_WAIT_TICKS)
+            if thread_killed() != 0:
+                cpu_irq_restore(irq)
+                if k > 0:
+                    return cast[int64](k)
+                return -4
+            free = au_cap - (au_tail - au_head)
+        cpu_irq_restore(irq)
+        m: uint32 = frames - k
+        if m > free:
+            m = free
+        idx: uint32 = au_tail % au_cap
+        a: uint32 = m
+        if a > au_cap - idx:
+            a = au_cap - idx
+        rt_memcpy(cast[uint64](au_ring) + cast[uint64](idx) * 4, src + cast[uint64](k) * 4, cast[uint64](a) * 4)
+        if m > a:
+            rt_memcpy(cast[uint64](au_ring), src + cast[uint64](k + a) * 4, cast[uint64](m - a) * 4)
+        irq = cpu_irq_save()
+        au_tail = au_tail + m
+        if au_dry != 0 and au_on != 0:
+            au_underruns = au_underruns + 1
+            au_silence = au_silence + au_dry_frames
+        au_dry = 0
+        au_dry_frames = 0
+        cpu_irq_restore(irq)
+        k = k + m
+        _kick_after(frames)
+    return cast[int64](k)
+
+
+def _au_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    mutex_lock(&au_wlock)
+    done: uint64 = 0
+    r: int64 = 0
+    while done < n:
+        if au_cn != 0 or n - done < 4:
+            # a frame split between writes: its bytes gather in au_carry
+            au_carry[au_cn] = buf[done]
+            au_cn = au_cn + 1
+            done = done + 1
+            if au_cn == 4:
+                r = _push(cast[uint64](&au_carry[0]), 1)
+                if r < 0:
+                    break
+                au_cn = 0
+            continue
+        f: uint64 = (n - done) / 4
+        if f > 0x10000000:
+            f = 0x10000000
+        r = _push(cast[uint64](buf) + done, cast[uint32](f))
+        if r < 0:
+            break
+        done = done + cast[uint64](r) * 4
+        if cast[uint64](r) < f:
+            break
+    mutex_unlock(&au_wlock)
+    if done > 0:
+        return cast[int64](done)
+    if r < 0:
+        return r
+    return 0
+
+
+# A new stream begins (a rate, flush or title command): a silence before it
+# is not an underrun.
+def _new_stream():
+    irq: uint32 = cpu_irq_save()
+    au_sbeg = au_tail
+    au_dry = 0
+    au_dry_frames = 0
+    au_low = au_cap
+    cpu_irq_restore(irq)
+
+
+# ---- /dev/audioctl -------------------------------------------------------------------
+def audio_state() -> Ptr[uint8]:
+    if au_paused != 0:
+        return "paused"
+    if au_on == 0:
+        return "off"
+    if au_tail == au_head:
+        return "idle"
+    return "playing"
+
+
+def audio_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
+    o: DtOut
+    o.p = out
+    o.n = 0
+    o.cap = cap
+    dt_s(&o, "state ")
+    dt_s(&o, audio_state())
+    r: uint32 = au_rate
+    if au_on != 0:
+        r = au_hw_rate
+    # the numbers, in the order of the words of `names` ('\n' before a word
+    # starts a new line)
+    v: Array[11, uint64]
+    v[0] = cast[uint64](r)
+    v[1] = cast[uint64](au_vol)
+    v[2] = cast[uint64](au_cap)
+    v[3] = cast[uint64](_queued())
+    v[4] = cast[uint64](au_low)
+    v[5] = au_played
+    v[6] = au_underruns
+    v[7] = au_silence
+    v[8] = au_irqs
+    v[9] = au_errors
+    v[10] = au_starts
+    names: Ptr[uint8] = "\nrate \nvol \nbuffer  queued  low \nplayed \nunderruns  silence \nirqs  errors  starts "
+    i: uint32 = 0
+    k: uint32 = 0
+    while names[i] != 0:
+        dt_c(&o, cast[uint32](names[i]))
+        if names[i] == 32 and (names[i + 1] == 32 or names[i + 1] == 10 or names[i + 1] == 0):
+            dt_u(&o, v[k])
+            k = k + 1
+        i = i + 1
+    dt_s(&o, "\ntitle ")
+    dt_s(&o, &au_title[0])
+    dt_c(&o, 10)
+    return o.n
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    _kick()
+    text: Array[256, uint8]
+    l: uint64 = audio_ctl_text(&text[0], 256)
+    return devtree_text(&text[0], l, buf, n, pos)
+
+
+def audio_set_vol(v: uint32):
+    if v > 100:
+        v = 100
+    au_vol = v
+    au_gain = cast[int32](v * v * 32768 / 10000)
+
+
+# One command (the line in buf[0..n)).  n, or a negative errno.
+def audio_ctl(buf: Ptr[uint8], n: uint64) -> int64:
+    s: DtIn
+    ok: uint32 = 0
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    if dt_word(&s, "rate") != 0:
+        v: uint64 = dt_num(&s, 0, &ok)
+        if ok == 0 or dt_end(&s) == 0 or v < cast[uint64](au_rmin) or v > cast[uint64](au_rmax):
+            return dt_fail(-22, "audio: rate 8000..48000")
+        _new_stream()
+        mutex_lock(&au_slock)
+        if cast[uint32](v) != au_rate:
+            _stop()                     # _kick starts it at the new rate with the next samples
+            au_rate = cast[uint32](v)
+        mutex_unlock(&au_slock)
+    elif dt_word(&s, "vol") != 0:
+        v2: uint64 = dt_num(&s, 0, &ok)
+        if ok == 0 or dt_end(&s) == 0 or v2 > 100:
+            return dt_fail(-22, "audio: vol 0..100")
+        audio_set_vol(cast[uint32](v2))
+    elif dt_word(&s, "pause") != 0:
+        au_paused = 1
+    elif dt_word(&s, "resume") != 0:
+        au_paused = 0
+        _kick()                         # what was queued plays on at once
+    elif dt_word(&s, "flush") != 0:
+        irq: uint32 = cpu_irq_save()
+        au_head = au_tail
+        cpu_irq_restore(irq)
+        _new_stream()
+        wq_wake_all(&au_wq)
+    elif dt_word(&s, "idle") != 0:
+        v3: uint64 = dt_num(&s, 0, &ok)
+        if ok == 0 or dt_end(&s) == 0 or v3 < 100 or v3 > 600000:
+            return dt_fail(-22, "audio: idle 100..600000 (ms)")
+        au_idle_ms = cast[uint32](v3)
+    elif dt_word(&s, "title") != 0:
+        _new_stream()
+        a: uint64 = 0
+        while a < n and (buf[a] == 32 or buf[a] == 9):
+            a = a + 1
+        a = a + 5                       # past "title"
+        while a < n and (buf[a] == 32 or buf[a] == 9):
+            a = a + 1
+        k: uint32 = 0
+        while a < n and buf[a] != 10 and buf[a] != 13 and k < AU_TITLE - 1:
+            c: uint8 = buf[a]
+            if c < 32 or c > 126:
+                c = 63                  # '?': the line stays one line of text
+            au_title[k] = c
+            k = k + 1
+            a = a + 1
+        au_title[k] = 0
+    else:
+        return dt_fail(-22, "audio: rate, vol, pause, resume, flush, idle or title")
+    return cast[int64](n)
+
+
+def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    r: int64 = audio_ctl(buf, n)
+    _kick()
+    return r
+
+
+# The files.  ring: `frames` x 4 bytes of the board's memory; block: what
+# the sink takes at a time; rmin..rmax: the rates it can make.
+def audio_init(ring: uint64, frames: uint32, block: uint32, rmin: uint32, rmax: uint32, start: Fn[int32, uint32], stop: Fn[int32]) -> int32:
+    au_ring = cast[Ptr[uint32]](ring)
+    au_cap = frames
+    au_block = block
+    au_rmin = rmin
+    au_rmax = rmax
+    au_start_fn = start
+    au_stop_fn = stop
+    au_title[0] = 0
+    audio_set_vol(au_vol)
+    wq_init(&au_wq)
+    mutex_init(&au_wlock)
+    mutex_init(&au_slock)
+    mutex_register(&au_wlock)
+    mutex_register(&au_slock)
+    if devtree_add("audio", 0, cast[uint64](&_au_wr), 0) < 0:
+        return -1
+    if devtree_add("audioctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0) < 0:
+        return -1
+    return 0

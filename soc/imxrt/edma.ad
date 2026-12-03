@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- NXP eDMA (DMA_Type) and its request multiplexer (DMAMUX):
+# one channel moving a circular buffer, 16 bits a request, into a
+# peripheral's data register, with an interrupt at each half (the way the
+# Teensy Audio library feeds SAI3 for MQS, AudioOutputMQS::begin).
+#
+# The channel's transfer control descriptor (TCD) is written once:
+#   SADDR  the buffer          SOFF  2 (next 16-bit sample)
+#   ATTR   16-bit read, 16-bit write
+#   NBYTES 2 a request         SLAST -size (back to the start at the end)
+#   DADDR  the data register   DOFF  0
+#   CITER = BITER = size / 2 requests a lap
+#   CSR    interrupt at the half and at the end of a lap
+# The buffer must be where the eDMA can read it and not in the D-cache
+# (Hamnix Micro runs with the D-cache off).  UNTESTED ON HARDWARE: it runs
+# against tests/imxrt/models/edma_model.ad.
+
+from soc.imxrt.reg import reg_rd, reg_wr, reg_rd16, reg_wr16
+
+DMA_ERQ: uint64 = 0xC
+DMA_INT: uint64 = 0x24
+DMA_ERR: uint64 = 0x2C
+DMA_TCD_SADDR: uint64 = 0x1000
+DMA_TCD_SOFF: uint64 = 0x1004
+DMA_TCD_ATTR: uint64 = 0x1006
+DMA_TCD_NBYTES_MLNO: uint64 = 0x1008
+DMA_TCD_SLAST: uint64 = 0x100C
+DMA_TCD_DADDR: uint64 = 0x1010
+DMA_TCD_DOFF: uint64 = 0x1014
+DMA_TCD_CITER_ELINKNO: uint64 = 0x1016
+DMA_TCD_DLAST_SGA: uint64 = 0x1018
+DMA_TCD_CSR: uint64 = 0x101C
+DMA_TCD_BITER_ELINKNO: uint64 = 0x101E
+DMA_TCD_STEP: uint64 = 0x20          # unchecked: the TCD array's step (MIMXRT1062.h: "array step: 0x20")
+DMA_ATTR_SSIZE_SHIFT: uint32 = 8
+DMA_CSR_INTMAJOR: uint32 = 0x2
+DMA_CSR_INTHALF: uint32 = 0x4
+DMA_CSR_DONE: uint32 = 0x80
+DMAMUX_CHCFG: uint64 = 0x0
+DMAMUX_CHCFG_ENBL: uint32 = 0x80000000
+DMAMUX_CHCFG_SOURCE: uint32 = 0x7F
+
+
+def _tcd(dma: uint64, ch: uint32) -> uint64:
+    return dma + cast[uint64](ch) * DMA_TCD_STEP
+
+
+# Channel `ch` moves `bytes` (a multiple of 4) from `buf` round and round
+# into the 16-bit register at `dst`, one sample per request of source
+# `src`.  Not started (edma_start).
+def edma_ring16(dma: uint64, mux: uint64, ch: uint32, src: uint32, buf: uint64, bytes: uint32, dst: uint64):
+    edma_stop(dma, mux, ch)
+    t: uint64 = _tcd(dma, ch)
+    n: uint32 = bytes / 2
+    reg_wr(t + DMA_TCD_SADDR, cast[uint32](buf))
+    reg_wr16(t + DMA_TCD_SOFF, 2)
+    reg_wr16(t + DMA_TCD_ATTR, (1 << DMA_ATTR_SSIZE_SHIFT) | 1)
+    reg_wr(t + DMA_TCD_NBYTES_MLNO, 2)
+    reg_wr(t + DMA_TCD_SLAST, cast[uint32](0 - cast[int32](bytes)))
+    reg_wr(t + DMA_TCD_DADDR, cast[uint32](dst))
+    reg_wr16(t + DMA_TCD_DOFF, 0)
+    reg_wr16(t + DMA_TCD_CITER_ELINKNO, n)
+    reg_wr(t + DMA_TCD_DLAST_SGA, 0)
+    reg_wr16(t + DMA_TCD_CSR, DMA_CSR_INTHALF | DMA_CSR_INTMAJOR)
+    reg_wr16(t + DMA_TCD_BITER_ELINKNO, n)
+    reg_wr(mux + DMAMUX_CHCFG + cast[uint64](ch) * 4, (src & DMAMUX_CHCFG_SOURCE) | DMAMUX_CHCFG_ENBL)
+
+
+# Hardware requests of channel ch on.
+def edma_start(dma: uint64, ch: uint32):
+    reg_wr(dma + DMA_ERQ, reg_rd(dma + DMA_ERQ) | (cast[uint32](1) << ch))
+
+
+# Requests off, the request source disconnected, its flags cleared.
+def edma_stop(dma: uint64, mux: uint64, ch: uint32):
+    reg_wr(dma + DMA_ERQ, reg_rd(dma + DMA_ERQ) & (0xFFFFFFFF ^ (cast[uint32](1) << ch)))
+    reg_wr(mux + DMAMUX_CHCFG + cast[uint64](ch) * 4, 0)
+    reg_wr(dma + DMA_INT, cast[uint32](1) << ch)
+    reg_wr(dma + DMA_ERR, cast[uint32](1) << ch)
+
+
+# The address the channel reads next (which half it is in).
+def edma_saddr(dma: uint64, ch: uint32) -> uint32:
+    return reg_rd(_tcd(dma, ch) + DMA_TCD_SADDR)
+
+
+# Acknowledge the channel's interrupt.  1 when it had an error (also cleared).
+def edma_ack(dma: uint64, ch: uint32) -> uint32:
+    b: uint32 = cast[uint32](1) << ch
+    reg_wr(dma + DMA_INT, b)
+    if (reg_rd(dma + DMA_ERR) & b) != 0:
+        reg_wr(dma + DMA_ERR, b)
+        return 1
+    return 0

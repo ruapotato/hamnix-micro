@@ -46,8 +46,33 @@ def constants(path):
             out.append((m.group(1), int(m.group(2), 0), (m.group(3) or ''), i))
     return out
 
+def tcd_members(header_path):
+    """The eDMA's TCD[32] members (devheader does not parse the nested
+    struct array): name -> offset of TCD[0], from NXP's "array offset" comments."""
+    txt = open(header_path).read()
+    a = txt.index('typedef struct {', txt.index('/** DMA - Register Layout Typedef */'))
+    b = txt.index('} TCD[32];', a)
+    out = {}
+    for m in re.finditer(r'__IO u?int(?:8|16|32)_t (\w+);\s+/\*\*<[^*]*?array offset: (0x[0-9A-F]+), array step: 0x20', txt[a:b]):
+        out[m.group(1)] = int(m.group(2), 16)
+    return out
+
+def dma_requests(header_path):
+    """dma_request_source_t: kDmaRequestMuxX -> source number (the 0x100 is NXP's tag)."""
+    return dict((m.group(1), int(m.group(2))) for m in re.finditer(r'(kDmaRequestMux\w+)\s*=\s*(\d+)\|0x100U', open(header_path).read()))
+
+TCD = {}
+DMAREQ = {}
+
 def resolve(h, gates, name, val, comment):
     """-> (kind, expected) or None if the header does not know the name."""
+    if name.startswith('DMA_TCD_') and name[len('DMA_TCD_'):] in TCD:
+        return ('offset DMA_Type.TCD[0].' + name[len('DMA_TCD_'):], TCD[name[len('DMA_TCD_'):]])
+    if name.startswith('DMA_SRC_'):
+        g = re.search(r'#\s*(kDmaRequestMux\w+)', comment)
+        if not g or g.group(1) not in DMAREQ:
+            return ('dmareq', None)
+        return ('dmareq ' + g.group(1), DMAREQ[g.group(1)])
     if name.startswith('CCM_GATE_'):
         g = re.search(r'#\s*(kCLOCK_\w+)', comment)
         if not g or g.group(1) not in gates:
@@ -67,10 +92,19 @@ def resolve(h, gates, name, val, comment):
             return ('offset %s_Type.%s' % (s, name[len(s) + 1:]), h.structs[s][name[len(s) + 1:]][0])
     return None
 
+def h_irq(h, name):
+    return h.irqs.get(name)
+
 def main(argv):
     hdir = argv[1]
     cmp_dir = argv[argv.index('--compare') + 1] if '--compare' in argv else None
     h = devheader.DeviceHeader(os.path.join(hdir, 'MIMXRT1062.h'))
+    TCD.update(tcd_members(os.path.join(hdir, 'MIMXRT1062.h')))
+    DMAREQ.update(dma_requests(os.path.join(hdir, 'MIMXRT1062.h')))
+    if len(TCD) == 15 and TCD.get('BITER_ELINKNO') == 0x101E and DMAREQ.get('kDmaRequestMuxSai3Tx') == 84:
+        ok('MIMXRT1062.h: the eDMA TCD\'s %d members and %d DMA request sources read' % (len(TCD), len(DMAREQ)))
+    else:
+        bad('MIMXRT1062.h: TCD members %s, %d DMA request sources' % (sorted(TCD), len(DMAREQ)))
     gates = devheader.clock_gates(os.path.join(hdir, 'fsl_clock.h'))
     if h.offset_comment_mismatches:
         bad('the header\'s own offset comments disagree with its structs: %s' % h.offset_comment_mismatches[:5])
@@ -97,7 +131,7 @@ def main(argv):
                 continue
             kind, exp = r
             if exp is None:
-                bad('%s:%d %s: gate comment names no kCLOCK_ of fsl_clock.h' % (rel, line, name))
+                bad('%s:%d %s: its comment names no kCLOCK_ of fsl_clock.h / kDmaRequestMux of MIMXRT1062.h' % (rel, line, name))
             elif (val & 0xFFFFFFFF) != (exp & 0xFFFFFFFF):
                 bad('%s:%d %s = 0x%X, but the header says 0x%X (%s)' % (rel, line, name, val, exp, kind))
             else:
@@ -136,7 +170,7 @@ def main(argv):
         ok('vectors.S has %d interrupt entries' % len(irqs))
     else:
         bad('vectors.S has %d interrupt entries, the header %s' % (len(irqs), nvec and nvec - 16))
-    for handler, irqn in (('uart0_rx_handler', 'LPUART6_IRQn'), ('board_gpt1_handler', 'GPT1_IRQn')):
+    for handler, irqn in (('uart0_rx_handler', 'LPUART6_IRQn'), ('board_gpt1_handler', 'GPT1_IRQn'), ('dma0_irq_handler', 'DMA0_DMA16_IRQn')):
         at = [i for i, n in enumerate(irqs) if n == handler]
         if at == [h.irqs.get(irqn)]:
             ok('vectors.S: %s at IRQ %d = %s' % (handler, at[0], irqn))

@@ -8,6 +8,28 @@
 # (portrait 320 x 480).
 pix() { sh "echo measure $1"; sh 'cat /dev/draw/ctl'; }
 
+# ---- sound (docs/audio.md; tests/imxrt/audio_check.py checks the capture) ----
+# Each part: capture on, play, wait for the ring to drain, capture off, then
+# "seg-NAME" and the model's counters, then /dev/audioctl.
+seg() { sh "echo capture off > /dev/model/audio; echo seg-$1; cat /dev/model/audio; cat /dev/audioctl"; }
+sh 'cat /dev/audioctl'
+sh 'ls /sd/music'
+sh 'echo vol 100 > /dev/audioctl'
+for f in sine-marker adpcm low-8bit high-96k; do
+    sh 'echo capture on > /dev/model/audio'
+    sh "play /sd/music/$f.wav"
+    sh 'sleep 1'
+    seg $f.wav
+done
+# an underrun: the second half written 0.5 s after the first ran out
+sh 'echo capture on > /dev/model/audio'
+sh 'echo rate 44100 > /dev/audioctl; cat /sd/music/part1.raw > /dev/audio; sleep 1; cat /sd/music/part2.raw > /dev/audio; sleep 1'
+seg underrun
+sh 'play /sd/music/bad-24bit.wav; echo play-status $status'
+sh 'play /sd/music/none.wav; echo play-status $status'
+sh 'echo rate 96000 > /dev/audioctl'
+sh 'sleep 3; echo idle-check; cat /dev/audioctl'   # off again after the idle time
+
 sh 'flick -d 0 -o 0 &'                  # the screen stays on here (its timeouts: the end of this file)
 flickpid=$(grep -ao '\[1\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
 sh 'sleep 1'
@@ -193,6 +215,43 @@ frame clock
 key f2                                  # F2: notifications
 frame notifications-2
 key f1
+# ---- the Music app (lib/flick/music.ad): files from /sd/music -------------
+sh 'echo vol 60 > /dev/audioctl'
+touch_ tap 160 172                      # Music
+sh 'sleep 1'
+frame music
+touch_ tap 160 334                      # the first file: "A long tone"
+sh 'sleep 2'
+frame music-playing
+sh 'echo music-1; cat /dev/audioctl'
+touch_ swipe 160 476 160 200            # home (a full swipe up): the sound goes on
+sh 'sleep 1'
+frame music-home
+sh 'echo music-2; cat /dev/audioctl'
+touch_ swipe 4 240 200 240              # notifications: now playing, on top
+frame music-notification
+touch_ tap 248 59                       # its pause button
+sh 'sleep 1'
+frame music-paused
+sh 'echo music-3; cat /dev/audioctl'
+touch_ tap 248 59                       # play again
+touch_ swipe 316 240 100 240            # back home
+touch_ tap 160 172                      # Music: to the front
+touch_ tap 42 290                       # volume down
+sh 'echo music-4; cat /dev/audioctl'
+touch_ tap 246 228                      # next: Ab tone
+sh 'sleep 1'
+frame music-next
+sh 'echo music-5; cat /dev/audioctl'
+touch_ tap 246 228                      # next again: adpcm (1 s)
+sh 'sleep 5'                            # adpcm ends; bad-24bit is skipped; the rest play on
+sh 'echo music-6; cat /dev/audioctl'
+touch_ swipe 160 2 160 200              # close Music: the sound stops
+sh 'sleep 1'
+sh 'echo music-7; cat /dev/audioctl'
+key f2
+frame music-notes
+key f1
 sh 'cat /dev/draw/scene | wc'
 sh 'cat /proc/meminfo'
 sh 'ps'
@@ -216,7 +275,12 @@ sh 'sleep 3'
 sh 'echo pw-dim; cat /dev/draw/ctl; cat /dev/model/panel'
 sh 'sleep 4'
 sh 'echo pw-off; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
-touch_ tap 54 68                        # the Terminal tile, while the screen is off
+# the Terminal tile, while the screen is off: held 200 ms (the driver polls
+# every 100 ms while the screen is off; the model's `tap` is held only 60 ms,
+# which a poll could miss)
+touch_ down 54 68
+touch_ wait 200
+touch_ up
 sh 'sleep 1'
 sh 'echo pw-woken; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
 frame wake-home

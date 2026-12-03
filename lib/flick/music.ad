@@ -1,0 +1,593 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's Music app: the WAV files in /sd/music and /music,
+# played by /bin/play (a child process) on /dev/audio.
+#
+#   the window (320 x 460):   now playing (title, state, time, a progress
+#                             bar), play/pause and next, the volume (- bar
+#                             +), then the list of files (tap one to play
+#                             it; the one playing is marked)
+#   keys:                     up/down choose, Enter plays the chosen file,
+#                             space pauses/resumes, n or the right arrow
+#                             the next file, + and - the volume
+#
+# Playback does not belong to the window: the samples come from the play
+# process and leave through the kernel's DMA, so they go on at home, in
+# another app, in the notifications and with the screen dark.  When play
+# has fed the whole file (it exits) and the device has played it out
+# (audioctl says idle or off), the next file in the list starts; after the
+# last, it stops.  A file play refuses is skipped (a notification says
+# so).  Closing the app (swipe down) stops the sound.  Pause and resume are
+# /dev/audioctl's (the play process waits meanwhile, its writes held by
+# the full ring); next ends the play process and flushes what is queued.
+#
+# flick asks: mu_refresh() once a second and after a gesture (1 when what
+# it draws changed), mu_draw / mu_tap / mu_key for the window, mu_active /
+# mu_playing / mu_title for the status bar and the notifications' card,
+# mu_note (mu_note_new notifications to post, 48 bytes each).
+
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_big, op_icon, put_u, put_s, slen
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32
+extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
+
+MU_MAX: uint32 = 16                  # files listed
+MU_PATH: uint32 = 64                 # bytes of a path, NUL included
+MU_ROWS: uint32 = 5                  # rows of the list on the screen
+MU_LIST_Y: int32 = 300               # the list's top in the window
+MU_ROW_H: int32 = 32
+MC_PRI: uint32 = 0x4a9eff
+MC_SURF: uint32 = 0x1a1a24
+MC_TXT: uint32 = 0xffffff
+MC_DIM: uint32 = 0x888899
+MC_TILE: uint32 = 0x8b5cf6           # the Music tile's violet
+
+mu_paths: Array[1024, uint8]         # MU_MAX x MU_PATH
+mu_n: uint32 = 0
+mu_sel: int32 = 0                    # the chosen row
+mu_top: int32 = 0                    # the first row shown
+mu_cur: int32 = -1                   # the file playing (or paused), -1 none
+mu_pid: int32 = -1                   # its play process, until reaped
+mu_state: uint32 = 0                 # 0 stopped, 1 playing, 2 paused
+mu_dev: Array[16, uint8]             # audioctl's state word
+mu_vol: uint32 = 60
+mu_rate: uint32 = 44100
+mu_played: uint64 = 0                # audioctl's played counter
+mu_base: uint64 = 0                  # ... when the file started
+mu_secs: uint32 = 0                  # the file's length, seconds
+mu_el: uint32 = 0                    # how far it is, seconds
+mu_fed: uint32 = 0                   # play has ended (the whole file is in the ring)
+mu_note: Array[96, uint8]            # up to 2 notifications of 48 bytes to post
+mu_note_new: uint32 = 0              # how many
+mu_buf: Array[512, uint8]
+mu_argv: Array[4, uint64]
+mu_zomb: Array[4, int32]             # ended play processes not yet reaped
+
+
+def _path(i: uint32) -> Ptr[uint8]:
+    return &mu_paths[i * MU_PATH]
+
+
+def _lower(c: uint8) -> uint8:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+
+# The name to show: no directory, no ".wav".
+def mu_name(i: uint32, out: Ptr[uint8], cap: uint32):
+    p: Ptr[uint8] = _path(i)
+    s: uint32 = 0
+    k: uint32 = 0
+    while p[k] != 0:
+        if p[k] == 47:
+            s = k + 1
+        k = k + 1
+    e: uint32 = k
+    if k >= s + 4 and p[k - 4] == 46:
+        e = k - 4
+    n: uint32 = 0
+    while s < e and n + 1 < cap:
+        out[n] = p[s]
+        n = n + 1
+        s = s + 1
+    out[n] = 0
+
+
+def _cmp(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while a[i] != 0 and _lower(a[i]) == _lower(b[i]):
+        i = i + 1
+    return cast[int32](_lower(a[i])) - cast[int32](_lower(b[i]))
+
+
+# The .wav files of directory d (its listing is "NAME\n" lines).
+def _scan(d: Ptr[uint8]):
+    fd: int32 = sys_open(cast[Ptr[char]](d))
+    if fd < 0:
+        return
+    n: int64 = sys_read(fd, &mu_buf[0], 511)
+    sys_close(fd)
+    if n <= 0:
+        return
+    mu_buf[n] = 0
+    dl: uint32 = slen(d)
+    a: uint32 = 0
+    while mu_buf[a] != 0 and mu_n < MU_MAX:
+        b: uint32 = a
+        while mu_buf[b] != 0 and mu_buf[b] != 10:
+            b = b + 1
+        l: uint32 = b - a
+        if l > 4 and l + dl + 2 <= MU_PATH and mu_buf[b - 4] == 46 and _lower(mu_buf[b - 3]) == 119 and _lower(mu_buf[b - 2]) == 97 and _lower(mu_buf[b - 1]) == 118:
+            p: Ptr[uint8] = _path(mu_n)
+            k: uint32 = 0
+            while k < dl:
+                p[k] = d[k]
+                k = k + 1
+            p[k] = 47
+            j: uint32 = 0
+            while j < l:
+                p[k + 1 + j] = mu_buf[a + j]
+                j = j + 1
+            p[k + 1 + l] = 0
+            # sorted by name, ignoring case
+            i: uint32 = mu_n
+            while i > 0 and _cmp(&_path(i)[dl + 1], &_path(i - 1)[dl + 1]) < 0:
+                t: uint32 = 0
+                while t < MU_PATH:
+                    c: uint8 = mu_paths[i * MU_PATH + t]
+                    mu_paths[i * MU_PATH + t] = mu_paths[(i - 1) * MU_PATH + t]
+                    mu_paths[(i - 1) * MU_PATH + t] = c
+                    t = t + 1
+                i = i - 1
+            mu_n = mu_n + 1
+        if mu_buf[b] == 0:
+            break
+        a = b + 1
+
+
+def mu_scan():
+    if mu_cur >= 0:
+        return                          # the list stays while something plays
+    mu_n = 0
+    _scan("/sd/music")
+    _scan("/music")
+    if mu_sel >= cast[int32](mu_n):
+        mu_sel = 0
+
+
+def _ctl(s: Ptr[uint8]):
+    fd: int32 = sys_open_mode("/dev/audioctl", 1)
+    if fd < 0:
+        return
+    sys_write(fd, s, cast[uint64](slen(s)))
+    sys_close(fd)
+
+
+def _num_after(buf: Ptr[uint8], key: Ptr[uint8]) -> uint64:
+    kl: uint32 = slen(key)
+    i: uint32 = 0
+    while buf[i] != 0:
+        j: uint32 = 0
+        while j < kl and buf[i + j] == key[j]:
+            j = j + 1
+        if j == kl and (i == 0 or buf[i - 1] == 10 or buf[i - 1] == 32):
+            p: uint32 = i + kl
+            v: uint64 = 0
+            while buf[p] >= 48 and buf[p] <= 57:
+                v = v * 10 + cast[uint64](buf[p] - 48)
+                p = p + 1
+            return v
+        i = i + 1
+    return 0
+
+
+# /dev/audioctl into mu_dev, mu_vol, mu_rate, mu_played.  0, or -1.
+def _readctl() -> int32:
+    fd: int32 = sys_open(cast[Ptr[char]]("/dev/audioctl"))
+    if fd < 0:
+        return -1
+    n: int64 = sys_read(fd, &mu_buf[0], 511)
+    sys_close(fd)
+    if n <= 6:
+        return -1
+    mu_buf[n] = 0
+    k: uint32 = 0
+    while k < 15 and mu_buf[6 + k] != 10 and mu_buf[6 + k] != 0:
+        mu_dev[k] = mu_buf[6 + k]       # "state WORD"
+        k = k + 1
+    mu_dev[k] = 0
+    mu_vol = cast[uint32](_num_after(&mu_buf[0], "vol "))
+    mu_rate = cast[uint32](_num_after(&mu_buf[0], "rate "))
+    mu_played = _num_after(&mu_buf[0], "played ")
+    return 0
+
+
+# The length of a WAV file in seconds, from its header.
+def _length(path: Ptr[uint8]) -> uint32:
+    fd: int32 = sys_open(cast[Ptr[char]](path))
+    if fd < 0:
+        return 0
+    n: int64 = sys_read(fd, &mu_buf[0], 256)
+    sys_close(fd)
+    if n < 44:
+        return 0
+    rate: uint64 = 0
+    align: uint64 = 0
+    spb: uint64 = 0
+    fmt: uint32 = 0
+    i: uint32 = 12
+    while cast[int64](i) + 8 <= n:
+        sz: uint64 = cast[uint64](mu_buf[i + 4]) | (cast[uint64](mu_buf[i + 5]) << 8) | (cast[uint64](mu_buf[i + 6]) << 16) | (cast[uint64](mu_buf[i + 7]) << 24)
+        if mu_buf[i] == 102 and mu_buf[i + 1] == 109 and mu_buf[i + 2] == 116:      # "fmt "
+            fmt = cast[uint32](mu_buf[i + 8])
+            rate = cast[uint64](mu_buf[i + 12]) | (cast[uint64](mu_buf[i + 13]) << 8) | (cast[uint64](mu_buf[i + 14]) << 16)
+            align = cast[uint64](mu_buf[i + 20]) | (cast[uint64](mu_buf[i + 21]) << 8)
+            if fmt == 0x11 and sz >= 20:
+                spb = cast[uint64](mu_buf[i + 26]) | (cast[uint64](mu_buf[i + 27]) << 8)
+        elif mu_buf[i] == 100 and mu_buf[i + 1] == 97 and mu_buf[i + 2] == 116:     # "data"
+            if rate == 0 or align == 0:
+                return 0
+            fr: uint64 = sz / align
+            if fmt == 0x11:
+                fr = fr * spb
+            return cast[uint32]((fr + rate / 2) / rate)
+        i = i + 8 + cast[uint32](sz + (sz & 1))
+    return 0
+
+
+# Reap play processes that were ended.
+def _reap():
+    k: uint32 = 0
+    while k < 4:
+        if mu_zomb[k] > 0 and sys_waitpid_nb_raw(mu_zomb[k], 1) != -11:
+            mu_zomb[k] = 0
+        k = k + 1
+
+
+# End the play process (it is reaped later: _reap).
+def _kill():
+    if mu_pid <= 0:
+        return
+    k: uint32 = 0
+    while k < 3 and mu_zomb[k] > 0:
+        k = k + 1
+    mu_zomb[k] = mu_pid
+    p: Array[24, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&p[0], &o[0], "/proc/")
+    put_u(&p[0], &o[0], cast[uint64](mu_pid), 1)
+    put_s(&p[0], &o[0], "/ctl")
+    fd: int32 = sys_open_mode(&p[0], 1)
+    if fd >= 0:
+        sys_write(fd, "kill", 4)
+        sys_close(fd)
+    mu_pid = -1
+
+
+def _note2(a: Ptr[uint8], b: Ptr[uint8]):
+    if mu_note_new >= 2:
+        return
+    d: Ptr[uint8] = &mu_note[mu_note_new * 48]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(d, &o[0], a)
+    nm: Array[40, uint8]
+    k: uint32 = 0
+    while b[k] != 0 and k < 39 and o[0] + k < 47:
+        nm[k] = b[k]
+        k = k + 1
+    nm[k] = 0
+    put_s(d, &o[0], &nm[0])
+    mu_note_new = mu_note_new + 1
+
+
+# Play file i: what plays now is ended and flushed, then a play process
+# starts on the file.  0, or -1.
+def mu_play(i: int32) -> int32:
+    if i < 0 or i >= cast[int32](mu_n):
+        return -1
+    _kill()
+    _ctl("flush")
+    _ctl("resume")
+    _readctl()
+    mu_base = mu_played
+    mu_argv[0] = cast[uint64]("play")
+    mu_argv[1] = cast[uint64]("-q")
+    mu_argv[2] = cast[uint64](_path(cast[uint32](i)))
+    mu_argv[3] = 0
+    pid: int32 = sys_spawn("/bin/play", &mu_argv[0])
+    if pid <= 0:
+        mu_state = 0
+        mu_cur = -1
+        _note2("Music: cannot start play", "")
+        return -1
+    mu_pid = pid
+    mu_cur = i
+    mu_sel = i
+    mu_state = 1
+    mu_fed = 0
+    mu_el = 0
+    mu_secs = _length(_path(cast[uint32](i)))
+    nm: Array[40, uint8]
+    mu_name(cast[uint32](i), &nm[0], 40)
+    _note2("Now playing: ", &nm[0])
+    return 0
+
+
+def mu_stop():
+    _kill()
+    _ctl("flush")
+    _ctl("resume")
+    mu_state = 0
+    mu_cur = -1
+
+
+def mu_toggle():
+    if mu_state == 1:
+        _ctl("pause")
+        mu_state = 2
+    elif mu_state == 2:
+        _ctl("resume")
+        mu_state = 1
+    elif mu_n > 0:
+        mu_play(mu_sel)
+
+
+def mu_next():
+    if mu_n == 0:
+        return
+    n: int32 = mu_cur + 1
+    if mu_cur < 0:
+        n = mu_sel + 1
+    if n >= cast[int32](mu_n):
+        n = 0
+    mu_play(n)
+
+
+def mu_vol_step(d: int32):
+    v: int32 = cast[int32](mu_vol) + d
+    if v < 0:
+        v = 0
+    if v > 100:
+        v = 100
+    mu_vol = cast[uint32](v)
+    t: Array[16, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], "vol ")
+    put_u(&t[0], &o[0], cast[uint64](v), 1)
+    _ctl(&t[0])
+
+
+def mu_active() -> uint32:
+    return cast[uint32](mu_state != 0)
+
+
+def mu_playing() -> uint32:
+    return cast[uint32](mu_state == 1)
+
+
+def mu_title(out: Ptr[uint8], cap: uint32):
+    if mu_cur < 0:
+        out[0] = 0
+        return
+    mu_name(cast[uint32](mu_cur), out, cap)
+
+
+# Once a second (and after a gesture): the device's state, the play
+# process, the next file at the end of one.  1 when what is drawn changed.
+def mu_refresh() -> uint32:
+    _reap()
+    if mu_state == 0:
+        _readctl()
+        return 0
+    old: uint32 = mu_el + mu_state * 100000
+    if mu_pid > 0:
+        r: int64 = sys_waitpid_nb_raw(mu_pid, 1)
+        if r != -11:
+            mu_pid = -1
+            if r != 0 and mu_fed == 0:
+                nm: Array[40, uint8]
+                mu_name(cast[uint32](mu_cur), &nm[0], 40)
+                _note2("Music: cannot play ", &nm[0])
+                if mu_cur + 1 < cast[int32](mu_n):
+                    mu_play(mu_cur + 1)
+                else:
+                    mu_stop()
+                return 1
+            mu_fed = 1
+    _readctl()
+    if mu_rate != 0 and mu_played >= mu_base:
+        mu_el = cast[uint32]((mu_played - mu_base) / cast[uint64](mu_rate))
+    if mu_fed != 0 and mu_state == 1 and (mu_dev[0] == 105 or mu_dev[0] == 111):     # idle, off: played out
+        if mu_cur + 1 < cast[int32](mu_n):
+            mu_play(mu_cur + 1)
+        else:
+            mu_state = 0
+            mu_cur = -1
+        return 1
+    return cast[uint32](old != mu_el + mu_state * 100000)
+
+
+# ---- the window ------------------------------------------------------------------
+def _mmss(out: Ptr[uint8], o: Ptr[uint32], s: uint32):
+    put_u(out, o, cast[uint64](s / 60), 1)
+    put_s(out, o, ":")
+    put_u(out, o, cast[uint64](s % 60), 2)
+
+
+# The button boxes, in window coordinates: play/pause, next, volume -, +.
+def _btn(k: uint32, b: Ptr[int32]):
+    if k == 0:
+        b[0] = 128
+        b[1] = 176
+        b[2] = 64
+    elif k == 1:
+        b[0] = 220
+        b[1] = 182
+        b[2] = 52
+    elif k == 2:
+        b[0] = 24
+        b[1] = 252
+        b[2] = 36
+    else:
+        b[0] = 260
+        b[1] = 252
+        b[2] = 36
+
+
+def mu_draw(x0: int32, y0: int32, focus: uint32):
+    t: Array[48, uint8]
+    o: Array[1, uint32]
+    op_rfill(x0 + 12, y0 + 12, 296, 150, 14, MC_SURF)
+    op_rfill(x0 + 24, y0 + 26, 64, 64, 14, MC_TILE)
+    op_icon(x0 + 40, y0 + 42, "music", MC_TXT)
+    if mu_cur >= 0:
+        mu_name(cast[uint32](mu_cur), &t[0], 17)
+        op_big(x0 + 100, y0 + 30, 2, &t[0], MC_TXT)
+    else:
+        op_big(x0 + 100, y0 + 30, 2, "Music", MC_TXT)
+    o[0] = 0
+    if mu_state == 1:
+        put_s(&t[0], &o[0], "Playing")
+    elif mu_state == 2:
+        put_s(&t[0], &o[0], "Paused")
+    elif mu_n == 0:
+        put_s(&t[0], &o[0], "No .wav files in /sd/music")
+    else:
+        put_s(&t[0], &o[0], "Stopped")
+    op_text(x0 + 100, y0 + 62, &t[0], MC_DIM)
+    if mu_state != 0:
+        o[0] = 0
+        _mmss(&t[0], &o[0], mu_el)
+        put_s(&t[0], &o[0], " / ")
+        _mmss(&t[0], &o[0], mu_secs)
+        op_text(x0 + 100, y0 + 80, &t[0], MC_TXT)
+    # progress
+    op_rfill(x0 + 24, y0 + 120, 272, 6, 3, 0x333344)
+    if mu_state != 0 and mu_secs > 0:
+        w: int32 = cast[int32](mu_el) * 272 / cast[int32](mu_secs)
+        if w > 272:
+            w = 272
+        if w > 0:
+            op_rfill(x0 + 24, y0 + 120, w, 6, 3, MC_PRI)
+    o[0] = 0
+    put_u(&t[0], &o[0], cast[uint64](mu_n), 1)
+    put_s(&t[0], &o[0], " files")
+    op_text(x0 + 24, y0 + 138, &t[0], MC_DIM)
+    # play/pause and next
+    b: Array[3, int32]
+    _btn(0, &b[0])
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], b[2] / 2, MC_PRI)
+    if mu_state == 1:
+        op_icon(x0 + b[0] + 16, y0 + b[1] + 16, "pause", MC_TXT)
+    else:
+        op_icon(x0 + b[0] + 18, y0 + b[1] + 16, "play", MC_TXT)
+    _btn(1, &b[0])
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], b[2] / 2, MC_SURF)
+    op_icon(x0 + b[0] + 10, y0 + b[1] + 10, "skip-forward", MC_TXT)
+    # volume
+    _btn(2, &b[0])
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], 10, MC_SURF)
+    op_icon(x0 + b[0] + 2, y0 + b[1] + 2, "minus", MC_TXT)
+    _btn(3, &b[0])
+    op_rfill(x0 + b[0], y0 + b[1], b[2], b[2], 10, MC_SURF)
+    op_icon(x0 + b[0] + 2, y0 + b[1] + 2, "plus", MC_TXT)
+    op_icon(x0 + 72, y0 + 262, "volume-216", MC_DIM)
+    op_rfill(x0 + 96, y0 + 267, 152, 6, 3, 0x333344)
+    vw: int32 = cast[int32](mu_vol) * 152 / 100
+    if vw > 0:
+        op_rfill(x0 + 96, y0 + 267, vw, 6, 3, MC_PRI)
+    # the list
+    op_fill(x0 + 12, y0 + MU_LIST_Y - 8, 296, 1, MC_SURF)
+    if mu_sel < mu_top:
+        mu_top = mu_sel
+    if mu_sel >= mu_top + cast[int32](MU_ROWS):
+        mu_top = mu_sel - cast[int32](MU_ROWS) + 1
+    r: uint32 = 0
+    while r < MU_ROWS:
+        i: int32 = mu_top + cast[int32](r)
+        y: int32 = y0 + MU_LIST_Y + cast[int32](r) * MU_ROW_H
+        if i < cast[int32](mu_n):
+            if i == mu_sel and focus != 0:
+                op_rfill(x0 + 12, y, 296, MU_ROW_H - 4, 8, MC_SURF)
+            mu_name(cast[uint32](i), &t[0], 40)
+            c: uint32 = MC_TXT
+            if i == mu_cur:
+                c = MC_PRI
+                op_icon(x0 + 20, y + 6, "music16", MC_PRI)
+            op_text(x0 + 44, y + 8, &t[0], c)
+        r = r + 1
+
+
+# A tap at (x, y) in the window: 1 when it did something.
+def mu_tap(x: int32, y: int32) -> uint32:
+    b: Array[3, int32]
+    k: uint32 = 0
+    while k < 4:
+        _btn(k, &b[0])
+        if x >= b[0] - 6 and x < b[0] + b[2] + 6 and y >= b[1] - 6 and y < b[1] + b[2] + 6:
+            if k == 0:
+                mu_toggle()
+            elif k == 1:
+                mu_next()
+            elif k == 2:
+                mu_vol_step(-10)
+            else:
+                mu_vol_step(10)
+            return 1
+        k = k + 1
+    if y >= MU_LIST_Y and y < MU_LIST_Y + cast[int32](MU_ROWS) * MU_ROW_H:
+        i: int32 = mu_top + (y - MU_LIST_Y) / MU_ROW_H
+        if i < cast[int32](mu_n):
+            mu_sel = i
+            mu_play(i)
+            return 1
+    return 0
+
+
+# A key (256 + the final byte for an arrow): 1 when it was the app's.
+def mu_key(c: uint32) -> uint32:
+    if c == 256 + 65:                   # up
+        if mu_sel > 0:
+            mu_sel = mu_sel - 1
+        return 1
+    if c == 256 + 66:                   # down
+        if mu_sel + 1 < cast[int32](mu_n):
+            mu_sel = mu_sel + 1
+        return 1
+    if c == 13 or c == 10:
+        mu_play(mu_sel)
+        return 1
+    if c == 32:
+        mu_toggle()
+        return 1
+    if c == 110 or c == 256 + 67:       # n, right
+        mu_next()
+        return 1
+    if c == 43 or c == 61:              # + (or = unshifted)
+        mu_vol_step(10)
+        return 1
+    if c == 45:
+        mu_vol_step(-10)
+        return 1
+    return 0
+
+
+# The card's line in the switcher.
+def mu_sub(out: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    if mu_state == 0:
+        put_s(out, &o[0], "stopped")
+        return
+    nm: Array[32, uint8]
+    mu_title(&nm[0], 32)
+    put_s(out, &o[0], &nm[0])

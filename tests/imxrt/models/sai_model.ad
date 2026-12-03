@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# SAI transmitter model (RT1060 RM, SAI chapter; NXP's I2S_Type), as SAI3
+# feeding MQS: the registers soc/imxrt/sai.ad writes, a 32-word transmit
+# FIFO filled through TDR0, and a clock (msa_tick) that sends frames: each
+# frame takes FRSZ + 1 words off the FIFO (an empty FIFO sends 0 and sets
+# FEF, counted), the low 16 bits of word 0 are the left sample and of word 1
+# the right (16-bit words, MSB first from bit 15: FBT 15).  After every word
+# the FIFO's request is served: while the transmitter, its DMA request and
+# the source in the eDMA model are enabled and the FIFO holds TFW words or
+# fewer, one DMA request (msa_req_fn, wired by tests/imxrt/models/reg.ad to
+# tests/imxrt/models/edma_model.ad).  Every frame sent goes to msa_out_fn
+# (the test's capture), packed as left | right << 16.
+#
+# msa_mqs_ok() says whether the transmitter is set up the way the MQS needs
+# (PJRC's AudioOutputMQS: two 16-bit words, bit clock MCLK / 8 from MCLK 1,
+# master, MSB first); msa_fs() computes the sample rate from the clock
+# registers' values by its own arithmetic (the reference manual's formulas),
+# for the test to compare with what the driver says.
+
+msa_tcsr: uint32 = 0
+msa_tcr: Array[6, uint32]            # TCR1..TCR5 at [1]..[5]
+msa_tmr: uint32 = 0
+msa_fifo: Array[32, uint32]
+msa_fh: uint32 = 0
+msa_fn: uint32 = 0
+msa_frames: uint64 = 0               # frames sent while enabled
+msa_empty: uint64 = 0                # words sent from an empty FIFO
+msa_overflow: uint64 = 0             # words written to a full FIFO (lost)
+msa_requests: uint64 = 0             # DMA requests the FIFO made and were served
+msa_unserved: uint64 = 0             # ... that nobody served
+msa_badcfg: uint64 = 0               # frames sent while not set up for MQS
+msa_resets: uint32 = 0
+msa_req_fn: Fn[int32]                # one DMA request: 1 served, 0 not
+msa_req_set: uint32 = 0
+msa_out_fn: Fn[int32, uint32]
+msa_out_set: uint32 = 0
+
+
+def msa_reset():
+    msa_tcsr = 0
+    i: uint32 = 0
+    while i < 6:
+        msa_tcr[i] = 0
+        i = i + 1
+    msa_tmr = 0
+    msa_fh = 0
+    msa_fn = 0
+    msa_frames = 0
+    msa_empty = 0
+    msa_overflow = 0
+    msa_requests = 0
+    msa_unserved = 0
+    msa_badcfg = 0
+    msa_resets = 0
+
+
+def _flags() -> uint32:
+    f: uint32 = 0
+    if msa_fn <= (msa_tcr[1] & 0x1F):
+        f = f | 0x10000                 # FRF
+    if msa_fn == 0:
+        f = f | 0x20000                 # FWF
+    return f
+
+
+def msa_rd(off: uint64) -> uint32:
+    if off == 0x8:
+        return msa_tcsr | _flags()
+    if off >= 0xC and off <= 0x1C:
+        return msa_tcr[(off - 0x8) >> 2]
+    if off == 0x40:                     # TFR0: write pointer - read pointer = count
+        return (msa_fn << 16)
+    if off == 0x60:
+        return msa_tmr
+    return 0
+
+
+def msa_wr(off: uint64, v: uint32):
+    if off == 0x8:
+        if (v & 0x1000000) != 0:        # SR: the logic back to reset (registers stay)
+            msa_resets = msa_resets + 1
+            msa_fh = 0
+            msa_fn = 0
+        if (v & 0x2000000) != 0:        # FR: FIFO empty
+            msa_fh = 0
+            msa_fn = 0
+        fef: uint32 = msa_tcsr & 0x40000
+        if (v & 0x40000) != 0:
+            fef = 0                     # FEF is write-one-to-clear
+        # the control bits as written (TE, BCE, FRDE, FWDE, the interrupt enables)
+        msa_tcsr = (v & 0xF0000F03) | fef
+        msa_serve()
+    elif off >= 0xC and off <= 0x1C:
+        msa_tcr[(off - 0x8) >> 2] = v
+    elif off == 0x20:                   # TDR0
+        if msa_fn >= 32:
+            msa_overflow = msa_overflow + 1
+        else:
+            msa_fifo[(msa_fh + msa_fn) % 32] = v
+            msa_fn = msa_fn + 1
+    elif off == 0x60:
+        msa_tmr = v
+
+
+# Serve the FIFO's DMA request while it stands.
+def msa_serve():
+    k: uint32 = 0
+    while (msa_tcsr & 0x80000001) == 0x80000001 and msa_fn <= (msa_tcr[1] & 0x1F) and k < 40:
+        if msa_req_set == 0 or msa_req_fn() == 0:
+            msa_unserved = msa_unserved + 1
+            return
+        msa_requests = msa_requests + 1
+        k = k + 1
+
+
+def _pop() -> uint32:
+    if msa_fn == 0:
+        msa_empty = msa_empty + 1
+        msa_tcsr = msa_tcsr | 0x40000   # FEF
+        return 0
+    v: uint32 = msa_fifo[msa_fh]
+    msa_fh = (msa_fh + 1) % 32
+    msa_fn = msa_fn - 1
+    return v
+
+
+# The transmitter set up as the MQS needs it.
+def msa_mqs_ok() -> uint32:
+    t2: uint32 = msa_tcr[2]
+    if (t2 & 0x1000000) == 0 or ((t2 >> 26) & 3) != 1 or (t2 & 0xFF) != 3 or (t2 & 0xC0000000) != 0:
+        return 0
+    if (msa_tcr[3] & 0x10000) == 0:
+        return 0
+    t4: uint32 = msa_tcr[4]
+    if ((t4 >> 16) & 0x1F) != 1 or ((t4 >> 8) & 0x1F) != 15 or (t4 & 0x10) == 0 or (t4 & 1) == 0:
+        return 0
+    t5: uint32 = msa_tcr[5]
+    if ((t5 >> 24) & 0x1F) != 15 or ((t5 >> 16) & 0x1F) != 15 or ((t5 >> 8) & 0x1F) != 15:
+        return 0
+    return 1
+
+
+# Send `frames` frames (the bit clock has run for that long).
+def msa_tick(frames: uint32):
+    if (msa_tcsr & 0x80000000) == 0:
+        return
+    ok: uint32 = msa_mqs_ok()
+    i: uint32 = 0
+    while i < frames and (msa_tcsr & 0x80000000) != 0:      # an interrupt may switch it off between frames
+        l: uint32 = _pop()
+        msa_serve()
+        r: uint32 = _pop()
+        msa_serve()
+        if ok == 0:
+            msa_badcfg = msa_badcfg + 1
+        msa_frames = msa_frames + 1
+        if msa_out_set != 0:
+            msa_out_fn((l & 0xFFFF) | (r << 16))
+        i = i + 1
+
+
+# The sample rate the clock registers make, by the reference manual's
+# formulas (independently of soc/imxrt1062/mqs.ad): PLL4 = 24 MHz x (DIV +
+# NUM / DENOM) / post divider / MISC2 audio divider; SAI3 root = PLL4 /
+# (PRED + 1) / (PODF + 1) when CSCMR1.SAI3_CLK_SEL is 2; bit clock = root
+# / ((DIV + 1) x 2); fs = bit clock / ((FRSZ + 1) x 16).  0 when a clock is
+# off, bypassed or another source.  Rounded to the Hz; *rem gets the
+# remainder of fs in millionths of a Hz.
+def msa_fs(pll: uint32, num: uint32, denom: uint32, misc2: uint32, cscmr1: uint32, cs1cdr: uint32, rem: Ptr[uint64]) -> uint32:
+    rem[0] = 0
+    if (pll & 0x1000) != 0 or (pll & 0x10000) != 0 or (pll & 0x2000) == 0 or (pll & 0x80000000) == 0 or denom == 0:
+        return 0
+    if ((cscmr1 >> 14) & 3) != 2:
+        return 0
+    # the PLL in units of 1/denom Hz
+    f: uint64 = 24000000 * (cast[uint64](pll & 0x7F) * cast[uint64](denom) + cast[uint64](num))
+    pd: uint32 = (pll >> 19) & 3
+    d: uint64 = 1
+    if pd == 0:
+        d = 4
+    elif pd == 1:
+        d = 2
+    ad: uint32 = ((misc2 >> 22) & 2) | ((misc2 >> 15) & 1)     # MSB:LSB
+    if ad == 1:
+        d = d * 2
+    elif ad == 3:
+        d = d * 4
+    d = d * cast[uint64](((cs1cdr >> 22) & 7) + 1) * cast[uint64](((cs1cdr >> 16) & 0x3F) + 1)
+    d = d * cast[uint64](((msa_tcr[2] & 0xFF) + 1) * 2) * cast[uint64]((((msa_tcr[4] >> 16) & 0x1F) + 1) * 16)
+    q: uint64 = d * cast[uint64](denom)
+    fs: uint64 = f / q
+    rem[0] = (f % q) * 1000000 / q
+    return cast[uint32](fs)

@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# eDMA + DMAMUX model (RT1060 RM, eDMA and DMAMUX chapters; NXP's DMA_Type,
+# DMAMUX_Type): ERQ, INT and ERR (write one to clear), the 32 transfer
+# control descriptors as written (16- and 32-bit accesses at their own
+# offsets), DMAMUX's CHCFG.  A hardware request of a source (mdm_request,
+# from a peripheral model) is served by the channel whose CHCFG routes that
+# source with ENBL and whose ERQ bit is set: one minor loop of NBYTES, read
+# from SADDR in SSIZE units (memory, read directly) and written to DADDR in
+# DSIZE units (through mdm_wr_fn: the address map of
+# tests/imxrt/models/reg.ad), the addresses moved by SOFF / DOFF, CITER
+# counted down.  At CITER = BITER / 2 with INTHALF, and at 0 with INTMAJOR,
+# the channel's INT bit is set and mdm_irq_fn(channel) raised; at 0 the
+# addresses take SLAST / DLAST_SGA, CITER = BITER again, CSR.DONE.
+# Supported: transfer sizes of 8, 16 and 32 bits, no minor loop mapping, no
+# linking, no scatter-gather, no DREQ (others are counted in mdm_unsupported).
+
+mdm_erq: uint32 = 0
+mdm_int: uint32 = 0
+mdm_err: uint32 = 0
+mdm_cr: uint32 = 0
+mdm_tcd: Array[512, uint16]          # 32 TCDs x 32 bytes, as halfwords
+mdm_chcfg: Array[32, uint32]
+mdm_minor: uint64 = 0                # minor loops done
+mdm_majors: uint64 = 0               # major loops done
+mdm_irqs: uint64 = 0                 # interrupts raised
+mdm_unrouted: uint64 = 0             # requests no enabled channel took
+mdm_unsupported: uint64 = 0
+mdm_wr_fn: Fn[int32, uint64, uint32, uint32]   # (address, value, bytes)
+mdm_irq_fn: Fn[int32, uint32]
+mdm_irq_set: uint32 = 0
+
+
+def mdm_reset():
+    mdm_erq = 0
+    mdm_int = 0
+    mdm_err = 0
+    mdm_cr = 0
+    i: uint32 = 0
+    while i < 512:
+        mdm_tcd[i] = 0
+        i = i + 1
+    i = 0
+    while i < 32:
+        mdm_chcfg[i] = 0
+        i = i + 1
+    mdm_minor = 0
+    mdm_majors = 0
+    mdm_irqs = 0
+    mdm_unrouted = 0
+    mdm_unsupported = 0
+
+
+def _h(ch: uint32, off: uint32) -> uint32:
+    return cast[uint32](mdm_tcd[ch * 16 + off / 2])
+
+
+def _seth(ch: uint32, off: uint32, v: uint32):
+    mdm_tcd[ch * 16 + off / 2] = cast[uint16](v)
+
+
+def _w(ch: uint32, off: uint32) -> uint32:
+    return _h(ch, off) | (_h(ch, off + 2) << 16)
+
+
+def _setw(ch: uint32, off: uint32, v: uint32):
+    _seth(ch, off, v & 0xFFFF)
+    _seth(ch, off + 2, v >> 16)
+
+
+def mdm_rd(off: uint64) -> uint32:
+    if off == 0x0:
+        return mdm_cr
+    if off == 0xC:
+        return mdm_erq
+    if off == 0x24:
+        return mdm_int
+    if off == 0x2C:
+        return mdm_err
+    if off >= 0x1000 and off < 0x1400:
+        t: uint32 = cast[uint32](off - 0x1000)
+        return _w(t / 32, t % 32)
+    return 0
+
+
+def mdm_wr(off: uint64, v: uint32):
+    if off == 0x0:
+        mdm_cr = v
+    elif off == 0xC:
+        mdm_erq = v
+    elif off == 0x24:
+        mdm_int = mdm_int & (0xFFFFFFFF ^ v)
+    elif off == 0x2C:
+        mdm_err = mdm_err & (0xFFFFFFFF ^ v)
+    elif off >= 0x1000 and off < 0x1400:
+        t: uint32 = cast[uint32](off - 0x1000)
+        _setw(t / 32, t % 32, v)
+    else:
+        mdm_unsupported = mdm_unsupported + 1
+
+
+def mdm_rd16(off: uint64) -> uint32:
+    if off >= 0x1000 and off < 0x1400:
+        t: uint32 = cast[uint32](off - 0x1000)
+        return _h(t / 32, t % 32)
+    return mdm_rd(off) & 0xFFFF
+
+
+def mdm_wr16(off: uint64, v: uint32):
+    if off >= 0x1000 and off < 0x1400:
+        t: uint32 = cast[uint32](off - 0x1000)
+        _seth(t / 32, t % 32, v & 0xFFFF)
+    else:
+        mdm_unsupported = mdm_unsupported + 1
+
+
+def mmx_rd(off: uint64) -> uint32:
+    if off < 128:
+        return mdm_chcfg[off / 4]
+    return 0
+
+
+def mmx_wr(off: uint64, v: uint32):
+    if off < 128:
+        mdm_chcfg[off / 4] = v
+
+
+def _sz(code: uint32) -> uint32:
+    if code == 0:
+        return 1
+    if code == 1:
+        return 2
+    if code == 2:
+        return 4
+    return 0
+
+
+def _raise(ch: uint32):
+    mdm_int = mdm_int | (cast[uint32](1) << ch)
+    mdm_irqs = mdm_irqs + 1
+    if mdm_irq_set != 0:
+        mdm_irq_fn(ch)
+
+
+def _sext16(v: uint32) -> int64:
+    if v >= 32768:
+        return cast[int64](v) - 65536
+    return cast[int64](v)
+
+
+def _sext32(v: uint32) -> int64:
+    if v >= 0x80000000:
+        return cast[int64](v) - 0x100000000
+    return cast[int64](v)
+
+
+# A request of DMAMUX source `src`.  1 when a channel served it.
+def mdm_request(src: uint32) -> int32:
+    ch: uint32 = 0
+    while ch < 32:
+        if (mdm_chcfg[ch] & 0x80000000) != 0 and (mdm_chcfg[ch] & 0x7F) == src and ((mdm_erq >> ch) & 1) != 0:
+            break
+        ch = ch + 1
+    if ch == 32:
+        mdm_unrouted = mdm_unrouted + 1
+        return 0
+    attr: uint32 = _h(ch, 6)
+    ss: uint32 = _sz((attr >> 8) & 7)
+    ds: uint32 = _sz(attr & 7)
+    nb: uint32 = _w(ch, 8)
+    csr: uint32 = _h(ch, 0x1C)
+    if ss == 0 or ds == 0 or nb == 0 or nb > 64 or (nb % ss) != 0 or (nb % ds) != 0 or (mdm_cr & 0x80) != 0 or (csr & 0x18) != 0:
+        mdm_unsupported = mdm_unsupported + 1
+        mdm_err = mdm_err | (cast[uint32](1) << ch)
+        return 1
+    sa: uint32 = _w(ch, 0)
+    da: uint32 = _w(ch, 0x10)
+    soff: int64 = _sext16(_h(ch, 4))
+    doff: int64 = _sext16(_h(ch, 0x14))
+    # the minor loop: bytes through a small buffer, source units then destination units
+    tmp: Array[64, uint8]
+    k: uint32 = 0
+    while k < nb:
+        p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](sa))
+        j: uint32 = 0
+        while j < ss:
+            tmp[k + j] = p[j]
+            j = j + 1
+        sa = cast[uint32](cast[int64](sa) + soff)
+        k = k + ss
+    k = 0
+    while k < nb:
+        v: uint32 = 0
+        j2: uint32 = 0
+        while j2 < ds:
+            v = v | (cast[uint32](tmp[k + j2]) << (8 * j2))
+            j2 = j2 + 1
+        mdm_wr_fn(cast[uint64](da), v, ds)
+        da = cast[uint32](cast[int64](da) + doff)
+        k = k + ds
+    mdm_minor = mdm_minor + 1
+    citer: uint32 = (_h(ch, 0x16) & 0x7FFF) - 1
+    biter: uint32 = _h(ch, 0x1E) & 0x7FFF
+    if citer == 0:
+        sa = cast[uint32](cast[int64](sa) + _sext32(_w(ch, 0xC)))
+        da = cast[uint32](cast[int64](da) + _sext32(_w(ch, 0x18)))
+        citer = biter
+        _seth(ch, 0x1C, csr | 0x80)     # DONE
+        mdm_majors = mdm_majors + 1
+        _setw(ch, 0, sa)
+        _setw(ch, 0x10, da)
+        _seth(ch, 0x16, citer)
+        if (csr & 2) != 0:
+            _raise(ch)
+        return 1
+    _setw(ch, 0, sa)
+    _setw(ch, 0x10, da)
+    _seth(ch, 0x16, citer)
+    if citer == biter / 2 and (csr & 4) != 0:
+        _raise(ch)
+    return 1

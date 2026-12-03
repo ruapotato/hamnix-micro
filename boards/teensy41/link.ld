@@ -9,8 +9,10 @@
  *                     keeps the last 256 KB for its EEPROM emulation and the
  *                     restore program, so an image may use 7936 KB.
  *   ITCM  0x00000000  FlexRAM bank 0 (32 KB).  Nothing is linked there: its
- *                     first 4 KB are the MPU's null-pointer guard, the rest
- *                     is free for later.
+ *                     first 4 KB are the MPU's null-pointer guard; the next
+ *                     26 KB are the sound output's DMA buffer and ring
+ *                     (__audio_mem_*, below; boards/teensy41/devices.ad);
+ *                     the last 2 KB are free.
  *   DTCM  0x20000000  FlexRAM banks 1-9 (288 KB), zero wait states, not
  *                     executable (the M7 does not fetch from DTCM), not
  *                     cached: kernel data, stacks, kernel heap.
@@ -49,6 +51,16 @@ __flexram_bank_config = 0x555AAAAB;  /* bank 0 ITCM (11), 1-9 DTCM (10), 10-15 O
  * a 256 KB boundary (0x20280000); 704 KB holds both.  Every further bank of
  * DTCM is kernel heap, which also holds the data of files in / (tmpfs).
  * tests/imxrt/t41mem.sh runs the shell session in exactly this map. */
+/* The sound output's memory (drivers/audio/audio.ad, soc/imxrt1062/mqs.ad):
+ * the eDMA's 2 KB double buffer and a 24 KB ring (6144 stereo frames, 139 ms
+ * at 44.1 kHz), in ITCM above the null-pointer guard.  ITCM is otherwise
+ * unused, costs no kernel heap, and is not cached; the eDMA reaches it
+ * through the core's AHB slave port (not yet tried on a board:
+ * docs/audio.md).  Anything else put in ITCM must stay out of this range. */
+__audio_mem_start = ORIGIN(ITCM) + 0x1000;
+__audio_mem_end = __audio_mem_start + 26K;
+ASSERT(__audio_mem_end <= ORIGIN(ITCM) + LENGTH(ITCM), "the audio memory does not fit in ITCM")
+
 __stack_size = 0x4000;               /* handler-mode (MSP) stack */
 __user_size  = 0x4000;               /* shared arena of in-image unprivileged
                                         threads: 16 KB, none in this image */

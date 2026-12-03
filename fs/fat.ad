@@ -597,7 +597,16 @@ def _emit_name(buf: Ptr[uint8], pos: uint64, max: uint64,
                entry: Ptr[uint8]) -> uint64:
     # Format an 8.3 directory entry as "NAME.EXT\n" in buf at `pos`,
     # truncating to keep us under `max`. Returns the new pos. Skips
-    # the trailing spaces in both halves.
+    # the trailing spaces in both halves.  Byte 12's case flags (Windows
+    # NT's, which mtools writes too: 0x08 the name in lower case, 0x10
+    # the extension) are honoured: "adpcm.wav" stored as ADPCM.WAV without
+    # a long name lists as adpcm.wav.
+    lo_name: uint8 = 0
+    lo_ext: uint8 = 0
+    if (entry[12] & 0x08) != 0:
+        lo_name = 32
+    if (entry[12] & 0x10) != 0:
+        lo_ext = 32
     out: uint64 = pos
     # Name half (8 bytes).
     i: uint64 = 0
@@ -607,6 +616,8 @@ def _emit_name(buf: Ptr[uint8], pos: uint64, max: uint64,
             break
         if out + 1 >= max:
             return out
+        if c >= 65 and c <= 90:
+            c = c + lo_name
         buf[out] = c
         out = out + 1
         i = i + 1
@@ -623,6 +634,8 @@ def _emit_name(buf: Ptr[uint8], pos: uint64, max: uint64,
                 break
             if out + 1 >= max:
                 return out
+            if c >= 65 and c <= 90:
+                c = c + lo_ext
             buf[out] = c
             out = out + 1
             j = j + 1
@@ -632,16 +645,38 @@ def _emit_name(buf: Ptr[uint8], pos: uint64, max: uint64,
     return out
 
 
+# One "NAME\n" line from a decoded long name; buf[pos..] as _emit_name.
+def _emit_long(buf: Ptr[uint8], pos: uint64, max: uint64, name: Ptr[uint8]) -> uint64:
+    out: uint64 = pos
+    i: uint64 = 0
+    while name[i] != 0:
+        if out + 1 >= max:
+            return out
+        buf[out] = name[i]
+        out = out + 1
+        i = i + 1
+    if out + 1 < max:
+        buf[out] = 10
+        out = out + 1
+    return out
+
+
 def fat_listdir(path: Ptr[char], buf: Ptr[uint8],
                 count: uint64) -> int64:
     # Walks the directory at `path` and packs its non-skipped entries
-    # into `buf` as a stream of "NAME.EXT\n" lines. Returns total
-    # bytes written. -1 on path-not-found / not-a-dir / count == 0.
+    # into `buf` as a stream of "NAME\n" lines: an entry's VFAT long name
+    # when the LFN slots before it belong to it (the checksum, as in
+    # lookup; Hamnix Micro, 2026-12-02: a music player lists "A long
+    # tone.wav", not "ALONGT~1.WAV"), else its 8.3 name "NAME.EXT".
+    # Returns total bytes written. -1 on path-not-found / not-a-dir /
+    # count == 0.
     if count == 0:
         return -1
     cluster: uint64 = _fat_resolve_dir(path)
     if cluster == 0:
         return -1
+    collected: uint64 = 0
+    seen_cksum: uint8 = 0
     pos: uint64 = 0
     hops: uint64 = _fat_chain_cap()
     while _is_end_of_chain(cast[uint32](cluster)) == 0 and cluster != 0:
@@ -661,8 +696,24 @@ def fat_listdir(path: Ptr[char], buf: Ptr[uint8],
                 if first_byte == 0:
                     return cast[int64](pos)     # end-of-directory
                 attr: uint8 = entry[11]
-                if first_byte != 0xE5 and attr != 0x0F:
-                    pos = _emit_name(buf, pos, count, entry)
+                if first_byte == 0xE5:
+                    collected = 0
+                elif attr == 0x0F:
+                    if collected < 20:
+                        memcpy(cast[Ptr[uint8]](cast[uint64](&_lk_lfn_collect[0]) + collected * 32), entry, 32)
+                        seen_cksum = entry[13]
+                        collected = collected + 1
+                    else:
+                        collected = 0
+                else:
+                    done: uint32 = 0
+                    if collected > 0 and _fat_lfn_checksum(entry) == seen_cksum:
+                        if _fat_decode_lfn_run(&_lk_lfn_collect[0], collected, &_lk_lfn_decoded[0], 272) > 0:
+                            pos = _emit_long(buf, pos, count, &_lk_lfn_decoded[0])
+                            done = 1
+                    if done == 0:
+                        pos = _emit_name(buf, pos, count, entry)
+                    collected = 0
                     if pos + 1 >= count:
                         return cast[int64](pos)
                 ei = ei + 1

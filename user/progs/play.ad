@@ -1,0 +1,603 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- play [-q] [-o OUT] FILE...: play WAV files on /dev/audio.
+#
+# Formats: PCM 8-bit (unsigned) and 16-bit (signed), mono or stereo, and
+# IMA ADPCM (WAV format 0x11, "DVI ADPCM": 4 bits a sample, a quarter of
+# 16-bit PCM), mono or stereo.  Anything else (24/32-bit, float, other
+# codecs, more than two channels) is refused with a message.
+#
+# Rates: /dev/audio makes every rate from 8000 to 48000 Hz exactly (the
+# Teensy's audio PLL), so such a file goes out as it is: `rate N` to
+# /dev/audioctl, then the samples.  A file from 4000 to 192000 Hz outside
+# that range is resampled to the nearest end (48000 or 8000 Hz) by linear
+# interpolation (no filter: a 96 kHz file loses nothing audible, an 8 kHz
+# one upsampled is as dull as it was); others are refused.
+#
+# The samples go out as 16-bit stereo (mono is doubled).  The program
+# writes `title NAME` (the file's name without its directory and
+# extension) so the shell can show what plays, then the samples; it
+# returns when the last of them is in the device's ring (about 0.1 s
+# before the sound ends).  Without -q it prints a line about each file.
+# -o OUT writes the samples (s16le stereo, at the rate printed) to OUT
+# instead, as fast as they decode (`play -o /dev/null x.wav` times the
+# decoder; `play -o x.raw x.wav; cat x.raw > /dev/audio` plays it later).
+# Exit status: 0, or 1 if a file could not be played.
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+
+OUT_RATE_MIN: uint32 = 8000
+OUT_RATE_MAX: uint32 = 48000
+IN_RATE_MIN: uint32 = 4000
+IN_RATE_MAX: uint32 = 192000
+OB_FRAMES: uint32 = 1024
+
+quiet: uint32 = 0
+fd_audio: int32 = -1
+fd_ctl: int32 = -1
+
+# the file, read through a buffer
+rd_fd: int32 = -1
+rd_buf: Array[4096, uint8]
+rd_pos: uint32 = 0
+rd_len: uint32 = 0
+rd_eof: uint32 = 0
+
+# what the header said
+w_fmt: uint32 = 0                    # 1 PCM, 0x11 IMA ADPCM
+w_ch: uint32 = 0
+w_rate: uint32 = 0
+w_bits: uint32 = 0
+w_align: uint32 = 0
+w_spb: uint32 = 0                    # ADPCM: samples per block (per channel)
+w_data: uint32 = 0                   # bytes of the data chunk
+
+# output: frames of left | right << 16, written to /dev/audio when full
+ob: Array[1024, uint32]
+ob_n: uint32 = 0
+out_frames: uint64 = 0
+wr_fail: uint32 = 0
+
+# linear resampler: step = in / out in 16.16; the previous input frame
+rs_on: uint32 = 0
+rs_step: uint32 = 0
+rs_phase: uint32 = 0
+rs_pl: int32 = 0
+rs_pr: int32 = 0
+rs_have: uint32 = 0
+
+# IMA ADPCM tables (filled from text at start: a program run in place
+# from flash has no initialised global arrays of its own)
+ima_step: Array[89, int32]
+ima_idx: Array[16, int32]
+blk: Array[4096, uint8]
+
+line: Array[160, uint8]
+ln: uint32 = 0
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def wr(fd: int32, s: Ptr[uint8]):
+    sys_write(fd, s, cast[uint64](slen(s)))
+
+
+def ls(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0 and ln < 158:
+        line[ln] = s[i]
+        ln = ln + 1
+        i = i + 1
+
+
+def lu(v: uint64):
+    d: Array[24, uint8]
+    k: uint32 = 0
+    while k == 0 or v != 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0 and ln < 158:
+        k = k - 1
+        line[ln] = d[k]
+        ln = ln + 1
+
+
+def lflush(fd: int32):
+    sys_write(fd, &line[0], cast[uint64](ln))
+    ln = 0
+
+
+def say(fd: int32, a: Ptr[uint8], b: Ptr[uint8], c: Ptr[uint8]):
+    ls("play: ")
+    ls(a)
+    ls(b)
+    ls(c)
+    ls("\n")
+    lflush(fd)
+
+
+# Numbers separated by blanks into t[0..n).
+def table(s: Ptr[uint8], t: Ptr[int32], n: uint32):
+    i: uint32 = 0
+    k: uint32 = 0
+    while k < n:
+        while s[i] == 32:
+            i = i + 1
+        neg: uint32 = 0
+        if s[i] == 45:
+            neg = 1
+            i = i + 1
+        v: int32 = 0
+        while s[i] >= 48 and s[i] <= 57:
+            v = v * 10 + cast[int32](s[i] - 48)
+            i = i + 1
+        if neg != 0:
+            v = 0 - v
+        t[k] = v
+        k = k + 1
+
+
+def ima_init():
+    table("7 8 9 10 11 12 13 14 16 17 19 21 23 25 28 31 34 37 41 45 50 55 60 66 73 80 88 97 107 118 130 143 157 173 190 209 230 253 279 307 337 371 408 449 494 544 598 658 724 796 876 963 1060 1166 1282 1411 1552 1707 1878 2066 2272 2499 2749 3024 3327 3660 4026 4428 4871 5358 5894 6484 7132 7845 8630 9493 10442 11487 12635 13899 15289 16818 18500 20350 22385 24623 27086 29794 32767", &ima_step[0], 89)
+    table("-1 -1 -1 -1 2 4 6 8 -1 -1 -1 -1 2 4 6 8", &ima_idx[0], 16)
+
+
+# ---- reading --------------------------------------------------------------------
+def rd_open(path: Ptr[uint8]) -> int32:
+    rd_fd = sys_open(cast[Ptr[char]](path))
+    rd_pos = 0
+    rd_len = 0
+    rd_eof = 0
+    return rd_fd
+
+
+def rd_fill() -> uint32:
+    if rd_pos < rd_len:
+        return rd_len - rd_pos
+    if rd_eof != 0:
+        return 0
+    n: int64 = sys_read(rd_fd, &rd_buf[0], 4096)
+    rd_pos = 0
+    if n <= 0:
+        rd_len = 0
+        rd_eof = 1
+        return 0
+    rd_len = cast[uint32](n)
+    return rd_len
+
+
+# Up to n bytes into dst; how many there were.
+def rd_bytes(dst: Ptr[uint8], n: uint32) -> uint32:
+    got: uint32 = 0
+    while got < n:
+        a: uint32 = rd_fill()
+        if a == 0:
+            break
+        if a > n - got:
+            a = n - got
+        i: uint32 = 0
+        while i < a:
+            dst[got + i] = rd_buf[rd_pos + i]
+            i = i + 1
+        rd_pos = rd_pos + a
+        got = got + a
+    return got
+
+
+def rd_skip(n: uint32) -> uint32:
+    got: uint32 = 0
+    while got < n:
+        a: uint32 = rd_fill()
+        if a == 0:
+            break
+        if a > n - got:
+            a = n - got
+        rd_pos = rd_pos + a
+        got = got + a
+    return got
+
+
+def le16(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8)
+
+
+def le32(p: Ptr[uint8]) -> uint32:
+    return le16(p) | (le16(&p[2]) << 16)
+
+
+def tag(p: Ptr[uint8], t: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0] == t[0] and p[1] == t[1] and p[2] == t[2] and p[3] == t[3])
+
+
+# The RIFF/WAVE header up to the data chunk.  0, or a message.
+def header() -> Ptr[uint8]:
+    h: Array[40, uint8]
+    if rd_bytes(&h[0], 12) != 12 or tag(&h[0], "RIFF") == 0 or tag(&h[8], "WAVE") == 0:
+        return "not a WAV file (no RIFF/WAVE header)"
+    w_fmt = 0
+    while 1 == 1:
+        if rd_bytes(&h[0], 8) != 8:
+            return "no data chunk"
+        sz: uint32 = le32(&h[4])
+        if tag(&h[0], "fmt ") != 0:
+            if sz < 16 or sz > 40:
+                return "a fmt chunk of an odd size"
+            if rd_bytes(&h[0], sz) != sz:
+                return "the file ends in its fmt chunk"
+            w_fmt = le16(&h[0])
+            w_ch = le16(&h[2])
+            w_rate = le32(&h[4])
+            w_align = le16(&h[12])
+            w_bits = le16(&h[14])
+            if w_fmt == 0xFFFE and sz >= 40:
+                w_fmt = le16(&h[24])     # WAVE_FORMAT_EXTENSIBLE: the sub-format's tag
+            if w_fmt == 0x11 and sz >= 20:
+                w_spb = le16(&h[18])
+            if (sz & 1) != 0:
+                rd_skip(1)
+        elif tag(&h[0], "data") != 0:
+            w_data = sz
+            if w_fmt == 0:
+                return "a data chunk before the fmt chunk"
+            return cast[Ptr[uint8]](0)
+        else:
+            rd_skip(sz + (sz & 1))      # LIST, fact, cue ...
+
+
+# ---- output ----------------------------------------------------------------------
+def ob_flush():
+    if ob_n == 0 or wr_fail != 0:
+        ob_n = 0
+        return
+    want: uint64 = cast[uint64](ob_n) * 4
+    r: int64 = sys_write(fd_audio, cast[Ptr[uint8]](&ob[0]), want)
+    if r != cast[int64](want):
+        wr_fail = 1
+    out_frames = out_frames + cast[uint64](ob_n)
+    ob_n = 0
+
+
+def put(l: int32, r: int32):
+    ob[ob_n] = (cast[uint32](l) & 0xFFFF) | (cast[uint32](r) << 16)
+    ob_n = ob_n + 1
+    if ob_n == OB_FRAMES:
+        ob_flush()
+
+
+# One decoded frame: out, or through the resampler.
+def frame(l: int32, r: int32):
+    if rs_on == 0:
+        put(l, r)
+        return
+    if rs_have == 0:
+        rs_pl = l
+        rs_pr = r
+        rs_have = 1
+        return
+    # outputs between the previous frame (phase 0) and this one (65536)
+    while rs_phase < 65536:
+        f: int64 = cast[int64](rs_phase)
+        put(rs_pl + cast[int32](cast[int64](l - rs_pl) * f / 65536), rs_pr + cast[int32](cast[int64](r - rs_pr) * f / 65536))
+        rs_phase = rs_phase + rs_step
+    rs_phase = rs_phase - 65536
+    rs_pl = l
+    rs_pr = r
+
+
+def s8(b: uint8) -> int32:
+    return (cast[int32](b) - 128) * 256
+
+
+def s16(p: Ptr[uint8]) -> int32:
+    v: int32 = cast[int32](le16(p))
+    if v >= 32768:
+        v = v - 65536
+    return v
+
+
+# ---- decoding --------------------------------------------------------------------
+def play_pcm():
+    fsz: uint32 = w_ch * (w_bits / 8)
+    b: Array[4, uint8]
+    left: uint32 = w_data
+    while left >= fsz and wr_fail == 0:
+        a: uint32 = rd_fill()
+        if a == 0:
+            break
+        if a < fsz:
+            # a frame split by the buffer's end: byte by byte
+            if rd_bytes(&b[0], fsz) != fsz:
+                break
+            left = left - fsz
+            pcm_frame(&b[0])
+            continue
+        # the whole frames in the buffer, read where they are
+        n: uint32 = a / fsz
+        if n > left / fsz:
+            n = left / fsz
+        p: Ptr[uint8] = &rd_buf[rd_pos]
+        i: uint32 = 0
+        while i < n:
+            pcm_frame(&p[i * fsz])
+            i = i + 1
+        rd_pos = rd_pos + n * fsz
+        left = left - n * fsz
+
+
+def pcm_frame(p: Ptr[uint8]):
+    l: int32 = 0
+    r: int32 = 0
+    if w_bits == 8:
+        l = s8(p[0])
+        r = l
+        if w_ch == 2:
+            r = s8(p[1])
+    else:
+        l = s16(&p[0])
+        r = l
+        if w_ch == 2:
+            r = s16(&p[2])
+    frame(l, r)
+
+
+class Ima:
+    pred: int32
+    idx: int32
+
+
+def ima_nib(st: Ptr[Ima], n: uint32) -> int32:
+    step: int32 = ima_step[st[0].idx]
+    d: int32 = step / 8
+    if (n & 1) != 0:
+        d = d + step / 4
+    if (n & 2) != 0:
+        d = d + step / 2
+    if (n & 4) != 0:
+        d = d + step
+    p: int32 = st[0].pred
+    if (n & 8) != 0:
+        p = p - d
+    else:
+        p = p + d
+    if p > 32767:
+        p = 32767
+    if p < -32768:
+        p = -32768
+    st[0].pred = p
+    i: int32 = st[0].idx + ima_idx[n & 15]
+    if i < 0:
+        i = 0
+    if i > 88:
+        i = 88
+    st[0].idx = i
+    return p
+
+
+# One block of blockAlign bytes: a 4-byte header a channel (the first
+# sample, the step index), then nibbles, low first; stereo interleaves
+# 4 bytes (8 samples) of each channel.
+def ima_block(n: uint32):
+    st: Array[2, Ima]
+    c: uint32 = 0
+    while c < w_ch:
+        st[c].pred = s16(&blk[c * 4])
+        st[c].idx = cast[int32](blk[c * 4 + 2])
+        if st[c].idx > 88:
+            st[c].idx = 88
+        c = c + 1
+    if w_ch == 1:
+        frame(st[0].pred, st[0].pred)
+    else:
+        frame(st[0].pred, st[1].pred)
+    total: uint32 = w_spb
+    have: uint32 = (n - 4 * w_ch) * 2 / w_ch + 1         # a short last block
+    if have < total:
+        total = have
+    k: uint32 = 1
+    if w_ch == 1:
+        p: uint32 = 4
+        while k < total:
+            b: uint32 = cast[uint32](blk[p + (k - 1) / 2])
+            nib: uint32 = b & 15
+            if ((k - 1) & 1) != 0:
+                nib = b >> 4
+            v: int32 = ima_nib(&st[0], nib)
+            frame(v, v)
+            k = k + 1
+        return
+    # stereo: groups of 8 samples, 4 bytes left then 4 bytes right
+    o: Array[16, int32]
+    g: uint32 = 0
+    while k < total:
+        base: uint32 = 8 + g * 8
+        j: uint32 = 0
+        while j < 8:
+            bl: uint32 = cast[uint32](blk[base + j / 2])
+            br: uint32 = cast[uint32](blk[base + 4 + j / 2])
+            if (j & 1) == 0:
+                o[j] = ima_nib(&st[0], bl & 15)
+                o[8 + j] = ima_nib(&st[1], br & 15)
+            else:
+                o[j] = ima_nib(&st[0], bl >> 4)
+                o[8 + j] = ima_nib(&st[1], br >> 4)
+            j = j + 1
+        j = 0
+        while j < 8 and k < total:
+            frame(o[j], o[8 + j])
+            k = k + 1
+            j = j + 1
+        g = g + 1
+
+
+def play_ima():
+    left: uint32 = w_data
+    while left > 4 * w_ch and wr_fail == 0:
+        n: uint32 = w_align
+        if n > left:
+            n = left
+        got: uint32 = rd_bytes(&blk[0], n)
+        if got <= 4 * w_ch:
+            break
+        ima_block(got)
+        left = left - got
+
+
+# ---- a file ------------------------------------------------------------------------
+def ctl(a: Ptr[uint8], v: uint64, b: Ptr[uint8]):
+    if fd_ctl < 0:
+        return
+    ls(a)
+    if b == cast[Ptr[uint8]](0):
+        lu(v)
+    else:
+        ls(b)
+    sys_write(fd_ctl, &line[0], cast[uint64](ln))
+    ln = 0
+
+
+# The name for "title": no directory, no extension.
+def title(path: Ptr[uint8], out: Ptr[uint8]):
+    s: uint32 = 0
+    i: uint32 = 0
+    while path[i] != 0:
+        if path[i] == 47:
+            s = i + 1
+        i = i + 1
+    e: uint32 = i
+    k: uint32 = s
+    while k < i:
+        if path[k] == 46:
+            e = k
+        k = k + 1
+    n: uint32 = 0
+    while s < e and n < 47:
+        out[n] = path[s]
+        n = n + 1
+        s = s + 1
+    out[n] = 0
+
+
+def play_file(path: Ptr[uint8]) -> int32:
+    if rd_open(path) < 0:
+        say(2, path, ": ", "cannot open")
+        return 1
+    msg: Ptr[uint8] = header()
+    if msg == cast[Ptr[uint8]](0):
+        if w_ch < 1 or w_ch > 2:
+            msg = "only mono and stereo"
+        elif w_fmt == 1 and w_bits != 8 and w_bits != 16:
+            msg = "only 8- and 16-bit PCM (and IMA ADPCM)"
+        elif w_fmt == 0x11 and (w_bits != 4 or w_align < 4 * w_ch + 1 or w_align > 4096 or w_spb < 2):
+            msg = "an IMA ADPCM header it cannot use"
+        elif w_fmt != 1 and w_fmt != 0x11:
+            msg = "only PCM and IMA ADPCM (format 1 or 0x11)"
+        elif w_rate < IN_RATE_MIN or w_rate > IN_RATE_MAX:
+            msg = "a sample rate outside 4000..192000 Hz"
+    if msg != cast[Ptr[uint8]](0):
+        say(2, path, ": ", msg)
+        sys_close(rd_fd)
+        return 1
+    out: uint32 = w_rate
+    rs_on = 0
+    if w_rate > OUT_RATE_MAX:
+        out = OUT_RATE_MAX
+    if w_rate < OUT_RATE_MIN:
+        out = OUT_RATE_MIN
+    if out != w_rate:
+        rs_on = 1
+        rs_step = cast[uint32](cast[uint64](w_rate) * 65536 / cast[uint64](out))
+        rs_phase = 0
+        rs_have = 0
+    nm: Array[48, uint8]
+    title(path, &nm[0])
+    ctl("rate ", cast[uint64](out), cast[Ptr[uint8]](0))
+    ctl("title ", 0, &nm[0])
+    if quiet == 0:
+        ls("play: ")
+        ls(&nm[0])
+        ls(": ")
+        lu(cast[uint64](w_rate))
+        ls(" Hz ")
+        if w_fmt == 0x11:
+            ls("IMA ADPCM")
+        else:
+            lu(cast[uint64](w_bits))
+            ls("-bit PCM")
+        if w_ch == 2:
+            ls(" stereo")
+        else:
+            ls(" mono")
+        if rs_on != 0:
+            ls(", resampled to ")
+            lu(cast[uint64](out))
+            ls(" Hz")
+        ls("\n")
+        lflush(1)
+    out_frames = 0
+    wr_fail = 0
+    if w_fmt == 0x11:
+        play_ima()
+    else:
+        play_pcm()
+    ob_flush()
+    sys_close(rd_fd)
+    if wr_fail != 0:
+        say(2, path, ": ", "/dev/audio stopped taking samples")
+        return 1
+    if quiet == 0:
+        ls("play: ")
+        lu(out_frames)
+        ls(" frames, ")
+        lu(out_frames * 10 / cast[uint64](out) / 10)
+        ls(".")
+        lu(out_frames * 10 / cast[uint64](out) % 10)
+        ls(" s\n")
+        lflush(1)
+    return 0
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    a: int32 = 1
+    out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    while a < argc and cast[Ptr[uint8]](argv[a])[0] == 45 and slen(cast[Ptr[uint8]](argv[a])) == 2:
+        o: uint8 = cast[Ptr[uint8]](argv[a])[1]
+        if o == 113:
+            quiet = 1
+        elif o == 111 and a + 1 < argc:
+            a = a + 1
+            out = cast[Ptr[uint8]](argv[a])
+        else:
+            break
+        a = a + 1
+    if a >= argc:
+        wr(2, "usage: play [-q] [-o OUT] FILE.wav...\n")
+        return 1
+    if out != cast[Ptr[uint8]](0):
+        fd_audio = sys_open_write(out)
+        if fd_audio < 0:
+            say(2, out, ": ", "cannot write")
+            return 1
+    else:
+        fd_audio = sys_open_mode("/dev/audio", 1)
+        fd_ctl = sys_open_mode("/dev/audioctl", 1)
+        if fd_audio < 0 or fd_ctl < 0:
+            wr(2, "play: no /dev/audio on this board\n")
+            return 1
+    ima_init()
+    rc: int32 = 0
+    while a < argc:
+        if play_file(cast[Ptr[uint8]](argv[a])) != 0:
+            rc = 1
+        a = a + 1
+    return rc

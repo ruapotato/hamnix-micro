@@ -19,7 +19,7 @@
 from kernel.start import hmicro_start
 from kernel.fault import hmicro_fault
 from kernel.print import kputs, kputc, kput_u64, kput_hex32
-from soc.imxrt.reg import m_iomuxc, m_ccm, m_analog, m_unmodelled, m_unmodelled_addr
+from soc.imxrt.reg import reg_rd, m_iomuxc, m_ccm, m_analog, m_gpr, m_unmodelled, m_unmodelled_addr
 from soc.imxrt.delay import model_time_us
 from tests.imxrt.models.lpuart_model import mu_reset_all, mu_rx_inject, mu_irq, mu_baud_hz, mu_wire, mu_wire_n, mu_tx_lost, mu_stuck, mu_cfg, mu_ctrl, mu_fifo, mu_baud, mu_flags, mu_tick
 from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_mem, mi_busy, mi_log, mi_log_n, mi_nack_autostop, mi_arb_lose, mi_stall, mi_mcr, mi_mccr0, mi_cfg, mi_starts, mi_stops, mi_txn, mi_tx_lost
@@ -31,6 +31,9 @@ from soc.imxrt.lpspi import lpspi_divider, lpspi_init, lpspi_transfer
 from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, gpio_read
 from soc.imxrt.iomuxc import iomuxc_pin
 from soc.imxrt.usdhc import usdhc_clock_fields, usdhc_sdclk_hz
+from soc.imxrt1062.mqs import mqs_clock_plan, mqs_init, mqs_start, mqs_stop, mqs_ramp_down, mqs_rate_now, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_on, mqs_rn, dma0_irq_handler, mp_n1, mp_n2, mp_pll, mp_div, mp_num, mp_denom, MQS_BLOCK
+from tests.imxrt.models.sai_model import msa_reset, msa_tick, msa_mqs_ok, msa_fs, msa_out_fn, msa_out_set, msa_empty, msa_frames, msa_tcsr, msa_unserved, msa_badcfg
+from tests.imxrt.models.edma_model import mdm_reset, mdm_irq_fn, mdm_irq_set, mdm_irqs, mdm_unrouted, mdm_unsupported, mdm_erq, mdm_chcfg
 from soc.imxrt1062.soc import clk_compute, clk_pfd, clk_regs, clk_freq, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, ccm_gate_on, ccm_gate_off, CCM_GATE_LPUART6, CCM_GATE_USDHC1, CLK_CACRR, CLK_CBCDR, CLK_CBCMR, CLK_CSCMR1, CLK_CSCDR1, CLK_CSCDR2, CLK_PLL_ARM, CLK_PLL_SYS, CLK_PLL_SYS_NUM, CLK_PLL_SYS_DENOM, CLK_PLL_USB1, CLK_PFD_480, CLK_PFD_528, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI
 
 LPUART6_T: uint64 = 0x40198000
@@ -417,6 +420,122 @@ def test_lpspi():
     check(cast[uint32](r == 0 and (ms_tcr & 0xC0000000) == 0xC0000000 and ms_win_n == 5), "lpspi: mode 3 puts CPOL and CPHA in the command word")
 
 
+# ---- MQS: SAI3 + eDMA + PLL4 (soc/imxrt1062/mqs.ad) ------------------------------
+au_dma: Array[512, uint32]           # the DMA double buffer (2 x MQS_BLOCK frames)
+au_next: uint32 = 0                  # the next frame number the fill function makes
+au_seen: uint32 = 0                  # frames captured
+au_bad: uint32 = 0                   # captured frames out of sequence
+au_first: uint32 = 0xFFFFFFFF        # the first frame number captured
+au_ramp: uint32 = 0                  # frames of the DC ramp up before the first one
+au_rbad: uint32 = 0                  # ... that did not rise
+au_last: int32 = -40000
+au_down: uint32 = 0                  # counting the ramp down
+au_dn: uint32 = 0                    # its frames (left = right)
+au_dbad: uint32 = 0                  # ... that rose
+au_dlast: uint32 = 0
+
+
+def au_s16(v: uint32) -> int32:
+    r: int32 = cast[int32](v & 0xFFFF)
+    if r >= 32768:
+        r = r - 65536
+    return r
+
+
+# What the sink is asked for: frame number k as left = k, right = ~k (16 bits).
+def au_fill(dst: Ptr[uint32], n: uint32) -> int32:
+    i: uint32 = 0
+    while i < n:
+        dst[i] = (au_next & 0xFFFF) | ((0xFFFF ^ (au_next & 0xFFFF)) << 16)
+        au_next = au_next + 1
+        i = i + 1
+    return 0
+
+
+def au_out(v: uint32) -> int32:
+    l: uint32 = v & 0xFFFF
+    if au_down != 0:
+        if l == (v >> 16):
+            if au_dn > 0 and au_s16(l) > au_s16(au_dlast):
+                au_dbad = au_dbad + 1
+            au_dn = au_dn + 1
+            au_dlast = l
+        return 0
+    if au_first == 0xFFFFFFFF and l == (v >> 16):
+        if au_s16(l) < au_last:
+            au_rbad = au_rbad + 1
+        au_last = au_s16(l)
+        au_ramp = au_ramp + 1
+        return 0
+    if au_first == 0xFFFFFFFF:
+        au_first = l
+    want: uint32 = (au_first + au_seen) & 0xFFFF
+    if l != want or (v >> 16) != (0xFFFF ^ want):
+        au_bad = au_bad + 1
+    au_seen = au_seen + 1
+    return 0
+
+
+def au_irq(ch: uint32) -> int32:
+    dma0_irq_handler()                  # the interrupt, taken at once
+    return 0
+
+
+def au_plan_ok(fs: uint32) -> uint32:
+    if mqs_clock_plan(fs) != 0:
+        return 0
+    return cast[uint32](mp_pll >= 648000000 and mp_pll <= 1296000000 and mp_pll == cast[uint64](fs) * 256 * cast[uint64](mp_n1) * cast[uint64](mp_n2) and mp_n2 >= 1 and mp_n2 <= 64 and mp_div >= 27 and mp_div <= 54 and mp_num < mp_denom and cast[uint64](mp_div) * 24000000 + cast[uint64](mp_num) == mp_pll)
+
+
+def au_fs_model(rem: Ptr[uint64]) -> uint32:
+    return msa_fs(reg_rd(0x400D8070), reg_rd(0x400D8080), reg_rd(0x400D8090), reg_rd(0x400D8170), reg_rd(0x400FC01C), reg_rd(0x400FC028), rem)
+
+
+def test_mqs():
+    check(au_plan_ok(44100) & au_plan_ok(48000) & au_plan_ok(22050) & au_plan_ok(11025) & au_plan_ok(32000) & au_plan_ok(16000) & au_plan_ok(8000) & au_plan_ok(47999), "mqs: PLL4 plans for 8000..48000 Hz: 256 fs n1 n2, 648..1296 MHz, DIV + NUM / DENOM exact")
+    mqs_clock_plan(44100)
+    check(cast[uint32](mp_pll == 677376000 and mp_n1 == 4 and mp_n2 == 15), "mqs: 44.1 kHz is PLL4 677.376 MHz / 4 / 15 (PJRC's dividers)")
+    check(cast[uint32](mqs_clock_plan(7999) == -22 and mqs_clock_plan(48001) == -22), "mqs: rates outside 8000..48000 refused")
+    msa_reset()
+    mdm_reset()
+    msa_out_fn = au_out
+    msa_out_set = 1
+    mdm_irq_fn = au_irq
+    mdm_irq_set = 1
+    mqs_init(cast[uint64](&au_dma[0]), au_fill)
+    r: int32 = mqs_start(44100)
+    rem: Array[1, uint64]
+    fs: uint32 = au_fs_model(&rem[0])
+    check(cast[uint32](r == 44100 and fs == 44100 and rem[0] == 0), "mqs: started at 44100 Hz: the driver's and the model's own reading of the clock registers agree, exactly")
+    check(cast[uint32]((m_gpr[2] & 0x2000000) != 0 and (m_gpr[2] & 0x4FF0000) == 0 and (m_gpr[1] & 0x200C00) == 0x200000), "mqs: GPR2 MQS enabled, divider 0, oversampling 32; GPR1 SAI3 MCLK out from MCLK1")
+    check(cast[uint32]((m_ccm[0x68 / 4] & 0x30) == 0x30 and (m_ccm[0x7C / 4] & 0xC00CC0) == 0xC000C0), "mqs: clock gates MQS, SAI3, DMA on in run and wait")
+    check(msa_mqs_ok() & cast[uint32]((msa_tcsr & 0x90000001) == 0x90000001), "mqs: SAI3 set up as PJRC's AudioOutputMQS (2 x 16-bit words, BCLK = MCLK / 8), TE BCE FRDE")
+    check(cast[uint32](mdm_erq == 1 and mdm_chcfg[0] == (0x80000000 | 84)), "mqs: eDMA channel 0 on, DMAMUX source 84 (SAI3 TX)")
+    # the ramp (18 blocks at 44.1 kHz), then 4096 frames through the models
+    msa_tick(mqs_rn * MQS_BLOCK)
+    check(cast[uint32](mqs_rn == 18 and au_ramp == mqs_rn * MQS_BLOCK and au_rbad == 0 and au_seen == 0 and au_last < 0 and au_last > -100), "mqs: a start ramps the DC from 0 V up to the middle over 18 blocks (104 ms) before the first sample")
+    msa_tick(2048)
+    msa_tick(2048)
+    check(cast[uint32](au_seen == 4096 and au_bad == 0 and au_first == 0), "mqs: then 4096 frames sent in order, left and right where they belong, from the first")
+    check(cast[uint32](mqs_irqs >= 33 and mqs_irqs <= 35 and mdm_irqs == mqs_irqs and mqs_fifo_errors == 0 and mqs_dma_errors == 0 and msa_empty == 0 and mdm_unrouted == 0 and mdm_unsupported == 0 and msa_badcfg == 0), "mqs: one interrupt a half buffer, the FIFO never empty, no DMA errors")
+    info("mqs: DMA interrupts for the ramp and 4096 frames", mqs_irqs)
+    au_down = 1
+    mqs_ramp_down()
+    msa_tick((mqs_rn + 6) * MQS_BLOCK)
+    check(cast[uint32](mqs_on == 0 and (msa_tcsr & 0x80000000) == 0 and au_dn >= mqs_rn * MQS_BLOCK and au_dbad == 0 and au_dlast == 0x8000), "mqs: a stop ramps the DC back down to 0 V, holds it a block, then switches off")
+    r = mqs_start(48000)
+    fs = au_fs_model(&rem[0])
+    check(cast[uint32](r == 48000 and fs == 48000 and rem[0] == 0 and mqs_rate_now() == 48000), "mqs: restarted at 48000 Hz, exact")
+    r = mqs_start(8000)
+    fs = au_fs_model(&rem[0])
+    check(cast[uint32](r == 8000 and fs == 8000 and rem[0] == 0), "mqs: 8000 Hz (pre-divider 8), exact")
+    r = mqs_start(22050)
+    fs = au_fs_model(&rem[0])
+    check(cast[uint32](r == 22050 and fs == 22050 and rem[0] == 0), "mqs: 22050 Hz, exact")
+    mqs_stop()
+    check(cast[uint32]((msa_tcsr & 0x80000000) == 0 and mdm_erq == 0 and (m_analog[0x70 / 4] & 0x1000) != 0 and (m_gpr[2] & 0x2000000) == 0 and mqs_rate_now() == 0), "mqs: stopped: SAI off, DMA requests off, MQS off, PLL4 powered down")
+
+
 def main() -> int32:
     kputs("\nHamnix Micro i.MX RT driver test (register models, QEMU mps2-an500)\n")
     test_lpuart()
@@ -424,6 +543,7 @@ def main() -> int32:
     test_clocks()
     test_lpi2c()
     test_lpspi()
+    test_mqs()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:
         kputs("unmodelled access at ")

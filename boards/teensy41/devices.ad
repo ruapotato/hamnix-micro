@@ -23,6 +23,11 @@
 #           fails before the console works.
 #   keys    the CardKB, polled on I2C; what it types is console input, or
 #           the gesture shell's while /dev/draw shows a scene (draw_keyin)
+#   sound   MQS: pin 12 left, pin 10 right (the hack tablet's headphone jack
+#           through an RC filter), fed by SAI3 and eDMA channel 0 from the
+#           audio PLL; /dev/audio and /dev/audioctl (drivers/audio/audio.ad,
+#           soc/imxrt1062/mqs.ad, docs/audio.md).  Pins 10 and 12 are also
+#           LPSPI4's CS and MISO: t41_spi_init (board.ad) would take them.
 #
 # UNTESTED ON HARDWARE.  Without a panel the drawing goes nowhere (an SPI
 # write is not answered); without a keyboard its reads are refused and
@@ -46,6 +51,12 @@ from drivers.input.cardkb import cardkb_start, cardkb_set_output, cardkb_idle
 from drivers.tty.console import console_input
 from drivers.input.ft6336 import ft6336_start
 from board.board import t41_i2c_init, t41_panel_on, t41_backlight_init, t41_backlight
+from soc.imxrt1062.soc import nvic_enable
+from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX, DMA0_DMA16_IRQ
+from drivers.audio.audio import audio_init, audio_fill
+
+extern def __audio_mem_start()
+extern def __audio_mem_end()
 
 T41_PANEL: uint32 = 1
 T41_PANEL_SPI_HZ: uint32 = 15000000 # unchecked: ST7796S serial write cycle >= 66 ns (data sheet); LPSPI <= 30 MHz (IMXRT1060CEC)
@@ -56,6 +67,9 @@ PANEL_DC_BIT: uint32 = 11           # unchecked: GPIO2_IO11, Teensy pin 9 (check
 PANEL_RST_BIT: uint32 = 16          # unchecked: GPIO2_IO16, Teensy pin 8 (check_pins.py)
 PAD_PANEL_GPIO: uint32 = 0x00038    # pad: DSE=7 (PJRC pinMode OUTPUT)
 PAD_PANEL_SPI: uint32 = 0x010B0     # pad: DSE=6 SPEED=2 PKE
+PAD_MQS: uint32 = 0x000B0           # pad: DSE=6 SPEED=2
+T41_AUDIO: uint32 = 1
+T41_AUDIO_DMABUF: uint64 = 2048     # unchecked: 2 x MQS_BLOCK frames x 4 bytes (soc/imxrt1062/mqs.ad)
 
 panel_up: uint32 = 0
 i2c_up: uint32 = 0
@@ -172,10 +186,31 @@ def board_input_start() -> int32:
     return 0
 
 
+# Sound: MQS on pins 12 (left) and 10 (right).  The DMA buffer and the
+# ring live in ITCM (__audio_mem_*, link.ld).
+def _audio_start():
+    if T41_AUDIO == 0:
+        return
+    iomuxc_pin(0x401F8140, 0x2, 0, 0, 0x401F8330, PAD_MQS, 0)   # IOMUXC_GPIO_B0_01_MQS_LEFT, Teensy pin 12
+    iomuxc_pin(0x401F813C, 0x2, 0, 0, 0x401F832C, PAD_MQS, 0)   # IOMUXC_GPIO_B0_00_MQS_RIGHT, Teensy pin 10
+    lo: uint64 = cast[uint64](&__audio_mem_start)
+    hi: uint64 = cast[uint64](&__audio_mem_end)
+    mqs_init(lo, audio_fill)
+    frames: uint32 = cast[uint32]((hi - lo - T41_AUDIO_DMABUF) / 4)
+    if audio_init(lo + T41_AUDIO_DMABUF, frames, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX, mqs_start, mqs_stop) != 0:
+        kputs("audio: no room for /dev/audio in the device tree\n")
+        return
+    nvic_enable(DMA0_DMA16_IRQ, 0x80)
+    kputs("audio: MQS on pins 12 (L) and 10 (R), ")
+    kput_u64(cast[uint64](frames))
+    kputs(" frames of ring in ITCM: /dev/audio\n")
+
+
 # Device files of this board beyond the ones every board has: the I2C
 # controller behind /dev/i2c/0 (drivers/devfiles.ad), /dev/screen/* while
-# the panel runs (drivers/display/ccon.ad).
+# the panel runs (drivers/display/ccon.ad), /dev/audio and /dev/audioctl.
 def board_devices_start() -> int32:
+    _audio_start()
     if t41_i2c_init(T41_I2C_HZ) == 0:
         i2c_set_controller(_i2c_wr, _i2c_rd)
         i2c_up = 1

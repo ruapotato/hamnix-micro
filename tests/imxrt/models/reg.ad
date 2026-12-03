@@ -18,6 +18,8 @@ from tests.imxrt.models.flexspi_model import mf_rd, mf_wr
 from tests.imxrt.models.ccm_model import cm_live, cm_read, cm_write, cm_in_extra, cm_extra_rd, cm_extra_wr
 from tests.imxrt.models.gpt_model import gm_rd, gm_wr, gm_nvic_pend
 from tests.imxrt.models.flexpwm_model import pm_rd16, pm_wr16
+from tests.imxrt.models.sai_model import msa_rd, msa_wr, msa_req_fn, msa_req_set
+from tests.imxrt.models.edma_model import mdm_rd, mdm_wr, mdm_rd16, mdm_wr16, mmx_rd, mmx_wr, mdm_request, mdm_wr_fn
 
 M_LPUART6: uint64 = 0x40198000
 M_LPI2C1: uint64 = 0x403F0000
@@ -32,6 +34,11 @@ M_GPR: uint64 = 0x400AC000
 M_GPT1: uint64 = 0x401EC000
 M_PWM1: uint64 = 0x403DC000
 M_ISPR: uint64 = 0xE000E200           # NVIC set-pending (the GPT driver pends its own interrupt)
+M_SAI3: uint64 = 0x4038C000
+M_DMA0: uint64 = 0x400E8000
+M_DMAMUX: uint64 = 0x400EC000
+M_PLL_AUDIO: uint64 = 0x400D8070      # reads LOCK while powered and enabled
+M_SRC_SAI3_TX: uint32 = 84            # SAI3's transmit request at the DMAMUX
 
 m_iomuxc: Array[1024, uint32]
 m_ccm: Array[64, uint32]
@@ -40,6 +47,32 @@ m_gpr: Array[32, uint32]
 m_unmodelled: uint32 = 0
 m_unmodelled_addr: uint64 = 0
 m_writes: uint32 = 0
+m_audio_wired: uint32 = 0
+
+
+# The SAI's DMA request goes to the eDMA model; what the eDMA writes goes
+# through this address map (the SAI's TDR0 among it).
+def _sai_req() -> int32:
+    return mdm_request(M_SRC_SAI3_TX)
+
+
+def _dma_wr(addr: uint64, v: uint32, bytes: uint32) -> int32:
+    if bytes == 2:
+        reg_wr16(addr, v)
+    elif bytes == 4:
+        reg_wr(addr, v)
+    else:
+        cast[Ptr[uint8]](addr)[0] = cast[uint8](v)
+    return 0
+
+
+def _audio_wire():
+    if m_audio_wired != 0:
+        return
+    m_audio_wired = 1
+    msa_req_fn = _sai_req
+    msa_req_set = 1
+    mdm_wr_fn = _dma_wr
 
 
 # CCM_ANALOG registers have SET, CLR and TOG aliases at +4, +8, +0xC.
@@ -88,7 +121,17 @@ def reg_rd(addr: uint64) -> uint32:
         return gm_rd(addr - M_GPT1)
     if cm_in_extra(addr) != 0:
         return cm_extra_rd(addr)
+    if addr >= M_SAI3 and addr < M_SAI3 + 0x100:
+        _audio_wire()
+        return msa_rd(addr - M_SAI3)
+    if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
+        _audio_wire()
+        return mdm_rd(addr - M_DMA0)
+    if addr >= M_DMAMUX and addr < M_DMAMUX + 0x80:
+        return mmx_rd(addr - M_DMAMUX)
     p: Ptr[uint32] = _mem(addr)
+    if addr == M_PLL_AUDIO and (p[0] & 0x3000) == 0x2000:
+        return p[0] | 0x80000000        # powered (POWERDOWN 0) and enabled: locked
     if cast[uint64](p) != 0:
         if cm_live != 0:
             return cm_read(addr, p)
@@ -127,6 +170,17 @@ def reg_wr(addr: uint64, v: uint32):
     if cm_in_extra(addr) != 0:
         cm_extra_wr(addr, v, &m_ccm[0], &m_analog[0])
         return
+    if addr >= M_SAI3 and addr < M_SAI3 + 0x100:
+        _audio_wire()
+        msa_wr(addr - M_SAI3, v)
+        return
+    if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
+        _audio_wire()
+        mdm_wr(addr - M_DMA0, v)
+        return
+    if addr >= M_DMAMUX and addr < M_DMAMUX + 0x80:
+        mmx_wr(addr - M_DMAMUX, v)
+        return
     if _analog_alias(addr, v) != 0:
         return
     p: Ptr[uint32] = _mem(addr)
@@ -140,9 +194,13 @@ def reg_wr(addr: uint64, v: uint32):
     m_unmodelled_addr = addr
 
 
+# 16-bit accesses: the eDMA's TCD halfwords at their own offsets; elsewhere
+# (the watchdogs) the low half of a word.
 def reg_rd16(addr: uint64) -> uint32:
     if addr >= M_PWM1 and addr < M_PWM1 + 0x200:
         return pm_rd16(addr - M_PWM1)
+    if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
+        return mdm_rd16(addr - M_DMA0)
     return reg_rd(addr) & 0xFFFF
 
 
@@ -150,6 +208,10 @@ def reg_wr16(addr: uint64, v: uint32):
     if addr >= M_PWM1 and addr < M_PWM1 + 0x200:
         m_writes = m_writes + 1
         pm_wr16(addr - M_PWM1, v & 0xFFFF)
+        return
+    if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
+        m_writes = m_writes + 1
+        mdm_wr16(addr - M_DMA0, v)
         return
     reg_wr(addr, v & 0xFFFF)
 

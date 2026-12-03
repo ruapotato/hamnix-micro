@@ -32,7 +32,10 @@
 #                      second UART: "FRAME NAME W H\n" and W x H RGB565
 #                      words, big-endian (tests/display/kitframes.py).  Read:
 #                      "pixels N bytes N windows N errors N overrun N
-#                      madctl N"
+#                      madctl N asleep 0|1 shown 0|1 backlight PERMILLE
+#                      keyboard_idle 0|1" (the controller's sleep and
+#                      display state as the model saw the commands; the
+#                      backlight and keyboard as /dev/draw set them)
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import thread_sleep, sched_now
@@ -42,12 +45,12 @@ from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt
 from drivers.i2c.bus import i2c_attach
 from drivers.display.st7796 import st7796_init, st_lock, st_bytes, st_windows
 from drivers.display.ccon import ccon_start, ccon_putc
-from drivers.display.draw import draw_start, draw_keyin
-from drivers.input.cardkb import cardkb_start, cardkb_set_output
+from drivers.display.draw import draw_start, draw_keyin, draw_power_hooks
+from drivers.input.cardkb import cardkb_start, cardkb_set_output, cardkb_idle, ck_idle
 from drivers.tty.console import console_input
 from drivers.input.ft6336 import ft6336_start
 from tests.imxrt.models.gpio_model import mg_dr
-from tests.imxrt.models.st7796_model import sm_reset, sm_byte, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H
+from tests.imxrt.models.st7796_model import sm_reset, sm_byte, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H, sm_asleep, sm_shown
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
 
 panel_up: uint32 = 0
@@ -78,6 +81,19 @@ def _ms(ms: uint32) -> int32:
     return 0
 
 
+bl_permille: uint32 = 1000
+
+
+def _bl(permille: uint32) -> int32:
+    bl_permille = permille
+    return 0
+
+
+def _idle(on: uint32) -> int32:
+    cardkb_idle(on)
+    return 0
+
+
 def _tee(c: uint32) -> int32:
     ccon_putc(c)
     return 0
@@ -90,6 +106,7 @@ def board_display_start() -> int32:
     if ccon_start() != 0:
         return -1
     draw_start()
+    draw_power_hooks(_bl, _idle)
     panel_up = 1
     board_tee_fn = _tee
     board_tee_set = 1
@@ -168,11 +185,11 @@ def _frame(name: Ptr[uint8], n: uint64) -> int64:
 
 
 def _panel_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    t: Array[128, uint8]
+    t: Array[224, uint8]
     o: DtOut
     o.p = &t[0]
     o.n = 0
-    o.cap = 128
+    o.cap = 224
     dt_s(&o, "pixels ")
     dt_u(&o, cast[uint64](sm_pixels))
     dt_s(&o, " bytes ")
@@ -185,6 +202,14 @@ def _panel_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     dt_u(&o, cast[uint64](sm_overrun))
     dt_s(&o, " madctl ")
     dt_u(&o, cast[uint64](sm_madctl))
+    dt_s(&o, " asleep ")
+    dt_u(&o, cast[uint64](sm_asleep))
+    dt_s(&o, " shown ")
+    dt_u(&o, cast[uint64](sm_shown))
+    dt_s(&o, " backlight ")
+    dt_u(&o, cast[uint64](bl_permille))
+    dt_s(&o, " keyboard_idle ")
+    dt_u(&o, cast[uint64](ck_idle))
     dt_c(&o, 10)
     return devtree_text(&t[0], o.n, buf, n, pos)
 

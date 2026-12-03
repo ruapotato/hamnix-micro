@@ -9,6 +9,13 @@
 # do the same from the keyboard: home, notifications, open apps, close; F10
 # gives the screen back to the console and ends flick.
 #
+# The screen's power, as on a phone: no input for DIM seconds dims the
+# backlight, OFF seconds turns the screen off (/dev/draw/ctl `dim`, `blank`:
+# backlight off, the panel's controller asleep, the touch panel in its
+# monitor mode and polled slowly).  A touch or a key turns it on again; that
+# touch (down to its lift) or key does nothing else.  While it is off flick
+# draws nothing and wakes once a second.
+#
 # flick owns /dev/draw (drivers/display/draw.ad): it composes one display
 # list from the status bar, the screen it shows and each window's own list,
 # writes it to /dev/draw/scene and commits; the driver diffs it against the
@@ -16,7 +23,8 @@
 # (keys and touch).  Apps are display-list producers in this process
 # (lib/flick/apps.ad; the terminal, lib/flick/term.ad, runs /bin/hamsh).
 #
-#   flick &        (from the console's shell)
+#   flick [-d DIM] [-o OFF] &     (from the console's shell; seconds,
+#                                  default 30 and 60; 0: never)
 
 from lib.flick.sb import sb_reset, sb_buf, sb_n, sb_full, sb_xform, op_clip, op_fill, op_filla, op_rfill, op_rfilla, op_stroke, op_line, op_text, op_textn, op_textc, op_big, op_bigc, op_icon, put_u, put_s, put_hms, slen
 from lib.flick.term import term_rows, term_start, term_poll, term_key, term_draw, term_stop, term_reap, term_running, term_lastline, term_feeds, tm_ofd, tm_status, tm_dirty, tm_pid
@@ -123,6 +131,15 @@ fd_ev: int32 = -1
 dirty: uint32 = 1
 quit: uint32 = 0
 cur_timeout: uint32 = 0
+# the screen's power
+SC_OFF: uint32 = 0
+SC_DIM: uint32 = 1
+SC_ON: uint32 = 2
+sc: uint32 = 2
+sc_dim_ms: uint64 = 30000
+sc_off_ms: uint64 = 60000
+sc_last: uint64 = 0                 # the last input (ms)
+sc_swallow: uint32 = 0              # 1: the touch that woke the screen is still down
 last_sec: uint64 = 0
 st_time: Array[16, uint8]
 st_mem: Array[16, uint8]
@@ -1073,10 +1090,72 @@ def events(n: uint32):
             x: int32 = num(&evbuf[0], &i[0])
             y: int32 = num(&evbuf[0], &i[0])
             b: int32 = num(&evbuf[0], &i[0])
-            touch(x, y, cast[uint32](b))
+            if sc_swallow != 0:
+                if b == 0:
+                    sc_swallow = 0      # the waking touch lifted: what follows counts
+            else:
+                touch(x, y, cast[uint32](b))
         while i[0] < n and evbuf[i[0]] != 10:
             i[0] = i[0] + 1
         i[0] = i[0] + 1
+
+
+# ---- the screen's power ---------------------------------------------------------
+def now_ms() -> uint64:
+    return sys_get_jiffies() * 10       # jiffies are 1/100 s (user/rt/rt.ad)
+
+
+def screen(st: uint32):
+    if st == sc:
+        return
+    if st == SC_OFF:
+        ctl("blank")
+    elif st == SC_DIM:
+        ctl("dim")
+    else:
+        ctl("unblank")
+    sc = st
+
+
+# Input arrived (n bytes in evbuf).  Returns 1 if it is to be acted on, 0 if
+# it only woke the screen.
+def screen_input(n: uint32) -> uint32:
+    sc_last = now_ms()
+    if sc == SC_OFF:
+        screen(SC_ON)
+        sc_swallow = 0
+        # a touch that is still down is swallowed to its lift; keys are dropped
+        i: uint32 = 0
+        while i < n:
+            if evbuf[i] == 116:
+                sc_swallow = 1
+            while i < n and evbuf[i] != 10:
+                i = i + 1
+            i = i + 1
+        if sc_swallow != 0:
+            # its lift may be in this same read
+            j: uint32 = 0
+            while j < n:
+                k: uint32 = j
+                while k < n and evbuf[k] != 10:
+                    k = k + 1
+                if evbuf[j] == 116 and k > j + 1 and evbuf[k - 1] == 48 and evbuf[k - 2] == 32:
+                    sc_swallow = 0
+                j = k + 1
+        dirty = 1
+        return 0
+    if sc == SC_DIM:
+        screen(SC_ON)
+    return 1
+
+
+# No input for a while: dim, then off.
+def screen_idle():
+    idle: uint64 = now_ms() - sc_last
+    if sc == SC_ON and sc_dim_ms != 0 and idle >= sc_dim_ms:
+        screen(SC_DIM)
+    if sc != SC_OFF and sc_off_ms != 0 and idle >= sc_off_ms:
+        screen(SC_OFF)
 
 
 def set_timeout(ms: uint32):
@@ -1090,7 +1169,30 @@ def set_timeout(ms: uint32):
     ctl(&line[0])
 
 
+def arg_secs(a: Ptr[uint8]) -> uint64:
+    v: uint64 = 0
+    i: uint32 = 0
+    while a[i] >= 48 and a[i] <= 57:
+        v = v * 10 + cast[uint64](a[i] - 48)
+        i = i + 1
+    return v * 1000
+
+
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    ai: int32 = 1
+    while ai + 1 < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[ai])
+        if a[0] == 45 and a[1] == 100 and a[2] == 0:            # -d
+            sc_dim_ms = arg_secs(cast[Ptr[uint8]](argv[ai + 1]))
+        elif a[0] == 45 and a[1] == 111 and a[2] == 0:          # -o
+            sc_off_ms = arg_secs(cast[Ptr[uint8]](argv[ai + 1]))
+        else:
+            wr(2, "usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS]\n")
+            return 2
+        ai = ai + 2
+    if ai < argc:
+        wr(2, "usage: flick [-d DIM_SECONDS] [-o OFF_SECONDS]\n")
+        return 2
     apps_init()
     osk_init()
     osk_set(1)
@@ -1106,8 +1208,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     status_refresh()
     last_sec = uptime_s()
     render()
+    sc_last = now_ms()
     while quit == 0:
-        if k_n != 0:
+        if sc == SC_OFF:
+            set_timeout(1000)
+        elif k_n != 0:
             set_timeout(40)
         elif term_running() != 0:
             set_timeout(30)
@@ -1115,9 +1220,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             set_timeout(250)
         n: int64 = sys_read(fd_ev, &evbuf[0], 511)
         if n > 0:
-            events(cast[uint32](n))
+            if screen_input(cast[uint32](n)) != 0:
+                events(cast[uint32](n))
         else:
             key_idle()
+        screen_idle()
         if term_running() != 0:
             if term_poll() != 0:
                 if run_find(A_TERM) == 0 and scr == SCR_APP:
@@ -1133,7 +1240,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 if scr == SCR_APP and run_find(A_TERM) == 0:
                     dirty = 1
         s: uint64 = uptime_s()
-        if s != last_sec:
+        if s != last_sec and sc != SC_OFF:
             last_sec = s
             if status_refresh() != 0:
                 dirty = 1
@@ -1152,9 +1259,10 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 dirty = 1
             elif scr == SCR_NOTIF:
                 dirty = 1               # "12 s ago"
-        if dirty != 0:
+        if dirty != 0 and sc != SC_OFF:
             render()
     if run_find(A_TERM) >= 0:
         term_stop()
+    screen(SC_ON)
     ctl("console")
     return 0

@@ -1032,7 +1032,12 @@ def draw_scene_write(buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 
 # The screen back to the console (which redraws it all), or taken from it.
+# The console taking the screen back also turns it on: a program that
+# dimmed or blanked it and ended (killed, crashed) must not leave the
+# console in the dark.
 def draw_console(give: uint32):
+    if give != 0:
+        draw_screen(DR_ON)
     mutex_lock(&st_lock)
     _console(give)
     mutex_unlock(&st_lock)

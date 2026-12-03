@@ -365,6 +365,34 @@ def main(fdir, font, shell):
     order = ['home', 'idle-1s', 'notifications', 'f1-home', 'terminal', 'terminal-echo', 'before-switcher', 'switcher', 'scroll-snap', 'closed']
     have = [n for n in order if n in px]
     check(len(have) == len(order), f'counters recorded at {len(have)} of {len(order)} steps')
+    # the screen's power: flick -d 2 -o 6 (the end of kitsys_session.sh)
+    sl = open(shell, errors='replace').read().splitlines()
+    def after(marker, pat):
+        # the first line matching pat after the line that is exactly marker
+        for i, l in enumerate(sl):
+            if l.strip() == marker:
+                for m in sl[i + 1:i + 8]:
+                    if re.search(pat, m):
+                        return m
+                return None
+        return None
+    check(after('pw-on', r'screen on backlight 100$') is not None, 'screen power: flick started: screen on, backlight 100')
+    check(after('pw-dim', r'screen dim backlight 15$') is not None, 'screen power: 2 s without input: dimmed to 15 %')
+    check(after('pw-dim', r'asleep 0 shown 1 backlight 150 keyboard_idle 0$') is not None, 'screen power: dimmed: the panel awake and showing, the backlight PWM at 150 per mille')
+    check(after('pw-off', r'screen off backlight 0$') is not None, 'screen power: 6 s without input: off')
+    check(after('pw-off', r'asleep 1 shown 0 backlight 0 keyboard_idle 1$') is not None, 'screen power: off: the controller asleep (SLPIN), display off, backlight 0, the keyboard polled slower')
+    check(after('pw-off', r'pmode 1$') is not None, 'screen power: off: the touch panel in monitor mode (ID_G_PMODE 1)')
+    check(after('pw-woken', r'screen on backlight 100$') is not None, 'screen power: a tap while off turns the screen on')
+    check(after('pw-woken', r'asleep 0 shown 1 backlight 1000 keyboard_idle 0$') is not None, 'screen power: woken: the controller awake and showing, full backlight, the keyboard fast again')
+    check(after('pw-woken', r'pmode 0$') is not None, 'screen power: woken: the touch panel active again (ID_G_PMODE 0)')
+    f = need('wake-home')
+    if f:
+        check(title(f, 'Home'), 'screen power: the waking tap (on the Terminal tile) did nothing else: still home')
+    f = need('wake-terminal')
+    if f:
+        check(title(f, 'Terminal'), 'screen power: the next tap opens the terminal')
+    check(after('pw-end', r'console 1 .*screen on backlight 100$') is not None, 'screen power: flick ended, the console back, the screen on')
+
     print('pixels sent between steps (and the SPI time at 15 MHz, 16 bits a pixel):')
     for a, b in zip(have, have[1:]):
         d = px[b][0] - px[a][0]

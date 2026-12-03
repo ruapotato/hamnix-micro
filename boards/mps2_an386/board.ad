@@ -91,6 +91,30 @@ def board_suspend(ms: uint64, sources: uint32, res: Ptr[uint64]) -> int32:
     return systick_suspend(ms, irqs, res)
 
 
+# The CPU clock (kernel/power.ad): QEMU's is fixed, one level.
+def board_cpu_levels() -> uint32:
+    return 1
+
+
+def board_cpu_level_hz(level: uint32) -> uint32:
+    return board_cpu_hz()
+
+
+def board_cpu_set_level(level: uint32) -> uint32:
+    if level == 0:
+        return board_cpu_hz()
+    return 0
+
+
+# Lines of the board's own in /dev/power/ctl, and its words there: none.
+def board_power_text(buf: Ptr[uint8], cap: uint64) -> uint64:
+    return 0
+
+
+def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
+    return -2
+
+
 # Programs are copied whole into RAM here (PROG_ABI=pie): no flash window
 # for running code in place (kernel/mpu.ad region 4, kernel/uaccess.ad).
 def board_mpu_xip_rbar() -> uint32:

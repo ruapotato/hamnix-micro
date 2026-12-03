@@ -3,9 +3,11 @@
 # Hamnix Micro -- the device files every board has (fs/devtree.ad has the rest of
 # the story; a board adds its own in boards/<board>/devices.ad):
 #
-#   /dev/power/ctl    read: the idle and wake-up counters (kernel/power.ad,
-#                     the text of /proc/power); write: "tickless 0" or
-#                     "tickless 1"
+#   /dev/power/ctl    read: the idle and wake-up counters, the CPU clock and
+#                     its governor, the board's own lines (current
+#                     estimates) (kernel/power.ad, the text of /proc/power);
+#                     write: "tickless 0|1", "cpu auto", "cpu MHZ",
+#                     "cpu floor MHZ", and the board's words
 #   /dev/i2c/0/ctl, /dev/i2c/0/data     the I2C bus (drivers/i2c/i2cfs.ad)
 #   /dev/consctl      write: "rawon", "rawoff", "wireon", "wireoff": the
 #                     console's mode (drivers/tty/console.ad)
@@ -23,7 +25,7 @@ from drivers.tty.muxfs import muxfs_init
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, DtOut, dt_u, dt_c
 from kernel.sched.core import sched_now
 
-PW_TEXT: uint64 = 768
+PW_TEXT: uint64 = 2048
 
 
 def _pw_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:

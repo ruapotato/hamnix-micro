@@ -24,13 +24,30 @@
 #   off       not here: a board's deepest state (nRF52 System OFF, wake by
 #             reset or a pin) loses RAM and is a reboot.
 #
+# And the processor's clock, on a board that can change it (the Teensy 4.1:
+# board_cpu_levels() > 1).  The governor below picks a level from how busy
+# the processor was over the last PW_WINDOW ticks: the slowest level at
+# which that work would have kept it about PW_TARGET per cent busy, the
+# fastest at once when it was saturated, never below a floor a driver asks
+# for (power_cpu_floor: audio).  It runs after every tick and every stretch
+# without ticks, with interrupts off; the board does the switch.  Before a
+# sleep of at least PW_IDLE_DROP ticks the idle thread drops to the slowest
+# level (a sleeping processor gains nothing from a fast clock, and on the
+# RT1062 its PLL and buses keep drawing current in WAIT).  /dev/power/ctl:
+#   cpu auto          the governor decides (the default)
+#   cpu MHZ           pinned to the slowest level of at least MHZ
+#   cpu floor MHZ     the governor never goes below MHZ (0: no floor)
+#   tickless 0|1      as before
+# and whatever the board adds (board_power_ctl: the Feather's hfxo, dcdc).
+#
 # What cannot be measured without hardware is current.  What can: how often
 # the processor is woken.  The counters below are that; /proc/power shows
 # them, and the tests compute wake-ups per second from them.
 
 from kernel.cpu import cpu_irq_disable, cpu_irq_enable
 from kernel.sched.core import sched_now, sched_ticks_skipped, sched_switches, threads, set_current_errstr, pw_tick_irqs, pw_idle_sleeps, pw_idle_long, pw_ticks_skipped, pw_max_skip, pw_poll_waits, SCHED_TICKLESS
-from board.board import board_suspend
+from kernel.sched.core import sched_tick_hook, sched_tick_hook_set, sched_idle_hook, sched_idle_hook_set
+from board.board import board_suspend, board_cpu_levels, board_cpu_level_hz, board_cpu_set_level, board_cpu_hz, board_power_text, board_power_ctl
 
 WAKE_CONSOLE: uint32 = 1
 WAKE_TIMER: uint32 = 2
@@ -40,6 +57,162 @@ pw_suspend_ms: uint64 = 0           # time spent suspended
 pw_last_wake: uint32 = 0            # what ended the last one (a WAKE_ value)
 pw_last_ms: uint64 = 0              # how long the last one lasted
 pw_suspend_wakes: uint64 = 0        # times the processor woke inside suspends (board-reported)
+
+# ---- the CPU clock governor ------------------------------------------------
+PW_MAXLEV: uint32 = 8               # unchecked: policy -- at most this many clock levels
+PW_WINDOW: uint64 = 20              # ticks over which the load is measured
+PW_TARGET: uint64 = 60              # per cent busy the governor aims at
+PW_UP: uint64 = 90                  # this busy or more: the fastest level at once
+PW_IDLE_DROP: uint64 = 100          # an idle sleep this long (ticks) starts at the slowest level
+pw_nlev: uint32 = 1                 # levels; 0 is the fastest
+pw_hz: Array[8, uint32]             # each level's clock (Hz), fastest first
+pw_level: uint32 = 0                # the level in use
+pw_pinned: uint32 = 0               # 1: `cpu MHZ`, the governor does not change the level
+pw_floor_hz: uint32 = 0             # the governor never goes below this
+pw_changes: uint64 = 0              # level changes made
+pw_refused: uint64 = 0              # level changes the board refused
+pw_idle_drops: uint64 = 0           # of the changes: before a long idle sleep
+pw_util: uint64 = 0                 # per cent busy over the last window
+pw_win_t0: uint64 = 0               # the window's start (tick) ...
+pw_win_i0: uint64 = 0               # ... and the idle thread's ticks then
+pw_lev_t0: uint64 = 0               # when the current level was set (tick)
+pw_lev_ms: Array[8, uint64]         # ticks spent at each level
+# The function that switches (the board's; the kernel test puts its own).
+pw_set_fn: Fn[uint32, uint32]
+
+
+def _board_set(level: uint32) -> uint32:
+    return board_cpu_set_level(level)
+
+
+# The slowest level at which the work of the last window (util per cent
+# busy at cur_hz) would keep the processor PW_TARGET per cent busy, and at
+# least floor_hz; the fastest when util >= PW_UP.  hz[] fastest first.
+def power_gov_pick(hz: Ptr[uint32], n: uint32, cur_hz: uint32, util: uint64, floor_hz: uint32) -> uint32:
+    if n <= 1 or util >= PW_UP:
+        return 0
+    need: uint64 = cast[uint64](cur_hz) * util / PW_TARGET
+    if need < cast[uint64](floor_hz):
+        need = cast[uint64](floor_hz)
+    i: uint32 = n
+    while i > 0:
+        i = i - 1
+        if cast[uint64](hz[i]) >= need:
+            return i
+    return 0
+
+
+# The slowest level allowed now (the floor).
+def _slowest() -> uint32:
+    return power_gov_pick(&pw_hz[0], pw_nlev, pw_hz[0], 0, pw_floor_hz)
+
+
+# Switch to `level` (interrupts off).  1 if it is now in use.
+def _set_level(level: uint32, now: uint64) -> uint32:
+    if level == pw_level:
+        return 1
+    if level >= pw_nlev:
+        return 0
+    if pw_set_fn(level) == 0:
+        pw_refused = pw_refused + 1
+        return 0
+    pw_lev_ms[pw_level] = pw_lev_ms[pw_level] + (now - pw_lev_t0)
+    pw_lev_t0 = now
+    pw_level = level
+    pw_changes = pw_changes + 1
+    return 1
+
+
+# After a tick or a stretch without ticks.
+def _pw_tick(now: uint64) -> int32:
+    if pw_nlev <= 1:
+        return 0
+    el: uint64 = now - pw_win_t0
+    if el < PW_WINDOW:
+        return 0
+    idle: uint64 = threads[0].cpu_ticks - pw_win_i0
+    if idle > el:
+        idle = el
+    pw_util = (el - idle) * 100 / el
+    pw_win_t0 = now
+    pw_win_i0 = threads[0].cpu_ticks
+    if pw_pinned != 0:
+        return 0
+    _set_level(power_gov_pick(&pw_hz[0], pw_nlev, pw_hz[pw_level], pw_util, pw_floor_hz), now)
+    return 0
+
+
+# The idle thread is about to sleep for up to `ticks`.
+def _pw_idle(ticks: uint64) -> int32:
+    if pw_nlev <= 1 or pw_pinned != 0 or ticks < PW_IDLE_DROP:
+        return 0
+    s: uint32 = _slowest()
+    if s != pw_level:
+        if _set_level(s, sched_now()) != 0:
+            pw_idle_drops = pw_idle_drops + 1
+    return 0
+
+
+# At start, with the board's levels; the board leaves the clock at level 0
+# (or wherever board_cpu_hz says it is).
+def power_init():
+    n: uint32 = board_cpu_levels()
+    if n > PW_MAXLEV:
+        n = PW_MAXLEV
+    if n == 0:
+        n = 1
+    pw_nlev = n
+    i: uint32 = 0
+    pw_level = 0
+    while i < n:
+        pw_hz[i] = board_cpu_level_hz(i)
+        if pw_hz[i] == board_cpu_hz():
+            pw_level = i
+        i = i + 1
+    pw_set_fn = _board_set
+    pw_win_t0 = sched_now()
+    pw_lev_t0 = pw_win_t0
+    pw_win_i0 = threads[0].cpu_ticks
+    sched_tick_hook = _pw_tick
+    sched_tick_hook_set = 1
+    sched_idle_hook = _pw_idle
+    sched_idle_hook_set = 1
+
+
+# A driver that needs a minimum clock while it works (audio decoding) asks
+# for it here, and gives it back with 0.  The level is raised at once.
+def power_cpu_floor(hz: uint32):
+    cpu_irq_disable()
+    pw_floor_hz = hz
+    if pw_pinned == 0 and pw_hz[pw_level] < hz:
+        _set_level(_slowest(), sched_now())
+    cpu_irq_enable()
+
+
+# `cpu MHZ`: pinned to the slowest level of at least MHZ (0 = the slowest);
+# `cpu auto`.  0, or -22 when no level has that clock.
+def power_cpu_pin(mhz: uint32) -> int32:
+    l: uint32 = power_gov_pick(&pw_hz[0], pw_nlev, pw_hz[0], 0, mhz * 1000000)
+    if mhz != 0 and cast[uint64](pw_hz[l]) < cast[uint64](mhz) * 1000000:
+        return -22
+    cpu_irq_disable()
+    ok: uint32 = _set_level(l, sched_now())
+    if ok != 0:
+        pw_pinned = 1
+    cpu_irq_enable()
+    if ok == 0:
+        return -22
+    return 0
+
+
+def power_cpu_auto():
+    cpu_irq_disable()
+    pw_pinned = 0
+    cpu_irq_enable()
+
+
+def power_cpu_hz() -> uint32:
+    return pw_hz[pw_level]
 
 
 # Suspend until a wake source fires.  Returns the source that did (a WAKE_
@@ -108,15 +281,18 @@ def _line(b: Ptr[PwBuf], label: Ptr[uint8], v: uint64):
     _c(b, 10)
 
 
-# /proc/power.
+# /proc/power and /dev/power/ctl.
 def power_render(buf: Ptr[uint8], cap: uint64) -> uint64:
     pb: PwBuf
     pb.p = buf
     pb.n = 0
     pb.cap = cap
     b: Ptr[PwBuf] = &pb
-    _line(b, "uptime_ms:", sched_now())
+    now: uint64 = sched_now()
+    _line(b, "uptime_ms:", now)
     _line(b, "idle_ms:", threads[0].cpu_ticks)
+    if now != 0:
+        _line(b, "idle_permille:", threads[0].cpu_ticks * 1000 / now)
     _line(b, "tickless:", cast[uint64](SCHED_TICKLESS))
     _line(b, "tick_irqs:", pw_tick_irqs)
     _line(b, "ticks_skipped:", pw_ticks_skipped)
@@ -130,20 +306,135 @@ def power_render(buf: Ptr[uint8], cap: uint64) -> uint64:
     _line(b, "suspend_wakes:", pw_suspend_wakes)
     _line(b, "last_wake:", cast[uint64](pw_last_wake))
     _line(b, "last_suspend_ms:", pw_last_ms)
+    _line(b, "cpu_hz:", cast[uint64](pw_hz[pw_level]))
+    _line(b, "cpu_level:", cast[uint64](pw_level))
+    _line(b, "cpu_levels:", cast[uint64](pw_nlev))
+    _line(b, "cpu_pinned:", cast[uint64](pw_pinned))
+    _line(b, "cpu_floor_hz:", cast[uint64](pw_floor_hz))
+    _line(b, "cpu_util_pct:", pw_util)
+    _line(b, "cpu_changes:", pw_changes)
+    _line(b, "cpu_idle_drops:", pw_idle_drops)
+    _line(b, "cpu_refused:", pw_refused)
+    i: uint32 = 0
+    while i < pw_nlev:
+        # "cpu_ms_<MHz>:" the time spent at each level
+        lab: Array[24, uint8]
+        _lab_mhz(&lab[0], pw_hz[i])
+        t: uint64 = pw_lev_ms[i]
+        if i == pw_level:
+            t = t + (now - pw_lev_t0)
+        _line(b, &lab[0], t)
+        i = i + 1
+    if pb.n < cap:
+        pb.n = pb.n + board_power_text(&buf[pb.n], cap - pb.n)
     return pb.n
 
 
-# A line written to /proc/power.  "tickless 0" keeps the periodic tick
-# while idle, "tickless 1" stops it again: so that the two can be compared
-# on a running system (/bin/idlestat -p).  0, or -22.
+def _lab_mhz(lab: Ptr[uint8], hz: uint32):
+    pre: Ptr[uint8] = "cpu_ms_"
+    k: uint32 = 0
+    while pre[k] != 0:
+        lab[k] = pre[k]
+        k = k + 1
+    m: uint32 = hz / 1000000
+    d: Array[12, uint8]
+    nd: uint32 = 0
+    if m == 0:
+        d[0] = 48
+        nd = 1
+    while m != 0:
+        d[nd] = cast[uint8](48 + m % 10)
+        m = m / 10
+        nd = nd + 1
+    while nd > 0:
+        nd = nd - 1
+        lab[k] = d[nd]
+        k = k + 1
+    lab[k] = 77                         # M
+    lab[k + 1] = 72                     # H
+    lab[k + 2] = 122                    # z
+    lab[k + 3] = 58                     # :
+    lab[k + 4] = 0
+
+
+# ---- /dev/power/ctl --------------------------------------------------------
+class PwIn:
+    p: Ptr[uint8]
+    n: uint64
+    i: uint64
+
+
+def _skip(s: Ptr[PwIn]):
+    while s[0].i < s[0].n and (s[0].p[s[0].i] == 32 or s[0].p[s[0].i] == 9 or s[0].p[s[0].i] == 10):
+        s[0].i = s[0].i + 1
+
+
+# 1 and past it if the next word is `w`.
+def _word(s: Ptr[PwIn], w: Ptr[uint8]) -> uint32:
+    _skip(s)
+    j: uint64 = 0
+    while w[j] != 0:
+        if s[0].i + j >= s[0].n or s[0].p[s[0].i + j] != w[j]:
+            return 0
+        j = j + 1
+    e: uint64 = s[0].i + j
+    if e < s[0].n and s[0].p[e] != 32 and s[0].p[e] != 9 and s[0].p[e] != 10:
+        return 0
+    s[0].i = e
+    return 1
+
+
+# A decimal number; ok[0] = 0 when there is none.
+def _num(s: Ptr[PwIn], ok: Ptr[uint32]) -> uint64:
+    _skip(s)
+    v: uint64 = 0
+    ok[0] = 0
+    while s[0].i < s[0].n and s[0].p[s[0].i] >= 48 and s[0].p[s[0].i] <= 57:
+        v = v * 10 + cast[uint64](s[0].p[s[0].i] - 48)
+        s[0].i = s[0].i + 1
+        ok[0] = 1
+    return v
+
+
+def _end(s: Ptr[PwIn]) -> uint32:
+    _skip(s)
+    if s[0].i >= s[0].n:
+        return 1
+    return 0
+
+
+# A line written to /proc/power or /dev/power/ctl: "tickless 0|1",
+# "cpu auto", "cpu MHZ", "cpu floor MHZ", or one of the board's
+# (board_power_ctl).  0, or -22.
 def power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
-    word: Ptr[uint8] = "tickless "
-    i: uint64 = 0
-    while word[i] != 0:
-        if i >= n or msg[i] != word[i]:
+    s: PwIn
+    s.p = msg
+    s.n = n
+    s.i = 0
+    ok: uint32 = 0
+    if _word(&s, "tickless") != 0:
+        v: uint64 = _num(&s, &ok)
+        if ok == 0 or v > 1 or _end(&s) == 0:
             return -22
-        i = i + 1
-    if i >= n or (msg[i] != 48 and msg[i] != 49):
+        SCHED_TICKLESS = cast[uint32](v)
+        return 0
+    if _word(&s, "cpu") != 0:
+        if _word(&s, "auto") != 0:
+            if _end(&s) == 0:
+                return -22
+            power_cpu_auto()
+            return 0
+        if _word(&s, "floor") != 0:
+            f: uint64 = _num(&s, &ok)
+            if ok == 0 or f > 4000 or _end(&s) == 0:
+                return -22
+            power_cpu_floor(cast[uint32](f) * 1000000)
+            return 0
+        m: uint64 = _num(&s, &ok)
+        if ok == 0 or m > 4000 or _end(&s) == 0:
+            return -22
+        return power_cpu_pin(cast[uint32](m))
+    r: int32 = board_power_ctl(msg, n)
+    if r < 0:
         return -22
-    SCHED_TICKLESS = cast[uint32](msg[i] - 48)
     return 0

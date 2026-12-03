@@ -26,8 +26,9 @@ runs are in docs/usb.md.
     IPv6 neighbour solicitation and an IPv6 ping; /net/ether0's files;
   * `usb set serial 9p`: 9P over the second ACM line with exportfs on it
     (tools/hm9p.py's client through the model);
-  * refusals (an unknown function, too many endpoints), and back to
-    `usb set serial`: the device of before, the programs ended.
+  * refusals (an unknown function, too many endpoints); `usb boot` with an
+    /etc/usb.conf; back to `usb set serial`: the device of before, the
+    programs ended.
 Exit status 0 when all passed; 77 when there is no Renode.
 """
 import os, re, socket, struct, subprocess, sys, time
@@ -576,6 +577,15 @@ try:
         check(False, "9p: a 9P session over the second ACM line: %s" % e)
     t = uart.sh("ps")
     check(t is not None and "exportfs" in t and "mtpd" not in t and "usbdisk" not in t and "pingd" not in t, "the programs of functions no longer offered have ended (ps)")
+    # ---- /etc/usb.conf and `usb boot` (what init runs at start-up when the file is there) ----
+    uart.sh("echo 'functions serial net' > /etc/usb.conf ; echo 'net none' >> /etc/usb.conf")
+    n0 = opens()
+    t = uart.sh("usb boot", 90)
+    ok = enumerated_again(n0)
+    t2 = uart.sh("cat /dev/usb/ctl ; ps")
+    check(ok and t2 is not None and "functions serial net\n" in t2 and "pingd" not in t2 and "exportfs" not in t2,
+          "usb boot: /etc/usb.conf's functions set ('serial net'), 'net none' starts no pingd, exportfs ended with the 9p function")
+    uart.sh("rm /etc/usb.conf")
     # ---- back to serial ----
     n0 = opens()
     t = uart.sh("usb set serial", 90)

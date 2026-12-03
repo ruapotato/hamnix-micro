@@ -202,7 +202,7 @@ usbfntest() {
     python3 -I tests/nrf52/usb_fn_test.py $B $L/usbfn > $L/usbfn.out 2>&1; rc=$?
     [ $rc = 77 ] && { tail -1 $L/usbfn.out; return 77; }
     grep -v '^\[usbfn\] ok: ' $L/usbfn.out
-    [ $rc = 0 ] && [ "$(grep -c '^\[usbfn\] ok: ' $L/usbfn.out)" = 55 ]
+    [ $rc = 0 ] && [ "$(grep -c '^\[usbfn\] ok: ' $L/usbfn.out)" = 56 ]
 }
 step renode_usbfn usbfntest
 # The image built with the one-byte UARTE driver boots too (the way back).

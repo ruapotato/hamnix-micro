@@ -356,7 +356,7 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
   line as before (enumeration, the console, flow control, suspend, the
   port closed, the cable pulled, an echoing host, the host tool and 9P on
   it).
-* Step `renode_usbfn` (`tests/nrf52/usb_fn_test.py`, 55 checks): `usb set
+* Step `renode_usbfn` (`tests/nrf52/usb_fn_test.py`, 56 checks): `usb set
   serial drive mtp net` (descriptors, associations, endpoints, the
   console on the composite device, the programs started); mass storage on
   usbdisk's RAM disk (GET_MAX_LUN, INQUIRY, READ CAPACITY, the FAT12 boot
@@ -367,8 +367,8 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
   (GET_NTB_PARAMETERS, SET_INTERFACE, the two notifications, ARP, an IPv4
   ping, an IPv6 neighbour solicitation and ping through pingd, the
   counters, the namespace); refusals; `usb set serial 9p` with
-  `tools/hm9p.py`'s client on the second line; back to `serial`; no broken
-  rule of the model.
+  `tools/hm9p.py`'s client on the second line; `usb boot` with an
+  `/etc/usb.conf`; back to `serial`; no broken rule of the model.
 * The model (`tests/nrf52/renode/HmNrfUsbd.cs`) is this tree's own reading
   of Nordic's documents and USB's, with a host that enumerates any
   configuration, takes the first ACM pair as the console and lets the test

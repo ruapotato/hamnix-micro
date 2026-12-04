@@ -57,13 +57,14 @@ from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar
 from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, WAIT_FOREVER
 from mm.slab import kmalloc, kfree, palloc_in, pfree, presize, preserve
 from mm.parena import PA_FAST, PA_EXT, parena_is_ext
-from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL
+from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL
 from kernel.ustat import ustat_brk
 from kernel.pipe import EAGAIN
 from kernel.uaccess import uok, ustr
 
 E2BIG: int32 = -7
 ENOEXEC: int32 = -8
+EACCES: int32 = -13
 ECHILD: int32 = -10
 
 RFPROC: uint32 = 0x001
@@ -351,7 +352,15 @@ def proc_load(path: Ptr[uint8], img: Ptr[Image]) -> int32:
     fd: int32 = vfs_open(path, OREAD)
     if fd < 0:
         return fd
-    rc: int32 = _load_fd(fd, &hdr[0], &ph[0], img)
+    # A directory is not a program, and not a damaged one either: EACCES,
+    # as exec(2) says, not ENOEXEC (whose reason a spawned child prints;
+    # the shell tries "/" as a command in `a / b`).
+    st: Array[96, uint8]
+    rc: int32 = 0
+    if vfs_fstat(fd, &st[0], 96) > 8 and (st[8] & 0x80) != 0:
+        rc = _fail(EACCES, "exec: a directory")
+    else:
+        rc = _load_fd(fd, &hdr[0], &ph[0], img)
     vfs_close(fd)
     return rc
 

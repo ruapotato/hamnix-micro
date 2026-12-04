@@ -96,6 +96,20 @@ def check(ok: uint32, what: Ptr[uint8]):
     puts("\n")
 
 
+# Why a thread could not be made (the error string), as an info line.
+def why(what: Ptr[uint8], r: int32):
+    if r > 0:
+        return
+    e: Array[64, uint8]
+    e[0] = 0
+    sys_errstr(&e[0], 64)
+    puts("thr info: ")
+    puts(what)
+    puts(": ")
+    puts(&e[0])
+    puts("\n")
+
+
 def ms_now() -> uint64:
     fd: int32 = sys_open("/dev/ticks")
     if fd < 0:
@@ -177,7 +191,8 @@ def t_count(arg: uint64) -> int64:
 def t_producer(arg: uint64) -> int64:
     i: uint32 = 1
     while i <= 200:
-        semacquire(&room, 1)
+        if semacquire(&room, 1) < 0:
+            return 1                    # interrupted: the consumer was never made
         ring[rhead & 3] = i
         rhead = rhead + 1
         semrelease(&items, 1)
@@ -188,7 +203,8 @@ def t_producer(arg: uint64) -> int64:
 def t_consumer(arg: uint64) -> int64:
     n: uint32 = 0
     while n < 200:
-        semacquire(&items, 1)
+        if semacquire(&items, 1) < 0:
+            return 1                    # interrupted: the producer was never made
         psum = psum + cast[uint64](ring[rtail & 3])
         rtail = rtail + 1
         semrelease(&room, 1)
@@ -418,6 +434,9 @@ def full() -> int32:
     a: int32 = thr_new(t_count, 11, 1024)
     b: int32 = thr_new(t_count, 22, 1024)
     c: int32 = thr_new(t_count, 33, 1024)
+    why("thr_new", a)
+    why("thr_new", b)
+    why("thr_new", c)
     ca: int64 = 0
     cb: int64 = 0
     cc: int64 = 0
@@ -431,8 +450,18 @@ def full() -> int32:
     # 2. producer and consumer through a ring of four with two semaphores
     p: int32 = thr_new(t_producer, 0, 1024)
     q: int32 = thr_new(t_consumer, 0, 1024)
-    thr_join(p, cast[Ptr[int64]](0))
-    thr_join(q, cast[Ptr[int64]](0))
+    why("thr_new", p)
+    why("thr_new", q)
+    if p > 0 and q > 0:
+        thr_join(p, cast[Ptr[int64]](0))
+        thr_join(q, cast[Ptr[int64]](0))
+    else:                               # one alone would wait for ever
+        if p > 0:
+            threadint(p)
+            thr_join(p, cast[Ptr[int64]](0))
+        if q > 0:
+            threadint(q)
+            thr_join(q, cast[Ptr[int64]](0))
     check(cast[uint32](psum == 20100 and items == 0 and room == 4), "200 items through a ring of 4 slots (semacquire/semrelease): sum 20100, counts back to 0 and 4")
     # 3. a timed wait gives up; a blocked thread is interrupted
     t0: uint64 = ms_now()

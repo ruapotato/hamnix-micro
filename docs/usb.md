@@ -138,7 +138,7 @@ Informatica, which hands out product IDs under it, and a product ID
 allocated to PJRC for its own firmware. Nothing gives another firmware the
 right to use it, and a Teensy that says `16C0:0483` while not running
 Teensyduino would mislead PJRC's tools (Teensy Loader and
-`teensy_loader_cli` look for it to send their reboot request, which this
+`teensy_loader_cli` look for PJRC's IDs to send their reboot request, which this
 system does not answer). So the Teensy uses the same test pair as the
 Feather. A PC does not care: Linux binds `cdc_acm` by class, and the
 serial function appears as `/dev/ttyACM0` exactly as Teensyduino's does
@@ -557,7 +557,7 @@ interrupt (USB_OTG1, 113) and `usb_init` as the Feather does
   own start-up does, so a PC sees the bootloader's device go before ours
   comes. Not done: PJRC's soft reboot request (Teensyduino's firmware
   goes to the bootloader, `bkpt #251`, when a host sets 134 baud on its
-  serial port; Teensy Loader sends that to `16C0:0483` only). A
+  serial port; Teensy Loader sends that to PJRC's own IDs only). A
   `stty -F /dev/ttyACM0 134` therefore does nothing here; press the
   button. Adding it is a few lines in acm.ad's SET_LINE_CODING (an
   equivalent hook for the Feather's 1200-baud UF2 convention would sit in

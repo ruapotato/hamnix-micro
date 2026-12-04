@@ -12,7 +12,8 @@
 #
 # We skip past the label + spaces, parse the integer, then stop at
 # the unit ("kB"). Two columns only — no swap row, no cache
-# breakdown — because the kernel has neither yet.
+# breakdown — because the kernel has neither yet.  Hamnix Micro: on a
+# board with external RAM, a row per memory pool after "Mem:".
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -62,13 +63,47 @@ def parse_kb_at(buf: Ptr[uint8], n: uint64, start: uint64) -> uint64:
     return v
 
 
+# Hamnix Micro: the value of the line `label` (e.g. "ExtArena:"), or -1 when
+# /proc/meminfo has no such line.
+def kb_of(buf: Ptr[uint8], n: uint64, label: Ptr[uint8]) -> int64:
+    i: uint64 = 0
+    while i < n:
+        j: uint64 = 0
+        while label[j] != 0 and i + j < n and buf[i + j] == label[j]:
+            j = j + 1
+        if label[j] == 0:
+            return cast[int64](parse_kb_at(buf, n, i + j))
+        while i < n and buf[i] != 10:
+            i = i + 1
+        i = i + 1
+    return -1
+
+
+def write_row(name: Ptr[uint8], total: int64, free_kb: int64):
+    write_str(1, name)
+    write_dec(cast[uint64](total))
+    write_str(1, "        ")
+    write_dec(cast[uint64](free_kb))
+    write_str(1, "\n")
+
+
+# Hamnix Micro: the whole of /proc/meminfo (about 700 bytes with external
+# RAM); static, so that it is not on the program's small stack.
+mi_buf: Array[1024, uint8]
+
+
 def main() -> int32:
     fd: int32 = sys_open("/proc/meminfo")
     if fd < 0:
         write_str(2, "free: cannot open /proc/meminfo\n")
         return 1
-    buf: Array[512, uint8]
-    n: int64 = sys_read(fd, &buf[0], 512)
+    buf: Ptr[uint8] = &mi_buf[0]
+    n: int64 = 0
+    while n < 1024:
+        r: int64 = sys_read(fd, &buf[n], cast[uint64](1024 - n))
+        if r <= 0:
+            break
+        n = n + r
     sys_close(fd)
     if n <= 0:
         write_str(2, "free: empty /proc/meminfo\n")
@@ -82,12 +117,21 @@ def main() -> int32:
             line2 = i + 1
             break
         i = i + 1
-    total: uint64 = parse_kb_at(&buf[0], nu, 0)
-    free_kb: uint64 = parse_kb_at(&buf[0], nu, line2)
+    total: uint64 = parse_kb_at(buf, nu, 0)
+    free_kb: uint64 = parse_kb_at(buf, nu, line2)
     write_str(1, "               total       free\n")
     write_str(1, "Mem:           ")
     write_dec(total)
     write_str(1, "        ")
     write_dec(free_kb)
     write_str(1, "\n")
+    # Hamnix Micro: with external RAM (the Teensy 4.1's PSRAM) the pools it
+    # is made of: the kernel heap, programs in on-chip RAM, programs in
+    # PSRAM, files in / (whose data is then in PSRAM).
+    et: int64 = kb_of(buf, nu, "ExtArena:")
+    if et >= 0:
+        write_row("kernel:        ", kb_of(buf, nu, "KernelHeap:"), kb_of(buf, nu, "KernelHeapFree:"))
+        write_row("ram:           ", kb_of(buf, nu, "ProgArena:"), kb_of(buf, nu, "ProgArenaFree:"))
+        write_row("psram:         ", et, kb_of(buf, nu, "ExtArenaFree:"))
+        write_row("files:         ", kb_of(buf, nu, "ExtFileHeap:"), kb_of(buf, nu, "ExtFileHeapFree:"))
     return 0

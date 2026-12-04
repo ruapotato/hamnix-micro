@@ -30,7 +30,7 @@ from tests.kt_user import stress_mix, u_stress, u_fphold, u_syscalls, u_child, f
 from tests.kt_cinterop import ci_scalars, ci_callback, ci_structs, ci_sht_serial, ci_sht_measure, ci_sht_negative, ci_sht_errors, ci_dt, ci_t, ci_rh, fk_writes, fk_reads
 from drivers.i2c.sensirion_hal import hal_calls
 from kernel.proc import proc_spawn, proc_waitpid, proc_waitpid_jc, proc_spawned, proc_execs, proc_last_block, proc_last_image, proc_last_stack, proc_last_relocs
-from mm.parena import parena_live, parena_check
+from mm.parena import parena_live, parena_check, parena_init, parena_add_range, parena_alloc_in, parena_free, parena_resize, parena_reserve, parena_is_ext, parena_used_ext, parena_largest_free, parena_largest_free_ext, pa_start, pa_end, pa_n, pa_used, PA_FAST, PA_EXT
 from kernel.pipe import pipe_alloc_chan, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_live
 from fs.tmpfs import TmpfsEntry
 from fs.hvfs import fat_mounted
@@ -284,6 +284,81 @@ def w_nop(arg: uint64) -> int64:
 
 
 th_tids: Array[32, uint32]
+
+
+# The program arena with a second range (a board's PSRAM: mm/parena.ad),
+# carved out of the top 8 MB of this board's arena while it is empty: the
+# second range above the first (the Teensy: OCRAM, then PSRAM at
+# 0x70000000) and below it (the QEMU stand-in of tests/imxrt/t41image.sh).
+def _pa2_case(fast: uint64, ext: uint64, label: Ptr[uint8]) -> uint32:
+    r: uint32 = 0
+    M: uint64 = 0x100000
+    parena_init(fast, fast + M)                 # 1 MB on-chip
+    parena_add_range(ext, ext + 2 * M)          # 2 MB external
+    a: uint64 = parena_alloc_in(0x10000, 0x10000, PA_FAST)
+    b: uint64 = parena_alloc_in(0x10000, 0x10000, PA_EXT)
+    c: uint64 = parena_alloc_in(0x100000, 0x100000, PA_FAST)   # 1 MB, 1 MB aligned: on-chip is taken by a
+    d: uint64 = parena_alloc_in(0x80000, 0x80000, PA_EXT)       # 512 KB
+    e: uint64 = parena_alloc_in(0x100000, 0x100000, PA_EXT)     # no 1 MB slot left outside: none
+    printk1("   %s:", cast[uint64](label))
+    printk4(" a %x b %x c %x d %x", a, b, c, d)
+    printk1(" e %x\n", e)
+    if a == fast and b == ext and parena_is_ext(a) == 0 and parena_is_ext(b) == 1:
+        r = r | 1
+    if c == ext + M and d == ext + 0x80000 and e == 0:
+        r = r | 2
+    if parena_check() == 0 and parena_used_ext() == 0x10000 + M + 0x80000 and pa_used == 0x20000 + M + 0x80000:
+        r = r | 4
+    if parena_largest_free() == M - 0x10000 and parena_largest_free_ext() == 0x70000:
+        r = r | 8
+    # growing in place stops at the next block and at the end of its range
+    if parena_resize(b, 0x80000) == 0 and parena_resize(b, 0x80010) != 0:
+        r = r | 16
+    if parena_resize(c, M) == 0 and parena_resize(c, M + 16) != 0:
+        r = r | 32
+    if parena_resize(a, M) == 0 and parena_resize(a, M + 16) != 0:
+        r = r | 64
+    parena_free(a)
+    parena_free(b)
+    parena_free(c)
+    parena_free(d)
+    # a reserve in the second range is kept while there is room elsewhere
+    f: uint64 = parena_alloc_in(0x10000, 0x40000, PA_EXT)
+    parena_reserve(f, 0x100000)
+    g: uint64 = parena_alloc_in(0x10000, 0x10000, PA_EXT)
+    if f == ext and g == ext + M and parena_check() == 0:
+        r = r | 128
+    parena_free(f)
+    parena_free(g)
+    if pa_n == 0 and pa_used == 0:
+        r = r | 256
+    return r
+
+
+def test_parena2():
+    printk0("-- 2a. the program arena with a second range (PSRAM)\n")
+    s0: uint64 = cast[uint64](pa_start)
+    e0: uint64 = cast[uint64](pa_end)
+    top: uint64 = (e0 - 0x800000 + 0xFFFFF) & 0xFFFFFFFFFFF00000
+    # each check holds for both layouts (none does unless the arena is
+    # empty and has 8 MB for the test)
+    r1: uint32 = 0
+    r2: uint32 = 0
+    if pa_n == 0 and e0 - s0 >= 0x800000:
+        r1 = _pa2_case(top, top + 0x400000, "above")
+        r2 = _pa2_case(top + 0x400000, top, "below")
+    check(cast[uint32]((r1 & r2 & 1) != 0), "parena2: each range first as asked")
+    check(cast[uint32]((r1 & r2 & 2) != 0), "parena2: a block the first range cannot hold goes to the second, aligned; nothing past either range")
+    check(cast[uint32]((r1 & r2 & 4) != 0), "parena2: the table stays sorted and inside the ranges; usage per range")
+    check(cast[uint32]((r1 & r2 & 8) != 0), "parena2: largest free piece per range")
+    check(cast[uint32]((r1 & r2 & 16) != 0), "parena2: a block grows up to the next block, not past it")
+    check(cast[uint32]((r1 & r2 & 32) != 0), "parena2: the last block of the second range grows to its end, not past it")
+    check(cast[uint32]((r1 & r2 & 64) != 0), "parena2: the last block of the first range stops at the first range's end, whatever lies behind it")
+    check(cast[uint32]((r1 & r2 & 128) != 0), "parena2: a reserve in the second range is kept free while there is other room")
+    check(cast[uint32]((r1 & r2 & 256) != 0), "parena2: everything given back")
+    parena_add_range(0, 0)
+    parena_init(s0, e0)
+    check(cast[uint32](cast[uint64](pa_start) == s0 and cast[uint64](pa_end) == e0 and parena_is_ext(top) == 0), "parena2: the arena as it was, no second range")
 
 
 def test_threads():
@@ -2200,6 +2275,7 @@ def runner(arg: uint64) -> int64:
     vfs_open_stdio()
     test_boot()
     test_heap()
+    test_parena2()
     test_threads()
     test_fp_switch()
     test_sync()

@@ -20,6 +20,7 @@
 # (parena_reserve).  Nothing is ever moved.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from board.config import EXT_RAM
 
 PARENA_MAX: uint32 = 32
 
@@ -35,17 +36,36 @@ pa_n_alloc: uint64 = 0
 pa_n_fail: uint64 = 0
 
 
-# A second range (a board's external RAM: the Teensy 4.1's PSRAM), used
-# only when the first cannot hold a block: it is slower.  Blocks of both
-# ranges share the table, which stays sorted by address (the second range
-# lies above the first).  0 when there is none.
+# A second range (a board's external RAM: the Teensy 4.1's PSRAM, 0x70000000),
+# slower than the first.  Blocks of both ranges share the table, which stays
+# sorted by address whichever range lies lower (the Teensy's PSRAM is above
+# its OCRAM; the QEMU stand-in in tests/imxrt/t41image.sh is below its
+# arena).  0 when there is none.  Which range a block goes to first is the
+# caller's choice (parena_alloc_in: kernel/proc.ad's placement policy); the
+# other range is the fallback.
 pa2_start: uint32 = 0
 pa2_end: uint32 = 0
+PA_FAST: uint32 = 0                 # the first range first, then the second
+PA_EXT: uint32 = 1                  # the second range first, then the first
 
 
 def parena_add_range(start: uint64, end: uint64):
     pa2_start = cast[uint32](start)
     pa2_end = cast[uint32](end)
+
+
+# 1 when `addr` lies in the second range.
+def parena_is_ext(addr: uint64) -> uint32:
+    if EXT_RAM != 0 and pa2_end != 0 and addr >= cast[uint64](pa2_start) and addr < cast[uint64](pa2_end):
+        return 1
+    return 0
+
+
+# The end of the range that holds `addr`.
+def _pa_lim(addr: uint64) -> uint64:
+    if parena_is_ext(addr) != 0:
+        return cast[uint64](pa2_end)
+    return cast[uint64](pa_end)
 
 
 def parena_init(start: uint64, end: uint64):
@@ -68,10 +88,8 @@ def _pa_reach(i: uint32) -> uint64:
     e: uint64 = cast[uint64](pa_base[i]) + cast[uint64](pa_size[i])
     r: uint64 = cast[uint64](pa_base[i]) + cast[uint64](pa_resv[i])
     if r > e:
-        lim: uint64 = cast[uint64](pa_end)
-        if pa2_end != 0 and pa_base[i] >= pa2_start:
-            lim = cast[uint64](pa2_end)
-        if i + 1 < pa_n:
+        lim: uint64 = _pa_lim(cast[uint64](pa_base[i]))
+        if i + 1 < pa_n and cast[uint64](pa_base[i + 1]) < lim:
             lim = cast[uint64](pa_base[i + 1])
         if r > lim:
             r = lim
@@ -139,7 +157,7 @@ def _pa_alloc_in(size: uint64, align: uint64, lo: uint64, hi: uint64) -> uint64:
         glo: uint64 = lo
         if g > 0 and cast[uint64](pa_base[g - 1]) + cast[uint64](pa_size[g - 1]) > lo:
             glo = cast[uint64](pa_base[g - 1]) + cast[uint64](pa_size[g - 1])
-        if ghi >= glo + sz:
+        if ghi > glo and ghi - glo >= sz:
             c: uint64 = (ghi - sz) & (0xFFFFFFFFFFFFFFFF ^ (al - 1))
             if c >= glo:
                 _pa_insert(g, c, sz)
@@ -149,13 +167,28 @@ def _pa_alloc_in(size: uint64, align: uint64, lo: uint64, hi: uint64) -> uint64:
     return 0
 
 
-def parena_alloc(size: uint64, align: uint64) -> uint64:
-    p: uint64 = _pa_alloc_in(size, align, cast[uint64](pa_start), cast[uint64](pa_end))
-    if p == 0 and pa2_end != 0:
+# `where`: PA_FAST or PA_EXT, the range tried first (without a second range
+# both mean the one there is).
+def parena_alloc_in(size: uint64, align: uint64, where: uint32) -> uint64:
+    p: uint64 = 0
+    if EXT_RAM == 0:
+        p = _pa_alloc_in(size, align, cast[uint64](pa_start), cast[uint64](pa_end))
+        if p == 0:
+            pa_n_fail = pa_n_fail + 1
+        return p
+    if where == PA_EXT and pa2_end != 0:
+        p = _pa_alloc_in(size, align, cast[uint64](pa2_start), cast[uint64](pa2_end))
+    if p == 0:
+        p = _pa_alloc_in(size, align, cast[uint64](pa_start), cast[uint64](pa_end))
+    if p == 0 and where != PA_EXT and pa2_end != 0:
         p = _pa_alloc_in(size, align, cast[uint64](pa2_start), cast[uint64](pa2_end))
     if p == 0:
         pa_n_fail = pa_n_fail + 1
     return p
+
+
+def parena_alloc(size: uint64, align: uint64) -> uint64:
+    return parena_alloc_in(size, align, PA_FAST)
 
 
 def _pa_find(addr: uint64) -> uint32:
@@ -188,8 +221,8 @@ def parena_resize(addr: uint64, size: uint64) -> int32:
     if i == pa_n or sz == 0:
         cpu_irq_restore(irq)
         return -1
-    lim: uint64 = cast[uint64](pa_end)
-    if i + 1 < pa_n:
+    lim: uint64 = _pa_lim(addr)
+    if i + 1 < pa_n and cast[uint64](pa_base[i + 1]) < lim:
         lim = cast[uint64](pa_base[i + 1])
     if addr + sz > lim:
         pa_n_fail = pa_n_fail + 1
@@ -223,32 +256,67 @@ def parena_free(addr: uint64) -> int32:
     return 0
 
 
-# The largest gap between blocks (a block needs alignment on top of this).
-def parena_largest_free() -> uint64:
-    irq: uint32 = cpu_irq_save()
+# The largest gap between blocks of the range [lo, hi) (a block needs
+# alignment on top of this).
+def _pa_largest(lo: uint32, hi: uint32) -> uint64:
     best: uint32 = 0
-    at: uint32 = pa_start
+    at: uint32 = lo
     i: uint32 = 0
     while i < pa_n:
-        if pa_base[i] - at > best:
-            best = pa_base[i] - at
-        at = pa_base[i] + pa_size[i]
+        if pa_base[i] >= lo and pa_base[i] < hi:
+            if pa_base[i] - at > best:
+                best = pa_base[i] - at
+            at = pa_base[i] + pa_size[i]
         i = i + 1
-    if pa_end - at > best:
-        best = pa_end - at
-    cpu_irq_restore(irq)
+    if hi - at > best:
+        best = hi - at
     return cast[uint64](best)
+
+
+def parena_largest_free() -> uint64:
+    irq: uint32 = cpu_irq_save()
+    r: uint64 = _pa_largest(pa_start, pa_end)
+    cpu_irq_restore(irq)
+    return r
+
+
+def parena_largest_free_ext() -> uint64:
+    if pa2_end == 0:
+        return 0
+    irq: uint32 = cpu_irq_save()
+    r: uint64 = _pa_largest(pa2_start, pa2_end)
+    cpu_irq_restore(irq)
+    return r
+
+
+# Bytes of blocks in the second range (pa_used counts both).
+def parena_used_ext() -> uint64:
+    irq: uint32 = cpu_irq_save()
+    n: uint64 = 0
+    i: uint32 = 0
+    while i < pa_n:
+        if parena_is_ext(cast[uint64](pa_base[i])) != 0:
+            n = n + cast[uint64](pa_size[i])
+        i = i + 1
+    cpu_irq_restore(irq)
+    return n
 
 
 def parena_live() -> uint32:
     return pa_n
 
 
-# 0 if the table is sorted, without overlaps and inside the arena.
+# 0 if the table is sorted, without overlaps and every block inside one of
+# the ranges.
 def parena_check() -> int32:
     i: uint32 = 0
     while i < pa_n:
-        if pa_base[i] < pa_start or pa_base[i] + pa_size[i] > pa_end:
+        b: uint64 = cast[uint64](pa_base[i])
+        e: uint64 = b + cast[uint64](pa_size[i])
+        if parena_is_ext(b) != 0:
+            if e > cast[uint64](pa2_end):
+                return -1
+        elif b < cast[uint64](pa_start) or e > cast[uint64](pa_end):
             return -1
         if i > 0 and pa_base[i - 1] + pa_size[i - 1] > pa_base[i]:
             return -1

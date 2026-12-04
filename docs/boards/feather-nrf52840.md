@@ -212,6 +212,18 @@ with netd up: 21 KB of 61 (35 KB before netd started); program arena free
 also after `reenumerate`) until a `halt 0` restarted the board: then it
 came back as the plain console.
 
+**The pipeline-hang fix on the board** (2026-12-04, branch `hang`: exec
+marks a vfork child done, held and counted in one critical section,
+handbook 6.4; installed with `hmflash.py`, CRC 1566ec27):
+`tests/shell/pipestress.py --serial /dev/ttyUSB0` typed 2,500 `free | wc
+-l` lines one by one, each with the next line typed while it ran (the way
+the hang showed: about one in 4,000 before the fix, in QEMU), and ran 500
+turns of a shell loop with `free | wc -l` and `seq 1 100 | sort -r | head
+-2 | wc` (1,000 pipelines): all finished. Ctrl-\ printed the kernel's
+state (handbook 6.8). `/proc/stacks` afterwards: the deepest kernel stack an
+ended process used 1,448 bytes of 2,560. The board left in serial mode
+(`usb`: functions serial, configured).
+
 ## What does not work, and what has not been tried
 
 **Does not work with bootloader 0.2.6: `halt uf2`.** The system restarts

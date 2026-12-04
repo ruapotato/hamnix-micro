@@ -139,7 +139,13 @@ def finish(rc):
     sys.exit(rc)
 
 
-if not wait(rb"hamsh\$ ", 120):
+# a board that is already up shows its prompt again for an empty line
+for _ in range(60 if proc else 30):
+    if wait(rb"hamsh\$ ", 2):
+        break
+    if not proc:
+        send(b"\r")
+else:
     out.write("NO PROMPT\n"); finish(2)
 for _ in range(8): pump(0.1)
 for _ in range(8):

@@ -42,7 +42,7 @@ from kernel.sched.core import current_thread
 from drivers.i2c.sht4x_model import sht4x_model_attach, sht4x_model_plug
 from drivers.i2c.sht4xfs import sht4xfs_init
 from drivers.gpio.gpio_model import gpio_model_attach, gm_sets
-from fs.devtree import dt_count
+from fs.devtree import dt_count, devtree_add, devtree_text
 from kernel.sync import mutex_dead_released
 from kernel.sched.core import sched_bad_stacks, pw_tick_irqs, pw_ticks_skipped, pw_idle_sleeps, SCHED_TICKLESS
 from kernel.power import power_suspend, pw_suspend_wakes, WAKE_TIMER, WAKE_CONSOLE
@@ -2071,6 +2071,37 @@ def ns_put(path: Ptr[uint8], text: Ptr[uint8]) -> int32:
 
 
 # Is the content of `path` (a file, or a directory's listing) exactly `text`?
+shifty_n: uint64 = 9
+
+
+# /dev/test/shifty: a text whose number grows at every read.
+def _shifty_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[64, uint8]
+    o: uint64 = 0
+    t[0] = 110
+    t[1] = 61
+    o = 2
+    d: Array[8, uint8]
+    k: uint64 = 0
+    v: uint64 = shifty_n
+    while k == 0 or v != 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        t[o] = d[k]
+        o = o + 1
+    tail: Ptr[uint8] = " then a tail that must not move: not moved\n"
+    i: uint64 = 0
+    while tail[i] != 0:
+        t[o] = tail[i]
+        o = o + 1
+        i = i + 1
+    shifty_n = shifty_n + 1
+    return devtree_text(&t[0], o, buf, n, pos)
+
+
 def ns_is(path: Ptr[uint8], text: Ptr[uint8]) -> uint32:
     fd: int32 = vfs_open(path, OREAD)
     if fd < 0:
@@ -2276,6 +2307,25 @@ def test_devfiles():
     w = vfs_read(fd, &ns_io[16], 10, 0)
     vfs_close(fd)
     check(cast[uint32](r == 10 and w == 10 and line_is(&ns_io[0], 10, "uptime_ms:") == 1 and line_is(&ns_io[16], 10, "uptime_ms:") == 1 and r2 == 0 and ns_put("/dev/sht4x/serial", "x") == -9), "devtree: a text file is rendered at every read and can be read again after lseek; a file without a write function refuses a write")
+    # A text that changes between reads (a counter that grows a digit: 9 ->
+    # 10 -> 11 ...), read 4 bytes at a time, as cat reads /dev/power/ctl 128
+    # at a time: the pieces are one text, the one made at offset 0
+    # ("notot measured" when every piece was cut from a fresh text).
+    devtree_add("test/shifty", cast[uint64](&_shifty_rd), 0, 0)
+    shifty_n = 9
+    fd = vfs_open("/dev/test/shifty", OREAD)
+    got: int64 = 0
+    rr: int64 = 1
+    while rr > 0 and got < 120:
+        rr = vfs_read(fd, &ns_io[cast[uint64](got)], 4, 0)
+        if rr > 0:
+            got = got + rr
+    calls1: uint64 = shifty_n - 9
+    r2 = vfs_lseek(fd, 0, 0)
+    w = vfs_read(fd, &ns_io[128], 6, 0)
+    vfs_close(fd)
+    check(cast[uint32](got == 46 and line_is(&ns_io[0], got, "n=9 then a tail that must not move: not moved\n") == 1 and calls1 > 2 and r2 == 0 and w == 6 and line_is(&ns_io[128], 2, "n=") == 1 and ns_io[130] != 57),
+          "devtree: a text read in pieces is the text of its first read, though it changed between reads (a snapshot per open file); a read at offset 0 again takes a new one")
     # a union of device trees: /dev can be extended like any directory
     vfs_mkdir("/tmp/mydev")
     ns_put("/tmp/mydev/extra", "E")

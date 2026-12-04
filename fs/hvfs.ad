@@ -112,7 +112,7 @@ SEEK_END: uint32 = 2
 
 OF_FILE: uint32 = 1
 OF_DIR: uint32 = 2
-OF_DEV: uint32 = 3
+OF_DEV: uint32 = 3                  # a device file: slot = device; aux0, aux1 = its text snapshot (devtree_text)
 OF_ROM: uint32 = 4                  # a file of /bin; slot = index into the ROM table
 OF_FDNAME: uint32 = 5               # "/fd/N"; slot = N, resolved at every read and write
 OF_FAT: uint32 = 6                  # a file on /sd open for reading: aux0 = first cluster, aux1 = size
@@ -431,6 +431,8 @@ def _install(kind: uint32, slot: int32, mode: uint32, dirbuf: uint64, dirlen: ui
     ofiles[i].pos = 0
     ofiles[i].dirbuf = dirbuf
     ofiles[i].dirlen = dirlen
+    ofiles[i].aux0 = 0                  # (a device file's text snapshot: none yet)
+    ofiles[i].aux1 = 0
     t[0].px[0].fd[fd] = i
     return fd
 
@@ -1577,6 +1579,9 @@ def _close_index(idx: int32) -> uint64:
         elif ofiles[idx].kind == OF_TRACE:
             trace_close(ofiles[idx].slot)
         elif ofiles[idx].kind == OF_DEV and ofiles[idx].slot >= DEV_TREE:
+            if ofiles[idx].aux0 != 0:
+                kfree(ofiles[idx].aux0)     # the text snapshot (devtree_text)
+                ofiles[idx].aux0 = 0
             devtree_open(cast[uint32](ofiles[idx].slot - DEV_TREE), 0)
         ofiles[idx].kind = 0
     return tok
@@ -2091,7 +2096,12 @@ def vfs_read(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
         if dev >= DEV_TREE:
             # the position belongs to the open file; this thread is its only
             # user while the call runs (a process is one thread)
+            # A file of generated text reads from a snapshot taken at
+            # offset 0, kept in aux0 (the copy) and aux1 (its length):
+            # fs/devtree.ad, devtree_text
+            current_thread()[0].dt_snap = cast[uint64](&f[0].aux0)
             tr: int64 = _tree_io(dev, 0, buf, n, f[0].pos)
+            current_thread()[0].dt_snap = 0
             if tr > 0:
                 f[0].pos = f[0].pos + cast[uint64](tr)
             if tr == 0 and nonblock != 0:

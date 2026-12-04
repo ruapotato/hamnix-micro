@@ -16,7 +16,8 @@
 # not registered: "i2c" and "i2c/0" exist because a file lies below them.
 # A file that is a line or two of text renders it into a small buffer of its
 # own at every read and hands it to devtree_text(), which cuts out the part
-# the reader asked for; a control file takes one command per write and
+# the reader asked for (from a copy kept with the open file since its read
+# at offset 0, so that a text read in pieces is one text); a control file takes one command per write and
 # ignores an empty line (the shell's echo writes the newline by itself).
 # fs/hvfs.ad opens these files like any other device file: descriptors,
 # /fd redirections (`echo x > /dev/gpio/3`), stat, directory listings.
@@ -24,6 +25,8 @@
 # The table is fixed and small; paths are string constants of the drivers.
 
 from kernel.rt import rt_memcpy
+from kernel.sched.core import current_thread, Thread
+from mm.slab import kmalloc, kfree
 
 DT_MAX: uint32 = 48                 # = the dimension of dt_nodes
 DT_ENOENT: int64 = -2
@@ -299,7 +302,33 @@ def devtree_take_err() -> Ptr[uint8]:
 
 # ---- helpers for the drivers' read and write functions ----------------------
 # The part of text[0..len) a read of n bytes at pos gets.
+# The part [pos, pos+n) of a file's text.  The text is made again at every
+# read, and a counter in it may have grown a digit since the last one, so a
+# reader that reads it in pieces (cat: 128 bytes at a time) would see the
+# rest of the text shifted ("not measured" came out "notot measured").  So,
+# as Plan 9's devices do, a read at offset 0 through an open file keeps a
+# copy of the text with that open file (fs/hvfs.ad points the thread's
+# dt_snap at it for the read: two words, the copy and its length; freed at
+# close), and the later reads are cut from that copy.  Reading at offset 0
+# again takes a new one.  Without an open file (a redirection read through
+# an /fd name), or without heap for the copy, the text is cut fresh.
 def devtree_text(text: Ptr[uint8], len: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    sp: Ptr[uint64] = cast[Ptr[uint64]](current_thread()[0].dt_snap)
+    if sp != cast[Ptr[uint64]](0):
+        if pos == 0:
+            if sp[0] != 0:
+                kfree(sp[0])
+                sp[0] = 0
+                sp[1] = 0
+            if len > 0:
+                c: uint64 = kmalloc(len)
+                if c != 0:
+                    rt_memcpy(c, cast[uint64](text), len)
+                    sp[0] = c
+                    sp[1] = len
+        if sp[0] != 0:
+            text = cast[Ptr[uint8]](sp[0])
+            len = sp[1]
     if pos >= len:
         return 0
     if n > len - pos:

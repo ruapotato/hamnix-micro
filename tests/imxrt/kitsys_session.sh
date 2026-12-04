@@ -429,8 +429,9 @@ sh 'sleep 1'
 sh 'cat /proc/meminfo'
 sh 'bind -a /sd/mp3/tbin /bin'
 sh 'thrtest'
-sh 'p9test 1'                          # a second server, not four: each exportfs is a 16 KB kernel
-                                        # stack of the Teensy's kernel heap (the extra ones did not fit)
+sh 'p9test 1 2'                        # two reads waiting and a second server, not three and four:
+                                        # every thread and exportfs is a kernel stack from the
+                                        # Teensy's kernel heap, 57 KB free by now (it was not enough)
 # where play's memory is: PSRAM (EXTMEM_play, boards/teensy41/board.mk).
 # Last, so that its job number does not stand where the flick pids above
 # are read from

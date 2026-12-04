@@ -51,7 +51,7 @@
 # idle round ends in yield, which the kernel turns into a wait for the next
 # pipe write or semaphore release (at most 250 ms: the retransmission clock).
 
-from board.progs import NET_NCONN, NET_TXBUF, NET_RXBUF
+from board.progs import NET_NCONN, NET_TXBUF, NET_RXBUF, NET_NQ, NET_DNSC
 from lib.thread import thr_start, semacquire, semrelease
 
 extern def sys_open(path: Ptr[uint8]) -> int32
@@ -189,7 +189,6 @@ lcmd: Array[256, uint8]         # 4 x 64
 lused: Array[4, uint32]
 lraw: Array[4, uint32]          # 1: the command reads and writes the call's bytes as they are
 
-conf: Array[512, uint8]
 tb: Array[640, uint8]           # text being made (a file of the tree)
 tbn: uint32 = 0
 
@@ -546,17 +545,21 @@ def tcp_rst_reply(ihl: uint32, tl: uint32):
 
 # A datagram from conversation c: tf[42..42+n) holds the data.
 def udp_out(c: Ptr[Conn], n: uint32):
+    c[0].ntx = c[0].ntx + n
+    udp_send(c[0].lport, c[0].rip, c[0].rport, n)
+
+
+def udp_send(lp: uint32, rip: uint32, rp: uint32, n: uint32):
     u: Ptr[uint8] = &tf[34]
-    p16(&u[0], c[0].lport)
-    p16(&u[2], c[0].rport)
+    p16(&u[0], lp)
+    p16(&u[2], rp)
     p16(&u[4], n + 8)
     p16(&u[6], 0)
-    s: uint32 = fold(csum(u, n + 8, pseudo(myip, c[0].rip, 17, n + 8)))
+    s: uint32 = fold(csum(u, n + 8, pseudo(myip, rip, 17, n + 8)))
     if s == 0:
         s = 0xFFFF
     p16(&u[6], s)
-    c[0].ntx = c[0].ntx + n
-    ip_out(17, myip, c[0].rip, n + 8)
+    ip_out(17, myip, rip, n + 8)
 
 
 # An echo request from conversation c: tf[42..42+n) holds the data.
@@ -1076,6 +1079,9 @@ def udp_in(ihl: uint32, tl: uint32):
         dhcp_in(&u[8], ul - 8)
         return
     if dst != myip:
+        return
+    if dp == dns_lport and sp == 53:
+        dns_in(src, &u[8], ul - 8)
         return
     i: uint32 = 0
     while i < NET_NCONN:
@@ -1658,7 +1664,6 @@ NFID: uint32 = 32
 fid_n: Array[32, uint32]
 fid_q: Array[32, uint32]
 fid_use: Array[32, uint32]
-fid_open: Array[32, uint32]
 p9in: Array[1060, uint8]
 p9have: uint32 = 0
 p9out: Array[1060, uint8]
@@ -1731,6 +1736,10 @@ def fname(q: uint32) -> Ptr[uint8]:
         return "remote"
     if k == Q_STATUS:
         return "status"
+    if k == Q_CS:
+        return "cs"
+    if k == Q_DNS:
+        return "dns"
     return "/"
 
 
@@ -1750,7 +1759,6 @@ def fnew(f: uint32, q: uint32) -> int32:
             fid_use[i] = 1
             fid_n[i] = f
             fid_q[i] = q
-            fid_open[i] = 0
             fref(q, 1)
             return cast[int32](i)
         i = i + 1
@@ -1760,7 +1768,7 @@ def fnew(f: uint32, q: uint32) -> int32:
 # A fid on a conversation's file holds it.
 def fref(q: uint32, up: uint32):
     k: uint32 = qk(q)
-    if k < Q_CDIR:
+    if k < Q_CDIR or k >= Q_CS:
         return
     c: Ptr[Conn] = &conns[qc(q)]
     if up != 0:
@@ -1779,6 +1787,7 @@ def fref(q: uint32, up: uint32):
 
 def ffree(i: int32):
     fid_use[i] = 0
+    qs_drop(i)
     fref(fid_q[i], 0)
 
 
@@ -1843,6 +1852,8 @@ def dirlist(q: uint32):
     k: uint32 = qk(q)
     if k == Q_ROOT:
         tbn = tbn + putstat(&tb[tbn], mkq(Q_IFC, 0, 0))
+        tbn = tbn + putstat(&tb[tbn], mkq(Q_CS, 0, 0))
+        tbn = tbn + putstat(&tb[tbn], mkq(Q_DNS, 0, 0))
         p: uint32 = 0
         while p < 3:
             tbn = tbn + putstat(&tb[tbn], mkq(Q_PROTO, p, 0))
@@ -1925,6 +1936,10 @@ def ftext(q: uint32):
         else:
             t_s("off ")
         t_u(n_dhcp)
+        t_s("\ndns ")
+        t_ip(dns_server())
+        t_s(" queries ")
+        t_u(n_dnsq)
         t_s("\nmtu 1500\nframes in ")
         t_u(n_in)
         t_s(" out ")
@@ -2107,6 +2122,8 @@ def ctl_write(c: Ptr[Conn], tag: uint32, d: Ptr[uint8], n: uint32) -> uint32:
             c[0].lport = 0x4800 + cidx(c)
     elif word(&line[0], 0, "announce") != 0:
         i = skipsp(&line[0], 8)
+        if line[i] == 42 and line[i + 1] == 33:
+            i = i + 2                       # "*!22": any address, the only one here
         port2: uint32 = pnum(&line[0], &i)
         if port2 == 0 or port2 > 65535:
             r_err(tag, "announce: bad port")
@@ -2229,6 +2246,11 @@ def p9_req(m: Ptr[uint8], sz: uint32):
             if pend_kind[fi2] != 0 and pend_tag[fi2] == l16(&m[7]):
                 pend_kind[fi2] = 0          # never answered: flushed
             fi2 = fi2 + 1
+        fi2 = 0
+        while fi2 < NET_NQ:
+            if qs_wait[fi2] != 0 and qs_tag[fi2] == l16(&m[7]):
+                qs_wait[fi2] = 0
+            fi2 = fi2 + 1
         r_send(109, tag, 0)
         return
     fid: uint32 = l32(&m[7])
@@ -2299,7 +2321,6 @@ def p9_req(m: Ptr[uint8], sz: uint32):
             fref(q, 0)
             fid_q[fi] = nq2
             q = nq2
-        fid_open[fi] = 1
         putqid(&p9out[7], q)
         s32(&p9out[20], msize - 24)
         r_send(113, tag, 17)
@@ -2321,6 +2342,9 @@ def p9_req(m: Ptr[uint8], sz: uint32):
                 pend_c[pj] = qc(q)
                 pend_cnt[pj] = cnt
                 pend_at[pj] = now + 30000
+            return
+        if qk(q) >= Q_CS:
+            qs_read(fi, tag, cnt)
             return
         if isdir(q) != 0:
             dirlist(q)
@@ -2349,6 +2373,9 @@ def p9_req(m: Ptr[uint8], sz: uint32):
         k: uint32 = qk(q)
         if k == Q_CTL:
             ctl_write(&conns[qc(q)], tag, d, cnt2)
+            return
+        if k >= Q_CS:
+            qs_write(fi, k, tag, d, cnt2)
             return
         if k == Q_IFC:
             ln: Array[96, uint8]
@@ -2443,6 +2470,10 @@ def walk1(w: uint32, nm: Ptr[uint8]) -> uint32:
     if k == Q_ROOT:
         if word(nm, 0, "ipifc") != 0:
             return mkq(Q_IFC, 0, 0)
+        if word(nm, 0, "cs") != 0:
+            return mkq(Q_CS, 0, 0)
+        if word(nm, 0, "dns") != 0:
+            return mkq(Q_DNS, 0, 0)
         p: uint32 = 0
         while p < 3:
             if word(nm, 0, pname(p)) != 0:
@@ -2491,6 +2522,556 @@ def p9_poll() -> uint32:
     return got
 
 
+# ---------------------------------------------------------------- names: /net/cs, /net/dns
+# Plan 9's connection server and DNS resolver (ndb/cs, ndb/dns), here in
+# netd itself: one process less, and the resolver's UDP needs no
+# conversation of its own (docs/net.md, section 2a).
+#
+#   /net/cs    write "tcp!host!service" (also udp!..., icmp!host, net!...
+#              for tcp, host "*" for an announce, "$attr" for an ndb value);
+#              each read then gives one line, "/net/tcp/clone 192.168.7.1!22"
+#   /net/dns   write "name" or "name ip" (A records: there is no IPv6 beyond
+#              link-local echo here); each read gives "name ip A.B.C.D"
+#
+# Names come from /etc/ndb first (Plan 9's ndb(6) format: an entry is a
+# line that starts in the first column and the lines indented below it;
+# sys=pc ip=192.168.7.1, tcp=ssh port=22, dns=192.168.7.1), then from DNS:
+# a query over UDP to the server ndb names (dns=), else to the PC at the
+# other end of the link (`host` of /etc/net.conf), three tries, the answers
+# remembered for their TTL (at most an hour) and "no such name" for a
+# minute, in NET_DNSC places.  A write that needs DNS is answered when the
+# answer comes (or fails with the reason), like a connect.  Every open file
+# that has written a question holds one of NET_NQ places until it is closed.
+Q_CS: uint32 = 10
+Q_DNS: uint32 = 11
+QN: uint32 = 64                 # a name: bytes with its NUL
+QA: uint32 = 4                  # addresses an answer keeps
+qs_fi: Array[NET_NQ, int32]     # the fid (its index) the place belongs to, -1: free
+qs_kind: Array[NET_NQ, uint32]  # Q_CS or Q_DNS
+qs_wait: Array[NET_NQ, uint32]  # 1: a DNS query is out, the write (qs_tag) waits for it
+qs_tag: Array[NET_NQ, uint32]
+qs_cnt: Array[NET_NQ, uint32]
+qs_id: Array[NET_NQ, uint32]    # the query's id
+qs_srv: Array[NET_NQ, uint32]   # the server asked
+qs_try: Array[NET_NQ, uint32]
+qs_at: Array[NET_NQ, uint64]    # when to ask again
+qs_proto: Array[NET_NQ, uint32] # cs: the protocol of the answer
+qs_port: Array[NET_NQ, uint32]  # cs: its port (icmp: none)
+qs_an: Array[NET_NQ, uint32]    # addresses in the answer
+qs_ao: Array[NET_NQ, uint32]    # how many of them have been read (a line each)
+qs_name: Array[NET_NQ * 64, uint8]
+qs_ip: Array[NET_NQ * 4, uint32]    # the answer: its addresses (cs: 0 is "*", an announce)
+dc_name: Array[NET_DNSC * 64, uint8]
+dc_ip: Array[NET_DNSC, uint32]  # 0: the name does not exist
+dc_exp: Array[NET_DNSC, uint64] # when the entry ends (ms); 0: free
+dns_lport: uint32 = 0           # the resolver's UDP port
+dns_seq: uint32 = 0
+n_dnsq: uint32 = 0              # queries sent (statistics, /net/ipifc)
+nv: Array[64, uint8]            # the value ndb_get found
+nd_fd: int32 = -1               # a configuration file being read by lines (/etc/ndb, /etc/net.conf),
+ndbuf: Array[128, uint8]        # ... a piece of it,
+nd_n: uint32 = 0                # ... its bytes,
+nd_i: uint32 = 0                # ... how many of them are taken
+
+
+def ndb_c() -> int32:
+    if nd_i >= nd_n:
+        r: int64 = sys_read(nd_fd, &ndbuf[0], 128)
+        if r <= 0:
+            return -1
+        nd_n = cast[uint32](r)
+        nd_i = 0
+    c: uint8 = ndbuf[nd_i]
+    nd_i = nd_i + 1
+    return cast[int32](c)
+
+
+# The next line of nd_fd into ln (127 bytes at most: the rest is dropped);
+# its length, or -1 at the end of the file.
+def rd_line(ln: Ptr[uint8]) -> int32:
+    n: uint32 = 0
+    c: int32 = ndb_c()
+    if c < 0:
+        return -1
+    while c >= 0 and c != 10:
+        if n < 127:
+            ln[n] = cast[uint8](c)
+            n = n + 1
+        c = ndb_c()
+    ln[n] = 0
+    return cast[int32](n)
+
+
+def streq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    if a[i] == b[i]:
+        return 1
+    return 0
+
+
+# An entry of /etc/ndb with attr=val (val 0: any value): its want value in
+# nv.  1 found, 0 not.  The first entry that has both wins.
+def ndb_get(attr: Ptr[uint8], val: Ptr[uint8], want: Ptr[uint8]) -> uint32:
+    nd_fd = sys_open("/etc/ndb")
+    if nd_fd < 0:
+        return 0
+    nd_n = 0
+    nd_i = 0
+    ln: Array[128, uint8]
+    hit: uint32 = 0
+    have: uint32 = 0
+    found: uint32 = 0
+    n: int32 = 0
+    while found == 0 and n >= 0:
+        n = rd_line(&ln[0])
+        if n < 0:
+            break
+        i: uint32 = 0
+        if n > 0 and ln[0] != 32 and ln[0] != 9 and ln[0] != 35:
+            hit = 0                         # a new entry
+            have = 0
+        while ln[i] != 0:
+            i = skipsp(&ln[0], i)
+            if ln[i] == 35 or ln[i] == 0:
+                break
+            a: uint32 = i
+            while ln[i] > 32 and ln[i] != 61:
+                i = i + 1
+            if ln[i] != 61:
+                while ln[i] > 32:
+                    i = i + 1
+                continue
+            ln[i] = 0
+            i = i + 1
+            v: uint32 = i
+            while ln[i] > 32:
+                i = i + 1
+            e: uint8 = ln[i]
+            ln[i] = 0
+            if streq(&ln[a], attr) != 0 and (val == cast[Ptr[uint8]](0) or streq(&ln[v], val) != 0):
+                hit = 1
+            if have == 0 and streq(&ln[a], want) != 0 and i - v < 64:
+                cpy(&nv[0], &ln[v], i - v + 1)
+                have = 1
+            ln[i] = e
+        if hit != 0 and have != 0:
+            found = 1
+    sys_close(nd_fd)
+    return found
+
+
+# Well-known services, when /etc/ndb does not name them (Plan 9 keeps these
+# in /lib/ndb/common).
+def svc_port(proto: Ptr[uint8], s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    p: uint32 = pnum(s, &i)
+    if s[i] == 0:
+        if p == 0 or p > 65535:
+            return 0
+        return p
+    i = 0
+    if ndb_get(proto, s, "port") != 0:
+        p2: uint32 = pnum(&nv[0], &i)
+        if p2 > 0 and p2 < 65536:
+            return p2
+    t: Ptr[uint8] = "echo 7 discard 9 ftp 21 ssh 22 telnet 23 smtp 25 domain 53 http 80 ntp 123 https 443 9fs 564 "
+    k: uint32 = 0
+    while t[k] != 0:
+        if word(t, k, s) != 0:
+            k = k + slen(s) + 1
+            return pnum(t, &k)
+        while t[k] != 32:
+            k = k + 1
+        k = k + 1
+        while t[k] != 32:
+            k = k + 1
+        k = k + 1
+    return 0
+
+
+# A dotted address, the whole of s; 0 if s is not one.
+def ipof(s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    a: uint32 = pip(s, &i)
+    if s[i] != 0:
+        return 0
+    return a
+
+
+def dns_server() -> uint32:
+    if ndb_get("dns", cast[Ptr[uint8]](0), "dns") != 0:
+        a: uint32 = ipof(&nv[0])
+        if a != 0:
+            return a
+    return hostip
+
+
+# The cache: the place of name, or -1.  An entry past its time is free.
+def dc_find(nm: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while i < NET_DNSC:
+        if dc_exp[i] != 0 and now >= dc_exp[i]:
+            dc_exp[i] = 0
+        if dc_exp[i] != 0 and streq(&dc_name[i * QN], nm) != 0:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def dc_put(nm: Ptr[uint8], ip: uint32, ttl: uint32):
+    if ttl > 3600:
+        ttl = 3600
+    b: int32 = dc_find(nm)
+    if b < 0:
+        b = 0
+        i: uint32 = 0
+        while i < NET_DNSC:
+            if dc_exp[i] < dc_exp[b]:
+                b = cast[int32](i)          # a free place (0) or the one that ends first
+            i = i + 1
+    cpy(&dc_name[cast[uint32](b) * QN], nm, slen(nm) + 1)
+    dc_ip[b] = ip
+    dc_exp[b] = now + cast[uint64](ttl) * 1000 + 1
+
+
+def qs_of(fi: int32) -> int32:
+    i: uint32 = 0
+    while i < NET_NQ:
+        if qs_fi[i] == fi:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+# The fid fi is gone: its place too (a query still out is forgotten).
+def qs_drop(fi: int32):
+    s: int32 = qs_of(fi)
+    if s >= 0:
+        qs_fi[s] = -1
+        qs_wait[s] = 0
+
+
+# The answer of place s: address ip more.
+def qs_line(s: uint32, ip: uint32):
+    if qs_an[s] < QA:
+        qs_ip[s * QA + qs_an[s]] = ip
+        qs_an[s] = qs_an[s] + 1
+
+
+def qs_ok(s: uint32):
+    qs_wait[s] = 0
+    s32(&p9out[7], qs_cnt[s])
+    r_send(119, qs_tag[s], 4)
+
+
+def qs_fail(s: uint32, m: Ptr[uint8]):
+    qs_wait[s] = 0
+    qs_an[s] = 0
+    r_err(qs_tag[s], m)
+
+
+# A query for place s's name to its server (tf: a UDP datagram from dns_lport).
+def dns_send(s: uint32):
+    u: Ptr[uint8] = &tf[42]
+    p16(&u[0], qs_id[s])
+    p16(&u[2], 0x0100)                  # a standard query, recursion desired
+    p16(&u[4], 1)
+    p16(&u[6], 0)
+    p16(&u[8], 0)
+    p16(&u[10], 0)
+    nm: Ptr[uint8] = &qs_name[s * QN]
+    o: uint32 = 12
+    i: uint32 = 0
+    while nm[i] != 0:
+        k: uint32 = i
+        while nm[k] != 0 and nm[k] != 46:
+            k = k + 1
+        u[o] = cast[uint8](k - i)
+        cpy(&u[o + 1], &nm[i], k - i)
+        o = o + 1 + k - i
+        i = k
+        if nm[i] == 46:
+            i = i + 1
+    u[o] = 0
+    p16(&u[o + 1], 1)                   # A
+    p16(&u[o + 3], 1)                   # IN
+    n_dnsq = n_dnsq + 1
+    udp_send(dns_lport, qs_srv[s], 53, o + 5)
+
+
+# Is nm a name DNS can be asked for?  Labels of 1..63 letters, digits, '-', '_'.
+def dns_okname(nm: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    l: uint32 = 0
+    while nm[i] != 0:
+        c: uint8 = nm[i]
+        if c == 46:
+            if l == 0:
+                return 0
+            l = 0
+        elif isdig(c) != 0 or (c >= 97 and c <= 122) or c == 45 or c == 95:
+            l = l + 1
+            if l > 63:
+                return 0
+        else:
+            return 0
+        i = i + 1
+    if i == 0 or (l == 0 and i < 2):
+        return 0
+    return 1
+
+
+# Find the address of place s's name: the cache, or a query (the write is
+# answered when it comes back).  1 when the write has been answered here.
+def qs_resolve(s: uint32, tag: uint32, cnt: uint32) -> uint32:
+    nm: Ptr[uint8] = &qs_name[s * QN]
+    qs_tag[s] = tag
+    qs_cnt[s] = cnt
+    d: int32 = dc_find(nm)
+    if d >= 0:
+        if dc_ip[d] == 0:
+            qs_fail(s, "dns: name does not exist")
+            return 1
+        qs_line(s, dc_ip[d])
+        qs_ok(s)
+        return 1
+    if dns_okname(nm) == 0:
+        qs_fail(s, "dns: not a name")
+        return 1
+    if dns_lport == 0:
+        dns_lport = newport()
+    dns_seq = dns_seq + 1
+    qs_id[s] = (isn() ^ dns_seq) & 0xFFFF
+    qs_srv[s] = dns_server()
+    qs_try[s] = 1
+    qs_at[s] = now + 1000
+    qs_wait[s] = 1
+    dns_send(s)
+    return 0
+
+
+# A write to /net/cs or /net/dns by fid fi.
+def qs_write(fi: int32, k: uint32, tag: uint32, d: Ptr[uint8], cnt: uint32):
+    ln: Array[96, uint8]
+    n: uint32 = cnt
+    if n > 95:
+        n = 95
+    cpy(&ln[0], d, n)
+    ln[n] = 0
+    while n > 0 and ln[n - 1] <= 32:
+        n = n - 1
+        ln[n] = 0
+    i: uint32 = 0
+    while i < n:
+        if ln[i] >= 65 and ln[i] <= 90:
+            ln[i] = ln[i] + 32          # names are not case-sensitive
+        i = i + 1
+    s: int32 = qs_of(fi)
+    if s < 0:
+        s = qs_of(-1)
+        if s < 0:
+            r_err(tag, "cs: too many questions at once")
+            return
+        qs_fi[s] = fi
+    if qs_wait[s] != 0:
+        r_err(tag, "cs: a question is still being answered")
+        return
+    us: uint32 = cast[uint32](s)
+    qs_kind[us] = k
+    qs_an[us] = 0
+    qs_ao[us] = 0
+    qs_tag[us] = tag
+    qs_cnt[us] = cnt
+    nm: Ptr[uint8] = &qs_name[us * QN]
+    if k == Q_DNS:
+        # "name [type]"
+        e: uint32 = 0
+        while ln[e] > 32:
+            e = e + 1
+        t: uint32 = skipsp(&ln[0], e)
+        ln[e] = 0
+        if ln[t] != 0 and word(&ln[0], t, "ip") == 0 and word(&ln[0], t, "a") == 0:
+            qs_fail(us, "dns: only A records (ip) here")
+            return
+        if e == 0 or e >= QN:
+            qs_fail(us, "dns: bad name")
+            return
+        cpy(nm, &ln[0], e + 1)
+        qs_resolve(us, tag, cnt)
+        return
+    # net!host[!service]
+    f1: uint32 = 0
+    while ln[f1] != 0 and ln[f1] != 33:
+        f1 = f1 + 1
+    if ln[f1] != 33:
+        qs_fail(us, "cs: want net!host!service")
+        return
+    ln[f1] = 0
+    f1 = f1 + 1
+    f2: uint32 = f1
+    while ln[f2] != 0 and ln[f2] != 33:
+        f2 = f2 + 1
+    sv: Ptr[uint8] = cast[Ptr[uint8]](0)
+    if ln[f2] == 33:
+        ln[f2] = 0
+        sv = &ln[f2 + 1]
+    pr: uint32 = 3
+    if streq(&ln[0], "tcp") != 0 or streq(&ln[0], "net") != 0:
+        pr = P_TCP
+    elif streq(&ln[0], "udp") != 0:
+        pr = P_UDP
+    elif streq(&ln[0], "icmp") != 0:
+        pr = P_ICMP
+    if pr == 3:
+        qs_fail(us, "cs: unknown protocol")
+        return
+    qs_proto[us] = pr
+    qs_port[us] = 0
+    if pr != P_ICMP:
+        if sv == cast[Ptr[uint8]](0):
+            qs_fail(us, "cs: no service")
+            return
+        qs_port[us] = svc_port(pname(pr), sv)
+        if qs_port[us] == 0:
+            qs_fail(us, "cs: can't translate service")
+            return
+    h: Ptr[uint8] = &ln[f1]
+    if h[0] == 42 and h[1] == 0:
+        qs_line(us, 0)                  # an announce: "/net/tcp/clone *!22"
+        qs_ok(us)
+        return
+    if h[0] == 36:
+        # $attr: the attribute's value in /etc/ndb ($dns: the DNS server)
+        if ndb_get(&h[1], cast[Ptr[uint8]](0), &h[1]) == 0:
+            qs_fail(us, "cs: no such ndb attribute")
+            return
+        h = &nv[0]
+    a: uint32 = ipof(h)
+    if a == 0 and (ndb_get("sys", h, "ip") != 0 or ndb_get("dom", h, "ip") != 0):
+        a = ipof(&nv[0])
+    if a != 0:
+        qs_line(us, a)
+        qs_ok(us)
+        return
+    if slen(h) >= QN:
+        qs_fail(us, "cs: name too long")
+        return
+    cpy(nm, h, slen(h) + 1)
+    qs_resolve(us, tag, cnt)
+
+
+# A read of /net/cs or /net/dns: the next line of the answer,
+# "/net/tcp/clone 192.168.7.1!22" or "name ip 192.168.7.1".
+def qs_read(fi: int32, tag: uint32, cnt: uint32):
+    s: int32 = qs_of(fi)
+    tbn = 0
+    if s >= 0 and qs_wait[s] == 0 and qs_ao[s] < qs_an[s]:
+        us: uint32 = cast[uint32](s)
+        ip: uint32 = qs_ip[us * QA + qs_ao[us]]
+        qs_ao[us] = qs_ao[us] + 1
+        if qs_kind[us] == Q_CS:
+            t_s("/net/")
+            t_s(pname(qs_proto[us]))
+            t_s("/clone ")
+            if ip == 0:
+                t_c(42)
+            else:
+                t_ip(ip)
+            if qs_proto[us] != P_ICMP:
+                t_c(33)
+                t_u(qs_port[us])
+        else:
+            t_s(&qs_name[us * QN])
+            t_s(" ip ")
+            t_ip(ip)
+        t_c(10)
+    if tbn > cnt:
+        tbn = cnt
+    cpy(&p9out[11], &tb[0], tbn)
+    s32(&p9out[7], tbn)
+    r_send(117, tag, tbn + 4)
+
+
+# Skip a name in a DNS message at p[o..]; where it ends (> n: broken).
+def dns_skip(p: Ptr[uint8], n: uint32, o: uint32) -> uint32:
+    while o < n:
+        l: uint32 = cast[uint32](p[o])
+        if l == 0:
+            return o + 1
+        if (l & 0xC0) == 0xC0:
+            return o + 2
+        o = o + l + 1
+    return n + 1
+
+
+# A datagram to the resolver's port from src: the answer to a query.
+def dns_in(src: uint32, p: Ptr[uint8], n: uint32):
+    if n < 12 or (p[2] & 0x80) == 0:
+        return
+    id: uint32 = g16(p)
+    s: uint32 = 0
+    while s < NET_NQ:
+        if qs_fi[s] >= 0 and qs_wait[s] != 0 and qs_id[s] == id and qs_srv[s] == src:
+            break
+        s = s + 1
+    if s == NET_NQ:
+        return                              # late, or not ours
+    rc: uint32 = cast[uint32](p[3]) & 15
+    nm: Ptr[uint8] = &qs_name[s * QN]
+    o: uint32 = 12
+    k: uint32 = g16(&p[4])
+    while k > 0:
+        o = dns_skip(p, n, o) + 4
+        k = k - 1
+    k = g16(&p[6])
+    got: uint32 = 0
+    ttl: uint32 = 3600
+    while k > 0 and o < n:
+        o = dns_skip(p, n, o)
+        if o + 10 > n:
+            break
+        rl: uint32 = g16(&p[o + 8])
+        if o + 10 + rl > n:
+            break
+        if g16(&p[o]) == 1 and g16(&p[o + 2]) == 1 and rl == 4:
+            t: uint32 = g32(&p[o + 4])
+            if t < ttl:
+                ttl = t
+            a: uint32 = g32(&p[o + 10])
+            if got == 0:
+                dc_put(nm, a, ttl)
+            qs_line(s, a)
+            got = got + 1
+        o = o + 10 + rl
+        k = k - 1
+    if got != 0:
+        qs_ok(s)
+    elif rc == 3:
+        dc_put(nm, 0, 60)
+        qs_fail(s, "dns: name does not exist")
+    elif rc == 0:
+        dc_put(nm, 0, 60)
+        qs_fail(s, "dns: no address for that name")
+    else:
+        qs_fail(s, "dns: the server failed")
+
+
+# Queries not answered: again after 1 s and 2 s, then the write fails.
+def dns_timer():
+    s: uint32 = 0
+    while s < NET_NQ:
+        if qs_wait[s] != 0 and now >= qs_at[s]:
+            if qs_try[s] >= 3:
+                qs_fail(s, "dns: no answer from the server")
+            else:
+                qs_try[s] = qs_try[s] + 1
+                qs_at[s] = now + 2000
+                dns_send(s)
+        s = s + 1
+
+
 # ---------------------------------------------------------------- start
 
 def hexv(c: uint8) -> uint32:
@@ -2511,34 +3092,28 @@ def readmac(dst: Ptr[uint8], s: Ptr[uint8]):
 
 
 def readconf():
-    fd: int32 = sys_open("/etc/net.conf")
-    if fd < 0:
+    nd_fd = sys_open("/etc/net.conf")
+    if nd_fd < 0:
         conf_line("listen tcp 22 /bin/ssh -D")
         conf_line("listen tcp 17013 raw /bin/cpu -R")     # Plan 9's cpu port (docs/9p.md)
         return
-    n: int64 = sys_read(fd, &conf[0], 511)
-    sys_close(fd)
-    if n < 0:
-        n = 0
-    conf[n] = 0
-    i: uint32 = 0
-    while conf[i] != 0:
-        s: uint32 = i
-        while conf[i] != 0 and conf[i] != 10:
-            i = i + 1
-        e: uint8 = conf[i]
-        conf[i] = 0
-        if conf_line(&conf[s]) == 0:
+    nd_n = 0
+    nd_i = 0
+    ln: Array[128, uint8]
+    while rd_line(&ln[0]) >= 0:
+        if conf_line(&ln[0]) == 0:
             say("netd: /etc/net.conf: not understood: ")
-            say(&conf[s])
+            say(&ln[0])
             say("\n")
-        conf[i] = e
-        if e != 0:
-            i = i + 1
+    sys_close(nd_fd)
 
 
 def main(argc: int32, argv0: Ptr[uint64]) -> int32:
     t: Array[340, uint8]
+    qi: uint32 = 0
+    while qi < NET_NQ:
+        qs_fi[qi] = -1
+        qi = qi + 1
     readconf()
     if argc > 1:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv0[1])
@@ -2618,6 +3193,7 @@ def main(argc: int32, argv0: Ptr[uint64]) -> int32:
                     pend_kind[pk] = 0
                     r_err(pend_tag[pk], "no data for 30 s")
             pk = pk + 1
+        dns_timer()
         if busy == 0:
             sys_yield()
     return 0

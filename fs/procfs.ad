@@ -46,13 +46,20 @@
 #                       other text.  "kill" ends it whatever it has asked
 #                       for (137)
 #   /proc/<pid>/ctl     write-only: "kill" (as the note), "stop" (the
-#                       process does not run until) "start"
+#                       process does not run until) "start"; "hang": its
+#                       next exec stops it before the new program's first
+#                       instruction (a tracer then "start"s it)
+#   /proc/<pid>/syscall read: a line for every system call the process
+#                       finishes from now on, as strace prints them; waits
+#                       for the next; ends with the process (kernel/ktrace.ad)
+#   /proc/<pid>/mem     read: the process's memory, the position is the
+#                       address; only its own block and the /bin code in flash
 #
 # A read is a snapshot: the text is rendered into a buffer when the file is
 # opened (fs/hvfs.ad keeps it like a directory listing).
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
+from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, sched_hang_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
 from mm.slab import kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes
 from mm.page_alloc import pa_pages_live, PAGE_SIZE
 from mm.heap import heap_total, heap_free_bytes, heap_largest_free
@@ -255,6 +262,21 @@ def proc_ns_pid(rel: Ptr[uint8]) -> uint32:
             return pid
         t = t + 1
     return 0
+
+
+# "<pid>/syscall" and "<pid>/mem" of a process -> pid, else 0 (kernel/ktrace.ad).
+def proc_syscall_pid(rel: Ptr[uint8]) -> uint32:
+    pid: uint32 = _pid_sub(rel, "/syscall")
+    if pid == 0 or _is_proc(pid) == 0:
+        return 0
+    return pid
+
+
+def proc_mem_pid(rel: Ptr[uint8]) -> uint32:
+    pid: uint32 = _pid_sub(rel, "/mem")
+    if pid == 0 or _is_proc(pid) == 0:
+        return 0
+    return pid
 
 
 # "<pid>/threads" of a process -> pid, else 0.
@@ -764,6 +786,8 @@ def proc_ctl(pid: uint32, msg: Ptr[uint8], n: uint64) -> int32:
         return sched_stop_pid(pid, 1)
     if _has(msg, n, "start") != 0:
         return sched_stop_pid(pid, 0)
+    if _has(msg, n, "hang") != 0:
+        return sched_hang_pid(pid)
     return -22
 
 

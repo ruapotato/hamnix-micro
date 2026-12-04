@@ -21,6 +21,7 @@
 
 from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_exit_proc, thread_intr_clear, thread_errstr, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
 from kernel.uaccess import uok, ustr
+from kernel.ktrace import trace_n, trace_sys
 from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys_tsemacquire, sys_threadint, sys_thr_detach
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
@@ -666,6 +667,8 @@ def syscall_dispatch(frame: uint64):
             a[i] = sp[i]
             i = i + 1
         r = sys_call(nr, a0, a[0], a[1], a[2], a[3], a[4])
+        if trace_n != 0 and (t[0].flags & TF_PROC) != 0:
+            trace_sys(t, nr, a0, &a[0], n, r)       # /proc/<pid>/syscall
     # Asked to end (Ctrl-C) while inside the call: this is the place, with
     # every kernel lock released.
     if (t[0].flags & TF_PROC) != 0:

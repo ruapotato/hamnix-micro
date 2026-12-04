@@ -24,7 +24,7 @@ PROGS_SKIP := crel
 # (docs/net.md: on /net/ether0 of the USB port's net function), the
 # crypto's known-answer tests, edit, which opens flick's editor from its
 # terminal, and the USB port's programs usb, usbdisk and mtpd (docs/usb.md).
-PROGS_BOARD := flick play netd ping nc ssh cryptotest edit usb usbdisk mtpd
+PROGS_BOARD := flick play netd ping nc ssh csquery dnsquery cryptotest edit usb usbdisk mtpd
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768

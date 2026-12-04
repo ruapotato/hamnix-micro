@@ -79,6 +79,7 @@ PF_TOLD_NOPROC: uint32 = 2048      # ... that an rfork was refused for lack of m
 PF_PALIVE: uint32 = 4096           # a process's first thread: its process has threads that have
                                    # not ended yet (it is not to be collected, even as a zombie)
 PF_INTR: uint32 = 8192             # threadint: the next wait of a system call gives up (-EINTR)
+PF_HANG: uint32 = 16384            # "hang" written to /proc/<pid>/ctl: the next exec stops it (kernel/ktrace.ad)
 
 KILL_EXIT_CODE: int64 = 130        # 128 + SIGINT, as a shell would show it
 KILL_KIND: uint32 = 5              # fault_kind of a thread ended this way
@@ -1028,6 +1029,19 @@ def sched_stop_pid(pid: uint32, stop: uint32) -> int32:
                     if t[0].state == T_BLOCKED:
                         _wake(cast[uint64](t), WAKE_OK)
         i = i + 1
+    cpu_irq_restore(irq)
+    return rc
+
+
+# "hang" of /proc/<pid>/ctl: the process's next exec leaves it stopped
+# (kernel/proc.ad).  0, or -3.
+def sched_hang_pid(pid: uint32) -> int32:
+    irq: uint32 = cpu_irq_save()
+    t: Ptr[Thread] = thread_by_tid(pid)
+    rc: int32 = -3
+    if t != cast[Ptr[Thread]](0) and (t[0].flags & TF_PROC) != 0 and t[0].state != T_ZOMBIE:
+        t[0].pflags = t[0].pflags | PF_HANG
+        rc = 0
     cpu_irq_restore(irq)
     return rc
 

@@ -460,6 +460,20 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'cat /tmp/err'
     shn 'ptest peek 20000000'
     sh 'echo after the fault $status'
+    # the kernel's message ring: the boot banner, the fault just reported, a
+    # line a program writes (tr: not the console's own copy of the text)
+    sh "grep 'Hamnix Micro 0' /dev/kmesg | tr a-z A-Z"
+    sh "grep 'ptest. ended: unpriv' /dev/kmesg | tr a-z A-Z"
+    sh 'echo kmesg-test-line > /dev/kmesg'
+    sh 'grep kmesg-test /dev/kmesg | tr a-z A-Z'
+    # /proc/N/syscall through trace (started stopped with "hang", then
+    # "start"), a process may not trace itself, /proc/self/mem
+    sh 'trace hello traced'
+    sh 'trace seq 1 60 > /dev/null 2> /tmp/tr'
+    sh 'echo trace-lines ; wc -l < /tmp/tr ; grep -v lost /tmp/tr | wc -l ; rm /tmp/tr'
+    sh 'cat /proc/self/syscall'
+    sh 'ls /proc/self | grep -c -e syscall -e mem'
+    sh 'ptest mem'
     # Ctrl-C: a program that loops for ever, then one that waits for input
     shn 'ptest loop'; sleep 1; say '\x03'
     sh 'echo interrupted $status'
@@ -943,6 +957,21 @@ expect "shell: unknown command" $S '^hamsh: command not found: no-such-command$'
 expect "shell: 2> redirects the error stream" $S '^ls: listdir failed: /nowhere$'
 expect "shell: a faulting program is ended with a report" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"
 expect "shell: ... and the shell carries on, status 139" $S '^after the fault 139$'
+expect "/dev/kmesg: the boot banner is in the kernel's message ring" $S '^HAMNIX MICRO 0\.[0-9]+ \(MILESTONE'
+expect "/dev/kmesg: ... and the fault's report" $S "^\*\*\* HAMNIX MICRO: PROCESS [0-9]+ 'PTEST' ENDED: UNPRIVILEGED ACCESS VIOLATION AT 0X20000000"
+expect "/dev/kmesg: a line written to it" $S '^KMESG-TEST-LINE$'
+expect "trace: from the first instruction: the exec that started the command" $S '^[0-9]+ exec\(\.\.\., 0x[0-9a-f]+, 0x[0-9a-f]+\) = 0$'
+expect "trace: hello's writes, as strace shows them, the data quoted" $S '^[0-9]+ write\(1, "traced", 6\) = 6$'
+expect "trace: ... a newline as \\n, a long buffer cut with ..." $S '^[0-9]+ write\(1, "hello from a loaded prog"\.\.\., 28\) = 28$'
+expect "trace: the command's exit status at the end (hello with one argument: 2)" $S '^[0-9]+ exits 2$'
+expect "trace: ... a newline alone" $S '^[0-9]+ write\(1, "\\n", 1\) = 1$'
+tl="$(grep -A2 -m1 '^trace-lines$' $S | tr '\n' ' ')"
+set -- $tl
+[ "${2:-0}" -gt 60 ] && [ "${3:-x}" = "$2" ] && ok "trace seq 1 60: $2 lines (more than the 1 KB ring holds: seq waited for the reader), none lost" || bad "trace seq 1 60: '$tl'"
+expect "/proc/self/syscall: a process cannot trace itself" $S 'cat: cannot open /proc/self/syscall: a process cannot trace itself'
+expect "/proc/N: syscall and mem listed" $S '^2$'
+expect "/proc/self/mem: a global read back at its address" $S '^mem: own global read back$'
+expect "/proc/self/mem: kernel RAM gives nothing" $S '^mem: kernel RAM refused$'
 expect "shell: script file run by a second hamsh" $S '^script started$'
 expect "shell: script: pipeline into a file" $S "^$NPROG $NPROG [0-9]+\$"
 expect "shell: script: for loop" $S '^script word beta$'
@@ -1080,7 +1109,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, ticks, consctl, eia1, flash, flashctl and eleven driver directories and files (mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118)" $S '^19 19 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, ticks, consctl, kmesg, eia1, flash, flashctl and eleven driver directories and files (mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^20 20 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P

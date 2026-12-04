@@ -9,6 +9,7 @@
 # different threads do not interleave.
 
 from drivers.tty.console import console_write
+from kernel.print import kmesg_write
 
 PRINTK_BUF: uint32 = 256
 
@@ -127,6 +128,7 @@ def kfmt(buf: Ptr[uint8], cap: uint32, fmt: Ptr[uint8], a0: uint64, a1: uint64, 
 def printk4(fmt: Ptr[uint8], a0: uint64, a1: uint64, a2: uint64, a3: uint64):
     buf: Array[256, uint8]
     n: uint32 = kfmt(&buf[0], PRINTK_BUF, fmt, a0, a1, a2, a3)
+    kmesg_write(&buf[0], cast[uint64](n))
     console_write(&buf[0], cast[uint64](n))
 
 

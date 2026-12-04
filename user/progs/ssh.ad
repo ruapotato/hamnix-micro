@@ -1199,19 +1199,21 @@ def known(host: Ptr[uint8], kpk: Ptr[uint8]) -> int32:
 
 
 def client_main(host: Ptr[uint8], port: Ptr[uint8], usr: Ptr[uint8], keyf: Ptr[uint8], cmd: Ptr[uint8]) -> int32:
-    a: Array[64, uint8]
+    a: Array[80, uint8]
     o: uint32 = 0
+    if slen(host) > 48 or slen(port) > 8:
+        die("the host name is too long (48 characters at most)")
     cpy(&a[0], "tcp!", 4)
     o = 4
     k: uint32 = 0
-    while host[k] != 0 and o < 40:
+    while host[k] != 0 and o < 60:
         a[o] = host[k]
         o = o + 1
         k = k + 1
     a[o] = 33
     o = o + 1
     k = 0
-    while port[k] != 0 and o < 62:
+    while port[k] != 0 and o < 78:
         a[o] = port[k]
         o = o + 1
         k = k + 1
@@ -1260,7 +1262,7 @@ def client_main(host: Ptr[uint8], port: Ptr[uint8], usr: Ptr[uint8], keyf: Ptr[u
         die("the host key's signature is wrong")
     mine: Array[32, uint8]
     cpy(&mine[0], &hpk[0], 32)
-    hk: Array[64, uint8]
+    hk: Array[80, uint8]
     if port[0] == 50 and port[1] == 50 and port[2] == 0:
         cpy(&hk[0], host, slen(host) + 1)
     else:

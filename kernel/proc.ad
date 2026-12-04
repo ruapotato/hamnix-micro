@@ -54,7 +54,7 @@ from kernel.rt import rt_memcpy, rt_memset
 from board.board import board_code_loaded, board_xip_lo, board_xip_hi, BOARD_TAG
 from board.config import PROC_ARG_MAX, PROC_EXT_MIN
 from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar
-from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, WAIT_FOREVER
+from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, PF_HANG, PF_STOPPED, WAIT_FOREVER
 from mm.slab import kmalloc, kfree, palloc_in, pfree, presize, preserve
 from mm.parena import PA_FAST, PA_EXT, parena_is_ext
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL
@@ -896,6 +896,11 @@ def proc_exec(path: Ptr[uint8], argv: uint64, envp: uint64) -> int32:
     if was_vfork != 0 and t[0].ppid != 0:
         par = thread_by_tid(t[0].ppid)
     t[0].pflags = (t[0].pflags & (0xFFFFFFFF ^ PF_VFORK)) | PF_VFDONE
+    if (t[0].pflags & PF_HANG) != 0:
+        # "hang" (/proc/<pid>/ctl): stopped before the program's first
+        # instruction, in this same section, so that the parent's "start"
+        # cannot come first (a tracer: kernel/ktrace.ad)
+        t[0].pflags = (t[0].pflags & (0xFFFFFFFF ^ PF_HANG)) | PF_STOPPED
     if par != cast[Ptr[Thread]](0):
         t[0].pflags = t[0].pflags | PF_HELD
         par[0].held_children = par[0].held_children + 1

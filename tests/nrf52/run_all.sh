@@ -215,7 +215,7 @@ nettest() {
     python3 -I tests/nrf52/net_test.py $B $L/net > $L/net.out 2>&1; rc=$?
     [ $rc = 77 ] && { tail -1 $L/net.out; return 77; }
     grep -v '^\[net\] ok: ' $L/net.out
-    [ $rc = 0 ] && [ "$(grep -c '^\[net\] ok: ' $L/net.out)" = 34 ]
+    [ $rc = 0 ] && [ "$(grep -c '^\[net\] ok: ' $L/net.out)" = 51 ]
 }
 step renode_net nettest
 # 9P across machines over TCP through the same NCM function, its frames

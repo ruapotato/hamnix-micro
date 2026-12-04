@@ -6,7 +6,8 @@
 #
 #     import [-a|-b] [-c] HOST[:PORT] PATH [MOUNTPOINT]
 #
-# HOST is an IPv4 address (A.B.C.D); HOST!PORT (quoted at hamsh's prompt)
+# HOST is an IPv4 address (A.B.C.D) or a name (/etc/ndb, then DNS: netd's
+# /net/cs, docs/net.md 2a); HOST!PORT (quoted at hamsh's prompt)
 # is the same as HOST:PORT.  PORT defaults to 564, where a 9P
 # server listens: another device's exportfs (`listen tcp 564 raw
 # /bin/exportfs -r /` in its /etc/net.conf, or the framed `exportfs -n`), a
@@ -80,7 +81,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         say("import: the mount point must be an absolute path\n")
         return 2
     # tcp!HOST!PORT
-    ad: Array[48, uint8]
+    ad: Array[80, uint8]
     o: uint32 = 0
     pre: Ptr[uint8] = "tcp!"
     while pre[o] != 0:
@@ -88,7 +89,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         o = o + 1
     bang: uint32 = 0
     k2: uint32 = 0
-    while host[k2] != 0 and o < 40:
+    while host[k2] != 0 and o < 70:
         c: uint8 = host[k2]
         if c == 33 or c == 58:
             bang = 1

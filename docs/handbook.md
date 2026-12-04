@@ -662,6 +662,46 @@ hamsh$ echo $status
 memory. The same command ended with status 139 on the real Feather with
 the milestone-3 image.)
 
+### 5.6a Looking back and looking in: /dev/kmesg, /proc/N/syscall, /proc/N/mem
+
+Everything the kernel prints (`kputc` and `printk`: the boot report,
+drivers' messages, every fault report like the one above, the state report
+of Ctrl-\) also goes into a static ring of `KMESG_SIZE` bytes
+(`kernel/print.ad`; 1 KB on the Feather, 4 KB elsewhere), whatever happens to
+the console, which may be holding messages back while its line carries 9P.
+`cat /dev/kmesg` is Linux's `dmesg`; a program may write a line into it.
+
+`/proc/<pid>/syscall` is strace through a file (`kernel/ktrace.ad`). While a
+reader has it open, each system call the process's threads finish becomes a
+line in a 1 KB ring taken from the kernel heap at the open; `syscall_dispatch`
+looks for a trace only when one exists, so an untraced system pays one
+compare per call. The traced process waits for room while the reader is
+there, so a trace is complete. To trace a program from its first
+instruction, `/bin/trace` does what Plan 9's ratrace does: the child of
+`rfork` writes `hang` to its own `/proc/<pid>/ctl` and execs; the exec stops
+it (in the critical section that lets its parent leave `rfork`, so the
+parent's `start` cannot come first); the parent opens the syscall file and
+writes `start`:
+
+```
+hamsh$ trace hello traced
+hello from a loaded program
+  arg: traced
+92 exec(..., 0x60601f90, 0x60601ea8) = 0
+92 write(1, "hello from a loaded prog"..., 28) = 28
+92 write(1, "  arg: ", 7) = 7
+92 write(1, "traced", 6) = 6
+92 write(1, "\n", 1) = 1
+92 exits 2
+```
+
+`/proc/<pid>/mem` is the process's memory as a file whose position is the
+address: what a debugger reads. Only the process's own block and the `/bin`
+code it runs in place are readable through it, a piece at a time with
+interrupts held so that the block cannot be freed under the copy; anything
+else reads as nothing. Costs on the Feather: kernel code +328 bytes for the
+ring and +3,848 for the trace and mem files, static data +1,032 and +112.
+
 ### 5.7 Running out of memory
 
 Files in `/` and process starts take from the same kernel heap. Without a
@@ -1523,8 +1563,8 @@ msg)` called in user mode on its own stack and ends it with `noted`
 `interrupt`, 129 `hangup`, 143 `term`, 128 otherwise; `kill` ends it
 whatever it asked for, 137). **Ctrl-C** at the console is the note
 `interrupt` to the foreground group. A system call that was waiting when
-a note arrived returns `-EINTR`. `/proc/<pid>/ctl` takes `kill`, `stop`
-and `start`.
+a note arrived returns `-EINTR`. `/proc/<pid>/ctl` takes `kill`, `stop`,
+`start` and `hang` (section 5.6a).
 
 The mechanism reuses the context switch: a preempted thread's registers
 are already saved on its stack in a fixed layout, so for a process in its
@@ -1881,8 +1921,10 @@ this board. Words instead of a letter say what the situation is.
 | USB device functions ([`usb.md`](usb.md)): serial, 9p, drive (mass storage), mtp, net (CDC-NCM), ecm; `/dev/usb/ctl`, `usb`, `/etc/usb.conf` | – | – | M (2026-12-04: `soc/imxrt1062/usbdc.ad` against a register model of the RT1062's controller: the driver alone, and the whole system in QEMU with a Python host running the Feather's class tests unchanged; full speed; never on the board) | E (Renode: this tree's controller and host model), **H** (2026-12-02: every function with the PC's own tools: lsusb, a mounted disk, gvfs MTP, `ping` over NCM and ECM, `hm9p.py` on the 9P line) |
 | A card exported over USB (`/dev/sd/data`: `/sd` taken away while open) | E (kernel tests) | E | builds, and the drive function is model-tested with usbdisk's RAM disk; the card's export not run | – (no card) |
 | Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
+| `/dev/kmesg`, `/proc/N/syscall` and `trace`, `/proc/N/mem`, `hang` (2026-12-04; section 5.6a) | E | E | builds; not run in QEMU with its image | E (Renode session); not run on the board |
+| Names: `/etc/ndb`, `/net/cs`, `/net/dns`, dial by name (2026-12-04; [`net.md`](net.md) 2a) | – | – | M (`net_test.py` over the USB model) | E (Renode `net_test`: 51 of 51); not run on the board |
 | Threads in a process (`thr_create`, semaphores, `threadint`, the stack guard, exits, faults and notes for the process, `/proc/N/threads`; section 6.7) | E | E | E in QEMU with the Teensy's image (kit system session) | E, **H** (2026-12-03: `thrtest` 15 of 15) |
-| netd's reader thread instead of netrx | – | – | M (the USB system test's `net_test.py` over CDC-NCM, 2026-12-04) | E (Renode `net_test`: 34 of 34), **H** (2026-12-03: DHCP, `ping`, a TCP stream; 28 KB block, no netrx) |
+| netd's reader thread instead of netrx | – | – | M (the USB system test's `net_test.py` over CDC-NCM, 2026-12-04) | E (Renode `net_test`: 34 of 34 then, 51 since the names), **H** (2026-12-03: DHCP, `ping`, a TCP stream; 28 KB block, no netrx) |
 | 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 1 2`: two waiting reads, two servers, late in the kit session; since 2026-12-04, with 6 KB kernel stacks) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
 | 9P authentication (`exportfs -a`, `hm9p.py --key`) | E | E | untested | E (Renode `host_test`), **H** (2026-12-03: a listed key attached, another key and no key refused) |
 | 9P across machines over TCP: `import`, `cpu` (`tools/hmcpu.py`), `fauth`, raw streams (2026-12-04) | E (the MPS2's LAN9118 on QEMU's user network: `net9p_test`, 26 checks) | E | E in QEMU with its USB driver against the controller model (`net9p_usb`, 28 checks); never on the board | E (Renode, the USB network function's frames relayed to passt: 28 checks; a cpu session leaves 9 KB of kernel heap); never on the board |

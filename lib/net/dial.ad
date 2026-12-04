@@ -3,7 +3,9 @@
 # Hamnix Micro -- dial, announce, read and write a network conversation of
 # netd (user/progs/netd.ad; docs/net.md, "Programs").
 #
-#   net_dial(&c, "tcp!192.168.7.1!22")    a call; also udp!A!P, icmp!A
+#   net_dial(&c, "tcp!192.168.7.1!22")    a call; also udp!A!P, icmp!A;
+#                                          names too ("tcp!pc!ssh"): they are
+#                                          translated by /net/cs (/etc/ndb, DNS)
 #   net_announce(&c, "tcp!2222")           wait for one call on a port
 #   net_listen_fd(&c, 0)                   a listener's command: its call
 #                                          is on descriptor 0 (netd's
@@ -29,6 +31,11 @@
 # back (a pipe's 1024 bytes to start with), so it never waits on a full
 # pipe.  /net is mounted from /srv/net in the caller's namespace when it is
 # not there yet (all mounts of one server share one connection).
+#
+# An address with a name in it ("tcp!pc!ssh", "icmp!example.org") is first
+# written to /net/cs, Plan 9's connection server (netd serves it: /etc/ndb,
+# then DNS), whose answer "/net/tcp/clone 192.168.7.1!22" names the clone
+# file and the address to connect to.  A numeric one goes straight to netd.
 
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -133,12 +140,52 @@ def net_listen_fd(c: Ptr[NetConn], fd: int32):
     _init(c, fd)
 
 
+# Is the part of addr from i on numbers only ("192.168.7.1!22", "*!22",
+# "2222")?  Then /net/cs is not needed.
+def _numeric(addr: Ptr[uint8], i: uint32) -> uint32:
+    while addr[i] != 0:
+        c: uint8 = addr[i]
+        if (c < 48 or c > 57) and c != 46 and c != 33 and c != 42:
+            return 0
+        i = i + 1
+    return 1
+
+
+# Translate addr ("tcp!pc!ssh") through /net/cs: its answer
+# ("/net/tcp/clone 192.168.7.1!22") into ans, cap bytes.  0 or -1.
+def net_cs(addr: Ptr[uint8], ans: Ptr[uint8], cap: uint32) -> int32:
+    if net_mount() < 0:
+        return -1
+    fd: int32 = sys_open_mode("/net/cs", 2)
+    if fd < 0:
+        _seterr("cannot open /net/cs")
+        return -1
+    if sys_write(fd, addr, cast[uint64](_nlen(addr))) < 0:
+        e: Array[64, uint8]
+        e[0] = 0
+        sys_errstr(&e[0], 64)
+        _seterr(&e[0])
+        sys_close(fd)
+        return -1
+    r: int64 = sys_read(fd, ans, cast[uint64](cap - 1))
+    sys_close(fd)
+    if r <= 0:
+        _seterr("cs: no answer")
+        return -1
+    n: uint32 = cast[uint32](r)
+    while n > 0 and ans[n - 1] <= 32:
+        n = n - 1
+    ans[n] = 0
+    return 0
+
+
 # verb is "connect" or "announce"; addr "proto!rest"; raw 1: the stream
 # carries the bytes alone (TCP only; net_dial_raw).  0 or -1.
 def _call(c: Ptr[NetConn], verb: Ptr[uint8], addr: Ptr[uint8], raw: uint32) -> int32:
     p: Array[48, uint8]
     m: Array[96, uint8]
     nm: Array[16, uint8]
+    cs: Array[80, uint8]
     k: uint32 = 0
     while addr[k] != 0 and addr[k] != 33 and k < 8:
         k = k + 1
@@ -147,17 +194,34 @@ def _call(c: Ptr[NetConn], verb: Ptr[uint8], addr: Ptr[uint8], raw: uint32) -> i
         return -1
     if net_mount() < 0:
         return -1
-    o: uint32 = _ncat(&p[0], 0, "/net/")
+    o: uint32 = 0
     i: uint32 = 0
-    while i < k:
-        p[o] = addr[i]
-        o = o + 1
-        i = i + 1
-    p[o] = 0
+    rest: Ptr[uint8] = &addr[k + 1]
+    if _numeric(addr, k + 1) != 0:
+        o = _ncat(&p[0], 0, "/net/")
+        while i < k:
+            p[o] = addr[i]
+            o = o + 1
+            i = i + 1
+        p[o] = 0
+        _ncat(&p[0], o, "/clone")
+    else:
+        # a name: "/net/tcp/clone 192.168.7.1!22" from the connection server
+        if net_cs(addr, &cs[0], 80) < 0:
+            return -1
+        while cs[i] > 32 and o < 47:
+            p[o] = cs[i]
+            o = o + 1
+            i = i + 1
+        p[o] = 0
+        while cs[i] == 32:
+            i = i + 1
+        rest = &cs[i]
     dg: uint32 = 1
     if k == 3 and addr[0] == 116 and addr[1] == 99 and addr[2] == 112:     # "tcp"
         dg = 0
-    _ncat(&p[0], o, "/clone")
+    if k == 3 and addr[0] == 110 and addr[1] == 101 and addr[2] == 116:    # "net": tcp here
+        dg = 0
     cfd: int32 = sys_open_mode(&p[0], 2)
     if cfd < 0:
         _seterr("cannot open the clone file (netd not running, or no such protocol)")
@@ -188,7 +252,7 @@ def _call(c: Ptr[NetConn], verb: Ptr[uint8], addr: Ptr[uint8], raw: uint32) -> i
     sys_close(sv[1])
     o = _ncat(&m[0], 0, verb)
     o = _ncat(&m[0], o, " ")
-    o = _ncat(&m[0], o, &addr[k + 1])
+    o = _ncat(&m[0], o, rest)
     o = _ncat(&m[0], o, " ")
     o = _ncat(&m[0], o, &nm[0])
     if raw != 0:
@@ -228,20 +292,10 @@ def net_dial_raw(addr: Ptr[uint8]) -> int32:
     return c.fd
 
 
-# addr "tcp!PORT" (or "tcp!*!PORT"): the next call to PORT.
+# addr "tcp!PORT" or "tcp!*!PORT" (a service name too: "tcp!*!ssh"): the
+# next call to PORT.
 def net_announce(c: Ptr[NetConn], addr: Ptr[uint8]) -> int32:
-    b: Array[32, uint8]
-    o: uint32 = 0
-    i: uint32 = 0
-    while addr[i] != 0 and o < 31:
-        if addr[i] == 42 and addr[i + 1] == 33:
-            i = i + 2                       # "*!" means any address: the only one here
-            continue
-        b[o] = addr[i]
-        o = o + 1
-        i = i + 1
-    b[o] = 0
-    return _call(c, "announce", &b[0], 0)
+    return _call(c, "announce", addr, 0)
 
 
 def _credit(c: Ptr[NetConn], force: uint32):

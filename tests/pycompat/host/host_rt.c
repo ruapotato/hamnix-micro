@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 static unsigned char *region;
 static unsigned long region_cap = 1UL << 30;
@@ -72,4 +73,43 @@ long pyport_fsop(long op, const char *a, const char *b) {
     case 6: if (stat(a, &st) < 0) return -1; ((long *)b)[0] = st.st_size; ((long *)b)[1] = S_ISDIR(st.st_mode); return 0;
     }
     return -1;
+}
+
+/* commands (lib/py/cmd.ad): /bin/sh stands in for hamsh's runtime on the PC;
+   names are commands only with PYHOST_SHELL=1 (the corpus runs without) */
+long pyport_cmd(const char *line, unsigned long n, long capture, unsigned long *out) {
+    fflush(stdout);
+    if (!capture) {
+        int st = system(line);
+        return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    }
+    FILE *p = popen(line, "r");
+    if (!p) return 127;
+    size_t cap = 256, len = 0;
+    char *b = malloc(cap);
+    size_t r;
+    while ((r = fread(b + len, 1, cap - len, p)) > 0) {
+        len += r;
+        if (len == cap) { cap *= 2; b = realloc(b, cap); }
+    }
+    int st = pclose(p);
+    out[0] = (unsigned long)b;
+    out[1] = len;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+void pyport_cmd_done(unsigned long p, unsigned long n) { free((void *)p); }
+long pyport_is_command(const char *name) {
+    const char *e = getenv("PYHOST_SHELL");
+    if (!e || *e != '1') return 0;
+    char buf[160];
+    snprintf(buf, sizeof buf, "command -v '%s' >/dev/null 2>&1", name);
+    return system(buf) == 0;
+}
+long pyport_getenv(const char *name, char *buf, unsigned long cap) {
+    const char *v = getenv(name);
+    if (!v) return -1;
+    size_t n = strlen(v);
+    if (n > cap) n = cap;
+    memcpy(buf, v, n);
+    return (long)n;
 }

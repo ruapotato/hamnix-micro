@@ -1,0 +1,474 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/cmd.ad -- hamsh's language engine: commands as values.  A command
+# line (compiled from a statement, from `x = ls -l /tmp`, from `$( )`, or
+# from a name that is not a variable but a command) is handed to the shell
+# runtime (pyport_cmd: the shell's pipes, redirections, jobs, globbing);
+# its captured output is a command result: str() is the output, iterating
+# gives the lines, it is true when the status is 0, `.status`, `.lines`,
+# and comparing it with a str compares the output without its last
+# newline.
+from lib.py.obj import (
+    py_mem, py_r, py_w, py_tag, py_alloc, py_root, py_exc_pending, py_push, py_pop, py_peek,
+    py_sp, py_stk, py_mkint, py_intval, py_isint, py_bool, py_str_new, py_str_from, py_str_cstr,
+    py_slen, py_sptr, py_str_eq, py_intern_cstr, py_tuple_new, py_tlen, py_tget, py_tset,
+    py_list_new, py_list_append, py_llen, py_lget, py_dict_new, py_dict_set, py_dict_get,
+    py_raise_c, py_raise_v, py_flush, py_memcpy, py_str_concat, py_hash, R_MAIN, py_alloc,
+    PT_STR, PT_BYTES, PT_TUPLE, PT_LIST, PT_DICT, PT_INST, PT_NATIVE, PT_CLASS, V_NONE, V_TRUE,
+    V_FALSE, R_EXCS, E_NAME, E_TYPE, E_SYSEXIT, E_VALUE,
+)
+from lib.py.ops import (
+    py_sb_begin, py_sb_addc, py_sb_addstr, py_sb_byte, py_sb_end, py_str, py_getattr,
+    py_truthy, py_iter, py_type, py_contains,
+)
+from lib.py.bi import R_OBJECT, py_new_class
+from lib.py.bi2 import py_str_split
+from lib.py.bi3 import py_parse_int, py_to_float
+
+extern def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) -> int64
+extern def pyport_is_command(name: Ptr[uint8]) -> int32
+extern def pyport_getenv(name: Ptr[uint8], buf: Ptr[uint8], cap: uint64) -> int64
+
+NM_CMDRES: uint32 = 630        # .. 649: the command result's methods
+R_CMDCLS: uint64 = 89
+PY_CMD_EXIT: int64 = -1000     # pyport_cmd: `exit N` ran (status -1000 - N)
+
+
+def _cmd_methods() -> Ptr[uint8]:
+    return "__str__ __repr__ __iter__ __bool__ __eq__ __ne__ __len__ __int__ __float__ __getattr__ __contains__ __add__ __radd__ __hash__"
+
+
+def _cmd_class() -> uint32:
+    c: uint32 = py_root[R_CMDCLS]
+    if c != 0:
+        return c
+    b: uint32 = py_tuple_new(PT_TUPLE, 1)
+    if b == 0:
+        return 0
+    py_tset(b, 0, py_root[R_OBJECT])
+    if py_push(b) == 0:
+        return 0
+    d: uint32 = py_dict_new(PT_DICT, 16)
+    if d == 0 or py_push(d) == 0:
+        py_pop()
+        return 0
+    names: Ptr[uint8] = _cmd_methods()
+    k: uint32 = 0
+    i: uint64 = 0
+    while names[i] != 0:
+        j: uint64 = i
+        while names[j] != 32 and names[j] != 0:
+            j = j + 1
+        nm: Array[24, uint8]
+        q: uint64 = 0
+        while i + q < j and q < 23:
+            nm[q] = names[i + q]
+            q = q + 1
+        nm[q] = 0
+        f: uint32 = py_alloc(PT_NATIVE, 12)
+        if f == 0 or py_push(f) == 0:
+            py_sp = py_sp - 2
+            return 0
+        key: uint32 = py_intern_cstr(&nm[0])
+        f = py_pop()
+        if key == 0:
+            py_sp = py_sp - 2
+            return 0
+        py_w(cast[uint64](f) + 12, key)
+        py_w(cast[uint64](f) + 16, NM_CMDRES + k)
+        if py_dict_set(py_peek(0), key, f) == 0:
+            py_sp = py_sp - 2
+            return 0
+        k = k + 1
+        i = j
+        if names[i] == 32:
+            i = i + 1
+    c = py_new_class(py_intern_cstr("CommandResult"), py_peek(1), py_peek(0), 0)
+    py_sp = py_sp - 2
+    py_root[R_CMDCLS] = c
+    return c
+
+
+def py_cmd_result(text: uint32, status: int64) -> uint32:
+    # a command result: dict entries text, status, lines
+    if py_push(text) == 0:
+        return 0
+    c: uint32 = _cmd_class()
+    if c == 0:
+        py_pop()
+        return 0
+    o: uint32 = py_alloc(PT_INST, 16)
+    if o == 0 or py_push(o) == 0:
+        py_pop()
+        return 0
+    py_w(cast[uint64](o) + 8, py_root[R_CMDCLS])
+    d: uint32 = py_dict_new(PT_DICT, 4)
+    if d == 0:
+        py_sp = py_sp - 2
+        return 0
+    py_w(cast[uint64](py_peek(0)) + 12, d)
+    py_dict_set(d, py_intern_cstr("text"), py_peek(1))
+    py_dict_set(d, py_intern_cstr("status"), py_mkint(status))
+    # the lines: the text split at newlines, without a last empty one
+    t: uint32 = py_peek(1)
+    l: uint32 = py_str_split(t, py_str_cstr("\n"), -1, 0, PT_STR)
+    if l == 0:
+        py_sp = py_sp - 2
+        return 0
+    if py_llen(l) > 0 and py_slen(py_lget(l, py_llen(l) - 1)) == 0:
+        py_w(cast[uint64](l) + 12, cast[uint32](py_llen(l) - 1))
+    d = py_r(cast[uint64](py_peek(0)) + 12)
+    py_dict_set(d, py_intern_cstr("lines"), l)
+    o = py_pop()
+    py_pop()
+    return o
+
+
+def _field(o: uint32, name: Ptr[uint8]) -> uint32:
+    return py_dict_get(py_r(cast[uint64](o) + 12), py_intern_cstr(name))
+
+
+def _stripped(o: uint32) -> uint32:
+    # the output without one trailing newline
+    t: uint32 = _field(o, "text")
+    n: uint64 = py_slen(t)
+    if n > 0 and py_sptr(t)[n - 1] == 10:
+        return py_str_from(PT_STR, py_sptr(t), n - 1)
+    return t
+
+
+def py_is_cmdres(v: uint32) -> int32:
+    if (v & 1) != 0 or v == 0 or py_tag(v) != PT_INST:
+        return 0
+    return cast[int32](py_root[R_CMDCLS] != 0 and py_r(cast[uint64](v) + 8) == py_root[R_CMDCLS])
+
+
+def py_cmdres_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    o: uint32 = py_stk[base]
+    if py_is_cmdres(o) == 0:
+        return py_raise_c(E_TYPE, "not a command result")
+    if k == 0:
+        return _field(o, "text")
+    if k == 1:
+        return _stripped(o)
+    if k == 2:
+        return py_iter(_field(o, "lines"))
+    if k == 3:
+        return py_bool(cast[int64](py_intval(_field(o, "status")) == 0))
+    if k == 4 or k == 5 or k == 10:
+        other: uint32 = py_stk[base + 1]
+        if k == 10:
+            # `x in result`: in its text
+            t0: uint32 = _field(o, "text")
+            from_c: int32 = py_contains(t0, other)
+            if from_c < 0:
+                return 0
+            return py_bool(cast[int64](from_c))
+        r: int32 = 0
+        if py_is_cmdres(other) != 0:
+            a: uint32 = _stripped(o)
+            if py_push(a) == 0:
+                return 0
+            b2: uint32 = _stripped(py_stk[base + 1])
+            a = py_pop()
+            r = py_str_eq(a, b2)
+        elif (other & 1) == 0 and py_tag(other) == PT_STR:
+            s: uint32 = _stripped(o)
+            r = py_str_eq(s, py_stk[base + 1])
+        elif py_isint(other) != 0:
+            s2: uint32 = _stripped(o)
+            iv: uint32 = py_parse_int(s2, 10)
+            if iv == 0:
+                py_exc_pending = 0
+                r = 0
+            else:
+                r = cast[int32](py_intval(iv) == py_intval(py_stk[base + 1]))
+        else:
+            r = 0
+        if k == 5:
+            r = 1 - r
+        return py_bool(cast[int64](r))
+    if k == 6:
+        return py_mkint(cast[int64](py_llen(_field(o, "lines"))))
+    if k == 7:
+        return py_parse_int(_stripped(o), 10)
+    if k == 8:
+        return py_to_float(_stripped(o))
+    if k == 9:
+        # anything else: the text's (x.strip(), x.split() ...)
+        return py_getattr(_field(o, "text"), py_stk[base + 1])
+    if k == 11:
+        s3: uint32 = py_str(py_stk[base + 1])
+        if s3 == 0:
+            return 0
+        return py_str_concat(_field(py_stk[base], "text"), s3)
+    if k == 12:
+        s4: uint32 = py_str(py_stk[base + 1])
+        if s4 == 0:
+            return 0
+        return py_str_concat(s4, _field(py_stk[base], "text"))
+    if k == 13:
+        return py_hash(_stripped(o))
+    return py_raise_c(E_TYPE, "no such method")
+
+
+# --- the opcodes -------------------------------------------------------------
+def py_shquote(v: uint32, indq: int32) -> uint32:
+    # a value as text for a command line: quoted so the shell takes it as
+    # it is (no globbing, no expansion); a list gives one word an element
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    if py_push(v) == 0:
+        return 0
+    if indq != 0:
+        py_sb_byte(sb, 34)
+    t: uint32 = py_tag_or_int(py_peek(0))
+    if (t == PT_LIST or t == PT_TUPLE) and indq == 0:
+        n: uint64 = 0
+        if t == PT_LIST:
+            n = py_llen(py_peek(0))
+        else:
+            n = py_tlen(py_peek(0))
+        i: uint64 = 0
+        while i < n:
+            if i > 0:
+                py_sb_byte(sb, 32)
+            e: uint32 = 0
+            if t == PT_LIST:
+                e = py_lget(py_peek(0), i)
+            else:
+                e = py_tget(py_peek(0), i)
+            s: uint32 = _text_of(e)
+            if s == 0:
+                py_pop()
+                return 0
+            _sq(sb, s)
+            i = i + 1
+    else:
+        s2: uint32 = 0
+        if (t == PT_LIST or t == PT_TUPLE):
+            s2 = _joined(py_peek(0), t)
+        else:
+            s2 = _text_of(py_peek(0))
+        if s2 == 0:
+            py_pop()
+            return 0
+        _sq(sb, s2)
+    if indq != 0:
+        py_sb_byte(sb, 34)
+    py_pop()
+    return py_sb_end(sb, PT_STR)
+
+
+def py_tag_or_int(v: uint32) -> uint32:
+    if (v & 1) != 0:
+        return 0
+    return py_tag(v)
+
+
+def _text_of(v: uint32) -> uint32:
+    if v == V_NONE:
+        return py_str_cstr("")
+    if py_is_cmdres(v) != 0:
+        return _stripped(v)
+    return py_str(v)
+
+
+def _joined(v: uint32, t: uint32) -> uint32:
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    n: uint64 = 0
+    if t == PT_LIST:
+        n = py_llen(v)
+    else:
+        n = py_tlen(v)
+    if py_push(v) == 0:
+        return 0
+    i: uint64 = 0
+    while i < n:
+        if i > 0:
+            py_sb_byte(sb, 32)
+        e: uint32 = 0
+        if t == PT_LIST:
+            e = py_lget(py_peek(0), i)
+        else:
+            e = py_tget(py_peek(0), i)
+        s: uint32 = _text_of(e)
+        if s == 0:
+            py_pop()
+            return 0
+        py_sb_addstr(sb, s)
+        i = i + 1
+    py_pop()
+    return py_sb_end(sb, PT_STR)
+
+
+def _sq(sb: uint64, s: uint32):
+    # 'text' with each ' as "'" (quoted pieces glue into one word); a
+    # string that needs no quotes goes as it is
+    n: uint64 = py_slen(s)
+    plain: int32 = 1
+    if n == 0:
+        plain = 0
+    i: uint64 = 0
+    while i < n:
+        c: uint8 = py_sptr(s)[i]
+        if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45 or c == 46 or c == 47 or c == 44 or c == 43 or c == 58 or c == 64 or c == 37):
+            plain = 0
+        i = i + 1
+    if plain != 0:
+        py_sb_addstr(sb, s)
+        return
+    if py_push(s) == 0:
+        return
+    py_sb_byte(sb, 39)
+    i = 0
+    while i < py_slen(py_peek(0)):
+        c2: uint8 = py_sptr(py_peek(0))[i]
+        if c2 == 39:
+            # ' ends the quote, "'" is the quote, ' opens it again
+            py_sb_byte(sb, 39)
+            py_sb_byte(sb, 34)
+            py_sb_byte(sb, 39)
+            py_sb_byte(sb, 34)
+            py_sb_byte(sb, 39)
+        else:
+            py_sb_byte(sb, cast[uint32](c2))
+        i = i + 1
+    py_sb_byte(sb, 39)
+    py_pop()
+
+
+def py_run_cmd(line: uint32, capture: int32) -> uint32:
+    # run a command line; statement: its status, capture: a command result
+    n: uint64 = py_slen(line)
+    py_flush()
+    # the line goes to the port through a buffer of its own (the heap may move)
+    buf: Array[1024, uint8]
+    if n > 1023:
+        return py_raise_c(E_VALUE, "command line too long (1023 bytes)")
+    i: uint64 = 0
+    while i < n:
+        buf[i] = py_sptr(line)[i]
+        i = i + 1
+    buf[n] = 0
+    out: Array[2, uint64]
+    out[0] = 0
+    out[1] = 0
+    st: int64 = pyport_cmd(&buf[0], n, capture, &out[0])
+    if st <= PY_CMD_EXIT:
+        return py_raise_v(E_SYSEXIT, py_mkint(PY_CMD_EXIT - st))
+    py_set_status(st)
+    if capture == 0:
+        return py_mkint(st)
+    t: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](out[0]), out[1])
+    pyport_cmd_done(out[0], out[1])
+    if t == 0:
+        return 0
+    return py_cmd_result(t, st)
+
+
+extern def pyport_cmd_done(p: uint64, n: uint64)
+
+
+def py_set_status(st: int64):
+    # $status: a global of __main__
+    g: uint32 = py_root[R_MAIN]
+    if g != 0:
+        py_dict_set(g, py_intern_cstr("status"), py_mkint(st))
+
+
+def py_command_value_run(name: uint32, capture: int32) -> uint32:
+    # a name alone on a line: run it (None: nothing to echo), or the error
+    if _is_cmd(name) == 0:
+        return _not_var_or_cmd(name)
+    r: uint32 = py_run_cmd(name, capture)
+    if r == 0 or capture != 0:
+        return r
+    return V_NONE
+
+
+def _is_cmd(name: uint32) -> int32:
+    buf: Array[64, uint8]
+    n: uint64 = py_slen(name)
+    if n >= 63:
+        return 0
+    i: uint64 = 0
+    while i < n:
+        buf[i] = py_sptr(name)[i]
+        i = i + 1
+    buf[n] = 0
+    return pyport_is_command(&buf[0])
+
+
+def _not_var_or_cmd(name: uint32) -> uint32:
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    py_sb_addstr(sb, name)
+    py_sb_addc(sb, ": not a variable or command")
+    m: uint32 = py_sb_end(sb, PT_STR)
+    if m == 0:
+        return 0
+    return py_raise_v(E_NAME, m)
+
+
+def py_command_value(name: uint32) -> uint32:
+    # a name that is not a variable in an expression: a command (run, its
+    # output captured), or the error naming both
+    buf: Array[64, uint8]
+    n: uint64 = py_slen(name)
+    if n < 63:
+        i: uint64 = 0
+        while i < n:
+            buf[i] = py_sptr(name)[i]
+            i = i + 1
+        buf[n] = 0
+        if pyport_is_command(&buf[0]) != 0:
+            return py_run_cmd(name, 1)
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    py_sb_addstr(sb, name)
+    py_sb_addc(sb, ": not a variable or command")
+    m: uint32 = py_sb_end(sb, PT_STR)
+    if m == 0:
+        return 0
+    return py_raise_v(E_NAME, m)
+
+
+def py_shname(name: uint32, globals: uint32) -> uint32:
+    # $name: a global, a builtin, the environment, else ""
+    v: uint32 = py_dict_get(globals, name)
+    if v != 0:
+        return v
+    buf: Array[64, uint8]
+    n: uint64 = py_slen(name)
+    if n < 63:
+        i: uint64 = 0
+        while i < n:
+            buf[i] = py_sptr(name)[i]
+            i = i + 1
+        buf[n] = 0
+        val: Array[256, uint8]
+        r: int64 = pyport_getenv(&buf[0], &val[0], 256)
+        if r >= 0:
+            return py_str_from(PT_STR, &val[0], cast[uint64](r))
+    return py_str_cstr("")
+
+
+def py_cmd_shadowed(name: uint32) -> uint32:
+    # `ls -l` where ls is a variable: names are variables first
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    py_sb_addstr(sb, name)
+    py_sb_addc(sb, " is a variable here, not a command (del ")
+    py_sb_addstr(sb, name)
+    py_sb_addc(sb, " to run the command)")
+    m: uint32 = py_sb_end(sb, PT_STR)
+    if m == 0:
+        return 0
+    return py_raise_v(E_NAME, m)

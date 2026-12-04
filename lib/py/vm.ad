@@ -44,6 +44,7 @@ from lib.py.code import (
     OP_SETUP_EXCEPT, OP_SETUP_FINALLY, OP_POP_BLOCK, OP_POP_EXCEPT, OP_RERAISE, OP_RAISE,
     OP_SETUP_WITH, OP_WITH_EXIT, OP_WITH_EXC, OP_LOAD_BUILD_CLASS, OP_IMPORT_NAME,
     OP_IMPORT_FROM, OP_IMPORT_STAR, OP_FORMAT, OP_BUILD_STRING, OP_SHELL, OP_LIST_EXTEND,
+    OP_CMD, OP_SHQUOTE, OP_LOAD_SHNAME, OP_ISVAR,
     OP_SET_UPDATE, OP_DICT_UPDATE, OP_LIST_TO_TUPLE, OP_LOAD_ASSERT, OP_EXC_MATCH,
     B_EXCEPT, B_FINALLY, B_WITH, B_HANDLER,
 )
@@ -58,6 +59,7 @@ from lib.py.ops import (
     N_INIT_SUBCLASS, N_MODULE, N_QUALNAME, N_FILE, N_MAIN, IT_SEQ, IT_RANGE,
 )
 from lib.py.comp import py_compile, py_syntax_line
+from lib.py.cmd import py_run_cmd, py_shquote, py_shname, py_command_value, py_cmd_shadowed, py_command_value_run
 
 extern def pyport_shell(line: Ptr[uint8], n: uint64) -> int32     # run a hamsh command line: its status
 extern def pyport_read_file(path: Ptr[uint8], n_out: Ptr[uint64]) -> uint64   # the file's bytes (stable until pyport_read_done), 0 = none
@@ -1116,9 +1118,10 @@ def _run() -> uint32:
                 gv = py_builtin(nm)
                 if gv == 0:
                     if py_exc_pending == 0:
-                        _name_error(nm)
-                    ip = ip + 3
-                    continue
+                        gv = py_command_value(nm)
+                    if gv == 0:
+                        ip = ip + 3
+                        continue
             _push(gv)
             ip = ip + 3
         elif op == OP_STORE_GLOBAL:
@@ -1398,8 +1401,9 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
             v3 = py_builtin(nm)
         if v3 == 0:
             if py_exc_pending == 0:
-                _name_error(nm)
-            return -1
+                v3 = py_command_value(nm)
+            if v3 == 0:
+                return -1
         _push(v3)
         return cast[int64](ip) + 3
     if op == OP_STORE_NAME:
@@ -1609,6 +1613,63 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
             return -1
         py_stk[py_sp - 1] = r7
         return cast[int64](ip) + 2
+    if op == OP_CMD:
+        # a command line: TOS the first word (a name, or None), TOS1 the line
+        fl2: uint32 = cast[uint32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
+        py_stk[fb + F_IP] = _si(cast[int64](ip))
+        fw: uint32 = _pop()
+        if fw != V_NONE:
+            vv: uint32 = 0
+            if py_stk[fb + F_LOCALS] != 0:
+                vv = py_dict_get(py_stk[fb + F_LOCALS], fw)
+            if vv == 0:
+                vv = py_dict_get(py_stk[fb + F_GLOBALS], fw)
+            if vv == 0 and (fl2 & 2) != 0:
+                vv = py_builtin(fw)
+                if vv == 0:
+                    # a name alone: a command, or the error naming both
+                    vv = py_command_value_run(fw, cast[int32](fl2 & 1))
+                    if vv == 0:
+                        return -1
+                    py_stk[py_sp - 1] = vv
+                    return cast[int64](ip) + 2
+            if vv != 0:
+                if (fl2 & 2) != 0:
+                    # a name alone that is a variable: its value
+                    py_stk[py_sp - 1] = vv
+                    return cast[int64](ip) + 2
+                py_cmd_shadowed(fw)
+                return -1
+        rr: uint32 = py_run_cmd(_top(), cast[int32](fl2 & 1))
+        if rr == 0:
+            return -1
+        if (fl2 & 3) == 2:
+            rr = V_NONE
+        py_stk[py_sp - 1] = rr
+        return cast[int64](ip) + 2
+    if op == OP_ISVAR:
+        inm: uint32 = _cname(code, _rd16(bc, ip + 1))
+        iv: uint32 = 0
+        if py_stk[fb + F_LOCALS] != 0:
+            iv = py_dict_get(py_stk[fb + F_LOCALS], inm)
+        if iv == 0:
+            iv = py_dict_get(py_stk[fb + F_GLOBALS], inm)
+        if iv == 0:
+            iv = py_builtin(inm)
+        _push(py_bool(cast[int64](iv != 0)))
+        return cast[int64](ip) + 3
+    if op == OP_SHQUOTE:
+        q2: uint32 = py_shquote(_top(), cast[int32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1]))
+        if q2 == 0:
+            return -1
+        py_stk[py_sp - 1] = q2
+        return cast[int64](ip) + 2
+    if op == OP_LOAD_SHNAME:
+        sv2: uint32 = py_shname(_cname(code, _rd16(bc, ip + 1)), py_stk[fb + F_GLOBALS])
+        if sv2 == 0:
+            return -1
+        _push(sv2)
+        return cast[int64](ip) + 3
     if op == OP_BUILD_STRING:
         n4: uint64 = cast[uint64](_rd16(bc, ip + 1))
         s4: uint32 = py_join_n(n4)

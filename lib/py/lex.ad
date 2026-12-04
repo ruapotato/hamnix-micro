@@ -41,6 +41,7 @@ O_ARROW: int32 = 12
 O_WALRUS: int32 = 13
 O_ELLIPSIS: int32 = 14
 O_AT: int32 = 15
+O_DOLLAR: int32 = 16      # $ (hamsh: only where a command line starts)
 # binary operators (the order of BINOPS in lib/py/vm.ad)
 O_ADD: int32 = 20
 O_SUB: int32 = 21
@@ -119,6 +120,15 @@ lx_nind: uint64 = 1
 lx_dedents: int32 = 0     # DEDENTs still to give
 lx_eofnl: int32 = 0       # the NEWLINE before EOF was given
 
+# `{ }` blocks (the parser opens one with lx_block_open when a `{` stands
+# where a block may start): inside, indentation starts afresh at the
+# block's first line, and the `}` that closes it puts the outer levels back.
+lx_bk_nind: Array[32, uint16]
+lx_bk_depth: Array[32, int16]
+lx_nbk: uint64 = 0
+lx_bk_pending: int32 = 0
+lx_glued: int32 = 0       # the current token touches the one before (no blank)
+
 # the current token
 lx_kind: int32 = 0
 lx_op: int32 = 0
@@ -141,6 +151,7 @@ _lk_fs: uint64 = 0
 _lk_fe: uint64 = 0
 _lk_fraw: int32 = 0
 _lk_start: uint64 = 0
+_lk_glued: int32 = 0
 
 
 def lx_init(src: Ptr[uint8], n: uint64):
@@ -156,9 +167,76 @@ def lx_init(src: Ptr[uint8], n: uint64):
     lx_eofnl = 0
     _lk_have = 0
     lx_failed = 0
+    lx_nbk = 0
+    lx_bk_pending = 0
+    _nlks = 0
     # a #! line is a comment already; skip a UTF-8 byte order mark
     if n >= 3 and src[0] == 0xEF and src[1] == 0xBB and src[2] == 0xBF:
         lx_pos = 3
+
+
+_lks: Array[40, uint64]
+_nlks: uint64 = 0
+
+
+def lx_lk_push():
+    # put the look-ahead aside (the parser lexes another piece of text)
+    if _nlks >= 4:
+        return
+    b: uint64 = _nlks * 10
+    _lks[b] = cast[uint64](_lk_have)
+    _lks[b + 1] = cast[uint64](_lk_kind)
+    _lks[b + 2] = cast[uint64](_lk_op)
+    _lks[b + 3] = cast[uint64](_lk_val)
+    _lks[b + 4] = cast[uint64](_lk_line)
+    _lks[b + 5] = _lk_fs
+    _lks[b + 6] = _lk_fe
+    _lks[b + 7] = cast[uint64](_lk_fraw)
+    _lks[b + 8] = _lk_start
+    _lks[b + 9] = cast[uint64](_lk_glued)
+    _nlks = _nlks + 1
+    _lk_have = 0
+
+
+def lx_lk_pop():
+    if _nlks == 0:
+        return
+    _nlks = _nlks - 1
+    b: uint64 = _nlks * 10
+    _lk_have = cast[int32](_lks[b])
+    _lk_kind = cast[int32](_lks[b + 1])
+    _lk_op = cast[int32](_lks[b + 2])
+    _lk_val = cast[uint32](_lks[b + 3])
+    _lk_line = cast[int32](_lks[b + 4])
+    _lk_fs = _lks[b + 5]
+    _lk_fe = _lks[b + 6]
+    _lk_fraw = cast[int32](_lks[b + 7])
+    _lk_start = _lks[b + 8]
+    _lk_glued = cast[int32](_lks[b + 9])
+
+
+def lx_seek(pos: uint64, line: int32):
+    # go on lexing from pos (the parser took raw text up to there: a
+    # command line); the look-ahead is dropped
+    _lk_have = 0
+    lx_pos = pos
+    lx_line = line
+    lx_bol = 0
+    lx_next()
+
+
+def lx_block_open() -> int32:
+    # the current token is a `{` that opens a block (not a display)
+    if lx_nbk >= 32:
+        lx_fail("blocks nested too deeply")
+        return 0
+    if lx_depth > 0:
+        lx_depth = lx_depth - 1
+    lx_bk_nind[lx_nbk] = cast[uint16](lx_nind)
+    lx_bk_depth[lx_nbk] = cast[int16](lx_depth)
+    lx_nbk = lx_nbk + 1
+    lx_bk_pending = 1
+    return 1
 
 
 def lx_fail(msg: Ptr[uint8]):
@@ -198,6 +276,7 @@ def lx_next():
         lx_fe = _lk_fe
         lx_fraw = _lk_fraw
         lx_tstart = _lk_start
+        lx_glued = _lk_glued
         return
     _lx_scan()
 
@@ -214,6 +293,7 @@ def lx_peek():
     fe: uint64 = lx_fe
     fr: int32 = lx_fraw
     st: uint64 = lx_tstart
+    gl: int32 = lx_glued
     _lx_scan()
     _lk_kind = lx_kind
     _lk_op = lx_op
@@ -223,6 +303,7 @@ def lx_peek():
     _lk_fe = lx_fe
     _lk_fraw = lx_fraw
     _lk_start = lx_tstart
+    _lk_glued = lx_glued
     _lk_have = 1
     lx_kind = k
     lx_op = o
@@ -232,6 +313,7 @@ def lx_peek():
     lx_fe = fe
     lx_fraw = fr
     lx_tstart = st
+    lx_glued = gl
 
 
 def lx_peek_kind() -> int32:
@@ -239,12 +321,26 @@ def lx_peek_kind() -> int32:
     return _lk_kind
 
 
+def lx_peek_glued() -> int32:
+    lx_peek()
+    return _lk_glued
+
+
+def lx_peek_start() -> uint64:
+    lx_peek()
+    return _lk_start
+
+
 def lx_peek_op() -> int32:
     lx_peek()
     return _lk_op
 
 
+_scan_start: uint64 = 0
+
+
 def _lx_scan():
+    _scan_start = lx_pos
     if lx_dedents > 0:
         lx_dedents = lx_dedents - 1
         lx_kind = PK_DEDENT
@@ -280,6 +376,22 @@ def _lx_scan():
             lx_bol = 0
             if p >= lx_end:
                 break
+            if lx_nbk > 0 and c == 125:
+                # a line that starts with the } of a block: no indentation
+                lx_bk_pending = 0
+                continue
+            if lx_bk_pending != 0:
+                # the first line of a { } block sets its base column
+                lx_bk_pending = 0
+                if lx_nind >= 64:
+                    lx_fail("too many levels of indentation")
+                    return
+                lx_ind[lx_nind] = cast[uint16](col)
+                lx_nind = lx_nind + 1
+                continue
+            floor: uint64 = 1
+            if lx_nbk > 0:
+                floor = cast[uint64](lx_bk_nind[lx_nbk - 1]) + 1
             top: uint64 = cast[uint64](lx_ind[lx_nind - 1])
             if col > top:
                 if lx_nind >= 64:
@@ -292,7 +404,7 @@ def _lx_scan():
                 return
             if col < top:
                 n: int32 = 0
-                while lx_nind > 1 and cast[uint64](lx_ind[lx_nind - 1]) > col:
+                while lx_nind > floor and cast[uint64](lx_ind[lx_nind - 1]) > col:
                     lx_nind = lx_nind - 1
                     n = n + 1
                 if cast[uint64](lx_ind[lx_nind - 1]) != col:
@@ -450,6 +562,7 @@ def _op(o: int32, n: uint64):
 def _lx_token():
     lx_tline = lx_line
     lx_tstart = lx_pos
+    lx_glued = cast[int32](lx_pos == _scan_start)
     c: uint8 = lx_src[lx_pos]
     c1: uint8 = _c(lx_pos + 1)
     c2: uint8 = _c(lx_pos + 2)
@@ -503,6 +616,13 @@ def _lx_token():
         _op(O_LBRACE, 1)
         return
     if c == 125:
+        if lx_nbk > 0 and cast[int32](lx_bk_depth[lx_nbk - 1]) == lx_depth:
+            # the end of a { } block: the outer indentation comes back
+            lx_nbk = lx_nbk - 1
+            lx_nind = cast[uint64](lx_bk_nind[lx_nbk])
+            lx_bk_pending = 0
+            _op(O_RBRACE, 1)
+            return
         if lx_depth > 0:
             lx_depth = lx_depth - 1
         _op(O_RBRACE, 1)
@@ -615,6 +735,9 @@ def _lx_token():
             _op(bo + 20, 2)
             return
         _op(bo, 1)
+        return
+    if c == 36:
+        _op(O_DOLLAR, 1)
         return
     lx_fail("invalid character in the source")
 

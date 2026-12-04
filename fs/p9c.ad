@@ -62,7 +62,7 @@
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, mutex_trylock
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, set_current_errstr, thread_killed, WAIT_FOREVER
-from kernel.rt import rt_memcpy
+from kernel.rt import rt_memcpy, rt_memset
 from kernel.pipe import pipe_read, pipe_write, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer
 from fs.devtree import devtree_read, devtree_write
 from mm.slab import kmalloc, kfree
@@ -153,7 +153,10 @@ class P9Conn:
     name: Array[24, uint8]          # the /srv name it was mounted from, or ""
 
 
-p9_conns: Array[P9C_MAX, P9Conn]
+# The connections: each in the kernel heap from the first time its slot is
+# used, and kept (its lock is in the dead-thread registry, kernel/sync.ad);
+# a board pays for the connections it has had at once, not for P9C_MAX.
+p9_cp: Array[P9C_MAX, uint64]
 p9_ready: uint32 = 0
 p9_live: uint32 = 0                 # connections in use (statistics)
 p9_bufs_extra: uint64 = 0           # buffers taken from the heap for a second request at once
@@ -163,12 +166,16 @@ p9_junk: Array[64, uint8]           # where bytes nobody wants go (only ever wri
 def p9c_init():
     i: uint32 = 0
     while i < P9C_MAX:
-        p9_conns[i].used = 0
-        mutex_init(&p9_conns[i].tx)
-        mutex_register(&p9_conns[i].tx)
-        wq_init(&p9_conns[i].wq)
+        p9_cp[i] = 0
         i = i + 1
     p9_ready = 1
+
+
+# Whether slot n holds a connection now.
+def _live(n: uint64) -> uint32:
+    if n >= cast[uint64](P9C_MAX) or p9_cp[n] == 0:
+        return 0
+    return cast[Ptr[P9Conn]](p9_cp[n])[0].used
 
 
 # ---------------------------------------------------------------- the wire
@@ -653,7 +660,14 @@ def _op_end(c: Ptr[P9Conn], i: uint32, r: int32, sent: uint32):
 
 # ---------------------------------------------------------------- connections
 def _conn(n: uint32) -> Ptr[P9Conn]:
-    return &p9_conns[n]
+    return cast[Ptr[P9Conn]](p9_cp[n])
+
+
+# Connection n for /proc; 0 when slot n holds none.
+def p9c_conn(n: uint32) -> Ptr[P9Conn]:
+    if _live(cast[uint64](n)) == 0:
+        return cast[Ptr[P9Conn]](0)
+    return _conn(n)
 
 
 # The transport's own references: a reader of rp, a writer of wp.
@@ -687,8 +701,8 @@ def _close(c: Ptr[P9Conn]):
 def p9c_get(n: uint64) -> int64:
     r: int64 = -1
     irq: uint32 = cpu_irq_save()
-    if n < cast[uint64](P9C_MAX) and p9_conns[n].used != 0:
-        p9_conns[n].refs = p9_conns[n].refs + 1
+    if _live(n) != 0:
+        _conn(cast[uint32](n))[0].refs = _conn(cast[uint32](n))[0].refs + 1
         r = 0
     cpu_irq_restore(irq)
     return r
@@ -696,7 +710,7 @@ def p9c_get(n: uint64) -> int64:
 
 # Drop a reference; the last one closes the transport.
 def p9c_put(n: uint64) -> int64:
-    if n >= cast[uint64](P9C_MAX):
+    if n >= cast[uint64](P9C_MAX) or p9_cp[n] == 0:
         return -1
     last: uint32 = 0
     irq: uint32 = cpu_irq_save()
@@ -713,16 +727,17 @@ def p9c_put(n: uint64) -> int64:
 
 # "/srv/NAME" for the rendered namespace; 0 when it was not mounted from /srv.
 def p9c_name(n: uint64, buf: Ptr[uint8], cap: uint64) -> uint64:
-    if n >= cast[uint64](P9C_MAX) or p9_conns[n].used == 0 or p9_conns[n].name[0] == 0:
+    if _live(n) == 0 or _conn(cast[uint32](n))[0].name[0] == 0:
         return 0
+    nm: Ptr[uint8] = &_conn(cast[uint32](n))[0].name[0]
     pre: Ptr[uint8] = "/srv/"
     o: uint64 = 0
     while pre[o] != 0:
         buf[o] = pre[o]
         o = o + 1
     i: uint64 = 0
-    while p9_conns[n].name[i] != 0 and o + 1 < cap:
-        buf[o] = p9_conns[n].name[i]
+    while nm[i] != 0 and o + 1 < cap:
+        buf[o] = nm[i]
         o = o + 1
         i = i + 1
     return o
@@ -732,11 +747,12 @@ def p9c_name(n: uint64, buf: Ptr[uint8], cap: uint64) -> uint64:
 def p9c_find_name(name: Ptr[uint8]) -> int32:
     n: uint32 = 0
     while n < P9C_MAX:
-        if p9_conns[n].used != 0:
+        if _live(cast[uint64](n)) != 0:
+            cn: Ptr[uint8] = &_conn(n)[0].name[0]
             i: uint32 = 0
-            while name[i] != 0 and name[i] == p9_conns[n].name[i]:
+            while name[i] != 0 and name[i] == cn[i]:
                 i = i + 1
-            if name[i] == 0 and p9_conns[n].name[i] == 0 and i != 0:
+            if name[i] == 0 and cn[i] == 0 and i != 0:
                 return cast[int32](n)
         n = n + 1
     return -1
@@ -750,14 +766,26 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     n: uint32 = 0
     free: uint32 = P9C_MAX
     while n < P9C_MAX:
-        if p9_conns[n].used != 0 and p9_conns[n].kind == kind and p9_conns[n].rp == rp and p9_conns[n].wp == wp and p9_conns[n].dead == 0:
-            return cast[int32](n)
-        if p9_conns[n].used == 0 and free == P9C_MAX:
+        if _live(cast[uint64](n)) != 0:
+            o: Ptr[P9Conn] = _conn(n)
+            if o[0].kind == kind and o[0].rp == rp and o[0].wp == wp and o[0].dead == 0:
+                return cast[int32](n)
+        elif free == P9C_MAX:
             free = n
         n = n + 1
     if free == P9C_MAX:
         set_current_errstr("mount failed: too many 9P connections")
         return P9C_EMFILE
+    if p9_cp[free] == 0:
+        nc: uint64 = kmalloc(sizeof(P9Conn))
+        if nc == 0:
+            set_current_errstr("mount failed: out of memory")
+            return P9C_ENOMEM
+        rt_memset(nc, 0, sizeof(P9Conn))
+        mutex_init(&cast[Ptr[P9Conn]](nc)[0].tx)
+        mutex_register(&cast[Ptr[P9Conn]](nc)[0].tx)
+        wq_init(&cast[Ptr[P9Conn]](nc)[0].wq)
+        p9_cp[free] = nc
     c: Ptr[P9Conn] = _conn(free)
     c[0].buf = kmalloc(cast[uint64](P9C_MSIZE))
     c[0].tmem = kmalloc(cast[uint64](P9C_TAGS * 24))
@@ -844,8 +872,8 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
 def p9c_device_gone(dev: int32):
     n: uint32 = 0
     while n < P9C_MAX:
-        if p9_conns[n].used != 0 and p9_conns[n].kind == P9C_DEVICE and p9_conns[n].rp == dev:
-            _die(&p9_conns[n])
+        if _live(cast[uint64](n)) != 0 and _conn(n)[0].kind == P9C_DEVICE and _conn(n)[0].rp == dev:
+            _die(_conn(n))
         n = n + 1
 
 
@@ -1132,16 +1160,24 @@ def p9c_stat(n: uint32, fid: uint32, buf: Ptr[uint8], nbuf: uint64) -> int64:
 
 # Figures for /proc and the tests.
 def p9c_calls(n: uint32) -> uint64:
-    return p9_conns[n].calls
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    return _conn(n)[0].calls
 
 
 def p9c_interrupted(n: uint32) -> uint64:
-    return p9_conns[n].interrupted
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    return _conn(n)[0].interrupted
 
 
 def p9c_flushes(n: uint32) -> uint32:
-    return p9_conns[n].flushes
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    return _conn(n)[0].flushes
 
 
 def p9c_peak(n: uint32) -> uint32:
-    return p9_conns[n].peak
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    return _conn(n)[0].peak

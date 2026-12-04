@@ -336,8 +336,8 @@ Flash (1 MB)
 0x0008D2C8  end of the base image (130,360 bytes below the limit)
 0x0008D240  initial values of .data                  136 bytes
 0x00060000  /bin of the base: 9 programs         184,896 bytes
-0x00055E48  end of kernel code and constants; unused up to 0x60000
-0x00028000  vector table, image table, kernel    187,976 bytes
+0x00055E78  end of kernel code and constants; unused up to 0x60000
+0x00028000  vector table, image table, kernel    188,024 bytes
 0x00026000  stage-0 of the firmware update (update.md)  8,192 bytes
 0x00001000  SoftDevice S140 (not used; left as it is)
 0x00000000  MBR
@@ -934,12 +934,16 @@ bytes a process. Measured (`thrtest bench`):
 | an uncontended `qlock` + `qunlock` (no system call) | 1.4 µs | 42 instructions |
 
 The kernel with threads, the new 9P client and `/proc/9p`, against main
-before them: the Feather (`-Oz`) 9.6 KB more code and 1.6 KB more static
-data (its room below `/bin` went from 51,696 to 42,736 bytes); the Teensy
-(`-O2`) 42 KB more code and 2.4 KB more static data (8 9P connections of
-176 bytes; a connection's tags, 384 bytes, come from the heap while it is
-mounted); the QEMU M7 the same code and 4.3 KB of static data (16
-connections).
+before them (53be6e4): the Feather (`-Oz`) 8,992 bytes more code and 8
+bytes less static data (its room below `/bin` went from 50,344 to 41,352
+bytes); the Teensy (`-O2`) 40,520 bytes more code and 272 more bytes of
+static data; the QEMU M7 336 more bytes of static data. A 9P connection
+costs 8 bytes of static data (P9C_MAX of them); its 232-byte record comes
+from the kernel heap the first time its slot is used and stays, and its
+tags (24 bytes each) come from the heap while it is mounted. A first
+version kept the records static, 2.4 KB on the Teensy, and the Teensy's
+kernel heap, which is what DTCM leaves, was then too small for the kit
+system's session.
 
 ## 7. System calls
 

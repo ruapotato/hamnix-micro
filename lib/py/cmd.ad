@@ -213,27 +213,28 @@ def py_cmdres_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
 
 
 # --- the opcodes -------------------------------------------------------------
+_shv_next: uint64 = 0
+
+
 def py_shquote(v: uint32, indq: int32) -> uint32:
-    # a value as text for a command line: quoted so the shell takes it as
-    # it is (no globbing, no expansion); a list gives one word an element
-    sb: uint64 = py_sb_begin()
-    if sb == 0:
-        return 0
+    # a value put into a command line: it goes to the shell as a variable
+    # _hN of its own and the line says ${_hN}, so the shell takes it as it
+    # is (one word, no globbing, no expansion; a list gives a word an
+    # element)
+    idx: uint64 = _shv_next
+    _shv_next = (_shv_next + 1) % 64
     if py_push(v) == 0:
         return 0
-    if indq != 0:
-        py_sb_byte(sb, 34)
     t: uint32 = py_tag_or_int(py_peek(0))
-    if (t == PT_LIST or t == PT_TUPLE) and indq == 0:
+    if t == PT_LIST or t == PT_TUPLE:
         n: uint64 = 0
         if t == PT_LIST:
             n = py_llen(py_peek(0))
         else:
             n = py_tlen(py_peek(0))
+        pyport_shvar_list(idx)
         i: uint64 = 0
         while i < n:
-            if i > 0:
-                py_sb_byte(sb, 32)
             e: uint32 = 0
             if t == PT_LIST:
                 e = py_lget(py_peek(0), i)
@@ -243,22 +244,32 @@ def py_shquote(v: uint32, indq: int32) -> uint32:
             if s == 0:
                 py_pop()
                 return 0
-            _sq(sb, s)
+            pyport_shvar_item(py_sptr(s), py_slen(s))
             i = i + 1
     else:
-        s2: uint32 = 0
-        if (t == PT_LIST or t == PT_TUPLE):
-            s2 = _joined(py_peek(0), t)
-        else:
-            s2 = _text_of(py_peek(0))
+        s2: uint32 = _text_of(py_peek(0))
         if s2 == 0:
             py_pop()
             return 0
-        _sq(sb, s2)
-    if indq != 0:
-        py_sb_byte(sb, 34)
+        pyport_shvar(idx, py_sptr(s2), py_slen(s2))
     py_pop()
-    return py_sb_end(sb, PT_STR)
+    nm: Array[16, uint8]
+    nm[0] = 36
+    nm[1] = 123
+    nm[2] = 95
+    nm[3] = 104
+    k: uint64 = 4
+    if idx >= 10:
+        nm[k] = cast[uint8](48 + idx / 10)
+        k = k + 1
+    nm[k] = cast[uint8](48 + idx % 10)
+    nm[k + 1] = 125
+    return py_str_from(PT_STR, &nm[0], k + 2)
+
+
+extern def pyport_shvar(idx: uint64, p: Ptr[uint8], n: uint64)
+extern def pyport_shvar_list(idx: uint64)
+extern def pyport_shvar_item(p: Ptr[uint8], n: uint64)
 
 
 def py_tag_or_int(v: uint32) -> uint32:
@@ -273,72 +284,6 @@ def _text_of(v: uint32) -> uint32:
     if py_is_cmdres(v) != 0:
         return _stripped(v)
     return py_str(v)
-
-
-def _joined(v: uint32, t: uint32) -> uint32:
-    sb: uint64 = py_sb_begin()
-    if sb == 0:
-        return 0
-    n: uint64 = 0
-    if t == PT_LIST:
-        n = py_llen(v)
-    else:
-        n = py_tlen(v)
-    if py_push(v) == 0:
-        return 0
-    i: uint64 = 0
-    while i < n:
-        if i > 0:
-            py_sb_byte(sb, 32)
-        e: uint32 = 0
-        if t == PT_LIST:
-            e = py_lget(py_peek(0), i)
-        else:
-            e = py_tget(py_peek(0), i)
-        s: uint32 = _text_of(e)
-        if s == 0:
-            py_pop()
-            return 0
-        py_sb_addstr(sb, s)
-        i = i + 1
-    py_pop()
-    return py_sb_end(sb, PT_STR)
-
-
-def _sq(sb: uint64, s: uint32):
-    # 'text' with each ' as "'" (quoted pieces glue into one word); a
-    # string that needs no quotes goes as it is
-    n: uint64 = py_slen(s)
-    plain: int32 = 1
-    if n == 0:
-        plain = 0
-    i: uint64 = 0
-    while i < n:
-        c: uint8 = py_sptr(s)[i]
-        if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45 or c == 46 or c == 47 or c == 44 or c == 43 or c == 58 or c == 64 or c == 37):
-            plain = 0
-        i = i + 1
-    if plain != 0:
-        py_sb_addstr(sb, s)
-        return
-    if py_push(s) == 0:
-        return
-    py_sb_byte(sb, 39)
-    i = 0
-    while i < py_slen(py_peek(0)):
-        c2: uint8 = py_sptr(py_peek(0))[i]
-        if c2 == 39:
-            # ' ends the quote, "'" is the quote, ' opens it again
-            py_sb_byte(sb, 39)
-            py_sb_byte(sb, 34)
-            py_sb_byte(sb, 39)
-            py_sb_byte(sb, 34)
-            py_sb_byte(sb, 39)
-        else:
-            py_sb_byte(sb, cast[uint32](c2))
-        i = i + 1
-    py_sb_byte(sb, 39)
-    py_pop()
 
 
 def py_run_cmd(line: uint32, capture: int32) -> uint32:

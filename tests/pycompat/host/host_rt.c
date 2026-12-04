@@ -113,3 +113,20 @@ long pyport_getenv(const char *name, char *buf, unsigned long cap) {
     memcpy(buf, v, n);
     return (long)n;
 }
+/* a value in a command line: the variable _hN (/bin/sh: the environment) */
+static char shv_name[8];
+static char *shv_buf; static size_t shv_len;
+void pyport_shvar(unsigned long idx, const char *p, unsigned long n) {
+    char nm[8]; snprintf(nm, sizeof nm, "_h%lu", idx);
+    char *v = strndup(p, n); setenv(nm, v, 1); free(v);
+}
+void pyport_shvar_list(unsigned long idx) {
+    snprintf(shv_name, sizeof shv_name, "_h%lu", idx);
+    setenv(shv_name, "", 1); free(shv_buf); shv_buf = NULL; shv_len = 0;
+}
+void pyport_shvar_item(const char *p, unsigned long n) {
+    shv_buf = realloc(shv_buf, shv_len + n + 2);
+    if (shv_len) shv_buf[shv_len++] = ' ';
+    memcpy(shv_buf + shv_len, p, n); shv_len += n; shv_buf[shv_len] = 0;
+    setenv(shv_name, shv_buf, 1);
+}

@@ -76,6 +76,10 @@ BOARD_SWAPS := drivers/usb/dc.ad=soc/nrf52/usbd.ad
 # No block device on this board (board_storage_init: -1): the FAT file
 # system, 17 KB of kernel code that could never run, is a stub here.
 BOARD_SWAPS += fs/fat.ad=fs/fat_none.ad
+# hamsh's Python core (lib/py, docs/hamsh-python.md) is about 150 KB of code
+# at -Oz, more than the room below the bootloader's limit: not on this board
+# yet; `hamsh FILE.py` and `py` say so.
+BOARD_SWAPS += lib/py/shell.ad=lib/py/shell_none.ad
 ifeq ($(NRF_UARTE_RX),onebyte)
 BOARD_SWAPS += soc/nrf52/uarte.ad=soc/nrf52/uarte_onebyte.ad
 else ifneq ($(NRF_UARTE_RX),dma)

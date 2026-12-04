@@ -1529,6 +1529,8 @@ def _const(v: uint32) -> uint32:
 
 def _p_atom() -> uint32:
     k: int32 = lx_kind
+    if k == PK_OP and lx_op == O_DOLLAR and py_shell_syntax != 0 and _src(lx_tstart + 1) == 40:
+        return _p_capture_atom()
     if k == PK_NAME:
         n: uint32 = pn_mk(PN_NAME, lx_val, 0, 0)
         lx_next()
@@ -2285,6 +2287,62 @@ def _p_command(capture: int32) -> uint32:
     line: int32 = lx_tline
     s: uint64 = lx_tstart
     e: uint64 = _cmd_end(s)
+    n: uint32 = _p_cmd_range(s, e, capture, line)
+    if n == 0:
+        return 0
+    lx_seek(e, line + _nl_count(s, e))
+    return n
+
+
+def _nl_count(s: uint64, e: uint64) -> int32:
+    c: int32 = 0
+    while s < e:
+        if lx_src[s] == 10:
+            c = c + 1
+        s = s + 1
+    return c
+
+
+def _close_paren(p: uint64, e: uint64) -> uint64:
+    # p: just after a `(`; the position of its `)` (quotes skipped), or e
+    d: int32 = 1
+    q: uint8 = 0
+    while p < e:
+        c: uint8 = lx_src[p]
+        if q != 0:
+            if c == q:
+                q = 0
+        elif c == 39 or c == 34:
+            q = c
+        elif c == 40:
+            d = d + 1
+        elif c == 41:
+            d = d - 1
+            if d == 0:
+                return p
+        p = p + 1
+    return e
+
+
+def _p_capture_atom() -> uint32:
+    # `$( command )` in an expression: the current token is the `$`
+    s: uint64 = lx_tstart + 2
+    c: uint64 = _close_paren(s, lx_end)
+    if c >= lx_end:
+        lx_fail("unclosed $( in an expression")
+        return 0
+    line: int32 = lx_tline
+    n: uint32 = _p_cmd_range(s, c, 1, line)
+    if n == 0:
+        return 0
+    lx_seek(c + 1, line + _nl_count(s, c))
+    return n
+
+
+def _p_cmd_range(s: uint64, e: uint64, capture: int32, line: int32) -> uint32:
+    # the command line in src[s..e)
+    while s < e and (lx_src[s] == 32 or lx_src[s] == 9):
+        s = s + 1
     n: uint32 = pn_new(PN_CMD)
     pn_setline(n, line)
     # c: the first word when it is a name (the compiler checks it is not a
@@ -2338,7 +2396,18 @@ def _p_command(capture: int32) -> uint32:
             c1: uint8 = lx_src[i + 1]
             x: uint32 = 0
             j: uint64 = i
-            if c1 == 123:
+            if c1 == 40:
+                # $( command ): its output, as one word
+                k3: uint64 = _close_paren(i + 2, e)
+                if k3 >= e:
+                    lx_fail("unclosed $( in a command")
+                    return 0
+                inner: uint32 = _p_cmd_range(i + 2, k3, 1, line)
+                if inner == 0:
+                    return 0
+                x = pn_mk(PN_EXPAND, inner, cast[uint32](q == 34), 0)
+                j = k3 + 1
+            elif c1 == 123:
                 # ${expr}
                 k: uint64 = i + 2
                 dd: int32 = 1
@@ -2396,7 +2465,6 @@ def _p_command(capture: int32) -> uint32:
             pn_setnext(tail, cp2)
         tail = cp2
     pn_seta(n, head)
-    lx_seek(e, line + nl)
     return n
 
 

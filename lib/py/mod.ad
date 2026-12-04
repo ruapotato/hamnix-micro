@@ -1502,6 +1502,27 @@ def py_run_file(path: Ptr[uint8]) -> int32:
     return _finish(r)
 
 
+def py_run_text(src: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:
+    # hamsh source with a file name for its tracebacks
+    g: uint32 = _main_globals()
+    if g == 0:
+        return 1
+    fn: uint32 = py_str_cstr(fname)
+    if fn == 0:
+        return _finish(0)
+    r: uint32 = py_exec_source(src, n, fn, g, repl)
+    return _finish(r)
+
+
+py_exit_asked: int32 = 0      # the last run ended with SystemExit (exit)
+
+
+def py_take_exit() -> int32:
+    r: int32 = py_exit_asked
+    py_exit_asked = 0
+    return r
+
+
 def py_run_string(src: Ptr[uint8], n: uint64, repl: int32) -> int32:
     g: uint32 = _main_globals()
     if g == 0:
@@ -1519,6 +1540,7 @@ def _finish(r: uint32) -> int32:
         return 0
     e: uint32 = py_exc_now()
     if py_exc_is(e, E_SYSEXIT) != 0:
+        py_exit_asked = 1
         a: uint32 = py_exc_args(e)
         py_exc_clear()
         if a == 0 or py_tlen(a) == 0 or py_tget(a, 0) == V_NONE:

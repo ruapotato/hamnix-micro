@@ -41,6 +41,12 @@ from board.shell import (
     HIST_BYTES, SH_STR_INIT, SH_STR_LIMIT, SH_NODE_INIT, SH_NODE_LIMIT, SH_KID_INIT, SH_KID_LIMIT,
     SH_VAL_INIT, SH_VAL_LIMIT, SH_ELEM_INIT, SH_ELEM_LIMIT, SH_SCOPE_INIT, SH_SCOPE_LIMIT,
     SH_COMP_INIT, SH_COMP_LIMIT, SH_TOK_INIT, SH_TOK_LIMIT, SH_STACK_RESERVE,
+    SH_PY_STACK, SH_PY_HEAP, SH_PY_LIMIT,
+)
+# The Python core (lib/py, docs/hamsh-python.md): `hamsh FILE.py`, `py`.
+from lib.py.shell import (
+    hpy_have, hpy_start, hpy_started, hpy_run_file, hpy_set_argv, hpy_path_add, hpy_run_string,
+    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status,
 )
 
 # Memory measurement (empty functions unless built with SHMEM_STAT=1).
@@ -319,8 +325,9 @@ G_ELEM:  uint64 = 4       # val_elem
 G_SCOPE: uint64 = 5       # sc_name, sc_val, sc_frame
 G_COMP:  uint64 = 6       # comp_out, comp_key, comp_val, sort_key
 G_TOK:   uint64 = 7       # tok_*, tok_save_*
-SHM_NG:  uint64 = 8
-SHM_NA:  uint64 = 33
+G_PY:    uint64 = 8       # the Python core's region (lib/py/obj.ad): last, so that it grows in place
+SHM_NG:  uint64 = 9
+SHM_NA:  uint64 = 34
 
 # Current capacities, in elements (bytes for the strings).
 STR_ARENA_MAX: uint64 = 0
@@ -332,12 +339,12 @@ SCOPE_MAX:     uint64 = 0
 COMP_MAX:      uint64 = 0
 TOK_MAX:       uint64 = 0
 
-shm_arr_g:   Array[33, uint8]     # each array's group
-shm_arr_esz: Array[33, uint8]     # ... and element size
-shm_addr:    Array[33, uint32]    # where each array is
-shm_naddr:   Array[33, uint32]    # ... and is going (_shm_layout)
-shm_cap:     Array[8, uint64]     # each group's capacity
-shm_ncap:    Array[8, uint64]
+shm_arr_g:   Array[34, uint8]     # each array's group
+shm_arr_esz: Array[34, uint8]     # ... and element size
+shm_addr:    Array[34, uint32]    # where each array is
+shm_naddr:   Array[34, uint32]    # ... and is going (_shm_layout)
+shm_cap:     Array[9, uint64]     # each group's capacity
+shm_ncap:    Array[9, uint64]
 shm_base:    uint64 = 0           # the heap: the end of .bss
 shm_top:     uint64 = 0           # the end of the last array
 shm_end:     uint64 = 0           # the end of the block
@@ -446,6 +453,8 @@ def _shm_bind():
     SCOPE_MAX     = shm_cap[G_SCOPE]
     COMP_MAX      = shm_cap[G_COMP]
     TOK_MAX       = shm_cap[G_TOK]
+    # the Python core finds its stack and heap by this address
+    hpy_rebase(cast[uint64](shm_addr[33]))
 
 
 def _shm_gc_room() -> uint64:
@@ -536,6 +545,8 @@ def _shm_limit(g: uint64) -> uint64:
         return SH_SCOPE_LIMIT
     if g == G_COMP:
         return SH_COMP_LIMIT
+    if g == G_PY:
+        return SH_PY_LIMIT
     return SH_TOK_LIMIT
 
 
@@ -554,6 +565,8 @@ def _shm_initial(g: uint64) -> uint64:
         return SH_SCOPE_INIT
     if g == G_COMP:
         return SH_COMP_INIT
+    if g == G_PY:
+        return 8
     return SH_TOK_INIT
 
 
@@ -638,6 +651,8 @@ def _shm_used(g: uint64) -> uint64:
         if comp_dn > comp_out_n:
             return comp_dn
         return comp_out_n
+    if g == G_PY:
+        return hpy_rsize()
     return 0
 
 
@@ -699,6 +714,7 @@ def shm_init() -> int32:
     _shm_def(30, G_TOK, 1)
     _shm_def(31, G_TOK, 4)
     _shm_def(32, G_TOK, 8)
+    _shm_def(33, G_PY, 1)
     shm_base = (hmicro_heap_lo() + 7) & 0xFFFFFFFFFFFFFFF8
     e: int64 = hmicro_brk(0)
     if e < cast[int64](shm_base):
@@ -12090,6 +12106,8 @@ def builtin_env(argc: int32) -> int32:
 def _which_found(path: Ptr[uint8]) -> int32:
     if _path_execable(path) == 0:
         return 0
+    if _which_quiet != 0:
+        return 1
     write_cstr1(path)
     write_cstr1("\n")
     return 1
@@ -12590,7 +12608,7 @@ def builtin_source(argc: int32) -> int32:
         write_str(2, "hamsh: source: out of memory: the script was NOT run\n")
         return 1
     if got > 0:
-        run_source(str_ptr(off), cast[uint64](got))
+        hamsh_run_text(str_ptr(off), cast[uint64](got), 0, cast[Ptr[uint8]](path))
     str_read_done(off, cast[uint64](got))
     return 0
 
@@ -19560,6 +19578,400 @@ def _setup_fd_namespace():
 #
 # Remove together with the runtime.S `_start` marker once the bring-up
 # bug is debugged.
+# ====================================================================
+# Python (lib/py; docs/hamsh-python.md)
+# ====================================================================
+# The Python core runs `hamsh FILE.py` (and so `FILE.py` with a #! line),
+# `py FILE [ARGS]`, `py -c CODE` and the `py` prompt, and Python's import
+# statements typed at the shell prompt.  Its stack and heap are the last
+# group of the shell's heap (G_PY), so the shell's trim and growth carry
+# them; these are the functions the core calls (pyport_*).
+py_quiet: int32 = 0                 # running a .py script: no banner, no stage markers
+
+
+def _py_up() -> int32:
+    if hpy_have() == 0:
+        write_str(2, "hamsh: python: not in this board's build (docs/hamsh-python.md)\n")
+        return 0
+    if hpy_started() != 0:
+        return 1
+    if hpy_start(SH_PY_STACK, SH_PY_HEAP) == 0:
+        write_str(2, "hamsh: python: out of memory\n")
+        return 0
+    hpy_path_add("")                   # the current directory (a script puts its own first)
+    hpy_path_add("/lib/hamsh")
+    hpy_path_add("/lib")
+    hpy_set_status(0)
+    return 1
+
+
+def pyport_mem(need: uint64) -> uint64:
+    if shm_grow(G_PY, need) == 0:
+        return 0
+    return cast[uint64](shm_addr[33])
+
+
+def pyport_mem_free() -> uint64:
+    return 0
+
+
+def pyport_write(fd: int32, buf: Ptr[uint8], n: uint64):
+    sys_write(fd, buf, n)
+
+
+def pyport_read_file(path: Ptr[uint8], n_out: Ptr[uint64]) -> uint64:
+    fd: int32 = sys_open(cast[Ptr[char]](path))
+    if fd < 0:
+        return 0
+    got: int64 = 0
+    off: uint64 = str_read_fd(fd, &got)
+    sys_close(fd)
+    if got < 0:
+        return 0
+    n_out[0] = cast[uint64](got)
+    return cast[uint64](str_ptr(off))
+
+
+def pyport_read_done(p: uint64, n: uint64):
+    str_read_done(p - cast[uint64](str_ptr(0)), n)
+
+
+def pyport_shell(line: Ptr[uint8], n: uint64) -> int32:
+    run_source(line, n)
+    return eval_status
+
+
+# --- commands in the language (lib/py/cmd.ad) ------------------------------
+# A command line the engine meets is run by the shell's runtime (pipes,
+# redirections, jobs, globbing, here-documents).  A captured one has its
+# standard output put in a file of /tmp and read back.
+_cap_seq: uint64 = 0
+_cap_line: Array[1100, uint8]
+_cap_path: Array[48, uint8]
+
+
+def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) -> int64:
+    if capture == 0:
+        r: int32 = run_source(line, n)
+        if r != 0:
+            return -1000 - cast[int64](eval_status)
+        return cast[int64](eval_status)
+    # the capture file: /tmp/.hcap.PID.N
+    _cap_seq = _cap_seq + 1
+    pb: Ptr[uint8] = &_cap_path[0]
+    k: uint64 = 0
+    pre: Ptr[uint8] = cast[Ptr[uint8]]("/tmp/.hcap.")
+    while pre[k] != 0:
+        pb[k] = pre[k]
+        k = k + 1
+    k = _cap_num(pb, k, cast[uint64](sys_getpid()))
+    pb[k] = 46
+    k = _cap_num(pb, k + 1, _cap_seq)
+    pb[k] = 0
+    # the line with ` >PATH` after its first line (so a here-document's
+    # body stays where it is, and a pipeline's last stage is the one
+    # redirected)
+    q: uint64 = 0
+    i: uint64 = 0
+    while i < n and line[i] != 10 and q < 1000:
+        _cap_line[q] = line[i]
+        q = q + 1
+        i = i + 1
+    _cap_line[q] = 32
+    _cap_line[q + 1] = 62
+    q = q + 2
+    j: uint64 = 0
+    while pb[j] != 0:
+        _cap_line[q] = pb[j]
+        q = q + 1
+        j = j + 1
+    while i < n and q < 1098:
+        _cap_line[q] = line[i]
+        q = q + 1
+        i = i + 1
+    _cap_line[q] = 0
+    r2: int32 = run_source(&_cap_line[0], q)
+    st: int64 = cast[int64](eval_status)
+    fd: int32 = sys_open(cast[Ptr[char]](pb))
+    out[0] = 0
+    out[1] = 0
+    if fd >= 0:
+        got: int64 = 0
+        off: uint64 = str_read_fd(fd, &got)
+        sys_close(fd)
+        if got > 0:
+            out[0] = cast[uint64](str_ptr(off))
+            out[1] = cast[uint64](got)
+        elif got == 0:
+            str_read_done(off, 0)
+    sys_remove(pb)
+    if r2 != 0:
+        return -1000 - st
+    return st
+
+
+def _cap_num(b: Ptr[uint8], k: uint64, v: uint64) -> uint64:
+    d: Array[24, uint8]
+    m: uint64 = 0
+    if v == 0:
+        d[0] = 48
+        m = 1
+    while v > 0:
+        d[m] = cast[uint8](48 + v % 10)
+        v = v / 10
+        m = m + 1
+    while m > 0:
+        m = m - 1
+        b[k] = d[m]
+        k = k + 1
+    return k
+
+
+def pyport_cmd_done(p: uint64, n: uint64):
+    if p != 0:
+        str_read_done(p - cast[uint64](str_ptr(0)), n)
+
+
+_which_quiet: int32 = 0
+_shv_list: int32 = 0
+_shv_name: uint64 = 0
+
+
+def _shv_ref(idx: uint64) -> uint64:
+    # the shell variable _hN that carries a value of the language into a
+    # command line (the line says ${_hN}; the shell's own expansion puts it
+    # in, as one word, inside "..." too)
+    b: Array[8, uint8]
+    b[0] = 95
+    b[1] = 104
+    k: uint64 = _cap_num(&b[0], 2, idx)
+    return str_intern_n(&b[0], k)
+
+
+def pyport_shvar(idx: uint64, p: Ptr[uint8], n: uint64):
+    scope_set(_shv_ref(idx), v_str_ref(str_intern_n(p, n)))
+
+
+def pyport_shvar_list(idx: uint64):
+    _shv_name = _shv_ref(idx)
+    _shv_list = v_list_begin()
+    scope_set(_shv_name, _shv_list)
+
+
+def pyport_shvar_item(p: Ptr[uint8], n: uint64):
+    e: int32 = v_str_ref(str_intern_n(p, n))
+    v_list_push(_shv_list, e)
+
+
+def pyport_is_command(name: Ptr[uint8]) -> int32:
+    # a built-in command, a function or alias of the shell, or a program
+    if _builtin_dispatch_kind_check(name) != 0 or _word_in_list("exit true false kill wait jobs fg bg arenas alias unalias unset ns enter spawn", name) != 0:
+        return 1
+    if _alias_find(name) >= 0:
+        return 1
+    _which_quiet = 1
+    r: int32 = _which_path(name)
+    _which_quiet = 0
+    return r
+
+
+def pyport_getenv(name: Ptr[uint8], buf: Ptr[uint8], cap: uint64) -> int64:
+    v: Ptr[uint8] = env_get(name)
+    if cast[uint64](v) == 0:
+        return -1
+    n: uint64 = 0
+    while v[n] != 0 and n < cap:
+        buf[n] = v[n]
+        n = n + 1
+    return cast[int64](n)
+
+
+def pyport_ticks_ms() -> uint64:
+    fd: int32 = sys_open(cast[Ptr[char]]("/dev/ticks"))
+    if fd < 0:
+        return sys_get_jiffies() * 10
+    b: Array[24, uint8]
+    k: int64 = sys_read(fd, &b[0], 23)
+    sys_close(fd)
+    v: uint64 = 0
+    i: int64 = 0
+    while i < k and b[cast[uint64](i)] >= 48 and b[cast[uint64](i)] <= 57:
+        v = v * 10 + cast[uint64](b[cast[uint64](i)] - 48)
+        i = i + 1
+    return v
+
+
+def pyport_ticks_us() -> uint64:
+    return pyport_ticks_ms() * 1000
+
+
+def pyport_sleep_ms(ms: uint64):
+    sys_sleep_ms(ms)
+
+
+def pyport_readline(buf: Ptr[uint8], cap: uint64) -> int64:
+    n: uint64 = 0
+    while n + 1 < cap:
+        c: Array[1, uint8]
+        r: int64 = sys_read(0, &c[0], 1)
+        if r <= 0:
+            if n == 0:
+                return -1
+            break
+        if c[0] == 13:
+            c[0] = 10
+        buf[n] = c[0]
+        n = n + 1
+        if c[0] == 10:
+            break
+    return cast[int64](n)
+
+
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_rename(oldpath: Ptr[uint8], newpath: Ptr[uint8]) -> int32
+
+
+def pyport_open(path: Ptr[uint8], mode: int32) -> int32:
+    # 0 read, 1 write (made, emptied), 2 append, 3 read and write
+    if mode == 0:
+        return sys_open(cast[Ptr[char]](path))
+    if mode == 1:
+        return sys_open_write(cast[Ptr[char]](path))
+    if mode == 2:
+        fd: int32 = sys_open_mode(path, 1)
+        if fd < 0:
+            return sys_open_write(cast[Ptr[char]](path))
+        sys_lseek(fd, 0, 2)
+        return fd
+    return sys_open_mode(path, 2)
+
+
+def pyport_fread(fd: int32, buf: Ptr[uint8], n: uint64) -> int64:
+    return sys_read(fd, buf, n)
+
+
+def pyport_fwrite(fd: int32, buf: Ptr[uint8], n: uint64) -> int64:
+    return sys_write(fd, buf, n)
+
+
+def pyport_fclose(fd: int32):
+    sys_close(fd)
+
+
+def pyport_fseek(fd: int32, off: int64, whence: int32) -> int64:
+    return sys_lseek(fd, off, whence)
+
+
+def pyport_getcwd(buf: Ptr[uint8], n: uint64) -> int64:
+    r: int64 = sys_getcwd(buf, n)
+    if r < 0:
+        return r
+    return 0
+
+
+def pyport_fsop(op: int32, a: Ptr[uint8], b: Ptr[uint8]) -> int64:
+    # 1 remove, 2 mkdir, 3 rename, 4 chdir, 5 rmdir, 6 stat (size, is a directory)
+    if op == 1 or op == 5:
+        return cast[int64](sys_remove(a))
+    if op == 2:
+        return cast[int64](sys_mkdir(a))
+    if op == 3:
+        return cast[int64](sys_rename(a, b))
+    if op == 4:
+        return cast[int64](sys_chdir(cast[Ptr[char]](a)))
+    if op == 6:
+        st: Ptr[int64] = cast[Ptr[int64]](b)
+        rec: Array[560, uint8]
+        fd: int32 = sys_open(cast[Ptr[char]](a))
+        if fd < 0:
+            return -1
+        st[0] = sys_lseek(fd, 0, 2)
+        if st[0] < 0:
+            st[0] = 0
+        sys_close(fd)
+        st[1] = cast[int64](p9_is_dir_buf(cast[Ptr[char]](a), &rec[0], 560))
+        return 0
+    return -1
+
+
+def pyport_module(name: Ptr[uint8], n: uint64) -> int32:
+    return 0
+
+
+def pyport_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    return 0
+
+
+def _phys_opens_block(b: Ptr[uint8], n: uint64) -> int32:
+    # a line that starts with a compound statement's keyword and has no `{`
+    i: uint64 = 0
+    while i < n and (b[i] == 32 or b[i] == 9):
+        i = i + 1
+    s: uint64 = i
+    while i < n and ((b[i] >= 97 and b[i] <= 122) or b[i] == 95):
+        i = i + 1
+    if i == s or (i < n and b[i] != 32 and b[i] != 9 and b[i] != 58):
+        return 0
+    w: Array[12, uint8]
+    k: uint64 = 0
+    while s + k < i and k < 11:
+        w[k] = b[s + k]
+        k = k + 1
+    w[k] = 0
+    if _word_in_list("if elif else for while def class try except finally with", &w[0]) == 0:
+        return 0
+    j: uint64 = i
+    while j < n:
+        if b[j] == 123:
+            return 0
+        j = j + 1
+    return 1
+
+
+def _is_rc_path(p: Ptr[uint8]) -> int32:
+    # /etc/rc.boot, /etc/rc.de-user ...: start-up files that leave a prompt
+    # behind; every other `hamsh FILE` runs FILE and ends with its status
+    pre: Ptr[uint8] = cast[Ptr[uint8]]("/etc/rc.")
+    i: uint64 = 0
+    while pre[i] != 0:
+        if p[i] != pre[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def hamsh_run_text(buf: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:
+    # Run hamsh source (a typed block, a script, the rc, `-c`): on a board
+    # with the language engine it is compiled and run there (commands in it
+    # come back through pyport_cmd); a board without (the Feather) runs it
+    # on the shell's own evaluator.  1 when `exit` was asked for.
+    if hpy_have() == 0:
+        return run_source(buf, n)
+    if _py_up() == 0:
+        return run_source(buf, n)
+    st: int32 = hpy_run_text(buf, n, repl, fname)
+    if hpy_exit_asked() != 0:
+        eval_status = st
+        return 1
+    if st != 0:
+        eval_status = st
+        hpy_set_status(cast[int64](st))
+    return 0
+
+
+def hamsh_run_script(argc: int32, argv: Ptr[uint64]) -> int32:
+    # `hamsh FILE [ARGS]`: argv[0] is the script; sys.argv is argv
+    if hpy_have() == 0 or _py_up() == 0:
+        return -1
+    hpy_set_argv(argc, argv)
+    st: int32 = hpy_run_file(cast[Ptr[uint8]](argv[0]))
+    hpy_exit_asked()
+    return st
+
+
 def _dbg_stage(msg: Ptr[uint8]):
     # Dev-only bringup marker. Route to the kernel console only: when /fd/2
     # is a bridged session pipe (SSH / DE terminal) suppress it so the
@@ -19567,7 +19979,7 @@ def _dbg_stage(msg: Ptr[uint8]):
     # stdout. A real serial / framebuffer console — or fd 2 not yet bound
     # at very early boot — still gets it, which is where test_hamsh_heartbeat
     # and the stage-07 gate tests read these.
-    if _diag_fd2_is_bridged() != 0:
+    if _diag_fd2_is_bridged() != 0 or py_quiet != 0:
         return
     sys_write(2, msg, cstr_len(msg))
 
@@ -19590,7 +20002,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # sys_fdslot_kind syscall + int compares — so a bridged interactive
     # session (SSH / DE terminal) doesn't see this dev marker, while a
     # real serial / framebuffer console still does exactly as before.
-    if _diag_fd2_is_bridged() == 0:
+    if argc >= 2 and argv != cast[Ptr[uint64]](0) and hpy_have() != 0:
+        a1q: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        if a1q[0] != 45 and _is_rc_path(a1q) == 0:
+            py_quiet = 1
+    if _diag_fd2_is_bridged() == 0 and py_quiet == 0:
         sys_write(2,
                   cast[Ptr[uint8]]("[hamsh:_start hit]\n"),
                   cast[uint64](19))
@@ -19640,6 +20056,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     quiet_c: int32 = 0
     if argc >= 3 and argv != cast[Ptr[uint64]](0) and cstr_eq(cast[Ptr[uint8]](argv[1]), "-c") != 0:
         quiet_c = 1
+    if py_quiet != 0:
+        # `hamsh FILE [ARGS]`: the script, then the shell ends with its status
+        return hamsh_run_script(argc - 1, cast[Ptr[uint64]](cast[uint64](argv) + 8))
     if quiet_c == 0:
         write_cstr1("hamsh — Hamnix shell. Type 'help'.\n")
     # Stable readiness marker — the shared scripts/_qemu_drive.sh test
@@ -19692,7 +20111,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         ac: Ptr[uint8] = cast[Ptr[uint8]](argv[argbase])
         if ac != cast[Ptr[uint8]](0) and cstr_eq(ac, "-c") != 0:
             cm: Ptr[uint8] = cast[Ptr[uint8]](argv[argbase + 1])
-            run_source(cm, cast[uint64](cstr_len(cm)))
+            hamsh_run_text(cm, cast[uint64](cstr_len(cm)), 0, cast[Ptr[uint8]]("-c"))
             return eval_status
     if argc >= argbase + 1 and argv != cast[Ptr[uint64]](0):
         rc_path: Ptr[char] = cast[Ptr[char]](argv[argbase])
@@ -19826,6 +20245,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             # ':') switches this logical input into indentation mode.
             if hd_open == 0 and _phys_ends_with_colon(&ed_buf[0], cast[uint64](el)) != 0:
                 indent_mode = 1
+            # (the colon is optional: `for f in files` alone opens a block too)
+            if hd_open == 0 and hpy_have() != 0 and _phys_opens_block(&ed_buf[0], cast[uint64](el)) != 0:
+                indent_mode = 1
             # Continuation decision:
             #   * unbalanced `{ }` -> always keep reading (brace form).
             #   * indentation mode -> keep reading until a BLANK line, so
@@ -19849,7 +20271,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 done = 0
             if total + 2 >= LINE_MAX:
                 done = 1
-        if run_source(&line_buf[0], total) != 0:
+        if hamsh_run_text(&line_buf[0], total, 1, cast[Ptr[uint8]]("<stdin>")) != 0:
             # `exit` (or another unwind) — persist history before leaving.
             hist_save_file()
             ms_end()
@@ -19886,7 +20308,7 @@ def _run_rc_path(path: Ptr[char]) -> int32:
         return 1
     ex: int32 = 0
     if got > 0:
-        ex = run_source(str_ptr(off), cast[uint64](got))
+        ex = hamsh_run_text(str_ptr(off), cast[uint64](got), 0, cast[Ptr[uint8]](path))
     str_read_done(off, cast[uint64](got))
     if ex != 0:
         return 2

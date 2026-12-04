@@ -1797,7 +1797,7 @@ this board. Words instead of a letter say what the situation is.
 | Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
 | Threads in a process (`thr_create`, semaphores, `threadint`, the stack guard, exits, faults and notes for the process, `/proc/N/threads`; section 6.7) | E | E | E in QEMU with the Teensy's image (kit system session) | E, **H** (2026-12-03: `thrtest` 15 of 15) |
 | netd's reader thread instead of netrx | – | – | builds; no USB yet | E (Renode `net_test`: 34 of 34), **H** (2026-12-03: DHCP, `ping`, a TCP stream; 28 KB block, no netrx) |
-| 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 1 1`: one waiting read, two servers; more threads do not fit its kernel heap late in the kit session) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
+| 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 0 1`: one waiting read, one server; more threads or a second exportfs do not fit its kernel heap late in the kit session) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
 | 9P authentication (`exportfs -a`, `hm9p.py --key`) | E | E | untested | E (Renode `host_test`), **H** (2026-12-03: a listed key attached, another key and no key refused) |
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |

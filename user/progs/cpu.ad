@@ -184,8 +184,10 @@ def hangup(pid: int32):
         sys_close(nf)
 
 
-def serve() -> int32:
-    # 1. authentication
+# Step 1: the PC proves it holds a listed key.  The command's length, or
+# -1 (refused or gone).  Its own function, so that its buffers are off the
+# stack when the device signs for the PC in step 2.
+def auth() -> int32:
     hx: Array[65, uint8]
     a9_nonce(&hx[0])
     ch: Array[96, uint8]
@@ -194,27 +196,38 @@ def serve() -> int32:
     until: uint64 = sys_get_jiffies() + 3000
     lb: Array[2, uint8]
     if get(&lb[0], 2, until) < 0:
-        return 1
+        return -1
     sl: uint32 = (cast[uint32](lb[0]) << 8) | cast[uint32](lb[1])
     if sl > 300:
-        return refuse("the signature is too long")
+        refuse("the signature is too long")
+        return -1
     sig: Array[300, uint8]
     if get(&sig[0], sl, until) < 0:
-        return 1
+        return -1
     if get(&lb[0], 2, until) < 0:
-        return 1
+        return -1
     cn: uint32 = (cast[uint32](lb[0]) << 8) | cast[uint32](lb[1])
     if cn > 200:
-        return refuse("the command is too long")
+        refuse("the command is too long")
+        return -1
     if get(&cmd[0], cn, until) < 0:
-        return 1
+        return -1
     cmd[cn] = 0
     m: Array[300, uint8]
     ml: uint32 = a9_message_of(&m[0], 300, "hamnix-cpu auth v1\n", &hx[0], "cpu", &cmd[0])
     why: Ptr[uint8] = "auth: refused"
     if ml == 0 or a9_verify(&sig[0], sl, &m[0], ml, &why) != 0:
-        return refuse(why)
+        refuse(why)
+        return -1
     put("OK\n")
+    return cast[int32](cn)
+
+
+def serve() -> int32:
+    r: int32 = auth()
+    if r < 0:
+        return 1
+    cn: uint32 = cast[uint32](r)
     # 2. the PC's tree at /mnt/term, in a namespace of this session's own
     sys_rfork(0x008)                    # RFNAMEG: a copy of the namespace for this process
     w2: Array[96, uint8]

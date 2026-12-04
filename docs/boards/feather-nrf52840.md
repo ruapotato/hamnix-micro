@@ -346,13 +346,13 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`;
 |--|--|--|
 | MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
 | stage-0 of the firmware self-update: reset stub and flasher, 5,156 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
-| vector table, image table, kernel code and constants (flash storage, USB, the robot drivers, the overflow check included) | 0x28000..0x5BEF0 | 212,720 |
-| unused (the `/bin` window starts on a 128 KB boundary for the MPU; kernel code may grow into it: **the kernel's room**) | 0x5BEF0..0x60000 | 16,656 |
-| base `/bin`: 8 programs (`hamsh halt ls cat echo ps kill rm`), run in place | 0x60000..0x8CD30 | 183,600 |
-| `.data` initial values | 0x8CD30..0x8CDC0 | 144 |
-| **spare below 0xAD000** (was 32,056 before the overflow part) | 0x8CDC0..0xAD000 | **131,648** |
-| **overflow part**: header, program table, 35 programs (110,112 bytes of files), run in place | 0xAD000..0xC81C0 | 111,040 |
-| spare in the overflow area | 0xC81C0..0xEA000 | 138,816 |
+| vector table, image table, kernel code and constants (flash storage, USB, the robot drivers, the overflow check, threads and the 9P client included) | 0x28000..0x55E48 | 187,976 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU; kernel code may grow into it: **the kernel's room**) | 0x55E48..0x60000 | 41,400 |
+| base `/bin`: 9 programs (`hamsh halt ls cat echo ps kill rm exportfs`), run in place | 0x60000..0x8D240 | 184,896 |
+| `.data` initial values | 0x8D240..0x8D2C8 | 136 |
+| **spare below 0xAD000** | 0x8D2C8..0xAD000 | **130,360** |
+| **overflow part**: header, program table, 43 programs (197,432 bytes of files), run in place; it must end below 0xE0000, where `/bin`'s MPU window ends | 0xAD000..0xDD790 | 198,544 |
+| spare in the overflow area | 0xDD790..0xEA000 | 51,312 |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
 
 `/dev/random` (2026-12-03, `soc/nrf52/rng.ad`) added 248 bytes of kernel
@@ -576,9 +576,9 @@ Feather from USB. On the Pi:
 
 What the UF2 file touches: only 0x26000 up to the end of the base image
 (0x8BC70 at this commit; it must stay below 0xAD000, see "Layout and the
-size limit"). It does not hold the overflow part (32 of the 40 programs):
+size limit"). It does not hold the overflow part (43 of the 52 programs):
 after a first UF2 copy, or with a bootloader that cannot be reached over
-the cable, the system runs with the base's 8 programs until
+the cable, the system runs with the base's 9 programs until
 `tools/hmflash.py ... hmicro-overflow.bin` installs the rest. The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
 40 KB application-data area at 0xEA000, the bootloader at 0xF4000 and its
 settings stay as they were (`tests/nrf52/check_image.py` checks every

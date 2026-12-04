@@ -1,0 +1,509 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- thrtest: threads inside a process (kernel/thr.ad,
+# lib/thread.ad), tested from user space.
+#
+#     thrtest            the whole test: prints "thr ok: ..." or "thr FAIL:
+#                        ..." per check, and starts copies of itself in the
+#                        modes below to see how a process with threads ends.
+#                        Exit status 0 when every check passed.
+#     thrtest bench      thread creation and switch costs ("thr bench: ...")
+#     thrtest lastexit   the first thread ends (thr_exit) before the other,
+#                        which returns 42 50 ms later: the process ends with 42
+#     thrtest exitall    one thread calls exit(7) while another waits: 7
+#     thrtest fault      a thread writes to address 16: the process ends (139)
+#     thrtest guard      a thread runs off its stack into the guard (139)
+#     thrtest block      two threads wait for ever (for notes, Ctrl-C, /proc)
+#     thrtest note       a note handler; a note while a thread waits: 45
+#     thrtest exec       exec while another thread runs is refused: 46
+#     thrtest view       /proc/self/threads and /proc/tasks show the threads: 0
+
+from lib.thread import QLock, qlock, qunlock, canqlock, thr_new, thr_join, thr_exit, thr_self, semacquire, semrelease, tsemacquire, threadint
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_unlink(path: Ptr[uint8]) -> int32
+extern def sys_chdir(path: Ptr[uint8]) -> int32
+extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_exit(code: uint64)
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32
+extern def sys_waitpid(pid: int32) -> int64
+extern def sys_getpid() -> int32
+extern def sys_notify(handler: uint64) -> int32
+extern def sys_noted(action: int32) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+
+fails: uint32 = 0
+lk: QLock
+counter: volatile uint32 = 0
+gate: int32 = 0                     # a semaphore nobody releases (threads wait on it)
+items: int32 = 0                    # the bounded buffer: units of data
+room: int32 = 4                     # ... and units of room
+ring: Array[4, uint32]
+rhead: uint32 = 0
+rtail: uint32 = 0
+psum: uint64 = 0
+ping: int32 = 0
+pong: int32 = 0
+got_note: volatile uint32 = 0
+argvb: Array[4, uint64]
+iob: Array[2048, uint8]
+
+
+def slen(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def puts(s: Ptr[uint8]):
+    sys_write(1, s, slen(s))
+
+
+def putn(v: uint64):
+    b: Array[24, uint8]
+    i: uint32 = 23
+    b[i] = 0
+    if v == 0:
+        i = i - 1
+        b[i] = 48
+    while v != 0:
+        i = i - 1
+        b[i] = cast[uint8](48 + v % 10)
+        v = v / 10
+    puts(&b[i])
+
+
+def seq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    return cast[uint32](a[i] == b[i])
+
+
+def check(ok: uint32, what: Ptr[uint8]):
+    if ok != 0:
+        puts("thr ok: ")
+    else:
+        puts("thr FAIL: ")
+        fails = fails + 1
+    puts(what)
+    puts("\n")
+
+
+def ms_now() -> uint64:
+    fd: int32 = sys_open("/dev/ticks")
+    if fd < 0:
+        return 0
+    b: Array[24, uint8]
+    n: int64 = sys_read(fd, &b[0], 23)
+    sys_close(fd)
+    v: uint64 = 0
+    i: int64 = 0
+    while i < n and b[i] >= 48 and b[i] <= 57:
+        v = v * 10 + cast[uint64](b[i] - 48)
+        i = i + 1
+    return v
+
+
+# a child copy of this program in a mode; its exit status
+def run_mode(mode: Ptr[uint8]) -> int64:
+    argvb[0] = cast[uint64]("thrtest")
+    argvb[1] = cast[uint64](mode)
+    argvb[2] = 0
+    pid: int32 = sys_spawn("/bin/thrtest", &argvb[0])
+    if pid < 0:
+        return cast[int64](pid)
+    return sys_waitpid(pid)
+
+
+def spawn_mode(mode: Ptr[uint8]) -> int32:
+    argvb[0] = cast[uint64]("thrtest")
+    argvb[1] = cast[uint64](mode)
+    argvb[2] = 0
+    return sys_spawn("/bin/thrtest", &argvb[0])
+
+
+# write `msg` to /proc/<pid>/note
+def post_note(pid: int32, msg: Ptr[uint8]):
+    path: Array[32, uint8]
+    pre: Ptr[uint8] = "/proc/"
+    k: uint32 = 0
+    while pre[k] != 0:
+        path[k] = pre[k]
+        k = k + 1
+    digits: Array[8, uint8]
+    v: uint32 = cast[uint32](pid)
+    nd: uint32 = 0
+    while v != 0 or nd == 0:
+        digits[nd] = cast[uint8](48 + v % 10)
+        v = v / 10
+        nd = nd + 1
+    while nd > 0:
+        nd = nd - 1
+        path[k] = digits[nd]
+        k = k + 1
+    suf: Ptr[uint8] = "/note"
+    m: uint32 = 0
+    while suf[m] != 0:
+        path[k] = suf[m]
+        k = k + 1
+        m = m + 1
+    path[k] = 0
+    nf: int32 = sys_open_write(&path[0])
+    sys_write(nf, msg, slen(msg))
+    sys_close(nf)
+
+
+# ---- thread bodies ----------------------------------------------------------------
+def t_count(arg: uint64) -> int64:
+    i: uint32 = 0
+    while i < 2000:
+        qlock(&lk)
+        v: uint32 = counter
+        if (i & 63) == 0:
+            sys_sleep_ms(0)             # yield inside the lock now and then
+        counter = v + 1
+        qunlock(&lk)
+        i = i + 1
+    return cast[int64](arg)
+
+
+def t_producer(arg: uint64) -> int64:
+    i: uint32 = 1
+    while i <= 200:
+        semacquire(&room, 1)
+        ring[rhead & 3] = i
+        rhead = rhead + 1
+        semrelease(&items, 1)
+        i = i + 1
+    return 0
+
+
+def t_consumer(arg: uint64) -> int64:
+    n: uint32 = 0
+    while n < 200:
+        semacquire(&items, 1)
+        psum = psum + cast[uint64](ring[rtail & 3])
+        rtail = rtail + 1
+        semrelease(&room, 1)
+        n = n + 1
+    return 0
+
+
+def t_waiter(arg: uint64) -> int64:
+    r: int32 = semacquire(&gate, 1)
+    if r == -4:
+        return 44                       # interrupted (threadint)
+    return cast[int64](100 + r)
+
+
+def t_files(arg: uint64) -> int64:
+    fd: int32 = cast[int32](arg)
+    if sys_write(fd, "written by a thread\n", 20) != 20:
+        return 1
+    if sys_chdir("/tmp") != 0:
+        return 2
+    return 0
+
+
+def t_sleep42(arg: uint64) -> int64:
+    sys_sleep_ms(50)
+    return 42
+
+
+def t_block(arg: uint64) -> int64:
+    while 1 == 1:
+        semacquire(&gate, 1)
+    return 0
+
+
+def t_exit7(arg: uint64) -> int64:
+    sys_sleep_ms(20)
+    sys_exit(7)
+    return 0
+
+
+def t_fault(arg: uint64) -> int64:
+    sys_sleep_ms(20)
+    p: Ptr[volatile uint32] = cast[Ptr[volatile uint32]](16)
+    p[0] = 1
+    return 0
+
+
+def deep(n: uint64) -> uint64:
+    pad: Array[64, uint8]
+    pad[n & 63] = cast[uint8](n)
+    if n == 0:
+        return 0
+    return deep(n - 1) + cast[uint64](pad[(n * 7) & 63])
+
+
+def t_guard(arg: uint64) -> int64:
+    return cast[int64](deep(100000))
+
+
+def t_ping(arg: uint64) -> int64:
+    i: uint64 = 0
+    while i < arg:
+        semacquire(&ping, 1)
+        semrelease(&pong, 1)
+        i = i + 1
+    return 0
+
+
+def t_nop(arg: uint64) -> int64:
+    return 0
+
+
+def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
+    if seq(msg, "hello") != 0:
+        got_note = 1
+    sys_noted(0)
+
+
+# ---- modes ---------------------------------------------------------------------------
+def m_lastexit() -> int32:
+    thr_new(t_sleep42, 0, 1024)
+    thr_exit(9)                         # the first thread ends; the process goes on
+    return 1
+
+
+def m_exitall() -> int32:
+    thr_new(t_block, 0, 768)
+    thr_new(t_exit7, 0, 768)
+    while 1 == 1:
+        semacquire(&gate, 1)
+    return 1
+
+
+def m_fault() -> int32:
+    thr_new(t_block, 0, 768)
+    thr_new(t_fault, 0, 768)
+    while 1 == 1:
+        semacquire(&gate, 1)
+    return 1
+
+
+def m_guard() -> int32:
+    tid: int32 = thr_new(t_guard, 0, 1024)
+    code: int64 = 0
+    thr_join(tid, &code)
+    return 1
+
+
+def m_block() -> int32:
+    thr_new(t_block, 0, 768)
+    thr_new(t_block, 0, 768)
+    while 1 == 1:
+        semacquire(&gate, 1)
+    return 1
+
+
+def m_note() -> int32:
+    sys_notify(cast[uint64](&on_note) | 1)
+    thr_new(t_block, 0, 768)
+    i: uint32 = 0
+    while got_note == 0 and i < 300:
+        sys_sleep_ms(10)
+        i = i + 1
+    if got_note != 0:
+        return 45
+    return 2
+
+
+def m_exec() -> int32:
+    thr_new(t_block, 0, 768)
+    argvb[0] = cast[uint64]("hello")
+    argvb[1] = 0
+    r: int32 = sys_execve_env("/bin/hello", &argvb[0], cast[Ptr[uint64]](0))
+    if r == -22:
+        return 46
+    return 3
+
+
+def count_lines(path: Ptr[uint8], word: Ptr[uint8]) -> uint32:
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        return 999
+    n: int64 = 0
+    while n < 2047:
+        r: int64 = sys_read(fd, &iob[n], cast[uint64](2047 - n))
+        if r <= 0:
+            break
+        n = n + r
+    sys_close(fd)
+    iob[n] = 0
+    lines: uint32 = 0
+    i: int64 = 0
+    st: int64 = 0
+    while i < n:
+        if iob[i] == 10:
+            # does the line contain `word`?
+            j: int64 = st
+            while j < i:
+                k: uint64 = 0
+                while word[k] != 0 and j + cast[int64](k) < i and iob[j + cast[int64](k)] == word[k]:
+                    k = k + 1
+                if word[k] == 0:
+                    lines = lines + 1
+                    j = i
+                j = j + 1
+            st = i + 1
+        i = i + 1
+    return lines
+
+
+def m_view() -> int32:
+    thr_new(t_block, 0, 768)
+    thr_new(t_block, 0, 768)
+    sys_sleep_ms(10)
+    a: uint32 = count_lines("/proc/self/threads", "wait")
+    b: uint32 = count_lines("/proc/tasks", " thr ")
+    puts("thr view: ")
+    putn(cast[uint64](a))
+    puts(" waiting threads in /proc/self/threads, ")
+    putn(cast[uint64](b))
+    puts(" thr rows in /proc/tasks\n")
+    if a >= 2 and b >= 2:
+        return 0
+    return 4
+
+
+def m_bench() -> int32:
+    n: uint64 = 200
+    t0: uint64 = ms_now()
+    i: uint64 = 0
+    while i < n:
+        tid: int32 = thr_new(t_nop, 0, 768)
+        if tid < 0:
+            return 5
+        thr_join(tid, cast[Ptr[int64]](0))
+        i = i + 1
+    t1: uint64 = ms_now()
+    rounds: uint64 = 2000
+    tid2: int32 = thr_new(t_ping, rounds, 768)
+    t2: uint64 = ms_now()
+    i = 0
+    while i < rounds:
+        semrelease(&ping, 1)
+        semacquire(&pong, 1)
+        i = i + 1
+    t3: uint64 = ms_now()
+    thr_join(tid2, cast[Ptr[int64]](0))
+    t4: uint64 = ms_now()
+    j: uint64 = 0
+    while j < 100000:
+        qlock(&lk)
+        qunlock(&lk)
+        j = j + 1
+    t5: uint64 = ms_now()
+    puts("thr bench: create+join ")
+    putn((t1 - t0) * 1000 / n)
+    puts(" us; semaphore round trip (two switches) ")
+    putn((t3 - t2) * 1000000 / rounds)
+    puts(" ns; uncontended qlock+qunlock ")
+    putn((t5 - t4) * 1000000 / 100000)
+    puts(" ns\n")
+    return 0
+
+
+def full() -> int32:
+    # 1. three threads, one lock
+    a: int32 = thr_new(t_count, 11, 1024)
+    b: int32 = thr_new(t_count, 22, 1024)
+    c: int32 = thr_new(t_count, 33, 1024)
+    ca: int64 = 0
+    cb: int64 = 0
+    cc: int64 = 0
+    ja: int32 = thr_join(a, &ca)
+    jb: int32 = thr_join(b, &cb)
+    jc: int32 = thr_join(c, &cc)
+    check(cast[uint32](a > 0 and b > 0 and c > 0 and ja == 0 and jb == 0 and jc == 0 and ca == 11 and cb == 22 and cc == 33), "three threads made and joined, each with its own exit code")
+    check(cast[uint32](counter == 6000), "6000 increments under one qlock from three threads (yielding inside the lock): none lost")
+    check(cast[uint32](canqlock(&lk) == 1 and canqlock(&lk) == 0), "canqlock takes a free lock and refuses a held one")
+    qunlock(&lk)
+    # 2. producer and consumer through a ring of four with two semaphores
+    p: int32 = thr_new(t_producer, 0, 1024)
+    q: int32 = thr_new(t_consumer, 0, 1024)
+    thr_join(p, cast[Ptr[int64]](0))
+    thr_join(q, cast[Ptr[int64]](0))
+    check(cast[uint32](psum == 20100 and items == 0 and room == 4), "200 items through a ring of 4 slots (semacquire/semrelease): sum 20100, counts back to 0 and 4")
+    # 3. a timed wait gives up; a blocked thread is interrupted
+    t0: uint64 = ms_now()
+    r: int32 = tsemacquire(&gate, 40)
+    t1: uint64 = ms_now()
+    check(cast[uint32](r == 0 and t1 - t0 >= 35 and t1 - t0 < 1000), "tsemacquire on an empty semaphore gives up after its 40 ms")
+    w: int32 = thr_new(t_waiter, 0, 768)
+    sys_sleep_ms(20)
+    threadint(w)
+    cw: int64 = 0
+    thr_join(w, &cw)
+    check(cast[uint32](cw == 44), "threadint: a thread blocked in semacquire gives up with -EINTR")
+    # 4. descriptors and the directory are the process's
+    fd: int32 = sys_open_write("/tmp/thr.txt")
+    ft: int32 = thr_new(t_files, cast[uint64](fd), 1024)
+    cf: int64 = 9
+    thr_join(ft, &cf)
+    sys_close(fd)
+    cwd: Array[32, uint8]
+    sys_getcwd(&cwd[0], 32)
+    rd: int32 = sys_open("/tmp/thr.txt")
+    n: int64 = sys_read(rd, &iob[0], 100)
+    sys_close(rd)
+    sys_unlink("/tmp/thr.txt")
+    sys_chdir("/")
+    check(cast[uint32](cf == 0 and n == 20 and seq(&cwd[0], "/tmp") != 0), "a thread writes through the process's descriptor and its chdir is the process's")
+    # 5. how a process with threads ends
+    t0 = ms_now()
+    e1: int64 = run_mode("lastexit")
+    t1 = ms_now()
+    check(cast[uint32](e1 == 42 and t1 - t0 >= 45), "the first thread ends first: the process lives on until the last, whose code (42) is the status")
+    check(cast[uint32](run_mode("exitall") == 7), "exit(7) in one thread ends the process and its waiting threads: 7")
+    check(cast[uint32](run_mode("fault") == 139), "a fault in one thread ends the whole process: 139")
+    check(cast[uint32](run_mode("guard") == 139), "a thread that runs off its stack hits its guard: the process ends (139)")
+    pn: int32 = spawn_mode("note")
+    sys_sleep_ms(40)
+    post_note(pn, "hello")
+    check(cast[uint32](sys_waitpid(pn) == 45), "a note is handled by the process's handler while another thread waits")
+    check(cast[uint32](run_mode("exec") == 46), "exec is refused while the process has other threads")
+    check(cast[uint32](run_mode("view") == 0), "/proc/self/threads and /proc/tasks show a process's threads")
+    # 6. a note that ends a process with threads, from outside
+    pid: int32 = spawn_mode("block")
+    sys_sleep_ms(30)
+    post_note(pid, "interrupt")
+    check(cast[uint32](sys_waitpid(pid) == 130), "the note \"interrupt\" ends a process whose three threads all wait: 130")
+    if fails == 0:
+        puts("thr: all checks passed\n")
+    return cast[int32](fails)
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc < 2:
+        return full()
+    m: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    if seq(m, "bench") != 0:
+        return m_bench()
+    if seq(m, "lastexit") != 0:
+        return m_lastexit()
+    if seq(m, "exitall") != 0:
+        return m_exitall()
+    if seq(m, "fault") != 0:
+        return m_fault()
+    if seq(m, "guard") != 0:
+        return m_guard()
+    if seq(m, "block") != 0:
+        return m_block()
+    if seq(m, "note") != 0:
+        return m_note()
+    if seq(m, "exec") != 0:
+        return m_exec()
+    if seq(m, "view") != 0:
+        return m_view()
+    puts("usage: thrtest [bench|lastexit|exitall|fault|guard|block|note|exec|view]\n")
+    return 2

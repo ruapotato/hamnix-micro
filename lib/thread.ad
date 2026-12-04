@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- threads for programs: a small, C-like library over the
+# kernel's threads (kernel/thr.ad, docs/syscalls.md).
+#
+#     tid: int32 = thr_new(fn, arg, stack_bytes)   # fn(arg) runs in a new thread
+#     code: int64 = 0
+#     thr_join(tid, &code)                         # its result
+#
+#     l: QLock                                     # zeroed = unlocked
+#     qlock(&l) ... qunlock(&l)
+#
+#     s: int32 = 0                                 # a counting semaphore: a word
+#     semacquire(&s, 1)    semrelease(&s, 1)    tsemacquire(&s, ms)
+#
+# A thread's function is `def f(arg: uint64) -> int64`; what it returns is
+# the thread's exit code (thr_exit(code) from anywhere in it does the same).
+# exit() and returning from main end the whole process, every thread of it,
+# as in C.  All threads share the program's memory, descriptors, directory
+# and namespace; notes go to the process.
+#
+# thr_new takes the stack from the program's heap (sys_mmap: HEAP_<name> in
+# the Makefile must leave room) and gives it back at thr_join; its lowest
+# THR_GUARD bytes become an MPU guard, so a thread that runs off its stack
+# faults (and its process ends) instead of overwriting the heap.  thr_start
+# runs a thread on memory the caller provides instead (aligned to THR_GUARD
+# for the guard).
+#
+# QLock is a "benaphore": a count of the threads that hold or want the lock
+# and a kernel semaphore for those that wait.  Taking a free lock and
+# releasing one nobody waits for are one atomic instruction each and no
+# system call.
+
+extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64
+extern def hmicro_aadd(addr: Ptr[int32], delta: int64) -> int64
+extern def hmicro_cas(addr: Ptr[int32], old: int64, new: int64) -> int64
+extern def sys_mmap(addr: uint64, length: uint64, prot: int32, flags: int32, fd: int32, off: int64) -> int64
+extern def sys_munmap(addr: uint64, length: uint64) -> int64
+
+THR_GUARD: uint64 = 256             # = kernel/thr.ad's
+THR_MAX: uint32 = 8                 # threads a program may have made with this library at once
+
+
+class QLock:
+    n: int32                        # threads that hold or want the lock
+    sem: int32                      # the waiters' semaphore
+
+
+class ThrSlot:
+    used: uint32
+    tid: int32
+    fn: Fn[int64, uint64]
+    arg: uint64
+    mem: uint64                     # what thr_new took from the heap, or 0
+
+
+thr_slots: Array[8, ThrSlot]
+thr_lk: QLock
+
+
+# ---- the kernel's calls --------------------------------------------------------
+def semacquire(addr: Ptr[int32], block: int32) -> int32:
+    # Fast path: a unit is there.
+    v: int32 = addr[0]
+    while v > 0:
+        if hmicro_cas(addr, cast[int64](v), cast[int64](v - 1)) != 0:
+            return 1
+        v = addr[0]
+    return cast[int32](hmicro_syscall(524, cast[uint64](addr), cast[uint64](block), 0, 0, 0, 0))
+
+
+def tsemacquire(addr: Ptr[int32], ms: uint64) -> int32:
+    v: int32 = addr[0]
+    while v > 0:
+        if hmicro_cas(addr, cast[int64](v), cast[int64](v - 1)) != 0:
+            return 1
+        v = addr[0]
+    return cast[int32](hmicro_syscall(526, cast[uint64](addr), ms, 0, 0, 0, 0))
+
+
+def semrelease(addr: Ptr[int32], count: int32) -> int32:
+    return cast[int32](hmicro_syscall(525, cast[uint64](addr), cast[uint64](count), 0, 0, 0, 0))
+
+
+def thr_exit(code: int64):
+    hmicro_syscall(523, cast[uint64](code), 0, 0, 0, 0, 0)
+
+
+def thr_self() -> int32:
+    return cast[int32](hmicro_syscall(515, 0, 0, 0, 0, 0, 0))
+
+
+def threadint(tid: int32) -> int32:
+    return cast[int32](hmicro_syscall(527, cast[uint64](tid), 0, 0, 0, 0, 0))
+
+
+# ---- locks -----------------------------------------------------------------------
+def qlock(l: Ptr[QLock]):
+    if hmicro_aadd(&l[0].n, 1) > 1:
+        # held: wait for the holder's qunlock (an interrupted wait waits again)
+        while semacquire(&l[0].sem, 1) != 1:
+            l = l
+
+
+def canqlock(l: Ptr[QLock]) -> int32:
+    return cast[int32](hmicro_cas(&l[0].n, 0, 1))
+
+
+def qunlock(l: Ptr[QLock]):
+    if hmicro_aadd(&l[0].n, -1) > 0:
+        semrelease(&l[0].sem, 1)
+
+
+# ---- threads ---------------------------------------------------------------------
+def _thr_tramp(arg: uint64):
+    s: Ptr[ThrSlot] = cast[Ptr[ThrSlot]](arg)
+    f: Fn[int64, uint64] = s[0].fn
+    thr_exit(f(s[0].arg))
+
+
+# Start fn(arg) on the stack [stack, stack + size).  The thread's id, or a
+# negative errno.
+def thr_start(fn: Fn[int64, uint64], arg: uint64, stack: uint64, size: uint64) -> int32:
+    return _thr_go(fn, arg, stack, size, 0)
+
+
+def _thr_go(fn: Fn[int64, uint64], arg: uint64, stack: uint64, size: uint64, mem: uint64) -> int32:
+    qlock(&thr_lk)
+    i: uint32 = 0
+    while i < THR_MAX and thr_slots[i].used != 0:
+        i = i + 1
+    if i == THR_MAX:
+        qunlock(&thr_lk)
+        return -11
+    s: Ptr[ThrSlot] = &thr_slots[i]
+    s[0].used = 1
+    s[0].fn = fn
+    s[0].arg = arg
+    s[0].mem = mem
+    entry: uint64 = cast[uint64](&_thr_tramp) | 1
+    r: int64 = hmicro_syscall(522, entry, cast[uint64](s), stack, size, 0, 0)
+    if r < 0:
+        s[0].used = 0
+    else:
+        s[0].tid = cast[int32](r)
+    qunlock(&thr_lk)
+    return cast[int32](r)
+
+
+# Start fn(arg) on a stack of `size` bytes (and a guard) from the heap.
+def thr_new(fn: Fn[int64, uint64], arg: uint64, size: uint64) -> int32:
+    size = (size + 7) & 0xFFFFFFFFFFFFFFF8
+    if size < 512:
+        size = 512
+    qlock(&thr_lk)
+    m: int64 = sys_mmap(0, size + THR_GUARD * 2, 3, 0x22, -1, 0)
+    qunlock(&thr_lk)
+    if m < 0:
+        return -12
+    base: uint64 = (cast[uint64](m) + THR_GUARD - 1) & (0xFFFFFFFFFFFFFFFF ^ (THR_GUARD - 1))
+    r: int32 = _thr_go(fn, arg, base, size + THR_GUARD, cast[uint64](m))
+    if r < 0:
+        qlock(&thr_lk)
+        sys_munmap(cast[uint64](m), 0)
+        qunlock(&thr_lk)
+    return r
+
+
+# Wait for thread `tid` to end; its exit code into code[0] (may be null).
+# 0 or a negative errno.
+def thr_join(tid: int32, code: Ptr[int64]) -> int32:
+    r: int32 = cast[int32](hmicro_syscall(513, cast[uint64](tid), cast[uint64](code), 0, 0, 0, 0))
+    if r < 0:
+        return r
+    qlock(&thr_lk)
+    i: uint32 = 0
+    while i < THR_MAX:
+        if thr_slots[i].used != 0 and thr_slots[i].tid == tid:
+            if thr_slots[i].mem != 0:
+                sys_munmap(thr_slots[i].mem, 0)
+            thr_slots[i].used = 0
+        i = i + 1
+    qunlock(&thr_lk)
+    return 0

@@ -168,6 +168,50 @@ listing, reading and (on `/tmp`) writing and deleting files, `ping -6` and
 `ping` over CDC-NCM and CDC-ECM to `pingd` (since 2026-12-03 netd, the TCP/IP stack with ssh: [`../net.md`](../net.md)), `hm9p.py --raw` on the second
 ttyACM ([`../usb.md`](../usb.md), section 9).
 
+**Threads and 9P, 2026-12-03** (the branch `threads`, installed with
+`hmflash.py` over the header UART, trial confirmed): `thrtest`, 15 of 15
+checks (three threads and a lock, semaphores, `tsemacquire`'s timeout,
+`threadint`, shared descriptors and directory, the last thread's exit
+code, `exit(7)`, a fault and a stack-guard hit ending the whole process, a
+note with and without a handler, `exec` refused, `/proc/N/threads`).
+`thrtest bench` on the chip at 64 MHz: a thread made and joined in 555 µs
+(its 3.5 KB kernel stack filled, its stack from the heap), a semaphore
+round trip between two threads (two switches, four system calls) 115 µs,
+an uncontended `qlock` + `qunlock` 1.4 µs (no system call).
+`p9test 1`, 9 of 9: a read that exportfs answers only when data comes holds
+up no other request on the mount; `Tflush` (the read interrupted with
+`threadint`: it gave up at once, the server's worker was interrupted, its
+`Rflush` came back, no tag left taken, the next read served); three reads
+waiting in the server at once beside a fourth request (every one of the
+Feather's 4 tags, `P9C_TAGS`, in flight); a second server mounted beside the first, both
+served; every server ending when unmounted and removed from `/srv`.
+Found on the way and fixed: p9test's fourth request queued behind two
+workers that both waited for data only its caller would write (exportfs
+now sends only pipes and devices to its workers), a file write refused by
+the kernel heap's reserve with two exportfs running, and `exportfs -a`
+overflowing a 4 KB stack while checking a signature (6 KB now; 4,696 bytes
+used). With the build that was merged (2026-12-04: the lazily allocated
+connection records, `KSTACK_THREAD`, exportfs interrupting a flushed
+worker under its queue lock): `thrtest` 15 of 15 again, the bench the same
+(555 µs, 114.5 µs, 1.49 µs), `p9test 1 2` and `p9test 2 3` all checks
+(three reads waiting beside a fourth request, three servers mounted at
+once); the board left in serial mode. **Authentication**: `hm9p.py --tty /dev/ttyUSB0 --key KEY` with a
+throwaway ed25519 key in `/etc/ssh/authorized_keys` read `/proc/version`
+and listed `/dev`; another key was refused ("the key is not in
+/etc/ssh/authorized_keys"), no key was refused ("authentication
+required"); the test key was removed afterwards. **netd with its reader
+thread** (`usb set serial net`, a NetworkManager connection made for the
+test and deleted afterwards): `ps` shows netd's 28 KB block and its `thr`
+row (the reader's kernel stack 1,048 bytes used, its own stack 136 of
+512), no netrx; the PC got 192.168.7.1 from netd's DHCP; `ping` 5 of 5,
+1.1 ms, with 1,400 bytes 8.1 ms (netrx: 1.0-1.9 and 8.8 ms); a TCP stream
+from the PC's `nc` to `nc -l` on the device arrived whole. Kernel heap free
+with netd up: 21 KB of 61 (35 KB before netd started); program arena free
+101 of 160 KB. After `usb set serial` the PC kept the old composite device
+(the Feather reported "attached (not configured by a host), suspended",
+also after `reenumerate`) until a `halt 0` restarted the board: then it
+came back as the plain console.
+
 ## What does not work, and what has not been tried
 
 **Does not work with bootloader 0.2.6: `halt uf2`.** The system restarts
@@ -292,7 +336,9 @@ make a bad image this would be the solution to allow for that rule to
 change. Go ahead and implement it however you see fit." What keeps the old
 rule's point: the base image is still the whole of a UF2 copy, it boots and
 is usable alone (the shell, `halt`, `ls`, `cat`, `echo`, `ps`, `kill`, `rm`
-stay in it: `PROGS_BASE` in `board.mk`), and the kernel uses the overflow
+and, since 2026-12-03, `exportfs` stay in it: `PROGS_BASE` in `board.mk`;
+exportfs moved there when the threads and 9P work made the overflow part
+pass 0xE0000, where `/bin`'s MPU window ends), and the kernel uses the overflow
 part only when its header (magic, version, length, CRC) is right and names
 the running base image's CRC and length. A UF2 copied after an overflow
 install therefore gives the base system, with the part ignored and the
@@ -305,13 +351,13 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`;
 |--|--|--|
 | MBR, SoftDevice S140 (not used, never written) | 0x00000..0x26000 | |
 | stage-0 of the firmware self-update: reset stub and flasher, 5,156 bytes used ([`../update.md`](../update.md)) | 0x26000..0x28000 | 8,192 |
-| vector table, image table, kernel code and constants (flash storage, USB, the robot drivers, the overflow check included) | 0x28000..0x5BEF0 | 212,720 |
-| unused (the `/bin` window starts on a 128 KB boundary for the MPU; kernel code may grow into it: **the kernel's room**) | 0x5BEF0..0x60000 | 16,656 |
-| base `/bin`: 8 programs (`hamsh halt ls cat echo ps kill rm`), run in place | 0x60000..0x8CD30 | 183,600 |
-| `.data` initial values | 0x8CD30..0x8CDC0 | 144 |
-| **spare below 0xAD000** (was 32,056 before the overflow part) | 0x8CDC0..0xAD000 | **131,648** |
-| **overflow part**: header, program table, 35 programs (110,112 bytes of files), run in place | 0xAD000..0xC81C0 | 111,040 |
-| spare in the overflow area | 0xC81C0..0xEA000 | 138,816 |
+| vector table, image table, kernel code and constants (flash storage, USB, the robot drivers, the overflow check, threads and the 9P client included) | 0x28000..0x55E78 | 188,024 |
+| unused (the `/bin` window starts on a 128 KB boundary for the MPU; kernel code may grow into it: **the kernel's room**) | 0x55E78..0x60000 | 41,352 |
+| base `/bin`: 9 programs (`hamsh halt ls cat echo ps kill rm exportfs`), run in place | 0x60000..0x8D240 | 184,896 |
+| `.data` initial values | 0x8D240..0x8D2C8 | 136 |
+| **spare below 0xAD000** | 0x8D2C8..0xAD000 | **130,360** |
+| **overflow part**: header, program table, 43 programs (197,432 bytes of files), run in place; it must end below 0xE0000, where `/bin`'s MPU window ends | 0xAD000..0xDD790 | 198,544 |
+| spare in the overflow area | 0xDD790..0xEA000 | 51,312 |
 | application data of the bootloader's layout, bootloader, settings (never written) | 0xEA000.. | |
 
 `/dev/random` (2026-12-03, `soc/nrf52/rng.ad`) added 248 bytes of kernel
@@ -535,9 +581,9 @@ Feather from USB. On the Pi:
 
 What the UF2 file touches: only 0x26000 up to the end of the base image
 (0x8BC70 at this commit; it must stay below 0xAD000, see "Layout and the
-size limit"). It does not hold the overflow part (32 of the 40 programs):
+size limit"). It does not hold the overflow part (43 of the 52 programs):
 after a first UF2 copy, or with a bootloader that cannot be reached over
-the cable, the system runs with the base's 8 programs until
+the cable, the system runs with the base's 9 programs until
 `tools/hmflash.py ... hmicro-overflow.bin` installs the rest. The MBR (0..0x1000), the SoftDevice (0x1000..0x26000), the
 40 KB application-data area at 0xEA000, the bootloader at 0xF4000 and its
 settings stay as they were (`tests/nrf52/check_image.py` checks every

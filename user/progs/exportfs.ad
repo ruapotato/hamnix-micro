@@ -36,6 +36,11 @@
 #                                 mounts with mount -t 9p -o trans=tcp.  No
 #                                 authentication: whoever reaches the port
 #                                 has DIR
+#     exportfs -a ...             (before the other arguments) clients must
+#                                 authenticate with an ed25519 key listed in
+#                                 /etc/ssh/authorized_keys (lib/auth9p.ad;
+#                                 tools/hm9p.py --key): Tauth, a signed
+#                                 challenge, then Tattach with the auth fid
 #     exportfs /dev/mux/export [DIR]
 #                                 serve DIR to the host tool that shares
 #                                 the console line (tools/hmterm.py; the
@@ -47,8 +52,17 @@
 # DIR defaults to /.  What the client sees is what this process sees: its
 # namespace, so `ns { bind ... ; exportfs ... }` serves a tailored tree.
 #
-# One request at a time, 32 fids, no authentication (Tauth is refused, as
-# 9P allows).  A directory is read as 9P wants it: whole stat records, in
+# Many requests at once: reads and writes (which may wait: a pipe, a
+# network file, the console) are served by worker threads (lib/thread.ad),
+# up to EXPORTFS_NWORK at a time, started when a request finds none free and
+# ended after five idle seconds; everything else is answered at once by the
+# thread that reads the requests.  While every worker is busy, up to
+# EXPORTFS_NQ more reads and writes wait their turn, and the reader goes on
+# reading, so a Tflush always gets through: a request that waits is dropped,
+# one that is being served is interrupted (threadint) and its worker sends
+# the Rflush once it has let go.  Over the network (-n) requests are served
+# one at a time.  32 fids, no authentication (Tauth is refused, as 9P
+# allows), unless -a is given: then authentication is required.  A directory is read as 9P wants it: whole stat records, in
 # order, from offset 0 or from where the last read ended; a read at any
 # other offset at which a record starts is found by counting from the
 # start.  Twstat renames within a directory and cuts a file shorter; a
@@ -57,8 +71,10 @@
 # What Linux's 9P client sends with version=9p2000 is served (docs/9p.md).
 # The server ends when its connection is closed.
 
-from board.progs import EXPORTFS_MSIZE, EXPORTFS_NFID, EXPORTFS_DLIST
+from board.progs import EXPORTFS_MSIZE, EXPORTFS_NFID, EXPORTFS_DLIST, EXPORTFS_NWORK, EXPORTFS_NQ, EXPORTFS_WSTACK
+from lib.thread import QLock, qlock, qunlock, semacquire, semrelease, tsemacquire, thr_start, thr_detach, thr_join, thr_exit, threadint
 from lib.net.dial import NetConn, net_listen_fd, net_read, net_write
+from lib.auth9p import a9_nonce, a9_challenge, a9_message, a9_verify
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def hmicro_heap(bytes: uint64) -> uint64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -83,12 +99,51 @@ DEV_MSIZE: uint32 = 280             # ... over a device: a whole request must fi
 IOHDR: uint32 = 24
 PATHMAX: uint32 = 128
 
-rx: Array[EXPORTFS_MSIZE, uint8]
-tx: Array[EXPORTFS_MSIZE, uint8]
+GUARD: uint64 = 256                                 # = lib/thread.ad's THR_GUARD
+
+
+# What serves one request: the reader thread's (wk[0]) or a worker's.
+class Work:
+    rx: Ptr[uint8]                  # the request (a buffer of the pool)
+    tx: Ptr[uint8]                  # the reply
+    bi: uint32                      # which buffer of the pool rx is
+    tag: uint32
+    run: uint32                     # 1: serving a request
+    flushed: uint32                 # a Tflush came for the request it serves ...
+    ftag: uint32                    # ... with this tag (its Rflush goes after)
+    tid: int32                      # the worker's thread, 0 = none
+    up: uint32                      # its thread is running (it clears this as it ends)
+    sbuf: Array[256, uint8]
+    tmp: Array[160, uint8]
+
+
+wk: Array[EXPORTFS_NWORK + 1, Work]
+rxpool: Array[(EXPORTFS_NWORK + EXPORTFS_NQ + 1) * EXPORTFS_MSIZE, uint8]   # the request buffers
+txpool: Array[(EXPORTFS_NWORK + 1) * EXPORTFS_MSIZE, uint8]
+wstacks: Array[EXPORTFS_NWORK * EXPORTFS_WSTACK + 256, uint8]
+bfree: Array[EXPORTFS_NWORK + EXPORTFS_NQ + 1, uint32]   # 1: the buffer is free
+rq: Array[EXPORTFS_NWORK + EXPORTFS_NQ + 1, uint32]      # reads and writes waiting for a worker (buffer indices)
+rq_n: uint32 = 0
+nfree: int32 = 0                    # semaphore: free buffers (main sets it)
+nbuf: uint32 = 0                    # how many: EXPORTFS_NWORK + EXPORTFS_NQ + 1
+qsem: int32 = 0                     # semaphore: requests waiting for a worker
+alive: uint32 = 0                   # workers running
+nidle: uint32 = 0                   # ... of them waiting for a request
+threaded: uint32 = 0                # workers are used (not over the network)
+fl: QLock                           # the fids and everything but a read's or write's data
+wl: QLock                           # one reply on the wire at a time
+ql: QLock                           # the pool, the queue, the workers' state
 dlist: Array[EXPORTFS_DLIST, uint8]
-sbuf: Array[256, uint8]
-tmp: Array[160, uint8]
 root: Array[128, uint8]
+# authentication (-a): two auth fids at a time, each with its nonce, the
+# uname and aname it was made for, and whether its signature was good
+need_auth: uint32 = 0
+a_used: Array[2, uint32]
+a_fid: Array[2, uint32]
+a_ok: Array[2, uint32]
+a_nonce: Array[130, uint8]          # 2 x 65
+a_user: Array[64, uint8]            # 2 x 32
+a_aname: Array[128, uint8]          # 2 x 64
 sv: Array[2, int32]
 
 f_used: Array[EXPORTFS_NFID, uint32]
@@ -97,6 +152,10 @@ f_fd: Array[EXPORTFS_NFID, int32]              # -1: not open
 f_dir: Array[EXPORTFS_NFID, uint32]
 f_doff: Array[EXPORTFS_NFID, uint64]           # where the next directory read must start
 f_dent: Array[EXPORTFS_NFID, uint32]           # ... and which entry that is
+f_busy: Array[EXPORTFS_NFID, uint32]           # workers reading or writing its descriptor now
+f_stream: Array[EXPORTFS_NFID, uint32]         # 1: a pipe, a device, an /fd name: a read may wait
+# f_used: 0 free, 1 a fid, 2 clunked while busy (its descriptor is closed and
+# the slot freed when the last worker lets go)
 # Hamnix Micro: the paths lie in the program's heap, PATHMAX bytes for each
 # fid slot, and the heap is made long enough for a slot when it is first
 # used (fid_new; hmicro_heap, GROW_exportfs in the Makefile): a server with
@@ -141,15 +200,15 @@ def g32(b: Ptr[uint8], o: uint32) -> uint32:
     return g16(b, o) | (g16(b, o + 2) << 16)
 
 
-def p16(o: uint32, v: uint32) -> uint32:
-    tx[o] = cast[uint8](v & 255)
-    tx[o + 1] = cast[uint8]((v >> 8) & 255)
+def p16(w: Ptr[Work], o: uint32, v: uint32) -> uint32:
+    w[0].tx[o] = cast[uint8](v & 255)
+    w[0].tx[o + 1] = cast[uint8]((v >> 8) & 255)
     return o + 2
 
 
-def p32(o: uint32, v: uint32) -> uint32:
-    p16(o, v & 0xFFFF)
-    p16(o + 2, v >> 16)
+def p32(w: Ptr[Work], o: uint32, v: uint32) -> uint32:
+    p16(w, o, v & 0xFFFF)
+    p16(w, o + 2, v >> 16)
     return o + 4
 
 
@@ -177,50 +236,61 @@ def read_exact(buf: Ptr[uint8], n: uint32) -> int32:
 
 
 # Send the reply of type t whose body ends at offset `end` of tx.
-def reply(t: uint32, end: uint32) -> int32:
-    p32(0, end)
-    tx[4] = cast[uint8](t)
-    tx[5] = rx[5]
-    tx[6] = rx[6]
+def reply(w: Ptr[Work], t: uint32, end: uint32) -> int32:
+    p32(w, 0, end)
+    w[0].tx[4] = cast[uint8](t)
+    w[0].tx[5] = w[0].rx[5]
+    w[0].tx[6] = w[0].rx[6]
     done: uint32 = 0
+    if threaded != 0:
+        qlock(&ql)
+        f: uint32 = w[0].flushed
+        qunlock(&ql)
+        if f != 0:
+            return 0                    # flushed: no reply, the Rflush follows
+    qlock(&wl)
     if netmode != 0:
-        if net_write(&netc, &tx[0], end) < 0:
+        if net_write(&netc, &w[0].tx[0], end) < 0:
             wfail = 1
+            qunlock(&wl)
             return -1
+        qunlock(&wl)
         return 0
     while done < end:
-        w: int64 = sys_write(wfd, &tx[done], cast[uint64](end - done))
-        if w <= 0:
+        wn: int64 = sys_write(wfd, &w[0].tx[done], cast[uint64](end - done))
+        if wn <= 0:
             wfail = 1
+            qunlock(&wl)
             return -1
-        done = done + cast[uint32](w)
+        done = done + cast[uint32](wn)
+    qunlock(&wl)
     return 0
 
 
-def rerror(msg: Ptr[uint8]) -> int32:
+def rerror(w: Ptr[Work], msg: Ptr[uint8]) -> int32:
     n: uint32 = slen(msg)
-    o: uint32 = p16(7, n)
+    o: uint32 = p16(w, 7, n)
     i: uint32 = 0
     while i < n:
-        tx[o + i] = msg[i]
+        w[0].tx[o + i] = msg[i]
         i = i + 1
-    return reply(107, o + n)
+    return reply(w, 107, o + n)
 
 
 # Rerror with the kernel's reason for the system call that just failed.
-def rerror_sys() -> int32:
+def rerror_sys(w: Ptr[Work]) -> int32:
     e: Array[64, uint8]
     e[0] = 0
     sys_errstr(&e[0], 64)
     if e[0] == 0:
-        return rerror("error")
-    return rerror(&e[0])
+        return rerror(w, "error")
+    return rerror(w, &e[0])
 
 
 def fid_find(fid: uint32) -> int32:
     i: uint32 = 0
     while i < EXPORTFS_NFID:
-        if f_used[i] != 0 and f_fid[i] == fid:
+        if f_used[i] == 1 and f_fid[i] == fid:
             return cast[int32](i)
         i = i + 1
     return -1
@@ -240,15 +310,29 @@ def fid_new(fid: uint32) -> int32:
             f_dir[i] = 0
             f_doff[i] = 0
             f_dent[i] = 0
+            f_busy[i] = 0
             return cast[int32](i)
         i = i + 1
     return -1
 
 
+# The fid is done with.  `fl` is held.  A descriptor a worker is reading or
+# writing right now is closed when it lets go (fid_unbusy).
 def fid_drop(i: uint32):
+    if f_busy[i] != 0:
+        f_used[i] = 2
+        return
     if f_fd[i] >= 0:
         sys_close(f_fd[i])
+        f_fd[i] = -1
     f_used[i] = 0
+
+
+def fid_unbusy(i: uint32):
+    f_busy[i] = f_busy[i] - 1
+    if f_busy[i] == 0 and f_used[i] == 2:
+        f_used[i] = 1
+        fid_drop(i)
 
 
 def copy(dst: Ptr[uint8], src: Ptr[uint8]):
@@ -261,9 +345,9 @@ def copy(dst: Ptr[uint8], src: Ptr[uint8]):
 
 # The 9P stat record of `path` in sbuf; its length, or -1.  sys_stat_p9
 # writes exactly a 9P stat (size[2] type[2] dev[4] qid[13] ...), so the
-# qid of a file is sbuf[8..21).
-def stat_of(path: Ptr[uint8]) -> int32:
-    n: int64 = sys_stat_p9(path, &sbuf[0], 256)
+# qid of a file is w[0].sbuf[8..21).
+def stat_of(w: Ptr[Work], path: Ptr[uint8]) -> int32:
+    n: int64 = sys_stat_p9(path, &w[0].sbuf[0], 256)
     if n < 49:
         return -1
     # Permissions: this system has one user and no permission checks, and
@@ -272,125 +356,216 @@ def stat_of(path: Ptr[uint8]) -> int32:
     # would then refuse to create or write.  So group and others are
     # reported with the owner's bits: 0755 becomes 0777, 0644 0666, and a
     # read-only file of /bin stays 0555 (docs/9p.md).
-    own: uint32 = (cast[uint32](sbuf[21]) | (cast[uint32](sbuf[22]) << 8)) >> 6 & 7
+    own: uint32 = (cast[uint32](w[0].sbuf[21]) | (cast[uint32](w[0].sbuf[22]) << 8)) >> 6 & 7
     perm: uint32 = own << 6 | own << 3 | own
-    sbuf[21] = cast[uint8](perm & 0xFF)
-    sbuf[22] = (sbuf[22] & 0xFE) | cast[uint8](perm >> 8)
+    w[0].sbuf[21] = cast[uint8](perm & 0xFF)
+    w[0].sbuf[22] = (w[0].sbuf[22] & 0xFE) | cast[uint8](perm >> 8)
     return cast[int32](n)
 
 
-def put_qid(o: uint32) -> uint32:
+def put_qid(w: Ptr[Work], o: uint32) -> uint32:
     i: uint32 = 0
     while i < 13:
-        tx[o + i] = sbuf[8 + i]
+        w[0].tx[o + i] = w[0].sbuf[8 + i]
         i = i + 1
     return o + 13
 
 
-def is_dir() -> uint32:
-    return cast[uint32]((sbuf[8] & 0x80) != 0)
+def is_dir(w: Ptr[Work]) -> uint32:
+    return cast[uint32]((w[0].sbuf[8] & 0x80) != 0)
 
 
 # ---------------------------------------------------------------- requests
-def t_version() -> int32:
-    m: uint32 = g32(&rx[0], 7)
+def t_version(w: Ptr[Work]) -> int32:
+    m: uint32 = g32(&w[0].rx[0], 7)
     if m < 256:
-        return rerror("msize too small")
+        return rerror(w, "msize too small")
     if m > max_msize:
         m = max_msize
     # "9P2000", or something that starts so (9P2000.u, 9P2000.L): this
     # server's answer is plain 9P2000, and the client decides whether that
     # will do.  Anything else is not a version of this protocol.
-    vl: uint32 = g16(&rx[0], 11)
+    vl: uint32 = g16(&w[0].rx[0], 11)
     vq: Ptr[uint8] = "9P2000"
     vk: uint32 = 0
-    while vk < 6 and vl >= 6 and rx[13 + vk] == vq[vk]:
+    while vk < 6 and vl >= 6 and w[0].rx[13 + vk] == vq[vk]:
         vk = vk + 1
     if vk != 6:
-        o0: uint32 = p32(7, m)
-        o0 = p16(o0, 7)
+        o0: uint32 = p32(w, 7, m)
+        o0 = p16(w, o0, 7)
         uq: Ptr[uint8] = "unknown"
         vk = 0
         while vk < 7:
-            tx[o0 + vk] = uq[vk]
+            w[0].tx[o0 + vk] = uq[vk]
             vk = vk + 1
-        return reply(101, o0 + 7)
+        return reply(w, 101, o0 + 7)
     msize = m
     i: uint32 = 0
     while i < EXPORTFS_NFID:
-        if f_used[i] != 0:
+        if f_used[i] == 1:
             fid_drop(i)
         i = i + 1
-    o: uint32 = p32(7, m)
-    o = p16(o, 6)
+    o: uint32 = p32(w, 7, m)
+    o = p16(w, o, 6)
     v: Ptr[uint8] = "9P2000"
     k: uint32 = 0
     while k < 6:
-        tx[o + k] = v[k]
+        w[0].tx[o + k] = v[k]
         k = k + 1
-    return reply(101, o + 6)
+    return reply(w, 101, o + 6)
 
 
-def t_attach() -> int32:
-    fid: uint32 = g32(&rx[0], 7)
+# A 9P string at rx[o] into d (cap bytes with its NUL); the offset after it,
+# or 0 when it is too long or runs past the message.
+def getstr(w: Ptr[Work], o: uint32, size: uint32, d: Ptr[uint8], cap: uint32) -> uint32:
+    if o + 2 > size:
+        return 0
+    n: uint32 = g16(&w[0].rx[0], o)
+    if n + 1 > cap or o + 2 + n > size:
+        return 0
+    k: uint32 = 0
+    while k < n:
+        d[k] = w[0].rx[o + 2 + k]
+        k = k + 1
+    d[n] = 0
+    return o + 2 + n
+
+
+# The auth session of fid `fid`, or -1.
+def auth_find(fid: uint32) -> int32:
+    i: uint32 = 0
+    while i < 2:
+        if a_used[i] != 0 and a_fid[i] == fid:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def t_auth(w: Ptr[Work], size: uint32) -> int32:
+    if need_auth == 0:
+        return rerror(w, "authentication is not required")
+    afid: uint32 = g32(&w[0].rx[0], 7)
+    if fid_find(afid) >= 0 or auth_find(afid) >= 0:
+        return rerror(w, "fid in use")
+    i: uint32 = 0
+    while i < 2 and a_used[i] != 0:
+        i = i + 1
+    if i == 2:
+        return rerror(w, "auth: too many authentications at once")
+    o: uint32 = getstr(w, 11, size, &a_user[i * 32], 32)
+    if o == 0 or getstr(w, o, size, &a_aname[i * 64], 64) == 0:
+        return rerror(w, "auth: uname or aname too long")
+    a_nonce[i * 65] = 0
+    a9_nonce(&a_nonce[i * 65])
+    a_used[i] = 1
+    a_fid[i] = afid
+    a_ok[i] = 0
+    w[0].tx[7] = 0x08                   # QTAUTH
+    p32(w, 8, 0)
+    p32(w, 12, 0xA9000000 + i)
+    p32(w, 16, 0)
+    return reply(w, 103, 20)
+
+
+# Reads and writes of an auth fid: the challenge, then the signature.
+def auth_io(w: Ptr[Work], a: uint32, size: uint32) -> int32:
+    t: uint32 = cast[uint32](w[0].rx[4])
+    if t == 116:
+        off: uint32 = g32(&w[0].rx[0], 11)
+        count: uint32 = g32(&w[0].rx[0], 19)
+        ch: Array[96, uint8]
+        cl: uint32 = a9_challenge(&ch[0], &a_nonce[a * 65])
+        n: uint32 = 0
+        while off + n < cl and n < count:
+            w[0].tx[11 + n] = ch[off + n]
+            n = n + 1
+        p32(w, 7, n)
+        return reply(w, 117, 11 + n)
+    count2: uint32 = g32(&w[0].rx[0], 19)
+    if 23 + count2 > size:
+        return rerror(w, "bad write")
+    m: Array[200, uint8]
+    ml: uint32 = a9_message(&m[0], 200, &a_nonce[a * 65], &a_user[a * 32], &a_aname[a * 64])
+    why: Ptr[uint8] = "auth: refused"
+    if ml == 0 or a9_verify(&w[0].rx[23], count2, &m[0], ml, &why) != 0:
+        a_ok[a] = 0
+        return rerror(w, why)
+    a_ok[a] = 1
+    return reply(w, 119, p32(w, 7, count2))
+
+
+def t_attach(w: Ptr[Work]) -> int32:
+    fid: uint32 = g32(&w[0].rx[0], 7)
     if fid_find(fid) >= 0:
-        return rerror("fid in use")
-    if stat_of(&root[0]) < 0:
-        return rerror_sys()
+        return rerror(w, "fid in use")
+    if need_auth != 0:
+        afid: uint32 = g32(&w[0].rx[0], 11)
+        a: int32 = auth_find(afid)
+        if a < 0 or a_ok[a] != 1:
+            return rerror(w, "authentication required")
+        un: Array[32, uint8]
+        an: Array[64, uint8]
+        sz: uint32 = g32(&w[0].rx[0], 0)
+        o: uint32 = getstr(w, 15, sz, &un[0], 32)
+        if o == 0 or getstr(w, o, sz, &an[0], 64) == 0 or str_eq(&un[0], &a_user[a * 32]) == 0 or str_eq(&an[0], &a_aname[a * 64]) == 0:
+            return rerror(w, "auth: attach as another uname or aname than authenticated")
+        a_ok[a] = 2                     # used: good for this one attach
+    if stat_of(w, &root[0]) < 0:
+        return rerror_sys(w)
     i: int32 = fid_new(fid)
     if i < 0:
-        return rerror("too many fids")
+        return rerror(w, "too many fids")
     copy(path_of(cast[uint32](i)), &root[0])
-    return reply(105, put_qid(7))
+    return reply(w, 105, put_qid(w, 7))
 
 
-def t_walk(size: uint32) -> int32:
-    fid: uint32 = g32(&rx[0], 7)
-    newfid: uint32 = g32(&rx[0], 11)
-    nw: uint32 = g16(&rx[0], 15)
+def t_walk(w: Ptr[Work], size: uint32) -> int32:
+    fid: uint32 = g32(&w[0].rx[0], 7)
+    newfid: uint32 = g32(&w[0].rx[0], 11)
+    nw: uint32 = g16(&w[0].rx[0], 15)
     i: int32 = fid_find(fid)
     if i < 0:
-        return rerror("unknown fid")
+        return rerror(w, "unknown fid")
     if nw > 16:
-        return rerror("walk too long")
+        return rerror(w, "walk too long")
     if newfid != fid and fid_find(newfid) >= 0:
-        return rerror("fid in use")
-    copy(&tmp[0], path_of(cast[uint32](i)))
+        return rerror(w, "fid in use")
+    copy(&w[0].tmp[0], path_of(cast[uint32](i)))
     rl: uint32 = slen(&root[0])
     o: uint32 = 17
     out: uint32 = 9
     done: uint32 = 0
     while done < nw:
         if o + 2 > size:
-            return rerror("bad walk")
-        nl: uint32 = g16(&rx[0], o)
+            return rerror(w, "bad walk")
+        nl: uint32 = g16(&w[0].rx[0], o)
         if o + 2 + nl > size:
-            return rerror("bad walk")
-        tl: uint32 = slen(&tmp[0])
-        if nl == 2 and rx[o + 2] == 46 and rx[o + 3] == 46:
+            return rerror(w, "bad walk")
+        tl: uint32 = slen(&w[0].tmp[0])
+        if nl == 2 and w[0].rx[o + 2] == 46 and w[0].rx[o + 3] == 46:
             # "..": up, but not above the exported directory
             if tl > rl:
-                while tl > 0 and tmp[tl - 1] != 47:
+                while tl > 0 and w[0].tmp[tl - 1] != 47:
                     tl = tl - 1
                 if tl > 1:
                     tl = tl - 1
-                tmp[tl] = 0
-        elif not (nl == 1 and rx[o + 2] == 46):
+                w[0].tmp[tl] = 0
+        elif not (nl == 1 and w[0].rx[o + 2] == 46):
             if tl + nl + 2 > PATHMAX:
-                return rerror("path too long")
-            if tl > 1 or tmp[0] != 47:
-                tmp[tl] = 47
+                return rerror(w, "path too long")
+            if tl > 1 or w[0].tmp[0] != 47:
+                w[0].tmp[tl] = 47
                 tl = tl + 1
             k: uint32 = 0
             while k < nl:
-                tmp[tl + k] = rx[o + 2 + k]
+                w[0].tmp[tl + k] = w[0].rx[o + 2 + k]
                 k = k + 1
-            tmp[tl + nl] = 0
-        if stat_of(&tmp[0]) < 0:
+            w[0].tmp[tl + nl] = 0
+        if stat_of(w, &w[0].tmp[0]) < 0:
             if done == 0:
-                return rerror("file does not exist")
+                return rerror(w, "file does not exist")
             break
-        out = put_qid(out)
+        out = put_qid(w, out)
         done = done + 1
         o = o + 2 + nl
     if done == nw:
@@ -398,28 +573,35 @@ def t_walk(size: uint32) -> int32:
         if newfid != fid:
             ni = fid_new(newfid)
             if ni < 0:
-                return rerror("too many fids")
+                return rerror(w, "too many fids")
         elif f_fd[i] >= 0:
-            return rerror("fid is open")
-        copy(path_of(cast[uint32](ni)), &tmp[0])
-    p16(7, done)
-    return reply(111, out)
+            return rerror(w, "fid is open")
+        copy(path_of(cast[uint32](ni)), &w[0].tmp[0])
+    p16(w, 7, done)
+    return reply(w, 111, out)
 
 
-def t_open() -> int32:
-    i: int32 = fid_find(g32(&rx[0], 7))
-    mode: uint32 = cast[uint32](rx[11])
+def t_open(w: Ptr[Work]) -> int32:
+    au: int32 = auth_find(g32(&w[0].rx[0], 7))
+    if au >= 0:
+        w[0].tx[7] = 0x08
+        p32(w, 8, 0)
+        p32(w, 12, 0xA9000000 + cast[uint32](au))
+        p32(w, 16, 0)
+        return reply(w, 113, p32(w, 20, 0))
+    i: int32 = fid_find(g32(&w[0].rx[0], 7))
+    mode: uint32 = cast[uint32](w[0].rx[11])
     if i < 0:
-        return rerror("unknown fid")
+        return rerror(w, "unknown fid")
     u: uint32 = cast[uint32](i)
     if f_fd[u] >= 0:
-        return rerror("fid is open")
-    if stat_of(path_of(u)) < 0:
-        return rerror_sys()
+        return rerror(w, "fid is open")
+    if stat_of(w, path_of(u)) < 0:
+        return rerror_sys(w)
     fd: int32 = 0
-    if is_dir() != 0:
+    if is_dir(w) != 0:
         if (mode & 3) != 0:
-            return rerror("is a directory")
+            return rerror(w, "is a directory")
         fd = sys_open(path_of(u))
         f_dir[u] = 1
     else:
@@ -431,61 +613,67 @@ def t_open() -> int32:
         fd = sys_open_mode(path_of(u), m)
         f_dir[u] = 0
     if fd < 0:
-        return rerror_sys()
+        return rerror_sys(w)
     f_fd[u] = fd
+    f_stream[u] = 0
+    if f_dir[u] == 0 and sys_lseek(fd, 0, 1) == -29:
+        f_stream[u] = 1                 # ESPIPE: it does not seek, so it may wait
     f_doff[u] = 0
     f_dent[u] = 0
-    return reply(113, p32(put_qid(7), msize - IOHDR))
+    return reply(w, 113, p32(w, put_qid(w, 7), msize - IOHDR))
 
 
-def t_create(size: uint32) -> int32:
-    i: int32 = fid_find(g32(&rx[0], 7))
+def t_create(w: Ptr[Work], size: uint32) -> int32:
+    i: int32 = fid_find(g32(&w[0].rx[0], 7))
     if i < 0:
-        return rerror("unknown fid")
+        return rerror(w, "unknown fid")
     u: uint32 = cast[uint32](i)
-    nl: uint32 = g16(&rx[0], 11)
+    nl: uint32 = g16(&w[0].rx[0], 11)
     if 13 + nl + 5 > size:
-        return rerror("bad create")
-    perm: uint32 = g32(&rx[0], 13 + nl)
+        return rerror(w, "bad create")
+    perm: uint32 = g32(&w[0].rx[0], 13 + nl)
     if f_fd[u] >= 0:
-        return rerror("fid is open")
-    copy(&tmp[0], path_of(u))
-    tl: uint32 = slen(&tmp[0])
+        return rerror(w, "fid is open")
+    copy(&w[0].tmp[0], path_of(u))
+    tl: uint32 = slen(&w[0].tmp[0])
     if tl + nl + 2 > PATHMAX:
-        return rerror("path too long")
-    if tl > 1 or tmp[0] != 47:
-        tmp[tl] = 47
+        return rerror(w, "path too long")
+    if tl > 1 or w[0].tmp[0] != 47:
+        w[0].tmp[tl] = 47
         tl = tl + 1
     k: uint32 = 0
     while k < nl:
-        tmp[tl + k] = rx[13 + k]
+        w[0].tmp[tl + k] = w[0].rx[13 + k]
         k = k + 1
-    tmp[tl + nl] = 0
-    if stat_of(&tmp[0]) >= 0:
-        return rerror("file exists")
+    w[0].tmp[tl + nl] = 0
+    if stat_of(w, &w[0].tmp[0]) >= 0:
+        return rerror(w, "file exists")
     fd: int32 = 0
     if (perm & 0x80000000) != 0:
-        if sys_mkdir(&tmp[0]) < 0:
-            return rerror_sys()
-        fd = sys_open(&tmp[0])
+        if sys_mkdir(&w[0].tmp[0]) < 0:
+            return rerror_sys(w)
+        fd = sys_open(&w[0].tmp[0])
         f_dir[u] = 1
     else:
-        fd = sys_create(&tmp[0], 0, 0)
+        fd = sys_create(&w[0].tmp[0], 0, 0)
         f_dir[u] = 0
     if fd < 0:
-        return rerror_sys()
-    if stat_of(&tmp[0]) < 0:
+        return rerror_sys(w)
+    if stat_of(w, &w[0].tmp[0]) < 0:
         sys_close(fd)
-        return rerror_sys()
-    copy(path_of(u), &tmp[0])
+        return rerror_sys(w)
+    copy(path_of(u), &w[0].tmp[0])
     f_fd[u] = fd
+    f_stream[u] = 0
+    if f_dir[u] == 0 and sys_lseek(fd, 0, 1) == -29:
+        f_stream[u] = 1                 # ESPIPE: it does not seek, so it may wait
     f_doff[u] = 0
     f_dent[u] = 0
-    return reply(115, p32(put_qid(7), msize - IOHDR))
+    return reply(w, 115, p32(w, put_qid(w, 7), msize - IOHDR))
 
 
 # A directory read: stat records of entries f_dent.., as many as fit.
-def read_dir(u: uint32, off: uint64, count: uint32) -> int32:
+def read_dir(w: Ptr[Work], u: uint32, off: uint64, count: uint32) -> int32:
     seek: uint32 = 0
     if off == 0:
         f_doff[u] = 0
@@ -499,7 +687,7 @@ def read_dir(u: uint32, off: uint64, count: uint32) -> int32:
     sys_lseek(f_fd[u], 0, 0)
     ln: int64 = sys_read(f_fd[u], &dlist[0], cast[uint64](EXPORTFS_DLIST))
     if ln < 0:
-        return rerror_sys()
+        return rerror_sys(w)
     o: uint32 = 11
     ent: uint32 = 0
     k: uint32 = 0
@@ -511,231 +699,449 @@ def read_dir(u: uint32, off: uint64, count: uint32) -> int32:
         nl: uint32 = p - st
         p = p + 1
         if ent >= f_dent[u] and nl > 0:
-            copy(&tmp[0], path_of(u))
-            tl: uint32 = slen(&tmp[0])
+            copy(&w[0].tmp[0], path_of(u))
+            tl: uint32 = slen(&w[0].tmp[0])
             if tl + nl + 2 <= PATHMAX:
-                if tl > 1 or tmp[0] != 47:
-                    tmp[tl] = 47
+                if tl > 1 or w[0].tmp[0] != 47:
+                    w[0].tmp[tl] = 47
                     tl = tl + 1
                 k = 0
                 while k < nl:
-                    tmp[tl + k] = dlist[st + k]
+                    w[0].tmp[tl + k] = dlist[st + k]
                     k = k + 1
-                tmp[tl + nl] = 0
-                sn: int32 = stat_of(&tmp[0])
+                w[0].tmp[tl + nl] = 0
+                sn: int32 = stat_of(w, &w[0].tmp[0])
                 if sn > 0 and seek != 0 and f_doff[u] < off:
                     f_doff[u] = f_doff[u] + cast[uint64](sn)
                     sn = 0
                 elif sn > 0:
                     if seek != 0 and f_doff[u] != off:
-                        return rerror("a directory read must start where a record starts")
+                        return rerror(w, "a directory read must start where a record starts")
                     seek = 0
                     if o + cast[uint32](sn) > 11 + count:
                         break
                     k = 0
                     while k < cast[uint32](sn):
-                        tx[o + k] = sbuf[k]
+                        w[0].tx[o + k] = w[0].sbuf[k]
                         k = k + 1
                     o = o + cast[uint32](sn)
             f_dent[u] = f_dent[u] + 1
         ent = ent + 1
     if seek != 0 and f_doff[u] != off:
-        return rerror("a directory read must start where a record starts")
+        return rerror(w, "a directory read must start where a record starts")
     f_doff[u] = f_doff[u] + cast[uint64](o - 11)
-    p32(7, o - 11)
-    return reply(117, o)
+    p32(w, 7, o - 11)
+    return reply(w, 117, o)
 
 
-def t_read() -> int32:
-    i: int32 = fid_find(g32(&rx[0], 7))
+def t_read(w: Ptr[Work]) -> int32:
+    i: int32 = fid_find(g32(&w[0].rx[0], 7))
     if i < 0:
-        return rerror("unknown fid")
+        return rerror(w, "unknown fid")
     u: uint32 = cast[uint32](i)
     if f_fd[u] < 0:
-        return rerror("fid is not open")
-    off: uint64 = cast[uint64](g32(&rx[0], 11)) | (cast[uint64](g32(&rx[0], 15)) << 32)
-    count: uint32 = g32(&rx[0], 19)
+        return rerror(w, "fid is not open")
+    off: uint64 = cast[uint64](g32(&w[0].rx[0], 11)) | (cast[uint64](g32(&w[0].rx[0], 15)) << 32)
+    count: uint32 = g32(&w[0].rx[0], 19)
     if count > msize - IOHDR:
         count = msize - IOHDR
     if f_dir[u] != 0:
-        return read_dir(u, off, count)
-    if sys_lseek(f_fd[u], cast[int64](off), 0) < 0:
-        return rerror_sys()
-    n: int64 = sys_read(f_fd[u], &tx[11], cast[uint64](count))
+        return read_dir(w, u, off, count)
+    # the data moves without the fid lock: a read that waits (a pipe, a
+    # network file) holds up nobody else
+    fd: int32 = f_fd[u]
+    f_busy[u] = f_busy[u] + 1
+    qunlock(&fl)
+    n: int64 = sys_lseek(fd, cast[int64](off), 0)
+    if n >= 0 or n == -29:              # ESPIPE: a pipe or a device: read where it is
+        n = sys_read(fd, &w[0].tx[11], cast[uint64](count))
+    qlock(&fl)
+    fid_unbusy(u)
     if n < 0:
-        return rerror_sys()
-    p32(7, cast[uint32](n))
-    return reply(117, 11 + cast[uint32](n))
+        return rerror_sys(w)
+    p32(w, 7, cast[uint32](n))
+    return reply(w, 117, 11 + cast[uint32](n))
 
 
-def t_write(size: uint32) -> int32:
-    i: int32 = fid_find(g32(&rx[0], 7))
+def t_write(w: Ptr[Work], size: uint32) -> int32:
+    i: int32 = fid_find(g32(&w[0].rx[0], 7))
     if i < 0:
-        return rerror("unknown fid")
+        return rerror(w, "unknown fid")
     u: uint32 = cast[uint32](i)
     if f_fd[u] < 0 or f_dir[u] != 0:
-        return rerror("fid is not open for writing")
-    off: uint64 = cast[uint64](g32(&rx[0], 11)) | (cast[uint64](g32(&rx[0], 15)) << 32)
-    count: uint32 = g32(&rx[0], 19)
+        return rerror(w, "fid is not open for writing")
+    off: uint64 = cast[uint64](g32(&w[0].rx[0], 11)) | (cast[uint64](g32(&w[0].rx[0], 15)) << 32)
+    count: uint32 = g32(&w[0].rx[0], 19)
     if 23 + count > size:
-        return rerror("bad write")
-    if sys_lseek(f_fd[u], cast[int64](off), 0) < 0:
-        return rerror_sys()
-    n: int64 = sys_write(f_fd[u], &rx[23], cast[uint64](count))
+        return rerror(w, "bad write")
+    fd: int32 = f_fd[u]
+    f_busy[u] = f_busy[u] + 1
+    qunlock(&fl)
+    n: int64 = sys_lseek(fd, cast[int64](off), 0)
+    if n >= 0 or n == -29:
+        n = sys_write(fd, &w[0].rx[23], cast[uint64](count))
+    qlock(&fl)
+    fid_unbusy(u)
     if n < 0:
-        return rerror_sys()
-    return reply(119, p32(7, cast[uint32](n)))
+        return rerror_sys(w)
+    return reply(w, 119, p32(w, 7, cast[uint32](n)))
 
 
-def t_clunk(remove: uint32) -> int32:
-    i: int32 = fid_find(g32(&rx[0], 7))
+def t_clunk(w: Ptr[Work], remove: uint32) -> int32:
+    au: int32 = auth_find(g32(&w[0].rx[0], 7))
+    if au >= 0:
+        a_used[au] = 0
+        a_ok[au] = 0
+        return reply(w, 121, 7)
+    i: int32 = fid_find(g32(&w[0].rx[0], 7))
     if i < 0:
-        return rerror("unknown fid")
+        return rerror(w, "unknown fid")
     u: uint32 = cast[uint32](i)
     rc: int32 = 0
-    if f_fd[u] >= 0:
+    if f_busy[u] == 0 and f_fd[u] >= 0:
         sys_close(f_fd[u])
         f_fd[u] = -1
     if remove != 0:
         rc = sys_remove(path_of(u))
-    f_used[u] = 0
+    fid_drop(u)
     if rc < 0:
-        return rerror_sys()
+        return rerror_sys(w)
     if remove != 0:
-        return reply(123, 7)
-    return reply(121, 7)
+        return reply(w, 123, 7)
+    return reply(w, 121, 7)
 
 
-def t_stat() -> int32:
-    i: int32 = fid_find(g32(&rx[0], 7))
+def t_stat(w: Ptr[Work]) -> int32:
+    i: int32 = fid_find(g32(&w[0].rx[0], 7))
     if i < 0:
-        return rerror("unknown fid")
-    n: int32 = stat_of(path_of(cast[uint32](i)))
+        return rerror(w, "unknown fid")
+    n: int32 = stat_of(w, path_of(cast[uint32](i)))
     if n < 0:
-        return rerror_sys()
-    o: uint32 = p16(7, cast[uint32](n))
+        return rerror_sys(w)
+    o: uint32 = p16(w, 7, cast[uint32](n))
     k: uint32 = 0
     while k < cast[uint32](n):
-        tx[o + k] = sbuf[k]
+        w[0].tx[o + k] = w[0].sbuf[k]
         k = k + 1
-    return reply(125, o + cast[uint32](n))
+    return reply(w, 125, o + cast[uint32](n))
 
 
-# Twstat.  The stat record starts at rx[13]: size[2] type[2] dev[4] qid[13]
+# Twstat.  The stat record starts at w[0].rx[13]: size[2] type[2] dev[4] qid[13]
 # mode[4] atime[4] mtime[4] length[8] name[s] uid[s] gid[s] muid[s]; a field
 # of all ones (an empty string) means "leave it".
-def t_wstat(size: uint32) -> int32:
-    i: int32 = fid_find(g32(&rx[0], 7))
+def t_wstat(w: Ptr[Work], size: uint32) -> int32:
+    i: int32 = fid_find(g32(&w[0].rx[0], 7))
     if i < 0:
-        return rerror("unknown fid")
+        return rerror(w, "unknown fid")
     u: uint32 = cast[uint32](i)
     if size < 56:
-        return rerror("bad wstat")
-    nl: uint32 = g16(&rx[0], 54)
+        return rerror(w, "bad wstat")
+    nl: uint32 = g16(&w[0].rx[0], 54)
     if 56 + nl > size:
-        return rerror("bad wstat")
-    if stat_of(path_of(u)) < 0:
-        return rerror_sys()
-    lo: uint32 = g32(&rx[0], 46)
-    hi: uint32 = g32(&rx[0], 50)
-    cur: uint32 = g32(&sbuf[0], 33)
+        return rerror(w, "bad wstat")
+    if stat_of(w, path_of(u)) < 0:
+        return rerror_sys(w)
+    lo: uint32 = g32(&w[0].rx[0], 46)
+    hi: uint32 = g32(&w[0].rx[0], 50)
+    cur: uint32 = g32(&w[0].sbuf[0], 33)
     if (lo != 0xFFFFFFFF or hi != 0xFFFFFFFF) and (hi != 0 or lo != cur):
-        if is_dir() != 0:
-            return rerror("wstat: a directory has no length to set")
+        if is_dir(w) != 0:
+            return rerror(w, "wstat: a directory has no length to set")
         if hi != 0 or lo > cur:
-            return rerror("wstat: a file is not made longer this way")
+            return rerror(w, "wstat: a file is not made longer this way")
         if lo > EXPORTFS_MSIZE - 16:
-            return rerror("wstat: a file can be cut to nothing or to less than one message")
+            return rerror(w, "wstat: a file can be cut to nothing or to less than one message")
         fd: int32 = 0
         if lo != 0:
             fd = sys_open_mode(path_of(u), 0)
             if fd < 0:
-                return rerror_sys()
-            got: int64 = sys_read(fd, &tx[16], cast[uint64](lo))
+                return rerror_sys(w)
+            got: int64 = sys_read(fd, &w[0].tx[16], cast[uint64](lo))
             sys_close(fd)
             if got != cast[int64](lo):
-                return rerror("wstat: cannot read the part to keep")
+                return rerror(w, "wstat: cannot read the part to keep")
         fd = sys_open_mode(path_of(u), 1 | 16)
         if fd < 0:
-            return rerror_sys()
-        if lo != 0 and sys_write(fd, &tx[16], cast[uint64](lo)) != cast[int64](lo):
+            return rerror_sys(w)
+        if lo != 0 and sys_write(fd, &w[0].tx[16], cast[uint64](lo)) != cast[int64](lo):
             sys_close(fd)
-            return rerror_sys()
+            return rerror_sys(w)
         sys_close(fd)
     if nl != 0:
         # a new name in the same directory
-        copy(&tmp[0], path_of(u))
-        tl: uint32 = slen(&tmp[0])
-        if str_eq(&tmp[0], &root[0]) != 0:
-            return rerror("wstat: the root cannot be renamed")
+        copy(&w[0].tmp[0], path_of(u))
+        tl: uint32 = slen(&w[0].tmp[0])
+        if str_eq(&w[0].tmp[0], &root[0]) != 0:
+            return rerror(w, "wstat: the root cannot be renamed")
         b: uint32 = tl
-        while b > 0 and tmp[b - 1] != 47:
+        while b > 0 and w[0].tmp[b - 1] != 47:
             b = b - 1
         same: uint32 = cast[uint32](tl - b == nl)
         k: uint32 = 0
         while k < nl:
-            if rx[56 + k] == 47:
-                return rerror("wstat: a name has no slash")
-            if same != 0 and tmp[b + k] != rx[56 + k]:
+            if w[0].rx[56 + k] == 47:
+                return rerror(w, "wstat: a name has no slash")
+            if same != 0 and w[0].tmp[b + k] != w[0].rx[56 + k]:
                 same = 0
             k = k + 1
         if same == 0:
             if b + nl + 1 > PATHMAX:
-                return rerror("path too long")
+                return rerror(w, "path too long")
             k = 0
             while k < nl:
-                tmp[b + k] = rx[56 + k]
+                w[0].tmp[b + k] = w[0].rx[56 + k]
                 k = k + 1
-            tmp[b + nl] = 0
-            if stat_of(&tmp[0]) >= 0:
-                return rerror("file exists")
-            if sys_rename(path_of(u), &tmp[0]) < 0:
-                return rerror_sys()
-            copy(path_of(u), &tmp[0])
-    return reply(127, 7)
+            w[0].tmp[b + nl] = 0
+            if stat_of(w, &w[0].tmp[0]) >= 0:
+                return rerror(w, "file exists")
+            if sys_rename(path_of(u), &w[0].tmp[0]) < 0:
+                return rerror_sys(w)
+            copy(path_of(u), &w[0].tmp[0])
+    return reply(w, 127, 7)
 
 
-# One request and its reply.  1, 0 at the end of the connection, -1 on a
-# broken message.
+# Serve the request in w.rx (size bytes).  `fl` is held (t_read and
+# t_write let go of it around the data).  0, or -1 when the reply could not
+# be sent.
+def dispatch(w: Ptr[Work], size: uint32) -> int32:
+    t: uint32 = cast[uint32](w[0].rx[4])
+    if t == 116 or t == 118:
+        au: int32 = auth_find(g32(w[0].rx, 7))
+        if au >= 0:
+            return auth_io(w, cast[uint32](au), size)
+    if t == 100:
+        return t_version(w)
+    if t == 104:
+        return t_attach(w)
+    if t == 110:
+        return t_walk(w, size)
+    if t == 112:
+        return t_open(w)
+    if t == 114:
+        return t_create(w, size)
+    if t == 116:
+        return t_read(w)
+    if t == 118:
+        return t_write(w, size)
+    if t == 120:
+        return t_clunk(w, 0)
+    if t == 122:
+        return t_clunk(w, 1)
+    if t == 124:
+        return t_stat(w)
+    if t == 108:
+        return reply(w, 109, 7)
+    if t == 102:
+        return t_auth(w, size)
+    if t == 126:
+        return t_wstat(w, size)
+    return rerror(w, "not a 9P2000 request")
+
+
+def rxbuf(bi: uint32) -> Ptr[uint8]:
+    return &rxpool[bi * EXPORTFS_MSIZE]
+
+
+def buf_put(bi: uint32):
+    qlock(&ql)
+    bfree[bi] = 1
+    qunlock(&ql)
+    semrelease(&nfree, 1)
+
+
+def buf_get() -> uint32:
+    while semacquire(&nfree, 1) != 1:
+        bi0: uint32 = 0
+    qlock(&ql)
+    bi: uint32 = 0
+    while bi < nbuf and bfree[bi] == 0:
+        bi = bi + 1
+    bfree[bi] = 0
+    qunlock(&ql)
+    return bi
+
+
+# An Rflush for `tag`, from w's reply buffer.
+def rflush(w: Ptr[Work], tag: uint32):
+    p32(w, 0, 7)
+    w[0].tx[4] = 109
+    w[0].tx[5] = cast[uint8](tag & 255)
+    w[0].tx[6] = cast[uint8](tag >> 8)
+    qlock(&wl)
+    if netmode != 0:
+        net_write(&netc, &w[0].tx[0], 7)
+    else:
+        sys_write(wfd, &w[0].tx[0], 7)
+    qunlock(&wl)
+
+
+# A worker: takes the reads and writes the reader queued, one at a time;
+# ends after five seconds without one.
+def worker(arg: uint64) -> int64:
+    w: Ptr[Work] = &wk[arg]
+    while 1 == 1:
+        if tsemacquire(&qsem, 5000) != 1:
+            qlock(&ql)
+            if qsem == 0 or rq_n == 0:
+                alive = alive - 1
+                nidle = nidle - 1
+                w[0].up = 0
+                qunlock(&ql)
+                thr_exit(0)
+            qunlock(&ql)
+            continue
+        qlock(&ql)
+        bi: uint32 = rq[0]
+        k: uint32 = 1
+        while k < rq_n:
+            rq[k - 1] = rq[k]
+            k = k + 1
+        rq_n = rq_n - 1
+        nidle = nidle - 1
+        w[0].bi = bi
+        w[0].rx = rxbuf(bi)
+        w[0].tag = g16(w[0].rx, 5)
+        w[0].run = 1
+        w[0].flushed = 0
+        qunlock(&ql)
+        qlock(&fl)
+        dispatch(w, g32(w[0].rx, 0))
+        qunlock(&fl)
+        qlock(&ql)
+        w[0].run = 0
+        nidle = nidle + 1
+        f: uint32 = w[0].flushed
+        w[0].flushed = 0
+        qunlock(&ql)
+        if f != 0:
+            rflush(w, w[0].ftag)
+            threadint(0)                # an interrupt it did not use is dropped
+        buf_put(bi)
+    return 0
+
+
+# Start worker n (1..EXPORTFS_NWORK) if it is not running.  `ql` is held.
+def worker_start(n: uint32):
+    w: Ptr[Work] = &wk[n]
+    if w[0].tid > 0:
+        # the worker that ran on this stack ended (idle); it may still be on
+        # its way out of thr_exit: wait until it is off the stack
+        thr_join(w[0].tid, cast[Ptr[int64]](0))
+        w[0].tid = 0
+    base: uint64 = (cast[uint64](&wstacks[0]) + GUARD - 1) & (0xFFFFFFFFFFFFFFFF ^ (GUARD - 1))
+    st: uint64 = base + cast[uint64]((n - 1) * EXPORTFS_WSTACK)
+    k: uint64 = 0
+    while k < cast[uint64](EXPORTFS_WSTACK):
+        cast[Ptr[uint8]](st + k)[0] = 0
+        k = k + 8
+    w[0].tx = &txpool[n * EXPORTFS_MSIZE]
+    r: int32 = thr_start(worker, cast[uint64](n), st, cast[uint64](EXPORTFS_WSTACK))
+    if r > 0:
+        thr_detach(r)                   # it ends by itself when idle; nobody joins it
+        w[0].tid = r
+        w[0].up = 1
+        alive = alive + 1
+        nidle = nidle + 1
+
+
+# Tflush for `old`: a queued request is dropped and answered at once; one a
+# worker serves is interrupted and its worker answers after it; an unknown
+# tag is answered at once.
+def flush(w0: Ptr[Work], tag: uint32, old: uint32):
+    qlock(&ql)
+    k: uint32 = 0
+    while k < rq_n:
+        if g16(rxbuf(rq[k]), 5) == old:
+            bi: uint32 = rq[k]
+            j: uint32 = k + 1
+            while j < rq_n:
+                rq[j - 1] = rq[j]
+                j = j + 1
+            rq_n = rq_n - 1
+            bfree[bi] = 1
+            qunlock(&ql)
+            semrelease(&nfree, 1)
+            tsemacquire(&qsem, 0)       # its unit: no worker is to look for it
+            rflush(w0, tag)
+            return
+        k = k + 1
+    n: uint32 = 1
+    while n <= EXPORTFS_NWORK:
+        w: Ptr[Work] = &wk[n]
+        if w[0].run != 0 and w[0].tag == old and w[0].flushed == 0:
+            w[0].flushed = 1
+            w[0].ftag = tag
+            # interrupted with `ql` held: the worker looks at `flushed` under
+            # it after its request, and drops an interrupt it did not use
+            # (threadint(0)); posted after that, it would have cut short the
+            # worker's next request (a read of a pipe answered with nothing)
+            threadint(w[0].tid)
+            qunlock(&ql)
+            return
+        n = n + 1
+    qunlock(&ql)
+    rflush(w0, tag)
+
+
+# Does a read or write of this fid go to a worker?  Only of a pipe, a device
+# or an /fd name, which may wait; a file, a directory or /proc is answered
+# by the reader at once (no thread switch, and no worker that would wait for
+# one that waits).
+def fid_waits(fid: uint32) -> uint32:
+    qlock(&fl)
+    i: int32 = fid_find(fid)
+    r: uint32 = 0
+    if i >= 0 and f_stream[i] != 0:
+        r = 1
+    qunlock(&fl)
+    return r
+
+
+# Read one request and serve it, or queue it for a worker.  1, 0 at the end
+# of the connection, -1 on a broken message.
 def serve_one() -> int32:
-    if read_exact(&rx[0], 4) < 0:
+    w0: Ptr[Work] = &wk[0]
+    bi: uint32 = buf_get()
+    rx: Ptr[uint8] = rxbuf(bi)
+    if read_exact(rx, 4) < 0:
+        buf_put(bi)
         return 0
-    size: uint32 = g32(&rx[0], 0)
+    size: uint32 = g32(rx, 0)
     if size < 7 or size > EXPORTFS_MSIZE:
+        buf_put(bi)
         return -1
     if read_exact(&rx[4], size - 4) < 0:
+        buf_put(bi)
         return 0
     served = served + 1
     t: uint32 = cast[uint32](rx[4])
-    rc: int32 = 0
-    if t == 100:
-        rc = t_version()
-    elif t == 104:
-        rc = t_attach()
-    elif t == 110:
-        rc = t_walk(size)
-    elif t == 112:
-        rc = t_open()
-    elif t == 114:
-        rc = t_create(size)
-    elif t == 116:
-        rc = t_read()
-    elif t == 118:
-        rc = t_write(size)
-    elif t == 120:
-        rc = t_clunk(0)
-    elif t == 122:
-        rc = t_clunk(1)
-    elif t == 124:
-        rc = t_stat()
-    elif t == 108:
-        rc = reply(109, 7)              # Tflush: nothing is ever pending
-    elif t == 102:
-        rc = rerror("authentication is not required")
-    elif t == 126:
-        rc = t_wstat(size)
-    else:
-        rc = rerror("not a 9P2000 request")
+    if t == 108 and threaded != 0:
+        w0[0].rx = rx
+        flush(w0, g16(rx, 5), g16(rx, 7))
+        buf_put(bi)
+        return 1
+    if (t == 116 or t == 118) and threaded != 0 and auth_find(g32(rx, 7)) < 0 and fid_waits(g32(rx, 7)) != 0:
+        qlock(&ql)
+        if nidle <= rq_n and alive < EXPORTFS_NWORK:
+            n: uint32 = 1
+            while n <= EXPORTFS_NWORK and wk[n].up != 0:
+                n = n + 1
+            if n <= EXPORTFS_NWORK:
+                worker_start(n)
+        if alive != 0:
+            rq[rq_n] = bi
+            rq_n = rq_n + 1
+            qunlock(&ql)
+            semrelease(&qsem, 1)
+            return 1
+        # no worker could be started (no thread slot or kernel memory):
+        # served here, as before there were workers
+        qunlock(&ql)
+    w0[0].rx = rx
+    qlock(&fl)
+    rc: int32 = dispatch(w0, size)
+    qunlock(&fl)
+    buf_put(bi)
     if rc < 0:
         return 0
     return 1
@@ -744,10 +1150,25 @@ def serve_one() -> int32:
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     msize = EXPORTFS_MSIZE
     max_msize = EXPORTFS_MSIZE
+    wk[0].tx = &txpool[0]
+    nbuf = EXPORTFS_NWORK + EXPORTFS_NQ + 1
+    nfree = cast[int32](nbuf)
+    bi0: uint32 = 0
+    while bi0 < nbuf:
+        bfree[bi0] = 1
+        bi0 = bi0 + 1
     if argc < 2:
         say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     a1: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    if a1[0] == 45 and a1[1] == 97 and a1[2] == 0:
+        need_auth = 1                   # -a: then the usual arguments
+        argv = cast[Ptr[uint64]](cast[uint64](argv) + 8)
+        argc = argc - 1
+        if argc < 2:
+            say("usage: exportfs -a needs the usual arguments after it\n")
+            return 2
+        a1 = cast[Ptr[uint8]](argv[1])
     dirarg: int32 = 2
     idle: Ptr[uint8] = cast[Ptr[uint8]](0)
     if a1[0] == 45 and a1[1] == 116 and a1[2] == 0:
@@ -809,15 +1230,17 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             say("exportfs: the directory must be an absolute path\n")
             return 2
         copy(&root[0], d)
-    if stat_of(&root[0]) < 0 or is_dir() == 0:
+    if netmode == 0 and EXPORTFS_NWORK > 0:
+        threaded = 1
+    if stat_of(&wk[0], &root[0]) < 0 or is_dir(&wk[0]) == 0:
         say("exportfs: not a directory\n")
         return 1
     if wire >= 0:
         say("exportfs: 9P on the console until four zero bytes arrive\n")
         if idle != cast[Ptr[uint8]](0):
-            copy(&tmp[0], "wireon ")
-            copy(&tmp[7], idle)
-            if sys_write(wire, &tmp[0], cast[uint64](slen(&tmp[0]))) < 0:
+            copy(&wk[0].tmp[0], "wireon ")
+            copy(&wk[0].tmp[7], idle)
+            if sys_write(wire, &wk[0].tmp[0], cast[uint64](slen(&wk[0].tmp[0]))) < 0:
                 wire = -2
         elif sys_write(wire, "wireon", 6) < 0:
             wire = -2
@@ -835,10 +1258,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             # the next read fails and this server ends.
             wfail = 0
             fi: uint32 = 0
+            qlock(&fl)
             while fi < EXPORTFS_NFID:
-                if f_used[fi] != 0:
+                if f_used[fi] == 1:
                     fid_drop(fi)
                 fi = fi + 1
+            qunlock(&fl)
             r = 1
         elif r <= 0 and usbdev != 0 and last_read != -19 and last_read != -4:
             # the host went (a reset, the cable, the port closed and opened:
@@ -847,10 +1272,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             # new serial port): forget the fids and serve the next client.
             # ENODEV: the 9p function was taken off the USB port: the end.
             fu: uint32 = 0
+            qlock(&fl)
             while fu < EXPORTFS_NFID:
-                if f_used[fu] != 0:
+                if f_used[fu] == 1:
                     fid_drop(fu)
                 fu = fu + 1
+            qunlock(&fl)
             r = 1
     if muxdev != 0 and r == 0:
         if served == 0 and last_read < 0:

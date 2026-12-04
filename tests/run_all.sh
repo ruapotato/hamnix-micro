@@ -803,6 +803,14 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'mount /srv/pc /n/dead'
     sh 'rm /srv/pc'
     sh 'echo p9-ps ; ps | grep exportfs ; echo p9-ps-end'
+    # ---- threads in a process; 9P with many requests at once (2026-12-03) ----
+    # thrtest: locks, semaphores, threadint, shared files, how a process with
+    # threads ends; p9test: a late answer that holds up nobody, Tflush, three
+    # reads waiting at once beside a fourth request, six servers mounted
+    sh 'thrtest'
+    sh 'thrtest bench'
+    sh 'p9test'
+    sh 'cat /proc/9p'
     # ---- milestone 6: notes, /proc/<pid>/ctl ----
     # the whole of it from a test program that posts notes to its children
     sh 'notetest'
@@ -1109,6 +1117,14 @@ expect "9p serial: /proc/self/ns shows the mount" $S '^mount /srv/pc /n/pc$'
 expect "9p serial: unmount" $S '^cat: cannot open /n/pc/sub/d: .*file does not exist'
 expect "9p serial: mounted again (a new Tversion on the same line)" $S '^PC-DEEP$'
 expect "9p serial: with nobody at the other end the mount fails after its 5 s, it does not hang" $S '^mount: .*(server has gone|9P)'
+# threads in a process, 9P with many requests at once
+nt="$(grep -c '^thr ok: ' $S)"
+[ "$nt" = 15 ] && grep -q '^thr: all checks passed$' $S && ok "threads: thrtest: all $nt checks (three threads and a qlock, a bounded buffer on semaphores, tsemacquire's timeout, threadint, shared descriptors and directory, the last thread's exit code, exit(7), a fault and a guard hit ending the process, a note with a handler and one without, exec refused, /proc/N/threads)" || bad "threads: $nt of 15 checks of thrtest passed"
+grep '^thr FAIL' $S
+grep '^thr bench' $S | sed 's/^/[test] info: /'
+np="$(grep -c '^p9 ok: ' $S)"
+[ "$np" = 9 ] && grep -q '^p9: all checks passed$' $S && ok "9p: p9test: all $np checks (a read the server answers late holds up nobody, Tflush, three reads waiting at once beside a fourth request, six servers mounted, all of them ending)" || bad "9p: $np of 9 checks of p9test passed"
+grep '^p9 FAIL\|^p9 info' $S
 # milestone 6: notes
 nn="$(grep -c '^note ok: ' $S)"
 [ "$nn" = 18 ] && grep -q '^notes: all passed$' $S && ok "notes: notetest: all $nn checks (a handler in a computing and in a sleeping process, with and without a floating-point context, the default action, kill, noted(1), three in a row, ctl stop/start/kill; milestone 8: a process blocked in a pipe read, in waitpid, in a 9P request, in a console read; a note during a handler; d8-d15 across a handler; no room on the stack)" || bad "notes: $nn of 18 checks of notetest passed"
@@ -1165,7 +1181,7 @@ echo "[test] === 9. 9P from the host: the device's own tree exported over its co
 python3 -I tests/9p/host_test.py --cmd "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello --halt > $B/9p-host.txt 2>&1; hrc=$?
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
-[ $hrc -eq 0 ] && [ "$nh" = 24 ] && ok "9p: host client against exportfs on the console: $nh checks" || bad "9p: host client: status $hrc, $nh of 24 checks ok"
+[ $hrc -eq 0 ] && [ "$nh" = 27 ] && ok "9p: host client against exportfs on the console: $nh checks (authentication with an ed25519 key among them)" || bad "9p: host client: status $hrc, $nh of 27 checks ok"
 
 echo "[test] === 9b. the console line shared: a terminal, 9P served by the device and 9P served by the host at once (tests/9p/mux_test.py, tools/hmterm.py)"
 # The console UART on a Unix socket this time, so that one host program

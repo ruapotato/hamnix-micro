@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- 9P authentication with the ed25519 keys ssh already uses
+# (docs/9p.md, "Authentication"): the server's half.
+#
+# The protocol ("hamnix-9p ed25519 v1"), on an auth fid (9P2000's Tauth):
+#
+#   C -> S  Tauth afid uname aname
+#   S -> C  Rauth aqid (QTAUTH)
+#   C -> S  Tread afid               S -> C  "hamnix-9p ed25519 v1 NONCE\n"
+#                                            (NONCE: 32 random bytes in hex)
+#   C -> S  Twrite afid SIG          SIG: an OpenSSH signature (the binary
+#                                    SSHSIG blob, as `ssh-keygen -Y sign -n
+#                                    hamnix-9p` makes it, without its armour)
+#                                    of the message
+#                                        "hamnix-9p auth v1\n" NONCE "\n"
+#                                        uname "\n" aname "\n"
+#   S -> C  Rwrite (accepted) or Rerror (refused)
+#   C -> S  Tattach fid afid uname aname     (the same uname and aname)
+#
+# The key that signed must be listed in /etc/ssh/authorized_keys, the file
+# ssh's server reads (OpenSSH's format, ssh-ed25519 lines).  A PC needs no
+# library: `ssh-keygen -Y sign` makes the signature, with a key file or from
+# ssh-agent (tools/hm9p.py --key).  The nonce makes every signature good
+# for one attach only; uname and aname are signed so that a signature cannot
+# be used to attach as somebody else or to another tree.
+#
+# Names here start with a9_: an Adder program is one name space.
+
+from lib.crypto.sha2 import Sha512, sha512
+from lib.crypto.c25519 import ed25519_verify
+from lib.crypto.rand import rand_init, rand_bytes
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+
+
+a9_seeded: uint32 = 0
+
+
+def a9_len(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def a9_be32(p: Ptr[uint8]) -> uint32:
+    return (cast[uint32](p[0]) << 24) | (cast[uint32](p[1]) << 16) | (cast[uint32](p[2]) << 8) | cast[uint32](p[3])
+
+
+def a9_hex(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    hx: Ptr[uint8] = "0123456789abcdef"
+    i: uint32 = 0
+    while i < n:
+        d[2 * i] = hx[cast[uint32](s[i]) >> 4]
+        d[2 * i + 1] = hx[cast[uint32](s[i]) & 15]
+        i = i + 1
+
+
+# A fresh nonce, as 64 hex digits and a NUL into hex65.
+def a9_nonce(hex65: Ptr[uint8]):
+    if a9_seeded == 0:
+        rand_init("/etc/ssh/seed")
+        a9_seeded = 1
+    b: Array[32, uint8]
+    rand_bytes(&b[0], 32)
+    a9_hex(hex65, &b[0], 32)
+    hex65[64] = 0
+
+
+# The challenge text for a nonce into out (at least 96 bytes); its length.
+def a9_challenge(out: Ptr[uint8], hex65: Ptr[uint8]) -> uint32:
+    pre: Ptr[uint8] = "hamnix-9p ed25519 v1 "
+    o: uint32 = 0
+    while pre[o] != 0:
+        out[o] = pre[o]
+        o = o + 1
+    i: uint32 = 0
+    while i < 64:
+        out[o + i] = hex65[i]
+        i = i + 1
+    out[o + 64] = 10
+    return o + 65
+
+
+def a9_put(d: Ptr[uint8], o: uint32, s: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        d[o + i] = s[i]
+        i = i + 1
+    return o + n
+
+
+# The signed message for a nonce, uname and aname into out (cap bytes).
+# Its length, or 0 when it does not fit.
+def a9_message(out: Ptr[uint8], cap: uint32, hex65: Ptr[uint8], uname: Ptr[uint8], aname: Ptr[uint8]) -> uint32:
+    if 18 + 65 + a9_len(uname) + 1 + a9_len(aname) + 1 > cap:
+        return 0
+    o: uint32 = a9_put(out, 0, "hamnix-9p auth v1\n", 18)
+    o = a9_put(out, o, hex65, 64)
+    out[o] = 10
+    o = a9_put(out, o + 1, uname, a9_len(uname))
+    out[o] = 10
+    o = a9_put(out, o + 1, aname, a9_len(aname))
+    out[o] = 10
+    return o + 1
+
+
+def a9_b64v(c: uint8) -> uint32:
+    if c >= 65 and c <= 90:
+        return cast[uint32](c - 65)
+    if c >= 97 and c <= 122:
+        return cast[uint32](c - 71)
+    if c >= 48 and c <= 57:
+        return cast[uint32](c + 4)
+    if c == 43:
+        return 62
+    if c == 47:
+        return 63
+    return 64
+
+
+# Base64 at s (up to a space, newline or NUL) into d (cap bytes): the count.
+def a9_b64dec(d: Ptr[uint8], s: Ptr[uint8], cap: uint32) -> uint32:
+    acc: uint32 = 0
+    bits: uint32 = 0
+    n: uint32 = 0
+    i: uint32 = 0
+    while s[i] != 0 and s[i] != 32 and s[i] != 10 and s[i] != 61:
+        v: uint32 = a9_b64v(s[i])
+        if v == 64:
+            return 0
+        acc = (acc << 6) | v
+        bits = bits + 6
+        if bits >= 8:
+            bits = bits - 8
+            if n < cap:
+                d[n] = cast[uint8]((acc >> bits) & 255)
+            n = n + 1
+        i = i + 1
+    return n
+
+
+# Is the ssh-ed25519 key blob k[0..n) listed in /etc/ssh/authorized_keys?
+# The file is read a line at a time (a line of an ed25519 key is about 100
+# bytes; longer lines are skipped), so nothing large is on the stack.
+def a9_authorized(k: Ptr[uint8], n: uint32) -> uint32:
+    fd: int32 = sys_open("/etc/ssh/authorized_keys")
+    if fd < 0:
+        return 0
+    ln: Array[168, uint8]
+    blob: Array[64, uint8]
+    c: Array[1, uint8]
+    found: uint32 = 0
+    l: uint32 = 0
+    over: uint32 = 0
+    while found == 0:
+        r: int64 = sys_read(fd, &c[0], 1)
+        if r <= 0 or c[0] == 10:
+            if over == 0 and l > 12:
+                ln[l] = 0
+                pre: Ptr[uint8] = "ssh-ed25519 "
+                j: uint32 = 0
+                while j < 12 and ln[j] == pre[j]:
+                    j = j + 1
+                if j == 12 and a9_b64dec(&blob[0], &ln[12], 64) == n:
+                    j = 0
+                    while j < n and blob[j] == k[j]:
+                        j = j + 1
+                    if j == n:
+                        found = 1
+            l = 0
+            over = 0
+            if r <= 0:
+                break
+        elif l < 167:
+            ln[l] = c[0]
+            l = l + 1
+        else:
+            over = 1
+    sys_close(fd)
+    return found
+
+
+# One SSH string at p[o..] within n bytes: its length into len[0], its start
+# as the result; 0 when it does not fit.
+def a9_str(p: Ptr[uint8], n: uint32, o: Ptr[uint32], len: Ptr[uint32]) -> uint32:
+    if o[0] + 4 > n:
+        return 0
+    l: uint32 = a9_be32(&p[o[0]])
+    if l > n - o[0] - 4:
+        return 0
+    s: uint32 = o[0] + 4
+    len[0] = l
+    o[0] = s + l
+    return s
+
+
+def a9_eq(p: Ptr[uint8], s: Ptr[uint8], n: uint32) -> uint32:
+    if a9_len(s) != n:
+        return 0
+    i: uint32 = 0
+    while i < n:
+        if p[i] != s[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def a9_wstr(d: Ptr[uint8], o: uint32, s: Ptr[uint8], n: uint32) -> uint32:
+    d[o] = cast[uint8](n >> 24)
+    d[o + 1] = cast[uint8](n >> 16)
+    d[o + 2] = cast[uint8](n >> 8)
+    d[o + 3] = cast[uint8](n)
+    return a9_put(d, o + 4, s, n)
+
+
+# Check an SSHSIG blob sig[0..n) over msg[0..mlen).  0 when it is good and
+# its key is authorized; otherwise a negative number, and why in why[0].
+def a9_verify(sig: Ptr[uint8], n: uint32, msg: Ptr[uint8], mlen: uint32, why: Ptr[Ptr[uint8]]) -> int32:
+    why[0] = "auth: not an SSH signature"
+    if n < 10 or a9_eq(sig, "SSHSIG", 6) == 0:
+        return -1
+    o: uint32 = 10                      # magic, version
+    kl: uint32 = 0
+    ko: uint32 = a9_str(sig, n, &o, &kl)
+    nl: uint32 = 0
+    no: uint32 = a9_str(sig, n, &o, &nl)
+    rl: uint32 = 0
+    ro: uint32 = a9_str(sig, n, &o, &rl)
+    hl: uint32 = 0
+    ho: uint32 = a9_str(sig, n, &o, &hl)
+    sl: uint32 = 0
+    so: uint32 = a9_str(sig, n, &o, &sl)
+    if ko == 0 or no == 0 or ro == 0 or ho == 0 or so == 0 or rl > 8 or a9_be32(&sig[6]) != 1:
+        return -1
+    # the key: string "ssh-ed25519", string pk[32]
+    ki: uint32 = 0
+    tl: uint32 = 0
+    to: uint32 = a9_str(&sig[ko], kl, &ki, &tl)
+    pl: uint32 = 0
+    po: uint32 = a9_str(&sig[ko], kl, &ki, &pl)
+    if to == 0 or po == 0 or a9_eq(&sig[ko + to], "ssh-ed25519", tl) == 0 or pl != 32:
+        why[0] = "auth: only ssh-ed25519 keys"
+        return -2
+    if a9_eq(&sig[no], "hamnix-9p", nl) == 0 or a9_eq(&sig[ho], "sha512", hl) == 0:
+        why[0] = "auth: the signature is not for hamnix-9p, or not sha512"
+        return -3
+    # the signature: string "ssh-ed25519", string sig[64]
+    si: uint32 = 0
+    stl: uint32 = 0
+    sto: uint32 = a9_str(&sig[so], sl, &si, &stl)
+    s2l: uint32 = 0
+    s2o: uint32 = a9_str(&sig[so], sl, &si, &s2l)
+    if sto == 0 or s2o == 0 or s2l != 64:
+        return -1
+    if a9_authorized(&sig[ko], kl) == 0:
+        why[0] = "auth: the key is not in /etc/ssh/authorized_keys"
+        return -4
+    # what was signed: "SSHSIG" string(namespace) string(reserved) string("sha512") string(H(msg))
+    h: Array[64, uint8]
+    sha512(&h[0], msg, cast[uint64](mlen))
+    sd: Array[112, uint8]
+    q: uint32 = a9_put(&sd[0], 0, "SSHSIG", 6)
+    q = a9_wstr(&sd[0], q, "hamnix-9p", 9)
+    q = a9_wstr(&sd[0], q, &sig[ro], rl)
+    q = a9_wstr(&sd[0], q, "sha512", 6)
+    q = a9_wstr(&sd[0], q, &h[0], 64)
+    if ed25519_verify(&sig[so + s2o], &sig[ko + po], &sd[0], cast[uint64](q)) != 1:
+        why[0] = "auth: the signature does not match"
+        return -5
+    return 0

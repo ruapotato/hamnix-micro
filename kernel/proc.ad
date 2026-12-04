@@ -45,7 +45,7 @@
 #     relies on Hamnix's cooperative scheduler not running the child before
 #     the parent gives up the processor; the hold gives it the same order.
 #
-# Not here: threads inside a process, signals, process groups that do
+# Threads inside a process: kernel/thr.ad.  Not here: signals, process groups that do
 # anything (setpgid/tcsetpgrp only record), an environment (envp is accepted
 # and handed to the new program, nothing more), shared libraries.
 
@@ -54,7 +54,7 @@ from kernel.rt import rt_memcpy, rt_memset
 from board.board import board_code_loaded, board_xip_lo, board_xip_hi, BOARD_TAG
 from board.config import PROC_ARG_MAX, PROC_EXT_MIN
 from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar
-from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, WAIT_FOREVER
+from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, WAIT_FOREVER
 from mm.slab import kmalloc, kfree, palloc_in, pfree, presize, preserve
 from mm.parena import PA_FAST, PA_EXT, parena_is_ext
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL
@@ -304,7 +304,11 @@ def proc_brk(want: uint64) -> int64:
     if (t[0].flags & TF_PROC) == 0:
         return cast[int64](_fail(EINVAL, "brk: only a process has a block"))
     o: Ptr[Thread] = t
-    if t[0].mem_base == 0:
+    if (t[0].flags & TF_THREAD) != 0:
+        o = thread_by_tid(t[0].pid)     # a thread: its process's block
+        if o == cast[Ptr[Thread]](0) or o[0].mem_base == 0:
+            return cast[int64](_fail(EINVAL, "brk: no block"))
+    elif t[0].mem_base == 0:
         o = thread_by_tid(t[0].ppid)
         if (t[0].pflags & PF_VFORK) == 0 or t[0].ppid == 0 or o == cast[Ptr[Thread]](0) or o[0].mem_base == 0 or o[0].mem_lo != t[0].mem_lo:
             return cast[int64](_fail(EINVAL, "brk: no block"))
@@ -333,10 +337,17 @@ def proc_brk(want: uint64) -> int64:
     o[0].mem_hi = lo + bsize
     o[0].uhi = lo + bsize
     o[0].mpu.rasr = mpu_proc_rasr(rsize, k)
-    if o != t:
+    if o != t and (t[0].flags & TF_THREAD) == 0:
         t[0].mem_hi = o[0].mem_hi
         t[0].uhi = o[0].uhi
         t[0].mpu.rasr = o[0].mpu.rasr
+    # the process's other threads (their own stacks keep their limits)
+    j: uint32 = 0
+    while j < THREAD_MAX:
+        if threads[j].state != T_UNUSED and (threads[j].flags & TF_THREAD) != 0 and threads[j].pid == o[0].pid:
+            threads[j].mem_hi = o[0].mem_hi
+            threads[j].mpu.rasr = o[0].mpu.rasr
+        j = j + 1
     sched_mpu_apply(cast[uint64](t))
     cpu_irq_restore(irq)
     proc_brks = proc_brks + 1
@@ -753,6 +764,7 @@ def _spawn_args(path: Ptr[uint8], a: Ptr[Args], prio: uint32, flags: uint32) -> 
         return _fail(EAGAIN, "spawn: out of process slots or memory")
     _adopt(t, &img)
     t[0].pgid = current_thread()[0].pgid
+    t[0].ppid = current_thread()[0].pid     # the process, whichever of its threads spawned
     # the first switch to the thread pops r4-r11 and returns through the frame
     rt_memset(cast[uint64](frame - 32), 0, 32)
     cast[Ptr[uint32]](cast[uint64](frame - 32))[5] = img.sb        # r9
@@ -818,6 +830,8 @@ def proc_exec(path: Ptr[uint8], argv: uint64, envp: uint64) -> int32:
     t: Ptr[Thread] = current_thread()
     if (t[0].flags & TF_PROC) == 0 or t[0].svc_ctrl == 0:
         return _fail(EINVAL, "exec: only a process can exec")
+    if t[0].px[0].nthr > 1:
+        return _fail(EINVAL, "exec: the process has other threads")
     a: Args
     a.buf = kmalloc(cast[uint64](PROC_ARG_MAX))
     if a.buf == 0:
@@ -973,6 +987,9 @@ def proc_rfork(flags: uint32) -> int32:
     c[0].stack_top = p[0].stack_top
     c[0].ulo = p[0].ulo
     c[0].uhi = p[0].uhi
+    c[0].mpu.r6 = p[0].mpu.r6          # a thread's stack guard, if it forks
+    c[0].mpu.r6rasr = p[0].mpu.r6rasr
+    c[0].gsz = p[0].gsz
     c[0].pgid = p[0].pgid
     c[0].pflags = PF_VFORK
     rt_memcpy(cast[uint64](csp), cast[uint64](&p[0].svc_regs[0]), 32)
@@ -1003,7 +1020,7 @@ def _is_proc(pid: int32) -> uint32:
     if pid <= 0:
         return 0
     t: Ptr[Thread] = thread_by_tid(cast[uint32](pid))
-    if t == cast[Ptr[Thread]](0) or (t[0].flags & TF_PROC) == 0:
+    if t == cast[Ptr[Thread]](0) or (t[0].flags & (TF_PROC | TF_THREAD)) != TF_PROC:
         return 0
     return 1
 

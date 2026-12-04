@@ -14,6 +14,8 @@
 # ---- scheduler (kernel/sched/core.ad, init/main.ad) -------------------------
 THREAD_MAX: uint32 = 32             # threads and processes at once
 KSTACK_DEFAULT: uint32 = 16384      # kernel stack of a process (bytes, 1 KiB guard included)
+KSTACK_THREAD: uint32 = 6144        # ... of a process's further threads (thr_create): they come from the
+                                    # kernel heap, what DTCM leaves; the deepest seen is about 2.6 KB
 REAPER_STACK: uint32 = 8192         # the reaper thread's stack
 INIT_STACK: uint32 = 16384          # the init thread's stack
 
@@ -36,7 +38,11 @@ TMPFS_NAME_LEN: uint64 = 256        # one path component, NUL included
 VFS_NR_OPEN: uint32 = 64            # open files, system-wide (static table)
 VFS_DIRBUF: uint64 = 8192           # snapshot of a directory listing (kernel heap, while it is open)
 NS_TAB_MAX: uint32 = 4096           # bytes of entries in one namespace's mount table (kernel heap)
-P9C_MSIZE: uint32 = 4120            # one 9P message: 4096 bytes of data and the largest header
+P9C_MSIZE: uint32 = 4120            # one 9P message: 4096 bytes of data and the largest header; each request
+                                    # at once beyond the first borrows one from the kernel heap, which DTCM
+                                    # leaves (with 8216 p9test's four at once and their threads ran it out)
+P9C_MAX: uint32 = 8                 # 9P connections (mounted servers) at once; 8 bytes of static data each; 232 of heap from the first use of a slot, 384 more while mounted
+P9C_TAGS: uint32 = 16               # requests in flight on one connection (a second at once borrows a buffer from the heap)
 
 # Whether the board can have external RAM (PSRAM) for programs and file
 # data (mm/slab.ad kmem_add_ext); without, that code is left out.

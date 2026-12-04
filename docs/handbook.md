@@ -329,15 +329,15 @@ Flash (1 MB)
 0x000F4000  Adafruit's bootloader                         never written
 0x000EA000  the bootloader layout's application-data area never written
             (nothing at or above 0xEA000 is ever written: update.md)
-0x000C6680  end of the overflow part
-0x000AD000  overflow part: header + 32 programs  104,064 bytes
+0x000DD790  end of the overflow part (below 0xE0000: /bin's MPU window)
+0x000AD000  overflow part: header + 43 programs  198,544 bytes
             (hmflash.py only; also __uf2_limit: bootloader 0.2.6
             writes nothing at or above this)
-0x0008BC70  end of the base image (136,080 bytes below the limit)
-0x0008BBE0  initial values of .data                  144 bytes
-0x00060000  /bin of the base: 8 programs         179,168 bytes
-0x0005BE90  end of kernel code and constants; unused up to 0x60000
-0x00028000  vector table, image table, kernel    212,624 bytes
+0x0008D2C8  end of the base image (130,360 bytes below the limit)
+0x0008D240  initial values of .data                  136 bytes
+0x00060000  /bin of the base: 9 programs         184,896 bytes
+0x00055E78  end of kernel code and constants; unused up to 0x60000
+0x00028000  vector table, image table, kernel    188,024 bytes
 0x00026000  stage-0 of the firmware update (update.md)  8,192 bytes
 0x00001000  SoftDevice S140 (not used; left as it is)
 0x00000000  MBR
@@ -606,6 +606,8 @@ was linked into the program's bss.
 | handler stack (MSP): all exception handlers | static, `link.ld` | 16 KB / 2 KB | none |
 | fault stack: the fatal report only | static | 2 KB / 2 KB | none |
 | kernel stack of a process: its system calls run on it | kernel heap | 16 KB / 3.5 KB | lowest 1 KB, MPU region 7 |
+| kernel stack of a process's further thread (`thr_create`; `KSTACK_THREAD`) | kernel heap | 16 KB / 3.5 KB; 6 KB on the Teensy | lowest 1 KB, region 7 |
+| stack of a process's further thread (user) | the process's block (its heap, the caller's choice) | the caller's | 256 bytes, MPU region 6 |
 | stack of a kernel thread (`idle`, `reaper`, `init`, a board's) | kernel heap | per thread, at least 2 KB | lowest 1 KB, region 7 |
 | a process's own stack | bottom of its block | link-time; 8 KB default, 2 KB default on the Feather (measured needs: [`shell-memory.md`](shell-memory.md)) | the block's lower edge |
 
@@ -697,8 +699,9 @@ operations. On the real Feather the refusal, the recovery with `rm` and
 ## 6. Threads, processes and the scheduler
 
 All of this is `kernel/sched/core.ad` (threads, scheduler, wait queues,
-timers, notes, the reaper), `kernel/proc.ad` (processes) and
-`arch/armv7m/switch.S` (the switch itself).
+timers, notes, the reaper), `kernel/proc.ad` (processes), `kernel/thr.ad`
+(threads inside a process, semaphores) and `arch/armv7m/switch.S` (the
+switch itself).
 
 ### 6.1 Threads
 
@@ -710,7 +713,8 @@ Feather). There are three kinds:
   `keyboard`);
 * **processes**: a thread with `TF_PROC` that runs a loaded program
   unprivileged in its own block and has a kernel stack for its system
-  calls. **A process is exactly one thread**; process ids are thread ids;
+  calls. A process starts as one thread and may make more (section 6.7);
+  the process id is the id of its first thread;
 * **in-image unprivileged threads**: unprivileged code compiled into the
   kernel image, sharing one small arena. Only the kernel test image has
   them.
@@ -841,6 +845,107 @@ row into a wait: until console input arrives, a pipe is written, a
 process ends, or 250 ms pass (`thread_poll_wait`; `kernel/syscall.ad`,
 `SYS_YIELD`). The sources are unchanged. An idle shell therefore wakes the
 processor four times a second.
+
+### 6.7 Threads inside a process
+
+Since 2026-12-03 a process may run several threads (`kernel/thr.ad`;
+programs use `lib/thread.ad`). They share everything the process has: its
+block of memory, its descriptors and `/fd` names, its directory, its
+namespace (a `bind` by one is seen by all) and its note handler. Each has
+its own registers, its own stack **inside the block**, its own kernel stack
+and its own error string.
+
+Plan 9 gets this from `rfork(RFPROC|RFMEM)`, whose child goes on running on
+a private copy of the stack at the same addresses. Without an MMU that copy
+cannot exist (section 6.4 is the same problem), so the call takes the new
+thread's stack from the caller, as `pthread_create` does:
+
+| Call | Nr | |
+|--|--|--|
+| `thr_create(entry, arg, stack, size)` | 522 | a new thread of the caller's process starts in `entry(arg)` on `[stack, stack+size)`, which must lie in the caller's block; returns its id |
+| `thr_exit(code)` | 523 | ends the calling thread only |
+| `thread_join(tid, &code)` | 513 | waits for another thread of the process and collects it (a detached one: only waits for its end) |
+| `thr_detach(tid)` | 528 | nobody will join it: its slot is freed as soon as it ends |
+| `semacquire(addr, block)`, `semrelease(addr, n)`, `tsemacquire(addr, ms)` | 524-526 | Plan 9's semaphores: a 32-bit word in the process's memory |
+| `threadint(tid)` | 527 | that thread's system call gives up with `-EINTR` (Plan 9 libthread's `threadint`); `threadint(0)` drops an interrupt the caller has not used |
+
+**The stack's guard.** When the stack starts on a multiple of 256 bytes,
+its lowest 256 bytes become a no-access MPU region (region 6, which the
+in-image test threads also use for their guards) while the thread runs. A
+thread that runs off its stack faults there (reported as a stack overflow)
+instead of writing over the heap below it; the context switch's room check
+(section 5.5) uses the guard's top. A frame larger than the guard can step
+over it, as with the kernel's 1 KB guards. The first thread keeps the
+stack at the bottom of the block, whose guard is the block's edge.
+
+**Semaphores, not a futex or rendezvous.** A semaphore is a word the
+process owns; a waiter records the word's address in its own thread slot
+and waits on one kernel queue, so the kernel keeps no table and allocates
+nothing. Blocks of different processes never overlap, so the address alone
+says whose semaphore it is. The read, test and write of the word happen
+with kernel interrupts masked, which on one core makes them one step for
+every thread. A counting semaphore is also a lock: `lib/thread.ad`'s
+`QLock` is a count of the threads that hold or want the lock and a
+semaphore for those that wait (a "benaphore"), so taking a free lock or
+releasing one nobody waits for is one LDREX/STREX loop and no system call
+(`hmicro_aadd`, `hmicro_cas` in `user/rt/crt.S`). Plan 9's older
+`rendezvous` is a few lines on top of these for a program that wants it. A
+release that nobody was waiting for wakes the threads that poll (`read_nb`
+and `yield`, section 6.6), as a pipe write does: that is how netd's reader
+thread hands frames to netd's polling main loop.
+
+**How a process with threads ends.** `exit()` (system call 1, and a return
+from `main`) ends the whole process, as in C; `thr_exit` ends one thread. A
+fault in any thread, a note's default action, `kill` and Ctrl-C end the
+process: every other thread is marked to end (`_proc_kill_rest`) with the
+same code. Every thread that ends counts itself out of its process
+(`ProcExt.nthr`); the last one releases what the process owns (its files,
+its block, its children) and settles the exit code: the one `exit`, a
+fault or a kill decided, else its own. The first thread's slot is the
+process's record: when it ends before the others it stays a zombie with
+`PF_PALIVE`, which its parent cannot collect until the last thread has
+ended. Whoever collects the process also finishes and frees the slots of
+its threads that a kill ended in their own code and of its last thread
+(the reaper would, later), so a collected process leaves no rows in
+`/proc/tasks`.
+
+**Notes** are delivered to one thread of the process: its first while that
+runs, else another. `stop` and `start` in `/proc/<pid>/ctl` apply to all of
+them. `exec` is refused while the process has other threads (POSIX ends
+them; refusing is the smaller surprise without an MMU). `rfork` works from
+any thread: the vfork child runs on that thread's stack. A thread may not
+be made by a vfork child before its `exec`.
+
+**What `/proc` shows.** `/proc/tasks` lists every thread; a process's
+other threads have the kind `thr` and their process's id in the PPID
+column. `/proc/<pid>/threads` lists one process's threads (any of their
+ids names it): id, state, kernel and own stack used, own stack's size, CPU
+time. `getpid` returns the process, `gettid` the thread.
+
+**What it costs.** A thread is a slot of the thread table (`THREAD_MAX`;
+16 on the Feather, shared with processes and kernel threads), a kernel
+stack (`KSTACK_DEFAULT`: 3.5 KB on the Feather), 80 bytes of kernel heap for
+its error string, and its stack in the process's block. The thread table
+grew by 24 bytes a slot (`pid`, `sem_addr`, `gsz`, `es`); `ProcExt` by 24
+bytes a process. Measured (`thrtest bench`):
+
+| | Feather, 64 MHz (real board) | QEMU M7, instruction clock (kernel tests) |
+|--|--|--|
+| a thread made and joined (its stack from the heap, its kernel stack filled) | 555 µs | 36,900 instructions (a 16 KB kernel stack to fill) |
+| a semaphore round trip between two threads (two switches, four system calls) | 115 µs | 2,400 instructions |
+| an uncontended `qlock` + `qunlock` (no system call) | 1.4 µs | 42 instructions |
+
+The kernel with threads, the new 9P client and `/proc/9p`, against main
+before them (53be6e4): the Feather (`-Oz`) 8,992 bytes more code and 8
+bytes less static data (its room below `/bin` went from 50,344 to 41,352
+bytes); the Teensy (`-O2`) 40,520 bytes more code and 272 more bytes of
+static data; the QEMU M7 336 more bytes of static data. A 9P connection
+costs 8 bytes of static data (P9C_MAX of them); its 232-byte record comes
+from the kernel heap the first time its slot is used and stays, and its
+tags (24 bytes each) come from the heap while it is mounted. A first
+version kept the records static, 2.4 KB on the Teensy, and the Teensy's
+kernel heap, which is what DTCM leaves, was then too small for the kit
+system's session.
 
 ## 7. System calls
 
@@ -1189,9 +1294,13 @@ three ways; [`9p.md`](9p.md) has the details of each.
 (system call 258) takes any descriptor that carries bytes both ways,
 exchanges `Tversion` and `Tattach` on it, and adds the namespace entry
 `/n/x` → `#M<n>`. From then on the file layer turns operations below
-`/n/x` into 9P requests on that connection. One request at a time per
-connection, guarded by a lock, so processes sharing a mount take turns;
-four connections; no authentication.
+`/n/x` into 9P requests on that connection. Since 2026-12-03 a connection
+has `P9C_TAGS` tags (16; the Feather 4), so the processes and threads that
+share a mount have that many requests in flight at once and a read that
+the server answers late (a pipe, a network file) holds up nobody else;
+`P9C_MAX` connections (16 on QEMU, 8 on the Teensy, 6 on the Feather); an interrupted request is
+flushed (`Tflush`); `/proc/9p` shows each connection. The details are in
+"Many requests at once" below.
 
 **`/srv`** (`fs/srv.ad`) is where a server leaves one end of a connection
 under a name, so that others can open and mount it: `srv_post` (275),
@@ -1201,7 +1310,10 @@ under a name, so that others can open and mount it: `srv_post` (275),
 program. It serves a directory of its own namespace by translating each
 request into ordinary system calls. `exportfs -s NAME DIR` makes a pair
 of connected descriptors (`socketpair`, two kernel pipes), posts one end
-in `/srv` and serves on the other.
+in `/srv` and serves on the other. Reads and writes of pipes and devices,
+which may wait, are served by worker threads (section 6.7), the rest at once by the thread
+that reads the requests; `exportfs -a` requires authentication with an
+ed25519 key from `/etc/ssh/authorized_keys` ("Authentication" below).
 
 ### The console line as a 9P connection
 
@@ -1276,10 +1388,49 @@ cat (a process)            kernel                                          PC
 the route is the same except that `_tx` and `_rx` use a pair of kernel
 pipes instead of a device.
 
-A request whose caller is interrupted leaves its reply on the wire; the
-next request on that connection reads it away first. There is no
-`Tflush`. A server that never answers holds up every user of its mount;
-each of them can be interrupted. [`9p.md`](9p.md) explains why.
+### Many requests at once
+
+Every request takes a free tag of its connection. Requests go out one at a
+time (a mutex guards only the sending side); replies come back in whatever
+order the server sends them. Whoever waits for a reply and finds nobody
+reading becomes the reader: it reads one message, puts it into the buffer
+of the request whose tag it carries, wakes the waiters and gives the
+reader's part up, so that the one whose reply came can return and another
+can read the next message (Plan 9's mount driver works the same way). A
+connection keeps one message buffer for the request that runs alone, the
+usual case; a second request at the same time borrows a buffer from the
+kernel heap while it runs.
+
+A caller interrupted while it waits (Ctrl-C, a note, `threadint`) sends
+`Tflush(oldtag)` and returns "interrupted" at once; the old tag stays taken
+until the server's `Rflush` (9P2000 forbids reusing it before), and a
+late reply to it is read away. A reader interrupted in the middle of a
+message leaves what it read in the connection and the next reader goes on
+from there. A request that went out in part ends the connection.
+
+The servers on the device take part: `exportfs` serves reads and writes of
+pipes, devices and `/fd` names (which may wait) in worker threads (`EXPORTFS_NWORK`: 4, the Feather 2; started when needed,
+ended after five idle seconds) while its reader thread answers everything
+else and keeps reading, so a `Tflush` always gets through: a request
+waiting for a worker is dropped, one being served is interrupted
+(`threadint`) and its worker sends the `Rflush` after it. netd keeps up to
+four requests that it answers later (a `connect`, a read of a data file).
+`p9test` checks all of it: a read the server answers late beside another
+request, a flushed read, three reads waiting in the server beside a fourth
+request, six servers mounted (two on the Feather).
+
+### Authentication
+
+`exportfs -a` serves only clients that prove they hold an ed25519 key
+listed in `/etc/ssh/authorized_keys`, the file ssh's server reads
+(`lib/auth9p.ad`). The client makes an auth fid (`Tauth`), reads a
+challenge with a fresh nonce from it, writes an OpenSSH signature (the
+SSHSIG blob that `ssh-keygen -Y sign -n hamnix-9p` makes, from a key file
+or ssh-agent) of a message that names the nonce, the user name and the
+tree, and attaches with that auth fid, once. A PC needs nothing but
+OpenSSH: `tools/hm9p.py --key ~/.ssh/id_ed25519 ...`. The kernel's own
+client does not authenticate yet: the design of that half (`fauth` and
+the device's `/etc/ssh/id_ed25519`) is in [`9p.md`](9p.md).
 
 ## 11. Notes and services
 
@@ -1644,6 +1795,10 @@ this board. Words instead of a letter say what the situation is.
 | USB device functions ([`usb.md`](usb.md)): serial, 9p, drive (mass storage), mtp, net (CDC-NCM), ecm; `/dev/usb/ctl`, `usb`, `/etc/usb.conf` | – | – | – (no controller driver yet; the core is portable, section 7 of usb.md) | E (Renode: this tree's controller and host model), **H** (2026-12-02: every function with the PC's own tools: lsusb, a mounted disk, gvfs MTP, `ping` over NCM and ECM, `hm9p.py` on the 9P line) |
 | A card exported over USB (`/dev/sd/data`: `/sd` taken away while open) | E (kernel tests) | E | builds; no USB yet | – (no card) |
 | Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
+| Threads in a process (`thr_create`, semaphores, `threadint`, the stack guard, exits, faults and notes for the process, `/proc/N/threads`; section 6.7) | E | E | E in QEMU with the Teensy's image (kit system session) | E, **H** (2026-12-03: `thrtest` 15 of 15) |
+| netd's reader thread instead of netrx | – | – | builds; no USB yet | E (Renode `net_test`: 34 of 34), **H** (2026-12-03: DHCP, `ping`, a TCP stream; 28 KB block, no netrx) |
+| 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 0 1`: one waiting read, one server; more threads or a second exportfs do not fit its kernel heap late in the kit session) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
+| 9P authentication (`exportfs -a`, `hm9p.py --key`) | E | E | untested | E (Renode `host_test`), **H** (2026-12-03: a listed key attached, another key and no key refused) |
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |
 | The editor (`vi`) | E | E | untested | E; not run on the board |
@@ -1673,8 +1828,16 @@ These follow from the design above; the README has the full list.
 
 * **`rfork` is vfork.** Anything where a Unix shell forks and keeps
   running shell code works only as far as that allows.
-* **A process is one thread**, its memory is fixed at start, and its
-  block is readable, writable and executable throughout.
+* **A process's memory is one block**, fixed at start (unless it moves
+  its end with `brk`), readable, writable and executable throughout; its
+  threads share it, each on a stack the program gives it inside the block
+  (section 6.7), guarded by 256 bytes. A thread costs a slot of the thread
+  table (16 on the Feather, shared with processes) and a kernel stack from
+  the kernel heap (`KSTACK_THREAD`: 3.5 KB on the Feather, 6 KB on the
+  Teensy, where with the display and the sound running about 57 KB of that
+  heap is free: a handful of threads at most). `exec` is refused while
+  other threads run. An `exportfs` that cannot start a worker serves a read
+  that may wait itself, and the other requests on that mount wait behind it.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot. On a Teensy with PSRAM their data is in
   a quarter of the PSRAM instead (2 or 4 MB).
@@ -1696,8 +1859,11 @@ These follow from the design above; the README has the full list.
   the board.
 * **All interrupts have one priority**, console output is polled, and a
   few critical sections are long (`make irqoff` measures them).
-* **9P**: one request at a time per connection, no `Tflush`, no
-  authentication, four mounted servers.
+* **9P**: the kernel's client does not authenticate (servers on the device
+  can require it: `exportfs -a`), keeps no cache, and has 16 requests in
+  flight per connection and 16 connections (the Teensy 8; the Feather 4 and 6;
+  `P9C_TAGS`, `P9C_MAX`). Linux's v9fs mount of the device needs root and
+  has not been run since the many-requests change.
 * **One I2C bus with no driver behind it on the real boards**, no SPI
   files, no ADC or PWM files, no waiting for a pin edge.
 * **Nothing persists** across a reset on a board without a card.

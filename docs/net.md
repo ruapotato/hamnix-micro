@@ -53,20 +53,24 @@ its fingerprint). A shell on the device sees netd's files after `mount -a
 ## 1. How it is built
 
 ```
-  PC  <--USB (NCM)-->  /net/ether0  <-- netrx (blocks reading frames)
-                                          | pipe: [length][frame]
+  PC  <--USB (NCM)-->  /net/ether0  <-- netd's reader thread (blocks reading frames)
+                                          | rf + a semaphore
                                          netd  -- TCP/IP, ARP, DHCP, the 9P tree
                           9P (/srv/net) /    \  a socketpair per conversation (frames, credit)
                     mount -a /srv/net /net    ssh -D, nc, ping, exportfs -n ...
 ```
 
 * **netd** owns `/net/ether0/data`. A read of it waits for a frame, and
-  netd must never wait, so a helper, **netrx**, does that read and passes
-  each frame on a pipe (a 2-byte length, the frame). netd polls every pipe
-  it has with `read_nb`; when a round found nothing it yields, which the
-  kernel turns into a wait for the next pipe write anywhere, at most 250
-  ms: that is the clock of TCP's retransmissions. netd writes frames to
-  `/net/ether0/data` itself.
+  netd's main loop must never wait, so a second thread of netd
+  (`rx_thread`, on a 512-byte stack inside netd's block; handbook, section
+  6.7) does that read into netd's frame buffer and says so with a
+  semaphore; it waits on another semaphore until the main loop has taken
+  the frame. Until 2026-12-03 a helper process, netrx, did that and passed
+  each frame on a pipe. netd polls every pipe it has with `read_nb` and the
+  frame semaphore without waiting; when a round found nothing it yields,
+  which the kernel turns into a wait for the next pipe write or semaphore
+  release anywhere, at most 250 ms: that is the clock of TCP's
+  retransmissions. netd writes frames to `/net/ether0/data` itself.
 * **The file tree.** netd posts a socketpair end as `/srv/net` and serves
   9P2000 on it. `mount -a /srv/net /net` puts it after `#c/net`, so `/net`
   holds `ether0` and netd's files. Every mount of `/srv/net` (each program
@@ -86,10 +90,13 @@ its fingerprint). A shell on the device sees netd's files after `mount -a
 A conversation lives while a file of it is open or a stream is attached;
 TCP's ends when the last goes (FIN; a reset for one not yet up).
 
-**Why programs do not move their bytes through 9P.** The kernel's 9P client
-has one request at a time per connection (`9p.md`), so a read of a data file
-that waits for the network would hold up every user of `/net`. `data` works
-(a read waits at most 30 s), and is fine at the shell; programs instead
+**Why programs do not move their bytes through 9P.** Until 2026-12-03 the
+kernel's 9P client had one request at a time per connection, so a read of a
+data file that waited for the network held up every user of `/net`. It now
+keeps many in flight and netd keeps up to four such reads waiting
+(`9p.md`, "Many requests at once"), so `data` works beside everything else
+(a read waits at most 30 s) and is fine at the shell; but every piece is a
+request and a reply through the kernel, and programs instead
 attach a **stream**: they make a socketpair, post one end in `/srv` and
 name it after the address (`connect 192.168.7.1!22 nd12.1`); netd takes the
 end and removes the name. The bytes then travel on that pipe pair as
@@ -280,21 +287,24 @@ the first login.
 
 | program | flash | RAM while it runs |
 |--|--|--|
-| netd | 25.2 KB | a 28 KB block (24.5 KB of buffers: 4 conversations x 4 KB, two frames, 9P) |
-| netrx | 1.1 KB | 4 KB |
+| netd | 25.9 KB | a 28 KB block (24.5 KB of buffers: 4 conversations x 4 KB, two frames, 9P; its reader thread's 1 KB stack area; its own stack 2.5 KB, of which 1,744 bytes were used in the Renode run) |
+| netrx | gone (2026-12-03) | it was a 3.5 KB block, a pipe and a process slot |
 | ssh (`-D`, a session) | 37.9 KB | 20 KB, plus the session's hamsh (28 KB at its prompt) |
 | nc, ping | 6.4 KB, 6.1 KB | 4 to 8 KB |
 | exportfs (`-n` added) | 12.7 KB (+1.3) | 12 KB |
 
 The kernel: no code added by the network work (`/dev/random`, section 7,
 came later: 248 bytes); its heap gives each process a 3.5 KB kernel
-stack and each pipe 1 KiB. netd, netrx and their pipes take 9 KB of it; a
+stack and each pipe 1 KiB. netd, netrx and their pipes took 9 KB of it; with
+the reader thread instead of netrx (2026-12-03) netd takes 7.5 KB (two kernel
+stacks, netd's ProcExt, the thread's error string), 1.5 KB less, and the
+program arena 3.5 KB less; a
 conversation with a stream 2 KB more; an ssh session (sshd, hamsh, a
 command, four pipes) about 15 KB. With netd up, an ssh session and a
 command, the kernel heap had 10 KB free, of which files in `/` may not take
 the last 8 (`KernelReserve`): writing more than a few KB to `/tmp` then
 fails with "no space". **In an ssh session one command at a time works; a
-pipeline of two programs usually does not**: with netd, netrx, the ssh
+pipeline of two programs usually does not**: with netd, netrx (now its thread), the ssh
 server and the session's hamsh running, about 8 KB of kernel heap is left,
 and two more processes (3.5 KB of kernel stack each) and a pipe do not fit
 (`ls /bin | wc` there: "OUT OF MEMORY (ENOMEM) loading /bin/wc"; on the

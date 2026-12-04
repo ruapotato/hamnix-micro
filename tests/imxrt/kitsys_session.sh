@@ -417,9 +417,27 @@ sh 'echo bk-dark-2; cat /dev/draw/ctl; cat /dev/audioctl'
 sh "kill $flickpid3"
 sh 'sleep 1'
 key enter
+# ---- threads in a process and 9P with many requests at once (docs/handbook.md,
+# sections 6 and 10): the same programs as make test's shell session
+# (from the card, after /bin: kitsys.sh puts them in /sd/mp3/tbin); before the
+# background play below, whose decoding would take the guest's time; and
+# without the books' play that flick's kill above left playing (its audio
+# buffers are kernel heap, which three threads' kernel stacks need)
+sh 'ps'
+for p in $(tr -d '\r' < $B/shell.out | awk '/PID  PPID/{n=0; delete l} {l[n++]=$0} END{for(i=0;i<n;i++) print l[i]}' | awk '$NF=="play"{print $1}'); do sh "kill $p"; done
+sh 'sleep 1'
+sh 'cat /proc/meminfo'
+sh 'bind -a /sd/mp3/tbin /bin'
+sh 'thrtest'
+sh 'p9test 0 1'                        # one read waiting beside a second request, one server:
+                                        # every thread and exportfs is a kernel stack from the
+                                        # Teensy's kernel heap, 57 KB free by now with the display
+                                        # and the sound running (a second reader's thread, and a
+                                        # second exportfs, did not fit)
 # where play's memory is: PSRAM (EXTMEM_play, boards/teensy41/board.mk).
 # Last, so that its job number does not stand where the flick pids above
 # are read from
 sh 'play "/sd/music/A long tone.wav" &'     # 8 s: still playing at the next line
 sh 'cat /proc/blocks'
 sh 'sleep 9'
+

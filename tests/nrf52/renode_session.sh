@@ -44,6 +44,8 @@ expect "the clocks report" $S '^clocks: HFCLK from the 32 MHz crystal, LFCLK fro
 expect "/bin runs in place from its flash window" $S '^/bin in place at 0x00060000\.\.'
 expect "hamsh runs as a process (its banner)" $S "^hamsh . Hamnix shell"
 expect "a built-in" $S '^hello from hamsh$'
+expect "threads in a process: thrtest passes all its checks" $S '^thr: all checks passed$'
+expect "9P: p9test 1 2 passes (a late answer holds up nobody, Tflush, two reads waiting beside a third request, two servers)" $S '^p9: all checks passed$'
 expect "ls /bin" $S '^hamsh$'
 expect "ls | wc counts the $NPROG programs" $S "^$NPROG $NPROG [0-9]+\$"
 expect "ls | grep" $S '^halt$'

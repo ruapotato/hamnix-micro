@@ -24,6 +24,9 @@
 #   5  the current process's block read/write   read/write    yes   one loaded program: stack,
 #                                                                   code, data (off otherwise)
 #   6  1 KB at the bottom of the current thread's user stack    none / none
+#      (an in-image thread), or the guard at the bottom of a process
+#      thread's stack inside its block (kernel/thr.ad: 256 bytes; a higher
+#      region than 5, so it wins there)
 #   7  1 KB at the bottom of the current thread's kernel stack  none / none
 #   8+ whatever the board adds (board_mpu_extra), e.g. no-access windows over
 #      address ranges where nothing answers (teensy41)
@@ -176,7 +179,7 @@ class MpuCtx:
     kind: uint32                    # 0 kernel thread, 1 in-image unprivileged thread, 2 process
     rbar: uint32                    # region 5 of a process (mpu_proc_rbar/_rasr)
     rasr: uint32
-    pad: uint32
+    r6rasr: uint32                  # RASR of region 6 when r6 != 0; 0 = the 1 KB in-image guard
 
 
 mpu_r6_on: uint32 = 0               # region 6 is programmed (a user-stack guard is in place)
@@ -188,6 +191,14 @@ def mpu_ctx_set(c: Ptr[MpuCtx], ustack_base: uint64, kstack_base: uint64, kind: 
         c[0].r6 = (cast[uint32](ustack_base) & 0xFFFFFFE0) | 0x16
     c[0].r7 = (cast[uint32](kstack_base) & 0xFFFFFFE0) | 0x17
     c[0].kind = kind
+    c[0].r6rasr = 0
+
+
+# A no-access guard of `size` bytes (a power of two >= 32, `base` a multiple
+# of it) as region 6: the bottom of a process thread's stack.
+def mpu_ctx_guard(c: Ptr[MpuCtx], base: uint32, size: uint32):
+    c[0].r6 = (base & 0xFFFFFFE0) | 0x16
+    c[0].r6rasr = MPU_XN | 0x00020000 | ((_log2(size) - 1) << 1) | 1
 
 
 # Set up the MPU for the thread about to run.  Called at every context
@@ -198,7 +209,10 @@ def mpu_switch(c: Ptr[MpuCtx]):
         return
     if c[0].r6 != 0:
         mmio_write32(MPU_RBAR, c[0].r6)
-        mmio_write32(MPU_RASR, MPU_XN | 0x00020000 | (9 << 1) | 1)                    # 1 KB, no access
+        if c[0].r6rasr != 0:
+            mmio_write32(MPU_RASR, c[0].r6rasr)
+        else:
+            mmio_write32(MPU_RASR, MPU_XN | 0x00020000 | (9 << 1) | 1)                # 1 KB, no access
         mpu_r6_on = 1
     elif mpu_r6_on != 0:
         mmio_write32(MPU_RNR, 6)

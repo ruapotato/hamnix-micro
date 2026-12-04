@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- threads inside a process: the system calls.
+#
+# A process may run several threads.  They share everything the process has
+# (its block of memory, its descriptors and /fd names, its directory, its
+# namespace, its note handler) and each has its own registers, its own
+# stack inside the block and its own kernel stack.  Plan 9 gets the same
+# from rfork(RFPROC|RFMEM); without an MMU a child cannot go on running on a
+# copy of the parent's stack at the same addresses, so here the caller says
+# where the new thread's stack is, as with pthread_create:
+#
+#     thr_create(entry, arg, stack, size)   522   -> the thread's id
+#     thr_exit(code)                        523   ends the calling thread only
+#     thread_join(tid, &code)               513   waits for a thread of the same process
+#                                                 (a detached one: until it has ended)
+#     semacquire(addr, block)               524   Plan 9's: take one unit of the word at addr
+#     semrelease(addr, count)               525   ... give `count` back
+#     tsemacquire(addr, ms)                 526   ... wait at most ms
+#     threadint(tid)                        527   the thread's system call gives up (-EINTR)
+#     thr_detach(tid)                       528   nobody will join it: its slot is freed when it ends
+#
+# exit() ends the whole process, as in C.  The process ends when its last
+# thread ends (kernel/sched/core.ad, "threads in a process"), a fault in any
+# thread ends all of them, notes and Ctrl-C are for the process.
+#
+# The stack: at least THR_STACK_MIN bytes, inside the caller's block,
+# 8-byte aligned.  When its start is a multiple of THR_GUARD the lowest
+# THR_GUARD bytes are made a no-access MPU region (region 6) while the
+# thread runs: running off the stack is a fault there, not a write into the
+# heap below it (lib/thread.ad allocates stacks that way).  A frame larger
+# than the guard can step over it, as with the kernel's own 1 KB guards.
+#
+# Why semaphores (Plan 9's semacquire) and not a futex or rendezvous: the
+# kernel keeps no table for them (a waiter records the word's address in its
+# own slot, kernel/sched/core.ad), they need no memory beyond the user's
+# word, a counting semaphore is also a lock (lib/thread.ad: a QLock is a
+# count and a semaphore, and an uncontended lock or unlock makes no system
+# call at all) and a queue of messages between threads.  rendezvous is
+# Plan 9's older primitive and is built from these in a few lines if a
+# program wants it.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import Thread, current_thread, thread_by_tid, thread_create_pthread, thread_start, thread_exit, thread_wait, thread_interrupt, thread_intr_clear, thread_detach_wake, sched_semacquire, sched_semrelease, set_current_errstr, thread_killed, wq_wait, T_UNUSED, T_ZOMBIE, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, WAIT_FOREVER
+from kernel.uaccess import uok
+from fs.ns import ns_ref
+
+THR_GUARD: uint32 = 256             # bytes of MPU guard at the bottom of a thread's stack
+THR_STACK_MIN: uint32 = 512         # above the guard
+
+THR_EINVAL: int64 = -22
+THR_EFAULT: int64 = -14
+THR_EAGAIN: int64 = -11
+THR_ESRCH: int64 = -3
+THR_EPERM: int64 = -1
+
+thr_created: uint64 = 0             # threads made in processes (statistics)
+
+
+def _thr_err(code: int64, msg: Ptr[uint8]) -> int64:
+    set_current_errstr(msg)
+    return code
+
+
+def _thr_in_proc(me: Ptr[Thread]) -> uint32:
+    if (me[0].flags & TF_PROC) == 0:
+        return 0
+    return 1
+
+
+# thr_create(entry, arg, stack, size): a new thread of the calling process
+# that starts in entry(arg) (`def f(arg: uint64)`: it must end with thr_exit,
+# not return).  Returns its id.
+def thr_create(entry: uint64, arg: uint64, stack: uint64, size: uint64) -> int64:
+    me: Ptr[Thread] = current_thread()
+    if _thr_in_proc(me) == 0:
+        return _thr_err(THR_EINVAL, "thr_create: only a process has threads")
+    if me[0].mem_base == 0 and (me[0].flags & TF_THREAD) == 0:
+        # a child of rfork, still on its parent's memory
+        return _thr_err(THR_EINVAL, "thr_create: not before exec")
+    if (stack & 7) != 0 or (size & 7) != 0 or size < cast[uint64](THR_STACK_MIN) or uok(stack, size, 1) == 0:
+        return _thr_err(THR_EINVAL, "thr_create: the stack must be inside the process, 8-byte aligned, at least 512 bytes")
+    if (entry & 1) == 0:
+        return _thr_err(THR_EINVAL, "thr_create: not Thumb code")
+    gsz: uint32 = 0
+    if (stack & cast[uint64](THR_GUARD - 1)) == 0 and size >= cast[uint64](THR_GUARD + THR_STACK_MIN):
+        gsz = THR_GUARD
+    t: Ptr[Thread] = thread_create_pthread(cast[uint32](entry), arg, cast[uint32](stack), cast[uint32](size), gsz, me[0].svc_regs[5])
+    if t == cast[Ptr[Thread]](0):
+        return _thr_err(THR_EAGAIN, "thr_create: out of thread slots or kernel memory")
+    ns_ref(t[0].nsg)
+    thr_created = thr_created + 1
+    tid: int64 = cast[int64](t[0].tid)
+    thread_start(t)
+    return tid
+
+
+# The thread `tid` if it is another thread of the caller's process.
+def _thr_sibling(tid: uint64) -> Ptr[Thread]:
+    me: Ptr[Thread] = current_thread()
+    t: Ptr[Thread] = thread_by_tid(cast[uint32](tid))
+    if t == cast[Ptr[Thread]](0) or t == me or (t[0].flags & TF_PROC) == 0 or t[0].pid != me[0].pid:
+        return cast[Ptr[Thread]](0)
+    return t
+
+
+# thread_join(tid, &code) in a process: wait for a thread it made (not
+# its first thread: that one is the process, whose parent collects it).
+def thr_join(tid: uint64, code: Ptr[int64]) -> int64:
+    t: Ptr[Thread] = _thr_sibling(tid)
+    if t == cast[Ptr[Thread]](0):
+        return 0                        # (a detached thread that has gone: it has ended)
+    if (t[0].flags & TF_THREAD) == 0:
+        return _thr_err(THR_ESRCH, "thread_join: no such thread in this process")
+    if (t[0].flags & TF_DETACHED) != 0:
+        # detached: wait until it has ended (it no longer runs on its stack,
+        # which may then be used again), but collect nothing
+        irq: uint32 = cpu_irq_save()
+        while t[0].tid == cast[uint32](tid) and t[0].state != T_ZOMBIE and t[0].state != T_UNUSED:
+            if thread_killed() != 0:
+                cpu_irq_restore(irq)
+                return _thr_err(-4, "interrupted")
+            wq_wait(&t[0].join_wq, WAIT_FOREVER)
+        cpu_irq_restore(irq)
+        if code != cast[Ptr[int64]](0):
+            code[0] = 0
+        return 0
+    r: int32 = thread_wait(cast[uint32](tid), 0, code)
+    if r == -4:
+        return _thr_err(-4, "interrupted")
+    if r != 0:
+        return _thr_err(THR_ESRCH, "thread_join: no such thread in this process")
+    return 0
+
+
+def _thr_word(addr: uint64) -> uint32:
+    if (addr & 3) != 0 or uok(addr, 4, 1) == 0:
+        return 0
+    return 1
+
+
+def sys_semacquire(addr: uint64, block: uint64) -> int64:
+    if _thr_word(addr) == 0:
+        return _thr_err(THR_EFAULT, "semacquire: not a word of this process")
+    b: uint32 = 0
+    if block != 0:
+        b = 1
+    r: int32 = sched_semacquire(cast[uint32](addr), b, WAIT_FOREVER)
+    if r == -4:
+        return _thr_err(-4, "interrupted")
+    return cast[int64](r)
+
+
+def sys_tsemacquire(addr: uint64, ms: uint64) -> int64:
+    if _thr_word(addr) == 0:
+        return _thr_err(THR_EFAULT, "tsemacquire: not a word of this process")
+    r: int32 = sched_semacquire(cast[uint32](addr), 1, ms)
+    if r == -4:
+        return _thr_err(-4, "interrupted")
+    return cast[int64](r)
+
+
+def sys_semrelease(addr: uint64, count: uint64) -> int64:
+    if _thr_word(addr) == 0:
+        return _thr_err(THR_EFAULT, "semrelease: not a word of this process")
+    if cast[int64](count) < 0 or count > 0x10000:
+        return _thr_err(THR_EINVAL, "semrelease: bad count")
+    return cast[int64](sched_semrelease(cast[uint32](addr), cast[int32](count)))
+
+
+# thr_detach(tid): a thread of this process that nobody will join; when it
+# ends, its slot goes back at once (the reaper's) instead of waiting as a
+# zombie.  Like pthread_detach.
+def sys_thr_detach(tid: uint64) -> int64:
+    t: Ptr[Thread] = _thr_sibling(tid)
+    if t == cast[Ptr[Thread]](0) or (t[0].flags & TF_THREAD) == 0:
+        return _thr_err(THR_ESRCH, "thr_detach: no such thread in this process")
+    thread_detach_wake(t)
+    return 0
+
+
+# threadint(tid): another thread of this process gives up its system call;
+# threadint(0) drops an interrupt meant for the caller that it has not used.
+def sys_threadint(tid: uint64) -> int64:
+    me: Ptr[Thread] = current_thread()
+    if tid == 0 or tid == cast[uint64](me[0].tid):
+        thread_intr_clear(me)
+        return 0
+    t: Ptr[Thread] = _thr_sibling(tid)
+    if t == cast[Ptr[Thread]](0):
+        return _thr_err(THR_ESRCH, "threadint: no such thread in this process")
+    if t[0].state == T_ZOMBIE or t[0].state == T_UNUSED:
+        return 0
+    thread_interrupt(t)
+    return 0

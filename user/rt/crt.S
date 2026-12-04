@@ -218,3 +218,48 @@ hmicro_test_low_stack:
 2:      b       2b
         .size   hmicro_test_low_stack, . - hmicro_test_low_stack
 
+
+/* Atomic operations on a 32-bit word, for lib/thread.ad (threads of one
+ * process share their memory).  LDREX/STREX; an exception between the two
+ * (a context switch) clears the exclusive monitor and the STREX fails, so
+ * the loop retries.  Adder convention: every argument 64 bits wide, the
+ * first in r0:r1, the second in r2:r3, the third at [sp].
+ *
+ * hmicro_aadd(addr, delta) -> the word's new value (sign-extended)       */
+        .section .text.hmicro_aadd, "ax", %progbits
+        .global hmicro_aadd
+        .thumb_func
+        .type   hmicro_aadd, %function
+hmicro_aadd:
+1:      ldrex   r1, [r0]
+        adds    r1, r1, r2
+        strex   r12, r1, [r0]
+        cmp     r12, #0
+        bne     1b
+        mov     r0, r1
+        asrs    r1, r0, #31
+        bx      lr
+        .size   hmicro_aadd, . - hmicro_aadd
+
+/* hmicro_cas(addr, old, new) -> 1 when the word held `old` and now holds
+ * `new`, else 0 (nothing written)                                       */
+        .section .text.hmicro_cas, "ax", %progbits
+        .global hmicro_cas
+        .thumb_func
+        .type   hmicro_cas, %function
+hmicro_cas:
+        ldr     r3, [sp]
+1:      ldrex   r1, [r0]
+        cmp     r1, r2
+        bne     2f
+        strex   r12, r3, [r0]
+        cmp     r12, #0
+        bne     1b
+        movs    r0, #1
+        movs    r1, #0
+        bx      lr
+2:      clrex
+        movs    r0, #0
+        movs    r1, #0
+        bx      lr
+        .size   hmicro_cas, . - hmicro_cas

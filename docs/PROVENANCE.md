@@ -200,7 +200,7 @@ place.
   7748, RFC 8032 and RFC 8439, each checked against OpenSSL through Python's
   `cryptography` when they were generated (tests/crypto/vectors.py), and a
   few made with it.
-* netd, netrx, ping, nc, lib/net/dial.ad: written from RFC 791 (IPv4), 792
+* netd (netrx until 2026-12-03), ping, nc, lib/net/dial.ad: written from RFC 791 (IPv4), 792
   (ICMP), 768 (UDP), 9293 and 6298 (TCP and its retransmission timer), 826
   (ARP), 2131 and 2132 (DHCP), 4861/4443/4291 (as pingd before) and Plan 9's
   ip(3) for the shape of /net.  No code copied.

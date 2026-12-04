@@ -758,8 +758,8 @@ def group_overflow(A, B):
         s0crc = m.crc(A.base, A.s0_size)
         check(prompt(m), "the base image alone (the overflow area erased, as after a first UF2 copy) starts and reaches its prompt")
         po = proc_overflow(m)
-        check(po.get("state") == "none" and po.get("used") == "0" and po.get("base_programs") == "8" and moved_program(m) == "absent",
-              "/proc/overflow: state none (%s); /bin has the base's 8 programs, and seq (a program of the overflow part) is not found"
+        check(po.get("state") == "none" and po.get("used") == "0" and po.get("base_programs") == "9" and moved_program(m) == "absent",
+              "/proc/overflow: state none (%s); /bin has the base's 9 programs (exportfs among them since 2026-12-03), and seq (a program of the overflow part) is not found"
               % po.get("reason"))
         t = shell(m, "ls /bin", "kill")
         check(t is not None and shell(m, "cat /proc/version", "Hamnix Micro " + VERSION) is not None,

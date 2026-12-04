@@ -37,17 +37,22 @@ OPT ?= -Oz
 # tr, idlestat (docs/boards/feather-nrf52840.md, size).
 PROGS_SKIP := crel p9srv_demo srv
 # servosweep drives /dev/servo, which this board has (docs/devices.md); usb,
-# usbdisk and mtpd are the USB port's programs (docs/usb.md), netd (with netrx),
+# usbdisk and mtpd are the USB port's programs (docs/usb.md), netd (a reader thread in it),
 # ping and nc the TCP/IP stack and its tools (docs/net.md): only this board has
 # a USB device controller driver so far
-PROGS_BOARD := servosweep usb usbdisk mtpd netd netrx ping nc ssh
+PROGS_BOARD := servosweep usb usbdisk mtpd netd ping nc ssh
 # The programs that stay in the base image's /bin (below 0xAD000, what a UF2
 # copy installs): the shell, and what is needed to look around, update and
 # recover with the base system alone.  Every other program goes into the
 # overflow part at 0xAD000 (hmicro-overflow.bin, installed by
 # tools/hmflash.py only; docs/update.md, "The overflow part"), and is in
 # /bin only while that part is installed and belongs to this base.
-PROGS_BASE := hamsh halt ls cat echo ps kill rm
+# exportfs is in the base since 2026-12-03: the PC's tools (hm9p.py) reach
+# the files of a base system alone with it, and it keeps the overflow part
+# below 0xE0000 (it grew 13 KB with its threads and authentication), which
+# the /bin MPU window must not pass (0xE0000..0x100000 would open the
+# bootloader to processes).
+PROGS_BASE := hamsh halt ls cat echo ps kill rm exportfs
 # Sizes of kernel tables, program buffers and the shell's arenas on this
 # board: config.ad, progs.ad and shell.ad here.
 # The UARTE's receive path (the console).
@@ -102,9 +107,9 @@ BOARD_IMAGE_MK := boot/nrf52/stage0.mk
 STACK_DEFAULT_BOARD := 2048
 STACK_wc := 3072
 STACK_df := 3072
-STACK_exportfs := 3072
+STACK_exportfs := 6144
 STACK_mtpd := 3072
-STACK_netd := 4096
+STACK_netd := 2560
 STACK_nc := 4096
 STACK_ping := 4096
 STACK_ssh := 8192

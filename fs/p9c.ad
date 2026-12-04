@@ -7,62 +7,70 @@
 # server's connection, a read into Tread, and so on.  The server is whoever
 # is at the other end of the transport:
 #   * a pair of pipes (a socketpair end, usually posted in /srv by a
-#     user-space server: user/progs/exportfs.ad, Hamnix's p9srv_demo.ad);
+#     user-space server: user/progs/exportfs.ad, netd, Hamnix's p9srv_demo.ad);
 #   * a device file that reads and writes bytes (a serial port: a server on
 #     another machine).
 #
 # This is new code.  Hamnix's client (sys/src/9/port/9p_client.ad, 2500
 # lines) lives on Hamnix's descriptor, pipe and socketpair structures and on
 # its Chan layer, and keeps a page cache per connection; none of that exists
-# here.  The wire format is 9P2000 as in lib/9p/9p.ad (Hamnix's library,
-# which the user-space servers use): one request at a time per connection,
-# tag 1, no Tauth (afid is P9C_NOFID, as Hamnix's mount without an afd), no
-# Tflush.
+# here.  The wire format is 9P2000 as in lib/9p/9p.ad.
 #
-# A connection is shared by every namespace entry and open file that uses
-# it (a reference each); the last reference closes the transport, which is
-# how the server learns that it can stop.  Fids: 0 is the root of the
-# attach, 1..31 are handed out here.
+# MANY REQUESTS AT ONCE.  A connection has P9C_TAGS tags (boards/<board>/
+# config.ad).  Every request takes a free one, so the processes and threads
+# that use one mount do not wait for each other's replies: a read that the
+# server answers only when data arrives (netd's /net/tcp/N/data, a pipe in
+# exportfs's namespace) no longer holds up every other user of the mount.
+# Requests go out one at a time (a mutex for the sending side only); replies
+# come back in whatever order the server sends them.  Whoever waits for a
+# reply and finds nobody reading becomes the reader: it reads one message
+# off the wire, puts it into the buffer of the request whose tag it carries,
+# wakes the waiters and gives the reader's part up again, so that one whose
+# reply has come can return and another can read the next message (Plan 9's
+# mount driver does the same).
 #
-# A request whose caller is interrupted (Ctrl-C, a note) while it waits for
-# the reply leaves the reply on the wire; the next request on the
-# connection reads it away first.  Every point at which the wait can be
-# interrupted is one from which the connection gets back into step: before
-# anything of the request was sent (nothing is owed), after all of it was
-# sent (one reply is owed; a size field read in part is kept in `hdr`), or
-# in the middle of reading a reply (`rx_left` bytes are still to come).
-# Only a request that was sent in part cannot be recovered from.  A caller
-# that is itself interrupted while it reads such replies away fails with
-# "interrupted" and leaves the connection as it found it.
+# Buffers: a connection keeps one message buffer (msize bytes) for the
+# request that runs alone, which is the usual case; a second request at the
+# same time gets a buffer from the kernel heap for as long as it runs, and
+# waits for one when the heap has none.  Small requests that nobody waits for
+# (Tclunk of a forgotten fid, Tflush) need no buffer.
+#
+# TFLUSH.  A caller interrupted while it waits (Ctrl-C, a note, threadint)
+# sends Tflush(oldtag) and returns "interrupted" at once.  The old tag stays
+# taken until the server's Rflush comes (9P2000: a tag may not be used again
+# before that, and a reply to the old request may still come first; it is
+# read away).  A caller interrupted before its request went out owes nothing;
+# a request that went out in part ends the connection (it cannot get back
+# into step).  When no tag is free for the Tflush, or another sender holds
+# the line, the old request's reply is simply read away when it comes.
+#
+# A reader interrupted in the middle of a message leaves what it has read in
+# the connection (rx_*) and the next reader goes on from there; the buffer the
+# message goes to stays with its tag until the message is complete.
 #
 # A fid whose owner could not tell the server that it is done with it (the
 # owner was ended while a server did not answer, or a fault ended it) is
 # not forgotten: its number stays taken and it is clunked before the next
 # request anybody makes on the connection (`unclunked`).
 #
-# Why there is no Tflush.  Tflush lets a client tell the server to abandon
-# a request.  The servers at the other end here (exportfs, hm9pd.py,
-# Hamnix's p9srv_demo) take one request at a time: one that is blocked in a
-# request does not read the Tflush until that request is over, at which
-# point it answers the old request first.  For such a server "read the old
-# reply away" is exactly as good, and it needs no second tag.  A server
-# that does not answer for good holds up every user of its mount; each of
-# them can be interrupted, and the mount can be unmounted.
-#
-# A server that goes away makes every later request fail with P9C_EIO ("9P:
-# the server has gone").
+# A connection is shared by every namespace entry and open file that uses
+# it (a reference each); the last reference closes the transport, which is
+# how the server learns that it can stop.  Fids: 0 is the root of the
+# attach, 1..31 are handed out here.  A server that goes away makes every
+# later request fail with P9C_EIO ("9P: the server has gone").
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
-from kernel.sched.core import set_current_errstr, thread_killed
-from kernel.rt import rt_memcpy
+from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, mutex_trylock
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, set_current_errstr, thread_killed, WAIT_FOREVER
+from kernel.rt import rt_memcpy, rt_memset
 from kernel.pipe import pipe_read, pipe_write, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer
 from fs.devtree import devtree_read, devtree_write
 from mm.slab import kmalloc, kfree
-from board.config import P9C_MSIZE
+from board.config import P9C_MSIZE, P9C_MAX, P9C_TAGS
 
-P9C_MAX: uint32 = 4                 # = the dimension of p9_conns
-# P9C_MSIZE (one message: its data and the largest header): boards/<board>/config.ad
+# P9C_MSIZE (one message: its data and the largest header), P9C_MAX
+# (connections) and P9C_TAGS (requests at once on one connection):
+# boards/<board>/config.ad
 P9C_IOHDR: uint32 = 24
 P9C_PIPES: uint32 = 1
 P9C_DEVICE: uint32 = 2
@@ -77,8 +85,10 @@ P9C_EINTR: int32 = -4
 P9C_EACCES: int32 = -13
 
 P9C_TVERSION: uint32 = 100
+P9C_TAUTH: uint32 = 102
 P9C_TATTACH: uint32 = 104
 P9C_RERROR: uint32 = 107
+P9C_TFLUSH: uint32 = 108
 P9C_TWALK: uint32 = 110
 P9C_TOPEN: uint32 = 112
 P9C_TCREATE: uint32 = 114
@@ -88,7 +98,20 @@ P9C_TCLUNK: uint32 = 120
 P9C_TREMOVE: uint32 = 122
 P9C_TSTAT: uint32 = 124
 P9C_NOFID: uint32 = 0xFFFFFFFF
+P9C_NOTAG: uint32 = 0xFFFF
 P9C_QTDIR: uint32 = 0x80
+
+# What a tag is doing (P9Conn.tst)
+TG_FREE: uint32 = 0
+TG_WAIT: uint32 = 1                 # a caller waits for its reply
+TG_DONE: uint32 = 2                 # the reply is in the tag's buffer; its caller takes it
+TG_DRAIN: uint32 = 3                # nobody waits: the reply is read away, then the tag is free
+TG_FLUSHED: uint32 = 4              # a Tflush was sent for it: its reply (if any) is read away,
+                                    # the tag is free when the Tflush's Rflush comes
+TG_FLUSH: uint32 = 5                # a Tflush nobody waits for: its Rflush frees it and the old tag
+TG_PREP: uint32 = 6                 # taken; the request is being built
+
+RX_NONE: uint32 = 0xFFFF
 
 
 class P9Conn:
@@ -100,39 +123,62 @@ class P9Conn:
     msize: uint32
     fids: uint32                    # bit n: fid n is in use
     dead: uint32
-    owed: uint32                    # replies still on the wire that nobody waits for
-    rx_left: uint32                 # ... and what is left of one that was half read
-    hdr_n: uint32                   # bytes of an owed reply's size field read so far
-    hdr: Array[4, uint8]            # ... and those bytes
-    sent: uint32                    # the request of the _rpc under way (or last made) was sent
     unclunked: uint32               # bit n: fid n must be clunked before the next request
+    reader: uint32                  # 1: a thread is reading replies off the wire
+    buf: uint64                     # the connection's own message buffer
+    buf_busy: uint32                # ... is a request's now
+    inflight: uint32                # tags taken now
+    peak: uint32                    # the most tags taken at once (statistics)
+    flushes: uint32                 # Tflush sent (statistics)
     interrupted: uint64             # requests whose caller did not wait for the reply (statistics)
-    buf: uint64                     # msize bytes: the request, then its reply
     calls: uint64                   # requests sent (statistics)
-    lock: Mutex
+    # a reply being read: what came of its header, what is left of its body,
+    # where the body goes (0: thrown away) and for which tag
+    rx_hn: uint32
+    rx_body: uint32                 # 1: the header is complete, the body is being read
+    rx_size: uint32
+    rx_left: uint32
+    rx_slot: uint32
+    rx_dst: uint64
+    rx_hdr: Array[8, uint8]
+    tx: Mutex                       # one sender at a time
+    wq: WaitQueue                   # waiters: for a reply, the reader's part, a tag, a buffer
+    # the tags (P9C_TAGS of each), in one block of the kernel heap while the
+    # connection exists (a board with many connections pays for those mounted)
+    tst: Ptr[uint32]                # tag i+1: TG_*
+    tbuf: Ptr[uint64]               # ... its buffer (0: none)
+    tsize: Ptr[uint32]              # ... the size of its reply
+    told: Ptr[uint32]               # ... for a Tflush: the index of the tag it flushes
+    tmem: uint64                    # the block
     name: Array[24, uint8]          # the /srv name it was mounted from, or ""
 
 
-p9_conns: Array[4, P9Conn]
+# The connections: each in the kernel heap from the first time its slot is
+# used, and kept (its lock is in the dead-thread registry, kernel/sync.ad);
+# a board pays for the connections it has had at once, not for P9C_MAX.
+p9_cp: Array[P9C_MAX, uint64]
 p9_ready: uint32 = 0
 p9_live: uint32 = 0                 # connections in use (statistics)
+p9_bufs_extra: uint64 = 0           # buffers taken from the heap for a second request at once
+p9_junk: Array[64, uint8]           # where bytes nobody wants go (only ever written)
 
 
 def p9c_init():
     i: uint32 = 0
     while i < P9C_MAX:
-        p9_conns[i].used = 0
-        mutex_init(&p9_conns[i].lock)
-        mutex_register(&p9_conns[i].lock)
+        p9_cp[i] = 0
         i = i + 1
     p9_ready = 1
 
 
+# Whether slot n holds a connection now.
+def _live(n: uint64) -> uint32:
+    if n >= cast[uint64](P9C_MAX) or p9_cp[n] == 0:
+        return 0
+    return cast[Ptr[P9Conn]](p9_cp[n])[0].used
+
+
 # ---------------------------------------------------------------- the wire
-def _b(c: Ptr[P9Conn]) -> Ptr[uint8]:
-    return cast[Ptr[uint8]](c[0].buf)
-
-
 def _p16(b: Ptr[uint8], o: uint32, v: uint32) -> uint32:
     b[o] = cast[uint8](v & 255)
     b[o + 1] = cast[uint8]((v >> 8) & 255)
@@ -162,14 +208,9 @@ def _pstr(b: Ptr[uint8], o: uint32, s: Ptr[uint8], n: uint32) -> uint32:
     return o + 2 + n
 
 
-# Start a request: size[4] (filled in by _rpc) type[1] tag[2] fid[4].
-def _head(c: Ptr[P9Conn], t: uint32, fid: uint32) -> uint32:
-    b: Ptr[uint8] = _b(c)
-    b[4] = cast[uint8](t)
-    _p16(b, 5, 1)
-    return _p32(b, 7, fid)
-
-
+# Send n bytes.  The sending mutex is held.  0; P9C_EINTR when the caller
+# was interrupted before a byte went out; P9C_EIO otherwise (half a request
+# on the wire, or nobody reads: the connection is dead).
 def _tx(c: Ptr[P9Conn], p: Ptr[uint8], n: uint32) -> int32:
     done: uint32 = 0
     while done < n:
@@ -180,68 +221,310 @@ def _tx(c: Ptr[P9Conn], p: Ptr[uint8], n: uint32) -> int32:
         else:
             r = devtree_write(cast[uint32](c[0].rp), at, cast[uint64](n - done), 0)
         if r == -4 and done == 0:
-            return P9C_EINTR            # interrupted before a byte went out: nothing is owed
+            return P9C_EINTR
         if r <= 0:
-            c[0].dead = 1               # half a request is on the wire, or nobody reads
+            _die(c)
             return P9C_EIO
         done = done + cast[uint32](r)
     return 0
 
 
-# Read n bytes.  0; P9C_EINTR when the caller was interrupted (got[0] says
-# how much had arrived); P9C_EIO when the server has gone.
-def _rx(c: Ptr[P9Conn], p: Ptr[uint8], n: uint32, got: Ptr[uint32]) -> int32:
-    got[0] = 0
-    while got[0] < n:
-        r: int64 = 0
-        at: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](p) + cast[uint64](got[0]))
-        if c[0].kind == P9C_PIPES:
-            r = pipe_read(c[0].rp, at, cast[uint64](n - got[0]), 0)
-        else:
-            r = devtree_read(cast[uint32](c[0].rp), at, cast[uint64](n - got[0]), 0)
-        if r == -4:
-            return P9C_EINTR
-        if r <= 0:
-            c[0].dead = 1
+# Read up to n bytes (at least one).  The count; P9C_EINTR; P9C_EIO.
+def _rx(c: Ptr[P9Conn], p: Ptr[uint8], n: uint32) -> int32:
+    r: int64 = 0
+    if c[0].kind == P9C_PIPES:
+        r = pipe_read(c[0].rp, p, cast[uint64](n), 0)
+    else:
+        r = devtree_read(cast[uint32](c[0].rp), p, cast[uint64](n), 0)
+    if r == -4:
+        return P9C_EINTR
+    if r <= 0:
+        _die(c)
+        return P9C_EIO
+    return cast[int32](r)
+
+
+def _die(c: Ptr[P9Conn]):
+    c[0].dead = 1
+    wq_wake_all(&c[0].wq)
+
+
+# ---------------------------------------------------------------- tags and buffers
+# Give a tag's buffer back.  Critical section.
+def _buf_drop(c: Ptr[P9Conn], i: uint32) -> uint64:
+    b: uint64 = c[0].tbuf[i]
+    c[0].tbuf[i] = 0
+    if b == 0:
+        return 0
+    if b == c[0].buf:
+        c[0].buf_busy = 0
+        return 0
+    return b                            # the caller kfrees it outside the section
+
+
+# Free tag i.  Critical section; returns a buffer for the caller to kfree.
+def _tag_free(c: Ptr[P9Conn], i: uint32) -> uint64:
+    b: uint64 = _buf_drop(c, i)
+    c[0].tst[i] = TG_FREE
+    c[0].told[i] = 0
+    c[0].inflight = c[0].inflight - 1
+    wq_wake_all(&c[0].wq)
+    return b
+
+
+# A free tag (index), marked TG_PREP; with `want_buf` also a message buffer.
+# Waits while there is none.  P9C_EINTR, P9C_EIO.
+def _tag_get(c: Ptr[P9Conn], want_buf: uint32) -> int32:
+    extra: uint64 = 0
+    irq: uint32 = cpu_irq_save()
+    while 1 == 1:
+        if c[0].dead != 0:
+            cpu_irq_restore(irq)
+            if extra != 0:
+                kfree(extra)
             return P9C_EIO
-        got[0] = got[0] + cast[uint32](r)
+        i: uint32 = 0
+        while i < P9C_TAGS and c[0].tst[i] != TG_FREE:
+            i = i + 1
+        if i < P9C_TAGS:
+            if want_buf == 0:
+                c[0].tst[i] = TG_PREP
+                c[0].tbuf[i] = 0
+                break
+            if c[0].buf_busy == 0:
+                c[0].buf_busy = 1
+                c[0].tst[i] = TG_PREP
+                c[0].tbuf[i] = c[0].buf
+                break
+            if extra != 0:
+                c[0].tst[i] = TG_PREP
+                c[0].tbuf[i] = extra
+                extra = 0
+                p9_bufs_extra = p9_bufs_extra + 1
+                break
+            # a second request at once: a buffer from the heap (outside the
+            # section), then look again
+            cpu_irq_restore(irq)
+            extra = kmalloc(cast[uint64](c[0].msize))
+            irq = cpu_irq_save()
+            if extra != 0:
+                continue
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            if extra != 0:
+                kfree(extra)
+            return P9C_EINTR
+        wq_wait(&c[0].wq, 50)           # a tag or a buffer comes free (or the heap has room again)
+    c[0].tsize[i] = 0
+    c[0].told[i] = 0
+    c[0].inflight = c[0].inflight + 1
+    if c[0].inflight > c[0].peak:
+        c[0].peak = c[0].inflight
+    cpu_irq_restore(irq)
+    if extra != 0:
+        kfree(extra)
+    return cast[int32](i)
+
+
+def _tag_put(c: Ptr[P9Conn], i: uint32):
+    irq: uint32 = cpu_irq_save()
+    b: uint64 = _tag_free(c, i)
+    cpu_irq_restore(irq)
+    if b != 0:
+        kfree(b)
+
+
+def _tb(c: Ptr[P9Conn], i: uint32) -> Ptr[uint8]:
+    return cast[Ptr[uint8]](c[0].tbuf[i])
+
+
+# Start a request in tag i's buffer: size[4] (filled in by _rpc) type[1]
+# tag[2] fid[4].
+def _head(c: Ptr[P9Conn], i: uint32, t: uint32, fid: uint32) -> uint32:
+    b: Ptr[uint8] = _tb(c, i)
+    b[4] = cast[uint8](t)
+    _p16(b, 5, i + 1)
+    return _p32(b, 7, fid)
+
+
+# ---------------------------------------------------------------- the reader
+# A reply has come completely for tag slot `s` (RX_NONE: a tag nobody
+# knows).  Critical section; returns a buffer to kfree.
+def _deliver(c: Ptr[P9Conn], s: uint32) -> uint64:
+    if s >= P9C_TAGS:
+        return 0
+    st: uint32 = c[0].tst[s]
+    if st == TG_WAIT:
+        c[0].tsize[s] = c[0].rx_size
+        c[0].tst[s] = TG_DONE
+        wq_wake_all(&c[0].wq)
+        return 0
+    if st == TG_DRAIN:
+        return _tag_free(c, s)
+    if st == TG_FLUSHED:
+        return _buf_drop(c, s)          # its tag waits for the Rflush
+    if st == TG_FLUSH:
+        o: uint32 = c[0].told[s]
+        b: uint64 = 0
+        if o < P9C_TAGS and c[0].tst[o] == TG_FLUSHED:
+            b = _tag_free(c, o)
+        b2: uint64 = _tag_free(c, s)
+        if b2 != 0:
+            kfree(b2)                   # (never: a Tflush has no buffer)
+        return b
     return 0
 
 
-# Read replies away that an interrupted caller left behind.  0;
-# P9C_EINTR when this caller is interrupted too (the connection stays in
-# step: what was read of a size field is in hdr, of a body in rx_left).
-def _drain(c: Ptr[P9Conn]) -> int32:
-    junk: Array[64, uint8]
-    got: uint32 = 0
-    while c[0].owed != 0 or c[0].rx_left != 0:
-        if c[0].rx_left == 0:
-            rc: int32 = _rx(c, &c[0].hdr[c[0].hdr_n], 4 - c[0].hdr_n, &got)
-            c[0].hdr_n = c[0].hdr_n + got
-            if rc != 0:
-                return rc
-            c[0].hdr_n = 0
-            sz: uint32 = _g32(&c[0].hdr[0], 0)
-            if sz < 7 or sz > c[0].msize:
-                c[0].dead = 1           # not a 9P message: no way back into step
-                return P9C_EIO
-            c[0].rx_left = sz - 4
-            c[0].owed = c[0].owed - 1
-        while c[0].rx_left != 0:
-            k: uint32 = c[0].rx_left
-            if k > 64:
-                k = 64
-            rc2: int32 = _rx(c, &junk[0], k, &got)
-            c[0].rx_left = c[0].rx_left - got
-            if rc2 != 0:
-                return rc2
+# Read one message off the wire (going on with one that is half read) and
+# hand it to its tag.  The caller is the reader.  0; P9C_EINTR (what was
+# read is kept); P9C_EIO.
+def _read_one(c: Ptr[P9Conn]) -> int32:
+    while c[0].rx_body == 0:
+        r: int32 = _rx(c, &c[0].rx_hdr[c[0].rx_hn], 7 - c[0].rx_hn)
+        if r < 0:
+            return r
+        c[0].rx_hn = c[0].rx_hn + cast[uint32](r)
+        if c[0].rx_hn < 7:
+            continue
+        size: uint32 = _g32(&c[0].rx_hdr[0], 0)
+        if size < 7 or size > c[0].msize:
+            _die(c)                     # not a 9P message: no way back into step
+            return P9C_EIO
+        tag: uint32 = _g16(&c[0].rx_hdr[0], 5)
+        s: uint32 = RX_NONE
+        if tag == P9C_NOTAG:
+            s = 0                       # Tversion's (it runs alone, on tag slot 0)
+        elif tag >= 1 and tag <= P9C_TAGS:
+            s = tag - 1
+        irq: uint32 = cpu_irq_save()
+        dst: uint64 = 0
+        if s != RX_NONE and c[0].tst[s] != TG_FREE and c[0].tst[s] != TG_PREP and c[0].tbuf[s] != 0:
+            dst = c[0].tbuf[s]
+            rt_memcpy(dst, cast[uint64](&c[0].rx_hdr[0]), 7)
+        elif s != RX_NONE and (c[0].tst[s] == TG_FREE or c[0].tst[s] == TG_PREP):
+            s = RX_NONE                 # a reply to a tag nobody has: thrown away
+        c[0].rx_dst = dst
+        c[0].rx_slot = s
+        c[0].rx_size = size
+        c[0].rx_left = size - 7
+        c[0].rx_body = 1
+        cpu_irq_restore(irq)
+    while c[0].rx_left != 0:
+        k: uint32 = c[0].rx_left
+        at: Ptr[uint8] = &p9_junk[0]
+        if c[0].rx_dst != 0:
+            at = cast[Ptr[uint8]](c[0].rx_dst + cast[uint64](c[0].rx_size - c[0].rx_left))
+        elif k > 64:
+            k = 64
+        r2: int32 = _rx(c, at, k)
+        if r2 < 0:
+            return r2
+        c[0].rx_left = c[0].rx_left - cast[uint32](r2)
+    irq2: uint32 = cpu_irq_save()
+    c[0].rx_body = 0
+    c[0].rx_hn = 0
+    b: uint64 = _deliver(c, c[0].rx_slot)
+    c[0].rx_dst = 0
+    cpu_irq_restore(irq2)
+    if b != 0:
+        kfree(b)
     return 0
 
 
-# Clunk the fids whose owners could not (see the top).  The requests go out
-# from a buffer of their own, because the caller's request is in the
-# connection's; each reply is owed and read away.  The connection's lock is
-# held.  0, or what stopped it.
+# Wait for tag i's reply, reading the wire when nobody else does.  0 when
+# it has come; P9C_EINTR (the caller was interrupted; the reply is still
+# owed); P9C_EIO.
+def _await(c: Ptr[P9Conn], i: uint32) -> int32:
+    irq: uint32 = cpu_irq_save()
+    while c[0].tst[i] == TG_WAIT:
+        if c[0].dead != 0:
+            if c[0].reader != 0 and c[0].rx_body != 0 and c[0].rx_slot == i:
+                # another thread is reading this request's reply into its
+                # buffer right now: the buffer becomes the connection's
+                c[0].tst[i] = TG_DRAIN
+            cpu_irq_restore(irq)
+            return P9C_EIO
+        if c[0].reader == 0:
+            c[0].reader = 1
+            cpu_irq_restore(irq)
+            r: int32 = _read_one(c)
+            irq = cpu_irq_save()
+            c[0].reader = 0
+            wq_wake_all(&c[0].wq)       # the next reader, or the owner of what came
+            if r == P9C_EIO:
+                cpu_irq_restore(irq)
+                return r
+            if r == P9C_EINTR and c[0].tst[i] == TG_WAIT:
+                cpu_irq_restore(irq)
+                return r
+            continue
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return P9C_EINTR
+        wq_wait(&c[0].wq, WAIT_FOREVER)
+    cpu_irq_restore(irq)
+    return 0
+
+
+# The caller of tag i stops waiting (interrupted).  Its request went out
+# whole: try to tell the server (Tflush); either way the reply, if it still
+# comes, is read away and the tag freed then.
+def _abandon(c: Ptr[P9Conn], i: uint32):
+    irq: uint32 = cpu_irq_save()
+    c[0].interrupted = c[0].interrupted + 1
+    if c[0].tst[i] != TG_WAIT:
+        # the reply came after all, just now: nobody takes it
+        b0: uint64 = _tag_free(c, i)
+        cpu_irq_restore(irq)
+        if b0 != 0:
+            kfree(b0)
+        return
+    c[0].tst[i] = TG_DRAIN
+    j: uint32 = 0
+    if c[0].dead == 0:
+        while j < P9C_TAGS and c[0].tst[j] != TG_FREE:
+            j = j + 1
+    else:
+        j = P9C_TAGS
+    if j < P9C_TAGS:
+        c[0].tst[j] = TG_PREP
+        c[0].tbuf[j] = 0
+        c[0].inflight = c[0].inflight + 1
+    cpu_irq_restore(irq)
+    if j == P9C_TAGS:
+        return
+    m: Array[12, uint8]
+    _p32(&m[0], 0, 9)
+    m[4] = cast[uint8](P9C_TFLUSH)
+    _p16(&m[0], 5, j + 1)
+    _p16(&m[0], 7, i + 1)
+    sent: int32 = -1
+    if mutex_trylock(&c[0].tx) == 0:
+        irq = cpu_irq_save()
+        go: uint32 = 0
+        if c[0].tst[i] == TG_DRAIN:
+            c[0].tst[i] = TG_FLUSHED    # from now on it waits for the Rflush
+            c[0].told[j] = i
+            c[0].tst[j] = TG_FLUSH
+            go = 1
+        cpu_irq_restore(irq)
+        if go != 0:
+            sent = _tx(c, &m[0], 9)
+            if sent == 0:
+                c[0].flushes = c[0].flushes + 1
+                c[0].calls = c[0].calls + 1
+            elif sent == P9C_EINTR:
+                irq = cpu_irq_save()
+                if c[0].tst[i] == TG_FLUSHED:
+                    c[0].tst[i] = TG_DRAIN
+                cpu_irq_restore(irq)
+        mutex_unlock(&c[0].tx)
+    if sent != 0:
+        _tag_put(c, j)                  # no Tflush went out
+
+
+# Send the Tclunks of fids whose owners could not (see the top).  The
+# sending mutex is held.  0, or what stopped it.
 def _clunk_left(c: Ptr[P9Conn]) -> int32:
     m: Array[12, uint8]
     while c[0].unclunked != 0:
@@ -251,22 +534,36 @@ def _clunk_left(c: Ptr[P9Conn]) -> int32:
         if fid == 32:
             c[0].unclunked = 0
             break
+        irq: uint32 = cpu_irq_save()
+        j: uint32 = 0
+        while j < P9C_TAGS and c[0].tst[j] != TG_FREE:
+            j = j + 1
+        if j == P9C_TAGS:
+            cpu_irq_restore(irq)
+            return 0                    # later: every tag is in use
+        c[0].tst[j] = TG_PREP
+        c[0].tbuf[j] = 0
+        c[0].inflight = c[0].inflight + 1
+        cpu_irq_restore(irq)
         _p32(&m[0], 0, 11)
         m[4] = cast[uint8](P9C_TCLUNK)
-        _p16(&m[0], 5, 1)
+        _p16(&m[0], 5, j + 1)
         _p32(&m[0], 7, fid)
+        irq = cpu_irq_save()
+        c[0].tst[j] = TG_DRAIN          # its reply (or error) is read away
+        cpu_irq_restore(irq)
         rc: int32 = _tx(c, &m[0], 11)
         if rc != 0:
+            irq = cpu_irq_save()
+            if c[0].tst[j] == TG_DRAIN:
+                b: uint64 = _tag_free(c, j)
+            cpu_irq_restore(irq)
             return rc
         c[0].calls = c[0].calls + 1
-        irq: uint32 = cpu_irq_save()
+        irq = cpu_irq_save()
         c[0].unclunked = c[0].unclunked & (0xFFFFFFFF ^ (cast[uint32](1) << fid))
         c[0].fids = c[0].fids & (0xFFFFFFFF ^ (cast[uint32](1) << fid))
         cpu_irq_restore(irq)
-        c[0].owed = c[0].owed + 1
-        rc = _drain(c)
-        if rc != 0:
-            return rc
     return 0
 
 
@@ -284,83 +581,93 @@ def _errno_of(e: Ptr[uint8], n: uint32) -> int32:
     return P9C_EIO
 
 
-# Send the request of n bytes in the buffer and read its reply into the
-# buffer.  The connection's lock is held.  Returns the reply's size, or a
-# negative errno with the error string set (the server's, for an Rerror).
-def _rpc(c: Ptr[P9Conn], n: uint32) -> int32:
-    b: Ptr[uint8] = _b(c)
-    got: uint32 = 0
+# Send the request of n bytes in tag i's buffer and wait for its reply,
+# which lands in the same buffer.  Returns the reply's size, or a negative
+# errno with the error string set (the server's, for an Rerror).  sent[0]
+# says whether the request reached the server whole.  The tag stays taken
+# (the caller reads the reply, then _tag_put) unless the caller was
+# interrupted after it went out: then it belongs to the connection (Tflush,
+# _abandon) and must not be put.
+def _rpc(c: Ptr[P9Conn], i: uint32, n: uint32, sent: Ptr[uint32]) -> int32:
+    b: Ptr[uint8] = _tb(c, i)
+    sent[0] = 0
     if c[0].dead != 0:
         set_current_errstr("9P: the server has gone")
         return P9C_EIO
     want: uint32 = cast[uint32](b[4]) + 1
-    c[0].sent = 0
-    rc: int32 = _drain(c)
+    _p32(b, 0, n)
+    mutex_lock(&c[0].tx)
+    rc: int32 = _clunk_left(c)
     if rc == 0:
-        rc = _clunk_left(c)
-    if rc == 0:
-        _p32(b, 0, n)
+        irq: uint32 = cpu_irq_save()
+        c[0].tst[i] = TG_WAIT
+        cpu_irq_restore(irq)
         rc = _tx(c, b, n)
+        if rc != 0:
+            irq = cpu_irq_save()
+            c[0].tst[i] = TG_PREP
+            cpu_irq_restore(irq)
+    mutex_unlock(&c[0].tx)
     if rc != 0:
         if rc == P9C_EINTR:
             set_current_errstr("interrupted")
         else:
             set_current_errstr("9P: the server has gone")
         return rc
-    c[0].sent = 1
+    sent[0] = 1
     c[0].calls = c[0].calls + 1
-    rc = _rx(c, b, 4, &got)
+    rc = _await(c, i)
     if rc == P9C_EINTR:
-        # the reply is owed; what has come of its size field is kept
-        c[0].owed = c[0].owed + 1
-        c[0].interrupted = c[0].interrupted + 1
-        c[0].hdr_n = got
-        hk: uint32 = 0
-        while hk < got:
-            c[0].hdr[hk] = b[hk]
-            hk = hk + 1
+        _abandon(c, i)
         set_current_errstr("interrupted")
         return P9C_EINTR
-    size: uint32 = 0
-    if rc == 0:
-        size = _g32(b, 0)
-        if size < 7 or size > c[0].msize:
-            c[0].dead = 1
-            rc = P9C_EIO
-    if rc == 0:
-        rc = _rx(c, cast[Ptr[uint8]](cast[uint64](b) + 4), size - 4, &got)
-        if rc == P9C_EINTR:
-            c[0].rx_left = size - 4 - got
-            c[0].interrupted = c[0].interrupted + 1
-            set_current_errstr("interrupted")
-            return P9C_EINTR
     if rc != 0:
-        c[0].dead = 1
         set_current_errstr("9P: the server has gone")
         return P9C_EIO
+    size: uint32 = c[0].tsize[i]
     t: uint32 = cast[uint32](b[4])
-    if t == P9C_RERROR:
+    if t == P9C_RERROR and size >= 9:
         el: uint32 = _g16(b, 7)
         if el > size - 9:
             el = size - 9
         es: Array[64, uint8]
-        i: uint32 = 0
-        while i < el and i < 63:
-            es[i] = b[9 + i]
-            i = i + 1
-        es[i] = 0
+        k: uint32 = 0
+        while k < el and k < 63:
+            es[k] = b[9 + k]
+            k = k + 1
+        es[k] = 0
         set_current_errstr(&es[0])
-        return _errno_of(&es[0], i)
+        return _errno_of(&es[0], k)
     if t != want:
-        c[0].dead = 1
+        _die(c)
         set_current_errstr("9P: the server answered with the wrong message")
         return P9C_EIO
     return cast[int32](size)
 
 
+# The end of an operation's use of tag i: put it back, unless _rpc handed it
+# to the connection (interrupted after the request went out).
+def _op_end(c: Ptr[P9Conn], i: uint32, r: int32, sent: uint32):
+    if r == P9C_EINTR and sent != 0:
+        return
+    irq: uint32 = cpu_irq_save()
+    st: uint32 = c[0].tst[i]
+    cpu_irq_restore(irq)
+    if st == TG_DRAIN or st == TG_FLUSHED:
+        return                          # the connection's now (_await, a dead line)
+    _tag_put(c, i)
+
+
 # ---------------------------------------------------------------- connections
 def _conn(n: uint32) -> Ptr[P9Conn]:
-    return &p9_conns[n]
+    return cast[Ptr[P9Conn]](p9_cp[n])
+
+
+# Connection n for /proc; 0 when slot n holds none.
+def p9c_conn(n: uint32) -> Ptr[P9Conn]:
+    if _live(cast[uint64](n)) == 0:
+        return cast[Ptr[P9Conn]](0)
+    return _conn(n)
 
 
 # The transport's own references: a reader of rp, a writer of wp.
@@ -374,8 +681,18 @@ def _close(c: Ptr[P9Conn]):
     if c[0].kind == P9C_PIPES:
         pipe_close_reader(c[0].rp)
         pipe_close_writer(c[0].wp)
+    i: uint32 = 0
+    while i < P9C_TAGS:
+        b: uint64 = c[0].tbuf[i]
+        if b != 0 and b != c[0].buf:
+            kfree(b)
+        c[0].tbuf[i] = 0
+        c[0].tst[i] = TG_FREE
+        i = i + 1
     kfree(c[0].buf)
     c[0].buf = 0
+    kfree(c[0].tmem)
+    c[0].tmem = 0
     c[0].used = 0
     p9_live = p9_live - 1
 
@@ -384,8 +701,8 @@ def _close(c: Ptr[P9Conn]):
 def p9c_get(n: uint64) -> int64:
     r: int64 = -1
     irq: uint32 = cpu_irq_save()
-    if n < cast[uint64](P9C_MAX) and p9_conns[n].used != 0:
-        p9_conns[n].refs = p9_conns[n].refs + 1
+    if _live(n) != 0:
+        _conn(cast[uint32](n))[0].refs = _conn(cast[uint32](n))[0].refs + 1
         r = 0
     cpu_irq_restore(irq)
     return r
@@ -393,7 +710,7 @@ def p9c_get(n: uint64) -> int64:
 
 # Drop a reference; the last one closes the transport.
 def p9c_put(n: uint64) -> int64:
-    if n >= cast[uint64](P9C_MAX):
+    if n >= cast[uint64](P9C_MAX) or p9_cp[n] == 0:
         return -1
     last: uint32 = 0
     irq: uint32 = cpu_irq_save()
@@ -410,16 +727,17 @@ def p9c_put(n: uint64) -> int64:
 
 # "/srv/NAME" for the rendered namespace; 0 when it was not mounted from /srv.
 def p9c_name(n: uint64, buf: Ptr[uint8], cap: uint64) -> uint64:
-    if n >= cast[uint64](P9C_MAX) or p9_conns[n].used == 0 or p9_conns[n].name[0] == 0:
+    if _live(n) == 0 or _conn(cast[uint32](n))[0].name[0] == 0:
         return 0
+    nm: Ptr[uint8] = &_conn(cast[uint32](n))[0].name[0]
     pre: Ptr[uint8] = "/srv/"
     o: uint64 = 0
     while pre[o] != 0:
         buf[o] = pre[o]
         o = o + 1
     i: uint64 = 0
-    while p9_conns[n].name[i] != 0 and o + 1 < cap:
-        buf[o] = p9_conns[n].name[i]
+    while nm[i] != 0 and o + 1 < cap:
+        buf[o] = nm[i]
         o = o + 1
         i = i + 1
     return o
@@ -429,11 +747,12 @@ def p9c_name(n: uint64, buf: Ptr[uint8], cap: uint64) -> uint64:
 def p9c_find_name(name: Ptr[uint8]) -> int32:
     n: uint32 = 0
     while n < P9C_MAX:
-        if p9_conns[n].used != 0:
+        if _live(cast[uint64](n)) != 0:
+            cn: Ptr[uint8] = &_conn(n)[0].name[0]
             i: uint32 = 0
-            while name[i] != 0 and name[i] == p9_conns[n].name[i]:
+            while name[i] != 0 and name[i] == cn[i]:
                 i = i + 1
-            if name[i] == 0 and p9_conns[n].name[i] == 0 and i != 0:
+            if name[i] == 0 and cn[i] == 0 and i != 0:
                 return cast[int32](n)
         n = n + 1
     return -1
@@ -447,34 +766,67 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     n: uint32 = 0
     free: uint32 = P9C_MAX
     while n < P9C_MAX:
-        if p9_conns[n].used != 0 and p9_conns[n].kind == kind and p9_conns[n].rp == rp and p9_conns[n].wp == wp and p9_conns[n].dead == 0:
-            return cast[int32](n)
-        if p9_conns[n].used == 0 and free == P9C_MAX:
+        if _live(cast[uint64](n)) != 0:
+            o: Ptr[P9Conn] = _conn(n)
+            if o[0].kind == kind and o[0].rp == rp and o[0].wp == wp and o[0].dead == 0:
+                return cast[int32](n)
+        elif free == P9C_MAX:
             free = n
         n = n + 1
     if free == P9C_MAX:
         set_current_errstr("mount failed: too many 9P connections")
         return P9C_EMFILE
+    if p9_cp[free] == 0:
+        nc: uint64 = kmalloc(sizeof(P9Conn))
+        if nc == 0:
+            set_current_errstr("mount failed: out of memory")
+            return P9C_ENOMEM
+        rt_memset(nc, 0, sizeof(P9Conn))
+        mutex_init(&cast[Ptr[P9Conn]](nc)[0].tx)
+        mutex_register(&cast[Ptr[P9Conn]](nc)[0].tx)
+        wq_init(&cast[Ptr[P9Conn]](nc)[0].wq)
+        p9_cp[free] = nc
     c: Ptr[P9Conn] = _conn(free)
     c[0].buf = kmalloc(cast[uint64](P9C_MSIZE))
-    if c[0].buf == 0:
+    c[0].tmem = kmalloc(cast[uint64](P9C_TAGS * 24))
+    if c[0].buf == 0 or c[0].tmem == 0:
+        kfree(c[0].buf)
+        kfree(c[0].tmem)
+        c[0].buf = 0
+        c[0].tmem = 0
         set_current_errstr("mount failed: out of memory")
         return P9C_ENOMEM
+    c[0].tbuf = cast[Ptr[uint64]](c[0].tmem)
+    c[0].tst = cast[Ptr[uint32]](c[0].tmem + cast[uint64](P9C_TAGS * 8))
+    c[0].tsize = cast[Ptr[uint32]](c[0].tmem + cast[uint64](P9C_TAGS * 12))
+    c[0].told = cast[Ptr[uint32]](c[0].tmem + cast[uint64](P9C_TAGS * 16))
     c[0].kind = kind
     c[0].rp = rp
     c[0].wp = wp
     c[0].msize = P9C_MSIZE
     c[0].fids = 1
     c[0].dead = 0
-    c[0].owed = 0
-    c[0].rx_left = 0
-    c[0].hdr_n = 0
-    c[0].sent = 0
     c[0].unclunked = 0
+    c[0].reader = 0
+    c[0].buf_busy = 0
+    c[0].inflight = 0
+    c[0].peak = 0
+    c[0].flushes = 0
     c[0].interrupted = 0
     c[0].refs = 0
     c[0].calls = 0
+    c[0].rx_hn = 0
+    c[0].rx_body = 0
+    c[0].rx_left = 0
+    c[0].rx_dst = 0
     i: uint32 = 0
+    while i < P9C_TAGS:
+        c[0].tst[i] = TG_FREE
+        c[0].tbuf[i] = 0
+        c[0].tsize[i] = 0
+        c[0].told[i] = 0
+        i = i + 1
+    i = 0
     while name[i] != 0 and i < 23:
         c[0].name[i] = name[i]
         i = i + 1
@@ -482,13 +834,18 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     _transport_hold(c)
     c[0].used = 1
     p9_live = p9_live + 1
-    mutex_lock(&c[0].lock)
-    b: Ptr[uint8] = _b(c)
-    b[4] = cast[uint8](P9C_TVERSION)
-    _p16(b, 5, 0xFFFF)
-    o: uint32 = _p32(b, 7, P9C_MSIZE)
+    sent: uint32 = 0
+    # Tversion: alone on the connection, on tag slot 0 with the wire tag NOTAG
+    t: int32 = _tag_get(c, 1)
+    if t < 0:
+        _close(c)
+        return t
+    ti: uint32 = cast[uint32](t)
+    b: Ptr[uint8] = _tb(c, ti)
+    o: uint32 = _head(c, ti, P9C_TVERSION, P9C_MSIZE)
+    _p16(b, 5, P9C_NOTAG)
     o = _pstr(b, o, "9P2000", 6)
-    r: int32 = _rpc(c, o)
+    r: int32 = _rpc(c, ti, o, &sent)
     if r >= 0:
         ms: uint32 = _g32(b, 7)
         if ms < 256 or ms > P9C_MSIZE or _g16(b, 11) != 6 or b[13] != 57 or b[14] != 80:
@@ -497,12 +854,12 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
         else:
             c[0].msize = ms
     if r >= 0:
-        o = _head(c, P9C_TATTACH, 0)
+        o = _head(c, ti, P9C_TATTACH, 0)
         o = _p32(b, o, P9C_NOFID)
         o = _pstr(b, o, "hmicro", 6)
         o = _pstr(b, o, "", 0)
-        r = _rpc(c, o)
-    mutex_unlock(&c[0].lock)
+        r = _rpc(c, ti, o, &sent)
+    _op_end(c, ti, r, sent)
     if r < 0:
         _close(c)
         return r
@@ -515,8 +872,8 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
 def p9c_device_gone(dev: int32):
     n: uint32 = 0
     while n < P9C_MAX:
-        if p9_conns[n].used != 0 and p9_conns[n].kind == P9C_DEVICE and p9_conns[n].rp == dev:
-            p9_conns[n].dead = 1
+        if _live(cast[uint64](n)) != 0 and _conn(n)[0].kind == P9C_DEVICE and _conn(n)[0].rp == dev:
+            _die(_conn(n))
         n = n + 1
 
 
@@ -527,12 +884,15 @@ def p9c_discard(n: uint32):
 
 
 def _fid_new(c: Ptr[P9Conn]) -> int32:
+    irq: uint32 = cpu_irq_save()
     f: uint32 = 1
     while f < 32:
         if (c[0].fids & (cast[uint32](1) << f)) == 0:
             c[0].fids = c[0].fids | (cast[uint32](1) << f)
+            cpu_irq_restore(irq)
             return cast[int32](f)
         f = f + 1
+    cpu_irq_restore(irq)
     return -1
 
 
@@ -546,7 +906,9 @@ def _fid_later(c: Ptr[P9Conn], fid: uint32):
 
 def _fid_free(c: Ptr[P9Conn], fid: uint32):
     if fid != 0 and fid < 32:
+        irq: uint32 = cpu_irq_save()
         c[0].fids = c[0].fids & (0xFFFFFFFF ^ (cast[uint32](1) << fid))
+        cpu_irq_restore(irq)
 
 
 # ---------------------------------------------------------------- operations
@@ -557,14 +919,20 @@ def _fid_free(c: Ptr[P9Conn], fid: uint32):
 # on the way does not exist.
 def p9c_walk(n: uint32, rel: Ptr[uint8], skip_last: uint32, last: Ptr[uint32], qt: Ptr[uint32]) -> int32:
     c: Ptr[P9Conn] = _conn(n)
-    mutex_lock(&c[0].lock)
     fid: int32 = _fid_new(c)
     if fid < 0:
-        mutex_unlock(&c[0].lock)
         set_current_errstr("9P: too many files open on this mount")
         return P9C_EMFILE
-    o: uint32 = _head(c, P9C_TWALK, 0)
-    b: Ptr[uint8] = _b(c)
+    t: int32 = _tag_get(c, 1)
+    if t < 0:
+        _fid_free(c, cast[uint32](fid))
+        set_current_errstr("interrupted")
+        if t == P9C_EIO:
+            set_current_errstr("9P: the server has gone")
+        return t
+    ti: uint32 = cast[uint32](t)
+    o: uint32 = _head(c, ti, P9C_TWALK, 0)
+    b: Ptr[uint8] = _tb(c, ti)
     o = _p32(b, o, cast[uint32](fid))
     cnt_at: uint32 = o
     o = o + 2
@@ -583,13 +951,14 @@ def p9c_walk(n: uint32, rel: Ptr[uint8], skip_last: uint32, last: Ptr[uint32], q
             break
         if names == 16 or o + 2 + (i - st) + 16 > c[0].msize:
             _fid_free(c, cast[uint32](fid))
-            mutex_unlock(&c[0].lock)
+            _tag_put(c, ti)
             set_current_errstr("9P: path too deep or too long")
             return P9C_EINVAL
         o = _pstr(b, o, cast[Ptr[uint8]](cast[uint64](rel) + cast[uint64](st)), i - st)
         names = names + 1
     _p16(b, cnt_at, names)
-    r: int32 = _rpc(c, o)
+    sent: uint32 = 0
+    r: int32 = _rpc(c, ti, o, &sent)
     if r >= 0:
         nq: uint32 = _g16(b, 7)
         if nq != names:
@@ -599,69 +968,90 @@ def p9c_walk(n: uint32, rel: Ptr[uint8], skip_last: uint32, last: Ptr[uint32], q
             qt[0] = P9C_QTDIR
         else:
             qt[0] = cast[uint32](b[9 + (nq - 1) * 13])
+    _op_end(c, ti, r, sent)
     if r < 0:
-        if r == P9C_EINTR and c[0].sent != 0:
+        if r == P9C_EINTR and sent != 0:
             # the caller did not wait for the answer: the server may have
             # made the fid.  It is clunked before the next request (an
             # error from the server, if it did not, is read away).
             _fid_later(c, cast[uint32](fid))
         else:
             _fid_free(c, cast[uint32](fid))
-        mutex_unlock(&c[0].lock)
         return r
-    mutex_unlock(&c[0].lock)
     return fid
+
+
+# One request with a fid and a few bytes after it, no data in the reply
+# that the caller needs (Topen, Tcreate are built by their callers).
+def _simple(c: Ptr[P9Conn], ti: uint32, o: uint32) -> int32:
+    sent: uint32 = 0
+    r: int32 = _rpc(c, ti, o, &sent)
+    _op_end(c, ti, r, sent)
+    if r < 0:
+        return r
+    return 0
+
+
+def _begin(c: Ptr[P9Conn]) -> int32:
+    t: int32 = _tag_get(c, 1)
+    if t == P9C_EINTR:
+        set_current_errstr("interrupted")
+    elif t < 0:
+        set_current_errstr("9P: the server has gone")
+    return t
 
 
 # Topen.  mode: 0 read, 1 write, 2 both, | 0x10 truncate.
 def p9c_open(n: uint32, fid: uint32, mode: uint32) -> int32:
     c: Ptr[P9Conn] = _conn(n)
-    mutex_lock(&c[0].lock)
-    o: uint32 = _head(c, P9C_TOPEN, fid)
-    _b(c)[o] = cast[uint8](mode)
-    r: int32 = _rpc(c, o + 1)
-    mutex_unlock(&c[0].lock)
-    if r < 0:
-        return r
-    return 0
+    t: int32 = _begin(c)
+    if t < 0:
+        return t
+    ti: uint32 = cast[uint32](t)
+    o: uint32 = _head(c, ti, P9C_TOPEN, fid)
+    _tb(c, ti)[o] = cast[uint8](mode)
+    return _simple(c, ti, o + 1)
 
 
 # Tcreate in the directory `fid` names; afterwards the fid is the new file,
 # open with `mode`.  nlen bytes of `name`.
 def p9c_create(n: uint32, fid: uint32, name: Ptr[uint8], nlen: uint32, perm: uint32, mode: uint32) -> int32:
     c: Ptr[P9Conn] = _conn(n)
-    mutex_lock(&c[0].lock)
-    o: uint32 = _head(c, P9C_TCREATE, fid)
-    b: Ptr[uint8] = _b(c)
+    t: int32 = _begin(c)
+    if t < 0:
+        return t
+    ti: uint32 = cast[uint32](t)
+    o: uint32 = _head(c, ti, P9C_TCREATE, fid)
+    b: Ptr[uint8] = _tb(c, ti)
     o = _pstr(b, o, name, nlen)
     o = _p32(b, o, perm)
     b[o] = cast[uint8](mode)
-    r: int32 = _rpc(c, o + 1)
-    mutex_unlock(&c[0].lock)
-    if r < 0:
-        return r
-    return 0
+    return _simple(c, ti, o + 1)
 
 
 def p9c_read(n: uint32, fid: uint32, off: uint64, buf: Ptr[uint8], cnt: uint64) -> int64:
     c: Ptr[P9Conn] = _conn(n)
     if cnt > cast[uint64](c[0].msize - P9C_IOHDR):
         cnt = cast[uint64](c[0].msize - P9C_IOHDR)
-    mutex_lock(&c[0].lock)
-    o: uint32 = _head(c, P9C_TREAD, fid)
-    b: Ptr[uint8] = _b(c)
+    t: int32 = _begin(c)
+    if t < 0:
+        return cast[int64](t)
+    ti: uint32 = cast[uint32](t)
+    o: uint32 = _head(c, ti, P9C_TREAD, fid)
+    b: Ptr[uint8] = _tb(c, ti)
     o = _p32(b, o, cast[uint32](off))
     o = _p32(b, o, cast[uint32](off >> 32))
     o = _p32(b, o, cast[uint32](cnt))
-    r: int32 = _rpc(c, o)
+    sent: uint32 = 0
+    r: int32 = _rpc(c, ti, o, &sent)
     got: int64 = cast[int64](r)
     if r >= 0:
         k: uint32 = _g32(b, 7)
         if cast[uint64](k) > cnt or k + 11 > cast[uint32](r):
             k = 0
-        rt_memcpy(cast[uint64](buf), c[0].buf + 11, cast[uint64](k))
+        rt_memcpy(cast[uint64](buf), cast[uint64](b) + 11, cast[uint64](k))
         got = cast[int64](k)
-    mutex_unlock(&c[0].lock)
+    _op_end(c, ti, r, sent)
     return got
 
 
@@ -672,19 +1062,25 @@ def p9c_write(n: uint32, fid: uint32, off: uint64, buf: Ptr[uint8], cnt: uint64)
         k: uint64 = cnt - done
         if k > cast[uint64](c[0].msize - P9C_IOHDR):
             k = cast[uint64](c[0].msize - P9C_IOHDR)
-        mutex_lock(&c[0].lock)
-        o: uint32 = _head(c, P9C_TWRITE, fid)
-        b: Ptr[uint8] = _b(c)
+        t: int32 = _begin(c)
+        if t < 0:
+            if done > 0:
+                return cast[int64](done)
+            return cast[int64](t)
+        ti: uint32 = cast[uint32](t)
+        o: uint32 = _head(c, ti, P9C_TWRITE, fid)
+        b: Ptr[uint8] = _tb(c, ti)
         at: uint64 = off + done
         o = _p32(b, o, cast[uint32](at))
         o = _p32(b, o, cast[uint32](at >> 32))
         o = _p32(b, o, cast[uint32](k))
-        rt_memcpy(c[0].buf + cast[uint64](o), cast[uint64](buf) + done, k)
-        r: int32 = _rpc(c, o + cast[uint32](k))
+        rt_memcpy(cast[uint64](b) + cast[uint64](o), cast[uint64](buf) + done, k)
+        sent: uint32 = 0
+        r: int32 = _rpc(c, ti, o + cast[uint32](k), &sent)
         w: uint32 = 0
         if r >= 0:
             w = _g32(b, 7)
-        mutex_unlock(&c[0].lock)
+        _op_end(c, ti, r, sent)
         if r < 0:
             if done > 0:
                 return cast[int64](done)
@@ -695,21 +1091,25 @@ def p9c_write(n: uint32, fid: uint32, off: uint64, buf: Ptr[uint8], cnt: uint64)
     return cast[int64](done)
 
 
-def _fid_op(n: uint32, fid: uint32, t: uint32, release: uint32) -> int32:
+def _fid_op(n: uint32, fid: uint32, ty: uint32, release: uint32) -> int32:
     c: Ptr[P9Conn] = _conn(n)
-    mutex_lock(&c[0].lock)
     r: int32 = 0
-    c[0].sent = 0
+    sent: uint32 = 0
     if c[0].dead == 0:
-        r = _rpc(c, _head(c, t, fid))
+        t: int32 = _begin(c)
+        if t < 0:
+            r = t
+        else:
+            ti: uint32 = cast[uint32](t)
+            r = _rpc(c, ti, _head(c, ti, ty, fid), &sent)
+            _op_end(c, ti, r, sent)
     if release != 0:
-        if r < 0 and c[0].sent == 0 and c[0].dead == 0:
+        if r < 0 and sent == 0 and c[0].dead == 0:
             # the server never heard of it (the caller was interrupted
             # first): the fid is still the server's, to be clunked later
             _fid_later(c, fid)
         else:
             _fid_free(c, fid)
-    mutex_unlock(&c[0].lock)
     if r < 0:
         return r
     return 0
@@ -737,27 +1137,47 @@ def p9c_remove(n: uint32, fid: uint32) -> int32:
 # its length, or a negative errno (-34 when it does not fit).
 def p9c_stat(n: uint32, fid: uint32, buf: Ptr[uint8], nbuf: uint64) -> int64:
     c: Ptr[P9Conn] = _conn(n)
-    mutex_lock(&c[0].lock)
-    r: int32 = _rpc(c, _head(c, P9C_TSTAT, fid))
+    t: int32 = _begin(c)
+    if t < 0:
+        return cast[int64](t)
+    ti: uint32 = cast[uint32](t)
+    sent: uint32 = 0
+    r: int32 = _rpc(c, ti, _head(c, ti, P9C_TSTAT, fid), &sent)
     got: int64 = cast[int64](r)
     if r >= 0:
-        b: Ptr[uint8] = _b(c)
+        b: Ptr[uint8] = _tb(c, ti)
         sl: uint32 = _g16(b, 7)
         if sl + 9 > cast[uint32](r) or sl < 43:
             got = cast[int64](P9C_EIO)
         elif cast[uint64](sl) > nbuf:
             got = -34
         else:
-            rt_memcpy(cast[uint64](buf), c[0].buf + 9, cast[uint64](sl))
+            rt_memcpy(cast[uint64](buf), cast[uint64](b) + 9, cast[uint64](sl))
             got = cast[int64](sl)
-    mutex_unlock(&c[0].lock)
+    _op_end(c, ti, r, sent)
     return got
 
 
 # Figures for /proc and the tests.
 def p9c_calls(n: uint32) -> uint64:
-    return p9_conns[n].calls
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    return _conn(n)[0].calls
 
 
 def p9c_interrupted(n: uint32) -> uint64:
-    return p9_conns[n].interrupted
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    return _conn(n)[0].interrupted
+
+
+def p9c_flushes(n: uint32) -> uint32:
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    return _conn(n)[0].flushes
+
+
+def p9c_peak(n: uint32) -> uint32:
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    return _conn(n)[0].peak

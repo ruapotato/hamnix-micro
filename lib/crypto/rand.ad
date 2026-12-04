@@ -111,9 +111,10 @@ def rand_init(seedfile: Ptr[uint8]):
                 break
             r: int64 = sys_read(a, &t[0], 16)
             sys_close(a)
-            if r > 0:
-                sha512_update(&h, &t[0], cast[uint64](r))
-                _rsamples = _rsamples + 1
+            if r <= 0:
+                break                   # no converter answers (each try waits for its timeout): no noise from it
+            sha512_update(&h, &t[0], cast[uint64](r))
+            _rsamples = _rsamples + 1
             j = sys_get_jiffies()
             sha512_update(&h, cast[Ptr[uint8]](&j), 8)
             k = k + 1

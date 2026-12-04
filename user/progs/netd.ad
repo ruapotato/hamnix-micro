@@ -19,9 +19,11 @@
 #   /net/tcp/N/local, remote, status
 #   /net/udp/..., /net/icmp/...   the same for UDP datagrams and ICMP echo
 #
-# A program normally does not move its bytes through 9P: the kernel's 9P
-# client has one request at a time per mount, so one blocked read of a data
-# file would hold up every user of /net.  Instead it posts one end of a
+# A program normally does not move its bytes through 9P (a request and a
+# reply for every piece, through the kernel), although the kernel's 9P
+# client now has many requests in flight per mount and a read of a data
+# file that waits holds up nobody else (up to NPEND of them wait here at
+# once; Tflush drops one).  Instead it posts one end of a
 # socketpair in /srv and names it in its ctl write (S above): netd takes
 # the end, removes the name, and the conversation's bytes travel on that
 # pipe pair as frames (lib/net/dial.ad has both sides of the format and
@@ -32,12 +34,16 @@
 # listen(8): for each call netd starts the command with the conversation's
 # pipe as its descriptors 0 and 1 and NETDIR=/net/tcp/N in its environment.
 #
-# netd waits on nothing: /net/ether0/data blocks, so a helper (netrx)
-# reads it and passes frames on a pipe; every pipe is polled with read_nb,
-# and an idle round ends in yield, which the kernel turns into a wait for
-# the next pipe write (at most 250 ms: the retransmission clock).
+# netd's main loop waits on nothing: /net/ether0/data blocks, so a second
+# thread of netd (rx_thread, lib/thread.ad) reads it into `rf` and hands
+# each frame over with a semaphore (until 2026-12-03 a helper process,
+# netrx, did that and passed frames on a pipe: 4 KB of program memory, a
+# pipe and a process slot more).  Every pipe is polled with read_nb, and an
+# idle round ends in yield, which the kernel turns into a wait for the next
+# pipe write or semaphore release (at most 250 ms: the retransmission clock).
 
 from board.progs import NET_NCONN, NET_TXBUF, NET_RXBUF
+from lib.thread import thr_start, semacquire, semrelease
 
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -148,13 +154,14 @@ mac: Array[6, uint8]
 hmac: Array[6, uint8]           # the PC's end of the link (every neighbour is the PC)
 ll6: Array[16, uint8]
 efd: int32 = -1
-rxfd: int32 = -1
 p9fd: int32 = -1
-rf: Array[1520, uint8]          # a frame received
+rf: Array[1520, uint8]          # a frame received (written by rx_thread)
 tf: Array[1520, uint8]          # a frame being built
-rxhave: uint32 = 0              # bytes of rf from netrx so far
-rxneed: uint32 = 0              # 0: reading the 2-byte length
-rxhdr: Array[2, uint8]
+rx_full: int32 = 0              # semaphore: a frame of rx_len bytes is in rf
+rx_free: int32 = 1              # semaphore: rf may be filled
+rx_len: uint32 = 0
+rx_gone: uint32 = 0             # the network function left the USB port
+rx_stack: Array[1024, uint8]    # rx_thread's stack: 512 bytes above its 256-byte guard (aligned in main)
 ipid: uint32 = 1
 eport: uint32 = 49152
 now: uint64 = 0
@@ -1263,40 +1270,42 @@ def frame_in(n: uint32):
         ip6_in(n)
 
 
-# Frames from netrx: a 2-byte length, then the frame.  Returns 1 if something came.
-def rx_poll() -> uint32:
-    got: uint32 = 0
-    k: uint32 = 0
-    while k < 8:
-        if rxneed == 0:
-            r: int64 = sys_read_nb(rxfd, &rxhdr[rxhave], cast[uint64](2 - rxhave))
+# The reader of /net/ether0/data, a second thread of netd: it waits for a
+# frame (the main loop must not), puts it into rf and says so (rx_full);
+# then it waits until the main loop has taken it (rx_free).  Ends when the
+# network function leaves the USB port (ENODEV).
+def rx_thread(arg: uint64) -> int64:
+    e: int32 = sys_open_mode("/net/ether0/data", 0)
+    if e < 0:
+        rx_gone = 1
+        semrelease(&rx_full, 1)
+        return 1
+    while 1 == 1:
+        semacquire(&rx_free, 1)
+        r: int64 = sys_read(e, &rf[0], 1514)
+        while r < 14:
+            if r == -19:
+                rx_gone = 1                 # the network function is gone
+                semrelease(&rx_full, 1)
+                return 0
             if r < 0:
-                say("netd: netrx has ended\n")
-                sys_exit(1)
-            if r == 0:
-                return got
-            got = 1
-            rxhave = rxhave + cast[uint32](r)
-            if rxhave < 2:
-                continue
-            rxneed = g16(&rxhdr[0])
-            rxhave = 0
-            if rxneed == 0 or rxneed > 1514:
-                rxneed = 0
-            continue
-        r2: int64 = sys_read_nb(rxfd, &rf[rxhave], cast[uint64](rxneed - rxhave))
-        if r2 < 0:
-            sys_exit(1)
-        if r2 == 0:
-            return got
-        got = 1
-        rxhave = rxhave + cast[uint32](r2)
-        if rxhave == rxneed:
-            frame_in(rxneed)
-            rxneed = 0
-            rxhave = 0
-            k = k + 1
-    return got
+                sys_sleep_ms(200)
+            r = sys_read(e, &rf[0], 1514)
+        rx_len = cast[uint32](r)
+        semrelease(&rx_full, 1)             # wakes the main loop where it yields
+    return 0
+
+
+# A frame from rx_thread, if one is there.  Returns 1 if something came.
+def rx_poll() -> uint32:
+    if semacquire(&rx_full, 0) != 1:
+        return 0
+    if rx_gone != 0:
+        say("netd: the network function has gone\n")
+        sys_exit(1)
+    frame_in(rx_len)
+    semrelease(&rx_free, 1)
+    return 1
 
 
 # ---------------------------------------------------------------- streams
@@ -1524,7 +1533,6 @@ def spawn_service(c: Ptr[Conn]) -> int32:
         return -1
     pid: int32 = sys_rfork(0x101)           # RFPROC | RFNOWAIT
     if pid == 0:
-        sys_fdbind(0, 12, 0, 0)             # not netrx's reader: netd's alone
         sys_dup2(sv[1], 0)
         sys_dup2(sv[1], 1)
         k: int32 = 3
@@ -1565,12 +1573,23 @@ p9in: Array[1060, uint8]
 p9have: uint32 = 0
 p9out: Array[1060, uint8]
 msize: uint32 = 1048
-# the one request answered later (connect, a read of data)
-pend_tag: uint32 = 0
-pend_kind: uint32 = 0           # 0 none, 1 connect, 2 read
-pend_c: uint32 = 0
-pend_cnt: uint32 = 0
-pend_at: uint64 = 0
+# requests answered later (a connect, a read of data): NPEND at once
+NPEND: uint32 = 4
+pend_tag: Array[4, uint32]
+pend_kind: Array[4, uint32]     # 0 none, 1 connect, 2 read
+pend_c: Array[4, uint32]
+pend_cnt: Array[4, uint32]
+pend_at: Array[4, uint64]
+
+
+# A free place for a request answered later, or -1.
+def pend_new() -> int32:
+    i: uint32 = 0
+    while i < NPEND:
+        if pend_kind[i] == 0:
+            return cast[int32](i)
+        i = i + 1
+    return -1
 
 
 def qk(q: uint32) -> uint32:
@@ -1869,27 +1888,36 @@ def ftext(q: uint32):
 
 
 def p9pend_conn(c: Ptr[Conn]) -> uint32:
-    if pend_kind != 0 and &conns[pend_c] == c:
-        return 1
+    i: uint32 = 0
+    while i < NPEND:
+        if pend_kind[i] != 0 and &conns[pend_c[i]] == c:
+            return 1
+        i = i + 1
     return 0
 
 
 def p9pend_done(c: Ptr[Conn]):
-    if pend_kind == 1 and &conns[pend_c] == c:
-        pend_kind = 0
-        s32(&p9out[7], pend_cnt)
-        r_send(119, pend_tag, 4)
+    i: uint32 = 0
+    while i < NPEND:
+        if pend_kind[i] == 1 and &conns[pend_c[i]] == c:
+            pend_kind[i] = 0
+            s32(&p9out[7], pend_cnt[i])
+            r_send(119, pend_tag[i], 4)
+        i = i + 1
 
 
 def p9pend_fail(c: Ptr[Conn]):
-    if pend_kind != 0 and &conns[pend_c] == c:
-        k: uint32 = pend_kind
-        pend_kind = 0
-        if k == 2:
-            s32(&p9out[7], 0)               # end of file
-            r_send(117, pend_tag, 4)
-        else:
-            r_err(pend_tag, errname(c[0].err))
+    i: uint32 = 0
+    while i < NPEND:
+        if pend_kind[i] != 0 and &conns[pend_c[i]] == c:
+            k: uint32 = pend_kind[i]
+            pend_kind[i] = 0
+            if k == 2:
+                s32(&p9out[7], 0)           # end of file
+                r_send(117, pend_tag[i], 4)
+            else:
+                r_err(pend_tag[i], errname(c[0].err))
+        i = i + 1
 
 
 # A read of data: from the receive buffer.  1 if answered.
@@ -1967,11 +1995,15 @@ def ctl_write(c: Ptr[Conn], tag: uint32, d: Ptr[uint8], n: uint32) -> uint32:
             if c[0].state != S_CLOSED:
                 r_err(tag, "connect: already in use")
                 return 1
+            pi: int32 = pend_new()
+            if pi < 0:
+                r_err(tag, "connect: too many requests waiting")
+                return 1
             tcp_connect(c, ip, port)
-            pend_tag = tag
-            pend_kind = 1
-            pend_c = cidx(c)
-            pend_cnt = cnt
+            pend_tag[pi] = tag
+            pend_kind[pi] = 1
+            pend_c[pi] = cidx(c)
+            pend_cnt[pi] = cnt
             return 1
         c[0].rip = ip
         c[0].rport = port
@@ -2094,8 +2126,11 @@ def p9_req(m: Ptr[uint8], sz: uint32):
         r_send(101, tag, o - 7)
         return
     if ty == 108:                           # Tflush
-        if pend_kind != 0 and pend_tag == l16(&m[7]):
-            pend_kind = 0
+        fi2: uint32 = 0
+        while fi2 < NPEND:
+            if pend_kind[fi2] != 0 and pend_tag[fi2] == l16(&m[7]):
+                pend_kind[fi2] = 0          # never answered: flushed
+            fi2 = fi2 + 1
         r_send(109, tag, 0)
         return
     fid: uint32 = l32(&m[7])
@@ -2179,11 +2214,15 @@ def p9_req(m: Ptr[uint8], sz: uint32):
         if qk(q) == Q_DATA:
             c2: Ptr[Conn] = &conns[qc(q)]
             if data_read(c2, tag, cnt) == 0:
-                pend_tag = tag
-                pend_kind = 2
-                pend_c = qc(q)
-                pend_cnt = cnt
-                pend_at = now + 30000
+                pj: int32 = pend_new()
+                if pj < 0:
+                    r_err(tag, "too many reads waiting")
+                    return
+                pend_tag[pj] = tag
+                pend_kind[pj] = 2
+                pend_c[pj] = qc(q)
+                pend_cnt[pj] = cnt
+                pend_at[pj] = now + 30000
             return
         if isdir(q) != 0:
             dirlist(q)
@@ -2451,22 +2490,11 @@ def main(argc: int32, argv0: Ptr[uint64]) -> int32:
         return 1
     sys_close(sv[1])
     p9fd = sv[0]
-    # netrx reads the frames: /net/ether0/data blocks, this loop must not.
-    # One pipe: its read end at our /fd/12, its write end at /fd/13 for
-    # netrx to take (then we let go of it, so that its end is seen)
-    pp: int32 = sys_pipechan()
-    if pp < 0 or sys_fdbind(0, 12, 2, pp) < 0 or sys_fdbind(0, 13, 3, pp) < 0:
-        say("netd: no pipe for netrx\n")
+    # rx_thread reads the frames: /net/ether0/data blocks, this loop must not
+    st: uint64 = (cast[uint64](&rx_stack[0]) + 255) & 0xFFFFFFFFFFFFFF00
+    if thr_start(rx_thread, 0, st, 768) < 0:
+        say("netd: cannot start its reader thread\n")
         return 1
-    rxfd = sys_open("/fd/12")
-    av: Array[4, uint64]
-    av[0] = cast[uint64]("netrx")
-    av[1] = cast[uint64]("/fd/13")
-    av[2] = 0
-    if rxfd < 0 or sys_spawn("/bin/netrx", &av[0]) < 0:
-        say("netd: cannot start /bin/netrx\n")
-        return 1
-    sys_fdbind(0, 13, 0, 0)
     while 1 == 1:
         tick()
         busy: uint32 = rx_poll()
@@ -2481,13 +2509,16 @@ def main(argc: int32, argv0: Ptr[uint64]) -> int32:
                 if c[0].used != 0 and c[0].proto == P_TCP:
                     tcp_timer(c)
             i2 = i2 + 1
-        if pend_kind == 2:
-            pc: Ptr[Conn] = &conns[pend_c]
-            if data_read(pc, pend_tag, pend_cnt) != 0:
-                pend_kind = 0
-            elif now >= pend_at:
-                pend_kind = 0
-                r_err(pend_tag, "no data for 30 s")
+        pk: uint32 = 0
+        while pk < NPEND:
+            if pend_kind[pk] == 2:
+                pc: Ptr[Conn] = &conns[pend_c[pk]]
+                if data_read(pc, pend_tag[pk], pend_cnt[pk]) != 0:
+                    pend_kind[pk] = 0
+                elif now >= pend_at[pk]:
+                    pend_kind[pk] = 0
+                    r_err(pend_tag[pk], "no data for 30 s")
+            pk = pk + 1
         if busy == 0:
             sys_yield()
     return 0

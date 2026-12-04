@@ -272,11 +272,13 @@ def main(argv):
     if rs is not None:
         check(rs % 0x20000 == 0 and FLASH < rs < re_ <= end, '/bin (the ROM table) at 0x%08X..0x%08X, on a 128 KB boundary inside the image' % (rs, re_))
         s_ = 256
-        while True:
+        while s_ <= 0x80000000:
             base = rs & ~(s_ - 1)
             if (rs - base) % (s_ // 8) == 0 and re_ <= base + s_:
                 break
             s_ <<= 1
+        # (no region at all: s_ ends past 2 GB and the check below fails;
+        # it looped for ever when /bin passed 0x60100000 from 0x600A0000)
         check(base >= FLASH and base + s_ <= FLASH + 8 * 1024 * 1024, 'its MPU region: %d KB at 0x%08X, sub-regions %d..%d open (inside the 8 MB flash)' % (s_ // 1024, base, (rs - base) // (s_ // 8), (re_ - base - 1) // (s_ // 8)))
 
     # ---- ELF load addresses

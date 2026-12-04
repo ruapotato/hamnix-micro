@@ -54,6 +54,11 @@ for f in $B/gen/mp3/*; do mcopy -i $B/card.img "$f" "::mp3/$(basename "$f")" || 
 for f in "$B/gen/books/Short Stories"/*; do mcopy -i $B/card.img "$f" "::books/Short Stories/$(basename "$f")" || exit 1; done
 mcopy -i $B/card.img "$B/gen/books/One File.mp3" "::books/One File.mp3" || exit 1
 mcopy -i $B/card.img "$B/gen/music/Tone mp3.mp3" "::music/Tone mp3.mp3" || exit 1
+# the test programs on the card, bound after /bin at the end of the session;
+# in /sd/mp3, which the Files app is not shown (in the image's /bin, or in
+# the card's top folder, they would move the rows the session taps)
+mmd -i $B/card.img ::mp3/tbin || exit 1
+for p in thrtest p9test exportfs hello; do mcopy -i $B/card.img $T/user/$p ::mp3/tbin/$p || exit 1; done
 mkdir -p $B/mp3ref && ${HOSTCC:-cc} -O2 -Ithird_party/minimp3 -o $B/mp3ref/mp3ref tests/imxrt/mp3ref.c || exit 1
 for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .mp3).raw > /dev/null || exit 1; done
 
@@ -106,6 +111,8 @@ python3 -I tests/imxrt/audio_check.py $B/audio.bin $B/shell.txt $B/mp3ref && ok 
 grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram flick$' $B/shell.txt && ok "psram: flick's block is in PSRAM (EXTMEM_flick)" || bad "psram: flick's block is not in PSRAM"
 grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram play$' $B/shell.txt && ok "psram: play's block is in PSRAM (EXTMEM_play), and it played from there (the sound checks)" || bad "psram: play's block is not in PSRAM"
 [ "$(grep -cE '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +hamsh$' $B/shell.txt)" -ge 2 ] && ok "psram: both shells (the console's and the terminal's) in on-chip RAM (FASTMEM_hamsh)" || bad "psram: the shells are not both in on-chip RAM"
+grep -q '^thr: all checks passed' $B/shell.txt && ok "threads in a process: thrtest's checks on the Teensy's image ($(grep -c '^thr ok:' $B/shell.txt))" || bad "thrtest: $(grep '^thr FAIL' $B/shell.txt | head -3)"
+grep -q '^p9: all checks passed' $B/shell.txt && ok "9P: p9test 0 1 (a read waiting beside a second request, Tflush, one server) on the Teensy's image ($(grep -c '^p9 ok:' $B/shell.txt))" || bad "p9test: $(grep '^p9 FAIL' $B/shell.txt | head -3)"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"
 exit $fails

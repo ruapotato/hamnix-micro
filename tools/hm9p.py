@@ -49,6 +49,11 @@ Several commands can be given in one session, separated by a lone `--`.
 --idle N       seconds this program may stay silent before the device takes
                its console back (exportfs -t N; the device's default is 30,
                0 = no limit)
+--key PATH     authenticate with this ed25519 key (OpenSSH's private key
+               file, or its .pub with the key in ssh-agent): the device runs
+               `exportfs -a`, which takes keys listed in its
+               /etc/ssh/authorized_keys.  The signature is made by
+               `ssh-keygen -Y sign -n hamnix-9p` (docs/9p.md, "Authentication")
 
 If this program is interrupted or fails, it still sends the four zero bytes
 on its way out; if it is killed outright (or the cable is pulled), the
@@ -58,6 +63,7 @@ console again.
 As a module: Session(transport) gives a 9P client (class Client) after
 start(); tests/9p/host_test.py uses it.
 """
+import base64
 import os
 import select
 import struct
@@ -65,8 +71,9 @@ import subprocess
 import sys
 import time
 
-TVERSION, TATTACH, RERROR, TWALK, TOPEN, TCREATE, TREAD, TWRITE, TCLUNK, TREMOVE, TSTAT = \
-    100, 104, 107, 110, 112, 114, 116, 118, 120, 122, 124
+TVERSION, TAUTH, TATTACH, RERROR, TFLUSH, TWALK, TOPEN, TCREATE, TREAD, TWRITE, TCLUNK, TREMOVE, TSTAT = \
+    100, 102, 104, 107, 108, 110, 112, 114, 116, 118, 120, 122, 124
+AUTH_NS = "hamnix-9p"           # lib/auth9p.ad: the signature's namespace
 NOFID = 0xFFFFFFFF
 DMDIR = 0x80000000
 BANNER = b"until four zero bytes arrive"
@@ -179,10 +186,23 @@ def _s(b):
     return struct.pack("<H", len(b)) + b
 
 
-class Client:
-    """A 9P2000 client: one request at a time, tag 1."""
+def sshsig(key, msg):
+    """An OpenSSH signature (the binary SSHSIG blob) of msg with key, made by
+    ssh-keygen -Y sign: a key file, or a .pub whose key is in ssh-agent."""
+    p = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", AUTH_NS, "-q"],
+                       input=msg, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        raise P9Error("ssh-keygen -Y sign: " + p.stderr.decode("utf-8", "replace").strip())
+    arm = p.stdout.decode().splitlines()
+    return base64.b64decode("".join(l for l in arm if l and not l.startswith("-----")))
 
-    def __init__(self, tr, msize=8192):
+
+class Client:
+    """A 9P2000 client: one request at a time, tag 1.  With `key`, it
+    authenticates first (Tauth, the device's challenge signed with the key:
+    lib/auth9p.ad)."""
+
+    def __init__(self, tr, msize=8192, key=None, uname=b"pc"):
         self.tr = tr
         self.nextfid = 1
         self.calls = 0
@@ -192,16 +212,36 @@ class Client:
         vl, = struct.unpack_from("<H", r, 4)
         if r[6:6 + vl] != b"9P2000":
             raise P9Error("the server speaks %r" % r[6:6 + vl])
-        self._rpc(TATTACH, struct.pack("<II", 0, NOFID) + _s(b"pc") + _s(b""))
+        afid = NOFID
+        if key:
+            afid = 0x7FFFFFF0
+            # the device's first nonce seeds its random generator, and a
+            # signature takes it over a second to check: more than the
+            # usual 10 s may pass in an emulator
+            self._rpc(TAUTH, struct.pack("<I", afid) + _s(uname) + _s(b""), timeout=60.0)
+            r = self._rpc(TREAD, struct.pack("<IQI", afid, 0, 128))
+            n, = struct.unpack_from("<I", r, 0)
+            ch = r[4:4 + n]
+            pre = b"hamnix-9p ed25519 v1 "
+            if not ch.startswith(pre) or len(ch) < len(pre) + 64:
+                raise P9Error("auth: the server's challenge is %r" % ch[:40])
+            nonce = ch[len(pre):len(pre) + 64]
+            sig = sshsig(key, b"hamnix-9p auth v1\n" + nonce + b"\n" + uname + b"\n" + b"\n")
+            self._rpc(TWRITE, struct.pack("<IQI", afid, 0, len(sig)) + sig, timeout=60.0)
+        try:
+            self._rpc(TATTACH, struct.pack("<II", 0, afid) + _s(uname) + _s(b""))
+        finally:
+            if key:
+                self._rpc(TCLUNK, struct.pack("<I", afid))
 
-    def _rpc(self, t, body, tag=1):
+    def _rpc(self, t, body, tag=1, timeout=10.0):
         msg = struct.pack("<IBH", 7 + len(body), t, tag) + body
         self.tr.write(msg)
         self.calls += 1
-        size, rt, rtag = struct.unpack("<IBH", self.tr.read_exact(7))
+        size, rt, rtag = struct.unpack("<IBH", self.tr.read_exact(7, timeout))
         if size < 7 or size > 65536:
             raise P9Error("a reply of %d bytes: not 9P" % size)
-        r = self.tr.read_exact(size - 7)
+        r = self.tr.read_exact(size - 7, timeout)
         if rt == RERROR:
             n, = struct.unpack_from("<H", r, 0)
             raise P9Error(r[2:2 + n].decode("utf-8", "replace"))
@@ -316,14 +356,17 @@ class Session:
         self.tr = tr
         self.client = None
 
-    def start(self, root="/", type_command=True, timeout=20.0, idle=None):
+    def start(self, root="/", type_command=True, timeout=20.0, idle=None, key=None, auth=False):
+        """`auth` (or a key): the device runs `exportfs -a`; `key` signs."""
         if type_command:
             opt = b"" if idle is None else b"-t %d " % idle
+            if auth or key:
+                opt = b"-a " + opt
             self.tr.write(b"exportfs %s/dev/console %s\r" % (opt, root.encode()))
         self.tr.read_until(BANNER, timeout)
         self.tr.read_until(b"\n", timeout)
         self.active = True
-        self.client = Client(self.tr)
+        self.client = Client(self.tr, key=key)
         return self.client
 
     def end(self, timeout=10.0):
@@ -440,7 +483,7 @@ def listen(tr, where):
 
 
 def main(argv):
-    tty = cmd = tcp = unix = where = None
+    tty = cmd = tcp = unix = where = key = None
     baud, root, start, idle, raw = 115200, "/", True, None, False
     i = 0
     while i < len(argv) and argv[i].startswith("--") and argv[i] != "--":
@@ -468,6 +511,9 @@ def main(argv):
         elif argv[i] == "--idle":
             idle = int(argv[i + 1])
             i += 2
+        elif argv[i] == "--key":
+            key = argv[i + 1]
+            i += 2
         elif argv[i] == "--raw":
             raw = True
             i += 1
@@ -485,7 +531,7 @@ def main(argv):
             if where:
                 listen(tr, where)
                 return 0
-            run_commands(Client(tr), argv[i:])
+            run_commands(Client(tr, key=key), argv[i:])
             tr.close()
             return 0
         except (OSError, P9Error) as e:
@@ -504,7 +550,7 @@ def main(argv):
                 tr.sock = sk
             else:
                 tr = Transport.tcp("127.0.0.1:" + unix[4:])
-            run_commands(Client(tr), argv[i:])
+            run_commands(Client(tr, key=key), argv[i:])
             tr.close()
             return 0
         except (OSError, P9Error) as e:
@@ -523,7 +569,7 @@ def main(argv):
         elif start:
             tr.write(b"\r")             # is a shell listening?
             tr.read_until(b"hamsh$ ", 5)
-        c = s.start(root, start, idle=idle)
+        c = s.start(root, start, idle=idle, key=key)
         try:
             run_commands(c, argv[i:])
         except P9Error as e:

@@ -1273,6 +1273,21 @@ def test_proc():
     c2: int64 = run_prog("/bin/ptest", "thread", nul, nul)
     printk2("   ptest cwd -> %d, thread -> %d\n", cast[uint64](code), cast[uint64](c2))
     check(cast[uint32](code == 5 and c2 == 38), "proc: working directory is per process; a process cannot start threads (ENOSYS)")
+    # threads inside a process (kernel/thr.ad): thrtest's own checks, then
+    # nothing of its threads, stacks or blocks may be left
+    # (measured from here: `ptest forkfail` above left /tmp/notelf, whose
+    # data is two kernel heap blocks until the end of this section)
+    tp0: uint32 = parena_live()
+    tk0: uint32 = kheap.n_live
+    tt0: uint32 = threads_in_use()
+    to0: uint32 = vfs_open_count()
+    code = run_prog("/bin/thrtest", nul, nul, nul)
+    thread_sleep(50)
+    check(cast[uint32](code == 0), "threads: a process with several threads (thrtest: locks, semaphores, threadint, exits, faults, notes)")
+    printk4("   after thrtest: blocks %d (were %d), kernel heap blocks %d (were %d)", cast[uint64](parena_live()), cast[uint64](tp0), cast[uint64](kheap.n_live), cast[uint64](tk0))
+    printk4(", threads %d (were %d), open files %d (were %d)\n", cast[uint64](threads_in_use()), cast[uint64](tt0), cast[uint64](vfs_open_count()), cast[uint64](to0))
+    check(cast[uint32](parena_live() == tp0 and kheap.n_live == tk0 and threads_in_use() == tt0 and vfs_open_count() == to0), "threads: after thrtest's 20 processes and 25 threads: no slot, kernel stack, block or open file left behind")
+    run_prog("/bin/thrtest", "bench", nul, nul)
     code = run_prog("/bin/ptest", "orphan", nul, nul)
     live_mid: uint32 = threads_in_use()
     thread_sleep(120)

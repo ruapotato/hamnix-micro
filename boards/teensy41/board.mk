@@ -24,7 +24,7 @@ PROGS_SKIP := crel
 # (docs/net.md: they run once the board's USB controller driver gives it
 # /net/ether0), the crypto's known-answer tests, and edit, which opens
 # flick's editor from its terminal.
-PROGS_BOARD := flick play netd netrx ping nc ssh cryptotest edit
+PROGS_BOARD := flick play netd ping nc ssh cryptotest edit
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768

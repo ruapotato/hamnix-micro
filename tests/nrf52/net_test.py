@@ -369,7 +369,8 @@ try:
     hmac = bytes.fromhex("02" + (m.group(1)[2:] if m else "0000000000"))
     E = Eth(nin, nout, dmac, hmac)
     t = uart.sh("ps")
-    check(t is not None and "netd" in t and "netrx" in t, "ps: netd and its reader netrx run")
+    check(t is not None and re.search(r" proc .* netd", t) and re.search(r" thr .* netd", t) and "netrx" not in t,
+          "ps: netd runs with its reader thread (thr), no netrx process")
     t = uart.sh("mount -a /srv/net /net ; ls /net ; cat /net/ipifc")
     check(t is not None and all(w in t for w in ("ether0", "ipifc", "tcp", "udp", "icmp")), "/net: #c/net's ether0 and netd's ipifc, tcp, udp, icmp in one union")
     check(t is not None and "addr 192.168.7.2/24" in t and "host 192.168.7.1" in t and "dhcp on" in t and "listen tcp 22 /bin/ssh -D" in t,
@@ -613,6 +614,13 @@ try:
     c.tx(RST | ACK)
     t = uart.sh("cat /net/ipifc")
     check(t is not None and re.search(r"frames in \d+ out \d+ bad 0", t), "/net/ipifc: frames counted, none bad")
+    t = uart.sh("ps")
+    m = re.search(r"^\s*(\d+)\s+\d+\s+\S+\s+\d+ proc\s+(\d+)\s+(\d+)\s+(\d+)\s+\d+ netd", t or "", re.M)
+    if m:
+        print("[net] info: netd after the run: a %s KB block, kernel stack %s, main stack %s bytes used" % (m.group(2), m.group(3), m.group(4)), flush=True)
+        t2 = uart.sh("cat /proc/%s/threads" % m.group(1))
+        print("[net] info: its threads:\n" + "\n".join(l for l in (t2 or "").splitlines() if re.match(r"^\s*(TID|\d+) ", l)), flush=True)
+    check(m is not None, "ps: netd still runs after the traffic")
     h = hostlog()
     bad = [l for l in h if l.startswith("BAD")]
     check(not bad, "host: no wrong answer in the whole run (%s)" % (bad[:3] if bad else "%d lines" % len(h)))

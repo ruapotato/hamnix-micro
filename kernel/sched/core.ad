@@ -25,7 +25,13 @@
 #   * A process is a thread with TF_PROC: it runs a program that was loaded
 #     from the file system into a block of the program arena, and the MPU
 #     opens exactly that block to it (kernel/proc.ad has the loader, exec,
-#     rfork and wait).  One thread per process.
+#     rfork and wait).  A process may have more threads (TF_THREAD, made by
+#     kernel/thr.ad): they share its block, descriptors, directory and
+#     namespace, each with its own stack inside the block and its own
+#     kernel stack.  `pid` is the process: the id of its first thread.
+#     The first thread's slot is the process's record: it stays (as a
+#     zombie with PF_PALIVE) until the last thread has ended, and only
+#     then can its parent collect it ("threads in a process" below).
 #
 # The first twenty-one words of Thread (up to and including `state`) are read
 # and written by switch.S at fixed offsets; do not move them.
@@ -33,9 +39,9 @@
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, cpu_ipsr, cpu_wfi, cpu_irq_disable, cpu_irq_enable, mmio_read32, mmio_write32
 from kernel.rt import rt_memset
 from mm.slab import kmalloc, kmalloc_aligned, kfree, umalloc_aligned, ufree, pfree
-from kernel.mpu import mpu_switch, mpu_ctx_set, MpuCtx
+from kernel.mpu import mpu_switch, mpu_ctx_set, mpu_ctx_guard, MpuCtx
 from board.board import board_tick_start, board_tick_stop_for, board_tick_resume
-from board.config import THREAD_MAX, KSTACK_DEFAULT, REAPER_STACK
+from board.config import THREAD_MAX, KSTACK_DEFAULT, KSTACK_THREAD, REAPER_STACK
 from kernel.ustat import ustat_proc
 
 # THREAD_MAX (threads and processes at once), KSTACK_DEFAULT (a process's
@@ -55,6 +61,7 @@ T_ZOMBIE: uint32 = 4
 TF_USER: uint32 = 1                # runs unprivileged, has a user stack
 TF_DETACHED: uint32 = 2            # released by the reaper thread, not joinable
 TF_PROC: uint32 = 4                # a process: a loaded program in its own memory block
+TF_THREAD: uint32 = 8              # ... a second or later thread of a process (kernel/thr.ad)
 
 # Thread.pflags
 PF_VFORK: uint32 = 1               # child of rfork, still running on its parent's memory
@@ -69,6 +76,9 @@ PF_STOPPED: uint32 = 256           # "stop" written to /proc/<pid>/ctl: not to r
 PF_PARKED: uint32 = 512            # ... and it has been taken off the processor for that
 PF_TOLD_NOSPACE: uint32 = 1024     # has been told that a write found no space (kernel/syscall.ad)
 PF_TOLD_NOPROC: uint32 = 2048      # ... that an rfork was refused for lack of memory
+PF_PALIVE: uint32 = 4096           # a process's first thread: its process has threads that have
+                                   # not ended yet (it is not to be collected, even as a zombie)
+PF_INTR: uint32 = 8192             # threadint: the next wait of a system call gives up (-EINTR)
 
 KILL_EXIT_CODE: int64 = 130        # 128 + SIGINT, as a shell would show it
 KILL_KIND: uint32 = 5              # fault_kind of a thread ended this way
@@ -92,7 +102,17 @@ class WaitQueue:
 # state != T_UNUSED.  Whoever looks at ANOTHER thread's keeps interrupts
 # off from the test of its state to the last use (fs/hvfs.ad, _slot_is_open),
 # or is its parent while it is being made.
+#
+# The threads of one process share one ProcExt (refs counts them; the
+# last slot released frees it), and it also holds what belongs to the
+# process as a whole: how many of its threads have not ended (nthr) and,
+# once something decided it, the process's exit code (xset, xcode).
 class ProcExt:
+    refs: uint32                    # thread slots that point here
+    nthr: uint32                    # threads of the process that have not ended
+    xcode: int64                    # the process's exit code, when xset
+    xset: uint32                    # exit, a fault or a kill decided the exit code
+    pad: uint32
     # /fd names (fs/hvfs.ad): what /fd/N means for this process
     fdn_kind: Array[16, int32]
     fdn_arg: Array[16, int32]
@@ -172,6 +192,12 @@ class Thread:
     note_exc: uint32                # ... and the EXC_RETURN that context resumes with
     note_msg: Array[32, uint8]      # the note's text
     nsg: uint32                     # namespace group (fs/ns.ad); 0 = the boot namespace
+    pid: uint32                     # the process: the id of its first thread (= tid for a
+                                    # first thread and for every kernel thread)
+    sem_addr: uint32                # semacquire: the word it waits for, or 0 (kernel/thr.ad)
+    gsz: uint32                     # bytes of MPU guard at the bottom of a TF_THREAD's stack
+    es: uint32                      # a TF_THREAD's own error string (64 bytes of kernel heap);
+                                    # 0: the process's (px.errstr)
     name: Array[16, uint8]
 
 
@@ -198,6 +224,10 @@ timer_head: uint64 = 0
 # Called with the exiting thread before it becomes a zombie (closes its files).
 sched_exit_hook: Fn[int64, uint64]
 sched_exit_hook_set: uint32 = 0
+# Called with a thread of a process that ends while other threads of the
+# process go on (drops what is the thread's own: its namespace reference).
+sched_thr_exit_hook: Fn[int64, uint64]
+sched_thr_exit_hook_set: uint32 = 0
 # Called for a new thread with (child, parent) to inherit files and cwd.
 sched_spawn_hook: Fn[int64, uint64, uint64]
 sched_spawn_hook_set: uint32 = 0
@@ -653,12 +683,61 @@ def sched_kill_group(pgid: uint32) -> uint32:
     i: uint32 = 0
     while i < THREAD_MAX:
         t: Ptr[Thread] = &threads[i]
-        if (t[0].flags & TF_PROC) != 0 and t[0].pgid == pgid and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
-            _post_note(t, "interrupt", 9, cast[uint32](KILL_EXIT_CODE))
-            n = n + 1
+        if (t[0].flags & (TF_PROC | TF_THREAD)) == TF_PROC and t[0].pgid == pgid and _proc_alive(t) != 0:
+            if _post_note_proc(t[0].pid, "interrupt", 9, cast[uint32](KILL_EXIT_CODE)) == 0:
+                n = n + 1
         i = i + 1
     cpu_irq_restore(irq)
     return n
+
+
+# A process's first thread whose process has not ended: running, or a
+# zombie whose other threads still run.
+def _proc_alive(t: Ptr[Thread]) -> uint32:
+    if t[0].state == T_UNUSED:
+        return 0
+    if t[0].state == T_ZOMBIE and (t[0].pflags & PF_PALIVE) == 0:
+        return 0
+    return 1
+
+
+# Every thread of process `pid` that has not ended is asked to end with
+# `code` (the process's exit code from now on).  Critical section.  0, or
+# -3 when there is no such process.
+def _mark_kill_proc(pid: uint32, code: uint32) -> int32:
+    rc: int32 = -3
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].pid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
+            if rc != 0 and t[0].px[0].xset == 0:
+                t[0].px[0].xset = 1
+                t[0].px[0].xcode = cast[int64](code)
+            _mark_kill(t, code)
+            rc = 0
+        i = i + 1
+    return rc
+
+
+# A note for process `pid`: delivered to one of its threads, its first one
+# while that has not ended.  Without a handler (or "kill") the process
+# ends: all of its threads.  Critical section.  0, or -3.
+def _post_note_proc(pid: uint32, msg: Ptr[uint8], n: uint64, code: uint32) -> int32:
+    tgt: Ptr[Thread] = cast[Ptr[Thread]](0)
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].pid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
+            if tgt == cast[Ptr[Thread]](0) or t[0].tid == pid:
+                tgt = t
+        i = i + 1
+    if tgt == cast[Ptr[Thread]](0):
+        return -3
+    if tgt[0].note_handler == 0 or code == 137:
+        notes_posted = notes_posted + 1
+        return _mark_kill_proc(pid, code)
+    _post_note(tgt, msg, n, code)
+    return 0
 
 
 # Critical section only.
@@ -726,15 +805,8 @@ def _post_note(t: Ptr[Thread], msg: Ptr[uint8], n: uint64, code: uint32):
 
 # Post a note to process `pid`.  0, or -3 when there is no such process.
 def sched_note_pid(pid: uint32, msg: Ptr[uint8], n: uint64, code: uint32) -> int32:
-    rc: int32 = -3
     irq: uint32 = cpu_irq_save()
-    i: uint32 = 0
-    while i < THREAD_MAX:
-        t: Ptr[Thread] = &threads[i]
-        if t[0].tid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
-            _post_note(t, msg, n, code)
-            rc = 0
-        i = i + 1
+    rc: int32 = _post_note_proc(pid, msg, n, code)
     cpu_irq_restore(irq)
     return rc
 
@@ -834,7 +906,7 @@ def note_at_sysret(frame: uint64) -> uint32:
         code: uint32 = t[0].note_code
         t[0].note_pending = 0
         cpu_irq_restore(irq)
-        thread_exit(cast[int64](code))
+        thread_exit_proc(cast[int64](code))
     t[0].usp = nf
     cpu_irq_restore(irq)
     return 1
@@ -848,7 +920,7 @@ def note_noted(action: uint32) -> int32:
     if t[0].note_ureg == 0:
         return -1
     if action == NDFLT:
-        thread_exit(cast[int64](t[0].note_code))
+        thread_exit_proc(cast[int64](t[0].note_code))
     irq: uint32 = cpu_irq_save()
     u: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](t[0].note_ureg))
     fr: uint32 = t[0].note_ureg + 32
@@ -857,7 +929,7 @@ def note_noted(action: uint32) -> int32:
             # cannot happen (a context with floating point keeps it): the
             # d8-d15 slots on the kernel stack do not exist in this call
             cpu_irq_restore(irq)
-            thread_exit(cast[int64](t[0].note_code))
+            thread_exit_proc(cast[int64](t[0].note_code))
         k: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](t[0].kstack_top - 64))
         i: uint32 = 0
         while i < 16:
@@ -884,7 +956,14 @@ def note_notify(handler: uint32) -> int32:
     t: Ptr[Thread] = current_thread()
     if (t[0].flags & TF_PROC) == 0:
         return -1
-    t[0].note_handler = handler
+    irq: uint32 = cpu_irq_save()
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        o: Ptr[Thread] = &threads[i]
+        if o[0].state != T_UNUSED and o[0].pid == t[0].pid and (o[0].flags & TF_PROC) != 0:
+            o[0].note_handler = handler
+        i = i + 1
+    cpu_irq_restore(irq)
     return 0
 
 
@@ -905,7 +984,7 @@ def sched_stop_pid(pid: uint32, stop: uint32) -> int32:
     i: uint32 = 0
     while i < THREAD_MAX:
         t: Ptr[Thread] = &threads[i]
-        if t[0].tid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
+        if t[0].pid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
             rc = 0
             if stop != 0:
                 t[0].pflags = t[0].pflags | PF_STOPPED
@@ -936,15 +1015,8 @@ def thread_park_if_stopped():
 # /proc/<pid>/note, fs/procfs.ad).  Returns 0, or -3 when there is no such
 # process.  Kernel threads cannot be ended this way.
 def sched_kill_pid(pid: uint32, code: uint32) -> int32:
-    rc: int32 = -3
     irq: uint32 = cpu_irq_save()
-    i: uint32 = 0
-    while i < THREAD_MAX:
-        t: Ptr[Thread] = &threads[i]
-        if t[0].tid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
-            _mark_kill(t, code)
-            rc = 0
-        i = i + 1
+    rc: int32 = _mark_kill_proc(pid, code)
     cpu_irq_restore(irq)
     return rc
 
@@ -966,9 +1038,9 @@ def sched_kill_waited() -> uint32:
             j: uint32 = 0
             while j < THREAD_MAX:
                 c: Ptr[Thread] = &threads[j]
-                if (c[0].flags & TF_PROC) != 0 and c[0].ppid == p[0].tid and c[0].pgid == p[0].pgid and c[0].state != T_UNUSED and c[0].state != T_ZOMBIE:
-                    _post_note(c, "interrupt", 9, cast[uint32](KILL_EXIT_CODE))
-                    n = n + 1
+                if (c[0].flags & (TF_PROC | TF_THREAD)) == TF_PROC and c[0].ppid == p[0].tid and c[0].pgid == p[0].pgid and _proc_alive(c) != 0:
+                    if _post_note_proc(c[0].pid, "interrupt", 9, cast[uint32](KILL_EXIT_CODE)) == 0:
+                        n = n + 1
                 j = j + 1
         i = i + 1
     cpu_irq_restore(irq)
@@ -982,7 +1054,7 @@ def thread_killed() -> uint32:
     if sched_current == 0:
         return 0
     t: Ptr[Thread] = thr(sched_current)
-    if (t[0].pflags & PF_KILL) != 0:
+    if (t[0].pflags & (PF_KILL | PF_INTR)) != 0:
         return 1
     if t[0].note_pending != 0 and t[0].note_handler != 0 and t[0].note_ureg == 0:
         return 1
@@ -1034,10 +1106,18 @@ def _free_stacks(t: uint64):
         thr(t)[0].ustack_base = 0
 
 
-# Release a slot: T_UNUSED, and its ProcExt back to the kernel heap.
+# Release a slot: T_UNUSED, and its ProcExt back to the kernel heap when
+# no other thread of its process points at it.
 def _slot_release(t: Ptr[Thread]):
+    if t[0].es != 0:
+        kfree(cast[uint64](t[0].es))
+        t[0].es = 0
     irq: uint32 = cpu_irq_save()
     pxm: uint64 = cast[uint64](t[0].px)
+    if pxm != 0:
+        t[0].px[0].refs = t[0].px[0].refs - 1
+        if t[0].px[0].refs != 0:
+            pxm = 0
     t[0].px = cast[Ptr[ProcExt]](0)
     t[0].state = T_UNUSED
     cpu_irq_restore(irq)
@@ -1046,28 +1126,39 @@ def _slot_release(t: Ptr[Thread]):
 
 
 # Claim a slot of the thread table: zeroed, state T_BLOCKED (not runnable),
-# a fresh id.  Null when the table is full.
-def _thread_slot() -> Ptr[Thread]:
-    pxm: uint64 = kmalloc(sizeof(ProcExt))
+# a fresh id.  Null when the table is full.  `share`: the ProcExt of the
+# process a new thread joins (null: a new one).
+def _thread_slot_px(share: Ptr[ProcExt]) -> Ptr[Thread]:
+    pxm: uint64 = cast[uint64](share)
     if pxm == 0:
-        return cast[Ptr[Thread]](0)
-    rt_memset(pxm, 0, sizeof(ProcExt))
+        pxm = kmalloc(sizeof(ProcExt))
+        if pxm == 0:
+            return cast[Ptr[Thread]](0)
+        rt_memset(pxm, 0, sizeof(ProcExt))
     irq: uint32 = cpu_irq_save()
     slot: uint32 = 0
     while slot < THREAD_MAX and threads[slot].state != T_UNUSED:
         slot = slot + 1
     if slot == THREAD_MAX:
         cpu_irq_restore(irq)
-        kfree(pxm)
+        if share == cast[Ptr[ProcExt]](0):
+            kfree(pxm)
         return cast[Ptr[Thread]](0)
     t: Ptr[Thread] = &threads[slot]
     rt_memset(cast[uint64](t), 0, sizeof(Thread))
     t[0].px = cast[Ptr[ProcExt]](pxm)
+    t[0].px[0].refs = t[0].px[0].refs + 1
+    t[0].px[0].nthr = t[0].px[0].nthr + 1
     t[0].state = T_BLOCKED          # claimed; not yet runnable
     t[0].tid = sched_next_tid
+    t[0].pid = t[0].tid
     sched_next_tid = sched_next_tid + 1
     cpu_irq_restore(irq)
     return t
+
+
+def _thread_slot() -> Ptr[Thread]:
+    return _thread_slot_px(cast[Ptr[ProcExt]](0))
 
 
 # Give `t` a kernel stack of `ksz` bytes, filled so that its high-water mark
@@ -1185,6 +1276,167 @@ def thread_create_proc(name: Ptr[uint8], prio: uint32, flags: uint32) -> Ptr[Thr
     return t
 
 
+# A second (or later) thread of the calling process, not started yet
+# (thread_start): it shares the process's block, descriptors, directory,
+# process group and note handler; it runs entry(arg) unprivileged on the
+# stack [slo, slo + ssz) inside the block, whose lowest `gsz` bytes are an
+# MPU guard (0: none), with r9 = `sb` (an RWPI program's static base).  It
+# has a kernel stack of its own.  The caller (kernel/thr.ad) has checked the
+# addresses and gives it its namespace reference.  Null when out of slots
+# or memory.
+def thread_create_pthread(entry: uint32, arg: uint64, slo: uint32, ssz: uint32, gsz: uint32, sb: uint32) -> Ptr[Thread]:
+    me: Ptr[Thread] = current_thread()
+    irq: uint32 = cpu_irq_save()
+    lead: Ptr[Thread] = thread_by_tid(me[0].pid)
+    if lead != cast[Ptr[Thread]](0):
+        # from now on the process's record waits for its last thread
+        # (cleared by _proc_settle, whatever happens below)
+        lead[0].pflags = lead[0].pflags | PF_PALIVE
+    cpu_irq_restore(irq)
+    t: Ptr[Thread] = _thread_slot_px(me[0].px)
+    if t == cast[Ptr[Thread]](0):
+        return t
+    t[0].es = cast[uint32](kmalloc(64))
+    if t[0].es == 0 or _thread_kstack(t, KSTACK_THREAD) != 0:
+        irq = cpu_irq_save()
+        t[0].px[0].nthr = t[0].px[0].nthr - 1
+        cpu_irq_restore(irq)
+        _free_stacks(cast[uint64](t))
+        _slot_release(t)
+        return cast[Ptr[Thread]](0)
+    cast[Ptr[uint8]](cast[uint64](t[0].es))[0] = 0
+    mpu_ctx_set(&t[0].mpu, 0, t[0].kstack_base, 2)
+    t[0].mpu.rbar = me[0].mpu.rbar
+    t[0].mpu.rasr = me[0].mpu.rasr
+    if gsz != 0:
+        mpu_ctx_guard(&t[0].mpu, slo, gsz)
+    t[0].gsz = gsz
+    t[0].mem_base = 0                   # the process's; never freed by this thread
+    t[0].mem_lo = me[0].mem_lo
+    t[0].mem_hi = me[0].mem_hi
+    top: uint32 = slo + ssz
+    t[0].stack_top = top
+    t[0].ulo = slo + gsz
+    t[0].uhi = top
+    t[0].pid = me[0].pid
+    t[0].pgid = me[0].pgid
+    t[0].uid = me[0].uid
+    t[0].note_handler = me[0].note_handler
+    t[0].nsg = me[0].nsg
+    t[0].prio = me[0].base_prio
+    t[0].base_prio = me[0].base_prio
+    t[0].flags = TF_USER | TF_PROC | TF_THREAD
+    _copy_name(&t[0].name[0], &me[0].name[0], 16)
+    # {r4-r11} (r9 = sb) and the exception frame the first switch returns through
+    f: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](top - 64))
+    i: uint32 = 0
+    while i < 16:
+        f[i] = 0
+        i = i + 1
+    f[5] = sb
+    f[8] = cast[uint32](arg)
+    f[9] = cast[uint32](arg >> 32)
+    f[14] = entry & 0xFFFFFFFE          # pc; lr is 0: the entry must not return
+    f[15] = 0x01000000                  # xPSR: Thumb
+    t[0].sp = top - 64
+    t[0].exc_return = 0xFFFFFFFD
+    t[0].control = 1
+    return t
+
+
+# ---------------------------------------------------------------- semaphores
+# Plan 9's semacquire/semrelease: the semaphore is a 32-bit word in the
+# process's own memory; the kernel keeps nothing but the waiters, each of
+# which records the word's address in its slot (sem_addr) and waits on one
+# queue.  Blocks of different processes never overlap, so the address alone
+# says whose semaphore it is.  The caller (kernel/thr.ad) has checked that
+# `addr` is an aligned word the caller may write.  All of it runs with kernel
+# interrupts masked, so the read, the test and the write of the word are one
+# step for every thread.
+sem_wq: WaitQueue
+sem_blocks: uint64 = 0              # times a semacquire waited (statistics)
+
+
+# 1 when a unit was taken, 0 when none was there and the caller did not
+# want to wait (block 0) or the wait timed out, -4 when it was interrupted.
+# `ticks`: WAIT_FOREVER or the longest wait.
+def sched_semacquire(addr: uint32, block: uint32, ticks: uint64) -> int32:
+    t: Ptr[Thread] = current_thread()
+    w: Ptr[int32] = cast[Ptr[int32]](cast[uint64](addr))
+    deadline: uint64 = WAIT_FOREVER
+    irq: uint32 = cpu_irq_save()
+    if ticks != WAIT_FOREVER:
+        deadline = sched_ticks + ticks
+    while 1 == 1:
+        v: int32 = w[0]
+        if v > 0:
+            w[0] = v - 1
+            cpu_irq_restore(irq)
+            return 1
+        if block == 0:
+            break
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+        left: uint64 = WAIT_FOREVER
+        if deadline != WAIT_FOREVER:
+            if sched_ticks >= deadline:
+                break
+            left = deadline - sched_ticks
+        t[0].sem_addr = addr
+        sem_blocks = sem_blocks + 1
+        r: uint32 = wq_wait(&sem_wq, left)
+        t[0].sem_addr = 0
+        if r == WAKE_KILLED:
+            cpu_irq_restore(irq)
+            return -4
+    cpu_irq_restore(irq)
+    return 0
+
+
+# Add `count` to the word and wake up to `count` of its waiters (each takes
+# its unit itself, or waits again if another thread was quicker).  Returns
+# the word's new value.  A release that nobody was waiting for wakes the
+# threads that poll (read_nb and yield) instead: a semaphore released is
+# news for such a loop, as a pipe written is (netd's reader thread hands
+# frames to its polling main loop this way).
+def sched_semrelease(addr: uint32, count: int32) -> int32:
+    w: Ptr[int32] = cast[Ptr[int32]](cast[uint64](addr))
+    irq: uint32 = cpu_irq_save()
+    w[0] = w[0] + count
+    v: int32 = w[0]
+    woke: int32 = 0
+    cur: uint64 = sem_wq.head
+    while cur != 0 and woke < count:
+        nx: uint64 = thr(cur)[0].next
+        if thr(cur)[0].sem_addr == addr:
+            _wake(cur, WAKE_OK)
+            woke = woke + 1
+        cur = nx
+    cpu_irq_restore(irq)
+    if woke == 0:
+        sched_poll_wake()
+    return v
+
+
+# Plan 9's threadint: thread `t` gives up the wait it is in, inside a
+# system call, with -EINTR; when it is not waiting, the next wait of a
+# system call of its gives up at once.  thread_intr_clear drops such an
+# interrupt that has not been used.  Critical sections inside.
+def thread_interrupt(t: Ptr[Thread]):
+    irq: uint32 = cpu_irq_save()
+    t[0].pflags = t[0].pflags | PF_INTR
+    if t[0].state == T_BLOCKED and (t[0].pflags & PF_PARKED) == 0:
+        _wake(cast[uint64](t), WAKE_KILLED)
+    cpu_irq_restore(irq)
+
+
+def thread_intr_clear(t: Ptr[Thread]):
+    irq: uint32 = cpu_irq_save()
+    t[0].pflags = t[0].pflags & (0xFFFFFFFF ^ PF_INTR)
+    cpu_irq_restore(irq)
+
+
 def thread_start(t: Ptr[Thread]):
     irq: uint32 = cpu_irq_save()
     _make_ready(cast[uint64](t))
@@ -1220,7 +1472,7 @@ def proc_ustack_used(t: Ptr[Thread]) -> uint64:
     return cast[uint64](top - a)
 
 
-def _proc_release(t: uint64):
+def _proc_release(t: uint64, last: uint64):
     if thr(t)[0].mem_base != 0:
         used: uint64 = proc_ustack_used(thr(t))
         if used > proc_ustack_max:
@@ -1233,7 +1485,7 @@ def _proc_release(t: uint64):
     i: uint32 = 0
     while i < THREAD_MAX:
         c: Ptr[Thread] = &threads[i]
-        if c[0].state != T_UNUSED and c[0].ppid == thr(t)[0].tid and cast[uint64](c) != t:
+        if c[0].state != T_UNUSED and (c[0].ppid == thr(t)[0].tid or c[0].ppid == thr(last)[0].tid) and cast[uint64](c) != t and (c[0].flags & TF_THREAD) == 0:
             c[0].ppid = 0
             c[0].flags = c[0].flags | TF_DETACHED
             if c[0].state == T_ZOMBIE:      # already ended: now the reaper's to collect
@@ -1252,28 +1504,150 @@ def _proc_release(t: uint64):
     cpu_irq_restore(irq)
 
 
+# ---------------------------------------------------------------- threads in a process
+# A process ends when its last thread ends.  Every thread that ends counts
+# itself out (ProcExt.nthr); the one that finds itself the last releases
+# what the process owns (its files, its block, its children) and settles the
+# exit code: the one exit, a fault or a kill decided (xset), else its own.
+# The process's first thread keeps the process's record: it may end before
+# the others (thr_exit), and is then a zombie that nobody may collect while
+# PF_PALIVE is set; the last thread clears that and wakes its parent.
+#
+# exit() (system call 1), a fault in any thread, a note's default action
+# and a kill end the whole process: every other thread of it is asked to
+# end (_proc_kill_rest) with the same code.
+
+# Called by a thread on its way out, before it counts itself out: it hands
+# its children to the process (their parent's id is the process's), so that
+# a thread that ended does not leave them parentless while the process lives.
+def _thread_reparent(t: Ptr[Thread]):
+    if t[0].tid == t[0].pid:
+        return
+    irq: uint32 = cpu_irq_save()
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        c: Ptr[Thread] = &threads[i]
+        if c[0].state != T_UNUSED and c[0].ppid == t[0].tid and (c[0].flags & TF_THREAD) == 0:
+            c[0].ppid = t[0].pid
+        i = i + 1
+    cpu_irq_restore(irq)
+
+
+# Ask every other thread of t's process that has not ended to end with
+# `code`, and record `code` as the process's exit code unless one was
+# decided already.  Critical section; safe in handler mode.
+def _proc_kill_rest(t: Ptr[Thread], code: int64):
+    if (t[0].flags & TF_PROC) == 0:
+        return
+    if t[0].px[0].xset == 0:
+        t[0].px[0].xset = 1
+        t[0].px[0].xcode = code
+    if t[0].px[0].nthr <= 1:
+        return
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        o: Ptr[Thread] = &threads[i]
+        if o != t and o[0].state != T_UNUSED and o[0].state != T_ZOMBIE and (o[0].flags & TF_PROC) != 0 and o[0].pid == t[0].pid:
+            _mark_kill(o, cast[uint32](code))
+        i = i + 1
+
+
+# The process of `t` has ended (t was its last thread): its first thread's
+# record gets the exit code and may be collected now.  Critical section.
+def _proc_settle(t: Ptr[Thread], code: int64):
+    if t[0].px[0].xset == 0:
+        t[0].px[0].xset = 1
+        t[0].px[0].xcode = code
+    lead: Ptr[Thread] = thread_by_tid(t[0].pid)
+    if lead == cast[Ptr[Thread]](0):
+        return
+    lead[0].exit_code = t[0].px[0].xcode
+    if (lead[0].pflags & PF_PALIVE) != 0:
+        lead[0].pflags = lead[0].pflags & (0xFFFFFFFF ^ PF_PALIVE)
+        while lead[0].join_wq.head != 0:
+            _wake(lead[0].join_wq.head, WAKE_OK)
+    # its threads that ended and that nobody joined: the reaper's now
+    # (woken only then: a process of one thread leaves the reaper asleep)
+    i: uint32 = 0
+    left: uint32 = 0
+    while i < THREAD_MAX:
+        o: Ptr[Thread] = &threads[i]
+        if o[0].state == T_ZOMBIE and (o[0].flags & TF_THREAD) != 0 and o[0].pid == t[0].pid:
+            o[0].flags = o[0].flags | TF_DETACHED
+            left = left + 1
+        i = i + 1
+    if lead[0].state == T_ZOMBIE and (lead[0].flags & TF_DETACHED) != 0:
+        left = left + 1                 # a detached process's first thread: the reaper skipped it while PALIVE
+    if left != 0:
+        while reaper_wq.head != 0:
+            _wake(reaper_wq.head, WAKE_OK)
+
+
 # Release everything a thread holds except its slot and kernel stack: open
 # files and /fd names, kernel locks (only a faulted thread can still hold
 # one), process memory.  Thread context; `t` is the calling thread on its way
-# out, or a zombie that a fault made.
-def _thread_release(t: uint64):
+# out, or a zombie that a fault made.  A thread of a process that has other
+# threads left releases only what is its own (its namespace reference).
+# `code` is what the thread ends with.
+def _thread_release(t: uint64, code: int64):
     # locks first: closing the files needs the file-system lock, which the
     # dead thread may be the holder of
     if thr(t)[0].fault_kind != 0 and sched_deadlock_hook_set != 0:
         sched_deadlock_hook(t)
+    if (thr(t)[0].flags & TF_PROC) == 0:
+        if sched_exit_hook_set != 0:
+            sched_exit_hook(t)
+        return
+    _thread_reparent(thr(t))
+    irq: uint32 = cpu_irq_save()
+    px: Ptr[ProcExt] = thr(t)[0].px
+    px[0].nthr = px[0].nthr - 1
+    last: uint32 = 0
+    if px[0].nthr == 0:
+        last = 1
+    cpu_irq_restore(irq)
+    if last == 0:
+        if sched_thr_exit_hook_set != 0:
+            sched_thr_exit_hook(t)
+        return
     if sched_exit_hook_set != 0:
         sched_exit_hook(t)
-    if (thr(t)[0].flags & TF_PROC) != 0:
-        _proc_release(t)
+    lead: Ptr[Thread] = thread_by_tid(thr(t)[0].pid)
+    if lead != cast[Ptr[Thread]](0):
+        _proc_release(cast[uint64](lead), t)
+    irq = cpu_irq_save()
+    _proc_settle(thr(t), code)
+    cpu_irq_restore(irq)
+    # Its other threads have all ended and counted themselves out: their
+    # slots are freed now, not when the reaper gets round to it (a process
+    # that ends must not leave rows in /proc/tasks behind, nor slots taken).
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        o: Ptr[Thread] = &threads[i]
+        go: uint32 = 0
+        irq = cpu_irq_save()
+        if o != thr(t) and o[0].state == T_ZOMBIE and (o[0].flags & TF_THREAD) != 0 and o[0].pid == thr(t)[0].pid and (o[0].pflags & (PF_REAPING | PF_DIRTY | PF_CLEANING)) == 0:
+            o[0].pflags = o[0].pflags | PF_REAPING
+            go = 1
+        cpu_irq_restore(irq)
+        if go != 0:
+            _reap(o)
+        i = i + 1
 
 
-# End the current thread.  Does not return.
+# End the current thread.  Does not return.  The process it belongs to
+# ends with it when it is the last of its threads.
 def thread_exit(code: int64) -> int64:
     t: uint64 = sched_current
-    _thread_release(t)
+    _thread_release(t, code)
     irq: uint32 = cpu_irq_save()
+    if (thr(t)[0].flags & TF_PROC) != 0 and thr(t)[0].px[0].xset != 0:
+        code = thr(t)[0].px[0].xcode
     thr(t)[0].exit_code = code
     thr(t)[0].state = T_ZOMBIE
+    if (thr(t)[0].flags & TF_THREAD) != 0 and thr(t)[0].px[0].nthr == 0:
+        # its process has ended meanwhile: nobody can join it any more
+        thr(t)[0].flags = thr(t)[0].flags | TF_DETACHED
     while thr(t)[0].join_wq.head != 0:
         _wake(thr(t)[0].join_wq.head, WAKE_OK)
     while idle_poll_wq.head != 0:           # a shell polling at its prompt reaps its jobs
@@ -1289,6 +1663,16 @@ def thread_exit(code: int64) -> int64:
     return 0
 
 
+# End the calling process: every thread of it (exit(), a note's default
+# action).  Does not return.
+def thread_exit_proc(code: int64) -> int64:
+    t: Ptr[Thread] = current_thread()
+    irq: uint32 = cpu_irq_save()
+    _proc_kill_rest(t, code)
+    cpu_irq_restore(irq)
+    return thread_exit(code)
+
+
 # End another thread from a fault handler (handler mode): `t` is the current
 # thread and will never run again.  The caller pends the switch.  What the
 # thread held is released by the reaper thread, or by whoever collects the
@@ -1302,6 +1686,8 @@ def thread_kill_current_from_fault(code: int64, kind: uint32, addr: uint32):
     thr(t)[0].pflags = thr(t)[0].pflags | PF_DIRTY
     thr(t)[0].state = T_ZOMBIE
     thr(t)[0].usp = 0
+    # a fault ends the whole process; a kill was meant for all of it anyway
+    _proc_kill_rest(thr(t), code)
     while thr(t)[0].join_wq.head != 0:
         _wake(thr(t)[0].join_wq.head, WAKE_OK)
     while reaper_wq.head != 0:
@@ -1341,13 +1727,39 @@ def thread_cleanup_dead(t: Ptr[Thread]):
             sched_set_prio(me, old_base)
             cpu_irq_restore(irqp)
         t[0].fault_text = 0
-        _thread_release(cast[uint64](t))
+        _thread_release(cast[uint64](t), t[0].exit_code)
         irq = cpu_irq_save()
         t[0].pflags = t[0].pflags & (0xFFFFFFFF ^ PF_CLEANING)
         cpu_irq_restore(irq)
         return
     while (t[0].pflags & PF_CLEANING) != 0:
         thread_sleep(1)
+
+
+# A process whose first thread has ended waits for its other threads; those
+# that a fault or a kill ended in their own code are zombies whose release
+# (and counting out) is left to the reaper, and the last thread out cannot
+# free its own slot.  Whoever waits for the process does both now instead
+# (the reaper has the lowest priority but one and may be a while): a
+# process that has been collected leaves no rows in /proc/tasks.  Thread
+# context.
+def _proc_finish_dead(pid: uint32):
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        o: Ptr[Thread] = &threads[i]
+        if o[0].state == T_ZOMBIE and (o[0].flags & TF_THREAD) != 0 and o[0].pid == pid:
+            tid: uint32 = o[0].tid
+            if (o[0].pflags & PF_DIRTY) != 0:
+                thread_cleanup_dead(o)
+            go: uint32 = 0
+            irq: uint32 = cpu_irq_save()
+            if o[0].tid == tid and o[0].state == T_ZOMBIE and (o[0].flags & TF_DETACHED) != 0 and (o[0].pflags & (PF_REAPING | PF_DIRTY | PF_CLEANING)) == 0:
+                o[0].pflags = o[0].pflags | PF_REAPING
+                go = 1
+            cpu_irq_restore(irq)
+            if go != 0:
+                _reap(o)
+        i = i + 1
 
 
 # Release a zombie.  Thread context.
@@ -1372,8 +1784,10 @@ def thread_wait(tid: uint32, nohang: uint32, code_out: Ptr[int64]) -> int32:
         return -3
     if (t[0].flags & TF_DETACHED) != 0 or cast[uint64](t) == sched_current:
         return -22
+    if t[0].state == T_ZOMBIE and (t[0].pflags & PF_PALIVE) != 0:
+        _proc_finish_dead(t[0].pid)
     irq: uint32 = cpu_irq_save()
-    while t[0].state != T_ZOMBIE:
+    while t[0].state != T_ZOMBIE or (t[0].pflags & PF_PALIVE) != 0:
         if nohang != 0:
             cpu_irq_restore(irq)
             return -11
@@ -1391,7 +1805,11 @@ def thread_wait(tid: uint32, nohang: uint32, code_out: Ptr[int64]) -> int32:
     cpu_irq_restore(irq)
     if code_out != cast[Ptr[int64]](0):
         code_out[0] = t[0].exit_code
+    pid: uint32 = t[0].pid
+    proc: uint32 = t[0].flags & TF_PROC
     _reap(t)
+    if proc != 0 and pid == tid:
+        _proc_finish_dead(pid)          # its last thread's slot, which only another can free
     return 0
 
 
@@ -1401,6 +1819,16 @@ def thread_join(tid: uint32, code_out: Ptr[int64]) -> int32:
 
 def thread_detach(t: Ptr[Thread]):
     t[0].flags = t[0].flags | TF_DETACHED
+
+
+# Detach `t`; if it has ended already, the reaper collects it now.
+def thread_detach_wake(t: Ptr[Thread]):
+    irq: uint32 = cpu_irq_save()
+    t[0].flags = t[0].flags | TF_DETACHED
+    if t[0].state == T_ZOMBIE:
+        while reaper_wq.head != 0:
+            _wake(reaper_wq.head, WAKE_OK)
+    cpu_irq_restore(irq)
 
 
 # Bytes of a stack that were never written (the fill pattern is intact),
@@ -1454,7 +1882,15 @@ def thread_ustack_used(t: Ptr[Thread]) -> uint64:
 def set_current_errstr(s: Ptr[uint8]):
     if sched_current == 0:
         return
-    _copy_name(&thr(sched_current)[0].px[0].errstr[0], s, 64)
+    _copy_name(thread_errstr(thr(sched_current)), s, 64)
+
+
+# The calling thread's error string: each thread of a process has its own,
+# as each Plan 9 process does (errstr is read right after the call failed).
+def thread_errstr(t: Ptr[Thread]) -> Ptr[uint8]:
+    if t[0].es != 0:
+        return cast[Ptr[uint8]](cast[uint64](t[0].es))
+    return &t[0].px[0].errstr[0]
 
 
 def current_task_uid() -> uint32:
@@ -1560,10 +1996,10 @@ def _reaper_main(arg: uint64) -> int64:
             if threads[i].state == T_ZOMBIE and (threads[i].pflags & PF_REAPING) == 0:
                 if (threads[i].pflags & (PF_DIRTY | PF_CLEANING)) != 0:
                     thread_cleanup_dead(&threads[i])
-                if (threads[i].flags & TF_DETACHED) != 0:
+                if (threads[i].flags & TF_DETACHED) != 0 and (threads[i].pflags & PF_PALIVE) == 0:
                     irq0: uint32 = cpu_irq_save()
                     go: uint32 = 0
-                    if threads[i].state == T_ZOMBIE and (threads[i].pflags & PF_REAPING) == 0:
+                    if threads[i].state == T_ZOMBIE and (threads[i].pflags & (PF_REAPING | PF_PALIVE)) == 0:
                         threads[i].pflags = threads[i].pflags | PF_REAPING
                         go = 1
                     cpu_irq_restore(irq0)
@@ -1590,6 +2026,7 @@ def sched_init():
     sched_running = 0
     wq_init(&reaper_wq)
     wq_init(&idle_poll_wq)
+    wq_init(&sem_wq)
     thread_create("idle", cast[uint64](&_idle_main), 0, SCHED_PRIOS - 1, 2048, 0)
     thread_create("reaper", cast[uint64](&_reaper_main), 0, SCHED_PRIOS - 2, REAPER_STACK, 0)
 

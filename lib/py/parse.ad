@@ -92,6 +92,7 @@ PN_DEF: uint32 = 63        # a: name, b: args, c: body, d: decorators
 PN_CLASS: uint32 = 64      # a: name, b: bases (call args), c: body, d: decorators
 PN_SHELL: uint32 = 65      # (unused)
 PN_CMD: uint32 = 66        # a command line: a: parts (PN_CONST strs, PN_EXPAND), b: 1 = capture its output (a value) | 2 = a name alone; c: the first word (a name) or 0
+PN_EITHERX: uint32 = 69    # an expression: a: an expression, b: a command capture, c: the name that decides (0: a)
 PN_EITHER: uint32 = 68     # a: an expression statement, b: the same line as a command (PN_EXPR), c: the name that decides
 PN_EXPAND: uint32 = 67     # $name / ${expr} in a command line: a: the expression (c = 1: a is the name), b: 1 inside "..."
 
@@ -2078,6 +2079,9 @@ def _cmd_at_start() -> int32:
     # `ls > out`): the name decides when it runs, a variable or not
     k: int32 = lx_kind
     c0: uint8 = _src(lx_tstart)
+    if c0 == 62 or c0 == 60 or c0 == 124 or c0 == 59 or c0 == 33 or c0 == 96:
+        # `> file`, `| x`, `;`, `! cmd`, `!!`, a backquote: the shell's
+        return 1
     if k == PK_NAME:
         if _word_at(lx_tstart, "ns") != 0 or _word_at(lx_tstart, "enter") != 0 or _word_at(lx_tstart, "spawn") != 0:
             # namespaces: ns [clean] { }, enter T { }, spawn T { } (and with
@@ -2433,11 +2437,43 @@ def _p_capture_atom() -> uint32:
         lx_fail("unclosed $( in an expression")
         return 0
     line: int32 = lx_tline
-    n: uint32 = _p_cmd_range(s, c, 1, line)
+    n: uint32 = _p_capture_range(s, c, line)
     if n == 0:
         return 0
     lx_seek(c + 1, line + _nl_count(s, c))
     return n
+
+
+def _p_capture_range(s: uint64, e: uint64, line: int32) -> uint32:
+    # the inside of $( ): dispatched as a line is (docs/hamsh-python.md):
+    # `f(x)`, `x.y`, a literal, `(`: an expression, its value; a command
+    # line: its output; `a + b`: the first when a is a variable
+    while s < e and (lx_src[s] == 32 or lx_src[s] == 9):
+        s = s + 1
+    of: int32 = lx_failed
+    oe: Ptr[uint8] = lx_err
+    ex: uint32 = _p_sub_expr_q(s, e)
+    if lx_failed != 0 and of == 0:
+        lx_failed = 0
+        lx_err = oe
+        ex = 0
+    c0: uint8 = _src(s)
+    if ex != 0 and (lx_isid0(c0) == 0 or c0 >= 128):
+        if c0 != 36 and c0 != 47 and c0 != 46 and c0 != 126:
+            return ex
+    cm: uint32 = _p_cmd_range(s, e, 1, line)
+    if cm == 0 or ex == 0:
+        return cm
+    w: uint64 = s
+    while w < e and lx_isid(lx_src[w]) != 0:
+        w = w + 1
+    if w < e and (lx_src[w] == 40 or lx_src[w] == 46 or lx_src[w] == 91):
+        return ex
+    if pn_c(cm) == 0:
+        return cm
+    x: uint32 = pn_mk(PN_EITHERX, ex, cm, pn_c(cm))
+    pn_setline(x, line)
+    return x
 
 
 def _p_cmd_range(s: uint64, e: uint64, capture: int32, line: int32) -> uint32:
@@ -2644,11 +2680,25 @@ def _cr_expand(lit: uint64, i: uint64, e: uint64, q: uint8, line: int32) -> uint
         if k3 >= e:
             lx_fail("unclosed $( in a command")
             return i
-        inner: uint32 = _p_cmd_range(i + 2, k3, 1, line)
+        inner: uint32 = _p_capture_range(i + 2, k3, line)
         if inner == 0:
             return i
         x = pn_mk(PN_EXPAND, inner, cast[uint32](q == 34), 0)
         j = k3 + 1
+    elif c1 == 123 and _param_form(i + 2, e) != 0:
+        # ${name:-word}, ${name:+word}, ${name:=word}: the shell's, on the
+        # variable's value
+        k5: uint64 = i + 2
+        while lx_isid(lx_src[k5]) != 0:
+            k5 = k5 + 1
+        nm5: uint32 = py_intern_bytes_src(i + 2, k5 - i - 2)
+        if nm5 == 0:
+            lx_fail("out of memory")
+            return i
+        if _cr_add(lit, i + 2, pn_mk(PN_EXPAND, nm5, 2, 1)) == 0:
+            lx_fail("out of memory")
+            return i
+        return k5
     elif c1 == 123:
         # ${expr}
         k: uint64 = i + 2
@@ -2790,3 +2840,16 @@ def _word_at_paren(p: uint64, w: Ptr[uint8]) -> int32:
             return 0
         i = i + 1
     return cast[int32](_src(p + i) == 40)
+
+
+def _param_form(p: uint64, e: uint64) -> int32:
+    # NAME:- NAME:+ NAME:= NAME:? at p
+    if p >= e or lx_isid0(lx_src[p]) == 0:
+        return 0
+    while p < e and lx_isid(lx_src[p]) != 0:
+        p = p + 1
+    if p + 1 < e and lx_src[p] == 58:
+        c: uint8 = lx_src[p + 1]
+        if c == 45 or c == 43 or c == 61 or c == 63:
+            return 1
+    return 0

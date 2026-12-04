@@ -10,10 +10,13 @@ host: starts `exportfs /dev/console` at the shell of a running Hamnix Micro
 /dev, a file written in pieces and read back, every byte value both ways
 (the console must pass Ctrl-C, XON/XOFF, CR and LF untouched), a binary
 compared with the build's (HELLO = the build's user/hello), create, mkdir,
-remove, an error string, and that the shell has its console back afterwards.
+remove, an error string, that the shell has its console back afterwards, and
+authentication (exportfs -a: no key, a key not listed, a listed key).
 Prints one "[9p-host] ok:" or "FAIL:" line per check; exit status = failures.
 """
 import os
+import shutil
+import subprocess
 import sys
 import time
 
@@ -164,6 +167,40 @@ def main(argv):
         tr.write(b"echo after-a-kill | wc\r")
         tr.read_until(b"1 1 13", 20)
         check(True, "the server killed in mid-session (a note written through its own connection): the console is a console again")
+        # --- authentication (exportfs -a, lib/auth9p.ad): the keys listed in
+        # /etc/ssh/authorized_keys; throwaway keys made here, in the build
+        # directory, and removed afterwards (with the device's file)
+        kd = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(argv[2]))), "9p-auth-keys")
+        shutil.rmtree(kd, ignore_errors=True)
+        os.makedirs(kd)
+        try:
+            for nm in ("good", "other"):
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hm9p-test", "-f", os.path.join(kd, nm)], check=True)
+            pub = open(os.path.join(kd, "good.pub")).read().split()
+            tr.write(b"mkdir /etc/ssh\r")
+            time.sleep(0.3)
+            tr.write(("echo '%s %s' > /etc/ssh/authorized_keys ; echo keys-in | wc\r" % (pub[0], pub[1])).encode())
+            tr.read_until(b"1 1 8", 20)
+
+            def attempt(key):
+                try:
+                    c = s.start("/", auth=True, key=key)
+                    v = c.read("/proc/version").decode()
+                    s.end()
+                    return "ok " + v
+                except hm9p.P9Error as e:
+                    s.end()
+                    return str(e)
+            r0 = attempt(None)
+            check("authentication required" in r0, "exportfs -a: attaching without authenticating is refused (%s)" % r0)
+            r1 = attempt(os.path.join(kd, "other"))
+            check("not in /etc/ssh/authorized_keys" in r1, "exportfs -a: a key that is not in authorized_keys is refused (%s)" % r1)
+            r2 = attempt(os.path.join(kd, "good"))
+            check(r2.startswith("ok Hamnix Micro"), "exportfs -a: the challenge signed with a listed ed25519 key (ssh-keygen -Y sign): attached, /proc/version read")
+            tr.write(b"rm /etc/ssh/authorized_keys ; echo keys-out | wc\r")
+            tr.read_until(b"1 1 9", 20)
+        finally:
+            shutil.rmtree(kd, ignore_errors=True)
         if tcp:
             # --- the host program dies: its socket closes without the escape
             c = s.start("/", idle=2)

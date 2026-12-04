@@ -36,6 +36,11 @@
 #                                 mounts with mount -t 9p -o trans=tcp.  No
 #                                 authentication: whoever reaches the port
 #                                 has DIR
+#     exportfs -a ...             (before the other arguments) clients must
+#                                 authenticate with an ed25519 key listed in
+#                                 /etc/ssh/authorized_keys (lib/auth9p.ad;
+#                                 tools/hm9p.py --key): Tauth, a signed
+#                                 challenge, then Tattach with the auth fid
 #     exportfs /dev/mux/export [DIR]
 #                                 serve DIR to the host tool that shares
 #                                 the console line (tools/hmterm.py; the
@@ -57,7 +62,7 @@
 # one that is being served is interrupted (threadint) and its worker sends
 # the Rflush once it has let go.  Over the network (-n) requests are served
 # one at a time.  32 fids, no authentication (Tauth is refused, as 9P
-# allows).  A directory is read as 9P wants it: whole stat records, in
+# allows), unless -a is given: then authentication is required.  A directory is read as 9P wants it: whole stat records, in
 # order, from offset 0 or from where the last read ended; a read at any
 # other offset at which a record starts is found by counting from the
 # start.  Twstat renames within a directory and cuts a file shorter; a
@@ -67,8 +72,9 @@
 # The server ends when its connection is closed.
 
 from board.progs import EXPORTFS_MSIZE, EXPORTFS_NFID, EXPORTFS_DLIST, EXPORTFS_NWORK, EXPORTFS_NQ, EXPORTFS_WSTACK
-from lib.thread import QLock, qlock, qunlock, semacquire, semrelease, tsemacquire, thr_start, thr_join, thr_exit, threadint
+from lib.thread import QLock, qlock, qunlock, semacquire, semrelease, tsemacquire, thr_start, thr_detach, thr_join, thr_exit, threadint
 from lib.net.dial import NetConn, net_listen_fd, net_read, net_write
+from lib.auth9p import a9_nonce, a9_challenge, a9_message, a9_verify
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def hmicro_heap(bytes: uint64) -> uint64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -129,6 +135,15 @@ wl: QLock                           # one reply on the wire at a time
 ql: QLock                           # the pool, the queue, the workers' state
 dlist: Array[EXPORTFS_DLIST, uint8]
 root: Array[128, uint8]
+# authentication (-a): two auth fids at a time, each with its nonce, the
+# uname and aname it was made for, and whether its signature was good
+need_auth: uint32 = 0
+a_used: Array[2, uint32]
+a_fid: Array[2, uint32]
+a_ok: Array[2, uint32]
+a_nonce: Array[130, uint8]          # 2 x 65
+a_user: Array[64, uint8]            # 2 x 32
+a_aname: Array[128, uint8]          # 2 x 64
 sv: Array[2, int32]
 
 f_used: Array[EXPORTFS_NFID, uint32]
@@ -399,10 +414,101 @@ def t_version(w: Ptr[Work]) -> int32:
     return reply(w, 101, o + 6)
 
 
+# A 9P string at rx[o] into d (cap bytes with its NUL); the offset after it,
+# or 0 when it is too long or runs past the message.
+def getstr(w: Ptr[Work], o: uint32, size: uint32, d: Ptr[uint8], cap: uint32) -> uint32:
+    if o + 2 > size:
+        return 0
+    n: uint32 = g16(&w[0].rx[0], o)
+    if n + 1 > cap or o + 2 + n > size:
+        return 0
+    k: uint32 = 0
+    while k < n:
+        d[k] = w[0].rx[o + 2 + k]
+        k = k + 1
+    d[n] = 0
+    return o + 2 + n
+
+
+# The auth session of fid `fid`, or -1.
+def auth_find(fid: uint32) -> int32:
+    i: uint32 = 0
+    while i < 2:
+        if a_used[i] != 0 and a_fid[i] == fid:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def t_auth(w: Ptr[Work], size: uint32) -> int32:
+    if need_auth == 0:
+        return rerror(w, "authentication is not required")
+    afid: uint32 = g32(&w[0].rx[0], 7)
+    if fid_find(afid) >= 0 or auth_find(afid) >= 0:
+        return rerror(w, "fid in use")
+    i: uint32 = 0
+    while i < 2 and a_used[i] != 0:
+        i = i + 1
+    if i == 2:
+        return rerror(w, "auth: too many authentications at once")
+    o: uint32 = getstr(w, 11, size, &a_user[i * 32], 32)
+    if o == 0 or getstr(w, o, size, &a_aname[i * 64], 64) == 0:
+        return rerror(w, "auth: uname or aname too long")
+    a_nonce[i * 65] = 0
+    a9_nonce(&a_nonce[i * 65])
+    a_used[i] = 1
+    a_fid[i] = afid
+    a_ok[i] = 0
+    w[0].tx[7] = 0x08                   # QTAUTH
+    p32(w, 8, 0)
+    p32(w, 12, 0xA9000000 + i)
+    p32(w, 16, 0)
+    return reply(w, 103, 20)
+
+
+# Reads and writes of an auth fid: the challenge, then the signature.
+def auth_io(w: Ptr[Work], a: uint32, size: uint32) -> int32:
+    t: uint32 = cast[uint32](w[0].rx[4])
+    if t == 116:
+        off: uint32 = g32(&w[0].rx[0], 11)
+        count: uint32 = g32(&w[0].rx[0], 19)
+        ch: Array[96, uint8]
+        cl: uint32 = a9_challenge(&ch[0], &a_nonce[a * 65])
+        n: uint32 = 0
+        while off + n < cl and n < count:
+            w[0].tx[11 + n] = ch[off + n]
+            n = n + 1
+        p32(w, 7, n)
+        return reply(w, 117, 11 + n)
+    count2: uint32 = g32(&w[0].rx[0], 19)
+    if 23 + count2 > size:
+        return rerror(w, "bad write")
+    m: Array[200, uint8]
+    ml: uint32 = a9_message(&m[0], 200, &a_nonce[a * 65], &a_user[a * 32], &a_aname[a * 64])
+    why: Ptr[uint8] = "auth: refused"
+    if ml == 0 or a9_verify(&w[0].rx[23], count2, &m[0], ml, &why) != 0:
+        a_ok[a] = 0
+        return rerror(w, why)
+    a_ok[a] = 1
+    return reply(w, 119, p32(w, 7, count2))
+
+
 def t_attach(w: Ptr[Work]) -> int32:
     fid: uint32 = g32(&w[0].rx[0], 7)
     if fid_find(fid) >= 0:
         return rerror(w, "fid in use")
+    if need_auth != 0:
+        afid: uint32 = g32(&w[0].rx[0], 11)
+        a: int32 = auth_find(afid)
+        if a < 0 or a_ok[a] != 1:
+            return rerror(w, "authentication required")
+        un: Array[32, uint8]
+        an: Array[64, uint8]
+        sz: uint32 = g32(&w[0].rx[0], 0)
+        o: uint32 = getstr(w, 15, sz, &un[0], 32)
+        if o == 0 or getstr(w, o, sz, &an[0], 64) == 0 or str_eq(&un[0], &a_user[a * 32]) == 0 or str_eq(&an[0], &a_aname[a * 64]) == 0:
+            return rerror(w, "auth: attach as another uname or aname than authenticated")
+        a_ok[a] = 2                     # used: good for this one attach
     if stat_of(w, &root[0]) < 0:
         return rerror_sys(w)
     i: int32 = fid_new(fid)
@@ -475,6 +581,13 @@ def t_walk(w: Ptr[Work], size: uint32) -> int32:
 
 
 def t_open(w: Ptr[Work]) -> int32:
+    au: int32 = auth_find(g32(&w[0].rx[0], 7))
+    if au >= 0:
+        w[0].tx[7] = 0x08
+        p32(w, 8, 0)
+        p32(w, 12, 0xA9000000 + cast[uint32](au))
+        p32(w, 16, 0)
+        return reply(w, 113, p32(w, 20, 0))
     i: int32 = fid_find(g32(&w[0].rx[0], 7))
     mode: uint32 = cast[uint32](w[0].rx[11])
     if i < 0:
@@ -668,6 +781,11 @@ def t_write(w: Ptr[Work], size: uint32) -> int32:
 
 
 def t_clunk(w: Ptr[Work], remove: uint32) -> int32:
+    au: int32 = auth_find(g32(&w[0].rx[0], 7))
+    if au >= 0:
+        a_used[au] = 0
+        a_ok[au] = 0
+        return reply(w, 121, 7)
     i: int32 = fid_find(g32(&w[0].rx[0], 7))
     if i < 0:
         return rerror(w, "unknown fid")
@@ -780,6 +898,10 @@ def t_wstat(w: Ptr[Work], size: uint32) -> int32:
 # be sent.
 def dispatch(w: Ptr[Work], size: uint32) -> int32:
     t: uint32 = cast[uint32](w[0].rx[4])
+    if t == 116 or t == 118:
+        au: int32 = auth_find(g32(w[0].rx, 7))
+        if au >= 0:
+            return auth_io(w, cast[uint32](au), size)
     if t == 100:
         return t_version(w)
     if t == 104:
@@ -803,7 +925,7 @@ def dispatch(w: Ptr[Work], size: uint32) -> int32:
     if t == 108:
         return reply(w, 109, 7)
     if t == 102:
-        return rerror(w, "authentication is not required")
+        return t_auth(w, size)
     if t == 126:
         return t_wstat(w, size)
     return rerror(w, "not a 9P2000 request")
@@ -895,7 +1017,9 @@ def worker(arg: uint64) -> int64:
 def worker_start(n: uint32):
     w: Ptr[Work] = &wk[n]
     if w[0].tid > 0:
-        thr_join(w[0].tid, cast[Ptr[int64]](0))         # it ended (idle): collect it
+        # the worker that ran on this stack ended (idle); it may still be on
+        # its way out of thr_exit: wait until it is off the stack
+        thr_join(w[0].tid, cast[Ptr[int64]](0))
         w[0].tid = 0
     base: uint64 = (cast[uint64](&wstacks[0]) + GUARD - 1) & (0xFFFFFFFFFFFFFFFF ^ (GUARD - 1))
     st: uint64 = base + cast[uint64]((n - 1) * EXPORTFS_WSTACK)
@@ -906,6 +1030,7 @@ def worker_start(n: uint32):
     w[0].tx = &txpool[n * EXPORTFS_MSIZE]
     r: int32 = thr_start(worker, cast[uint64](n), st, cast[uint64](EXPORTFS_WSTACK))
     if r > 0:
+        thr_detach(r)                   # it ends by itself when idle; nobody joins it
         w[0].tid = r
         w[0].up = 1
         alive = alive + 1
@@ -971,7 +1096,7 @@ def serve_one() -> int32:
         flush(w0, g16(rx, 5), g16(rx, 7))
         buf_put(bi)
         return 1
-    if (t == 116 or t == 118) and threaded != 0:
+    if (t == 116 or t == 118) and threaded != 0 and auth_find(g32(rx, 7)) < 0:
         qlock(&ql)
         rq[rq_n] = bi
         rq_n = rq_n + 1
@@ -1008,6 +1133,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     a1: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    if a1[0] == 45 and a1[1] == 97 and a1[2] == 0:
+        need_auth = 1                   # -a: then the usual arguments
+        argv = cast[Ptr[uint64]](cast[uint64](argv) + 8)
+        argc = argc - 1
+        if argc < 2:
+            say("usage: exportfs -a needs the usual arguments after it\n")
+            return 2
+        a1 = cast[Ptr[uint8]](argv[1])
     dirarg: int32 = 2
     idle: Ptr[uint8] = cast[Ptr[uint8]](0)
     if a1[0] == 45 and a1[1] == 116 and a1[2] == 0:

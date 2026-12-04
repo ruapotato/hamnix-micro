@@ -93,8 +93,14 @@ SECTIONS
      * runs here in place, so the MPU opens this window -- and only this --
      * read-only and executable to processes (board.ad board_mpu_xip_*: the
      * smallest power-of-two region with the table on its sub-region
-     * boundaries).  On a 128 KB boundary so that the region stays small. */
-    .romfs ALIGN(0x20000) :
+     * boundaries).  On a 256 KB boundary: with the kernel ending below
+     * 0x600C0000 that puts it at 0x600C0000, where a 2 MB region at
+     * 0x60000000 with 256 KB sub-regions opens 3 to 7 of them for up to
+     * 1.25 MB of programs.  (On a 128 KB boundary it was at 0x600A0000,
+     * where no one region can hold a table that passes 0x60100000: /bin
+     * grew past that on 2026-12-03, and the window became the whole of the
+     * flash, the kernel's code with it.) */
+    .romfs ALIGN(0x40000) :
     {
         __romfs_start = .;
         KEEP(*romfs.o(.rodata .rodata.*))

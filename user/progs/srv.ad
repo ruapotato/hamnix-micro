@@ -1,19 +1,38 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- srv: post a device that leads to a 9P server in /srv.
+# Hamnix Micro -- srv: a connection to a 9P server, posted in /srv or
+# mounted (Plan 9's srv; docs/9p.md, "Network mounts and cpu").
 #
-#     srv DEVICE NAME        e.g.  srv /dev/eia1 pc
-#                                  mount /srv/pc /n/pc
+#     srv DEVICE NAME            a file that carries bytes both ways (a serial
+#                                port with tools/hm9pd.py at its other end):
+#                                srv /dev/eia1 pc ; mount /srv/pc /n/pc
+#     srv ADDRESS NAME           a 9P server on the network, dialed and posted:
+#                                srv 192.168.7.1 pc ; mount /srv/pc /n/pc
+#     srv -m [-a|-b] [-c] ADDRESS OLD [SPEC]
+#                                dialed and mounted at OLD (its tree SPEC,
+#                                default /): what the shell's
+#                                `mount ADDRESS OLD [SPEC]` runs, in the
+#                                shell's own namespace
 #
-# DEVICE is a file that carries bytes both ways: a serial port with a 9P
-# server at its other end (tools/hm9pd.py on a PC serves a directory).
-# Plan 9's srv dials a network address and posts the connection; a serial
-# line is the only "network" here.  The name stays until `rm /srv/NAME`.
+# ADDRESS is HOST, HOST:PORT or a dial string (tcp!HOST!PORT); HOST an IPv4
+# address; the port 564 unless given.  The call is netd's with its bytes as
+# they are (a raw stream, docs/net.md), and that descriptor is the 9P
+# transport: with -m the kernel's client is given it and no process stays.
+# A server that wants authentication gets the hamnix-9p ed25519 signature
+# made with this device's key, /etc/ssh/id_ed25519 (fauth, lib/auth9p.ad);
+# that needs the mount to be made here (-m).  A connection posted in /srv is
+# mounted later by whoever mounts /srv/NAME, without authentication: for a
+# server that wants it, mount the address.  The name stays until
+# `rm /srv/NAME` (or the call ends).
+
+from lib.net.dial import net_dial_raw, net_err
+from lib.auth9p import a9_mount
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_srv_post(name: Ptr[uint8], srvfd: int32) -> int32
 extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+extern def sys_close(fd: int32) -> int32
 
 
 def say(s: Ptr[uint8]):
@@ -23,20 +42,105 @@ def say(s: Ptr[uint8]):
     sys_write(2, s, n)
 
 
+def usage() -> int32:
+    say("usage: srv DEVICE|ADDRESS NAME | srv -m [-a|-b] [-c] ADDRESS OLD [SPEC]\n")
+    return 2
+
+
+def fail(what: Ptr[uint8], why: Ptr[uint8]) -> int32:
+    say("srv: ")
+    say(what)
+    say(": ")
+    say(why)
+    say("\n")
+    return 1
+
+
+# ADDRESS as a dial string into ad (64 bytes): tcp!HOST!PORT.
+def dialstring(ad: Ptr[uint8], a: Ptr[uint8]):
+    o: uint32 = 0
+    k: uint32 = 0
+    bangs: uint32 = 0
+    # a dial string given whole: tcp!...
+    if a[0] == 116 and a[1] == 99 and a[2] == 112 and a[3] == 33:
+        k = 4
+    pre: Ptr[uint8] = "tcp!"
+    while pre[o] != 0:
+        ad[o] = pre[o]
+        o = o + 1
+    while a[k] != 0 and o < 56:
+        c: uint8 = a[k]
+        if c == 33 or c == 58:
+            bangs = bangs + 1
+            c = 33                      # HOST:PORT is HOST!PORT (hamsh takes ! for itself unquoted)
+        ad[o] = c
+        o = o + 1
+        k = k + 1
+    if bangs == 0:
+        dp: Ptr[uint8] = "!564"
+        j: uint32 = 0
+        while dp[j] != 0:
+            ad[o] = dp[j]
+            o = o + 1
+            j = j + 1
+    ad[o] = 0
+
+
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    if argc != 3:
-        say("usage: srv DEVICE NAME   (then: mount /srv/NAME PATH)\n")
-        return 2
-    fd: int32 = sys_open_mode(cast[Ptr[uint8]](argv[1]), 2)
-    if fd < 0:
-        say("srv: cannot open the device\n")
-        return 1
-    if sys_srv_post(cast[Ptr[uint8]](argv[2]), fd) < 0:
+    mnt: uint32 = 0
+    flag: int32 = 0
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if a[0] != 45:
+            break
+        k: uint32 = 1
+        while a[k] != 0:
+            if a[k] == 109:
+                mnt = 1                         # -m: mount it here
+            elif a[k] == 98:
+                flag = flag | 1                 # -b: before
+            elif a[k] == 97:
+                flag = flag | 2                 # -a: after
+            elif a[k] == 99:
+                flag = flag | 4                 # -c: create
+            else:
+                return usage()
+            k = k + 1
+        i = i + 1
+    left: int32 = argc - i
+    if (flag & 3) == 3 or (mnt == 0 and (flag != 0 or left != 2)) or (mnt != 0 and (left < 2 or left > 3)):
+        return usage()
+    src: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+    fd: int32 = -1
+    if src[0] == 47:
+        if mnt != 0:
+            return usage()
+        fd = sys_open_mode(src, 2)              # a device file
+        if fd < 0:
+            return fail(src, "cannot open the device")
+    else:
+        ad: Array[64, uint8]
+        dialstring(&ad[0], src)
+        fd = net_dial_raw(&ad[0])
+        if fd < 0:
+            return fail(&ad[4], &net_err[0])
+    if mnt != 0:
+        old: Ptr[uint8] = cast[Ptr[uint8]](argv[i + 1])
+        if old[0] != 47:
+            say("srv: the mount point must be an absolute path\n")
+            return 2
+        spec: Ptr[uint8] = "/"
+        if left == 3:
+            spec = cast[Ptr[uint8]](argv[i + 2])
+        why: Array[96, uint8]
+        if a9_mount(fd, old, flag, spec, "/etc/ssh/id_ed25519", &why[0]) < 0:
+            sys_close(fd)
+            return fail(src, &why[0])
+        return 0
+    if sys_srv_post(cast[Ptr[uint8]](argv[i + 1]), fd) < 0:
         e: Array[64, uint8]
         e[0] = 0
         sys_errstr(&e[0], 64)
-        say("srv: ")
-        say(&e[0])
-        say("\n")
-        return 1
+        return fail(cast[Ptr[uint8]](argv[i + 1]), &e[0])
     return 0

@@ -147,7 +147,7 @@ SRC_AD := $(wildcard drivers/display/*.c kernel/*.ad kernel/*/*.ad mm/*.ad fs/*.
 #   user/hamnix/NAME.ad   came from Hamnix (docs/PROVENANCE.md)
 # Per program: STACK_NAME (bytes of stack, default 8192) and HEAP_NAME
 # (bytes of heap for sys_mmap, default 0).
-PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest mkflashfs uptime uname cmp thrtest p9test import cpu trace
+PROGS_OWN    := hello help ptest crel halt regprobe sleep setdate suspend idlestat keypress exportfs srv notetest mkflashfs uptime uname cmp thrtest p9test cpu trace
 HEAP_ptest   := 8192
 HEAP_thrtest := 8192
 HEAP_p9test  := 8192

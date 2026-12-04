@@ -10,7 +10,7 @@ Python standard library only (and OpenSSH's ssh-keygen for the signatures).
     hm9p.py --tcp ADDR --key KEY cpu [DIR] [-c CMD]        (the same)
 
 The device runs `cpu -R` for each call to its port 17013 (netd's default
-listener; user/progs/cpu.ad, docs/9p.md "import and cpu").  This program
+listener; user/progs/cpu.ad, docs/9p.md "Network mounts and cpu").  This program
 proves that it holds KEY (an ed25519 key listed in the device's
 /etc/ssh/authorized_keys: `ssh-keygen -Y sign -n hamnix-9p`, a key file or
 a .pub whose key is in ssh-agent), then serves DIR (default: the current

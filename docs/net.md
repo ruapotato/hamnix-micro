@@ -13,15 +13,16 @@ function, [`usb.md`](usb.md)); this document is what runs on it:
   resolver `/net/dns`, served by netd (section 2a);
 * **ssh**, an SSH-2 server and client in one program;
 * **exportfs -n**, 9P over TCP (Linux: `mount -t 9p -o trans=tcp`);
-* **import** and **cpu**, 9P across machines (2026-12-04, [`9p.md`](9p.md),
-  "import and cpu"), on **raw streams** (section 1).
+* **network mounts** (`mount 192.168.7.1 /n/pc`, `srv ADDRESS NAME`) and
+  **cpu**, 9P across machines (2026-12-04, [`9p.md`](9p.md), "Network mounts
+  and cpu"), on **raw streams** (section 1).
 
 Since 2026-12-04 the QEMU boards have a network too: the MPS2's LAN9118
 Ethernet controller as `/net/ether0` (`drivers/net/lan9118.ad`), on QEMU's
 user-mode network (`-nic user,net=192.168.7.0/24,host=192.168.7.1`): the
 device is 192.168.7.2 as on the USB link and 192.168.7.1 is the PC's own
 127.0.0.1, with no root and nothing changed on the PC. netd, ping and nc
-are in their images; `make test` and `make test-m4` run import and cpu
+are in their images; `make test` and `make test-m4` run network mounts and cpu
 over it (`tests/9p/net9p_test.py`).
 
 It was emulator-tested (Renode, the Feather image, frames through the USB
@@ -135,7 +136,7 @@ room. The end of the pipe is the end of the call: the program closing it is
 a FIN, and the peer's FIN (or a reset) closes the pipe once what came
 before it has been read; a pipe cannot be half closed, so a raw call has no
 "done sending, still reading". TCP only. Such a descriptor is what the
-kernel's 9P client can be given as a mount's transport (`import`, `cpu`)
+kernel's 9P client can be given as a mount's transport (`mount ADDRESS` through `srv`, `cpu`)
 and what a plain program can read and write: `lib/net/dial.ad`'s
 `net_dial_raw("tcp!A!P")` returns it, and `listen tcp 7007 raw /bin/cat`
 is an echo server. `/net/tcp/N/status` says `stream raw`.
@@ -230,7 +231,7 @@ hamsh$ ssh hamnix@pc 'uname -a'        # nc pc 7300, ping pc: the same
 * **dial.** `net_dial(&c, "tcp!pc!ssh")`: an address whose host or service
   is not numeric is written to `/net/cs` first, and the clone file and the
   address of the answer are used; a numeric one goes to netd directly, as
-  before. `net_announce(&c, "tcp!*!ssh")` and `net_dial_raw` too (`import pc:564 / /n/pc`). `ssh` keeps a server's key
+  before. `net_announce(&c, "tcp!*!ssh")` and `net_dial_raw` too (`mount pc:564 /n/pc`). `ssh` keeps a server's key
   in `known_hosts` under the name as typed, as OpenSSH does.
 
 **Costs.** netd: code +5.6 KB on the Feather (22,827 -> 28,385 bytes of
@@ -413,8 +414,8 @@ the first login.
 | nc, ping | 6.5 KB, 6.3 KB (2026-12-04: names through `/net/cs`) | 4 to 8 KB |
 | csquery, dnsquery | 1.8 KB, 1.9 KB | 4 KB |
 | exportfs (`-n` added) | 12.7 KB (+1.3) | 12 KB |
-| import (2026-12-04) | 11.3 KB | while it runs: the program with a 6 KB stack; a mounted tree: 3 KB of kernel heap, no process |
-| cpu (2026-12-04) | 16.5 KB | an 8 KB block, plus the session's hamsh (28 KB) ([`9p.md`](9p.md), "import and cpu": the kernel heap is then nearly full) |
+| srv (2026-12-04: network mounts) | 11.5 KB | while it runs: the program with a 6 KB stack; a mounted tree: 3 KB of kernel heap, no process |
+| cpu (2026-12-04) | 16.5 KB | an 8 KB block, plus the session's hamsh (28 KB) ([`9p.md`](9p.md), "Network mounts and cpu": the kernel heap is then nearly full) |
 
 The kernel: no code added by the network work (`/dev/random`, section 7,
 came later: 248 bytes); its heap gives each process a 3.5 KB kernel

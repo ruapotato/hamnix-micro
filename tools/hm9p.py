@@ -58,7 +58,7 @@ Several commands can be given in one session, separated by a lone `--`.
 cpu [DIR] [-c CMD]
                with --tcp ADDR[:17013] --key KEY: a shell on the device with
                DIR (default .) at /mnt/term and this terminal as its console
-               (Plan 9's cpu; tools/hmcpu.py, docs/9p.md "import and cpu")
+               (Plan 9's cpu; tools/hmcpu.py, docs/9p.md "Network mounts and cpu")
 
 If this program is interrupted or fails, it still sends the four zero bytes
 on its way out; if it is killed outright (or the cable is pulled), the

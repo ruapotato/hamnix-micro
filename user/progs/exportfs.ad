@@ -1098,17 +1098,21 @@ def serve_one() -> int32:
         return 1
     if (t == 116 or t == 118) and threaded != 0 and auth_find(g32(rx, 7)) < 0:
         qlock(&ql)
-        rq[rq_n] = bi
-        rq_n = rq_n + 1
-        if nidle < rq_n and alive < EXPORTFS_NWORK:
+        if nidle <= rq_n and alive < EXPORTFS_NWORK:
             n: uint32 = 1
             while n <= EXPORTFS_NWORK and wk[n].up != 0:
                 n = n + 1
             if n <= EXPORTFS_NWORK:
                 worker_start(n)
+        if alive != 0:
+            rq[rq_n] = bi
+            rq_n = rq_n + 1
+            qunlock(&ql)
+            semrelease(&qsem, 1)
+            return 1
+        # no worker could be started (no thread slot or kernel memory):
+        # served here, as before there were workers
         qunlock(&ql)
-        semrelease(&qsem, 1)
-        return 1
     w0[0].rx = rx
     qlock(&fl)
     rc: int32 = dispatch(w0, size)

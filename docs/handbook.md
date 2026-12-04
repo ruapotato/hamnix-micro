@@ -1805,8 +1805,12 @@ These follow from the design above; the README has the full list.
 
 * **`rfork` is vfork.** Anything where a Unix shell forks and keeps
   running shell code works only as far as that allows.
-* **A process is one thread**, its memory is fixed at start, and its
-  block is readable, writable and executable throughout.
+* **A process's memory is one block**, fixed at start (unless it moves
+  its end with `brk`), readable, writable and executable throughout; its
+  threads share it, each on a stack the program gives it inside the block
+  (section 6.7), guarded by 256 bytes. A thread costs a slot of the thread
+  table (16 on the Feather, shared with processes) and a kernel stack (3.5
+  KB on the Feather). `exec` is refused while other threads run.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot. On a Teensy with PSRAM their data is in
   a quarter of the PSRAM instead (2 or 4 MB).
@@ -1828,8 +1832,11 @@ These follow from the design above; the README has the full list.
   the board.
 * **All interrupts have one priority**, console output is polled, and a
   few critical sections are long (`make irqoff` measures them).
-* **9P**: one request at a time per connection, no `Tflush`, no
-  authentication, four mounted servers.
+* **9P**: the kernel's client does not authenticate (servers on the device
+  can require it: `exportfs -a`), keeps no cache, and has 16 requests in
+  flight per connection and 16 connections (the Feather 4 and 6;
+  `P9C_TAGS`, `P9C_MAX`). Linux's v9fs mount of the device needs root and
+  has not been run since the many-requests change.
 * **One I2C bus with no driver behind it on the real boards**, no SPI
   files, no ADC or PWM files, no waiting for a pin edge.
 * **Nothing persists** across a reset on a board without a card.

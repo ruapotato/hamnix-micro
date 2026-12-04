@@ -82,7 +82,7 @@ place.
   on 2026-12-03 against cores commit 27adf00 (configure_external_ram,
   flexspi2_psram_size): the probe order, the LUT, the values of MCR0-2,
   AHBCR, the AHB buffers, FLSHCR1/2 and the clock are the same, and the
-  pads' SION bit (8 | 0x10) was added from it; tests/imxrt/kittest_main.ad
+  pads' SION bit (mux value 0x18) was added from it; tests/imxrt/kittest_main.ad
   checks each value.  Licence of that file: MIT with PJRC's added clause
   (Copyright (c) 2019 PJRC.COM, LLC; "If the Software is incorporated into
   a build system that allows selection among a list of target devices,

@@ -214,6 +214,23 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if argc > 1:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
         nmore = cast[uint32](a[0] - 48)
+    # names a run that was cut short may have left in /srv
+    sys_remove("/srv/p9t")
+    k0: uint32 = 1
+    while k0 <= 9:
+        stale: Array[12, uint8]
+        stale[0] = 47
+        stale[1] = 115
+        stale[2] = 114
+        stale[3] = 118
+        stale[4] = 47
+        stale[5] = 112
+        stale[6] = 57
+        stale[7] = 116
+        stale[8] = cast[uint8](48 + k0)
+        stale[9] = 0
+        sys_remove(&stale[0])
+        k0 = k0 + 1
     # the pipe: read end at /fd/12 (for exportfs), write end at /fd/13 (ours)
     pp: int32 = sys_pipechan()
     sys_fdbind(0, 12, 2, pp)

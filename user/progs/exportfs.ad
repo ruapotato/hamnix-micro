@@ -153,6 +153,7 @@ f_dir: Array[EXPORTFS_NFID, uint32]
 f_doff: Array[EXPORTFS_NFID, uint64]           # where the next directory read must start
 f_dent: Array[EXPORTFS_NFID, uint32]           # ... and which entry that is
 f_busy: Array[EXPORTFS_NFID, uint32]           # workers reading or writing its descriptor now
+f_stream: Array[EXPORTFS_NFID, uint32]         # 1: a pipe, a device, an /fd name: a read may wait
 # f_used: 0 free, 1 a fid, 2 clunked while busy (its descriptor is closed and
 # the slot freed when the last worker lets go)
 # Hamnix Micro: the paths lie in the program's heap, PATHMAX bytes for each
@@ -614,6 +615,9 @@ def t_open(w: Ptr[Work]) -> int32:
     if fd < 0:
         return rerror_sys(w)
     f_fd[u] = fd
+    f_stream[u] = 0
+    if f_dir[u] == 0 and sys_lseek(fd, 0, 1) == -29:
+        f_stream[u] = 1                 # ESPIPE: it does not seek, so it may wait
     f_doff[u] = 0
     f_dent[u] = 0
     return reply(w, 113, p32(w, put_qid(w, 7), msize - IOHDR))
@@ -660,6 +664,9 @@ def t_create(w: Ptr[Work], size: uint32) -> int32:
         return rerror_sys(w)
     copy(path_of(u), &w[0].tmp[0])
     f_fd[u] = fd
+    f_stream[u] = 0
+    if f_dir[u] == 0 and sys_lseek(fd, 0, 1) == -29:
+        f_stream[u] = 1                 # ESPIPE: it does not seek, so it may wait
     f_doff[u] = 0
     f_dent[u] = 0
     return reply(w, 115, p32(w, put_qid(w, 7), msize - IOHDR))
@@ -1073,6 +1080,20 @@ def flush(w0: Ptr[Work], tag: uint32, old: uint32):
     rflush(w0, tag)
 
 
+# Does a read or write of this fid go to a worker?  Only of a pipe, a device
+# or an /fd name, which may wait; a file, a directory or /proc is answered
+# by the reader at once (no thread switch, and no worker that would wait for
+# one that waits).
+def fid_waits(fid: uint32) -> uint32:
+    qlock(&fl)
+    i: int32 = fid_find(fid)
+    r: uint32 = 0
+    if i >= 0 and f_stream[i] != 0:
+        r = 1
+    qunlock(&fl)
+    return r
+
+
 # Read one request and serve it, or queue it for a worker.  1, 0 at the end
 # of the connection, -1 on a broken message.
 def serve_one() -> int32:
@@ -1096,7 +1117,7 @@ def serve_one() -> int32:
         flush(w0, g16(rx, 5), g16(rx, 7))
         buf_put(bi)
         return 1
-    if (t == 116 or t == 118) and threaded != 0 and auth_find(g32(rx, 7)) < 0:
+    if (t == 116 or t == 118) and threaded != 0 and auth_find(g32(rx, 7)) < 0 and fid_waits(g32(rx, 7)) != 0:
         qlock(&ql)
         if nidle <= rq_n and alive < EXPORTFS_NWORK:
             n: uint32 = 1

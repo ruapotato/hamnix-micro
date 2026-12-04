@@ -78,7 +78,23 @@ place.
 * The PSRAM pad, clock and timing values of soc/imxrt1062/psram.ad: PJRC's
   Teensy 4.1 start-up, teensy4/startup.c (configure_external_ram) in
   PaulStoffregen/cores: register values, facts about what runs on every
-  Teensy 4.1 with PSRAM, cited where used; no code copied.
+  Teensy 4.1 with PSRAM, cited where used; no code copied.  Checked again
+  on 2026-12-03 against cores commit 27adf00 (configure_external_ram,
+  flexspi2_psram_size): the probe order, the LUT, the values of MCR0-2,
+  AHBCR, the AHB buffers, FLSHCR1/2 and the clock are the same, and the
+  pads' SION bit (8 | 0x10) was added from it; tests/imxrt/kittest_main.ad
+  checks each value.  Licence of that file: MIT with PJRC's added clause
+  (Copyright (c) 2019 PJRC.COM, LLC; "If the Software is incorporated into
+  a build system that allows selection among a list of target devices,
+  then similar target devices manufactured by PJRC.COM must be included in
+  the list ... and selectable in the same manner").  Hamnix Micro takes
+  facts (register values and their order), not code, and builds for the
+  Teensy 4.1 itself, a PJRC device.
+* The data cache's enable and clean sequences in soc/imxrt1062/soc.ad
+  (dcache_enable, dcache_disable, dcache_clean_range): the ARMv7-M
+  architecture reference manual (B2.2, B4.8) in the order of ARM's CMSIS
+  core_cm7.h SCB_EnableDCache / SCB_CleanDCache_by_Addr (Apache-2.0); no
+  code copied.
 * The CardKB's key codes in drivers/input/cardkb.ad: M5Stack's CardKB
   firmware (M5-ProductExampleCodes, Unit/CARDKB/firmware_328p/
   CardKeyBoard.ino, its KeyMap table): the values the keyboard sends; no

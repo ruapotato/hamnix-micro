@@ -350,6 +350,40 @@ other addresses and sizes (code at 0, kernel data at 0x20000000, a 4 MB
 kernel heap and an 11 MB program arena at 0x60000000;
 `boards/mps2_an500/link.ld`).
 
+### 5.1a The Teensy 4.1's memory, with PSRAM
+
+```
+0x70000000 +  PSRAM on FlexSPI2 (0, 8 or 16 MB, found at start: soc/imxrt1062/psram.ad)
+           |    first quarter:  file data of / (mm/slab.ad xheap)
+           |    the rest:       the program arena's second range (mm/parena.ad)
+           |  (the 256 MB window past 32 MB: MPU region 8, no access)
+0x60000000 +  QSPI flash, 8 MB: boot header, kernel code, /bin (run in place)
+0x20200000 +  OCRAM, 704 KB: the program arena (on-chip)
+0x20000000 +  DTCM, 288 KB: kernel data, stacks, kernel heap (never cached)
+0x00000000 +  ITCM, 32 KB: null guard, the audio DMA buffer (never cached)
+```
+
+Two kinds of RAM for programs, a factor of ten or more apart in speed
+(below). Which a program gets is decided when it is loaded (section 5.3);
+TCM holds everything of the kernel's own, so no kernel stack or kernel
+table is ever in PSRAM. The QEMU images with the Teensy's memory
+(`tests/imxrt/t41image.sh`) put a stand-in for the PSRAM just below their
+arena, because QEMU's board has no memory at 0x70000000; the code that
+uses it is the same.
+
+**Speed.** QEMU's memory is all the same speed, so the emulator says
+nothing here; the boot report measures it on the board (`memory speed,
+D-cache off/on`, 256 KB of each, word loops). From the data sheets: the
+APS6404L at PJRC's 105.6 MHz in QPI mode needs about 14 clocks of command,
+address and wait cycles and then two clocks a byte, so a 32-byte cache line
+takes 78 clocks, about 0.75 us: some 40 MB/s sequential, and a random word
+read without the cache costs about as much as a line. The chips' maximum
+is 133 MHz (APS6404L, IS66WVS16M8FBLL); PJRC runs them at 105.6. OCRAM is
+on-chip SRAM on the 64-bit AXI bus, one or a few bus clocks a word. With
+the data cache on (section 5.2) a working set within its 32 KB runs from
+the cache in either RAM, which is why a program's stack can live in PSRAM
+without much loss.
+
 ### 5.2 The MPU plan
 
 ARMv7-M's MPU (PMSAv7) has 8 regions on the Cortex-M4 and 16 on the M7.
@@ -398,6 +432,24 @@ kernel's code below 0x60000 stays closed (`board_mpu_xip_rasr` in
 `boards/feather_nrf52840/board.ad` computes this from where the table
 lies).
 
+**Memory attributes and the data cache.** Code regions are normal memory,
+write-through, which lets the instruction cache keep flash. RAM regions
+(2, 3, 4 and a process's region 5) take the board's `MPU_RAM_ATTR`: the
+same write-through on the boards without a data cache, and on the Teensy
+4.1 write-back, write-allocate, because there the **data cache is on**
+(`dcache_enable` in `soc/imxrt1062/soc.ad`, called after the PSRAM test,
+which must see the chips and not the cache). Write-back is also what the
+default memory map gives 0x70000000, where the kernel reaches the PSRAM
+(region 8 leaves its first 32 MB sub-region to the default map), so the
+kernel's view of a block in PSRAM and the process's view through region 5
+have the same attributes. What the cache asks of the kernel: code written
+to RAM (a program loaded from a file system) is cleaned out of the data
+cache before the instruction cache is invalidated (`board_code_loaded`);
+nothing may DMA into cached RAM without maintenance (nothing does: the
+audio buffer is in ITCM, the SD driver uses programmed I/O; a future USB
+driver will need its buffers in DTCM or uncached). `T41_DCACHE := 0` in
+`boards/teensy41/board.ad` keeps the cache off.
+
 ### 5.3 Two allocators: the kernel heap and the program arena
 
 **The kernel heap** (`mm/heap.ad`, under Hamnix's names `kmalloc` /
@@ -435,6 +487,31 @@ grow to 128 KB. So do `sort`, `vi`, `ls`, `cp` and `exportfs`, whose
 memory is their input's (`hmicro_heap` in `user/rt/rt.ad`). [`shell-memory.md`](shell-memory.md)
 has the heap and the measurements.
 
+**Two ranges** (the Teensy 4.1 with PSRAM). The arena may have a second
+range (`parena_add_range`, through `kmem_add_ext` in `mm/slab.ad`: on the
+Teensy the PSRAM less a quarter that holds file data). Blocks of both
+share the table; growing, reserves and the free counts keep to the range
+a block lies in. A block is taken from one range first and from the other
+when that has no room (`parena_alloc_in`, `PA_FAST` or `PA_EXT`), and which
+is first is the loader's choice (`_place` in `kernel/proc.ad`):
+
+| A program ... | goes first to |
+|--|--|
+| that asks for it in its note: `EXTMEM_<name> := 1` in a board.mk | PSRAM |
+| that asks for fast memory: `FASTMEM_<name> := 1` | on-chip RAM, whatever its size |
+| whose block is, or may grow to, `PROC_EXT_MIN` bytes (128 KB on the Teensy) | PSRAM |
+| any other | on-chip RAM |
+
+On the Teensy the shell is `FASTMEM` (everything waits on it, and it may
+grow to 448 KB), flick (Files' tables and the editor's text are its heap),
+`play` (the decoders) and `edit` are `EXTMEM`, `sort`, `vi`, `tail` and
+`cut` go there by size, and the small commands stay in OCRAM. A process's
+stack is in its block, so a program in PSRAM has its stack there too; the
+data cache keeps the part of it in use (giving a process its stack in fast
+RAM would need a second MPU region and changes to the context switch and
+to the kernel's checks of user addresses, while threads in a process are
+being added: not done). `cat /proc/blocks` shows where each process is.
+
 ### 5.4 Loading a program
 
 There are two program formats, chosen per board (`PROG_ABI` in
@@ -465,7 +542,36 @@ the static base. So the two halves need not be together. The loader
 
 No relocation is applied at load time. A program whose initialised data
 contains an absolute pointer would need one, so the build refuses such a
-program (`tests/nrf52/run_all.sh`, step `code`). The kernel itself is not
+program (`tests/nrf52/run_all.sh`, step `code`).
+
+**Which files are programs.** A FAT card keeps no permission bits, so the
+executable bit is inside the file: every program the build links carries
+a note (`user/rt/note.S`, section `.note.hmicro`) with its memory flags and
+the board it was built for (the Makefile's `BOARD`). The loader runs a
+file only if it is an ARM ELF executable with that note naming the
+kernel's own board (`BOARD_TAG` in `boards/<board>/board.ad`), and refuses
+it otherwise with `ENOEXEC` and a reason in the error string, which the
+shell's child prints before it exits with 126:
+
+```
+hamsh$ /sd/bin/qseq 1 2
+/sd/bin/qseq: exec: built for qemu-mps2, this is teensy41
+hamsh$ /sd/bin/junk
+/sd/bin/junk: exec: not a 32-bit little-endian ELF file
+```
+
+(The Teensy image in QEMU, `tests/imxrt/t41mem.sh`.) A program from
+another board would otherwise run with another CPU's instructions (the
+Feather's M4F has no double-precision unit), another program format (PIE
+or RWPI) or other buffer sizes.
+
+**Programs from a card or anywhere else.** A program whose file is not in
+the ROM table (on the card, in `/tmp`, on `/n/flash`, on a 9P mount) is
+read into its block whole: its code is copied, into on-chip RAM or PSRAM
+by the rules of section 5.3, and runs from there. The shell's `PATH` is
+`/bin:/sd/bin:/n/flash/bin`, so installing a program is copying its file:
+`cp prog /sd/bin/` (the files are `build/<board>/user/<name>`, stripped).
+`/bin` itself stays in flash and runs in place. The kernel itself is not
 RWPI; it treats r9 as an ordinary callee-saved register and therefore
 preserves a program's r9 across every system call and interrupt.
 
@@ -1521,6 +1627,9 @@ this board. Words instead of a letter say what the situation is.
 | DC/DC, crystal policy | – | – | – | **H** (2026-12-02: DC/DC read back, the crystal held with USB) |
 | `suspend` | E (time-keeping only) | E | not implemented | E; not run on the board |
 | Files in `/` (tmpfs) | E | E | E in QEMU with its sizes | E, **H** |
+| PSRAM as program memory and file data; `/proc/blocks`, `free` by pool (2026-12-03) | the arena's two ranges in the kernel tests | – | M (FlexSPI2 model: PJRC's sequence and values), E (QEMU with a stand-in below the arena: placement, flick and play running there); never on a chip | – |
+| Data cache on, RAM write-back (2026-12-03) | – | – | M (a model of the M7's cache registers: the enable and clean sequences); never on the board | – (no cache) |
+| Programs from any file system: the board note, `/sd/bin` on `PATH`, refusal with a reason (2026-12-03) | E (the RAM-disk card) | E | E in QEMU with its memory (card, `/tmp`, installed with `cp`) | E (`/tmp`); see [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md) for the board |
 | Files on flash: norfs at `/n/flash`, `/dev/flash`, `mkflashfs` | E (RAM chip model, power cuts at every write) | E | – (no driver) | M (QSPI register model), E (Renode with this tree's chip model), **H** with the build before the merge into 0.8 (`5ed0536`): format, persistence across resets and a reflash, 360 rewrites, a full device; a real power cut during a write not tried |
 | FAT at `/sd` | E (RAM disk) | E | M (QEMU's own SD models); never a real card | – |
 | `/proc` | E | E | untested | E, **H** (`version`, `console`) |
@@ -1567,7 +1676,18 @@ These follow from the design above; the README has the full list.
 * **A process is one thread**, its memory is fixed at start, and its
   block is readable, writable and executable throughout.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
-  few kilobytes of files is a lot.
+  few kilobytes of files is a lot. On a Teensy with PSRAM their data is in
+  a quarter of the PSRAM instead (2 or 4 MB).
+* **A program in PSRAM has its stack there too**, and its whole block:
+  one MPU region covers a process. The data cache makes that cheap for a
+  small working set; a program that walks megabytes runs at PSRAM speed
+  (about 40 MB/s by the data sheet).
+* **The executable bit is the board note.** A program built before
+  2026-12-03, or by another toolchain, has none and is refused; there is
+  no `chmod`. A program copied from `/bin` to the card runs from RAM, not
+  in place, so it costs its code's size in RAM as well.
+* **Nothing may DMA into OCRAM or PSRAM** on the Teensy without cache
+  maintenance, now that the data cache is on (TCM is uncached).
 * **The shell is the largest user of RAM**: 28 KB at its prompt on the
   Feather (it was 112 KB in version 0.8), 10 KB of that static data and
   8 KB its stack; its arenas and scratch buffers take memory while a

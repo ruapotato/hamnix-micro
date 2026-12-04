@@ -133,6 +133,9 @@ otherwise). `halt` resets the board (exit status 0).
 | 14 | LPI2C1 on pins 18/19 (`t41_i2c_init`) | a device answering (not used at boot) | driver tested against a model, both NACK behaviours |
 | 15 | LPSPI4 on pins 10-13 (`t41_spi_init`) | a logic analyser (not used at boot; pin 13 is then no longer the LED) | driver tested against a model |
 | 16 | The TRNG behind `/dev/random` (`soc/imxrt1062/trng.ad`, started at boot) | `head -4 /dev/random \| od` prints hex, different every time; `ssh -K` gives no warning | driver tested against a register model (six checks: set-up, ENT word order, block boundaries, ERR, a dead TRNG); sequence as PJRC's core (reset defaults in program mode, then SAMP_MODE 2) |
+| 17 | PSRAM: FlexSPI2 set-up, the chips found, the start-up test (`soc/imxrt1062/psram.ad`) | `psram: N chip(s) ... test passed; X MB for file data, Y MB of program memory`; `cat /proc/meminfo` (Ext lines), `free` | the FlexSPI2 register model (sequence, LUT, probe of one or two chips of either make, a chip left in QPI mode) and PJRC's values one by one (kittest.sh); PJRC's start-up runs the same sequence on every Teensy 4.1 |
+| 18 | The data cache on, RAM write-back (`dcache_enable`, `MPU_RAM_ATTR`) | `cache: ... data cache on`; `memory speed` lines plausible; programs loaded from the card run (the clean before the I-cache invalidate) | a model of the M7's cache registers (the enable and clean sequences); never on a core: the first thing to switch off (`T41_DCACHE`) if anything is odd |
+| 19 | Programs in PSRAM; programs from the card (`/sd/bin` on `PATH`, the board note) | `cat /proc/blocks` with flick open (it is in `psram`); `cp /bin/uname /sd/bin/u; u`; a program built for another board refused with its reason | QEMU with a stand-in for the PSRAM below the arena (t41mem.sh, kitsys.sh) |
 
 ## 6. What was checked without the board, and what was not
 
@@ -212,13 +215,12 @@ Consequences, each a limit of this board without PSRAM:
   exhausted".
 
 **PSRAM** (an 8 MB APS6404L on the Teensy 4.1's pads, on FlexSPI2 at
-0x70000000) would remove all three: the program arena could be megabytes,
-the shell could keep its QEMU sizes, and `grep` its tables. It needs a
-FlexSPI2 driver (pin mux, clock, LUT for the PSRAM's commands) and a decision
-about caching; nothing of that exists. It is **not required** for the
-shell and the coreutils at the sizes above; it **is** required for the
-compiler on the device (milestone-3 report, section 14) and for anything
-with a working set beyond ~256 KB.
+0x70000000) removes the second and the size of programs as limits: since
+2026-12-03 it is program memory and file data (the section at the end of
+this page). It is **not required** for the shell and the coreutils at the
+sizes above; it **is** required for the compiler on the device
+(milestone-3 report, section 14) and for anything with a working set
+beyond ~256 KB.
 
 ### Milestone 4 update
 
@@ -310,3 +312,37 @@ its monitor mode. Checked against register models that check the order of
 every write (`tests/imxrt/pwrtest.sh`), never on a board. The boot report
 gains the measured clock of each level; `cat /dev/power/ctl` shows the
 clock, WAIT entries and an estimated current.
+
+
+### PSRAM as program memory, programs from the card (2026-12-03; emulator only)
+
+* **PSRAM** (`soc/imxrt1062/psram.ad`, set up as PJRC's
+  `configure_external_ram`, now including SION on its pads): 0, 8, 16 or
+  32 MB found at start. After the start-up test a quarter is the heap for
+  file data, the rest the program arena's second range
+  (`mm/slab.ad kmem_add_ext`). Placement (`kernel/proc.ad _place`): a block
+  that is or may grow to 128 KB, and flick, play and edit (`EXTMEM_` in
+  `board.mk`), go to PSRAM first; the shell (`FASTMEM_hamsh`) and small
+  commands to the 704 KB of OCRAM; either falls back to the other.
+  `/proc/meminfo` has `ExtRAM`, `ExtArena*`, `ExtFileHeap*`; `free` a row per
+  pool; `/proc/blocks` says where each process is.
+* **The data cache is on** (it was off): OCRAM and PSRAM write-back,
+  write-allocate (`MPU_RAM_ATTR`), TCM uncached; loaded code is cleaned out
+  of it before the I-cache is invalidated. The boot report measures both
+  memories with the cache off and on. `T41_DCACHE = 0` turns it off.
+* **Programs from the card**: `PATH` is `/bin:/sd/bin:/n/flash/bin`; `cp prog
+  /sd/bin/` installs a program (`build/teensy41/user/prog`). A program's
+  file carries a note naming its board; one without it, or for another
+  board, is refused with the reason (`exec: built for feather-nrf52840,
+  this is teensy41`). Its code is loaded into RAM (OCRAM or PSRAM);
+  `/bin` still runs in place from flash.
+* Tested: the FlexSPI2 and cache register models (kittest.sh); QEMU with
+  the Teensy's memory and a 7 MB PSRAM stand-in just below the arena
+  (QEMU has no memory at 0x70000000): `t41mem.sh` with and without it, and
+  the kit system test (`kitsys.sh`) with it, flick and play running from
+  it.
+* Costs (against main before it): the kernel's code 8,512 bytes more
+  (500,328 -> 508,840: the cache routines, the boot report's speed test,
+  the arena's second range, the program note check, `/proc/blocks`), its
+  RAM 16 bytes more; every program 40 bytes more (its note), `/bin` 6,992
+  bytes in all.

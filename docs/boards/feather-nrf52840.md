@@ -52,6 +52,20 @@ One board (Express, Adafruit bootloader 0.2.6 with SoftDevice S140
 USB serial cable. Three images got as far as a prompt. The full records
 are in "History".
 
+**Programs from any file system (2026-12-03, branch `psram`, installed
+with `hmflash.py` over the serial cable):** `echo $PATH` gives
+`/bin:/sd/bin:/n/flash/bin`; `/bin/hello` copied to `/tmp` runs from there
+(its code loaded into RAM: status 3); `/bin/uname` copied to
+`/n/flash/hmtest-uname` runs from the flash file system (then removed;
+David's files there were not touched); a text file in `/tmp` is refused
+with `exec: not a program (too short)` and status 126; the QEMU board's
+`seq`, sent with `hm9p.py put` over the USB line, is refused with
+`/tmp/qseq: exec: built for qemu-mps2, this is feather-nrf52840`, status
+126; `cat /proc/blocks` lists the shell's 28 KB block at 0x20020000;
+`free` and `/proc/meminfo` as before (no external RAM here). The kernel
+costs 1,272 bytes of code for this (the room below `/bin` 51,696 ->
+50,424 bytes).
+
 **The milestone-3 image** (first run, after the layout was changed to fit
 the bootloader's limit):
 

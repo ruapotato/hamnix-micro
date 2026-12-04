@@ -29,17 +29,18 @@
 # in QPI mode and the window at 0x70000000 reads and writes them directly
 # (AHB); nothing else in the system needs to know they are serial.
 #
-# Caching: the kernel runs with the Cortex-M7 D-cache OFF (soc.ad), so every
-# access goes to FlexSPI2, through its AHB read buffers (prefetch on).
-# Correct without any maintenance, but slow (a word read from PSRAM costs
-# about as much as a FlexSPI transaction).  The MPU (board.ad): the first
-# 32 MB of the window follow the default memory map for the kernel (and a
-# process reaches only its own block there, through its own region); the
-# rest of the 256 MB window is no-access, and FlexSPI2 answers every address
-# of the first 32 MB (the last chip is mapped as 32 MB, a mirror past its
-# end), so a speculative read can never stall the bus.  If the D-cache is
-# ever turned on, the default map makes this window write-back cacheable:
-# DMA into PSRAM would then need cache maintenance.
+# Caching: PSRAM is normal memory, write-back, write-allocate (the default
+# memory map's attributes for 0x70000000, where the kernel reaches it, and
+# MPU_RAM_ATTR in a process's region), and the Cortex-M7's data cache is
+# turned on after psram_test (boards/teensy41/board.ad, soc.ad
+# dcache_enable): the test must see the chips, not the cache.  Nothing
+# DMAs into PSRAM.  FlexSPI2's own AHB read buffers prefetch.  The MPU
+# (board.ad): the first 32 MB of the window follow the default memory map
+# for the kernel (and a process reaches only its own block there, through
+# its own region); the rest of the 256 MB window is no-access, and FlexSPI2
+# answers every address of the first 32 MB (the last chip is mapped as
+# 32 MB, a mirror past its end), so a speculative read can never stall the
+# bus.
 
 from soc.imxrt.reg import reg_rd, reg_wr
 from soc.imxrt.delay import delay_us

@@ -15,6 +15,10 @@
 #     once per distinct line; the order of an enable is checked: no write to
 #     CCR that sets DC before every line was invalidated
 #   * DCCMVAU and ICIALLU writes are counted (the last address kept)
+#   * the maintenance by address to the point of coherency (DCIMVAC,
+#     DCCMVAC, DCCIMVAC) is counted and, when a test plugged one in
+#     (mc_maint_fn: the USB controller's model), told line by line as
+#     line | 1 (cleaned), | 2 (invalidated), | 3 (both)
 
 CM7_CCSIDR_L1D: uint32 = 0xF01FE019
 CM7_SETS: uint32 = 256
@@ -33,6 +37,11 @@ mc_dccmvau_first: uint32 = 0
 mc_dccmvau_last: uint32 = 0
 mc_iciallu: uint32 = 0
 mc_dc_on_writes: uint32 = 0         # CCR writes that turned DC on
+mc_dcimvac: uint32 = 0
+mc_dccmvac: uint32 = 0
+mc_dccimvac: uint32 = 0
+mc_maint_fn: Fn[int64, uint64]
+mc_maint_set: uint32 = 0
 
 
 def mc_reset(ccr: uint32):
@@ -58,6 +67,8 @@ def mc_in(addr: uint64) -> uint32:
     if addr == 0xE000ED14 or addr == 0xE000ED80 or addr == 0xE000ED84:
         return 1
     if addr == 0xE000EF50 or addr == 0xE000EF60 or addr == 0xE000EF64 or addr == 0xE000EF74:
+        return 1
+    if addr == 0xE000EF5C or addr == 0xE000EF68 or addr == 0xE000EF70:
         return 1
     return 0
 
@@ -110,6 +121,18 @@ def mc_wr(addr: uint64, v: uint32):
             if mc_clinv[i] == 0:
                 mc_n_clinv = mc_n_clinv + 1
             mc_clinv[i] = 1
+    elif addr == 0xE000EF5C or addr == 0xE000EF68 or addr == 0xE000EF70:
+        k: uint64 = 3
+        if addr == 0xE000EF5C:
+            mc_dcimvac = mc_dcimvac + 1
+            k = 2
+        elif addr == 0xE000EF68:
+            mc_dccmvac = mc_dccmvac + 1
+            k = 1
+        else:
+            mc_dccimvac = mc_dccimvac + 1
+        if mc_maint_set != 0:
+            mc_maint_fn((cast[uint64](v) & 0xFFFFFFE0) | k)
     elif addr == 0xE000EF64:
         if mc_dccmvau == 0:
             mc_dccmvau_first = v

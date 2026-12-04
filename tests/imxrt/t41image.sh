@@ -10,6 +10,9 @@
 #   T41_TAG                            the prefix of the lines it prints
 #   T41_SWAPS                          more PATH=REPLACEMENT pairs for mkroot.sh
 #   T41_OBJS                           more objects to link
+#   T41_BOARD_EXTRA                    (optional) a Python script run on the
+#                                      board file after the in-place window
+#                                      is put in (its path the argument)
 #   T41_PSRAM_MB                       (optional) PSRAM of this many MB, at
 #                                      most 7: a stand-in just below the arena
 #                                      (which is at 0x60800000), above the
@@ -47,6 +50,7 @@ q = q.replace('BOARD_TAG: Ptr[uint8] = "qemu-mps2"', 'BOARD_TAG: Ptr[uint8] = "t
 q = q + '\n\n# tests/imxrt/t41mem.sh: the Teensy\'s in-place window\nextern def __romfs_start()\nextern def __romfs_end()\n\n\n' + add
 open(out, 'w').write(q)
 PY
+    if [ -n "${T41_BOARD_EXTRA:-}" ]; then python3 -I "$T41_BOARD_EXTRA" $B/board_xip.ad || return 1; fi
     bash scripts/mkroot.sh $B/root mps2_an500 boards/mps2_an500/config.ad=boards/teensy41/config.ad boards/mps2_an500/board.ad=$B/board_xip.ad $T41_SWAPS || return 1
     (cd $B/root && "$AC" --backend=llvm --target=thumbv7em-none-eabihf init/main.ad "$(pwd)/../hmicro.ll") > $B/compile.log 2>&1 || { cat $B/compile.log; return 1; }
     clang $CPU -O2 -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-override-module -c $B/hmicro.ll -o $B/hmicro.o || return 1

@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- which memory a DMA master sees through the Cortex-M7's data
+# cache on the Teensy 4.1 (i.MX RT1062), for drivers whose DMA reads or
+# writes buffers anywhere (soc/imxrt1062/usbdc.ad).
+#
+#   ITCM   0x00000000..0x0007FFFF  tightly coupled: never cached
+#   DTCM   0x20000000..0x2007FFFF  tightly coupled: never cached (the kernel's
+#                                  data and heap, link.ld)
+#   else                           OCRAM (the program arena), FlexSPI flash,
+#                                  PSRAM: cached write-back (kernel/mpu.ad,
+#                                  MPU_RAM_ATTR; handbook section 5.1a)
+#
+# The test images that run the Teensy's drivers in QEMU replace this file
+# with their own map (tests/imxrt/usbsys/dmamap.ad).
+
+ITCM_END: uint64 = 0x80000            # unchecked: RM memory map, the ITCM window (512 KB at most, GPR14)
+DTCM_LO: uint64 = 0x20000000          # unchecked: RM memory map, DTCM
+DTCM_END: uint64 = 0x20080000         # unchecked: RM memory map, the DTCM window (512 KB at most, GPR14)
+
+
+# 1 if a DMA master and the core may see different bytes at addr (the line
+# is in the data cache): the driver must clean or invalidate around DMA.
+def dma_cached(addr: uint64) -> uint32:
+    if addr < ITCM_END:
+        return 0
+    if addr >= DTCM_LO and addr < DTCM_END:
+        return 0
+    return 1

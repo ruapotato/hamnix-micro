@@ -1,0 +1,947 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Model of the i.MX RT1062's USB1 controller in device mode (ChipIdea / EHCI
+# style: queue heads, transfer descriptors, ENDPTPRIME ...), its USBPHY1 and
+# the OCOTP words of the chip's id, for the Teensy's USB driver
+# (soc/imxrt1062/usbdc.ad) in a QEMU image (tests/imxrt/usbsys.sh).  The bus
+# is a byte link on QEMU's second CMSDK UART (UART1, 0x40005000, its receive
+# interrupt IRQ 2) to a HOST written in Python (tests/imxrt/usbsys_renode.py),
+# which sends SETUP and OUT packets, IN tokens (once a millisecond, a frame's
+# worth of packets per endpoint), bus resets, suspend and VBUS, and gets the
+# device's handshakes and data.
+#
+# THIS IS MY READING of NXP's reference manual (i.MX RT1060 RM rev. 3,
+# 42.5.5 and 42.5.6: the device data structures and operational model; the
+# register chapters 42.7; 43 USBPHY), the same reading the driver was
+# written from.  A test against it shows that the two agree and that the
+# driver's own logic holds; it cannot show that the chip agrees.
+#
+# What the controller's side keeps of the chip's rules:
+#   * a queue head list at ENDPOINTLISTADDR (2 KB aligned), 2 queue heads per
+#     endpoint (even OUT, odd IN); ENDPTPRIME loads the dTD the queue head's
+#     next pointer names (it must be active); a dTD retires when its bytes
+#     are moved (IN) or with a short packet or its bytes received (OUT), its
+#     token written back (total bytes left, active cleared), ENDPTCOMPLETE
+#     and USBSTS.UI with IOC; the next pointer followed; buffers through the
+#     five page pointers
+#   * a packet longer than the queue head's maximum or than what is left of
+#     the dTD: data buffer error, halted, the endpoint flushed, USBSTS.UEI
+#   * an unprimed endpoint NAKs, a stalled one STALLs; the data toggle per
+#     endpoint and direction (TXR/RXR reset it; a packet with the wrong one
+#     is acknowledged and dropped); ZLT = 0 adds the empty packet
+#   * SETUP: into the RX queue head of endpoint 0, ENDPTSETUPSTAT bit 0,
+#     USBCMD.SUTW cleared (the tripwire), endpoint 0's stall and prime
+#     cleared, UI if the queue head says IOS; endpoint 0's toggles DATA1
+#   * DEVICEADDR with USBADRA takes effect when the next IN dTD of endpoint
+#     0 retires (the status stage); without it at once
+#   * bus reset: address 0, every prime cancelled, endpoints 1..7 disabled,
+#     URI and PCI; the speed full unless the host can do high speed and
+#     PORTSC1.PFSC is clear.  Suspend: PORTSC1.SUSP and SLI; resume: PCI
+#   * VBUS: OTGSC.BSV and BSVIS; the device is on the bus while VBUS, the
+#     pull-up (USBCMD.RS) and a powered PHY (PWD 0, CTRL without SFTRST and
+#     CLKGATE)
+#   * USBCMD.RST resets the controller's registers; ENDPTFLUSH de-primes
+# Rules of the driver checked besides (each broken one is sent to the host
+# as an 'E' line, which the test counts):
+#   * at attach: device mode, setup lockout off, the list set, endpoint 0's
+#     queue heads (64 bytes, IOS), the PHY powered, the USBOH3 clock gate,
+#     PLL3 locked with its USB clocks, the 3.0 V regulator on, VBUS there
+#   * at prime: the dTD and the queue heads in never-cached memory (the
+#     image's stand-ins for DTCM: its kernel RAM 0x20000000-0x203FFFFF and
+#     kernel heap 0x60000000-0x600FFFFF), 32-byte aligned and active;
+#     at most 20 KB through five consistent page pointers; buffers in
+#     memory; an OUT dTD of endpoints 1..7 a whole number of packets; the
+#     endpoint enabled and not primed already; MULT 0
+#   * the data cache (tests/imxrt/models/cache_model.ad tells this model of
+#     every clean and invalidate by address): for a buffer in the cached
+#     window (the program arena, ub_trk_lo..hi), an IN dTD's lines cleaned
+#     since the queue's last dTD ended; an OUT dTD's lines cleaned and
+#     invalidated, its ends on cache lines; and the lines an OUT dTD wrote
+#     invalidated after it ended (checked at the queue's next prime)
+#   * ENDPTCTRL: an endpoint 1..7 direction that is enabled, or whose other
+#     direction is, is not of the control type
+# Not modelled: isochronous endpoints, SOF, remote wake-up, timing, the
+# OTG and host parts, the non-core registers (USBNC), the PHY's analog side.
+
+from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
+from kernel.print import kputs
+
+UB_USB: uint64 = 0x402E0000
+UB_PHY: uint64 = 0x400D9000
+UB_OCOTP: uint64 = 0x401F4000
+UB_UART: uint64 = 0x40005000          # CMSDK APB UART1: DATA 0, STATE 4, CTRL 8, INT 0xC, BAUDDIV 0x10
+UB_IRQ: uint32 = 15                   # the controller's interrupt in this image (vectors.S: usb_model_irq_handler)
+UB_TCM_LO: uint64 = 0x20000000        # never-cached memory in this image (soc/imxrt1062/dmamap.ad's stand-in)
+UB_TCM_HI: uint64 = 0x20400000
+UB_TRK_LINES: uint32 = 32768          # cache lines followed: 1 MB from ub_trk_lo
+
+ub_reg: Array[256, uint32]            # USB1 0x000..0x3FF, a word each
+ub_phy: Array[40, uint32]             # USBPHY1 0x00..0x9F (the SET/CLR/TOG aliases fold in)
+ub_attached: uint32 = 0               # the device is on the bus
+ub_vbus: uint32 = 1
+ub_susp: uint32 = 0
+ub_addr: uint32 = 0
+ub_addr_pend: uint32 = 0              # 1 + an address that takes effect after the status stage
+ub_hs: uint32 = 0                     # the speed after the last reset: 1 high
+ub_stat: uint32 = 0                   # ENDPTSTAT
+ub_setupstat: uint32 = 0
+ub_complete: uint32 = 0
+ub_sts: uint32 = 0                    # USBSTS's flags
+ub_otg_is: uint32 = 0                 # OTGSC's interrupt status bits (16..22)
+ub_masks: uint32 = 0                  # endpoint enables sent to the host last
+ub_rules: uint32 = 0
+ub_frames_in: uint32 = 0
+ub_n_cin: uint32 = 0                  # IN dTDs primed on cached memory (their lines checked)
+ub_n_cout: uint32 = 0                 # OUT dTDs ...
+ub_n_err: uint32 = 0                  # dTDs retired with an error
+# per queue q = 2n + direction
+ub_td: Array[16, uint32]              # the dTD in the overlay
+ub_total: Array[16, uint32]           # its bytes
+ub_done: Array[16, uint32]            # moved so far
+ub_tog: Array[16, uint8]
+ub_last_done: Array[16, uint32]       # cache sequence when the queue's last dTD ended
+ub_ow_lo: Array[16, uint32]           # OUT: the cached range the last dTD wrote, to be invalidated
+ub_ow_n: Array[16, uint32]
+ub_ow_seq: Array[16, uint32]
+# the cache's maintenance, per line of the followed window
+ub_seq: uint32 = 0
+ub_trk_lo: uint64 = 0
+ub_trk_hi: uint64 = 0                 # the window of cached memory followed: [lo, hi), at most UB_TRK_LINES lines
+ub_clean: Array[32768, uint32]
+ub_inval: Array[32768, uint32]
+# the link
+ub_rx: Array[1100, uint8]
+ub_rxn: uint32 = 0
+ub_busy: uint32 = 0                   # inside the model (no nested pump)
+ub_ready: uint32 = 0
+ub_pk: Array[1028, uint8]             # an IN packet on its way to the host
+ub_rs: uint32 = 0                     # USBCMD.RS as last written
+# reg.ad's plain registers this model looks at (set by it): CCGR6, PLL_USB1, PMU_REG_3P0
+ub_ccgr6_p: uint64 = 0
+ub_pll_p: uint64 = 0
+ub_pmu_p: uint64 = 0
+
+
+# ---- the link ---------------------------------------------------------------
+# Without a host on UART1 (the register-level test, tests/imxrt/usbdctest_main.ad)
+# what the device says is kept in ub_cap, and the test hands host frames to
+# ub_host.
+ub_cap_on: uint32 = 0
+ub_cap: Array[8192, uint8]
+ub_cap_n: uint32 = 0
+
+
+def _tx(b: uint32):
+    if ub_cap_on != 0:
+        if ub_cap_n < 8192:
+            ub_cap[ub_cap_n] = cast[uint8](b)
+            ub_cap_n = ub_cap_n + 1
+        return
+    while (mmio_read32(UB_UART + 4) & 1) != 0:
+        b = b
+    mmio_write32(UB_UART, b & 0xFF)
+
+
+# A frame to the host: 0xA5, type, endpoint, 0, length (2 bytes), payload.
+def _send(t: uint32, ep: uint32, p: Ptr[uint8], n: uint32):
+    _tx(0xA5)
+    _tx(t)
+    _tx(ep)
+    _tx(0)
+    _tx(n & 0xFF)
+    _tx(n >> 8)
+    i: uint32 = 0
+    while i < n:
+        _tx(cast[uint32](p[i]))
+        i = i + 1
+
+
+def _send1(t: uint32, ep: uint32, v: uint32):
+    b: Array[4, uint8]
+    b[0] = cast[uint8](v)
+    _send(t, ep, &b[0], 1)
+
+
+def _rule(what: Ptr[uint8]):
+    ub_rules = ub_rules + 1
+    if ub_cap_on != 0:
+        kputs("RULE ")
+        kputs(what)
+        kputs("\n")
+    n: uint32 = 0
+    while what[n] != 0:
+        n = n + 1
+    _send(0x45, 0, what, n)             # 'E'
+
+
+def _rule_x(what: Ptr[uint8], v: uint32):
+    t: Array[96, uint8]
+    n: uint32 = 0
+    while what[n] != 0 and n < 80:
+        t[n] = what[n]
+        n = n + 1
+    t[n] = 32
+    n = n + 1
+    k: uint32 = 0
+    while k < 8:
+        d: uint32 = (v >> (28 - 4 * k)) & 15
+        if d < 10:
+            t[n] = cast[uint8](48 + d)
+        else:
+            t[n] = cast[uint8](87 + d)
+        n = n + 1
+        k = k + 1
+    ub_rules = ub_rules + 1
+    if ub_cap_on != 0:
+        t[n] = 0
+        kputs("RULE ")
+        kputs(&t[0])
+        kputs("\n")
+    _send(0x45, 0, &t[0], n)
+
+
+# ---- memory --------------------------------------------------------------------
+def _m(a: uint64) -> Ptr[volatile uint32]:
+    return cast[Ptr[volatile uint32]](a)
+
+
+def _in_mem(a: uint64, n: uint64) -> uint32:
+    if a + n <= 0x400000:
+        return 1
+    if a >= 0x20000000 and a + n <= 0x20400000:
+        return 1
+    if a >= 0x60000000 and a + n <= 0x61000000:
+        return 1
+    return 0
+
+
+def _tcm(a: uint64) -> uint32:
+    if a >= UB_TCM_LO and a < UB_TCM_HI:
+        return 1
+    if a >= 0x60000000 and a < 0x60100000:
+        return 1                         # the kernel heap of this image (the Teensy's DTCM)
+    return 0
+
+
+# ---- the cache's maintenance (cache_model.ad calls this: line | kind,
+# kind 1 clean, 2 invalidate, 3 both) -------------------------------------------
+def ub_cache_op(v: uint64) -> int64:
+    ub_seq = ub_seq + 1
+    a: uint64 = v & (0xFFFFFFFFFFFFFFFF ^ 31)
+    if _tracked(a) == 0:
+        return 0
+    l: uint64 = (a - (ub_trk_lo & (0xFFFFFFFFFFFFFFFF ^ 31))) >> 5
+    if (v & 1) != 0:
+        ub_clean[l] = ub_seq
+    if (v & 2) != 0:
+        ub_inval[l] = ub_seq
+    return 0
+
+
+# Lines of [a, a + n) in the followed window whose last clean (k 1) or
+# invalidate (k 2) is not after `since`: 0 if none.
+def _stale(a: uint64, n: uint64, k: uint32, since: uint32) -> uint32:
+    if ub_trk_lo == 0 or n == 0:
+        return 0
+    bad: uint32 = 0
+    p: uint64 = a & (0xFFFFFFFFFFFFFFFF ^ 31)
+    while p < a + n:
+        if _tracked(p) != 0:
+            l: uint64 = (p - (ub_trk_lo & (0xFFFFFFFFFFFFFFFF ^ 31))) >> 5
+            if (k & 1) != 0 and ub_clean[l] <= since:
+                bad = bad + 1
+            if (k & 2) != 0 and ub_inval[l] <= since:
+                bad = bad + 1
+        p = p + 32
+    return bad
+
+
+def _tracked(a: uint64) -> uint32:
+    if ub_trk_lo != 0 and a >= (ub_trk_lo & (0xFFFFFFFFFFFFFFFF ^ 31)) and a < ub_trk_hi:
+        return 1
+    return 0
+
+
+# ---- registers --------------------------------------------------------------------
+def _r(off: uint64) -> uint32:
+    return ub_reg[off >> 2]
+
+
+def _qh(q: uint32) -> uint64:
+    return cast[uint64](_r(0x158) & 0xFFFFF800) + cast[uint64](q) * 64
+
+
+def _bit(q: uint32) -> uint32:
+    if (q & 1) != 0:
+        return cast[uint32](1) << (16 + (q >> 1))
+    return cast[uint32](1) << (q >> 1)
+
+
+def _ctrl(n: uint32) -> uint32:
+    if n == 0:
+        return ub_reg[0x1C0 >> 2] | 0x00800080
+    return ub_reg[(0x1C0 >> 2) + n]
+
+
+def _enabled(q: uint32) -> uint32:
+    c: uint32 = _ctrl(q >> 1)
+    if (q & 1) != 0:
+        return cast[uint32]((c & 0x800000) != 0)
+    return cast[uint32]((c & 0x80) != 0)
+
+
+def _stalled(q: uint32) -> uint32:
+    c: uint32 = _ctrl(q >> 1)
+    if (q & 1) != 0:
+        return cast[uint32]((c & 0x10000) != 0)
+    return cast[uint32]((c & 0x1) != 0)
+
+
+def _mps(q: uint32) -> uint32:
+    return (_m(_qh(q))[0] >> 16) & 0x7FF
+
+
+def _irq_eval():
+    pend: uint32 = ub_sts & ub_reg[0x148 >> 2] & 0x3FF
+    if (ub_otg_is & ((ub_reg[0x1A4 >> 2] >> 8) & 0x7F0000)) != 0:
+        pend = 1
+    if pend != 0:
+        mmio_write32(0xE000E200, cast[uint32](1) << UB_IRQ)
+
+
+def _phy_ok() -> uint32:
+    if ub_phy[0] != 0:
+        return 0
+    if (ub_phy[0x30 >> 2] & 0xC0000000) != 0:
+        return 0
+    return 1
+
+
+def _masks():
+    m: uint32 = 0
+    n: uint32 = 0
+    while n < 8:
+        if _enabled(2 * n + 1) != 0:
+            m = m | (cast[uint32](1) << n)
+        if _enabled(2 * n) != 0:
+            m = m | (cast[uint32](0x100) << n)
+        n = n + 1
+    if m != ub_masks and ub_attached != 0:
+        b: Array[4, uint8]
+        b[0] = cast[uint8](m & 0xFF)
+        b[1] = cast[uint8](m >> 8)
+        _send(0x4D, 0, &b[0], 2)        # 'M'
+    ub_masks = m
+
+
+# What the controller needs before its pull-up means anything.
+def _attach_rules():
+    if (_r(0x1A8) & 3) != 2:
+        _rule("attach: USBMODE is not device mode")
+    if (_r(0x1A8) & 8) == 0:
+        _rule("attach: setup lockout on (USBMODE.SLOM clear): the tripwire needs it off")
+    if (_r(0x158) & 0xFFFFF800) == 0:
+        _rule("attach: no ENDPOINTLISTADDR")
+    else:
+        c0: uint32 = _m(_qh(0))[0]
+        c1: uint32 = _m(_qh(1))[0]
+        if ((c0 >> 16) & 0x7FF) != 64 or (c0 & 0x8000) == 0 or ((c1 >> 16) & 0x7FF) != 64:
+            _rule_x("attach: endpoint 0's queue heads (64 bytes, IOS on OUT)", c0)
+    if _phy_ok() == 0:
+        _rule_x("attach: USBPHY1 not powered or held (PWD, CTRL)", ub_phy[0x30 >> 2])
+    if (ub_ext_ccgr6() & 3) != 3:
+        _rule("attach: the USBOH3 clock gate (CCGR6 CG0) is off")
+    p: uint32 = ub_ext_pll()
+    if (p & 0x3040) != 0x3040 or (p & 0x10002) != 0:
+        _rule_x("attach: PLL3 is not on, locked, unbypassed with its USB clocks", p)
+    if (ub_ext_pmu3p0() & 1) == 0:
+        _rule("attach: the 3.0 V regulator (PMU_REG_3P0.ENABLE_LINREG) is off")
+    if ub_vbus == 0:
+        _rule("attach: the pull-up without VBUS")
+
+
+def ub_ext_ccgr6() -> uint32:
+    if ub_ccgr6_p == 0:
+        return 3
+    return _m(ub_ccgr6_p)[0]
+
+
+def ub_ext_pll() -> uint32:
+    if ub_pll_p == 0:
+        return 0x80003040
+    v: uint32 = _m(ub_pll_p)[0]
+    if (v & 0x3000) == 0x3000:
+        v = v | 0x80000000
+    return v
+
+
+def ub_ext_pmu3p0() -> uint32:
+    if ub_pmu_p == 0:
+        return 1
+    return _m(ub_pmu_p)[0]
+
+
+def _attach_eval():
+    rs: uint32 = _r(0x140) & 1
+    if rs != 0 and ub_rs == 0:
+        _attach_rules()
+    ub_rs = rs
+    a: uint32 = 0
+    if rs != 0 and ub_vbus != 0 and _phy_ok() != 0:
+        a = 1
+    if a == ub_attached:
+        return
+    ub_attached = a
+    if a == 0:
+        ub_stat = 0
+        ub_susp = 0
+    _send1(0x43, 0, a)                  # 'C'
+    if a != 0:
+        _masks()
+
+
+# ---- transfers ---------------------------------------------------------------------------
+# The buffer address of byte k of queue q's dTD (its page pointers).
+def _baddr(q: uint32, k: uint32) -> uint64:
+    d: uint64 = cast[uint64](ub_td[q])
+    p0: uint32 = _m(d + 8)[0]
+    o: uint32 = (p0 & 0xFFF) + k
+    pg: uint32 = o >> 12
+    if pg > 4:
+        return 0
+    base: uint32 = _m(d + 8 + 4 * cast[uint64](pg))[0] & 0xFFFFF000
+    return cast[uint64](base + (o & 0xFFF))
+
+
+# ENDPTPRIME of queue q: the dTD the queue head's next pointer names.
+def _prime(q: uint32):
+    b: uint32 = _bit(q)
+    if (_r(0x158) & 0xFFFFF800) == 0:
+        _rule("prime: no ENDPOINTLISTADDR")
+        return
+    if (ub_stat & b) != 0:
+        _rule_x("prime: the endpoint is primed already (queue)", q)
+        return
+    h: uint64 = _qh(q)
+    if _tcm(h) == 0:
+        _rule_x("prime: the queue heads are not in never-cached memory", cast[uint32](h))
+    nx: uint32 = _m(h + 8)[0]
+    if (nx & 1) != 0:
+        _rule_x("prime: the queue head's next dTD pointer terminates (queue)", q)
+        return
+    d: uint64 = cast[uint64](nx & 0xFFFFFFE0)
+    if (nx & 0x1E) != 0:
+        _rule_x("prime: a dTD pointer with low bits set", nx)
+    if _tcm(d) == 0:
+        _rule_x("prime: a dTD outside never-cached memory", nx)
+        return
+    tok: uint32 = _m(d + 4)[0]
+    if (tok & 0x80) == 0:
+        _rule_x("prime: the dTD is not active", tok)
+        return
+    if (_m(h)[0] & 0xC0000000) != 0:
+        _rule_x("prime: MULT is not 0 on a non-isochronous endpoint", _m(h)[0])
+    if q > 1 and _enabled(q) == 0:
+        _rule_x("prime: the endpoint is not enabled (queue)", q)
+    tot: uint32 = (tok >> 16) & 0x7FFF
+    p0: uint32 = _m(d + 8)[0]
+    if tot > 0x5000 or (p0 & 0xFFF) + tot > 0x5000:
+        _rule_x("prime: more than the five page pointers reach", tok)
+        return
+    k: uint32 = 1
+    while tot > 0 and k <= ((p0 & 0xFFF) + tot - 1) >> 12:
+        if (_m(d + 8 + 4 * cast[uint64](k))[0] & 0xFFFFF000) != (p0 & 0xFFFFF000) + k * 0x1000:
+            _rule_x("prime: page pointer k does not follow page 0, k =", k)
+        k = k + 1
+    if tot > 0 and _in_mem(cast[uint64](p0), cast[uint64](tot)) == 0:
+        _rule_x("prime: a buffer outside memory", p0)
+        return
+    ub_td[q] = cast[uint32](d)
+    ub_total[q] = tot
+    ub_done[q] = 0
+    a: uint64 = cast[uint64](p0)
+    if (q & 1) == 0 and q > 1 and tot % _mps(q) != 0:
+        _rule_x("prime: an OUT dTD that is not whole packets (a long packet would be an error): bytes", tot)
+    # the cache
+    if (q & 1) == 0 and ub_ow_n[q] != 0:
+        if _stale(cast[uint64](ub_ow_lo[q]), cast[uint64](ub_ow_n[q]), 2, ub_ow_seq[q]) != 0:
+            _rule_x("cache: lines an OUT dTD wrote were not invalidated after it ended, at", ub_ow_lo[q])
+        ub_ow_n[q] = 0
+    if tot > 0 and _tracked(a) != 0:
+        if (q & 1) != 0:
+            ub_n_cin = ub_n_cin + 1
+        else:
+            ub_n_cout = ub_n_cout + 1
+        if (q & 1) != 0:
+            if _stale(a, cast[uint64](tot), 1, ub_last_done[q]) != 0:
+                _rule_x("cache: an IN buffer not cleaned before its dTD was primed, at", p0)
+        else:
+            if (p0 & 31) != 0 or ((p0 + tot) & 31) != 0:
+                _rule_x("cache: an OUT buffer in cached memory that does not start and end on cache lines, at", p0)
+            if _stale(a, cast[uint64](tot), 3, ub_last_done[q]) != 0:
+                _rule_x("cache: an OUT buffer not cleaned and invalidated before its dTD was primed, at", p0)
+    ub_stat = ub_stat | b
+    _m(h + 4)[0] = cast[uint32](d)
+    if (q & 1) == 0 and ub_attached != 0:
+        _send1(0x59, q >> 1, 0)         # 'Y': the host may send again
+
+
+# Queue q's dTD is done: the token written back, then the next one.
+def _retire(q: uint32, err: uint32):
+    d: uint64 = cast[uint64](ub_td[q])
+    b: uint32 = _bit(q)
+    tok: uint32 = _m(d + 4)[0]
+    left: uint32 = ub_total[q] - ub_done[q]
+    tok = (tok & 0x80008F00) | (left << 16) | (err & 0x68)
+    _m(d + 4)[0] = tok
+    h: uint64 = _qh(q)
+    _m(h + 12)[0] = tok
+    ub_last_done[q] = ub_seq
+    if (q & 1) == 0 and ub_done[q] > 0:
+        a: uint64 = cast[uint64](_m(d + 8)[0])
+        if _tracked(a) != 0:
+            ub_ow_lo[q] = cast[uint32](a)
+            ub_ow_n[q] = ub_done[q]
+            ub_ow_seq[q] = ub_seq
+    if (tok & 0x8000) != 0:
+        ub_complete = ub_complete | b
+        ub_sts = ub_sts | 1
+    if err != 0:
+        ub_n_err = ub_n_err + 1
+        ub_sts = ub_sts | 2             # UEI
+        ub_stat = ub_stat & (0xFFFFFFFF ^ b)
+        _irq_eval()
+        return
+    if q == 1 and ub_addr_pend != 0:
+        ub_addr = ub_addr_pend - 1
+        ub_addr_pend = 0
+        _send1(0x51, 0, ub_addr)        # 'Q': the address took effect
+    nx: uint32 = _m(d)[0]
+    _m(h + 8)[0] = nx
+    if (nx & 1) != 0:
+        ub_stat = ub_stat & (0xFFFFFFFF ^ b)
+    else:
+        nd: uint64 = cast[uint64](nx & 0xFFFFFFE0)
+        if (_m(nd + 4)[0] & 0x80) == 0:
+            ub_stat = ub_stat & (0xFFFFFFFF ^ b)
+        else:
+            ub_td[q] = cast[uint32](nd)
+            ub_total[q] = (_m(nd + 4)[0] >> 16) & 0x7FFF
+            ub_done[q] = 0
+            _m(h + 4)[0] = cast[uint32](nd)
+    _irq_eval()
+
+
+# An IN token of the host for endpoint n, up to `most` packets (a frame's
+# worth): while a dTD is primed, its packets go; a stalled endpoint says so.
+def _in_service(n: uint32, most: uint32):
+    q: uint32 = 2 * n + 1
+    if ub_attached == 0 or ub_susp != 0:
+        return
+    if n > 0 and _enabled(q) == 0:
+        return
+    if _stalled(q) != 0:
+        _send1(0x54, 0x80 | n, 0)       # 'T'
+        return
+    pk: Ptr[uint8] = &ub_pk[0]
+    guard: uint32 = 0
+    while (ub_stat & _bit(q)) != 0 and guard < most:
+        guard = guard + 1
+        mps: uint32 = _mps(q)
+        if mps == 0:
+            _rule_x("IN: a queue head with maximum packet 0, queue", q)
+            return
+        left: uint32 = ub_total[q] - ub_done[q]
+        c: uint32 = left
+        if c > mps:
+            c = mps
+        pk[0] = ub_tog[q]
+        i: uint32 = 0
+        while i < c:
+            pk[1 + i] = cast[Ptr[uint8]](_baddr(q, ub_done[q] + i))[0]
+            i = i + 1
+        _send(0x44, 0x80 | n, pk, c + 1)    # 'D'
+        ub_tog[q] = ub_tog[q] ^ 1
+        ub_done[q] = ub_done[q] + c
+        if ub_done[q] >= ub_total[q]:
+            zlt: uint32 = _m(_qh(q))[0] & 0x20000000
+            if zlt == 0 and c == mps:
+                pk[0] = ub_tog[q]               # the controller's own empty packet (ZLT 0)
+                _send(0x44, 0x80 | n, pk, 1)
+                ub_tog[q] = ub_tog[q] ^ 1
+            _retire(q, 0)
+
+
+# An OUT packet from the host: K (taken), N (not primed), T (stalled), X (no answer).
+def _out(n: uint32, pid: uint32, p: Ptr[uint8], c: uint32):
+    q: uint32 = 2 * n
+    if ub_attached == 0 or (n > 0 and _enabled(q) == 0):
+        _send1(0x58, n, 0)
+        return
+    if _stalled(q) != 0:
+        _send1(0x54, n, 0)
+        return
+    if (ub_stat & _bit(q)) == 0:
+        _send1(0x4E, n, 0)
+        return
+    if pid != cast[uint32](ub_tog[q]):
+        _send1(0x4B, n, 0)              # a repeated packet: acknowledged, dropped
+        return
+    mps: uint32 = _mps(q)
+    left: uint32 = ub_total[q] - ub_done[q]
+    if c > mps or c > left:
+        ub_tog[q] = ub_tog[q] ^ 1
+        _retire(q, 0x60)                # long packet: data buffer error, halted
+        _send1(0x4B, n, 0)
+        return
+    i: uint32 = 0
+    while i < c:
+        cast[Ptr[uint8]](_baddr(q, ub_done[q] + i))[0] = p[i]
+        i = i + 1
+    ub_done[q] = ub_done[q] + c
+    ub_tog[q] = ub_tog[q] ^ 1
+    _send1(0x4B, n, 0)
+    if c < mps or ub_done[q] >= ub_total[q]:
+        _retire(q, 0)
+
+
+def _setup(p: Ptr[uint8]):
+    if ub_attached == 0:
+        _send1(0x58, 0, 0)
+        return
+    h: uint64 = _qh(0)
+    _m(h + 0x28)[0] = cast[uint32](p[0]) | (cast[uint32](p[1]) << 8) | (cast[uint32](p[2]) << 16) | (cast[uint32](p[3]) << 24)
+    _m(h + 0x2C)[0] = cast[uint32](p[4]) | (cast[uint32](p[5]) << 8) | (cast[uint32](p[6]) << 16) | (cast[uint32](p[7]) << 24)
+    ub_setupstat = ub_setupstat | 1
+    ub_reg[0x140 >> 2] = ub_reg[0x140 >> 2] & (0xFFFFFFFF ^ 0x2000)     # the tripwire
+    ub_reg[0x1C0 >> 2] = ub_reg[0x1C0 >> 2] & (0xFFFFFFFF ^ 0x10001)   # endpoint 0's stall
+    ub_stat = ub_stat & (0xFFFFFFFF ^ 0x10001)                          # ... and its primes
+    ub_tog[0] = 1
+    ub_tog[1] = 1
+    if (_m(h)[0] & 0x8000) != 0:
+        ub_sts = ub_sts | 1
+    _send1(0x4B, 0, 0)
+    _irq_eval()
+
+
+def _bus_reset(hs: uint32):
+    ub_addr = 0
+    ub_addr_pend = 0
+    ub_stat = 0
+    ub_susp = 0
+    n: uint32 = 1
+    while n < 8:
+        ub_reg[(0x1C0 >> 2) + n] = ub_reg[(0x1C0 >> 2) + n] & (0xFFFFFFFF ^ 0x800080)
+        n = n + 1
+    i: uint32 = 0
+    while i < 16:
+        ub_tog[i] = 0
+        i = i + 1
+    ub_hs = 0
+    if hs != 0 and (ub_reg[0x184 >> 2] & 0x1000000) == 0:
+        ub_hs = 1
+    ub_sts = ub_sts | 0x44              # URI, PCI
+    _send1(0x50, 0, ub_hs * 2)          # 'P': the port's speed
+    _masks()
+    _irq_eval()
+
+
+def _vbus(on: uint32):
+    if on == ub_vbus:
+        return
+    ub_vbus = on
+    ub_otg_is = ub_otg_is | 0x80000      # BSVIS
+    if on == 0:
+        ub_stat = 0
+    _attach_eval()
+    _irq_eval()
+
+
+def _put32(p: Ptr[uint8], v: uint32):
+    p[0] = cast[uint8](v & 0xFF)
+    p[1] = cast[uint8]((v >> 8) & 0xFF)
+    p[2] = cast[uint8]((v >> 16) & 0xFF)
+    p[3] = cast[uint8](v >> 24)
+
+
+def _frame(p: Ptr[uint8], n: uint32):
+    t: uint32 = cast[uint32](p[1])
+    ep: uint32 = cast[uint32](p[2])
+    addr: uint32 = cast[uint32](p[3])
+    d: Ptr[uint8] = &p[6]
+    ub_frames_in = ub_frames_in + 1
+    if t == 0x56:                       # 'V' VBUS
+        _vbus(cast[uint32](d[0]))
+    elif t == 0x52:                     # 'R' bus reset
+        if ub_attached != 0:
+            _bus_reset(cast[uint32](d[0]))
+    elif t == 0x55:                     # 'U' suspend / resume
+        if ub_attached != 0:
+            if d[0] != 0 and ub_susp == 0:
+                ub_susp = 1
+                ub_sts = ub_sts | 0x100
+            elif d[0] == 0 and ub_susp != 0:
+                ub_susp = 0
+                ub_sts = ub_sts | 4
+            _irq_eval()
+    elif addr != ub_addr:
+        if t != 0x49:
+            _send1(0x58, ep, 0)         # not this device: no answer (tokens are just ignored)
+    elif t == 0x53:                     # 'S' SETUP
+        _setup(d)
+    elif t == 0x4F:                     # 'O' OUT: pid, data
+        _out(ep & 7, cast[uint32](d[0]), &d[1], n - 7)
+    elif t == 0x5A:                     # 'Z' the model's counters
+        z: Array[24, uint8]
+        _put32(&z[0], ub_rules)
+        _put32(&z[4], ub_n_cin)
+        _put32(&z[8], ub_n_cout)
+        _put32(&z[12], ub_seq)
+        _put32(&z[16], ub_n_err)
+        _put32(&z[20], ub_frames_in)
+        _send(0x5A, 0, &z[0], 24)
+    elif t == 0x49:                     # 'I' IN tokens: a mask of endpoints, packets each
+        i: uint32 = 0
+        while i < 8:
+            if (cast[uint32](d[0]) & (cast[uint32](1) << i)) != 0:
+                _in_service(i, cast[uint32](d[1]))
+            i = i + 1
+
+
+# Take what the host sent.  From the UART's interrupt, and from every access
+# to the controller's registers (a driver that polls with interrupts off).
+def _pump():
+    while (mmio_read32(UB_UART + 4) & 2) != 0:
+        b: uint8 = cast[uint8](mmio_read32(UB_UART) & 0xFF)
+        if ub_rxn == 0 and b != 0xA5:
+            continue
+        ub_rx[ub_rxn] = b
+        ub_rxn = ub_rxn + 1
+        if ub_rxn >= 6:
+            ln: uint32 = cast[uint32](ub_rx[4]) | (cast[uint32](ub_rx[5]) << 8)
+            if ln > 1090:
+                ub_rxn = 0
+            elif ub_rxn == 6 + ln:
+                _frame(&ub_rx[0], ub_rxn)
+                ub_rxn = 0
+
+
+# A frame from a host that is not on the UART (0xA5, type, endpoint,
+# address, length, payload): the register-level test's.
+def ub_host(p: Ptr[uint8], n: uint32) -> int32:
+    irq: uint32 = cpu_irq_save()
+    nested: uint32 = ub_busy
+    ub_busy = 1
+    _frame(p, n)
+    ub_busy = nested
+    cpu_irq_restore(irq)
+    return 0
+
+
+def ub_uart_irq():
+    irq: uint32 = cpu_irq_save()
+    mmio_write32(UB_UART + 0xC, 2)      # INTCLEAR: RX
+    if ub_busy == 0:
+        ub_busy = 1
+        _pump()
+        ub_busy = 0
+    cpu_irq_restore(irq)
+
+
+def _poll():
+    irq: uint32 = cpu_irq_save()
+    if ub_busy == 0 and ub_ready != 0:
+        ub_busy = 1
+        _pump()
+        ub_busy = 0
+    cpu_irq_restore(irq)
+
+
+# ---- the registers as the driver sees them -----------------------------------------
+def ub_in(addr: uint64) -> uint32:
+    if addr >= UB_USB and addr < UB_USB + 0x400:
+        return 1
+    if addr >= UB_PHY and addr < UB_PHY + 0xA0:
+        return 1
+    if addr == UB_OCOTP + 0x410 or addr == UB_OCOTP + 0x420:
+        return 1
+    return 0
+
+
+def _usb_rd(off: uint64) -> uint32:
+    if off == 0x144:
+        return ub_sts | (cast[uint32]((ub_reg[0x140 >> 2] & 1) == 0) << 12)    # HCH while stopped
+    if off == 0x154:
+        return (ub_addr << 25) | (ub_reg[0x154 >> 2] & 0x1000000)
+    if off == 0x184:
+        v: uint32 = ub_reg[0x184 >> 2] & 0x1000000
+        if ub_attached != 0:
+            v = v | 1
+            if ub_hs != 0:
+                v = v | 0x8000200
+        if ub_susp != 0:
+            v = v | 0x80
+        return v
+    if off == 0x1A4:
+        o: uint32 = (ub_reg[0x1A4 >> 2] & 0x7F00003F) | ub_otg_is | 0x100
+        if ub_vbus != 0:
+            o = o | 0xE00                # BSV, ASV, AVV
+        else:
+            o = o | 0x1000               # BSE
+        return o
+    if off == 0x1AC:
+        return ub_setupstat
+    if off == 0x1B0 or off == 0x1B4:
+        return 0                         # primes and flushes are done at once
+    if off == 0x1B8:
+        return ub_stat
+    if off == 0x1BC:
+        return ub_complete
+    if off == 0x1C0:
+        return _ctrl(0)
+    return ub_reg[off >> 2]
+
+
+def _reset_regs():
+    i: uint32 = 0
+    while i < 256:
+        ub_reg[i] = 0
+        i = i + 1
+    ub_reg[0x140 >> 2] = 0x00080000     # ITC 8 microframes
+    ub_reg[0x1A4 >> 2] = 0x00000020     # IDPU
+    ub_reg[0x1A8 >> 2] = 0x00005000
+    ub_sts = 0
+    ub_setupstat = 0
+    ub_complete = 0
+    ub_stat = 0
+    ub_addr = 0
+    ub_addr_pend = 0
+    ub_otg_is = 0
+
+
+def _usb_wr(off: uint64, v: uint32):
+    if off == 0x140:
+        if (v & 2) != 0:                # RST
+            was: uint32 = ub_attached
+            _reset_regs()
+            if was != 0:
+                _attach_eval()
+            return
+        ub_reg[0x140 >> 2] = v
+        _attach_eval()
+        return
+    if off == 0x144:
+        ub_sts = ub_sts & (0xFFFFFFFF ^ v)
+        _irq_eval()
+        return
+    if off == 0x154:
+        ub_reg[0x154 >> 2] = v
+        if (v & 0x1000000) != 0:
+            ub_addr_pend = 1 + (v >> 25)
+        else:
+            ub_addr = v >> 25
+            ub_addr_pend = 0
+        return
+    if off == 0x158:
+        if (v & 0x7FF) != 0:
+            _rule_x("ENDPOINTLISTADDR not 2 KB aligned:", v)
+        if (ub_reg[0x140 >> 2] & 1) != 0:
+            _rule("ENDPOINTLISTADDR written while running")
+        ub_reg[0x158 >> 2] = v
+        return
+    if off == 0x1A4:
+        ub_otg_is = ub_otg_is & (0xFFFFFFFF ^ (v & 0x7F0000))
+        ub_reg[0x1A4 >> 2] = v & 0x7F00003F
+        _irq_eval()
+        return
+    if off == 0x1AC:
+        ub_setupstat = ub_setupstat & (0xFFFFFFFF ^ v)
+        return
+    if off == 0x1B0:
+        q: uint32 = 0
+        while q < 16:
+            if (v & _bit(q)) != 0:
+                _prime(q)
+            q = q + 1
+        return
+    if off == 0x1B4:
+        ub_stat = ub_stat & (0xFFFFFFFF ^ v)
+        return
+    if off == 0x1BC:
+        ub_complete = ub_complete & (0xFFFFFFFF ^ v)
+        return
+    if off >= 0x1C0 and off < 0x1E0:
+        n: uint32 = cast[uint32]((off - 0x1C0) >> 2)
+        if (v & 0x40) != 0:
+            ub_tog[2 * n] = 0
+        if (v & 0x400000) != 0:
+            ub_tog[2 * n + 1] = 0
+        ub_reg[off >> 2] = v & (0xFFFFFFFF ^ 0x400040)
+        if n > 0:
+            c: uint32 = ub_reg[off >> 2]
+            if (c & 0x800080) != 0 and ((c & 0xC) == 0 or (c & 0xC0000) == 0):
+                _rule_x("ENDPTCTRL: an endpoint with a direction in use has a control-type half:", c)
+            if (c & 0x80) == 0:
+                ub_stat = ub_stat & (0xFFFFFFFF ^ _bit(2 * n))
+            if (c & 0x800000) == 0:
+                ub_stat = ub_stat & (0xFFFFFFFF ^ _bit(2 * n + 1))
+        if ub_attached != 0:
+            _masks()
+        return
+    ub_reg[off >> 2] = v
+
+
+def ub_rd(addr: uint64) -> uint32:
+    _poll()
+    if addr == UB_OCOTP + 0x410:
+        return 0x2B1A5D8E
+    if addr == UB_OCOTP + 0x420:
+        return 0x64F00C11
+    if addr >= UB_PHY and addr < UB_PHY + 0xA0:
+        return ub_phy[((addr - UB_PHY) >> 4) * 4]
+    return _usb_rd(addr - UB_USB)
+
+
+def ub_wr(addr: uint64, v: uint32) -> int32:
+    irq: uint32 = cpu_irq_save()
+    nested: uint32 = ub_busy
+    ub_busy = 1
+    if addr >= UB_PHY and addr < UB_PHY + 0xA0:
+        i: uint64 = ((addr - UB_PHY) >> 4) * 4
+        s: uint64 = (addr - UB_PHY) & 0xF
+        if s == 0:
+            ub_phy[i] = v
+        elif s == 4:
+            ub_phy[i] = ub_phy[i] | v
+        elif s == 8:
+            ub_phy[i] = ub_phy[i] & (0xFFFFFFFF ^ v)
+        else:
+            ub_phy[i] = ub_phy[i] ^ v
+        _attach_eval()
+    elif addr >= UB_USB and addr < UB_USB + 0x400:
+        _usb_wr(addr - UB_USB, v)
+    ub_busy = nested
+    if nested == 0 and ub_ready != 0:
+        ub_busy = 1
+        _pump()
+        ub_busy = 0
+    cpu_irq_restore(irq)
+    return 0
+
+
+# Once, before the driver starts: the link (UART1 with its receive interrupt;
+# the caller enables IRQ 2 and UB_IRQ in the NVIC), the registers as after a
+# reset, the window of cached memory followed (the program arena: 1 MB from
+# trk_lo; a caller may make ub_trk_hi smaller).
+def ub_attach(trk_lo: uint64):
+    _reset_regs()
+    ub_phy[0] = 0x001E1C00              # PWD's reset value: powered down
+    ub_phy[0x30 >> 2] = 0xC0200000      # CTRL: SFTRST, CLKGATE
+    ub_trk_lo = trk_lo
+    ub_trk_hi = (trk_lo & (0xFFFFFFFFFFFFFFFF ^ 31)) + cast[uint64](UB_TRK_LINES) * 32
+    ub_vbus = 1
+    if ub_cap_on != 0:
+        return                          # no UART: ub_cap and ub_host
+    mmio_write32(UB_UART + 0x10, 16)
+    mmio_write32(UB_UART + 8, 0xB)      # TX_EN, RX_EN, RX_INTEN
+    ub_ready = 1

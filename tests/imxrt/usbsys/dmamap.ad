@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Stand-in for soc/imxrt1062/dmamap.ad in the USB system test's QEMU image
+# (tests/imxrt/usbsys.sh): its memory in the Teensy's classes.  What is DTCM
+# on the Teensy plays DTCM, never cached: the kernel's RAM (0x20000000-
+# 0x203FFFFF: data, .bss), its heap (in the 16 MB region, below the PSRAM
+# stand-in: 0x60000000-0x600FFFFF) and the shared user arena (its top MB);
+# everything else (the program arena at 0x60800000, the PSRAM stand-in
+# below it, code and /bin at 0) plays OCRAM, PSRAM and flash, cached.  The image has no cache, but the
+# cache model (tests/imxrt/models/cache_model.ad) hears the driver's
+# maintenance and the USB model checks it.
+
+KRAM_LO: uint64 = 0x20000000
+KRAM_END: uint64 = 0x20400000
+KHEAP_LO: uint64 = 0x60000000         # tests/imxrt/t41image.sh: the kernel heap, below the arena
+KHEAP_END: uint64 = 0x60100000
+UARENA_LO: uint64 = 0x60F00000        # boards/mps2_an500/link.ld: the shared user arena
+UARENA_END: uint64 = 0x61000000
+
+
+def dma_cached(addr: uint64) -> uint32:
+    if addr >= KRAM_LO and addr < KRAM_END:
+        return 0
+    if addr >= KHEAP_LO and addr < KHEAP_END:
+        return 0
+    if addr >= UARENA_LO and addr < UARENA_END:
+        return 0
+    return 1

@@ -71,6 +71,7 @@ session to type.
 | Tickless idle, `suspend` | emulator-tested | emulator-tested | emulator-tested only; no current measured | not implemented |
 | PWM, servos, ADC, SPI, a second UART, pin changes as files ([`docs/devices.md`](docs/devices.md)) | pin changes only (emulated pins) | pin changes only | emulator-tested (Renode, models of this tree's own) only | not yet |
 | FAT, display, keyboard, sensor | emulated devices | emulated devices | none on this board | SD driver against QEMU's models only |
+| USB device: console, 9p, disk, MTP, network with ssh ([`docs/usb.md`](docs/usb.md)) | none | none | emulator-tested; **run on the real board** | against a register model of its controller only (2026-12-04) |
 
 "Emulator-tested" means a test suite here exercises it in QEMU or Renode
 (`make test`, `make test-m4`, `make test-nrf52` and `make test-teensy`
@@ -184,8 +185,11 @@ adapter, SWD debugging and everything known about this board:
 `make BOARD=teensy41` builds `build/teensy41/hmicro.hex` for a PJRC
 Teensy 4.1 (NXP i.MX RT1062): console on `Serial1` (pins 0/1, 115200),
 LED on pin 13, `/sd` on the built-in microSD socket. **None of it has run
-on a Teensy.** `make test-teensy` checks what can be checked without
-one. [`docs/boards/teensy41.md`](docs/boards/teensy41.md) has the
+on a Teensy.** Its micro-USB socket is a USB device as the Feather's is
+(the console as `/dev/ttyACM0`, mass storage, MTP, a network with ssh),
+tested only against a model of the RT1062's controller; the program
+button still enters PJRC's bootloader. `make test-teensy` checks what can
+be checked without one. [`docs/boards/teensy41.md`](docs/boards/teensy41.md) has the
 flashing, the expected first power-up and the order in which to check
 the untested parts.
 

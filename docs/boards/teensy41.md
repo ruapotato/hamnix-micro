@@ -20,13 +20,15 @@ the first real test; section 5 is the order in which to find out what works.
 | Console | LPUART6 = the Teensy's `Serial1`: pin 1 TX, pin 0 RX, 115200 8N1, 3.3 V |
 | LED | pin 13 (the orange LED) |
 | Storage | the built-in microSD socket at `/sd` (FAT32) |
+| USB | the micro-USB socket as a USB device (since 2026-12-04, model-tested only): the console's second line as `/dev/ttyACM0` on a PC, and the functions of `/dev/usb/ctl` (9p, drive, mtp, net with ssh, ecm); full speed; [`../usb.md`](../usb.md), section 8a |
 
 ## 1. What you need
 
 - A Teensy 4.1 and a USB cable (power and programming).
 - A **3.3 V** USB-to-serial adapter (FTDI, CP2102, CH340 ...) for the
-  console. The Teensy 4.1's pins are not 5 V tolerant. Hamnix Micro has no USB
-  driver: the USB port only powers the board and talks to PJRC's bootloader.
+  console. The Teensy 4.1's pins are not 5 V tolerant. The USB port is a
+  second console line too (`/dev/ttyACM0`) since 2026-12-04, but that has
+  never run on a board: keep the UART for the first boots.
 - PJRC's Teensy Loader (part of Teensyduino) or `teensy_loader_cli`.
 - Optional: a microSD card formatted FAT32 (SDHC; FAT12/16 are not
   supported by the FAT code).
@@ -51,8 +53,11 @@ teensy_loader_cli --mcu=TEENSY41 -w -v build/teensy41/hmicro.hex
 
 then press the **program button** on the Teensy (PJRC: "Pressing the button
 puts Teensy into programming mode. It is not a 'reset button'"). `-w` waits
-for the bootloader to appear. `-s` (soft reboot) does not work: it needs USB
-code in the running firmware, which Hamnix Micro does not have. The Teensy Loader
+for the bootloader to appear. `-s` (soft reboot) does not work: it asks
+Teensyduino's serial firmware (`16C0:0483`) to reboot, and Hamnix Micro's
+USB device is `1209:0001` and does not answer PJRC's request
+([`../usb.md`](../usb.md), sections 2 and 7). The button works whatever
+the system does with USB: PJRC's bootloader chip takes the RT1062 over. The Teensy Loader
 GUI works the same way: open the `.hex`, press the button. After
 programming, the loader restarts the board. The Teensy 4.1 has no reset
 signal; to restart, power-cycle it.
@@ -136,6 +141,7 @@ otherwise). `halt` resets the board (exit status 0).
 | 17 | PSRAM: FlexSPI2 set-up, the chips found, the start-up test (`soc/imxrt1062/psram.ad`) | `psram: N chip(s) ... test passed; X MB for file data, Y MB of program memory`; `cat /proc/meminfo` (Ext lines), `free` | the FlexSPI2 register model (sequence, LUT, probe of one or two chips of either make, a chip left in QPI mode) and PJRC's values one by one (kittest.sh); PJRC's start-up runs the same sequence on every Teensy 4.1 |
 | 18 | The data cache on, RAM write-back (`dcache_enable`, `MPU_RAM_ATTR`) | `cache: ... data cache on`; `memory speed` lines plausible; programs loaded from the card run (the clean before the I-cache invalidate) | a model of the M7's cache registers (the enable and clean sequences); never on a core: the first thing to switch off (`T41_DCACHE`) if anything is odd |
 | 19 | Programs in PSRAM; programs from the card (`/sd/bin` on `PATH`, the board note) | `cat /proc/blocks` with flick open (it is in `psram`); `cp /bin/uname /sd/bin/u; u`; a program built for another board refused with its reason | QEMU with a stand-in for the PSRAM below the arena (t41mem.sh, kitsys.sh) |
+| 20 | The USB device (`soc/imxrt1062/usbdc.ad`): enumeration, the console on `/dev/ttyACM0`, the program button still entering the bootloader, the functions, the cache with DMA | the eleven steps at the end of section 8a of [`../usb.md`](../usb.md) | a register model of the controller and PHY: the driver alone (usbdctest.sh, 52 checks) and the whole system with a Python host and the Feather's class tests (usbsys.sh) |
 
 ## 6. What was checked without the board, and what was not
 
@@ -346,3 +352,38 @@ clock, WAIT entries and an estimated current.
   the arena's second range, the program note check, `/proc/blocks`), its
   RAM 24 bytes more; every program 40 bytes more (its note), `/bin` 6,992
   bytes in all.
+
+### The USB device controller (2026-12-04; emulator only)
+
+* `soc/imxrt1062/usbdc.ad`: USB1 (ChipIdea) as a USB device behind the
+  portable core's controller interface (`drivers/usb/dc.ad`), so the
+  Teensy has what the Feather has: `usb`, `/dev/usb/ctl`, `/etc/usb.conf`,
+  the functions serial, 9p, drive, mtp, net and ecm, netd and ssh on
+  `/net/ether0`. Full speed (forced; why, and what high speed would take:
+  [`../usb.md`](../usb.md), section 7). IDs `1209:0001` as on the Feather,
+  not PJRC's. The serial number is the RT1062's unique id (OCOTP).
+* The board: the console's second line on USB (`CONSOLE_USB` in
+  `board.ad`, as the Feather's), USB_OTG1 at IRQ 113, `usb_init` at the
+  end of `board_late_init` (after the data cache is on), `usb`, `usbdisk`
+  and `mtpd` in `/bin`; `board_halt` lets the USB line's last output go
+  before a reset.
+* Memory: DMA buffers and the queue heads. The kernel's are in DTCM
+  (never cached); programs' buffers in OCRAM, PSRAM or flash are cleaned
+  before the controller reads them and cleaned, invalidated and
+  invalidated again around its writes; an OUT buffer not on a cache line
+  goes through a 64-byte bounce buffer (section 8a of usb.md).
+  `soc/imxrt1062/dmamap.ad` says what is cached.
+* The program button and Teensy Loader keep working (usb.md, section 7);
+  the soft reboot does not.
+* Memory budget: `usb set serial drive mtp net` starts usbdisk (64 KiB RAM
+  disk), mtpd and netd beside the 448 KiB shell. With PSRAM that fits;
+  on-chip alone it does not: in the emulator without the PSRAM stand-in
+  the shell's next program was refused (ENOMEM) and mtpd's files ran out
+  of kernel heap. A Teensy without PSRAM should offer one or two of those
+  functions at a time.
+* Tested: `make test-teensy` steps `usbdc` and `usbsys` (usb.md, section
+  6); never on a board.
+* Costs: the kernel's code +30.0 KB, `.bss` +2.2 KB (so the kernel heap,
+  what DTCM leaves, 182,592 -> 180,304 bytes), and 1.5 KB of that heap
+  while the system runs (usb.md, section 5).
+

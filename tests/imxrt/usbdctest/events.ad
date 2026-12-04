@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Stand-in for drivers/usb/usb.ad in the register-level test of the Teensy's
+# USB controller driver (tests/imxrt/usbdctest.sh): the core's callbacks
+# (docs/usb.md, section 7) only count and remember what the driver said, so
+# that the test decides what the "core" does next.
+
+ev_power: uint32 = 0                  # calls of usb_ev_power
+ev_power_on: uint32 = 0               # ... its last argument
+ev_reset: uint32 = 0
+ev_susp: uint32 = 0
+ev_susp_on: uint32 = 0
+ev_setup: uint32 = 0
+ev_setup_p: Array[8, uint8]
+ev_ep0_out: uint32 = 0
+ev_in: uint32 = 0
+ev_in_ep: uint32 = 0
+ev_out: uint32 = 0
+ev_out_ep: uint32 = 0
+ev_out_n: uint32 = 0
+
+
+def usb_ev_power(on: uint32):
+    ev_power = ev_power + 1
+    ev_power_on = on
+
+
+def usb_ev_reset():
+    ev_reset = ev_reset + 1
+
+
+def usb_ev_suspend(on: uint32):
+    ev_susp = ev_susp + 1
+    ev_susp_on = on
+
+
+def usb_ev_setup(p: Ptr[uint8]):
+    ev_setup = ev_setup + 1
+    i: uint32 = 0
+    while i < 8:
+        ev_setup_p[i] = p[i]
+        i = i + 1
+
+
+def usb_ev_ep0_out_done():
+    ev_ep0_out = ev_ep0_out + 1
+
+
+def usb_ev_in_done(ep: uint32):
+    ev_in = ev_in + 1
+    ev_in_ep = ep
+
+
+def usb_ev_out_done(ep: uint32, n: uint32):
+    ev_out = ev_out + 1
+    ev_out_ep = ep
+    ev_out_n = n

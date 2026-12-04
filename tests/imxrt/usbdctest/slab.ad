@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Stand-in for mm/slab.ad in the register-level test of the Teensy's USB
+# controller driver (tests/imxrt/usbdctest.sh): kmalloc_aligned from a static
+# pool (this image has no kernel heap), aligned as asked.
+
+pool: Array[16384, uint8]
+pool_used: uint64 = 0
+
+
+def kmalloc_aligned(size: uint64, align: uint64) -> uint64:
+    b: uint64 = cast[uint64](&pool[0])
+    p: uint64 = (b + pool_used + align - 1) & (0xFFFFFFFFFFFFFFFF ^ (align - 1))
+    if p + size > b + 16384:
+        return 0
+    pool_used = p + size - b
+    return p

@@ -19,6 +19,10 @@
 #             use roots that do not move (docs/power.md)
 #   tick      GPT1 at 1 MHz from the oscillator (soc/imxrt1062/gpt.ad):
 #             tickless idle, and WAIT mode while idle (soc/imxrt1062/lpm.ad)
+#   USB       the micro-USB socket (USB1, ChipIdea, soc/imxrt1062/usbdc.ad):
+#             the console's second line (CDC-ACM, /dev/ttyACM0 on a PC) and
+#             the functions of /dev/usb/ctl (docs/usb.md); full speed.  The
+#             program button still enters PJRC's bootloader whatever it does
 #
 # Pin multiplexing: every iomuxc_pin call names NXP's fsl_iomuxc.h macro
 # and the Teensy pin in its comment; tests/imxrt/check_pins.py compares the
@@ -39,7 +43,10 @@ from drivers.display.st7796 import st_asleep, st_ready
 from drivers.input.ft6336 import ft_pmode, ft_present
 from soc.imxrt.iomuxc import iomuxc_pin
 from soc.imxrt.lpuart import lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_rx_hold, lpuart_rx_errors, lpuart_rx_overruns
-from drivers.tty.console import console_hw_errors
+from drivers.tty.console import console_hw_errors, console_line_rx
+from drivers.usb.dc import usbdc_irq_handler, dc_poll, USB_OTG1_IRQ
+from drivers.usb.usb import usb_init, usb_state
+from drivers.usb.acm import usb_cons_putc, usb_cons_hold, usb_cons_rx_n, usb_cons_opens, usb_cons_set_rx, usb_cons_ready, cons_count, cons_busy
 from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear, gpio_toggle
 from soc.imxrt.lpi2c import lpi2c_init
 from soc.imxrt.lpspi import lpspi_init
@@ -166,15 +173,47 @@ def board_console_tee(c: uint32):
         ccon_putc(c)
 
 
-# The console has one line on this board (drivers/tty/console.ad asks for
-# one of two where there is a second, USB).
+# The console's two lines: Serial1 (LPUART6) and the micro-USB socket as a
+# CDC-ACM serial line (drivers/usb/acm.ad, docs/usb.md), as on the Feather.
+# Output goes to both (the USB side drops it while no host has the port
+# open); while a host tool shares the console line (hmterm.py), to the line
+# that tool is on; a line whose host echoes the output back is muted by the
+# console (3: neither).
+CONSOLE_USB: uint32 = 1              # unchecked: policy -- the USB socket is a second console line (0: the USB controller is never touched)
+cons_only: uint32 = 0               # 0 both, 1 the UART, 2 USB, 3 neither
+
+
 def board_console_line(which: uint32):
-    return
+    cons_only = which
 
 
-# One line, with no signal that it was opened afresh (drivers/tty/console.ad).
+# How often line l has been opened afresh: the console hears a muted line
+# again when this changes.  The UART has no such signal.
 def board_console_epoch(l: uint32) -> uint32:
+    if l == 1 and CONSOLE_USB != 0:
+        return usb_cons_opens
     return 0
+
+
+# A packet from the USB line (drivers/usb/acm.ad calls this, interrupts masked).
+def _usb_rx(addr: uint64) -> int64:
+    console_line_rx(1, cast[Ptr[uint8]](addr), usb_cons_rx_n)
+    return 0
+
+
+def board_usb1_handler():           # IRQ 113: USB_OTG1
+    usbdc_irq_handler()
+
+
+# What the console still has for the USB line goes to the host before a
+# reset or a fatal halt (a host tool waits for "exit status"): at most
+# 20 ms, interrupts off, the controller polled.
+def t41_usb_flush():
+    n: uint32 = 0
+    while n < 400 and (cons_count != 0 or cons_busy != 0) and usb_cons_ready() != 0:
+        dc_poll()
+        delay_us(50)
+        n = n + 1
 
 
 def board_console_init():
@@ -187,7 +226,10 @@ def board_console_init():
 
 
 def board_console_putc(c: uint32):
-    lpuart_putc(LPUART6_BASE, c)
+    if cons_only == 0 or cons_only == 1:
+        lpuart_putc(LPUART6_BASE, c)
+    if (cons_only == 0 or cons_only == 2) and CONSOLE_USB != 0:
+        usb_cons_putc(c)
 
 
 def board_console_rx_irq_enable():
@@ -219,6 +261,8 @@ con_xoff_sent: uint32 = 0
 
 
 def board_console_rx_throttle(on: uint32):
+    if CONSOLE_USB != 0:
+        usb_cons_hold(cast[uint32](on != 0))     # the host is NAKed: nothing is lost on this line
     if on == 1:
         if CONSOLE_XONXOFF != 0:
             con_xoff_sent = 1
@@ -904,6 +948,14 @@ def board_late_init():
     kputs("\n")
     _clock_start()
     _dcache_start(board_cpu_hz())
+    if CONSOLE_USB != 0:
+        usb_cons_set_rx(_usb_rx)
+        usb_init()
+        nvic_enable(USB_OTG1_IRQ, 0x80)
+        if usb_state != 0:
+            kputs("usb: VBUS is there: the console is also a USB serial port (CDC-ACM, 1209:0001, full speed)\n")
+        else:
+            kputs("usb: no VBUS: the USB port waits for a host\n")
     thread_create("led", cast[uint64](&_led_main), 0, 6, 2048, 0)
 
 
@@ -912,6 +964,8 @@ def board_late_init():
 # report is on the console, and the LED repeats `code` short flashes
 # (at most 9) and a pause, forever, without resetting.
 def board_halt(code: uint32):
+    if CONSOLE_USB != 0:
+        t41_usb_flush()
     lpuart_flush(LPUART6_BASE)
     if code == 0:
         return

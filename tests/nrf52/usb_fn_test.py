@@ -5,7 +5,9 @@
 
 The USB functions of the Feather image (drivers/usb/, docs/usb.md) in
 Renode, against this tree's model of the nRF52840's USB controller with a
-host on its bus (tests/nrf52/renode/HmNrfUsbd.cs).  The model's host
+host on its bus (tests/nrf52/renode/HmNrfUsbd.cs).  The Teensy's USB test
+runs it too (tests/imxrt/usbsys.sh: RENODE is then a stand-in
+with the Teensy's image and its controller's model).  The model's host
 enumerates whatever the device offers and takes the first CDC-ACM pair as
 the console; this script plays the class drivers of a PC on the other
 endpoints (sysbus.usbd HostSend / HostRecv / HostCtl).  EMULATOR ONLY: the
@@ -404,7 +406,7 @@ try:
     check(st == 0 and inq[0] == 0 and inq[1] == 0x80 and inq[8:16] == b"Hamnix  " and inq[16:24] == b"RAM disk", "drive: INQUIRY: a removable direct-access device, Hamnix RAM disk (%r)" % inq[:32])
     cap, st, _ = bot(D, bytes([0x25] + [0] * 9), 8, True)
     nblk = struct.unpack(">II", cap)[0] + 1 if len(cap) == 8 else 0
-    check(st == 0 and nblk == 48 and cap[4:] == b"\0\0\x02\0", "drive: READ CAPACITY: 48 blocks of 512 (24 KiB)")
+    check(st == 0 and nblk in (48, 128) and cap[4:] == b"\0\0\x02\0", "drive: READ CAPACITY: %d blocks of 512 (USBDISK_KB: 24 KiB on the Feather, 64 on the Teensy)" % nblk)
     b0, st, _ = bot(D, bytes([0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0]), 512, True)
     check(st == 0 and b0[510:512] == b"\x55\xaa" and b0[54:62] == b"FAT12   " and b0[43:53] == b"HAMNIX-RAM", "drive: READ (10) of block 0: a FAT12 boot sector, label HAMNIX-RAM")
     b2, st, _ = bot(D, bytes([0x28, 0, 0, 0, 0, 2, 0, 0, 2, 0]), 1024, True)
@@ -418,7 +420,7 @@ try:
     _, st, _ = bot(D, bytes([0xA1] + [0] * 11), 0, False)
     sn, st2, _ = bot(D, bytes([0x03, 0, 0, 0, 18, 0]), 18, True)
     check(st == 1 and st2 == 0 and sn[2] == 5 and sn[12] == 0x20, "drive: an unknown command fails, REQUEST SENSE says ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE")
-    pad, st, res = bot(D, bytes([0x28, 0, 0, 0, 0, 60, 0, 0, 1, 0]), 512, True)
+    pad, st, res = bot(D, bytes([0x28, 0, 0, 0, 0, (nblk or 48) + 12, 0, 0, 1, 0]), 512, True)
     check(st == 1 and len(pad) == 512 and pad == b"\0" * 512 and res == 512, "drive: a READ past the end fails with its data stage filled with zeros (residue 512)")
     _, st, _ = bot(D, bytes([0x1A, 0, 0x3F, 0, 4, 0]), 4, True)
     check(st == 0, "drive: MODE SENSE (6) answered")

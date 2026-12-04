@@ -19,11 +19,16 @@ net` gives the PC a serial port, a disk, an MTP device and a network
 interface at once. Without `serial` the USB line is no console (the UART
 still is).
 
-**State: the Feather nRF52840 only, run on the real board on 2026-12-02
-for every function** (section 9 has what was typed and what the PC said),
-and emulator-tested in Renode (`make test-nrf52`, steps `renode_usb` and
-`renode_usbfn`). The Teensy 4.1 has no controller driver yet; the
-interface it needs is section 7.
+**State: the Feather nRF52840 ran every function on the real board on
+2026-12-02** (section 9 has what was typed and what the PC said), and is
+emulator-tested in Renode (`make test-nrf52`, steps `renode_usb` and
+`renode_usbfn`). **The Teensy 4.1 has its controller driver since
+2026-12-04 (`soc/imxrt1062/usbdc.ad`, section 8a), tested only against a
+register model of the RT1062's controller**: the same class tests as the
+Feather's, unchanged, with a host written in Python on the model's bus,
+and a register-level test of the driver (`make test-teensy`, steps
+`usbdc` and `usbsys`; section 6). It has never run on a Teensy: section
+8a ends with the checklist for the first time it does.
 
 ## 1. Choosing the functions
 
@@ -74,7 +79,8 @@ descriptors, and Linux then treats it as a reset of the device it knows:
 the drivers rebind, nothing is new.
 
 **Limits.** Each function once; `net` and `ecm` not together (one
-`/net/ether0`). The nRF52840 has 7 IN and 7 OUT endpoints besides 0:
+`/net/ether0`). The nRF52840 has 7 IN and 7 OUT endpoints besides 0, and
+so has the RT1062 (8 endpoint numbers):
 `serial`, `9p`, `mtp`, `net` and `ecm` take 2 IN and 1 OUT each, `drive`
 1 and 1. So `serial drive mtp net` (7 IN) fits and `serial 9p drive mtp
 net` does not; `/dev/usb/ctl` refuses it and says why.
@@ -101,8 +107,8 @@ drops).
 
 | | |
 |--|--|
-| speed | full speed (12 Mbit/s), bus powered, 100 mA declared |
-| IDs | vendor `0x1209`, product `0x0001`: pid.codes' test pair (below) |
+| speed | full speed (12 Mbit/s), bus powered, 100 mA declared; on the Teensy too, forced (section 7) |
+| IDs | vendor `0x1209`, product `0x0001`: pid.codes' test pair (below), on both boards |
 | device class | one CDC function alone (`serial`, `9p`, `net`, `ecm`): 2 (CDC); `drive` or `mtp` alone: 0; several: 0xEF/2/1 (interface association) |
 | bcdDevice | 1.00 for `serial` alone; otherwise 2.xx with xx a bit per function (bit 1 serial, 2 9p, 3 drive, 4 mtp, 5 net, 6 ecm), so that a host that remembers drivers by hardware id (Windows) tells the lists apart |
 | strings | 1 "Hamnix Micro", 2 "Hamnix Micro console" (`serial` alone) or "Hamnix Micro", 3 the serial number (16 hex digits), 5 "Hamnix Micro 9P" (the `9p` line's interface), 6 "MTP" (the `mtp` interface: what libmtp's probe looks for), 7 the host's MAC address (12 hex digits, CDC's iMACAddress) |
@@ -125,6 +131,21 @@ binds its drivers by class, so it does not care. A product needs an ID of
 its own (pid.codes gives them to open hardware for free on request; a
 USB-IF vendor ID costs money). Asking for one is the owner's decision and
 has not been done.
+
+**Not PJRC's IDs on the Teensy.** Teensyduino's serial firmware is
+`16C0:0483`: a vendor ID that belongs to Van Ooijen Technische
+Informatica, which hands out product IDs under it, and a product ID
+allocated to PJRC for its own firmware. Nothing gives another firmware the
+right to use it, and a Teensy that says `16C0:0483` while not running
+Teensyduino would mislead PJRC's tools (Teensy Loader and
+`teensy_loader_cli` look for PJRC's IDs to send their reboot request, which this
+system does not answer). So the Teensy uses the same test pair as the
+Feather. A PC does not care: Linux binds `cdc_acm` by class, and the
+serial function appears as `/dev/ttyACM0` exactly as Teensyduino's does
+(with `/dev/serial/by-id/usb-Hamnix_Micro_Hamnix_Micro_console_<serial>-if00`;
+the serial number is the RT1062's unique id from OCOTP, 16 hex digits).
+What is lost is only Teensy Loader's automatic reboot into the bootloader:
+press the program button (section 7).
 
 ## 3. The functions
 
@@ -312,7 +333,8 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
    |-- net.ad        net, ecm: NTBs and frames, /net/ether0
    |
  drivers/usb/dc.ad   the controller interface (section 7); a board swaps its
-                     driver in under this name: soc/nrf52/usbd.ad
+                     driver in under this name: soc/nrf52/usbd.ad (Feather),
+                     soc/imxrt1062/usbdc.ad (Teensy)
 ```
 
 * **Descriptors** are templates per function with interface numbers from
@@ -333,7 +355,9 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
   `devtree_set_oc` open/close hook, also used by `/dev/sd/data`).
 * **No DMA from flash**: the nRF52840's EasyDMA reads RAM only, so the
   controller copies a packet whose data is in flash (a program's string
-  constant) to a bounce buffer first.
+  constant) to a bounce buffer first. The RT1062's controller is a bus
+  master that reaches flash and PSRAM; there the question is the data
+  cache (section 8a).
 * **Power**: as before, the controller is enabled when VBUS appears and
   disabled when it goes; the crystal is held while VBUS is there
   ([`power.md`](power.md)).
@@ -347,6 +371,16 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
 | kernel heap | 4 KB (two NTB buffers) while a network link is up; nothing else |
 | programs (overflow part) | `usb` 3.5 KB, `usbdisk` 4.3 KB, `mtpd` 8.6 KB of flash (and `pingd`, 3.2 KB, until netd replaced it: [`net.md`](net.md)); running: usbdisk 28 KB of RAM (its 24 KiB disk), mtpd 10 KB, pingd 4 KB, exportfs 10 KB |
 | interrupts | POWER (0) and USBD (39), as before |
+
+**Teensy 4.1** (2026-12-04, `-O2` as the rest of its kernel):
+
+| | |
+|--|--|
+| kernel code | +30.0 KB (`hmicro.o` text 657,745 -> 687,736 bytes: the core, the class drivers and `soc/imxrt1062/usbdc.ad`; this board had the stand-in `dc.ad` before, so the core's code was mostly dropped by the linker); the image +41.5 KB with `usb`, `usbdisk` and `mtpd` in `/bin` (`PROGS_BOARD`). The flash has 7.9 MB |
+| static RAM (DTCM) | +2.2 KB `.bss`: the core's buffers as on the Feather, the driver's per-queue state and 512 bytes of bounce buffers (64 per OUT endpoint). The kernel heap is what DTCM leaves, so it is that much smaller: 182,592 -> 180,304 bytes |
+| kernel heap (DTCM) | 1.5 KB from `dc_start` on, for good: 16 queue heads and 16 transfer descriptors in one block aligned to 2 KB (the heap may keep the gap in front for others); 4 KB more (two NTB buffers) while a network link is up |
+| interrupts | USB_OTG1 (113), priority 0x80 |
+| CPU | an interrupt per transfer of up to 16 KB, not per packet (the controller moves the packets by DMA); OUT into a buffer of the program arena that does not start on a cache line costs an interrupt and a 64-byte copy per packet (section 8a) |
 
 ## 6. Tests
 
@@ -380,6 +414,57 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
   `/dev/sd/data` (refused with a file open; raw sectors while open, `/sd`
   not used; read afresh after).
 
+**Teensy 4.1** (`make test-teensy`; emulator only):
+
+* Step `regs`: every register, bit and interrupt of
+  `soc/imxrt1062/usbdc.ad` against NXP's MIMXRT1062.h (the USB, USBPHY,
+  PMU, OCOTP and CCM_ANALOG blocks; `devheader.py` now reads the header's
+  anonymous unions, as DEVICEADDR/ENDPTLISTADDR are), the vector table's
+  `board_usb1_handler` at USB_OTG1_IRQn (113).
+* Step `usbdc` (`tests/imxrt/usbdctest.sh`, 52 checks): the driver,
+  compiled unchanged, against the register model of the RT1062's USB1
+  controller and PHY (`tests/imxrt/models/usb_model.ad`) and the M7's
+  cache registers; the core replaced by a recorder of its callbacks, the
+  test playing core and host. The start-up from a PLL3 that is off and
+  from a controller a bootloader left running (the 25 ms pause), the
+  PMU, clock gate, PHY, USBMODE, queue heads, PFSC, interrupts; attach,
+  bus reset at full speed though the host offers high speed; SETUP through
+  the tripwire, endpoint 0's data and status stages both ways, a request's
+  empty packet, SET_ADDRESS after its status stage, a stall and the next
+  SETUP clearing it; endpoint types (the unused halves bulk); OUT straight
+  into cached memory on cache lines (cleaned and invalidated before,
+  invalidated after), through the bounce buffer off a line, a packet
+  longer than what is left cut, a short packet, NAK while nothing is
+  posted; IN of 40000 bytes as three dTDs, each cleaned, the empty
+  packet's own dTD with and without zlp, a transfer of nothing, the
+  toggles; stall and clear both ways (DATA0 after), abort, a bus reset with
+  a transfer posted, suspend, resume, VBUS gone and back; no rule of the
+  model broken.
+* Step `usbsys` (`tests/imxrt/usbsys.sh`): the Teensy's system image in
+  QEMU (its memory, kernel, programs and USB driver, as `kitsys.sh` builds
+  it) against the same model, whose bus is QEMU's second UART to a USB host
+  written in Python (`tests/imxrt/usbsys_renode.py`). That host answers
+  Renode's monitor commands and logs like the Feather's C# host, so
+  **`usb_test.py`, `usb_fn_test.py` and `net_test.py` run unchanged**
+  (`RENODE` points at the stand-in; `usb_fn_test.py` learned that the
+  Teensy's RAM disk is 64 KiB). It also keeps the data toggles both ways,
+  offers high speed at every reset, and the model checks the cache's
+  maintenance on the program arena (the window that is OCRAM on the
+  Teensy) for every transfer that uses it. Then
+  `tests/imxrt/usb_t41_test.py`: full speed forced, the serial number from
+  OCOTP, mass storage on 64 KiB transfers (four 16 KiB dTDs) both ways, a
+  halt set and cleared by the host in a transfer, a bus reset and a pulled
+  cable in the middle of 64 KiB transfers (usbdisk goes on), NCM's empty
+  packet after an NTB of whole packets, no wrong toggle, no broken rule.
+* What these cannot show: that the chip agrees with my reading of NXP's
+  manual (the model and the driver were written from the same reading),
+  anything electrical (the PHY's calibration, the signal at high or full
+  speed, VBUS detection thresholds), timing (the model's host takes a
+  frame's worth of packets a millisecond; host-to-device bytes cross
+  QEMU's one-byte UART, about 4 KB/s, so throughput measured there says
+  nothing about the chip: device-to-host ran at 254 KB/s, the host's
+  pace), and Windows or macOS hosts.
+
 ## 7. The controller interface, and the Teensy 4.1
 
 `drivers/usb/dc.ad` defines it (and is a do-nothing stand-in for boards
@@ -409,6 +494,7 @@ transfers into packets itself.
 | `dc_ep_abort(ep)` | forget a transfer, no done call, buf free on return |
 | `dc_ep_stall(ep, on)` | halt / clear (toggle DATA0) |
 | `dc_poll()`, `dc_delay_us(us)` | handle events with interrupts off (a writer that waits); a busy wait |
+| `dc_devid(i)` | the chip's unique id for the serial number (nRF: FICR DEVICEID; RT1062: OCOTP CFG1/CFG0), the word holding hex digit i of 16 |
 
 | the controller calls (interrupts masked) | |
 |--|--|
@@ -423,29 +509,59 @@ Plus `dc_ready_fail`, `dc_dma_wait` (counters for `/dev/usb/stats`) and
 
 The programs (`usb`, `usbdisk`, `mtpd`, and netd's) are built for a board
 with a controller driver: `PROGS_BOARD` in its `board.mk` (the Feather's
-now; the Teensy's when it has its driver).
+and, since 2026-12-04, the Teensy's).
 
-**For the i.MX RT1062 (USB1, ChipIdea "USB OTG" in device mode)**, a
-`soc/imxrt1062/usbdc.ad` would: enable USB1's PLL (PLL3, already running
-for other roots on the Teensy) and the USBPHY1 (clear its power-down and
-clock gate), reset the controller, set USBMODE to device mode with
-setup lockout off, give ENDPOINTLISTADDR a 2 KB-aligned list of queue
-heads (2 per endpoint) in non-cacheable RAM (OCRAM or DTCM, or clean and
-invalidate the D-cache around every transfer: the M7 caches what DMA
-sees), map `dc_ep_in/out` to one transfer descriptor each (up to 16 KB per
-dTD, 5 page pointers; more chained), take SETUP packets from the queue
-head's setup buffer with the tripwire (USBCMD.SUTW), prime with ENDPTPRIME,
-and report ENDPTCOMPLETE as `usb_ev_in_done`/`usb_ev_out_done` with the
-dTD's remaining bytes. VBUS: USB_OTG1's VBUS comparators (OTGSC). Two
-things in the core then need work: **high speed** (480 Mbit/s: bulk
-endpoints of 512 bytes, a device qualifier and an other-speed
-configuration; the templates are full-speed only, and the core answers the
-device qualifier with a stall, which a high-speed device must not), or
-force full speed (PORTSC1.PFSC) for a first version; and NTBs larger than
-2048 bytes are worth it at high speed. The Teensy's USB port is also its
-programming port (the Teensy loader resets the chip by a request PJRC's
-bootloader chip watches on the USB lines): a firmware there must not stop
-that working; checking it was not part of this work.
+**The i.MX RT1062 (Teensy 4.1)** has its driver since 2026-12-04:
+`soc/imxrt1062/usbdc.ad`, swapped in by `boards/teensy41/board.mk`
+(`BOARD_SWAPS += drivers/usb/dc.ad=soc/imxrt1062/usbdc.ad`); section 8a
+says how it works. The board wires the console's second line, the
+interrupt (USB_OTG1, 113) and `usb_init` as the Feather does
+(`boards/teensy41/board.ad`); `usb`, `usbdisk` and `mtpd` are in its
+`/bin`. Two decisions:
+
+* **Full speed, forced** (`PORTSC1.PFSC`; `USBDC_FULL_SPEED` in the
+  driver). The controller and the PHY are high-speed parts and
+  Teensyduino runs this port at 480 Mbit/s, so high speed is what the
+  board is built for. But the core's descriptors are full-speed ones
+  (bulk endpoints of 64 bytes, interrupt intervals in milliseconds, a
+  stalled device qualifier), and so are the class drivers and programs
+  that run on both boards: the console's and the 9p line's receive
+  buffers are one 64-byte packet, usbdisk pads a data stage only when it
+  ended on a 64-byte packet, mtpd ends a container of whole 64-byte
+  packets with an empty one. At high speed (512-byte packets) each of
+  those is wrong in a way that loses or corrupts data, and every one of
+  them is shared with the Feather, whose verified behaviour would have to
+  be tested again on the board. Full speed changes none of it and gives
+  about 1 MB/s, which the console, 9P, MTP, ssh and NCM networking do not
+  notice; only `drive` (the card as a disk) is slow, 100 MB in about two
+  minutes. **High speed is therefore not a cheap option** and is not
+  offered as one; the driver itself is ready for it (packet sizes come
+  from `dc_ep_config`, transfers are cut into 16 KB dTDs, the speed is
+  read after each reset into `dc_speed`). What it takes: the descriptors
+  built per speed after the reset (512-byte bulk packets, interrupt
+  `bInterval` as 2^(n-1) microframes), the device qualifier and the
+  other-speed configuration answered (the core stalls them now), the
+  packet-sized buffers in acm.ad and raw.ad sized for 512, usbdisk's
+  padding rule and mtpd's empty-packet rule told the packet size (a
+  `maxpacket` line in `/dev/usb/ctl`), NCM's connection speed 480 Mbit/s
+  and larger NTBs, the bounce buffers 512 bytes, then
+  `USBDC_FULL_SPEED = 0`, and the Feather's functions on its board again.
+* **The Teensy loader keeps working.** The Teensy's USB socket is also
+  its programming port: pressing the program button makes PJRC's
+  bootloader chip (an MKL02 on the board) take the RT1062 over through its
+  debug connection (JTAG, as PJRC describes the board) and reset it into PJRC's bootloader, which then
+  enumerates on this same socket. That does not depend on anything the
+  firmware does with USB, and this system never touches the JTAG pads
+  (GPIO_AD_B0_06..11). The driver resets whatever the bootloader left of
+  the controller at start and keeps the pull-up off 25 ms then, as PJRC's
+  own start-up does, so a PC sees the bootloader's device go before ours
+  comes. Not done: PJRC's soft reboot request (Teensyduino's firmware
+  goes to the bootloader, `bkpt #251`, when a host sets 134 baud on its
+  serial port; Teensy Loader sends that to PJRC's own IDs only). A
+  `stty -F /dev/ttyACM0 134` therefore does nothing here; press the
+  button. Adding it is a few lines in acm.ad's SET_LINE_CODING (an
+  equivalent hook for the Feather's 1200-baud UF2 convention would sit in
+  the same place) if it is wanted.
 
 ## 8. How the nRF52840 driver works
 
@@ -480,7 +596,137 @@ that working; checking it was not part of this work.
 * **Suspend** is noted (the console drops output for the line), nothing
   else: the controller's low-power bit is not set.
 
+## 8a. How the RT1062 driver works
+
+`soc/imxrt1062/usbdc.ad`; written from NXP's i.MX RT1060 reference manual
+(rev. 3: 42.5.5 the device data structures, 42.5.6 the device operational
+model, the register chapters; 43 USBPHY; 14 PLL_USB1; 16.6.2 PMU_REG_3P0)
+and USB 2.0, with register values and the start-up's order read in PJRC's
+Teensy 4 core as facts ([`PROVENANCE.md`](PROVENANCE.md)).
+
+* **Start** (`dc_start`, once): the USBOH3 clock gate and OCOTP's; PLL3
+  (the USB PLL, which the boot ROM leaves running and other clock roots
+  use) finished step by step as PJRC's `usb_pll_start` does: enabled,
+  powered, locked, not bypassed, its USB clocks on; never powered down,
+  and a PLL3 in its 528 MHz mode is left alone and counted
+  (`ready_timeouts` in `/dev/usb/stats`). The 3.0 V regulator that powers
+  the PHY from VBUS (PMU_REG_3P0: 3.000 V, brown-out offset 6, linear
+  regulator on: PJRC's value). The PHY and the controller reset
+  (USBPHY_CTRL.SFTRST, USBCMD.RST), 25 ms with the pull-up off if a
+  bootloader had the controller running; the PHY's clock gate off and all
+  of it powered (PWD = 0); USBMODE device mode with setup lockout off;
+  BURSTSIZE 0x0404 (PJRC's); USBCMD 0 (interrupt threshold 0, not
+  running); PORTSC1.PFSC (full speed); OTGSC's B-session-valid interrupt;
+  USBINTR: transfers, errors, port change, reset, suspend, system error.
+  If VBUS is there, `usb_ev_power(1)`, and the core turns the pull-up on
+  (USBCMD.RS).
+* **Memory.** 16 queue heads (dQH, 64 bytes each, two per endpoint, the
+  list 2 KB aligned at ENDPOINTLISTADDR) and 16 transfer descriptors
+  (dTD, 32 bytes, one per endpoint and direction) in one kernel-heap block:
+  DTCM, which the M7 never caches and the controller's DMA reaches (PJRC's
+  queue heads are in DTCM too).
+* **Transfers.** One dTD per endpoint and direction at a time, primed on
+  an empty queue (42.5.6.6.3, case 1: the dQH's next pointer, its status
+  cleared, ENDPTPRIME), interrupt on complete, reported by ENDPTCOMPLETE;
+  the bytes moved are the dTD's total minus what is left in its token. A
+  transfer of the interface (raw.ad's reads and writes go up to 1 MB) is
+  cut into dTDs of at most 16 KB (the most five page pointers reach from
+  any offset), each but the last a whole number of packets, re-primed
+  from the completion: the host sees one transfer. The queue heads say
+  ZLT = 1 (no automatic empty packet); the interface's `zlp` is a dTD of
+  its own after a full last packet.
+* **OUT always asks for whole packets.** The controller treats a packet
+  longer than what is left of the dTD as an error (42.5.6.4.1: a "long
+  packet": data buffer error, the endpoint flushed), while the interface
+  promises that such a packet is cut. So the rest of a transfer shorter
+  than a packet goes through a packet-sized bounce buffer (64 bytes per
+  OUT endpoint, in DTCM) and only the bytes wanted are copied out.
+* **The data cache.** It is on, and OCRAM (the program arena), PSRAM and
+  flash are write-back (`soc/imxrt1062/dmamap.ad` says which memory is
+  cached). Programs' buffers are there; the kernel's (the console's
+  packets, NTBs, endpoint 0's) are in DTCM and need nothing. Before an IN
+  dTD is primed its lines are cleaned (`dcache_clean_dma`: DCCMVAC). An
+  OUT dTD straight into cached memory needs its buffer to start and end
+  on cache lines (32 bytes): its lines are cleaned and invalidated before
+  (`dcache_flush_dma`, DCCIMVAC: nothing dirty can be written back over
+  the DMA's data later) and invalidated after (`dcache_inval_dma`,
+  DCIMVAC: a line the core fetched meanwhile holds old bytes). An OUT
+  buffer in cached memory that is not on a cache line goes through the
+  bounce buffer a packet at a time, so no line is ever shared between the
+  DMA and other data of the program (another thread of it may be writing
+  next to the buffer). usbdisk's and mtpd's buffers are not on cache
+  lines (Adder aligns globals to 8): their OUT data is copied, one
+  interrupt per 64-byte packet, which full speed allows easily.
+* **Endpoint 0.** SETUP from the RX queue head's setup buffer with the
+  tripwire (42.5.6.4.2.1: ENDPTSETUPSTAT acknowledged, USBCMD.SUTW set,
+  the 8 bytes copied, SUTW read back; again if a new SETUP came); then
+  both directions flushed (a new SETUP ends whatever endpoint 0 did). A
+  data stage to the host is followed by the status dTD from the host,
+  primed when the data is taken; data from the host by the core's
+  `dc_ep0_status()`, an empty dTD to the host. SET_ADDRESS writes
+  DEVICEADDR with USBADRA (the controller takes the address after the
+  status stage) and primes that stage itself. A stall sets both
+  directions' stall bits in one write (written again until it sticks or a
+  SETUP came: the bit can read back clear for a few clocks after a SETUP);
+  the next SETUP clears it.
+* **Other endpoints.** `dc_ep_config` sets the queue head (packet size,
+  ZLT) and ENDPTCTRLn (type, enable, data toggle reset); an unused half of
+  an endpoint gets the bulk type, never the reset value's control.
+  `dc_ep_stall(ep, 0)` clears the stall bit and resets the toggle in one
+  write. `dc_ep_abort` flushes (ENDPTFLUSH until ENDPTSTAT lets go, again
+  if a packet was in progress: `dma_waits` in `/dev/usb/stats`).
+* **Events.** `dc_poll` (the interrupt handler, or a writer waiting with
+  interrupts off): OTGSC's BSVIS (VBUS came or went: `usb_ev_power`; when
+  it goes, the pull-up off and every transfer forgotten), USBSTS cleared
+  as read; a bus reset (URI: setup flags cleared, every prime flushed,
+  endpoints 1..7 disabled, `usb_ev_reset`); a port change (the speed into
+  `dc_speed`; the end of a suspend: `usb_ev_suspend(0)`); suspend (SLI:
+  `usb_ev_suspend(1)`); then SETUPs first and completions after
+  (42.5.6.7). A USB error interrupt (a dTD that ended in error) is handled
+  as a completion of every busy queue, the bytes moved counted.
+* **Speed**: full, forced (section 7). **Suspend** is reported to the
+  core, nothing else (PORTSC1.PHCD, the PHY's low-power clock gate, is not
+  used). **Clock levels**: the controller's bus clock follows the core's
+  level (the governor goes down to 24 MHz); 12 Mbit/s needs far less, but
+  this has not been seen on a board (checklist below).
+
+**For the first real Teensy USB test** (the order to try; each line says
+what it rests on now: only the model):
+
+| # | What | How to see it |
+|--|--|--|
+| 1 | Boot with the USB cable in: `usb: VBUS is there: the console is also a USB serial port (CDC-ACM, 1209:0001, full speed)` in the boot report | the UART console (Serial1) as before; if it says `no VBUS`, OTGSC.BSV did not see VBUS (the PHY's VBUS comparators; `cat /dev/usb/ctl` says `state off (no VBUS)`) |
+| 2 | Enumeration | on the PC: `dmesg -w` shows `new full-speed USB device`, `idVendor=1209, idProduct=0001`, `Product: Hamnix Micro console`, `cdc_acm ... ttyACM0`; `lsusb -v -d 1209:0001` as in section 9. If nothing appears: `cat /dev/usb/stats` (bus_resets 0: the host never saw the pull-up: PHY power, PLL3's USB clocks, PMU_REG_3P0); `ready_timeouts` > 0: PLL3 did not lock or the controller's reset did not end |
+| 3 | The serial number | `ls /dev/serial/by-id/`: `usb-Hamnix_Micro_Hamnix_Micro_console_<16 hex digits>-if00`, the same after every reset (OCOTP CFG1/CFG0; the OCOTP clock gate) |
+| 4 | The console on `/dev/ttyACM0` | `picocom /dev/ttyACM0` (no baud rate needed), Enter: `hamsh$`; `seq 1 2000` arrives whole; paste a block of 40 lines: all run (flow control by NAK) |
+| 5 | The Teensy loader still works | with the system running and the USB console open, press the program button: Teensy Loader sees the bootloader and can program; `teensy_loader_cli --mcu=TEENSY41 -w build/teensy41/hmicro.hex` then the button. Try it also while `usb set serial drive mtp net` is active and while a transfer runs |
+| 6 | The data cache with DMA | `usb set serial drive` (usbdisk's RAM disk) and `usb set -n serial drive ; usbdisk /dev/sd/data`: copy a file of a few MB to and from the PC and compare (`cmp`); MTP (`usb set serial mtp`, `gio copy` both ways, `cmp`). A wrong byte here points at cache maintenance (`T41_DCACHE` off in `board.ad` is the quick cross-check) |
+| 7 | DMA from flash and PSRAM | `usb set -n serial 9p` (no exportfs), `cat /dev/ttyACM1` on the PC, then on the device `hello > /dev/usb/9p`: hello runs in place from flash and its greeting is a constant there, so the controller reads flash. For PSRAM: a build with `EXTMEM_exportfs := 1` (boards/teensy41/board.mk) puts exportfs's buffers there; `usb set serial 9p` and `hm9p.py --tty /dev/ttyACM1 --raw put`/`get` of a few MB, `cmp`. That the RT1062's DMA masters reach FlexSPI and FlexSPI2 is the manual's bus structure; not seen |
+| 8 | Networking | `usb set serial net`; on the PC `ip link` shows `enx02...`; give it an address (section 3); `ping 192.168.7.2`, `ssh` to it ([`net.md`](net.md)) |
+| 9 | Suspend, the cable, a hub | suspend the PC and wake it (`/dev/usb/stats` suspends; the console works after); pull and plug the cable (`attaches` counts up); through a USB hub |
+| 10 | Clock levels | with the governor moving the core between 600 and 24 MHz (`cat /proc/power`), the console and a `drive` copy keep working; if not, the USB controller needs a higher bus clock while configured (a floor for the governor) |
+| 11 | Throughput | `dd`-like copies over `drive` and 9P: at full speed expect up to about 1 MB/s; the model cannot say anything about it |
+
 ## 9. On the real Feather
+
+### 2026-12-04: after the Teensy's driver
+
+The Teensy work changed shared code (the serial number now comes from the
+controller driver, `dc_devid`; usbdisk drops a command whose transfer the
+host lost), so the Feather got its build of that branch with
+`tools/hmflash.py` (base and overflow part, on trial and confirmed) and
+the checks again with the PC's own tools: `serial` as before (`lsusb`:
+class 2, `bcdDevice 1.00`, "Hamnix Micro console", serial
+`B6DF068B3E18A405`, the same as before); `usb set -n serial drive mtp net`
+with `usbdisk -r`, `mtpd -r /n/flash` and `netd` (class 239/2/1,
+`bcdDevice 2.3a`, `wTotalLength 0x00d5`, the six interfaces; `sdb 24K RO`
+mounted by the desktop and `README.TXT` read; gvfs's MTP volume
+`mtp://Hamnix_Micro_Hamnix_Micro_B6DF068B3E18A405/`;
+`enx02df068b3e18 UP LOWER_UP`); usbdisk read-write: a 6000-byte random
+file and a text file written from the PC, identical after a
+re-enumeration; `usb set serial 9p`: `hm9p.py --raw` listed `/dev/usb`,
+read `/proc/version`, and `get /bin/hamsh` (145,052 bytes) compared
+identical; `usb set serial` again, the board left so.
 
 ### 2026-12-02: every function
 
@@ -574,11 +820,13 @@ alone (nothing installs it).
 
 ## 10. Not done, and why
 
-* **The Teensy 4.1's controller driver** (section 7): not part of this
-  work; the core, the classes and the programs are portable, and
-  `/dev/sd/data` (the card's export) is in the kernel already and tested
-  in QEMU.
-* **High speed**: full speed only (the nRF52840 has nothing else).
+* **The Teensy 4.1 on real hardware**: its driver exists (section 8a)
+  and has met only a register model; the checklist at the end of 8a is
+  for the first run.
+* **High speed**: full speed only (the nRF52840 has nothing else; the
+  Teensy is forced to it until the core's work in section 7 is done).
+* **PJRC's soft reboot request** (134 baud) on the Teensy: not answered;
+  the program button works (section 7).
 * **RNDIS** for old Windows: not offered (a Microsoft protocol, not a USB
   class standard; NCM covers Windows 10/11, ECM macOS and Linux).
 * **MS OS descriptors** (the 0xEE string, BOS/MS OS 2.0 compatible ids):

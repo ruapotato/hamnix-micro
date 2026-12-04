@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The devices of the USB system test (tests/imxrt/usbsys.sh puts this file in
+# the place of boards/mps2_an500/devices.ad): the Teensy's USB device driver
+# (soc/imxrt1062/usbdc.ad, swapped in for drivers/usb/dc.ad as on the
+# Teensy) against the register model of the RT1062's USB1 controller and
+# PHY (tests/imxrt/models/usb_model.ad), whose bus is a link on UART1 to a
+# host written in Python (tests/imxrt/usbhost.py).  The console's second
+# line is the USB one, wired as boards/teensy41/board.ad wires it
+# (tests/imxrt/usbsys/board_patch.py).  The data cache is "on": the cache
+# model (tests/imxrt/models/cache_model.ad) hears the driver's maintenance
+# and tells the USB model, which checks it.  Delays are the Teensy's own
+# (soc/imxrt/delay.ad) on QEMU's timer 1, in the host's microseconds.  No
+# display, no keyboard.
+
+from kernel.cpu import mmio_write32, mmio_read32
+from kernel.print import kputs
+from soc.imxrt.reg import m_ext_in, m_ext_rd, m_ext_wr, m_ext_set, m_ccm, m_analog
+from tests.imxrt.models.cache_model import mc_maint_fn, mc_maint_set
+from tests.imxrt.models.usb_model import ub_in, ub_rd, ub_wr, ub_attach, ub_uart_irq, ub_cache_op, ub_ccgr6_p, ub_pll_p, ub_pmu_p, UB_IRQ
+from soc.imxrt1062.soc import dcache_enable
+from soc.imxrt.delay import delay_use_ref
+from drivers.usb.dc import usbdc_irq_handler, dc_poll
+from board.board import board_halt_fn, board_halt_set
+from soc.imxrt.delay import delay_us
+from drivers.usb.usb import usb_init, usb_state
+from drivers.usb.acm import usb_cons_set_rx, usb_cons_rx_n, usb_cons_ready, cons_count, cons_busy
+from drivers.tty.console import console_line_rx
+
+ARENA_LO: uint64 = 0x60800000         # tests/imxrt/t41image.sh: the program arena (the Teensy's OCRAM)
+LINK_IRQ: uint32 = 2                  # QEMU mps2: UART1's receive interrupt
+TIMER1: uint64 = 0x40001000           # QEMU mps2: CMSDK APB timer 1, 25 MHz, counting down
+
+
+def board_panel_out(c: uint32) -> int32:
+    return 0
+
+
+def board_panel_port_init():
+    return
+
+
+def board_display_start() -> int32:
+    return -1
+
+
+def board_input_start() -> int32:
+    return -1
+
+
+def model_uart1_handler():            # IRQ 2: the host's bytes for the USB model
+    ub_uart_irq()
+
+
+def usb_model_irq_handler():          # IRQ 15: the model's USB_OTG1 interrupt
+    usbdc_irq_handler()
+
+
+# A packet from the USB line (drivers/usb/acm.ad calls this, interrupts masked).
+def _usb_rx(addr: uint64) -> int64:
+    console_line_rx(1, cast[Ptr[uint8]](addr), usb_cons_rx_n)
+    return 0
+
+
+# Microseconds of the host's clock (QEMU's timer runs on it), for the
+# driver's waits: soc/imxrt/delay.ad counts on it (delay_use_ref), so a wait
+# for the host ("20 ms for it to take a packet", drivers/usb/acm.ad) lasts
+# what it says and the host can act meanwhile.
+def _us() -> uint32:
+    return (0xFFFFFFFF - mmio_read32(TIMER1 + 4)) / 25
+
+
+# Before the end (hmicro_exit): what the console has for the USB line goes,
+# as boards/teensy41/board.ad's t41_usb_flush does it, but with 500 ms
+# rather than 20 for the host: here it is a Python process on a loaded PC,
+# and QEMU ends with the image (tests/9p/mux_test.py waits for "exit
+# status 0" on the USB line).
+def _halt() -> int32:
+    n: uint32 = 0
+    while n < 10000 and (cons_count != 0 or cons_busy != 0) and usb_cons_ready() != 0:
+        dc_poll()
+        delay_us(50)
+        n = n + 1
+    return 0
+
+
+def _nvic_on(irq: uint32):
+    cast[Ptr[volatile uint8]](cast[uint64](0xE000E400 + irq))[0] = cast[uint8](0x80)
+    mmio_write32(0xE000E100, cast[uint32](1) << irq)
+
+
+def board_devices_start() -> int32:
+    m_ext_in = ub_in
+    m_ext_rd = ub_rd
+    m_ext_wr = ub_wr
+    m_ext_set = 1
+    mc_maint_fn = ub_cache_op
+    mc_maint_set = 1
+    m_analog[0x10 >> 2] = 0x00003040    # PLL3 as the boot ROM leaves it: powered, enabled, its USB clocks
+    m_analog[0x120 >> 2] = 0x00000F74   # PMU_REG_3P0's reset value: the regulator off
+    ub_ccgr6_p = cast[uint64](&m_ccm[0x80 >> 2])
+    ub_pll_p = cast[uint64](&m_analog[0x10 >> 2])
+    ub_pmu_p = cast[uint64](&m_analog[0x120 >> 2])
+    mmio_write32(TIMER1 + 8, 0xFFFFFFFF)  # RELOAD
+    mmio_write32(TIMER1 + 4, 0xFFFFFFFF)  # VALUE
+    mmio_write32(TIMER1, 1)               # enabled, no interrupt
+    delay_use_ref(_us)
+    ub_attach(ARENA_LO)
+    dcache_enable()
+    _nvic_on(LINK_IRQ)
+    _nvic_on(UB_IRQ)
+    usb_cons_set_rx(_usb_rx)
+    board_halt_fn = _halt
+    board_halt_set = 1
+    usb_init()
+    if usb_state != 0:
+        kputs("usb: VBUS is there: the console is also a USB serial port (CDC-ACM, 1209:0001, full speed)\n")
+    else:
+        kputs("usb: no VBUS: the USB port waits for a host\n")
+    return 0

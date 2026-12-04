@@ -170,7 +170,7 @@ def main(argv):
         ok('vectors.S has %d interrupt entries' % len(irqs))
     else:
         bad('vectors.S has %d interrupt entries, the header %s' % (len(irqs), nvec and nvec - 16))
-    for handler, irqn in (('uart0_rx_handler', 'LPUART6_IRQn'), ('board_gpt1_handler', 'GPT1_IRQn'), ('dma0_irq_handler', 'DMA0_DMA16_IRQn')):
+    for handler, irqn in (('uart0_rx_handler', 'LPUART6_IRQn'), ('board_gpt1_handler', 'GPT1_IRQn'), ('dma0_irq_handler', 'DMA0_DMA16_IRQn'), ('board_usb1_handler', 'USB_OTG1_IRQn')):
         at = [i for i, n in enumerate(irqs) if n == handler]
         if at == [h.irqs.get(irqn)]:
             ok('vectors.S: %s at IRQ %d = %s' % (handler, at[0], irqn))

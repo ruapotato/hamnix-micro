@@ -215,7 +215,10 @@ class Client:
         afid = NOFID
         if key:
             afid = 0x7FFFFFF0
-            self._rpc(TAUTH, struct.pack("<I", afid) + _s(uname) + _s(b""))
+            # the device's first nonce seeds its random generator, and a
+            # signature takes it over a second to check: more than the
+            # usual 10 s may pass in an emulator
+            self._rpc(TAUTH, struct.pack("<I", afid) + _s(uname) + _s(b""), timeout=60.0)
             r = self._rpc(TREAD, struct.pack("<IQI", afid, 0, 128))
             n, = struct.unpack_from("<I", r, 0)
             ch = r[4:4 + n]
@@ -224,21 +227,21 @@ class Client:
                 raise P9Error("auth: the server's challenge is %r" % ch[:40])
             nonce = ch[len(pre):len(pre) + 64]
             sig = sshsig(key, b"hamnix-9p auth v1\n" + nonce + b"\n" + uname + b"\n" + b"\n")
-            self._rpc(TWRITE, struct.pack("<IQI", afid, 0, len(sig)) + sig)
+            self._rpc(TWRITE, struct.pack("<IQI", afid, 0, len(sig)) + sig, timeout=60.0)
         try:
             self._rpc(TATTACH, struct.pack("<II", 0, afid) + _s(uname) + _s(b""))
         finally:
             if key:
                 self._rpc(TCLUNK, struct.pack("<I", afid))
 
-    def _rpc(self, t, body, tag=1):
+    def _rpc(self, t, body, tag=1, timeout=10.0):
         msg = struct.pack("<IBH", 7 + len(body), t, tag) + body
         self.tr.write(msg)
         self.calls += 1
-        size, rt, rtag = struct.unpack("<IBH", self.tr.read_exact(7))
+        size, rt, rtag = struct.unpack("<IBH", self.tr.read_exact(7, timeout))
         if size < 7 or size > 65536:
             raise P9Error("a reply of %d bytes: not 9P" % size)
-        r = self.tr.read_exact(size - 7)
+        r = self.tr.read_exact(size - 7, timeout)
         if rt == RERROR:
             n, = struct.unpack_from("<H", r, 0)
             raise P9Error(r[2:2 + n].decode("utf-8", "replace"))

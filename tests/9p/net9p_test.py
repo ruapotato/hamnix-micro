@@ -238,8 +238,8 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
         check(os.path.exists(bb) and open(bb, "rb").read() == big, "the 20000 bytes copied through the device (read from the PC, written back to it) are unchanged")
         check(open(os.path.join(share, "note")).read() == "made-on-the-device\n" if os.path.exists(os.path.join(share, "note")) else False,
               "a redirection to a new file of the PC (Tcreate, Twrite)")
-        t = con.sh("import '192.168.7.1:%d' /sub /n/sub ; cat /n/sub/inner ; cat /proc/9p" % p_open, 120 * slow)
-        check(t is not None and "inside the sub-tree" in t, "import ... /sub /n/sub: the attach's tree name is a sub-tree of the PC's")
+        t = con.sh("echo 'sys=pc ip=192.168.7.1' >> /etc/ndb ; import 'pc:%d' /sub /n/sub ; cat /n/sub/inner ; cat /proc/9p" % p_open, 120 * slow)
+        check(t is not None and "inside the sub-tree" in t, "import pc:PORT /sub /n/sub: the host by name (/etc/ndb through /net/cs), the attach's tree name a sub-tree of the PC's")
         nconn = re.search(r"connections (\d+) of", t or "")
         t = con.sh("unmount /n/sub ; unmount /n/pc ; cat /proc/9p ; ls /n/pc", 60)
         n2 = re.search(r"connections (\d+) of", t or "")

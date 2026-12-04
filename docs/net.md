@@ -230,7 +230,7 @@ hamsh$ ssh hamnix@pc 'uname -a'        # nc pc 7300, ping pc: the same
 * **dial.** `net_dial(&c, "tcp!pc!ssh")`: an address whose host or service
   is not numeric is written to `/net/cs` first, and the clone file and the
   address of the answer are used; a numeric one goes to netd directly, as
-  before. `net_announce(&c, "tcp!*!ssh")` too. `ssh` keeps a server's key
+  before. `net_announce(&c, "tcp!*!ssh")` and `net_dial_raw` too (`import pc:564 / /n/pc`). `ssh` keeps a server's key
   in `known_hosts` under the name as typed, as OpenSSH does.
 
 **Costs.** netd: code +5.6 KB on the Feather (22,827 -> 28,385 bytes of

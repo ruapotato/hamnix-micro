@@ -449,7 +449,16 @@ devtree_add("mydev/level", cast[uint64](&_rd), cast[uint64](&_wr), 3)
 * `rd` and `wr` run in the context of the process that reads or writes,
   outside the file system's lock: they may sleep (the SHT4x read does).
 * A text file renders its text at every read and lets `devtree_text` cut out
-  the part asked for; `cat` ends when a read at the end returns 0. A file
+  the part asked for; `cat` ends when a read at the end returns 0. Since
+  2026-12-04 the part is cut from a copy of the text made at the open
+  file's read at offset 0 (kept with the open file, freed at close; a read
+  at 0 again makes a new one), as Plan 9's devices do: a text with counters
+  in it, read in pieces (`cat` reads 128 bytes at a time), used to come out
+  shifted where a counter had grown a digit between two reads
+  (`/dev/power/ctl` printed "notot measured"). netd does the same for its
+  9P files (`/net/ipifc`, `status`: one fid at a time). A read through an
+  `/fd` name (`cmd < /dev/power/ctl`) still cuts each piece from a fresh
+  text. A file
   that must not act twice (a measurement, a bus transfer) acts when `pos`
   is 0 and serves later positions from what it kept.
 * `fs/devtree.ad` also has the small formatter (`dt_s`, `dt_u`, `dt_x2`) and

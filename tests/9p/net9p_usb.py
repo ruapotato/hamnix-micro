@@ -3,7 +3,7 @@
 # Copyright (C) 2026 David Hamner
 """net9p_usb.py BUILD_DIR OUT_DIR
 
-tests/9p/net9p_test.py's checks (import and cpu over TCP) on a board whose
+tests/9p/net9p_test.py's checks (network mounts and cpu over TCP) on a board whose
 network is its USB port: the Feather image in Renode with this tree's model
 of the nRF52840's USB controller (tests/nrf52/renode/HmNrfUsbd.cs), or,
 with RENODE pointing at tests/imxrt/usbsys_renode.py, the Teensy 4.1's

@@ -8,7 +8,7 @@ serial line, with 9P2000.  Python standard library only.
     hm9pd.py --unix PATH DIR                 a Unix socket (an emulator's port)
     hm9pd.py --tcp HOST:PORT DIR             a TCP socket
     hm9pd.py --listen [ADDR:]PORT DIR        wait for TCP calls (each served on
-                                             its own, until Ctrl-C): a device's import
+                                             its own, until Ctrl-C): a device's mount
 
 On the device, with that line as a device file (/dev/eia1 on the QEMU
 boards; docs/9p.md):
@@ -21,7 +21,7 @@ or over the network (the device's netd; the PC is 192.168.7.1 on the USB
 link):
 
     pc$ tools/hm9pd.py --listen 192.168.7.1:5640 ~/shared
-    hamsh$ import 192.168.7.1!5640 / /n/pc          (or a sub-tree: import ... /notes /n/notes)
+    hamsh$ mount '192.168.7.1:5640' /n/pc          (or a sub-tree: mount ... /n/notes /notes)
 
 One request at a time per client; files and directories below DIR only (a
 name that would lead outside it does not exist); the attach's tree name

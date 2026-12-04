@@ -40,7 +40,7 @@
 # the program wrote with read_nb; the end of the pipe is the end of the
 # call (a pipe cannot be half closed: the peer's FIN ends the stream once
 # what came before it is read).  That is what the kernel's 9P client can be
-# given as a mount's transport (import, cpu) and what a plain program can
+# given as a mount's transport (mount ADDRESS, cpu) and what a plain program can
 # be a listener with.
 #
 # netd's main loop waits on nothing: /net/ether0/data blocks, so a second
@@ -191,6 +191,14 @@ lraw: Array[4, uint32]          # 1: the command reads and writes the call's byt
 
 tb: Array[640, uint8]           # text being made (a file of the tree)
 tbn: uint32 = 0
+# The text a fid read at offset 0, so that its later reads are cut from the
+# same text: the counters in it change between reads, and a reader that
+# reads in pieces (cat: 128 bytes) saw the rest shifted.  One fid at a time
+# (a reader of a text reads it through): another fid reading at an offset
+# past 0 gets the text made afresh, as before.
+snap: Array[640, uint8]
+snapn: uint32 = 0
+snapfid: int32 = -1
 
 
 def say(s: Ptr[uint8]):
@@ -1786,6 +1794,8 @@ def fref(q: uint32, up: uint32):
 
 
 def ffree(i: int32):
+    if snapfid == i:
+        snapfid = -1
     fid_use[i] = 0
     qs_drop(i)
     fref(fid_q[i], 0)
@@ -2346,10 +2356,18 @@ def p9_req(m: Ptr[uint8], sz: uint32):
         if qk(q) >= Q_CS:
             qs_read(fi, tag, cnt)
             return
-        if isdir(q) != 0:
-            dirlist(q)
+        if off != 0 and snapfid == fi:
+            cpy(&tb[0], &snap[0], snapn)    # the text of this fid's read at offset 0
+            tbn = snapn
         else:
-            ftext(q)
+            if isdir(q) != 0:
+                dirlist(q)
+            else:
+                ftext(q)
+            if off == 0:
+                cpy(&snap[0], &tb[0], tbn)
+                snapn = tbn
+                snapfid = fi
         n: uint32 = 0
         if off < tbn:
             n = tbn - off

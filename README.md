@@ -72,7 +72,7 @@ session to type.
 | PWM, servos, ADC, SPI, a second UART, pin changes as files ([`docs/devices.md`](docs/devices.md)) | pin changes only (emulated pins) | pin changes only | emulator-tested (Renode, models of this tree's own) only | not yet |
 | FAT, display, keyboard, sensor | emulated devices | emulated devices | none on this board | SD driver against QEMU's models only |
 | USB device: console, 9p, disk, MTP, network with ssh ([`docs/usb.md`](docs/usb.md)) | none | none | emulator-tested; **run on the real board** | against a register model of its controller only (2026-12-04) |
-| 9P across machines over TCP: `import`, `cpu` with the PC's files at `/mnt/term` ([`docs/9p.md`](docs/9p.md), 2026-12-04) | emulator-tested (the MPS2's LAN9118 on QEMU's user network) | emulator-tested | emulator-tested (Renode, USB network function) only | emulator-tested (QEMU, its USB driver against the controller model) only |
+| 9P across machines over TCP: `mount ADDRESS`, `cpu` with the PC's files at `/mnt/term` ([`docs/9p.md`](docs/9p.md), 2026-12-04) | emulator-tested (the MPS2's LAN9118 on QEMU's user network) | emulator-tested | emulator-tested (Renode, USB network function) only | emulator-tested (QEMU, its USB driver against the controller model) only |
 
 "Emulator-tested" means a test suite here exercises it in QEMU or Renode
 (`make test`, `make test-m4`, `make test-nrf52` and `make test-teensy`
@@ -279,7 +279,7 @@ everything here from source, and runs:
    UART; then a session during which a background job prints and faults, a
    client that falls silent, and the server killed in mid-session (23
    checks); then 9P across machines over TCP (`tests/9p/net9p_test.py`,
-   25 checks): `import` of a tree the PC serves, `cpu` from the PC with
+   27 checks): `mount ADDRESS` of a tree the PC serves, `cpu` from the PC with
    its files at `/mnt/term`, both ways of `fauth`;
 10. out of memory: `/` filled until the kernel refuses, a program that
    still starts, `rm`, 34 background jobs at once (14 checks).

@@ -348,7 +348,7 @@ make a bad image this would be the solution to allow for that rule to
 change. Go ahead and implement it however you see fit." What keeps the old
 rule's point: the base image is still the whole of a UF2 copy, it boots and
 is usable alone (the shell, `halt`, `ls`, `cat`, `echo`, `ps`, `kill`, `rm`
-and, since 2026-12-03, `exportfs` (since 2026-12-04 also `import` and `cpu`, 28 KB that would have taken the overflow part past 0xE0000) stay in it: `PROGS_BASE` in `board.mk`;
+and, since 2026-12-03, `exportfs` (since 2026-12-04 also `srv`, with network mounts, and `cpu`, 28 KB that would have taken the overflow part past 0xE0000) stay in it: `PROGS_BASE` in `board.mk`;
 exportfs moved there when the threads and 9P work made the overflow part
 pass 0xE0000, where `/bin`'s MPU window ends), and the kernel uses the overflow
 part only when its header (magic, version, length, CRC) is right and names

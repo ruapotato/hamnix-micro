@@ -10371,6 +10371,12 @@ def _srv_name_of(src: Ptr[uint8]) -> Ptr[uint8]:
 
 def _do_mount(src: Ptr[uint8], path: Ptr[uint8], flag: int32,
               label: Ptr[uint8]) -> int32:
+    return _do_mount_spec(src, path, flag, label, cast[Ptr[uint8]](0))
+
+
+# ... with Plan 9's spec: the server's tree to attach (0: its root).
+def _do_mount_spec(src: Ptr[uint8], path: Ptr[uint8], flag: int32,
+                   label: Ptr[uint8], spec: Ptr[uint8]) -> int32:
     # The shared mount engine (§15) behind both `mount` the builtin and
     # the `mount … as L` expression. `mount` only ever consumes a
     # SRVFD — `src` is one of:
@@ -10395,7 +10401,7 @@ def _do_mount(src: Ptr[uint8], path: Ptr[uint8], flag: int32,
             errstr_pull_kernel()
             return -1
     rc: int32 = sys_mount(srvfd, -1, cast[Ptr[char]](path),
-                          flag, cast[Ptr[char]](0))
+                          flag, cast[Ptr[char]](spec))
     if rc < 0:
         errstr_pull_kernel()
         return -1
@@ -10406,9 +10412,10 @@ def _do_mount(src: Ptr[uint8], path: Ptr[uint8], flag: int32,
 
 
 def builtin_mount(argc: int32) -> int32:
-    # mount [-b|-a] SRC OLD [as LABEL] — attach a 9P file server at the
-    # path OLD (§15). SRC is a decimal srvfd, or a `/srv/<name>` path
-    # naming a posted 9P server. `-b`/`-a` request a union mount (§14);
+    # mount [-b|-a] SRC OLD [SPEC] [as LABEL] — attach a 9P file server at
+    # the path OLD (§15). SRC is a decimal srvfd, a `/srv/<name>` path
+    # naming a posted 9P server, or (Hamnix Micro) a network address that
+    # /bin/srv -m dials and mounts (_mount_net). SPEC is the server's tree. `-b`/`-a` request a union mount (§14);
     # `as LABEL` stamps a stable handle so `cat /proc/self/ns` names
     # this branch and `unmount LABEL` peels exactly it. A failed mount
     # pulls the kernel's errstr through — which `try { mount … }
@@ -10436,17 +10443,82 @@ def builtin_mount(argc: int32) -> int32:
             flag = f
             i = i + 1
     if i + 1 >= argc:
-        errstr_set("mount: usage: mount [-b|-a] src path [as label]")
+        errstr_set("mount: usage: mount [-b|-a] src path [spec] [as label]")
         return 1
     src: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])
     path: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i + 1)])
-    # optional `as LABEL`
+    # optional SPEC (Plan 9's: the server's tree), then optional `as LABEL`
+    spec: Ptr[uint8] = cast[Ptr[uint8]](0)
+    j: int32 = i + 2
+    if j < argc and cstr_eq(cast[Ptr[uint8]](argv_ptr[cast[uint64](j)]), "as") == 0:
+        spec = cast[Ptr[uint8]](argv_ptr[cast[uint64](j)])
+        j = j + 1
     label: Ptr[uint8] = cast[Ptr[uint8]](0)
-    if i + 3 <= argc:
-        aw: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i + 2)])
+    if j + 1 < argc:
+        aw: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](j)])
         if cstr_eq(aw, "as") != 0:
-            label = cast[Ptr[uint8]](argv_ptr[cast[uint64](i + 3)])
-    if _do_mount(src, path, flag, label) < 0:
+            label = cast[Ptr[uint8]](argv_ptr[cast[uint64](j + 1)])
+    if src[0] != 47 and _str_is_numeric(src) == 0:
+        # Hamnix Micro: a network address (HOST, HOST:PORT, tcp!HOST!PORT)
+        if _mount_net(src, path, flag, spec) != 0:
+            return 1
+        if cast[uint64](label) != 0:
+            sys_nslabel(0, cast[Ptr[char]](label), cast[Ptr[char]](path), cast[Ptr[char]](0))
+        return 0
+    if _do_mount_spec(src, path, flag, label, spec) < 0:
+        return 1
+    return 0
+
+
+# Hamnix Micro: `mount ADDRESS OLD [SPEC]` -- a 9P server on the network.
+# /bin/srv -m dials it through netd, authenticates when the server wants it
+# (fauth with /etc/ssh/id_ed25519) and mounts it; it runs in THIS shell's
+# namespace (rfork without RFNAMEG: every other program gets a copy), so
+# the mount stays here as the other mounts do.  srv prints its own errors.
+# Returns 0 or 1.
+def _mount_net(src: Ptr[uint8], path: Ptr[uint8], flag: int32, spec: Ptr[uint8]) -> int32:
+    av: Array[8, uint64]
+    fw: Array[5, uint8]
+    k: uint64 = 0
+    fw[k] = 45
+    k = k + 1
+    if (flag & MBEFORE_FLAG) != 0:
+        fw[k] = 98
+        k = k + 1
+    if (flag & MAFTER_FLAG) != 0:
+        fw[k] = 97
+        k = k + 1
+    if (flag & MCREATE_FLAG) != 0:
+        fw[k] = 99
+        k = k + 1
+    fw[k] = 0
+    n: uint64 = 0
+    av[n] = cast[uint64]("/bin/srv")
+    n = n + 1
+    av[n] = cast[uint64]("-m")
+    n = n + 1
+    if k > 1:
+        av[n] = cast[uint64](&fw[0])
+        n = n + 1
+    av[n] = cast[uint64](src)
+    n = n + 1
+    av[n] = cast[uint64](path)
+    n = n + 1
+    if cast[uint64](spec) != 0:
+        av[n] = cast[uint64](spec)
+        n = n + 1
+    av[n] = 0
+    envp: Ptr[uint64] = _build_envp()
+    pid: int32 = sh_rfork(RFPROC | RFFDG_BIT)
+    if pid < 0:
+        errstr_set("mount: cannot start /bin/srv")
+        return 1
+    if pid == 0:
+        sys_execve_env(cast[Ptr[char]]("/bin/srv"), &av[0], envp)
+        write_str(2, "mount: no /bin/srv\n")
+        sys_exit(127)
+    if sys_waitpid(pid) != 0:
+        errstr_buf[0] = 0               # srv said why itself
         return 1
     return 0
 
@@ -12377,8 +12449,6 @@ def _builtin_dispatch(cmd: Ptr[uint8], argc: int32) -> int32:
         return builtin_unmount(argc)
     if cstr_eq(cmd, "mount") != 0:
         return builtin_mount(argc)
-    if cstr_eq(cmd, "import") != 0:
-        return builtin_import(argc)
     if cstr_eq(cmd, "export") != 0:
         return builtin_export(argc)
     if cstr_eq(cmd, "echo") != 0:
@@ -12446,8 +12516,6 @@ def _builtin_dispatch_kind_check(cmd: Ptr[uint8]) -> int32:
         return 1
     if cstr_eq(cmd, "mount") != 0:
         return 1
-    if cstr_eq(cmd, "import") != 0:
-        return 1
     if cstr_eq(cmd, "export") != 0:
         return 1
     if cstr_eq(cmd, "echo") != 0:
@@ -12485,40 +12553,6 @@ def run_builtin(cmd: Ptr[uint8], argc: int32) -> int32:
         write_cstr1(&errstr_buf[0])
         write_cstr1("\n")
     return rc
-
-
-# Hamnix Micro: `import HOST[:PORT] PATH [MOUNTPOINT]` runs /bin/import
-# (user/progs/import.ad: the call, the authentication, the mount) in THIS
-# shell's namespace (rfork without RFNAMEG), so that its mount stays here as
-# bind's and mount's do; every other program runs on a copy of the
-# namespace.  import prints its own errors.  This is the one place hamsh
-# treats `import` specially (dispatch: _builtin_dispatch, _is_builtin): the
-# Plan 9 verb always has two words or more after its options (HOST and
-# PATH); a single name, or `as`/`from`, is meant to stay a Python import.
-def builtin_import(argc: int32) -> int32:
-    av: Array[8, uint64]
-    if argc > 7:
-        errstr_set("import: too many arguments")
-        return 1
-    av[0] = cast[uint64]("/bin/import")
-    k: int32 = 1
-    while k < argc:
-        av[cast[uint64](k)] = argv_ptr[cast[uint64](k)]
-        k = k + 1
-    av[cast[uint64](argc)] = 0
-    envp: Ptr[uint64] = _build_envp()
-    pid: int32 = sh_rfork(RFPROC | RFFDG_BIT)
-    if pid < 0:
-        errstr_set("import: cannot start /bin/import")
-        return 1
-    if pid == 0:
-        sys_execve_env(cast[Ptr[char]]("/bin/import"), &av[0], envp)
-        write_str(2, "import: no /bin/import\n")
-        sys_exit(127)
-    if sys_waitpid(pid) != 0:
-        errstr_buf[0] = 0               # import said why itself
-        return 1
-    return 0
 
 
 # `source FILE` — read FILE and execute its statements in THIS shell

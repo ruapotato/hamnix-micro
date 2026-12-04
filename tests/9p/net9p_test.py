@@ -5,8 +5,9 @@
    net9p_test.py --usb BUILD OUT            (the Feather image in Renode, or
                                             the Teensy's through RENODE=usbsys)
 
-9P across machines over TCP (docs/9p.md, "import and cpu"): the device's
-`import` of a tree a PC serves (tools/hm9pd.py --listen), and the PC's
+9P across machines over TCP (docs/9p.md, "Network mounts and cpu"): the
+device's `mount ADDRESS` of a tree a PC serves (tools/hm9pd.py --listen) and
+`srv ADDRESS NAME`, and the PC's
 `cpu` to the device (tools/hmcpu.py), both through netd and the raw streams
 that the kernel's 9P client is given as a mount's transport.
 
@@ -20,8 +21,9 @@ How the PC reaches the device:
           frames carried to and from passt(1), a user-mode network of this
           PC (no root): 192.168.7.1 is the PC's 127.0.0.1 there too.
 
-Checks: import of a tree and of a sub-tree, files both ways compared,
-/proc/9p, unmount ends the call; import from a server that wants the
+Checks: a network mount of a tree and of a sub-tree, files both ways
+compared, /proc/9p, unmount ends the call, srv then mount /srv/NAME; a
+mount of a server that wants the
 device's signature (none, a key not listed, the right key: fauth); cpu -c
 (output, /mnt/term, a file written on the PC, the exit status), a key the
 device does not know refused, an interactive session (typed commands,
@@ -224,36 +226,39 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
     try:
         t = con.sh("mkdir /etc/ssh ; echo '%s' > /etc/ssh/authorized_keys ; cat /etc/ssh/authorized_keys" % pub(kd, "pc"), 30)
         check(t is not None and pub(kd, "pc") in t, "the PC's key in the device's /etc/ssh/authorized_keys")
-        # ---- import ----
-        t = con.sh("import '192.168.7.1:%d' / /n/pc ; ls /n/pc ; cat /n/pc/readme" % p_open, 120 * slow)
+        # ---- network mounts ----
+        t = con.sh("mount '192.168.7.1:%d' /n/pc ; ls /n/pc ; cat /n/pc/readme" % p_open, 120 * slow)
         check(t is not None and "from the pc" in t and re.search(r"^sub$", t, re.M) and re.search(r"^big$", t, re.M),
-              "import 192.168.7.1:%d / /n/pc: the PC's tree listed and read on the device" % p_open)
+              "mount 192.168.7.1:%d /n/pc: the PC's tree listed and read on the device" % p_open)
         t = con.sh("wc -c /n/pc/big", 240 * slow)
         check(t is not None and re.search(r"^\s*20000\b", t, re.M), "a 20000-byte file of the PC read whole")
         t = con.sh("cp /bin/hello /n/pc/hello.dev ; cp /n/pc/big /n/pc/big.back ; echo made-on-the-device > /n/pc/note", 240 * slow)
         hd = os.path.join(share, "hello.dev")
         check(os.path.exists(hd) and open(hd, "rb").read() == open(os.path.join(build, "user/hello"), "rb").read(),
-              "/bin/hello copied to the PC through the import is the build's file")
+              "/bin/hello copied to the PC through the network mount is the build's file")
         bb = os.path.join(share, "big.back")
         check(os.path.exists(bb) and open(bb, "rb").read() == big, "the 20000 bytes copied through the device (read from the PC, written back to it) are unchanged")
         check(open(os.path.join(share, "note")).read() == "made-on-the-device\n" if os.path.exists(os.path.join(share, "note")) else False,
               "a redirection to a new file of the PC (Tcreate, Twrite)")
-        t = con.sh("echo 'sys=pc ip=192.168.7.1' >> /etc/ndb ; import 'pc:%d' /sub /n/sub ; cat /n/sub/inner ; cat /proc/9p" % p_open, 120 * slow)
-        check(t is not None and "inside the sub-tree" in t, "import pc:PORT /sub /n/sub: the host by name (/etc/ndb through /net/cs), the attach's tree name a sub-tree of the PC's")
+        t = con.sh("echo 'sys=pc ip=192.168.7.1' >> /etc/ndb ; mount 'pc:%d' /n/sub /sub ; cat /n/sub/inner ; cat /proc/9p" % p_open, 120 * slow)
+        check(t is not None and "inside the sub-tree" in t, "mount pc:PORT /n/sub /sub: the host by name (/etc/ndb through /net/cs), the spec (the attach's tree name) a sub-tree of the PC's")
         nconn = re.search(r"connections (\d+) of", t or "")
         t = con.sh("unmount /n/sub ; unmount /n/pc ; cat /proc/9p ; ls /n/pc", 60)
         n2 = re.search(r"connections (\d+) of", t or "")
         check(nconn is not None and n2 is not None and int(n2.group(1)) == int(nconn.group(1)) - 2 and "readme" not in (t or "").split("ls /n/pc")[-1],
               "unmount: both connections closed (/proc/9p: %s -> %s)" % (nconn.group(1) if nconn else "?", n2.group(1) if n2 else "?"))
-        # ---- import from a server that wants the device to prove itself ----
-        t = con.sh("rm /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a" % p_auth, 120 * slow)
+        # srv dials and posts; the shell's mount of /srv/NAME then attaches
+        t = con.sh("srv '192.168.7.1:%d' pcsrv ; mount /srv/pcsrv /n/s2 ; cat /n/s2/readme ; unmount /n/s2 ; rm /srv/pcsrv" % p_open, 120 * slow)
+        check(t is not None and "from the pc" in t, "srv ADDRESS NAME posts the call in /srv; mount /srv/NAME attaches it")
+        # ---- a server that wants the device to prove itself ----
+        t = con.sh("rm /etc/ssh/id_ed25519 ; mount '192.168.7.1:%d' /n/a" % p_auth, 120 * slow)
         check(t is not None and "the server wants a key: none in /etc/ssh/id_ed25519" in t,
               "fauth: a server that wants a signature, the device without a key: refused, and said why")
         sd, pk = seed_and_key(os.path.join(kd, "dev2"))
-        t = con.sh("echo '%s' > /etc/ssh/id_ed25519 ; echo '%s' >> /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a" % (sd, pk, p_auth), 180 * slow)
+        t = con.sh("echo '%s' > /etc/ssh/id_ed25519 ; echo '%s' >> /etc/ssh/id_ed25519 ; mount '192.168.7.1:%d' /n/a" % (sd, pk, p_auth), 180 * slow)
         check(t is not None and "not one of the allowed devices" in t, "fauth: the device's key is not the one the server lists: refused with the server's reason")
         sd, pk = seed_and_key(os.path.join(kd, "dev"))
-        t = con.sh("echo '%s' > /etc/ssh/id_ed25519 ; echo '%s' >> /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a ; cat /n/a/readme ; unmount /n/a" % (sd, pk, p_auth),
+        t = con.sh("echo '%s' > /etc/ssh/id_ed25519 ; echo '%s' >> /etc/ssh/id_ed25519 ; mount '192.168.7.1:%d' /n/a ; cat /n/a/readme ; unmount /n/a" % (sd, pk, p_auth),
                    180 * slow)
         check(t is not None and "from the pc" in t, "fauth: the device signs the server's challenge with /etc/ssh/id_ed25519: attached, the tree read")
         # ---- cpu ----
@@ -333,7 +338,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
             except OSError as ex:
                 info("echo: %s" % ex)
             check(ok, "a plain program (cat) as a listener: the call's bytes in and out unchanged (560 bytes)")
-            # the device's own tree served the same way (what another device's import mounts)
+            # the device's own tree served the same way (what another device's mount ADDRESS attaches)
             t = con.sh("echo 'listen tcp 7007 raw /bin/exportfs -r /' > /net/ipifc", 30)
             ok = False
             try:

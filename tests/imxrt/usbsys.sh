@@ -19,8 +19,8 @@
 #            mass storage, MTP, CDC-NCM with netd, 9P on a second ACM line,
 #            `usb boot`, back to serial
 #   net      tests/nrf52/net_test.py: netd, the TCP/IP stack, over CDC-NCM
-#   net9p    tests/9p/net9p_usb.py: import and cpu over TCP through CDC-NCM,
-#            the frames relayed to passt (docs/9p.md, "import and cpu")
+#   net9p    tests/9p/net9p_usb.py: network mounts and cpu over TCP through CDC-NCM,
+#            the frames relayed to passt (docs/9p.md, "Network mounts and cpu")
 #   t41      tests/imxrt/usb_t41_test.py: what the Teensy's driver has of its
 #            own: full speed forced, data toggles, the cache's maintenance,
 #            bus resets in a transfer, stalls and their clearing, zero-length

@@ -257,8 +257,9 @@ only while a read waits for it. On the Feather a byte takes about 136 us
 (7.3 KB/s measured), so 64 bytes are some 9 ms of polling in the kernel. A
 wait that runs out (no generator, as in an emulator without one) ends the
 read short; nothing at all is the error -5. Kernel code: +248 bytes on the
-Feather (its room below the `/bin` window is now 4,344 bytes), +368 bytes
-on the Teensy.
+Feather (its room below the `/bin` window was then 4,344 bytes; 51,696
+since the compiler is given `-Oz` too: `boards/feather-nrf52840.md`), +368
+bytes on the Teensy.
 
 `lib/crypto/rand.ad` puts everything into one SHA-512 pool: 64 bytes of
 `/dev/random` first, then what a program can reach without it, still
@@ -309,7 +310,10 @@ this Linux PC (OpenSSH 10.0p2, OpenBSD nc, NetworkManager), no root, a
 NetworkManager connection that was not saved and was deleted afterwards.
 
 * `ssh -T`: the known-answer subset (13 checks) passes on the chip; times:
-  X25519 400 ms, Ed25519 signing 680 ms, verifying 1360 ms (at -Oz).
+  X25519 400 ms, Ed25519 signing 680 ms, verifying 1360 ms (at -Oz, clang
+  only).  With the compiler given `-Oz` too (every function `minsize`,
+  2026-12-03): 410, 710 and 1430 ms; a login 3.75 -> 4.08 s
+  ([`boards/feather-nrf52840.md`](boards/feather-nrf52840.md), layout).
 * `usb set serial net`: netd starts; the PC's DHCP client (NetworkManager,
   `ipv4.method auto`) is given 192.168.7.1/24, server 192.168.7.2, lease
   86400, no gateway: only `192.168.7.0/24 dev enx02df068b3e18` is added.

@@ -111,6 +111,11 @@ ifeq ($(CPU),cortex-m4)
 CPUFLAGS += -DHMICRO_CPU_M4
 endif
 OPT     ?= -O2
+# The compiler is given the same -O as clang.  At -Os/-Oz it writes the size
+# attributes on every function (optsize; minsize optsize), which is what
+# clang's -Os/-Oz do for C: clang compiling a .ll or .bc takes them from the IR,
+# and with the -Oz flag alone it still unrolled loops and inlined for speed.
+AOPT    := $(filter -O%,$(OPT))
 # -ffunction-sections/-fdata-sections + --gc-sections: only what is reachable
 # from the vector table is linked.
 LLFLAGS := $(CPUFLAGS) $(OPT) -ffreestanding -fno-pic -ffunction-sections -fdata-sections -Wno-override-module
@@ -228,7 +233,7 @@ $(SRCROOT): $(SRC_AD) $(SRC_USER) scripts/mkroot.sh boards/$(BOARD_DIR)/board.mk
 # from the firmware root.  A function outside the LLVM-lane subset is a hard
 # compile error on this target.
 $(B)/%.ll: $(SRC_AD) $(HOST_AC) $(SRCROOT) | $(B)
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(ROOT_$*) $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(ROOT_$*) $(abspath $@)
 	@grep '^; ADDER_STAT' $@
 
 ROOT_hmicro := init/main.ad
@@ -273,13 +278,13 @@ $(B)/user:
 	mkdir -p $(B)/user
 
 $(B)/user/rt.ll: user/rt/rt.ad kernel/rt.ad $(HOST_AC) $(SRCROOT) | $(B)/user
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(PROG_AFLAGS) $< $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
 
 $(B)/user/%.ll: user/progs/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT) | $(B)/user
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(PROG_AFLAGS) $< $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
 
 $(B)/user/%.ll: user/hamnix/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT) | $(B)/user
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(PROG_AFLAGS) $< $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
 
 # The run-time is linked into every program: its names stay.
 $(B)/user/rt.o: $(B)/user/rt.ll

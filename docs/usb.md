@@ -376,8 +376,8 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
 
 | | |
 |--|--|
-| kernel code | +34.8 KB (`hmicro.o` text: the core, the class drivers and `soc/imxrt1062/usbdc.ad`; this board had the stand-in `dc.ad` before, so the core's code was mostly dropped by the linker); the image +46.7 KB with `usb`, `usbdisk` and `mtpd` in `/bin` (`PROGS_BOARD`). The flash has 7.9 MB |
-| static RAM (DTCM) | +2.2 KB `.bss`: the core's buffers as on the Feather, the driver's per-queue state and 512 bytes of bounce buffers (64 per OUT endpoint) |
+| kernel code | +30.0 KB (`hmicro.o` text 657,745 -> 687,736 bytes: the core, the class drivers and `soc/imxrt1062/usbdc.ad`; this board had the stand-in `dc.ad` before, so the core's code was mostly dropped by the linker); the image +41.5 KB with `usb`, `usbdisk` and `mtpd` in `/bin` (`PROGS_BOARD`). The flash has 7.9 MB |
+| static RAM (DTCM) | +2.2 KB `.bss`: the core's buffers as on the Feather, the driver's per-queue state and 512 bytes of bounce buffers (64 per OUT endpoint). The kernel heap is what DTCM leaves, so it is that much smaller: 182,592 -> 180,304 bytes |
 | kernel heap (DTCM) | 1.5 KB from `dc_start` on, for good: 16 queue heads and 16 transfer descriptors in one block aligned to 2 KB (the heap may keep the gap in front for others); 4 KB more (two NTB buffers) while a network link is up |
 | interrupts | USB_OTG1 (113), priority 0x80 |
 | CPU | an interrupt per transfer of up to 16 KB, not per packet (the controller moves the packets by DMA); OUT into a buffer of the program arena that does not start on a cache line costs an interrupt and a 64-byte copy per packet (section 8a) |

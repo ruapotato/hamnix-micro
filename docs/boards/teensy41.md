@@ -383,6 +383,7 @@ clock, WAIT entries and an estimated current.
   functions at a time.
 * Tested: `make test-teensy` steps `usbdc` and `usbsys` (usb.md, section
   6); never on a board.
-* Costs: the kernel's code +34.8 KB, `.bss` +2.2 KB, 1.5 KB of kernel heap
-  (usb.md, section 5).
+* Costs: the kernel's code +30.0 KB, `.bss` +2.2 KB (so the kernel heap,
+  what DTCM leaves, 182,592 -> 180,304 bytes), and 1.5 KB of that heap
+  while the system runs (usb.md, section 5).
 

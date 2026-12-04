@@ -19,8 +19,9 @@ directory) over the same connection with 9P2000, plus two files of its own:
     /dev/cons      what is typed here is read there; what is written there
                    is printed here
     /dev/cpunote   a read is answered "interrupt" when Ctrl-C is typed (the
-                   device interrupts what its shell runs); the device writes
-                   "exit N" when the shell ends
+                   device interrupts what its shell runs), or "tick" after a
+                   second without one; the device writes "exit N" when the
+                   shell ends
 
 The device mounts the tree at /mnt/term and starts hamsh there, in
 /mnt/term, with /mnt/term/dev/cons as its standard input, output and error.
@@ -68,7 +69,7 @@ class CpuServer(hm9pd.Server):
         self.out = out                  # function(bytes): the device's output
         self.wlock = threading.Lock()
         self.lock = threading.Lock()
-        self.pending = []               # [tag, kind ("cons"/"note"), count]
+        self.pending = []               # [tag, kind ("cons"/"note"), count, since]
         self.input = bytearray()
         self.notes = []
         self.eof = False
@@ -200,7 +201,7 @@ class CpuServer(hm9pd.Server):
     def _serve_pending(self):
         """Answer what can be answered now.  self.lock is held."""
         for p in list(self.pending):
-            tag, kind, count = p
+            tag, kind, count, since = p
             if kind == "cons" and (self.input or self.eof):
                 d = bytes(self.input[:count])
                 del self.input[:len(d)]
@@ -209,6 +210,9 @@ class CpuServer(hm9pd.Server):
             elif kind == "note" and self.notes:
                 self.pending.remove(p)
                 self._answer(tag, self.notes.pop(0))
+            elif kind == "note" and time.monotonic() - since >= 1.0:
+                self.pending.remove(p)
+                self._answer(tag, b"tick")      # the device looks whether its shell has ended
 
     def typed(self, data):
         with self.lock:
@@ -218,6 +222,10 @@ class CpuServer(hm9pd.Server):
     def note(self, text):
         with self.lock:
             self.notes.append(text)
+            self._serve_pending()
+
+    def tick(self):
+        with self.lock:
             self._serve_pending()
 
     def end_of_input(self):
@@ -241,7 +249,7 @@ class CpuServer(hm9pd.Server):
             if f is not None and f.path in (VCONS, VNOTE):
                 with self.lock:
                     self.pending.append([tag, "cons" if f.path == VCONS else "note",
-                                         min(count, self.msize - 24)])
+                                         min(count, self.msize - 24), time.monotonic()])
                     self._serve_pending()
                 return None
         return self.handle(t, tag, body)
@@ -338,6 +346,12 @@ def run(where, key, root=".", cmd=b"", devices=None, readonly=False, stdin=None,
                 srv.typed(d)
     th = threading.Thread(target=keys, daemon=True)
     th.start()
+
+    def ticks():
+        while not stop.is_set():
+            time.sleep(0.25)
+            srv.tick()
+    threading.Thread(target=ticks, daemon=True).start()
     try:
         srv.serve()
     finally:

@@ -1776,6 +1776,10 @@ this board. Words instead of a letter say what the situation is.
 | USB device functions ([`usb.md`](usb.md)): serial, 9p, drive (mass storage), mtp, net (CDC-NCM), ecm; `/dev/usb/ctl`, `usb`, `/etc/usb.conf` | – | – | – (no controller driver yet; the core is portable, section 7 of usb.md) | E (Renode: this tree's controller and host model), **H** (2026-12-02: every function with the PC's own tools: lsusb, a mounted disk, gvfs MTP, `ping` over NCM and ECM, `hm9p.py` on the 9P line) |
 | A card exported over USB (`/dev/sd/data`: `/sd` taken away while open) | E (kernel tests) | E | builds; no USB yet | – (no card) |
 | Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
+| Threads in a process (`thr_create`, semaphores, `threadint`, the stack guard, exits, faults and notes for the process, `/proc/N/threads`; section 6.7) | E | E | E in QEMU with the Teensy's image (kit system session) | E, **H** (2026-12-03: `thrtest` 15 of 15) |
+| netd's reader thread instead of netrx | – | – | builds; no USB yet | E (Renode `net_test`: 34 of 34) |
+| 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image | E (Renode session); see the board's page for the real board |
+| 9P authentication (`exportfs -a`, `hm9p.py --key`) | E | E | untested | E (Renode `host_test`) |
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |
 | The editor (`vi`) | E | E | untested | E; not run on the board |

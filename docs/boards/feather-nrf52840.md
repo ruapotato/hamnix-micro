@@ -168,6 +168,18 @@ listing, reading and (on `/tmp`) writing and deleting files, `ping -6` and
 `ping` over CDC-NCM and CDC-ECM to `pingd` (since 2026-12-03 netd, the TCP/IP stack with ssh: [`../net.md`](../net.md)), `hm9p.py --raw` on the second
 ttyACM ([`../usb.md`](../usb.md), section 9).
 
+**Threads and 9P, 2026-12-03** (the branch `threads`, installed with
+`hmflash.py` over the header UART, trial confirmed): `thrtest`, 15 of 15
+checks (three threads and a lock, semaphores, `tsemacquire`'s timeout,
+`threadint`, shared descriptors and directory, the last thread's exit
+code, `exit(7)`, a fault and a stack-guard hit ending the whole process, a
+note with and without a handler, `exec` refused, `/proc/N/threads`).
+`thrtest bench` on the chip at 64 MHz: a thread made and joined in 555 µs
+(its 3.5 KB kernel stack filled, its stack from the heap), a semaphore
+round trip between two threads (two switches, four system calls) 115 µs,
+an uncontended `qlock` + `qunlock` 1.4 µs (no system call).
+@@P9FEATHER@@
+
 ## What does not work, and what has not been tried
 
 **Does not work with bootloader 0.2.6: `halt uf2`.** The system restarts

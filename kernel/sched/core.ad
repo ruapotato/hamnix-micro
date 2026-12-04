@@ -1567,14 +1567,20 @@ def _proc_settle(t: Ptr[Thread], code: int64):
         while lead[0].join_wq.head != 0:
             _wake(lead[0].join_wq.head, WAKE_OK)
     # its threads that ended and that nobody joined: the reaper's now
+    # (woken only then: a process of one thread leaves the reaper asleep)
     i: uint32 = 0
+    left: uint32 = 0
     while i < THREAD_MAX:
         o: Ptr[Thread] = &threads[i]
         if o[0].state == T_ZOMBIE and (o[0].flags & TF_THREAD) != 0 and o[0].pid == t[0].pid:
             o[0].flags = o[0].flags | TF_DETACHED
+            left = left + 1
         i = i + 1
-    while reaper_wq.head != 0:
-        _wake(reaper_wq.head, WAKE_OK)
+    if lead[0].state == T_ZOMBIE and (lead[0].flags & TF_DETACHED) != 0:
+        left = left + 1                 # a detached process's first thread: the reaper skipped it while PALIVE
+    if left != 0:
+        while reaper_wq.head != 0:
+            _wake(reaper_wq.head, WAKE_OK)
 
 
 # Release everything a thread holds except its slot and kernel stack: open

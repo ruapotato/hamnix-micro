@@ -341,8 +341,8 @@ clock, WAIT entries and an estimated current.
   (QEMU has no memory at 0x70000000): `t41mem.sh` with and without it, and
   the kit system test (`kitsys.sh`) with it, flick and play running from
   it.
-* Costs (against main before it): the kernel's code 8,512 bytes more
-  (500,328 -> 508,840: the cache routines, the boot report's speed test,
+* Costs (against main before it): the kernel's code 8,736 bytes more
+  (500,328 -> 509,064: the cache routines, the boot report's speed test,
   the arena's second range, the program note check, `/proc/blocks`), its
-  RAM 16 bytes more; every program 40 bytes more (its note), `/bin` 6,992
+  RAM 24 bytes more; every program 40 bytes more (its note), `/bin` 6,992
   bytes in all.

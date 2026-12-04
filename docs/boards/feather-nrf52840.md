@@ -63,8 +63,9 @@ with `exec: not a program (too short)` and status 126; the QEMU board's
 `/tmp/qseq: exec: built for qemu-mps2, this is feather-nrf52840`, status
 126; `cat /proc/blocks` lists the shell's 28 KB block at 0x20020000;
 `free` and `/proc/meminfo` as before (no external RAM here). The kernel
-costs 1,272 bytes of code for this (the room below `/bin` 51,696 ->
-50,424 bytes).
+costs 1,352 bytes of code for this (the room below `/bin` 51,696 ->
+50,344 bytes; 80 of them are the check that refuses a directory, added
+after this run).
 
 **The milestone-3 image** (first run, after the layout was changed to fit
 the bootloader's limit):

@@ -3,7 +3,53 @@
 # Hamnix Micro -- console output formatting (no allocation, no varargs).
 
 from board.board import board_console_putc
+from board.config import KMESG_SIZE
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
+
+
+# The message ring (/dev/kmesg, drivers/devfiles.ad): every byte the kernel
+# prints (kputc and printk: the boot report, drivers' messages, faults, the
+# state report of Ctrl-\), whatever the console does with it; the last
+# KMESG_SIZE bytes are kept.  Programs' output to the console is not in it.
+# A write to /dev/kmesg adds a program's own line.  Plan 9's kmesg, Linux's
+# dmesg.
+kmesg_ring: Array[KMESG_SIZE, uint8]
+kmesg_w: uint32 = 0                 # bytes ever put in; the next goes at kmesg_w % KMESG_SIZE
+
+
+def kmesg_put(c: uint32):
+    irq: uint32 = cpu_irq_save()
+    kmesg_ring[kmesg_w % KMESG_SIZE] = cast[uint8](c)
+    kmesg_w = kmesg_w + 1
+    cpu_irq_restore(irq)
+
+
+def kmesg_write(buf: Ptr[uint8], n: uint64):
+    i: uint64 = 0
+    while i < n:
+        kmesg_put(cast[uint32](buf[i]))
+        i = i + 1
+
+
+# Bytes of the ring from pos (0: the oldest kept) into buf; how many.
+def kmesg_read(buf: Ptr[uint8], n: uint64, pos: uint64) -> uint64:
+    irq: uint32 = cpu_irq_save()
+    kept: uint64 = cast[uint64](kmesg_w)
+    if kept > cast[uint64](KMESG_SIZE):
+        kept = cast[uint64](KMESG_SIZE)
+    got: uint64 = 0
+    if pos < kept:
+        got = kept - pos
+        if got > n:
+            got = n
+        at: uint32 = kmesg_w - cast[uint32](kept) + cast[uint32](pos)
+        i: uint64 = 0
+        while i < got:
+            buf[i] = kmesg_ring[at % KMESG_SIZE]
+            at = at + 1
+            i = i + 1
+    cpu_irq_restore(irq)
+    return got
 
 
 # Messages held back.  While the console's serial line carries something
@@ -38,6 +84,7 @@ def kmsg_store(c: uint32):
 
 
 def kputc(c: uint32):
+    kmesg_put(c)
     if kmsg_on != 0:
         kmsg_store(c)
         return

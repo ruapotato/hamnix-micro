@@ -460,6 +460,12 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'cat /tmp/err'
     shn 'ptest peek 20000000'
     sh 'echo after the fault $status'
+    # the kernel's message ring: the boot banner, the fault just reported, a
+    # line a program writes (tr: not the console's own copy of the text)
+    sh "grep 'Hamnix Micro 0' /dev/kmesg | tr a-z A-Z"
+    sh "grep 'ptest. ended: unpriv' /dev/kmesg | tr a-z A-Z"
+    sh 'echo kmesg-test-line > /dev/kmesg'
+    sh 'grep kmesg-test /dev/kmesg | tr a-z A-Z'
     # Ctrl-C: a program that loops for ever, then one that waits for input
     shn 'ptest loop'; sleep 1; say '\x03'
     sh 'echo interrupted $status'
@@ -943,6 +949,9 @@ expect "shell: unknown command" $S '^hamsh: command not found: no-such-command$'
 expect "shell: 2> redirects the error stream" $S '^ls: listdir failed: /nowhere$'
 expect "shell: a faulting program is ended with a report" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"
 expect "shell: ... and the shell carries on, status 139" $S '^after the fault 139$'
+expect "/dev/kmesg: the boot banner is in the kernel's message ring" $S '^HAMNIX MICRO 0\.[0-9]+ \(MILESTONE'
+expect "/dev/kmesg: ... and the fault's report" $S "^\*\*\* HAMNIX MICRO: PROCESS [0-9]+ 'PTEST' ENDED: UNPRIVILEGED ACCESS VIOLATION AT 0X20000000"
+expect "/dev/kmesg: a line written to it" $S '^KMESG-TEST-LINE$'
 expect "shell: script file run by a second hamsh" $S '^script started$'
 expect "shell: script: pipeline into a file" $S "^$NPROG $NPROG [0-9]+\$"
 expect "shell: script: for loop" $S '^script word beta$'
@@ -1080,7 +1089,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, ticks, consctl, eia1, flash, flashctl and eleven driver directories and files (mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118)" $S '^19 19 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, ticks, consctl, kmesg, eia1, flash, flashctl and eleven driver directories and files (mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^20 20 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P

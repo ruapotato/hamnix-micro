@@ -67,6 +67,8 @@ expect "... status 126" $S '^not-a-program status 126$'
 expect "unknown command" $S '^hamsh: command not found: no-such-command$'
 expect "the MPU stops a process reading kernel RAM; the shell carries on" $S '^after the fault 139$'
 expect "... reported as an access violation" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"
+expect "/dev/kmesg (1 KB here): the boot banner is still in the kernel's message ring" $S '^HAMNIX MICRO 0\.[0-9]+ \(MILESTONE'
+expect "/dev/kmesg: ... and the fault's report" $S "^\*\*\* HAMNIX MICRO: PROCESS [0-9]+ 'PTEST' ENDED: UNPRIVILEGED ACCESS VIOLATION AT 0X20000000"
 expect "Ctrl-C ends a looping program (UARTE receive interrupt)" $S '^interrupted 130$'
 expect "no /sd on this board" $S 'ls: .*/sd'
 expect "script by source: started" $S '^script started$'

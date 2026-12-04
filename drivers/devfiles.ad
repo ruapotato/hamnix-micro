@@ -16,6 +16,10 @@
 #                     clock /dev/gpioev's lines are stamped with)
 #   /dev/mux/export, /dev/mux/pc      the 9P channels of a console line
 #                     shared with a host tool (drivers/tty/muxfs.ad)
+#   /dev/kmesg        read: the kernel's messages, the last KMESG_SIZE bytes
+#                     of them (kernel/print.ad: the boot report, drivers,
+#                     faults; Linux's dmesg); write: a line of a program's
+#                     into it (not to the console)
 
 from mm.slab import kmalloc, kfree
 from kernel.power import power_render, power_ctl
@@ -24,6 +28,7 @@ from drivers.i2c.i2cfs import i2cfs_init
 from drivers.tty.muxfs import muxfs_init
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, DtOut, dt_u, dt_c
 from kernel.sched.core import sched_now
+from kernel.print import kmesg_read, kmesg_write
 
 PW_TEXT: uint64 = 2048
 
@@ -71,7 +76,17 @@ def _ticks_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return devtree_text(&text[0], o.n, buf, n, 0)
 
 
+def _km_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    return cast[int64](kmesg_read(buf, n, pos))
+
+
+def _km_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    kmesg_write(buf, n)
+    return cast[int64](n)
+
+
 def devfiles_init():
+    devtree_add("kmesg", cast[uint64](&_km_rd), cast[uint64](&_km_wr), 0)
     devtree_add("ticks", cast[uint64](&_ticks_rd), 0, 0)
     devtree_add("consctl", 0, cast[uint64](&_cc_wr), 0)
     devtree_add("power/ctl", cast[uint64](&_pw_rd), cast[uint64](&_pw_wr), 0)

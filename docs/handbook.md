@@ -606,6 +606,8 @@ was linked into the program's bss.
 | handler stack (MSP): all exception handlers | static, `link.ld` | 16 KB / 2 KB | none |
 | fault stack: the fatal report only | static | 2 KB / 2 KB | none |
 | kernel stack of a process: its system calls run on it | kernel heap | 16 KB / 3.5 KB | lowest 1 KB, MPU region 7 |
+| kernel stack of a process's further thread (`thr_create`; `KSTACK_THREAD`) | kernel heap | 16 KB / 3.5 KB; 6 KB on the Teensy | lowest 1 KB, region 7 |
+| stack of a process's further thread (user) | the process's block (its heap, the caller's choice) | the caller's | 256 bytes, MPU region 6 |
 | stack of a kernel thread (`idle`, `reaper`, `init`, a board's) | kernel heap | per thread, at least 2 KB | lowest 1 KB, region 7 |
 | a process's own stack | bottom of its block | link-time; 8 KB default, 2 KB default on the Feather (measured needs: [`shell-memory.md`](shell-memory.md)) | the block's lower edge |
 

@@ -248,19 +248,32 @@ material on the stack is not wiped.
 
 ## 7. Random numbers
 
-A process cannot reach the nRF52840's hardware random number generator
-(the RNG peripheral; the RT1062 has a TRNG): it would need a device file of
-the kernel's, which this work does not add (the kernel is not to grow; it
-would be about 200 bytes and a line in `drivers/devfiles.ad`, the owner's
-choice). `lib/crypto/rand.ad` therefore gathers what a program can reach:
-768 conversions of the supply voltage by the ADC in raw 14-bit mode with
-the shortest acquisition time (`/dev/adc/vdd`; the converter's noise moves
-the low bits; its settings are put back), the clock between them, the
-process id, and the seed file of the last run (`/etc/ssh/seed`), all into
-SHA-512; a ChaCha20 stream keyed from that, re-keyed after every use; a
-fresh seed written back at once. Each SSH session also stirs in the
-exchange's public values (unique, not secret). `ssh -K` warns when there
-was no ADC. The host key is made from this at the first login.
+The kernel's **`/dev/random`** gives a process the chip's hardware
+generator: on the Feather the nRF52840's RNG with bias correction on
+(`CONFIG.DERCEN`; `soc/nrf52/rng.ad`), on the Teensy 4.1 the RT1062's TRNG
+(`soc/imxrt1062/trng.ad`). A read returns the bytes asked for and never
+ends a stream (`head -1 /dev/random | od`, not `cat`); the generator runs
+only while a read waits for it. On the Feather a byte takes about 136 us
+(7.3 KB/s measured), so 64 bytes are some 9 ms of polling in the kernel. A
+wait that runs out (no generator, as in an emulator without one) ends the
+read short; nothing at all is the error -5. Kernel code: +248 bytes on the
+Feather (its room below the `/bin` window is now 4,344 bytes), +368 bytes
+on the Teensy.
+
+`lib/crypto/rand.ad` puts everything into one SHA-512 pool: 64 bytes of
+`/dev/random` first, then what a program can reach without it, still
+gathered as extra input: 768 conversions of the supply voltage by the ADC
+in raw 14-bit mode with the shortest acquisition time (`/dev/adc/vdd`; the
+converter's noise moves the low bits; its settings are put back), the
+clock between them, the process id, and the seed file of the last run
+(`/etc/ssh/seed`). A ChaCha20 stream is keyed from the pool's hash and
+re-keyed after every use; a fresh seed is written back at once. Without
+`/dev/random` (a board that has none, or a read that fails) the rest is the
+pool as before; a weak or broken generator cannot make the pool weaker than
+the other sources alone. Each SSH session also stirs in the exchange's
+public values (unique, not secret). `ssh -K` warns when neither
+`/dev/random` nor the ADC gave anything. The host key is made from this at
+the first login.
 
 ## 8. Memory and flash (Feather)
 
@@ -272,7 +285,8 @@ was no ADC. The host key is made from this at the first login.
 | nc, ping | 6.4 KB, 6.1 KB | 4 to 8 KB |
 | exportfs (`-n` added) | 12.7 KB (+1.3) | 12 KB |
 
-The kernel: no code added; its heap gives each process a 3.5 KB kernel
+The kernel: no code added by the network work (`/dev/random`, section 7,
+came later: 248 bytes); its heap gives each process a 3.5 KB kernel
 stack and each pipe 1 KiB. netd, netrx and their pipes take 9 KB of it; a
 conversation with a stream 2 KB more; an ssh session (sshd, hamsh, a
 command, four pipes) about 15 KB. With netd up, an ssh session and a
@@ -332,6 +346,19 @@ NetworkManager connection that was not saved and was deleted afterwards.
   counters do not move), and calls to ports nobody allowed (no reset comes
   back). Both work in the emulator. The firewall was not changed.
 
+### 2026-12-03: /dev/random
+
+The branch `rng`, installed with `tools/hmflash.py` (trial, confirmed).
+`ls /dev` lists `random`. `head -40 /dev/random | od` twice on the console
+(17,360 bytes) and `head -200 /dev/random` through ssh (53,706 bytes, 7.3
+KB/s after the login): every byte value present, chi-square over the 256
+values 251.5 and 212.3 (255 degrees of freedom), a fraction of one bits of
+0.502 and 0.501, serial correlation -0.001, no 8- or 16-byte block seen
+twice, zlib does not shrink it. ssh with a throwaway key (deleted from
+`/etc/ssh` afterwards): `curve25519-sha256`, `ssh-ed25519`, publickey,
+the output and exit status 7, a login in 3.7 s as before; the seed file
+changes with every run.
+
 ## 10. Tests
 
 | lane | what |
@@ -339,13 +366,13 @@ NetworkManager connection that was not saved and was deleted afterwards.
 | `make test` (section 2) | the crypto's known-answer tests on the PC (`tests/crypto/host.sh`: lib/crypto compiled by Adder's LLVM lane for x86-64; RFC 6234, 7748, 8032, 8439 vectors and an OpenSSH packet, generated against OpenSSL); TweetNaCl's files as recorded |
 | `make test-m4` (section 8) | `cryptotest`, the whole known-answer set, in the shell session on QEMU's Cortex-M4F |
 | `make test-nrf52` | `tests/nrf52/net_test.py` in Renode: the Feather image, frames through the USB controller model (ARP, ping, DHCP, a reset for a closed port, two calls at once into `nc -l` with a lost segment and two out of order, a call out with retransmission against a small window and MSS, UDP both ways, ping from the device, `/net`'s files); `usb_fn_test.py` with netd in pingd's place |
+| `make test-nrf52`, `make test-teensy` | `/dev/random`: two reads through Renode's RNG model (`renode_robot`); the TRNG driver against a register model in `tests/imxrt/drvtest.sh` (six checks: set-up, word order, a block boundary, continuing a block, ERR, a dead TRNG) |
 | the device | `ssh -T`: one vector of each primitive, and their times |
 
 ## 11. Not done
 
 * **Wi-Fi** (version 2), and the **Teensy's USB controller driver**, without
   which the Teensy has no `/net/ether0` (its build has every program).
-* A **hardware random device** (section 7), the owner's choice.
 * IPv6 beyond link-local echo; DNS; routing beyond the link; window
   scaling, SACK, keeping out-of-order segments; loopback (a conversation to
   the device's own address); UDP listeners with many peers.

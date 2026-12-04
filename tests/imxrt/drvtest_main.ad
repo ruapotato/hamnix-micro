@@ -34,6 +34,8 @@ from soc.imxrt.usdhc import usdhc_clock_fields, usdhc_sdclk_hz
 from soc.imxrt1062.mqs import mqs_clock_plan, mqs_init, mqs_start, mqs_stop, mqs_ramp_down, mqs_rate_now, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_on, mqs_rn, dma0_irq_handler, mp_n1, mp_n2, mp_pll, mp_div, mp_num, mp_denom, MQS_BLOCK
 from tests.imxrt.models.sai_model import msa_reset, msa_tick, msa_mqs_ok, msa_fs, msa_out_fn, msa_out_set, msa_empty, msa_frames, msa_tcsr, msa_unserved, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_reset, mdm_irq_fn, mdm_irq_set, mdm_irqs, mdm_unrouted, mdm_unsupported, mdm_erq, mdm_chcfg
+from soc.imxrt1062.trng import trng_init, trng_rd, trng_k, trng_errors
+from tests.imxrt.models.trng_model import tm_reset, tm_mctl, tm_gens, tm_words, tm_rstdef, tm_bad, tm_ungated, tm_fail, tm_dead
 from soc.imxrt1062.soc import clk_compute, clk_pfd, clk_regs, clk_freq, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, ccm_gate_on, ccm_gate_off, CCM_GATE_LPUART6, CCM_GATE_USDHC1, CLK_CACRR, CLK_CBCDR, CLK_CBCMR, CLK_CSCMR1, CLK_CSCDR1, CLK_CSCDR2, CLK_PLL_ARM, CLK_PLL_SYS, CLK_PLL_SYS_NUM, CLK_PLL_SYS_DENOM, CLK_PLL_USB1, CLK_PFD_480, CLK_PFD_528, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI
 
 LPUART6_T: uint64 = 0x40198000
@@ -536,6 +538,44 @@ def test_mqs():
     check(cast[uint32]((msa_tcsr & 0x80000000) == 0 and mdm_erq == 0 and (m_analog[0x70 / 4] & 0x1000) != 0 and (m_gpr[2] & 0x2000000) == 0 and mqs_rate_now() == 0), "mqs: stopped: SAI off, DMA requests off, MQS off, PLL4 powered down")
 
 
+# The TRNG (soc/imxrt1062/trng.ad) against tests/imxrt/models/trng_model.ad:
+# the model's words are a counter (0x01020304, + 0x04040404 each), so the
+# bytes handed out are 4, 3, 2, 1, 8, 7, 6, 5, ... (little-endian words).
+def _tr_seq(b: Ptr[uint8], n: uint32, first: uint32) -> uint32:
+    w: uint32 = 0x01020304 + first * 0x04040404
+    i: uint32 = 0
+    while i < n:
+        if b[i] != cast[uint8]((w >> ((i & 3) * 8)) & 0xFF):
+            return 0
+        if (i & 3) == 3:
+            w = w + 0x04040404
+        i = i + 1
+    return 1
+
+
+def test_trng():
+    m_ccm[0x80 >> 2] = 0
+    tm_reset(&m_ccm[0x80 >> 2])
+    trng_init()
+    check(cast[uint32]((m_ccm[0x80 >> 2] & 0x3000) == 0x3000 and tm_rstdef == 1 and (tm_mctl & 0x10003) == 2 and tm_gens == 1), "trng: init opens CCGR6 CG6, resets the TRNG to its defaults in program mode, then runs it with SAMP_MODE 2")
+    b: Array[128, uint8]
+    r: int64 = trng_rd(0, &b[0], 100, 0)
+    check(cast[uint32](r == 100 and tm_words == 25 and tm_gens == 2 and trng_k == 9) & _tr_seq(&b[0], 100, 0), "trng: 100 bytes are 25 ENT words in order, ENT0..ENT15 then a new 512 bits")
+    r = trng_rd(0, &b[0], 5, 0)
+    check(cast[uint32](r == 5 and tm_words == 27 and trng_k == 11) & _tr_seq(&b[0], 4, 25), "trng: the next read goes on from ENT9 of that block; a word is not handed out twice")
+    r = trng_rd(0, &b[0], 64, 0)
+    check(cast[uint32](r == 64 and tm_gens == 3 and tm_bad == 0 and tm_ungated == 0), "trng: across a block boundary; ENT never read without ENT_VAL, nothing touched with the clock gated")
+    e0: uint32 = trng_errors
+    tm_fail = 1
+    r = trng_rd(0, &b[0], 64, 0)
+    check(cast[uint32](r == 64 and trng_errors == e0 + 1 and tm_rstdef == 2 and (tm_mctl & 0x1000) == 0 and tm_bad == 0), "trng: a failed statistical check (ERR): cleared, the TRNG restarted through program mode, the read still complete")
+    tm_dead = 1
+    trng_init()
+    r = trng_rd(0, &b[0], 16, 0)
+    check(cast[uint32](r == -5 and tm_bad == 0), "trng: a TRNG that never finishes: the read gives up with -5, no hang")
+    tm_dead = 0
+
+
 def main() -> int32:
     kputs("\nHamnix Micro i.MX RT driver test (register models, QEMU mps2-an500)\n")
     test_lpuart()
@@ -544,6 +584,7 @@ def main() -> int32:
     test_lpi2c()
     test_lpspi()
     test_mqs()
+    test_trng()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:
         kputs("unmodelled access at ")

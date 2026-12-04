@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- i.MX RT1062 TRNG: /dev/random (docs/net.md, "Random
+# numbers").
+#
+# trng_init: the clock gate on, the TRNG reset to its defaults in program
+# mode (PRGM | RST_DEF), then run mode with SAMP_MODE 2 (von Neumann
+# corrected bits into the entropy register, raw ones into the statistical
+# checks: the reset value), as PJRC's Teensy core does.  The TRNG then
+# gathers 512 bits; ENT_VAL says they are ready in ENT0..ENT15, and reading
+# ENT15 starts the next 512.  trng_rd hands out those words byte by byte,
+# from where the last read stopped.  ERR (a failed statistical check) puts
+# the TRNG back through program mode and the wait goes on.  A wait that
+# runs out ends the read short; nothing at all is -5.
+# UNTESTED ON HARDWARE: tests/imxrt/models/trng_model.ad only.
+
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt1062.soc import ccm_gate_on
+
+TRNG_BASE: uint64 = 0x400CC000
+TRNG_MCTL: uint64 = 0x0
+TRNG_ENT: uint64 = 0x40            # unchecked: TRNG_Type.ENT[16], "array offset: 0x40" in MIMXRT1062.h (devheader.py does not read past the struct's first union)
+TRNG_MCTL_PRGM: uint32 = 0x10000
+TRNG_MCTL_RST_DEF: uint32 = 0x40
+TRNG_MCTL_ENT_VAL: uint32 = 0x400
+TRNG_MCTL_ERR: uint32 = 0x1000
+TRNG_MCTL_SAMP_MODE: uint32 = 0x3
+TRNG_RUN: uint32 = 0x2              # unchecked: SAMP_MODE 2, the reset value (RM, TRNG MCTL)
+CCM_GATE_TRNG: uint32 = 0x060C      # kCLOCK_Trng
+TRNG_SPINS: uint32 = 0x1000000      # unchecked: this driver's bound on the wait for 512 bits (tens of ms at the reset settings)
+
+trng_k: uint32 = 16                 # the next ENT word to hand out; 16: wait for ENT_VAL
+trng_errors: uint32 = 0
+
+
+def _restart():
+    reg_wr(TRNG_BASE + TRNG_MCTL, TRNG_MCTL_PRGM | TRNG_MCTL_RST_DEF | TRNG_MCTL_ERR)
+    reg_wr(TRNG_BASE + TRNG_MCTL, TRNG_RUN)
+    trng_k = 16
+
+
+def trng_init():
+    ccm_gate_on(CCM_GATE_TRNG)
+    _restart()
+
+
+def trng_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    m: uint32 = cast[uint32](n)         # a read is never 4 GB
+    i: uint32 = 0
+    w: uint32 = 0
+    v: uint32 = 0
+    while i < m:
+        if (i & 3) == 0:
+            if trng_k >= 16:
+                s: uint32 = reg_rd(TRNG_BASE + TRNG_MCTL)
+                if (s & TRNG_MCTL_ERR) != 0:
+                    trng_errors = trng_errors + 1
+                    _restart()
+                    s = 0
+                if (s & TRNG_MCTL_ENT_VAL) == 0:
+                    w = w + 1
+                    if w >= TRNG_SPINS:
+                        break
+                    continue
+                trng_k = 0
+            v = reg_rd(TRNG_BASE + TRNG_ENT + cast[uint64](trng_k) * 4)
+            trng_k = trng_k + 1
+        buf[i] = cast[uint8](v)
+        v = v >> 8
+        i = i + 1
+    if i == 0 and m != 0:
+        return -5
+    return cast[int64](i)

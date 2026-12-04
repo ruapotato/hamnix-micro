@@ -46,6 +46,7 @@ exist depends on the board, below.)
 | `/dev/gpio/<pin>` | `0` or `1`: the level an output is driven to, or the level at an input | `0`, `1` drive it (and make it an output); `in`, `out` |
 | `/dev/gpioev/<pin>` | waits for the pin to change, then `LEVEL MS COUNT`: the new level, `/dev/ticks` at the change, how many changes the file has counted; then waits for the next (the file never ends: `head -1` for one change) | `rising`, `falling`, `both` (which changes count; default `both`), `pullup`, `pulldown`, `nopull`, `off` (stop watching; a waiting reader gets end of file) |
 | `/dev/ticks` | the kernel's clock: milliseconds since it started | |
+| `/dev/random` | the chip's hardware random generator: the bytes asked for, new ones every read (the file never ends: `head -1 /dev/random \| od`); -5 when the generator does not answer. Feather and Teensy 4.1 ([`net.md`](net.md) section 7) | |
 | `/dev/pwm/<unit>` | `period 1000`, then `ch C pin P us N` for each channel in use | `period US`; `pin CH PIN`, `pin CH off`; `duty CH N` (thousandths of the period); `us CH N` (microseconds high); `off` (all four channels, the unit stopped) |
 | `/dev/servo/<n>` | `pin 6 us 1500 min 500 max 2500` | `pin PIN`; `N` (a pulse of N microseconds); `deg N` (0..180 across min..max); `min US`, `max US`; `off`. A pulse outside the limits is refused, not clipped |
 | `/dev/adc/<pin>`, `adc/vdd`, `adc/battery` | millivolts, one conversion a read (`raw on`: the converter's number) | |
@@ -102,6 +103,7 @@ there and behave as in milestone 4 (Hamnix's `date` reads
 | `flash`, `flashctl` | | a chip model in 1 MB of RAM | the 2 MB chip on QSPI (run on the chip: [`flash.md`](flash.md)) | |
 | `gpioev/*` | | the eight emulated pins | the 21 header pins and `button` (GPIOTE port event) | |
 | `ticks` | yes | | | |
+| `random` | | | the RNG, bias correction on (run on the chip, 2026-12-03: [`net.md`](net.md) section 7) | the TRNG (register model only) |
 | `pwm/*`, `servo/*` | | | `pwm/0`..`2` (PWM0..2), `servo/0`..`3` (PWM3's four channels) | |
 | `adc/*` | | | AIN on P0.02 03 04 05 28 30 (A4 A5 A0 A1 A3 A2), `vdd`, `battery` (P0.29 behind its 1:2 divider) | |
 | `spi/0/*` | | | SPIM2, default pins SCK 14 MOSI 13 MISO 15 (the header's) | |

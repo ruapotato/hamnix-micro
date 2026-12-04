@@ -3,7 +3,8 @@
 # Copyright (C) 2026 David Hamner
 # The Feather nRF52840 image's device files for a robot (docs/devices.md):
 # pin changes, PWM, servos, the ADC, SPI, a second UART, I2C and the CardKB,
-# in Renode.  The unchanged image (build/feather-nrf52840/hmicro.elf) with,
+# /dev/random (Renode's own RNG model), in Renode.  The unchanged image
+# (build/feather-nrf52840/hmicro.elf) with,
 # added to the machine: Renode's own GPIOTE model, and this tree's models of
 # the PWM units, the SAADC, SPIM2 with a device that answers (or MOSI wired
 # to MISO), UARTE1 wired back to itself (tests/nrf52/renode/HmNrfRobot.cs,
@@ -104,6 +105,11 @@ expect "the settings read back as written" $S '^gain 1/4 ref vdd4 acq 40 bits 10
 is "gain 1/4, a quarter of the supply as reference, 10 bits, 4 samples: still 1650 mV" ADC4B 1650
 grep -q 'HmNrfSaadc: input 3 gain field 2 ref field 1 tacq field 5 bits 10 oversample 2 -> 512' $M && ok "... and the converter was programmed so (gain, reference, 40 us, 10 bits, 4 samples with BURST)" || bad "the SAADC model did not see gain 1/4, vdd4, 40 us, 10 bits, oversample 2"
 expect "a setting that is none is refused" $S '^adc-bad status 1$'
+# /dev/random (soc/nrf52/rng.ad against Renode's RNG model)
+expect "/dev has random" $S '^random$'
+r1=$(after RND1); r2=$(after RND2)
+[[ "$r1" =~ ^([0-9a-f]{2}\ ){15}[0-9a-f]{2}$ ]] && [[ "$r2" =~ ^([0-9a-f]{2}\ ){15}[0-9a-f]{2}$ ]] && [ "$r1" != "$r2" ] \
+    && ok "/dev/random: two reads give 16 bytes each, different ($r1 / $r2)" || bad "/dev/random: '$r1' / '$r2'"
 # SPI
 grep -q 'HmNrfSpim: 4 bytes, 1000000 Hz, mode 0, msb, pins 14 13 15' $M && ok "SPI: x 9f 00 00 00 is one 4-byte transfer at 1 MHz, mode 0, on the header's pins" || bad "SPI: the first transfer"
 expect "... and the device's answer is in ctl" $S '^rx ff c8 40 15$'

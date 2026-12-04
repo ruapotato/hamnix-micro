@@ -823,6 +823,19 @@ Here a child that came from `rfork` is **held after `exec`** until its
 parent next yields, waits, sleeps, reads, forks again or writes to a pipe
 (`proc_release_held`).
 
+The hold is counted on the parent (`held_children`), and the parent's
+release only looks when the count is not zero. So `exec` marks the child
+done (`PF_VFDONE`, which lets the parent out of `rfork`), held (`PF_HELD`)
+and counted in **one** critical section. Until 2026-12-04 these were two
+sections, and a child preempted between them (a timer waking the display
+thread was enough) could let a parent that was already ready, woken by
+another child's end, leave `rfork` with the count still zero and go into
+`waitpid`, which then released nothing; the child held itself a moment
+later and both waited for ever. That was the pipeline hang: about one
+`free | wc -l` in 4,000 typed at the shell, on every board, before and after
+threads. Ctrl-C ended it, which is why it looked like "a command did not
+come back" and not like a dead system.
+
 ### 6.5 Ending and waiting
 
 A thread that ends (`thread_exit`) releases its files, `/fd` names and
@@ -946,6 +959,30 @@ tags (24 bytes each) come from the heap while it is mounted. A first
 version kept the records static, 2.4 KB on the Teensy, and the Teensy's
 kernel heap, which is what DTCM leaves, was then too small for the kit
 system's session.
+
+### 6.8 Looking at a hang: Ctrl-\
+
+Ctrl-\ (byte 0x1C) typed at the console makes the kernel print, from the
+receive interrupt, whatever a hang is made of (`kernel/kdump.ad`): every
+thread with its state (`R` ready, `X` running, `B` blocked, `Z` zombie),
+priority, flags, held children and the queue it waits on, named by its
+owner (`join 12`, `vf 12`, `hold 12`, `pipe 3 rd`, `reaper`, `poll`,
+`sem`), the ready and timer queues, the pipes with their counts and
+waiters, and the scheduler's last events (a ring of `SCHED_EV` entries:
+128 on the QEMU boards, 64 on the Teensy, 32 on the Feather): `b` blocks
+on a queue, `w` wakes a thread (the reason in the top byte), `s` switches
+to one, `z` ends. It needs no program to run, so it works when the shell
+does not answer. The pipeline hang above, as it showed:
+
+```
+ 6 6 5 B 4 0x05 0x0080 1 join 528 hamsh
+ 528 528 6 B 4 0x05 0x000a 0 hold 528 wc
+```
+
+(the shell waits to collect `wc` with one held child counted; `wc` is held
+and done, `PF_HELD | PF_VFDONE`, and waits for the shell.)
+`tests/shell/pipestress.py` types pipelines and sends Ctrl-\ when one does
+not finish; section 15.
 
 ## 7. System calls
 
@@ -1693,7 +1730,12 @@ number of checks in the source).
    including a client that falls silent and a server killed in
    mid-session;
 10. out of memory: `/` filled until refusal, a program that still starts,
-    `rm`, a burst of background jobs.
+    `rm`, a burst of background jobs; then pipelines without end
+    (`tests/shell/pipestress.py`, bounded to about a minute): 400 typed one
+    by one with the next line typed while each runs, which is how the
+    pipeline hang of section 6.4 showed, and a loop of the shell's with a
+    two-stage and a four-stage pipeline. A pipeline that does not finish
+    fails the check, with the kernel's state (section 6.8) in the log.
 
 **`make test-m4`** (`tests/m4/run_all.sh`) checks that the build really
 is Cortex-M4F code and then runs parts 5, 8, 9 and 10 again.
@@ -1797,8 +1839,9 @@ this board. Words instead of a letter say what the situation is.
 | Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
 | Threads in a process (`thr_create`, semaphores, `threadint`, the stack guard, exits, faults and notes for the process, `/proc/N/threads`; section 6.7) | E | E | E in QEMU with the Teensy's image (kit system session) | E, **H** (2026-12-03: `thrtest` 15 of 15) |
 | netd's reader thread instead of netrx | – | – | builds; no USB yet | E (Renode `net_test`: 34 of 34), **H** (2026-12-03: DHCP, `ping`, a TCP stream; 28 KB block, no netrx) |
-| 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 0 1`: one waiting read, one server; more threads or a second exportfs do not fit its kernel heap late in the kit session) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
+| 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 1 2`: two waiting reads, two servers, late in the kit session; since 2026-12-04, with 6 KB kernel stacks) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
 | 9P authentication (`exportfs -a`, `hm9p.py --key`) | E | E | untested | E (Renode `host_test`), **H** (2026-12-03: a listed key attached, another key and no key refused) |
+| Pipelines that always finish (the 2026-12-04 hang fix; `tests/shell/pipestress.py`) | E (63,000 typed one by one, 20,000 loop turns) | E (15,000 typed, 20,000 loop turns) | untested | E (Renode: 5,000 typed, 10,000 loop turns), **H** (2026-12-04: 2,500 typed, 500 loop turns) |
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |
 | The editor (`vi`) | E | E | untested | E; not run on the board |
@@ -1834,8 +1877,13 @@ These follow from the design above; the README has the full list.
   (section 6.7), guarded by 256 bytes. A thread costs a slot of the thread
   table (16 on the Feather, shared with processes) and a kernel stack from
   the kernel heap (`KSTACK_THREAD`: 3.5 KB on the Feather, 6 KB on the
-  Teensy, where with the display and the sound running about 57 KB of that
-  heap is free: a handful of threads at most). `exec` is refused while
+  Teensy). A process's own kernel stack (`KSTACK_DEFAULT`) is 3.5 KB on the
+  Feather and 6 KB on the Teensy (16 KB until 2026-12-04; the deepest use
+  measured in the kit system session is 2,636 bytes, in QEMU's `make test`
+  2,524). Late in the kit session, with the display and the sound running,
+  about 76 KB of the Teensy's kernel heap is free (it was 57 KB with 16 KB
+  stacks), and every process started from there costs 10 KB less: enough
+  for `p9test 1 2`, two reader threads and a second `exportfs`. `exec` is refused while
   other threads run. An `exportfs` that cannot start a worker serves a read
   that may wait itself, and the other requests on that mount wait behind it.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a

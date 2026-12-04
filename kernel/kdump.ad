@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the kernel's state on the console, for a system that hangs.
+#
+# Ctrl-\ (0x1C) typed at the console (drivers/tty/console.ad) prints, from
+# the receive interrupt, whatever a hang is made of: every thread with its
+# state, flags and what it waits on, the ready queues, the timer queue, the
+# pipes, and the scheduler's last events (kernel/sched/core.ad, sched_ev).
+# It works when no program can run any more, which is when it is wanted;
+# `cat /proc/tasks` needs a shell that answers.
+#
+# A wait queue is named by what it belongs to: "join 12" (thread 12's
+# join_wq), "vf 12", "hold 12", "pipe 3 rd", "pipe 3 wr", "reaper", "poll",
+# "sem"; any other one by its address.
+
+from kernel.sched.core import Thread, threads, sched_ticks, sched_current, rq_head, timer_head, reaper_wq, idle_poll_wq, sem_wq, sched_ev_buf, sched_ev_n, SchedEv, THREAD_MAX, SCHED_PRIOS, T_UNUSED
+from board.config import SCHED_EV
+from kernel.pipe import pipe_table, PIPE_MAX
+from kernel.print import kputs, kputc, kput_u64, kput_hex
+
+
+def _tid_of(p: uint64) -> uint64:
+    if p == 0:
+        return 0
+    return cast[uint64](cast[Ptr[Thread]](p)[0].tid)
+
+
+def _wq_name(w: uint64):
+    if w == 0:
+        kputs("-")
+        return
+    if w == cast[uint64](&reaper_wq):
+        kputs("reaper")
+        return
+    if w == cast[uint64](&idle_poll_wq):
+        kputs("poll")
+        return
+    if w == cast[uint64](&sem_wq):
+        kputs("sem")
+        return
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if w == cast[uint64](&t[0].join_wq):
+            kputs("join ")
+            kput_u64(cast[uint64](t[0].tid))
+            return
+        if w == cast[uint64](&t[0].vf_wq):
+            kputs("vf ")
+            kput_u64(cast[uint64](t[0].tid))
+            return
+        if w == cast[uint64](&t[0].hold_wq):
+            kputs("hold ")
+            kput_u64(cast[uint64](t[0].tid))
+            return
+        i = i + 1
+    j: uint32 = 0
+    while j < PIPE_MAX:
+        if w == cast[uint64](&pipe_table[j].rd_wq):
+            kputs("pipe ")
+            kput_u64(cast[uint64](j))
+            kputs(" rd")
+            return
+        if w == cast[uint64](&pipe_table[j].wr_wq):
+            kputs("pipe ")
+            kput_u64(cast[uint64](j))
+            kputs(" wr")
+            return
+        j = j + 1
+    kput_hex(w, 8)
+
+
+def _sp(v: uint64):
+    kput_u64(v)
+    kputc(32)
+
+
+def kdump_print():
+    kputs("\n[kdump] ticks ")
+    _sp(sched_ticks)
+    kputs("current ")
+    _sp(_tid_of(sched_current))
+    kputs("\n tid pid ppid st pri flags pflags held wq / timer name\n")
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].state != T_UNUSED:
+            kputc(32)
+            _sp(cast[uint64](t[0].tid))
+            _sp(cast[uint64](t[0].pid))
+            _sp(cast[uint64](t[0].ppid))
+            sn: Ptr[uint8] = "?RXBZ"
+            kputc(cast[uint32](sn[t[0].state]))
+            kputc(32)
+            _sp(cast[uint64](t[0].prio))
+            kput_hex(cast[uint64](t[0].flags), 2)
+            kputc(32)
+            kput_hex(cast[uint64](t[0].pflags), 4)
+            kputc(32)
+            _sp(cast[uint64](t[0].held_children))
+            _wq_name(t[0].wq)
+            if t[0].on_timer != 0:
+                kputs(" @")
+                kput_u64(t[0].wake_tick)
+            if t[0].sem_addr != 0:
+                kputs(" sem ")
+                kput_hex(cast[uint64](t[0].sem_addr), 8)
+            if t[0].note_pending != 0:
+                kputs(" note")
+            kputc(32)
+            kputs(&t[0].name[0])
+            kputc(10)
+        i = i + 1
+    kputs(" ready:")
+    p: uint32 = 0
+    while p < SCHED_PRIOS:
+        q: uint64 = rq_head[p]
+        while q != 0:
+            kputc(32)
+            kput_u64(_tid_of(q))
+            kputc(47)
+            kput_u64(cast[uint64](p))
+            q = cast[Ptr[Thread]](q)[0].next
+        p = p + 1
+    kputs("\n timers:")
+    q = timer_head
+    while q != 0:
+        kputc(32)
+        kput_u64(_tid_of(q))
+        kputc(64)
+        kput_u64(cast[Ptr[Thread]](q)[0].wake_tick)
+        q = cast[Ptr[Thread]](q)[0].tnext
+    kputs("\n pipes (slot readers writers count owner rd-waiter wr-waiter):\n")
+    j: uint32 = 0
+    while j < PIPE_MAX:
+        if pipe_table[j].used != 0:
+            kputc(32)
+            _sp(cast[uint64](j))
+            _sp(cast[uint64](pipe_table[j].readers))
+            _sp(cast[uint64](pipe_table[j].writers))
+            _sp(cast[uint64](pipe_table[j].count))
+            _sp(cast[uint64](pipe_table[j].owner))
+            _sp(_tid_of(pipe_table[j].rd_wq.head))
+            kput_u64(_tid_of(pipe_table[j].wr_wq.head))
+            kputc(10)
+        j = j + 1
+    # the event ring, oldest first: tick, thread, event, argument
+    kputs(" events (tick tid ev arg):\n")
+    n: uint32 = sched_ev_n
+    k: uint32 = 0
+    if n > SCHED_EV:
+        k = n - SCHED_EV
+    while k < n:
+        e: Ptr[SchedEv] = &sched_ev_buf[k % SCHED_EV]
+        kputc(32)
+        _sp(cast[uint64](e[0].tick))
+        _sp(cast[uint64](e[0].tid))
+        kputc(e[0].kind)
+        kputc(32)
+        kput_hex(cast[uint64](e[0].arg), 8)
+        kputc(10)
+        k = k + 1
+    kputs("[kdump end]\n")

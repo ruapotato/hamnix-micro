@@ -13,10 +13,15 @@
 
 # ---- scheduler (kernel/sched/core.ad, init/main.ad) -------------------------
 THREAD_MAX: uint32 = 32             # threads and processes at once
-KSTACK_DEFAULT: uint32 = 16384      # kernel stack of a process (bytes, 1 KiB guard included)
-KSTACK_THREAD: uint32 = 6144        # ... of a process's further threads (thr_create): they come from the
-                                    # kernel heap, what DTCM leaves; the deepest seen is about 2.6 KB
+KSTACK_DEFAULT: uint32 = 6144       # kernel stack of a process (bytes, 1 KiB guard included): 5 KiB above
+                                    # the guard.  They come from the kernel heap, which is what DTCM
+                                    # leaves; the deepest any process or thread used in the kit system
+                                    # session (display, touch, sound, the card, 9P with p9test 1 2,
+                                    # threads) was 2,636 bytes, in QEMU's make test sessions (faults,
+                                    # 9P from the host, notes) 2,6xx: about half.  It was 16 KiB.
+KSTACK_THREAD: uint32 = 6144        # ... of a process's further threads (thr_create)
 REAPER_STACK: uint32 = 8192         # the reaper thread's stack
+SCHED_EV: uint32 = 64            # the scheduler's event ring (kernel/kdump.ad): 64 entries of 16 bytes
 INIT_STACK: uint32 = 16384          # the init thread's stack
 
 # ---- processes and pipes (kernel/proc.ad, kernel/pipe.ad) -------------------

@@ -41,7 +41,7 @@ from kernel.rt import rt_memset
 from mm.slab import kmalloc, kmalloc_aligned, kfree, umalloc_aligned, ufree, pfree
 from kernel.mpu import mpu_switch, mpu_ctx_set, mpu_ctx_guard, MpuCtx
 from board.board import board_tick_start, board_tick_stop_for, board_tick_resume
-from board.config import THREAD_MAX, KSTACK_DEFAULT, KSTACK_THREAD, REAPER_STACK
+from board.config import THREAD_MAX, KSTACK_DEFAULT, KSTACK_THREAD, REAPER_STACK, SCHED_EV
 from kernel.ustat import ustat_proc
 
 # THREAD_MAX (threads and processes at once), KSTACK_DEFAULT (a process's
@@ -279,6 +279,35 @@ IDLE_POLL_TICKS: uint64 = 250
 pw_poll_waits: uint64 = 0
 sched_kills: uint32 = 0             # processes ended that way so far
 
+# The scheduler's last events, for kernel/kdump.ad (Ctrl-\ at the console):
+# SCHED_EV entries of {tick, thread, kind, argument}.  Kinds: b blocks (on
+# the wait queue in arg), w wakes (thread arg, the reason in the top byte),
+# s switches to (thread arg), z ends (exit code).
+# SCHED_EV (entries) is the board's.
+class SchedEv:
+    tick: uint32
+    tid: uint32
+    kind: uint32
+    arg: uint32
+
+
+sched_ev_buf: Array[SCHED_EV, SchedEv]
+sched_ev_n: uint32 = 0
+
+
+def sched_ev(kind: uint32, arg: uint32):
+    irq: uint32 = cpu_irq_save()
+    e: Ptr[SchedEv] = &sched_ev_buf[sched_ev_n % SCHED_EV]
+    e[0].tick = cast[uint32](sched_ticks)
+    e[0].tid = 0
+    if sched_current != 0:
+        e[0].tid = thr(sched_current)[0].tid
+    e[0].kind = kind
+    e[0].arg = arg
+    sched_ev_n = sched_ev_n + 1
+    cpu_irq_restore(irq)
+
+
 extern def sched_launch()
 extern def __stack_bottom()             # the handler stack (boards/*/link.ld)
 extern def __stack_top()
@@ -441,6 +470,7 @@ def _timer_remove(t: uint64):
 # ticks (WAIT_FOREVER = none).  Returns WAKE_OK or WAKE_TIMEOUT.
 def _block_current(timeout: uint64) -> uint32:
     t: uint64 = sched_current
+    sched_ev(98, cast[uint32](thr(t)[0].wq))
     thr(t)[0].state = T_BLOCKED
     thr(t)[0].wake_reason = WAKE_OK
     if timeout != WAIT_FOREVER:
@@ -462,6 +492,7 @@ def wq_wait(wq: Ptr[WaitQueue], timeout: uint64) -> uint32:
 
 
 def _wake(t: uint64, reason: uint32):
+    sched_ev(119, thr(t)[0].tid | (reason << 24))
     if thr(t)[0].wq != 0:
         _wq_remove(cast[Ptr[WaitQueue]](thr(t)[0].wq), t)
     _timer_remove(t)
@@ -560,6 +591,7 @@ def sched_pick():
     thr(nxt)[0].state = T_RUNNING
     thr(nxt)[0].slice = SCHED_SLICE
     if nxt != cur:
+        sched_ev(115, thr(nxt)[0].tid)
         thr(nxt)[0].switches = thr(nxt)[0].switches + 1
         sched_switches = sched_switches + 1
         sched_mpu_apply(nxt)
@@ -1639,6 +1671,7 @@ def _thread_release(t: uint64, code: int64):
 # ends with it when it is the last of its threads.
 def thread_exit(code: int64) -> int64:
     t: uint64 = sched_current
+    sched_ev(122, cast[uint32](code))
     _thread_release(t, code)
     irq: uint32 = cpu_irq_save()
     if (thr(t)[0].flags & TF_PROC) != 0 and thr(t)[0].px[0].xset != 0:

@@ -1258,6 +1258,20 @@ grep -q 'fault\|FAULT\|ended:' $M && bad "memory: a fault was reported during th
 nmark="$(grep -c '^she-[0-9]*-done$' $M)"
 [ "$nmark" = "$e" ] && ok "memory: all $e commands were answered" || bad "memory: $nmark of $e commands answered"
 grep '^handler stack\|^kernel stack of a process\|^the most user' $M | sed 's/^/[test] info: /'
+# Pipelines, each typed as a line with the next line typed while it runs
+# (tests/shell/pipestress.py).  Until 2026-12-04 about one in 4,000 never
+# finished: a vfork child preempted inside exec let its parent out of rfork
+# before it counted as held (kernel/proc.ad, proc_exec; handbook 6.4).  A
+# bounded run here, and loops of the shell's own; on a hang the kernel's
+# state (Ctrl-\, kernel/kdump.ad) is in the log.
+python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --line --count 400 --limit 30 --stall 8 $B/pipestress-line.out > /dev/null 2>&1; prc=$?
+python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --count 1000 --limit 20 --stall 8 \
+    --cmd 'free | wc -l' --cmd 'seq 1 300 | sort -r | head -2 | wc' $B/pipestress-loop.out > /dev/null 2>&1; prc2=$?
+pl="$(sed -n 's/^RESULT \([0-9]*\) pipelines.*/\1/p' $B/pipestress-line.out)"; pp="$(sed -n 's/^RESULT \([0-9]*\) pipelines.*/\1/p' $B/pipestress-loop.out)"
+[ $prc -eq 0 ] && [ "${pl:-0}" -ge 200 ] && ok "pipelines: ${pl} typed one by one, the next line typed while each ran: every one finished" \
+    || { bad "pipelines typed one by one: $(grep -c HANG $B/pipestress-line.out) hang(s) in ${pl:-?} ($B/pipestress-line.out has the kernel's state)"; sed -n '/kdump\]/,/ready:/p' $B/pipestress-line.out | head -30; }
+[ $prc2 -eq 0 ] && [ "${pp:-0}" -ge 500 ] && ok "pipelines: ${pp} turns of a loop of the shell's, each a two-stage and a four-stage pipeline: every one finished" \
+    || { bad "pipelines in loops: $(grep -c HANG $B/pipestress-loop.out) hang(s) in ${pp:-?} ($B/pipestress-loop.out)"; sed -n '/kdump\]/,/ready:/p' $B/pipestress-loop.out | head -30; }
 fi
 if want 11; then
 echo "[test] === 11. flash: the file system over a NOR chip model, power cuts; then in the running system across emulator restarts (tests/flash/)"

@@ -189,7 +189,7 @@ I-cache is on), interrupt latency, and every real card's behaviour.
 |--|--|--|--|
 | Flash | 0x60000000 | 7936 KB usable | boot header, code, constants, the programs of `/bin` (read in place) |
 | ITCM | 0x00000000 | 32 KB | the first 4 KB is the null-pointer guard; unused |
-| DTCM | 0x20000000 | 288 KB | kernel `.data`/`.bss` (~40 KB, 25 KB of it the thread table), tmpfs table (44 KB), stacks (18 KB), kernel heap (172 KB): kernel stacks of threads and processes (16 KB per process), pipes, **the data of files in `/`** |
+| DTCM | 0x20000000 | 288 KB | kernel `.data`/`.bss` (~40 KB, 25 KB of it the thread table), tmpfs table (44 KB), stacks (18 KB), kernel heap (172 KB): kernel stacks of threads and processes (6 KB each: 5 KB above the guard, 2.6 KB the deepest use measured), pipes, **the data of files in `/`** |
 | OCRAM | 0x20200000 | 704 KB | the program arena (OCRAM2 512 KB + 6 FlexRAM banks as OCRAM) |
 
 The shell (with the sizes in `boards/teensy41/shell.ad`) is

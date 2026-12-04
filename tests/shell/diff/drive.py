@@ -189,6 +189,11 @@ for line in open(session):
                 l = re.sub(r"0x[0-9a-fA-F]+", "N", l)
                 l = re.sub(r"-?[0-9]+(\.[0-9]+)?", "N", l)
                 l = re.sub(r"\s+", " ", l).strip()
+                # The reaper thread runs below every process and is woken
+                # by every process's end (to give back its kernel stack)
+                # and once a second: whether it has had its turn when ps
+                # looks is timing, not an answer (README.md).
+                l = re.sub(r"^N N ready (N kern N N N N reaper)$", r"N N wait \1", l)
             if l and mode != "!nout": out.write(l + "\n")
         mode = ""
         out.write("--- status %s\n" % m.group(1).decode())

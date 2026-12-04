@@ -31,7 +31,12 @@ These tests are how "smaller, and nothing lost" is checked and kept.
 Only what a session marks itself: `!mask` before a command replaces every
 number in its output by `N` and squeezes blanks (process numbers, sizes,
 addresses, times: `ps`, `free`, `/proc/meminfo`, fault reports); `!nout`
-leaves the output out and keeps the status. Everything else is compared
+leaves the output out and keeps the status. One state is normalised under `!mask`:
+the reaper thread's `ready` is shown as `wait`. It runs below every
+process, and every process's end (to give its kernel stack back) and a
+one-second timer wake it; whether it has had its turn by the time `ps`
+looks depends on how fast the next line was typed, and was the "reaper
+shows ready" flake of `sys.ses` and `tools.ses`. Everything else is compared
 as printed, the echo of the typed line included.
 
 ## Recording `expected/` again

@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+"""net9p_test.py --qemu 'QEMU ARGS... -kernel ELF' BUILD OUT
+   net9p_test.py --usb BUILD OUT            (the Feather image in Renode, or
+                                            the Teensy's through RENODE=usbsys)
+
+9P across machines over TCP (docs/9p.md, "import and cpu"): the device's
+`import` of a tree a PC serves (tools/hm9pd.py --listen), and the PC's
+`cpu` to the device (tools/hmcpu.py), both through netd and the raw streams
+that the kernel's 9P client is given as a mount's transport.
+
+How the PC reaches the device:
+  --qemu  QEMU's LAN9118 (drivers/net/lan9118.ad) on QEMU's user-mode
+          network: -nic user,net=192.168.7.0/24,host=192.168.7.1 with a
+          forwarded port for the device's cpu listener;
+  --usb   the device's USB network function (CDC-NCM) through this tree's
+          USB host model (tests/nrf52/renode/HmNrfUsbd.cs, or the Teensy's
+          tests/imxrt/usbsys_renode.py that answers the same way), its
+          frames carried to and from passt(1), a user-mode network of this
+          PC (no root): 192.168.7.1 is the PC's 127.0.0.1 there too.
+
+Checks: import of a tree and of a sub-tree, files both ways compared,
+/proc/9p, unmount ends the call; import from a server that wants the
+device's signature (none, a key not listed, the right key: fauth); cpu -c
+(output, /mnt/term, a file written on the PC, the exit status), a key the
+device does not know refused, an interactive session (typed commands,
+Ctrl-C ends a running program, exit status), the device proving itself to
+the PC (fauth with its key) and failing to with a key the PC does not
+know; a plain program as a raw listener (cat as an echo server); nothing
+left running afterwards.  Throwaway keys are made in OUT.
+Prints "[net9p] ok:" / "FAIL:" lines; exit status 1 on any failure, 77
+when the emulator (Renode, passt) is not there.
+"""
+import base64
+import os
+import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import hm9p    # noqa: E402
+
+fails = 0
+nok = 0
+
+
+def check(cond, what):
+    global fails, nok
+    if cond:
+        nok += 1
+        print("[net9p] ok: " + what, flush=True)
+    else:
+        fails += 1
+        print("[net9p] FAIL: " + what, flush=True)
+    return cond
+
+
+def info(s):
+    print("[net9p] info: " + s, flush=True)
+
+
+def clean(t):
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", t).replace("\r", "")
+
+
+class Console:
+    """The device's console: bytes in, bytes out (subclasses: a QEMU on
+    stdio, Renode's UART socket)."""
+
+    def __init__(self):
+        self.buf = b""
+        self.n = 0
+        self.lock = threading.Lock()
+
+    def add(self, d):
+        with self.lock:
+            self.buf += d
+
+    def text(self, start=0):
+        with self.lock:
+            return clean(self.buf[start:].decode("latin-1"))
+
+    def wait(self, pattern, timeout=60, start=0):
+        end = time.monotonic() + timeout
+        while True:
+            self.pump(0.05)
+            m = re.search(pattern, self.text(start), re.M)
+            if m or time.monotonic() > end:
+                return m
+
+    def sh(self, cmd, timeout=60):
+        """Type cmd; its output (with the line editor's echo), or None."""
+        self.n += 1
+        mark = "nmk%d" % self.n
+        start = len(self.buf)
+        self.send(cmd.encode() + b"\r")
+        self.pump(0.2)
+        self.send(b"echo " + mark.encode() + b"\r")
+        m = self.wait(r"^%s$" % mark, timeout, start)
+        t = self.text(start)
+        if not m:
+            return None
+        return t[:t.rindex(mark)]
+
+
+class QemuConsole(Console):
+    def __init__(self, argv, out):
+        super().__init__()
+        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=open(os.path.join(out, "qemu.err"), "wb"), bufsize=0)
+        threading.Thread(target=self._rd, daemon=True).start()
+
+    def _rd(self):
+        while True:
+            d = os.read(self.p.stdout.fileno(), 65536)
+            if not d:
+                return
+            self.add(d)
+
+    def send(self, b):
+        self.p.stdin.write(b)
+        self.p.stdin.flush()
+
+    def pump(self, t):
+        time.sleep(t)
+
+    def close(self):
+        self.p.kill()
+        self.p.wait()
+
+
+# ---------------------------------------------------------------- the PC's side
+def keys(out):
+    """Throwaway ed25519 keys: pc (listed on the device), other (not), dev
+    (the device's own), dev2 (a device key the PC does not list)."""
+    kd = os.path.join(out, "keys")
+    shutil.rmtree(kd, ignore_errors=True)
+    os.makedirs(kd)
+    for nm in ("pc", "other", "dev", "dev2"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "net9p-" + nm, "-f", os.path.join(kd, nm)],
+                       check=True)
+    return kd
+
+
+def pub(kd, nm):
+    return " ".join(open(os.path.join(kd, nm + ".pub")).read().split()[:2])
+
+
+def seed_and_key(path):
+    """The seed and public key of an unencrypted OpenSSH ed25519 key file:
+    what the device keeps in /etc/ssh/id_ed25519 (two lines of hex)."""
+    t = open(path).read().split("-----")[2]
+    b = base64.b64decode("".join(t.split()))
+    o = [15]
+
+    def s(buf):
+        n, = struct.unpack(">I", buf[o[0]:o[0] + 4])
+        r = buf[o[0] + 4:o[0] + 4 + n]
+        o[0] += 4 + n
+        return r
+    s(b), s(b), s(b)
+    o[0] += 4
+    s(b)
+    priv = s(b)
+    o[0] = 8
+    s(priv)
+    pk = s(priv)
+    sk = s(priv)
+    return sk[:32].hex(), pk.hex()
+
+
+def hm9pd(port, share, out, name, devices=None):
+    argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hm9pd.py"), "--listen", "127.0.0.1:%d" % port, share]
+    if devices:
+        argv[3:3] = ["--devices", devices]
+    return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=open(os.path.join(out, name + ".err"), "wb"))
+
+
+def hmcpu(where, kd, key, share, cmd=None, devices=None, inp=None, timeout=240):
+    argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hmcpu.py"), "--tcp", where, "--key", os.path.join(kd, key), share]
+    if cmd is not None:
+        argv += ["-c", cmd]
+    if devices:
+        argv += ["--devices", devices]
+    t = time.monotonic()
+    p = subprocess.run(argv, input=inp or b"", capture_output=True, timeout=timeout)
+    return p.returncode, clean(p.stdout.decode("latin-1")), p.stderr.decode("latin-1"), time.monotonic() - t
+
+
+# ---------------------------------------------------------------- the checks
+def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
+    kd = keys(out)
+    share = os.path.join(out, "share")
+    shutil.rmtree(share, ignore_errors=True)
+    os.makedirs(os.path.join(share, "sub"))
+    open(os.path.join(share, "readme"), "w").write("from the pc\n")
+    open(os.path.join(share, "sub", "inner"), "w").write("inside the sub-tree\n")
+    big = bytes((i * 131 + 7) & 255 for i in range(20000))
+    open(os.path.join(share, "big"), "wb").write(big)
+    open(os.path.join(out, "devices"), "w").write(pub(kd, "dev") + " the-device\n")
+    base = 21000 + (os.getpid() * 13 + int(time.time())) % 20000
+    p_open, p_auth = base, base + 1
+    servers = [hm9pd(p_open, share, out, "hm9pd-open"), hm9pd(p_auth, share, out, "hm9pd-auth", os.path.join(out, "devices"))]
+    try:
+        t = con.sh("mkdir /etc/ssh ; echo '%s' > /etc/ssh/authorized_keys ; cat /etc/ssh/authorized_keys" % pub(kd, "pc"), 30)
+        check(t is not None and pub(kd, "pc") in t, "the PC's key in the device's /etc/ssh/authorized_keys")
+        # ---- import ----
+        t = con.sh("import '192.168.7.1:%d' / /n/pc ; ls /n/pc ; cat /n/pc/readme" % p_open, 120 * slow)
+        check(t is not None and "from the pc" in t and re.search(r"^sub$", t, re.M) and re.search(r"^big$", t, re.M),
+              "import 192.168.7.1:%d / /n/pc: the PC's tree listed and read on the device" % p_open)
+        t = con.sh("cat /n/pc/big > /tmp/big ; wc -c /tmp/big", 240 * slow)
+        check(t is not None and re.search(r"^\s*20000\b", t, re.M), "a 20000-byte file of the PC read whole")
+        t = con.sh("cp /bin/hello /n/pc/hello.dev ; cp /tmp/big /n/pc/big.back ; echo made-on-the-device > /n/pc/note", 240 * slow)
+        hd = os.path.join(share, "hello.dev")
+        check(os.path.exists(hd) and open(hd, "rb").read() == open(os.path.join(build, "user/hello"), "rb").read(),
+              "/bin/hello copied to the PC through the import is the build's file")
+        bb = os.path.join(share, "big.back")
+        check(os.path.exists(bb) and open(bb, "rb").read() == big, "the 20000 bytes written back to the PC are what was read")
+        check(open(os.path.join(share, "note")).read() == "made-on-the-device\n" if os.path.exists(os.path.join(share, "note")) else False,
+              "a redirection to a new file of the PC (Tcreate, Twrite)")
+        t = con.sh("import '192.168.7.1:%d' /sub /n/sub ; cat /n/sub/inner ; cat /proc/9p" % p_open, 120 * slow)
+        check(t is not None and "inside the sub-tree" in t, "import ... /sub /n/sub: the attach's tree name is a sub-tree of the PC's")
+        nconn = re.search(r"connections (\d+) of", t or "")
+        t = con.sh("unmount /n/sub ; unmount /n/pc ; cat /proc/9p ; ls /n/pc", 60)
+        n2 = re.search(r"connections (\d+) of", t or "")
+        check(nconn is not None and n2 is not None and int(n2.group(1)) == int(nconn.group(1)) - 2 and "readme" not in (t or "").split("ls /n/pc")[-1],
+              "unmount: both connections closed (/proc/9p: %s -> %s)" % (nconn.group(1) if nconn else "?", n2.group(1) if n2 else "?"))
+        # ---- import from a server that wants the device to prove itself ----
+        t = con.sh("rm /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a" % p_auth, 120 * slow)
+        check(t is not None and "the server wants a key: none in /etc/ssh/id_ed25519" in t,
+              "fauth: a server that wants a signature, the device without a key: refused, and said why")
+        sd, pk = seed_and_key(os.path.join(kd, "dev2"))
+        t = con.sh("echo %s > /etc/ssh/id_ed25519 ; echo %s >> /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a" % (sd, pk, p_auth), 180 * slow)
+        check(t is not None and "not one of the allowed devices" in t, "fauth: the device's key is not the one the server lists: refused with the server's reason")
+        sd, pk = seed_and_key(os.path.join(kd, "dev"))
+        t = con.sh("echo %s > /etc/ssh/id_ed25519 ; echo %s >> /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a ; cat /n/a/readme ; unmount /n/a" % (sd, pk, p_auth),
+                   180 * slow)
+        check(t is not None and "from the pc" in t, "fauth: the device signs the server's challenge with /etc/ssh/id_ed25519: attached, the tree read")
+        # ---- cpu ----
+        rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo cpu-says-hello ; pwd ; ls /mnt/term ; cat /mnt/term/readme ; echo from-cpu > /mnt/term/fromcpu ; exit 3")
+        check(rc == 3 and "cpu-says-hello" in o, "cpu -c: the command ran on the device, its exit status (3) is the tool's (%.1f s)" % dt)
+        check(re.search(r"^/mnt/term$", o, re.M) and "from the pc" in o and re.search(r"^readme$", o, re.M) and re.search(r"^dev$", o, re.M),
+              "cpu -c: the shell runs in /mnt/term, the PC's files there, with the tool's /dev")
+        f = os.path.join(share, "fromcpu")
+        check(os.path.exists(f) and open(f).read() == "from-cpu\n", "cpu -c: a file written in /mnt/term is on the PC")
+        rc, o, e, dt = hmcpu(cpu_where, kd, "other", share, "echo nope")
+        check(rc != 0 and "not in /etc/ssh/authorized_keys" in e and "nope" not in o, "cpu: a key the device does not list is refused (%s)" % e.strip())
+        inp = b"echo typed-at-the-pc\nsleep 30\n"
+        argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hmcpu.py"), "--tcp", cpu_where, "--key", os.path.join(kd, "pc"), share]
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        got = bytearray()
+        threading.Thread(target=lambda: [got.extend(d) for d in iter(lambda: os.read(p.stdout.fileno(), 4096), b"")], daemon=True).start()
+
+        def until(pat, tmo):
+            end = time.monotonic() + tmo
+            while time.monotonic() < end:
+                if re.search(pat, clean(got.decode("latin-1")), re.M):
+                    return True
+                time.sleep(0.1)
+            return False
+        ok1 = until(r"hamsh\$ $", 120 * slow)
+        p.stdin.write(inp)
+        p.stdin.flush()
+        ok2 = until(r"^typed-at-the-pc$", 60 * slow)
+        time.sleep(3 * slow)
+        t0 = time.monotonic()
+        p.stdin.write(b"\x03")
+        p.stdin.flush()
+        p.stdin.write(b"echo after-the-interrupt\r")
+        p.stdin.flush()
+        ok3 = until(r"^after-the-interrupt$", 25 * slow)
+        dt = time.monotonic() - t0
+        p.stdin.write(b"exit 5\n")
+        p.stdin.flush()
+        try:
+            rc = p.wait(timeout=60 * slow)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = None
+        check(ok1 and ok2, "cpu: an interactive session: the prompt, a typed command answered")
+        check(ok3 and dt < 20 * slow, "cpu: Ctrl-C ends the running sleep 30 (/mnt/term/dev/cpunote), the shell goes on (%.1f s; Enter as CR)" % dt)
+        check(rc == 5, "cpu: exit 5 ends the session with status 5 (%s)" % rc)
+        rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
+        check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")
+        open(os.path.join(out, "devices2"), "w").write(pub(kd, "dev2") + "\n")
+        rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo should-not-run", devices=os.path.join(out, "devices2"))
+        check(rc != 0 and "did not mount" in e and "should-not-run" not in o, "cpu --devices: a device whose key the PC does not list is not served (%s)" % e.strip())
+        # ---- a plain program as a raw listener ----
+        if echo_where:
+            t = con.sh("echo 'listen tcp 7007 raw /bin/cat' > /net/ipifc ; cat /net/ipifc", 30)
+            check(t is not None and "listen tcp 7007 raw /bin/cat" in t, "/net/ipifc: a raw listener (listen tcp 7007 raw /bin/cat)")
+            ok = False
+            try:
+                h, _, pt = echo_where.partition(":")
+                sk = socket.create_connection((h, int(pt)), timeout=30 * slow)
+                sk.settimeout(30 * slow)
+                msg = b"echoed by cat on the device\n" * 20
+                sk.sendall(msg)
+                r = b""
+                while len(r) < len(msg):
+                    d = sk.recv(4096)
+                    if not d:
+                        break
+                    r += d
+                ok = r == msg
+                sk.close()
+            except OSError as ex:
+                info("echo: %s" % ex)
+            check(ok, "a plain program (cat) as a listener: the call's bytes in and out unchanged (560 bytes)")
+        time.sleep(2 * slow)
+        t = con.sh("ps", 30)
+        check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,
+              "afterwards: no cpu session and no extra shell left running")
+        t = con.sh("cat /proc/9p", 30)
+        m = re.search(r"connections (\d+) of", t or "")
+        info("/proc/9p afterwards: %s" % (m.group(0) if m else "?"))
+    finally:
+        for s in servers:
+            s.kill()
+            s.wait()
+
+
+def qemu_main(argv):
+    cmdline, build, out = argv[0].split(), argv[1], argv[2]
+    os.makedirs(out, exist_ok=True)
+    base = 41000 + (os.getpid() * 7 + int(time.time())) % 20000
+    cpu_port, echo_port = base, base + 1
+    nic = "user,net=192.168.7.0/24,host=192.168.7.1,hostfwd=tcp:127.0.0.1:%d-192.168.7.2:17013,hostfwd=tcp:127.0.0.1:%d-192.168.7.2:7007" % (cpu_port, echo_port)
+    k = cmdline.index("-kernel")
+    cmdline[k:k] = ["-nic", nic]
+    con = QemuConsole(cmdline, out)
+    try:
+        check(con.wait(r"hamsh\$ ", 120) is not None, "the system starts")
+        time.sleep(0.5)
+        con.sh("netd &", 30)
+        time.sleep(1)
+        t = con.sh("mount -a /srv/net /net ; cat /net/ipifc ; cat /net/ether0/ctl", 60)
+        check(t is not None and "listen tcp 17013 raw /bin/cpu -R" in t and "lan9118" in t,
+              "netd on the LAN9118 (/net/ether0): its default listeners include cpu -R on 17013, a raw stream")
+        run_checks(con, "127.0.0.1:%d" % cpu_port, "127.0.0.1:%d" % echo_port, out, build)
+    finally:
+        open(os.path.join(out, "console.txt"), "wb").write(con.buf)
+        con.close()
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if len(a) == 4 and a[0] == "--qemu":
+        qemu_main(a[1:])
+    elif len(a) == 3 and a[0] == "--usb":
+        import net9p_usb
+        net9p_usb.main(a[1], a[2], sys.modules[__name__])
+    else:
+        raise SystemExit(__doc__)
+    print("[net9p] %d checks, %d failures" % (nok + fails, fails))
+    sys.exit(1 if fails else 0)

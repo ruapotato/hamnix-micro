@@ -231,6 +231,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         stale[9] = 0
         sys_remove(&stale[0])
         k0 = k0 + 1
+    # the file every extra server serves (written now: on the Feather the
+    # servers' kernel stacks later leave / less than its reserve)
+    fd: int32 = sys_open_write("/tmp/p9file")
+    sys_write(fd, "on every mount\n", 15)
+    sys_close(fd)
     # the pipe: read end at /fd/12 (for exportfs), write end at /fd/13 (ours)
     pp: int32 = sys_pipechan()
     sys_fdbind(0, 12, 2, pp)
@@ -315,9 +320,6 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if pids[k] > 0 and mount_at(nm0, pa) == 0:
             nm = nm + 1
         k = k + 1
-    fd: int32 = sys_open_write("/tmp/p9file")
-    sys_write(fd, "on every mount\n", 15)
-    sys_close(fd)
     seen: uint32 = 0
     k = 0
     while k < nmore:

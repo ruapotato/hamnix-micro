@@ -9,6 +9,8 @@ function, [`usb.md`](usb.md)); this document is what runs on it:
   Plan 9's `/net` is (no kernel code: the kernel only has the Ethernet
   frames, `/net/ether0`);
 * **ping**, **nc**, and a library for programs to dial and listen;
+* **names**: `/etc/ndb`, the connection server `/net/cs` and the DNS
+  resolver `/net/dns`, served by netd (section 2a);
 * **ssh**, an SSH-2 server and client in one program;
 * **exportfs -n**, 9P over TCP (Linux: `mount -t 9p -o trans=tcp`);
 * **import** and **cpu**, 9P across machines (2026-12-04, [`9p.md`](9p.md),
@@ -90,7 +92,7 @@ its fingerprint). A shell on the device sees netd's files after `mount -a
 
 | file | |
 |--|--|
-| `/net/ipifc` | read: `addr 192.168.7.2/24`, `host 192.168.7.1` (what DHCP gives the PC), `mac`, `peer` (the PC's MAC), `dhcp on N` (offers made), `mtu 1500`, frame counters, the listeners. Write: a line of `/etc/net.conf` (section 3) |
+| `/net/ipifc` | read: `addr 192.168.7.2/24`, `host 192.168.7.1` (what DHCP gives the PC), `mac`, `peer` (the PC's MAC), `dhcp on N` (offers made), `dns 192.168.7.1 queries N` (the DNS server and the queries sent), `mtu 1500`, frame counters, the listeners. Write: a line of `/etc/net.conf` (section 3) |
 | `/net/tcp/clone` | opening it makes a conversation N; the open file is then N's `ctl` (Plan 9's clone) |
 | `/net/tcp/N/ctl` | read: `N`. Write: `connect A.B.C.D!PORT [SRV]` (the write is answered when the call is up, or fails with the reason: `connection refused`, `connection timed out`), `announce PORT [SRV]` (the next call to PORT), `stream SRV`, `hangup` |
 | `/net/tcp/N/data` | the bytes, read and written through 9P |
@@ -98,6 +100,8 @@ its fingerprint). A shell on the device sees netd's files after `mount -a
 | `/net/tcp/N/status` | `Established rx 1234 tx 5678 rto 200 srtt 11 retrans 0 stream` |
 | `/net/udp/...` | the same for UDP: a read or write of `data` is one datagram; `announce PORT` takes the first sender as the peer |
 | `/net/icmp/...` | ICMP echo: `connect A.B.C.D`; a write sends an echo request with the data, a read is a reply (its sequence number, then the data) |
+| `/net/cs` | the connection server: write `tcp!pc!ssh`, read `/net/tcp/clone 192.168.7.1!22` (section 2a) |
+| `/net/dns` | the DNS resolver: write `example.org` (or `example.org ip`), read `example.org ip 93.184.215.14` (section 2a) |
 
 A conversation lives while a file of it is open or a stream is attached;
 TCP's ends when the last goes (FIN; a reset for one not yet up).
@@ -158,6 +162,91 @@ net_write(&c, &buf[0], n)
 There is no socket system call and no poll: a program that waits on the
 network and on something else (ssh: the network and its shell) polls both
 with `nb` set and yields when neither had anything.
+
+## 2a. Names: /etc/ndb, /net/cs, /net/dns
+
+Plan 9's connection server (`ndb/cs`) and DNS resolver (`ndb/dns`), served
+by netd itself as `/net/cs` and `/net/dns` (no process of their own: on the
+Feather a process costs a 3.5 KB kernel stack). Programs that dial give
+names and `lib/net/dial.ad` asks `/net/cs`; `nc`, `ping` and `ssh` take
+names that way:
+
+```sh
+hamsh$ cat /etc/ndb
+sys=pc
+  dom=pc.test ip=192.168.7.1
+tcp=hm-echo port=7300
+dns=192.168.7.1
+hamsh$ csquery 'tcp!pc!ssh' 'icmp!pc' 'tcp!*!9fs'
+/net/tcp/clone 192.168.7.1!22
+/net/icmp/clone 192.168.7.1
+/net/tcp/clone *!564
+hamsh$ dnsquery files.test
+files.test ip 10.9.8.7
+files.test ip 10.9.8.6
+hamsh$ ssh hamnix@pc 'uname -a'        # nc pc 7300, ping pc: the same
+```
+
+(Quote the addresses at the shell: `*` and `$` mean something to it.)
+
+* **`/etc/ndb`**, Plan 9's ndb(6) format (Plan 9 keeps it in
+  `/lib/ndb/local`; here `/etc`, with `/etc/net.conf`, on the flash when
+  `/n/flash/etc` exists). An entry is a line that starts in the first column
+  and the lines indented below it; tuples `attr=value`; `#` starts a
+  comment. What is looked at: `sys=` and `dom=` with `ip=` (a host), `tcp=`
+  or `udp=` with `port=` (a service), `dns=` (the DNS server; the first one
+  in the file), and any attribute for `$attr`. The file is read at each
+  question (lines up to 127 bytes), so an edit counts at once.
+* **`/net/cs`**: write `net!host!service` (`net` is `tcp`, `udp`, `icmp`,
+  or `net` for tcp; `icmp!host` has no service), then each read gives one
+  line, `/net/tcp/clone A.B.C.D!PORT`, until there are no more (up to four,
+  one per address DNS gave). A host is a dotted address, `*` (an announce:
+  `/net/tcp/clone *!22`), `$attr` (the attribute's value in ndb:
+  `net!$dns!domain`), a name `/etc/ndb` knows, or else a name for DNS. A
+  service is a number, a name in ndb, or one of the well-known names
+  (`echo discard ftp ssh telnet smtp domain http ntp https 9fs`, Plan 9's
+  `/lib/ndb/common`). A translation that fails fails the write, with the
+  reason as the error: `cs: unknown protocol`, `cs: can't translate
+  service`, `dns: name does not exist`, `dns: no answer from the server`.
+* **`/net/dns`**: write `name` or `name ip` (also `name a`); each read
+  gives `name ip A.B.C.D`. A records only: the stack has no IPv6 beyond the
+  link-local echo, so AAAA would be no use.
+* **The resolver.** A query (recursion desired) goes over UDP from one port
+  of netd's to port 53 of the `dns=` server of `/etc/ndb`, or, without one,
+  of the PC at the other end of the link (`host` of `/etc/net.conf`: run a
+  forwarder there, for example dnsmasq on 192.168.7.1). No answer in 1 s:
+  asked again, then after 2 s more a third time, then the write fails
+  (about 5 s). The answer's A records are taken, wherever a CNAME chain put
+  them. Answers are remembered for their TTL (at most an hour), "no such
+  name" and "no address" for a minute, in `NET_DNSC` places (4 on the
+  Feather, 16 elsewhere; the one that ends first makes room). Names are
+  not case-sensitive (they are lowered); labels of letters, digits, `-` and
+  `_`, a name up to 63 bytes.
+* **How a write waits.** A write that needs DNS is answered when the
+  answer comes, as a `connect` is; netd's loop goes on meanwhile. Each open
+  file that has asked something holds one of `NET_NQ` places (2 on the
+  Feather, 4 elsewhere) until it is closed; `Tflush` drops a waiting
+  question.
+* **dial.** `net_dial(&c, "tcp!pc!ssh")`: an address whose host or service
+  is not numeric is written to `/net/cs` first, and the clone file and the
+  address of the answer are used; a numeric one goes to netd directly, as
+  before. `net_announce(&c, "tcp!*!ssh")` too. `ssh` keeps a server's key
+  in `known_hosts` under the name as typed, as OpenSSH does.
+
+**Costs.** netd: code +5.6 KB on the Feather (22,827 -> 28,385 bytes of
+text, -Oz), +7.4 KB on the Teensy (its programs run from RAM there); its
+data +160 bytes on the Feather, whose block stays 28 KB: the 512-byte
+buffer `/etc/net.conf` was read into is gone (the file is read by lines,
+as `/etc/ndb` is) and the never-read `fid_open` table with it; +1.3 KB on the
+Teensy. `nc` +432 bytes, `ping` +480, `ssh` +576 (the call through cs, longer
+names); `csquery` 1.8 KB, `dnsquery` 1.9 KB. The kernel: nothing. On the
+Feather `usb` and `netd` moved into the base `/bin` (it has 130 KB to spare):
+the overflow part had no room below 0xE0000 for netd's growth.
+
+**Not done**: PTR (address to name), AAAA, DNS over TCP (an answer that
+does not fit 1400 bytes is cut), the DHCP server handing the PC a DNS
+server, the device's own name (`sysname`), ndb's other files and its
+`database=` line, `cs`'s `!attr=value` queries.
 
 ## 3. /etc/net.conf
 
@@ -318,10 +407,11 @@ the first login.
 
 | program | flash | RAM while it runs |
 |--|--|--|
-| netd | 25.9 KB | a 28 KB block (24.5 KB of buffers: 4 conversations x 4 KB, two frames, 9P; its reader thread's 1 KB stack area; its own stack 2.5 KB, of which 1,744 bytes were used in the Renode run) |
+| netd | 25.9 KB (28.9 KB with `/net/cs` and `/net/dns`, 2026-12-04) | a 28 KB block (24.5 KB of buffers: 4 conversations x 4 KB, two frames, 9P; its reader thread's 1 KB stack area; its own stack 2.5 KB, of which 1,744 bytes were used in the Renode run) |
 | netrx | gone (2026-12-03) | it was a 3.5 KB block, a pipe and a process slot |
 | ssh (`-D`, a session) | 37.9 KB | 20 KB, plus the session's hamsh (28 KB at its prompt) |
-| nc, ping | 6.4 KB, 6.1 KB | 4 to 8 KB |
+| nc, ping | 6.5 KB, 6.3 KB (2026-12-04: names through `/net/cs`) | 4 to 8 KB |
+| csquery, dnsquery | 1.8 KB, 1.9 KB | 4 KB |
 | exportfs (`-n` added) | 12.7 KB (+1.3) | 12 KB |
 | import (2026-12-04) | 11.3 KB | while it runs: the program with a 6 KB stack; a mounted tree: 3 KB of kernel heap, no process |
 | cpu (2026-12-04) | 16.5 KB | an 8 KB block, plus the session's hamsh (28 KB) ([`9p.md`](9p.md), "import and cpu": the kernel heap is then nearly full) |
@@ -412,7 +502,7 @@ changes with every run.
 |--|--|
 | `make test` (section 2) | the crypto's known-answer tests on the PC (`tests/crypto/host.sh`: lib/crypto compiled by Adder's LLVM lane for x86-64; RFC 6234, 7748, 8032, 8439 vectors and an OpenSSH packet, generated against OpenSSL); TweetNaCl's files as recorded |
 | `make test-m4` (section 8) | `cryptotest`, the whole known-answer set, in the shell session on QEMU's Cortex-M4F |
-| `make test-nrf52` | `tests/nrf52/net_test.py` in Renode: the Feather image, frames through the USB controller model (ARP, ping, DHCP, a reset for a closed port, two calls at once into `nc -l` with a lost segment and two out of order, a call out with retransmission against a small window and MSS, UDP both ways, ping from the device, `/net`'s files); `usb_fn_test.py` with netd in pingd's place |
+| `make test-nrf52` | `tests/nrf52/net_test.py` in Renode: the Feather image, frames through the USB controller model (ARP, ping, DHCP, a reset for a closed port, two calls at once into `nc -l` with a lost segment and two out of order, a call out with retransmission against a small window and MSS, UDP both ways, ping from the device, `/net`'s files; names: the script is the DNS server on 192.168.7.1, with A answers, NXDOMAIN and silence: `/etc/ndb`, `csquery`, `dnsquery`, the cache, `nc new.test hm-echo` and `ping pc`; 51 checks); `usb_fn_test.py` with netd in pingd's place. The same script runs against the Teensy's image (`make test-teensy`, step `usbsys`). It never reaches a real network |
 | `make test-nrf52`, `make test-teensy` | `/dev/random`: two reads through Renode's RNG model (`renode_robot`); the TRNG driver against a register model in `tests/imxrt/drvtest.sh` (six checks: set-up, word order, a block boundary, continuing a block, ERR, a dead TRNG) |
 | the device | `ssh -T`: one vector of each primitive, and their times |
 
@@ -420,10 +510,9 @@ changes with every run.
 
 * **Wi-Fi** (version 2), and the **Teensy's USB controller driver**, without
   which the Teensy has no `/net/ether0` (its build has every program).
-* IPv6 beyond link-local echo; DNS; routing beyond the link; window
+* IPv6 beyond link-local echo; DNS beyond A records (section 2a); routing beyond the link; window
   scaling, SACK, keeping out-of-order segments; loopback (a conversation to
   the device's own address); UDP listeners with many peers.
-* SSH: rekeying, forwarding, sftp/scp, RSA or ECDSA keys, agent; known
-  hosts by name.
+* SSH: rekeying, forwarding, sftp/scp, RSA or ECDSA keys, agent.
 * The 9P data file's 30 s limit. (Plain programs as listeners: raw
   streams, 2026-12-04.)

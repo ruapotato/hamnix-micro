@@ -160,6 +160,8 @@ are not held.
 
 Text files rendered by the kernel when they are opened (`fs/procfs.ad`). They
 are what Hamnix's `ps`, `free`, `df` and `date` read, with Hamnix Micro's content.
+`/proc/<pid>/syscall` and `/proc/<pid>/mem` are the exceptions: a stream and
+a window on memory (`kernel/ktrace.ad`).
 
 | File | Content |
 |--|--|
@@ -177,7 +179,9 @@ are what Hamnix's `ps`, `free`, `df` and `date` read, with Hamnix Micro's conten
 | `/proc/keys` | write-only, on a board with the emulated keyboard: the text written is typed through the key matrix model |
 | `/proc/<pid>/ns` | the namespace of process `<pid>` as `bind` and `mount` commands in the order they were made; `self` stands for the reader ([`namespaces.md`](namespaces.md)) |
 | `/proc/<pid>/note` | write-only: a note for process `<pid>`, any text; one write is one note ([`notes.md`](notes.md)). Hamnix's shell built-in `kill PID` writes `kill` here |
-| `/proc/<pid>/ctl` | write-only: `kill`, `stop` (the process does not run until) `start` |
+| `/proc/<pid>/ctl` | write-only: `kill`, `stop` (the process does not run until) `start`; `hang`: the process's next `exec` leaves it stopped before the new program's first instruction (a tracer then writes `start`) |
+| `/proc/<pid>/syscall` | read: one line for every system call the process's threads finish while the file is open, as strace prints them: `92 write(1, "traced", 6) = 6` (the thread, the call, its arguments: a path as its string, a read's or write's data quoted, small numbers in decimal, the rest in hex; the result). A read waits for the next line; the file ends with the process. The process waits for room in the 1 KB ring while the reader is there, so nothing is lost while somebody reads. One reader per process, two processes at once; a process may not trace itself. `/bin/trace CMD` or `trace -p PID` ([`handbook.md`](handbook.md) 5.6a) |
+| `/proc/<pid>/mem` | read: the process's memory, the position is the address (`seek`); only its own block (code and data of a copied program; data, heap, stacks) and the `/bin` code it runs in place from flash; anywhere else reads nothing. Read-only |
 | `/proc/console` | the console's counters: bytes in, the input ring's peak, flow control, bytes dropped, the UART's overruns where the board counts them (and, for a driver that receives into DMA buffers, bytes lost there and `uart_resyncs`), 9P sessions on the console and how they ended, messages held back during them |
 | `/proc/svc/NAME`, `/proc/svc/ctl` | the shell's service supervisor: one line per service it has published; `ctl` takes `start NAME`, `stop NAME`, `restart NAME` ([`services.md`](services.md)) |
 

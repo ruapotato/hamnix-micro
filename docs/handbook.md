@@ -934,10 +934,12 @@ bytes a process. Measured (`thrtest bench`):
 | an uncontended `qlock` + `qunlock` (no system call) | 1.4 µs | 42 instructions |
 
 The kernel with threads, the new 9P client and `/proc/9p`, against main
-before them: the Feather (`-Oz`) 9.4 KB more code and 1.6 KB more static
-data (its room below `/bin` went from 51,696 to 42,840 bytes); the QEMU M7
-and the Teensy (`-O2`) 42 KB more code and 8.5 KB more static data (16 9P
-connections of 512 bytes).
+before them: the Feather (`-Oz`) 9.6 KB more code and 1.6 KB more static
+data (its room below `/bin` went from 51,696 to 42,736 bytes); the Teensy
+(`-O2`) 42 KB more code and 2.4 KB more static data (8 9P connections of
+176 bytes; a connection's tags, 384 bytes, come from the heap while it is
+mounted); the QEMU M7 the same code and 4.3 KB of static data (16
+connections).
 
 ## 7. System calls
 
@@ -1290,7 +1292,7 @@ exchanges `Tversion` and `Tattach` on it, and adds the namespace entry
 has `P9C_TAGS` tags (16; the Feather 4), so the processes and threads that
 share a mount have that many requests in flight at once and a read that
 the server answers late (a pipe, a network file) holds up nobody else;
-`P9C_MAX` connections (16; the Feather 6); an interrupted request is
+`P9C_MAX` connections (16 on QEMU, 8 on the Teensy, 6 on the Feather); an interrupted request is
 flushed (`Tflush`); `/proc/9p` shows each connection. The details are in
 "Many requests at once" below.
 
@@ -1849,7 +1851,7 @@ These follow from the design above; the README has the full list.
   few critical sections are long (`make irqoff` measures them).
 * **9P**: the kernel's client does not authenticate (servers on the device
   can require it: `exportfs -a`), keeps no cache, and has 16 requests in
-  flight per connection and 16 connections (the Feather 4 and 6;
+  flight per connection and 16 connections (the Teensy 8; the Feather 4 and 6;
   `P9C_TAGS`, `P9C_MAX`). Linux's v9fs mount of the device needs root and
   has not been run since the many-requests change.
 * **One I2C bus with no driver behind it on the real boards**, no SPI

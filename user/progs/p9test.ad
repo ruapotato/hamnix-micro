@@ -208,6 +208,13 @@ def t_reader(arg: uint64) -> int64:
         puts("\n")
         return cast[int64](fd)
     n: int64 = sys_read(fd, &gotb[arg * 16], 15)
+    if n <= 0:
+        e2: Array[64, uint8]
+        e2[0] = 0
+        sys_errstr(&e2[0], 64)
+        puts("p9 info: a waiting read of /n/p9t/fd/12 gave nothing: ")
+        puts(&e2[0])
+        puts("\n")
     sys_close(fd)
     got[arg] = n
     return n
@@ -299,6 +306,13 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         r1 = thr_new(t_reader, 1, 1024)
     if nread > 2:
         r2 = thr_new(t_reader, 2, 1024)
+    if r0 <= 0 or (nread > 1 and r1 <= 0) or (nread > 2 and r2 <= 0):
+        e3: Array[64, uint8]
+        e3[0] = 0
+        sys_errstr(&e3[0], 64)
+        puts("p9 info: a reader thread could not be made: ")
+        puts(&e3[0])
+        puts("\n")
     sys_sleep_ms(80)
     v = slurp("/n/p9t/tmp/p9file")      # a file in /: no kernel buffer to render, as /proc's would need
     k: uint32 = 0

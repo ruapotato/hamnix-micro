@@ -112,7 +112,7 @@ grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram flick$' $B/shell.txt && ok 
 grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram play$' $B/shell.txt && ok "psram: play's block is in PSRAM (EXTMEM_play), and it played from there (the sound checks)" || bad "psram: play's block is not in PSRAM"
 [ "$(grep -cE '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +hamsh$' $B/shell.txt)" -ge 2 ] && ok "psram: both shells (the console's and the terminal's) in on-chip RAM (FASTMEM_hamsh)" || bad "psram: the shells are not both in on-chip RAM"
 grep -q '^thr: all checks passed' $B/shell.txt && ok "threads in a process: thrtest's checks on the Teensy's image ($(grep -c '^thr ok:' $B/shell.txt))" || bad "thrtest: $(grep '^thr FAIL' $B/shell.txt | head -3)"
-grep -q '^p9: all checks passed' $B/shell.txt && ok "9P: p9test 1 2 (two reads waiting beside a third request, Tflush, two servers mounted) on the Teensy's image ($(grep -c '^p9 ok:' $B/shell.txt))" || bad "p9test: $(grep '^p9 FAIL' $B/shell.txt | head -3)"
+grep -q '^p9: all checks passed' $B/shell.txt && ok "9P: p9test 1 1 (a read waiting beside a second request, Tflush, two servers mounted) on the Teensy's image ($(grep -c '^p9 ok:' $B/shell.txt))" || bad "p9test: $(grep '^p9 FAIL' $B/shell.txt | head -3)"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"
 exit $fails

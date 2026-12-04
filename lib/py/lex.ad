@@ -1,0 +1,973 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/lex.ad -- hamsh's Python core: the tokenizer (Python's lexical
+# rules: INDENT/DEDENT from leading whitespace, implicit joining inside
+# brackets, every string prefix, numbers with `_`).  It reads a source
+# buffer that does not move while a module is compiled (the shell's string
+# arena, or the host's buffer) and makes one token at a time.
+
+from lib.py.obj import (
+    py_mkint, py_mkfloat, py_str_from, py_intern_bytes, py_raise_c, py_str_new, py_sptr,
+    py_exc_pending, PT_STR, PT_BYTES, E_SYNTAX, E_INDENT, V_NONE, V_TRUE, V_FALSE,
+)
+
+PK_EOF:     int32 = 0
+PK_NEWLINE: int32 = 1
+PK_INDENT:  int32 = 2
+PK_DEDENT:  int32 = 3
+PK_NAME:    int32 = 4     # lx_val: the interned name
+PK_NUM:     int32 = 5     # lx_val: an int or float value
+PK_STR:     int32 = 6     # lx_val: str value (after escapes)
+PK_BYTES:   int32 = 7     # lx_val: bytes value
+PK_FSTR:    int32 = 8     # lx_fs, lx_fe: the body in the source; lx_fraw: r prefix
+PK_OP:      int32 = 9     # lx_op
+PK_KW:      int32 = 10    # lx_op: KW_*
+PK_SHELL:   int32 = 11    # lx_val: the command line (str)
+PK_ERR:     int32 = 12
+
+# operators
+O_LPAR: int32 = 1
+O_RPAR: int32 = 2
+O_LSQB: int32 = 3
+O_RSQB: int32 = 4
+O_LBRACE: int32 = 5
+O_RBRACE: int32 = 6
+O_COMMA: int32 = 7
+O_COLON: int32 = 8
+O_SEMI: int32 = 9
+O_DOT: int32 = 10
+O_ASSIGN: int32 = 11
+O_ARROW: int32 = 12
+O_WALRUS: int32 = 13
+O_ELLIPSIS: int32 = 14
+O_AT: int32 = 15
+# binary operators (the order of BINOPS in lib/py/vm.ad)
+O_ADD: int32 = 20
+O_SUB: int32 = 21
+O_MUL: int32 = 22
+O_TRUEDIV: int32 = 23
+O_FLOORDIV: int32 = 24
+O_MOD: int32 = 25
+O_POW: int32 = 26
+O_LSHIFT: int32 = 27
+O_RSHIFT: int32 = 28
+O_AND: int32 = 29
+O_OR: int32 = 30
+O_XOR: int32 = 31
+O_MATMUL: int32 = 32
+# augmented: the binary operator + 20
+O_IADD: int32 = 40
+# comparisons
+O_LT: int32 = 60
+O_GT: int32 = 61
+O_LE: int32 = 62
+O_GE: int32 = 63
+O_EQ: int32 = 64
+O_NE: int32 = 65
+O_IN: int32 = 66
+O_NOTIN: int32 = 67
+O_IS: int32 = 68
+O_ISNOT: int32 = 69
+O_TILDE: int32 = 70
+
+# keywords
+KW_FALSE: int32 = 1
+KW_NONE: int32 = 2
+KW_TRUE: int32 = 3
+KW_AND: int32 = 4
+KW_AS: int32 = 5
+KW_ASSERT: int32 = 6
+KW_ASYNC: int32 = 7
+KW_AWAIT: int32 = 8
+KW_BREAK: int32 = 9
+KW_CLASS: int32 = 10
+KW_CONTINUE: int32 = 11
+KW_DEF: int32 = 12
+KW_DEL: int32 = 13
+KW_ELIF: int32 = 14
+KW_ELSE: int32 = 15
+KW_EXCEPT: int32 = 16
+KW_FINALLY: int32 = 17
+KW_FOR: int32 = 18
+KW_FROM: int32 = 19
+KW_GLOBAL: int32 = 20
+KW_IF: int32 = 21
+KW_IMPORT: int32 = 22
+KW_IN: int32 = 23
+KW_IS: int32 = 24
+KW_LAMBDA: int32 = 25
+KW_NONLOCAL: int32 = 26
+KW_NOT: int32 = 27
+KW_OR: int32 = 28
+KW_PASS: int32 = 29
+KW_RAISE: int32 = 30
+KW_RETURN: int32 = 31
+KW_TRY: int32 = 32
+KW_WHILE: int32 = 33
+KW_WITH: int32 = 34
+KW_YIELD: int32 = 35
+
+# --- state -------------------------------------------------------------------
+lx_src: Ptr[uint8]
+lx_end: uint64 = 0        # one past the last byte
+lx_pos: uint64 = 0
+lx_line: int32 = 1
+lx_bol: int32 = 1         # at the beginning of a logical line
+lx_depth: int32 = 0       # open brackets
+lx_ind: Array[64, uint16]
+lx_nind: uint64 = 1
+lx_dedents: int32 = 0     # DEDENTs still to give
+lx_eofnl: int32 = 0       # the NEWLINE before EOF was given
+
+# the current token
+lx_kind: int32 = 0
+lx_op: int32 = 0
+lx_val: uint32 = 0
+lx_tline: int32 = 0
+lx_fs: uint64 = 0
+lx_fe: uint64 = 0
+lx_fraw: int32 = 0
+lx_tstart: uint64 = 0     # where the token starts in the source
+lx_err: Ptr[uint8]
+lx_failed: int32 = 0
+
+# one token of look-ahead
+_lk_have: int32 = 0
+_lk_kind: int32 = 0
+_lk_op: int32 = 0
+_lk_val: uint32 = 0
+_lk_line: int32 = 0
+_lk_fs: uint64 = 0
+_lk_fe: uint64 = 0
+_lk_fraw: int32 = 0
+_lk_start: uint64 = 0
+
+
+def lx_init(src: Ptr[uint8], n: uint64):
+    lx_src = src
+    lx_end = n
+    lx_pos = 0
+    lx_line = 1
+    lx_bol = 1
+    lx_depth = 0
+    lx_ind[0] = 0
+    lx_nind = 1
+    lx_dedents = 0
+    lx_eofnl = 0
+    _lk_have = 0
+    lx_failed = 0
+    # a #! line is a comment already; skip a UTF-8 byte order mark
+    if n >= 3 and src[0] == 0xEF and src[1] == 0xBB and src[2] == 0xBF:
+        lx_pos = 3
+
+
+def lx_fail(msg: Ptr[uint8]):
+    if lx_failed == 0:
+        lx_failed = 1
+        lx_err = msg
+    lx_kind = PK_ERR
+
+
+def _c(i: uint64) -> uint8:
+    if i < lx_end:
+        return lx_src[i]
+    return 0
+
+
+def lx_isid0(c: uint8) -> int32:
+    if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c >= 128:
+        return 1
+    return 0
+
+
+def lx_isid(c: uint8) -> int32:
+    if lx_isid0(c) != 0 or (c >= 48 and c <= 57):
+        return 1
+    return 0
+
+
+def lx_next():
+    # advance to the next token
+    if _lk_have != 0:
+        _lk_have = 0
+        lx_kind = _lk_kind
+        lx_op = _lk_op
+        lx_val = _lk_val
+        lx_tline = _lk_line
+        lx_fs = _lk_fs
+        lx_fe = _lk_fe
+        lx_fraw = _lk_fraw
+        lx_tstart = _lk_start
+        return
+    _lx_scan()
+
+
+def lx_peek():
+    # look at the token after the current one (lk_*), keeping the current
+    if _lk_have != 0:
+        return
+    k: int32 = lx_kind
+    o: int32 = lx_op
+    v: uint32 = lx_val
+    l: int32 = lx_tline
+    fs: uint64 = lx_fs
+    fe: uint64 = lx_fe
+    fr: int32 = lx_fraw
+    st: uint64 = lx_tstart
+    _lx_scan()
+    _lk_kind = lx_kind
+    _lk_op = lx_op
+    _lk_val = lx_val
+    _lk_line = lx_tline
+    _lk_fs = lx_fs
+    _lk_fe = lx_fe
+    _lk_fraw = lx_fraw
+    _lk_start = lx_tstart
+    _lk_have = 1
+    lx_kind = k
+    lx_op = o
+    lx_val = v
+    lx_tline = l
+    lx_fs = fs
+    lx_fe = fe
+    lx_fraw = fr
+    lx_tstart = st
+
+
+def lx_peek_kind() -> int32:
+    lx_peek()
+    return _lk_kind
+
+
+def lx_peek_op() -> int32:
+    lx_peek()
+    return _lk_op
+
+
+def _lx_scan():
+    if lx_dedents > 0:
+        lx_dedents = lx_dedents - 1
+        lx_kind = PK_DEDENT
+        lx_tline = lx_line
+        return
+    while True:
+        if lx_bol != 0 and lx_depth == 0:
+            # measure the indentation of the next non-blank line
+            col: uint64 = 0
+            p: uint64 = lx_pos
+            while p < lx_end and (lx_src[p] == 32 or lx_src[p] == 9 or lx_src[p] == 12):
+                if lx_src[p] == 9:
+                    col = (col + 8) & 0xFFFFFFFFFFFFFFF8
+                elif lx_src[p] == 32:
+                    col = col + 1
+                p = p + 1
+            c: uint8 = _c(p)
+            if c == 35:                     # a comment line
+                while p < lx_end and lx_src[p] != 10:
+                    p = p + 1
+            if p < lx_end and (lx_src[p] == 10 or lx_src[p] == 13):
+                if lx_src[p] == 13 and _c(p + 1) == 10:
+                    p = p + 1
+                lx_pos = p + 1
+                lx_line = lx_line + 1
+                continue
+            if p < lx_end and lx_src[p] == 92 and (_c(p + 1) == 10 or _c(p + 1) == 13):
+                # a backslash alone joins with the next line
+                lx_pos = p + 2
+                lx_line = lx_line + 1
+                continue
+            lx_pos = p
+            lx_bol = 0
+            if p >= lx_end:
+                break
+            top: uint64 = cast[uint64](lx_ind[lx_nind - 1])
+            if col > top:
+                if lx_nind >= 64:
+                    lx_fail("too many levels of indentation")
+                    return
+                lx_ind[lx_nind] = cast[uint16](col)
+                lx_nind = lx_nind + 1
+                lx_kind = PK_INDENT
+                lx_tline = lx_line
+                return
+            if col < top:
+                n: int32 = 0
+                while lx_nind > 1 and cast[uint64](lx_ind[lx_nind - 1]) > col:
+                    lx_nind = lx_nind - 1
+                    n = n + 1
+                if cast[uint64](lx_ind[lx_nind - 1]) != col:
+                    lx_fail("unindent does not match any outer indentation level")
+                    return
+                lx_dedents = n - 1
+                lx_kind = PK_DEDENT
+                lx_tline = lx_line
+                return
+        # skip blanks and comments inside a line
+        while lx_pos < lx_end:
+            c2: uint8 = lx_src[lx_pos]
+            if c2 == 32 or c2 == 9 or c2 == 12:
+                lx_pos = lx_pos + 1
+            elif c2 == 35:
+                while lx_pos < lx_end and lx_src[lx_pos] != 10:
+                    lx_pos = lx_pos + 1
+            elif c2 == 92 and (_c(lx_pos + 1) == 10 or _c(lx_pos + 1) == 13):
+                if _c(lx_pos + 1) == 13 and _c(lx_pos + 2) == 10:
+                    lx_pos = lx_pos + 1
+                lx_pos = lx_pos + 2
+                lx_line = lx_line + 1
+            elif (c2 == 10 or c2 == 13) and lx_depth > 0:
+                if c2 == 13 and _c(lx_pos + 1) == 10:
+                    lx_pos = lx_pos + 1
+                lx_pos = lx_pos + 1
+                lx_line = lx_line + 1
+            else:
+                break
+        if lx_pos >= lx_end:
+            break
+        c3: uint8 = lx_src[lx_pos]
+        if c3 == 10 or c3 == 13:
+            lx_tline = lx_line
+            if c3 == 13 and _c(lx_pos + 1) == 10:
+                lx_pos = lx_pos + 1
+            lx_pos = lx_pos + 1
+            lx_line = lx_line + 1
+            lx_bol = 1
+            lx_kind = PK_NEWLINE
+            return
+        _lx_token()
+        return
+    # end of the input: a NEWLINE, the DEDENTs, then EOF
+    lx_tline = lx_line
+    lx_tstart = lx_end
+    if lx_eofnl == 0:
+        lx_eofnl = 1
+        lx_kind = PK_NEWLINE
+        return
+    if lx_nind > 1:
+        lx_nind = lx_nind - 1
+        lx_kind = PK_DEDENT
+        return
+    lx_kind = PK_EOF
+
+
+def _kw(p: Ptr[uint8], n: uint64) -> int32:
+    # the keyword code of the name p[0..n), 0 if it is not one
+    c: uint8 = p[0]
+    if n == 2:
+        if c == 97 and p[1] == 115:
+            return KW_AS
+        if c == 105 and p[1] == 102:
+            return KW_IF
+        if c == 105 and p[1] == 110:
+            return KW_IN
+        if c == 105 and p[1] == 115:
+            return KW_IS
+        if c == 111 and p[1] == 114:
+            return KW_OR
+        return 0
+    if _is(p, n, "False") != 0:
+        return KW_FALSE
+    if _is(p, n, "None") != 0:
+        return KW_NONE
+    if _is(p, n, "True") != 0:
+        return KW_TRUE
+    if c == 97:
+        if _is(p, n, "and") != 0:
+            return KW_AND
+        if _is(p, n, "assert") != 0:
+            return KW_ASSERT
+        if _is(p, n, "async") != 0:
+            return KW_ASYNC
+        if _is(p, n, "await") != 0:
+            return KW_AWAIT
+        return 0
+    if _is(p, n, "break") != 0:
+        return KW_BREAK
+    if _is(p, n, "class") != 0:
+        return KW_CLASS
+    if _is(p, n, "continue") != 0:
+        return KW_CONTINUE
+    if _is(p, n, "def") != 0:
+        return KW_DEF
+    if _is(p, n, "del") != 0:
+        return KW_DEL
+    if _is(p, n, "elif") != 0:
+        return KW_ELIF
+    if _is(p, n, "else") != 0:
+        return KW_ELSE
+    if _is(p, n, "except") != 0:
+        return KW_EXCEPT
+    if _is(p, n, "finally") != 0:
+        return KW_FINALLY
+    if _is(p, n, "for") != 0:
+        return KW_FOR
+    if _is(p, n, "from") != 0:
+        return KW_FROM
+    if _is(p, n, "global") != 0:
+        return KW_GLOBAL
+    if _is(p, n, "import") != 0:
+        return KW_IMPORT
+    if _is(p, n, "lambda") != 0:
+        return KW_LAMBDA
+    if _is(p, n, "nonlocal") != 0:
+        return KW_NONLOCAL
+    if _is(p, n, "not") != 0:
+        return KW_NOT
+    if _is(p, n, "pass") != 0:
+        return KW_PASS
+    if _is(p, n, "raise") != 0:
+        return KW_RAISE
+    if _is(p, n, "return") != 0:
+        return KW_RETURN
+    if _is(p, n, "try") != 0:
+        return KW_TRY
+    if _is(p, n, "while") != 0:
+        return KW_WHILE
+    if _is(p, n, "with") != 0:
+        return KW_WITH
+    if _is(p, n, "yield") != 0:
+        return KW_YIELD
+    return 0
+
+
+def _is(p: Ptr[uint8], n: uint64, s: Ptr[uint8]) -> int32:
+    i: uint64 = 0
+    while i < n:
+        if s[i] != p[i] or s[i] == 0:
+            return 0
+        i = i + 1
+    if s[n] != 0:
+        return 0
+    return 1
+
+
+def _op(o: int32, n: uint64):
+    lx_kind = PK_OP
+    lx_op = o
+    lx_pos = lx_pos + n
+
+
+def _lx_token():
+    lx_tline = lx_line
+    lx_tstart = lx_pos
+    c: uint8 = lx_src[lx_pos]
+    c1: uint8 = _c(lx_pos + 1)
+    c2: uint8 = _c(lx_pos + 2)
+    # names, keywords, string prefixes
+    if lx_isid0(c) != 0:
+        e: uint64 = lx_pos
+        while e < lx_end and lx_isid(lx_src[e]) != 0:
+            e = e + 1
+        n: uint64 = e - lx_pos
+        q: uint8 = _c(e)
+        if (q == 39 or q == 34) and n <= 2:
+            if _lx_prefixed(n, e) != 0:
+                return
+        p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](lx_src) + lx_pos)
+        k: int32 = _kw(p, n)
+        if k != 0:
+            lx_kind = PK_KW
+            lx_op = k
+            lx_pos = e
+            return
+        lx_val = py_intern_bytes(p, n)
+        lx_kind = PK_NAME
+        lx_pos = e
+        return
+    if (c >= 48 and c <= 57) or (c == 46 and c1 >= 48 and c1 <= 57):
+        _lx_number()
+        return
+    if c == 39 or c == 34:
+        _lx_string(lx_pos, 0, 0, 0)
+        return
+    if c == 40:
+        lx_depth = lx_depth + 1
+        _op(O_LPAR, 1)
+        return
+    if c == 41:
+        if lx_depth > 0:
+            lx_depth = lx_depth - 1
+        _op(O_RPAR, 1)
+        return
+    if c == 91:
+        lx_depth = lx_depth + 1
+        _op(O_LSQB, 1)
+        return
+    if c == 93:
+        if lx_depth > 0:
+            lx_depth = lx_depth - 1
+        _op(O_RSQB, 1)
+        return
+    if c == 123:
+        lx_depth = lx_depth + 1
+        _op(O_LBRACE, 1)
+        return
+    if c == 125:
+        if lx_depth > 0:
+            lx_depth = lx_depth - 1
+        _op(O_RBRACE, 1)
+        return
+    if c == 44:
+        _op(O_COMMA, 1)
+        return
+    if c == 59:
+        _op(O_SEMI, 1)
+        return
+    if c == 126:
+        _op(O_TILDE, 1)
+        return
+    if c == 58:
+        if c1 == 61:
+            _op(O_WALRUS, 2)
+            return
+        _op(O_COLON, 1)
+        return
+    if c == 46:
+        if c1 == 46 and c2 == 46:
+            _op(O_ELLIPSIS, 3)
+            return
+        _op(O_DOT, 1)
+        return
+    if c == 61:
+        if c1 == 61:
+            _op(O_EQ, 2)
+            return
+        _op(O_ASSIGN, 1)
+        return
+    if c == 33 and c1 == 61:
+        _op(O_NE, 2)
+        return
+    if c == 60:
+        if c1 == 60:
+            if c2 == 61:
+                _op(O_LSHIFT + 20, 3)
+                return
+            _op(O_LSHIFT, 2)
+            return
+        if c1 == 61:
+            _op(O_LE, 2)
+            return
+        if c1 == 62:
+            _op(O_NE, 2)
+            return
+        _op(O_LT, 1)
+        return
+    if c == 62:
+        if c1 == 62:
+            if c2 == 61:
+                _op(O_RSHIFT + 20, 3)
+                return
+            _op(O_RSHIFT, 2)
+            return
+        if c1 == 61:
+            _op(O_GE, 2)
+            return
+        _op(O_GT, 1)
+        return
+    if c == 42:
+        if c1 == 42:
+            if c2 == 61:
+                _op(O_POW + 20, 3)
+                return
+            _op(O_POW, 2)
+            return
+        if c1 == 61:
+            _op(O_MUL + 20, 2)
+            return
+        _op(O_MUL, 1)
+        return
+    if c == 47:
+        if c1 == 47:
+            if c2 == 61:
+                _op(O_FLOORDIV + 20, 3)
+                return
+            _op(O_FLOORDIV, 2)
+            return
+        if c1 == 61:
+            _op(O_TRUEDIV + 20, 2)
+            return
+        _op(O_TRUEDIV, 1)
+        return
+    if c == 45 and c1 == 62:
+        _op(O_ARROW, 2)
+        return
+    bo: int32 = 0
+    if c == 43:
+        bo = O_ADD
+    elif c == 45:
+        bo = O_SUB
+    elif c == 37:
+        bo = O_MOD
+    elif c == 38:
+        bo = O_AND
+    elif c == 124:
+        bo = O_OR
+    elif c == 94:
+        bo = O_XOR
+    elif c == 64:
+        if c1 == 61:
+            _op(O_MATMUL + 20, 2)
+            return
+        _op(O_AT, 1)
+        return
+    if bo != 0:
+        if c1 == 61:
+            _op(bo + 20, 2)
+            return
+        _op(bo, 1)
+        return
+    lx_fail("invalid character in the source")
+
+
+def _lx_prefixed(n: uint64, q: uint64) -> int32:
+    # a string with a prefix of n letters before the quote at q
+    raw: int32 = 0
+    byt: int32 = 0
+    fmt: int32 = 0
+    i: uint64 = 0
+    while i < n:
+        c: uint8 = lx_src[lx_pos + i] | 32
+        if c == 114:
+            raw = 1
+        elif c == 98:
+            byt = 1
+        elif c == 102:
+            fmt = 1
+        elif c == 117:
+            raw = raw
+        else:
+            return 0
+        i = i + 1
+    if byt != 0 and fmt != 0:
+        return 0
+    _lx_string(q, raw, byt, fmt)
+    return 1
+
+
+def _hexv(c: uint8) -> int32:
+    if c >= 48 and c <= 57:
+        return cast[int32](c) - 48
+    if c >= 97 and c <= 102:
+        return cast[int32](c) - 87
+    if c >= 65 and c <= 70:
+        return cast[int32](c) - 55
+    return -1
+
+
+def _lx_string(q: uint64, raw: int32, byt: int32, fmt: int32):
+    # the literal whose opening quote is at q
+    qc: uint8 = lx_src[q]
+    triple: int32 = 0
+    s: uint64 = q + 1
+    if _c(q + 1) == qc and _c(q + 2) == qc:
+        triple = 1
+        s = q + 3
+    # find the end
+    e: uint64 = s
+    while True:
+        if e >= lx_end:
+            lx_fail("unterminated string literal")
+            return
+        c: uint8 = lx_src[e]
+        if c == 92:
+            if _c(e + 1) == 10:
+                lx_line = lx_line + 1
+            e = e + 2
+            continue
+        if c == 10:
+            if triple == 0:
+                lx_fail("unterminated string literal")
+                return
+            lx_line = lx_line + 1
+        if c == qc:
+            if triple == 0:
+                break
+            if _c(e + 1) == qc and _c(e + 2) == qc:
+                break
+        e = e + 1
+    if triple != 0:
+        lx_pos = e + 3
+    else:
+        lx_pos = e + 1
+    if fmt != 0:
+        lx_kind = PK_FSTR
+        lx_fs = s
+        lx_fe = e
+        lx_fraw = raw
+        return
+    tag: uint32 = PT_STR
+    lx_kind = PK_STR
+    if byt != 0:
+        tag = PT_BYTES
+        lx_kind = PK_BYTES
+    lx_val = lx_decode(s, e, raw, tag)
+
+
+def lx_decode(s: uint64, e: uint64, raw: int32, tag: uint32) -> uint32:
+    # the value of the literal text src[s..e) with its escapes
+    n: uint64 = 0
+    i: uint64 = s
+    # pass 1: the length
+    while i < e:
+        c: uint8 = lx_src[i]
+        if c == 92 and raw == 0 and i + 1 < e:
+            i = i + 1
+            n = n + _esc(i, e, cast[Ptr[uint8]](0), &i)
+        else:
+            n = n + 1
+            i = i + 1
+    v: uint32 = py_str_new(tag, n)
+    if v == 0:
+        return 0
+    out: Ptr[uint8] = py_sptr(v)
+    i = s
+    k: uint64 = 0
+    while i < e:
+        c2: uint8 = lx_src[i]
+        if c2 == 92 and raw == 0 and i + 1 < e:
+            i = i + 1
+            k = k + _esc(i, e, cast[Ptr[uint8]](cast[uint64](out) + k), &i)
+        else:
+            out[k] = c2
+            k = k + 1
+            i = i + 1
+    return v
+
+
+def _utf8(cp: uint32, out: Ptr[uint8]) -> uint64:
+    if cp < 0x80:
+        if out != cast[Ptr[uint8]](0):
+            out[0] = cast[uint8](cp)
+        return 1
+    if cp < 0x800:
+        if out != cast[Ptr[uint8]](0):
+            out[0] = cast[uint8](0xC0 | (cp >> 6))
+            out[1] = cast[uint8](0x80 | (cp & 0x3F))
+        return 2
+    if cp < 0x10000:
+        if out != cast[Ptr[uint8]](0):
+            out[0] = cast[uint8](0xE0 | (cp >> 12))
+            out[1] = cast[uint8](0x80 | ((cp >> 6) & 0x3F))
+            out[2] = cast[uint8](0x80 | (cp & 0x3F))
+        return 3
+    if out != cast[Ptr[uint8]](0):
+        out[0] = cast[uint8](0xF0 | (cp >> 18))
+        out[1] = cast[uint8](0x80 | ((cp >> 12) & 0x3F))
+        out[2] = cast[uint8](0x80 | ((cp >> 6) & 0x3F))
+        out[3] = cast[uint8](0x80 | (cp & 0x3F))
+    return 4
+
+
+def _esc(i: uint64, e: uint64, out: Ptr[uint8], next: Ptr[uint64]) -> uint64:
+    # the escape after a backslash at src[i]; writes it to out (if not
+    # null), sets *next past it, returns its length in bytes
+    c: uint8 = lx_src[i]
+    r: uint8 = 0
+    next[0] = i + 1
+    if c == 110:
+        r = 10
+    elif c == 116:
+        r = 9
+    elif c == 114:
+        r = 13
+    elif c == 92:
+        r = 92
+    elif c == 39:
+        r = 39
+    elif c == 34:
+        r = 34
+    elif c == 48 and (i + 1 >= e or _c(i + 1) < 48 or _c(i + 1) > 55):
+        r = 0
+    elif c == 97:
+        r = 7
+    elif c == 98:
+        r = 8
+    elif c == 102:
+        r = 12
+    elif c == 118:
+        r = 11
+    elif c == 10:
+        return 0
+    elif c == 120:
+        h1: int32 = _hexv(_c(i + 1))
+        h2: int32 = _hexv(_c(i + 2))
+        if h1 >= 0 and h2 >= 0 and i + 2 < e:
+            next[0] = i + 3
+            r = cast[uint8](h1 * 16 + h2)
+        else:
+            r = 120
+    elif c >= 48 and c <= 55:
+        v: uint32 = 0
+        j: uint64 = i
+        while j < e and j < i + 3 and lx_src[j] >= 48 and lx_src[j] <= 55:
+            v = v * 8 + cast[uint32](lx_src[j] - 48)
+            j = j + 1
+        next[0] = j
+        r = cast[uint8](v & 0xFF)
+    elif c == 117 or c == 85:
+        nd: uint64 = 4
+        if c == 85:
+            nd = 8
+        cp: uint32 = 0
+        j2: uint64 = i + 1
+        while j2 < e and j2 < i + 1 + nd and _hexv(lx_src[j2]) >= 0:
+            cp = cp * 16 + cast[uint32](_hexv(lx_src[j2]))
+            j2 = j2 + 1
+        next[0] = j2
+        return _utf8(cp, out)
+    else:
+        # an unknown escape keeps its backslash
+        if out != cast[Ptr[uint8]](0):
+            out[0] = 92
+            out[1] = c
+        return 2
+    if out != cast[Ptr[uint8]](0):
+        out[0] = r
+    return 1
+
+
+def _lx_number():
+    p: uint64 = lx_pos
+    c: uint8 = lx_src[p]
+    base: int64 = 10
+    if c == 48 and (_c(p + 1) | 32) == 120:
+        base = 16
+        p = p + 2
+    elif c == 48 and (_c(p + 1) | 32) == 111:
+        base = 8
+        p = p + 2
+    elif c == 48 and (_c(p + 1) | 32) == 98:
+        base = 2
+        p = p + 2
+    if base != 10:
+        v: uint64 = 0
+        nd: int32 = 0
+        while p < lx_end:
+            ch: uint8 = lx_src[p]
+            if ch == 95:
+                p = p + 1
+                continue
+            d: int32 = _hexv(ch)
+            if d < 0 or cast[int64](d) >= base:
+                break
+            if v > (0x7FFFFFFFFFFFFFFF - cast[uint64](d)) / cast[uint64](base):
+                lx_fail("integer literal too large (hamsh integers are 64-bit)")
+                return
+            v = v * cast[uint64](base) + cast[uint64](d)
+            nd = nd + 1
+            p = p + 1
+        if nd == 0:
+            lx_fail("invalid number")
+            return
+        lx_pos = p
+        lx_kind = PK_NUM
+        lx_val = py_mkint(cast[int64](v))
+        return
+    # decimal: an int unless there is a '.', or an exponent
+    s: uint64 = p
+    isf: int32 = 0
+    while p < lx_end and ((lx_src[p] >= 48 and lx_src[p] <= 57) or lx_src[p] == 95):
+        p = p + 1
+    if p < lx_end and lx_src[p] == 46 and lx_isid0(_c(p + 1)) == 0:
+        isf = 1
+        p = p + 1
+        while p < lx_end and ((lx_src[p] >= 48 and lx_src[p] <= 57) or lx_src[p] == 95):
+            p = p + 1
+    if p < lx_end and (lx_src[p] | 32) == 101:
+        q: uint64 = p + 1
+        if _c(q) == 43 or _c(q) == 45:
+            q = q + 1
+        if _c(q) >= 48 and _c(q) <= 57:
+            isf = 1
+            p = q
+            while p < lx_end and lx_src[p] >= 48 and lx_src[p] <= 57:
+                p = p + 1
+    if p < lx_end and (lx_src[p] | 32) == 106:
+        lx_fail("complex numbers are not supported")
+        return
+    lx_pos = p
+    lx_kind = PK_NUM
+    if isf != 0:
+        lx_val = py_mkfloat(lx_parse_float(cast[Ptr[uint8]](cast[uint64](lx_src) + s), p - s))
+        return
+    v2: uint64 = 0
+    i: uint64 = s
+    while i < p:
+        if lx_src[i] != 95:
+            dd: uint64 = cast[uint64](lx_src[i] - 48)
+            if v2 > (0x7FFFFFFFFFFFFFFF - dd) / 10:
+                lx_fail("integer literal too large (hamsh integers are 64-bit)")
+                return
+            v2 = v2 * 10 + dd
+        i = i + 1
+    lx_val = py_mkint(cast[int64](v2))
+
+
+# --- decimal text to a double, correctly rounded for ordinary inputs ----------
+# Up to 19 significant digits are taken exactly as an integer; the power of
+# ten is applied with exact powers (10^0..10^22 are exact doubles), in one
+# step when it fits.
+_F10: Array[23, float64] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0, 100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0, 100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0]
+
+
+def lx_parse_float(p: Ptr[uint8], n: uint64) -> float64:
+    i: uint64 = 0
+    neg: int32 = 0
+    while i < n and (p[i] == 32 or p[i] == 9):
+        i = i + 1
+    if i < n and (p[i] == 43 or p[i] == 45):
+        if p[i] == 45:
+            neg = 1
+        i = i + 1
+    m: uint64 = 0
+    nd: int32 = 0
+    exp: int32 = 0
+    while i < n and ((p[i] >= 48 and p[i] <= 57) or p[i] == 95):
+        if p[i] != 95:
+            if nd < 19:
+                m = m * 10 + cast[uint64](p[i] - 48)
+                if m != 0:
+                    nd = nd + 1
+            else:
+                exp = exp + 1
+        i = i + 1
+    if i < n and p[i] == 46:
+        i = i + 1
+        while i < n and ((p[i] >= 48 and p[i] <= 57) or p[i] == 95):
+            if p[i] != 95:
+                if nd < 19:
+                    m = m * 10 + cast[uint64](p[i] - 48)
+                    if m != 0:
+                        nd = nd + 1
+                    exp = exp - 1
+            i = i + 1
+    if i < n and (p[i] | 32) == 101:
+        i = i + 1
+        es: int32 = 1
+        if i < n and (p[i] == 43 or p[i] == 45):
+            if p[i] == 45:
+                es = -1
+            i = i + 1
+        ev: int32 = 0
+        while i < n and p[i] >= 48 and p[i] <= 57:
+            if ev < 10000:
+                ev = ev * 10 + cast[int32](p[i] - 48)
+            i = i + 1
+        exp = exp + es * ev
+    x: float64 = cast[float64](m)
+    if m == 0:
+        x = 0.0
+    elif exp > 0:
+        while exp > 22:
+            x = x * 1.0e22
+            exp = exp - 22
+        x = x * _F10[exp]
+    elif exp < 0:
+        e2: int32 = 0 - exp
+        while e2 > 22:
+            x = x / 1.0e22
+            e2 = e2 - 22
+        x = x / _F10[e2]
+    if neg != 0:
+        return 0.0 - x
+    return x

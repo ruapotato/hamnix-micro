@@ -1,0 +1,1243 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/obj.ad -- hamsh's Python core: values, the object heap, the
+# collector, and the built-in object types (docs/hamsh-python.md).
+#
+# A value is 32 bits:
+#   v & 1 == 1   a small integer, (int32)v >> 1: -2^30 .. 2^30-1
+#   v == 0       no value (a function that returns 0 has raised: py_exc)
+#   otherwise    the byte offset of an object in the heap (8-aligned)
+# None, False and True are objects at the offsets 8, 24 and 40.
+#
+# An object is a header of two words and a body:
+#   word 0: bits 0-7 the type tag, bit 8 marked, bit 9 scanned,
+#           bits 10-31 the size of the whole object in 8-byte units
+#   word 1: the collector's (the new offset while it compacts)
+# The references an object holds are the FIRST words of its body (a
+# tuple and an array: word 0 of the body is the count, the references
+# follow), so the collector needs one number per type (_PY_NREF).
+#
+# The heap is one region the port gives (pyport_mem): the VM's value
+# stack at the bottom, then the heap, which grows upward.  Objects are
+# found by offset only: the region may move when it grows, and the
+# collector moves objects.  It runs only where nothing outside the VM's
+# stack and the roots holds an offset (py_gc_point, between bytecode
+# instructions): native code that calls back into Python keeps the values
+# it needs on the VM stack (py_push / py_peek).
+
+extern def pyport_mem(need: uint64) -> uint64        # region of at least need bytes: its address, 0 = no memory
+extern def pyport_write(fd: int32, buf: Ptr[uint8], n: uint64)
+extern def pyport_fclose(fd: int32)
+
+# --- type tags ----------------------------------------------------------
+PT_NONE:   uint32 = 1
+PT_BOOL:   uint32 = 2
+PT_INT:    uint32 = 3      # a boxed int64 (outside the small range)
+PT_FLOAT:  uint32 = 4
+PT_STR:    uint32 = 5      # [len][hash][bytes...0]
+PT_BYTES:  uint32 = 6      # same layout as str
+PT_RAW:    uint32 = 7      # [len][pad][bytes]: storage, no references
+PT_TUPLE:  uint32 = 8      # [n][v * n]
+PT_ARR:    uint32 = 9      # [n][v * n]: storage of lists, dicts, sets
+PT_LIST:   uint32 = 10     # [items arr][len]
+PT_DICT:   uint32 = 11     # [entries arr][index raw][used][fill]
+PT_SET:    uint32 = 12     # as a dict; the values are True
+PT_FSET:   uint32 = 13     # frozenset
+PT_BARR:   uint32 = 14     # bytearray: [data raw][len]
+PT_FUNC:   uint32 = 15     # [code][globals][defaults][kwdefaults][closure][name][uid]
+PT_CODE:   uint32 = 16     # see lib/py/comp.ad
+PT_CELL:   uint32 = 17     # [value]
+PT_CLASS:  uint32 = 18     # [name][bases][mro][dict][native type][flags][uid]
+PT_INST:   uint32 = 19     # [class][dict][native value][uid]
+PT_BOUND:  uint32 = 20     # [self][func]
+PT_NATIVE: uint32 = 21     # a built-in function: [self][name][id]
+PT_MODULE: uint32 = 22     # [name][dict]
+PT_GEN:    uint32 = 23     # [frame arr][func][state][...]
+PT_RANGE:  uint32 = 24     # [start][stop][step] (values)
+PT_ITER:   uint32 = 25     # [a][b][c][index][kind]
+PT_SLICE:  uint32 = 26     # [start][stop][step]
+PT_PROP:   uint32 = 27     # [fget][fset][fdel]
+PT_SMETH:  uint32 = 28     # staticmethod: [func]
+PT_CMETH:  uint32 = 29     # classmethod: [func]
+PT_SUPER:  uint32 = 30     # [type][obj]
+PT_NTAGS:  uint32 = 31
+
+# References at the start of each type's body (tuple and arr: counted).
+_PY_NREF: Array[32, uint8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 1, 6, 8, 1, 4, 3, 2, 2, 2, 3, 3, 3, 3, 3, 1, 1, 2, 0]
+
+V_NONE:  uint32 = 8
+V_FALSE: uint32 = 24
+V_TRUE:  uint32 = 40
+PY_HEAP0: uint32 = 56      # the first ordinary object
+
+SMALL_MAX: int64 = 1073741823
+SMALL_MIN: int64 = -1073741824
+
+# --- the region -----------------------------------------------------------
+py_region: uint64 = 0      # its address
+py_rsize:  uint64 = 0      # its size
+py_stk:    Ptr[uint32]     # the VM's value stack (bottom of the region)
+py_stkcap: uint64 = 0      # in values
+py_sp:     uint64 = 0      # values in use
+py_mem:    Ptr[uint8]      # the heap: offset 0
+py_hp:     uint64 = 0      # the next free offset
+py_hcap:   uint64 = 0      # the heap's size in bytes
+py_live:   uint64 = 0      # what the last collection left
+py_gcs:    uint64 = 0      # collections made
+py_nomem:  int32 = 0       # the region could not grow (since the last collection)
+
+# Roots that are not on the stack: types, modules, the intern table ...
+PY_NROOT: uint64 = 96
+py_root: Array[96, uint32]
+R_INTERN:  uint64 = 0      # the interned strings (a set)
+R_MODULES: uint64 = 1      # sys.modules (a dict)
+R_BUILTINS: uint64 = 2     # the builtins module's dict
+R_EXC:     uint64 = 3      # the exception being raised
+R_MAIN:    uint64 = 4      # the __main__ module's dict
+R_STRS:    uint64 = 5      # a tuple of strings the core uses by name
+R_PATH:    uint64 = 6      # sys.path (a list)
+R_ARGV:    uint64 = 7      # sys.argv
+R_TB:      uint64 = 8      # the traceback being built (a list)
+R_STOPV:   uint64 = 9      # the value a generator returned
+R_TYPES:   uint64 = 16     # .. 16 + PT_NTAGS: the class object of each type tag
+R_EXCS:    uint64 = 48     # .. the built-in exception classes (E_*)
+R_FILECLS_: uint64 = 88    # the class of file objects (lib/py/io.ad R_FILECLS)
+
+py_exc_pending: int32 = 0
+py_uid_next: uint32 = 1
+
+
+def py_init_heap(stack_values: uint64, heap_bytes: uint64) -> int32:
+    py_stkcap = stack_values
+    py_hcap = (heap_bytes + 7) & 0xFFFFFFFFFFFFFFF8
+    py_rsize = py_stkcap * 4 + py_hcap
+    a: uint64 = pyport_mem(py_rsize)
+    if a == 0:
+        return 0
+    py_region = a
+    _py_bind()
+    py_sp = 0
+    i: uint64 = 0
+    while i < PY_NROOT:
+        py_root[i] = 0
+        i = i + 1
+    # None, False, True
+    py_hp = 8
+    _py_fixed(PT_NONE, 0)
+    _py_fixed(PT_BOOL, 0)
+    _py_fixed(PT_BOOL, 1)
+    py_hp = PY_HEAP0
+    return 1
+
+
+def _py_fixed(t: uint32, x: uint32):
+    o: uint64 = py_hp
+    _w(o, t | (2 << 10))
+    _w(o + 4, 0)
+    _w(o + 8, x)
+    _w(o + 12, 0)
+    py_hp = o + 16
+
+
+def py_rebase(addr: uint64):
+    # the port moved the region (the shell's other arenas grew or shrank)
+    if py_region == 0:
+        return
+    py_region = addr
+    _py_bind()
+
+
+def _py_bind():
+    py_stk = cast[Ptr[uint32]](py_region)
+    py_mem = cast[Ptr[uint8]](py_region + py_stkcap * 4)
+
+
+# --- raw access -------------------------------------------------------------
+def _w(o: uint64, x: uint32):
+    cast[Ptr[uint32]](cast[uint64](py_mem) + o)[0] = x
+
+
+def _r(o: uint64) -> uint32:
+    return cast[Ptr[uint32]](cast[uint64](py_mem) + o)[0]
+
+
+def py_w(o: uint64, x: uint32):
+    cast[Ptr[uint32]](cast[uint64](py_mem) + o)[0] = x
+
+
+def py_r(o: uint64) -> uint32:
+    return cast[Ptr[uint32]](cast[uint64](py_mem) + o)[0]
+
+
+def py_p8(o: uint64) -> Ptr[uint8]:
+    return cast[Ptr[uint8]](cast[uint64](py_mem) + o)
+
+
+def py_tag(v: uint32) -> uint32:
+    # the type tag of an object (not for small ints)
+    return _r(cast[uint64](v)) & 0xFF
+
+
+def py_osize(o: uint64) -> uint64:
+    return cast[uint64](_r(o) >> 10) << 3
+
+
+# --- allocation -------------------------------------------------------------
+def _py_grow_heap(need: uint64) -> int32:
+    # make the heap at least `need` bytes
+    if need <= py_hcap:
+        return 1
+    n: uint64 = py_hcap + py_hcap / 2
+    if n < need:
+        n = need
+    n = (n + 4095) & 0xFFFFFFFFFFFFF000
+    a: uint64 = pyport_mem(py_stkcap * 4 + n)
+    if a == 0:
+        a = pyport_mem(py_stkcap * 4 + need)
+        if a == 0:
+            py_nomem = 1
+            return 0
+        n = need
+    py_region = a
+    py_hcap = n
+    py_rsize = py_stkcap * 4 + n
+    _py_bind()
+    return 1
+
+
+def py_alloc(tag: uint32, body: uint64) -> uint32:
+    # A new object of `body` bytes after the header, zeroed.  0 (and
+    # MemoryError pending) when there is no memory.
+    total: uint64 = (body + 8 + 7) & 0xFFFFFFFFFFFFFFF8
+    if py_hp + total > py_hcap:
+        if _py_grow_heap(py_hp + total) == 0:
+            return py_raise_nomem()
+    o: uint64 = py_hp
+    py_hp = o + total
+    p: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](py_mem) + o)
+    p[0] = tag | cast[uint32]((total >> 3) << 10)
+    i: uint64 = 1
+    n: uint64 = total >> 2
+    while i < n:
+        p[i] = 0
+        i = i + 1
+    return cast[uint32](o)
+
+
+# --- the value stack ----------------------------------------------------------
+def py_push(v: uint32) -> int32:
+    if py_sp >= py_stkcap:
+        if py_stack_grow(py_sp + 1) == 0:
+            return 0
+    py_stk[py_sp] = v
+    py_sp = py_sp + 1
+    return 1
+
+
+def py_pop() -> uint32:
+    py_sp = py_sp - 1
+    return py_stk[py_sp]
+
+
+def py_peek(i: uint64) -> uint32:
+    # the value i places below the top (0 = the top)
+    return py_stk[py_sp - 1 - i]
+
+
+def py_stack_grow(need: uint64) -> int32:
+    # A deeper stack: the heap moves up behind it (offsets do not change).
+    if need <= py_stkcap:
+        return 1
+    n: uint64 = py_stkcap + py_stkcap / 2
+    if n < need:
+        n = need
+    n = (n + 255) & 0xFFFFFFFFFFFFFF00
+    a: uint64 = pyport_mem(n * 4 + py_hcap)
+    if a == 0:
+        return 0
+    py_region = a
+    old: uint64 = py_region + py_stkcap * 4
+    _py_memmove(py_region + n * 4, old, py_hp)
+    py_stkcap = n
+    py_rsize = n * 4 + py_hcap
+    _py_bind()
+    return 1
+
+
+def _py_memmove(dst: uint64, src: uint64, n: uint64):
+    d: Ptr[uint8] = cast[Ptr[uint8]](dst)
+    s: Ptr[uint8] = cast[Ptr[uint8]](src)
+    if dst == src or n == 0:
+        return
+    if dst < src:
+        i: uint64 = 0
+        while i < n:
+            d[i] = s[i]
+            i = i + 1
+    else:
+        j: uint64 = n
+        while j > 0:
+            j = j - 1
+            d[j] = s[j]
+
+
+def py_memcpy(dst: Ptr[uint8], src: Ptr[uint8], n: uint64):
+    i: uint64 = 0
+    while i < n:
+        dst[i] = src[i]
+        i = i + 1
+
+
+# --- integers -----------------------------------------------------------------
+def py_isint(v: uint32) -> int32:
+    # a small int, a boxed int or a bool
+    if (v & 1) != 0:
+        return 1
+    if v == 0:
+        return 0
+    t: uint32 = py_tag(v)
+    if t == PT_INT or t == PT_BOOL:
+        return 1
+    return 0
+
+
+def py_is_small(v: uint32) -> int32:
+    return cast[int32](v & 1)
+
+
+def py_small(v: uint32) -> int64:
+    return cast[int64](cast[int32](v) >> 1)
+
+
+def py_mkint(x: int64) -> uint32:
+    if x >= SMALL_MIN and x <= SMALL_MAX:
+        return cast[uint32](cast[uint64](x << 1) | 1)
+    o: uint32 = py_alloc(PT_INT, 8)
+    if o == 0:
+        return 0
+    cast[Ptr[int64]](cast[uint64](py_mem) + o + 8)[0] = x
+    return o
+
+
+def py_intval(v: uint32) -> int64:
+    # the value of an int (small, boxed) or bool; callers check py_isint
+    if (v & 1) != 0:
+        return cast[int64](cast[int32](v) >> 1)
+    t: uint32 = py_tag(v)
+    if t == PT_INT:
+        return cast[Ptr[int64]](cast[uint64](py_mem) + v + 8)[0]
+    if t == PT_BOOL:
+        return cast[int64](_r(cast[uint64](v) + 8))
+    return 0
+
+
+def py_bool(x: int64) -> uint32:
+    if x != 0:
+        return V_TRUE
+    return V_FALSE
+
+
+# --- floats -------------------------------------------------------------------
+def py_mkfloat(x: float64) -> uint32:
+    o: uint32 = py_alloc(PT_FLOAT, 8)
+    if o == 0:
+        return 0
+    cast[Ptr[float64]](cast[uint64](py_mem) + o + 8)[0] = x
+    return o
+
+
+def py_floatval(v: uint32) -> float64:
+    return cast[Ptr[float64]](cast[uint64](py_mem) + v + 8)[0]
+
+
+def py_isfloat(v: uint32) -> int32:
+    if (v & 1) != 0 or v == 0:
+        return 0
+    if py_tag(v) == PT_FLOAT:
+        return 1
+    return 0
+
+
+# --- strings and bytes ----------------------------------------------------------
+def py_str_new(tag: uint32, n: uint64) -> uint32:
+    # an uninitialised str/bytes of n bytes (NUL behind them)
+    o: uint32 = py_alloc(tag, 8 + n + 1)
+    if o == 0:
+        return 0
+    _w(cast[uint64](o) + 8, cast[uint32](n))
+    return o
+
+
+def py_str_from(tag: uint32, src: Ptr[uint8], n: uint64) -> uint32:
+    o: uint32 = py_str_new(tag, n)
+    if o == 0:
+        return 0
+    py_memcpy(py_p8(cast[uint64](o) + 16), src, n)
+    return o
+
+
+def py_str_cstr(s: Ptr[uint8]) -> uint32:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return py_str_from(PT_STR, s, n)
+
+
+def py_slen(v: uint32) -> uint64:
+    return cast[uint64](_r(cast[uint64](v) + 8))
+
+
+def py_sptr(v: uint32) -> Ptr[uint8]:
+    # valid until the next allocation
+    return cast[Ptr[uint8]](cast[uint64](py_mem) + v + 16)
+
+
+def py_isstr(v: uint32) -> int32:
+    if (v & 1) != 0 or v == 0:
+        return 0
+    if py_tag(v) == PT_STR:
+        return 1
+    return 0
+
+
+def py_bytes_hash(p: Ptr[uint8], n: uint64) -> uint32:
+    # FNV-1a, never 0 (0 = not computed yet)
+    h: uint32 = 2166136261
+    i: uint64 = 0
+    while i < n:
+        h = (h ^ cast[uint32](p[i])) * 16777619
+        i = i + 1
+    h = h & 0x3FFFFFFF
+    if h == 0:
+        h = 1
+    return h
+
+
+def py_str_hash(v: uint32) -> uint32:
+    h: uint32 = _r(cast[uint64](v) + 12)
+    if h != 0:
+        return h
+    h = py_bytes_hash(py_sptr(v), py_slen(v))
+    _w(cast[uint64](v) + 12, h)
+    return h
+
+
+def py_str_eq(a: uint32, b: uint32) -> int32:
+    if a == b:
+        return 1
+    n: uint64 = py_slen(a)
+    if n != py_slen(b):
+        return 0
+    ha: uint32 = _r(cast[uint64](a) + 12)
+    hb: uint32 = _r(cast[uint64](b) + 12)
+    if ha != 0 and hb != 0 and ha != hb:
+        return 0
+    pa: Ptr[uint8] = py_sptr(a)
+    pb: Ptr[uint8] = py_sptr(b)
+    i: uint64 = 0
+    while i < n:
+        if pa[i] != pb[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def py_str_eqc(a: uint32, s: Ptr[uint8]) -> int32:
+    # a str equal to the C string s
+    n: uint64 = py_slen(a)
+    p: Ptr[uint8] = py_sptr(a)
+    i: uint64 = 0
+    while i < n:
+        if s[i] != p[i] or s[i] == 0:
+            return 0
+        i = i + 1
+    if s[n] != 0:
+        return 0
+    return 1
+
+
+def py_str_cmp(a: uint32, b: uint32) -> int32:
+    na: uint64 = py_slen(a)
+    nb: uint64 = py_slen(b)
+    pa: Ptr[uint8] = py_sptr(a)
+    pb: Ptr[uint8] = py_sptr(b)
+    i: uint64 = 0
+    while i < na and i < nb:
+        if pa[i] != pb[i]:
+            if pa[i] < pb[i]:
+                return -1
+            return 1
+        i = i + 1
+    if na < nb:
+        return -1
+    if na > nb:
+        return 1
+    return 0
+
+
+def py_str_concat(a: uint32, b: uint32) -> uint32:
+    na: uint64 = py_slen(a)
+    nb: uint64 = py_slen(b)
+    o: uint32 = py_str_new(py_tag(a), na + nb)
+    if o == 0:
+        return 0
+    py_memcpy(py_sptr(o), py_sptr(a), na)
+    py_memcpy(cast[Ptr[uint8]](cast[uint64](py_sptr(o)) + na), py_sptr(b), nb)
+    return o
+
+
+# The interned strings: names in code, attribute names.  A set of strs.
+def py_intern(v: uint32) -> uint32:
+    # the interned str equal to v (v itself the first time)
+    if py_root[R_INTERN] == 0:
+        s: uint32 = py_dict_new(PT_SET, 64)
+        if s == 0:
+            return 0
+        py_root[R_INTERN] = s
+    k: uint32 = py_set_find(py_root[R_INTERN], v)
+    if k != 0:
+        return k
+    if py_set_add(py_root[R_INTERN], v) == 0:
+        return 0
+    return v
+
+
+def py_intern_bytes(p: Ptr[uint8], n: uint64) -> uint32:
+    # p must not point into the heap (an allocation may move it)
+    if py_root[R_INTERN] != 0:
+        k: uint32 = _py_set_find_bytes(py_root[R_INTERN], p, n)
+        if k != 0:
+            return k
+    v: uint32 = py_str_from(PT_STR, p, n)
+    if v == 0:
+        return 0
+    return py_intern(v)
+
+
+def py_intern_cstr(s: Ptr[uint8]) -> uint32:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return py_intern_bytes(s, n)
+
+
+# --- tuples, arrays, lists ----------------------------------------------------------
+def py_tuple_new(tag: uint32, n: uint64) -> uint32:
+    o: uint32 = py_alloc(tag, 4 + n * 4)
+    if o == 0:
+        return 0
+    _w(cast[uint64](o) + 8, cast[uint32](n))
+    return o
+
+
+def py_tlen(t: uint32) -> uint64:
+    return cast[uint64](_r(cast[uint64](t) + 8))
+
+
+def py_tget(t: uint32, i: uint64) -> uint32:
+    return _r(cast[uint64](t) + 12 + i * 4)
+
+
+def py_tset(t: uint32, i: uint64, v: uint32):
+    _w(cast[uint64](t) + 12 + i * 4, v)
+
+
+def py_list_new(cap: uint64) -> uint32:
+    l: uint32 = py_alloc(PT_LIST, 8)
+    if l == 0:
+        return 0
+    if cap < 4:
+        cap = 4
+    if py_push(l) == 0:
+        return 0
+    a: uint32 = py_tuple_new(PT_ARR, cap)
+    l = py_pop()
+    if a == 0:
+        return 0
+    _w(cast[uint64](l) + 8, a)
+    return l
+
+
+def py_llen(l: uint32) -> uint64:
+    return cast[uint64](_r(cast[uint64](l) + 12))
+
+
+def py_lget(l: uint32, i: uint64) -> uint32:
+    return py_tget(_r(cast[uint64](l) + 8), i)
+
+
+def py_lset(l: uint32, i: uint64, v: uint32):
+    py_tset(_r(cast[uint64](l) + 8), i, v)
+
+
+def py_list_reserve(l: uint32, need: uint64) -> uint32:
+    # room for `need` items; returns the list (its offset does not change:
+    # allocation never collects), 0 on no memory
+    a: uint32 = _r(cast[uint64](l) + 8)
+    cap: uint64 = py_tlen(a)
+    if need <= cap:
+        return l
+    n: uint64 = cap * 2
+    if n < need:
+        n = need
+    na: uint32 = py_tuple_new(PT_ARR, n)
+    if na == 0:
+        return 0
+    a = _r(cast[uint64](l) + 8)
+    ln: uint64 = py_llen(l)
+    i: uint64 = 0
+    while i < ln:
+        py_tset(na, i, py_tget(a, i))
+        i = i + 1
+    _w(cast[uint64](l) + 8, na)
+    return l
+
+
+def py_list_append(l: uint32, v: uint32) -> int32:
+    ln: uint64 = py_llen(l)
+    if py_list_reserve(l, ln + 1) == 0:
+        return 0
+    py_lset(l, ln, v)
+    _w(cast[uint64](l) + 12, cast[uint32](ln + 1))
+    return 1
+
+
+def py_list_setlen(l: uint32, n: uint64):
+    _w(cast[uint64](l) + 12, cast[uint32](n))
+
+
+# --- dicts and sets -----------------------------------------------------------------
+# entries: an arr of 2*cap values (key, value) in insertion order; a
+# deleted entry has key 0.  index: with cap > 8, a raw table of 2*cap
+# uint32 slots (entry number + 1; 0 = empty), linear probing; with cap <= 8
+# none, and lookups scan the entries.
+def py_dict_new(tag: uint32, cap: uint64) -> uint32:
+    d: uint32 = py_alloc(tag, 16)
+    if d == 0:
+        return 0
+    if cap < 4:
+        cap = 4
+    if py_push(d) == 0:
+        return 0
+    if _py_dict_alloc(py_peek(0), cap) == 0:
+        py_pop()
+        return 0
+    return py_pop()
+
+
+def _py_dict_alloc(d: uint32, cap: uint64) -> int32:
+    e: uint32 = py_tuple_new(PT_ARR, cap * 2)
+    if e == 0:
+        return 0
+    _w(cast[uint64](d) + 8, e)
+    _w(cast[uint64](d) + 12, 0)
+    if cap > 8:
+        ix: uint32 = py_alloc(PT_RAW, 8 + cap * 8)
+        if ix == 0:
+            return 0
+        _w(cast[uint64](ix) + 8, cast[uint32](cap * 8))
+        _w(cast[uint64](d) + 12, ix)
+    _w(cast[uint64](d) + 16, 0)
+    _w(cast[uint64](d) + 20, 0)
+    return 1
+
+
+def py_dlen(d: uint32) -> uint64:
+    return cast[uint64](_r(cast[uint64](d) + 16))
+
+
+def py_dcap(d: uint32) -> uint64:
+    return py_tlen(_r(cast[uint64](d) + 8)) / 2
+
+
+def py_dfill(d: uint32) -> uint64:
+    return cast[uint64](_r(cast[uint64](d) + 20))
+
+
+def py_dkey(d: uint32, i: uint64) -> uint32:
+    # key of entry i (0 = deleted)
+    return py_tget(_r(cast[uint64](d) + 8), i * 2)
+
+
+def py_dval(d: uint32, i: uint64) -> uint32:
+    return py_tget(_r(cast[uint64](d) + 8), i * 2 + 1)
+
+
+def py_dsetval(d: uint32, i: uint64, v: uint32):
+    py_tset(_r(cast[uint64](d) + 8), i * 2 + 1, v)
+
+
+# Hash and equality of keys.  Strings, ints, floats, None, bools, tuples
+# and frozensets hash by value; other objects by their uid; lists, dicts and
+# sets are unhashable (py_hash returns 0 with TypeError pending).  User
+# classes with __hash__/__eq__ are handled in lib/py/vm.ad (py_hash_v,
+# py_eq_v), which these call.
+def py_hash(v: uint32) -> uint32:
+    if (v & 1) != 0:
+        h0: int64 = py_small(v)
+        return _py_hash_i(h0)
+    t: uint32 = py_tag(v)
+    if t == PT_STR or t == PT_BYTES:
+        return py_str_hash(v)
+    if t == PT_INT:
+        return _py_hash_i(py_intval(v))
+    if t == PT_BOOL:
+        return _py_hash_i(cast[int64](_r(cast[uint64](v) + 8)))
+    if t == PT_FLOAT:
+        f: float64 = py_floatval(v)
+        if f >= -9.0e18 and f <= 9.0e18:
+            fi: int64 = cast[int64](f)
+            if cast[float64](fi) == f:
+                return _py_hash_i(fi)
+        bits: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](py_mem) + v + 8)
+        return ((bits[0] ^ (bits[1] * 31)) & 0x3FFFFFFF) | 1
+    if t == PT_NONE:
+        return 0x1234567
+    return py_hash_v(v)
+
+
+def _py_hash_i(x: int64) -> uint32:
+    h: uint32 = cast[uint32](cast[uint64](x) ^ (cast[uint64](x) >> 32)) & 0x3FFFFFFF
+    if h == 0:
+        h = 0x2000000
+    return h
+
+
+def py_keq(a: uint32, b: uint32) -> int32:
+    # key equality: 1, 0, or -1 with an exception pending
+    if a == b:
+        return 1
+    if (a & 1) != 0 and (b & 1) != 0:
+        return 0
+    if (a & 1) == 0 and (b & 1) == 0:
+        ta: uint32 = py_tag(a)
+        tb: uint32 = py_tag(b)
+        if ta == PT_STR and tb == PT_STR:
+            return py_str_eq(a, b)
+        if ta == PT_STR or tb == PT_STR:
+            return 0
+    return py_eq_v(a, b)
+
+
+def _py_ix_slot(d: uint32, h: uint32, i: uint64) -> uint64:
+    # the offset of index slot i
+    return cast[uint64](_r(cast[uint64](d) + 12)) + 16 + i * 4
+
+
+def py_dict_find(d: uint32, key: uint32) -> int64:
+    # the entry number of key, -1 when absent, -2 on an exception
+    h: uint32 = py_hash(key)
+    if h == 0:
+        return -2
+    return _py_dict_find_h(d, key, h)
+
+
+def _py_dict_find_h(d: uint32, key: uint32, h: uint32) -> int64:
+    ix: uint32 = _r(cast[uint64](d) + 12)
+    if ix == 0:
+        fill: uint64 = py_dfill(d)
+        i: uint64 = 0
+        while i < fill:
+            k: uint32 = py_dkey(d, i)
+            if k == key:
+                return cast[int64](i)
+            if k != 0:
+                if (k & 1) == 0 and py_tag(k) == PT_STR and (key & 1) == 0 and py_tag(key) == PT_STR:
+                    if py_str_eq(k, key) != 0:
+                        return cast[int64](i)
+                else:
+                    e: int32 = py_keq(k, key)
+                    if e < 0:
+                        return -2
+                    if e > 0:
+                        return cast[int64](i)
+            i = i + 1
+        return -1
+    nslot: uint64 = py_dcap(d) * 2
+    s: uint64 = cast[uint64](h) % nslot
+    while True:
+        slot: uint32 = _r(cast[uint64](ix) + 16 + s * 4)
+        if slot == 0:
+            return -1
+        en: uint64 = cast[uint64](slot - 1)
+        k2: uint32 = py_dkey(d, en)
+        if k2 == key:
+            return cast[int64](en)
+        if k2 != 0:
+            e2: int32 = py_keq(k2, key)
+            if e2 < 0:
+                return -2
+            if e2 > 0:
+                return cast[int64](en)
+            ix = _r(cast[uint64](d) + 12)
+        s = s + 1
+        if s >= nslot:
+            s = 0
+    return -1
+
+
+def _py_set_find_bytes(d: uint32, p: Ptr[uint8], n: uint64) -> uint32:
+    # the str key with these bytes (the intern table), 0 when absent
+    h: uint32 = py_bytes_hash(p, n)
+    ix: uint32 = _r(cast[uint64](d) + 12)
+    if ix == 0:
+        fill: uint64 = py_dfill(d)
+        i: uint64 = 0
+        while i < fill:
+            k: uint32 = py_dkey(d, i)
+            if k != 0 and _py_str_is(k, h, p, n) != 0:
+                return k
+            i = i + 1
+        return 0
+    nslot: uint64 = py_dcap(d) * 2
+    s: uint64 = cast[uint64](h) % nslot
+    while True:
+        slot: uint32 = _r(cast[uint64](ix) + 16 + s * 4)
+        if slot == 0:
+            return 0
+        k2: uint32 = py_dkey(d, cast[uint64](slot - 1))
+        if k2 != 0 and _py_str_is(k2, h, p, n) != 0:
+            return k2
+        s = s + 1
+        if s >= nslot:
+            s = 0
+    return 0
+
+
+def _py_str_is(k: uint32, h: uint32, p: Ptr[uint8], n: uint64) -> int32:
+    if py_str_hash(k) != h or py_slen(k) != n:
+        return 0
+    q: Ptr[uint8] = py_sptr(k)
+    i: uint64 = 0
+    while i < n:
+        if q[i] != p[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def _py_dict_resize(d: uint32, cap: uint64) -> int32:
+    # rebuild with room for cap entries (deleted ones dropped)
+    if py_push(d) == 0:
+        return 0
+    e: uint32 = py_tuple_new(PT_ARR, cap * 2)
+    if e == 0:
+        py_pop()
+        return 0
+    ix: uint32 = 0
+    if cap > 8:
+        if py_push(e) == 0:
+            py_pop()
+            return 0
+        ix = py_alloc(PT_RAW, 8 + cap * 8)
+        e = py_pop()
+        if ix == 0:
+            py_pop()
+            return 0
+        _w(cast[uint64](ix) + 8, cast[uint32](cap * 8))
+    d = py_pop()
+    fill: uint64 = py_dfill(d)
+    n: uint64 = 0
+    i: uint64 = 0
+    while i < fill:
+        k: uint32 = py_dkey(d, i)
+        if k != 0:
+            py_tset(e, n * 2, k)
+            py_tset(e, n * 2 + 1, py_dval(d, i))
+            if ix != 0:
+                h: uint32 = py_hash(k)
+                nslot: uint64 = cap * 2
+                s: uint64 = cast[uint64](h) % nslot
+                while _r(cast[uint64](ix) + 16 + s * 4) != 0:
+                    s = s + 1
+                    if s >= nslot:
+                        s = 0
+                _w(cast[uint64](ix) + 16 + s * 4, cast[uint32](n + 1))
+            n = n + 1
+        i = i + 1
+    _w(cast[uint64](d) + 8, e)
+    _w(cast[uint64](d) + 12, ix)
+    _w(cast[uint64](d) + 16, cast[uint32](n))
+    _w(cast[uint64](d) + 20, cast[uint32](n))
+    return 1
+
+
+def py_dict_set(d: uint32, key: uint32, val: uint32) -> int32:
+    # d[key] = val; 1, or 0 with an exception pending
+    h: uint32 = py_hash(key)
+    if h == 0:
+        return 0
+    f: int64 = _py_dict_find_h(d, key, h)
+    if f == -2:
+        return 0
+    if f >= 0:
+        py_dsetval(d, cast[uint64](f), val)
+        return 1
+    fill: uint64 = py_dfill(d)
+    if fill >= py_dcap(d):
+        nc: uint64 = py_dlen(d) * 2
+        if nc < 4:
+            nc = 4
+        if py_push(key) == 0:
+            return 0
+        if py_push(val) == 0:
+            py_pop()
+            return 0
+        r: int32 = _py_dict_resize(d, nc)
+        val = py_pop()
+        key = py_pop()
+        if r == 0:
+            return 0
+        fill = py_dfill(d)
+    e: uint32 = _r(cast[uint64](d) + 8)
+    py_tset(e, fill * 2, key)
+    py_tset(e, fill * 2 + 1, val)
+    ix: uint32 = _r(cast[uint64](d) + 12)
+    if ix != 0:
+        nslot: uint64 = py_dcap(d) * 2
+        s: uint64 = cast[uint64](h) % nslot
+        while _r(cast[uint64](ix) + 16 + s * 4) != 0:
+            s = s + 1
+            if s >= nslot:
+                s = 0
+        _w(cast[uint64](ix) + 16 + s * 4, cast[uint32](fill + 1))
+    _w(cast[uint64](d) + 20, cast[uint32](fill + 1))
+    _w(cast[uint64](d) + 16, cast[uint32](py_dlen(d) + 1))
+    return 1
+
+
+def py_dict_get(d: uint32, key: uint32) -> uint32:
+    # the value, 0 when absent (no exception) -- check py_exc_pending
+    f: int64 = py_dict_find(d, key)
+    if f < 0:
+        return 0
+    return py_dval(d, cast[uint64](f))
+
+
+def py_dict_getc(d: uint32, name: Ptr[uint8]) -> uint32:
+    # lookup by a C string (names known to the core)
+    fill: uint64 = py_dfill(d)
+    i: uint64 = 0
+    while i < fill:
+        k: uint32 = py_dkey(d, i)
+        if k != 0 and (k & 1) == 0 and py_tag(k) == PT_STR and py_str_eqc(k, name) != 0:
+            return py_dval(d, i)
+        i = i + 1
+    return 0
+
+
+def py_dict_del(d: uint32, key: uint32) -> int64:
+    # remove key: 1, 0 when absent, -2 on an exception
+    f: int64 = py_dict_find(d, key)
+    if f == -2:
+        return -2
+    if f < 0:
+        return 0
+    e: uint32 = _r(cast[uint64](d) + 8)
+    py_tset(e, cast[uint64](f) * 2, 0)
+    py_tset(e, cast[uint64](f) * 2 + 1, 0)
+    _w(cast[uint64](d) + 16, cast[uint32](py_dlen(d) - 1))
+    # the index keeps pointing at the dead entry; lookups skip key 0.
+    # Rebuild when a quarter of the entries are dead.
+    if py_dfill(d) > 8 and py_dlen(d) * 4 < py_dfill(d) * 3:
+        if _py_dict_resize(d, py_dcap(d)) == 0:
+            return -2
+    return 1
+
+
+def py_dict_clear(d: uint32) -> int32:
+    return _py_dict_alloc(d, 4)
+
+
+def py_set_find(s: uint32, key: uint32) -> uint32:
+    f: int64 = py_dict_find(s, key)
+    if f < 0:
+        return 0
+    return py_dkey(s, cast[uint64](f))
+
+
+def py_set_add(s: uint32, key: uint32) -> int32:
+    return py_dict_set(s, key, V_TRUE)
+
+
+# --- exceptions ---------------------------------------------------------------------
+# The built-in exception classes, in py_root[R_EXCS + E_*] (made by
+# lib/py/vm.ad's py_init).
+E_BASE: uint64 = 0
+E_EXC: uint64 = 1
+E_ARITH: uint64 = 2
+E_ZERODIV: uint64 = 3
+E_OVERFLOW: uint64 = 4
+E_LOOKUP: uint64 = 5
+E_INDEX: uint64 = 6
+E_KEY: uint64 = 7
+E_VALUE: uint64 = 8
+E_TYPE: uint64 = 9
+E_NAME: uint64 = 10
+E_ATTR: uint64 = 11
+E_RUNTIME: uint64 = 12
+E_NOTIMPL: uint64 = 13
+E_RECURSION: uint64 = 14
+E_STOPITER: uint64 = 15
+E_GENEXIT: uint64 = 16
+E_KBINT: uint64 = 17
+E_SYSEXIT: uint64 = 18
+E_ASSERT: uint64 = 19
+E_IMPORT: uint64 = 20
+E_OS: uint64 = 21
+E_MEMORY: uint64 = 22
+E_UNBOUND: uint64 = 23
+E_SYNTAX: uint64 = 24
+E_INDENT: uint64 = 25
+E_UNICODE: uint64 = 26
+E_EOF: uint64 = 27
+E_MODNF: uint64 = 28
+E_STOPASYNC: uint64 = 29
+E_N: uint64 = 30
+
+
+def py_raise_nomem() -> uint32:
+    # MemoryError without allocating (an instance made at start)
+    py_root[R_EXC] = py_root[R_EXCS + E_N]
+    py_exc_pending = 1
+    return 0
+
+
+def py_raise_c(e: uint64, msg: Ptr[uint8]) -> uint32:
+    # raise the built-in exception e with the message msg; returns 0
+    m: uint32 = 0
+    if msg != cast[Ptr[uint8]](0):
+        m = py_str_cstr(msg)
+        if m == 0:
+            return 0
+    return py_raise_v(e, m)
+
+
+def py_raise_v(e: uint64, msg: uint32) -> uint32:
+    # raise e with the argument msg (0 = none)
+    x: uint32 = py_exc_new(py_root[R_EXCS + e], msg)
+    if x == 0:
+        return 0
+    py_root[R_EXC] = x
+    py_exc_pending = 1
+    return 0
+
+
+def py_raise_obj(x: uint32) -> uint32:
+    py_root[R_EXC] = x
+    py_exc_pending = 1
+    return 0
+
+
+# --- output ----------------------------------------------------------------------
+# A small buffer in front of fd 1 (and 2): print() writes many short pieces.
+_PY_OBUF: uint64 = 256
+py_obuf: Array[256, uint8]
+py_on: uint64 = 0
+py_ofd: int32 = 1
+
+
+def py_out(p: Ptr[uint8], n: uint64):
+    if py_on + n > _PY_OBUF:
+        py_flush()
+    if n >= _PY_OBUF:
+        pyport_write(py_ofd, p, n)
+        return
+    i: uint64 = 0
+    while i < n:
+        py_obuf[py_on + i] = p[i]
+        i = i + 1
+    py_on = py_on + n
+
+
+def py_outc(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    py_out(s, n)
+
+
+def py_flush():
+    if py_on > 0:
+        pyport_write(py_ofd, &py_obuf[0], py_on)
+        py_on = 0
+
+
+def py_err_out(s: Ptr[uint8]):
+    py_flush()
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    pyport_write(2, s, n)
+
+
+# --- the collector ---------------------------------------------------------------
+# Mark from the roots and the stack, then Lisp 2: give each live object its
+# new offset (word 1), rewrite every reference, slide the objects down.
+_GC_MARK: uint32 = 0x100
+_GC_SCAN: uint32 = 0x200
+_gc_stk: Ptr[uint32]
+_gc_cap: uint64 = 0
+_gc_n: uint64 = 0
+_gc_over: int32 = 0
+
+
+def _gc_push(v: uint32):
+    if v == 0 or (v & 1) != 0:
+        return
+    o: uint64 = cast[uint64](v)
+    if o >= py_hp:
+        return
+    h: uint32 = _r(o)
+    if (h & _GC_MARK) != 0:
+        return
+    _w(o, h | _GC_MARK)
+    if _gc_n < _gc_cap:
+        _gc_stk[_gc_n] = v
+        _gc_n = _gc_n + 1
+    else:
+        _gc_over = 1
+
+
+def _gc_nref(o: uint64) -> uint64:
+    t: uint32 = _r(o) & 0xFF
+    if t == PT_TUPLE or t == PT_ARR:
+        return py_tlen(cast[uint32](o))
+    return cast[uint64](_PY_NREF[t])
+
+
+def _gc_first(o: uint64) -> uint64:
+    # the offset of an object's first reference
+    t: uint32 = _r(o) & 0xFF
+    if t == PT_TUPLE or t == PT_ARR:
+        return o + 12
+    return o + 8
+
+
+def _gc_scan(v: uint32):
+    o: uint64 = cast[uint64](v)
+    _w(o, _r(o) | _GC_SCAN)
+    n: uint64 = _gc_nref(o)
+    f: uint64 = _gc_first(o)
+    i: uint64 = 0
+    while i < n:
+        _gc_push(_r(f + i * 4))
+        i = i + 1
+
+
+def _gc_mark_all():
+    while True:
+        while _gc_n > 0:
+            _gc_n = _gc_n - 1
+            _gc_scan(_gc_stk[_gc_n])
+        if _gc_over == 0:
+            return
+        # the mark stack overflowed: scan the heap for marked, unscanned objects
+        _gc_over = 0
+        o: uint64 = PY_HEAP0
+        while o < py_hp:
+            h: uint32 = _r(o)
+            if (h & _GC_MARK) != 0 and (h & _GC_SCAN) == 0:
+                _gc_scan(cast[uint32](o))
+                while _gc_n > 0:
+                    _gc_n = _gc_n - 1
+                    _gc_scan(_gc_stk[_gc_n])
+            o = o + py_osize(o)
+
+
+def _gc_fwd(v: uint32) -> uint32:
+    if v == 0 or (v & 1) != 0:
+        return v
+    if cast[uint64](v) < PY_HEAP0:
+        return v
+    return _r(cast[uint64](v) + 4)
+
+
+def py_gc():
+    # A collection.  Only where no native code holds an offset that is not
+    # on the stack (py_gc_point).
+    py_flush()
+    # the mark stack: the free space behind the heap
+    free: uint64 = py_hcap - py_hp
+    _gc_stk = cast[Ptr[uint32]](cast[uint64](py_mem) + py_hp)
+    _gc_cap = free / 4
+    _gc_n = 0
+    _gc_over = 0
+    i: uint64 = 0
+    while i < PY_NROOT:
+        _gc_push(py_root[i])
+        i = i + 1
+    i = 0
+    while i < py_sp:
+        _gc_push(py_stk[i])
+        i = i + 1
+    _gc_mark_all()
+    # new offsets
+    o: uint64 = PY_HEAP0
+    to: uint64 = PY_HEAP0
+    while o < py_hp:
+        h: uint32 = _r(o)
+        sz: uint64 = cast[uint64](h >> 10) << 3
+        if (h & _GC_MARK) != 0:
+            _w(o + 4, cast[uint32](to))
+            to = to + sz
+        elif (h & 0xFF) == PT_INST and py_root[R_FILECLS_] != 0 and _r(o + 8) == py_root[R_FILECLS_]:
+            # a file object nobody holds: its file is closed (lib/py/io.ad)
+            fv: uint32 = _r(o + 16)
+            if (fv & 1) != 0 and cast[int32](fv) >= 0:
+                pyport_fclose(cast[int32](fv) >> 2)
+        o = o + sz
+    # rewrite references
+    i = 0
+    while i < PY_NROOT:
+        py_root[i] = _gc_fwd(py_root[i])
+        i = i + 1
+    i = 0
+    while i < py_sp:
+        py_stk[i] = _gc_fwd(py_stk[i])
+        i = i + 1
+    o = PY_HEAP0
+    while o < py_hp:
+        h2: uint32 = _r(o)
+        if (h2 & _GC_MARK) != 0:
+            n: uint64 = _gc_nref(o)
+            f: uint64 = _gc_first(o)
+            j: uint64 = 0
+            while j < n:
+                _w(f + j * 4, _gc_fwd(_r(f + j * 4)))
+                j = j + 1
+        o = o + py_osize(o)
+    # slide
+    o = PY_HEAP0
+    while o < py_hp:
+        h3: uint32 = _r(o)
+        sz3: uint64 = cast[uint64](h3 >> 10) << 3
+        if (h3 & _GC_MARK) != 0:
+            dst: uint64 = cast[uint64](_r(o + 4))
+            _w(o, h3 & ~(_GC_MARK | _GC_SCAN))
+            _w(o + 4, 0)
+            if dst != o:
+                _py_memmove(cast[uint64](py_mem) + dst, cast[uint64](py_mem) + o, sz3)
+        o = o + sz3
+    py_hp = to
+    py_live = to
+    py_gcs = py_gcs + 1
+    py_nomem = 0
+    py_gc_moved()
+
+
+# What the heap may grow to before the next collection.
+py_gc_at: uint64 = 32768
+
+
+def py_gc_point() -> int32:
+    # Called between instructions.  1 when a collection ran.
+    if py_hp < py_gc_at:
+        return 0
+    py_gc()
+    # next time at twice what is live (at least 16 KB more)
+    n: uint64 = py_live * 2
+    if n < py_live + 16384:
+        n = py_live + 16384
+    py_gc_at = n
+    return 1

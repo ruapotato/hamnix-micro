@@ -1,0 +1,426 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/io.ad -- hamsh's Python core: files.  open() and its file objects,
+# and the `os` module, over the port's file functions (pyport_open ...:
+# the shell's system calls on the device).  A device file is a file:
+# open("/dev/gpio/13", "w").write("1") is how machine.Pin works
+# (lib/py/frozen.ad).
+from lib.py.obj import (
+    py_mem, py_r, py_w, py_tag, py_alloc, py_root, py_exc_pending, py_push, py_pop, py_peek,
+    py_sp, py_stk, py_mkint, py_intval, py_isint, py_small, py_bool, py_str_new, py_str_from,
+    py_str_cstr, py_slen, py_sptr, py_str_eqc, py_intern_cstr, py_tuple_new, py_tset,
+    py_list_new, py_list_append, py_llen, py_dict_new, py_dict_set, py_dict_get, py_raise_c,
+    py_raise_v, py_flush,
+    PT_STR, PT_BYTES, PT_BARR, PT_TUPLE, PT_DICT, PT_INST, PT_NATIVE, PT_CLASS, V_NONE, V_TRUE,
+    V_FALSE, R_EXCS, E_OS, E_VALUE, E_TYPE,
+)
+from lib.py.ops import py_sb_begin, py_sb_room, py_sb_end, py_sb_len, py_sb_addc, py_str, py_truthy
+from lib.py.bi import R_OBJECT, py_new_class, py_kwarg, py_shell_line
+from lib.py.mod import py_mod_fn, py_mod_set
+from lib.py.bi2 import py_barr_ptr, py_list_of, py_str_split
+
+extern def pyport_open(path: Ptr[uint8], mode: int32) -> int32
+extern def pyport_fread(fd: int32, buf: Ptr[uint8], n: uint64) -> int64
+extern def pyport_fwrite(fd: int32, buf: Ptr[uint8], n: uint64) -> int64
+extern def pyport_fclose(fd: int32)
+extern def pyport_fseek(fd: int32, off: int64, whence: int32) -> int64
+extern def pyport_fsop(op: int32, a: Ptr[uint8], b: Ptr[uint8]) -> int64
+extern def pyport_getcwd(buf: Ptr[uint8], n: uint64) -> int64
+
+NM_FILE: uint32 = 580          # .. 599: the file object's methods
+NM_OS: uint32 = 600            # .. 619: os's functions
+R_FILECLS: uint64 = 88
+
+
+def _cpath(v: uint32, out: Ptr[uint8]) -> int32:
+    # a str argument as a C string (256 bytes at most)
+    if (v & 1) != 0 or py_tag(v) != PT_STR:
+        py_raise_c(E_TYPE, "a path must be a str")
+        return 0
+    n: uint64 = py_slen(v)
+    if n > 255:
+        py_raise_c(E_VALUE, "path too long")
+        return 0
+    i: uint64 = 0
+    while i < n:
+        out[i] = py_sptr(v)[i]
+        i = i + 1
+    out[n] = 0
+    return 1
+
+
+def _oserr(what: Ptr[uint8], path: Ptr[uint8]) -> uint32:
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    py_sb_addc(sb, what)
+    py_sb_addc(sb, ": ")
+    py_sb_addc(sb, path)
+    m: uint32 = py_sb_end(sb, PT_STR)
+    if m == 0:
+        return 0
+    return py_raise_v(E_OS, m)
+
+
+def _file_class() -> uint32:
+    c: uint32 = py_root[R_FILECLS]
+    if c != 0:
+        return c
+    b: uint32 = py_tuple_new(PT_TUPLE, 1)
+    if b == 0:
+        return 0
+    py_tset(b, 0, py_root[R_OBJECT])
+    if py_push(b) == 0:
+        return 0
+    d: uint32 = py_dict_new(PT_DICT, 16)
+    if d == 0 or py_push(d) == 0:
+        py_pop()
+        return 0
+    names: Ptr[uint8] = _file_methods()
+    k: uint32 = 0
+    i: uint64 = 0
+    while names[i] != 0:
+        j: uint64 = i
+        while names[j] != 32 and names[j] != 0:
+            j = j + 1
+        nm: Array[24, uint8]
+        q: uint64 = 0
+        while i + q < j and q < 23:
+            nm[q] = names[i + q]
+            q = q + 1
+        nm[q] = 0
+        f: uint32 = py_alloc(PT_NATIVE, 12)
+        if f == 0:
+            py_sp = py_sp - 2
+            return 0
+        if py_push(f) == 0:
+            return 0
+        key: uint32 = py_intern_cstr(&nm[0])
+        f = py_pop()
+        if key == 0:
+            py_sp = py_sp - 2
+            return 0
+        py_w(cast[uint64](f) + 12, key)
+        py_w(cast[uint64](f) + 16, NM_FILE + k)
+        if py_dict_set(py_peek(0), key, f) == 0:
+            py_sp = py_sp - 2
+            return 0
+        k = k + 1
+        i = j
+        if names[i] == 32:
+            i = i + 1
+    c = py_new_class(py_intern_cstr("TextIOWrapper"), py_peek(1), py_peek(0), 0)
+    py_sp = py_sp - 2
+    py_root[R_FILECLS] = c
+    return c
+
+
+def _file_methods() -> Ptr[uint8]:
+    return "read readline readlines write close flush seek tell fileno __enter__ __exit__ __iter__ __next__ readinto"
+
+
+def py_open(base: uint64, n: uint64, kwn: uint32) -> uint32:
+    # open(path, mode="r")
+    np: uint64 = n
+    if kwn != 0:
+        np = n - py_tlen_(kwn)
+    if np < 1:
+        return py_raise_c(E_TYPE, "open() needs a path")
+    path: Array[256, uint8]
+    if _cpath(py_stk[base], &path[0]) == 0:
+        return 0
+    mv: uint32 = py_kwarg(base, n, kwn, "mode")
+    if np > 1:
+        mv = py_stk[base + 1]
+    m: int32 = 0
+    binary: int32 = 0
+    if mv != 0:
+        if (mv & 1) != 0 or py_tag(mv) != PT_STR:
+            return py_raise_c(E_TYPE, "open() mode must be a str")
+        i: uint64 = 0
+        while i < py_slen(mv):
+            c: uint8 = py_sptr(mv)[i]
+            if c == 119:
+                m = 1
+            elif c == 97:
+                m = 2
+            elif c == 43:
+                m = 3
+            elif c == 98:
+                binary = 1
+            i = i + 1
+    fd: int32 = pyport_open(&path[0], m)
+    if fd < 0:
+        if m == 0:
+            return _oserr("[Errno 2] No such file or directory", &path[0])
+        return _oserr("[Errno 13] cannot open", &path[0])
+    c2: uint32 = _file_class()
+    if c2 == 0:
+        pyport_fclose(fd)
+        return 0
+    o: uint32 = py_alloc(PT_INST, 16)
+    if o == 0:
+        pyport_fclose(fd)
+        return 0
+    py_w(cast[uint64](o) + 8, py_root[R_FILECLS])
+    # the native slot: fd << 1 | binary, as a small int (fd -1: closed)
+    py_w(cast[uint64](o) + 16, py_mkint(cast[int64](fd) * 2 + cast[int64](binary)))
+    return o
+
+
+def py_tlen_(t: uint32) -> uint64:
+    return cast[uint64](py_r(cast[uint64](t) + 8))
+
+
+def _fd_of(f: uint32, bin_out: Ptr[int32]) -> int32:
+    if (f & 1) != 0 or py_tag(f) != PT_INST or py_r(cast[uint64](f) + 8) != py_root[R_FILECLS]:
+        py_raise_c(E_TYPE, "not a file")
+        return -2
+    x: int64 = py_intval(py_r(cast[uint64](f) + 16))
+    bin_out[0] = cast[int32](x & 1)
+    fd: int64 = x >> 1
+    if fd < 0:
+        py_raise_c(E_VALUE, "I/O operation on closed file")
+        return -2
+    return cast[int32](fd)
+
+
+def _read_all(fd: int32, limit: int64, binary: int32, line: int32) -> uint32:
+    # up to limit bytes (-1: all; line: up to and with a newline)
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    got: int64 = 0
+    while limit < 0 or got < limit:
+        want: uint64 = 512
+        if line != 0:
+            want = 1
+        elif limit >= 0 and cast[uint64](limit - got) < want:
+            want = cast[uint64](limit - got)
+        buf: Array[512, uint8]
+        r: int64 = pyport_fread(fd, &buf[0], want)
+        if r <= 0:
+            break
+        d: Ptr[uint8] = py_sb_room(sb, cast[uint64](r))
+        if d == cast[Ptr[uint8]](0):
+            return 0
+        k: int64 = 0
+        while k < r:
+            d[cast[uint64](k)] = buf[cast[uint64](k)]
+            k = k + 1
+        got = got + r
+        if line != 0 and buf[0] == 10:
+            break
+    if binary != 0:
+        return py_sb_end(sb, PT_BYTES)
+    return py_sb_end(sb, PT_STR)
+
+
+def py_file_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    f: uint32 = py_stk[base]
+    binary: int32 = 0
+    fd: int32 = _fd_of(f, &binary)
+    if fd == -2:
+        if k == 4 and py_exc_pending != 0:
+            # close() of a closed file: nothing
+            py_exc_pending = 0
+            return V_NONE
+        return 0
+    if k == 0:
+        lim: int64 = -1
+        if n > 1 and py_stk[base + 1] != V_NONE:
+            lim = py_intval(py_stk[base + 1])
+        return _read_all(fd, lim, binary, 0)
+    if k == 1 or k == 12:
+        r: uint32 = _read_all(fd, -1, binary, 1)
+        if k == 12 and r != 0 and py_slen(r) == 0:
+            return 0
+        return r
+    if k == 2:
+        l: uint32 = py_list_new(4)
+        if l == 0 or py_push(l) == 0:
+            return 0
+        while True:
+            ln: uint32 = _read_all(fd, -1, binary, 1)
+            if ln == 0:
+                py_pop()
+                return 0
+            if py_slen(ln) == 0:
+                break
+            if py_list_append(py_peek(0), ln) == 0:
+                py_pop()
+                return 0
+        return py_pop()
+    if k == 3:
+        s: uint32 = py_stk[base + 1]
+        p: Ptr[uint8] = cast[Ptr[uint8]](0)
+        m: uint64 = 0
+        if (s & 1) == 0 and (py_tag(s) == PT_STR or py_tag(s) == PT_BYTES):
+            m = py_slen(s)
+        elif (s & 1) == 0 and py_tag(s) == PT_BARR:
+            m = py_llen(s)
+        else:
+            return py_raise_c(E_TYPE, "write() argument must be str or bytes")
+        # write in pieces through a local buffer (the heap may move)
+        done: uint64 = 0
+        while done < m:
+            buf: Array[256, uint8]
+            c: uint64 = 0
+            while c < 256 and done + c < m:
+                if py_tag(py_stk[base + 1]) == PT_BARR:
+                    buf[c] = py_barr_ptr(py_stk[base + 1])[done + c]
+                else:
+                    buf[c] = py_sptr(py_stk[base + 1])[done + c]
+                c = c + 1
+            w: int64 = pyport_fwrite(fd, &buf[0], c)
+            if w < 0:
+                return py_raise_c(E_OS, "[Errno 5] write failed")
+            done = done + c
+        return py_mkint(cast[int64](m))
+    if k == 4:
+        pyport_fclose(fd)
+        py_w(cast[uint64](py_stk[base]) + 16, py_mkint(-2))
+        return V_NONE
+    if k == 5:
+        return V_NONE
+    if k == 6:
+        off: int64 = py_intval(py_stk[base + 1])
+        wh: int32 = 0
+        if n > 2:
+            wh = cast[int32](py_intval(py_stk[base + 2]))
+        return py_mkint(pyport_fseek(fd, off, wh))
+    if k == 7:
+        return py_mkint(pyport_fseek(fd, 0, 1))
+    if k == 8:
+        return py_mkint(cast[int64](fd))
+    if k == 9 or k == 11:
+        return f
+    if k == 10:
+        pyport_fclose(fd)
+        py_w(cast[uint64](py_stk[base]) + 16, py_mkint(-2))
+        return V_FALSE
+    return py_raise_c(E_VALUE, "no such file method")
+
+
+def _os_names() -> Ptr[uint8]:
+    return "listdir remove mkdir rename chdir getcwd stat rmdir system uname getenv sync urandom ilistdir unlink"
+
+
+def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    path: Array[256, uint8]
+    path2: Array[256, uint8]
+    if k == 0 or k == 13:
+        p: Ptr[uint8] = "."
+        if n > 0:
+            if _cpath(py_stk[base], &path[0]) == 0:
+                return 0
+            p = &path[0]
+        fd: int32 = pyport_open(p, 0)
+        if fd < 0:
+            return _oserr("[Errno 2] No such file or directory", p)
+        text: uint32 = _read_all(fd, -1, 0, 0)
+        pyport_fclose(fd)
+        if text == 0:
+            return 0
+        l: uint32 = py_str_split(text, py_str_cstr("\n"), -1, 0, PT_STR)
+        if l == 0:
+            return 0
+        # drop the empty last piece
+        if py_llen(l) > 0 and py_slen(py_lget_(l, py_llen(l) - 1)) == 0:
+            py_w(cast[uint64](l) + 12, cast[uint32](py_llen(l) - 1))
+        return l
+    if k == 5:
+        b: Array[256, uint8]
+        r: int64 = pyport_getcwd(&b[0], 255)
+        if r < 0:
+            return py_str_cstr("/")
+        nn: uint64 = 0
+        while nn < 255 and b[nn] != 0:
+            nn = nn + 1
+        return py_str_from(PT_STR, &b[0], nn)
+    if k == 8:
+        # os.system(cmd): the shell's status
+        if (py_stk[base] & 1) != 0 or py_tag(py_stk[base]) != PT_STR:
+            return py_raise_c(E_TYPE, "system() takes a command line (str)")
+        py_flush()
+        return py_mkint(cast[int64](py_shell_line(py_stk[base])))
+    if k == 9:
+        return py_str_cstr("hamnix")
+    if k == 10:
+        return V_NONE
+    if k == 11:
+        return V_NONE
+    if k == 6:
+        if _cpath(py_stk[base], &path[0]) == 0:
+            return 0
+        st: Array[2, int64]
+        if pyport_fsop(6, &path[0], cast[Ptr[uint8]](&st[0])) < 0:
+            return _oserr("[Errno 2] No such file or directory", &path[0])
+        t: uint32 = py_tuple_new(PT_TUPLE, 10)
+        if t == 0:
+            return 0
+        i: uint64 = 0
+        while i < 10:
+            py_tset(t, i, py_mkint(0))
+            i = i + 1
+        if st[1] != 0:
+            py_tset(t, 0, py_mkint(0x4000))
+        else:
+            py_tset(t, 0, py_mkint(0x8000))
+        py_tset(t, 6, py_mkint(st[0]))
+        return t
+    if _cpath(py_stk[base], &path[0]) == 0:
+        return 0
+    op: int32 = 1
+    if k == 1 or k == 14:
+        op = 1
+    elif k == 2:
+        op = 2
+    elif k == 3:
+        op = 3
+        if _cpath(py_stk[base + 1], &path2[0]) == 0:
+            return 0
+    elif k == 4:
+        op = 4
+    elif k == 7:
+        op = 5
+    if pyport_fsop(op, &path[0], &path2[0]) < 0:
+        return _oserr("[Errno 2] cannot", &path[0])
+    return V_NONE
+
+
+def py_lget_(l: uint32, i: uint64) -> uint32:
+    a: uint32 = py_r(cast[uint64](l) + 8)
+    return py_r(cast[uint64](a) + 12 + i * 4)
+
+
+def py_os_module(m: uint32) -> int32:
+    # fill the os module's dict (lib/py/mod.ad makes the module)
+    names: Ptr[uint8] = _os_names()
+    k: uint32 = 0
+    i: uint64 = 0
+    while names[i] != 0:
+        j: uint64 = i
+        while names[j] != 32 and names[j] != 0:
+            j = j + 1
+        nm: Array[24, uint8]
+        q: uint64 = 0
+        while i + q < j and q < 23:
+            nm[q] = names[i + q]
+            q = q + 1
+        nm[q] = 0
+        if py_push(m) == 0:
+            return 0
+        if py_mod_fn(m, &nm[0], NM_OS + k) == 0:
+            py_pop()
+            return 0
+        m = py_pop()
+        k = k + 1
+        i = j
+        if names[i] == 32:
+            i = i + 1
+    if py_push(m) == 0:
+        return 0
+    py_mod_set(m, "sep", py_str_cstr("/"))
+    m = py_pop()
+    return 1

@@ -20,6 +20,7 @@
 #  10. out of memory: / filled until refusal, a burst of background jobs
 #  11. flash: the file system's own tests over a chip model (power cuts),
 #      then the system across emulator restarts with the chip's content kept
+#  13. the hamsh language engine (lib/py) on the PC: the compatibility corpus
 # Exit status is non-zero if anything fails.  Every check is counted: a check
 # that does not run makes the count wrong, which is a failure.
 set -uo pipefail
@@ -36,7 +37,7 @@ OBJCOPY="${OBJCOPY:-llvm-objcopy}"
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
-ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12}"
+ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12 13}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
 # system reset; -no-reboot turns the reset into the end of the emulator run.
@@ -1366,6 +1367,16 @@ cat $B/fuzz_console.log
 [ $frc -eq 0 ] && ok "console: $(grep -c '^\[fuzz\] ok' $B/fuzz_console.log) streams nobody typed (a terminal's echo of the shell's own output, modem probes, a broken handshake, random bytes): the shell answers afterwards, one shell, nothing was started" || bad "console: $(grep -c '^\[fuzz\] FAIL' $B/fuzz_console.log) streams left the shell wrong ($B/fuzz_console.log)"
 else
 echo "[test] (recorded on the Cortex-M7 QEMU machine; not repeated on $MACHINE)"
+fi
+fi
+if want 13; then
+echo "[test] === 13. the hamsh language engine (lib/py) on the PC: the compatibility corpus (tests/pycompat: MicroPython-style scripts and MicroPython's tests/basics)"
+if B=$B/pyhost ADDER=$ADDER bash tests/pycompat/host.sh > $B/pyhost.log 2>&1; then
+    python3 -I tests/pycompat/hostrun.py $B/pyhost/pyhost --check tests/pycompat/passing.txt > $B/pycompat.log 2>&1; prc=$?
+    grep '^\[pyhost\]' $B/pycompat.log | grep -v REGRESSION
+    [ $prc -eq 0 ] && ok "engine: $(sed -n 's/^\[pyhost\] all: //p' $B/pycompat.log); none of the $(grep -vc '^#' tests/pycompat/passing.txt) that passed before fails" || bad "engine: a test that passed before fails ($B/pycompat.log)"
+else
+    bad "engine: the PC build failed ($B/pyhost.log)"
 fi
 fi
 echo

@@ -234,3 +234,24 @@ place.
   like tests/nrf52/renode/HmNrfUsbd.cs) and tests/imxrt/usb_t41_test.py:
   this tree's own, from the same manual and USB 2.0.
 
+
+## The hamsh language engine (2026-12-04)
+
+* lib/py/*.ad (the tokenizer, parser, compiler, bytecode VM, object heap
+  and collector, built-in types and modules of hamsh's Python): this
+  tree's own, written from the Python language reference and library
+  documentation (docs.python.org, 3.12) for the semantics, and from
+  CPython's observable behaviour (its output for the corpus).  The
+  bytecode is our own design in the manner of CPython's before 3.11 (a
+  value stack, a block stack for try/with); no CPython or MicroPython code
+  was read or copied for it.  Float to text is Steele and White's / Guy
+  Steele's "Dragon4" (free-format and fixed-format digit generation with
+  big integers), from the 1990 PLDI paper, written fresh.
+* tests/pycompat/basics/*.py: 410 files copied unmodified from MicroPython's
+  tests/basics (github.com/micropython/micropython, commit
+  cb9c46b274a3eb114c114f55e23d859885c8f68b, 2026-12-04; MIT licence,
+  Copyright (c) 2013-2026 Damien P. George and contributors; the licence
+  is tests/pycompat/basics/LICENSE).  Their .exp files are what CPython 3.13
+  printed for them (tests/pycompat/basics/PROVENANCE); the 67 that come
+  with an .exp of MicroPython's own were taken from it as it is.
+* tests/pycompat/scripts, tests/pycompat/bench: this tree's own.

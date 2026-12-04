@@ -1,0 +1,1568 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/mod.ad -- hamsh's Python core: import, the built-in modules (sys,
+# math, time/utime, gc, micropython; the port adds machine, os ...), the
+# math functions, and what the shell calls: py_start, py_run_file,
+# py_run_string.
+#
+# import NAME looks in sys.modules, then the built-in modules, then the
+# port's, then for NAME.py or NAME/__init__.py in each directory of
+# sys.path (the script's directory first, then /lib/hamsh and /lib).
+from lib.py.obj import (
+    py_mem, py_r, py_w, py_tag, py_alloc, py_root, py_exc_pending, py_push, py_pop, py_peek,
+    py_sp, py_stk, py_mkint, py_intval, py_isint, py_small, py_mkfloat, py_floatval,
+    py_isfloat, py_bool, py_str_new, py_str_from, py_str_cstr, py_slen, py_sptr, py_str_eq,
+    py_str_eqc, py_intern, py_intern_cstr, py_intern_bytes, py_tuple_new, py_tlen, py_tget,
+    py_tset, py_list_new, py_llen, py_lget, py_lset, py_list_append, py_list_setlen,
+    py_dict_new, py_dlen, py_dfill, py_dkey, py_dval, py_dict_set, py_dict_get,
+    py_dict_find, py_dict_del, py_raise_c, py_raise_v, py_raise_obj, py_memcpy, py_flush,
+    py_init_heap, py_gc, py_hp, py_hcap, py_live, py_gcs, py_stkcap, py_ofd, py_out, py_outc,
+    py_err_out,
+    PT_STR, PT_BYTES, PT_TUPLE, PT_LIST, PT_DICT, PT_SET, PT_MODULE, PT_INST, PT_CLASS,
+    PT_NATIVE, PT_FUNC, PT_FLOAT, V_NONE, V_TRUE, V_FALSE, R_MODULES, R_BUILTINS, R_EXC,
+    R_MAIN, R_PATH, R_ARGV, R_TB, R_EXCS, E_IMPORT, E_MODNF, E_VALUE, E_TYPE, E_SYSEXIT,
+    E_OVERFLOW, E_ZERODIV, E_KBINT, E_SYNTAX, E_MEMORY,
+)
+from lib.py.ops import (
+    py_type, py_cls_name, py_exc_is, py_getattr_opt, py_getattr, py_setattr, py_repr,
+    py_str, py_name, py_truthy, py_tofloat, py_isnum, py_isnan, py_isinf, py_sb_begin,
+    py_sb_addc, py_sb_addstr, py_sb_end, py_sb_int, py_sb_byte, py_raise_type, py_pair,
+    py_iter, py_next, py_float_digits,
+    N_NAME, N_FILE, N_MAIN, N_DICT,
+)
+from lib.py.vm import (
+    py_call0, py_call1, py_call2, py_call_n, py_exc_now, py_exc_clear, py_exc_args,
+    py_exc_new, py_print_exc, py_exec_source, py_run_code, py_handled, py_fp, F_GLOBALS,
+    py_err_bytes, py_calls,
+)
+from lib.py.comp import py_compile, py_syntax_line, py_comp_file
+from lib.py.bi import (
+    py_init, py_toint, py_kwarg, py_builtin, R_SYSMOD, R_EMPTY, R_PORTMOD, R_SCRIPTDIR,
+    R_OBJECT, NM_MOD, py_new_class,
+)
+from lib.py.bi2 import py_list_of, py_str_split
+from lib.py.bi3 import py_to_float
+from lib.py.io import py_os_module
+from lib.py.frozen import py_frozen
+from lib.py.pstruct import _struct_names, NM_STRUCT
+
+extern def pyport_read_file(path: Ptr[uint8], n_out: Ptr[uint64]) -> uint64
+extern def pyport_read_done(p: uint64, n: uint64)
+extern def pyport_ticks_ms() -> uint64
+extern def pyport_ticks_us() -> uint64
+extern def pyport_sleep_ms(ms: uint64)
+extern def pyport_module(name: Ptr[uint8], n: uint64) -> int32
+extern def pyport_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32
+extern def pyport_mem_free() -> uint64
+
+# module numbers: function id = NM_MOD + module * 50 + function
+M_SYS: uint32 = 0
+M_MATH: uint32 = 1
+M_TIME: uint32 = 2
+M_GC: uint32 = 3
+M_MPY: uint32 = 4
+M_PORT: uint32 = 10       # and up: the port's (pyport_call)
+
+
+def _mod_names() -> Ptr[uint8]:
+    return "sys math time gc micropython"
+
+
+def _sys_fns() -> Ptr[uint8]:
+    return "exit print_exception exc_info getsizeof"
+
+
+def _math_fns() -> Ptr[uint8]:
+    return "sqrt sin cos tan asin acos atan atan2 exp log log10 log2 pow floor ceil trunc fabs fmod isnan isinf isfinite degrees radians hypot copysign frexp ldexp modf gcd factorial isclose expm1 log1p sinh cosh tanh"
+
+
+def _time_fns() -> Ptr[uint8]:
+    return "time sleep sleep_ms sleep_us ticks_ms ticks_us ticks_cpu ticks_add ticks_diff time_ns monotonic localtime gmtime"
+
+
+def _gc_fns() -> Ptr[uint8]:
+    return "collect mem_free mem_alloc enable disable isenabled threshold"
+
+
+def _mpy_fns() -> Ptr[uint8]:
+    return "const mem_info opt_level native viper heap_lock heap_unlock alloc_emergency_exception_buf schedule stack_use qstr_info"
+
+
+def _word_ix(s: Ptr[uint8], name: Ptr[uint8], n: uint64) -> int64:
+    i: uint64 = 0
+    k: int64 = 0
+    while s[i] != 0:
+        j: uint64 = i
+        while s[j] != 32 and s[j] != 0:
+            j = j + 1
+        if j - i == n:
+            m: uint64 = 0
+            while m < n and s[i + m] == name[m]:
+                m = m + 1
+            if m == n:
+                return k
+        i = j
+        if s[i] == 32:
+            i = i + 1
+        k = k + 1
+    return -1
+
+
+def _word_at(s: Ptr[uint8], k: int64, out: Ptr[uint8]) -> uint64:
+    i: uint64 = 0
+    w: int64 = 0
+    while s[i] != 0:
+        j: uint64 = i
+        while s[j] != 32 and s[j] != 0:
+            j = j + 1
+        if w == k:
+            n: uint64 = 0
+            while i + n < j and n < 31:
+                out[n] = s[i + n]
+                n = n + 1
+            out[n] = 0
+            return n
+        i = j
+        if s[i] == 32:
+            i = i + 1
+        w = w + 1
+    out[0] = 0
+    return 0
+
+
+def py_new_module(name: uint32) -> uint32:
+    if py_push(name) == 0:
+        return 0
+    d: uint32 = py_dict_new(PT_DICT, 8)
+    if d == 0 or py_push(d) == 0:
+        py_pop()
+        return 0
+    m: uint32 = py_alloc(PT_MODULE, 8)
+    d = py_pop()
+    name = py_pop()
+    if m == 0:
+        return 0
+    py_w(cast[uint64](m) + 8, name)
+    py_w(cast[uint64](m) + 12, d)
+    if py_push(m) == 0:
+        return 0
+    py_dict_set(d, py_name(N_NAME), name)
+    return py_pop()
+
+
+def py_mod_set(m: uint32, name: Ptr[uint8], v: uint32) -> int32:
+    # module attribute (for the port's modules too)
+    if py_push(m) == 0 or py_push(v) == 0:
+        return 0
+    k: uint32 = py_intern_cstr(name)
+    v = py_pop()
+    m = py_pop()
+    if k == 0:
+        return 0
+    return py_dict_set(py_r(cast[uint64](m) + 12), k, v)
+
+
+def py_mod_fn(m: uint32, name: Ptr[uint8], id: uint32) -> int32:
+    if py_push(m) == 0:
+        return 0
+    k: uint32 = py_intern_cstr(name)
+    if k == 0 or py_push(k) == 0:
+        py_pop()
+        return 0
+    f: uint32 = py_alloc(PT_NATIVE, 12)
+    k = py_pop()
+    m = py_pop()
+    if f == 0:
+        return 0
+    py_w(cast[uint64](f) + 12, k)
+    py_w(cast[uint64](f) + 16, id)
+    return py_dict_set(py_r(cast[uint64](m) + 12), k, f)
+
+
+def _mod_fns_all(m: uint32, tbl: Ptr[uint8], mod: uint32) -> int32:
+    buf: Array[32, uint8]
+    k: int64 = 0
+    while True:
+        n: uint64 = _word_at(tbl, k, &buf[0])
+        if n == 0:
+            return 1
+        if py_push(m) == 0:
+            return 0
+        r: int32 = py_mod_fn(m, &buf[0], NM_MOD + mod * 50 + cast[uint32](k))
+        m = py_pop()
+        if r == 0:
+            return 0
+        k = k + 1
+    return 1
+
+
+def _mod_fill(m: uint32, tbl: Ptr[uint8], base: uint32) -> int32:
+    # a module's functions from a table of names; their numbers from base
+    buf: Array[32, uint8]
+    k: int64 = 0
+    while True:
+        n: uint64 = _word_at(tbl, k, &buf[0])
+        if n == 0:
+            return 1
+        if py_push(m) == 0:
+            return 0
+        r: int32 = py_mod_fn(m, &buf[0], base + cast[uint32](k))
+        m = py_pop()
+        if r == 0:
+            return 0
+        k = k + 1
+    return 1
+
+
+def _builtin_module(name: uint32) -> uint32:
+    # a module of the core, made now; 0 if name is not one
+    buf: Array[32, uint8]
+    n: uint64 = py_slen(name)
+    if n > 31:
+        return 0
+    i: uint64 = 0
+    while i < n:
+        buf[i] = py_sptr(name)[i]
+        i = i + 1
+    buf[n] = 0
+    ix: int64 = _word_ix(_mod_names(), &buf[0], n)
+    if ix < 0:
+        if py_str_eqc(name, "utime") != 0:
+            ix = 2
+        elif py_str_eqc(name, "struct") != 0 or py_str_eqc(name, "ustruct") != 0:
+            sm: uint32 = py_new_module(name)
+            if sm == 0 or py_push(sm) == 0:
+                return 0
+            if _mod_fill(py_peek(0), _struct_names(), NM_STRUCT) == 0:
+                py_pop()
+                return 0
+            return py_pop()
+        elif py_str_eqc(name, "os") != 0 or py_str_eqc(name, "uos") != 0:
+            om: uint32 = py_new_module(name)
+            if om == 0 or py_push(om) == 0:
+                return 0
+            if py_os_module(py_peek(0)) == 0:
+                py_pop()
+                return 0
+            return py_pop()
+        elif py_str_eqc(name, "builtins") != 0:
+            return _builtins_module(name)
+        else:
+            return 0
+    m: uint32 = py_new_module(name)
+    if m == 0 or py_push(m) == 0:
+        return 0
+    ok: int32 = 1
+    if ix == 0:
+        ok = _mod_fns_all(py_peek(0), _sys_fns(), M_SYS)
+        py_mod_set(py_peek(0), "argv", py_root[R_ARGV])
+        py_mod_set(py_peek(0), "path", py_root[R_PATH])
+        py_mod_set(py_peek(0), "modules", py_root[R_MODULES])
+        py_mod_set(py_peek(0), "platform", py_str_cstr("hamnix"))
+        py_mod_set(py_peek(0), "version", py_str_cstr("3.4.0; hamsh"))
+        py_mod_set(py_peek(0), "byteorder", py_str_cstr("little"))
+        py_mod_set(py_peek(0), "maxsize", py_mkint(9223372036854775807))
+        vi: uint32 = py_tuple_new(PT_TUPLE, 3)
+        if vi != 0:
+            py_tset(vi, 0, py_mkint(3))
+            py_tset(vi, 1, py_mkint(4))
+            py_tset(vi, 2, py_mkint(0))
+            py_mod_set(py_peek(0), "version_info", vi)
+        im: uint32 = py_new_module(py_intern_cstr("implementation"))
+        if im != 0:
+            if py_push(im) != 0:
+                py_mod_set(py_peek(0), "name", py_str_cstr("hamsh"))
+                py_mod_set(py_peek(0), "_mpy", py_mkint(0))
+                im = py_pop()
+                py_mod_set(py_peek(0), "implementation", im)
+        so: uint32 = _stream(1)
+        if so != 0:
+            py_mod_set(py_peek(0), "stdout", so)
+        se: uint32 = _stream(2)
+        if se != 0:
+            py_mod_set(py_peek(0), "stderr", se)
+        si: uint32 = _stream(0)
+        if si != 0:
+            py_mod_set(py_peek(0), "stdin", si)
+        py_root[R_SYSMOD] = py_peek(0)
+    elif ix == 1:
+        ok = _mod_fns_all(py_peek(0), _math_fns(), M_MATH)
+        py_mod_set(py_peek(0), "pi", py_mkfloat(3.141592653589793))
+        py_mod_set(py_peek(0), "e", py_mkfloat(2.718281828459045))
+        py_mod_set(py_peek(0), "tau", py_mkfloat(6.283185307179586))
+        big: float64 = 1.0e308
+        py_mod_set(py_peek(0), "inf", py_mkfloat(big * 10.0))
+        z: float64 = 0.0
+        py_mod_set(py_peek(0), "nan", py_mkfloat(z / z))
+    elif ix == 2:
+        ok = _mod_fns_all(py_peek(0), _time_fns(), M_TIME)
+    elif ix == 3:
+        ok = _mod_fns_all(py_peek(0), _gc_fns(), M_GC)
+    elif ix == 4:
+        ok = _mod_fns_all(py_peek(0), _mpy_fns(), M_MPY)
+    if ok == 0:
+        py_pop()
+        return 0
+    return py_pop()
+
+
+def _builtins_module(name: uint32) -> uint32:
+    m: uint32 = py_alloc(PT_MODULE, 8)
+    if m == 0:
+        return 0
+    py_w(cast[uint64](m) + 8, name)
+    py_w(cast[uint64](m) + 12, py_root[R_BUILTINS])
+    return m
+
+
+def _stream(fd: int64) -> uint32:
+    # sys.stdout and friends: objects with write() and _fd
+    c: uint32 = _stream_class()
+    if c == 0:
+        return 0
+    if py_push(c) == 0:
+        return 0
+    o: uint32 = py_alloc(PT_INST, 16)
+    c = py_pop()
+    if o == 0:
+        return 0
+    py_w(cast[uint64](o) + 8, c)
+    if py_push(o) == 0:
+        return 0
+    d: uint32 = py_dict_new(PT_DICT, 4)
+    o = py_pop()
+    if d == 0:
+        return 0
+    py_w(cast[uint64](o) + 12, d)
+    if py_push(o) == 0:
+        return 0
+    py_dict_set(d, py_intern_cstr("_fd"), py_mkint(fd))
+    return py_pop()
+
+
+_stream_cls: uint32 = 0
+
+
+def _stream_class() -> uint32:
+    b: uint32 = py_tuple_new(PT_TUPLE, 1)
+    if b == 0:
+        return 0
+    py_tset(b, 0, py_root[R_OBJECT])
+    if py_push(b) == 0:
+        return 0
+    d: uint32 = py_dict_new(PT_DICT, 4)
+    if d == 0 or py_push(d) == 0:
+        py_pop()
+        return 0
+    f: uint32 = py_alloc(PT_NATIVE, 12)
+    if f == 0:
+        py_sp = py_sp - 2
+        return 0
+    py_w(cast[uint64](f) + 12, py_intern_cstr("write"))
+    py_w(cast[uint64](f) + 16, NM_MOD + M_SYS * 50 + 40)
+    py_dict_set(py_peek(0), py_intern_cstr("write"), f)
+    f2: uint32 = py_alloc(PT_NATIVE, 12)
+    if f2 != 0:
+        py_w(cast[uint64](f2) + 12, py_intern_cstr("flush"))
+        py_w(cast[uint64](f2) + 16, NM_MOD + M_SYS * 50 + 41)
+        py_dict_set(py_peek(0), py_intern_cstr("flush"), f2)
+    c: uint32 = py_new_class(py_intern_cstr("TextIOWrapper"), py_peek(1), py_peek(0), 0)
+    py_sp = py_sp - 2
+    return c
+
+
+# --- import --------------------------------------------------------------------------
+def py_import(name: uint32, fromlist: uint32, level: int64, globals: uint32) -> uint32:
+    if py_push(name) == 0 or py_push(fromlist) == 0 or py_push(globals) == 0:
+        return 0
+    # relative: against this module's package
+    if level > 0:
+        pk: uint32 = py_dict_get(py_peek(0), py_intern_cstr("__package__"))
+        if pk == 0 or pk == V_NONE:
+            pk = py_dict_get(py_peek(0), py_name(N_NAME))
+            if pk != 0:
+                # the package of a module: all but the last part
+                pn: uint64 = py_slen(pk)
+                while pn > 0 and py_sptr(pk)[pn - 1] != 46:
+                    pn = pn - 1
+                if pn > 0:
+                    pk = py_str_from(PT_STR, py_sptr(pk), pn - 1)
+                else:
+                    pk = 0
+        if pk == 0 or py_slen(pk) == 0:
+            py_sp = py_sp - 3
+            return py_raise_c(E_IMPORT, "attempted relative import with no known parent package")
+        lv: int64 = level - 1
+        while lv > 0:
+            pn2: uint64 = py_slen(pk)
+            while pn2 > 0 and py_sptr(pk)[pn2 - 1] != 46:
+                pn2 = pn2 - 1
+            if pn2 == 0:
+                py_sp = py_sp - 3
+                return py_raise_c(E_IMPORT, "attempted relative import beyond top-level package")
+            pk = py_str_from(PT_STR, py_sptr(pk), pn2 - 1)
+            if pk == 0:
+                py_sp = py_sp - 3
+                return 0
+            lv = lv - 1
+        if py_slen(py_stk[py_sp - 3]) > 0:
+            pk = _concat3(pk, ".", py_stk[py_sp - 3])
+        if pk == 0:
+            py_sp = py_sp - 3
+            return 0
+        py_stk[py_sp - 3] = py_intern(pk)
+    # each part in turn: a, a.b, a.b.c
+    nm: uint32 = py_stk[py_sp - 3]
+    n: uint64 = py_slen(nm)
+    top: uint32 = 0
+    last: uint32 = 0
+    i: uint64 = 0
+    while i <= n:
+        nm = py_stk[py_sp - 3]
+        if i == n or py_sptr(nm)[i] == 46:
+            part: uint32 = py_str_from(PT_STR, py_sptr(nm), i)
+            if part == 0:
+                py_sp = py_sp - 3
+                return 0
+            part = py_intern(part)
+            m: uint32 = _import_one(part, last)
+            if m == 0:
+                py_sp = py_sp - 3
+                return 0
+            if top == 0:
+                top = m
+                if py_push(top) == 0:
+                    return 0
+            last = m
+            if py_push(last) == 0:
+                return 0
+            py_sp = py_sp - 1
+            # (top stays pushed; last is re-found through sys.modules)
+        i = i + 1
+    fl: uint32 = py_stk[py_sp - 3]
+    if top != 0:
+        py_sp = py_sp - 1
+    py_sp = py_sp - 3
+    if fl == V_NONE or fl == 0:
+        return top
+    return last
+
+
+def _concat3(a: uint32, mid: Ptr[uint8], b: uint32) -> uint32:
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    py_sb_addstr(sb, a)
+    py_sb_addc(sb, mid)
+    py_sb_addstr(sb, b)
+    return py_sb_end(sb, PT_STR)
+
+
+def _import_one(full: uint32, parent: uint32) -> uint32:
+    m: uint32 = py_dict_get(py_root[R_MODULES], full)
+    if m != 0:
+        return m
+    m = _builtin_module(full)
+    if m == 0 and py_exc_pending != 0:
+        return 0
+    if m == 0:
+        # the port's (machine, os, ...)
+        buf: Array[64, uint8]
+        n: uint64 = py_slen(full)
+        if n < 63:
+            i: uint64 = 0
+            while i < n:
+                buf[i] = py_sptr(full)[i]
+                i = i + 1
+            buf[n] = 0
+            nm2: uint32 = py_new_module(full)
+            if nm2 == 0:
+                return 0
+            py_root[R_PORTMOD] = nm2
+            if pyport_module(&buf[0], n) != 0:
+                m = py_root[R_PORTMOD]
+            py_root[R_PORTMOD] = 0
+            if py_exc_pending != 0:
+                return 0
+    if m != 0:
+        if py_push(m) == 0:
+            return 0
+        if py_dict_set(py_root[R_MODULES], full, m) == 0:
+            py_pop()
+            return 0
+        return py_pop()
+    # a module kept in flash (lib/py/frozen.ad)
+    fb: Array[64, uint8]
+    fnl: uint64 = py_slen(full)
+    if fnl < 63:
+        q: uint64 = 0
+        while q < fnl:
+            fb[q] = py_sptr(full)[q]
+            q = q + 1
+        fb[fnl] = 0
+        flen: uint64 = 0
+        fsrc: Ptr[uint8] = py_frozen(&fb[0], fnl, &flen)
+        if fsrc != cast[Ptr[uint8]](0):
+            return _exec_frozen(full, fsrc, flen)
+    return _import_file(full, parent)
+
+
+def _exec_frozen(full: uint32, src: Ptr[uint8], n: uint64) -> uint32:
+    if py_push(full) == 0:
+        return 0
+    m: uint32 = py_new_module(full)
+    if m == 0 or py_push(m) == 0:
+        py_pop()
+        return 0
+    if py_dict_set(py_root[R_MODULES], py_peek(1), py_peek(0)) == 0:
+        py_sp = py_sp - 2
+        return 0
+    fn: uint32 = _concat3(py_peek(1), "", py_str_cstr(" (frozen)"))
+    if fn == 0:
+        py_sp = py_sp - 2
+        return 0
+    r: uint32 = py_exec_source(src, n, fn, py_r(cast[uint64](py_peek(0)) + 12), 0)
+    if r == 0:
+        py_dict_del(py_root[R_MODULES], py_peek(1))
+        py_sp = py_sp - 2
+        return 0
+    m = py_pop()
+    py_pop()
+    return m
+
+
+def _import_file(full: uint32, parent: uint32) -> uint32:
+    # NAME.py or NAME/__init__.py along sys.path (for a.b: a's directory)
+    if py_push(full) == 0 or py_push(parent) == 0:
+        return 0
+    paths: uint32 = py_root[R_PATH]
+    pkgdir: uint32 = 0
+    if parent != 0:
+        pf: uint32 = py_dict_get(py_r(cast[uint64](parent) + 12), py_intern_cstr("__path__"))
+        if pf != 0 and (pf & 1) == 0 and py_tag(pf) == PT_STR:
+            pkgdir = pf
+    # the last part of the name is the file name
+    short: uint32 = full
+    sn: uint64 = py_slen(full)
+    k: uint64 = sn
+    while k > 0 and py_sptr(full)[k - 1] != 46:
+        k = k - 1
+    if k > 0:
+        short = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(full)) + k), sn - k)
+        if short == 0:
+            py_sp = py_sp - 2
+            return 0
+    if py_push(short) == 0:
+        return 0
+    np: uint64 = py_llen(paths)
+    if pkgdir != 0:
+        np = 1
+    j: uint64 = 0
+    while j < np:
+        dir: uint32 = pkgdir
+        if pkgdir == 0:
+            dir = py_lget(py_root[R_PATH], j)
+        if (dir & 1) == 0 and py_tag(dir) == PT_STR:
+            m: uint32 = _try_load(dir, py_peek(0), py_stk[py_sp - 3], 0)
+            if m != 0 or py_exc_pending != 0:
+                py_sp = py_sp - 3
+                return m
+            m = _try_load(dir, py_peek(0), py_stk[py_sp - 3], 1)
+            if m != 0 or py_exc_pending != 0:
+                py_sp = py_sp - 3
+                return m
+        j = j + 1
+    full = py_stk[py_sp - 3]
+    py_sp = py_sp - 3
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    py_sb_addc(sb, "no module named '")
+    py_sb_addstr(sb, full)
+    py_sb_addc(sb, "'")
+    msg: uint32 = py_sb_end(sb, PT_STR)
+    if msg == 0:
+        return 0
+    return py_raise_v(E_MODNF, msg)
+
+
+def _try_load(dir: uint32, short: uint32, full: uint32, pkg: int32) -> uint32:
+    # dir/short.py (pkg 0) or dir/short/__init__.py (pkg 1): run it as the
+    # module `full`; 0 when there is no such file (no exception)
+    path: Array[256, uint8]
+    k: uint64 = 0
+    dn: uint64 = py_slen(dir)
+    sn: uint64 = py_slen(short)
+    if dn + sn + 16 > 255:
+        return 0
+    i: uint64 = 0
+    while i < dn:
+        path[k] = py_sptr(dir)[i]
+        k = k + 1
+        i = i + 1
+    if k > 0 and path[k - 1] != 47:
+        path[k] = 47
+        k = k + 1
+    i = 0
+    while i < sn:
+        path[k] = py_sptr(short)[i]
+        k = k + 1
+        i = i + 1
+    dirlen: uint64 = k
+    tail: Ptr[uint8] = ".py"
+    if pkg != 0:
+        tail = "/__init__.py"
+    i = 0
+    while tail[i] != 0:
+        path[k] = tail[i]
+        k = k + 1
+        i = i + 1
+    path[k] = 0
+    n: uint64 = 0
+    src: uint64 = pyport_read_file(&path[0], &n)
+    if src == 0:
+        return 0
+    if py_push(full) == 0:
+        pyport_read_done(src, n)
+        return 0
+    m: uint32 = py_new_module(full)
+    if m == 0 or py_push(m) == 0:
+        pyport_read_done(src, n)
+        py_pop()
+        return 0
+    fn: uint32 = py_str_from(PT_STR, &path[0], k)
+    if fn != 0:
+        py_dict_set(py_r(cast[uint64](py_peek(0)) + 12), py_name(N_FILE), fn)
+    if pkg != 0:
+        pd: uint32 = py_str_from(PT_STR, &path[0], dirlen)
+        if pd != 0:
+            py_dict_set(py_r(cast[uint64](py_peek(0)) + 12), py_intern_cstr("__path__"), pd)
+            py_dict_set(py_r(cast[uint64](py_peek(0)) + 12), py_intern_cstr("__package__"), py_peek(1))
+    # in sys.modules before it runs (imports that go round in a circle)
+    if py_dict_set(py_root[R_MODULES], py_peek(1), py_peek(0)) == 0:
+        pyport_read_done(src, n)
+        py_sp = py_sp - 2
+        return 0
+    if fn == 0:
+        fn = py_peek(1)
+    tb: uint32 = py_root[R_TB]
+    r: uint32 = py_exec_source(cast[Ptr[uint8]](src), n, fn, py_r(cast[uint64](py_peek(0)) + 12), 0)
+    pyport_read_done(src, n)
+    if r == 0:
+        if tb != 0 and py_root[R_TB] != 0:
+            _tb_join(tb)
+        py_dict_del(py_root[R_MODULES], py_peek(1))
+        py_sp = py_sp - 2
+        return 0
+    m = py_pop()
+    py_pop()
+    return m
+
+
+def _tb_join(outer: uint32):
+    # keep the importing code's traceback entries after the module's
+    l: uint32 = py_root[R_TB]
+    i: uint64 = 0
+    while i < py_llen(outer):
+        py_list_append(py_root[R_TB], py_lget(outer, i))
+        i = i + 1
+
+
+def py_import_from(m: uint32, name: uint32) -> uint32:
+    v: uint32 = py_getattr_opt(m, name)
+    if v != 0 or py_exc_pending != 0:
+        return v
+    # a submodule of a package
+    if (m & 1) == 0 and py_tag(m) == PT_MODULE:
+        full: uint32 = _concat3(py_r(cast[uint64](m) + 8), ".", name)
+        if full == 0:
+            return 0
+        full = py_intern(full)
+        if py_push(name) == 0:
+            return 0
+        sm: uint32 = py_import(full, V_TRUE, 0, py_root[R_MAIN])
+        name = py_pop()
+        if sm != 0:
+            return sm
+        if py_exc_pending != 0 and py_exc_is(py_exc_now(), E_MODNF) == 0:
+            return 0
+        py_exc_clear()
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    py_sb_addc(sb, "cannot import name '")
+    py_sb_addstr(sb, name)
+    py_sb_addc(sb, "'")
+    msg: uint32 = py_sb_end(sb, PT_STR)
+    if msg == 0:
+        return 0
+    return py_raise_v(E_IMPORT, msg)
+
+
+def py_import_star(m: uint32, g: uint32) -> int32:
+    if (m & 1) != 0 or py_tag(m) != PT_MODULE:
+        py_raise_c(E_TYPE, "import * needs a module")
+        return 0
+    if py_push(m) == 0 or py_push(g) == 0:
+        return 0
+    d: uint32 = py_r(cast[uint64](m) + 12)
+    al: uint32 = py_dict_get(d, py_intern_cstr("__all__"))
+    if al != 0:
+        l: uint32 = py_list_of(al)
+        if l == 0 or py_push(l) == 0:
+            py_sp = py_sp - 2
+            return 0
+        i: uint64 = 0
+        while i < py_llen(py_peek(0)):
+            k: uint32 = py_intern(py_lget(py_peek(0), i))
+            v: uint32 = py_getattr(py_peek(2), k)
+            if v == 0 or py_dict_set(py_peek(1), k, v) == 0:
+                py_sp = py_sp - 3
+                return 0
+            i = i + 1
+        py_sp = py_sp - 3
+        return 1
+    j: uint64 = 0
+    while j < py_dfill(py_r(cast[uint64](py_peek(1)) + 12)):
+        d = py_r(cast[uint64](py_peek(1)) + 12)
+        k2: uint32 = py_dkey(d, j)
+        if k2 != 0 and (k2 & 1) == 0 and py_tag(k2) == PT_STR and py_slen(k2) > 0 and py_sptr(k2)[0] != 95:
+            if py_dict_set(py_peek(0), k2, py_dval(d, j)) == 0:
+                py_sp = py_sp - 2
+                return 0
+        j = j + 1
+    py_sp = py_sp - 2
+    return 1
+
+
+# --- module functions ------------------------------------------------------------------
+def py_mod_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    k: uint32 = id - NM_MOD
+    mod: uint32 = k / 50
+    f: uint32 = k % 50
+    if mod >= M_PORT:
+        return pyport_call(id, base, n, kwn)
+    np: uint64 = n
+    if kwn != 0:
+        np = n - py_tlen(kwn)
+    a0: uint32 = 0
+    if np > 0:
+        a0 = py_stk[base]
+    if mod == M_SYS:
+        return _sys_call(f, base, np, a0)
+    if mod == M_MATH:
+        return _math_call(f, base, np)
+    if mod == M_TIME:
+        return _time_call(f, base, np)
+    if mod == M_GC:
+        return _gc_call(f, base, np)
+    if mod == M_MPY:
+        return _mpy_call(f, base, np)
+    return py_raise_c(E_VALUE, "no such module function")
+
+
+def _sys_call(f: uint32, base: uint64, np: uint64, a0: uint32) -> uint32:
+    if f == 0:
+        # exit([code])
+        c: uint32 = V_NONE
+        if np > 0:
+            c = a0
+        return py_raise_v(E_SYSEXIT, c)
+    if f == 1:
+        py_print_exc(a0)
+        return V_NONE
+    if f == 2:
+        h: uint32 = py_handled
+        if h == 0:
+            t0: uint32 = py_tuple_new(PT_TUPLE, 3)
+            if t0 == 0:
+                return 0
+            py_tset(t0, 0, V_NONE)
+            py_tset(t0, 1, V_NONE)
+            py_tset(t0, 2, V_NONE)
+            return t0
+        t: uint32 = py_tuple_new(PT_TUPLE, 3)
+        if t == 0:
+            return 0
+        py_tset(t, 0, py_type(py_handled))
+        py_tset(t, 1, py_handled)
+        py_tset(t, 2, V_NONE)
+        return t
+    if f == 3:
+        return py_mkint(16)
+    if f == 40:
+        # stream.write(s)
+        fdv: uint32 = py_getattr_opt(a0, py_intern_cstr("_fd"))
+        fd: int32 = 1
+        if fdv != 0:
+            fd = cast[int32](py_intval(fdv))
+        s: uint32 = py_stk[base + 1]
+        if (s & 1) != 0 or (py_tag(s) != PT_STR and py_tag(s) != PT_BYTES):
+            s = py_str(s)
+            if s == 0:
+                return 0
+        if fd == 2:
+            py_flush()
+            py_err_bytes(py_sptr(s), py_slen(s))
+        else:
+            _out_bytes(s)
+        return py_mkint(cast[int64](py_slen(s)))
+    if f == 41:
+        py_flush()
+        return V_NONE
+    return py_raise_c(E_VALUE, "no such sys function")
+
+
+def _out_bytes(s: uint32):
+    n: uint64 = py_slen(s)
+    buf: Array[64, uint8]
+    i: uint64 = 0
+    while i < n:
+        k: uint64 = 0
+        while k < 64 and i + k < n:
+            buf[k] = py_sptr(s)[i + k]
+            k = k + 1
+        py_out(&buf[0], k)
+        i = i + k
+
+
+def _fa(base: uint64, i: uint64, ok: Ptr[int32]) -> float64:
+    v: uint32 = py_stk[base + i]
+    if py_isnum(v) == 0:
+        if (v & 1) == 0 and py_tag(v) == PT_INST:
+            fv: uint32 = py_to_float(v)
+            if fv != 0:
+                return py_floatval(fv)
+        ok[0] = 0
+        py_raise_type("must be real number, not '", v, "'")
+        return 0.0
+    return py_tofloat(v)
+
+
+def _math_call(f: uint32, base: uint64, np: uint64) -> uint32:
+    ok: int32 = 1
+    if f == 29:
+        # gcd(*ints)
+        g: int64 = 0
+        i: uint64 = 0
+        while i < np:
+            okk: int32 = 0
+            x: int64 = py_toint(py_stk[base + i], &okk)
+            if okk == 0:
+                return 0
+            if x < 0:
+                x = 0 - x
+            a: int64 = g
+            b: int64 = x
+            while b != 0:
+                t: int64 = a % b
+                a = b
+                b = t
+            g = a
+            i = i + 1
+        return py_mkint(g)
+    if f == 30:
+        ok2: int32 = 0
+        fx: int64 = py_toint(py_stk[base], &ok2)
+        if ok2 == 0:
+            return 0
+        if fx < 0:
+            return py_raise_c(E_VALUE, "factorial() not defined for negative values")
+        r: int64 = 1
+        j: int64 = 2
+        while j <= fx:
+            if r > 9223372036854775807 / j:
+                return py_raise_c(E_OVERFLOW, "integer overflow (hamsh integers are 64-bit)")
+            r = r * j
+            j = j + 1
+        return py_mkint(r)
+    if np < 1:
+        return py_raise_c(E_TYPE, "math function needs an argument")
+    x0: float64 = _fa(base, 0, &ok)
+    if ok == 0:
+        return 0
+    x1: float64 = 0.0
+    if np > 1:
+        x1 = _fa(base, 1, &ok)
+        if ok == 0:
+            return 0
+    if f == 0:
+        if x0 < 0.0:
+            return py_raise_c(E_VALUE, "math domain error")
+        return py_mkfloat(py_sqrt(x0))
+    if f == 1:
+        return py_mkfloat(py_sin(x0))
+    if f == 2:
+        return py_mkfloat(py_cos(x0))
+    if f == 3:
+        return py_mkfloat(py_sin(x0) / py_cos(x0))
+    if f == 4 or f == 5:
+        if x0 < -1.0 or x0 > 1.0:
+            return py_raise_c(E_VALUE, "math domain error")
+        asn: float64 = py_atan2(x0, py_sqrt(1.0 - x0 * x0))
+        if f == 4:
+            return py_mkfloat(asn)
+        return py_mkfloat(1.5707963267948966 - asn)
+    if f == 6:
+        return py_mkfloat(py_atan(x0))
+    if f == 7:
+        return py_mkfloat(py_atan2(x0, x1))
+    if f == 8:
+        return py_mkfloat(py_exp(x0))
+    if f == 9 or f == 10 or f == 11:
+        if x0 <= 0.0:
+            return py_raise_c(E_VALUE, "math domain error")
+        l: float64 = py_log(x0)
+        if f == 10:
+            l = l / 2.302585092994046
+        elif f == 11:
+            l = l / 0.6931471805599453
+        elif np > 1:
+            if x1 <= 0.0 or x1 == 1.0:
+                return py_raise_c(E_VALUE, "math domain error")
+            l = l / py_log(x1)
+        return py_mkfloat(l)
+    if f == 12:
+        return py_mkfloat(py_pow_f(x0, x1))
+    if f == 13 or f == 14 or f == 15:
+        v: uint32 = py_stk[base]
+        if py_isint(v) != 0:
+            return py_mkint(py_intval(v))
+        if py_isnan(x0) != 0:
+            return py_raise_c(E_VALUE, "cannot convert float NaN to integer")
+        if py_isinf(x0) != 0:
+            return py_raise_c(E_OVERFLOW, "cannot convert float infinity to integer")
+        t2: float64 = _trunc(x0)
+        if f == 13 and t2 > x0:
+            t2 = t2 - 1.0
+        if f == 14 and t2 < x0:
+            t2 = t2 + 1.0
+        return py_mkint(cast[int64](t2))
+    if f == 16:
+        if x0 < 0.0:
+            return py_mkfloat(0.0 - x0)
+        return py_mkfloat(x0)
+    if f == 17:
+        if x1 == 0.0:
+            return py_raise_c(E_VALUE, "math domain error")
+        q: float64 = _trunc(x0 / x1)
+        return py_mkfloat(x0 - q * x1)
+    if f == 18:
+        return py_bool(cast[int64](py_isnan(x0)))
+    if f == 19:
+        return py_bool(cast[int64](py_isinf(x0)))
+    if f == 20:
+        return py_bool(cast[int64](py_isnan(x0) == 0 and py_isinf(x0) == 0))
+    if f == 21:
+        return py_mkfloat(x0 * 57.29577951308232)
+    if f == 22:
+        return py_mkfloat(x0 * 0.017453292519943295)
+    if f == 23:
+        return py_mkfloat(py_sqrt(x0 * x0 + x1 * x1))
+    if f == 24:
+        ax: float64 = x0
+        if ax < 0.0:
+            ax = 0.0 - ax
+        bits: uint64 = cast[Ptr[uint64]](&x1)[0]
+        if (bits >> 63) != 0:
+            return py_mkfloat(0.0 - ax)
+        return py_mkfloat(ax)
+    if f == 25:
+        # frexp(x) -> (m, e), 0.5 <= |m| < 1
+        if x0 == 0.0 or py_isnan(x0) != 0 or py_isinf(x0) != 0:
+            return py_pair(py_mkfloat(x0), py_mkint(0))
+        e: int64 = 0
+        m: float64 = x0
+        am: float64 = m
+        if am < 0.0:
+            am = 0.0 - am
+        while am >= 1.0:
+            am = am / 2.0
+            m = m / 2.0
+            e = e + 1
+        while am < 0.5:
+            am = am * 2.0
+            m = m * 2.0
+            e = e - 1
+        if py_push(py_mkfloat(m)) == 0:
+            return 0
+        return py_pair(py_pop(), py_mkint(e))
+    if f == 26:
+        ok3: int32 = 0
+        ee: int64 = py_toint(py_stk[base + 1], &ok3)
+        if ok3 == 0:
+            return 0
+        y: float64 = x0
+        while ee > 0:
+            y = y * 2.0
+            ee = ee - 1
+        while ee < 0:
+            y = y / 2.0
+            ee = ee + 1
+        return py_mkfloat(y)
+    if f == 27:
+        ip: float64 = _trunc(x0)
+        if py_push(py_mkfloat(x0 - ip)) == 0:
+            return 0
+        return py_pair(py_pop(), py_mkfloat(ip))
+    if f == 31:
+        d: float64 = x0 - x1
+        if d < 0.0:
+            d = 0.0 - d
+        ref: float64 = x0
+        if ref < 0.0:
+            ref = 0.0 - ref
+        r1: float64 = x1
+        if r1 < 0.0:
+            r1 = 0.0 - r1
+        if r1 > ref:
+            ref = r1
+        return py_bool(cast[int64](d <= 1.0e-9 * ref or d == 0.0))
+    if f == 32:
+        return py_mkfloat(py_exp(x0) - 1.0)
+    if f == 33:
+        return py_mkfloat(py_log(1.0 + x0))
+    if f == 34 or f == 35 or f == 36:
+        ep: float64 = py_exp(x0)
+        en: float64 = 1.0 / ep
+        if f == 34:
+            return py_mkfloat((ep - en) / 2.0)
+        if f == 35:
+            return py_mkfloat((ep + en) / 2.0)
+        return py_mkfloat((ep - en) / (ep + en))
+    return py_raise_c(E_VALUE, "no such math function")
+
+
+def _trunc(x: float64) -> float64:
+    if x >= 9.0e15 or x <= -9.0e15:
+        return x
+    return cast[float64](cast[int64](x))
+
+
+def _time_call(f: uint32, base: uint64, np: uint64) -> uint32:
+    if f == 0 or f == 10:
+        return py_mkfloat(cast[float64](pyport_ticks_ms()) / 1000.0)
+    if f == 9:
+        return py_mkint(cast[int64](pyport_ticks_us()) * 1000)
+    if f == 1:
+        s: float64 = py_tofloat(py_stk[base])
+        py_flush()
+        pyport_sleep_ms(cast[uint64](s * 1000.0))
+        return V_NONE
+    if f == 2:
+        py_flush()
+        pyport_sleep_ms(cast[uint64](py_intval(py_stk[base])))
+        return V_NONE
+    if f == 3:
+        us: int64 = py_intval(py_stk[base])
+        t0: uint64 = pyport_ticks_us()
+        while cast[int64](pyport_ticks_us() - t0) < us:
+            t0 = t0
+        return V_NONE
+    if f == 4:
+        return py_mkint(cast[int64](pyport_ticks_ms() & 0x3FFFFFFF))
+    if f == 5 or f == 6:
+        return py_mkint(cast[int64](pyport_ticks_us() & 0x3FFFFFFF))
+    if f == 7:
+        return py_mkint((py_intval(py_stk[base]) + py_intval(py_stk[base + 1])) & 0x3FFFFFFF)
+    if f == 8:
+        d: int64 = (py_intval(py_stk[base]) - py_intval(py_stk[base + 1])) & 0x3FFFFFFF
+        if d >= 0x20000000:
+            d = d - 0x40000000
+        return py_mkint(d)
+    if f == 11 or f == 12:
+        # localtime(): from the seconds since 1970 (no time zone)
+        secs: int64 = cast[int64](pyport_ticks_ms() / 1000)
+        if np > 0 and py_stk[base] != V_NONE:
+            secs = py_intval(py_stk[base])
+        return _localtime(secs)
+    return py_raise_c(E_VALUE, "no such time function")
+
+
+def _localtime(t: int64) -> uint32:
+    days: int64 = t / 86400
+    rem: int64 = t % 86400
+    if rem < 0:
+        rem = rem + 86400
+        days = days - 1
+    hh: int64 = rem / 3600
+    mi: int64 = (rem % 3600) / 60
+    ss: int64 = rem % 60
+    wd: int64 = (days + 3) % 7
+    if wd < 0:
+        wd = wd + 7
+    y: int64 = 1970
+    while True:
+        dy: int64 = 365
+        if (y % 4 == 0 and y % 100 != 0) or y % 400 == 0:
+            dy = 366
+        if days < dy:
+            break
+        days = days - dy
+        y = y + 1
+    yd: int64 = days
+    md: Array[12, int64] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if (y % 4 == 0 and y % 100 != 0) or y % 400 == 0:
+        md[1] = 29
+    m: int64 = 0
+    while m < 12 and days >= md[cast[uint64](m)]:
+        days = days - md[cast[uint64](m)]
+        m = m + 1
+    tt: uint32 = py_tuple_new(PT_TUPLE, 8)
+    if tt == 0:
+        return 0
+    py_tset(tt, 0, py_mkint(y))
+    py_tset(tt, 1, py_mkint(m + 1))
+    py_tset(tt, 2, py_mkint(days + 1))
+    py_tset(tt, 3, py_mkint(hh))
+    py_tset(tt, 4, py_mkint(mi))
+    py_tset(tt, 5, py_mkint(ss))
+    py_tset(tt, 6, py_mkint(wd))
+    py_tset(tt, 7, py_mkint(yd + 1))
+    return tt
+
+
+def _gc_call(f: uint32, base: uint64, np: uint64) -> uint32:
+    if f == 0:
+        py_gc()
+        return V_NONE
+    if f == 1:
+        return py_mkint(cast[int64](py_hcap - py_hp + pyport_mem_free()))
+    if f == 2:
+        return py_mkint(cast[int64](py_hp))
+    if f == 5:
+        return V_TRUE
+    return V_NONE
+
+
+def _mpy_call(f: uint32, base: uint64, np: uint64) -> uint32:
+    if f == 0 or f == 3 or f == 4:
+        # const(x), @micropython.native / viper: the value itself
+        if np > 0:
+            return py_stk[base]
+        return V_NONE
+    if f == 1:
+        sb: uint64 = py_sb_begin()
+        if sb == 0:
+            return 0
+        py_sb_addc(sb, "heap: total ")
+        py_sb_int(sb, cast[int64](py_hcap))
+        py_sb_addc(sb, ", used ")
+        py_sb_int(sb, cast[int64](py_hp))
+        py_sb_addc(sb, ", free ")
+        py_sb_int(sb, cast[int64](py_hcap - py_hp))
+        py_sb_addc(sb, "; stack ")
+        py_sb_int(sb, cast[int64](py_stkcap * 4))
+        py_sb_addc(sb, "; collections ")
+        py_sb_int(sb, cast[int64](py_gcs))
+        py_sb_addc(sb, "\n")
+        s: uint32 = py_sb_end(sb, PT_STR)
+        if s == 0:
+            return 0
+        _out_bytes(s)
+        return V_NONE
+    if f == 2:
+        return py_mkint(0)
+    if f == 8:
+        # schedule(f, arg): call it now
+        return py_call1(py_stk[base], py_stk[base + 1])
+    return V_NONE
+
+
+# --- math -------------------------------------------------------------------------
+def py_sqrt(x: float64) -> float64:
+    if x <= 0.0 or py_isnan(x) != 0 or py_isinf(x) != 0:
+        return x
+    # a first guess from the exponent, then Newton
+    bits: uint64 = cast[Ptr[uint64]](&x)[0]
+    gb: uint64 = (bits >> 1) + 0x1FF8000000000000
+    y: float64 = cast[Ptr[float64]](&gb)[0]
+    i: int32 = 0
+    while i < 6:
+        y = 0.5 * (y + x / y)
+        i = i + 1
+    # the closest double: try the neighbours
+    yb: uint64 = cast[Ptr[uint64]](&y)[0]
+    best: float64 = y
+    be: float64 = _abs(y * y - x)
+    k: int32 = -1
+    while k <= 1:
+        cb: uint64 = cast[uint64](cast[int64](yb) + cast[int64](k))
+        c: float64 = cast[Ptr[float64]](&cb)[0]
+        e: float64 = _abs(c * c - x)
+        if e < be:
+            be = e
+            best = c
+        k = k + 1
+    return best
+
+
+def _abs(x: float64) -> float64:
+    if x < 0.0:
+        return 0.0 - x
+    return x
+
+
+def _scale2(x: float64, k: int64) -> float64:
+    # x * 2^k
+    while k > 1000:
+        x = x * 1.0715086071862673e301
+        k = k - 1000
+    while k < -1000:
+        x = x * 9.332636185032189e-302
+        k = k + 1000
+    e: uint64 = cast[uint64](k + 1023) << 52
+    if k + 1023 <= 0:
+        e2: uint64 = cast[uint64](k + 1023 + 1000) << 52
+        return x * cast[Ptr[float64]](&e2)[0] * 9.332636185032189e-302
+    return x * cast[Ptr[float64]](&e)[0]
+
+
+def py_exp(x: float64) -> float64:
+    if py_isnan(x) != 0:
+        return x
+    if x > 709.8:
+        return 1.0e308 * 10.0
+    if x < -745.2:
+        return 0.0
+    # x = k ln2 + r
+    k: float64 = _round_f(x / 0.6931471805599453)
+    r: float64 = x - k * 0.6931471803691238 - k * 1.9082149292705877e-10
+    # exp(r) by its series
+    s: float64 = 1.0
+    t: float64 = 1.0
+    i: int32 = 1
+    while i < 24:
+        t = t * r / cast[float64](i)
+        s = s + t
+        i = i + 1
+    return _scale2(s, cast[int64](k))
+
+
+def _round_f(x: float64) -> float64:
+    if x >= 0.0:
+        return cast[float64](cast[int64](x + 0.5))
+    return 0.0 - cast[float64](cast[int64](0.5 - x))
+
+
+def py_log(x: float64) -> float64:
+    if x < 0.0 or py_isnan(x) != 0:
+        z: float64 = 0.0
+        return z / z
+    if x == 0.0:
+        return -1.0e308 * 10.0
+    if py_isinf(x) != 0:
+        return x
+    bits: uint64 = cast[Ptr[uint64]](&x)[0]
+    e: int64 = cast[int64]((bits >> 52) & 0x7FF) - 1023
+    if e == -1023:
+        # subnormal
+        x = x * 18014398509481984.0
+        bits = cast[Ptr[uint64]](&x)[0]
+        e = cast[int64]((bits >> 52) & 0x7FF) - 1023 - 54
+    mb: uint64 = (bits & 0xFFFFFFFFFFFFF) | 0x3FF0000000000000
+    m: float64 = cast[Ptr[float64]](&mb)[0]
+    if m > 1.4142135623730951:
+        m = m / 2.0
+        e = e + 1
+    # log(m) = 2 atanh((m - 1) / (m + 1))
+    u: float64 = (m - 1.0) / (m + 1.0)
+    u2: float64 = u * u
+    s: float64 = 0.0
+    t: float64 = u
+    i: int32 = 1
+    while i < 60:
+        s = s + t / cast[float64](i)
+        t = t * u2
+        i = i + 2
+    return 2.0 * s + cast[float64](e) * 0.6931471805599453
+
+
+def py_pow_f(a: float64, b: float64) -> float64:
+    if b == 0.0:
+        return 1.0
+    if py_isnan(a) != 0 or py_isnan(b) != 0:
+        return a + b
+    bi: int64 = 0
+    if b >= -1.0e9 and b <= 1.0e9:
+        bi = cast[int64](b)
+        if cast[float64](bi) == b:
+            # an integer power: repeated squaring
+            neg: int32 = 0
+            if bi < 0:
+                neg = 1
+                bi = 0 - bi
+            r: float64 = 1.0
+            x: float64 = a
+            while bi > 0:
+                if (bi & 1) != 0:
+                    r = r * x
+                x = x * x
+                bi = bi >> 1
+            if neg != 0:
+                return 1.0 / r
+            return r
+    if a < 0.0:
+        z: float64 = 0.0
+        return z / z
+    if a == 0.0:
+        if b > 0.0:
+            return 0.0
+        return 1.0e308 * 10.0
+    return py_exp(b * py_log(a))
+
+
+def py_sin(x: float64) -> float64:
+    if py_isnan(x) != 0 or py_isinf(x) != 0:
+        z: float64 = 0.0
+        return z / z
+    return _sincos(x, 0)
+
+
+def py_cos(x: float64) -> float64:
+    if py_isnan(x) != 0 or py_isinf(x) != 0:
+        z: float64 = 0.0
+        return z / z
+    return _sincos(x, 1)
+
+
+def _sincos(x: float64, cosine: int32) -> float64:
+    # x = q pi/2 + r, |r| <= pi/4
+    q: float64 = _round_f(x / 1.5707963267948966)
+    r: float64 = x - q * 1.5707963267341256 - q * 6.077100506506192e-11 - q * 2.0222662487959506e-21
+    qi: int64 = cast[int64](q)
+    if cosine != 0:
+        qi = qi + 1
+    qm: int64 = qi & 3
+    if qm < 0:
+        qm = qm + 4
+    r2: float64 = r * r
+    v: float64 = 0.0
+    if (qm & 1) == 0:
+        # sin r
+        s: float64 = r
+        t: float64 = r
+        i: int32 = 1
+        while i < 12:
+            t = 0.0 - t * r2 / cast[float64]((2 * i) * (2 * i + 1))
+            s = s + t
+            i = i + 1
+        v = s
+    else:
+        c: float64 = 1.0
+        t2: float64 = 1.0
+        j: int32 = 1
+        while j < 12:
+            t2 = 0.0 - t2 * r2 / cast[float64]((2 * j - 1) * (2 * j))
+            c = c + t2
+            j = j + 1
+        v = c
+    if qm >= 2:
+        return 0.0 - v
+    return v
+
+
+def py_atan(x: float64) -> float64:
+    if py_isnan(x) != 0:
+        return x
+    neg: int32 = 0
+    if x < 0.0:
+        neg = 1
+        x = 0.0 - x
+    inv: int32 = 0
+    if x > 1.0:
+        inv = 1
+        x = 1.0 / x
+    # reduce further: atan(x) = pi/6 + atan((x sqrt3 - 1) / (sqrt3 + x))
+    off: float64 = 0.0
+    if x > 0.2679491924311228:
+        off = 0.5235987755982989
+        x = (x * 1.7320508075688772 - 1.0) / (1.7320508075688772 + x)
+    x2: float64 = x * x
+    s: float64 = 0.0
+    t: float64 = x
+    i: int32 = 1
+    while i < 60:
+        s = s + t / cast[float64](i)
+        t = 0.0 - t * x2
+        i = i + 2
+    r: float64 = s + off
+    if inv != 0:
+        r = 1.5707963267948966 - r
+    if neg != 0:
+        return 0.0 - r
+    return r
+
+
+def py_atan2(y: float64, x: float64) -> float64:
+    if x > 0.0:
+        return py_atan(y / x)
+    if x < 0.0:
+        if y >= 0.0:
+            return py_atan(y / x) + 3.141592653589793
+        return py_atan(y / x) - 3.141592653589793
+    if y > 0.0:
+        return 1.5707963267948966
+    if y < 0.0:
+        return -1.5707963267948966
+    return 0.0
+
+
+# --- what the shell calls ------------------------------------------------------------------
+py_started: int32 = 0
+
+
+def py_start(stack_values: uint64, heap_bytes: uint64) -> int32:
+    # the core, ready to run code; 0 on no memory
+    if py_started != 0:
+        return 1
+    if py_init_heap(stack_values, heap_bytes) == 0:
+        return 0
+    if py_init() == 0:
+        return 0
+    py_started = 1
+    return 1
+
+
+def py_gc_moved():
+    # nothing caches an address across a collection
+    return
+
+
+def _main_globals() -> uint32:
+    d: uint32 = py_root[R_MAIN]
+    if d != 0:
+        return d
+    d = py_dict_new(PT_DICT, 16)
+    if d == 0:
+        return 0
+    py_root[R_MAIN] = d
+    py_dict_set(d, py_name(N_NAME), py_name(N_MAIN))
+    return d
+
+
+def py_set_argv(argc: int32, argv: Ptr[uint64]):
+    l: uint32 = py_root[R_ARGV]
+    py_list_setlen(l, 0)
+    i: int32 = 0
+    while i < argc:
+        s: uint32 = py_str_cstr(cast[Ptr[uint8]](argv[cast[uint64](i)]))
+        if s == 0:
+            return
+        py_list_append(py_root[R_ARGV], s)
+        i = i + 1
+
+
+def py_path_add(dir: Ptr[uint8]):
+    s: uint32 = py_str_cstr(dir)
+    if s != 0:
+        py_list_append(py_root[R_PATH], s)
+
+
+def py_run_file(path: Ptr[uint8]) -> int32:
+    # run a script as __main__: the exit status (0, 1 after an uncaught
+    # exception, or SystemExit's code)
+    n: uint64 = 0
+    src: uint64 = pyport_read_file(path, &n)
+    if src == 0:
+        py_err_out("hamsh: python: cannot open ")
+        py_err_out(path)
+        py_err_out("\n")
+        return 2
+    # sys.path[0]: the script's directory
+    k: uint64 = 0
+    last: uint64 = 0
+    while path[k] != 0:
+        if path[k] == 47:
+            last = k
+        k = k + 1
+    dir: uint32 = 0
+    if last == 0 and path[0] == 47:
+        dir = py_str_cstr("/")
+    elif last == 0:
+        dir = py_str_cstr(".")
+    else:
+        dir = py_str_from(PT_STR, path, last)
+    if dir != 0:
+        l: uint32 = py_root[R_PATH]
+        py_list_append(l, 0)
+        j: uint64 = py_llen(py_root[R_PATH]) - 1
+        while j > 0:
+            py_lset(py_root[R_PATH], j, py_lget(py_root[R_PATH], j - 1))
+            j = j - 1
+        py_lset(py_root[R_PATH], 0, dir)
+    g: uint32 = _main_globals()
+    fn: uint32 = py_str_cstr(path)
+    if g == 0 or fn == 0:
+        pyport_read_done(src, n)
+        return 1
+    py_dict_set(g, py_name(N_FILE), fn)
+    r: uint32 = py_exec_source(cast[Ptr[uint8]](src), n, fn, g, 0)
+    pyport_read_done(src, n)
+    return _finish(r)
+
+
+def py_run_string(src: Ptr[uint8], n: uint64, repl: int32) -> int32:
+    g: uint32 = _main_globals()
+    if g == 0:
+        return 1
+    fn: uint32 = py_str_cstr("<stdin>")
+    r: uint32 = py_exec_source(src, n, fn, g, repl)
+    return _finish(r)
+
+
+def _finish(r: uint32) -> int32:
+    py_flush()
+    if r != 0:
+        return 0
+    if py_exc_pending == 0:
+        return 0
+    e: uint32 = py_exc_now()
+    if py_exc_is(e, E_SYSEXIT) != 0:
+        a: uint32 = py_exc_args(e)
+        py_exc_clear()
+        if a == 0 or py_tlen(a) == 0 or py_tget(a, 0) == V_NONE:
+            return 0
+        c: uint32 = py_tget(a, 0)
+        if py_isint(c) != 0:
+            return cast[int32](py_intval(c))
+        s: uint32 = py_str(c)
+        if s != 0:
+            py_err_bytes(py_sptr(s), py_slen(s))
+            py_err_out("\n")
+        return 1
+    if py_exc_is(e, E_SYNTAX) != 0:
+        _print_syntax(e)
+    else:
+        py_print_exc(e)
+    py_exc_clear()
+    py_root[R_TB] = 0
+    return 1
+
+
+def _print_syntax(e: uint32):
+    py_flush()
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return
+    if py_push(e) == 0:
+        return
+    py_sb_addc(sb, "  File \"")
+    f: uint32 = py_comp_file_now()
+    if f != 0:
+        py_sb_addstr(sb, f)
+    py_sb_addc(sb, "\", line ")
+    py_sb_int(sb, cast[int64](py_syntax_line))
+    py_sb_addc(sb, "\nSyntaxError: ")
+    a: uint32 = py_exc_args(py_stk[sb])
+    if a != 0 and py_tlen(a) > 0:
+        py_sb_addstr(sb, py_tget(a, 0))
+    py_sb_addc(sb, "\n")
+    s: uint32 = py_sb_end(sb, PT_STR)
+    py_pop()
+    if s != 0:
+        py_err_bytes(py_sptr(s), py_slen(s))
+
+
+def py_comp_file_now() -> uint32:
+    return py_comp_file

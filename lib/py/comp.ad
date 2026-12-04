@@ -1,0 +1,2298 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/comp.ad -- hamsh's Python core: the compiler.  The tree of
+# lib/py/parse.ad to code objects (lib/py/code.ad).  For each function the
+# scopes are analysed first (which names are locals, cells, free variables,
+# globals: Python's rules), then the code is written.  A module is compiled
+# one top-level statement at a time; the tree of each is dropped after it.
+from lib.py.obj import (
+    py_alloc, py_mem, py_r, py_w, py_tag, py_mkint, py_list_new, py_list_append, py_llen,
+    py_lget, py_tuple_new, py_tset, py_tget, py_tlen, py_str_cstr, py_intern_cstr, py_keq,
+    py_isint, py_intval, py_isstr, py_str_eq, py_root, py_exc_pending, py_raise_c, py_slen,
+    py_sptr, py_str_from, py_is_small, py_push, py_pop, py_peek, py_intern,
+    PT_RAW, PT_TUPLE, PT_CODE, PT_STR, PT_FLOAT, PT_INT, V_NONE, V_TRUE, V_FALSE, E_SYNTAX,
+)
+from lib.py.lex import (
+    lx_init, lx_next, lx_fail, lx_failed, lx_err, lx_kind, lx_tline, lx_line, PK_EOF, PK_NEWLINE,
+    O_ADD, O_SUB, O_MUL, O_POW, O_LT, O_GT, O_LE, O_GE, O_EQ, O_NE, O_IN, O_NOTIN, O_IS,
+    O_ISNOT, O_TILDE, O_AND, O_OR,
+)
+from lib.py.parse import (
+    ps_start, ps_at_eof, ps_statement, pn_reset, pn_kind, pn_line, pn_a, pn_b, pn_c, pn_d,
+    pn_next, pn_count_list, pn_new, pn_mk,
+    PN_NAME, PN_CONST, PN_FSTR, PN_FMT, PN_TUPLE, PN_LIST, PN_SET, PN_DICT, PN_BINOP,
+    PN_UNARY, PN_AND, PN_OR, PN_NOT, PN_COMPARE, PN_CMPOP, PN_IFEXP, PN_LAMBDA, PN_CALL,
+    PN_ATTR, PN_SUBSCR, PN_SLICE, PN_STARRED, PN_KWARG, PN_DSTAR, PN_LISTCOMP, PN_SETCOMP,
+    PN_GENEXP, PN_DICTCOMP, PN_COMPFOR, PN_COMPIF, PN_YIELD, PN_YIELDFROM, PN_WALRUS, PN_ARG,
+    PN_EXPR, PN_ASSIGN, PN_AUG, PN_ANN, PN_DEL, PN_PASS, PN_BREAK, PN_CONTINUE, PN_RETURN,
+    PN_RAISE, PN_GLOBAL, PN_NONLOCAL, PN_ASSERT, PN_IMPORT, PN_FROM, PN_ALIAS, PN_IF,
+    PN_WHILE, PN_FOR, PN_TRY, PN_HANDLER, PN_WITH, PN_WITHITEM, PN_DEF, PN_CLASS, PN_SHELL,
+)
+from lib.py.code import (
+    C_CONSTS, C_NAMES, C_VARNAMES, C_NAME, C_FILE, C_LINES, C_CELLS, C_QUAL, C_ARGC, C_FLAGS,
+    C_NLOCALS, C_STACK, C_LINE0, C_BCLEN, C_BC,
+    CF_VARARGS, CF_VARKW, CF_GEN, CF_CLASS, CF_MODULE, CF_CLASSCELL,
+    OP_NOP, OP_POP_TOP, OP_DUP_TOP, OP_DUP_TOP_TWO, OP_ROT_TWO, OP_ROT_THREE, OP_LOAD_CONST,
+    OP_LOAD_INT, OP_LOAD_NONE, OP_LOAD_TRUE, OP_LOAD_FALSE, OP_LOAD_FAST, OP_STORE_FAST,
+    OP_DELETE_FAST, OP_LOAD_DEREF, OP_STORE_DEREF, OP_DELETE_DEREF, OP_LOAD_CLOSURE,
+    OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL, OP_LOAD_NAME, OP_STORE_NAME,
+    OP_DELETE_NAME, OP_LOAD_ATTR, OP_STORE_ATTR, OP_DELETE_ATTR, OP_LOAD_METHOD,
+    OP_CALL_METHOD, OP_LOAD_SUBSCR, OP_STORE_SUBSCR, OP_DELETE_SUBSCR, OP_BINARY, OP_INPLACE,
+    OP_UNARY_NEG, OP_UNARY_POS, OP_UNARY_INV, OP_UNARY_NOT, OP_COMPARE, OP_JUMP,
+    OP_POP_JUMP_IF_FALSE, OP_POP_JUMP_IF_TRUE, OP_JUMP_IF_FALSE_OR_POP, OP_JUMP_IF_TRUE_OR_POP,
+    OP_GET_ITER, OP_FOR_ITER, OP_CALL, OP_CALL_KW, OP_CALL_EX, OP_MAKE_FUNCTION, OP_RETURN,
+    OP_YIELD, OP_YIELD_FROM, OP_BUILD_TUPLE, OP_BUILD_LIST, OP_BUILD_SET, OP_BUILD_MAP,
+    OP_BUILD_SLICE, OP_LIST_APPEND, OP_SET_ADD, OP_MAP_ADD, OP_UNPACK_SEQ, OP_UNPACK_EX,
+    OP_SETUP_EXCEPT, OP_SETUP_FINALLY, OP_POP_BLOCK, OP_POP_EXCEPT, OP_RERAISE, OP_RAISE,
+    OP_SETUP_WITH, OP_WITH_EXIT, OP_WITH_EXC, OP_LOAD_BUILD_CLASS, OP_IMPORT_NAME,
+    OP_IMPORT_FROM, OP_IMPORT_STAR, OP_FORMAT, OP_BUILD_STRING, OP_SHELL, OP_LIST_EXTEND,
+    OP_SET_UPDATE, OP_DICT_UPDATE, OP_LIST_TO_TUPLE, OP_LOAD_ASSERT, OP_EXC_MATCH,
+)
+
+# --- symbols ----------------------------------------------------------------------
+S_BOUND: uint32 = 1
+S_USED: uint32 = 2
+S_GLOBAL: uint32 = 4
+S_NONLOCAL: uint32 = 8
+S_PARAM: uint32 = 16
+S_CELL: uint32 = 32
+S_FREE: uint32 = 64
+S_CHILD: uint32 = 128      # used free by an inner scope
+S_LOCAL: uint32 = 256      # resolved: a local slot
+
+SC_MODULE: uint32 = 1
+SC_FUNC: uint32 = 2
+SC_CLASS: uint32 = 3
+SC_COMP: uint32 = 4
+
+# The symbols of the scopes being compiled: 3 words each (name, flags, slot)
+# in a raw heap object that grows (nothing collects while a module compiles).
+_symraw: uint32 = 0
+_symcap: uint64 = 0
+_nsym: uint64 = 0
+
+_SC_MAX: uint64 = 24
+_sc_start: Array[24, uint32]
+_sc_kind: Array[24, uint32]
+_sc_nlocal: Array[24, uint32]      # slots given (locals then free)
+_sc_nfree: Array[24, uint32]
+_sc_gen: Array[24, uint32]         # contains yield
+_sc_classcell: Array[24, uint32]   # a class scope whose methods use super / __class__
+_nsc: uint64 = 0
+_cur_sc: uint64 = 0                # the scope being compiled (index + 1; 0 = none)
+
+_n_class: uint32 = 0               # the interned "__class__"
+_n_super: uint32 = 0
+_n_dot0: uint32 = 0
+
+
+def _symr(i: uint64, f: uint64) -> uint32:
+    return py_r(cast[uint64](_symraw) + 16 + (i * 3 + f) * 4)
+
+
+def _symw(i: uint64, f: uint64, v: uint32):
+    py_w(cast[uint64](_symraw) + 16 + (i * 3 + f) * 4, v)
+
+
+def _sym_room() -> int32:
+    # room for one more symbol
+    if _nsym < _symcap:
+        return 1
+    n: uint64 = _symcap * 2
+    if n < 64:
+        n = 64
+    r: uint32 = py_alloc(PT_RAW, 8 + n * 12)
+    if r == 0:
+        lx_fail("out of memory (compiling)")
+        return 0
+    i: uint64 = 0
+    while i < _symcap * 3:
+        py_w(cast[uint64](r) + 16 + i * 4, py_r(cast[uint64](_symraw) + 16 + i * 4))
+        i = i + 1
+    _symraw = r
+    _symcap = n
+    return 1
+
+
+def _sc_push(kind: uint32) -> uint64:
+    if _nsc >= _SC_MAX:
+        lx_fail("nested too deeply")
+        return 0
+    _sc_start[_nsc] = _nsym
+    _sc_kind[_nsc] = kind
+    _sc_nlocal[_nsc] = 0
+    _sc_nfree[_nsc] = 0
+    _sc_gen[_nsc] = 0
+    _sc_classcell[_nsc] = 0
+    _nsc = _nsc + 1
+    return _nsc
+
+
+def _sc_pop():
+    _nsc = _nsc - 1
+    _nsym = _sc_start[_nsc]
+
+
+def _sym_find(sc: uint64, name: uint32) -> int64:
+    # the symbol of name in scope sc (an index + 1), -1
+    i: uint64 = _sc_start[sc - 1]
+    e: uint64 = _nsym
+    if sc < _nsc:
+        e = _sc_start[sc]
+    while i < e:
+        if _symr(i, 0) == name:
+            return cast[int64](i)
+        i = i + 1
+    return -1
+
+
+def _sym_add(sc: uint64, name: uint32, flags: uint32) -> int64:
+    # sc must be the top scope
+    f: int64 = _sym_find(sc, name)
+    if f >= 0:
+        _symw(cast[uint64](f), 1, _symr(cast[uint64](f), 1) | flags)
+        return f
+    if _sym_room() == 0:
+        return -1
+    _symw(_nsym, 0, name)
+    _symw(_nsym, 1, flags)
+    _symw(_nsym, 2, 0)
+    _nsym = _nsym + 1
+    return cast[int64](_nsym - 1)
+
+
+# --- the scan: what a scope binds and uses ---------------------------------------
+def _bind(name: uint32):
+    _sym_add(_nsc, name, S_BOUND)
+
+
+def _use(name: uint32):
+    _sym_add(_nsc, name, S_USED)
+
+
+def _scan_target(n: uint32):
+    if n == 0:
+        return
+    k: uint32 = pn_kind(n)
+    if k == PN_NAME:
+        _bind(pn_a(n))
+    elif k == PN_TUPLE or k == PN_LIST:
+        x: uint32 = pn_a(n)
+        while x != 0:
+            _scan_target(x)
+            x = pn_next(x)
+    elif k == PN_STARRED:
+        _scan_target(pn_a(n))
+    else:
+        _scan_expr(n)
+
+
+def _scan_list(n: uint32):
+    while n != 0:
+        _scan_expr(n)
+        n = pn_next(n)
+
+
+def _scan_body(n: uint32):
+    while n != 0:
+        _scan_stmt(n)
+        n = pn_next(n)
+
+
+def _scan_args_defaults(a: uint32):
+    # defaults are evaluated in the enclosing scope
+    while a != 0:
+        if pn_b(a) != 0:
+            _scan_expr(pn_b(a))
+        a = pn_next(a)
+
+
+def _scan_expr(n: uint32):
+    if n == 0:
+        return
+    k: uint32 = pn_kind(n)
+    if k == PN_NAME:
+        _use(pn_a(n))
+        if pn_a(n) == _n_super:
+            # super() needs the __class__ cell of the class around
+            _use(_n_class)
+        return
+    if k == PN_CONST:
+        return
+    if k == PN_LAMBDA:
+        _scan_args_defaults(pn_a(n))
+        _child_free(n, SC_FUNC)
+        return
+    if k == PN_LISTCOMP or k == PN_SETCOMP or k == PN_GENEXP or k == PN_DICTCOMP:
+        # the first iterable belongs to this scope
+        _scan_expr(pn_b(pn_b(n)))
+        _child_free(n, SC_COMP)
+        return
+    if k == PN_YIELD or k == PN_YIELDFROM:
+        _sc_gen[_nsc - 1] = 1
+        _scan_expr(pn_a(n))
+        return
+    if k == PN_WALRUS:
+        _bind(pn_a(pn_a(n)))
+        _scan_expr(pn_b(n))
+        return
+    if k == PN_ATTR:
+        _scan_expr(pn_a(n))
+        return
+    if k == PN_KWARG:
+        _scan_expr(pn_b(n))
+        return
+    if k == PN_FSTR or k == PN_TUPLE or k == PN_LIST or k == PN_SET or k == PN_DICT:
+        _scan_list(pn_a(n))
+        return
+    if k == PN_FMT:
+        _scan_expr(pn_a(n))
+        _scan_expr(pn_c(n))
+        return
+    if k == PN_COMPARE:
+        _scan_expr(pn_a(n))
+        c: uint32 = pn_b(n)
+        while c != 0:
+            _scan_expr(pn_a(c))
+            c = pn_next(c)
+        return
+    if k == PN_CALL:
+        _scan_expr(pn_a(n))
+        _scan_list(pn_b(n))
+        return
+    if k == PN_SLICE or k == PN_IFEXP:
+        _scan_expr(pn_a(n))
+        _scan_expr(pn_b(n))
+        _scan_expr(pn_c(n))
+        return
+    # binop, unary, and, or, not, subscr, starred, dstar
+    _scan_expr(pn_a(n))
+    if k == PN_BINOP or k == PN_AND or k == PN_OR or k == PN_SUBSCR:
+        _scan_expr(pn_b(n))
+
+
+def _scan_stmt(n: uint32):
+    k: uint32 = pn_kind(n)
+    if k == PN_EXPR or k == PN_RETURN:
+        _scan_expr(pn_a(n))
+    elif k == PN_ASSIGN:
+        t: uint32 = pn_a(n)
+        _scan_expr(pn_b(n))
+        while t != 0 and t != pn_b(n):
+            _scan_target(t)
+            t = pn_next(t)
+    elif k == PN_AUG:
+        if pn_kind(pn_a(n)) == PN_NAME:
+            _use(pn_a(pn_a(n)))
+        _scan_target(pn_a(n))
+        _scan_expr(pn_b(n))
+    elif k == PN_ANN:
+        if pn_b(n) != 0:
+            _scan_target(pn_a(n))
+            _scan_expr(pn_b(n))
+    elif k == PN_DEL:
+        x: uint32 = pn_a(n)
+        while x != 0:
+            _scan_target(x)
+            x = pn_next(x)
+    elif k == PN_RAISE or k == PN_ASSERT:
+        _scan_expr(pn_a(n))
+        _scan_expr(pn_b(n))
+    elif k == PN_GLOBAL or k == PN_NONLOCAL:
+        g: uint32 = pn_a(n)
+        fl: uint32 = S_GLOBAL
+        if k == PN_NONLOCAL:
+            fl = S_NONLOCAL
+        while g != 0:
+            _sym_add(_nsc, pn_a(g), fl)
+            g = pn_next(g)
+    elif k == PN_IMPORT:
+        al: uint32 = pn_a(n)
+        while al != 0:
+            if pn_b(al) != 0:
+                _bind(pn_b(al))
+            else:
+                _bind(_first_part(pn_a(al)))
+            al = pn_next(al)
+    elif k == PN_FROM:
+        al2: uint32 = pn_b(n)
+        while al2 != 0:
+            if pn_b(al2) != 0:
+                _bind(pn_b(al2))
+            else:
+                _bind(pn_a(al2))
+            al2 = pn_next(al2)
+    elif k == PN_IF or k == PN_WHILE:
+        _scan_expr(pn_a(n))
+        _scan_body(pn_b(n))
+        _scan_body(pn_c(n))
+    elif k == PN_FOR:
+        _scan_target(pn_a(n))
+        _scan_expr(pn_b(n))
+        _scan_body(pn_c(n))
+        _scan_body(pn_d(n))
+    elif k == PN_TRY:
+        _scan_body(pn_a(n))
+        h: uint32 = pn_b(n)
+        while h != 0:
+            _scan_expr(pn_a(h))
+            if pn_b(h) != 0:
+                _bind(pn_b(h))
+            _scan_body(pn_c(h))
+            h = pn_next(h)
+        _scan_body(pn_c(n))
+        _scan_body(pn_d(n))
+    elif k == PN_WITH:
+        it: uint32 = pn_a(n)
+        while it != 0:
+            _scan_expr(pn_a(it))
+            _scan_target(pn_b(it))
+            it = pn_next(it)
+        _scan_body(pn_b(n))
+    elif k == PN_DEF:
+        _scan_list(pn_d(n))
+        _scan_args_defaults(pn_b(n))
+        _bind(pn_a(n))
+        _child_free(n, SC_FUNC)
+    elif k == PN_CLASS:
+        _scan_list(pn_d(n))
+        _scan_list(pn_b(n))
+        _bind(pn_a(n))
+        _child_free(n, SC_CLASS)
+
+
+def _first_part(s: uint32) -> uint32:
+    # "a.b.c" -> "a"
+    n: uint64 = py_slen(s)
+    p: Ptr[uint8] = py_sptr(s)
+    i: uint64 = 0
+    while i < n and p[i] != 46:
+        i = i + 1
+    if i == n:
+        return s
+    return py_intern_bytes_safe(s, i)
+
+
+def py_intern_bytes_safe(s: uint32, n: uint64) -> uint32:
+    # intern the first n bytes of the str s (which may move)
+    t: uint32 = py_str_from(PT_STR, py_sptr(s), n)
+    if t == 0:
+        return 0
+    return py_intern(t)
+
+
+def _scan_scope(n: uint32, kind: uint32):
+    # fill the top scope's table from the node of a def/lambda/class/comp
+    if kind == SC_FUNC:
+        args: uint32 = 0
+        body: uint32 = 0
+        if pn_kind(n) == PN_LAMBDA:
+            args = pn_a(n)
+        else:
+            args = pn_b(n)
+        # slots: positional, keyword-only, *args, **kwargs (the VM's order)
+        pass_k: uint32 = 0
+        while pass_k < 4:
+            want: uint32 = 0
+            if pass_k == 1:
+                want = 2
+            elif pass_k == 2:
+                want = 1
+            elif pass_k == 3:
+                want = 3
+            a: uint32 = args
+            while a != 0:
+                if pn_c(a) == want:
+                    _sym_add(_nsc, pn_a(a), S_BOUND | S_PARAM)
+                a = pn_next(a)
+            pass_k = pass_k + 1
+        if pn_kind(n) == PN_LAMBDA:
+            _scan_expr(pn_b(n))
+        else:
+            _scan_body(pn_c(n))
+    elif kind == SC_CLASS:
+        _scan_body(pn_c(n))
+    elif kind == SC_COMP:
+        _sym_add(_nsc, _n_dot0, S_BOUND | S_PARAM)
+        cl: uint32 = pn_b(n)
+        first: int32 = 1
+        while cl != 0:
+            if pn_kind(cl) == PN_COMPFOR:
+                _scan_target(pn_a(cl))
+                if first == 0:
+                    _scan_expr(pn_b(cl))
+                first = 0
+            else:
+                _scan_expr(pn_a(cl))
+            cl = pn_next(cl)
+        _scan_expr(pn_a(n))
+        if pn_kind(n) == PN_DICTCOMP:
+            _scan_expr(pn_c(n))
+        if pn_kind(n) == PN_GENEXP:
+            _sc_gen[_nsc - 1] = 1
+
+
+def _child_free(n: uint32, kind: uint32):
+    # analyse an inner scope; what it uses freely is used here
+    sc: uint64 = _sc_push(kind)
+    if sc == 0:
+        return
+    _scan_scope(n, kind)
+    _resolve_free_candidates(sc)
+    # copy the candidates out before the child's table goes
+    cand_n: uint64 = 0
+    i: uint64 = _sc_start[sc - 1]
+    while i < _nsym:
+        f: uint32 = _symr(i, 1)
+        if _is_candidate(kind, f) != 0:
+            cand_n = cand_n + 1
+        i = i + 1
+    # move the candidates to the start of the child's area, then pop and add
+    base: uint64 = _sc_start[sc - 1]
+    j: uint64 = base
+    i = base
+    while i < _nsym:
+        if _is_candidate(kind, _symr(i, 1)) != 0:
+            _symw(j, 0, _symr(i, 0))
+            j = j + 1
+        i = i + 1
+    _sc_pop()
+    # the parent's area ends at base; the names are just above it
+    k: uint64 = 0
+    while k < cand_n:
+        nm: uint32 = _symr(base + k, 0)
+        _sym_add(_nsc, nm, S_USED | S_CHILD)
+        if kind == SC_CLASS and nm == _n_class:
+            # a method of this class uses __class__: the class makes a cell
+            # for it; it does not come from this scope
+            f2: int64 = _sym_find(_nsc, nm)
+            if f2 >= 0 and (_symr(cast[uint64](f2), 1) & S_BOUND) == 0:
+                _symw(cast[uint64](f2), 1, _symr(cast[uint64](f2), 1) & ~(S_USED | S_CHILD))
+        k = k + 1
+
+
+def _is_candidate(kind: uint32, f: uint32) -> int32:
+    # a name an inner scope gets from outside (not global)
+    if (f & S_GLOBAL) != 0:
+        return 0
+    if (f & S_NONLOCAL) != 0:
+        return 1
+    if kind == SC_CLASS:
+        # class bodies: their own bindings are not visible inside methods,
+        # but what the methods use freely passes through
+        if (f & S_CHILD) != 0:
+            return 1
+        if (f & S_BOUND) != 0:
+            return 0
+        return (f & S_USED) != 0
+    if (f & S_BOUND) != 0:
+        return 0
+    if (f & (S_USED | S_CHILD)) != 0:
+        return 1
+    return 0
+
+
+def _resolve_free_candidates(sc: uint64):
+    # nothing to do: candidates are decided by flags (kept for clarity)
+    return
+
+
+def _resolve(sc: uint64) -> int32:
+    # give slots to the scope sc (the top one): locals, then free
+    # variables (names an enclosing function scope has)
+    kind: uint32 = _sc_kind[sc - 1]
+    i: uint64 = _sc_start[sc - 1]
+    slot: uint32 = 0
+    # parameters first, in order
+    while i < _nsym:
+        f: uint32 = _symr(i, 1)
+        if (f & S_PARAM) != 0:
+            _symw(i, 1, f | S_LOCAL)
+            _symw(i, 2, slot)
+            slot = slot + 1
+        i = i + 1
+    i = _sc_start[sc - 1]
+    while i < _nsym:
+        f2: uint32 = _symr(i, 1)
+        if kind == SC_CLASS and _symr(i, 0) == _n_class and _sc_classcell[sc - 1] != 0:
+            _symw(i, 1, f2 | S_LOCAL | S_CELL)
+            _symw(i, 2, slot)
+            slot = slot + 1
+        elif kind == SC_FUNC or kind == SC_COMP:
+            if (f2 & S_PARAM) == 0 and (f2 & S_BOUND) != 0 and (f2 & (S_GLOBAL | S_NONLOCAL)) == 0:
+                _symw(i, 1, f2 | S_LOCAL)
+                _symw(i, 2, slot)
+                slot = slot + 1
+        if (f2 & S_LOCAL) != 0 or (_symr(i, 1) & S_LOCAL) != 0:
+            if (_symr(i, 1) & S_CHILD) != 0:
+                _symw(i, 1, _symr(i, 1) | S_CELL)
+        i = i + 1
+    _sc_nlocal[sc - 1] = slot
+    # free variables
+    nfree: uint32 = 0
+    i = _sc_start[sc - 1]
+    while i < _nsym:
+        f3: uint32 = _symr(i, 1)
+        if (f3 & (S_LOCAL | S_GLOBAL)) == 0:
+            want: int32 = 0
+            if (f3 & S_NONLOCAL) != 0:
+                want = 1
+            elif (f3 & (S_USED | S_CHILD)) != 0 and (kind != SC_CLASS or (f3 & S_BOUND) == 0 or (f3 & S_CHILD) != 0):
+                if _enclosing_has(sc, _symr(i, 0)) != 0:
+                    want = 1
+            if kind == SC_CLASS and _symr(i, 0) == _n_class and _sc_classcell[sc - 1] != 0:
+                want = 0
+            if want != 0:
+                if (f3 & S_NONLOCAL) != 0 and _enclosing_has(sc, _symr(i, 0)) == 0:
+                    lx_fail("no binding for nonlocal found")
+                    return 0
+                _symw(i, 1, f3 | S_FREE)
+                _symw(i, 2, slot)
+                slot = slot + 1
+                nfree = nfree + 1
+        i = i + 1
+    _sc_nfree[sc - 1] = nfree
+    return 1
+
+
+def _enclosing_has(sc: uint64, name: uint32) -> int32:
+    # an enclosing function (or comprehension) scope has name as a local or
+    # a free variable; class scopes give __class__ only
+    s: uint64 = sc - 1
+    while s > 0:
+        k: uint32 = _sc_kind[s - 1]
+        f: int64 = _sym_find(s, name)
+        if k == SC_CLASS:
+            if name == _n_class and _sc_classcell[s - 1] != 0:
+                return 1
+        elif k == SC_FUNC or k == SC_COMP:
+            if f >= 0:
+                fl: uint32 = _symr(cast[uint64](f), 1)
+                if (fl & (S_LOCAL | S_FREE)) != 0:
+                    return 1
+                if (fl & S_GLOBAL) != 0:
+                    return 0
+        elif k == SC_MODULE:
+            return 0
+        s = s - 1
+    return 0
+
+
+# --- code units -----------------------------------------------------------------
+# One for each function being compiled (they nest).
+_CU_MAX: uint64 = 24
+_cu_bc: Array[24, uint32]        # raw: the bytecode
+_cu_len: Array[24, uint32]
+_cu_cap: Array[24, uint32]
+_cu_consts: Array[24, uint32]    # list
+_cu_names: Array[24, uint32]     # list
+_cu_lines: Array[24, uint32]     # raw: u16 pairs
+_cu_nlines: Array[24, uint32]
+_cu_lastline: Array[24, int32]
+_cu_depth: Array[24, int32]
+_cu_maxdepth: Array[24, int32]
+_cu_nblk: Array[24, int32]
+_cu_maxblk: Array[24, int32]
+_cu_sc: Array[24, uint32]
+_cu_fb0: Array[24, uint32]       # its first fblock
+_ncu: uint64 = 0
+cu: uint64 = 0                   # the unit being written (index)
+
+py_comp_file: uint32 = 0         # the file name being compiled (str)
+py_comp_repl: int32 = 0          # interactive: expression statements print
+
+
+def _cu_push(sc: uint64) -> int32:
+    if _ncu >= _CU_MAX:
+        lx_fail("nested too deeply")
+        return 0
+    c: uint64 = _ncu
+    _ncu = _ncu + 1
+    cu = c
+    _cu_bc[c] = py_alloc(PT_RAW, 8 + 256)
+    _cu_cap[c] = 256
+    _cu_len[c] = 0
+    _cu_consts[c] = py_list_new(8)
+    _cu_names[c] = py_list_new(8)
+    _cu_lines[c] = py_alloc(PT_RAW, 8 + 64)
+    _cu_nlines[c] = 0
+    _cu_lastline[c] = -1
+    _cu_depth[c] = 0
+    _cu_maxdepth[c] = 0
+    _cu_nblk[c] = 0
+    _cu_maxblk[c] = 0
+    _cu_sc[c] = sc
+    _cu_fb0[c] = _nfb
+    if _cu_bc[c] == 0 or _cu_consts[c] == 0 or _cu_names[c] == 0 or _cu_lines[c] == 0:
+        lx_fail("out of memory (compiling)")
+        return 0
+    return 1
+
+
+def _cu_pop():
+    _ncu = _ncu - 1
+    if _ncu > 0:
+        cu = _ncu - 1
+
+
+def _byte(b: uint32):
+    c: uint64 = cu
+    if _cu_len[c] >= _cu_cap[c]:
+        n: uint64 = _cu_cap[c] * 2
+        r: uint32 = py_alloc(PT_RAW, 8 + n)
+        if r == 0:
+            lx_fail("out of memory (compiling)")
+            return
+        src: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](_cu_bc[c]) + 16)
+        dst: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](r) + 16)
+        i: uint64 = 0
+        while i < _cu_len[c]:
+            dst[i] = src[i]
+            i = i + 1
+        _cu_bc[c] = r
+        _cu_cap[c] = n
+    cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](_cu_bc[c]) + 16)[_cu_len[c]] = cast[uint8](b)
+    _cu_len[c] = _cu_len[c] + 1
+
+
+def _here() -> uint64:
+    return _cu_len[cu]
+
+
+def _depth(d: int64):
+    c: uint64 = cu
+    _cu_depth[c] = _cu_depth[c] + d
+    if _cu_depth[c] > _cu_maxdepth[c]:
+        _cu_maxdepth[c] = _cu_depth[c]
+
+
+def _set_depth(d: int64):
+    _cu_depth[cu] = d
+    if d > _cu_maxdepth[cu]:
+        _cu_maxdepth[cu] = d
+
+
+def _get_depth() -> int64:
+    return _cu_depth[cu]
+
+
+def _blk(d: int64):
+    c: uint64 = cu
+    _cu_nblk[c] = _cu_nblk[c] + d
+    if _cu_nblk[c] > _cu_maxblk[c]:
+        _cu_maxblk[c] = _cu_nblk[c]
+
+
+def _effect(op: uint32, arg: uint32) -> int64:
+    if op == OP_POP_TOP or op == OP_STORE_FAST or op == OP_STORE_GLOBAL or op == OP_STORE_NAME or op == OP_STORE_DEREF:
+        return -1
+    if op == OP_DUP_TOP or op == OP_LOAD_CONST or op == OP_LOAD_INT or op == OP_LOAD_NONE or op == OP_LOAD_TRUE or op == OP_LOAD_FALSE:
+        return 1
+    if op == OP_LOAD_FAST or op == OP_LOAD_DEREF or op == OP_LOAD_CLOSURE or op == OP_LOAD_GLOBAL or op == OP_LOAD_NAME:
+        return 1
+    if op == OP_DUP_TOP_TWO:
+        return 2
+    if op == OP_STORE_ATTR:
+        return -2
+    if op == OP_DELETE_ATTR:
+        return -1
+    if op == OP_LOAD_METHOD:
+        return 1
+    if op == OP_CALL_METHOD:
+        return 0 - cast[int64](arg) - 1
+    if op == OP_LOAD_SUBSCR:
+        return -1
+    if op == OP_STORE_SUBSCR:
+        return -3
+    if op == OP_DELETE_SUBSCR:
+        return -2
+    if op == OP_BINARY or op == OP_INPLACE or op == OP_COMPARE or op == OP_EXC_MATCH:
+        return -1
+    if op == OP_POP_JUMP_IF_FALSE or op == OP_POP_JUMP_IF_TRUE or op == OP_JUMP_IF_FALSE_OR_POP or op == OP_JUMP_IF_TRUE_OR_POP:
+        return -1
+    if op == OP_FOR_ITER:
+        return 1
+    if op == OP_CALL:
+        return 0 - cast[int64](arg)
+    if op == OP_CALL_KW:
+        return 0 - cast[int64](arg) - 1
+    if op == OP_CALL_EX:
+        return 0 - 1 - cast[int64](arg & 1)
+    if op == OP_MAKE_FUNCTION:
+        n: int64 = 0
+        if (arg & 1) != 0:
+            n = n + 1
+        if (arg & 2) != 0:
+            n = n + 1
+        if (arg & 8) != 0:
+            n = n + 1
+        return 0 - n
+    if op == OP_RETURN or op == OP_YIELD_FROM or op == OP_RERAISE or op == OP_IMPORT_NAME or op == OP_IMPORT_STAR:
+        return -1
+    if op == OP_BUILD_TUPLE or op == OP_BUILD_LIST or op == OP_BUILD_SET or op == OP_BUILD_STRING:
+        return 1 - cast[int64](arg)
+    if op == OP_BUILD_MAP:
+        return 1 - 2 * cast[int64](arg)
+    if op == OP_BUILD_SLICE:
+        return 1 - cast[int64](arg)
+    if op == OP_LIST_APPEND or op == OP_SET_ADD or op == OP_LIST_EXTEND or op == OP_SET_UPDATE or op == OP_DICT_UPDATE:
+        return -1
+    if op == OP_MAP_ADD:
+        return -2
+    if op == OP_UNPACK_SEQ:
+        return cast[int64](arg) - 1
+    if op == OP_UNPACK_EX:
+        return cast[int64](arg & 0xFF) + cast[int64](arg >> 8)
+    if op == OP_RAISE:
+        return 0 - cast[int64](arg)
+    if op == OP_SETUP_WITH:
+        return 1
+    if op == OP_WITH_EXIT:
+        return -1
+    if op == OP_WITH_EXC:
+        return -2
+    if op == OP_LOAD_BUILD_CLASS or op == OP_IMPORT_FROM or op == OP_LOAD_ASSERT:
+        return 1
+    if op == OP_FORMAT:
+        if (arg & 0x80) != 0:
+            return -1
+        return 0
+    return 0
+
+
+def _emit(op: uint32):
+    _byte(op)
+    _depth(_effect(op, 0))
+
+
+def _emitb(op: uint32, arg: uint32):
+    _byte(op)
+    _byte(arg & 0xFF)
+    _depth(_effect(op, arg))
+
+
+def _emith(op: uint32, arg: uint32):
+    _byte(op)
+    _byte(arg & 0xFF)
+    _byte((arg >> 8) & 0xFF)
+    _depth(_effect(op, arg))
+
+
+def _jump(op: uint32) -> uint64:
+    # a jump to be patched; returns its position
+    p: uint64 = _here()
+    _emith(op, 0)
+    return p
+
+
+def _patch(p: uint64, target: uint64):
+    rel: int64 = cast[int64](target) - cast[int64](p + 3)
+    if rel < -32768 or rel > 32767:
+        lx_fail("function too long (a jump of more than 32 KB)")
+        return
+    b: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](_cu_bc[cu]) + 16)
+    u: uint32 = cast[uint32](cast[uint64](rel) & 0xFFFF)
+    b[p + 1] = cast[uint8](u & 0xFF)
+    b[p + 2] = cast[uint8](u >> 8)
+
+
+def _jump_to(op: uint32, target: uint64):
+    p: uint64 = _here()
+    _emith(op, 0)
+    _patch(p, target)
+
+
+def _line(n: uint32):
+    if n == 0:
+        return
+    l: int32 = pn_line(n)
+    c: uint64 = cu
+    if l == _cu_lastline[c] or l <= 0:
+        return
+    _cu_lastline[c] = l
+    k: uint64 = _cu_nlines[c]
+    cap: uint64 = (cast[uint64](py_r(cast[uint64](_cu_lines[c]))) >> 10) * 8 - 8
+    if (k + 1) * 4 > cap:
+        r: uint32 = py_alloc(PT_RAW, 8 + cap * 2)
+        if r == 0:
+            lx_fail("out of memory (compiling)")
+            return
+        src: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](_cu_lines[c]) + 8)
+        dst: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](r) + 8)
+        i: uint64 = 0
+        while i < k * 4:
+            dst[i] = src[i]
+            i = i + 1
+        _cu_lines[c] = r
+    p: Ptr[uint16] = cast[Ptr[uint16]](cast[uint64](py_mem) + cast[uint64](_cu_lines[c]) + 8)
+    p[k * 2] = cast[uint16](_cu_len[c])
+    p[k * 2 + 1] = cast[uint16](l)
+    _cu_nlines[c] = k + 1
+
+
+def _const_index(v: uint32) -> uint32:
+    # the index of v in the unit's constants (equal str/int/float are shared)
+    l: uint32 = _cu_consts[cu]
+    n: uint64 = py_llen(l)
+    i: uint64 = 0
+    while i < n:
+        x: uint32 = py_lget(l, i)
+        if x == v:
+            return cast[uint32](i)
+        if (x & 1) == 0 and (v & 1) == 0 and py_tag(x) == py_tag(v):
+            t: uint32 = py_tag(x)
+            if t == PT_STR and py_str_eq(x, v) != 0:
+                return cast[uint32](i)
+        i = i + 1
+    if py_list_append(_cu_consts[cu], v) == 0:
+        lx_fail("out of memory (compiling)")
+    return cast[uint32](n)
+
+
+def _name_index(name: uint32) -> uint32:
+    l: uint32 = _cu_names[cu]
+    n: uint64 = py_llen(l)
+    i: uint64 = 0
+    while i < n:
+        if py_lget(l, i) == name:
+            return cast[uint32](i)
+        i = i + 1
+    if py_list_append(l, name) == 0:
+        lx_fail("out of memory (compiling)")
+    return cast[uint32](n)
+
+
+def _load_const(v: uint32):
+    if v == V_NONE:
+        _emit(OP_LOAD_NONE)
+        return
+    if v == V_TRUE:
+        _emit(OP_LOAD_TRUE)
+        return
+    if v == V_FALSE:
+        _emit(OP_LOAD_FALSE)
+        return
+    if (v & 1) != 0:
+        x: int64 = cast[int64](cast[int32](v) >> 1)
+        if x >= -32768 and x <= 32767:
+            _emith(OP_LOAD_INT, cast[uint32](cast[uint64](x) & 0xFFFF))
+            return
+    _emith(OP_LOAD_CONST, _const_index(v))
+
+
+# --- fblocks: what break/continue/return must undo ---------------------------------
+FB_LOOP: uint32 = 1        # a while loop
+FB_FOR: uint32 = 2         # a for loop: its iterator is on the stack
+FB_EXCEPT: uint32 = 3      # a try with handlers: POP_BLOCK
+FB_FINALLY: uint32 = 4     # a try with finally: POP_BLOCK, then its body
+FB_HANDLER: uint32 = 5     # inside an except clause: POP_EXCEPT
+FB_WITH: uint32 = 6        # POP_BLOCK, WITH_EXIT
+FB_FINBODY: uint32 = 7     # inside a finally body (on the exception path)
+
+_FB_MAX: uint64 = 32
+_fb_kind: Array[32, uint8]
+_fb_node: Array[32, uint32]      # FINALLY: the body to run; HANDLER: the name to clear
+_fb_cont: Array[32, uint32]      # loops: where continue goes
+_fb_brk0: Array[32, uint16]      # loops: first entry of its break list
+_nfb: uint64 = 0
+
+_BRK_MAX: uint64 = 256
+_brk: Array[256, uint32]
+_nbrk: uint64 = 0
+
+
+def _fb_push(kind: uint32, node: uint32, cont: uint64) -> int32:
+    if _nfb >= _FB_MAX:
+        lx_fail("too many nested blocks")
+        return 0
+    _fb_kind[_nfb] = kind
+    _fb_node[_nfb] = node
+    _fb_cont[_nfb] = cont
+    _fb_brk0[_nfb] = _nbrk
+    _nfb = _nfb + 1
+    return 1
+
+
+def _fb_pop_patch(target: uint64):
+    # pop a loop fblock and point its breaks at target
+    _nfb = _nfb - 1
+    i: uint64 = _fb_brk0[_nfb]
+    while i < _nbrk:
+        _patch(_brk[i], target)
+        i = i + 1
+    _nbrk = _fb_brk0[_nfb]
+
+
+def _unwind_to(stop: uint64, is_return: int32):
+    # emit the cleanup of the fblocks above `stop` (not including it)
+    i: uint64 = _nfb
+    saved: int64 = _get_depth()
+    while i > stop:
+        i = i - 1
+        k: uint32 = _fb_kind[i]
+        if k == FB_FOR:
+            if is_return != 0:
+                # the return value is on top: drop the iterator under it
+                _emit(OP_ROT_TWO)
+            _emit(OP_POP_TOP)
+        elif k == FB_EXCEPT:
+            _emit(OP_POP_BLOCK)
+            _blk(-1)
+            _blk(1)
+        elif k == FB_HANDLER:
+            _emit(OP_POP_EXCEPT)
+            if _fb_node[i] != 0:
+                _emit(OP_LOAD_NONE)
+                _store_name(_fb_node[i])
+        elif k == FB_WITH:
+            _emit(OP_POP_BLOCK)
+            if is_return != 0:
+                _emit(OP_ROT_TWO)
+            _emit(OP_WITH_EXIT)
+        elif k == FB_FINALLY:
+            _emit(OP_POP_BLOCK)
+            # the finally body runs with the fblocks below it only
+            keep: uint64 = _nfb
+            _nfb = i
+            _c_body(_fb_node[i])
+            _nfb = keep
+        elif k == FB_FINBODY:
+            # leaving a finally body that runs for an exception: drop it
+            _emit(OP_POP_EXCEPT)
+            if is_return != 0:
+                _emit(OP_ROT_TWO)
+            _emit(OP_POP_TOP)
+    _set_depth(saved)
+
+
+def _loop_fb() -> int64:
+    # the innermost loop fblock of this function, -1
+    i: uint64 = _nfb
+    while i > _cu_fb0[cu]:
+        i = i - 1
+        if _fb_kind[i] == FB_LOOP or _fb_kind[i] == FB_FOR:
+            return cast[int64](i)
+    return -1
+
+
+# --- names ----------------------------------------------------------------------
+def _name_op(name: uint32, which: uint32):
+    # which: 0 load, 1 store, 2 delete
+    sc: uint64 = _cu_sc[cu]
+    kind: uint32 = _sc_kind[sc - 1]
+    f: int64 = _sym_find(sc, name)
+    fl: uint32 = 0
+    if f >= 0:
+        fl = _symr(cast[uint64](f), 1)
+    if kind == SC_MODULE:
+        _emith(_pick(which, OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL), _name_index(name))
+        return
+    if (fl & S_GLOBAL) != 0:
+        _emith(_pick(which, OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL), _name_index(name))
+        return
+    slot: uint32 = 0
+    if f >= 0:
+        slot = _symr(cast[uint64](f), 2)
+    if (fl & S_FREE) != 0 or (fl & S_CELL) != 0:
+        _emith(_pick(which, OP_LOAD_DEREF, OP_STORE_DEREF, OP_DELETE_DEREF), slot)
+        return
+    if kind == SC_CLASS:
+        _emith(_pick(which, OP_LOAD_NAME, OP_STORE_NAME, OP_DELETE_NAME), _name_index(name))
+        return
+    if (fl & S_LOCAL) != 0:
+        _emith(_pick(which, OP_LOAD_FAST, OP_STORE_FAST, OP_DELETE_FAST), slot)
+        return
+    _emith(_pick(which, OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL), _name_index(name))
+
+
+def _pick(w: uint32, a: uint32, b: uint32, c: uint32) -> uint32:
+    if w == 0:
+        return a
+    if w == 1:
+        return b
+    return c
+
+
+def _load_name(name: uint32):
+    _name_op(name, 0)
+
+
+def _store_name(name: uint32):
+    _name_op(name, 1)
+
+
+# --- expressions -----------------------------------------------------------------
+def _c_expr(n: uint32):
+    if lx_failed != 0 or n == 0:
+        return
+    k: uint32 = pn_kind(n)
+    if k == PN_NAME:
+        _load_name(pn_a(n))
+    elif k == PN_CONST:
+        _load_const(pn_a(n))
+    elif k == PN_BINOP:
+        _c_expr(pn_a(n))
+        _c_expr(pn_b(n))
+        _emitb(OP_BINARY, pn_c(n))
+    elif k == PN_UNARY:
+        # a negative literal folds
+        if pn_c(n) == O_SUB and pn_kind(pn_a(n)) == PN_CONST and (pn_a(pn_a(n)) & 1) != 0:
+            x: int64 = cast[int64](cast[int32](pn_a(pn_a(n))) >> 1)
+            _load_const(py_mkint(0 - x))
+            return
+        _c_expr(pn_a(n))
+        if pn_c(n) == O_SUB:
+            _emit(OP_UNARY_NEG)
+        elif pn_c(n) == O_ADD:
+            _emit(OP_UNARY_POS)
+        else:
+            _emit(OP_UNARY_INV)
+    elif k == PN_NOT:
+        _c_expr(pn_a(n))
+        _emit(OP_UNARY_NOT)
+    elif k == PN_AND or k == PN_OR:
+        _c_expr(pn_a(n))
+        op: uint32 = OP_JUMP_IF_FALSE_OR_POP
+        if k == PN_OR:
+            op = OP_JUMP_IF_TRUE_OR_POP
+        j: uint64 = _jump(op)
+        _c_expr(pn_b(n))
+        _patch(j, _here())
+    elif k == PN_COMPARE:
+        _c_compare(n)
+    elif k == PN_IFEXP:
+        _c_expr(pn_a(n))
+        j1: uint64 = _jump(OP_POP_JUMP_IF_FALSE)
+        _c_expr(pn_b(n))
+        j2: uint64 = _jump(OP_JUMP)
+        _patch(j1, _here())
+        _depth(-1)
+        _c_expr(pn_c(n))
+        _patch(j2, _here())
+    elif k == PN_TUPLE:
+        _c_seq(pn_a(n), OP_BUILD_TUPLE)
+    elif k == PN_LIST:
+        _c_seq(pn_a(n), OP_BUILD_LIST)
+    elif k == PN_SET:
+        _c_seq(pn_a(n), OP_BUILD_SET)
+    elif k == PN_DICT:
+        _c_dict(n)
+    elif k == PN_ATTR:
+        _c_expr(pn_a(n))
+        _emith(OP_LOAD_ATTR, _name_index(pn_b(n)))
+    elif k == PN_SUBSCR:
+        _c_expr(pn_a(n))
+        _c_index(pn_b(n))
+        _emit(OP_LOAD_SUBSCR)
+    elif k == PN_CALL:
+        _c_call(n)
+    elif k == PN_LAMBDA:
+        _c_function(n, SC_FUNC)
+    elif k == PN_LISTCOMP or k == PN_SETCOMP or k == PN_GENEXP or k == PN_DICTCOMP:
+        _c_comp(n)
+    elif k == PN_FSTR:
+        _c_fstr(n)
+    elif k == PN_YIELD:
+        if pn_a(n) != 0:
+            _c_expr(pn_a(n))
+        else:
+            _emit(OP_LOAD_NONE)
+        _emit(OP_YIELD)
+    elif k == PN_YIELDFROM:
+        _c_expr(pn_a(n))
+        _emit(OP_GET_ITER)
+        _emit(OP_LOAD_NONE)
+        _emit(OP_YIELD_FROM)
+    elif k == PN_WALRUS:
+        _c_expr(pn_b(n))
+        _emit(OP_DUP_TOP)
+        _store_name(pn_a(pn_a(n)))
+    elif k == PN_STARRED:
+        lx_fail("can't use starred expression here")
+    elif k == PN_SLICE:
+        _c_slice(n)
+    else:
+        lx_fail("invalid syntax")
+
+
+def _c_index(n: uint32):
+    if pn_kind(n) == PN_SLICE:
+        _c_slice(n)
+    else:
+        _c_expr(n)
+
+
+def _c_slice(n: uint32):
+    if pn_a(n) != 0:
+        _c_expr(pn_a(n))
+    else:
+        _emit(OP_LOAD_NONE)
+    if pn_b(n) != 0:
+        _c_expr(pn_b(n))
+    else:
+        _emit(OP_LOAD_NONE)
+    if pn_c(n) != 0:
+        _c_expr(pn_c(n))
+        _emitb(OP_BUILD_SLICE, 3)
+    else:
+        _emitb(OP_BUILD_SLICE, 2)
+
+
+def _has_star(x: uint32) -> int32:
+    while x != 0:
+        if pn_kind(x) == PN_STARRED:
+            return 1
+        x = pn_next(x)
+    return 0
+
+
+def _c_seq(items: uint32, op: uint32):
+    if _has_star(items) == 0:
+        n: uint32 = 0
+        x: uint32 = items
+        while x != 0:
+            _c_expr(x)
+            n = n + 1
+            x = pn_next(x)
+        _emith(op, n)
+        return
+    # with *x: build a list piece by piece
+    if op == OP_BUILD_SET:
+        _emith(OP_BUILD_SET, 0)
+    else:
+        _emith(OP_BUILD_LIST, 0)
+    x2: uint32 = items
+    while x2 != 0:
+        if pn_kind(x2) == PN_STARRED:
+            _c_expr(pn_a(x2))
+            if op == OP_BUILD_SET:
+                _emith(OP_SET_UPDATE, 1)
+            else:
+                _emith(OP_LIST_EXTEND, 1)
+        else:
+            _c_expr(x2)
+            if op == OP_BUILD_SET:
+                _emith(OP_SET_ADD, 1)
+            else:
+                _emith(OP_LIST_APPEND, 1)
+        x2 = pn_next(x2)
+    if op == OP_BUILD_TUPLE:
+        _emit(OP_LIST_TO_TUPLE)
+
+
+def _c_dict(n: uint32):
+    x: uint32 = pn_a(n)
+    star: int32 = 0
+    while x != 0:
+        if pn_kind(x) == PN_DSTAR:
+            star = 1
+        x = pn_next(pn_next(x))
+    if star == 0:
+        m: uint32 = 0
+        x = pn_a(n)
+        while x != 0:
+            _c_expr(x)
+            _c_expr(pn_next(x))
+            m = m + 1
+            x = pn_next(pn_next(x))
+        _emith(OP_BUILD_MAP, m)
+        return
+    _emith(OP_BUILD_MAP, 0)
+    x = pn_a(n)
+    while x != 0:
+        if pn_kind(x) == PN_DSTAR:
+            _c_expr(pn_a(x))
+            _emith(OP_DICT_UPDATE, 1)
+        else:
+            _c_expr(x)
+            _c_expr(pn_next(x))
+            _emith(OP_MAP_ADD, 1)
+        x = pn_next(pn_next(x))
+
+
+def _c_compare(n: uint32):
+    _c_expr(pn_a(n))
+    c: uint32 = pn_b(n)
+    if pn_next(c) == 0:
+        _c_expr(pn_a(c))
+        _emitb(OP_COMPARE, pn_c(c))
+        return
+    # a < b < c
+    patches: Array[16, uint64]
+    np: uint64 = 0
+    while c != 0:
+        _c_expr(pn_a(c))
+        if pn_next(c) != 0:
+            _emit(OP_DUP_TOP)
+            _emit(OP_ROT_THREE)
+            _emitb(OP_COMPARE, pn_c(c))
+            if np < 16:
+                patches[np] = _jump(OP_JUMP_IF_FALSE_OR_POP)
+                np = np + 1
+        else:
+            _emitb(OP_COMPARE, pn_c(c))
+        c = pn_next(c)
+    jend: uint64 = _jump(OP_JUMP)
+    i: uint64 = 0
+    while i < np:
+        _patch(patches[i], _here())
+        i = i + 1
+    # the failed link left (b, False): keep False
+    _depth(1)
+    _emit(OP_ROT_TWO)
+    _emit(OP_POP_TOP)
+    _patch(jend, _here())
+
+
+def _c_fstr(n: uint32):
+    x: uint32 = pn_a(n)
+    cnt: uint32 = 0
+    while x != 0:
+        if pn_kind(x) == PN_CONST:
+            _load_const(pn_a(x))
+        else:
+            _c_expr(pn_a(x))
+            fl: uint32 = pn_b(x)
+            if pn_c(x) != 0:
+                _c_fstr(pn_c(x))
+                fl = fl | 0x80
+            _emitb(OP_FORMAT, fl)
+        cnt = cnt + 1
+        x = pn_next(x)
+    if cnt == 1 and pn_kind(pn_a(n)) == PN_CONST:
+        return
+    _emith(OP_BUILD_STRING, cnt)
+
+
+def _c_call(n: uint32):
+    f: uint32 = pn_a(n)
+    args: uint32 = pn_b(n)
+    nkw: uint32 = 0
+    star: int32 = 0
+    x: uint32 = args
+    while x != 0:
+        k: uint32 = pn_kind(x)
+        if k == PN_KWARG:
+            nkw = nkw + 1
+        elif k == PN_STARRED or k == PN_DSTAR:
+            star = 1
+        x = pn_next(x)
+    if star != 0:
+        _c_expr(f)
+        _c_call_ex(args)
+        return
+    if pn_kind(f) == PN_ATTR and nkw == 0:
+        _c_expr(pn_a(f))
+        _emith(OP_LOAD_METHOD, _name_index(pn_b(f)))
+        cnt: uint32 = 0
+        x = args
+        while x != 0:
+            _c_expr(x)
+            cnt = cnt + 1
+            x = pn_next(x)
+        _emitb(OP_CALL_METHOD, cnt)
+        return
+    _c_expr(f)
+    npos: uint32 = 0
+    x = args
+    while x != 0:
+        if pn_kind(x) != PN_KWARG:
+            _c_expr(x)
+            npos = npos + 1
+        x = pn_next(x)
+    if nkw == 0:
+        _emitb(OP_CALL, npos)
+        return
+    names: uint32 = py_tuple_new(PT_TUPLE, cast[uint64](nkw))
+    if names == 0:
+        lx_fail("out of memory")
+        return
+    i: uint64 = 0
+    x = args
+    while x != 0:
+        if pn_kind(x) == PN_KWARG:
+            _c_expr(pn_b(x))
+            py_tset(names, i, pn_a(x))
+            i = i + 1
+        x = pn_next(x)
+    _emith(OP_LOAD_CONST, _const_index(names))
+    _emitb(OP_CALL_KW, npos + nkw)
+
+
+def _c_call_ex(args: uint32):
+    # f(*a, **k): an args tuple and a kwargs dict
+    _emith(OP_BUILD_LIST, 0)
+    x: uint32 = args
+    while x != 0:
+        k: uint32 = pn_kind(x)
+        if k == PN_STARRED:
+            _c_expr(pn_a(x))
+            _emith(OP_LIST_EXTEND, 1)
+        elif k != PN_KWARG and k != PN_DSTAR:
+            _c_expr(x)
+            _emith(OP_LIST_APPEND, 1)
+        x = pn_next(x)
+    _emit(OP_LIST_TO_TUPLE)
+    have: int32 = 0
+    x = args
+    while x != 0:
+        k2: uint32 = pn_kind(x)
+        if k2 == PN_KWARG or k2 == PN_DSTAR:
+            if have == 0:
+                _emith(OP_BUILD_MAP, 0)
+                have = 1
+            if k2 == PN_KWARG:
+                _load_const(pn_a(x))
+                _c_expr(pn_b(x))
+                _emith(OP_MAP_ADD, 1)
+            else:
+                _c_expr(pn_a(x))
+                _emith(OP_DICT_UPDATE, 1)
+        x = pn_next(x)
+    _emitb(OP_CALL_EX, cast[uint32](have))
+
+
+# --- targets ---------------------------------------------------------------------
+def _c_store(t: uint32):
+    # store TOS into the target t
+    if lx_failed != 0:
+        return
+    k: uint32 = pn_kind(t)
+    if k == PN_NAME:
+        _store_name(pn_a(t))
+    elif k == PN_ATTR:
+        _c_expr(pn_a(t))
+        _emith(OP_STORE_ATTR, _name_index(pn_b(t)))
+    elif k == PN_SUBSCR:
+        _c_expr(pn_a(t))
+        _c_index(pn_b(t))
+        _emit(OP_STORE_SUBSCR)
+    elif k == PN_TUPLE or k == PN_LIST:
+        items: uint32 = pn_a(t)
+        n: uint64 = pn_count_list(items)
+        before: uint64 = 0
+        star: int32 = -1
+        x: uint32 = items
+        i: uint64 = 0
+        while x != 0:
+            if pn_kind(x) == PN_STARRED:
+                if star >= 0:
+                    lx_fail("multiple starred expressions in assignment")
+                    return
+                star = cast[int32](i)
+            x = pn_next(x)
+            i = i + 1
+        if star < 0:
+            _emith(OP_UNPACK_SEQ, cast[uint32](n))
+        else:
+            before = cast[uint64](star)
+            after: uint64 = n - before - 1
+            if before > 255 or after > 255:
+                lx_fail("too many expressions in star-unpacking assignment")
+                return
+            _emith(OP_UNPACK_EX, cast[uint32](before | (after << 8)))
+        x = items
+        while x != 0:
+            if pn_kind(x) == PN_STARRED:
+                _c_store(pn_a(x))
+            else:
+                _c_store(x)
+            x = pn_next(x)
+    elif k == PN_STARRED:
+        lx_fail("starred assignment target must be in a list or tuple")
+    else:
+        lx_fail("cannot assign to expression")
+
+
+def _c_delete(t: uint32):
+    k: uint32 = pn_kind(t)
+    if k == PN_NAME:
+        _name_op(pn_a(t), 2)
+    elif k == PN_ATTR:
+        _c_expr(pn_a(t))
+        _emith(OP_DELETE_ATTR, _name_index(pn_b(t)))
+    elif k == PN_SUBSCR:
+        _c_expr(pn_a(t))
+        _c_index(pn_b(t))
+        _emit(OP_DELETE_SUBSCR)
+    elif k == PN_TUPLE or k == PN_LIST:
+        x: uint32 = pn_a(t)
+        while x != 0:
+            _c_delete(x)
+            x = pn_next(x)
+    else:
+        lx_fail("cannot delete expression")
+
+
+# --- conditions ------------------------------------------------------------------
+def _c_cond_jump(n: uint32, jump_if: int32) -> uint64:
+    # evaluate n and jump when its truth is jump_if; returns the patch spot
+    if pn_kind(n) == PN_NOT:
+        return _c_cond_jump(pn_a(n), 1 - jump_if)
+    _c_expr(n)
+    if jump_if != 0:
+        return _jump(OP_POP_JUMP_IF_TRUE)
+    return _jump(OP_POP_JUMP_IF_FALSE)
+
+
+# --- statements --------------------------------------------------------------------
+def _c_body(n: uint32):
+    while n != 0 and lx_failed == 0:
+        _c_stmt(n)
+        n = pn_next(n)
+
+
+def _c_stmt(n: uint32):
+    if lx_failed != 0:
+        return
+    _line(n)
+    k: uint32 = pn_kind(n)
+    if k == PN_EXPR:
+        e: uint32 = pn_a(n)
+        if py_comp_repl != 0 and _cu_sc[cu] == 1:
+            # interactive: show the value (__replshow__, sys.displayhook)
+            _emith(OP_LOAD_GLOBAL, _name_index(py_intern_cstr("__replshow__")))
+            _c_expr(e)
+            _emitb(OP_CALL, 1)
+            _emit(OP_POP_TOP)
+            return
+        if pn_kind(e) == PN_CONST:
+            return
+        _c_expr(e)
+        _emit(OP_POP_TOP)
+    elif k == PN_ASSIGN:
+        v: uint32 = pn_b(n)
+        _c_expr(v)
+        t: uint32 = pn_a(n)
+        while t != 0 and t != v:
+            nt: uint32 = pn_next(t)
+            if nt != 0 and nt != v:
+                _emit(OP_DUP_TOP)
+            _c_store(t)
+            t = nt
+    elif k == PN_AUG:
+        _c_aug(n)
+    elif k == PN_ANN:
+        if pn_b(n) != 0:
+            _c_expr(pn_b(n))
+            _c_store(pn_a(n))
+    elif k == PN_DEL:
+        x: uint32 = pn_a(n)
+        while x != 0:
+            _c_delete(x)
+            x = pn_next(x)
+    elif k == PN_PASS:
+        return
+    elif k == PN_BREAK:
+        f: int64 = _loop_fb()
+        if f < 0:
+            lx_fail("'break' outside loop")
+            return
+        _unwind_to(cast[uint64](f + 1), 0)
+        if _fb_kind[cast[uint64](f)] == FB_FOR:
+            _emit(OP_POP_TOP)
+            _depth(1)
+        if _nbrk >= _BRK_MAX:
+            lx_fail("too many break statements")
+            return
+        _brk[_nbrk] = _jump(OP_JUMP)
+        _nbrk = _nbrk + 1
+    elif k == PN_CONTINUE:
+        f2: int64 = _loop_fb()
+        if f2 < 0:
+            lx_fail("'continue' not properly in loop")
+            return
+        _unwind_to(cast[uint64](f2 + 1), 0)
+        _jump_to(OP_JUMP, _fb_cont[cast[uint64](f2)])
+    elif k == PN_RETURN:
+        sc: uint64 = _cu_sc[cu]
+        if _sc_kind[sc - 1] != SC_FUNC:
+            lx_fail("'return' outside function")
+            return
+        if pn_a(n) != 0:
+            _c_expr(pn_a(n))
+        else:
+            _emit(OP_LOAD_NONE)
+        _unwind_to(_cu_fb0[cu], 1)
+        _emit(OP_RETURN)
+        _depth(1)
+        _depth(-1)
+    elif k == PN_RAISE:
+        if pn_a(n) == 0:
+            _emitb(OP_RAISE, 0)
+        else:
+            _c_expr(pn_a(n))
+            if pn_b(n) != 0:
+                _c_expr(pn_b(n))
+                _emitb(OP_RAISE, 2)
+            else:
+                _emitb(OP_RAISE, 1)
+    elif k == PN_GLOBAL or k == PN_NONLOCAL:
+        return
+    elif k == PN_ASSERT:
+        j: uint64 = _c_cond_jump(pn_a(n), 1)
+        _emit(OP_LOAD_ASSERT)
+        if pn_b(n) != 0:
+            _c_expr(pn_b(n))
+            _emitb(OP_CALL, 1)
+        _emitb(OP_RAISE, 1)
+        _patch(j, _here())
+    elif k == PN_IMPORT:
+        _c_import(n)
+    elif k == PN_FROM:
+        _c_from(n)
+    elif k == PN_IF:
+        _c_if(n)
+    elif k == PN_WHILE:
+        _c_while(n)
+    elif k == PN_FOR:
+        _c_for(n)
+    elif k == PN_TRY:
+        _c_try(n)
+    elif k == PN_WITH:
+        _c_with(n, pn_a(n))
+    elif k == PN_DEF:
+        _c_decorators(pn_d(n))
+        _c_function(n, SC_FUNC)
+        _c_apply_decorators(pn_d(n))
+        _store_name(pn_a(n))
+    elif k == PN_CLASS:
+        _c_class(n)
+    else:
+        lx_fail("invalid syntax")
+
+
+def _c_aug(n: uint32):
+    t: uint32 = pn_a(n)
+    k: uint32 = pn_kind(t)
+    op: uint32 = pn_c(n)
+    if k == PN_NAME:
+        _load_name(pn_a(t))
+        _c_expr(pn_b(n))
+        _emitb(OP_INPLACE, op)
+        _store_name(pn_a(t))
+    elif k == PN_ATTR:
+        _c_expr(pn_a(t))
+        _emit(OP_DUP_TOP)
+        _emith(OP_LOAD_ATTR, _name_index(pn_b(t)))
+        _c_expr(pn_b(n))
+        _emitb(OP_INPLACE, op)
+        _emit(OP_ROT_TWO)
+        _emith(OP_STORE_ATTR, _name_index(pn_b(t)))
+    elif k == PN_SUBSCR:
+        _c_expr(pn_a(t))
+        _c_index(pn_b(t))
+        _emit(OP_DUP_TOP_TWO)
+        _emit(OP_LOAD_SUBSCR)
+        _c_expr(pn_b(n))
+        _emitb(OP_INPLACE, op)
+        _emit(OP_ROT_THREE)
+        _emit(OP_STORE_SUBSCR)
+    else:
+        lx_fail("illegal expression for augmented assignment")
+
+
+def _c_if(n: uint32):
+    j: uint64 = _c_cond_jump(pn_a(n), 0)
+    _c_body(pn_b(n))
+    if pn_c(n) != 0:
+        jend: uint64 = _jump(OP_JUMP)
+        _patch(j, _here())
+        if pn_kind(pn_c(n)) == PN_IF and pn_next(pn_c(n)) == 0:
+            _line(pn_c(n))
+            _c_if(pn_c(n))
+        else:
+            _c_body(pn_c(n))
+        _patch(jend, _here())
+    else:
+        _patch(j, _here())
+
+
+def _is_true_const(n: uint32) -> int32:
+    if pn_kind(n) != PN_CONST:
+        return 0
+    v: uint32 = pn_a(n)
+    if v == V_TRUE:
+        return 1
+    if (v & 1) != 0 and v != 1:
+        return 1
+    return 0
+
+
+def _c_while(n: uint32):
+    top: uint64 = _here()
+    j: uint64 = 0
+    forever: int32 = _is_true_const(pn_a(n))
+    if forever == 0:
+        j = _c_cond_jump(pn_a(n), 0)
+    if _fb_push(FB_LOOP, 0, top) == 0:
+        return
+    _c_body(pn_b(n))
+    _jump_to(OP_JUMP, top)
+    if forever == 0:
+        _patch(j, _here())
+    # else: runs when the loop ends without break
+    brk0: uint64 = _fb_brk0[_nfb - 1]
+    _nfb = _nfb - 1
+    _c_body(pn_c(n))
+    i: uint64 = brk0
+    while i < _nbrk:
+        _patch(_brk[i], _here())
+        i = i + 1
+    _nbrk = brk0
+
+
+def _c_for(n: uint32):
+    _c_expr(pn_b(n))
+    _emit(OP_GET_ITER)
+    top: uint64 = _here()
+    j: uint64 = _jump(OP_FOR_ITER)
+    _c_store(pn_a(n))
+    if _fb_push(FB_FOR, 0, top) == 0:
+        return
+    _c_body(pn_c(n))
+    _jump_to(OP_JUMP, top)
+    _patch(j, _here())
+    # FOR_ITER popped the iterator
+    _depth(-1)
+    brk0: uint64 = _fb_brk0[_nfb - 1]
+    _nfb = _nfb - 1
+    _c_body(pn_d(n))
+    i: uint64 = brk0
+    while i < _nbrk:
+        _patch(_brk[i], _here())
+        i = i + 1
+    _nbrk = brk0
+
+
+def _c_try(n: uint32):
+    if pn_d(n) != 0:
+        # try/finally around everything else
+        d0: int64 = _get_depth()
+        jf: uint64 = _jump(OP_SETUP_FINALLY)
+        _blk(1)
+        if _fb_push(FB_FINALLY, pn_d(n), 0) == 0:
+            return
+        if pn_b(n) != 0:
+            _c_try_except(n)
+        else:
+            _c_body(pn_a(n))
+        _nfb = _nfb - 1
+        _emit(OP_POP_BLOCK)
+        _blk(-1)
+        _c_body(pn_d(n))
+        jend: uint64 = _jump(OP_JUMP)
+        # the exception path: the exception on the stack
+        _patch(jf, _here())
+        _set_depth(d0 + 1)
+        _blk(1)
+        if _fb_push(FB_FINBODY, 0, 0) == 0:
+            return
+        _c_body(pn_d(n))
+        _nfb = _nfb - 1
+        _emit(OP_RERAISE)
+        _blk(-1)
+        _set_depth(d0)
+        _patch(jend, _here())
+        return
+    _c_try_except(n)
+
+
+def _c_try_except(n: uint32):
+    d0: int64 = _get_depth()
+    jh: uint64 = _jump(OP_SETUP_EXCEPT)
+    _blk(1)
+    if _fb_push(FB_EXCEPT, 0, 0) == 0:
+        return
+    _c_body(pn_a(n))
+    _nfb = _nfb - 1
+    _emit(OP_POP_BLOCK)
+    _blk(-1)
+    jelse: uint64 = _jump(OP_JUMP)
+    _patch(jh, _here())
+    # the handlers: the exception on the stack, a handler block pushed
+    _blk(1)
+    ends: Array[32, uint64]
+    nends: uint64 = 0
+    h: uint32 = pn_b(n)
+    while h != 0 and lx_failed == 0:
+        _set_depth(d0 + 1)
+        _line(h)
+        jnext: uint64 = 0
+        has_next: int32 = 0
+        if pn_a(h) != 0:
+            _emit(OP_DUP_TOP)
+            _c_expr(pn_a(h))
+            _emit(OP_EXC_MATCH)
+            jnext = _jump(OP_POP_JUMP_IF_FALSE)
+            has_next = 1
+        elif pn_next(h) != 0:
+            lx_fail("default 'except:' must be last")
+            return
+        if pn_b(h) != 0:
+            _store_name(pn_b(h))
+        else:
+            _emit(OP_POP_TOP)
+        if _fb_push(FB_HANDLER, pn_b(h), 0) == 0:
+            return
+        _c_body(pn_c(h))
+        _nfb = _nfb - 1
+        _emit(OP_POP_EXCEPT)
+        if pn_b(h) != 0:
+            _emit(OP_LOAD_NONE)
+            _store_name(pn_b(h))
+            _name_op(pn_b(h), 2)
+        if nends < 32:
+            ends[nends] = _jump(OP_JUMP)
+            nends = nends + 1
+        if has_next != 0:
+            _patch(jnext, _here())
+        h = pn_next(h)
+    # no handler matched: raise it again (the handler block goes with it)
+    _set_depth(d0 + 1)
+    _emit(OP_RERAISE)
+    _blk(-1)
+    _set_depth(d0)
+    _patch(jelse, _here())
+    _c_body(pn_c(n))
+    i: uint64 = 0
+    while i < nends:
+        _patch(ends[i], _here())
+        i = i + 1
+
+
+def _c_with(n: uint32, item: uint32):
+    if item == 0:
+        _c_body(pn_b(n))
+        return
+    d0: int64 = _get_depth()
+    _c_expr(pn_a(item))
+    jx: uint64 = _jump(OP_SETUP_WITH)
+    _blk(1)
+    if pn_b(item) != 0:
+        _c_store(pn_b(item))
+    else:
+        _emit(OP_POP_TOP)
+    if _fb_push(FB_WITH, 0, 0) == 0:
+        return
+    _c_with(n, pn_next(item))
+    _nfb = _nfb - 1
+    _emit(OP_POP_BLOCK)
+    _blk(-1)
+    _emit(OP_WITH_EXIT)
+    jend: uint64 = _jump(OP_JUMP)
+    _patch(jx, _here())
+    # exception path: (exit, exc) on the stack, a handler block pushed
+    _set_depth(d0 + 2)
+    _blk(1)
+    jsw: uint64 = _jump(OP_WITH_EXC)
+    _blk(-1)
+    _patch(jsw, _here())
+    _set_depth(d0)
+    _patch(jend, _here())
+
+
+def _c_decorators(d: uint32):
+    while d != 0:
+        _c_expr(d)
+        d = pn_next(d)
+
+
+def _c_apply_decorators(d: uint32):
+    n: uint32 = 0
+    while d != 0:
+        n = n + 1
+        d = pn_next(d)
+    while n > 0:
+        _emitb(OP_CALL, 1)
+        n = n - 1
+
+
+def _c_import(n: uint32):
+    al: uint32 = pn_a(n)
+    while al != 0:
+        _emith(OP_LOAD_INT, 0)
+        if pn_b(al) != 0:
+            _emit(OP_LOAD_TRUE)
+        else:
+            _emit(OP_LOAD_NONE)
+        _emith(OP_IMPORT_NAME, _name_index(pn_a(al)))
+        if pn_b(al) != 0:
+            _store_name(pn_b(al))
+        else:
+            _store_name(_first_part(pn_a(al)))
+        al = pn_next(al)
+
+
+def _c_from(n: uint32):
+    _emith(OP_LOAD_INT, pn_c(n))
+    if pn_b(n) == 0:
+        _emit(OP_LOAD_FALSE)
+    else:
+        _emit(OP_LOAD_TRUE)
+    m: uint32 = pn_a(n)
+    if m == 0:
+        m = py_intern_cstr("")
+    _emith(OP_IMPORT_NAME, _name_index(m))
+    if pn_b(n) == 0:
+        _emit(OP_IMPORT_STAR)
+        return
+    al: uint32 = pn_b(n)
+    while al != 0:
+        _emith(OP_IMPORT_FROM, _name_index(pn_a(al)))
+        if pn_b(al) != 0:
+            _store_name(pn_b(al))
+        else:
+            _store_name(pn_a(al))
+        al = pn_next(al)
+    _emit(OP_POP_TOP)
+
+
+def _c_class(n: uint32):
+    _c_decorators(pn_d(n))
+    _emit(OP_LOAD_BUILD_CLASS)
+    _c_function(n, SC_CLASS)
+    _load_const(pn_a(n))
+    # bases and keywords as a call: __build_class__(body, name, *bases, **kw)
+    args: uint32 = pn_b(n)
+    npos: uint32 = 2
+    nkw: uint32 = 0
+    x: uint32 = args
+    while x != 0:
+        if pn_kind(x) == PN_KWARG:
+            nkw = nkw + 1
+        x = pn_next(x)
+    x = args
+    while x != 0:
+        if pn_kind(x) != PN_KWARG:
+            _c_expr(x)
+            npos = npos + 1
+        x = pn_next(x)
+    if nkw == 0:
+        _emitb(OP_CALL, npos)
+    else:
+        names: uint32 = py_tuple_new(PT_TUPLE, cast[uint64](nkw))
+        i: uint64 = 0
+        x = args
+        while x != 0:
+            if pn_kind(x) == PN_KWARG:
+                _c_expr(pn_b(x))
+                py_tset(names, i, pn_a(x))
+                i = i + 1
+            x = pn_next(x)
+        _emith(OP_LOAD_CONST, _const_index(names))
+        _emitb(OP_CALL_KW, npos + nkw)
+    _c_apply_decorators(pn_d(n))
+    _store_name(pn_a(n))
+
+
+# --- functions ---------------------------------------------------------------------
+def _c_function(n: uint32, kind: uint32):
+    # leave a function object on the stack (for a class body: the function
+    # that runs it)
+    k: uint32 = pn_kind(n)
+    args: uint32 = 0
+    if k == PN_LAMBDA:
+        args = pn_a(n)
+    elif k == PN_DEF:
+        args = pn_b(n)
+    # defaults (evaluated here, in the enclosing scope)
+    flags: uint32 = 0
+    nd: uint32 = 0
+    a: uint32 = args
+    while a != 0:
+        if pn_b(a) != 0 and pn_c(a) == 0:
+            _c_expr(pn_b(a))
+            nd = nd + 1
+        a = pn_next(a)
+    if nd > 0:
+        _emith(OP_BUILD_TUPLE, nd)
+        flags = flags | 1
+    nkd: uint32 = 0
+    a = args
+    while a != 0:
+        if pn_b(a) != 0 and pn_c(a) == 2:
+            _load_const(pn_a(a))
+            _c_expr(pn_b(a))
+            nkd = nkd + 1
+        a = pn_next(a)
+    if nkd > 0:
+        _emith(OP_BUILD_MAP, nkd)
+        flags = flags | 2
+    # the code, compiled in its own scope
+    code: uint32 = _compile_scope(n, kind)
+    if code == 0:
+        return
+    # the closure: the cells this function's free variables are
+    nfree: uint64 = _last_nfree
+    if nfree > 0:
+        i: uint64 = 0
+        while i < nfree:
+            _load_closure_for(_last_free[i])
+            i = i + 1
+        _emith(OP_BUILD_TUPLE, cast[uint32](nfree))
+        flags = flags | 8
+    _emith(OP_LOAD_CONST, _const_index(code))
+    _emitb(OP_MAKE_FUNCTION, flags)
+
+
+_last_free: Array[32, uint32]
+_last_nfree: uint64 = 0
+
+
+def _load_closure_for(name: uint32):
+    # push the cell the current scope has for name (a cell or a free var)
+    sc: uint64 = _cu_sc[cu]
+    f: int64 = _sym_find(sc, name)
+    if f >= 0:
+        fl: uint32 = _symr(cast[uint64](f), 1)
+        if (fl & (S_CELL | S_FREE)) != 0:
+            _emith(OP_LOAD_CLOSURE, _symr(cast[uint64](f), 2))
+            return
+    if _sc_kind[sc - 1] == SC_CLASS and name == _n_class:
+        # the class body's own __class__ cell: its slot 0
+        _emith(OP_LOAD_CLOSURE, _class_cell_slot(sc))
+        return
+    lx_fail("internal: no cell for a free variable")
+
+
+def _class_cell_slot(sc: uint64) -> uint32:
+    f: int64 = _sym_find(sc, _n_class)
+    if f >= 0:
+        return _symr(cast[uint64](f), 2)
+    return 0
+
+
+def _compile_scope(n: uint32, kind: uint32) -> uint32:
+    # the code object of a def/lambda/class body/comprehension
+    sc: uint64 = _sc_push(kind)
+    if sc == 0:
+        return 0
+    _scan_scope(n, kind)
+    if lx_failed != 0:
+        _sc_pop()
+        return 0
+    if kind == SC_CLASS:
+        # does a method use __class__ (super())? then the body keeps a cell
+        f: int64 = _sym_find(sc, _n_class)
+        if _class_needs_cell(n) != 0:
+            _sc_classcell[sc - 1] = 1
+            fi: int64 = _sym_add(sc, _n_class, S_BOUND | S_CHILD)
+            _symw(cast[uint64](fi), 1, (S_BOUND | S_CHILD | S_LOCAL | S_CELL))
+    if _resolve(sc) == 0:
+        _sc_pop()
+        return 0
+    if _cu_push(sc) == 0:
+        _sc_pop()
+        return 0
+    code: uint32 = 0
+    line0: int32 = pn_line(n)
+    nm: uint32 = 0
+    argc: uint32 = 0
+    kwc: uint32 = 0
+    cflags: uint32 = 0
+    if kind == SC_FUNC:
+        if pn_kind(n) == PN_LAMBDA:
+            nm = py_intern_cstr("<lambda>")
+            _line(pn_b(n))
+            _c_expr(pn_b(n))
+            if _sc_gen[sc - 1] != 0:
+                _emit(OP_POP_TOP)
+                _emit(OP_LOAD_NONE)
+            _emit(OP_RETURN)
+        else:
+            nm = pn_a(n)
+            _c_body(pn_c(n))
+            _emit(OP_LOAD_NONE)
+            _emit(OP_RETURN)
+        args: uint32 = 0
+        if pn_kind(n) == PN_LAMBDA:
+            args = pn_a(n)
+        else:
+            args = pn_b(n)
+        a: uint32 = args
+        while a != 0:
+            if pn_c(a) == 0:
+                argc = argc + 1
+            elif pn_c(a) == 1:
+                cflags = cflags | CF_VARARGS
+            elif pn_c(a) == 2:
+                kwc = kwc + 1
+            else:
+                cflags = cflags | CF_VARKW
+            a = pn_next(a)
+    elif kind == SC_CLASS:
+        nm = pn_a(n)
+        cflags = CF_CLASS
+        _c_body(pn_c(n))
+        if _sc_classcell[sc - 1] != 0:
+            cflags = cflags | CF_CLASSCELL
+            _emith(OP_LOAD_CLOSURE, _class_cell_slot(sc))
+        else:
+            _emit(OP_LOAD_NONE)
+        _emit(OP_RETURN)
+    else:
+        nm = py_intern_cstr("<listcomp>")
+        argc = 1
+        _c_comp_body(n)
+    if _sc_gen[sc - 1] != 0:
+        cflags = cflags | CF_GEN
+    if lx_failed == 0:
+        code = _make_code(sc, nm, argc, kwc, cflags, line0)
+    # the free variables, in slot order, for the closure
+    _last_nfree = 0
+    i: uint64 = _sc_start[sc - 1]
+    while i < _nsym:
+        if (_symr(i, 1) & S_FREE) != 0 and _last_nfree < 32:
+            _last_free[_symr(i, 2) - _sc_nlocal[sc - 1]] = _symr(i, 0)
+            _last_nfree = _last_nfree + 1
+        i = i + 1
+    _cu_pop()
+    _sc_pop()
+    return code
+
+
+def _class_needs_cell(n: uint32) -> int32:
+    # a method (directly in the class body) uses super or __class__
+    s: uint32 = pn_c(n)
+    while s != 0:
+        if pn_kind(s) == PN_DEF:
+            if _uses_name(pn_c(s), _n_super) != 0 or _uses_name(pn_c(s), _n_class) != 0:
+                return 1
+        s = pn_next(s)
+    return 0
+
+
+def _uses_name(n: uint32, name: uint32) -> int32:
+    # anywhere in the statements/expressions from n (and their chains)
+    while n != 0:
+        k: uint32 = pn_kind(n)
+        if k == PN_NAME and pn_a(n) == name:
+            return 1
+        if k != PN_CONST and k != PN_NAME:
+            if k != PN_ATTR and k != PN_KWARG and k != PN_DEF and k != PN_CLASS and k != PN_ALIAS and k != PN_ARG:
+                if _uses_name(pn_a(n), name) != 0:
+                    return 1
+            elif k == PN_ATTR:
+                if _uses_name(pn_a(n), name) != 0:
+                    return 1
+            if k != PN_ATTR and k != PN_HANDLER and k != PN_DEF and k != PN_CLASS and k != PN_ALIAS and k != PN_KWARG:
+                if _uses_name(pn_b(n), name) != 0:
+                    return 1
+            elif k == PN_KWARG:
+                if _uses_name(pn_b(n), name) != 0:
+                    return 1
+            if k == PN_HANDLER or k == PN_DEF or k == PN_IF or k == PN_WHILE or k == PN_FOR or k == PN_TRY or k == PN_IFEXP or k == PN_SLICE or k == PN_DICTCOMP or k == PN_FMT:
+                if _uses_name(pn_c(n), name) != 0:
+                    return 1
+            if k == PN_FOR or k == PN_TRY:
+                if _uses_name(pn_d(n), name) != 0:
+                    return 1
+        n = pn_next(n)
+    return 0
+
+
+def _c_comp_body(n: uint32):
+    # the body of a comprehension function: .0 is the outer iterator
+    k: uint32 = pn_kind(n)
+    if k == PN_LISTCOMP:
+        _emith(OP_BUILD_LIST, 0)
+    elif k == PN_SETCOMP:
+        _emith(OP_BUILD_SET, 0)
+    elif k == PN_DICTCOMP:
+        _emith(OP_BUILD_MAP, 0)
+    _c_comp_clause(n, pn_b(n), 1, 1)
+    if k == PN_GENEXP:
+        _emit(OP_LOAD_NONE)
+    _emit(OP_RETURN)
+
+
+def _c_comp_clause(n: uint32, cl: uint32, first: int32, depth: uint32):
+    # depth: values between the result and the top (iterators)
+    if cl == 0:
+        k: uint32 = pn_kind(n)
+        if k == PN_GENEXP:
+            _c_expr(pn_a(n))
+            _emit(OP_YIELD)
+            _emit(OP_POP_TOP)
+        elif k == PN_DICTCOMP:
+            _c_expr(pn_a(n))
+            _c_expr(pn_c(n))
+            _emith(OP_MAP_ADD, depth)
+        elif k == PN_SETCOMP:
+            _c_expr(pn_a(n))
+            _emith(OP_SET_ADD, depth)
+        else:
+            _c_expr(pn_a(n))
+            _emith(OP_LIST_APPEND, depth)
+        return
+    if pn_kind(cl) == PN_COMPFOR:
+        if first != 0:
+            _emith(OP_LOAD_FAST, 0)
+        else:
+            _c_expr(pn_b(cl))
+            _emit(OP_GET_ITER)
+        top: uint64 = _here()
+        j: uint64 = _jump(OP_FOR_ITER)
+        _c_store(pn_a(cl))
+        _c_comp_clause(n, pn_next(cl), 0, depth + 1)
+        _jump_to(OP_JUMP, top)
+        _patch(j, _here())
+        _depth(-1)
+    else:
+        j2: uint64 = _c_cond_jump(pn_a(cl), 0)
+        _c_comp_clause(n, pn_next(cl), 0, depth)
+        _patch(j2, _here())
+
+
+def _c_comp(n: uint32):
+    # make the comprehension's function, call it with the outer iterator
+    _c_function(n, SC_COMP)
+    _c_expr(pn_b(pn_b(n)))
+    _emit(OP_GET_ITER)
+    _emitb(OP_CALL, 1)
+
+
+def _make_code(sc: uint64, nm: uint32, argc: uint32, kwc: uint32, cflags: uint32, line0: int32) -> uint32:
+    c: uint64 = cu
+    bclen: uint64 = _cu_len[c]
+    code: uint32 = py_alloc(PT_CODE, 56 + bclen)
+    if code == 0:
+        lx_fail("out of memory (compiling)")
+        return 0
+    o: uint64 = cast[uint64](code)
+    # constants and names as tuples
+    t: uint32 = _list_to_tuple(_cu_consts[c])
+    py_w(o + C_CONSTS, t)
+    py_w(o + C_NAMES, _list_to_tuple(_cu_names[c]))
+    # variable names (slot order)
+    nloc: uint64 = cast[uint64](_sc_nlocal[sc - 1] + _sc_nfree[sc - 1])
+    vn: uint32 = py_tuple_new(PT_TUPLE, nloc)
+    if vn != 0:
+        k: uint64 = 0
+        while k < nloc:
+            py_tset(vn, k, V_NONE)
+            k = k + 1
+        i: uint64 = _sc_start[sc - 1]
+        while i < _nsym:
+            if (_symr(i, 1) & (S_LOCAL | S_FREE)) != 0 and cast[uint64](_symr(i, 2)) < nloc:
+                py_tset(vn, cast[uint64](_symr(i, 2)), _symr(i, 0))
+            i = i + 1
+        if _sc_classcell[sc - 1] != 0:
+            py_tset(vn, cast[uint64](_class_cell_slot(sc)), _n_class)
+    py_w(o + C_VARNAMES, vn)
+    py_w(o + C_NAME, nm)
+    py_w(o + C_FILE, py_comp_file)
+    # the line table, trimmed
+    nl: uint64 = _cu_nlines[c]
+    lt: uint32 = py_alloc(PT_RAW, nl * 4)
+    if lt != 0:
+        src: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](_cu_lines[c]) + 8)
+        dst: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](lt) + 8)
+        j: uint64 = 0
+        while j < nl * 4:
+            dst[j] = src[j]
+            j = j + 1
+    py_w(o + C_LINES, lt)
+    # cell slots
+    ncell: uint64 = 0
+    i = _sc_start[sc - 1]
+    while i < _nsym:
+        if (_symr(i, 1) & S_CELL) != 0:
+            ncell = ncell + 1
+        i = i + 1
+    cells: uint32 = py_tuple_new(PT_TUPLE, ncell)
+    if cells != 0:
+        m: uint64 = 0
+        i = _sc_start[sc - 1]
+        while i < _nsym:
+            if (_symr(i, 1) & S_CELL) != 0:
+                py_tset(cells, m, py_mkint(cast[int64](_symr(i, 2))))
+                m = m + 1
+            i = i + 1
+    py_w(o + C_CELLS, cells)
+    py_w(o + C_QUAL, nm)
+    py_w(o + C_ARGC, argc | (kwc << 16))
+    py_w(o + C_FLAGS, cflags)
+    py_w(o + C_NLOCALS, _sc_nlocal[sc - 1] | (_sc_nfree[sc - 1] << 16))
+    py_w(o + C_STACK, cast[uint32](_cu_maxdepth[c] + 2) | (cast[uint32](_cu_maxblk[c] + 1) << 16))
+    py_w(o + C_LINE0, cast[uint32](line0))
+    py_w(o + C_BCLEN, cast[uint32](bclen))
+    src2: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](_cu_bc[c]) + 16)
+    dst2: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + o + C_BC)
+    b: uint64 = 0
+    while b < bclen:
+        dst2[b] = src2[b]
+        b = b + 1
+    return code
+
+
+def _list_to_tuple(l: uint32) -> uint32:
+    n: uint64 = py_llen(l)
+    t: uint32 = py_tuple_new(PT_TUPLE, n)
+    if t == 0:
+        return 0
+    i: uint64 = 0
+    while i < n:
+        py_tset(t, i, py_lget(l, i))
+        i = i + 1
+    return t
+
+
+# --- a module ---------------------------------------------------------------------
+_comp_ready: int32 = 0
+
+
+def _comp_names():
+    _n_class = py_intern_cstr("__class__")
+    _n_super = py_intern_cstr("super")
+    _n_dot0 = py_intern_cstr(".0")
+
+
+def py_compile(src: Ptr[uint8], n: uint64, file: uint32, repl: int32) -> uint32:
+    # the code object of a module's source, or 0 with SyntaxError raised
+    _comp_names()
+    py_comp_file = file
+    py_comp_repl = repl
+    _nsym = 0
+    _symraw = 0
+    _symcap = 0
+    _nsc = 0
+    _ncu = 0
+    _nfb = 0
+    _nbrk = 0
+    lx_init(src, n)
+    sc: uint64 = _sc_push(SC_MODULE)
+    if _cu_push(sc) == 0:
+        return _syntax_error()
+    ps_start()
+    while lx_failed == 0 and ps_at_eof() == 0:
+        pn_reset()
+        s: uint32 = ps_statement()
+        if s == 0 or lx_failed != 0:
+            break
+        _c_body(s)
+    if lx_failed != 0:
+        _ncu = 0
+        _nsc = 0
+        return _syntax_error()
+    _emit(OP_LOAD_NONE)
+    _emit(OP_RETURN)
+    code: uint32 = _make_code(sc, py_intern_cstr("<module>"), 0, 0, CF_MODULE, 1)
+    _cu_pop()
+    _sc_pop()
+    if code == 0:
+        return _syntax_error()
+    return code
+
+
+py_syntax_line: int32 = 0
+
+
+def _syntax_error() -> uint32:
+    py_syntax_line = lx_tline
+    if py_exc_pending != 0:
+        return 0
+    return py_raise_c(E_SYNTAX, lx_err)
+
+

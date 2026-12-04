@@ -1,0 +1,373 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/pstruct.ad -- hamsh's Python core: the struct (ustruct) module:
+# pack, unpack, unpack_from, pack_into, calcsize, iter_unpack.  Formats:
+# byte order @ = < > ! (native is little endian, standard sizes, no
+# padding: what MicroPython does), then counts and codes x c b B ? h H i I
+# l L q Q f d s.
+from lib.py.obj import (
+    py_mem, py_r, py_w, py_tag, py_root, py_exc_pending, py_push, py_pop, py_peek, py_sp,
+    py_stk, py_mkint, py_intval, py_isint, py_mkfloat, py_floatval, py_isfloat, py_bool,
+    py_str_new, py_str_from, py_slen, py_sptr, py_tuple_new, py_tlen, py_tget, py_tset,
+    py_raise_c, py_list_new, py_list_append,
+    PT_STR, PT_BYTES, PT_BARR, PT_TUPLE, V_NONE, V_TRUE, V_FALSE, E_VALUE, E_TYPE, E_OVERFLOW,
+)
+from lib.py.ops import py_tofloat, py_isnum, py_truthy
+from lib.py.bi2 import py_barr_ptr
+
+NM_STRUCT: uint32 = 620        # .. 629
+
+
+def _struct_names() -> Ptr[uint8]:
+    return "pack unpack unpack_from pack_into calcsize iter_unpack"
+
+
+def _size(c: uint8) -> uint64:
+    if c == 120 or c == 99 or c == 98 or c == 66 or c == 63 or c == 115:
+        return 1
+    if c == 104 or c == 72:
+        return 2
+    if c == 105 or c == 73 or c == 108 or c == 76 or c == 102:
+        return 4
+    if c == 113 or c == 81 or c == 100:
+        return 8
+    return 0
+
+
+# the format, copied out of the heap
+_fmt: Array[64, uint8]
+_fmtn: uint64 = 0
+_big: int32 = 0
+
+
+def _load_fmt(v: uint32) -> int32:
+    if (v & 1) != 0 or (py_tag(v) != PT_STR and py_tag(v) != PT_BYTES):
+        py_raise_c(E_TYPE, "struct format must be str")
+        return 0
+    n: uint64 = py_slen(v)
+    if n > 63:
+        py_raise_c(E_VALUE, "struct format too long")
+        return 0
+    i: uint64 = 0
+    while i < n:
+        _fmt[i] = py_sptr(v)[i]
+        i = i + 1
+    _fmtn = n
+    _big = 0
+    return 1
+
+
+def _calc(nitems: Ptr[uint64]) -> int64:
+    # the size of the format; *nitems: the values it packs; -1 if bad
+    i: uint64 = 0
+    size: uint64 = 0
+    items: uint64 = 0
+    if _fmtn > 0:
+        c0: uint8 = _fmt[0]
+        if c0 == 60 or c0 == 61 or c0 == 64:
+            i = 1
+        elif c0 == 62 or c0 == 33:
+            _big = 1
+            i = 1
+    while i < _fmtn:
+        cnt: uint64 = 1
+        if _fmt[i] >= 48 and _fmt[i] <= 57:
+            cnt = 0
+            while i < _fmtn and _fmt[i] >= 48 and _fmt[i] <= 57:
+                cnt = cnt * 10 + cast[uint64](_fmt[i] - 48)
+                i = i + 1
+            if i >= _fmtn:
+                return -1
+        c: uint8 = _fmt[i]
+        if c == 32:
+            i = i + 1
+            continue
+        s: uint64 = _size(c)
+        if s == 0:
+            return -1
+        size = size + s * cnt
+        if c == 115:
+            items = items + 1
+        elif c != 120:
+            items = items + cnt
+        i = i + 1
+    nitems[0] = items
+    return cast[int64](size)
+
+
+def _bad_fmt() -> uint32:
+    return py_raise_c(E_VALUE, "bad char in struct format")
+
+
+def py_struct_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    if n < 1:
+        return py_raise_c(E_TYPE, "struct function needs a format")
+    if _load_fmt(py_stk[base]) == 0:
+        return 0
+    items: uint64 = 0
+    size: int64 = _calc(&items)
+    if size < 0:
+        return _bad_fmt()
+    if k == 4:
+        return py_mkint(size)
+    if k == 0:
+        if n - 1 != items:
+            return py_raise_c(E_TYPE, "pack expected a different number of values")
+        r: uint32 = py_str_new(PT_BYTES, cast[uint64](size))
+        if r == 0:
+            return 0
+        if py_push(r) == 0:
+            return 0
+        ok: int32 = _pack(base + 1, py_peek(0), 0, 0)
+        r = py_pop()
+        if ok == 0:
+            return 0
+        return r
+    if k == 3:
+        # pack_into(fmt, buffer, offset, v1, ...)
+        if n < 3 or n - 3 != items:
+            return py_raise_c(E_TYPE, "pack_into expected a different number of values")
+        buf: uint32 = py_stk[base + 1]
+        off: int64 = py_intval(py_stk[base + 2])
+        if (buf & 1) != 0 or py_tag(buf) != PT_BARR:
+            return py_raise_c(E_TYPE, "pack_into needs a bytearray")
+        blen: int64 = cast[int64](py_r(cast[uint64](buf) + 12))
+        if off < 0:
+            off = off + blen
+        if off < 0 or off + size > blen:
+            return py_raise_c(E_VALUE, "buffer too small")
+        if _pack(base + 3, buf, cast[uint64](off), 1) == 0:
+            return 0
+        return V_NONE
+    # unpack, unpack_from, iter_unpack
+    if n < 2:
+        return py_raise_c(E_TYPE, "unpack needs a buffer")
+    src: uint32 = py_stk[base + 1]
+    slen: int64 = 0
+    isbarr: int32 = 0
+    if (src & 1) == 0 and py_tag(src) == PT_BYTES:
+        slen = cast[int64](py_slen(src))
+    elif (src & 1) == 0 and py_tag(src) == PT_BARR:
+        slen = cast[int64](py_r(cast[uint64](src) + 12))
+        isbarr = 1
+    else:
+        return py_raise_c(E_TYPE, "unpack needs bytes or a bytearray")
+    off2: int64 = 0
+    if k == 2 and n > 2:
+        off2 = py_intval(py_stk[base + 2])
+        if off2 < 0:
+            off2 = off2 + slen
+    if k == 1 and slen != size:
+        return py_raise_c(E_VALUE, "unpack requires a buffer of the format's size")
+    if k == 5:
+        if size == 0 or slen % size != 0:
+            return py_raise_c(E_VALUE, "iter_unpack needs a whole number of records")
+        l: uint32 = py_list_new(4)
+        if l == 0 or py_push(l) == 0:
+            return 0
+        o: int64 = 0
+        while o < slen:
+            t2: uint32 = _unpack(py_stk[base + 1], isbarr, cast[uint64](o), items)
+            if t2 == 0:
+                py_pop()
+                return 0
+            if py_list_append(py_peek(0), t2) == 0:
+                py_pop()
+                return 0
+            o = o + size
+        return py_pop()
+    if off2 < 0 or off2 + size > slen:
+        return py_raise_c(E_VALUE, "buffer too small")
+    return _unpack(src, isbarr, cast[uint64](off2), items)
+
+
+def _ptr(b: uint32, isbarr: int32) -> Ptr[uint8]:
+    if isbarr != 0:
+        return py_barr_ptr(b)
+    return py_sptr(b)
+
+
+def _put(dst: uint32, isbarr: int32, at: uint64, x: uint64, sz: uint64):
+    p: Ptr[uint8] = _ptr(dst, isbarr)
+    i: uint64 = 0
+    while i < sz:
+        b: uint8 = cast[uint8]((x >> (i * 8)) & 0xFF)
+        if _big != 0:
+            p[at + sz - 1 - i] = b
+        else:
+            p[at + i] = b
+        i = i + 1
+
+
+def _get(src: uint32, isbarr: int32, at: uint64, sz: uint64) -> uint64:
+    p: Ptr[uint8] = _ptr(src, isbarr)
+    x: uint64 = 0
+    i: uint64 = 0
+    while i < sz:
+        b: uint64 = 0
+        if _big != 0:
+            b = cast[uint64](p[at + i])
+            x = (x << 8) | b
+        else:
+            b = cast[uint64](p[at + sz - 1 - i])
+            x = (x << 8) | b
+        i = i + 1
+    return x
+
+
+def _pack(vals: uint64, dst: uint32, at: uint64, isbarr: int32) -> int32:
+    i: uint64 = 0
+    if _fmtn > 0 and (_fmt[0] == 60 or _fmt[0] == 61 or _fmt[0] == 64 or _fmt[0] == 62 or _fmt[0] == 33):
+        i = 1
+    vi: uint64 = 0
+    pos: uint64 = at
+    while i < _fmtn:
+        cnt: uint64 = 1
+        have: int32 = 0
+        if _fmt[i] >= 48 and _fmt[i] <= 57:
+            cnt = 0
+            have = 1
+            while _fmt[i] >= 48 and _fmt[i] <= 57:
+                cnt = cnt * 10 + cast[uint64](_fmt[i] - 48)
+                i = i + 1
+        c: uint8 = _fmt[i]
+        i = i + 1
+        if c == 32:
+            continue
+        sz: uint64 = _size(c)
+        if c == 115:
+            # s: a byte string of cnt bytes, zero filled
+            v: uint32 = py_stk[vals + vi]
+            vi = vi + 1
+            if (v & 1) != 0 or (py_tag(v) != PT_BYTES and py_tag(v) != PT_BARR):
+                py_raise_c(E_TYPE, "argument for 's' must be a bytes object")
+                return 0
+            vl: uint64 = py_slen(v)
+            vp: Ptr[uint8] = py_sptr(v)
+            if py_tag(v) == PT_BARR:
+                vl = cast[uint64](py_r(cast[uint64](v) + 12))
+                vp = py_barr_ptr(v)
+            q: uint64 = 0
+            while q < cnt:
+                b: uint8 = 0
+                if q < vl:
+                    b = vp[q]
+                _ptr(dst, isbarr)[pos + q] = b
+                q = q + 1
+            pos = pos + cnt
+            continue
+        k: uint64 = 0
+        while k < cnt:
+            if c == 120:
+                _ptr(dst, isbarr)[pos] = 0
+                pos = pos + 1
+                k = k + 1
+                continue
+            v2: uint32 = py_stk[vals + vi]
+            vi = vi + 1
+            if c == 102 or c == 100:
+                if py_isnum(v2) == 0:
+                    py_raise_c(E_TYPE, "required argument is not a float")
+                    return 0
+                f: float64 = py_tofloat(v2)
+                bits: uint64 = 0
+                if c == 100:
+                    bits = cast[Ptr[uint64]](&f)[0]
+                else:
+                    f32: float32 = cast[float32](f)
+                    bits = cast[uint64](cast[Ptr[uint32]](&f32)[0])
+                _put(dst, isbarr, pos, bits, sz)
+            elif c == 99:
+                if (v2 & 1) != 0 or py_tag(v2) != PT_BYTES or py_slen(v2) != 1:
+                    py_raise_c(E_TYPE, "char format requires a bytes object of length 1")
+                    return 0
+                _ptr(dst, isbarr)[pos] = py_sptr(v2)[0]
+            elif c == 63:
+                t: int32 = py_truthy(v2)
+                if t < 0:
+                    return 0
+                _ptr(dst, isbarr)[pos] = cast[uint8](t)
+            else:
+                if py_isint(v2) == 0:
+                    py_raise_c(E_TYPE, "required argument is not an integer")
+                    return 0
+                x: int64 = py_intval(v2)
+                _put(dst, isbarr, pos, cast[uint64](x), sz)
+            pos = pos + sz
+            k = k + 1
+    return 1
+
+
+def _unpack(src: uint32, isbarr: int32, at: uint64, items: uint64) -> uint32:
+    if py_push(src) == 0:
+        return 0
+    t: uint32 = py_tuple_new(PT_TUPLE, items)
+    if t == 0 or py_push(t) == 0:
+        py_pop()
+        return 0
+    i: uint64 = 0
+    if _fmtn > 0 and (_fmt[0] == 60 or _fmt[0] == 61 or _fmt[0] == 64 or _fmt[0] == 62 or _fmt[0] == 33):
+        i = 1
+    ti: uint64 = 0
+    pos: uint64 = at
+    while i < _fmtn:
+        cnt: uint64 = 1
+        if _fmt[i] >= 48 and _fmt[i] <= 57:
+            cnt = 0
+            while _fmt[i] >= 48 and _fmt[i] <= 57:
+                cnt = cnt * 10 + cast[uint64](_fmt[i] - 48)
+                i = i + 1
+        c: uint8 = _fmt[i]
+        i = i + 1
+        if c == 32:
+            continue
+        sz: uint64 = _size(c)
+        if c == 115:
+            s: uint32 = py_str_new(PT_BYTES, cnt)
+            if s == 0:
+                py_sp = py_sp - 2
+                return 0
+            q: uint64 = 0
+            while q < cnt:
+                py_sptr(s)[q] = _ptr(py_peek(1), isbarr)[pos + q]
+                q = q + 1
+            py_tset(py_peek(0), ti, s)
+            ti = ti + 1
+            pos = pos + cnt
+            continue
+        k: uint64 = 0
+        while k < cnt:
+            if c == 120:
+                pos = pos + 1
+                k = k + 1
+                continue
+            v: uint32 = 0
+            raw: uint64 = _get(py_peek(1), isbarr, pos, sz)
+            if c == 100:
+                v = py_mkfloat(cast[Ptr[float64]](&raw)[0])
+            elif c == 102:
+                r32: uint32 = cast[uint32](raw)
+                v = py_mkfloat(cast[float64](cast[Ptr[float32]](&r32)[0]))
+            elif c == 99:
+                v = py_str_from(PT_BYTES, cast[Ptr[uint8]](cast[uint64](_ptr(py_peek(1), isbarr)) + pos), 1)
+            elif c == 63:
+                v = py_bool(cast[int64](raw != 0))
+            elif c == 98 or c == 104 or c == 105 or c == 108 or c == 113:
+                # signed: extend from sz bytes
+                sh: uint64 = 64 - sz * 8
+                v = py_mkint(cast[int64](raw << sh) >> sh)
+            else:
+                if sz == 8 and (raw >> 63) != 0:
+                    py_sp = py_sp - 2
+                    return py_raise_c(E_OVERFLOW, "integer overflow (hamsh integers are 64-bit)")
+                v = py_mkint(cast[int64](raw))
+            if v == 0:
+                py_sp = py_sp - 2
+                return 0
+            py_tset(py_peek(0), ti, v)
+            ti = ti + 1
+            pos = pos + sz
+            k = k + 1
+    t = py_pop()
+    py_pop()
+    return t

@@ -510,12 +510,44 @@ def t_attach(w: Ptr[Work]) -> int32:
         if o == 0 or getstr(w, o, sz, &an[0], 64) == 0 or str_eq(&un[0], &a_user[a * 32]) == 0 or str_eq(&an[0], &a_aname[a * 64]) == 0:
             return rerror(w, "auth: attach as another uname or aname than authenticated")
         a_ok[a] = 2                     # used: good for this one attach
-    if stat_of(w, &root[0]) < 0:
-        return rerror_sys(w)
+    # the tree: the exported directory, or the path aname names below it
+    # (import host /some/dir)
+    copy(&w[0].tmp[0], &root[0])
+    an2: Array[64, uint8]
+    sz2: uint32 = g32(&w[0].rx[0], 0)
+    o2: uint32 = getstr(w, 15, sz2, &an2[0], 64)
+    if o2 == 0 or getstr(w, o2, sz2, &an2[0], 64) == 0:
+        return rerror(w, "attach: uname or aname too long")
+    k: uint32 = 0
+    tl: uint32 = slen(&w[0].tmp[0])
+    while an2[k] != 0:
+        while an2[k] == 47:
+            k = k + 1
+        if an2[k] == 0:
+            break
+        e: uint32 = k
+        while an2[e] != 0 and an2[e] != 47:
+            e = e + 1
+        if e - k == 2 and an2[k] == 46 and an2[k + 1] == 46:
+            return rerror(w, "attach: no .. in the tree's name")
+        if tl + (e - k) + 2 > PATHMAX:
+            return rerror(w, "path too long")
+        if tl > 1:
+            w[0].tmp[tl] = 47
+            tl = tl + 1
+        while k < e:
+            w[0].tmp[tl] = an2[k]
+            tl = tl + 1
+            k = k + 1
+        w[0].tmp[tl] = 0
+    if stat_of(w, &w[0].tmp[0]) < 0:
+        return rerror(w, "attach: no such tree")
+    if is_dir(w) == 0:
+        return rerror(w, "attach: not a directory")
     i: int32 = fid_new(fid)
     if i < 0:
         return rerror(w, "too many fids")
-    copy(path_of(cast[uint32](i)), &root[0])
+    copy(path_of(cast[uint32](i)), &w[0].tmp[0])
     return reply(w, 105, put_qid(w, 7))
 
 

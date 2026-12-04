@@ -920,13 +920,24 @@ column. `/proc/<pid>/threads` lists one process's threads (any of their
 ids names it): id, state, kernel and own stack used, own stack's size, CPU
 time. `getpid` returns the process, `gettid` the thread.
 
-**What it costs** (the measurements are in section 16 and
-[`9p.md`](9p.md)): a thread is a slot of the thread table (`THREAD_MAX`;
+**What it costs.** A thread is a slot of the thread table (`THREAD_MAX`;
 16 on the Feather, shared with processes and kernel threads), a kernel
 stack (`KSTACK_DEFAULT`: 3.5 KB on the Feather), 80 bytes of kernel heap for
 its error string, and its stack in the process's block. The thread table
-grew by 16 bytes a slot (`pid`, `sem_addr`, `gsz`, `es`); `ProcExt` by 16
-bytes a process.
+grew by 24 bytes a slot (`pid`, `sem_addr`, `gsz`, `es`); `ProcExt` by 24
+bytes a process. Measured (`thrtest bench`):
+
+| | Feather, 64 MHz (real board) | QEMU M7, instruction clock (kernel tests) |
+|--|--|--|
+| a thread made and joined (its stack from the heap, its kernel stack filled) | 555 µs | 36,900 instructions (a 16 KB kernel stack to fill) |
+| a semaphore round trip between two threads (two switches, four system calls) | 115 µs | 2,400 instructions |
+| an uncontended `qlock` + `qunlock` (no system call) | 1.4 µs | 42 instructions |
+
+The kernel with threads, the new 9P client and `/proc/9p`, against main
+before them: the Feather (`-Oz`) 9.4 KB more code and 1.6 KB more static
+data (its room below `/bin` went from 51,696 to 42,840 bytes); the QEMU M7
+and the Teensy (`-O2`) 42 KB more code and 8.5 KB more static data (16 9P
+connections of 512 bytes).
 
 ## 7. System calls
 

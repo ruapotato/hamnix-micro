@@ -190,7 +190,12 @@ workers that both waited for data only its caller would write (exportfs
 now sends only pipes and devices to its workers), a file write refused by
 the kernel heap's reserve with two exportfs running, and `exportfs -a`
 overflowing a 4 KB stack while checking a signature (6 KB now; 4,696 bytes
-used). **Authentication**: `hm9p.py --tty /dev/ttyUSB0 --key KEY` with a
+used). With the build that was merged (2026-12-04: the lazily allocated
+connection records, `KSTACK_THREAD`, exportfs interrupting a flushed
+worker under its queue lock): `thrtest` 15 of 15 again, the bench the same
+(555 µs, 114.5 µs, 1.49 µs), `p9test 1 2` and `p9test 2 3` all checks
+(three reads waiting beside a fourth request, three servers mounted at
+once); the board left in serial mode. **Authentication**: `hm9p.py --tty /dev/ttyUSB0 --key KEY` with a
 throwaway ed25519 key in `/etc/ssh/authorized_keys` read `/proc/version`
 and listed `/dev`; another key was refused ("the key is not in
 /etc/ssh/authorized_keys"), no key was refused ("authentication

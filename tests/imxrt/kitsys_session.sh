@@ -429,11 +429,11 @@ sh 'sleep 1'
 sh 'cat /proc/meminfo'
 sh 'bind -a /sd/mp3/tbin /bin'
 sh 'thrtest'
-sh 'p9test 0 1'                        # one read waiting beside a second request, one server:
-                                        # every thread and exportfs is a kernel stack from the
-                                        # Teensy's kernel heap, 57 KB free by now with the display
-                                        # and the sound running (a second reader's thread, and a
-                                        # second exportfs, did not fit)
+sh 'p9test 1 2'                        # two reads waiting beside a third request, two servers,
+                                        # as on the Feather: every thread and exportfs is a kernel
+                                        # stack from the Teensy's kernel heap (6 KB each since
+                                        # 2026-12-04; with 16 KB a second reader's thread and a
+                                        # second exportfs did not fit here)
 # where play's memory is: PSRAM (EXTMEM_play, boards/teensy41/board.mk).
 # Last, so that its job number does not stand where the flick pids above
 # are read from
@@ -441,3 +441,7 @@ sh 'play "/sd/music/A long tone.wav" &'     # 8 s: still playing at the next lin
 sh 'cat /proc/blocks'
 sh 'sleep 9'
 
+# the deepest kernel stack any thread and any ended process used in all of
+# the above (display, touch, sound, the card, 9P, threads): what
+# KSTACK_DEFAULT and KSTACK_THREAD are chosen from (boards/teensy41/config.ad)
+sh 'cat /proc/stacks'

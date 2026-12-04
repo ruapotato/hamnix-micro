@@ -112,7 +112,13 @@ grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram flick$' $B/shell.txt && ok 
 grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram play$' $B/shell.txt && ok "psram: play's block is in PSRAM (EXTMEM_play), and it played from there (the sound checks)" || bad "psram: play's block is not in PSRAM"
 [ "$(grep -cE '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +hamsh$' $B/shell.txt)" -ge 2 ] && ok "psram: both shells (the console's and the terminal's) in on-chip RAM (FASTMEM_hamsh)" || bad "psram: the shells are not both in on-chip RAM"
 grep -q '^thr: all checks passed' $B/shell.txt && ok "threads in a process: thrtest's checks on the Teensy's image ($(grep -c '^thr ok:' $B/shell.txt))" || bad "thrtest: $(grep '^thr FAIL' $B/shell.txt | head -3)"
-grep -q '^p9: all checks passed' $B/shell.txt && ok "9P: p9test 0 1 (a read waiting beside a second request, Tflush, one server) on the Teensy's image ($(grep -c '^p9 ok:' $B/shell.txt))" || bad "p9test: $(grep '^p9 FAIL' $B/shell.txt | head -3)"
+grep -q '^p9: all checks passed' $B/shell.txt && ok "9P: p9test 1 2 (two reads waiting beside a third request, Tflush, two servers) on the Teensy's image ($(grep -c '^p9 ok:' $B/shell.txt))" || bad "p9test: $(grep '^p9 FAIL' $B/shell.txt | head -3)"
+# The kernel stacks (boards/teensy41/config.ad): the deepest any ended
+# process or thread used in all of the session, against what it has
+kmax="$(sed -n 's/.*the most an ended process used: \([0-9]*\)$/\1/p' $B/shell.txt | tail -1)"
+kof="$(sed -n 's/^kernel stack of a process: \([0-9]*\) bytes above.*/\1/p' $B/shell.txt | tail -1)"
+echo "[kitsys] info: kernel stack: the deepest an ended process or thread used: ${kmax:-?} of ${kof:-?} bytes"
+[ -n "$kmax" ] && [ -n "$kof" ] && [ $((kmax * 3 / 2)) -le "$kof" ] && ok "kernel stacks: the deepest use in the session (${kmax} bytes) leaves half again as much to spare (${kof})" || bad "kernel stacks: ${kmax:-?} of ${kof:-?} bytes used: less than half again to spare"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"
 exit $fails

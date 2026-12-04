@@ -219,7 +219,11 @@ hmicro_vectors:
         .word   irq_default_handler
         .endr
         .word   board_gpt1_handler      /* IRQ 100: GPT1 = scheduler tick */
-        .rept   57                      /* IRQ 101..157                   */
+        .rept   12                      /* IRQ 101..112                   */
+        .word   irq_default_handler
+        .endr
+        .word   board_usb1_handler      /* IRQ 113: USB_OTG1 = the USB port (soc/imxrt1062/usbdc.ad) */
+        .rept   44                      /* IRQ 114..157                   */
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors

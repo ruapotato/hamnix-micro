@@ -1,0 +1,801 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the i.MX RT1062's USB1 ("USB OTG1", a ChipIdea/EHCI-style
+# controller with the USBPHY1 transceiver) as a USB DEVICE: the chip's side of
+# the USB device stack, behind the controller interface of drivers/usb/dc.ad
+# (this file is swapped in under that name: BOARD_SWAPS in board.mk).  The
+# descriptors, requests and classes are the portable core's
+# (drivers/usb/usb.ad and its class drivers); docs/usb.md, section 7.
+#
+# UNTESTED ON HARDWARE.  Written from NXP's i.MX RT1060 reference manual
+# (rev. 3: chapter 42 "Universal Serial Bus Controller", sections 42.5.5-6,
+# the device data structures and the device operational model; chapter 43
+# USBPHY; 14 CCM_ANALOG PLL_USB1; 16.6.2 PMU_REG_3P0), with facts (register
+# values and the order of the start-up, no code) read in PJRC's Teensy 4 core
+# (teensy4/usb.c and startup.c, usb_pll_start): docs/PROVENANCE.md.  Register offsets and bits are checked against NXP's
+# MIMXRT1062.h (tests/imxrt/check_regs.py); the behaviour against this tree's
+# register model of the controller with a host on its bus
+# (tests/imxrt/models/usb_model.ad, tests/imxrt/usbsys.sh).
+#
+# How the controller is driven:
+#   memory    the queue heads (dQH: 2 per endpoint, 64 bytes each, the list
+#             2 KB aligned) and one transfer descriptor (dTD) per endpoint
+#             and direction live in the kernel heap, which is DTCM on the
+#             Teensy: never cached, and reachable by the controller's DMA
+#             (PJRC keeps its queue heads in DTCM too).
+#   transfers one dTD per endpoint and direction at a time, primed with
+#             ENDPTPRIME on an empty queue (RM 42.5.6.6.3 case 1), reported
+#             by ENDPTCOMPLETE.  A transfer of the interface (any length) is
+#             cut into dTDs of at most 16 KB, re-primed from the completion,
+#             each but the last a whole number of packets, so the host sees
+#             one transfer.  An empty packet after a full last one is a dTD
+#             of its own (the queue heads say ZLT = 1: no automatic one).
+#   OUT       a dTD always asks for a whole number of packets: the
+#             controller treats a packet longer than what is left of a dTD
+#             as an error (RM 42.5.6.4.1, "long packet") and flushes the
+#             endpoint.  So the rest of a transfer shorter than a packet,
+#             and every packet into a cached buffer that does not start on
+#             a cache line, goes through a packet-sized bounce buffer in
+#             DTCM (the interface's "a packet longer than what is left is
+#             cut").
+#   the cache the data cache is on and OCRAM, flash and PSRAM are write-back
+#             (soc/imxrt1062/dmamap.ad): an IN buffer there is cleaned
+#             before its dTD is primed; an OUT buffer is cleaned and
+#             invalidated before, and invalidated after (soc.ad,
+#             dcache_*_dma).  Buffers in DTCM need nothing.
+#   endpoint 0   SETUP from the RX queue head's setup buffer with the
+#             tripwire (USBCMD.SUTW, setup lockout off: USBMODE.SLOM); a new
+#             SETUP flushes whatever endpoint 0 was doing.  The data stage
+#             to the host is followed by the status dTD from the host; data
+#             from the host, then the core's dc_ep0_status(), a status dTD
+#             to the host.  SET_ADDRESS: DEVICEADDR with USBADRA, which the
+#             controller applies after the status stage.  A stall sets both
+#             directions' stall bits in one write; the next SETUP clears it.
+#   VBUS      OTGSC's B session valid (BSV) and its interrupt (BSVIS):
+#             usb_ev_power() on a change; the pull-up (USBCMD.RS) only while
+#             it is there.
+#   speed     FULL SPEED, forced (PORTSC1.PFSC; USBDC_FULL_SPEED below).
+#             The core's descriptors are full-speed ones (64-byte bulk
+#             packets, no device qualifier) and the class drivers and
+#             programs read and write in 64-byte packets; high speed needs
+#             the core's work listed in docs/usb.md section 7 first.
+#
+# The Teensy's program button is not this controller's business: PJRC's
+# bootloader chip (MKL02) takes the RT1062 over through its debug port
+# whatever the firmware does with USB, and the bootloader then enumerates
+# on this same port (docs/boards/teensy41.md).
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from soc.imxrt.reg import reg_rd, reg_wr, reg_field
+from soc.imxrt.delay import delay_us
+from soc.imxrt1062.soc import ccm_gate_on, dcache_clean_dma, dcache_flush_dma, dcache_inval_dma, dcache_line, CCM_ANALOG_BASE, CCM_ANALOG_PLL_USB1, CCM_ANALOG_PLL_USB1_DIV_SELECT, CCM_ANALOG_PLL_USB1_POWER, CCM_ANALOG_PLL_USB1_BYPASS, CCM_ANALOG_PLL_USB1_LOCK
+from soc.imxrt1062.dmamap import dma_cached
+from mm.slab import kmalloc_aligned
+from drivers.usb.usb import usb_ev_power, usb_ev_reset, usb_ev_suspend, usb_ev_setup, usb_ev_ep0_out_done, usb_ev_in_done, usb_ev_out_done
+
+USB1_BASE: uint64 = 0x402E0000
+USB_OTG1_IRQ: uint32 = 113
+USBPHY1_BASE: uint64 = 0x400D9000
+PMU_BASE: uint64 = 0x400D8000
+OCOTP_BASE: uint64 = 0x401F4000
+
+# ---- USB (USB_Type): the core registers ----------------------------------
+USB_USBCMD: uint64 = 0x140
+USB_USBSTS: uint64 = 0x144
+USB_USBINTR: uint64 = 0x148
+USB_DEVICEADDR: uint64 = 0x154
+USB_ENDPTLISTADDR: uint64 = 0x158
+USB_BURSTSIZE: uint64 = 0x160
+USB_PORTSC1: uint64 = 0x184
+USB_OTGSC: uint64 = 0x1A4
+USB_USBMODE: uint64 = 0x1A8
+USB_ENDPTSETUPSTAT: uint64 = 0x1AC
+USB_ENDPTPRIME: uint64 = 0x1B0
+USB_ENDPTFLUSH: uint64 = 0x1B4
+USB_ENDPTSTAT: uint64 = 0x1B8
+USB_ENDPTCOMPLETE: uint64 = 0x1BC
+USB_ENDPTCTRL0: uint64 = 0x1C0
+USB_ENDPTCTRL: uint64 = 0x1C4               # ENDPTCTRL1..7, 4 bytes apart
+
+USB_USBCMD_RS: uint32 = 0x1
+USB_USBCMD_RST: uint32 = 0x2
+USB_USBCMD_SUTW: uint32 = 0x2000
+USB_USBCMD_ITC: uint32 = 0xFF0000
+USB_USBSTS_UI: uint32 = 0x1
+USB_USBSTS_UEI: uint32 = 0x2
+USB_USBSTS_PCI: uint32 = 0x4
+USB_USBSTS_SEI: uint32 = 0x10
+USB_USBSTS_URI: uint32 = 0x40
+USB_USBSTS_SLI: uint32 = 0x100
+USB_USBINTR_UE: uint32 = 0x1
+USB_USBINTR_UEE: uint32 = 0x2
+USB_USBINTR_PCE: uint32 = 0x4
+USB_USBINTR_SEE: uint32 = 0x10
+USB_USBINTR_URE: uint32 = 0x40
+USB_USBINTR_SLE: uint32 = 0x100
+USB_DEVICEADDR_USBADRA: uint32 = 0x1000000
+USB_DEVICEADDR_USBADR_SHIFT: uint32 = 25
+USB_PORTSC1_CSC: uint32 = 0x2
+USB_PORTSC1_PEC: uint32 = 0x8
+USB_PORTSC1_OCC: uint32 = 0x20
+USB_PORTSC1_SUSP: uint32 = 0x80
+USB_PORTSC1_PFSC: uint32 = 0x1000000
+USB_PORTSC1_PSPD: uint32 = 0xC000000
+USB_PORTSC1_PSPD_SHIFT: uint32 = 26
+USB_OTGSC_BSV: uint32 = 0x800
+USB_OTGSC_BSVIS: uint32 = 0x80000
+USB_OTGSC_BSVIE: uint32 = 0x8000000
+USB_USBMODE_CM: uint32 = 0x3
+USB_USBMODE_ES: uint32 = 0x4
+USB_USBMODE_SLOM: uint32 = 0x8
+USB_USBMODE_SDIS: uint32 = 0x10
+USB_ENDPTCTRL0_RXS: uint32 = 0x1
+USB_ENDPTCTRL0_TXS: uint32 = 0x10000
+USB_ENDPTCTRL_RXS: uint32 = 0x1
+USB_ENDPTCTRL_RXT: uint32 = 0xC
+USB_ENDPTCTRL_RXT_SHIFT: uint32 = 2
+USB_ENDPTCTRL_RXR: uint32 = 0x40
+USB_ENDPTCTRL_RXE: uint32 = 0x80
+USB_ENDPTCTRL_TXS: uint32 = 0x10000
+USB_ENDPTCTRL_TXT: uint32 = 0xC0000
+USB_ENDPTCTRL_TXT_SHIFT: uint32 = 18
+USB_ENDPTCTRL_TXR: uint32 = 0x400000
+USB_ENDPTCTRL_TXE: uint32 = 0x800000
+
+# ---- USBPHY (USBPHY_Type) -------------------------------------------------
+USBPHY_PWD: uint64 = 0x0
+USBPHY_CTRL_SET: uint64 = 0x34
+USBPHY_CTRL_CLR: uint64 = 0x38
+USBPHY_CTRL_SFTRST: uint32 = 0x80000000
+USBPHY_CTRL_CLKGATE: uint32 = 0x40000000
+
+# ---- PMU (PMU_Type): the 3.0 V regulator the PHY runs from (VBUS) ---------
+PMU_REG_3P0: uint64 = 0x120
+PMU_REG_3P0_ENABLE_LINREG: uint32 = 0x1
+PMU_REG_3P0_ENABLE_BO: uint32 = 0x2
+PMU_REG_3P0_ENABLE_ILIMIT: uint32 = 0x4
+PMU_REG_3P0_BO_OFFSET: uint32 = 0x70
+PMU_REG_3P0_BO_OFFSET_SHIFT: uint32 = 4
+PMU_REG_3P0_OUTPUT_TRG: uint32 = 0x1F00
+PMU_REG_3P0_OUTPUT_TRG_SHIFT: uint32 = 8
+
+# ---- CCM_ANALOG PLL_USB1 (PLL3) and the gates ------------------------------
+CCM_ANALOG_PLL_USB1_SET: uint64 = 0x14
+CCM_ANALOG_PLL_USB1_CLR: uint64 = 0x18
+CCM_ANALOG_PLL_USB1_ENABLE: uint32 = 0x2000
+CCM_ANALOG_PLL_USB1_EN_USB_CLKS: uint32 = 0x40
+CCM_GATE_USBOH3: uint32 = 0x0600    # kCLOCK_UsbOh3
+CCM_GATE_OCOTP: uint32 = 0x020C     # kCLOCK_Ocotp
+
+# ---- OCOTP (OCOTP_Type): the chip's unique id, for the serial number -------
+OCOTP_CFG0: uint64 = 0x410
+OCOTP_CFG1: uint64 = 0x420
+
+# ---- the device data structures (RM 42.5.5) ---------------------------------
+DQH_SIZE: uint64 = 64                     # unchecked: RM 42.5.5.1, a dQH is 48 bytes on a 64-byte boundary
+DQH_CAPS: uint64 = 0x00                   # unchecked: RM table 42-57, capabilities: mult, zlt, max packet, ios
+DQH_NEXT: uint64 = 0x08                   # unchecked: RM table 42-57, the overlay's next dTD pointer
+DQH_TOKEN: uint64 = 0x0C                  # unchecked: RM table 42-57, the overlay's token (total bytes, status)
+DQH_SETUP: uint64 = 0x28                  # unchecked: RM table 42-57, setup buffer bytes 0..3, then 4..7
+DQH_CAPS_IOS: uint32 = 0x8000             # unchecked: RM table 42-58, interrupt on setup
+DQH_CAPS_ZLT: uint32 = 0x20000000         # unchecked: RM table 42-58, 1 = no automatic zero-length packet
+DQH_CAPS_MPS_SHIFT: uint32 = 16           # unchecked: RM table 42-58, maximum packet length in 26..16
+DTD_SIZE: uint64 = 32                     # unchecked: RM 42.5.6.6.2, 8 words on an 8-word boundary
+DTD_NEXT: uint64 = 0x00                   # unchecked: RM table 42-61
+DTD_TOKEN: uint64 = 0x04                  # unchecked: RM table 42-61
+DTD_PAGE0: uint64 = 0x08                  # unchecked: RM table 42-61, five page pointers follow
+DTD_T: uint32 = 0x1                       # unchecked: RM table 42-62, terminate
+DTD_ACTIVE: uint32 = 0x80                 # unchecked: RM table 42-63, status: active
+DTD_ERRORS: uint32 = 0x68                 # unchecked: RM table 42-63, status: halted, data buffer error, transaction error
+DTD_IOC: uint32 = 0x8000                  # unchecked: RM table 42-63, interrupt on complete
+DTD_TOTAL_SHIFT: uint32 = 16              # unchecked: RM table 42-63, total bytes in 30..16
+DTD_TOTAL_MASK: uint32 = 0x7FFF           # unchecked: RM table 42-63
+DTD_CHUNK: uint32 = 16384                 # unchecked: RM table 42-63, the largest dTD whatever the buffer's offset in its page
+
+DC_EP_MAX: uint32 = 7                     # unchecked: RM 42.5.6.3, 8 endpoint numbers: 1..7 besides 0
+DC_EP0_SIZE: uint32 = 64                  # unchecked: USB 2.0 5.5.3, endpoint 0's packets (the core's device descriptor says 64)
+DC_BOUNCE: uint32 = 64                    # unchecked: this driver's own -- a full-speed bulk packet; the bounce buffer of each OUT endpoint
+USBDC_FULL_SPEED: uint32 = 1              # unchecked: policy -- force 12 Mbit/s (PORTSC1.PFSC): the core's descriptors are full-speed ones
+BURSTSIZE_PJRC: uint32 = 0x0404           # unchecked: PJRC's value (teensy4/usb.c): bursts of 4 words each way
+PMU_3P0_TRG: uint32 = 0x0F                # unchecked: RM 16.6.2, 3.000 V (PJRC's value)
+PMU_3P0_BO: uint32 = 6                    # unchecked: PJRC's value: brown-out 150 mV below the target
+RST_SPINS: uint32 = 100000                # unchecked: this driver's bound on the wait for USBCMD.RST to clear
+FLUSH_SPINS: uint32 = 100000              # unchecked: this driver's bound on one wait for ENDPTFLUSH (RM 42.5.6.6.5)
+FLUSH_TRIES: uint32 = 8                   # unchecked: this driver's bound on repeated flushes of an endpoint whose packet is in progress
+PLL_SPINS: uint32 = 1000000               # unchecked: this driver's bound on the wait for PLL3's lock
+REUSE_DELAY_US: uint32 = 25000            # unchecked: PJRC's value: the pull-up off this long after a used controller was reset, so the host sees the device go
+
+dc_ready_fail: uint64 = 0                 # PLL3 not locked or a reset that did not end
+dc_dma_wait: uint64 = 0                   # flushes that had to be repeated (a packet was in progress)
+dc_errors: uint64 = 0                     # dTDs that ended with an error status (an OUT packet too long, ...)
+dc_on: uint32 = 0                         # the controller is set up (dc_start)
+dc_pwr: uint32 = 0                        # VBUS is there: usb_ev_power(1) was said
+dc_susp: uint32 = 0
+dc_speed: uint32 = 0                      # PORTSC1.PSPD after the last reset: 0 full, 2 high
+dc_qh: uint64 = 0                         # the queue heads (16 x 64 bytes, 2 KB aligned), then the dTDs (16 x 32)
+dc_setup: Array[8, uint8]
+dc_bounce: Array[512, uint8]              # DC_BOUNCE bytes per OUT endpoint 0..7
+# per queue q = 2 x endpoint + direction (0 OUT, 1 IN), the dQH's index
+q_busy: Array[16, uint8]                  # a transfer of the interface is under way
+q_buf: Array[16, uint32]                  # its buffer
+q_len: Array[16, uint32]                  # its length (IN) or most bytes (OUT)
+q_done: Array[16, uint32]                 # bytes moved by the dTDs that ended
+q_hw: Array[16, uint32]                   # bytes of the dTD primed now
+q_bnc: Array[16, uint8]                   # ... which goes to the bounce buffer
+q_zlp: Array[16, uint8]                   # IN: an empty packet still to send after a full last one
+q_mps: Array[16, uint32]                  # the endpoint's packet size
+q_ep0: Array[2, uint8]                    # endpoint 0: 1 a data stage, 2 a status stage
+
+
+def _wr(off: uint64, v: uint32):
+    reg_wr(USB1_BASE + off, v)
+
+
+def _rd(off: uint64) -> uint32:
+    return reg_rd(USB1_BASE + off)
+
+
+def _m32(a: uint64) -> Ptr[volatile uint32]:
+    return cast[Ptr[volatile uint32]](a)
+
+
+def _qh(q: uint32) -> uint64:
+    return dc_qh + cast[uint64](q) * DQH_SIZE
+
+
+def _td(q: uint32) -> uint64:
+    return dc_qh + 16 * DQH_SIZE + cast[uint64](q) * DTD_SIZE
+
+
+# The ENDPTPRIME / ENDPTSTAT / ENDPTCOMPLETE / ENDPTFLUSH bit of queue q.
+def _bit(q: uint32) -> uint32:
+    if (q & 1) != 0:
+        return cast[uint32](1) << (16 + (q >> 1))
+    return cast[uint32](1) << (q >> 1)
+
+
+def _q(ep: uint32) -> uint32:
+    q: uint32 = (ep & 7) * 2
+    if (ep & 0x80) != 0:
+        q = q + 1
+    return q
+
+
+# ---- one dTD ----------------------------------------------------------------
+# Prime queue q with a dTD of c bytes at a (RM 42.5.6.6.2-3: the queue is
+# empty, so the dQH's next pointer is written and the endpoint primed).
+def _prime(q: uint32, a: uint64, c: uint32):
+    d: uint64 = _td(q)
+    _m32(d + DTD_NEXT)[0] = DTD_T
+    _m32(d + DTD_TOKEN)[0] = (c << DTD_TOTAL_SHIFT) | DTD_IOC | DTD_ACTIVE
+    p: uint32 = cast[uint32](a)
+    _m32(d + DTD_PAGE0)[0] = p
+    pg: uint32 = p & 0xFFFFF000
+    k: uint64 = 1
+    while k < 5:
+        _m32(d + DTD_PAGE0 + 4 * k)[0] = pg + cast[uint32](k) * 0x1000
+        k = k + 1
+    h: uint64 = _qh(q)
+    _m32(h + DQH_NEXT)[0] = cast[uint32](d)
+    _m32(h + DQH_TOKEN)[0] = 0                   # active and halted cleared (RM: case 1, b)
+    q_hw[q] = c
+    asm_volatile("dsb")
+    _wr(USB_ENDPTPRIME, _bit(q))
+
+
+# Stop whatever queue q does: flush until the controller lets go of it (RM
+# 42.5.6.6.5; a packet in progress refuses the flush, so it is repeated),
+# then the dQH empty again.  Its buffer is free on return.
+def _flush(q: uint32):
+    b: uint32 = _bit(q)
+    t: uint32 = 0
+    while t < FLUSH_TRIES:
+        _wr(USB_ENDPTFLUSH, b)
+        n: uint32 = 0
+        while n < FLUSH_SPINS and (_rd(USB_ENDPTFLUSH) & b) != 0:
+            n = n + 1
+        if (_rd(USB_ENDPTSTAT) & b) == 0:
+            break
+        dc_dma_wait = dc_dma_wait + 1
+        t = t + 1
+    _wr(USB_ENDPTCOMPLETE, b)
+    if dc_qh != 0:
+        h: uint64 = _qh(q)
+        _m32(h + DQH_NEXT)[0] = DTD_T
+        _m32(h + DQH_TOKEN)[0] = 0
+    q_busy[q] = 0
+    q_hw[q] = 0
+
+
+# ---- IN ----------------------------------------------------------------------
+# The next dTD of IN queue q, or the end of its transfer.
+def _in_next(q: uint32):
+    left: uint32 = q_len[q] - q_done[q]
+    if left == 0:
+        if q_zlp[q] != 0:
+            q_zlp[q] = 0
+            _prime(q, 0, 0)                     # the empty packet after a full last one
+            return
+        q_busy[q] = 0
+        if q == 1:
+            _ep0_in_done()
+        else:
+            usb_ev_in_done(0x80 | (q >> 1))
+        return
+    c: uint32 = left
+    if c > DTD_CHUNK:
+        c = DTD_CHUNK
+    a: uint64 = cast[uint64](q_buf[q] + q_done[q])
+    if dma_cached(a) != 0:
+        dcache_clean_dma(a, cast[uint64](c))
+    _prime(q, a, c)
+
+
+def _in_start(q: uint32, buf: uint64, c: uint32, zlp: uint32):
+    q_busy[q] = 1
+    q_buf[q] = cast[uint32](buf)
+    q_len[q] = c
+    q_done[q] = 0
+    q_bnc[q] = 0
+    q_zlp[q] = 0
+    if c == 0:
+        _prime(q, 0, 0)                         # a transfer of nothing: one empty packet
+        return
+    if zlp != 0 and (c % q_mps[q]) == 0:
+        q_zlp[q] = 1
+    _in_next(q)
+
+
+# ---- OUT ---------------------------------------------------------------------
+# The next dTD of OUT queue q: whole packets straight into the buffer, or
+# one packet into the bounce buffer (the rest of the transfer is less than a
+# packet, or the buffer is cached and not on a cache line).
+def _out_next(q: uint32):
+    left: uint32 = q_len[q] - q_done[q]
+    a: uint64 = cast[uint64](q_buf[q] + q_done[q])
+    mps: uint32 = q_mps[q]
+    cached: uint32 = dma_cached(a)
+    lm: uint64 = cast[uint64](dcache_line - 1)
+    c: uint32 = left
+    if c > DTD_CHUNK:
+        c = DTD_CHUNK
+    c = c - (c % mps)
+    if c == 0 or (cached != 0 and ((a & lm) != 0 or (cast[uint64](c) & lm) != 0)):
+        q_bnc[q] = 1
+        _prime(q, cast[uint64](&dc_bounce[0]) + cast[uint64]((q >> 1) * DC_BOUNCE), mps)
+        return
+    q_bnc[q] = 0
+    if cached != 0:
+        dcache_flush_dma(a, cast[uint64](c))
+    _prime(q, a, c)
+
+
+def _out_start(q: uint32, buf: uint64, mx: uint32):
+    q_busy[q] = 1
+    q_buf[q] = cast[uint32](buf)
+    q_len[q] = mx
+    q_done[q] = 0
+    q_zlp[q] = 0
+    if q == 0:                                  # endpoint 0: the host sends exactly what the request said
+        q_bnc[0] = 0
+        _prime(0, buf, mx)
+        return
+    _out_next(q)
+
+
+# A dTD of queue q ended (its token is no longer active).
+def _complete(q: uint32):
+    if q_busy[q] == 0:
+        return
+    tok: uint32 = _m32(_td(q) + DTD_TOKEN)[0]
+    if (tok & DTD_ACTIVE) != 0:
+        return
+    if (tok & DTD_ERRORS) != 0:
+        dc_errors = dc_errors + 1
+    left: uint32 = (tok >> DTD_TOTAL_SHIFT) & DTD_TOTAL_MASK
+    if left > q_hw[q]:
+        left = q_hw[q]
+    got: uint32 = q_hw[q] - left
+    if (q & 1) != 0:
+        q_done[q] = q_done[q] + got
+        if left != 0 or (tok & DTD_ERRORS) != 0:   # (only after an error: an IN dTD ends when all of it went)
+            q_done[q] = q_len[q]
+            q_zlp[q] = 0
+        _in_next(q)
+        return
+    if q == 0:
+        q_busy[0] = 0
+        if q_ep0[0] == 1:
+            q_ep0[0] = 0
+            usb_ev_ep0_out_done()
+        else:
+            q_ep0[0] = 0                        # the status stage of a data stage to the host
+        return
+    want: uint32 = q_len[q] - q_done[q]
+    a: uint64 = cast[uint64](q_buf[q] + q_done[q])
+    take: uint32 = got
+    if take > want:
+        take = want                             # a packet longer than what is left is cut
+    if q_bnc[q] != 0:
+        src: Ptr[uint8] = &dc_bounce[(q >> 1) * DC_BOUNCE]
+        dst: Ptr[uint8] = cast[Ptr[uint8]](a)
+        i: uint32 = 0
+        while i < take:
+            dst[i] = src[i]
+            i = i + 1
+    elif dma_cached(a) != 0:
+        dcache_inval_dma(a, cast[uint64](q_hw[q]))
+    q_done[q] = q_done[q] + take
+    if got < q_hw[q] or q_done[q] >= q_len[q] or (tok & DTD_ERRORS) != 0:
+        q_busy[q] = 0
+        usb_ev_out_done(q >> 1, q_done[q])
+        return
+    _out_next(q)
+
+
+# ---- endpoint 0 --------------------------------------------------------------
+def _ep0_in_done():
+    if q_ep0[1] == 1:                           # the data stage went: the status stage from the host
+        q_ep0[1] = 0
+        q_ep0[0] = 2
+        _out_start(0, 0, 0)
+        return
+    q_ep0[1] = 0
+
+
+def dc_ep0_in(buf: uint64, c: uint32, zlp: uint32):
+    q_ep0[1] = 1
+    _in_start(1, buf, c, zlp)
+
+
+def dc_ep0_out(buf: uint64, c: uint32):
+    q_ep0[0] = 1
+    _out_start(0, buf, c)
+
+
+def dc_ep0_status():
+    q_ep0[1] = 2
+    _in_start(1, 0, 0, 0)
+
+
+# Both directions in one write (RM 42.5.6.3.2), the type bits kept.  The
+# stall bit of a control endpoint may read back clear for a few clocks
+# after a SETUP; it is written again until it sticks or a SETUP came.
+def dc_ep0_stall():
+    _flush(0)
+    _flush(1)
+    q_ep0[0] = 0
+    q_ep0[1] = 0
+    s: uint32 = USB_ENDPTCTRL0_TXS | USB_ENDPTCTRL0_RXS
+    n: uint32 = 0
+    while n < 4:
+        _wr(USB_ENDPTCTRL0, _rd(USB_ENDPTCTRL0) | s)
+        if (_rd(USB_ENDPTCTRL0) & s) == s or (_rd(USB_ENDPTSETUPSTAT) & 1) != 0:
+            break
+        n = n + 1
+
+
+# SET_ADDRESS: the controller takes the address after the status stage
+# (USBADRA), which this driver sends itself (the interface: the controller
+# does all of it, as the nRF52840's hardware does).
+def dc_set_address(a: uint32):
+    _wr(USB_DEVICEADDR, ((a & 0x7F) << USB_DEVICEADDR_USBADR_SHIFT) | USB_DEVICEADDR_USBADRA)
+    dc_ep0_status()
+
+
+# ---- the other endpoints -----------------------------------------------------------
+def dc_ep_in(ep: uint32, buf: uint64, c: uint32, zlp: uint32):
+    _in_start(_q(0x80 | ep), buf, c, zlp)
+
+
+def dc_ep_out(ep: uint32, buf: uint64, mx: uint32):
+    _out_start(_q(ep & 0x7F), buf, mx)
+
+
+def dc_ep_abort(ep: uint32):
+    q: uint32 = _q(ep)
+    if q_busy[q] != 0 or q_hw[q] != 0:
+        _flush(q)
+    q_busy[q] = 0
+
+
+def _ctrl(n: uint32) -> uint64:
+    return USB_ENDPTCTRL + cast[uint64](n - 1) * 4
+
+
+def dc_ep_stall(ep: uint32, on: uint32):
+    n: uint32 = ep & 7
+    if n == 0:
+        if on != 0:
+            dc_ep0_stall()
+        return
+    s: uint32 = USB_ENDPTCTRL_RXS
+    r: uint32 = USB_ENDPTCTRL_RXR
+    if (ep & 0x80) != 0:
+        s = USB_ENDPTCTRL_TXS
+        r = USB_ENDPTCTRL_TXR
+    v: uint32 = _rd(_ctrl(n))
+    if on != 0:
+        _wr(_ctrl(n), v | s)
+    else:
+        _wr(_ctrl(n), (v & (0xFFFFFFFF ^ s)) | r)    # the halt cleared, the data toggle DATA0 again
+
+
+# Enable endpoint ep as bulk (2) or interrupt (3), or disable it (0).  The
+# queue head is set up first (RM 42.5.6.5.1).  A direction that is not used
+# gets the bulk type, not the reset value's control: the RM says only that a
+# control endpoint must be configured the same in both halves (42.5.6.3.1);
+# that the unused half of a non-control endpoint must not be left as
+# control is what other ChipIdea drivers do (Linux's, TinyUSB's; known, not
+# read for this file) and costs nothing.
+def dc_ep_config(ep: uint32, typ: uint32, maxpkt: uint32):
+    n: uint32 = ep & 7
+    if n == 0 or dc_qh == 0:
+        return
+    q: uint32 = _q(ep)
+    _flush(q)
+    v: uint32 = _rd(_ctrl(n))
+    if (ep & 0x80) != 0:
+        v = v & (0xFFFFFFFF ^ (USB_ENDPTCTRL_TXE | USB_ENDPTCTRL_TXS | USB_ENDPTCTRL_TXT))
+        if typ == 0:
+            _wr(_ctrl(n), v | (2 << USB_ENDPTCTRL_TXT_SHIFT))
+            return
+    else:
+        v = v & (0xFFFFFFFF ^ (USB_ENDPTCTRL_RXE | USB_ENDPTCTRL_RXS | USB_ENDPTCTRL_RXT))
+        if typ == 0:
+            _wr(_ctrl(n), v | (2 << USB_ENDPTCTRL_RXT_SHIFT))
+            return
+    if maxpkt > DC_BOUNCE:
+        maxpkt = DC_BOUNCE
+    q_mps[q] = maxpkt
+    h: uint64 = _qh(q)
+    _m32(h + DQH_CAPS)[0] = (maxpkt << DQH_CAPS_MPS_SHIFT) | DQH_CAPS_ZLT
+    _m32(h + DQH_NEXT)[0] = DTD_T
+    _m32(h + DQH_TOKEN)[0] = 0
+    asm_volatile("dsb")
+    if (ep & 0x80) != 0:
+        if (v & USB_ENDPTCTRL_RXE) == 0:
+            v = (v & (0xFFFFFFFF ^ USB_ENDPTCTRL_RXT)) | (2 << USB_ENDPTCTRL_RXT_SHIFT)
+        _wr(_ctrl(n), v | (typ << USB_ENDPTCTRL_TXT_SHIFT) | USB_ENDPTCTRL_TXR | USB_ENDPTCTRL_TXE)
+    else:
+        if (v & USB_ENDPTCTRL_TXE) == 0:
+            v = (v & (0xFFFFFFFF ^ USB_ENDPTCTRL_TXT)) | (2 << USB_ENDPTCTRL_TXT_SHIFT)
+        _wr(_ctrl(n), v | (typ << USB_ENDPTCTRL_RXT_SHIFT) | USB_ENDPTCTRL_RXR | USB_ENDPTCTRL_RXE)
+
+
+# ---- the controller's events ---------------------------------------------------------
+def _forget():
+    i: uint32 = 0
+    while i < 16:
+        q_busy[i] = 0
+        q_hw[i] = 0
+        i = i + 1
+    q_ep0[0] = 0
+    q_ep0[1] = 0
+
+
+# Every primed dTD cancelled (RM 42.5.6.2.1), every endpoint but 0 disabled.
+def _flush_all():
+    n: uint32 = 0
+    while n < 100000 and _rd(USB_ENDPTPRIME) != 0:
+        n = n + 1
+    _wr(USB_ENDPTFLUSH, 0xFFFFFFFF)
+    n = 0
+    while n < FLUSH_SPINS and _rd(USB_ENDPTFLUSH) != 0:
+        n = n + 1
+    _wr(USB_ENDPTCOMPLETE, _rd(USB_ENDPTCOMPLETE))
+    i: uint32 = 1
+    while i <= DC_EP_MAX:
+        _wr(_ctrl(i), (2 << USB_ENDPTCTRL_TXT_SHIFT) | (2 << USB_ENDPTCTRL_RXT_SHIFT))
+        i = i + 1
+    i = 0
+    while i < 16 and dc_qh != 0:
+        h: uint64 = _qh(i)
+        _m32(h + DQH_NEXT)[0] = DTD_T
+        _m32(h + DQH_TOKEN)[0] = 0
+        i = i + 1
+    _forget()
+
+
+# A bus reset (RM 42.5.6.2.1): the setup and complete flags cleared, every
+# transfer flushed; the address is 0 again (the controller's own).
+def _bus_reset():
+    _wr(USB_ENDPTSETUPSTAT, _rd(USB_ENDPTSETUPSTAT))
+    _flush_all()
+    dc_susp = 0
+    usb_ev_reset()
+
+
+# The SETUP packet of endpoint 0, read with the tripwire (RM 42.5.6.4.2.1).
+def _setup():
+    _wr(USB_ENDPTSETUPSTAT, 1)
+    h: uint64 = _qh(0)
+    k: uint32 = 0
+    while k < 1000:
+        _wr(USB_USBCMD, _rd(USB_USBCMD) | USB_USBCMD_SUTW)
+        w0: uint32 = _m32(h + DQH_SETUP)[0]
+        w1: uint32 = _m32(h + DQH_SETUP + 4)[0]
+        i: uint32 = 0
+        while i < 4:
+            dc_setup[i] = cast[uint8]((w0 >> (8 * i)) & 0xFF)
+            dc_setup[4 + i] = cast[uint8]((w1 >> (8 * i)) & 0xFF)
+            i = i + 1
+        if (_rd(USB_USBCMD) & USB_USBCMD_SUTW) != 0:
+            break
+        k = k + 1
+    _wr(USB_USBCMD, _rd(USB_USBCMD) & (0xFFFFFFFF ^ USB_USBCMD_SUTW))
+    _flush(0)                                   # what endpoint 0 was doing is over
+    _flush(1)
+    q_ep0[0] = 0
+    q_ep0[1] = 0
+    usb_ev_setup(&dc_setup[0])
+
+
+# VBUS came or went.  Interrupts masked.
+def _vbus():
+    v: uint32 = _rd(USB_OTGSC) & USB_OTGSC_BSV
+    if v != 0 and dc_pwr == 0:
+        dc_pwr = 1
+        usb_ev_power(1)                         # the core decides on the pull-up (dc_attach)
+    elif v == 0 and dc_pwr != 0:
+        _wr(USB_USBCMD, _rd(USB_USBCMD) & (0xFFFFFFFF ^ USB_USBCMD_RS))
+        _flush_all()
+        dc_pwr = 0
+        dc_susp = 0
+        usb_ev_power(0)
+
+
+# Everything the controller has to say.  Interrupts masked (the handler, or
+# a writer that waits for the host with interrupts off).
+def dc_poll():
+    if dc_on == 0:
+        return
+    o: uint32 = _rd(USB_OTGSC)
+    if (o & USB_OTGSC_BSVIS) != 0:
+        _wr(USB_OTGSC, (o & (0xFFFFFFFF ^ 0x7F0000)) | USB_OTGSC_BSVIS)    # only BSVIS of the write-one-to-clear flags
+        _vbus()
+    st: uint32 = _rd(USB_USBSTS)
+    _wr(USB_USBSTS, st)
+    if dc_pwr == 0:
+        return
+    if (st & USB_USBSTS_URI) != 0:
+        _bus_reset()
+    if (st & USB_USBSTS_PCI) != 0:
+        p: uint32 = _rd(USB_PORTSC1)
+        dc_speed = (p & USB_PORTSC1_PSPD) >> USB_PORTSC1_PSPD_SHIFT
+        if dc_susp != 0 and (p & USB_PORTSC1_SUSP) == 0:
+            dc_susp = 0
+            usb_ev_suspend(0)
+    if (st & USB_USBSTS_SLI) != 0 and dc_susp == 0:
+        dc_susp = 1
+        usb_ev_suspend(1)
+    if (st & (USB_USBSTS_UI | USB_USBSTS_UEI)) != 0:
+        while (_rd(USB_ENDPTSETUPSTAT) & 1) != 0:
+            _setup()
+        c: uint32 = _rd(USB_ENDPTCOMPLETE)
+        _wr(USB_ENDPTCOMPLETE, c)
+        q: uint32 = 0
+        while q < 16:
+            if (c & _bit(q)) != 0 or ((st & USB_USBSTS_UEI) != 0 and q_busy[q] != 0):
+                _complete(q)
+            q = q + 1
+
+
+def dc_delay_us(us: uint32):
+    delay_us(us)
+
+
+def usbdc_irq_handler():
+    irq: uint32 = cpu_irq_save()
+    dc_poll()
+    cpu_irq_restore(irq)
+
+
+# The pull-up on (the host sees a device and resets the bus) or off.
+def dc_attach(on: uint32):
+    if dc_pwr == 0:
+        return
+    v: uint32 = _rd(USB_USBCMD)
+    if on != 0:
+        _wr(USB_USBCMD, v | USB_USBCMD_RS)
+        return
+    _wr(USB_USBCMD, v & (0xFFFFFFFF ^ USB_USBCMD_RS))
+    _flush_all()
+    dc_susp = 0
+
+
+# The chip's unique id (OCOTP CFG1, CFG0) as the serial number: word 1 for
+# the first 8 hex digits, word 0 for the next (drivers/usb/usb.ad).
+def dc_devid(i: uint32) -> uint32:
+    if i < 8:
+        return reg_rd(OCOTP_BASE + OCOTP_CFG1)
+    return reg_rd(OCOTP_BASE + OCOTP_CFG0)
+
+
+# ---- start --------------------------------------------------------------------
+# PLL3, the USB PLL, with its USB clocks (PJRC's usb_pll_start, after NXP's
+# EB790): enabled, powered, locked, not bypassed.  It runs already on the
+# Teensy (the boot ROM starts it; UART and FlexSPI clocks come from it), so
+# this only finishes what is missing; a PLL3 in its 528 MHz mode is left
+# alone (other clocks depend on it) and counted.
+def _pll_usb1():
+    a: uint64 = CCM_ANALOG_BASE
+    n: uint32 = 0
+    while n < PLL_SPINS:
+        v: uint32 = reg_rd(a + CCM_ANALOG_PLL_USB1)
+        if (v & CCM_ANALOG_PLL_USB1_DIV_SELECT) != 0:
+            dc_ready_fail = dc_ready_fail + 1
+            return
+        if (v & CCM_ANALOG_PLL_USB1_ENABLE) == 0:
+            reg_wr(a + CCM_ANALOG_PLL_USB1_SET, CCM_ANALOG_PLL_USB1_ENABLE)
+        elif (v & CCM_ANALOG_PLL_USB1_POWER) == 0:
+            reg_wr(a + CCM_ANALOG_PLL_USB1_SET, CCM_ANALOG_PLL_USB1_POWER)
+        elif (v & CCM_ANALOG_PLL_USB1_LOCK) == 0:
+            n = n + 1
+        elif (v & CCM_ANALOG_PLL_USB1_BYPASS) != 0:
+            reg_wr(a + CCM_ANALOG_PLL_USB1_CLR, CCM_ANALOG_PLL_USB1_BYPASS)
+        elif (v & CCM_ANALOG_PLL_USB1_EN_USB_CLKS) == 0:
+            reg_wr(a + CCM_ANALOG_PLL_USB1_SET, CCM_ANALOG_PLL_USB1_EN_USB_CLKS)
+        else:
+            return
+    dc_ready_fail = dc_ready_fail + 1
+
+
+# Once, with the scheduler's memory ready.  Whatever a bootloader left of the
+# controller (PJRC's bootloader uses this port) is reset first; the pull-up
+# comes on when the core asks (dc_attach), if VBUS is there.
+def dc_start():
+    irq: uint32 = cpu_irq_save()
+    if dc_qh == 0:
+        dc_qh = kmalloc_aligned(16 * DQH_SIZE + 16 * DTD_SIZE, 2048)
+    if dc_qh == 0:
+        dc_ready_fail = dc_ready_fail + 1
+        cpu_irq_restore(irq)
+        return
+    ccm_gate_on(CCM_GATE_USBOH3)
+    ccm_gate_on(CCM_GATE_OCOTP)
+    _pll_usb1()
+    reg_field(PMU_BASE + PMU_REG_3P0, PMU_REG_3P0_OUTPUT_TRG | PMU_REG_3P0_BO_OFFSET | PMU_REG_3P0_ENABLE_LINREG | PMU_REG_3P0_ENABLE_BO | PMU_REG_3P0_ENABLE_ILIMIT,
+              (PMU_3P0_TRG << PMU_REG_3P0_OUTPUT_TRG_SHIFT) | (PMU_3P0_BO << PMU_REG_3P0_BO_OFFSET_SHIFT) | PMU_REG_3P0_ENABLE_LINREG)
+    used: uint32 = (_rd(USB_USBMODE) & USB_USBMODE_CM) | (_rd(USB_USBCMD) & USB_USBCMD_RS)
+    reg_wr(USBPHY1_BASE + USBPHY_CTRL_SET, USBPHY_CTRL_SFTRST)
+    _wr(USB_USBCMD, USB_USBCMD_RST)
+    n: uint32 = 0
+    while n < RST_SPINS and (_rd(USB_USBCMD) & USB_USBCMD_RST) != 0:
+        n = n + 1
+    if n >= RST_SPINS:
+        dc_ready_fail = dc_ready_fail + 1
+    reg_wr(USBPHY1_BASE + USBPHY_CTRL_CLR, USBPHY_CTRL_SFTRST)
+    if used != 0:
+        delay_us(REUSE_DELAY_US)
+    reg_wr(USBPHY1_BASE + USBPHY_CTRL_CLR, USBPHY_CTRL_CLKGATE)
+    reg_wr(USBPHY1_BASE + USBPHY_PWD, 0)
+    _wr(USB_USBMODE, (_rd(USB_USBMODE) & (0xFFFFFFFF ^ (USB_USBMODE_CM | USB_USBMODE_ES | USB_USBMODE_SLOM | USB_USBMODE_SDIS))) | 2 | USB_USBMODE_SLOM)
+    i: uint64 = 0
+    while i < (16 * DQH_SIZE + 16 * DTD_SIZE) / 4:
+        _m32(dc_qh + 4 * i)[0] = 0
+        i = i + 1
+    i = 0
+    while i < 16:
+        _m32(_qh(cast[uint32](i)) + DQH_NEXT)[0] = DTD_T
+        q_mps[i] = DC_EP0_SIZE
+        q_busy[i] = 0
+        q_hw[i] = 0
+        i = i + 1
+    _m32(_qh(0) + DQH_CAPS)[0] = (DC_EP0_SIZE << DQH_CAPS_MPS_SHIFT) | DQH_CAPS_IOS | DQH_CAPS_ZLT
+    _m32(_qh(1) + DQH_CAPS)[0] = (DC_EP0_SIZE << DQH_CAPS_MPS_SHIFT) | DQH_CAPS_ZLT
+    asm_volatile("dsb")
+    _wr(USB_ENDPTLISTADDR, cast[uint32](dc_qh))
+    _wr(USB_BURSTSIZE, BURSTSIZE_PJRC)
+    _wr(USB_USBCMD, 0)                          # interrupt threshold 0: at once; not running
+    if USBDC_FULL_SPEED != 0:
+        _wr(USB_PORTSC1, (_rd(USB_PORTSC1) & (0xFFFFFFFF ^ (USB_PORTSC1_CSC | USB_PORTSC1_PEC | USB_PORTSC1_OCC))) | USB_PORTSC1_PFSC)
+    _wr(USB_USBSTS, _rd(USB_USBSTS))
+    o: uint32 = _rd(USB_OTGSC) & (0xFFFFFFFF ^ 0x7F0000)
+    _wr(USB_OTGSC, o | USB_OTGSC_BSVIE | USB_OTGSC_BSVIS)
+    _wr(USB_USBINTR, USB_USBINTR_UE | USB_USBINTR_UEE | USB_USBINTR_PCE | USB_USBINTR_URE | USB_USBINTR_SLE | USB_USBINTR_SEE)
+    dc_on = 1
+    dc_pwr = 0
+    dc_susp = 0
+    _vbus()
+    cpu_irq_restore(irq)

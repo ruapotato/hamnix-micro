@@ -21,10 +21,10 @@ PROG_AFLAGS := --llvm-optsize
 PROGS_SKIP := crel
 # The gesture shell on the kit's panel (docs/flick-micro.md); the WAV player
 # for /dev/audio (docs/audio.md); the TCP/IP stack, its tools and ssh
-# (docs/net.md: they run once the board's USB controller driver gives it
-# /net/ether0), the crypto's known-answer tests, and edit, which opens
-# flick's editor from its terminal.
-PROGS_BOARD := flick play netd ping nc ssh cryptotest edit
+# (docs/net.md: on /net/ether0 of the USB port's net function), the
+# crypto's known-answer tests, edit, which opens flick's editor from its
+# terminal, and the USB port's programs usb, usbdisk and mtpd (docs/usb.md).
+PROGS_BOARD := flick play netd ping nc ssh cryptotest edit usb usbdisk mtpd
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768
@@ -53,3 +53,6 @@ FASTMEM_hamsh := 1
 EXTMEM_flick := 1
 EXTMEM_play := 1
 EXTMEM_edit := 1
+# The USB device controller (drivers/usb/dc.ad, the interface the portable
+# USB core is compiled against) is the RT1062's USB1 (ChipIdea) driver.
+BOARD_SWAPS += drivers/usb/dc.ad=soc/imxrt1062/usbdc.ad

@@ -21,7 +21,7 @@
 
 from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_exit_proc, thread_intr_clear, thread_errstr, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
 from kernel.uaccess import uok, ustr
-from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys_tsemacquire, sys_threadint
+from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys_tsemacquire, sys_threadint, sys_thr_detach
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
 from mm.slab import user_arena_start, user_arena_end, umalloc_aligned, ufree
@@ -105,6 +105,7 @@ SYS_SEMACQUIRE: uint32 = 524        # (addr, block)
 SYS_SEMRELEASE: uint32 = 525        # (addr, count)
 SYS_TSEMACQUIRE: uint32 = 526       # (addr, ms)
 SYS_THREADINT: uint32 = 527         # (tid): its system call gives up; 0: drop one meant for the caller
+SYS_THR_DETACH: uint32 = 528        # (tid): nobody will join it
 
 NB_IDLE_SPINS: uint32 = 16          # empty polls in a row before a yield becomes a wait
 sys_count: uint64 = 0               # system calls dispatched so far
@@ -522,6 +523,8 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
         return sys_semrelease(a0, a1)
     if nr == SYS_THREADINT:
         return sys_threadint(a0)
+    if nr == SYS_THR_DETACH:
+        return sys_thr_detach(a0)
     if nr == SYS_SPAWN:
         if ustr(a0) == 0:
             return _bad()

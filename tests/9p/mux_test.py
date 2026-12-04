@@ -349,6 +349,14 @@ def main(argv):
             plain = True
         except hm9p.P9Error:
             plain = False
+        tr.write(b"cat /proc/tasks | grep exportfs ; echo tasks-end\r")
+        try:
+            got = tr.read_until(b"\r\ntasks-end", 20).decode("latin1").replace("\r", "")
+            rows = [l for l in got.split("\n") if l.endswith(" exportfs")]
+            if rows:
+                print("[mux] info: exportfs rows left: %r" % rows, flush=True)
+        except hm9p.P9Error:
+            pass
         tr.write(b"cat /proc/tasks | grep -c exportfs\r")
         try:
             tr.read_until(b"\r\n0\r\n", 20)

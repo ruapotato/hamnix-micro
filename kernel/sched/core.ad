@@ -1612,6 +1612,21 @@ def _thread_release(t: uint64, code: int64):
     irq = cpu_irq_save()
     _proc_settle(thr(t), code)
     cpu_irq_restore(irq)
+    # Its other threads have all ended and counted themselves out: their
+    # slots are freed now, not when the reaper gets round to it (a process
+    # that ends must not leave rows in /proc/tasks behind, nor slots taken).
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        o: Ptr[Thread] = &threads[i]
+        go: uint32 = 0
+        irq = cpu_irq_save()
+        if o != thr(t) and o[0].state == T_ZOMBIE and (o[0].flags & TF_THREAD) != 0 and o[0].pid == thr(t)[0].pid and (o[0].pflags & (PF_REAPING | PF_DIRTY | PF_CLEANING)) == 0:
+            o[0].pflags = o[0].pflags | PF_REAPING
+            go = 1
+        cpu_irq_restore(irq)
+        if go != 0:
+            _reap(o)
+        i = i + 1
 
 
 # End the current thread.  Does not return.  The process it belongs to
@@ -1715,6 +1730,32 @@ def thread_cleanup_dead(t: Ptr[Thread]):
         thread_sleep(1)
 
 
+# A process whose first thread has ended waits for its other threads; those
+# that a fault or a kill ended in their own code are zombies whose release
+# (and counting out) is left to the reaper, and the last thread out cannot
+# free its own slot.  Whoever waits for the process does both now instead
+# (the reaper has the lowest priority but one and may be a while): a
+# process that has been collected leaves no rows in /proc/tasks.  Thread
+# context.
+def _proc_finish_dead(pid: uint32):
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        o: Ptr[Thread] = &threads[i]
+        if o[0].state == T_ZOMBIE and (o[0].flags & TF_THREAD) != 0 and o[0].pid == pid:
+            tid: uint32 = o[0].tid
+            if (o[0].pflags & PF_DIRTY) != 0:
+                thread_cleanup_dead(o)
+            go: uint32 = 0
+            irq: uint32 = cpu_irq_save()
+            if o[0].tid == tid and o[0].state == T_ZOMBIE and (o[0].flags & TF_DETACHED) != 0 and (o[0].pflags & (PF_REAPING | PF_DIRTY | PF_CLEANING)) == 0:
+                o[0].pflags = o[0].pflags | PF_REAPING
+                go = 1
+            cpu_irq_restore(irq)
+            if go != 0:
+                _reap(o)
+        i = i + 1
+
+
 # Release a zombie.  Thread context.
 def _reap(t: Ptr[Thread]):
     thread_cleanup_dead(t)
@@ -1737,6 +1778,8 @@ def thread_wait(tid: uint32, nohang: uint32, code_out: Ptr[int64]) -> int32:
         return -3
     if (t[0].flags & TF_DETACHED) != 0 or cast[uint64](t) == sched_current:
         return -22
+    if t[0].state == T_ZOMBIE and (t[0].pflags & PF_PALIVE) != 0:
+        _proc_finish_dead(t[0].pid)
     irq: uint32 = cpu_irq_save()
     while t[0].state != T_ZOMBIE or (t[0].pflags & PF_PALIVE) != 0:
         if nohang != 0:
@@ -1756,7 +1799,11 @@ def thread_wait(tid: uint32, nohang: uint32, code_out: Ptr[int64]) -> int32:
     cpu_irq_restore(irq)
     if code_out != cast[Ptr[int64]](0):
         code_out[0] = t[0].exit_code
+    pid: uint32 = t[0].pid
+    proc: uint32 = t[0].flags & TF_PROC
     _reap(t)
+    if proc != 0 and pid == tid:
+        _proc_finish_dead(pid)          # its last thread's slot, which only another can free
     return 0
 
 
@@ -1766,6 +1813,16 @@ def thread_join(tid: uint32, code_out: Ptr[int64]) -> int32:
 
 def thread_detach(t: Ptr[Thread]):
     t[0].flags = t[0].flags | TF_DETACHED
+
+
+# Detach `t`; if it has ended already, the reaper collects it now.
+def thread_detach_wake(t: Ptr[Thread]):
+    irq: uint32 = cpu_irq_save()
+    t[0].flags = t[0].flags | TF_DETACHED
+    if t[0].state == T_ZOMBIE:
+        while reaper_wq.head != 0:
+            _wake(reaper_wq.head, WAKE_OK)
+    cpu_irq_restore(irq)
 
 
 # Bytes of a stack that were never written (the fill pattern is intact),

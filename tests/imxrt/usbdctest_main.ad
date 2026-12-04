@@ -1,0 +1,412 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Register-level test of the Teensy's USB device controller driver
+# (soc/imxrt1062/usbdc.ad), compiled unchanged, against the register model of
+# the RT1062's USB1 controller and PHY (tests/imxrt/models/usb_model.ad) and
+# the M7's cache registers (cache_model.ad), in QEMU mps2-an500
+# (tests/imxrt/usbdctest.sh).  No core: drivers/usb/usb.ad is replaced by a
+# recorder of the driver's callbacks (tests/imxrt/usbdctest/events.ad), and
+# this file plays the core and the host (the model's host frames, handed to
+# ub_host; what the device says is read back from ub_cap).  One buffer
+# (cbuf) plays cached memory (tests/imxrt/usbdctest/dmamap.ad).
+#
+# What it shows that the system test (tests/imxrt/usbsys.sh) cannot choose:
+# the start-up from a PLL3 that is off and from a controller a bootloader
+# left running; OUT straight into cached memory on cache lines (cleaned and
+# invalidated before, invalidated after) and through the bounce buffer when
+# not; a packet longer than what is left cut; IN in 16 KiB dTDs; the empty
+# packet's own dTD; abort, stall and clear with the toggle, bus reset,
+# suspend, VBUS, endpoint 0's stages and SET_ADDRESS after its status stage.
+#
+# Output: "PASS name" / "FAIL name" per check, then the exit status line.
+
+from kernel.start import hmicro_start
+from kernel.fault import hmicro_fault
+from kernel.print import kputs, kputc, kput_u64, kput_hex32
+from soc.imxrt.reg import reg_rd, m_ext_in, m_ext_rd, m_ext_wr, m_ext_set, m_ccm, m_analog, m_unmodelled, m_unmodelled_addr
+from soc.imxrt.delay import model_time_us
+from tests.imxrt.models.cache_model import mc_maint_fn, mc_maint_set, mc_dccimvac, mc_dcimvac, mc_dccmvac, mc_reset
+from tests.imxrt.models.usb_model import ub_in, ub_rd, ub_wr, ub_attach, ub_host, ub_cache_op, ub_cap_on, ub_cap, ub_cap_n, ub_rules, ub_n_cin, ub_n_cout, ub_n_err, ub_reg, ub_attached, ub_addr, ub_trk_hi, ub_ccgr6_p, ub_pll_p, ub_pmu_p
+from drivers.usb.usb import ev_power, ev_power_on, ev_reset, ev_susp, ev_susp_on, ev_setup, ev_setup_p, ev_ep0_out, ev_in, ev_in_ep, ev_out, ev_out_ep, ev_out_n
+from soc.imxrt1062.dmamap import dm_lo, dm_hi
+from soc.imxrt1062.soc import dcache_enable
+from soc.imxrt1062.usbdc import dc_start, dc_attach, dc_poll, dc_ep0_in, dc_ep0_out, dc_ep0_status, dc_ep0_stall, dc_set_address, dc_ep_config, dc_ep_in, dc_ep_out, dc_ep_abort, dc_ep_stall, dc_qh, dc_speed, dc_ready_fail, dc_errors, dc_devid
+
+failures: uint32 = 0
+fr: Array[1100, uint8]                # a host frame being built
+cbuf: Array[49152, uint8]             # "cached" memory (OCRAM)
+tbuf: Array[256, uint8]               # never-cached memory (DTCM) of the "core"
+got: Array[49152, uint8]              # what the host received
+tog_in: Array[8, uint8]
+tog_out: Array[8, uint8]
+ca: uint32 = 0                        # cbuf + ca is on a cache line (32 bytes)
+
+
+def check(ok: uint32, name: Ptr[uint8]):
+    if ok != 0:
+        kputs("PASS ")
+    else:
+        kputs("FAIL ")
+        failures = failures + 1
+    kputs(name)
+    kputc(10)
+
+
+def info(name: Ptr[uint8], v: uint64):
+    kputs("INFO ")
+    kputs(name)
+    kputs(" ")
+    kput_u64(v)
+    kputc(10)
+
+
+# ---- the host ----------------------------------------------------------------
+def host(t: uint32, ep: uint32, p: Ptr[uint8], n: uint32):
+    fr[0] = 0xA5
+    fr[1] = cast[uint8](t)
+    fr[2] = cast[uint8](ep)
+    fr[3] = cast[uint8](ub_addr)
+    fr[4] = cast[uint8](n & 0xFF)
+    fr[5] = cast[uint8](n >> 8)
+    i: uint32 = 0
+    while i < n:
+        fr[6 + i] = p[i]
+        i = i + 1
+    ub_host(&fr[0], n + 6)
+
+
+def host1(t: uint32, ep: uint32, v: uint32):
+    b: Array[4, uint8]
+    b[0] = cast[uint8](v)
+    host(t, ep, &b[0], 1)
+
+
+# One OUT packet of n bytes of p with the host's toggle; the handshake
+# (K, N, T, X) as a letter.
+def out_pk(ep: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    b: Array[80, uint8]
+    b[0] = tog_out[ep]
+    i: uint32 = 0
+    while i < n:
+        b[1 + i] = p[i]
+        i = i + 1
+    ub_cap_n = 0
+    host(0x4F, ep, &b[0], n + 1)
+    hs: uint32 = 0
+    k: uint32 = 0
+    while k + 6 <= ub_cap_n:
+        t: uint32 = cast[uint32](ub_cap[k + 1])
+        ln: uint32 = cast[uint32](ub_cap[k + 4]) | (cast[uint32](ub_cap[k + 5]) << 8)
+        if (t == 0x4B or t == 0x4E or t == 0x54 or t == 0x58) and cast[uint32](ub_cap[k + 2]) == ep:
+            hs = t
+        k = k + 6 + ln
+    if hs == 0x4B:
+        tog_out[ep] = tog_out[ep] ^ 1
+    dc_poll()
+    return hs
+
+
+# IN tokens for endpoint n (a frame's worth: up to `most` packets); the data
+# appended to got at *at; returns the number of packets, 0x100 + it when one
+# was empty, 0x1000 when the endpoint stalled, 0x2000 on a wrong toggle.
+def in_pk(n: uint32, most: uint32, at: Ptr[uint32]) -> uint32:
+    b: Array[4, uint8]
+    b[0] = cast[uint8](cast[uint32](1) << n)
+    b[1] = cast[uint8](most)
+    ub_cap_n = 0
+    host(0x49, 0, &b[0], 2)
+    r: uint32 = 0
+    k: uint32 = 0
+    while k + 6 <= ub_cap_n:
+        t: uint32 = cast[uint32](ub_cap[k + 1])
+        e: uint32 = cast[uint32](ub_cap[k + 2])
+        ln: uint32 = cast[uint32](ub_cap[k + 4]) | (cast[uint32](ub_cap[k + 5]) << 8)
+        if t == 0x54 and e == (0x80 | n):
+            r = r | 0x1000
+        if t == 0x44 and e == (0x80 | n):
+            if cast[uint32](ub_cap[k + 6]) != cast[uint32](tog_in[n]):
+                r = r | 0x2000
+            tog_in[n] = tog_in[n] ^ 1
+            i: uint32 = 0
+            while i + 1 < ln:
+                got[at[0] + i] = ub_cap[k + 7 + i]
+                i = i + 1
+            at[0] = at[0] + ln - 1
+            r = r + 1
+            if ln == 1:
+                r = r | 0x100
+        k = k + 6 + ln
+    dc_poll()
+    return r
+
+
+def cap_has(t: uint32, ep: uint32) -> uint32:
+    k: uint32 = 0
+    while k + 6 <= ub_cap_n:
+        ln: uint32 = cast[uint32](ub_cap[k + 4]) | (cast[uint32](ub_cap[k + 5]) << 8)
+        if cast[uint32](ub_cap[k + 1]) == t and cast[uint32](ub_cap[k + 2]) == ep:
+            return 1
+        k = k + 6 + ln
+    return 0
+
+
+def setup(rt: uint32, rq: uint32, v: uint32, ix: uint32, ln: uint32):
+    b: Array[8, uint8]
+    b[0] = cast[uint8](rt)
+    b[1] = cast[uint8](rq)
+    b[2] = cast[uint8](v & 0xFF)
+    b[3] = cast[uint8](v >> 8)
+    b[4] = cast[uint8](ix & 0xFF)
+    b[5] = cast[uint8](ix >> 8)
+    b[6] = cast[uint8](ln & 0xFF)
+    b[7] = cast[uint8](ln >> 8)
+    ub_cap_n = 0
+    host(0x53, 0, &b[0], 8)
+    tog_in[0] = 1
+    tog_out[0] = 1
+    dc_poll()
+
+
+def fill(p: Ptr[uint8], n: uint32, seed: uint32):
+    i: uint32 = 0
+    while i < n:
+        p[i] = cast[uint8]((i * 7 + seed + (i >> 8)) & 0xFF)
+        i = i + 1
+
+
+def same(a: Ptr[uint8], b: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def rd(off: uint64) -> uint32:
+    return reg_rd(0x402E0000 + off)
+
+
+# ---- the tests -----------------------------------------------------------------
+def test_start():
+    m_analog[0x10 >> 2] = 0                 # PLL3 off
+    m_analog[0x120 >> 2] = 0x00000F74       # PMU_REG_3P0's reset value
+    ub_reg[0x1A8 >> 2] = 0x00005002         # a bootloader left the controller in device mode
+    t0: uint64 = model_time_us
+    dc_start()
+    check(cast[uint32](m_analog[0x10 >> 2] == 0x3040), "start: PLL3 enabled, powered and with its USB clocks, not bypassed (from off)")
+    check(cast[uint32](dc_ready_fail == 0), "start: PLL3 locked and the controller's reset ended in time")
+    check(cast[uint32]((m_analog[0x120 >> 2] & 0x1F77) == 0x0F61), "start: PMU_REG_3P0: 3.0 V, brown-out offset 6, the linear regulator on, current limit off")
+    check(cast[uint32]((m_ccm[0x80 >> 2] & 3) == 3), "start: the USBOH3 clock gate on (CCGR6 CG0)")
+    check(cast[uint32](model_time_us - t0 >= 25000), "start: a controller a bootloader left running is reset and the pull-up left off 25 ms")
+    check(cast[uint32]((rd(0x1A8) & 0x1F) == 0xA), "start: USBMODE device mode, setup lockout off (SLOM)")
+    check(cast[uint32](rd(0x158) == cast[uint32](dc_qh) and (dc_qh & 0x7FF) == 0 and dc_qh != 0), "start: ENDPOINTLISTADDR is the queue heads, 2 KB aligned")
+    c0: uint32 = cast[Ptr[uint32]](dc_qh)[0]
+    check(cast[uint32](c0 == ((64 << 16) | 0x8000 | 0x20000000)), "start: endpoint 0's OUT queue head: 64 bytes, interrupt on setup, no automatic empty packet")
+    check(cast[uint32]((rd(0x184) & 0x1000000) != 0), "start: full speed forced (PORTSC1.PFSC)")
+    check(cast[uint32](rd(0x148) == 0x157), "start: USBINTR: UE, UEE, PCE, SEE, URE, SLE")
+    check(cast[uint32]((rd(0x140) & 0xFF0001) == 0), "start: interrupt threshold 0, not running (no pull-up yet)")
+    check(cast[uint32]((rd(0x1A4) & 0x8000000) != 0), "start: the VBUS interrupt (OTGSC.BSVIE) on")
+    check(cast[uint32](ev_power == 1 and ev_power_on == 1), "start: VBUS there: usb_ev_power(1)")
+    check(cast[uint32](dc_devid(0) == 0x64F00C11 and dc_devid(8) == 0x2B1A5D8E), "the serial number from OCOTP CFG1, CFG0")
+
+
+def test_ep0():
+    ub_cap_n = 0
+    dc_attach(1)
+    check(cast[uint32](ub_attached == 1 and cap_has(0x43, 0) != 0), "attach: the pull-up on, the host sees the device")
+    host1(0x52, 0, 1)                       # a bus reset; the host could do high speed
+    dc_poll()
+    check(cast[uint32](ev_reset == 1 and dc_speed == 0), "bus reset: usb_ev_reset, full speed although the host offered high speed")
+    setup(0x80, 6, 0x0100, 0, 64)
+    check(cast[uint32](ev_setup == 1 and ev_setup_p[0] == 0x80 and ev_setup_p[1] == 6 and ev_setup_p[3] == 1 and ev_setup_p[6] == 64), "SETUP: read from the queue head with the tripwire, handed to the core")
+    fill(&tbuf[0], 18, 3)
+    dc_ep0_in(cast[uint64](&tbuf[0]), 18, 0)
+    at: uint32 = 0
+    r: uint32 = in_pk(0, 1, &at)
+    check(cast[uint32](r == 1 and at == 18 and same(&got[0], &tbuf[0], 18) != 0), "endpoint 0: the data stage to the host, DATA1")
+    hs: uint32 = out_pk(0, &tbuf[0], 0)
+    check(cast[uint32](hs == 0x4B), "endpoint 0: the status stage from the host is taken (the driver primed it after the data)")
+    setup(0x80, 6, 0x0200, 0, 255)
+    fill(&tbuf[0], 128, 5)
+    dc_ep0_in(cast[uint64](&tbuf[0]), 128, 1)
+    at = 0
+    r = in_pk(0, 1, &at)
+    r = r + in_pk(0, 1, &at)
+    r = r + in_pk(0, 1, &at)
+    check(cast[uint32]((r & 0xFF) == 3 and (r & 0x100) != 0 and at == 128), "endpoint 0: 128 bytes of a longer request: two packets and an empty one")
+    out_pk(0, &tbuf[0], 0)
+    setup(0x00, 5, 9, 0, 0)
+    dc_set_address(9)
+    check(cast[uint32](ub_addr == 0), "SET_ADDRESS: the address waits for the status stage")
+    at = 0
+    r = in_pk(0, 1, &at)
+    check(cast[uint32](r == 0x101 and ub_addr == 9), "SET_ADDRESS: the status stage, then the address is 9")
+    setup(0x21, 0x20, 0, 0, 7)
+    dc_ep0_out(cast[uint64](&tbuf[0]), 7)
+    fill(&cbuf[40000], 7, 9)
+    hs = out_pk(0, &cbuf[40000], 7)
+    check(cast[uint32](hs == 0x4B and ev_ep0_out == 1 and same(&tbuf[0], &cbuf[40000], 7) != 0), "endpoint 0: a data stage from the host of 7 bytes")
+    dc_ep0_status()
+    at = 0
+    r = in_pk(0, 1, &at)
+    check(cast[uint32](r == 0x101), "endpoint 0: then the core's status stage to the host")
+    setup(0xC0, 0x55, 0, 0, 4)
+    dc_ep0_stall()
+    at = 0
+    r = in_pk(0, 1, &at)
+    check(cast[uint32](r == 0x1000), "endpoint 0: a stall (both directions)")
+    setup(0x80, 0, 0, 0, 2)
+    tbuf[0] = 0
+    tbuf[1] = 0
+    dc_ep0_in(cast[uint64](&tbuf[0]), 2, 0)
+    at = 0
+    r = in_pk(0, 1, &at)
+    check(cast[uint32](r == 1 and at == 2), "endpoint 0: the next SETUP clears the stall")
+    out_pk(0, &tbuf[0], 0)
+
+
+def test_out():
+    dc_ep_config(0x02, 2, 64)
+    dc_ep_config(0x81, 2, 64)
+    check(cast[uint32]((rd(0x1C4) & 0xCC00CC) == 0x880008 and (rd(0x1C8) & 0x80) != 0), "endpoints: 1 IN and 2 OUT enabled as bulk, the unused halves bulk, not control")
+    tog_in[1] = 0
+    tog_out[2] = 0
+    pat: Array[256, uint8]
+    fill(&pat[0], 256, 11)
+    n0: uint32 = ub_n_cout
+    c0: uint32 = mc_dccimvac
+    i0: uint32 = mc_dcimvac
+    dc_ep_out(2, cast[uint64](&cbuf[ca + 1024]), 256)
+    k: uint32 = 0
+    while k < 4:
+        out_pk(2, &pat[64 * k], 64)
+        k = k + 1
+    check(cast[uint32](ev_out == 1 and ev_out_ep == 2 and ev_out_n == 256 and same(&cbuf[ca + 1024], &pat[0], 256) != 0), "OUT: 256 bytes straight into cached memory on cache lines")
+    check(cast[uint32](ub_n_cout > n0 and mc_dccimvac >= c0 + 8 and mc_dcimvac >= i0 + 8), "OUT: its lines cleaned and invalidated before, invalidated after (the cache model)")
+    dc_ep_out(2, cast[uint64](&cbuf[ca + 2048 + 3]), 100)
+    out_pk(2, &pat[0], 64)
+    out_pk(2, &pat[64], 64)
+    check(cast[uint32](ev_out == 2 and ev_out_n == 100 and same(&cbuf[ca + 2051], &pat[0], 100) != 0 and ub_n_err == 0), "OUT: 100 bytes into cached memory off a cache line: through the bounce buffer, the second packet cut to 36 bytes, no buffer error")
+    dc_ep_out(2, cast[uint64](&tbuf[0]), 256)
+    out_pk(2, &pat[0], 64)
+    out_pk(2, &pat[64], 10)
+    check(cast[uint32](ev_out == 3 and ev_out_n == 74 and same(&tbuf[0], &pat[0], 74) != 0), "OUT: a short packet ends the transfer (74 bytes of 256)")
+    hs: uint32 = out_pk(2, &pat[0], 64)
+    check(cast[uint32](hs == 0x4E), "OUT: nothing posted: the host is NAKed")
+    dc_ep_out(2, cast[uint64](&tbuf[0]), 64)
+    hs = out_pk(2, &pat[0], 64)
+    check(cast[uint32](hs == 0x4B and ev_out == 4 and ev_out_n == 64), "OUT: posted again, the packet the host repeats is taken")
+
+
+def test_in():
+    fill(&cbuf[0], 40000, 1)
+    n0: uint32 = ub_n_cin
+    m0: uint32 = mc_dccmvac
+    dc_ep_in(0x81, cast[uint64](&cbuf[0]), 40000, 0)
+    at: uint32 = 0
+    loops: uint32 = 0
+    while ev_in == 0 and loops < 200:
+        in_pk(1, 8, &at)
+        loops = loops + 1
+    check(cast[uint32](ev_in == 1 and ev_in_ep == 0x81 and at == 40000 and same(&got[0], &cbuf[0], 40000) != 0), "IN: 40000 bytes from cached memory in one transfer")
+    check(cast[uint32](ub_n_cin >= n0 + 3 and mc_dccmvac >= m0 + 1250), "IN: as three dTDs (16 KiB, 16 KiB, the rest), each one's lines cleaned before it was primed")
+    dc_ep_in(0x81, cast[uint64](&cbuf[0]), 128, 1)
+    at = 0
+    r: uint32 = in_pk(1, 8, &at)
+    r = r + in_pk(1, 8, &at)
+    check(cast[uint32](ev_in == 2 and at == 128 and (r & 0x100) != 0 and (r & 0xFF) == 3), "IN: 128 bytes with zlp: two packets and the empty packet's own dTD")
+    dc_ep_in(0x81, cast[uint64](&cbuf[0]), 128, 0)
+    at = 0
+    r = in_pk(1, 8, &at)
+    r = r + in_pk(1, 8, &at)
+    check(cast[uint32](ev_in == 3 and at == 128 and r == 2), "IN: 128 bytes without zlp: two packets only")
+    dc_ep_in(0x81, 0, 0, 0)
+    at = 0
+    r = in_pk(1, 8, &at)
+    check(cast[uint32](ev_in == 4 and r == 0x101), "IN: a transfer of nothing: one empty packet")
+    check(cast[uint32]((r & 0x2000) == 0 and tog_in[1] == 1), "IN: the data toggles went DATA0, DATA1, ... (the host's count)")
+
+
+def test_stall_abort():
+    dc_ep_stall(0x81, 1)
+    dc_ep_in(0x81, cast[uint64](&cbuf[0]), 64, 0)
+    at: uint32 = 0
+    r: uint32 = in_pk(1, 8, &at)
+    check(cast[uint32](r == 0x1000 and at == 0), "stall: the IN endpoint answers STALL, the data waits")
+    dc_ep_stall(0x81, 0)
+    tog_in[1] = 0
+    r = in_pk(1, 8, &at)
+    check(cast[uint32](r == 1 and at == 64 and ev_in == 5), "clear: the data under way goes, DATA0 (the toggle reset)")
+    dc_ep_in(0x81, cast[uint64](&cbuf[0]), 640, 0)
+    at = 0
+    in_pk(1, 1, &at)
+    dc_ep_abort(0x81)
+    r = in_pk(1, 8, &at)
+    check(cast[uint32](r == 0 and at == 64 and ev_in == 5), "abort: an IN transfer forgotten after one packet: no more data, no done call")
+    tog_out[2] = 0
+    dc_ep_stall(0x02, 1)
+    hs: uint32 = out_pk(2, &cbuf[0], 64)
+    dc_ep_stall(0x02, 0)
+    dc_ep_out(2, cast[uint64](&tbuf[0]), 64)
+    hs2: uint32 = out_pk(2, &cbuf[0], 64)
+    check(cast[uint32](hs == 0x54 and hs2 == 0x4B and ev_out_n == 64), "stall and clear on the OUT endpoint: STALL, then taken with DATA0")
+
+
+def test_bus():
+    dc_ep_out(2, cast[uint64](&tbuf[0]), 64)
+    r0: uint32 = ev_reset
+    host1(0x52, 0, 1)
+    dc_poll()
+    check(cast[uint32](ev_reset == r0 + 1 and (rd(0x1B8) & 0x4) == 0 and (rd(0x1C8) & 0x80) == 0), "bus reset with an OUT transfer posted: usb_ev_reset, nothing primed, endpoint 2 disabled")
+    host1(0x55, 0, 1)
+    dc_poll()
+    check(cast[uint32](ev_susp_on == 1), "suspend: usb_ev_suspend(1)")
+    host1(0x55, 0, 0)
+    dc_poll()
+    check(cast[uint32](ev_susp_on == 0 and ev_susp == 2), "resume: usb_ev_suspend(0)")
+    p0: uint32 = ev_power
+    host1(0x56, 0, 0)
+    dc_poll()
+    check(cast[uint32](ev_power == p0 + 1 and ev_power_on == 0 and (rd(0x140) & 1) == 0 and ub_attached == 0), "VBUS gone: usb_ev_power(0), the pull-up off")
+    host1(0x56, 0, 1)
+    dc_poll()
+    check(cast[uint32](ev_power == p0 + 2 and ev_power_on == 1), "VBUS back: usb_ev_power(1)")
+    dc_attach(1)
+    check(cast[uint32](ub_attached == 1), "... and the pull-up on again")
+
+
+def main() -> int32:
+    kputs("\nHamnix Micro: the Teensy's USB controller driver against its register model (QEMU mps2-an500)\n")
+    m_ext_in = ub_in
+    m_ext_rd = ub_rd
+    m_ext_wr = ub_wr
+    m_ext_set = 1
+    mc_reset(0)
+    mc_maint_fn = ub_cache_op
+    mc_maint_set = 1
+    ub_ccgr6_p = cast[uint64](&m_ccm[0x80 >> 2])
+    ub_pll_p = cast[uint64](&m_analog[0x10 >> 2])
+    ub_pmu_p = cast[uint64](&m_analog[0x120 >> 2])
+    dm_lo = cast[uint64](&cbuf[0])
+    dm_hi = (dm_lo + 49152) & (0xFFFFFFFFFFFFFFFF ^ 31)     # whole cache lines: what follows cbuf is not cached
+    ca = cast[uint32]((32 - (dm_lo & 31)) & 31)
+    ub_cap_on = 1
+    ub_attach(dm_lo)
+    ub_trk_hi = dm_hi
+    dcache_enable()
+    test_start()
+    test_ep0()
+    test_out()
+    test_in()
+    test_stall_abort()
+    test_bus()
+    check(cast[uint32](ub_rules == 0), "the model saw no broken rule (the cache's maintenance among them)")
+    check(cast[uint32](dc_errors == 0 and ub_n_err == 0), "no dTD ended with an error")
+    check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
+    if m_unmodelled != 0:
+        kputs("unmodelled access at ")
+        kput_hex32(cast[uint32](m_unmodelled_addr))
+        kputc(10)
+    info("model rules broken", cast[uint64](ub_rules))
+    return cast[int32](failures)

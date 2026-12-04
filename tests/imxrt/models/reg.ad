@@ -8,7 +8,8 @@
 # memory that the tests read back (CCM_ANALOG with its SET/CLR/TOG aliases),
 # unless the power test turns on their behaviour (ccm_model.ad: cm_live).
 # GPT1, FlexPWM1, DCDC, the GPC, the TRNG and the core's cache registers
-# (cache_model.ad) are models of their own.  An access anywhere else is counted as
+# (cache_model.ad) are models of their own; a test may plug in one more
+# (m_ext_*: the USB controller's).  An access anywhere else is counted as
 # unmodelled (a test fails on it) and reads 0; it never reaches the bus.
 
 from tests.imxrt.models.lpuart_model import mu_rd, mu_wr
@@ -48,7 +49,15 @@ m_iomuxc: Array[1024, uint32]
 m_ccm: Array[64, uint32]
 m_analog: Array[128, uint32]
 m_gpr: Array[32, uint32]
+M_PLL_USB1: uint64 = 0x400D8010       # reads LOCK while powered and enabled
 m_unmodelled: uint32 = 0
+# A model of a block outside this file, plugged in by its test (the USB
+# controller's, tests/imxrt/models/usb_model.ad, by tests/imxrt/usbsys/
+# devices.ad): asked first, so this file links it only where it is used.
+m_ext_in: Fn[uint32, uint64]
+m_ext_rd: Fn[uint32, uint64]
+m_ext_wr: Fn[int32, uint64, uint32]
+m_ext_set: uint32 = 0
 m_unmodelled_addr: uint64 = 0
 m_writes: uint32 = 0
 m_audio_wired: uint32 = 0
@@ -109,6 +118,8 @@ def _mem(addr: uint64) -> Ptr[uint32]:
 
 
 def reg_rd(addr: uint64) -> uint32:
+    if m_ext_set != 0 and m_ext_in(addr) != 0:
+        return m_ext_rd(addr)
     if addr >= M_LPUART6 and addr < M_LPUART6 + 0x30:
         return mu_rd(addr - M_LPUART6)
     if addr >= M_LPI2C1 and addr < M_LPI2C1 + 0x180:
@@ -140,6 +151,8 @@ def reg_rd(addr: uint64) -> uint32:
     p: Ptr[uint32] = _mem(addr)
     if addr == M_PLL_AUDIO and (p[0] & 0x3000) == 0x2000:
         return p[0] | 0x80000000        # powered (POWERDOWN 0) and enabled: locked
+    if addr == M_PLL_USB1 and (p[0] & 0x3000) == 0x3000:
+        return p[0] | 0x80000000        # POWER (active high on PLL3) and ENABLE: locked
     if cast[uint64](p) != 0:
         if cm_live != 0:
             return cm_read(addr, p)
@@ -151,6 +164,9 @@ def reg_rd(addr: uint64) -> uint32:
 
 def reg_wr(addr: uint64, v: uint32):
     m_writes = m_writes + 1
+    if m_ext_set != 0 and m_ext_in(addr) != 0:
+        m_ext_wr(addr, v)
+        return
     if addr >= M_LPUART6 and addr < M_LPUART6 + 0x30:
         mu_wr(addr - M_LPUART6, v)
         return

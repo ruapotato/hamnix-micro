@@ -420,5 +420,6 @@ key enter
 # where play's memory is: PSRAM (EXTMEM_play, boards/teensy41/board.mk).
 # Last, so that its job number does not stand where the flick pids above
 # are read from
-sh 'play /sd/music/low-8bit.wav & cat /proc/blocks'
-sh 'sleep 3'
+sh 'play "/sd/music/A long tone.wav" &'     # 8 s: still playing at the next line
+sh 'cat /proc/blocks'
+sh 'sleep 9'

@@ -286,7 +286,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     r1: int32 = thr_new(t_reader, 1, 1024)
     r2: int32 = thr_new(t_reader, 2, 1024)
     sys_sleep_ms(80)
-    v = slurp("/n/p9t/proc/version")
+    v = slurp("/n/p9t/tmp/p9file")      # a file in /: no kernel buffer to render, as /proc's would need
     peak: int64 = p9stat("p9t", 3)
     k: uint32 = 0
     while k < 3:
@@ -297,7 +297,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     thr_join(r1, cast[Ptr[int64]](0))
     thr_join(r2, cast[Ptr[int64]](0))
     info("peak, bytes read", peak, got[0] + got[1] + got[2])
-    check(cast[uint32](v > 10 and peak >= 4 and got[0] + got[1] + got[2] == 6), "three reads wait in the server at once while a fourth request is answered (4 tags in flight)")
+    info("the fourth request read", v, 0)
+    check(cast[uint32](v == 15 and peak >= 4 and got[0] + got[1] + got[2] == 6), "three reads wait in the server at once while a fourth request is answered (4 tags in flight)")
     # 4. more mounts than the four there used to be
     nm: uint32 = 0
     k = 0

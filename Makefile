@@ -161,6 +161,10 @@ GROW_ls      ?= 131072
 GROW_tail    ?= 524288
 GROW_cut     ?= 131072
 GROW_exportfs ?= 65536
+# Where a program's memory comes from on a board with external RAM (PSRAM):
+# EXTMEM_<prog> := 1 there first, FASTMEM_<prog> := 1 on-chip RAM first;
+# otherwise by size (kernel/proc.ad _place).  A flag in the program's note.
+PROG_MEMFLAGS = $(if $(EXTMEM_$*),1,0)+$(if $(FASTMEM_$*),2,0)
 PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_BOARD) $(PROGS_HAMNIX))
 PROG_BINS    := $(PROGS:%=$(B)/user/%)
 ifneq ($(PROGS_BASE),)
@@ -292,8 +296,8 @@ $(B)/user/rt.o: $(B)/user/rt.ll
 
 # What a program's module has to leave visible: what crt.o, the run-time and
 # the float helpers call back (main), and the linker scripts' names.
-$(B)/user/prog.api: $(URT) $(B)/user/grow.o user/rt/prog.ld user/rt/prog_rwpi.ld
-	{ echo main; $(NM) -g --format=just-symbols $(URT) $(B)/user/grow.o; grep -ohE '[A-Za-z_][A-Za-z0-9_]*' user/rt/prog.ld user/rt/prog_rwpi.ld; echo $(INTERN_KEEP_USER) | tr ' ' '\n'; } | sort -u > $@
+$(B)/user/prog.api: $(URT) $(B)/user/grow.o $(B)/user/note.o user/rt/prog.ld user/rt/prog_rwpi.ld
+	{ echo main; $(NM) -g --format=just-symbols $(URT) $(B)/user/grow.o $(B)/user/note.o; grep -ohE '[A-Za-z_][A-Za-z0-9_]*' user/rt/prog.ld user/rt/prog_rwpi.ld; echo $(INTERN_KEEP_USER) | tr ' ' '\n'; } | sort -u > $@
 
 $(B)/user/%.o: $(B)/user/%.ll $(B)/user/prog.api
 	{ cat $(B)/user/prog.api; sed -n 's/^define [^@]*@\([A-Za-z0-9_.$$]*\)(.*/\1/p' $<; } > $(B)/user/$*.keep
@@ -308,8 +312,8 @@ $(B)/user/%.o: user/progs/%.c | $(B)/user
 $(B)/user/regprobe.o: user/progs/regprobe.S | $(B)/user
 	$(CLANG) $(UAFLAGS) -c $< -o $@
 
-$(B)/user/regprobe.elf: $(B)/user/regprobe.o user/rt/prog.ld user/rt/prog_rwpi.ld
-	$(LLD) $(ULDFLAGS) -z stack-size=1024 --defsym=__heap_size=0 -Map=$(B)/user/regprobe.map -o $@ $<
+$(B)/user/regprobe.elf: $(B)/user/regprobe.o $(B)/user/note.o user/rt/prog.ld user/rt/prog_rwpi.ld
+	$(LLD) $(ULDFLAGS) -z stack-size=1024 --defsym=__heap_size=0 -Map=$(B)/user/regprobe.map -o $@ $< $(B)/user/note.o --defsym=__hmicro_flags=0
 
 $(B)/user/crt.o: user/rt/crt.S | $(B)/user
 	$(CLANG) $(UAFLAGS) -c $< -o $@
@@ -341,8 +345,13 @@ $(B)/crt/u_aeabi_dcmp.o: $(CRT_DIR)/arm/aeabi_dcmp.S | $(B)/crt
 $(B)/user/grow.o: user/rt/grow.S | $(B)/user
 	$(CLANG) $(UAFLAGS) -c $< -o $@
 
-$(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o user/rt/prog.ld user/rt/prog_rwpi.ld
-	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__hmicro_stack=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $< $(if $(GROW_$*),$(B)/user/grow.o --defsym=__hmicro_grow=$(GROW_$*))
+# The note every program carries: the board it was built for, and where its
+# memory should come from (EXTMEM_<name>, FASTMEM_<name>: user/rt/note.S).
+$(B)/user/note.o: user/rt/note.S | $(B)/user
+	$(CLANG) $(UAFLAGS) '-DHMICRO_BOARD="$(BOARD)"' -c $< -o $@
+
+$(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o $(B)/user/note.o user/rt/prog.ld user/rt/prog_rwpi.ld
+	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__hmicro_stack=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $< $(B)/user/note.o --defsym=__hmicro_flags=$(PROG_MEMFLAGS) $(if $(GROW_$*),$(B)/user/grow.o --defsym=__hmicro_grow=$(GROW_$*))
 
 $(B)/user/%: $(B)/user/%.elf
 	$(STRIP) --strip-all -o $@ $<

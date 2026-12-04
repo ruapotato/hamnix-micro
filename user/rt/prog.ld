@@ -22,7 +22,7 @@ SECTIONS
     . = 0;
     .text : { *(.text.hmicro_crt_start) *(.text .text.*) }
     .rodata : { *(.rodata .rodata.*) }
-    .note.hmicro : ALIGN(4) { KEEP(*(.note.hmicro)) }      /* user/rt/grow.S; absent from most programs */
+    .note.hmicro : ALIGN(4) { KEEP(*(.note.hmicro)) }      /* user/rt/note.S (every program), user/rt/grow.S */
     .dynsym : { *(.dynsym) }
     .dynstr : { *(.dynstr) }
     .hash : { *(.hash) }

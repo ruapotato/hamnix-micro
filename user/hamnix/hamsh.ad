@@ -12487,11 +12487,14 @@ def run_builtin(cmd: Ptr[uint8], argc: int32) -> int32:
     return rc
 
 
-# Hamnix Micro: `import HOST[:PORT] [PATH [MOUNTPOINT]]` runs /bin/import
+# Hamnix Micro: `import HOST[:PORT] PATH [MOUNTPOINT]` runs /bin/import
 # (user/progs/import.ad: the call, the authentication, the mount) in THIS
 # shell's namespace (rfork without RFNAMEG), so that its mount stays here as
 # bind's and mount's do; every other program runs on a copy of the
-# namespace.  import prints its own errors.
+# namespace.  import prints its own errors.  This is the one place hamsh
+# treats `import` specially (dispatch: _builtin_dispatch, _is_builtin): the
+# Plan 9 verb always has two words or more after its options (HOST and
+# PATH); a single name, or `as`/`from`, is meant to stay a Python import.
 def builtin_import(argc: int32) -> int32:
     av: Array[8, uint64]
     if argc > 7:

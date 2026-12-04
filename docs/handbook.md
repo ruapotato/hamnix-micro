@@ -1479,7 +1479,7 @@ it with the device's key (`/etc/ssh/id_ed25519`, `lib/auth9p.ad`'s
 Two programs make a small machine big the Plan 9 way ([`9p.md`](9p.md),
 "import and cpu"):
 
-* **`import HOST[:PORT] [PATH [MOUNTPOINT]]`** dials a 9P server (port 564
+* **`import HOST[:PORT] PATH [MOUNTPOINT]`** dials a 9P server (port 564
   by default: another device's `exportfs -r` (a raw listener), a PC's `tools/hm9pd.py
   --listen`) and mounts its tree `PATH` here. The call is netd's with its
   bytes as they are (a **raw stream**: `connect A!P NAME raw`), and that

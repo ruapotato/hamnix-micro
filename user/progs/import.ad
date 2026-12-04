@@ -4,7 +4,7 @@
 # mounted into this namespace (Plan 9's import(4); docs/9p.md, "import and
 # cpu").
 #
-#     import [-a|-b] [-c] HOST[:PORT] [PATH [MOUNTPOINT]]
+#     import [-a|-b] [-c] HOST[:PORT] PATH [MOUNTPOINT]
 #
 # HOST is an IPv4 address (A.B.C.D); HOST!PORT (quoted at hamsh's prompt)
 # is the same as HOST:PORT.  PORT defaults to 564, where a 9P
@@ -12,8 +12,9 @@
 # /bin/exportfs -r /` in its /etc/net.conf, or the framed `exportfs -n`), a
 # PC's `tools/hm9pd.py --listen`,
 # Linux's diod.  PATH is the tree on the other machine (the attach's
-# aname; default /), MOUNTPOINT where it appears here (default PATH, as in
-# Plan 9).  -b and -a make a union before or after what is at MOUNTPOINT,
+# aname; `/` for the whole tree), MOUNTPOINT where it appears here
+# (default PATH, as in Plan 9).  HOST and PATH are always given: hamsh takes
+# `import NAME` (one word) and the `as`/`from` forms as Python imports.  -b and -a make a union before or after what is at MOUNTPOINT,
 # -c allows creating there, as with mount.
 #
 # The call is netd's (docs/net.md) with its bytes as they are (a raw
@@ -42,7 +43,7 @@ def say(s: Ptr[uint8]):
 
 
 def usage() -> int32:
-    say("usage: import [-a|-b] [-c] HOST[:PORT] [PATH [MOUNTPOINT]]\n")
+    say("usage: import [-a|-b] [-c] HOST[:PORT] PATH [MOUNTPOINT]\n")
     return 2
 
 
@@ -65,7 +66,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 return usage()
             k = k + 1
         i = i + 1
-    if (flag & 3) == 3 or argc - i < 1 or argc - i > 3:
+    # always two words at least: `import NAME` alone is a Python import to hamsh
+    if (flag & 3) == 3 or argc - i < 2 or argc - i > 3:
         return usage()
     host: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
     path: Ptr[uint8] = "/"

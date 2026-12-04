@@ -51,8 +51,10 @@ PROGS_BOARD := servosweep usb usbdisk mtpd netd ping nc ssh
 # the files of a base system alone with it, and it keeps the overflow part
 # below 0xE0000 (it grew 13 KB with its threads and authentication), which
 # the /bin MPU window must not pass (0xE0000..0x100000 would open the
-# bootloader to processes).
-PROGS_BASE := hamsh halt ls cat echo ps kill rm exportfs
+# bootloader to processes).  import and cpu (2026-12-04, 28 KB together)
+# are in the base for the same reason: in the overflow part they took it to
+# 0xE4D70; the base has 120 KB to spare below 0xAD000.
+PROGS_BASE := hamsh halt ls cat echo ps kill rm exportfs import cpu
 # Sizes of kernel tables, program buffers and the shell's arenas on this
 # board: config.ad, progs.ad and shell.ad here.
 # The UARTE's receive path (the console).

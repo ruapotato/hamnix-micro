@@ -126,9 +126,10 @@ makes two parts:
 * the **base** (`hmicro.uf2`, `.hex`, `.bin`): stage-0 and the system
   image, which must end below 0xAD000 (`__uf2_limit` in `link.ld`); its
   `/bin` holds the programs of `PROGS_BASE` in
-  `boards/feather_nrf52840/board.mk`: `hamsh halt ls cat echo ps kill rm exportfs`,
-  the shell, what is needed to look around, update and recover, and the
-  9P server (it keeps the overflow part below 0xE0000);
+  `boards/feather_nrf52840/board.mk`: `hamsh halt ls cat echo ps kill rm exportfs import cpu`,
+  the shell, what is needed to look around, update and recover, the
+  9P server, and since 2026-12-04 import and cpu (they keep the overflow
+  part below 0xE0000);
 * the **overflow part** (`hmicro-overflow.bin`, `.hex`;
   `scripts/mkoverflow.py`), from 0xAD000, at most to 0xEA000: a header
   and a second program table for `/bin` with every other program, run in

@@ -125,6 +125,31 @@ def mkfs():
     ple(d, 32 + 28, n, 4)       # size
 
 
+# A transfer on the data file that the host lost (EIO: a bus reset, a new
+# configuration, the cable; EPIPE: the class's reset): the command under way
+# is over, nothing more of it goes to the host (no padding, no CSW, which
+# would reach the host's next command), and the next CBW starts afresh.
+lost: uint32 = 0
+
+
+def uwr(fd: int32, buf: Ptr[uint8], n: uint64) -> int64:
+    if lost != 0:
+        return -5
+    r: int64 = sys_write(fd, buf, n)
+    if r < 0:
+        lost = 1
+    return r
+
+
+def urd(fd: int32, buf: Ptr[uint8], n: uint64) -> int64:
+    if lost != 0:
+        return -5
+    r: int64 = sys_read(fd, buf, n)
+    if r < 0:
+        lost = 1
+    return r
+
+
 def fail(key: uint32, asc: uint32) -> uint32:
     sense[0] = cast[uint8](key)
     sense[1] = cast[uint8](asc)
@@ -137,34 +162,34 @@ def send(fd: int32, buf: Ptr[uint8], n: uint32, want: uint32) -> uint32:
     if n > want:
         n = want
     if n > 0:
-        sys_write(fd, buf, cast[uint64](n))
+        uwr(fd, buf, cast[uint64](n))
     return n
 
 
 # Blocks lba.. to the host (count of them), from the RAM disk or the device.
 def rd_blocks(fd: int32, lba: uint32, count: uint32) -> uint32:
     if dev < 0:
-        sys_write(fd, &disk[lba * 512], cast[uint64](count) * 512)
+        uwr(fd, &disk[lba * 512], cast[uint64](count) * 512)
         return 0
     i: uint32 = 0
     while i < count:
         sys_lseek(dev, cast[int64](lba + i) * 512, 0)
         if sys_read(dev, &sec[0], 512) != 512:
             return i + 1
-        sys_write(fd, &sec[0], 512)
+        uwr(fd, &sec[0], 512)
         i = i + 1
     return 0
 
 
 def wr_blocks(fd: int32, lba: uint32, count: uint32) -> uint32:
     if dev < 0:
-        if sys_read(fd, &disk[lba * 512], cast[uint64](count) * 512) < 0:
+        if urd(fd, &disk[lba * 512], cast[uint64](count) * 512) < 0:
             return 1
         return 0
     bad: uint32 = 0
     i: uint32 = 0
     while i < count:
-        if sys_read(fd, &sec[0], 512) < 0:
+        if urd(fd, &sec[0], 512) < 0:
             return 1
         sys_lseek(dev, cast[int64](lba + i) * 512, 0)
         if sys_write(dev, &sec[0], 512) != 512:
@@ -179,7 +204,7 @@ def drain(fd: int32, n: uint32):
         c: uint32 = n
         if c > 512:
             c = 512
-        if sys_read(fd, &sec[0], cast[uint64](c)) <= 0:
+        if urd(fd, &sec[0], cast[uint64](c)) <= 0:
             return
         n = n - c
 
@@ -195,7 +220,8 @@ def pad(fd: int32, n: uint32):
         c: uint32 = n
         if c > 512:
             c = 512
-        sys_write(fd, &sec[0], cast[uint64](c))
+        if uwr(fd, &sec[0], cast[uint64](c)) < 0:
+            return
         n = n - c
 
 
@@ -358,7 +384,10 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         dlen: uint32 = cast[uint32](cbw[8]) | (cast[uint32](cbw[9]) << 8) | (cast[uint32](cbw[10]) << 16) | (cast[uint32](cbw[11]) << 24)
         din: uint32 = cast[uint32]((cbw[12] & 0x80) != 0)
         done: uint32 = 0
+        lost = 0
         st: uint32 = command(fd, dlen, din, &done)
+        if lost != 0:
+            continue                        # the host lost the command (a reset): wait for the next one
         if din != 0 and done < dlen and (done % 64) == 0:
             pad(fd, dlen - done)            # no short packet ended the data stage: fill it (BOT 6.7.2)
         rsp[0] = 0x55                       # CSW: "USBS", the tag, the residue, the status

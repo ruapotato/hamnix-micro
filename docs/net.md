@@ -323,6 +323,8 @@ the first login.
 | ssh (`-D`, a session) | 37.9 KB | 20 KB, plus the session's hamsh (28 KB at its prompt) |
 | nc, ping | 6.4 KB, 6.1 KB | 4 to 8 KB |
 | exportfs (`-n` added) | 12.7 KB (+1.3) | 12 KB |
+| import (2026-12-04) | 11.3 KB | while it runs: the program with a 6 KB stack; a mounted tree: 3 KB of kernel heap, no process |
+| cpu (2026-12-04) | 16.5 KB | an 8 KB block, plus the session's hamsh (28 KB) ([`9p.md`](9p.md), "import and cpu": the kernel heap is then nearly full) |
 
 The kernel: no code added by the network work (`/dev/random`, section 7,
 came later: 248 bytes); its heap gives each process a 3.5 KB kernel

@@ -25,15 +25,25 @@
 # for one attach only; uname and aname are signed so that a signature cannot
 # be used to attach as somebody else or to another tree.
 #
+# The client's half is here too (a9_sign: what the kernel's client sends
+# through fauth when a device mounts a server that wants this, import and
+# cpu), and cpu uses the same scheme before 9P starts, with its own words
+# ("hamnix-cpu ...", user/progs/cpu.ad), so that a signature made for one
+# cannot be used for the other.
+#
 # Names here start with a9_: an Adder program is one name space.
 
 from lib.crypto.sha2 import Sha512, sha512
-from lib.crypto.c25519 import ed25519_verify
+from lib.crypto.c25519 import ed25519_verify, ed25519_sign
 from lib.crypto.rand import rand_init, rand_bytes
 
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
+extern def sys_fauth(fd: int32, aname: Ptr[uint8]) -> int32
+extern def sys_mount(srvfd: int32, afd: int32, old: Ptr[uint8], flag: int32, spec: Ptr[uint8]) -> int32
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 
 
 a9_seeded: uint32 = 0
@@ -72,7 +82,11 @@ def a9_nonce(hex65: Ptr[uint8]):
 
 # The challenge text for a nonce into out (at least 96 bytes); its length.
 def a9_challenge(out: Ptr[uint8], hex65: Ptr[uint8]) -> uint32:
-    pre: Ptr[uint8] = "hamnix-9p ed25519 v1 "
+    return a9_challenge_of(out, "hamnix-9p ed25519 v1 ", hex65)
+
+
+# ... with the words `pre` in front of the nonce ("hamnix-cpu ed25519 v1 ").
+def a9_challenge_of(out: Ptr[uint8], pre: Ptr[uint8], hex65: Ptr[uint8]) -> uint32:
     o: uint32 = 0
     while pre[o] != 0:
         out[o] = pre[o]
@@ -96,9 +110,15 @@ def a9_put(d: Ptr[uint8], o: uint32, s: Ptr[uint8], n: uint32) -> uint32:
 # The signed message for a nonce, uname and aname into out (cap bytes).
 # Its length, or 0 when it does not fit.
 def a9_message(out: Ptr[uint8], cap: uint32, hex65: Ptr[uint8], uname: Ptr[uint8], aname: Ptr[uint8]) -> uint32:
-    if 18 + 65 + a9_len(uname) + 1 + a9_len(aname) + 1 > cap:
+    return a9_message_of(out, cap, "hamnix-9p auth v1\n", hex65, uname, aname)
+
+
+# ... with the first line `pre` ("hamnix-cpu auth v1\n").
+def a9_message_of(out: Ptr[uint8], cap: uint32, pre: Ptr[uint8], hex65: Ptr[uint8], uname: Ptr[uint8], aname: Ptr[uint8]) -> uint32:
+    pl: uint32 = a9_len(pre)
+    if pl + 65 + a9_len(uname) + 1 + a9_len(aname) + 1 > cap:
         return 0
-    o: uint32 = a9_put(out, 0, "hamnix-9p auth v1\n", 18)
+    o: uint32 = a9_put(out, 0, pre, pl)
     o = a9_put(out, o, hex65, 64)
     out[o] = 10
     o = a9_put(out, o + 1, uname, a9_len(uname))
@@ -271,4 +291,171 @@ def a9_verify(sig: Ptr[uint8], n: uint32, msg: Ptr[uint8], mlen: uint32, why: Pt
     if ed25519_verify(&sig[so + s2o], &sig[ko + po], &sd[0], cast[uint64](q)) != 1:
         why[0] = "auth: the signature does not match"
         return -5
+    return 0
+
+
+def a9_hexv(c: uint8) -> uint32:
+    if c >= 48 and c <= 57:
+        return cast[uint32](c - 48)
+    if c >= 97 and c <= 102:
+        return cast[uint32](c - 87)
+    if c >= 65 and c <= 70:
+        return cast[uint32](c - 55)
+    return 16
+
+
+# 2n hex digits at s into d: 0, or -1.
+def a9_unhex(d: Ptr[uint8], s: Ptr[uint8], n: uint32) -> int32:
+    i: uint32 = 0
+    while i < n:
+        a: uint32 = a9_hexv(s[2 * i])
+        b: uint32 = a9_hexv(s[2 * i + 1])
+        if a > 15 or b > 15:
+            return -1
+        d[i] = cast[uint8](a * 16 + b)
+        i = i + 1
+    return 0
+
+
+# Sign msg[0..mlen) as `ssh-keygen -Y sign -n hamnix-9p` would, with the key
+# in `keyfile` (ssh's format here: a line of 64 hex digits, the seed, and a
+# line with the public key: /etc/ssh/id_ed25519, made by `ssh -k`).  The
+# binary SSHSIG blob into sig (at least 180 bytes): its length, or -1 when
+# there is no such key.  The signing takes most of a second on the Feather.
+def a9_sign(sig: Ptr[uint8], keyfile: Ptr[uint8], msg: Ptr[uint8], mlen: uint32) -> int32:
+    t: Array[136, uint8]
+    fd: int32 = sys_open(keyfile)
+    if fd < 0:
+        return -1
+    n: int64 = 0
+    while n < 136:
+        r: int64 = sys_read(fd, &t[n], cast[uint64](136 - n))
+        if r <= 0:
+            break
+        n = n + r
+    sys_close(fd)
+    seed: Array[32, uint8]
+    pk: Array[32, uint8]
+    if n < 129 or a9_unhex(&seed[0], &t[0], 32) < 0 or a9_unhex(&pk[0], &t[65], 32) < 0:
+        return -1
+    # the key blob: string "ssh-ed25519", string pk
+    kb: Array[51, uint8]
+    q: uint32 = a9_wstr(&kb[0], 0, "ssh-ed25519", 11)
+    q = a9_wstr(&kb[0], q, &pk[0], 32)
+    # what is signed
+    h: Array[64, uint8]
+    sha512(&h[0], msg, cast[uint64](mlen))
+    sd: Array[112, uint8]
+    m: uint32 = a9_put(&sd[0], 0, "SSHSIG", 6)
+    m = a9_wstr(&sd[0], m, "hamnix-9p", 9)
+    m = a9_wstr(&sd[0], m, "", 0)
+    m = a9_wstr(&sd[0], m, "sha512", 6)
+    m = a9_wstr(&sd[0], m, &h[0], 64)
+    es: Array[64, uint8]
+    ed25519_sign(&es[0], &seed[0], &pk[0], &sd[0], cast[uint64](m))
+    # the blob: magic, version 1, key, namespace, reserved, hash, signature
+    o: uint32 = a9_put(sig, 0, "SSHSIG", 6)
+    sig[6] = 0
+    sig[7] = 0
+    sig[8] = 0
+    sig[9] = 1
+    o = a9_wstr(sig, 10, &kb[0], 51)
+    o = a9_wstr(sig, o, "hamnix-9p", 9)
+    o = a9_wstr(sig, o, "", 0)
+    o = a9_wstr(sig, o, "sha512", 6)
+    sb: Array[83, uint8]
+    p: uint32 = a9_wstr(&sb[0], 0, "ssh-ed25519", 11)
+    p = a9_wstr(&sb[0], p, &es[0], 64)
+    o = a9_wstr(sig, o, &sb[0], p)
+    return cast[int32](o)
+
+
+# The client's side of an auth fid (fauth's descriptor afd) for the tree
+# aname: read the challenge, sign it with keyfile, write the signature.
+# 0 when the server took it; -1 no key, -2 not our protocol, -3 refused (the
+# server's reason in errstr).
+def a9_client(afd: int32, keyfile: Ptr[uint8], aname: Ptr[uint8]) -> int32:
+    ch: Array[100, uint8]
+    n: int64 = 0
+    while n < 99:
+        r: int64 = sys_read(afd, &ch[n], cast[uint64](99 - n))
+        if r <= 0:
+            break
+        n = n + r
+        if ch[n - 1] == 10:
+            break
+    pre: Ptr[uint8] = "hamnix-9p ed25519 v1 "
+    k: uint32 = 0
+    while pre[k] != 0:
+        if cast[uint32](n) <= k or ch[k] != pre[k]:
+            return -2
+        k = k + 1
+    if n < 21 + 65 or ch[21 + 64] != 10:
+        return -2
+    hx: Array[65, uint8]
+    i: uint32 = 0
+    while i < 64:
+        hx[i] = ch[21 + i]
+        i = i + 1
+    hx[64] = 0
+    m: Array[200, uint8]
+    ml: uint32 = a9_message(&m[0], 200, &hx[0], "hmicro", aname)
+    if ml == 0:
+        return -2
+    sig: Array[184, uint8]
+    sl: int32 = a9_sign(&sig[0], keyfile, &m[0], ml)
+    if sl < 0:
+        return -1
+    if sys_write(afd, &sig[0], cast[uint64](sl)) != cast[int64](sl):
+        return -3
+    return 0
+
+
+def a9_why(why: Ptr[uint8], s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0 and i < 95:
+        why[i] = s[i]
+        i = i + 1
+    why[i] = 0
+
+
+# Mount the 9P server at the other end of fd (a TCP call, a socketpair end)
+# at mnt with `flag` (mount's -b 1, -a 2, -c 4), its tree aname, the way
+# Plan 9's mount does: fauth first; a server that wants authentication
+# gets this scheme's signature made with keyfile; one that does not
+# ("authentication is not required") is mounted without.  0, or -1 with
+# the reason in why (96 bytes).  fd is the kernel's after a mount.
+def a9_mount(fd: int32, mnt: Ptr[uint8], flag: int32, aname: Ptr[uint8], keyfile: Ptr[uint8], why: Ptr[uint8]) -> int32:
+    why[0] = 0
+    afd: int32 = sys_fauth(fd, aname)
+    if afd >= 0:
+        rc: int32 = a9_client(afd, keyfile, aname)
+        if rc < 0:
+            if rc == -1:
+                a9_why(why, "the server wants a key: none in /etc/ssh/id_ed25519 (ssh -k makes it)")
+            elif rc == -2:
+                a9_why(why, "the server asks for an authentication this system does not know")
+            else:
+                sys_errstr(why, 96)
+            sys_close(afd)
+            return -1
+    else:
+        sys_errstr(why, 96)
+        # "authentication is not required" (exportfs without -a, hm9pd)
+        k: uint32 = 0
+        found: uint32 = 0
+        while k + 4 < 96 and why[k] != 0 and found == 0:
+            if why[k] == 110 and why[k + 1] == 111 and why[k + 2] == 116 and why[k + 3] == 32 and why[k + 4] == 114:
+                found = 1                   # "not r"(equired)
+            k = k + 1
+        if found == 0:
+            return -1
+        why[0] = 0
+    r: int32 = sys_mount(fd, afd, mnt, flag, aname)
+    if r < 0:
+        sys_errstr(why, 96)
+    if afd >= 0:
+        sys_close(afd)
+    if r < 0:
+        return -1
     return 0

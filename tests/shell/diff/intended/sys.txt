@@ -1,6 +1,19 @@
 # Commands of sys.ses that this tree answers differently from Hamnix Micro 0.8
 # on purpose, with what it prints now (compare.py; run.sh).  Number = the
 # command's place in the session.
+@ 2 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+=== ls /
+hamsh$ ls /
+tmp
+etc
+home
+dev
+bin
+proc
+srv
+net
+fd
+--- status 0
 @ 3 | /proc has blocks since the PSRAM work and 9p since 2026-12-03 (the kernel's 9P connections).
 === ls /proc | wc
 hamsh$ ls /proc | wc
@@ -47,6 +60,17 @@ mux_last_end: N
 mux_frames_in: N
 mux_frames_out: N
 --- status 0
+@ 8 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+=== cat /proc/self/ns
+hamsh$ cat /proc/self/ns
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#c/net' /net
+bind '#d' /fd
+--- status 0
 @ 10 | /proc/<pid> has threads since 2026-12-03: the threads of the process.
 === ls /proc/self
 hamsh$ ls /proc/self
@@ -55,7 +79,7 @@ ctl
 ns
 threads
 --- status 0
-@ 14 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions.
+@ 14 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there).
 === ls /dev
 hamsh$ ls /dev
 console
@@ -72,12 +96,13 @@ sht4x
 gpio
 gpioev
 eia1
+net
 flash
 flashctl
 screen
 keys
 --- status 0
-@ 15 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions.
+@ 15 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there).
 === ls '#c'
 hamsh$ ls '#c'
 console
@@ -94,17 +119,66 @@ sht4x
 gpio
 gpioev
 eia1
+net
 flash
 flashctl
 screen
 keys
 --- status 0
-@ 31 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once).
+@ 29 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+=== cat /proc/self/ns
+hamsh$ cat /proc/self/ns
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#c/net' /net
+bind '#d' /fd
+bind -b '#t/tmp/mybin' /bin
+--- status 0
+@ 31 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also import and cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118).
 === ls /bin | grep -v flash | wc
 hamsh$ ls /bin | grep -v flash | wc
-46 46 250
+51 51 274
 --- status 0
-@ 121 | `mount` alone lists this process's namespace (/proc/self/ns) since the everyday commands of 2026-12-01, as Unix's mount lists what is mounted; 0.8 printed its usage.
+@ 45 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+=== cat /proc/self/ns
+hamsh$ cat /proc/self/ns
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#c/net' /net
+bind '#d' /fd
+--- status 0
+@ 76 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+=== cat /tmp/ns.replayed
+hamsh$ cat /tmp/ns.replayed
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#c/net' /net
+bind '#d' /fd
+bind '#t/tmp/mybin' /tmp/mybin
+--- status 0
+@ 118 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+=== cat /proc/self/ns
+hamsh$ cat /proc/self/ns
+bind '#t' /
+bind '#c' /dev
+bind '#r' /bin
+bind '#p' /proc
+bind '#s' /srv
+bind '#c/net' /net
+bind '#d' /fd
+bind '#t/tmp/mybin' /tmp/mybin
+mount /srv/ex /n/ex
+--- status 0
+@ 121 | `mount` alone lists this process's namespace (/proc/self/ns) since the everyday commands of 2026-12-01, as Unix's mount lists what is mounted; 0.8 printed its usage. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there).
 === mount
 hamsh$ mount
 bind '#t' /
@@ -112,6 +186,7 @@ bind '#c' /dev
 bind '#r' /bin
 bind '#p' /proc
 bind '#s' /srv
+bind '#c/net' /net
 bind '#d' /fd
 bind '#t/tmp/mybin' /tmp/mybin
 mount /srv/ex /n/ex

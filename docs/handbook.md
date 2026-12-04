@@ -1465,9 +1465,53 @@ challenge with a fresh nonce from it, writes an OpenSSH signature (the
 SSHSIG blob that `ssh-keygen -Y sign -n hamnix-9p` makes, from a key file
 or ssh-agent) of a message that names the nonce, the user name and the
 tree, and attaches with that auth fid, once. A PC needs nothing but
-OpenSSH: `tools/hm9p.py --key ~/.ssh/id_ed25519 ...`. The kernel's own
-client does not authenticate yet: the design of that half (`fauth` and
-the device's `/etc/ssh/id_ed25519`) is in [`9p.md`](9p.md).
+OpenSSH: `tools/hm9p.py --key ~/.ssh/id_ed25519 ...`. Since 2026-12-04 the
+kernel's own client authenticates too, the Plan 9 way: `fauth(fd, aname)`
+(system call 268) sends `Tversion` and `Tauth` on a transport and gives
+the auth fid as a descriptor; a program reads the challenge from it, signs
+it with the device's key (`/etc/ssh/id_ed25519`, `lib/auth9p.ad`'s
+`a9_sign`) and passes it to `mount` as `afd`, which attaches with it.
+`a9_mount` does all of that, and mounts without when the server says
+"authentication is not required".
+
+### import and cpu: 9P across machines over TCP
+
+Two programs make a small machine big the Plan 9 way ([`9p.md`](9p.md),
+"import and cpu"):
+
+* **`import HOST[:PORT] PATH [MOUNTPOINT]`** dials a 9P server (port 564
+  by default: another device's `exportfs -r` (a raw listener), a PC's `tools/hm9pd.py
+  --listen`) and mounts its tree `PATH` here. The call is netd's with its
+  bytes as they are (a **raw stream**: `connect A!P NAME raw`), and that
+  socketpair end is what `mount` is given: the kernel's 9P client runs
+  over TCP and no process stays behind. netd writes into the pipe only
+  what fits (`write_nb`, system call 529), so it still never waits.
+  hamsh's `import` builtin runs `/bin/import` in the shell's own namespace
+  (no `RFNAMEG`), so the mount stays, as `mount`'s does.
+* **`cpu`**: a PC runs `tools/hmcpu.py --tcp 192.168.7.2 --key KEY [DIR]`;
+  netd's listener on 17013 (`listen tcp 17013 raw /bin/cpu -R`, on by
+  default) starts `cpu -R` with the call. The PC proves it holds a key of
+  `/etc/ssh/authorized_keys` (the same signature scheme, with its own first
+  words), then serves DIR plus `/dev/cons` and `/dev/cpunote` over the
+  same connection; the device mounts that at `/mnt/term` in a namespace of
+  the session's own and runs hamsh in `/mnt/term` with
+  `/mnt/term/dev/cons` as its standard input, output and error. Ctrl-C on
+  the PC answers a read of `/mnt/term/dev/cpunote` and the shell's children
+  get the note `interrupt`. With `--devices FILE` the PC wants the device
+  to prove itself too (`fauth` with the device's key).
+
+```
+ PC: hmcpu.py                         device
+   TCP 17013 ------------------------> netd --raw stream--> cpu -R
+   <- challenge; signature ->                               a9_verify (authorized_keys)
+   9P server: DIR, /dev/cons,  <-----  kernel 9P client <-- mount(fd 0, ..., "/mnt/term")
+              /dev/cpunote                                    hamsh: 0,1,2 = /mnt/term/dev/cons
+```
+
+On the QEMU boards the network is the machine's LAN9118 Ethernet
+controller (`drivers/net/lan9118.ad`) on QEMU's user-mode network, so
+`make test` and `make test-m4` run netd, `import` and `cpu` against the
+PC's own Python tools with no root (`tests/9p/net9p_test.py`).
 
 ## 11. Notes and services
 
@@ -1841,6 +1885,7 @@ this board. Words instead of a letter say what the situation is.
 | netd's reader thread instead of netrx | – | – | M (the USB system test's `net_test.py` over CDC-NCM, 2026-12-04) | E (Renode `net_test`: 34 of 34), **H** (2026-12-03: DHCP, `ping`, a TCP stream; 28 KB block, no netrx) |
 | 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 1 2`: two waiting reads, two servers, late in the kit session; since 2026-12-04, with 6 KB kernel stacks) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
 | 9P authentication (`exportfs -a`, `hm9p.py --key`) | E | E | untested | E (Renode `host_test`), **H** (2026-12-03: a listed key attached, another key and no key refused) |
+| 9P across machines over TCP: `import`, `cpu` (`tools/hmcpu.py`), `fauth`, raw streams (2026-12-04) | E (the MPS2's LAN9118 on QEMU's user network: `net9p_test`, 26 checks) | E | E in QEMU with its USB driver against the controller model (`net9p_usb`, 28 checks); never on the board | E (Renode, the USB network function's frames relayed to passt: 28 checks; a cpu session leaves 9 KB of kernel heap); never on the board |
 | Pipelines that always finish (the 2026-12-04 hang fix; `tests/shell/pipestress.py`) | E (63,000 typed one by one, 20,000 loop turns) | E (15,000 typed, 20,000 loop turns) | untested | E (Renode: 5,000 typed, 10,000 loop turns), **H** (2026-12-04: 2,500 typed, 500 loop turns) |
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |

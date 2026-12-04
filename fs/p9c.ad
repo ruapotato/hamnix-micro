@@ -123,6 +123,7 @@ class P9Conn:
     msize: uint32
     fids: uint32                    # bit n: fid n is in use
     dead: uint32
+    attached: uint32                # 1: Tattach done (0: a session fauth made, waiting for its mount)
     unclunked: uint32               # bit n: fid n must be clunked before the next request
     reader: uint32                  # 1: a thread is reading replies off the wire
     buf: uint64                     # the connection's own message buffer
@@ -758,11 +759,11 @@ def p9c_find_name(name: Ptr[uint8]) -> int32:
     return -1
 
 
-# Attach to the server at the other end of a transport: Tversion, Tattach.
-# A transport that is connected already gives the same connection.  Returns
-# the connection number (the caller must take a reference with p9c_get, or
-# call p9c_discard) or a negative errno with the error string set.
-def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
+# A session with the server at the other end of a transport: a new
+# connection and its Tversion, or the connection the transport has already.
+# Returns the connection number (nothing refers to it yet) or a negative
+# errno with the error string set.
+def _session(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     n: uint32 = 0
     free: uint32 = P9C_MAX
     while n < P9C_MAX:
@@ -806,6 +807,7 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     c[0].msize = P9C_MSIZE
     c[0].fids = 1
     c[0].dead = 0
+    c[0].attached = 0
     c[0].unclunked = 0
     c[0].reader = 0
     c[0].buf_busy = 0
@@ -853,17 +855,90 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
             r = P9C_EIO
         else:
             c[0].msize = ms
-    if r >= 0:
-        o = _head(c, ti, P9C_TATTACH, 0)
-        o = _p32(b, o, P9C_NOFID)
-        o = _pstr(b, o, "hmicro", 6)
-        o = _pstr(b, o, "", 0)
-        r = _rpc(c, ti, o, &sent)
     _op_end(c, ti, r, sent)
     if r < 0:
         _close(c)
         return r
     return cast[int32](free)
+
+
+# Tauth or Tattach on a session: fid, afid (Tattach; Tauth: unused), the
+# user "hmicro" and the tree `aname`.  0 or a negative errno.
+def _hello(c: Ptr[P9Conn], ty: uint32, fid: uint32, afid: uint32, aname: Ptr[uint8]) -> int32:
+    al: uint32 = 0
+    while aname[al] != 0:
+        al = al + 1
+    if al > 200:
+        set_current_errstr("mount failed: the tree's name is too long")
+        return P9C_EINVAL
+    t: int32 = _begin(c)
+    if t < 0:
+        return t
+    ti: uint32 = cast[uint32](t)
+    b: Ptr[uint8] = _tb(c, ti)
+    o: uint32 = _head(c, ti, ty, fid)
+    if ty == P9C_TATTACH:
+        o = _p32(b, o, afid)
+    o = _pstr(b, o, "hmicro", 6)
+    o = _pstr(b, o, aname, al)
+    return _simple(c, ti, o)
+
+
+# Attach to the server at the other end of a transport: Tversion, Tattach
+# with `afid` (P9C_NOFID: no authentication; else the auth fid of a session
+# p9c_auth made on this transport) and the tree `aname` ("" the server's
+# root).  A transport that is attached already gives the same connection
+# (one tree per server).  Returns the connection number (the caller must
+# take a reference with p9c_get, or call p9c_discard) or a negative errno
+# with the error string set.
+def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8], afid: uint32, aname: Ptr[uint8]) -> int32:
+    s: int32 = _session(kind, rp, wp, name)
+    if s < 0:
+        return s
+    c: Ptr[P9Conn] = _conn(cast[uint32](s))
+    if c[0].attached != 0:
+        return s
+    r: int32 = _hello(c, P9C_TATTACH, 0, afid, aname)
+    if r < 0:
+        p9c_discard(cast[uint32](s))
+        return r
+    c[0].attached = 1
+    return s
+
+
+# fauth's half: a session on the transport (Tversion) and Tauth for a new
+# fid, for the tree `aname`.  The connection number, the fid in afid[0]; the
+# caller holds a reference (p9c_get) for as long as it uses the fid.  A
+# negative errno with the server's reason ("authentication is not
+# required": then mount without it).
+def p9c_auth(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8], aname: Ptr[uint8], afid: Ptr[uint32]) -> int32:
+    s: int32 = _session(kind, rp, wp, name)
+    if s < 0:
+        return s
+    c: Ptr[P9Conn] = _conn(cast[uint32](s))
+    if c[0].attached != 0:
+        set_current_errstr("fauth: this connection is attached already")
+        return P9C_EINVAL
+    f: int32 = _fid_new(c)
+    if f < 0:
+        p9c_discard(cast[uint32](s))
+        set_current_errstr("fauth: out of fids")
+        return P9C_EMFILE
+    r: int32 = _hello(c, P9C_TAUTH, cast[uint32](f), P9C_NOFID, aname)
+    if r < 0:
+        _fid_free(c, cast[uint32](f))
+        p9c_discard(cast[uint32](s))
+        return r
+    afid[0] = cast[uint32](f)
+    return s
+
+
+# Whether connection n runs over the transport (kind, rp, wp).
+def p9c_same(n: uint32, kind: uint32, rp: int32, wp: int32) -> uint32:
+    if _live(cast[uint64](n)) == 0:
+        return 0
+    c: Ptr[P9Conn] = _conn(n)
+    return cast[uint32](c[0].kind == kind and c[0].rp == rp and c[0].wp == wp and c[0].dead == 0)
 
 
 # The device file a connection runs over leads somewhere else from now on

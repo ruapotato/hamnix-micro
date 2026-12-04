@@ -55,6 +55,11 @@ Several commands can be given in one session, separated by a lone `--`.
                /etc/ssh/authorized_keys.  The signature is made by
                `ssh-keygen -Y sign -n hamnix-9p` (docs/9p.md, "Authentication")
 
+cpu [DIR] [-c CMD]
+               with --tcp ADDR[:17013] --key KEY: a shell on the device with
+               DIR (default .) at /mnt/term and this terminal as its console
+               (Plan 9's cpu; tools/hmcpu.py, docs/9p.md "import and cpu")
+
 If this program is interrupted or fails, it still sends the four zero bytes
 on its way out; if it is killed outright (or the cable is pulled), the
 device notices the silence after the idle time and its console is a
@@ -522,6 +527,11 @@ def main(argv):
             i += 2
         else:
             raise SystemExit(__doc__)
+    if i < len(argv) and argv[i] == "cpu":
+        # Plan 9's cpu to the device over TCP: tools/hmcpu.py
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import hmcpu
+        return hmcpu.main(argv[i + 1:], where=tcp, key=key)
     if [tty, cmd, tcp, unix].count(None) != 3 or (i >= len(argv) and not where) or (where and not raw):
         raise SystemExit(__doc__)
     if raw:

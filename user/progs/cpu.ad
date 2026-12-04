@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- cpu -R: the device's half of Plan 9's cpu(1): a PC runs a
+# shell on the device, with the PC's files at /mnt/term and the console
+# being the PC's terminal (docs/9p.md, "import and cpu").
+#
+#     cpu -R        a listener's command, started by netd for each call:
+#                   `listen tcp 17013 raw /bin/cpu -R` (netd's default)
+#
+# On the PC: `tools/hm9p.py --tcp 192.168.7.2:17013 --key KEY cpu [DIR]`.
+# The call is one TCP connection (a raw stream: the bytes as they are):
+#
+#   1. authentication, before anything else (the PC proves it holds a key
+#      listed in /etc/ssh/authorized_keys, the file ssh's server reads):
+#        D -> P  "hamnix-cpu ed25519 v1 NONCE\n"      (32 random bytes, hex)
+#        P -> D  len[2] SSHSIG  len[2] COMMAND        (lengths big-endian)
+#                SSHSIG: `ssh-keygen -Y sign -n hamnix-9p` of
+#                "hamnix-cpu auth v1\n" NONCE "\n" "cpu" "\n" COMMAND "\n"
+#        D -> P  "OK\n", or "ERR reason\n" and the end
+#      The words differ from 9P's ("hamnix-9p auth v1") so that a signature
+#      made for one cannot be used for the other; the check is the same
+#      code (lib/auth9p.ad).  COMMAND is empty for an interactive shell.
+#   2. from then on the connection is 9P with the PC as the server: the
+#      device mounts it at /mnt/term in a namespace of this session's own
+#      (Tversion, Tauth if the PC wants the device to prove itself, with
+#      /etc/ssh/id_ed25519, then Tattach).
+#   3. the shell (hamsh, or hamsh -c COMMAND) runs in that namespace, in
+#      /mnt/term, with /mnt/term/dev/cons as its standard input, output and
+#      error: what is typed on the PC is read there, what is written there
+#      is printed on the PC.  cpu then reads /mnt/term/dev/cpunote, which
+#      the PC answers "interrupt" when Ctrl-C is typed (the shell's
+#      children get the note "interrupt") and "tick" after a second
+#      without one (when the shell's end is noticed).  At the end "exit N" (the shell's status) is
+#      written to /mnt/term/dev/cpunote and the call is hung up.
+#
+# The session waits at most 30 s for the PC's answer in step 1.
+
+from lib.auth9p import a9_nonce, a9_challenge_of, a9_message_of, a9_verify, a9_mount
+
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_get_jiffies() -> uint64
+extern def sys_rfork(flags: int32) -> int32
+extern def sys_chdir(path: Ptr[uint8]) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+extern def sys_exit(code: uint64)
+extern def sys_waitpid(pid: int32) -> int64
+extern def sys_waitpid_jc(pid: int32, status: Ptr[int64]) -> int64
+extern def sys_openchan(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32
+extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
+
+shpid: int32 = 0
+cmd: Array[204, uint8]
+argv2: Array[4, uint64]
+envp2: Array[2, uint64]
+tasks: Array[1024, uint8]           # /proc/tasks, read when Ctrl-C comes
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def put(s: Ptr[uint8]):
+    sys_write(1, s, cast[uint64](slen(s)))
+
+
+def dec(d: Ptr[uint8], v: uint32) -> uint32:
+    t: Array[12, uint8]
+    n: uint32 = 0
+    while n == 0 or v != 0:
+        t[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    k: uint32 = 0
+    while n > 0:
+        n = n - 1
+        d[k] = t[n]
+        k = k + 1
+    d[k] = 0
+    return k
+
+
+# n bytes from the call into b, waiting no later than `until` (jiffies).
+# 0, or -1 (the end, or the time is up).
+def get(b: Ptr[uint8], n: uint32, until: uint64) -> int32:
+    got: uint32 = 0
+    while got < n:
+        r: int64 = sys_read_nb(0, &b[got], cast[uint64](n - got))
+        if r < 0:
+            return -1
+        if r == 0:
+            if sys_get_jiffies() > until:
+                return -1
+            sys_sleep_ms(20)
+        else:
+            got = got + cast[uint32](r)
+    return 0
+
+
+def refuse(why: Ptr[uint8]) -> int32:
+    put("ERR ")
+    put(why)
+    put("\n")
+    return 1
+
+
+# Ctrl-C on the PC: interrupt what the shell runs (its children), as ssh -D
+# does.  The children are found in /proc/tasks (id, parent, ...).
+def interrupt_children():
+    t: Ptr[uint8] = &tasks[0]
+    fd: int32 = sys_open("/proc/tasks")
+    if fd < 0:
+        return
+    n: int32 = 0
+    while n < 1023:
+        r: int64 = sys_read(fd, &t[n], cast[uint64](1023 - n))
+        if r <= 0:
+            break
+        n = n + cast[int32](r)
+    sys_close(fd)
+    i: int32 = 0
+    while i < n:
+        a: uint32 = 0
+        while i < n and t[i] == 32:
+            i = i + 1
+        while i < n and t[i] >= 48 and t[i] <= 57:
+            a = a * 10 + cast[uint32](t[i] - 48)
+            i = i + 1
+        while i < n and t[i] == 32:
+            i = i + 1
+        b: uint32 = 0
+        while i < n and t[i] >= 48 and t[i] <= 57:
+            b = b * 10 + cast[uint32](t[i] - 48)
+            i = i + 1
+        if b == cast[uint32](shpid) and a != 0:
+            p: Array[24, uint8]
+            p[0] = 0
+            o: uint32 = 0
+            pre: Ptr[uint8] = "/proc/"
+            while pre[o] != 0:
+                p[o] = pre[o]
+                o = o + 1
+            o = o + dec(&p[o], a)
+            nt: Ptr[uint8] = "/note"
+            k: uint32 = 0
+            while k < 6:
+                p[o + k] = nt[k]
+                k = k + 1
+            nf: int32 = sys_open_mode(&p[0], 1)
+            if nf >= 0:
+                sys_write(nf, "interrupt", 9)
+                sys_close(nf)
+        while i < n and t[i] != 10:
+            i = i + 1
+        i = i + 1
+
+
+# The note "hangup" to process pid.
+def hangup(pid: int32):
+    p: Array[24, uint8]
+    o: uint32 = 0
+    pre: Ptr[uint8] = "/proc/"
+    while pre[o] != 0:
+        p[o] = pre[o]
+        o = o + 1
+    o = o + dec(&p[o], cast[uint32](pid))
+    nt: Ptr[uint8] = "/note"
+    k: uint32 = 0
+    while k < 6:
+        p[o + k] = nt[k]
+        k = k + 1
+    nf: int32 = sys_open_mode(&p[0], 1)
+    if nf >= 0:
+        sys_write(nf, "hangup", 6)
+        sys_close(nf)
+
+
+# Step 1: the PC proves it holds a listed key.  The command's length, or
+# -1 (refused or gone).  Its own function, so that its buffers are off the
+# stack when the device signs for the PC in step 2.
+def auth() -> int32:
+    hx: Array[65, uint8]
+    a9_nonce(&hx[0])
+    ch: Array[96, uint8]
+    cl: uint32 = a9_challenge_of(&ch[0], "hamnix-cpu ed25519 v1 ", &hx[0])
+    sys_write(1, &ch[0], cast[uint64](cl))
+    until: uint64 = sys_get_jiffies() + 3000
+    lb: Array[2, uint8]
+    if get(&lb[0], 2, until) < 0:
+        return -1
+    sl: uint32 = (cast[uint32](lb[0]) << 8) | cast[uint32](lb[1])
+    if sl > 300:
+        refuse("the signature is too long")
+        return -1
+    sig: Array[300, uint8]
+    if get(&sig[0], sl, until) < 0:
+        return -1
+    if get(&lb[0], 2, until) < 0:
+        return -1
+    cn: uint32 = (cast[uint32](lb[0]) << 8) | cast[uint32](lb[1])
+    if cn > 200:
+        refuse("the command is too long")
+        return -1
+    if get(&cmd[0], cn, until) < 0:
+        return -1
+    cmd[cn] = 0
+    m: Array[300, uint8]
+    ml: uint32 = a9_message_of(&m[0], 300, "hamnix-cpu auth v1\n", &hx[0], "cpu", &cmd[0])
+    why: Ptr[uint8] = "auth: refused"
+    if ml == 0 or a9_verify(&sig[0], sl, &m[0], ml, &why) != 0:
+        refuse(why)
+        return -1
+    put("OK\n")
+    return cast[int32](cn)
+
+
+def serve() -> int32:
+    r: int32 = auth()
+    if r < 0:
+        return 1
+    cn: uint32 = cast[uint32](r)
+    # 2. the PC's tree at /mnt/term, in a namespace of this session's own
+    sys_rfork(0x008)                    # RFNAMEG: a copy of the namespace for this process
+    w2: Array[96, uint8]
+    if a9_mount(0, "/mnt/term", 0, "", "/etc/ssh/id_ed25519", &w2[0]) < 0:
+        return 1                        # nobody to tell: the call is 9P now
+    sys_close(1)                        # mount took descriptor 0; the call is the kernel's
+    # 3. the shell, its console the PC's
+    argv2[0] = cast[uint64]("hamsh")
+    argv2[1] = 0
+    if cn != 0:
+        argv2[1] = cast[uint64]("-c")
+        argv2[2] = cast[uint64](&cmd[0])
+        argv2[3] = 0
+    envp2[0] = 0
+    sys_chdir("/mnt/term")
+    c0: int32 = sys_openchan("/mnt/term/dev/cons", 0)
+    c1: int32 = sys_openchan("/mnt/term/dev/cons", 2)
+    if c0 < 0 or c1 < 0:
+        return 1
+    pid: int32 = sys_rfork(0x001)       # RFPROC: the namespace is this session's already
+    if pid < 0:
+        return 1
+    if pid == 0:
+        sys_fdbind(0, 0, 7, c0)         # DEVFD_CHAN: a file of the PC's tree
+        sys_fdbind(0, 1, 7, c1)
+        sys_fdbind(0, 2, 7, c1)
+        f0: int32 = sys_open("/fd/0")
+        if f0 >= 0 and f0 != 0:
+            sys_dup2(f0, 0)
+            sys_close(f0)
+        f1: int32 = sys_open_mode("/fd/1", 1)
+        if f1 >= 0 and f1 != 1:
+            sys_dup2(f1, 1)
+            sys_close(f1)
+        f2: int32 = sys_open_mode("/fd/2", 1)
+        if f2 >= 0 and f2 != 2:
+            sys_dup2(f2, 2)
+            sys_close(f2)
+        k: int32 = 3
+        while k < 16:
+            sys_close(k)
+            k = k + 1
+        sys_execve_env("/bin/hamsh", &argv2[0], &envp2[0])
+        sys_exit(127)
+    shpid = pid
+    # Then this process reads /mnt/term/dev/cpunote: the PC answers
+    # "interrupt" when Ctrl-C is typed there, and "tick" after a second
+    # without one, which is when the shell's end is noticed.  (A thread
+    # that waited for the shell instead costs a kernel stack, 3.5 KB of
+    # the Feather's 62 KB kernel heap, which a session could not spare.)
+    nf: int32 = sys_open_mode("/mnt/term/dev/cpunote", 2)
+    b: Array[64, uint8]
+    st: int64 = 0
+    done: int64 = 0
+    if nf < 0:
+        st = (sys_waitpid(pid) & 0xFF) << 8     # no such file: the shell's end is all there is
+        done = 1
+    while done == 0:
+        r: int64 = sys_read(nf, &b[0], 63)
+        if r <= 0:
+            hangup(pid)                     # the PC has gone: the shell too
+            sys_waitpid(pid)
+            return 1
+        if r >= 9 and b[0] == 105 and b[1] == 110 and b[2] == 116:     # "int"(errupt)
+            interrupt_children()
+        done = sys_waitpid_jc(pid, &st)
+    code: int64 = (st >> 8) & 0xFF
+    if nf >= 0:
+        t: Array[24, uint8]
+        t[0] = 101
+        t[1] = 120
+        t[2] = 105
+        t[3] = 116
+        t[4] = 32
+        o: uint32 = 5 + dec(&t[5], cast[uint32](code))
+        t[o] = 10
+        sys_write(nf, &t[0], cast[uint64](o + 1))
+        sys_close(nf)
+    return 0
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc == 2:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        if a[0] == 45 and a[1] == 82 and a[2] == 0:
+            sys_exit(cast[uint64](serve()))
+    w: Ptr[uint8] = "usage: cpu -R   (netd's listener: listen tcp 17013 raw /bin/cpu -R)\n"
+    sys_write(2, w, cast[uint64](slen(w)))
+    return 2

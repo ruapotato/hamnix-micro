@@ -14,6 +14,9 @@
 #   net_write(&c, buf, n)                  n or -1
 #   net_hangup(&c)                         done sending (TCP: FIN)
 #   net_close(&c)
+#   fd = net_dial_raw("tcp!A!P")           a TCP call as a plain descriptor:
+#                                          the bytes alone, no frames (what
+#                                          mount takes: import, cpu)
 #
 # How: the program makes a socketpair, posts one end in /srv, opens
 # /net/<proto>/clone (a new conversation; the open file is its ctl) and
@@ -130,8 +133,9 @@ def net_listen_fd(c: Ptr[NetConn], fd: int32):
     _init(c, fd)
 
 
-# verb is "connect" or "announce"; addr "proto!rest".  0 or -1.
-def _call(c: Ptr[NetConn], verb: Ptr[uint8], addr: Ptr[uint8]) -> int32:
+# verb is "connect" or "announce"; addr "proto!rest"; raw 1: the stream
+# carries the bytes alone (TCP only; net_dial_raw).  0 or -1.
+def _call(c: Ptr[NetConn], verb: Ptr[uint8], addr: Ptr[uint8], raw: uint32) -> int32:
     p: Array[48, uint8]
     m: Array[96, uint8]
     nm: Array[16, uint8]
@@ -187,6 +191,8 @@ def _call(c: Ptr[NetConn], verb: Ptr[uint8], addr: Ptr[uint8]) -> int32:
     o = _ncat(&m[0], o, &addr[k + 1])
     o = _ncat(&m[0], o, " ")
     o = _ncat(&m[0], o, &nm[0])
+    if raw != 0:
+        o = _ncat(&m[0], o, " raw")
     w: int64 = sys_write(cfd, &m[0], cast[uint64](o))
     if w < 0:
         e: Array[64, uint8]
@@ -207,7 +213,19 @@ def _call(c: Ptr[NetConn], verb: Ptr[uint8], addr: Ptr[uint8]) -> int32:
 
 
 def net_dial(c: Ptr[NetConn], addr: Ptr[uint8]) -> int32:
-    return _call(c, "connect", addr)
+    return _call(c, "connect", addr, 0)
+
+
+# A TCP call ("tcp!A.B.C.D!PORT") whose bytes travel alone: a descriptor
+# that reads what the peer sends and writes what goes to it, as Plan 9's
+# /net/tcp/N/data (no frames, no credit; closing it hangs up).  What the
+# kernel's 9P client can mount (import, cpu), and what a plain program can
+# read and write.  The descriptor, or -1 with net_err set.
+def net_dial_raw(addr: Ptr[uint8]) -> int32:
+    c: NetConn
+    if _call(&c, "connect", addr, 1) < 0:
+        return -1
+    return c.fd
 
 
 # addr "tcp!PORT" (or "tcp!*!PORT"): the next call to PORT.
@@ -223,7 +241,7 @@ def net_announce(c: Ptr[NetConn], addr: Ptr[uint8]) -> int32:
         o = o + 1
         i = i + 1
     b[o] = 0
-    return _call(c, "announce", &b[0])
+    return _call(c, "announce", &b[0], 0)
 
 
 def _credit(c: Ptr[NetConn], force: uint32):

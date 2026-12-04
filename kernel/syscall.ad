@@ -25,7 +25,7 @@ from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
 from mm.slab import user_arena_start, user_arena_end, umalloc_aligned, ufree
-from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_fd_is_flash, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
+from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_fd_is_flash, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_fauth, vfs_write_nb, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
 from drivers.tty.console import console_write
 from fs.svcfs import svc_ctl, svc_publish
 from kernel.exit import hmicro_exit
@@ -67,6 +67,7 @@ SYS_STAT_P9: uint32 = 261
 SYS_FSTAT_P9: uint32 = 262
 SYS_REMOVE: uint32 = 263
 SYS_ERRSTR: uint32 = 265
+SYS_FAUTH: uint32 = 268             # (fd, aname) -> afd: Tauth on a 9P transport (Plan 9's fauth)
 SYS_NOTIFY: uint32 = 270            # (handler): the function notes are handed to; 0 = none
 SYS_NOTED: uint32 = 271             # (action): from a note handler: 0 go on, 1 take the default action
 SYS_SRV_POST: uint32 = 275          # (name, fd): leave a socket end in /srv
@@ -106,6 +107,7 @@ SYS_SEMRELEASE: uint32 = 525        # (addr, count)
 SYS_TSEMACQUIRE: uint32 = 526       # (addr, ms)
 SYS_THREADINT: uint32 = 527         # (tid): its system call gives up; 0: drop one meant for the caller
 SYS_THR_DETACH: uint32 = 528        # (tid): nobody will join it
+SYS_WRITE_NB: uint32 = 529          # (fd, buf, n): a pipe or socketpair end takes what fits, never waits
 
 NB_IDLE_SPINS: uint32 = 16          # empty polls in a row before a yield becomes a wait
 sys_count: uint64 = 0               # system calls dispatched so far
@@ -452,7 +454,14 @@ def _sys_p9(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint
         if ustr(a2) == 0:
             return _bad()
         proc_release_held()
-        return cast[int64](vfs_mount_9p(cast[int32](a0), cast[Ptr[uint8]](a2), cast[uint32](a3)))
+        if a4 != 0 and ustr(a4) == 0:
+            return _bad()
+        return cast[int64](vfs_mount_9p(cast[int32](a0), cast[int32](a1), cast[Ptr[uint8]](a2), cast[uint32](a3), cast[Ptr[uint8]](a4)))
+    if nr == SYS_FAUTH:
+        if a1 != 0 and ustr(a1) == 0:
+            return _bad()
+        proc_release_held()
+        return cast[int64](vfs_fauth(cast[int32](a0), cast[Ptr[uint8]](a1)))
     if nr == SYS_SRV_POST:
         if ustr(a0) == 0:
             return _bad()
@@ -488,6 +497,13 @@ def _sys_p9(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint
 
 
 def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int64:
+    if nr == SYS_WRITE_NB:
+        if uok(a1, a2, 0) == 0:
+            return _bad()
+        wn: int64 = vfs_write_nb(cast[int32](a0), cast[Ptr[uint8]](a1), a2, 1)
+        if wn != 0:
+            current_thread()[0].nb_idle = 0     # a full pipe is an empty poll (a yield may wait)
+        return wn
     if nr == SYS_GETTID:
         return cast[int64](current_thread()[0].tid)
     if nr == SYS_RENAME:
@@ -588,7 +604,9 @@ def _stack_args(nr: uint32) -> uint32:
 def _stack_args_slow(nr: uint32) -> uint32:
     if nr == SYS_WRITE or nr == SYS_READ or nr == SYS_READ_NB or nr == SYS_LSEEK or nr == SYS_CREATE or nr == SYS_STAT_P9 or nr == SYS_FSTAT_P9:
         return 2
-    if nr == SYS_DUP2 or nr == SYS_GETCWD or nr == SYS_ERRSTR or nr == SYS_RENAME or nr == SYS_THREAD_JOIN or nr == SYS_MUNMAP or nr == SYS_NANOSLEEP or nr == SYS_UNMOUNT:
+    if nr == SYS_WRITE_NB:
+        return 2
+    if nr == SYS_DUP2 or nr == SYS_FAUTH or nr == SYS_GETCWD or nr == SYS_ERRSTR or nr == SYS_RENAME or nr == SYS_THREAD_JOIN or nr == SYS_MUNMAP or nr == SYS_NANOSLEEP or nr == SYS_UNMOUNT:
         return 1
     if nr == SYS_BIND:
         return 2

@@ -64,7 +64,7 @@ from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND
 from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
 from fs.ns import ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
-from fs.p9c import p9c_init, p9c_connect, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
+from fs.p9c import p9c_init, p9c_connect, p9c_auth, p9c_same, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
 from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_name, SRV_MAX, SRV_DEVICE
 from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUNT
 from kernel.pipe import pipe_readers, pipe_writers
@@ -1189,6 +1189,7 @@ def _p9_open_idx(key: Ptr[uint8], mode: uint32) -> int32:
             ofiles[i].dirbuf = 0
             ofiles[i].dirlen = 0
             ofiles[i].aux0 = cast[uint64](fid)
+            ofiles[i].aux1 = 0              # not an auth fid (vfs_fauth)
             rc = i
         mutex_unlock(&fs_lock)
     if rc < 0:
@@ -1649,7 +1650,7 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
     return cast[int64](got)
 
 
-def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64) -> int64:
+def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
     t: Ptr[Thread] = current_thread()
     kind: int32 = t[0].px[0].fdn_kind[fdn]
     arg: int32 = t[0].px[0].fdn_arg[fdn]
@@ -1660,10 +1661,12 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64) -> int64:
         # A child of rfork that has not exec'ed runs while its parent is
         # suspended; if the parent is the one who would start the reader, a
         # full pipe would never drain.  Such a writer is not put to sleep.
-        nb: uint32 = 0
+        nb: uint32 = nonblock
         if (t[0].pflags & PF_VFORK) != 0:
             nb = 1
         r: int64 = pipe_write(arg, buf, n, nb)
+        if r == -11 and nonblock != 0:
+            return 0
         if r == -11:
             set_current_errstr("pipe full: a stage that runs inside the shell cannot write more than the pipe holds")
         elif r == -32:
@@ -2128,6 +2131,13 @@ def vfs_read(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
 
 
 def vfs_write(fd: int32, buf: Ptr[uint8], n: uint64) -> int64:
+    return vfs_write_nb(fd, buf, n, 0)
+
+
+# write_nb (nonblock 1): a socketpair end or a pipe takes what fits now and
+# never waits: the count, 0 when it is full.  Anything else is written as
+# by write.  (netd writes a raw network stream this way: docs/net.md.)
+def vfs_write_nb(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
     mutex_lock(&fs_lock)
     f: Ptr[OpenFile] = _fd_file(fd)
     if f == cast[Ptr[OpenFile]](0):
@@ -2147,11 +2157,13 @@ def vfs_write(fd: int32, buf: Ptr[uint8], n: uint64) -> int64:
     if f[0].kind == OF_FDNAME:
         fdn: int32 = f[0].slot
         mutex_unlock(&fs_lock)
-        return _fdn_write(fdn, buf, n)
+        return _fdn_write(fdn, buf, n, nonblock)
     if f[0].kind == OF_SOCK:
         swp: int32 = cast[int32](f[0].aux1)
         mutex_unlock(&fs_lock)
-        sw: int64 = pipe_write(swp, buf, n, 0)
+        sw: int64 = pipe_write(swp, buf, n, nonblock)
+        if sw == -11:
+            return 0
         if sw == -32:
             return cast[int64](_err(-32, "write: the other end is closed"))
         if sw == -4:
@@ -2975,16 +2987,19 @@ def vfs_srv_open(name: Ptr[uint8]) -> int32:
 # mount(srvfd, afd, old, flag, spec): attach the 9P server reached through
 # descriptor srvfd at the name `old`.  srvfd is one end of a socketpair
 # (what srv_open returns) or an open device file that carries bytes both
-# ways (a serial port).  There is no authentication (afd is ignored; Hamnix
-# passes -1 too) and one tree per server (spec is ignored).  On success the
-# descriptor is closed: the connection is the kernel's from then on.
+# ways (a serial port).  afd is -1, or the descriptor fauth gave for this
+# transport, authenticated by now: its fid goes as Tattach's afid.  spec is
+# the tree to attach (Tattach's aname; 0 or "" for the server's root); one
+# tree per server: a transport attached already is mounted as it is.  On
+# success srvfd is closed: the connection is the kernel's from then on.
 # Hamnix leaves it open, which here would use up the shell's sixteen.
-def vfs_mount_9p(srvfd: int32, oldp: Ptr[uint8], flag: uint32) -> int32:
+def vfs_mount_9p(srvfd: int32, afd: int32, oldp: Ptr[uint8], flag: uint32, aname: Ptr[uint8]) -> int32:
     cn: Array[256, uint8]
     spec: Array[16, uint8]
     kind: uint32 = 0
     rp: int32 = 0
     wp: int32 = 0
+    afid: uint32 = 0xFFFFFFFF
     if (flag & MORDER) == MORDER or flag > 31:
         return _err(EINVAL, "mount failed: bad flag")
     if oldp[0] == 35 or vfs_canon(oldp, &cn[0]) < 0:
@@ -2993,7 +3008,20 @@ def vfs_mount_9p(srvfd: int32, oldp: Ptr[uint8], flag: uint32) -> int32:
         return _err(EBADF, "mount failed: srvfd is not a 9P transport")
     if kind == P9C_PIPES and (pipe_readers(wp) == 0 or pipe_writers(rp) == 0):
         return _err(-5, "mount failed: nobody serves this connection")
-    conn: int32 = p9c_connect(kind, rp, wp, srv_name_of(rp, wp))
+    if afd >= 0:
+        mutex_lock(&fs_lock)
+        af: Ptr[OpenFile] = _fd_file(afd)
+        ok: uint32 = 0
+        if af != cast[Ptr[OpenFile]](0) and af[0].kind == OF_9P and af[0].aux1 == 1:
+            if p9c_same(cast[uint32](af[0].slot), kind, rp, wp) != 0:
+                afid = cast[uint32](af[0].aux0)
+                ok = 1
+        mutex_unlock(&fs_lock)
+        if ok == 0:
+            return _err(EBADF, "mount failed: afd is not an auth file of this connection (fauth)")
+    if aname == cast[Ptr[uint8]](0):
+        aname = ""
+    conn: int32 = p9c_connect(kind, rp, wp, srv_name_of(rp, wp), afid, aname)
     if conn < 0:
         return conn
     spec[0] = 35
@@ -3005,6 +3033,41 @@ def vfs_mount_9p(srvfd: int32, oldp: Ptr[uint8], flag: uint32) -> int32:
         return _ns_err(rc, "mount failed")
     vfs_close(srvfd)
     return 0
+
+
+# fauth(fd, aname): start authenticating on the 9P transport fd (a
+# socketpair end, a device file): Tversion, then Tauth for the tree aname.
+# The result is a descriptor for the auth fid: its reads and writes are
+# Tread and Twrite (the server's protocol: lib/auth9p.ad has ours), and it
+# is then passed to mount as afd.  Closing it clunks the fid.  The server's
+# reason when it refuses ("authentication is not required": mount with afd
+# -1).  Plan 9's fauth(2); the transport stays the caller's (mount closes it).
+def vfs_fauth(fd: int32, aname: Ptr[uint8]) -> int32:
+    kind: uint32 = 0
+    rp: int32 = 0
+    wp: int32 = 0
+    if _fd_transport(fd, &kind, &rp, &wp) < 0:
+        return _err(EBADF, "fauth: fd is not a 9P transport")
+    if kind == P9C_PIPES and (pipe_readers(wp) == 0 or pipe_writers(rp) == 0):
+        return _err(-5, "fauth: nobody serves this connection")
+    if aname == cast[Ptr[uint8]](0):
+        aname = ""
+    afid: uint32 = 0
+    conn: int32 = p9c_auth(kind, rp, wp, srv_name_of(rp, wp), aname, &afid)
+    if conn < 0:
+        return conn
+    p9c_get(cast[uint64](conn))
+    mutex_lock(&fs_lock)
+    afd: int32 = _install(OF_9P, conn, ORDWR, 0, 0)
+    if afd >= 0:
+        f: Ptr[OpenFile] = _fd_file(afd)
+        f[0].aux0 = cast[uint64](afid)
+        f[0].aux1 = 1                   # an auth fid: what mount's afd must be
+    mutex_unlock(&fs_lock)
+    if afd < 0:
+        p9c_clunk(cast[uint32](conn), afid)
+        p9c_put(cast[uint64](conn))
+    return afd
 
 
 # Mount the root tmpfs and /dev, create the standard directories.

@@ -102,6 +102,11 @@ def sys_mkdir(path: Ptr[uint8]) -> int32:
     return cast[int32](hmicro_syscall(22, cast[uint64](path), 0, 0, 0, 0, 0))
 
 
+# A pipe or socketpair end takes what fits now: the count, 0 when it is full.
+def sys_write_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64:
+    return hmicro_syscall(529, cast[uint64](fd), cast[uint64](buf), count, 0, 0, 0)
+
+
 def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64:
     return hmicro_syscall(23, cast[uint64](fd), cast[uint64](buf), count, 0, 0, 0)
 
@@ -245,6 +250,12 @@ def sys_bind(new: Ptr[uint8], old: Ptr[uint8], flag: int32) -> int32:
 
 def sys_mount(srvfd: int32, afd: int32, old: Ptr[uint8], flag: int32, spec: Ptr[uint8]) -> int32:
     return cast[int32](hmicro_syscall(258, cast[uint64](cast[uint32](srvfd)), cast[uint64](cast[uint32](afd)), cast[uint64](old), cast[uint64](cast[uint32](flag)), cast[uint64](spec), 0))
+
+
+# Tauth on the 9P transport fd for the tree aname: a descriptor for the auth
+# fid, for mount's afd (Plan 9's fauth).
+def sys_fauth(fd: int32, aname: Ptr[uint8]) -> int32:
+    return cast[int32](hmicro_syscall(268, cast[uint64](cast[uint32](fd)), cast[uint64](aname), 0, 0, 0, 0))
 
 
 def sys_unmount(new: Ptr[uint8], old: Ptr[uint8]) -> int32:

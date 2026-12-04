@@ -72,6 +72,7 @@
         weak_handler model_timer_handler, 16
         weak_handler model_uart1_handler, 16
         weak_handler usb_model_irq_handler, 16
+        weak_handler lan9118_irq_handler, 16
 
 /* ------------------------------------------------------------------ */
 /* 2. Reset stub                                                      */

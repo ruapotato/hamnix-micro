@@ -17,5 +17,5 @@ BOARD_COBJS := $(B)/c/font8x8.o
 BOARD_SHT4X := 1
 # The crypto's known-answer tests (lib/crypto/kat.ad), run by the shell
 # session on this Cortex-M4F machine: the Feather's processor, emulated.
-PROGS_BOARD := cryptotest
+PROGS_BOARD := cryptotest netd ping nc
 STACK_cryptotest := 8192

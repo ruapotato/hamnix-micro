@@ -147,6 +147,12 @@ RTWDOG_CS_CMD32EN: uint32 = 0x2000
 SCB_CCR: uint64 = 0xE000ED14        # unchecked: ARMv7-M
 SCB_CCR_IC: uint32 = 0x20000        # unchecked: ARMv7-M, instruction cache enable
 SCB_ICIALLU: uint64 = 0xE000EF50    # unchecked: ARMv7-M, invalidate I-cache
+SCB_CCR_DC: uint32 = 0x10000        # unchecked: ARMv7-M, data cache enable
+SCB_CCSIDR: uint64 = 0xE000ED80     # unchecked: ARMv7-M, cache size ID (of the cache CSSELR selects)
+SCB_CSSELR: uint64 = 0xE000ED84     # unchecked: ARMv7-M, cache size selection (0: L1 data)
+SCB_DCISW: uint64 = 0xE000EF60      # unchecked: ARMv7-M, D-cache invalidate by set/way
+SCB_DCCMVAU: uint64 = 0xE000EF64    # unchecked: ARMv7-M, D-cache clean by address to the point of unification
+SCB_DCCISW: uint64 = 0xE000EF74     # unchecked: ARMv7-M, D-cache clean and invalidate by set/way
 SYST_CSR: uint64 = 0xE000E010       # unchecked: ARMv7-M
 SYST_RVR: uint64 = 0xE000E014       # unchecked: ARMv7-M
 SYST_CVR: uint64 = 0xE000E018       # unchecked: ARMv7-M
@@ -441,11 +447,89 @@ def icache_enable():
 
 
 # After code was written to RAM: the instruction cache may hold what was at
-# those addresses before.  (The data cache is off, so the code is in RAM.)
+# those addresses before.  With the data cache on, the code must first be
+# cleaned out of it (dcache_clean_range): instruction fetches read memory.
 def icache_invalidate():
     asm_volatile("dsb\n isb")
     reg_wr(SCB_ICIALLU, 0)
     asm_volatile("dsb\n isb")
+
+
+# ---- the data cache ----------------------------------------------------------
+# The Cortex-M7's L1 data cache: 32 KB on the RT1062, 4 ways, 32-byte lines
+# (its CCSIDR says so; nothing here assumes the numbers).  Off until
+# dcache_enable.  What it caches is what the MPU's attributes say is
+# cacheable (kernel/mpu.ad, MPU_RAM_ATTR: write-back, write-allocate on this
+# board; and the default memory map's attributes where no region matches:
+# PSRAM at 0x70000000, write-back).  TCM (ITCM, DTCM) is never cached, so the
+# kernel's data, its heap and the audio DMA buffer (ITCM) are outside it.
+# What would need care and does not exist on this board: a DMA master
+# writing to OCRAM or PSRAM (the uSDHC driver uses programmed I/O; the
+# audio DMA reads ITCM).  Code written to RAM is cleaned before the
+# instruction cache is invalidated (board_code_loaded).
+dcache_on: uint32 = 0
+dcache_line: uint32 = 32
+
+
+# Invalidate every line (CMSIS's SCB_InvalidateDCache order: select the L1
+# data cache, read its geometry, one DCISW per set and way), then enable.
+# Nothing may be dirty: the cache was off.
+def dcache_enable():
+    if (reg_rd(SCB_CCR) & SCB_CCR_DC) != 0:
+        dcache_on = 1
+        return
+    reg_wr(SCB_CSSELR, 0)
+    asm_volatile("dsb")
+    ccsidr: uint32 = reg_rd(SCB_CCSIDR)
+    dcache_line = cast[uint32](16) << (ccsidr & 7)             # LineSize: log2(words) - 2
+    _dcache_setway(SCB_DCISW, ccsidr)
+    asm_volatile("dsb")
+    reg_wr(SCB_CCR, reg_rd(SCB_CCR) | SCB_CCR_DC)
+    asm_volatile("dsb\n isb")
+    dcache_on = 1
+
+
+# Clean and invalidate every line, then disable (for a board that wants it
+# off again: the D-cache switch in boards/teensy41/board.ad, a test).
+def dcache_disable():
+    if (reg_rd(SCB_CCR) & SCB_CCR_DC) == 0:
+        dcache_on = 0
+        return
+    reg_wr(SCB_CSSELR, 0)
+    asm_volatile("dsb")
+    reg_wr(SCB_CCR, reg_rd(SCB_CCR) & (0xFFFFFFFF ^ SCB_CCR_DC))
+    asm_volatile("dsb")
+    _dcache_setway(SCB_DCCISW, reg_rd(SCB_CCSIDR))
+    asm_volatile("dsb\n isb")
+    dcache_on = 0
+
+
+# One write of `reg` per set and way: the set at bit 5 (log2 of 32-byte
+# lines), the way in the top bits (bit 30 for four ways), as CMSIS for the
+# Cortex-M7 (SCB_DCISW_SET_Pos 5, SCB_DCISW_WAY_Pos 30).
+def _dcache_setway(reg: uint64, ccsidr: uint32):
+    sets: uint32 = (ccsidr >> 13) & 0x7FFF                      # NumSets - 1
+    ways: uint32 = (ccsidr >> 3) & 0x3FF                        # Associativity - 1
+    s: uint32 = 0
+    while s <= sets:
+        w: uint32 = 0
+        while w <= ways:
+            reg_wr(reg, ((s << 5) & 0x3FE0) | ((w << 30) & 0xC0000000))
+            w = w + 1
+        s = s + 1
+
+
+# Write back the lines that hold [addr, addr + size) to memory (where an
+# instruction fetch will read them).  Nothing to do with the cache off.
+def dcache_clean_range(addr: uint64, size: uint64):
+    if dcache_on == 0 or size == 0:
+        return
+    a: uint64 = addr & (0xFFFFFFFFFFFFFFFF ^ cast[uint64](dcache_line - 1))
+    asm_volatile("dsb")
+    while a < addr + size:
+        reg_wr(SCB_DCCMVAU, cast[uint32](a))
+        a = a + cast[uint64](dcache_line)
+    asm_volatile("dsb")
 
 
 # Core cycles per SysTick reference period, measured over `periods` periods

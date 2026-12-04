@@ -19,8 +19,9 @@
 # Pointers from an unprivileged caller are checked against what the MPU lets
 # that caller touch before the kernel uses them.
 
-from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
+from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_exit_proc, thread_intr_clear, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
 from kernel.uaccess import uok, ustr
+from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys_tsemacquire, sys_threadint
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
 from mm.slab import user_arena_start, user_arena_end, umalloc_aligned, ufree
@@ -98,6 +99,12 @@ SYS_OPEN_MODE: uint32 = 519         # (path, mode): open an existing file; mode 
 SYS_HALT: uint32 = 518              # (status): report the status and reset the machine
 SYS_SUSPEND: uint32 = 520           # (ms, sources): suspend the system until a wake source fires
 SYS_BRK: uint32 = 521               # (end): move the end of the caller's block; 0 asks where it is
+SYS_THR_CREATE: uint32 = 522        # (entry, arg, stack, size) -> tid: a thread of the calling process (kernel/thr.ad)
+SYS_THR_EXIT: uint32 = 523          # (code): end the calling thread (exit ends the process)
+SYS_SEMACQUIRE: uint32 = 524        # (addr, block)
+SYS_SEMRELEASE: uint32 = 525        # (addr, count)
+SYS_TSEMACQUIRE: uint32 = 526       # (addr, ms)
+SYS_THREADINT: uint32 = 527         # (tid): its system call gives up; 0: drop one meant for the caller
 
 NB_IDLE_SPINS: uint32 = 16          # empty polls in a row before a yield becomes a wait
 sys_count: uint64 = 0               # system calls dispatched so far
@@ -278,7 +285,7 @@ def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uin
             return _bad()
         return vfs_getcwd(cast[Ptr[uint8]](a0), a1)
     if nr == SYS_EXIT:
-        thread_exit(cast[int64](a0))
+        thread_exit_proc(cast[int64](a0))
         return 0
     if nr == SYS_YIELD:
         proc_release_held()
@@ -294,7 +301,7 @@ def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uin
             thread_yield()
         return 0
     if nr == SYS_GETPID:
-        return cast[int64](current_thread()[0].tid)
+        return cast[int64](current_thread()[0].pid)
     if nr == SYS_GET_JIFFIES:
         return cast[int64](sched_now() / 10)        # 100 Hz, as in Hamnix
     if nr == SYS_PUTC:
@@ -493,12 +500,28 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
     if nr == SYS_THREAD_SPAWN:
         return _sys_thread_spawn(a0, a1, a2, a3)
     if nr == SYS_THREAD_JOIN:
-        if (current_thread()[0].flags & TF_PROC) != 0:
-            set_current_errstr("thread_join: a process has one thread; use waitpid")
-            return cast[int64](ENOSYS)
         if a1 != 0 and uok(a1, 8, 1) == 0:
             return _bad()
+        if (current_thread()[0].flags & TF_PROC) != 0:
+            proc_release_held()
+            return thr_join(a0, cast[Ptr[int64]](a1))
         return cast[int64](thread_join(cast[uint32](a0), cast[Ptr[int64]](a1)))
+    if nr == SYS_THR_CREATE:
+        return thr_create(a0, a1, a2, a3)
+    if nr == SYS_THR_EXIT:
+        thread_exit(cast[int64](a0))
+        return 0
+    if nr == SYS_SEMACQUIRE:
+        if a1 != 0:
+            proc_release_held()
+        return sys_semacquire(a0, a1)
+    if nr == SYS_TSEMACQUIRE:
+        proc_release_held()
+        return sys_tsemacquire(a0, a1)
+    if nr == SYS_SEMRELEASE:
+        return sys_semrelease(a0, a1)
+    if nr == SYS_THREADINT:
+        return sys_threadint(a0)
     if nr == SYS_SPAWN:
         if ustr(a0) == 0:
             return _bad()
@@ -582,8 +605,10 @@ def _stack_args_slow(nr: uint32) -> uint32:
         return 2
     if nr == SYS_FDBIND:
         return 3
-    if nr == SYS_THREAD_SPAWN:
+    if nr == SYS_THREAD_SPAWN or nr == SYS_THR_CREATE:
         return 3
+    if nr == SYS_SEMACQUIRE or nr == SYS_SEMRELEASE or nr == SYS_TSEMACQUIRE:
+        return 1
     if nr == SYS_MMAP:
         return 5
     return 0
@@ -623,6 +648,8 @@ def syscall_dispatch(frame: uint64):
     # Asked to end (Ctrl-C) while inside the call: this is the place, with
     # every kernel lock released.
     if (t[0].flags & TF_PROC) != 0:
+        if r == -4:
+            thread_intr_clear(t)        # a threadint, if that is what ended the wait, is used
         thread_park_if_stopped()        # "stop" written to /proc/<pid>/ctl
         if thread_dying() != 0:
             thread_exit(cast[int64](t[0].kill_code))

@@ -81,8 +81,12 @@ def hmicro_thread_fault(kind: uint64, frame: uint64, exc_return: uint64) -> uint
             stacking = 1
         # A stack overflow shows up either as an access inside a guard, or as
         # the exception frame not fitting above the guard.
-        if addr_valid != 0 and (_in_guard(addr, t[0].kstack_base) != 0 or _in_guard(addr, t[0].ustack_base) != 0 or _below_block(addr, psp, t) != 0):
+        if addr_valid != 0 and (_in_guard(addr, t[0].kstack_base) != 0 or _in_guard(addr, t[0].ustack_base) != 0 or _below_block(addr, psp, t) != 0 or _in_tguard(addr, t) != 0):
             what = FAULT_STACK_OVERFLOW
+        elif stacking != 0 and (_in_tguard(psp, t) != 0 or _in_tguard(psp + 104, t) != 0):
+            what = FAULT_STACK_OVERFLOW
+            addr = psp
+            addr_valid = 1
         elif stacking != 0 and _below_block(psp, psp, t) != 0:
             what = FAULT_STACK_OVERFLOW
             addr = psp
@@ -145,6 +149,15 @@ def hmicro_thread_fault(kind: uint64, frame: uint64, exc_return: uint64) -> uint
 
 # The context switch refused to save a thread's context (sched_bad_stack):
 # counted here, in the handler; the report is _trap_print's.
+# Inside the guard at the bottom of a process thread's stack (kernel/thr.ad)?
+def _in_tguard(a: uint32, t: Ptr[Thread]) -> uint32:
+    if t[0].gsz == 0:
+        return 0
+    if a >= t[0].ulo - t[0].gsz and a < t[0].ulo:
+        return 1
+    return 0
+
+
 def _trap_bad_stack(tp: uint64, sp: uint64) -> int64:
     t: Ptr[Thread] = thr(tp)
     trap_count = trap_count + 1

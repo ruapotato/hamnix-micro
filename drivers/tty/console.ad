@@ -575,7 +575,7 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
         if con_mode != CON_WIRE:
             con_mode_saved = con_mode
             con_wire_sessions = con_wire_sessions + 1
-        con_wire_owner = current_thread()[0].tid
+        con_wire_owner = current_thread()[0].pid
         con_wire_idle = secs * 1000
         con_last_rx = sched_now()
         con_wire_hangup = 0
@@ -877,7 +877,7 @@ def _mux_write(buf: Ptr[uint8], n: uint64) -> uint32:
 # with the kernel's messages until the mode ends.
 def console_write(buf: Ptr[uint8], n: uint64):
     if con_mode == CON_WIRE:
-        if sched_running == 0 or sched_in_handler() != 0 or current_thread()[0].tid != con_wire_owner:
+        if sched_running == 0 or sched_in_handler() != 0 or current_thread()[0].pid != con_wire_owner:
             # 64 bytes to a critical section: a process may write
             # kilobytes at once, and interrupts must not wait for all of it
             k: uint64 = 0
@@ -1146,7 +1146,7 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
     serviced: uint32 = 0
     irq: uint32 = cpu_irq_save()
     while con_count == 0 or con_wire_hangup != 0:
-        if con_wire_hangup != 0 and sched_running != 0 and current_thread()[0].tid == con_wire_hangup:
+        if con_wire_hangup != 0 and sched_running != 0 and current_thread()[0].pid == con_wire_hangup:
             # wire mode was taken from its owner (silence): the end of its
             # connection.  What is typed from now on is not for it.
             con_wire_hangup = 0

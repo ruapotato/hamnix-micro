@@ -52,7 +52,7 @@
 # opened (fs/hvfs.ad keeps it like a directory listing).
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER
+from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
 from mm.slab import kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes
 from mm.page_alloc import pa_pages_live, PAGE_SIZE
 from mm.heap import heap_total, heap_free_bytes, heap_largest_free
@@ -252,6 +252,77 @@ def proc_ns_pid(rel: Ptr[uint8]) -> uint32:
     return 0
 
 
+# "<pid>/threads" of a process -> pid, else 0.
+def proc_threads_pid(rel: Ptr[uint8]) -> uint32:
+    pid: uint32 = _pid_sub(rel, "/threads")
+    if pid == 0 or _is_proc(pid) == 0:
+        return 0
+    return pid
+
+
+# The bytes of a process thread's own stack used so far: the stack was
+# given cleared (lib/thread.ad), so the lowest non-zero word above the guard
+# is the high-water mark.
+def _tstack_used(t: Ptr[Thread]) -> uint64:
+    if (t[0].flags & TF_THREAD) == 0:
+        if t[0].mem_base != 0:
+            return proc_ustack_used(t)
+        return 0
+    a: uint32 = t[0].ulo
+    while a < t[0].stack_top and cast[Ptr[uint32]](cast[uint64](a))[0] == 0:
+        a = a + 4
+    return cast[uint64](t[0].stack_top - a)
+
+
+# /proc/<pid>/threads: one line per thread of the process (any of its
+# threads' ids names it): id, state, kernel and own stack used, own stack's
+# size, CPU time.  The first line is the process's first thread.
+def proc_render_threads(pid: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
+    pb: PBuf
+    pb.p = buf
+    pb.n = 0
+    pb.cap = cap
+    me: Ptr[Thread] = cast[Ptr[Thread]](0)
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        if threads[i].state != T_UNUSED and threads[i].tid == pid:
+            me = &threads[i]
+        i = i + 1
+    if me == cast[Ptr[Thread]](0):
+        return 0
+    want: uint32 = me[0].pid
+    pb_s(&pb, "  TID STATE  KSTK  USTK STKSIZE  TIME-MS\n")
+    pass_: uint32 = 0
+    while pass_ < 2:
+        i = 0
+        while i < THREAD_MAX:
+            t: Ptr[Thread] = &threads[i]
+            first: uint32 = 0
+            if t[0].tid == want:
+                first = 1
+            if t[0].state != T_UNUSED and (t[0].flags & TF_PROC) != 0 and t[0].pid == want and ((pass_ == 0 and first != 0) or (pass_ == 1 and first == 0)):
+                pb_u(&pb, cast[uint64](t[0].tid), 5, 32)
+                pb_c(&pb, 32)
+                pb_name(&pb, _state_name(t[0].state), 6)
+                ks: uint64 = 0
+                if t[0].kstack_base != 0:
+                    ks = thread_kstack_used(t)
+                pb_u(&pb, ks, 5, 32)
+                pb_c(&pb, 32)
+                us: uint64 = 0
+                if t[0].state != T_ZOMBIE:
+                    us = _tstack_used(t)
+                pb_u(&pb, us, 5, 32)
+                pb_c(&pb, 32)
+                pb_u(&pb, cast[uint64](t[0].stack_top - t[0].ulo), 7, 32)
+                pb_c(&pb, 32)
+                pb_u(&pb, t[0].cpu_ticks, 8, 32)
+                pb_c(&pb, 10)
+            i = i + 1
+        pass_ = pass_ + 1
+    return pb.n
+
+
 # "<pid>" alone (a directory) -> pid, else 0.
 def proc_pid_dir(rel: Ptr[uint8]) -> uint32:
     pid: uint32 = _pid_sub(rel, "")
@@ -322,7 +393,10 @@ def _render_tasks(b: Ptr[PBuf]):
         if t[0].state != T_UNUSED:
             pb_u(b, cast[uint64](t[0].tid), 5, 32)
             pb_c(b, 32)
-            pb_u(b, cast[uint64](t[0].ppid), 5, 32)
+            if (t[0].flags & TF_THREAD) != 0:
+                pb_u(b, cast[uint64](t[0].pid), 5, 32)
+            else:
+                pb_u(b, cast[uint64](t[0].ppid), 5, 32)
             pb_c(b, 32)
             if (t[0].pflags & PF_PARKED) != 0:
                 pb_name(b, "stop", 6)
@@ -332,7 +406,12 @@ def _render_tasks(b: Ptr[PBuf]):
             pb_c(b, 32)
             mem: uint64 = 0
             ustk: uint64 = 0
-            if (t[0].flags & TF_PROC) != 0:
+            if (t[0].flags & TF_THREAD) != 0:
+                pb_s(b, "thr  ")            # a thread of process PPID (kernel/thr.ad)
+                mem = cast[uint64](t[0].mem_hi - t[0].mem_lo)
+                if t[0].state != T_ZOMBIE:
+                    ustk = _tstack_used(t)
+            elif (t[0].flags & TF_PROC) != 0:
                 pb_s(b, "proc ")
                 mem = cast[uint64](t[0].mem_hi - t[0].mem_lo)
                 if t[0].mem_base != 0:
@@ -596,7 +675,7 @@ def proc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
     pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\noverflow\nsvc\nblocks\n")
     i: uint32 = 0
     while i < THREAD_MAX:
-        if threads[i].state != T_UNUSED and (threads[i].flags & TF_PROC) != 0:
+        if threads[i].state != T_UNUSED and (threads[i].flags & (TF_PROC | TF_THREAD)) == TF_PROC:
             pb_u(&pb, cast[uint64](threads[i].tid), 0, 32)
             pb_c(&pb, 10)
         i = i + 1

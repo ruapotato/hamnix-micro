@@ -1071,9 +1071,12 @@ def flush(w0: Ptr[Work], tag: uint32, old: uint32):
         if w[0].run != 0 and w[0].tag == old and w[0].flushed == 0:
             w[0].flushed = 1
             w[0].ftag = tag
-            tid: int32 = w[0].tid
+            # interrupted with `ql` held: the worker looks at `flushed` under
+            # it after its request, and drops an interrupt it did not use
+            # (threadint(0)); posted after that, it would have cut short the
+            # worker's next request (a read of a pipe answered with nothing)
+            threadint(w[0].tid)
             qunlock(&ql)
-            threadint(tid)
             return
         n = n + 1
     qunlock(&ql)

@@ -36,7 +36,7 @@ T41_TAG=kitsys
 T41_PSRAM_MB=7
 T41_SWAPS="boards/mps2_an500/devices.ad=tests/imxrt/kitsys/devices.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
 T41_OBJS="$T/c/font6x13.o $T/c/icons.o"
-PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick play edit hello exportfs thrtest p9test"
+PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick play edit"
 . tests/imxrt/t41image.sh
 t41_image || exit 1
 

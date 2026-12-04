@@ -143,10 +143,13 @@ class P9Conn:
     rx_hdr: Array[8, uint8]
     tx: Mutex                       # one sender at a time
     wq: WaitQueue                   # waiters: for a reply, the reader's part, a tag, a buffer
-    tst: Array[P9C_TAGS, uint32]    # tag i+1: TG_*
-    tbuf: Array[P9C_TAGS, uint64]   # ... its buffer (0: none)
-    tsize: Array[P9C_TAGS, uint32]  # ... the size of its reply
-    told: Array[P9C_TAGS, uint32]   # ... for a Tflush: the index of the tag it flushes
+    # the tags (P9C_TAGS of each), in one block of the kernel heap while the
+    # connection exists (a board with many connections pays for those mounted)
+    tst: Ptr[uint32]                # tag i+1: TG_*
+    tbuf: Ptr[uint64]               # ... its buffer (0: none)
+    tsize: Ptr[uint32]              # ... the size of its reply
+    told: Ptr[uint32]               # ... for a Tflush: the index of the tag it flushes
+    tmem: uint64                    # the block
     name: Array[24, uint8]          # the /srv name it was mounted from, or ""
 
 
@@ -674,6 +677,8 @@ def _close(c: Ptr[P9Conn]):
         i = i + 1
     kfree(c[0].buf)
     c[0].buf = 0
+    kfree(c[0].tmem)
+    c[0].tmem = 0
     c[0].used = 0
     p9_live = p9_live - 1
 
@@ -755,9 +760,18 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
         return P9C_EMFILE
     c: Ptr[P9Conn] = _conn(free)
     c[0].buf = kmalloc(cast[uint64](P9C_MSIZE))
-    if c[0].buf == 0:
+    c[0].tmem = kmalloc(cast[uint64](P9C_TAGS * 24))
+    if c[0].buf == 0 or c[0].tmem == 0:
+        kfree(c[0].buf)
+        kfree(c[0].tmem)
+        c[0].buf = 0
+        c[0].tmem = 0
         set_current_errstr("mount failed: out of memory")
         return P9C_ENOMEM
+    c[0].tbuf = cast[Ptr[uint64]](c[0].tmem)
+    c[0].tst = cast[Ptr[uint32]](c[0].tmem + cast[uint64](P9C_TAGS * 8))
+    c[0].tsize = cast[Ptr[uint32]](c[0].tmem + cast[uint64](P9C_TAGS * 12))
+    c[0].told = cast[Ptr[uint32]](c[0].tmem + cast[uint64](P9C_TAGS * 16))
     c[0].kind = kind
     c[0].rp = rp
     c[0].wp = wp
@@ -781,6 +795,8 @@ def p9c_connect(kind: uint32, rp: int32, wp: int32, name: Ptr[uint8]) -> int32:
     while i < P9C_TAGS:
         c[0].tst[i] = TG_FREE
         c[0].tbuf[i] = 0
+        c[0].tsize[i] = 0
+        c[0].told[i] = 0
         i = i + 1
     i = 0
     while name[i] != 0 and i < 23:

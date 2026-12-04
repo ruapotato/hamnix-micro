@@ -18436,6 +18436,10 @@ def _diag_fd2_is_bridged() -> int32:
         return 1
     if k == DEVFD_PIPE_R:
         return 1
+    # Hamnix Micro: a channel too -- cpu's session, whose fd 2 is the PC's
+    # /mnt/term/dev/cons (user/progs/cpu.ad)
+    if k == DEVFD_CHAN:
+        return 1
     return 0
 
 
@@ -18561,8 +18565,12 @@ def ed_readline() -> int64:
         # early bytes would eat the very command the parent just wrote
         # (e.g. the hamUId terminal selftest). The flush is only needed
         # when stdin is the raw console device (DEVFD_CONS).
+        #
+        # Hamnix Micro: only the console, then.  A file of a 9P server (cpu's
+        # /mnt/term/dev/cons) answers a read when a key comes, so "drain what
+        # is queued" there swallowed every key typed afterwards.
         flush_buf: Array[1, uint8]
-        if sys_fdslot_kind(0, 0) != DEVFD_PIPE_R:
+        if sys_fdslot_kind(0, 0) == DEVFD_CONS:
             settle: int32 = 0
             while settle < 8:
                 drained: int64 = sys_read_nb(0, &flush_buf[0], 1)

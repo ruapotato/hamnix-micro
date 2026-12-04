@@ -256,8 +256,7 @@ class Server:
         count = min(count, self.msize - 24)
         if f.dirdata is not None:
             if off == 0:
-                f.dirdata = [self._stat(os.path.join(f.path, n)) for n in sorted(os.listdir(f.path))
-                             if os.path.exists(os.path.join(f.path, n))]
+                f.dirdata = self._dir_records(f.path)
                 f.diroff = 0
                 f.dirnext = 0
             elif off != f.diroff:
@@ -273,6 +272,11 @@ class Server:
         f.f.seek(off)
         data = f.f.read(count)
         return struct.pack("<I", len(data)) + data
+
+    def _dir_records(self, path):
+        """A directory's stat records, in order."""
+        return [self._stat(os.path.join(path, n)) for n in sorted(os.listdir(path))
+                if os.path.exists(os.path.join(path, n))]
 
     def t_write(self, b):
         fid, off, count = struct.unpack_from("<IQI", b, 0)

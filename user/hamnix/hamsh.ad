@@ -19748,6 +19748,79 @@ def _shv_ref(idx: uint64) -> uint64:
     return str_intern_n(&b[0], k)
 
 
+# Values of the shell's runtime that the language holds (namespace
+# templates, processes, mounts): `box = ns clean { ... }` is evaluated by
+# the runtime and the value stays there, as the variable _pN; the language
+# holds a handle naming it.
+_pv_seq: uint64 = 0
+_pv_val: int32 = 0
+_ev_line: Array[1100, uint8]
+
+
+def pyport_eval(line: Ptr[uint8], n: uint64, out: Ptr[uint64]) -> int64:
+    # run `_r = LINE`; the kind of _r: 0 nil, 1 int (out[0]), 2 bool,
+    # 3 str (out[0] ptr, out[1] length), 4 list (out[0] its length:
+    # pyport_eval_item), 5 a handle (out[0]: N of _pN), -1 an error
+    pre: Ptr[uint8] = cast[Ptr[uint8]]("_r = ")
+    q: uint64 = 0
+    while pre[q] != 0:
+        _ev_line[q] = pre[q]
+        q = q + 1
+    i: uint64 = 0
+    while i < n and q < 1098:
+        _ev_line[q] = line[i]
+        q = q + 1
+        i = i + 1
+    _ev_line[q] = 0
+    eval_status = 0
+    run_source(&_ev_line[0], q)
+    if eval_status != 0:
+        return -1
+    v: int32 = scope_get(str_intern_cstr("_r"))
+    _pv_val = v
+    t: int32 = val_type[cast[uint64](v)]
+    if t == VT_NIL:
+        return 0
+    if t == VT_INT or t == VT_BOOL:
+        out[0] = cast[uint64](val_pay[cast[uint64](v)])
+        return cast[int64](t)
+    if t == VT_STR:
+        sr: uint64 = cast[uint64](val_pay[cast[uint64](v)])
+        out[0] = cast[uint64](str_ptr(sr))
+        out[1] = str_len(sr)
+        return 3
+    if t == VT_LIST:
+        out[0] = v_list_len(v)
+        return 4
+    _pv_seq = _pv_seq + 1
+    b: Array[16, uint8]
+    b[0] = 95
+    b[1] = 112
+    k: uint64 = _cap_num(&b[0], 2, _pv_seq)
+    scope_set(str_intern_n(&b[0], k), v)
+    out[0] = _pv_seq
+    return 5
+
+
+def pyport_eval_item(i: uint64, out: Ptr[uint64]):
+    # the text of item i of the list pyport_eval found
+    e: int32 = v_list_get(_pv_val, i)
+    r: Ptr[uint8] = v_render(e)
+    out[0] = cast[uint64](r)
+    out[1] = cstr_len(r)
+
+
+def pyport_render(idx: uint64, out: Ptr[uint64]):
+    # how the runtime prints its value _pN
+    b: Array[16, uint8]
+    b[0] = 95
+    b[1] = 112
+    k: uint64 = _cap_num(&b[0], 2, idx)
+    r: Ptr[uint8] = v_render(scope_get(str_intern_n(&b[0], k)))
+    out[0] = cast[uint64](r)
+    out[1] = cstr_len(r)
+
+
 def pyport_shvar(idx: uint64, p: Ptr[uint8], n: uint64):
     scope_set(_shv_ref(idx), v_str_ref(str_intern_n(p, n)))
 
@@ -19775,7 +19848,23 @@ def pyport_is_command(name: Ptr[uint8]) -> int32:
     return r
 
 
+def pyport_is_rtfunc(name: Ptr[uint8]) -> int32:
+    # functions of the shell's runtime the language calls through it
+    return _word_in_list("mounts binds", name)
+
+
 def pyport_getenv(name: Ptr[uint8], buf: Ptr[uint8], cap: uint64) -> int64:
+    # $name that is no variable of the language: one of the shell's runtime
+    # (set by `read`, a here-document, inside an `ns { }` ...), else the
+    # environment's
+    sv: int32 = scope_get(str_intern_cstr(name))
+    if sv != 0:
+        r: Ptr[uint8] = v_render(sv)
+        k: uint64 = 0
+        while r[k] != 0 and k < cap:
+            buf[k] = r[k]
+            k = k + 1
+        return cast[int64](k)
     v: Ptr[uint8] = env_get(name)
     if cast[uint64](v) == 0:
         return -1

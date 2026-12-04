@@ -59,7 +59,7 @@ from lib.py.ops import (
     N_INIT_SUBCLASS, N_MODULE, N_QUALNAME, N_FILE, N_MAIN, IT_SEQ, IT_RANGE,
 )
 from lib.py.comp import py_compile, py_syntax_line
-from lib.py.cmd import py_run_cmd, py_shquote, py_shname, py_command_value, py_cmd_shadowed, py_command_value_run
+from lib.py.cmd import py_run_cmd, py_shquote, py_shname, py_command_value, py_cmd_shadowed, py_command_value_run, py_shell_eval
 
 extern def pyport_shell(line: Ptr[uint8], n: uint64) -> int32     # run a hamsh command line: its status
 extern def pyport_read_file(path: Ptr[uint8], n_out: Ptr[uint64]) -> uint64   # the file's bytes (stable until pyport_read_done), 0 = none
@@ -1640,7 +1640,11 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
                     return cast[int64](ip) + 2
                 py_cmd_shadowed(fw)
                 return -1
-        rr: uint32 = py_run_cmd(_top(), cast[int32](fl2 & 1))
+        rr: uint32 = 0
+        if (fl2 & 4) != 0:
+            rr = py_shell_eval(_top())
+        else:
+            rr = py_run_cmd(_top(), cast[int32](fl2 & 1))
         if rr == 0:
             return -1
         if (fl2 & 3) == 2:

@@ -58,7 +58,7 @@ from lib.py.vm import (
 )
 from lib.py.comp import py_compile
 from lib.py.io import py_open, py_os_call, py_file_method
-from lib.py.cmd import py_cmdres_method
+from lib.py.cmd import py_cmdres_method, py_shv_method, py_shm_call
 from lib.py.pstruct import py_struct_call
 
 extern def pyport_shell(line: Ptr[uint8], n: uint64) -> int32
@@ -1754,6 +1754,14 @@ def _method_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         return py_os_call(id - 600, base, n, kwn)
     if id >= 620 and id < 630:
         return py_struct_call(id - 620, base, n, kwn)
+    if id >= 650 and id < 660:
+        if n < 1:
+            return py_raise_c(E_TYPE, "method needs an object")
+        return py_shv_method(id - 650, base, n, kwn)
+    if id >= 660 and id < 670:
+        if n < 1:
+            return py_raise_c(E_TYPE, "method needs an object")
+        return py_shm_call(id - 660, base, n, kwn)
     if id >= 630 and id < 650:
         if n < 1:
             return py_raise_c(E_TYPE, "method needs an object")

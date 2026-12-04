@@ -74,6 +74,7 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32, mmio_write8
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, thread_yield, tty_fg_pgid, WAIT_FOREVER, WAKE_TIMEOUT, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set
+from kernel.kdump import kdump_print
 from kernel.exit import exit_report_hook, exit_report_set
 from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kmsg_take, kmsg_pending, kputs, kput_u64
 from drivers.tty.conmux import mux_leave_drops, mux_init, mux_on, mux_leave_req, mux_work, mux_session, mux_idle, mux_last_rx, mux_share_want, mux_share_on, mux_grace_until, mux_fbuf, mux_rxn, mux_echo_n, mux_rx_byte, mux_frame_out, mux_ctl_out, mux_hello_out, mux_flags, mux_ack_due, mux_ack_out, mux_used0, mux_ring_get, mux_reset_take, mux_reset_set, mux_reader, mux_touch, mux_work_done, mux_echo_put, mux_echo_take, mux_enter_state, mux_leave_state, mux_request_leave, mux_wq, MUX_MAXP, MUX_WK_HELLO, MUX_WK_PONG, MUX_WK_SHARE, MUX_END_QUIT, MUX_END_SILENCE, MUX_END_GARBAGE, MUX_SQUELCH
@@ -954,6 +955,9 @@ def console_input(ch: uint32):
         _ring_put(c)
         wq_wake_all(&con_wq)
         sched_poll_wake()
+        return
+    if c == 28:                                     # Ctrl-\: the kernel's state (kernel/kdump.ad)
+        kdump_print()
         return
     if con_mode == CON_RAW:
         # Ctrl-C ends the foreground process group, if a shell has named one

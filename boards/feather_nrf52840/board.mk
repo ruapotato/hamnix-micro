@@ -104,7 +104,12 @@ BOARD_IMAGE_MK := boot/nrf52/stage0.mk
 #          which 2,092 were left for its matcher, which recurses with the
 #          pattern's nesting: 3,000 are left now)
 #   8192   the shell (below)
+#   6144   import and cpu: the signature's crypto (SHA-512, Ed25519) runs on
+#          the program's stack, as exportfs's does (4,696 bytes used there
+#          on the real board)
 STACK_DEFAULT_BOARD := 2048
+STACK_import := 6144
+STACK_cpu := 6144
 STACK_wc := 3072
 STACK_df := 3072
 STACK_exportfs := 6144

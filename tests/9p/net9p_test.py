@@ -216,14 +216,14 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
         t = con.sh("import '192.168.7.1:%d' / /n/pc ; ls /n/pc ; cat /n/pc/readme" % p_open, 120 * slow)
         check(t is not None and "from the pc" in t and re.search(r"^sub$", t, re.M) and re.search(r"^big$", t, re.M),
               "import 192.168.7.1:%d / /n/pc: the PC's tree listed and read on the device" % p_open)
-        t = con.sh("cat /n/pc/big > /tmp/big ; wc -c /tmp/big", 240 * slow)
+        t = con.sh("wc -c /n/pc/big", 240 * slow)
         check(t is not None and re.search(r"^\s*20000\b", t, re.M), "a 20000-byte file of the PC read whole")
-        t = con.sh("cp /bin/hello /n/pc/hello.dev ; cp /tmp/big /n/pc/big.back ; echo made-on-the-device > /n/pc/note", 240 * slow)
+        t = con.sh("cp /bin/hello /n/pc/hello.dev ; cp /n/pc/big /n/pc/big.back ; echo made-on-the-device > /n/pc/note", 240 * slow)
         hd = os.path.join(share, "hello.dev")
         check(os.path.exists(hd) and open(hd, "rb").read() == open(os.path.join(build, "user/hello"), "rb").read(),
               "/bin/hello copied to the PC through the import is the build's file")
         bb = os.path.join(share, "big.back")
-        check(os.path.exists(bb) and open(bb, "rb").read() == big, "the 20000 bytes written back to the PC are what was read")
+        check(os.path.exists(bb) and open(bb, "rb").read() == big, "the 20000 bytes copied through the device (read from the PC, written back to it) are unchanged")
         check(open(os.path.join(share, "note")).read() == "made-on-the-device\n" if os.path.exists(os.path.join(share, "note")) else False,
               "a redirection to a new file of the PC (Tcreate, Twrite)")
         t = con.sh("import '192.168.7.1:%d' /sub /n/sub ; cat /n/sub/inner ; cat /proc/9p" % p_open, 120 * slow)
@@ -266,20 +266,26 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
                     return True
                 time.sleep(0.1)
             return False
+        def typ(b):
+            try:
+                p.stdin.write(b)
+                p.stdin.flush()
+            except OSError:
+                pass
         ok1 = until(r"hamsh\$ $", 120 * slow)
-        p.stdin.write(inp)
-        p.stdin.flush()
+        typ(inp)
         ok2 = until(r"^typed-at-the-pc$", 60 * slow)
         time.sleep(3 * slow)
+        t = con.sh("ps", 60 * slow)
+        for l in (t or "").splitlines():
+            if re.search(r" (cpu|hamsh|netd)$", l):
+                info("during the session: " + l.strip())
         t0 = time.monotonic()
-        p.stdin.write(b"\x03")
-        p.stdin.flush()
-        p.stdin.write(b"echo after-the-interrupt\r")
-        p.stdin.flush()
+        typ(b"\x03")
+        typ(b"echo after-the-interrupt\r")
         ok3 = until(r"^after-the-interrupt$", 25 * slow)
         dt = time.monotonic() - t0
-        p.stdin.write(b"exit 5\n")
-        p.stdin.flush()
+        typ(b"exit 5\n")
         try:
             rc = p.wait(timeout=60 * slow)
         except subprocess.TimeoutExpired:

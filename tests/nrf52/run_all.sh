@@ -21,6 +21,8 @@
 #   renode9p*    9P from the host over the emulated console UART; again with
 #                every UARTE interrupt 20 ms late; the one-byte driver's
 #                image under the same delay must fail
+#   renode_net9p import and cpu over TCP through the USB network function
+#                (tests/9p/net9p_usb.py)
 #   renodemux    the console line shared: terminal, 9P both ways, a
 #                damaged line, the host tool killed (renode_mux.sh)
 #   renodemem    the same image out of memory (renode_mem.sh)
@@ -216,6 +218,16 @@ nettest() {
     [ $rc = 0 ] && [ "$(grep -c '^\[net\] ok: ' $L/net.out)" = 34 ]
 }
 step renode_net nettest
+# 9P across machines over TCP through the same NCM function, its frames
+# relayed to passt (the PC's user-mode network, no root): import and cpu
+# (tests/9p/net9p_usb.py with tests/9p/net9p_test.py's checks; docs/9p.md).
+net9ptest() {
+    python3 -I tests/9p/net9p_usb.py $B $L/net9p > $L/net9p.out 2>&1; rc=$?
+    [ $rc = 77 ] && { tail -1 $L/net9p.out; return 77; }
+    grep -v '^\[net9p\] ok: ' $L/net9p.out
+    [ $rc = 0 ] && [ "$(grep -c '^\[net9p\] ok: ' $L/net9p.out)" = 27 ]
+}
+step renode_net9p net9ptest
 # The image built with the one-byte UARTE driver boots too (the way back).
 step renode_onebyte bash tests/nrf52/renode_onebyte.sh
 # The firmware self-update (docs/update.md).

@@ -255,7 +255,7 @@ def main(build, out, mod=None):
         passt = subprocess.Popen([PASST, "-f", "-1", "-q", "--socket", psock, "-4", "-a", "192.168.7.2", "-n", "24",
                                   "-g", "192.168.7.1", "--no-dhcp", "--no-ndp", "--no-ra", "--no-dhcpv6",
                                   "-t", "127.0.0.1/%d:17013" % cpu_port, "-t", "127.0.0.1/%d:7007" % echo_port,
-                                  "-u", "none", "-T", "none", "-U", "none"],
+                                  "-u", "none"],
                                  stdout=open(os.path.join(out, "passt.log"), "wb"), stderr=subprocess.STDOUT)
         sk = None
         for _ in range(100):
@@ -267,7 +267,8 @@ def main(build, out, mod=None):
                 sk.close()
                 sk = None
                 time.sleep(0.1)
-        T.check(sk is not None, "passt: the PC's user-mode network for the frames")
+        if not T.check(sk is not None, "passt: the PC's user-mode network for the frames"):
+            return
         br = Bridge(m, nin, nout, sk)
         threading.Thread(target=br.run, daemon=True).start()
         t = con.sh("mount -a /srv/net /net ; cat /net/ipifc", 60)

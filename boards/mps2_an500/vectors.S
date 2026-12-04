@@ -48,9 +48,11 @@ hmicro_vectors:
         .endr
         .word   model_timer_handler     /* IRQ 8: TIMER0 (weak): the kit
                                            test's sound clock             */
-        .rept   5                       /* external interrupts 9..13      */
+        .rept   4                       /* external interrupts 9..12      */
         .word   irq_default_handler
         .endr
+        .word   lan9118_irq_handler     /* IRQ 13 (weak): the LAN9118
+                                           Ethernet controller (/net/ether0) */
         .word   dma0_irq_handler        /* IRQ 14 (weak): the kit test's
                                            eDMA model raises the Teensy's
                                            DMA channel 0 interrupt here    */

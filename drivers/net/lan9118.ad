@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the SMSC LAN9118 Ethernet controller of QEMU's MPS2
+# machines (mps2-an500 at 0xA0000000, mps2-an386 at 0x40200000; interrupt
+# 13 on both) as
+# /net/ether0, the interface netd speaks IPv4 on (docs/net.md).  The files
+# are those of the USB network function (drivers/usb/net.ad), so netd, ping,
+# nc, ssh, import and cpu run on the QEMU boards unchanged:
+#
+#   /net/ether0/data   read: one frame (14..1514 bytes, no FCS); waits for
+#                      one.  write: one frame; returns when it is in the
+#                      controller's transmit FIFO
+#   /net/ether0/addr   this end's MAC address, 12 hex digits
+#   /net/ether0/ctl    the link, counters
+#
+# QEMU connects it to whatever -nic says; the tests use its user-mode
+# network (slirp: `-nic user,net=192.168.7.0/24,host=192.168.7.1,...`), so
+# the device is 192.168.7.2 as on the USB link and 192.168.7.1 is the PC
+# itself (the PC's 127.0.0.1), with no root and no change to the PC's
+# network.  EMULATOR ONLY: written against QEMU's model (hw/net/lan9118.c)
+# and SMSC's data sheet as far as the model goes: FIFOs read and written
+# by the processor (no DMA), soft reset, the MAC's registers through
+# MAC_CSR_CMD/DATA, the receive status FIFO's level interrupt.
+#
+#   +0x00 RX_DATA_FIFO   +0x20 TX_DATA_FIFO   +0x40 RX_STATUS_FIFO
+#   +0x50 ID_REV  +0x54 IRQ_CFG  +0x58 INT_STS  +0x5C INT_EN  +0x64 BYTE_TEST
+#   +0x70 TX_CFG  +0x74 HW_CFG  +0x7C RX_FIFO_INF  +0x80 TX_FIFO_INF
+#   +0x84 PMT_CTRL  +0xA4 MAC_CSR_CMD  +0xA8 MAC_CSR_DATA
+# MAC registers: 1 MAC_CR (bit 2 RXEN, bit 3 TXEN), 2 ADDRH, 3 ADDRL.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed
+from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2
+from fs.ns import ns_add, NS_BIND
+
+e_base: uint64 = 0x40200000          # lan9118_init's argument
+E_IRQ: uint32 = 13
+E_FRAME_MAX: uint32 = 1514
+
+e_ok: uint32 = 0
+e_mac: Array[6, uint8]
+e_wq: WaitQueue
+e_in_frames: uint64 = 0
+e_in_bytes: uint64 = 0
+e_in_bad: uint64 = 0
+e_out_frames: uint64 = 0
+e_out_bytes: uint64 = 0
+e_irqs: uint64 = 0
+
+
+def _rd(o: uint64) -> uint32:
+    return mmio_read32(e_base + o)
+
+
+def _wr(o: uint64, v: uint32):
+    mmio_write32(e_base + o, v)
+
+
+def _csr_wait():
+    n: uint32 = 0
+    while (_rd(0xA4) & 0x80000000) != 0 and n < 100000:
+        n = n + 1
+
+
+def _mac_rd(r: uint32) -> uint32:
+    _csr_wait()
+    _wr(0xA4, 0xC0000000 | r)           # busy, read
+    _csr_wait()
+    return _rd(0xA8)
+
+
+def _mac_wr(r: uint32, v: uint32):
+    _csr_wait()
+    _wr(0xA8, v)
+    _wr(0xA4, 0x80000000 | r)           # busy, write
+    _csr_wait()
+
+
+# The receive status FIFO has a frame: wake the reader.  The interrupt is
+# taken off until the reader has emptied the FIFO (the level would raise it
+# again at once).
+def lan9118_irq_handler():
+    e_irqs = e_irqs + 1
+    _wr(0x5C, 0)                        # INT_EN: nothing until the reader is done
+    _wr(0x58, 0xFFFFFFFF)               # INT_STS: clear
+    wq_wake_all(&e_wq)
+
+
+def _data_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    irq: uint32 = cpu_irq_save()
+    while 1 == 1:
+        while ((_rd(0x7C) >> 16) & 0xFF) == 0:
+            _wr(0x5C, 8)                # INT_EN: RSFL, the receive status FIFO's level
+            wq_wait(&e_wq, 100)         # (and a look every 100 ms, whatever the interrupt does)
+            if thread_killed() != 0:
+                cpu_irq_restore(irq)
+                return -4
+        st: uint32 = _rd(0x40)          # RX_STATUS_FIFO: length (with the FCS) in 29:16, bit 15 error
+        l: uint32 = (st >> 16) & 0x3FFF
+        words: uint32 = (l + 3) / 4
+        bad: uint32 = cast[uint32]((st & 0x8000) != 0 or l < 18 or l > E_FRAME_MAX + 4)
+        got: uint64 = 0
+        k: uint32 = 0
+        while k < words:
+            w: uint32 = _rd(0)
+            j: uint32 = 0
+            while j < 4:
+                o: uint64 = cast[uint64](k * 4 + j)
+                if bad == 0 and o + 4 < cast[uint64](l) and o < n:
+                    buf[o] = cast[uint8]((w >> (8 * j)) & 0xFF)
+                    got = o + 1
+                j = j + 1
+            k = k + 1
+        if bad != 0:
+            e_in_bad = e_in_bad + 1
+            continue
+        e_in_frames = e_in_frames + 1
+        e_in_bytes = e_in_bytes + got
+        cpu_irq_restore(irq)
+        return cast[int64](got)
+    cpu_irq_restore(irq)
+    return 0
+
+
+def _data_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if n < 14 or n > cast[uint64](E_FRAME_MAX):
+        return dt_fail(-22, "ether0: a frame is 14 to 1514 bytes")
+    l: uint32 = cast[uint32](n)
+    irq: uint32 = cpu_irq_save()
+    t: uint32 = 0
+    while (_rd(0x80) & 0xFFFF) < l + 8:  # TX_FIFO_INF: bytes free in the data FIFO
+        cpu_irq_restore(irq)
+        t = t + 1
+        if t > 1000000:
+            return dt_fail(-5, "ether0: the transmitter does not drain")
+        irq = cpu_irq_save()
+    _wr(0x20, 0x3000 | l)               # command A: first and last segment, l bytes
+    _wr(0x20, (l << 16) | l)            # command B: tag, packet length
+    k: uint32 = 0
+    while k < l:
+        w: uint32 = 0
+        j: uint32 = 0
+        while j < 4:
+            if k + j < l:
+                w = w | (cast[uint32](buf[k + j]) << (8 * j))
+            j = j + 1
+        _wr(0x20, w)
+        k = k + 4
+    e_out_frames = e_out_frames + 1
+    e_out_bytes = e_out_bytes + n
+    cpu_irq_restore(irq)
+    return cast[int64](n)
+
+
+def _mac(o: Ptr[DtOut]):
+    i: uint32 = 0
+    while i < 6:
+        dt_x2(o, cast[uint32](e_mac[i]))
+        i = i + 1
+
+
+def _addr_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[16, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 16
+    _mac(&o)
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+def _ln(o: Ptr[DtOut], a: Ptr[uint8], v: uint64):
+    dt_s(o, a)
+    dt_u(o, v)
+    dt_c(o, 10)
+
+
+def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[256, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 256
+    dt_s(&o, "link up, lan9118\naddr ")
+    _mac(&o)
+    dt_s(&o, "\nhost ffffffffffff\nmtu 1514\n")    # the peer is learnt from its first frame (netd)
+    _ln(&o, "in_frames ", e_in_frames)
+    _ln(&o, "in_bytes ", e_in_bytes)
+    _ln(&o, "in_bad ", e_in_bad)
+    _ln(&o, "out_frames ", e_out_frames)
+    _ln(&o, "out_bytes ", e_out_bytes)
+    _ln(&o, "irqs ", e_irqs)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+# Find and start the controller; its files under /dev/net/ether0, bound at
+# /net.  0, or -1 when there is none.
+def lan9118_init(base: uint64) -> int32:
+    e_base = base
+    if _rd(0x64) != 0x87654321:         # BYTE_TEST
+        return -1
+    _wr(0x74, 1)                        # HW_CFG: soft reset
+    n: uint32 = 0
+    while (_rd(0x74) & 1) != 0 and n < 100000:
+        n = n + 1
+    n = 0
+    while (_rd(0x84) & 1) == 0 and n < 100000:   # PMT_CTRL: ready
+        n = n + 1
+    lo: uint32 = _mac_rd(3)             # ADDRL: bytes 0..3 of the address QEMU gave it
+    hi: uint32 = _mac_rd(2)             # ADDRH: bytes 4, 5
+    e_mac[0] = cast[uint8](lo & 0xFF)
+    e_mac[1] = cast[uint8]((lo >> 8) & 0xFF)
+    e_mac[2] = cast[uint8]((lo >> 16) & 0xFF)
+    e_mac[3] = cast[uint8]((lo >> 24) & 0xFF)
+    e_mac[4] = cast[uint8](hi & 0xFF)
+    e_mac[5] = cast[uint8]((hi >> 8) & 0xFF)
+    wq_init(&e_wq)
+    _wr(0x70, 6)                        # TX_CFG: TX_ON, statuses may be dropped (TXSAO)
+    _mac_wr(1, 0x0C)                    # MAC_CR: RXEN, TXEN
+    _wr(0x58, 0xFFFFFFFF)
+    _wr(0x5C, 8)                        # INT_EN: RSFL
+    _wr(0x54, 0x111)                    # IRQ_CFG: IRQ_EN, active high, push-pull
+    cast[Ptr[volatile uint8]](0xE000E400 + cast[uint64](E_IRQ))[0] = 0x80     # kernel-aware priority
+    mmio_write32(0xE000E100, cast[uint32](1) << E_IRQ)
+    e_ok = 1
+    devtree_add("net/ether0/data", cast[uint64](&_data_rd), cast[uint64](&_data_wr), 0)
+    devtree_add("net/ether0/addr", cast[uint64](&_addr_rd), 0, 0)
+    devtree_add("net/ether0/ctl", cast[uint64](&_ctl_rd), 0, 0)
+    ns_add(0, "/net", "#c/net", 0, NS_BIND)
+    return 0

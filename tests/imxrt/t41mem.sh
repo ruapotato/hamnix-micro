@@ -21,12 +21,24 @@
 # What this does NOT emulate: the Teensy's clocks and peripherals, cache and
 # bus timing, and the kernel's static data living in 256 KB of DTCM (the
 # sizes are the same; QEMU's RAM is larger).
+#
+# Programs from the card (both runs): the card is build/sd.img with a /bin
+# holding the Teensy's seq (not in this image's /bin: found by PATH), the
+# QEMU board's seq (built for another board: refused) and a text file
+# (not a program: refused); a program copied to the card and to /tmp runs.
+#
+# T41_PSRAM_MB=7: the same session with 7 MB of PSRAM (the stand-in of
+# tests/imxrt/t41image.sh: the 6 MB of program memory 8 MB give) and more checks: /proc/meminfo and free show it,
+# a program that may grow to 256 KB (sort) is placed in it, the shell is not
+# (FASTMEM), a second shell goes there when on-chip RAM has no slot for it.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ADDER="${ADDER:-../adder}"
 AC="$(cd "$ADDER" && pwd)/build/cutover/host_ac.elf"
 T=build/teensy41
-B=build/imxrt/t41mem; mkdir -p $B
+PS="${T41_PSRAM_MB:-0}"
+B=build/imxrt/t41mem; [ "$PS" != 0 ] && B=build/imxrt/t41mem-psram
+mkdir -p $B
 QEMU="${QEMU:-qemu-system-arm}"
 fails=0
 ok()  { echo "[t41mem] ok: $1"; }
@@ -34,14 +46,17 @@ bad() { echo "[t41mem] FAIL: $1"; fails=$((fails+1)); }
 expect() { if grep -Eq -- "$3" "$2"; then ok "$1"; else bad "$1 (no match for /$3/)"; fi; }
 for f in $T/hmicro.elf $T/user/hamsh build/startup.o build/sd.img; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
 CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
-T41_TAG=t41mem; T41_SWAPS=""; T41_OBJS=""
-PROGS="hello ptest halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname cmp"
+T41_TAG=t41mem; T41_SWAPS=""; T41_OBJS=""; [ "$PS" != 0 ] && T41_TAG=t41mem-psram
+PROGS="hello ptest halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname cmp sort sleep free"
 . tests/imxrt/t41image.sh
 t41_image || exit 1
 
+# the card: build/sd.img and a /bin of programs to run from it
+cp build/sd.img $B/card.img && mmd -i $B/card.img ::bin && mcopy -i $B/card.img $T/user/seq ::bin/seq \
+    && mcopy -i $B/card.img build/user/seq ::bin/qseq && mcopy -i $B/card.img tests/sd/readme.txt ::bin/junk || exit 1
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot"
 rm -f $B/uart.in; mkfifo $B/uart.in; : > $B/shell.out
-timeout 400 "$QEMU" $QFLAGS -device loader,file=build/sd.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
+timeout 400 "$QEMU" $QFLAGS -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
 wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 600 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }
 say() { printf "$1" >&9; }
@@ -91,6 +106,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh "echo 'echo script piped | wc' >> /tmp/s.hsh"
     sh 'source /tmp/s.hsh'
     sh 'cp /tmp/s.hsh /tmp/s2.hsh'
+    sh "echo 'cat /proc/blocks' >> /tmp/s2.hsh"
     sh "echo 'exit 5' >> /tmp/s2.hsh"
     shn 'hamsh /tmp/s2.hsh'
     sh 'echo second shell status $status'
@@ -103,6 +119,20 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'uname -a'
     sh 'which uptime history'
     sh 'echo same start > /tmp/c1 ; echo same > /tmp/c2 ; cmp /tmp/c1 /tmp/c2'
+    # programs from the card (docs/handbook.md 5.4)
+    sh 'echo path is $PATH'
+    sh 'seq 7 9'
+    sh 'which seq'
+    sh '/sd/bin/qseq 1 2 ; echo foreign status $status'
+    sh '/sd/bin/junk ; echo junk status $status'
+    sh 'cp /sd/bin/seq /tmp/seq2 ; /tmp/seq2 11 12'
+    sh 'cp /bin/uname /sd/bin/myuname ; myuname'
+    sh 'rm /sd/bin/myuname /tmp/seq2 /tmp/pattern /tmp/copy'
+    # where the memory is: the shell, and sort (may grow to 256 KB), which
+    # reads the list itself
+    sh 'sort /proc/blocks'
+    sh 'free'
+    sh 'cat /proc/meminfo'
     say 'halt 0\r'
 else
     bad "the shell never printed its prompt"
@@ -148,6 +178,30 @@ expect "which: a built-in" $S '^history: shell built-in$'
 expect "cmp" $S '^/tmp/c1 /tmp/c2 differ: byte 5, line 1$'
 n12="$(grep -cE '^1 2 [78]$' $S)"
 [ "$n12" = 12 ] && ok "a loop of 12 pipelines, 24 processes one after another (the shell's arenas and collector at the Teensy sizes)" || bad "the loop of 12 pipelines printed $n12 counts"
+expect "PATH: /bin, then the card's and the flash's /bin" $S '^path is /bin:/sd/bin:/n/flash/bin$'
+expect "a program on the card found by PATH (/sd/bin/seq, not in /bin)" $S '^9$'
+expect "which finds it there" $S '^/sd/bin/seq$'
+expect "a program built for another board is refused, with the reason" $S '^/sd/bin/qseq: exec: built for qemu-mps2, this is teensy41$'
+expect "... status 126" $S '^foreign status 126$'
+expect "a file that is not a program is refused, with the reason" $S '^/sd/bin/junk: exec: not a 32-bit little-endian ELF file$'
+expect "... status 126" $S '^junk status 126$'
+expect "a program copied from the card to /tmp runs from there (its code loaded into RAM)" $S '^12$'
+expect "installed: cp /bin/uname /sd/bin/myuname; myuname" $S '^Hamnix Micro$'
+if [ "$PS" != 0 ]; then
+    expect "psram: /proc/meminfo: 7 MB of PSRAM" $S '^ExtRAM: +7168 kB$'
+    expect "psram: 6 MB of it program memory" $S '^ExtArena: +6144 kB$'
+    expect "psram: a quarter, in whole MB, for file data (less the heap's own words)" $S '^ExtFileHeap: +102[0-4] kB$'
+    expect "psram: free shows the pools" $S '^psram: +6144 +[0-9]+$'
+    expect "psram: free: on-chip program memory" $S '^ram: +704 +[0-9]+$'
+    expect "psram: sort (may grow to 256 KB) is placed in PSRAM" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram sort$'
+    expect "psram: cat (small) in on-chip RAM" $S '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +cat$'
+    expect "psram: the shell in on-chip RAM (FASTMEM), at the arena's start" $S '^ +[0-9]+ 60800000 +[0-9]+ ram +hamsh$'
+    expect "psram: a second shell (FASTMEM) in on-chip RAM too, where a 512 KB slot is left" $S '^ +[0-9]+ 60880000 +[0-9]+ ram +hamsh$'
+else
+    expect "no psram: no Ext lines in /proc/meminfo" $S '^ProgArena: +704 kB$'
+    grep -q '^ExtRAM:' $S && bad "no psram: an ExtRAM line" || ok "no psram: /proc/meminfo has no ExtRAM line"
+    expect "no psram: sort in on-chip RAM" $S '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +sort$'
+fi
 nmark="$(grep -c '^0 0 0$' $S)"
 [ "$nmark" = "$m" ] && ok "all $m commands were answered" || bad "$nmark of $m commands answered"
 echo "[t41mem] $fails failures"

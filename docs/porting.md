@@ -162,10 +162,13 @@ matter, with the Feather's values:
 | `lib/regex.ad`, `user/hamnix/grep.ad`, `ls.ad`, `lib/passwd/passwd.ad` | grep's tables, ls's listing, the passwd table | the boards' `progs.ad` |
 | `board.mk` | `STACK_<prog>`, `STACK_DEFAULT_BOARD` | 64 / 32 / 8 KB for the shell |
 
-**Flash is a knob too.** `OPT` is the C compiler's optimisation level for
-everything in the image (default `-O2`); the Feather sets `-Oz`, which
-halves its kernel (228 KB to 127 KB) and takes a fifth off `/bin`, because
-its bootloader drops everything at or above 0xAD000. `-Oz` makes LLVM call
+**Flash is a knob too.** `OPT` is the optimisation level for everything
+in the image (default `-O2`), given to clang and to the Adder compiler
+alike: clang compiling a `.ll` takes `minsize`/`optsize` from the IR, so
+only host_ac's `-Oz` makes the Adder code small. The Feather sets `-Oz`,
+which halves its kernel (228 KB to 127 KB) and takes a fifth off `/bin`,
+because its bootloader drops everything at or above 0xAD000; since the
+compiler is given it too (2026-12-03) the kernel is another 47 KB smaller. `-Oz` makes LLVM call
 `__aeabi_llsl`, `__aeabi_llsr` and `__aeabi_lasr` for 64-bit shifts; they
 are in `arch/armv7m/aeabi.S`. `PROGS_SKIP` names the programs a board's
 `/bin` leaves out. Print the sizes with `llvm-size -A build/<board>/hmicro.elf`

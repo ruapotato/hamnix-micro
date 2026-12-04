@@ -303,6 +303,34 @@ Flash, at this commit (`llvm-nm build/feather-nrf52840/hmicro.elf`;
 code: `__text_end` 0x5EE10 -> 0x5EF08, leaving 4,344 bytes of the kernel's
 room (the table above is older).
 
+**`-Oz` for the compiler too (2026-12-03).** Until then only clang was
+given `-Oz`: clang compiling Adder's `.ll` takes `minsize`/`optsize` from the
+IR, and the kernel's IR had neither (the programs' only `optsize`, from
+`PROG_AFLAGS := --llvm-optsize`), so loops were still unrolled (the RNG's
+wait loop four times over) and functions inlined with the speed threshold.
+The Makefile now gives host_ac the same `-O` (`AOPT`), and every function
+is `minsize optsize`, as clang makes C at `-Oz`. The same commit's numbers:
+
+| | before | after |
+|--|--|--|
+| `__text_end` (kernel code and constants from 0x28000) | 0x5EF08 (225,032 bytes) | 0x53610 (177,680) |
+| **the kernel's room** below 0x60000 | **4,344** | **51,696** |
+| base `/bin` (8 programs; `hamsh` 172,396 -> 144,924) | | 27 KB less |
+| all 51 programs, stripped | 389,668 | 342,676 |
+| overflow part (43 programs) | 0xAD000..0xDF4C8 | 0xAD000..0xDABF8 |
+| base image (stage-0 and the system, CRC'd length) | 414,464 | 386,112 |
+
+On the real board (the same build installed with `tools/hmflash.py`):
+`ssh -T` X25519 390 -> 410 ms, Ed25519 key 690 -> 710, sign 680 -> 710,
+verify 1360 -> 1430 (about 5 % slower); an ssh login 3.75 -> 4.08 s;
+`cat /bin/hamsh` through ssh about 132 -> 116 KB/s after the login.
+`/proc/stacks` after ssh sessions: the most an ended process used of its
+kernel stack 1,640 -> 1,632 bytes, the most user stack 4,816 -> 4,824 (ssh),
+the handler stack 240 -> 264 of 2,048 (boot code 672 -> 832): the stack
+sizes in this directory still hold. If the crypto's speed matters more than
+its flash, `ssh` and `netd` could be built `-O2` (each program is one module;
+at -O2 they are 3.7 and 2.7 KB larger): not done.
+
 With the overflow part in use the MPU window of `/bin` is one 1 MB region
 with sub-regions 3..6 enabled, 0x60000..0xE0000: the kernel's code below
 it and the bootloader above it stay closed to processes.

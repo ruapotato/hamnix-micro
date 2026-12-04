@@ -423,3 +423,8 @@ key enter
 sh 'play "/sd/music/A long tone.wav" &'     # 8 s: still playing at the next line
 sh 'cat /proc/blocks'
 sh 'sleep 9'
+
+# ---- threads in a process and 9P with many requests at once (docs/handbook.md,
+# sections 6 and 10): the same programs as make test's shell session
+sh 'thrtest'
+sh 'p9test 3'

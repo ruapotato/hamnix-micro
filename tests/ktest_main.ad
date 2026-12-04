@@ -1273,6 +1273,13 @@ def test_proc():
     c2: int64 = run_prog("/bin/ptest", "thread", nul, nul)
     printk2("   ptest cwd -> %d, thread -> %d\n", cast[uint64](code), cast[uint64](c2))
     check(cast[uint32](code == 5 and c2 == 38), "proc: working directory is per process; a process cannot start threads (ENOSYS)")
+    # threads inside a process (kernel/thr.ad): thrtest's own checks, then
+    # nothing of its threads, stacks or blocks may be left
+    code = run_prog("/bin/thrtest", nul, nul, nul)
+    thread_sleep(50)
+    check(cast[uint32](code == 0), "threads: a process with several threads (thrtest: locks, semaphores, threadint, exits, faults, notes)")
+    check(cast[uint32](parena_live() == plive0 and kheap.n_live == klive0 and threads_in_use() == thr0 and vfs_open_count() == open0), "threads: after thrtest's 20 processes and 25 threads: no slot, kernel stack, block or open file left behind")
+    run_prog("/bin/thrtest", "bench", nul, nul)
     code = run_prog("/bin/ptest", "orphan", nul, nul)
     live_mid: uint32 = threads_in_use()
     thread_sleep(120)

@@ -4,9 +4,13 @@
 # mounts, tested from user space against exportfs (fs/p9c.ad,
 # user/progs/exportfs.ad, lib/thread.ad).
 #
-#     p9test [N]     prints "p9 ok: ..." or "p9 FAIL: ..." per check; exit
+#     p9test [N [R]] prints "p9 ok: ..." or "p9 FAIL: ..." per check; exit
 #                    status 0 when all pass.  N more servers are mounted
-#                    besides the first (default 5; the Feather has room for 1).
+#                    besides the first (default 5; the Feather has room for 1);
+#                    R reads wait in the server at once (default 3; 2 where
+#                    the kernel heap has room for no more threads: each is a
+#                    3.5 KB kernel stack on the Feather, and each request in
+#                    flight beside the first borrows a message buffer).
 #
 # The first server is exportfs serving / from a namespace in which its
 # /fd/12 is the read end of a pipe this program writes: a read of
@@ -214,6 +218,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if argc > 1:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
         nmore = cast[uint32](a[0] - 48)
+    nread: uint32 = 3
+    if argc > 2:
+        a2: Ptr[uint8] = cast[Ptr[uint8]](argv[2])
+        nread = cast[uint32](a2[0] - 48)
+        if nread < 1 or nread > 3:
+            nread = 3
     # names a run that was cut short may have left in /srv
     sys_remove("/srv/p9t")
     k0: uint32 = 1
@@ -283,22 +293,28 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     got[1] = 0
     got[2] = 0
     r0: int32 = thr_new(t_reader, 0, 1024)
-    r1: int32 = thr_new(t_reader, 1, 1024)
-    r2: int32 = thr_new(t_reader, 2, 1024)
+    r1: int32 = 0
+    r2: int32 = 0
+    if nread > 1:
+        r1 = thr_new(t_reader, 1, 1024)
+    if nread > 2:
+        r2 = thr_new(t_reader, 2, 1024)
     sys_sleep_ms(80)
     v = slurp("/n/p9t/tmp/p9file")      # a file in /: no kernel buffer to render, as /proc's would need
     peak: int64 = p9stat("p9t", 3)
     k: uint32 = 0
-    while k < 3:
+    while k < nread:
         sys_write(wfd, "xy", 2)
         sys_sleep_ms(40)
         k = k + 1
     thr_join(r0, cast[Ptr[int64]](0))
-    thr_join(r1, cast[Ptr[int64]](0))
-    thr_join(r2, cast[Ptr[int64]](0))
+    if nread > 1:
+        thr_join(r1, cast[Ptr[int64]](0))
+    if nread > 2:
+        thr_join(r2, cast[Ptr[int64]](0))
     info("peak, bytes read", peak, got[0] + got[1] + got[2])
     info("the fourth request read", v, 0)
-    check(cast[uint32](v == 15 and peak >= 4 and got[0] + got[1] + got[2] == 6), "three reads wait in the server at once while a fourth request is answered (4 tags in flight)")
+    check(cast[uint32](v == 15 and peak >= cast[int64](nread + 1) and got[0] + got[1] + got[2] == cast[int64](2 * nread)), "reads wait in the server at once (three; two with R = 2) while one more request is answered (all those tags in flight)")
     # 4. more mounts than the four there used to be
     nm: uint32 = 0
     k = 0

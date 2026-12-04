@@ -109,6 +109,14 @@ for line in script:
         if not wait_for('0 0 0', marks, 60):
             print(f"uart_session: no answer to command #{marks} ({arg})", file=sys.stderr)
             fails += 1
+    elif op == 'shl':
+        # as sh, for a command that runs long in the emulator (up to 300 s)
+        marks += 1
+        send(arg + '\r')
+        send('wc < /dev/null\r')
+        if not wait_for('0 0 0', marks, 300):
+            print(f"uart_session: no answer to command #{marks} ({arg})", file=sys.stderr)
+            fails += 1
     elif op == 'she':
         emarks += 1
         send(arg + '\r')

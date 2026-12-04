@@ -208,3 +208,29 @@ place.
   sha256), 8709 (ssh-ed25519) and OpenSSH's PROTOCOL documents (the
   chacha20-poly1305 cipher, strict key exchange); OpenSSH's sources were
   read as documentation of what its client sends.  No code copied.
+
+## The Teensy 4.1's USB device controller (2026-12-04)
+
+* soc/imxrt1062/usbdc.ad (the RT1062's USB1, ChipIdea, in device mode) and
+  soc/imxrt1062/dmamap.ad: written from NXP's i.MX RT1060 reference manual
+  rev. 3 (chapter 42: the device data structures, 42.5.5, and the device
+  operational model, 42.5.6, with the register chapters 42.7; chapter 43
+  USBPHY; 14 PLL_USB1; 16.6.2 PMU_REG_3P0), register names and bits checked
+  against NXP's MIMXRT1062.h (tests/imxrt/check_regs.py).  Facts, no code,
+  from PJRC's Teensy 4 core (PaulStoffregen/cores commit 27adf00,
+  teensy4/usb.c usb_init and usb_isr, startup.c usb_pll_start; MIT with
+  PJRC's added clause, as above): the PMU_REG_3P0 value (3.0 V, brown-out
+  offset 6, linear regulator on), BURSTSIZE 0x0404, the reset of a
+  controller a bootloader left running with a 25 ms pause, the PLL3 steps
+  (after NXP's engineering bulletin EB790), that the queue heads live in
+  DTCM and that the controller's DMA reaches it, the 134-baud reboot
+  request PJRC's firmware answers (not taken: section 7 of docs/usb.md).
+  That the unused half of an endpoint is set to the bulk type is what
+  other ChipIdea drivers do (Linux's chipidea udc, TinyUSB's dcd_ci_hs),
+  known and not read for this work.  PJRC's vendor and product ids
+  (16C0:0483) are not used: docs/usb.md, section 2.
+* tests/imxrt/models/usb_model.ad (the controller and PHY as a register
+  model), tests/imxrt/usbsys_renode.py (a USB host in Python that answers
+  like tests/nrf52/renode/HmNrfUsbd.cs) and tests/imxrt/usb_t41_test.py:
+  this tree's own, from the same manual and USB 2.0.
+

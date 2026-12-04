@@ -15,8 +15,10 @@ function, [`usb.md`](usb.md)); this document is what runs on it:
 It was emulator-tested (Renode, the Feather image, frames through the USB
 controller model: `tests/nrf52/net_test.py`) and **run on the real Feather
 on 2026-12-03** against this PC's own OpenSSH, ping, nc and NetworkManager
-(section 9). The Teensy 4.1 builds every program but has no USB controller
-driver yet, so no `/net/ether0` to run them on.
+(section 9). The Teensy 4.1 has its USB controller driver since
+2026-12-04 ([`usb.md`](usb.md), section 8a): `tests/nrf52/net_test.py`
+runs unchanged against its image in QEMU and a register model of its
+controller (`make test-teensy`, step `usbsys`); never on a board.
 
 ## Quick start
 

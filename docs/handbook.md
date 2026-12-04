@@ -1797,7 +1797,7 @@ this board. Words instead of a letter say what the situation is.
 | Notes, `/proc/<pid>/ctl` | E | E | untested | E, **H** (`notetest` 10 of 10; `stop`, `start`, `kill`; a note written to `/proc/N/note`) |
 | Threads in a process (`thr_create`, semaphores, `threadint`, the stack guard, exits, faults and notes for the process, `/proc/N/threads`; section 6.7) | E | E | E in QEMU with the Teensy's image (kit system session) | E, **H** (2026-12-03: `thrtest` 15 of 15) |
 | netd's reader thread instead of netrx | – | – | builds; no USB yet | E (Renode `net_test`: 34 of 34), **H** (2026-12-03: DHCP, `ping`, a TCP stream; 28 KB block, no netrx) |
-| 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
+| 9P: many requests at once, `Tflush`, more mounts, `/proc/9p` (`p9test`) | E | E | E in QEMU with the Teensy's image (`p9test 1 1`: one waiting read, two servers; more threads do not fit its kernel heap late in the kit session) | E (Renode session), **H** (2026-12-03: `p9test 1`, 9 of 9) |
 | 9P authentication (`exportfs -a`, `hm9p.py --key`) | E | E | untested | E (Renode `host_test`), **H** (2026-12-03: a listed key attached, another key and no key refused) |
 | Services | E | E | untested | E; **starting a service not confirmed on the board** |
 | Out-of-memory reserve | E | E | untested | E, **H** (refusal, recovery with `rm`, 14 background jobs refused cleanly) |
@@ -1832,8 +1832,12 @@ These follow from the design above; the README has the full list.
   its end with `brk`), readable, writable and executable throughout; its
   threads share it, each on a stack the program gives it inside the block
   (section 6.7), guarded by 256 bytes. A thread costs a slot of the thread
-  table (16 on the Feather, shared with processes) and a kernel stack (3.5
-  KB on the Feather). `exec` is refused while other threads run.
+  table (16 on the Feather, shared with processes) and a kernel stack from
+  the kernel heap (`KSTACK_THREAD`: 3.5 KB on the Feather, 6 KB on the
+  Teensy, where with the display and the sound running about 57 KB of that
+  heap is free: a handful of threads at most). `exec` is refused while
+  other threads run. An `exportfs` that cannot start a worker serves a read
+  that may wait itself, and the other requests on that mount wait behind it.
 * **Files in `/` are RAM and share the kernel heap.** On the Feather a
   few kilobytes of files is a lot. On a Teensy with PSRAM their data is in
   a quarter of the PSRAM instead (2 or 4 MB).

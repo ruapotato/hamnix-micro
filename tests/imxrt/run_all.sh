@@ -24,6 +24,13 @@
 #      sound through the real driver into SAI3/eDMA models, captured and
 #      checked bit for bit; the Music app                        (kitsys.sh)
 #  10. what playback costs, in instructions under -icount     (audioload.sh)
+#  11. the USB device controller driver against the register model of the
+#      RT1062's controller: register level, the test playing core and
+#      host                                                      (usbdctest.sh)
+#  12. the USB device as a whole system: the Teensy's image in QEMU, the
+#      controller's model with a host in Python on its bus, the Feather's
+#      class tests unchanged (usb, functions, TCP/IP) and the Teensy's own
+#                                                                (usbsys.sh)
 # PJRC_CORES=<checkout of PaulStoffregen/cores> adds the comparisons with
 # PJRC's files (FCB, pin table); without it they are skipped, with a note.
 # Exit status: number of failed steps.
@@ -83,5 +90,7 @@ step kittest bash tests/imxrt/kittest.sh
 step t41mem_psram env T41_PSRAM_MB=7 bash tests/imxrt/t41mem.sh
 step kitsys bash tests/imxrt/kitsys.sh
 step audioload bash tests/imxrt/audioload.sh
+step usbdc bash tests/imxrt/usbdctest.sh
+step usbsys bash tests/imxrt/usbsys.sh
 echo "[imxrt] $failed failed steps"
 exit $failed

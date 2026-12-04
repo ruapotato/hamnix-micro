@@ -70,6 +70,8 @@
         weak_handler uart0_rx_handler, 16
         weak_handler dma0_irq_handler, 16
         weak_handler model_timer_handler, 16
+        weak_handler model_uart1_handler, 16
+        weak_handler usb_model_irq_handler, 16
 
 /* ------------------------------------------------------------------ */
 /* 2. Reset stub                                                      */

@@ -37,10 +37,10 @@ OPT ?= -Oz
 # tr, idlestat (docs/boards/feather-nrf52840.md, size).
 PROGS_SKIP := crel p9srv_demo srv
 # servosweep drives /dev/servo, which this board has (docs/devices.md); usb,
-# usbdisk and mtpd are the USB port's programs (docs/usb.md), netd (with netrx),
+# usbdisk and mtpd are the USB port's programs (docs/usb.md), netd (a reader thread in it),
 # ping and nc the TCP/IP stack and its tools (docs/net.md): only this board has
 # a USB device controller driver so far
-PROGS_BOARD := servosweep usb usbdisk mtpd netd netrx ping nc ssh
+PROGS_BOARD := servosweep usb usbdisk mtpd netd ping nc ssh
 # The programs that stay in the base image's /bin (below 0xAD000, what a UF2
 # copy installs): the shell, and what is needed to look around, update and
 # recover with the base system alone.  Every other program goes into the
@@ -104,7 +104,7 @@ STACK_wc := 3072
 STACK_df := 3072
 STACK_exportfs := 3072
 STACK_mtpd := 3072
-STACK_netd := 4096
+STACK_netd := 2560
 STACK_nc := 4096
 STACK_ping := 4096
 STACK_ssh := 8192

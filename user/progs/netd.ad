@@ -34,6 +34,15 @@
 # listen(8): for each call netd starts the command with the conversation's
 # pipe as its descriptors 0 and 1 and NETDIR=/net/tcp/N in its environment.
 #
+# A RAW stream ("connect A!P NAME raw", "listen tcp PORT raw CMD") carries
+# the bytes alone, as Plan 9's data file does: no frames, no credit.  netd
+# writes what fits in the pipe with write_nb (never waiting) and reads what
+# the program wrote with read_nb; the end of the pipe is the end of the
+# call (a pipe cannot be half closed: the peer's FIN ends the stream once
+# what came before it is read).  That is what the kernel's 9P client can be
+# given as a mount's transport (import, cpu) and what a plain program can
+# be a listener with.
+#
 # netd's main loop waits on nothing: /net/ether0/data blocks, so a second
 # thread of netd (rx_thread, lib/thread.ad) reads it into `rf` and hands
 # each frame over with a semaphore (until 2026-12-03 a helper process,
@@ -50,6 +59,7 @@ extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 extern def sys_yield() -> int32
@@ -128,6 +138,7 @@ class Conn:
     tw_at: uint64
     dup: uint32
     sfd: int32                  # the stream's pipe end, or -1
+    raw: uint32                 # 1: the stream carries the bytes alone (no frames, no credit)
     credit: uint32
     ftype: uint32               # the frame being read from the stream: type,
     fleft: uint32               # ... payload bytes still to come,
@@ -176,6 +187,7 @@ NL: uint32 = 4
 lport: Array[4, uint32]
 lcmd: Array[256, uint8]         # 4 x 64
 lused: Array[4, uint32]
+lraw: Array[4, uint32]          # 1: the command reads and writes the call's bytes as they are
 
 conf: Array[512, uint8]
 tb: Array[640, uint8]           # text being made (a file of the tree)
@@ -617,6 +629,8 @@ def cfree(c: Ptr[Conn]):
 # Tell the program on the stream (a frame: type, length, payload).
 # Returns 0 when there was not credit enough (nothing written).
 def sframe(c: Ptr[Conn], ty: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    if c[0].raw != 0:
+        return 0
     if c[0].sfd < 0 or c[0].credit < n + 3:
         return 0
     h: Array[3, uint8]
@@ -1313,6 +1327,8 @@ def rx_poll() -> uint32:
 # What the program wrote: frames 'd' (data), 'k' (credit), 'h' (done
 # sending).  Only as much data is read as can be taken now.
 def stream_in(c: Ptr[Conn]) -> uint32:
+    if c[0].raw != 0:
+        return raw_in(c)
     got: uint32 = 0
     while c[0].sfd >= 0:
         if c[0].fhn < 3:
@@ -1407,6 +1423,64 @@ def stream_in(c: Ptr[Conn]) -> uint32:
     return got
 
 
+# A raw stream: what the program wrote goes into the send buffer as far as
+# it has room; the end of the stream is the program done (FIN).
+def raw_in(c: Ptr[Conn]) -> uint32:
+    if c[0].proto != P_TCP:
+        return 0
+    room: uint32 = NET_TXBUF - c[0].txlen
+    if room == 0:
+        return 0
+    if c[0].state != S_EST and c[0].state != S_CLOSEW:
+        if c[0].state != S_SYNSENT and c[0].state != S_SYNRCVD and c[0].state != S_LISTEN:
+            # nowhere to send it any more: end of the stream
+            stream_close(c)
+            stream_gone(c)
+            return 1
+        return 0
+    r: int64 = sys_read_nb(c[0].sfd, &cbuf_tx(cidx(c))[c[0].txlen], cast[uint64](room))
+    if r < 0:
+        stream_close(c)
+        stream_gone(c)
+        return 1
+    if r == 0:
+        return 0
+    c[0].txlen = c[0].txlen + cast[uint32](r)
+    tcp_output(c, 0)
+    return 1
+
+
+# A raw stream: received bytes to the program as far as its pipe has room
+# (write_nb never waits); the peer's FIN, or the end, closes the stream.
+def raw_out(c: Ptr[Conn]) -> uint32:
+    got: uint32 = 0
+    b: Ptr[uint8] = cbuf_rx(cidx(c))
+    if c[0].rxlen > 0:
+        w: int64 = sys_write_nb(c[0].sfd, b, cast[uint64](c[0].rxlen))
+        if w < 0:
+            stream_close(c)
+            stream_gone(c)
+            return 1
+        if w > 0:
+            n: uint32 = cast[uint32](w)
+            mmove(b, &b[n], c[0].rxlen - n)
+            c[0].rxlen = c[0].rxlen - n
+            got = 1
+            if c[0].state > S_SYNRCVD:
+                wn: uint32 = win(c)
+                if wn > c[0].adv and (wn - c[0].adv >= c[0].mss or wn - c[0].adv >= NET_RXBUF / 2):
+                    tcp_seg(c, TH_ACK, c[0].snd_nxt, 0, 0)      # the window has opened
+    if c[0].rxlen == 0 and ((c[0].flags & F_RXFIN) != 0 or c[0].state == S_CLOSED or c[0].state == S_TIMEW):
+        # a pipe cannot be half closed: what the program wrote by now is
+        # sent, then the stream ends (its reader sees the end of file)
+        raw_in(c)
+        if c[0].sfd >= 0:
+            stream_close(c)
+            stream_gone(c)
+        return 1
+    return got
+
+
 # The program is done sending.
 def stream_hup(c: Ptr[Conn]):
     if c[0].proto == P_TCP:
@@ -1436,6 +1510,8 @@ def stream_gone(c: Ptr[Conn]):
 def stream_out(c: Ptr[Conn]) -> uint32:
     if c[0].sfd < 0:
         return 0
+    if c[0].raw != 0:
+        return raw_out(c)
     got: uint32 = 0
     b: Ptr[uint8] = cbuf_rx(cidx(c))
     if c[0].proto == P_TCP:
@@ -1474,12 +1550,25 @@ def stream_out(c: Ptr[Conn]) -> uint32:
 
 
 # A socketpair end posted in /srv as `name` becomes c's stream.
+# "NAME raw": the program reads and writes the bytes alone (a TCP
+# conversation only: the kernel can mount it, a plain program can use it).
 def attach(c: Ptr[Conn], name: Ptr[uint8]) -> int32:
     if c[0].sfd >= 0:
         return -1
+    e: uint32 = 0
+    while name[e] > 32:
+        e = e + 1
+    raw: uint32 = 0
+    if name[e] != 0:
+        q: uint32 = skipsp(name, e)
+        if word(name, q, "raw") == 0 or c[0].proto != P_TCP:
+            return -1
+        raw = 1
+        name[e] = 0
     fd: int32 = sys_srv_open(name)
     if fd < 0:
         return -1
+    c[0].raw = raw
     p: Array[40, uint8]
     cpy(&p[0], "#s/", 3)
     k: uint32 = 0
@@ -1531,6 +1620,7 @@ def spawn_service(c: Ptr[Conn]) -> int32:
         sys_close(sv[0])
         sys_close(sv[1])
         return -1
+    c[0].raw = lraw[li]
     pid: int32 = sys_rfork(0x101)           # RFPROC | RFNOWAIT
     if pid == 0:
         sys_dup2(sv[1], 0)
@@ -1850,6 +1940,8 @@ def ftext(q: uint32):
                 t_s("listen tcp ")
                 t_u(lport[li])
                 t_c(32)
+                if lraw[li] != 0:
+                    t_s("raw ")
                 t_s(&lcmd[li * 64])
                 t_c(10)
             li = li + 1
@@ -1880,6 +1972,8 @@ def ftext(q: uint32):
         t_u(c[0].nrtx)
         if c[0].sfd >= 0:
             t_s(" stream")
+            if c[0].raw != 0:
+                t_s(" raw")
         if c[0].err != E_NONE:
             t_s(" (")
             t_s(errname(c[0].err))
@@ -2085,6 +2179,10 @@ def conf_line(s: Ptr[uint8]) -> uint32:
             li = li + 1
         if li == NL:
             return 0
+        lraw[li] = 0
+        if word(s, i, "raw") != 0:
+            lraw[li] = 1                    # listen tcp PORT raw CMD: the call's bytes as they are
+            i = skipsp(s, i + 3)
         k: uint32 = 0
         while s[i + k] != 0 and s[i + k] != 10 and k < 63:
             lcmd[li * 64 + k] = s[i + k]
@@ -2416,6 +2514,7 @@ def readconf():
     fd: int32 = sys_open("/etc/net.conf")
     if fd < 0:
         conf_line("listen tcp 22 /bin/ssh -D")
+        conf_line("listen tcp 17013 raw /bin/cpu -R")     # Plan 9's cpu port (docs/9p.md)
         return
     n: int64 = sys_read(fd, &conf[0], 511)
     sys_close(fd)

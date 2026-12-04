@@ -54,6 +54,10 @@ for f in $B/gen/mp3/*; do mcopy -i $B/card.img "$f" "::mp3/$(basename "$f")" || 
 for f in "$B/gen/books/Short Stories"/*; do mcopy -i $B/card.img "$f" "::books/Short Stories/$(basename "$f")" || exit 1; done
 mcopy -i $B/card.img "$B/gen/books/One File.mp3" "::books/One File.mp3" || exit 1
 mcopy -i $B/card.img "$B/gen/music/Tone mp3.mp3" "::music/Tone mp3.mp3" || exit 1
+# the test programs on the card, bound after /bin at the end of the session
+# (in the image's /bin they would move the Files app's rows the session taps)
+mmd -i $B/card.img ::tbin || exit 1
+for p in thrtest p9test exportfs hello; do mcopy -i $B/card.img $T/user/$p ::tbin/$p || exit 1; done
 mkdir -p $B/mp3ref && ${HOSTCC:-cc} -O2 -Ithird_party/minimp3 -o $B/mp3ref/mp3ref tests/imxrt/mp3ref.c || exit 1
 for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .mp3).raw > /dev/null || exit 1; done
 

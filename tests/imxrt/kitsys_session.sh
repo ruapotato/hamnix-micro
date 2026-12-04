@@ -426,5 +426,7 @@ sh 'sleep 9'
 
 # ---- threads in a process and 9P with many requests at once (docs/handbook.md,
 # sections 6 and 10): the same programs as make test's shell session
+# (from the card, after /bin: kitsys.sh puts them in /sd/tbin)
+sh 'bind -a /sd/tbin /bin'
 sh 'thrtest'
 sh 'p9test 3'

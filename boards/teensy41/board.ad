@@ -29,7 +29,7 @@ from kernel.print import kputs, kput_u64, kput_hex32
 from kernel.block.blk import register_blockdev
 from kernel.sched.core import thread_create, thread_sleep, sched_tick_n
 from soc.imxrt.reg import reg_rd, reg_wr
-from soc.imxrt.delay import delay_us, delay_use_ref
+from soc.imxrt.delay import delay_us, delay_use_ref, DWT_CYCCNT
 from soc.imxrt.reg import reg_rd16
 from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
 from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_level, clk_lv_hz, clk_switches, clk_timeouts, clk_last_err, CLK_NLEV
@@ -43,12 +43,12 @@ from drivers.tty.console import console_hw_errors
 from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear, gpio_toggle
 from soc.imxrt.lpi2c import lpi2c_init
 from soc.imxrt.lpspi import lpspi_init
-from soc.imxrt1062.soc import LPUART6_BASE, LPUART6_IRQ, GPIO2_BASE, USDHC1_BASE, LPI2C1_BASE, LPSPI4_BASE, IOMUXC_GPR_BASE, IOMUXC_GPR_GPR14, IOMUXC_GPR_GPR16, IOMUXC_GPR_GPR17, CCM_GATE_LPUART6, CCM_GATE_GPIO2, CCM_GATE_USDHC1, CCM_GATE_LPI2C1, CCM_GATE_LPSPI4, CCM_GATE_IOMUXC, CCM_GATE_IOMUXC_GPR, ccm_gate_on, nvic_enable, imxrt1062_system_init, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, clk_read, clk_freq, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI, icache_invalidate, measure_core_hz, SYST_CALIB
+from soc.imxrt1062.soc import LPUART6_BASE, LPUART6_IRQ, GPIO2_BASE, USDHC1_BASE, LPI2C1_BASE, LPSPI4_BASE, IOMUXC_GPR_BASE, IOMUXC_GPR_GPR14, IOMUXC_GPR_GPR16, IOMUXC_GPR_GPR17, CCM_GATE_LPUART6, CCM_GATE_GPIO2, CCM_GATE_USDHC1, CCM_GATE_LPI2C1, CCM_GATE_LPSPI4, CCM_GATE_IOMUXC, CCM_GATE_IOMUXC_GPR, ccm_gate_on, nvic_enable, imxrt1062_system_init, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, clk_read, clk_freq, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI, icache_invalidate, measure_core_hz, SYST_CALIB, dcache_enable, dcache_clean_range, dcache_on, dcache_line
 from drivers.sd.sd import sd_init, sd_read, sd_write, sd_capacity, sd_last_cmd, sd_last_error, sd_hc
 from drivers.display.ccon import ccon_putc
 from soc.imxrt1062.psram import psram_init, psram_test, psram_chips, psram_mb, psram_id, psram_bytes, psram_timeouts, PSRAM_BASE
-from mm.slab import kmem_add_data_ram
-from mm.parena import parena_add_range
+from mm.slab import kmem_add_ext
+from mm.parena import pa_start
 
 extern def __xbss_start()
 extern def __xbss_end()
@@ -72,6 +72,12 @@ PAD_SD_DATA: uint32 = 0x070B8       # pad: PKE DSE=7 SPEED=2 PUE PUS=1; PUS 1 = 
 
 core_hz_measured: uint32 = 0
 usdhc_root_hz: uint32 = 0
+
+
+# The board a program file must have been built for (kernel/proc.ad): the
+# Makefile's BOARD, which user/rt/note.S puts in every program (at most 16
+# characters).
+BOARD_TAG: Ptr[uint8] = "teensy41"
 
 
 def board_name() -> Ptr[uint8]:
@@ -720,6 +726,7 @@ def t41_spi_init(hz: uint32, mode: uint32) -> int32:
 
 
 def board_code_loaded(base: uint64, size: uint64):
+    dcache_clean_range(base, size)      # (with the data cache on, the code may still be only in it)
     icache_invalidate()
 
 
@@ -740,17 +747,22 @@ def _led_main(arg: uint64) -> int64:
 
 
 # ---- PSRAM (soc/imxrt1062/psram.ad) -----------------------------------------
-# Found at start; when there is some, after a quick test of every 4 KB:
-#   the first half holds FILE DATA (mm/slab.ad kmem_add_data_ram: files in /
-#   no longer share the 170 KB kernel heap with kernel stacks), and
-#   the second half is a second program arena (mm/parena.ad), used only when
-#   on-chip RAM cannot hold a process's block (it is slower: the D-cache is
-#   off, so every access is a FlexSPI2 transaction).
+# Found at start; when there is some, after a quick test of every 4 KB, it is
+# given to the kernel (mm/slab.ad kmem_add_ext): a quarter holds FILE DATA
+# (files in / no longer share the 170 KB kernel heap with kernel stacks), the
+# rest is the program arena's second range (mm/parena.ad), where
+# kernel/proc.ad puts big programs and those that ask for it (_place).
 # MPU: region 8 (board_mpu_extra) closes the whole FlexSPI2 window at boot;
-# with PSRAM found its first 32 MB sub-region is opened to the default map
-# (the kernel; a process reaches only its own block, through its own region,
-# kernel/mpu.ad) and FlexSPI2 answers all of those 32 MB (psram.ad).
+# with PSRAM found its first 32 MB sub-region is opened to the default map,
+# whose attributes for 0x70000000 are normal memory, write-back,
+# write-allocate (the kernel; a process reaches only its own block, through
+# its own region with the same attributes, kernel/mpu.ad MPU_RAM_ATTR), and
+# FlexSPI2 answers all of those 32 MB (psram.ad).
 t41_psram_ok: uint32 = 0
+# The data cache (soc.ad dcache_enable) is turned on after the PSRAM test
+# (which must see the chips, not the cache).  0 here keeps it off: OCRAM and
+# PSRAM then run uncached, as before 2026-12-03.
+T41_DCACHE: uint32 = 1                  # unchecked: this board's switch, not a register
 
 
 def _mpu_region(rnr: uint32, base: uint32, rasr: uint32):
@@ -792,15 +804,77 @@ def _psram_start():
         kputs(" words read back wrong in the start-up test; not used\n")
         _mpu_region(8, 0x70000000, 0x10000000 | (27 << 1) | 1)            # closed again, as at boot
         return
-    half: uint64 = n / 2
-    kmem_add_data_ram(PSRAM_BASE, PSRAM_BASE + half)
-    parena_add_range(PSRAM_BASE + half, PSRAM_BASE + n)
+    kmem_add_ext(PSRAM_BASE, PSRAM_BASE + n)
     t41_psram_ok = 1
     kputs("psram: test passed; ")
-    kput_u64(half >> 20)
+    kput_u64((n / 4) >> 20)
     kputs(" MB for file data, ")
-    kput_u64((n - half) >> 20)
-    kputs(" MB as a second program arena\n")
+    kput_u64((n - n / 4) >> 20)
+    kputs(" MB of program memory\n")
+
+
+# Bytes per second of reading and of writing `bytes` at `addr` (word loops;
+# DWT cycles at the measured core clock).  0 when the DWT does not count (an
+# emulator).  It overwrites what it measures: only memory nothing uses yet.
+def _bench(addr: uint64, bytes: uint64, hz: uint32, wr_out: Ptr[uint64]) -> uint64:
+    p: Ptr[uint32] = cast[Ptr[uint32]](addr)
+    n: uint64 = bytes / 4
+    sum: uint32 = 0
+    c0: uint32 = reg_rd(DWT_CYCCNT)
+    i: uint64 = 0
+    while i < n:
+        sum = sum + p[i]
+        i = i + 1
+    c1: uint32 = reg_rd(DWT_CYCCNT)
+    i = 0
+    while i < n:
+        p[i] = sum
+        i = i + 1
+    c2: uint32 = reg_rd(DWT_CYCCNT)
+    wr_out[0] = 0
+    if c1 == c0 or c2 == c1 or hz == 0:
+        return 0
+    wr_out[0] = bytes * cast[uint64](hz) / cast[uint64](c2 - c1)
+    return bytes * cast[uint64](hz) / cast[uint64](c1 - c0)
+
+
+def _bench_line(what: Ptr[uint8], addr: uint64, bytes: uint64, hz: uint32):
+    w: uint64 = 0
+    r: uint64 = _bench(addr, bytes, hz, &w)
+    kputs(what)
+    if r == 0:
+        kputs("not measured (no cycle counter)\n")
+        return
+    kput_u64(r / 1000000)
+    kputs(" MB/s read, ")
+    kput_u64(w / 1000000)
+    kputs(" MB/s written\n")
+
+
+# The first numbers of the real board's memories: 256 KB (eight times the
+# data cache) of OCRAM (the program arena, empty at this point) and of
+# PSRAM (the arena's part of it), before and after the data cache is on.
+def _mem_bench(hz: uint32, cached: uint32):
+    kputs("memory speed, ")
+    if cached != 0:
+        kputs("D-cache on:\n")
+    else:
+        kputs("D-cache off:\n")
+    _bench_line("  OCRAM  ", cast[uint64](pa_start), 0x40000, hz)
+    if t41_psram_ok != 0:
+        _bench_line("  PSRAM  ", PSRAM_BASE + psram_bytes - 0x40000, 0x40000, hz)
+
+
+def _dcache_start(hz: uint32):
+    if T41_DCACHE == 0:
+        kputs("cache: instruction cache on, data cache off (T41_DCACHE)\n")
+        return
+    _mem_bench(hz, 0)
+    dcache_enable()
+    kputs("cache: instruction cache on, data cache on (")
+    kput_u64(cast[uint64](dcache_line))
+    kputs("-byte lines; OCRAM and PSRAM write-back, TCM uncached)\n")
+    _mem_bench(hz, 1)
 
 
 def board_late_init():
@@ -829,6 +903,7 @@ def board_late_init():
     kput_hex32(reg_rd(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR14))
     kputs("\n")
     _clock_start()
+    _dcache_start(board_cpu_hz())
     thread_create("led", cast[uint64](&_led_main), 0, 6, 2048, 0)
 
 

@@ -42,3 +42,14 @@ GROW_exportfs := 65536
 # clipboard) behind its 40 KiB: a 64 KiB region, which is where flick lies
 # anyway (between the console shell's 448 KiB and the terminal's shell).
 GROW_flick := 65536
+# Where programs' memory comes from when PSRAM is fitted (kernel/proc.ad
+# _place; without PSRAM everything is on-chip): a block that is or may grow
+# to 128 KiB goes to PSRAM first (PROC_EXT_MIN, config.ad), and these choose
+# for themselves.  The shell stays in on-chip RAM (the program everything
+# else waits on; its block may grow to 448 KiB); flick (Files' tables, the
+# editor's text: its heap grows), play (the decoders' state and buffers)
+# and edit go to PSRAM, which leaves the on-chip arena to small commands.
+FASTMEM_hamsh := 1
+EXTMEM_flick := 1
+EXTMEM_play := 1
+EXTMEM_edit := 1

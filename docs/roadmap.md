@@ -18,8 +18,8 @@ months, it is fast.
 
 | Item | Why | Notes |
 |--|--|--|
-| **PSRAM as process memory** (Teensy, v2) | 1 MB SRAM limits every program; 8-16 MB changes what can run (big editors, compilers, a browser-ish reader) | FlexSPI2 set-up, cache policy, the arena allocator taking a second region; the MPU covers it; tested in QEMU with a memory model, then on the board |
-| **Programs from the card** | `/bin` beyond the 8 MB flash image; install a program by copying a file | position-independent programs loaded to RAM/PSRAM (the ROPI work exists), an executable bit, `PATH` with `/sd/bin` |
+| **PSRAM as process memory** (Teensy, v2) | 1 MB SRAM limits every program; 8-16 MB changes what can run (big editors, compilers, a browser-ish reader) | **Done 2026-12-03, emulator only**: FlexSPI2 as PJRC sets it up, the data cache on with RAM write-back, the arena's second range with placement by size or a per-program flag, `/proc/blocks`, `free` by pool; tested against register models and in QEMU with a PSRAM stand-in (handbook 5.1a-5.3). Left: the board |
+| **Programs from the card** | `/bin` beyond the 8 MB flash image; install a program by copying a file | **Done 2026-12-03**: any file system (`/sd/bin`, `/tmp`, `/n/flash`, 9P), code loaded into RAM or PSRAM; the executable bit is a note naming the board, so another board's program is refused with a reason; `PATH=/bin:/sd/bin:/n/flash/bin` (handbook 5.4) |
 | **Teensy USB device controller** (ChipIdea) | the USB modes, `/net` over USB and ssh on the tablet itself | the class code is portable (usb.md section 7); keep the Teensy loader working |
 | **Threads in a process** (Plan 9 `rfork` sharing memory) | the Plan 9 answer to `select`/`poll`: netd would not need its netrx helper; servers handle many clients | kernel: a process owns several threads; per-thread stacks in the process block; `rendezvous`/`semacquire` |
 | **9P done properly** | 9P is the core of the system | many outstanding tags, `Tflush`, more mounts, a bigger msize where memory allows; authentication with the ed25519 keys ssh already has |

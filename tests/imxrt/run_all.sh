@@ -15,7 +15,8 @@
 #      backlight's PWM, against register models that check the order of
 #      every write                                               (pwrtest.sh)
 #   7. the Teensy's programs and kernel table sizes, in QEMU, in a memory map
-#      the size of the Teensy's, programs run in place           (t41mem.sh)
+#      the size of the Teensy's, programs run in place, programs from the
+#      card; again with a PSRAM stand-in                         (t41mem.sh)
 #   8. the kit's drivers against register models: PSRAM on FlexSPI2, the
 #      ST7796 panel and its colour console, the CardKB's codes   (kittest.sh)
 #   9. the kit as a whole system: the Teensy's memory, the panel, touch and
@@ -79,6 +80,7 @@ step usdhc_qemu bash tests/imxrt/usdhc_qemu.sh
 step pwrtest bash tests/imxrt/pwrtest.sh
 step kittest bash tests/imxrt/kittest.sh
 [ -f tests/imxrt/t41mem.sh ] && step t41mem bash tests/imxrt/t41mem.sh
+step t41mem_psram env T41_PSRAM_MB=7 bash tests/imxrt/t41mem.sh
 step kitsys bash tests/imxrt/kitsys.sh
 step audioload bash tests/imxrt/audioload.sh
 echo "[imxrt] $failed failed steps"

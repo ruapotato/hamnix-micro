@@ -7,6 +7,16 @@
 # docs/flick-micro.md, section 8.  Touch coordinates are the panel's
 # (portrait 320 x 480).
 pix() { sh "echo measure $1"; sh 'cat /dev/draw/ctl'; }
+# start a background job; its pid in BGPID: the "[n] pid" line the shell
+# prints for it, waited for (on a slow host it can come after the command's
+# end mark), not whichever such line happens to be the last
+njobs() { grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | wc -l; }
+bg() { local c0 i=0; c0=$(njobs); sh "$1"; while [ "$(njobs)" -le "$c0" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; BGPID=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2); }
+# a tap and what follows it typed as ONE line: how long the guest waits
+# between the two is then the guest's own business (sleep in guest time,
+# kitsys.sh runs QEMU with -icount), not the host's typing and polling,
+# which can take seconds on a loaded machine while the sound plays on
+tapsh() { local x=$1 y=$2; shift 2; sh "echo tap $x $y > /dev/model/touch; $*"; }
 
 # ---- sound (docs/audio.md; tests/imxrt/audio_check.py checks the capture) ----
 # Each part: capture on, play, wait for the ring to drain, capture off, then
@@ -46,8 +56,7 @@ sh 'play /sd/music/none.wav; echo play-status $status'
 sh 'echo rate 96000 > /dev/audioctl'
 sh 'sleep 3; echo idle-check; cat /dev/audioctl'   # off again after the idle time
 
-sh 'flick -d 0 -o 0 -m 400 &'           # the screen stays on here (its timeouts: the end of this file); a sleep-timer minute of 0.4 s
-flickpid=$(grep -ao '\[1\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
+bg 'flick -d 0 -o 0 -m 400 &'; flickpid=$BGPID    # the screen stays on here (its timeouts: the end of this file); a sleep-timer minute of 0.4 s
 sh 'sleep 1'
 frame home
 pix home
@@ -77,6 +86,7 @@ frame terminal-echo
 pix terminal-echo
 sh 'cat /proc/meminfo'
 sh 'ps'
+sh 'cat /proc/blocks'
 touch_ swipe 160 476 160 200            # a full swipe up from the bottom: home, the terminal runs on
 frame home-running
 touch_ tap 160 68                       # System
@@ -259,9 +269,9 @@ touch_ tap 246 228                      # next: Ab tone
 sh 'sleep 1'
 frame music-next
 sh 'echo music-5; cat /dev/audioctl'
-touch_ tap 246 228                      # next again: adpcm (1 s)
-sh 'sleep 5'                            # adpcm ends; bad-24bit is skipped; the rest play on
-sh 'echo music-6; cat /dev/audioctl'
+# next again: adpcm (1 s); 5 s later adpcm has ended, bad-24bit was
+# skipped, and the rest play on (high-96k, low-8bit, sine-marker: 5.9 s)
+tapsh 246 228 'sleep 5; echo music-6; cat /dev/audioctl'
 touch_ swipe 160 2 160 200              # close Music: the sound stops
 sh 'sleep 1'
 sh 'echo music-7; cat /dev/audioctl'
@@ -336,8 +346,7 @@ sh 'ps'
 for p in $(tr -d '\r' < $B/shell.out | awk '/PID  PPID/{n=0; delete l} {l[n++]=$0} END{for(i=0;i<n;i++) print l[i]}' | awk '$NF=="play"{print $1}'); do sh "kill $p"; done
 sh 'sleep 1'
 key enter
-sh 'flick -d 0 -o 0 -m 400 &'
-flickpid=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
+bg 'flick -d 0 -o 0 -m 400 &'; flickpid=$BGPID
 sh 'sleep 1'
 touch_ tap 266 172                      # Audiobooks: the library, with the places
 sh 'sleep 1'
@@ -369,8 +378,7 @@ frame console-back
 # timeout.  On, dimmed, off (the panel's controller asleep, the touch panel
 # in monitor mode, the keyboard polled slower), then a tap on the Terminal
 # tile wakes it and does nothing else; the next tap opens the terminal.
-sh 'flick -d 2 -o 6 &'
-flickpid2=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
+bg 'flick -d 2 -o 6 &'; flickpid2=$BGPID
 sh 'sleep 1'
 sh 'echo pw-on; cat /dev/draw/ctl'
 sh 'sleep 3'
@@ -395,8 +403,7 @@ key enter
 sh 'echo pw-end; cat /dev/draw/ctl'
 
 # Audiobooks with the screen off: the next chapter starts by itself
-sh 'flick -d 1 -o 2 &'
-flickpid3=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2)
+bg 'flick -d 1 -o 2 &'; flickpid3=$BGPID
 sh 'sleep 1'
 touch_ tap 266 172                      # Audiobooks
 touch_ tap 160 203                      # "Short Stories"
@@ -410,3 +417,9 @@ sh 'echo bk-dark-2; cat /dev/draw/ctl; cat /dev/audioctl'
 sh "kill $flickpid3"
 sh 'sleep 1'
 key enter
+# where play's memory is: PSRAM (EXTMEM_play, boards/teensy41/board.mk).
+# Last, so that its job number does not stand where the flick pids above
+# are read from
+sh 'play "/sd/music/A long tone.wav" &'     # 8 s: still playing at the next line
+sh 'cat /proc/blocks'
+sh 'sleep 9'

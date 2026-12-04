@@ -64,6 +64,7 @@
 #   * A kernel-stack frame larger than the 1 KB guard can step over it.
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_isb
+from board.config import MPU_RAM_ATTR
 from board.board import board_mpu_code_base, board_mpu_code_size, board_mpu_kram_base, board_mpu_kram_size, board_mpu_xram_base, board_mpu_xram_size, board_mpu_extra, board_mpu_xip_rbar, board_mpu_xip_rasr
 
 extern def __user_start()
@@ -99,11 +100,27 @@ def _log2(size: uint32) -> uint32:
     return n
 
 
-def mpu_region(n: uint32, base: uint32, size: uint32, ap: uint32, xn: uint32):
+# Memory attributes (RASR TEX/S/C/B).  Code: normal memory, write-through
+# (TEX=0 C=1 B=0), not shareable; it is never written while it runs, and C
+# lets the instruction cache keep it.  RAM: the board's MPU_RAM_ATTR
+# (boards/<board>/config.ad): the same, except on a board whose data cache
+# is on (the Teensy 4.1: write-back, write-allocate).
+MPU_CODE_ATTR: uint32 = 0x00020000
+
+
+def _region(n: uint32, base: uint32, size: uint32, ap: uint32, xn: uint32, attr: uint32):
     mmio_write32(MPU_RNR, n)
     mmio_write32(MPU_RBAR, base & 0xFFFFFFE0)
-    # normal memory, not shareable (TEX=0 C=1 B=0), all sub-regions enabled
-    mmio_write32(MPU_RASR, xn | (ap << 24) | 0x00020000 | ((_log2(size) - 1) << 1) | 1)
+    # all sub-regions enabled
+    mmio_write32(MPU_RASR, xn | (ap << 24) | attr | ((_log2(size) - 1) << 1) | 1)
+
+
+def mpu_region(n: uint32, base: uint32, size: uint32, ap: uint32, xn: uint32):
+    _region(n, base, size, ap, xn, MPU_CODE_ATTR)
+
+
+def _ram_region(n: uint32, base: uint32, size: uint32, ap: uint32, xn: uint32):
+    _region(n, base, size, ap, xn, MPU_RAM_ATTR)
 
 
 def mpu_region_off(n: uint32):
@@ -125,9 +142,9 @@ def mpu_init():
     usize: uint32 = cast[uint32](cast[uint64](&__user_end)) - ustart
     mpu_region(0, board_mpu_code_base(), board_mpu_code_size(), MPU_AP_RO, 0)
     mpu_region(1, 0x00000000, 0x1000, MPU_AP_NONE, MPU_XN)
-    mpu_region(2, board_mpu_kram_base(), board_mpu_kram_size(), MPU_AP_PRIV_RW, MPU_XN)
-    mpu_region(3, board_mpu_xram_base(), board_mpu_xram_size(), MPU_AP_PRIV_RW, MPU_XN)
-    mpu_region(4, ustart, usize, MPU_AP_FULL, MPU_XN)
+    _ram_region(2, board_mpu_kram_base(), board_mpu_kram_size(), MPU_AP_PRIV_RW, MPU_XN)
+    _ram_region(3, board_mpu_xram_base(), board_mpu_xram_size(), MPU_AP_PRIV_RW, MPU_XN)
+    _ram_region(4, ustart, usize, MPU_AP_FULL, MPU_XN)
     board_mpu_extra()
     mpu_user_base = ustart
     mpu_user_size = usize
@@ -144,7 +161,7 @@ def mpu_init():
 # Returns the RASR value; the RBAR value is mpu_proc_rbar(base).
 def mpu_proc_rasr(size: uint32, k: uint32) -> uint32:
     srd: uint32 = (0xFF << k) & 0xFF            # disable sub-regions k..7
-    return (MPU_AP_FULL << 24) | 0x00020000 | (srd << 8) | ((_log2(size) - 1) << 1) | 1
+    return (MPU_AP_FULL << 24) | MPU_RAM_ATTR | (srd << 8) | ((_log2(size) - 1) << 1) | 1
 
 
 def mpu_proc_rbar(base: uint32) -> uint32:
@@ -206,5 +223,5 @@ def mpu_switch(c: Ptr[MpuCtx]):
             mmio_write32(MPU_RNR, 5)
             mmio_write32(MPU_RASR, 0)
             mpu_region(0, board_mpu_code_base(), board_mpu_code_size(), MPU_AP_RO, 0)
-            mpu_region(4, mpu_user_base, mpu_user_size, MPU_AP_FULL, MPU_XN)
+            _ram_region(4, mpu_user_base, mpu_user_size, MPU_AP_FULL, MPU_XN)
             mpu_mode = MPU_MODE_SHARED

@@ -15,12 +15,14 @@
 from kernel.start import hmicro_start
 from kernel.fault import hmicro_fault
 from kernel.print import kputs, kputc, kput_u64, kput_hex32
-from soc.imxrt.reg import m_unmodelled, m_unmodelled_addr, m_ccm
+from soc.imxrt.reg import m_unmodelled, m_unmodelled_addr, m_ccm, reg_rd
 from soc.imxrt.delay import model_time_us
 from soc.imxrt.lpspi import lpspi_init, lpspi_transfer
 from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear
 from soc.imxrt1062.soc import clk_lpspi_root_pll2, CCM_CBCMR, CCM_CBCMR_LPSPI_CLK_SEL, CCM_CBCMR_LPSPI_CLK_SEL_SHIFT, CCM_CBCMR_LPSPI_PODF, CCM_CBCMR_LPSPI_PODF_SHIFT
 from soc.imxrt1062.psram import psram_init, psram_test, psram_chips, psram_mb, psram_bytes, psram_size_of_id
+from soc.imxrt1062.soc import dcache_enable, dcache_disable, dcache_clean_range, dcache_on, dcache_line
+from tests.imxrt.models.cache_model import mc_reset, mc_ccr, mc_n_inv, mc_n_clinv, mc_bad, mc_dc_early, mc_dc_on_writes, mc_dccmvau, mc_dccmvau_first, mc_dccmvau_last, mc_iciallu
 from tests.imxrt.models.flexspi_model import mf_reset, mf_regs, mf_qpi, mf_resets, mf_locked_writes, mf_bad_cmds, mf_lut
 from tests.imxrt.models.lpspi_model import ms_reset_all, ms_hook, ms_ccr, ms_tcr, ms_bad_frames
 from tests.imxrt.models.gpio_model import mg_reset
@@ -98,6 +100,14 @@ def test_psram():
     check(cast[uint32](f2 == ((6 << 8) | 5) and mf_regs[0x84 >> 2] == f2), "psram: both ports read with sequence 5 and write with sequence 6")
     check(cast[uint32](mf_locked_writes == 0 and mf_bad_cmds == 0), "psram: no LUT write while locked, every IP command well formed")
     check(cast[uint32]((mf_regs[0] & 2) == 0 and ((mf_regs[0] >> 4) & 3) == 1), "psram: FlexSPI2 enabled, sampling on the DQS loopback")
+    # the values PJRC's configure_external_ram (teensy4/startup.c, 27adf00) writes
+    cb: uint32 = m_ccm[CCM_CBCMR >> 2]
+    check(cast[uint32](((cb >> 29) & 7) == 4 and ((cb >> 8) & 3) == 3), "psram: FLEXSPI2_CLK_ROOT = PLL2 / 5 = 105.6 MHz (CBCMR PODF 4, CLK_SEL 3), as PJRC's")
+    check(cast[uint32](mf_regs[0x70 >> 2] == 0x21 and mf_regs[0x74 >> 2] == 0x21), "psram: both ports CS setup 1 and hold 1 clock, CS interval 0 (FLSHCR1 0x21), as PJRC's")
+    check(cast[uint32](mf_regs[0x20 >> 2] == 0x80000040 and mf_regs[0x24 >> 2] == 0x80000040 and mf_regs[0x28 >> 2] == 0 and mf_regs[0x2C >> 2] == 0), "psram: AHB read buffers 0 and 1 prefetching, 64 x 8 bytes; 2 and 3 unused, as PJRC's")
+    check(cast[uint32]((mf_regs[0x0C >> 2] & 0x78) == 0 and (mf_regs[0x08 >> 2] >> 24) == 0x20 and mf_regs[0x04 >> 2] == 0xFFFFFFFF), "psram: AHB not cachable, bufferable or prefetching at FlexSPI2; RESUMEWAIT 0x20; SEQWAIT and AHBBUSWAIT 0xFFFF, as PJRC's")
+    dz: uint32 = reg_rd(0x401F872C) + reg_rd(0x401F8750) + reg_rd(0x401F8730) + reg_rd(0x401F8734) + reg_rd(0x401F8738) + reg_rd(0x401F873C)
+    check(cast[uint32](dz == 6 and reg_rd(0x401F8074) == 0x18 and reg_rd(0x401F806C) == 0x18 and reg_rd(0x401F8070) == 0x18 and reg_rd(0x401F8264) == 0x1B0F9 and reg_rd(0x401F8260) == 0x110F9 and reg_rd(0x401F8268) == 0x100F9 and reg_rd(0x401F826C) == 0x170F9), "psram: pads EMC_22..29 in ALT8 with SION (the DQS loopback needs its input), the six FlexSPI2 inputs selected from them, PJRC's pad values")
     # one AP Memory chip
     mf_reset(1, APS8, 0, 0, 0)
     n = psram_init()
@@ -107,6 +117,23 @@ def test_psram():
     n = psram_init()
     check(cast[uint32](n == 0 and psram_chips == 0 and mf_regs[0x60 >> 2] == 0), "psram: no chip, nothing mapped")
     check(cast[uint32](psram_test(cast[uint64](&ram[0]), 65536) == 0), "psram: the start-up test passes on good memory (a RAM buffer)")
+
+
+# ---- the data cache (soc/imxrt1062/soc.ad) -----------------------------------
+def test_cache():
+    mc_reset(0x20200)                   # IC on (as imxrt1062_system_init leaves it), STKALIGN
+    dcache_clean_range(0x70001010, 100)
+    check(cast[uint32](mc_dccmvau == 0), "cache: nothing to clean while the data cache is off")
+    dcache_enable()
+    check(cast[uint32](mc_n_inv == 1024 and mc_bad == 0), "cache: enable invalidates each of the 256 sets x 4 ways once, every set/way word well formed")
+    check(cast[uint32](mc_dc_on_writes == 1 and mc_dc_early == 0 and (mc_ccr & 0x30200) == 0x30200), "cache: DC turned on once, after the last line was invalidated; IC and the other CCR bits kept")
+    check(cast[uint32](dcache_on == 1 and dcache_line == 32), "cache: on, 32-byte lines (from CCSIDR)")
+    dcache_clean_range(0x70001010, 100)
+    check(cast[uint32](mc_dccmvau == 4 and mc_dccmvau_first == 0x70001000 and mc_dccmvau_last == 0x70001060), "cache: code loaded at 0x70001010..+100 is cleaned line by line, 0x70001000 to 0x70001060")
+    dcache_enable()
+    check(cast[uint32](mc_n_inv == 1024 and mc_dc_on_writes == 1), "cache: enabling it again when it is on does nothing")
+    dcache_disable()
+    check(cast[uint32]((mc_ccr & 0x10000) == 0 and mc_n_clinv == 1024 and dcache_on == 0 and mc_bad == 0), "cache: disable turns DC off and cleans and invalidates every line")
 
 
 # ---- the panel ---------------------------------------------------------------
@@ -723,6 +750,7 @@ def test_screen():
 def main() -> int32:
     kputs("\nHamnix Micro Teensy kit test (register models, QEMU mps2-an500)\n")
     test_psram()
+    test_cache()
     test_panel()
     test_draw()
     test_cardkb()

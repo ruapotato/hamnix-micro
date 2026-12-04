@@ -11,7 +11,7 @@
 # The second arena, the user arena, is what unprivileged threads may touch
 # (kernel/mpu.ad): user stacks and sys_mmap memory come from it.
 
-from mm.parena import parena_init, parena_alloc, parena_free, parena_reserve, parena_resize
+from mm.parena import parena_init, parena_alloc, parena_alloc_in, parena_free, parena_reserve, parena_resize, parena_add_range
 from mm.heap import Heap, heap_init, heap_alloc, heap_alloc_aligned, heap_free, heap_block_req, heap_has_block
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memset
@@ -103,6 +103,23 @@ def kmem_add_data_ram(start: uint64, end: uint64):
     xheap_on = 1
 
 
+# A board's external RAM (the Teensy 4.1's PSRAM, after its start-up test):
+# the first quarter becomes the heap for FILE DATA (above), the rest the
+# program arena's second range (mm/parena.ad), where kernel/proc.ad puts big
+# programs and those that ask for it.  Programs get the larger share: that is
+# what external RAM is for here; files in / are scratch (a file is at most
+# TMPFS_FILE_CAP), and large files belong on the card.  `start` and `end`
+# are multiples of 1 MB, so the arena's part is aligned for large blocks.
+ext_ram_bytes: uint64 = 0
+
+
+def kmem_add_ext(start: uint64, end: uint64):
+    q: uint64 = ((end - start) / 4) & 0xFFFFFFFFFFF00000
+    kmem_add_data_ram(start, start + q)
+    parena_add_range(start + q, end)
+    ext_ram_bytes = end - start
+
+
 def kmalloc_data(size: uint64) -> uint64:
     if _km_inject() != 0:
         return 0
@@ -172,6 +189,12 @@ def user_arena_end() -> uint64:
 # at the arena's start.
 def palloc_aligned(size: uint64, align: uint64) -> uint64:
     return parena_alloc(size, align)
+
+
+# ... from the range `where` first (PA_FAST: on-chip RAM, PA_EXT: external
+# RAM), the other one if that has no room.
+def palloc_in(size: uint64, align: uint64, where: uint32) -> uint64:
+    return parena_alloc_in(size, align, where)
 
 
 def pfree(addr: uint64) -> int32:

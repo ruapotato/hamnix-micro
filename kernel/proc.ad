@@ -51,18 +51,20 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memcpy, rt_memset
-from board.board import board_code_loaded, board_xip_lo, board_xip_hi
-from board.config import PROC_ARG_MAX
+from board.board import board_code_loaded, board_xip_lo, board_xip_hi, BOARD_TAG
+from board.config import PROC_ARG_MAX, PROC_EXT_MIN
 from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar
 from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, WAIT_FOREVER
-from mm.slab import kmalloc, kfree, palloc_aligned, pfree, presize, preserve
-from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL
+from mm.slab import kmalloc, kfree, palloc_in, pfree, presize, preserve
+from mm.parena import PA_FAST, PA_EXT, parena_is_ext
+from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL
 from kernel.ustat import ustat_brk
 from kernel.pipe import EAGAIN
 from kernel.uaccess import uok, ustr
 
 E2BIG: int32 = -7
 ENOEXEC: int32 = -8
+EACCES: int32 = -13
 ECHILD: int32 = -10
 
 RFPROC: uint32 = 0x001
@@ -155,19 +157,110 @@ def _region_for(need: uint32, k_out: Ptr[uint32]) -> uint32:
     return s
 
 
-# A program that grows (user/rt/grow.S: a note in its file, `GROW_<name>` in
-# the Makefile) says how large its block may become.  The note at file
-# offset `off`: namesz 8, descsz 4, type 1, "HMicro\0\0", the size.  0 when
-# it is not that note.
-def _note_grow(fd: int32, off: uint32, size: uint32) -> uint32:
-    nb: Array[24, uint8]
-    if size < 24 or _read_at(fd, off, cast[uint64](&nb[0]), 24) != 0:
+# The notes of a program file (section .note.hmicro: user/rt/grow.S and
+# user/rt/note.S), each: namesz 8, descsz, type, "HMicro\0\0", the descriptor.
+#   type 1, 4 bytes: how large the block may grow (a program that moves the
+#           end of its memory: GROW_<name> in the Makefile)
+#   type 2, 20 bytes: flags, then the board the program was built for (its
+#           BOARD, NUL-padded to 16 bytes).  Every program the build makes
+#           has it.  It is the "executable bit" a FAT card cannot keep: a
+#           file without it is not run, nor one built for another board.
+# Flags: PROG_EXTMEM (EXTMEM_<name> in a board.mk) puts the program in the
+# external RAM first where the board has some; PROG_FASTMEM (FASTMEM_<name>)
+# in on-chip RAM first whatever its size.  Without either the size decides
+# (_place).
+PROG_EXTMEM: uint32 = 1
+PROG_FASTMEM: uint32 = 2
+NOTE_MAX: uint32 = 96               # bytes of notes read (a grow note and a program note: 64)
+
+
+class Notes:
+    grow: uint32
+    flags: uint32
+    board: uint32                   # 0 no program note, 1 this board's, 2 another board's
+    other: Array[17, uint8]         # that other board's name
+
+
+def _notes(fd: int32, off: uint32, size: uint32, n: Ptr[Notes]):
+    nb: Array[96, uint8]
+    if size > NOTE_MAX:
+        size = NOTE_MAX
+    if size < 24 or _read_at(fd, off, cast[uint64](&nb[0]), size) != 0:
+        return
+    p: uint32 = 0
+    while p + 20 <= size:
+        nsz: uint32 = _rd32(&nb[0], p)
+        dsz: uint32 = _rd32(&nb[0], p + 4)
+        typ: uint32 = _rd32(&nb[0], p + 8)
+        q: uint32 = p + 12 + ((nsz + 3) & 0xFFFFFFFC)
+        e: uint32 = q + ((dsz + 3) & 0xFFFFFFFC)
+        if nsz > 64 or dsz > 64 or e > size:
+            return
+        if nsz == 8 and _rd32(&nb[0], p + 12) == 0x63694D48 and _rd32(&nb[0], p + 16) == 0x00006F72:      # "HMic" "ro\0\0"
+            if typ == 1 and dsz == 4:
+                n[0].grow = _rd32(&nb[0], q)
+            elif typ == 2 and dsz == 20:
+                n[0].flags = _rd32(&nb[0], q)
+                n[0].board = 1
+                i: uint32 = 0
+                while i < 16:
+                    c: uint8 = nb[q + 4 + i]
+                    n[0].other[i] = c
+                    if c != BOARD_TAG[i]:
+                        n[0].board = 2
+                    if c == 0:
+                        break
+                    i = i + 1
+                n[0].other[16] = 0
+        p = e
+
+
+# Whether the notes allow running the program here: 0, or ENOEXEC with the
+# reason as the error string.
+def _notes_ok(n: Ptr[Notes]) -> int32:
+    if n[0].board == 1:
         return 0
-    if _rd32(&nb[0], 0) != 8 or _rd32(&nb[0], 4) != 4 or _rd32(&nb[0], 8) != 1:
-        return 0
-    if _rd32(&nb[0], 12) != 0x63694D48 or _rd32(&nb[0], 16) != 0x00006F72:      # "HMic" "ro\0\0"
-        return 0
-    return _rd32(&nb[0], 20)
+    if n[0].board == 0:
+        return _fail(ENOEXEC, "exec: not a Hamnix Micro program (no HMicro note)")
+    m: Array[64, uint8]
+    k: uint32 = 0
+    k = _cat(&m[0], k, "exec: built for ")
+    k = _cat(&m[0], k, &n[0].other[0])
+    k = _cat(&m[0], k, ", this is ")
+    k = _cat(&m[0], k, BOARD_TAG)
+    m[k] = 0
+    return _fail(ENOEXEC, &m[0])
+
+
+def _cat(d: Ptr[uint8], k: uint32, s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0 and k < 63:
+        d[k] = s[i]
+        k = k + 1
+        i = i + 1
+    return k
+
+
+# Which range of the program arena a block is taken from first (the other
+# one if that is full): on a board with external RAM (PSRAM), programs that
+# ask for it and programs whose block is or may grow to PROC_EXT_MIN bytes go
+# there; the rest, and programs that ask for fast memory, to on-chip RAM.
+# Stacks are inside a block, so a program in external RAM has its stack
+# there too; the data cache keeps the hot part of it (docs/handbook.md 5.3).
+def _place(bsize: uint32, grow: uint32, flags: uint32) -> uint32:
+    if (flags & PROG_FASTMEM) != 0:
+        return PA_FAST
+    if (flags & PROG_EXTMEM) != 0:
+        return PA_EXT
+    reach: uint32 = bsize
+    if grow > reach:
+        reach = grow
+    if PROC_EXT_MIN != 0 and reach >= PROC_EXT_MIN:
+        return PA_EXT
+    return PA_FAST
+
+
+proc_ext_loads: uint64 = 0          # loads that went to the external RAM's range
 
 
 # A block of `bsize` bytes under an MPU region of `rsize`, for a program that
@@ -175,20 +268,25 @@ def _note_grow(fd: int32, off: uint32, size: uint32) -> uint32:
 # place (proc_brk), and a block must be aligned to the region that covers
 # it, so a growing program is put where the alignment allows the most, and
 # the room behind it is asked to be kept free (mm/parena.ad).
-def _block_alloc(bsize: uint32, rsize: uint32, grow: uint32) -> uint64:
+def _block_alloc(bsize: uint32, rsize: uint32, grow: uint32, flags: uint32) -> uint64:
+    where: uint32 = _place(bsize, grow, flags)
+    base: uint64 = 0
     if grow > bsize:
         k: uint32 = 0
         al: uint32 = _region_for(grow, &k)
-        while al > rsize:
-            base: uint64 = palloc_aligned(cast[uint64](bsize), cast[uint64](al))
+        while al > rsize and base == 0:
+            base = palloc_in(cast[uint64](bsize), cast[uint64](al), where)
             if base != 0:
                 reach: uint32 = grow
                 if reach > al:
                     reach = al
                 preserve(base, cast[uint64](reach))
-                return base
             al = al >> 1
-    return palloc_aligned(cast[uint64](bsize), cast[uint64](rsize))
+    if base == 0:
+        base = palloc_in(cast[uint64](bsize), cast[uint64](rsize), where)
+    if base != 0 and parena_is_ext(base) != 0:
+        proc_ext_loads = proc_ext_loads + 1
+    return base
 
 
 # brk: the calling process moves the end of its block to `want` (an address;
@@ -254,7 +352,15 @@ def proc_load(path: Ptr[uint8], img: Ptr[Image]) -> int32:
     fd: int32 = vfs_open(path, OREAD)
     if fd < 0:
         return fd
-    rc: int32 = _load_fd(fd, &hdr[0], &ph[0], img)
+    # A directory is not a program, and not a damaged one either: EACCES,
+    # as exec(2) says, not ENOEXEC (whose reason a spawned child prints;
+    # the shell tries "/" as a command in `a / b`).
+    st: Array[96, uint8]
+    rc: int32 = 0
+    if vfs_fstat(fd, &st[0], 96) > 8 and (st[8] & 0x80) != 0:
+        rc = _fail(EACCES, "exec: a directory")
+    else:
+        rc = _load_fd(fd, &hdr[0], &ph[0], img)
     vfs_close(fd)
     return rc
 
@@ -279,14 +385,17 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
     # pass 1: extent of the image, stack size
     hi: uint32 = 0
     stack: uint32 = PROC_STACK_DEFAULT
-    grow: uint32 = 0
+    nt: Notes
+    nt.grow = 0
+    nt.flags = 0
+    nt.board = 0
     i: uint32 = 0
     while i < phnum:
         if _read_at(fd, phoff + i * 32, cast[uint64](ph), 32) != 0:
             return _fail(ENOEXEC, "exec: truncated program headers")
         ptype: uint32 = _rd32(ph, 0)
         if ptype == PT_NOTE:
-            grow = _note_grow(fd, _rd32(ph, 4), _rd32(ph, 16))
+            _notes(fd, _rd32(ph, 4), _rd32(ph, 16), &nt)
         elif ptype == PT_LOAD:
             vaddr: uint32 = _rd32(ph, 8)
             filesz: uint32 = _rd32(ph, 16)
@@ -298,6 +407,8 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
         elif ptype == PT_GNU_STACK and _rd32(ph, 20) != 0:
             stack = _rd32(ph, 20)
         i = i + 1
+    if _notes_ok(&nt) != 0:
+        return ENOEXEC
     if hi == 0:
         return _fail(ENOEXEC, "exec: nothing to load")
     if stack < PROC_STACK_MIN:
@@ -309,7 +420,7 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
     k: uint32 = 0
     rsize: uint32 = _region_for(need, &k)
     bsize: uint32 = (rsize / 8) * k
-    base: uint64 = _block_alloc(bsize, rsize, grow)
+    base: uint64 = _block_alloc(bsize, rsize, nt.grow, nt.flags)
     if base == 0:
         return _fail(ENOMEM, "exec: out of program memory")
     # A new program must never see what the block held before.
@@ -418,7 +529,10 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
     dmem: uint32 = 0
     ndata: uint32 = 0
     stack: uint32 = PROC_STACK_DEFAULT
-    grow: uint32 = 0
+    nt: Notes
+    nt.grow = 0
+    nt.flags = 0
+    nt.board = 0
     i: uint32 = 0
     while i < phnum:
         if _read_at(fd, phoff + i * 32, cast[uint64](ph), 32) != 0:
@@ -426,7 +540,7 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
         ptype: uint32 = _rd32(ph, 0)
         pflags: uint32 = _rd32(ph, 24)
         if ptype == PT_NOTE:
-            grow = _note_grow(fd, _rd32(ph, 4), _rd32(ph, 16))
+            _notes(fd, _rd32(ph, 4), _rd32(ph, 16), &nt)
         elif ptype == PT_LOAD and _rd32(ph, 20) != 0:
             filesz: uint32 = _rd32(ph, 16)
             memsz: uint32 = _rd32(ph, 20)
@@ -448,6 +562,8 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
         elif ptype == PT_DYNAMIC:
             return _fail(ENOEXEC, "exec: an RWPI program must not need relocations")
         i = i + 1
+    if _notes_ok(&nt) != 0:
+        return ENOEXEC
     if ntext != 1 or ndata > 1 or tsize == 0:
         return _fail(ENOEXEC, "exec: not one code and at most one data segment")
     if (entry & 0xFFFFFFFE) >= tsize:
@@ -472,7 +588,7 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
     k: uint32 = 0
     rsize: uint32 = _region_for(need, &k)
     bsize: uint32 = (rsize / 8) * k
-    base: uint64 = _block_alloc(bsize, rsize, grow)
+    base: uint64 = _block_alloc(bsize, rsize, nt.grow, nt.flags)
     if base == 0:
         return _fail(ENOMEM, "exec: out of program memory")
     rt_memset(base, 0, cast[uint64](bsize))

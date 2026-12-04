@@ -71,8 +71,9 @@ Open the console first: `picocom -b 115200 /dev/ttyUSB0`.
 | LED: 3 quick flashes, then on | stage 3: the console UART is set up; the banner follows |
 | the banner `Hamnix Micro 0.8 (milestone 8) -- ARM Cortex-M7, Teensy 4.1 (NXP i.MX RT1062)` | the console works |
 | LED: 4 quick flashes, then on | stage 4: the kernel is up |
-| `psram: 2 chip(s): 16 MB (id ...) + 16 MB (id ...) at 0x70000000`, then `psram: test passed; 16 MB for file data, 16 MB as a second program arena` | the PSRAM works (section 4) |
+| `psram: 1 chip(s): 8 MB (id ...) at 0x70000000`, then `psram: test passed; 2 MB for file data, 6 MB of program memory` (two 8 MB chips: 4 and 12) | the PSRAM works (section 4) |
 | the clock report, `core clock measured ...` | the ROM's clocks (they are kept) |
+| `memory speed, D-cache off:` and `on:`, a line each for OCRAM and PSRAM in MB/s; `cache: instruction cache on, data cache on (32-byte lines; ...)` | the first real numbers of both memories, and the data cache is on (section 4) |
 | `panel: ST7796 480 x 320 on LPSPI3 ... the console, 80 x 24` | the panel was set up (it says this even with no panel attached: the bus is write-only) |
 | `keys: CardKB polled at 0x5F on I2C (pins 18/19)` | the keyboard is polled |
 | the LED blinks once a second | the scheduler runs |
@@ -86,7 +87,9 @@ in `boards/teensy41/board.ad` removes the stage flashes (about 2.5 s).
 Then try, at the prompt (on either the UART or the CardKB):
 
 ```
-cat /proc/meminfo                 # PSRAM shows up as more memory
+cat /proc/meminfo                 # PSRAM: the Ext lines
+free                              # a row per pool: kernel, ram, psram, files
+cat /proc/blocks                  # where each process is: the shell in ram
 ls /bin | wc
 cat /dev/screen/ctl               # size 480 320 depth 16 text 80 24 madctl 0x28 invert 1 ...
 cat /dev/screen/text              # what the panel shows, as text
@@ -104,23 +107,32 @@ echo madctl 0xe8 > /dev/screen/ctl    # landscape the other way round (0x28 is t
 
 `soc/imxrt1062/psram.ad`. Both chip types the Teensy 4.1 is sold with are
 recognised by their ID (command 0x9F): AP Memory APS6404L (8 MB) and ISSI
-IS66WVS16M8FBLL (16 MB; IS66WVS8M8 8 MB), one or two chips. The pads, clock
-(FlexSPI2 root 105.6 MHz) and timing are PJRC's values from its start-up
-code, which runs on every Teensy 4.1 with PSRAM; the register sequence is
-written from the reference manual (chapter 27). After a quick test (a word in
-every 4 KB, a walking bit), the first half holds **file data** (files in `/`
-no longer compete with kernel stacks for the 180 KB kernel heap) and the
-second half is a **second program arena**, used only when the on-chip
-704 KB cannot hold a process's block.
+IS66WVS16M8FBLL (16 MB; IS66WVS8M8 8 MB), one or two chips. The pads (with
+SION), clock (FlexSPI2 root 105.6 MHz), timing, LUT and probe order are
+PJRC's from its start-up code (`configure_external_ram`, checked value by
+value in `kittest.sh`), which runs on every Teensy 4.1 with PSRAM. After a
+quick test (a word in every 4 KB, a walking bit), a quarter holds **file
+data** (files in `/` no longer compete with kernel stacks for the 180 KB
+kernel heap) and the rest is **program memory**: the program arena's
+second range. Big programs (a block that is or may grow to 128 KB) and
+those marked for it (flick, play, edit) are put there first, the shell and
+small commands in the on-chip 704 KB (handbook section 5.3).
 
-Caches: the kernel runs with the Cortex-M7 D-cache **off**, so PSRAM is
-always coherent but slow (each access is a FlexSPI2 transaction; its read
-buffers prefetch). The MPU keeps the 256 MB FlexSPI2 window closed except
-its first 32 MB, and FlexSPI2 answers every address of those 32 MB (the
-last chip is mapped as 32 MB, a mirror past its end), so a speculative read
-can never stall the bus. A process reaches only its own block there. If the
-D-cache is ever turned on, the default memory map makes the window
-write-back cacheable and DMA into it would need cache maintenance.
+Caches: after the PSRAM test the kernel turns the Cortex-M7's **data cache
+on** (it was off until 2026-12-03), with OCRAM and PSRAM write-back,
+write-allocate; TCM is never cached. The MPU keeps the 256 MB FlexSPI2
+window closed except its first 32 MB, and FlexSPI2 answers every address of
+those 32 MB (the last chip is mapped as 32 MB, a mirror past its end), so a
+speculative read can never stall the bus. A process reaches only its own
+block there. `T41_DCACHE = 0` in `boards/teensy41/board.ad` keeps the cache
+off if it is suspected.
+
+**To check on the board:** the `psram:` lines (chips and IDs as fitted);
+that `memory speed` gives plausible numbers (from the data sheet, about
+40 MB/s for PSRAM with the cache off; OCRAM several times faster; both
+much faster within the cache); `cat /proc/blocks` while flick runs shows it
+in `psram`; flick, Music and the editor behave as on a board without PSRAM;
+and `cp /sd/bin/...` programs run (handbook 5.4).
 
 ## 5. The CardKB's keys
 

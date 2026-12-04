@@ -10,7 +10,10 @@
 #   /proc/uptime        "<seconds>.<hundredths> <idle seconds>.<hundredths>"
 #   /proc/tasks         one line per thread and process (what `ps` prints)
 #   /proc/meminfo       "MemTotal: N kB" / "MemFree: N kB" first (what `free`
-#                       parses), then the kernel heap and the program arena
+#                       parses), then the kernel heap and the program arena,
+#                       and a board's external RAM (Ext* lines) where it has some
+#   /proc/blocks        where each process's block is: address, size, on-chip
+#                       RAM or PSRAM (mm/parena.ad)
 #   /proc/mounts        "device mountpoint type options" (what `df` prints)
 #   /proc/realtime      "YYYY-MM-DDTHH:MM:SSZ <epoch>" or "unavailable 0"
 #                       (what `date` reads); WRITING a decimal number of
@@ -50,12 +53,13 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER
-from mm.slab import kheap, uheap, km_reserve, km_data_refused
+from mm.slab import kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes
 from mm.page_alloc import pa_pages_live, PAGE_SIZE
 from mm.heap import heap_total, heap_free_bytes, heap_largest_free
-from mm.parena import pa_start, pa_end, pa_used, pa_peak, pa_n_fail, parena_largest_free
+from mm.parena import pa_start, pa_end, pa_used, pa_peak, pa_n_fail, parena_largest_free, pa2_start, pa2_end, parena_used_ext, parena_largest_free_ext, parena_is_ext
 from drivers.rtc.cmos import rtc_read_unix_time, rtc_set_unix_time, rtc_is_set
 from board.board import board_name
+from board.config import EXT_RAM
 from kernel.power import power_render
 from drivers.tty.console import con_rx_bytes, con_rx_irqs, con_rx_dropped, con_ring_max, con_throttles, con_hw_overruns, con_hw_errors, con_hw_lost, con_hw_resyncs, con_wire_sessions, con_wire_timeouts, con_wire_orphans, con_mode, con_echo_squelches, con_echo_dropped, ec_on, ec_muted, con_echo_unmutes, con_echo_mute_drops, con_squelch_drops, con_line_drops, con_ec_overflow
 from drivers.tty.conmux import mux_on, mux_sessions, mux_errors, mux_leave_drops, mux_last_end, mux_frames_in, mux_frames_out
@@ -83,6 +87,7 @@ PROC_KEYS: uint32 = 9
 PROC_CONSOLE: uint32 = 10
 PROC_STACKS: uint32 = 11
 PROC_OVERFLOW: uint32 = 12
+PROC_BLOCKS: uint32 = 14
 # /proc/overflow: rendered by the board that has an overflow part
 proc_overflow_fn: Fn[uint64, Ptr[uint8], uint64]
 proc_overflow_set: uint32 = 0
@@ -139,6 +144,18 @@ def pb_u(b: Ptr[PBuf], v: uint64, width: uint32, pad: uint32):
 
 
 # A name left-aligned in `width` columns.
+# eight hexadecimal digits
+def pb_hex8(b: Ptr[PBuf], v: uint32):
+    i: uint32 = 8
+    while i > 0:
+        i = i - 1
+        d: uint32 = (v >> (i * 4)) & 15
+        if d < 10:
+            pb_c(b, 48 + d)
+        else:
+            pb_c(b, 87 + d)
+
+
 def pb_name(b: Ptr[PBuf], s: Ptr[uint8], width: uint32):
     i: uint32 = 0
     while s[i] != 0:
@@ -184,6 +201,8 @@ def proc_lookup(rel: Ptr[uint8]) -> uint32:
         return PROC_STACKS
     if _streq(rel, "overflow") != 0:
         return PROC_OVERFLOW
+    if _streq(rel, "blocks") != 0:
+        return PROC_BLOCKS
     return 0
 
 
@@ -348,14 +367,27 @@ def _render_meminfo(b: Ptr[PBuf]):
     ktotal: uint64 = heap_total(&kheap)
     kfreeb: uint64 = heap_free_bytes(&kheap)
     ptotal: uint64 = cast[uint64](pa_end - pa_start)
-    _kb(b, "MemTotal:", ktotal + ptotal)
-    _kb(b, "MemFree:", kfreeb + (ptotal - pa_used))
+    eused: uint64 = 0
+    etotal: uint64 = 0
+    xtotal: uint64 = 0
+    xfreeb: uint64 = 0
+    if EXT_RAM != 0:
+        eused = parena_used_ext()
+        if pa2_end != 0:
+            etotal = cast[uint64](pa2_end - pa2_start)
+        if xheap_on != 0:
+            xtotal = heap_total(&xheap)
+            xfreeb = heap_free_bytes(&xheap)
+    pused: uint64 = pa_used - eused
+    _kb(b, "MemTotal:", ktotal + ptotal + etotal + xtotal)
+    _kb(b, "MemFree:", kfreeb + (ptotal - pused) + (etotal - eused) + xfreeb)
     _kb(b, "KernelHeap:", ktotal)
     _kb(b, "KernelHeapFree:", kfreeb)
     _kb(b, "KernelHeapPeak:", cast[uint64](kheap.peak_bytes))
     _kb(b, "KernelHeapBlock:", heap_largest_free(&kheap))
-    # what files in / hold of the kernel heap, and what they must leave
-    # free in one piece for starting processes (mm/slab.ad)
+    # what files in / hold (of the kernel heap, or of external RAM where
+    # there is some), and what they must leave free of the kernel heap in one
+    # piece for starting processes (mm/slab.ad)
     _kb(b, "FileData:", pa_pages_live * PAGE_SIZE)
     _kb(b, "KernelReserve:", km_reserve)
     kst: uint64 = 0
@@ -366,12 +398,44 @@ def _render_meminfo(b: Ptr[PBuf]):
         i = i + 1
     _kb(b, "KernelStacks:", kst)
     _kb(b, "ProgArena:", ptotal)
-    _kb(b, "ProgArenaFree:", ptotal - pa_used)
+    _kb(b, "ProgArenaFree:", ptotal - pused)
     _kb(b, "ProgArenaPeak:", pa_peak)
     _kb(b, "ProgArenaBlock:", parena_largest_free())
+    # external RAM (the Teensy 4.1's PSRAM): its program arena and the heap
+    # for file data (mm/slab.ad kmem_add_ext); none of these lines without it
+    if EXT_RAM != 0 and ext_ram_bytes != 0:
+        _kb(b, "ExtRAM:", ext_ram_bytes)
+        _kb(b, "ExtArena:", etotal)
+        _kb(b, "ExtArenaFree:", etotal - eused)
+        _kb(b, "ExtArenaBlock:", parena_largest_free_ext())
+        _kb(b, "ExtFileHeap:", xtotal)
+        _kb(b, "ExtFileHeapFree:", xfreeb)
     _cl(b, "FileDataRefused:", km_data_refused)
     _cl(b, "KernelHeapFailed:", cast[uint64](kheap.n_fail))
     _cl(b, "ProgArenaFailed:", pa_n_fail)
+
+
+# /proc/blocks: where each process's memory is (its block of the program
+# arena, mm/parena.ad): on-chip RAM, or a board's external RAM (PSRAM).
+def _render_blocks(b: Ptr[PBuf]):
+    pb_s(b, "  PID     BASE     SIZE WHERE NAME\n")
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].state != T_UNUSED and (t[0].flags & TF_PROC) != 0 and t[0].mem_base != 0:
+            pb_u(b, cast[uint64](t[0].tid), 5, 32)
+            pb_c(b, 32)
+            pb_hex8(b, t[0].mem_lo)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](t[0].mem_hi - t[0].mem_lo), 8, 32)
+            pb_c(b, 32)
+            if EXT_RAM != 0 and parena_is_ext(t[0].mem_base) != 0:
+                pb_s(b, "psram ")
+            else:
+                pb_s(b, "ram   ")
+            pb_s(b, &t[0].name[0])
+            pb_c(b, 10)
+        i = i + 1
 
 
 def _render_mounts(b: Ptr[PBuf]):
@@ -508,6 +572,8 @@ def proc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
         _render_console(b)
     elif which == PROC_STACKS:
         _render_stacks(b)
+    elif which == PROC_BLOCKS:
+        _render_blocks(b)
     elif which == PROC_OVERFLOW:
         if proc_overflow_set != 0:
             pb.n = proc_overflow_fn(buf, cap)
@@ -527,7 +593,7 @@ def proc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
     pb.p = buf
     pb.n = 0
     pb.cap = cap
-    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\noverflow\nsvc\n")
+    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\noverflow\nsvc\nblocks\n")
     i: uint32 = 0
     while i < THREAD_MAX:
         if threads[i].state != T_UNUSED and (threads[i].flags & TF_PROC) != 0:

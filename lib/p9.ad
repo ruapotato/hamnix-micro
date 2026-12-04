@@ -132,6 +132,7 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_exit(code: uint64)
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 # sys_fdbind — install a backing channel at /fd/<fdnum> in pid's Pgrp
 # (pid 0 == the CALLING task's own Pgrp). Mirrors the do_fdbind syscall
 # body. spawn_stdio_pipes() uses it CHILD-SIDE so stdio inheritance is
@@ -351,6 +352,22 @@ def _p9_exec_failed(path: Ptr[char], rc: int32) -> int32:
         _p9_werr(cast[Ptr[uint8]](" - the machine is out of usable RAM; the binary is fine\n"))
         sys_exit(cast[uint64](P9_EXEC_ENOMEM_STATUS))
         return P9_EXEC_ENOMEM_STATUS
+    if rc == -8:
+        # -ENOEXEC (Hamnix Micro): the file is there but is not a program
+        # this machine runs: not an ELF file, no HMicro note (the
+        # "executable bit" a FAT card cannot keep), or built for another
+        # board.  The kernel's error string says which.  126, as a shell
+        # gives for a file found but not executable.
+        eb: Array[64, uint8]
+        eb[0] = 0
+        sys_errstr(&eb[0], 64)
+        eb[63] = 0
+        _p9_werr(cast[Ptr[uint8]](path))
+        _p9_werr(cast[Ptr[uint8]](": "))
+        _p9_werr(&eb[0])
+        _p9_werr(cast[Ptr[uint8]]("\n"))
+        sys_exit(126)
+        return 126
     sys_exit(127)
     return 127
 

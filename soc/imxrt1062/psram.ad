@@ -29,17 +29,18 @@
 # in QPI mode and the window at 0x70000000 reads and writes them directly
 # (AHB); nothing else in the system needs to know they are serial.
 #
-# Caching: the kernel runs with the Cortex-M7 D-cache OFF (soc.ad), so every
-# access goes to FlexSPI2, through its AHB read buffers (prefetch on).
-# Correct without any maintenance, but slow (a word read from PSRAM costs
-# about as much as a FlexSPI transaction).  The MPU (board.ad): the first
-# 32 MB of the window follow the default memory map for the kernel (and a
-# process reaches only its own block there, through its own region); the
-# rest of the 256 MB window is no-access, and FlexSPI2 answers every address
-# of the first 32 MB (the last chip is mapped as 32 MB, a mirror past its
-# end), so a speculative read can never stall the bus.  If the D-cache is
-# ever turned on, the default map makes this window write-back cacheable:
-# DMA into PSRAM would then need cache maintenance.
+# Caching: PSRAM is normal memory, write-back, write-allocate (the default
+# memory map's attributes for 0x70000000, where the kernel reaches it, and
+# MPU_RAM_ATTR in a process's region), and the Cortex-M7's data cache is
+# turned on after psram_test (boards/teensy41/board.ad, soc.ad
+# dcache_enable): the test must see the chips, not the cache.  Nothing
+# DMAs into PSRAM.  FlexSPI2's own AHB read buffers prefetch.  The MPU
+# (board.ad): the first 32 MB of the window follow the default memory map
+# for the kernel (and a process reaches only its own block there, through
+# its own region); the rest of the 256 MB window is no-access, and FlexSPI2
+# answers every address of the first 32 MB (the last chip is mapped as
+# 32 MB, a mirror past its end), so a speculative read can never stall the
+# bus.
 
 from soc.imxrt.reg import reg_rd, reg_wr
 from soc.imxrt.delay import delay_us
@@ -146,15 +147,19 @@ def _lut(op: uint32, pads: uint32, operand: uint32) -> uint32:
     return (op << 10) | (pads << 8) | (operand & 0xFF)
 
 
+# Every pad with SION (software input on), as PJRC's start-up writes them
+# (8 | 0x10): the read strobe is looped back through the DQS pad
+# (MCR0 RXCLKSRC 1), whose input must be on for that; NXP's own FlexSPI
+# pin set-ups put SION on the DQS pad for the same reason.
 def _pads():
-    iomuxc_pin(0x401F806C, 0x8, 0, 0, 0x401F825C, PAD_PSRAM_CS, 0)                    # IOMUXC_GPIO_EMC_22_FLEXSPI2_A_SS1_B, Teensy pin 51
-    iomuxc_pin(0x401F8070, 0x8, 0x401F872C, 0x1, 0x401F8260, PAD_PSRAM_DQS, 0)        # IOMUXC_GPIO_EMC_23_FLEXSPI2_A_DQS
-    iomuxc_pin(0x401F8074, 0x8, 0, 0, 0x401F8264, PAD_PSRAM_CS, 0)                    # IOMUXC_GPIO_EMC_24_FLEXSPI2_A_SS0_B, Teensy pin 48
-    iomuxc_pin(0x401F8078, 0x8, 0x401F8750, 0x1, 0x401F8268, PAD_PSRAM_SCK, 0)        # IOMUXC_GPIO_EMC_25_FLEXSPI2_A_SCLK, Teensy pin 53
-    iomuxc_pin(0x401F807C, 0x8, 0x401F8730, 0x1, 0x401F826C, PAD_PSRAM_DATA, 0)       # IOMUXC_GPIO_EMC_26_FLEXSPI2_A_DATA00, Teensy pin 52
-    iomuxc_pin(0x401F8080, 0x8, 0x401F8734, 0x1, 0x401F8270, PAD_PSRAM_DATA, 0)       # IOMUXC_GPIO_EMC_27_FLEXSPI2_A_DATA01, Teensy pin 49
-    iomuxc_pin(0x401F8084, 0x8, 0x401F8738, 0x1, 0x401F8274, PAD_PSRAM_DATA, 0)       # IOMUXC_GPIO_EMC_28_FLEXSPI2_A_DATA02, Teensy pin 50
-    iomuxc_pin(0x401F8088, 0x8, 0x401F873C, 0x1, 0x401F8278, PAD_PSRAM_DATA, 0)       # IOMUXC_GPIO_EMC_29_FLEXSPI2_A_DATA03, Teensy pin 54
+    iomuxc_pin(0x401F806C, 0x8, 0, 0, 0x401F825C, PAD_PSRAM_CS, 1)                    # IOMUXC_GPIO_EMC_22_FLEXSPI2_A_SS1_B, Teensy pin 51
+    iomuxc_pin(0x401F8070, 0x8, 0x401F872C, 0x1, 0x401F8260, PAD_PSRAM_DQS, 1)        # IOMUXC_GPIO_EMC_23_FLEXSPI2_A_DQS
+    iomuxc_pin(0x401F8074, 0x8, 0, 0, 0x401F8264, PAD_PSRAM_CS, 1)                    # IOMUXC_GPIO_EMC_24_FLEXSPI2_A_SS0_B, Teensy pin 48
+    iomuxc_pin(0x401F8078, 0x8, 0x401F8750, 0x1, 0x401F8268, PAD_PSRAM_SCK, 1)        # IOMUXC_GPIO_EMC_25_FLEXSPI2_A_SCLK, Teensy pin 53
+    iomuxc_pin(0x401F807C, 0x8, 0x401F8730, 0x1, 0x401F826C, PAD_PSRAM_DATA, 1)       # IOMUXC_GPIO_EMC_26_FLEXSPI2_A_DATA00, Teensy pin 52
+    iomuxc_pin(0x401F8080, 0x8, 0x401F8734, 0x1, 0x401F8270, PAD_PSRAM_DATA, 1)       # IOMUXC_GPIO_EMC_27_FLEXSPI2_A_DATA01, Teensy pin 49
+    iomuxc_pin(0x401F8084, 0x8, 0x401F8738, 0x1, 0x401F8274, PAD_PSRAM_DATA, 1)       # IOMUXC_GPIO_EMC_28_FLEXSPI2_A_DATA02, Teensy pin 50
+    iomuxc_pin(0x401F8088, 0x8, 0x401F873C, 0x1, 0x401F8278, PAD_PSRAM_DATA, 1)       # IOMUXC_GPIO_EMC_29_FLEXSPI2_A_DATA03, Teensy pin 54
 
 
 # FLEXSPI2_CLK_ROOT = PLL2 (528 MHz) / 5 = 105.6 MHz (CLK_SEL 3, PODF 4):

@@ -17,6 +17,9 @@ kmesg_ring: Array[KMESG_SIZE, uint8]
 kmesg_w: uint32 = 0                 # bytes ever put in; the next goes at kmesg_w % KMESG_SIZE
 
 
+# @noinline: a call in kputc, not a copy; inlined, it tipped LLVM into
+# inlining kputs and kput_u64 at every caller instead (+20 KB on the Teensy).
+@noinline
 def kmesg_put(c: uint32):
     irq: uint32 = cpu_irq_save()
     kmesg_ring[kmesg_w % KMESG_SIZE] = cast[uint8](c)

@@ -20,7 +20,10 @@ EMULATOR ONLY; the real Feather runs are in docs/net.md.
     MSS, the PC not acknowledging a segment: the retransmission, the bytes
     in order, FIN both ways;
   * UDP both ways (nc -u), ping from the device (the PC answers);
-  * /net/tcp/N/status, local and remote of a live conversation.
+  * /net/tcp/N/status, local and remote of a live conversation;
+  * names: /etc/ndb, /net/cs and /net/dns with this script as the DNS
+    server on 192.168.7.1 (A answers, NXDOMAIN, no answer at all, the
+    cache), csquery, dnsquery, nc and ping given names.
 Exit status 0 when all passed; 77 when there is no Renode.
 """
 import os, re, socket, struct, subprocess, sys, time
@@ -277,10 +280,10 @@ def l4sum(src, dst, proto, seg):
     return csum(src + dst + struct.pack("!BBH", 0, proto, len(seg)) + seg)
 
 
-def tcpseg(sp, dp, seq, ack, fl, win=8192, data=b"", opts=b""):
+def tcpseg(sp, dp, seq, ack, fl, win=8192, data=b"", opts=b"", src=PC):
     hl = 20 + len(opts)
     s = struct.pack("!HHIIBBHHH", sp, dp, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF, (hl // 4) << 4, fl, win, 0, 0) + opts + data
-    return s[:16] + struct.pack("!H", l4sum(PC, DEV, 6, s)) + s[18:]
+    return s[:16] + struct.pack("!H", l4sum(src, DEV, 6, s)) + s[18:]
 
 
 def udpdg(sp, dp, data, src=PC, dst=DEV):
@@ -614,6 +617,112 @@ try:
     c.tx(RST | ACK)
     t = uart.sh("cat /net/ipifc")
     check(t is not None and re.search(r"frames in \d+ out \d+ bad 0", t), "/net/ipifc: frames counted, none bad")
+    # ---- names: /etc/ndb, /net/cs, /net/dns; this script is the DNS server (192.168.7.1:53) ----
+    ZONE = {"files.test": [b"\x0a\x09\x08\x07", b"\x0a\x09\x08\x06"], "far.test": [PC], "new.test": [b"\x0a\x01\x02\x03"]}
+    dnsq = []
+
+    def dns_serve(f):
+        """Answer f if it is a DNS query to 192.168.7.1:53 (silent.test gets nothing); True if it was one."""
+        if len(f) < 42 or f[12:14] != b"\x08\x00" or f[23] != 17 or f[30:34] != PC or f[36:38] != b"\x00\x35":
+            return False
+        ihl = (f[14] & 15) * 4
+        u = f[14 + ihl:14 + struct.unpack("!H", f[16:18])[0]]
+        q = u[8:]
+        qid, fl, qd = struct.unpack("!HHH", q[:6])
+        i, labels = 12, []
+        while q[i]:
+            labels.append(q[i + 1:i + 1 + q[i]].decode("latin-1"))
+            i += 1 + q[i]
+        qtype, qclass = struct.unpack("!HH", q[i + 1:i + 5])
+        name = ".".join(labels)
+        ok = l4sum(f[26:30], f[30:34], 17, u) == 0
+        dnsq.append((name, qtype, qclass, fl, ok))
+        if name == "silent.test":
+            return True
+        ans = ZONE.get(name)
+        rr = b"".join(b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + a for a in (ans or []))
+        msg = struct.pack("!HHHHHH", qid, 0x8180 if ans else 0x8183, 1, len(ans or []), 0, 0) + q[12:i + 5] + rr
+        E.ip(17, udpdg(53, struct.unpack("!H", u[0:2])[0], msg))
+        return True
+
+    def sh_dns(command, timeout=60, keep=None):
+        """A command at the shell while this script answers DNS; (its output, the frames keep() wanted)."""
+        uart.n += 1
+        mark = "uart-mark-%d" % uart.n
+        start = len(uart.buf)
+        uart.send(command.encode() + b"\r")
+        uart.pump(0.2)
+        uart.send(b"echo " + mark.encode() + b"\r")
+        kept = []
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            for f in E.frames(0.3):
+                if not dns_serve(f) and keep and keep(f):
+                    kept.append(f)
+            uart.pump(0.05)
+            if re.search(r"^%s$" % mark, uart.text(start), re.M):
+                t = uart.text(start)
+                return t[:t.rindex(mark)], kept
+        return None, kept
+
+    for line in ("sys=pc", "  dom=pc.test ip=192.168.7.1", "tcp=hm-echo port=7300", "dns=192.168.7.1  # this script"):
+        uart.sh("echo '%s' >> /etc/ndb" % line)
+    t, _ = sh_dns("ls /net ; csquery 'tcp!pc!ssh'")
+    check(t is not None and re.search(r"^cs$", t, re.M) and re.search(r"^dns$", t, re.M), "/net: netd's cs and dns files")
+    check(t is not None and "/net/tcp/clone 192.168.7.1!22" in t, "csquery tcp!pc!ssh: sys=pc in /etc/ndb, ssh the well-known port")
+    t, _ = sh_dns("csquery 'tcp!pc.test!hm-echo' 'net!192.168.7.1!9fs' 'udp!PC!domain' 'icmp!pc' 'tcp!*!ssh' '$dns'")
+    check(t is not None and "/net/tcp/clone 192.168.7.1!7300" in t, "csquery tcp!pc.test!hm-echo: dom= and a service of /etc/ndb")
+    check(t is not None and all(w in t for w in ("/net/tcp/clone 192.168.7.1!564", "/net/udp/clone 192.168.7.1!53", "/net/icmp/clone 192.168.7.1\n", "/net/tcp/clone *!22")),
+          "csquery: net! is tcp, udp!PC (any case), icmp without a port, *!ssh for an announce")
+    check(t is not None and "$dns: cs: want net!host!service" in t, "csquery $dns alone: refused with the reason")
+    check(not dnsq, "no DNS query for names /etc/ndb knows (%s)" % dnsq)
+    t, _ = sh_dns("csquery 'tcp!files.test!80'")
+    check(t is not None and "/net/tcp/clone 10.9.8.7!80" in t and "/net/tcp/clone 10.9.8.6!80" in t, "csquery tcp!files.test!80: both A records of the DNS answer")
+    check(len(dnsq) == 1 and dnsq[0][:3] == ("files.test", 1, 1) and dnsq[0][3] & 0x0100 and dnsq[0][4],
+          "DNS: one query to 192.168.7.1:53, type A, class IN, recursion desired, right UDP checksum (%s)" % dnsq)
+    t, _ = sh_dns("csquery 'tcp!FILES.test!http' ; dnsquery far.test nosuch.test")
+    check(t is not None and "/net/tcp/clone 10.9.8.7!80" in t and len([q for q in dnsq if q[0] == "files.test"]) == 1, "the second question is answered from the cache: no query")
+    check(t is not None and "far.test ip 192.168.7.1" in t, "dnsquery far.test: far.test ip 192.168.7.1")
+    check(t is not None and "nosuch.test: dns: name does not exist" in t, "dnsquery nosuch.test: dns: name does not exist (NXDOMAIN)")
+    t, _ = sh_dns("csquery 'tcp!pc!nosuchservice' 'tcp!nosuch.test!22' 'il!pc!ssh'")
+    check(t is not None and "cs: can't translate service" in t and "nosuch.test!22: dns: name does not exist" in t and "cs: unknown protocol" in t,
+          "csquery: an unknown service, a name that does not exist (remembered: %d queries for it), an unknown protocol" % len([q for q in dnsq if q[0] == "nosuch.test"]))
+    n0 = len(dnsq)
+    t0 = time.monotonic()
+    t, _ = sh_dns("dnsquery silent.test", 40)
+    dt = time.monotonic() - t0
+    check(t is not None and "silent.test: dns: no answer from the server" in t and len(dnsq) - n0 == 3,
+          "a server that does not answer: three queries, then the reason (%d queries, %.1f s)" % (len(dnsq) - n0, dt))
+    # names through dial: nc and ping
+    syn = []
+
+    def refuse(f):
+        """A SYN to 10.1.2.3:7300: refused at once (a RST from 10.1.2.3)."""
+        t = tcp_of(f)
+        if t is None or not t[4] & SYN or f[30:34] != b"\x0a\x01\x02\x03" or t[1] != 7300:
+            return False
+        syn.append(f)
+        E.ip(6, tcpseg(7300, t[0], 0, t[2] + 1, RST | ACK, src=b"\x0a\x01\x02\x03"), src=b"\x0a\x01\x02\x03")
+        return True
+    t, _ = sh_dns("nc -t 100 new.test hm-echo", 60, refuse)
+    check(syn != [], "nc new.test hm-echo: a SYN to 10.1.2.3:7300 (DNS for the name, /etc/ndb for the service)")
+    check(t is not None and "nc: connection refused" in t, "nc: the RST from 10.1.2.3 ends it: connection refused")
+    start = len(uart.buf)
+    uart.send(b"ping -c 1 pc\r")
+    end = time.monotonic() + 30
+    answered = 0
+    while time.monotonic() < end and not answered:
+        f = E.frames(1, lambda f: f[12:14] == b"\x08\x00" and f[23] == 1 and f[34] == 8 and f[30:34] == PC)
+        if f:
+            ic = bytearray(f[34:14 + struct.unpack("!H", f[16:18])[0]])
+            ic[0] = 0
+            ic[2:4] = b"\0\0"
+            ic[2:4] = struct.pack("!H", csum(bytes(ic)))
+            E.ip(1, bytes(ic))
+            answered = 1
+    check(answered and uart.wait(r"1 packets transmitted, 1 received", 20, start) is not None, "ping -c 1 pc: the name from /etc/ndb, 1 sent, 1 received")
+    t = uart.sh("cat /net/ipifc")
+    check(t is not None and re.search(r"^dns 192\.168\.7\.1 queries %d$" % len(dnsq), t, re.M), "/net/ipifc: the DNS server and the queries sent (%d)" % len(dnsq))
     t = uart.sh("ps")
     m = re.search(r"^\s*(\d+)\s+\d+\s+\S+\s+\d+ proc\s+(\d+)\s+(\d+)\s+(\d+)\s+\d+ netd", t or "", re.M)
     if m:

@@ -40,7 +40,7 @@ PROGS_SKIP := crel p9srv_demo srv
 # usbdisk and mtpd are the USB port's programs (docs/usb.md), netd (a reader thread in it),
 # ping and nc the TCP/IP stack and its tools (docs/net.md): only this board has
 # a USB device controller driver so far
-PROGS_BOARD := servosweep usb usbdisk mtpd netd ping nc ssh
+PROGS_BOARD := servosweep usb usbdisk mtpd netd ping nc ssh csquery dnsquery
 # The programs that stay in the base image's /bin (below 0xAD000, what a UF2
 # copy installs): the shell, and what is needed to look around, update and
 # recover with the base system alone.  Every other program goes into the
@@ -53,8 +53,12 @@ PROGS_BOARD := servosweep usb usbdisk mtpd netd ping nc ssh
 # the /bin MPU window must not pass (0xE0000..0x100000 would open the
 # bootloader to processes).  import and cpu (2026-12-04, 28 KB together)
 # are in the base for the same reason: in the overflow part they took it to
-# 0xE4D70; the base has 120 KB to spare below 0xAD000.
-PROGS_BASE := hamsh halt ls cat echo ps kill rm exportfs import cpu
+# 0xE4D70; the base has 120 KB to spare below 0xAD000.  usb and netd too
+# (2026-12-04): netd grew 5.6 KB with the connection server and the DNS
+# resolver (/net/cs, /net/dns: docs/net.md, section 2a), which the overflow
+# part had no room for below 0xE0000; with them the base alone brings up the
+# USB functions and the network (ssh, nc, ping stay in the overflow part).
+PROGS_BASE := hamsh halt ls cat echo ps kill rm exportfs import cpu usb netd
 # Sizes of kernel tables, program buffers and the shell's arenas on this
 # board: config.ad, progs.ad and shell.ad here.
 # The UARTE's receive path (the console).

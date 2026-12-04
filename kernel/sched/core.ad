@@ -196,6 +196,8 @@ class Thread:
                                     # first thread and for every kernel thread)
     sem_addr: uint32                # semacquire: the word it waits for, or 0 (kernel/thr.ad)
     gsz: uint32                     # bytes of MPU guard at the bottom of a TF_THREAD's stack
+    es: uint64                      # a TF_THREAD's own error string (64 bytes of kernel heap);
+                                    # 0: the process's (px.errstr)
     name: Array[16, uint8]
 
 
@@ -1107,6 +1109,9 @@ def _free_stacks(t: uint64):
 # Release a slot: T_UNUSED, and its ProcExt back to the kernel heap when
 # no other thread of its process points at it.
 def _slot_release(t: Ptr[Thread]):
+    if t[0].es != 0:
+        kfree(t[0].es)
+        t[0].es = 0
     irq: uint32 = cpu_irq_save()
     pxm: uint64 = cast[uint64](t[0].px)
     if pxm != 0:
@@ -1291,12 +1296,15 @@ def thread_create_pthread(entry: uint32, arg: uint64, slo: uint32, ssz: uint32, 
     t: Ptr[Thread] = _thread_slot_px(me[0].px)
     if t == cast[Ptr[Thread]](0):
         return t
-    if _thread_kstack(t, KSTACK_DEFAULT) != 0:
+    t[0].es = kmalloc(64)
+    if t[0].es == 0 or _thread_kstack(t, KSTACK_DEFAULT) != 0:
         irq = cpu_irq_save()
         t[0].px[0].nthr = t[0].px[0].nthr - 1
         cpu_irq_restore(irq)
+        _free_stacks(cast[uint64](t))
         _slot_release(t)
         return cast[Ptr[Thread]](0)
+    cast[Ptr[uint8]](t[0].es)[0] = 0
     mpu_ctx_set(&t[0].mpu, 0, t[0].kstack_base, 2)
     t[0].mpu.rbar = me[0].mpu.rbar
     t[0].mpu.rasr = me[0].mpu.rasr
@@ -1811,7 +1819,15 @@ def thread_ustack_used(t: Ptr[Thread]) -> uint64:
 def set_current_errstr(s: Ptr[uint8]):
     if sched_current == 0:
         return
-    _copy_name(&thr(sched_current)[0].px[0].errstr[0], s, 64)
+    _copy_name(thread_errstr(thr(sched_current)), s, 64)
+
+
+# The calling thread's error string: each thread of a process has its own,
+# as each Plan 9 process does (errstr is read right after the call failed).
+def thread_errstr(t: Ptr[Thread]) -> Ptr[uint8]:
+    if t[0].es != 0:
+        return cast[Ptr[uint8]](t[0].es)
+    return &t[0].px[0].errstr[0]
 
 
 def current_task_uid() -> uint32:

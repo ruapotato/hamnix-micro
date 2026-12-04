@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- p9test: 9P with many requests at once, Tflush and many
+# mounts, tested from user space against exportfs (fs/p9c.ad,
+# user/progs/exportfs.ad, lib/thread.ad).
+#
+#     p9test [N]     prints "p9 ok: ..." or "p9 FAIL: ..." per check; exit
+#                    status 0 when all pass.  N more servers are mounted
+#                    besides the first (default 5; the Feather has room for 1).
+#
+# The first server is exportfs serving / from a namespace in which its
+# /fd/12 is the read end of a pipe this program writes: a read of
+# /n/p9t/fd/12 waits in exportfs (a worker thread) until something is
+# written, which is how a request that the server answers late is made.
+
+from lib.thread import thr_new, thr_join, threadint
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_spawn(path: Ptr[uint8], argv: Ptr[uint64]) -> int32
+extern def sys_waitpid(pid: int32) -> int64
+extern def sys_pipechan() -> int32
+extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32
+extern def sys_srv_open(name: Ptr[uint8]) -> int32
+extern def sys_mount(srvfd: int32, afd: int32, old: Ptr[uint8], flag: int32, spec: Ptr[uint8]) -> int32
+extern def sys_unmount(new: Ptr[uint8], old: Ptr[uint8]) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+fails: uint32 = 0
+argvb: Array[6, uint64]
+wfd: int32 = -1                     # the pipe's write end (our /fd/13)
+got: Array[4, int64]                # what each reader thread read
+gotb: Array[64, uint8]
+pbuf: Array[1024, uint8]
+names: Array[96, uint8]             # "p9t1".. "p9t9", 8 bytes each
+paths: Array[96, uint8]             # "/n/p9t1".., 12 bytes each (cut at 8)
+pids: Array[10, int32]
+
+
+def slen(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def puts(s: Ptr[uint8]):
+    sys_write(1, s, slen(s))
+
+
+def putn(v: int64):
+    b: Array[24, uint8]
+    i: uint32 = 23
+    b[i] = 0
+    neg: uint32 = 0
+    if v < 0:
+        neg = 1
+        v = 0 - v
+    if v == 0:
+        i = i - 1
+        b[i] = 48
+    while v != 0:
+        i = i - 1
+        b[i] = cast[uint8](48 + v % 10)
+        v = v / 10
+    if neg != 0:
+        i = i - 1
+        b[i] = 45
+    puts(&b[i])
+
+
+# "p9 info: what a b" (the values a check looked at)
+def info(what: Ptr[uint8], a: int64, b: int64):
+    puts("p9 info: ")
+    puts(what)
+    puts(" ")
+    putn(a)
+    puts(" ")
+    putn(b)
+    puts("\n")
+
+
+def check(ok: uint32, what: Ptr[uint8]):
+    if ok != 0:
+        puts("p9 ok: ")
+    else:
+        puts("p9 FAIL: ")
+        fails = fails + 1
+    puts(what)
+    puts("\n")
+
+
+def ms_now() -> uint64:
+    fd: int32 = sys_open("/dev/ticks")
+    if fd < 0:
+        return 0
+    b: Array[24, uint8]
+    n: int64 = sys_read(fd, &b[0], 23)
+    sys_close(fd)
+    v: uint64 = 0
+    i: int64 = 0
+    while i < n and b[i] >= 48 and b[i] <= 57:
+        v = v * 10 + cast[uint64](b[i] - 48)
+        i = i + 1
+    return v
+
+
+# read a whole (small) file; its length or a negative errno
+def slurp(path: Ptr[uint8]) -> int64:
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        return cast[int64](fd)
+    n: int64 = 0
+    while n < 1023:
+        r: int64 = sys_read(fd, &pbuf[n], cast[uint64](1023 - n))
+        if r <= 0:
+            break
+        n = n + r
+    sys_close(fd)
+    pbuf[n] = 0
+    return n
+
+
+# the value of column `col` (0 = CONN) on the /proc/9p line ending in `name`
+def p9stat(name: Ptr[uint8], col: uint32) -> int64:
+    n: int64 = slurp("/proc/9p")
+    if n <= 0:
+        return -1
+    i: int64 = 0
+    while i < n:
+        st: int64 = i
+        while i < n and pbuf[i] != 10:
+            i = i + 1
+        # last word of the line
+        e: int64 = i
+        b: int64 = e
+        while b > st and pbuf[b - 1] != 32:
+            b = b - 1
+        k: uint64 = 0
+        same: uint32 = 1
+        while k < slen(name) or b + cast[int64](k) < e:
+            if b + cast[int64](k) >= e or k >= slen(name) or pbuf[b + cast[int64](k)] != name[k]:
+                same = 0
+                break
+            k = k + 1
+        if same != 0:
+            c: uint32 = 0
+            j: int64 = st
+            while c <= col and j < e:
+                while j < e and pbuf[j] == 32:
+                    j = j + 1
+                v: int64 = 0
+                while j < e and pbuf[j] >= 48 and pbuf[j] <= 57:
+                    v = v * 10 + cast[int64](pbuf[j] - 48)
+                    j = j + 1
+                while j < e and pbuf[j] != 32:
+                    j = j + 1
+                if c == col:
+                    return v
+                c = c + 1
+        i = i + 1
+    return -1
+
+
+def start_server(name: Ptr[uint8], dir: Ptr[uint8]) -> int32:
+    argvb[0] = cast[uint64]("exportfs")
+    argvb[1] = cast[uint64]("-s")
+    argvb[2] = cast[uint64](name)
+    argvb[3] = cast[uint64](dir)
+    argvb[4] = 0
+    pid: int32 = sys_spawn("/bin/exportfs", &argvb[0])
+    k: uint32 = 0
+    while k < 100:
+        fd: int32 = sys_srv_open(name)
+        if fd >= 0:
+            sys_close(fd)
+            return pid
+        sys_sleep_ms(20)
+        k = k + 1
+    return -1
+
+
+def mount_at(name: Ptr[uint8], at: Ptr[uint8]) -> int32:
+    fd: int32 = sys_srv_open(name)
+    if fd < 0:
+        return fd
+    sys_mkdir(at)
+    return sys_mount(fd, -1, at, 0, "")
+
+
+def t_reader(arg: uint64) -> int64:
+    fd: int32 = sys_open("/n/p9t/fd/12")
+    if fd < 0:
+        e: Array[64, uint8]
+        sys_errstr(&e[0], 64)
+        puts("p9 info: open /n/p9t/fd/12: ")
+        puts(&e[0])
+        puts("\n")
+        return cast[int64](fd)
+    n: int64 = sys_read(fd, &gotb[arg * 16], 15)
+    sys_close(fd)
+    got[arg] = n
+    return n
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    nmore: uint32 = 5
+    if argc > 1:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+        nmore = cast[uint32](a[0] - 48)
+    # the pipe: read end at /fd/12 (for exportfs), write end at /fd/13 (ours)
+    pp: int32 = sys_pipechan()
+    sys_fdbind(0, 12, 2, pp)
+    sys_fdbind(0, 13, 3, pp)
+    epid: int32 = start_server("p9t", "/")
+    sys_fdbind(0, 12, 0, 0)             # exportfs is the reader now
+    wfd = sys_open("/fd/13")
+    check(cast[uint32](epid > 0 and wfd >= 0 and mount_at("p9t", "/n/p9t") == 0), "exportfs -s p9t / started and mounted at /n/p9t")
+    # 1. a request the server answers late does not hold up the others
+    ra: int32 = thr_new(t_reader, 0, 1024)
+    sys_sleep_ms(50)
+    t0: uint64 = ms_now()
+    v: int64 = slurp("/n/p9t/proc/version")
+    t1: uint64 = ms_now()
+    check(cast[uint32](v > 10 and t1 - t0 < 1000), "while a read waits in the server, another request on the same mount is answered")
+    sys_write(wfd, "hello", 5)
+    ca: int64 = 0
+    thr_join(ra, &ca)
+    info("first read", ca, cast[int64](gotb[0]))
+    check(cast[uint32](ca == 5 and gotb[0] == 104 and gotb[4] == 111), "the waiting read gets what was written to the pipe afterwards")
+    # 2. Tflush: a waiting read is interrupted
+    rb: int32 = thr_new(t_reader, 1, 1024)
+    sys_sleep_ms(50)
+    threadint(rb)
+    cb: int64 = 0
+    thr_join(rb, &cb)
+    info("interrupted read", cb, 0)
+    check(cast[uint32](cb == -4), "an interrupted read gives up at once (-EINTR)")
+    v = slurp("/n/p9t/proc/version")
+    sys_sleep_ms(20)
+    v = slurp("/n/p9t/proc/version")
+    fl: int64 = p9stat("p9t", 6)
+    now: int64 = p9stat("p9t", 2)
+    info("flushes, tags in flight", fl, now)
+    check(cast[uint32](v > 10 and fl >= 1 and now == 0), "it was flushed (Tflush sent, Rflush back, no tag left taken) and the mount works on")
+    # nothing of the flushed read is left in the server: the next one gets the next write
+    rc: int32 = thr_new(t_reader, 2, 1024)
+    sys_sleep_ms(50)
+    sys_write(wfd, "again", 5)
+    cc: int64 = 0
+    thr_join(rc, &cc)
+    check(cast[uint32](cc == 5 and gotb[32] == 97), "after the flush the server's worker serves the next read")
+    # 3. three reads waiting at once, and a fourth request beside them
+    got[0] = 0
+    got[1] = 0
+    got[2] = 0
+    r0: int32 = thr_new(t_reader, 0, 1024)
+    r1: int32 = thr_new(t_reader, 1, 1024)
+    r2: int32 = thr_new(t_reader, 2, 1024)
+    sys_sleep_ms(80)
+    v = slurp("/n/p9t/proc/version")
+    peak: int64 = p9stat("p9t", 3)
+    k: uint32 = 0
+    while k < 3:
+        sys_write(wfd, "xy", 2)
+        sys_sleep_ms(40)
+        k = k + 1
+    thr_join(r0, cast[Ptr[int64]](0))
+    thr_join(r1, cast[Ptr[int64]](0))
+    thr_join(r2, cast[Ptr[int64]](0))
+    info("peak, bytes read", peak, got[0] + got[1] + got[2])
+    check(cast[uint32](v > 10 and peak >= 4 and got[0] + got[1] + got[2] == 6), "three reads wait in the server at once while a fourth request is answered (4 tags in flight)")
+    # 4. more mounts than the four there used to be
+    nm: uint32 = 0
+    k = 0
+    while k < nmore:
+        nm0: Ptr[uint8] = &names[k * 8]
+        nm0[0] = 112
+        nm0[1] = 57
+        nm0[2] = 116
+        nm0[3] = cast[uint8](49 + k)
+        nm0[4] = 0
+        pa: Ptr[uint8] = &paths[k * 12]
+        pa[0] = 47
+        pa[1] = 110
+        pa[2] = 47
+        j: uint32 = 0
+        while j < 5:
+            pa[3 + j] = nm0[j]
+            j = j + 1
+        pids[k] = start_server(nm0, "/tmp")
+        if pids[k] > 0 and mount_at(nm0, pa) == 0:
+            nm = nm + 1
+        k = k + 1
+    fd: int32 = sys_open_write("/tmp/p9file")
+    sys_write(fd, "on every mount\n", 15)
+    sys_close(fd)
+    seen: uint32 = 0
+    k = 0
+    while k < nmore:
+        p2: Array[24, uint8]
+        pa2: Ptr[uint8] = &paths[k * 12]
+        j2: uint32 = 0
+        while pa2[j2] != 0:
+            p2[j2] = pa2[j2]
+            j2 = j2 + 1
+        suf: Ptr[uint8] = "/p9file"
+        j3: uint32 = 0
+        while suf[j3] != 0:
+            p2[j2] = suf[j3]
+            j2 = j2 + 1
+            j3 = j3 + 1
+        p2[j2] = 0
+        if slurp(&p2[0]) == 15:
+            seen = seen + 1
+        k = k + 1
+    check(cast[uint32](nm == nmore and seen == nmore), "more servers mounted at once, a file read through each")
+    # the end: every mount undone, every server gone
+    k = 0
+    while k < nmore:
+        sys_unmount(cast[Ptr[uint8]](0), &paths[k * 12])
+        p3: Array[16, uint8]
+        p3[0] = 47
+        p3[1] = 115
+        p3[2] = 114
+        p3[3] = 118
+        p3[4] = 47
+        j4: uint32 = 0
+        while names[k * 8 + j4] != 0:
+            p3[5 + j4] = names[k * 8 + j4]
+            j4 = j4 + 1
+        p3[5 + j4] = 0
+        sys_remove(&p3[0])
+        k = k + 1
+    sys_unmount(cast[Ptr[uint8]](0), "/n/p9t")
+    sys_remove("/srv/p9t")
+    sys_remove("/tmp/p9file")
+    sys_close(wfd)
+    sys_fdbind(0, 13, 0, 0)
+    ended: uint32 = 0
+    if sys_waitpid(epid) >= 0:
+        ended = ended + 1
+    k = 0
+    while k < nmore:
+        if sys_waitpid(pids[k]) >= 0:
+            ended = ended + 1
+        k = k + 1
+    check(cast[uint32](ended == nmore + 1), "unmounted and removed from /srv, every server ends")
+    if fails == 0:
+        puts("p9: all checks passed\n")
+    return cast[int32](fails)

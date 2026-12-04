@@ -65,6 +65,8 @@ from drivers.tty.console import con_rx_bytes, con_rx_irqs, con_rx_dropped, con_r
 from drivers.tty.conmux import mux_on, mux_sessions, mux_errors, mux_leave_drops, mux_last_end, mux_frames_in, mux_frames_out
 from kernel.print import kmsg_held_total, kmsg_lost_total
 from fs.norfs import nf_nsect, nf_D, nf_avail
+from fs.p9c import P9Conn, p9_conns, p9_live, p9_bufs_extra
+from board.config import P9C_MAX, P9C_TAGS
 
 PROC_BUF: uint64 = 2048
 
@@ -88,6 +90,7 @@ PROC_CONSOLE: uint32 = 10
 PROC_STACKS: uint32 = 11
 PROC_OVERFLOW: uint32 = 12
 PROC_BLOCKS: uint32 = 14
+PROC_9P: uint32 = 13                # /proc/9p: the kernel's 9P connections (fs/p9c.ad)
 # /proc/overflow: rendered by the board that has an overflow part
 proc_overflow_fn: Fn[uint64, Ptr[uint8], uint64]
 proc_overflow_set: uint32 = 0
@@ -203,6 +206,8 @@ def proc_lookup(rel: Ptr[uint8]) -> uint32:
         return PROC_OVERFLOW
     if _streq(rel, "blocks") != 0:
         return PROC_BLOCKS
+    if _streq(rel, "9p") != 0:
+        return PROC_9P
     return 0
 
 
@@ -436,6 +441,48 @@ def _render_tasks(b: Ptr[PBuf]):
         i = i + 1
 
 
+# One line per 9P connection: its number (#M<n>), references, requests in
+# flight now and at most, its tags, requests sent, Tflush sent, requests
+# whose caller did not wait, message size, whether the server has gone, and
+# the /srv name it was mounted from.
+def _render_9p(b: Ptr[PBuf]):
+    pb_s(b, "CONN REFS NOW PEAK TAGS    CALLS FLUSH INTR MSIZE DEAD NAME\n")
+    n: uint32 = 0
+    while n < P9C_MAX:
+        c: Ptr[P9Conn] = &p9_conns[n]
+        if c[0].used != 0:
+            pb_u(b, cast[uint64](n), 4, 32)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](c[0].refs), 4, 32)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](c[0].inflight), 3, 32)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](c[0].peak), 4, 32)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](P9C_TAGS), 4, 32)
+            pb_c(b, 32)
+            pb_u(b, c[0].calls, 8, 32)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](c[0].flushes), 5, 32)
+            pb_c(b, 32)
+            pb_u(b, c[0].interrupted, 4, 32)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](c[0].msize), 5, 32)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](c[0].dead), 4, 32)
+            pb_c(b, 32)
+            pb_s(b, &c[0].name[0])
+            pb_c(b, 10)
+        n = n + 1
+    pb_s(b, "connections ")
+    pb_u(b, cast[uint64](p9_live), 0, 32)
+    pb_s(b, " of ")
+    pb_u(b, cast[uint64](P9C_MAX), 0, 32)
+    pb_s(b, ", heap buffers for requests at once ")
+    pb_u(b, p9_bufs_extra, 0, 32)
+    pb_c(b, 10)
+
+
 def _kb(b: Ptr[PBuf], label: Ptr[uint8], bytes: uint64):
     pb_name(b, label, 16)
     pb_u(b, bytes / 1024, 8, 32)
@@ -658,6 +705,8 @@ def proc_render(which: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
             pb.n = proc_overflow_fn(buf, cap)
         else:
             pb_s(b, "state: none\nreason: this board has no overflow part\n")
+    elif which == PROC_9P:
+        _render_9p(b)
     elif which == PROC_SCREEN:
         if proc_screen_set != 0:
             pb.n = proc_screen_fn(buf, cap)
@@ -672,7 +721,7 @@ def proc_listdir(buf: Ptr[uint8], cap: uint64) -> uint64:
     pb.p = buf
     pb.n = 0
     pb.cap = cap
-    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\noverflow\nsvc\nblocks\n")
+    pb_s(&pb, "version\nuptime\ntasks\nmeminfo\nmounts\nrealtime\npower\nscreen\nkeys\nconsole\nstacks\noverflow\nsvc\nblocks\n9p\n")
     i: uint32 = 0
     while i < THREAD_MAX:
         if threads[i].state != T_UNUSED and (threads[i].flags & (TF_PROC | TF_THREAD)) == TF_PROC:

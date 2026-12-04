@@ -135,6 +135,8 @@ ERRATA_KEY: uint64 = 0x4006EC00              # unchecked: Nordic errata 171 and 
 ERRATA_171_REG: uint64 = 0x4006EC14          # unchecked: Nordic errata 171 (0xC0 while enabling, then 0)
 ERRATA_187_REG: uint64 = 0x4006ED14          # unchecked: Nordic errata 187 (3 while enabling, then 0)
 ERRATA_199_REG: uint64 = 0x40027C1C          # unchecked: Nordic errata 199 (0x82 while a DMA transfer runs, then 0)
+DEVID0_ADDR: uint64 = 0x10000060              # unchecked: FICR.DEVICEID[0] (soc/nrf52840/soc.ad has the checked offset)
+DEVID1_ADDR: uint64 = 0x10000064              # unchecked: FICR.DEVICEID[1]
 CHIP_REV_REG: uint64 = 0x10000134            # unchecked: the revision word Nordic's errata tests read (0 = engineering A)
 
 
@@ -468,6 +470,13 @@ def _forget_ep0():
 
 def dc_delay_us(us: uint32):
     delay_us(us)
+
+
+# The chip's device id (FICR DEVICEID[1], DEVICEID[0]): the serial number.
+def dc_devid(i: uint32) -> uint32:
+    if i < 8:
+        return mmio_read32(DEVID1_ADDR)
+    return mmio_read32(DEVID0_ADDR)
 
 
 def usbd_irq_handler():

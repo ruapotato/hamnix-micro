@@ -29,10 +29,10 @@
 # its class to the device descriptor, so that "serial" alone is byte for
 # byte the device of milestone 7 (docs/usb.md, section 2).
 
-from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import thread_sleep
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2, DtIn, dt_in, dt_end, dt_word
-from drivers.usb.dc import dc_start, dc_attach, dc_ep0_in, dc_ep0_out, dc_ep0_status, dc_ep0_stall, dc_set_address, dc_ep_config, dc_ep_stall, dc_ready_fail, dc_dma_wait, DC_EP_MAX
+from drivers.usb.dc import dc_start, dc_attach, dc_ep0_in, dc_ep0_out, dc_ep0_status, dc_ep0_stall, dc_set_address, dc_ep_config, dc_ep_stall, dc_devid, dc_ready_fail, dc_dma_wait, DC_EP_MAX
 from drivers.usb.acm import acm_setup, acm_data, acm_config, acm_in_done, acm_out_done, acm_render
 from drivers.usb.raw import raw_setup, raw_data, raw_config, raw_in_done, raw_out_done, raw_init, raw_render
 from drivers.usb.net import net_setup, net_data, net_config, net_alt, net_in_done, net_out_done, net_init, net_render
@@ -311,12 +311,12 @@ def _hex(v: uint32) -> uint8:
     return cast[uint8](55 + v)
 
 
-# The chip's device id (FICR DEVICEID[1], DEVICEID[0]) as 16 hex digits
-# (the serial number), or the host's MAC address made from it as 12.
+# The chip's unique id (the controller driver's dc_devid: the nRF52840's
+# FICR DEVICEID, the RT1062's OCOTP CFG1/CFG0) as 16 hex digits (the serial
+# number), or the host's MAC address made from it as 12: the word that
+# holds digit i.
 def usb_devid(i: uint32) -> uint32:
-    if i < 8:
-        return mmio_read32(0x10000064)      # unchecked: FICR.DEVICEID[1] (soc/nrf52840/soc.ad has the checked name)
-    return mmio_read32(0x10000060)          # unchecked: FICR.DEVICEID[0]
+    return dc_devid(i)
 
 
 # The serial number as text (/dev/usb/ctl; mtpd's).

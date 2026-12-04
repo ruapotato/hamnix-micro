@@ -1302,8 +1302,8 @@ under a name, so that others can open and mount it: `srv_post` (275),
 program. It serves a directory of its own namespace by translating each
 request into ordinary system calls. `exportfs -s NAME DIR` makes a pair
 of connected descriptors (`socketpair`, two kernel pipes), posts one end
-in `/srv` and serves on the other. Reads and writes, which may wait, are
-served by worker threads (section 6.7), the rest at once by the thread
+in `/srv` and serves on the other. Reads and writes of pipes and devices,
+which may wait, are served by worker threads (section 6.7), the rest at once by the thread
 that reads the requests; `exportfs -a` requires authentication with an
 ed25519 key from `/etc/ssh/authorized_keys` ("Authentication" below).
 
@@ -1400,8 +1400,8 @@ late reply to it is read away. A reader interrupted in the middle of a
 message leaves what it read in the connection and the next reader goes on
 from there. A request that went out in part ends the connection.
 
-The servers on the device take part: `exportfs` serves reads and writes in
-worker threads (`EXPORTFS_NWORK`: 4, the Feather 2; started when needed,
+The servers on the device take part: `exportfs` serves reads and writes of
+pipes, devices and `/fd` names (which may wait) in worker threads (`EXPORTFS_NWORK`: 4, the Feather 2; started when needed,
 ended after five idle seconds) while its reader thread answers everything
 else and keeps reading, so a `Tflush` always gets through: a request
 waiting for a worker is dropped, one being served is interrupted

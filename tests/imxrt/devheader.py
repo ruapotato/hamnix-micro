@@ -5,7 +5,8 @@
     DeviceHeader(path)      MIMXRT1062.h / MIMXRT1176_cm7.h
         .macros   {name: int}     every `#define NAME (0x..u)` / `#define NAME 123`
         .structs  {Type: {member: (offset, size)}}  computed from the member
-                  list (uint8/16/32_t, arrays, RESERVED_n padding), and the
+                  list (uint8/16/32_t, arrays, RESERVED_n padding, anonymous
+                  unions of plain registers), and the
                   `offset: 0x..` comments cross-checked against it
         .irqs     {name: number}  the IRQn_Type enum
     iomuxc_macros(path)     fsl_iomuxc.h: {IOMUXC_PAD_FUNCTION: (mux_reg,
@@ -51,12 +52,22 @@ class DeviceHeader:
     def _members(self, body, name, nested=False):
         out = {}
         off = 0
+        union = None            # [start, size] inside an anonymous union of plain registers
         for line in body.split('\n'):
             line = line.strip()
             if not line or line.startswith('/*') or line.startswith('*'):
                 continue
+            if nested and line.startswith('union {') and union is None:
+                union = [off, 0]
+                continue
+            if union is not None and line.startswith('};'):
+                off = union[0] + union[1]
+                union = None
+                continue
             if nested and ('struct {' in line or 'union' in line or line.startswith('}')):
                 break
+            if union is not None:
+                off = union[0]
             mm = re.match(r'(?:__IO|__I|__O)?\s*(uint8_t|uint16_t|uint32_t|uint64_t)\s+(\w+)(?:\[(\w+)\])?(?:\[(\w+)\])?;(.*)', line)
             if not mm:
                 if nested:
@@ -77,6 +88,8 @@ class DeviceHeader:
             if not mem.startswith('RESERVED'):
                 out[mem] = (off, size)
             off += size
+            if union is not None:
+                union[1] = max(union[1], size)
         return out
 
 

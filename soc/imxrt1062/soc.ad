@@ -153,6 +153,9 @@ SCB_CSSELR: uint64 = 0xE000ED84     # unchecked: ARMv7-M, cache size selection (
 SCB_DCISW: uint64 = 0xE000EF60      # unchecked: ARMv7-M, D-cache invalidate by set/way
 SCB_DCCMVAU: uint64 = 0xE000EF64    # unchecked: ARMv7-M, D-cache clean by address to the point of unification
 SCB_DCCISW: uint64 = 0xE000EF74     # unchecked: ARMv7-M, D-cache clean and invalidate by set/way
+SCB_DCIMVAC: uint64 = 0xE000EF5C    # unchecked: ARMv7-M, D-cache invalidate by address to the point of coherency
+SCB_DCCMVAC: uint64 = 0xE000EF68    # unchecked: ARMv7-M, D-cache clean by address to the point of coherency
+SCB_DCCIMVAC: uint64 = 0xE000EF70   # unchecked: ARMv7-M, D-cache clean and invalidate by address to the point of coherency
 SYST_CSR: uint64 = 0xE000E010       # unchecked: ARMv7-M
 SYST_RVR: uint64 = 0xE000E014       # unchecked: ARMv7-M
 SYST_CVR: uint64 = 0xE000E018       # unchecked: ARMv7-M
@@ -529,6 +532,58 @@ def dcache_clean_range(addr: uint64, size: uint64):
     while a < addr + size:
         reg_wr(SCB_DCCMVAU, cast[uint32](a))
         a = a + cast[uint64](dcache_line)
+    asm_volatile("dsb")
+
+
+# ---- the data cache and DMA ---------------------------------------------------
+# A DMA master (the USB controller, soc/imxrt1062/usbdc.ad) reads and writes
+# memory, not the cache (soc/imxrt1062/dmamap.ad says which memory is
+# cached).  Before a DMA master READS a buffer the core wrote: clean its
+# lines (dcache_clean_dma).  Before it WRITES one: clean and invalidate them
+# (dcache_flush_dma: nothing dirty can be written back over the DMA's data
+# later), and invalidate them again after it is done (dcache_inval_dma: a
+# line the core fetched meanwhile, speculatively, holds the old bytes).  A
+# line that the range covers only in part is cleaned and invalidated, never
+# just invalidated: the rest of it may be another owner's dirty data.  The
+# point of coherency (the ...MVAC operations), not of unification.  Nothing
+# to do with the cache off.
+def _dcache_by_addr(reg: uint64, addr: uint64, size: uint64):
+    a: uint64 = addr & (0xFFFFFFFFFFFFFFFF ^ cast[uint64](dcache_line - 1))
+    while a < addr + size:
+        reg_wr(reg, cast[uint32](a))
+        a = a + cast[uint64](dcache_line)
+
+
+def dcache_clean_dma(addr: uint64, size: uint64):
+    if dcache_on == 0 or size == 0:
+        return
+    asm_volatile("dsb")
+    _dcache_by_addr(SCB_DCCMVAC, addr, size)
+    asm_volatile("dsb")
+
+
+def dcache_flush_dma(addr: uint64, size: uint64):
+    if dcache_on == 0 or size == 0:
+        return
+    asm_volatile("dsb")
+    _dcache_by_addr(SCB_DCCIMVAC, addr, size)
+    asm_volatile("dsb")
+
+
+def dcache_inval_dma(addr: uint64, size: uint64):
+    if dcache_on == 0 or size == 0:
+        return
+    m: uint64 = cast[uint64](dcache_line - 1)
+    e: uint64 = addr + size
+    asm_volatile("dsb")
+    if (addr & m) != 0:
+        _dcache_by_addr(SCB_DCCIMVAC, addr, 1)
+    if (e & m) != 0 and (e & (0xFFFFFFFFFFFFFFFF ^ m)) >= addr:
+        _dcache_by_addr(SCB_DCCIMVAC, e - 1, 1)
+    a: uint64 = (addr + m) & (0xFFFFFFFFFFFFFFFF ^ m)
+    while a + m < e:
+        reg_wr(SCB_DCIMVAC, cast[uint32](a))
+        a = a + m + 1
     asm_volatile("dsb")
 
 

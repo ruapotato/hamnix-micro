@@ -30,6 +30,10 @@ bad() { echo "[kitsys] FAIL: $1"; fails=$((fails+1)); }
 for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/user/play $T/user/edit $T/c/font6x13.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
 CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
 T41_TAG=kitsys
+# with PSRAM (7 MB of tests/imxrt/t41image.sh's stand-in: the program arena
+# 8 MB give): flick, play and edit run there (boards/teensy41/board.mk), the
+# shell on-chip
+T41_PSRAM_MB=7
 T41_SWAPS="boards/mps2_an500/devices.ad=tests/imxrt/kitsys/devices.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
 T41_OBJS="$T/c/font6x13.o $T/c/icons.o"
 PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick play edit"
@@ -53,7 +57,19 @@ mcopy -i $B/card.img "$B/gen/music/Tone mp3.mp3" "::music/Tone mp3.mp3" || exit 
 mkdir -p $B/mp3ref && ${HOSTCC:-cc} -O2 -Ithird_party/minimp3 -o $B/mp3ref/mp3ref tests/imxrt/mp3ref.c || exit 1
 for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .mp3).raw > /dev/null || exit 1; done
 
-QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot"
+# Guest time, not the host's: under -icount the guest's clock advances one
+# nanosecond per instruction while it runs (shift=0: a 1000 MIPS machine,
+# more than an unloaded host gave before and more than the Teensy's 600 MHz
+# core does), and with the host's clock only while it sleeps (sleep=on, the
+# default).  Without it a loaded host ran fewer instructions per guest
+# second: the players starved, the ring ran empty and the sound checks
+# failed (an extra underrun, the file's frames not found whole) on untouched
+# trees.  Now how much work fits in a guest second does not depend on the
+# host.  What still runs on the host's clock is the time between two typed
+# commands, while the guest waits for them: the checks that depend on how
+# long something played type the action and the observation on one line
+# (kitsys_session.sh, `tapsh`).
+QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=on"
 rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
 timeout 900 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
@@ -86,6 +102,10 @@ python3 -I tests/display/kitframes.py $B/frames.bin $B/frames || bad "the frames
 python3 -I tests/imxrt/kitsys_check.py $B/frames $T/c/font6x13.h $B/shell.txt && ok "frames checked (tests/imxrt/kitsys_check.py)" || bad "frame checks (above)"
 python3 -I tests/imxrt/kitsys_files_check.py $B/frames $T/c/font6x13.h $B/shell.txt && ok "Files and the editor checked (tests/imxrt/kitsys_files_check.py)" || bad "Files and editor checks (above)"
 python3 -I tests/imxrt/audio_check.py $B/audio.bin $B/shell.txt $B/mp3ref && ok "sound checked (tests/imxrt/audio_check.py)" || bad "sound checks (above)"
+# PSRAM (the stand-in): where the programs' memory went (/proc/blocks)
+grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram flick$' $B/shell.txt && ok "psram: flick's block is in PSRAM (EXTMEM_flick)" || bad "psram: flick's block is not in PSRAM"
+grep -qE '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram play$' $B/shell.txt && ok "psram: play's block is in PSRAM (EXTMEM_play), and it played from there (the sound checks)" || bad "psram: play's block is not in PSRAM"
+[ "$(grep -cE '^ +[0-9]+ 60[89a][0-9a-f]{5} +[0-9]+ ram +hamsh$' $B/shell.txt)" -ge 2 ] && ok "psram: both shells (the console's and the terminal's) in on-chip RAM (FASTMEM_hamsh)" || bad "psram: the shells are not both in on-chip RAM"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"
 exit $fails

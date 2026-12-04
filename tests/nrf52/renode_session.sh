@@ -59,6 +59,9 @@ expect "head" $S '^first line$'
 expect "arguments and exit status of a program" $S '^status was 3$'
 expect "a binary file (an RWPI ELF) through a pipe" $S "^[0-9]+ [0-9]+ $(stat -c %s build/feather-nrf52840/user/hello)\$"
 expect "a program not in /bin: its code copied into RAM, not run in place" $S '^copied program status 3$'
+expect "PATH: /bin, then the card's and the flash's /bin" $S '^path is /bin:/sd/bin:/n/flash/bin$'
+expect "a file that is not a program is refused with the reason, status 126" $S '^/tmp/copy: exec: not a program \(too short\)$'
+expect "... status 126" $S '^not-a-program status 126$'
 expect "unknown command" $S '^hamsh: command not found: no-such-command$'
 expect "the MPU stops a process reading kernel RAM; the shell carries on" $S '^after the fault 139$'
 expect "... reported as an access violation" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"

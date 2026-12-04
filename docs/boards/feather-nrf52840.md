@@ -178,7 +178,34 @@ note with and without a handler, `exec` refused, `/proc/N/threads`).
 (its 3.5 KB kernel stack filled, its stack from the heap), a semaphore
 round trip between two threads (two switches, four system calls) 115 µs,
 an uncontended `qlock` + `qunlock` 1.4 µs (no system call).
-@@P9FEATHER@@
+`p9test 1`, 9 of 9: a read that exportfs answers only when data comes holds
+up no other request on the mount; `Tflush` (the read interrupted with
+`threadint`: it gave up at once, the server's worker was interrupted, its
+`Rflush` came back, no tag left taken, the next read served); three reads
+waiting in the server at once beside a fourth request (4 tags in flight,
+the Feather's `P9C_TAGS`); a second server mounted beside the first, both
+served; every server ending when unmounted and removed from `/srv`.
+Found on the way and fixed: p9test's fourth request queued behind two
+workers that both waited for data only its caller would write (exportfs
+now sends only pipes and devices to its workers), a file write refused by
+the kernel heap's reserve with two exportfs running, and `exportfs -a`
+overflowing a 4 KB stack while checking a signature (6 KB now; 4,696 bytes
+used). **Authentication**: `hm9p.py --tty /dev/ttyUSB0 --key KEY` with a
+throwaway ed25519 key in `/etc/ssh/authorized_keys` read `/proc/version`
+and listed `/dev`; another key was refused ("the key is not in
+/etc/ssh/authorized_keys"), no key was refused ("authentication
+required"); the test key was removed afterwards. **netd with its reader
+thread** (`usb set serial net`, a NetworkManager connection made for the
+test and deleted afterwards): `ps` shows netd's 28 KB block and its `thr`
+row (the reader's kernel stack 1,048 bytes used, its own stack 136 of
+512), no netrx; the PC got 192.168.7.1 from netd's DHCP; `ping` 5 of 5,
+1.1 ms, with 1,400 bytes 8.1 ms (netrx: 1.0-1.9 and 8.8 ms); a TCP stream
+from the PC's `nc` to `nc -l` on the device arrived whole. Kernel heap free
+with netd up: 21 KB of 61 (35 KB before netd started); program arena free
+101 of 160 KB. After `usb set serial` the PC kept the old composite device
+(the Feather reported "attached (not configured by a host), suspended",
+also after `reenumerate`) until a `halt 0` restarted the board: then it
+came back as the plain console.
 
 ## What does not work, and what has not been tried
 

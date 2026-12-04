@@ -225,7 +225,7 @@ net9ptest() {
     python3 -I tests/9p/net9p_usb.py $B $L/net9p > $L/net9p.out 2>&1; rc=$?
     [ $rc = 77 ] && { tail -1 $L/net9p.out; return 77; }
     grep -v '^\[net9p\] ok: ' $L/net9p.out
-    [ $rc = 0 ] && [ "$(grep -c '^\[net9p\] ok: ' $L/net9p.out)" = 27 ]
+    [ $rc = 0 ] && [ "$(grep -c '^\[net9p\] ok: ' $L/net9p.out)" = 28 ]
 }
 step renode_net9p net9ptest
 # The image built with the one-byte UARTE driver boots too (the way back).

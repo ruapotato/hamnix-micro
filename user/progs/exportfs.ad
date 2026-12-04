@@ -36,6 +36,11 @@
 #                                 mounts with mount -t 9p -o trans=tcp.  No
 #                                 authentication: whoever reaches the port
 #                                 has DIR
+#     exportfs -r [DIR]           serve DIR on descriptors 0 and 1 as they are:
+#                                 a raw listener of netd ("listen tcp 564
+#                                 raw /bin/exportfs -r /"; docs/net.md), what
+#                                 another device's import mounts; requests
+#                                 served by worker threads as over /srv
 #     exportfs -a ...             (before the other arguments) clients must
 #                                 authenticate with an ed25519 key listed in
 #                                 /etc/ssh/authorized_keys (lib/auth9p.ad;
@@ -1190,7 +1195,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         bfree[bi0] = 1
         bi0 = bi0 + 1
     if argc < 2:
-        say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
+        say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     a1: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
     if a1[0] == 45 and a1[1] == 97 and a1[2] == 0:
@@ -1235,8 +1240,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     elif a1[0] == 45 and a1[1] == 110 and a1[2] == 0:
         net_listen_fd(&netc, 0)         # a call from netd's listener
         netmode = 1
+    elif a1[0] == 45 and a1[1] == 114 and a1[2] == 0:
+        rfd = 0                         # a raw call from netd's listener: the bytes alone
+        wfd = 1
     elif a1[0] == 45:
-        say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
+        say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     else:
         fd: int32 = sys_open_mode(a1, 2)

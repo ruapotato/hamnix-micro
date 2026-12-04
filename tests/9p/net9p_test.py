@@ -184,6 +184,9 @@ def hm9pd(port, share, out, name, devices=None):
     return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=open(os.path.join(out, name + ".err"), "wb"))
 
 
+DIAG = [None]                   # the console, for a look at the device when the PC's tool hangs
+
+
 def hmcpu(where, kd, key, share, cmd=None, devices=None, inp=None, timeout=240):
     argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hmcpu.py"), "--tcp", where, "--key", os.path.join(kd, key), share]
     if cmd is not None:
@@ -191,12 +194,21 @@ def hmcpu(where, kd, key, share, cmd=None, devices=None, inp=None, timeout=240):
     if devices:
         argv += ["--devices", devices]
     t = time.monotonic()
-    p = subprocess.run(argv, input=inp or b"", capture_output=True, timeout=timeout)
+    try:
+        p = subprocess.run(argv, input=inp or b"", capture_output=True, timeout=timeout,
+                           env=dict(os.environ, HMCPU_DEBUG="1") if os.environ.get("NET9P_DEBUG") else None)
+    except subprocess.TimeoutExpired as e:
+        err = (e.stderr or b"").decode("latin-1")
+        info("hmcpu timed out after %d s; its last words: %r" % (timeout, err[-600:]))
+        if DIAG[0] is not None:
+            info("the device then:\n" + (DIAG[0].sh("ps ; cat /proc/9p ; cat /proc/meminfo", 120) or "(no answer)"))
+        return None, clean((e.stdout or b"").decode("latin-1")), err, time.monotonic() - t
     return p.returncode, clean(p.stdout.decode("latin-1")), p.stderr.decode("latin-1"), time.monotonic() - t
 
 
 # ---------------------------------------------------------------- the checks
 def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
+    DIAG[0] = con
     kd = keys(out)
     share = os.path.join(out, "share")
     shutil.rmtree(share, ignore_errors=True)
@@ -321,6 +333,24 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
             except OSError as ex:
                 info("echo: %s" % ex)
             check(ok, "a plain program (cat) as a listener: the call's bytes in and out unchanged (560 bytes)")
+            # the device's own tree served the same way (what another device's import mounts)
+            t = con.sh("echo 'listen tcp 7007 raw /bin/exportfs -r /' > /net/ipifc", 30)
+            ok = False
+            try:
+                tr = hm9p.Transport.tcp(echo_where)
+                c = hm9p.Client(tr)
+                v = c.read("/proc/version").decode()
+                # a second attach, of the tree /proc (the aname)
+                c._rpc(hm9p.TATTACH, struct.pack("<II", 77, hm9p.NOFID) + hm9p._s(b"pc") + hm9p._s(b"/proc"), timeout=30 * slow)
+                r = c._rpc(hm9p.TWALK, struct.pack("<IIH", 77, 78, 1) + hm9p._s(b"version"), timeout=30 * slow)
+                c._rpc(hm9p.TOPEN, struct.pack("<IB", 78, 0), timeout=30 * slow)
+                r = c._rpc(hm9p.TREAD, struct.pack("<IQI", 78, 0, 200), timeout=30 * slow)
+                n, = struct.unpack_from("<I", r, 0)
+                ok = v.startswith("Hamnix Micro") and r[4:4 + n].decode() == v
+                tr.close()
+            except (OSError, hm9p.P9Error) as ex:
+                info("exportfs -r: %s" % ex)
+            check(ok, "exportfs -r as a raw listener: the device's tree over TCP, and an attach of the sub-tree /proc (aname)")
         time.sleep(2 * slow)
         t = con.sh("ps", 30)
         check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,

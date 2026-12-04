@@ -10,7 +10,17 @@ function, [`usb.md`](usb.md)); this document is what runs on it:
   frames, `/net/ether0`);
 * **ping**, **nc**, and a library for programs to dial and listen;
 * **ssh**, an SSH-2 server and client in one program;
-* **exportfs -n**, 9P over TCP (Linux: `mount -t 9p -o trans=tcp`).
+* **exportfs -n**, 9P over TCP (Linux: `mount -t 9p -o trans=tcp`);
+* **import** and **cpu**, 9P across machines (2026-12-04, [`9p.md`](9p.md),
+  "import and cpu"), on **raw streams** (section 1).
+
+Since 2026-12-04 the QEMU boards have a network too: the MPS2's LAN9118
+Ethernet controller as `/net/ether0` (`drivers/net/lan9118.ad`), on QEMU's
+user-mode network (`-nic user,net=192.168.7.0/24,host=192.168.7.1`): the
+device is 192.168.7.2 as on the USB link and 192.168.7.1 is the PC's own
+127.0.0.1, with no root and nothing changed on the PC. netd, ping and nc
+are in their images; `make test` and `make test-m4` run import and cpu
+over it (`tests/9p/net9p_test.py`).
 
 It was emulator-tested (Renode, the Feather image, frames through the USB
 controller model: `tests/nrf52/net_test.py`) and **run on the real Feather
@@ -111,12 +121,27 @@ credit for every 512 bytes it reads). Reading what a program writes is
 limited the other way, by room in the TCP send buffer, which is how a
 program that writes too fast is held: its write waits.
 
+**Raw streams** (2026-12-04): `connect A!P NAME raw` (and `announce`,
+`stream`), or a listener line `listen tcp PORT raw CMD`: the pipe pair
+carries the call's bytes alone, as Plan 9's data file does. netd still
+never waits on it: it writes what fits with `write_nb` (system call 529:
+0 when the pipe is full; a read that empties a full pipe wakes netd) and
+reads what the program wrote with `read_nb`, as far as the send buffer has
+room. The end of the pipe is the end of the call: the program closing it is
+a FIN, and the peer's FIN (or a reset) closes the pipe once what came
+before it has been read; a pipe cannot be half closed, so a raw call has no
+"done sending, still reading". TCP only. Such a descriptor is what the
+kernel's 9P client can be given as a mount's transport (`import`, `cpu`)
+and what a plain program can read and write: `lib/net/dial.ad`'s
+`net_dial_raw("tcp!A!P")` returns it, and `listen tcp 7007 raw /bin/cat`
+is an echo server. `/net/tcp/N/status` says `stream raw`.
+
 **Listeners** are Plan 9's `listen`: for a call to a listened port netd
 starts the command with the call's stream as descriptors 0 and 1 and
 `NETDIR=/net/tcp/N` in its environment (`ssh -D` for port 22 unless
 `/etc/net.conf` says otherwise). The command speaks the frames through
-`lib/net/dial.ad` (`net_listen_fd`); a program that just reads and writes
-bytes cannot be a listener as it is.
+`lib/net/dial.ad` (`net_listen_fd`); with `raw` in the listen line the
+command reads and writes the call's bytes as they are (above).
 
 ## 2. Programs: lib/net/dial.ad
 
@@ -144,11 +169,15 @@ addr 192.168.7.2/24          the device's address (also: netd's argument, /etc/u
 host 192.168.7.1             what the DHCP server gives the PC
 dhcp on                      or off
 listen tcp 22 /bin/ssh -D    the command started for each call (at most 4 listeners)
+listen tcp 17013 raw /bin/cpu -R   raw: the call's bytes alone on the command's 0 and 1
 listen tcp 564 /bin/exportfs -n /
 unlisten 564
 ```
 
-Without the file: the address above, DHCP on, `listen tcp 22 /bin/ssh -D`.
+Without the file: the address above, DHCP on, `listen tcp 22 /bin/ssh -D`
+and `listen tcp 17013 raw /bin/cpu -R` (Plan 9's cpu port: `cpu -R`
+refuses every call until `/etc/ssh/authorized_keys` lists a key, as ssh
+does; [`9p.md`](9p.md), "cpu").
 
 ## 4. The protocols as implemented
 
@@ -394,5 +423,5 @@ changes with every run.
   the device's own address); UDP listeners with many peers.
 * SSH: rekeying, forwarding, sftp/scp, RSA or ECDSA keys, agent; known
   hosts by name.
-* Plain programs as listeners (a byte-stream adapter); the 9P data file's
-  30 s limit.
+* The 9P data file's 30 s limit. (Plain programs as listeners: raw
+  streams, 2026-12-04.)

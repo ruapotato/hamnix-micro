@@ -1203,7 +1203,7 @@ echo "[test] === 9c. 9P across machines over TCP: import and cpu (tests/9p/net9p
 python3 -I tests/9p/net9p_test.py --qemu "$QEMU $QFLAGS -kernel $B/hmicro.elf" $B $B/net9p > $B/net9p.txt 2>&1; nrc=$?
 cat $B/net9p.txt
 nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
-[ $nrc -eq 0 ] && [ "$nn" = 25 ] && ok "net9p: import and cpu over TCP: $nn checks" || bad "net9p: import and cpu over TCP: status $nrc, $nn of 25 checks ok"
+[ $nrc -eq 0 ] && [ "$nn" = 26 ] && ok "net9p: import and cpu over TCP: $nn checks" || bad "net9p: import and cpu over TCP: status $nrc, $nn of 26 checks ok"
 fi
 if want 10; then
 echo "[test] === 10. out of memory: / filled until the kernel refuses, a burst of background jobs; the session goes on"

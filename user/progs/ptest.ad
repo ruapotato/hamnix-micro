@@ -34,6 +34,7 @@ extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 extern def sys_bind(new: Ptr[uint8], old: Ptr[uint8], flag: int32) -> int32
 extern def sys_unmount(new: Ptr[uint8], old: Ptr[uint8]) -> int32
 extern def hmicro_test_dirty_fp()
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def hmicro_test_exec_dirty(path: Ptr[uint8], argv: Ptr[uint64]) -> int64
 extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64
 
@@ -720,6 +721,25 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         sys_sleep_ms(300)
         lp: Ptr[volatile uint32] = cast[Ptr[volatile uint32]](0x20000000)
         return cast[int32](lp[0] & 0x7F)
+    if seq(cmd, "mem") != 0:
+        # /proc/self/mem (kernel/ktrace.ad): a global read back through the
+        # file; kernel RAM refused (no bytes); a read that runs past the end
+        # of the block stops there
+        counter = 0x5A17C0DE
+        fd: int32 = sys_open("/proc/self/mem")
+        if fd < 0:
+            puts("mem: cannot open /proc/self/mem\n")
+            return 1
+        w: Array[4, uint8]
+        sys_lseek(fd, cast[int64](cast[uint64](&counter)), 0)
+        got: int64 = sys_read(fd, &w[0], 4)
+        if got == 4 and w[0] == 0xDE and w[1] == 0xC0 and w[2] == 0x17 and w[3] == 0x5A:
+            puts("mem: own global read back\n")
+        sys_lseek(fd, cast[int64](0x20000000), 0)
+        if sys_read(fd, &w[0], 4) == 0:
+            puts("mem: kernel RAM refused\n")
+        sys_close(fd)
+        return 0
     if seq(cmd, "peek") != 0:
         # read memory this process may or may not own
         p: Ptr[volatile uint32] = cast[Ptr[volatile uint32]](parse_hex(arg))

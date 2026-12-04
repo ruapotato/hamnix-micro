@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- /proc/<pid>/syscall and /proc/<pid>/mem (fs/hvfs.ad opens
+# them, fs/procfs.ad names them).
+#
+# /proc/<pid>/syscall: strace through a file.  While a reader has it open,
+# every system call the process's threads finish is a line of text in a ring
+# of TRACE_BUF bytes (kernel heap, taken at the open, given back at the
+# close), and a read gives the lines as they come (it waits for the next):
+#
+#     7 open("/etc/net.conf", 0) = -2
+#     7 read(3, "listen tcp 22", 512) = 13
+#     7 exec("/bin/ls", 0x20019f40, 0x20019f80) = 0
+#
+# the thread's id, the call's name, its arguments (a path as its string, the
+# data of a read or write as its first bytes, small numbers in decimal, the
+# rest in hex) and what it returned.  A process whose ring is full waits for
+# the reader (at most a second per line; then the line is dropped and the
+# next one says how many were): the trace is complete as long as somebody
+# reads it.  The read ends (0) when the process has ended and its last line
+# has been read.  One reader per process, TRACE_MAX processes at once; a
+# process cannot trace itself (its reads would be lines without end).
+# Plan 9's /proc/<pid>/syscall is the call a process is in now; this is
+# Linux's strace given the Plan 9 shape.
+#
+# To trace a program from its first instruction, Plan 9's way (ratrace):
+# the child of rfork writes "hang" to its own /proc/<pid>/ctl and execs;
+# the exec stops it before the program's first instruction (kernel/proc.ad);
+# the parent opens /proc/<pid>/syscall, then writes "start" to its ctl.
+# /bin/trace does this.
+#
+# /proc/<pid>/mem: the process's memory as a file; the position is the
+# address.  A read is allowed only inside what the process itself may touch:
+# its block of memory (code and data of a program copied into RAM, its data,
+# heap and stacks) and the program code of /bin run in place from flash
+# (board_xip_lo..hi), never the kernel's.  A debugger reads memory this way.
+# Read-only.
+
+from kernel.sched.core import Thread, threads, current_thread, thread_by_tid, wq_wait, wq_wake_all, WaitQueue, THREAD_MAX, T_UNUSED, T_ZOMBIE, TF_PROC, thread_dying
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.uaccess import uok, ustr
+from kernel.printk.printk import kfmt
+from mm.slab import kmalloc, kfree
+from board.board import board_xip_lo, board_xip_hi
+
+TRACE_MAX: uint32 = 2
+TRACE_BUF: uint32 = 1024
+
+tr_pid: Array[2, uint32]            # the process traced; 0 = a free place
+tr_buf: Array[2, uint64]            # its ring (TRACE_BUF bytes of kernel heap)
+tr_r: Array[2, uint32]              # bytes ever read
+tr_w: Array[2, uint32]              # bytes ever written
+tr_lost: Array[2, uint32]           # lines dropped since the last one written
+tr_rwq: Array[2, WaitQueue]         # the reader waits here for lines
+tr_wwq: Array[2, WaitQueue]         # the process waits here for room
+trace_n: uint32 = 0                 # places in use (syscall_dispatch looks only when not 0)
+
+
+def _alive(pid: uint32) -> uint32:
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].state != T_UNUSED and t[0].state != T_ZOMBIE and t[0].pid == pid and (t[0].flags & TF_PROC) != 0:
+            return 1
+        i = i + 1
+    return 0
+
+
+# Start tracing process pid: the place, or a negative errno.
+def trace_open(pid: uint32) -> int32:
+    if _alive(pid) == 0:
+        return -3
+    if pid == current_thread()[0].pid:
+        return -22
+    irq: uint32 = cpu_irq_save()
+    s: int32 = -1
+    i: uint32 = 0
+    while i < TRACE_MAX:
+        if tr_pid[i] == pid:
+            cpu_irq_restore(irq)
+            return -16                  # one reader at a time
+        if tr_pid[i] == 0 and s < 0:
+            s = cast[int32](i)
+        i = i + 1
+    if s >= 0:
+        tr_pid[s] = 0xFFFFFFFF          # taken; not yet traced
+    cpu_irq_restore(irq)
+    if s < 0:
+        return -16
+    b: uint64 = kmalloc(cast[uint64](TRACE_BUF))
+    if b == 0:
+        tr_pid[s] = 0
+        return -12
+    tr_buf[s] = b
+    tr_r[s] = 0
+    tr_w[s] = 0
+    tr_lost[s] = 0
+    irq = cpu_irq_save()
+    tr_pid[s] = pid
+    trace_n = trace_n + 1
+    cpu_irq_restore(irq)
+    return s
+
+
+def trace_close(s: int32):
+    irq: uint32 = cpu_irq_save()
+    tr_pid[s] = 0
+    trace_n = trace_n - 1
+    cpu_irq_restore(irq)
+    wq_wake_all(&tr_wwq[s])             # a process waiting for room goes on
+    kfree(tr_buf[s])
+    tr_buf[s] = 0
+
+
+# Lines into buf: what is there, else wait for some.  0 when the process has
+# ended and everything has been read; -4 when the reader is interrupted.
+def trace_read(s: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
+    irq: uint32 = cpu_irq_save()
+    while tr_r[s] == tr_w[s]:
+        if _alive(tr_pid[s]) == 0 or nonblock != 0:
+            cpu_irq_restore(irq)
+            return 0
+        if thread_dying() != 0:
+            cpu_irq_restore(irq)
+            return -4
+        wq_wait(&tr_rwq[s], 200)        # a process ends without a word: look again
+    k: uint32 = tr_w[s] - tr_r[s]
+    if cast[uint64](k) > n:
+        k = cast[uint32](n)
+    b: Ptr[uint8] = cast[Ptr[uint8]](tr_buf[s])
+    i: uint32 = 0
+    while i < k:
+        buf[i] = b[(tr_r[s] + i) % TRACE_BUF]
+        i = i + 1
+    tr_r[s] = tr_r[s] + k
+    cpu_irq_restore(irq)
+    wq_wake_all(&tr_wwq[s])
+    return cast[int64](k)
+
+
+# ---------------------------------------------------------------- the lines
+
+class TLine:
+    p: Ptr[uint8]
+    n: uint32
+
+
+def _tc(l: Ptr[TLine], c: uint32):
+    if l[0].n < 159:
+        l[0].p[l[0].n] = cast[uint8](c)
+        l[0].n = l[0].n + 1
+
+
+def _ts(l: Ptr[TLine], s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        _tc(l, cast[uint32](s[i]))
+        i = i + 1
+
+
+# A number: decimal when small or negative, else hex.
+def _tn(l: Ptr[TLine], v: uint64, sgn: uint32):
+    t: Array[24, uint8]
+    sv: int64 = cast[int64](v)
+    if sgn != 0 and sv < 0 and sv > -4096:
+        l[0].n = l[0].n + kfmt(&l[0].p[l[0].n], 160 - l[0].n, "%d", v, 0, 0, 0)
+    elif v < 65536:
+        l[0].n = l[0].n + kfmt(&l[0].p[l[0].n], 160 - l[0].n, "%u", v, 0, 0, 0)
+    else:
+        l[0].n = l[0].n + kfmt(&l[0].p[l[0].n], 160 - l[0].n, "0x%x", v, 0, 0, 0)
+
+
+# A string of the process at a, quoted, at most max bytes (len: 0 = up to
+# its NUL), if the process may read it.
+def _tq(l: Ptr[TLine], a: uint64, len: uint64, max: uint32):
+    if a == 0 or (len == 0 and ustr(a) == 0) or (len != 0 and uok(a, len, 0) == 0):
+        _tn(l, a, 0)
+        return
+    p: Ptr[uint8] = cast[Ptr[uint8]](a)
+    _tc(l, 34)
+    i: uint32 = 0
+    while i < max and ((len == 0 and p[i] != 0) or (len != 0 and cast[uint64](i) < len)):
+        c: uint32 = cast[uint32](p[i])
+        if c == 10:
+            _ts(l, "\\n")
+        elif c == 34 or c == 92:
+            _tc(l, 92)
+            _tc(l, c)
+        elif c < 32 or c > 126:
+            _tc(l, 46)
+        else:
+            _tc(l, c)
+        i = i + 1
+    _tc(l, 34)
+    if (len == 0 and p[i] != 0) or (len != 0 and cast[uint64](i) < len):
+        _ts(l, "...")
+
+
+# The calls by number: "N name " pairs.
+SYSNAMES: Ptr[uint8] = "0 putc 1 exits 2 jiffies 4 getpid 5 open 6 read 7 close 8 write 9 seek 10 exec 12 waitpid 13 create 16 dup 17 dup2 19 chdir 20 getcwd 21 unlink 22 mkdir 23 read_nb 24 yield 53 socketpair 256 rfork 257 bind 258 mount 259 unmount 260 create 261 stat 262 fstat 263 remove 265 errstr 270 notify 271 noted 275 srv_post 276 srv_open 278 fdbind 280 pipechan 281 openchan 282 nsid 285 nslabel 287 fdslot_kind 288 getuid 289 getgid 290 setuid 291 svc_publish 296 svc_ctl 297 setpgid 298 tcsetpgrp 299 waitpid_jc 302 mmap 304 munmap 308 nanosleep 324 fdslot_arg 512 thread_spawn 513 thread_join 514 rename 515 gettid 516 sleep 517 spawn 518 halt 519 open 520 suspend 521 brk 522 thr_create 523 thr_exit 524 semacquire 525 semrelease 526 tsemacquire 527 threadint 528 thr_detach "
+
+
+def _tname(l: Ptr[TLine], nr: uint32):
+    t: Ptr[uint8] = SYSNAMES
+    i: uint32 = 0
+    while t[i] != 0:
+        v: uint32 = 0
+        while t[i] != 32:
+            v = v * 10 + cast[uint32](t[i] - 48)
+            i = i + 1
+        i = i + 1
+        if v == nr:
+            while t[i] != 32:
+                _tc(l, cast[uint32](t[i]))
+                i = i + 1
+            return
+        while t[i] != 32:
+            i = i + 1
+        i = i + 1
+    _ts(l, "syscall")
+    _tn(l, cast[uint64](nr), 0)
+
+
+# Which arguments are strings: bit k for argument k (a path, a name).
+def _strargs(nr: uint32) -> uint32:
+    if nr == 5 or nr == 10 or nr == 13 or nr == 19 or nr == 21 or nr == 22 or nr == 260 or nr == 261 or nr == 263 or nr == 276 or nr == 281 or nr == 517 or nr == 519:
+        return 1
+    if nr == 257 or nr == 514:
+        return 3                        # bind NEW OLD, rename FROM TO
+    if nr == 258:
+        return 4                        # mount fd afd OLD
+    if nr == 275:
+        return 1
+    return 0
+
+
+# A system call process thread t has finished: its line, if the process is
+# traced.  Called by syscall_dispatch when trace_n is not 0, with no lock
+# held; a: the arguments after the first, nargs: how many there are.
+def trace_sys(t: Ptr[Thread], nr: uint32, a0: uint64, a: Ptr[uint64], nargs: uint32, r: int64):
+    s: uint32 = 0
+    while s < TRACE_MAX and tr_pid[s] != t[0].pid:
+        s = s + 1
+    if s == TRACE_MAX:
+        return
+    lb: Array[160, uint8]
+    l: TLine
+    l.p = &lb[0]
+    l.n = 0
+    if tr_lost[s] != 0:
+        l.n = kfmt(&lb[0], 160, "(%u lines lost)\n", cast[uint64](tr_lost[s]), 0, 0, 0)
+    l.n = l.n + kfmt(&lb[l.n], 160 - l.n, "%u ", cast[uint64](t[0].tid), 0, 0, 0)
+    _tname(&l, nr)
+    _tc(&l, 40)
+    sa: uint32 = _strargs(nr)
+    k: uint32 = 0
+    while k <= nargs and k < 4:
+        if k != 0:
+            _ts(&l, ", ")
+        v: uint64 = a0
+        if k != 0:
+            v = a[k - 1]
+        if (nr == 6 or nr == 8 or nr == 23) and k == 1:
+            # the data of a read (what came) or a write (what went)
+            dn: uint64 = a[1]
+            if nr != 8:
+                dn = 0
+                if r > 0:
+                    dn = cast[uint64](r)
+            if dn == 0:
+                _tn(&l, v, 0)
+            else:
+                _tq(&l, v, dn, 24)
+        elif ((sa >> k) & 1) != 0 and (nr != 10 or r != 0):
+            _tq(&l, v, 0, 48)
+        elif nr == 10 and k == 0 and r == 0:
+            _ts(&l, "...")              # exec: the path was the old program's memory
+        else:
+            _tn(&l, v, 1)
+        k = k + 1
+    _ts(&l, ") = ")
+    _tn(&l, cast[uint64](r), 1)
+    _tc(&l, 10)
+    # into the ring; wait for room while the reader is there (1 s at most)
+    irq: uint32 = cpu_irq_save()
+    tries: uint32 = 0
+    while tr_pid[s] == t[0].pid and TRACE_BUF - (tr_w[s] - tr_r[s]) < l.n and tries < 5 and thread_dying() == 0:
+        wq_wait(&tr_wwq[s], 200)
+        tries = tries + 1
+    if tr_pid[s] == t[0].pid:
+        if TRACE_BUF - (tr_w[s] - tr_r[s]) < l.n:
+            tr_lost[s] = tr_lost[s] + 1
+        else:
+            b: Ptr[uint8] = cast[Ptr[uint8]](tr_buf[s])
+            i: uint32 = 0
+            while i < l.n:
+                b[(tr_w[s] + i) % TRACE_BUF] = lb[i]
+                i = i + 1
+            tr_w[s] = tr_w[s] + l.n
+            tr_lost[s] = 0
+    cpu_irq_restore(irq)
+    wq_wake_all(&tr_rwq[s])
+
+
+# ---------------------------------------------------------------- /proc/<pid>/mem
+
+# Bytes of process pid's memory at address pos into buf; how many (0 past
+# what it may touch), or a negative errno.
+def mem_read(pid: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    got: uint64 = 0
+    while got < n:
+        irq: uint32 = cpu_irq_save()
+        t: Ptr[Thread] = thread_by_tid(pid)
+        if t == cast[Ptr[Thread]](0) or t[0].state == T_ZOMBIE or (t[0].flags & TF_PROC) == 0:
+            cpu_irq_restore(irq)
+            if got == 0:
+                return -3
+            break
+        a: uint64 = pos + got
+        hi: uint64 = 0
+        if a >= cast[uint64](t[0].mem_lo) and a < cast[uint64](t[0].mem_hi):
+            hi = cast[uint64](t[0].mem_hi)
+        elif a >= board_xip_lo() and a < board_xip_hi():
+            hi = board_xip_hi()
+        if hi == 0:
+            cpu_irq_restore(irq)
+            break
+        # a piece at a time with the process held where it is
+        k: uint64 = hi - a
+        if k > n - got:
+            k = n - got
+        if k > 256:
+            k = 256
+        src: Ptr[uint8] = cast[Ptr[uint8]](a)
+        i: uint64 = 0
+        while i < k:
+            buf[got + i] = src[i]
+            i = i + 1
+        got = got + k
+        cpu_irq_restore(irq)
+    return cast[int64](got)

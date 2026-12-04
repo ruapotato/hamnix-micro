@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- trace COMMAND [ARG...] | trace -p PID: a process's system
+# calls, one line each on standard error, as strace prints them; read from
+# /proc/<pid>/syscall (kernel/ktrace.ad).
+#
+#   trace ls /bin           run ls and show every call it makes, from its first
+#   trace -p 12             the calls process 12 makes from now on (until it
+#                           ends, or Ctrl-C)
+#
+# A command is started as Plan 9's ratrace starts one: the child of rfork
+# writes "hang" to its own /proc/<pid>/ctl and execs, which leaves it stopped
+# before the program's first instruction; this program opens its syscall
+# file and writes "start" to its ctl.  The exit status is the command's.
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_getpid() -> int32
+extern def sys_rfork(flags: int32) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+extern def sys_waitpid(pid: int32) -> int64
+extern def sys_exit(code: uint64)
+extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
+
+
+def say(fd: int32, s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(fd, s, n)
+
+
+def num(d: Ptr[uint8], o: uint32, v: uint32) -> uint32:
+    t: Array[12, uint8]
+    n: uint32 = 0
+    while n == 0 or v != 0:
+        t[n] = cast[uint8](48 + v % 10)
+        v = v / 10
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        d[o] = t[n]
+        o = o + 1
+    d[o] = 0
+    return o
+
+
+def cat(d: Ptr[uint8], o: uint32, s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0 and o < 62:
+        d[o] = s[i]
+        o = o + 1
+        i = i + 1
+    d[o] = 0
+    return o
+
+
+# "/proc/<pid>/<f>" into p.
+def ppath(p: Ptr[uint8], pid: uint32, f: Ptr[uint8]):
+    o: uint32 = cat(p, 0, "/proc/")
+    o = num(p, o, pid)
+    cat(p, o, f)
+
+
+def ctl(pid: uint32, msg: Ptr[uint8]) -> int32:
+    p: Array[64, uint8]
+    ppath(&p[0], pid, "/ctl")
+    fd: int32 = sys_open_mode(&p[0], 1)
+    if fd < 0:
+        return -1
+    n: uint64 = 0
+    while msg[n] != 0:
+        n = n + 1
+    r: int64 = sys_write(fd, msg, n)
+    sys_close(fd)
+    if r < 0:
+        return -1
+    return 0
+
+
+def fail(what: Ptr[uint8]) -> int32:
+    e: Array[64, uint8]
+    e[0] = 0
+    sys_errstr(&e[0], 64)
+    say(2, "trace: ")
+    say(2, what)
+    say(2, ": ")
+    say(2, &e[0])
+    say(2, "\n")
+    return 1
+
+
+def usage() -> int32:
+    say(2, "usage: trace COMMAND [ARG...] | trace -p PID\n")
+    return 2
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    if argc < 2:
+        return usage()
+    a1: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
+    pid: int32 = 0
+    run: uint32 = 1
+    if a1[0] == 45 and a1[1] == 112 and a1[2] == 0:
+        if argc != 3:
+            return usage()
+        a2: Ptr[uint8] = cast[Ptr[uint8]](argv[2])
+        k: uint32 = 0
+        while a2[k] >= 48 and a2[k] <= 57:
+            pid = pid * 10 + cast[int32](a2[k] - 48)
+            k = k + 1
+        if k == 0 or a2[k] != 0:
+            return usage()
+        run = 0
+    else:
+        path: Array[64, uint8]
+        k2: uint32 = 0
+        while a1[k2] != 0 and a1[k2] != 47:
+            k2 = k2 + 1
+        if a1[k2] == 47:
+            cat(&path[0], 0, a1)
+        else:
+            cat(&path[0], cat(&path[0], 0, "/bin/"), a1)
+        envp: Array[1, uint64]
+        envp[0] = 0
+        pid = sys_rfork(1)                  # RFPROC: vfork, the child runs on this memory until it execs
+        if pid == 0:
+            if ctl(cast[uint32](sys_getpid()), "hang") < 0:
+                sys_exit(cast[uint64](fail("hang")))
+            sys_execve_env(&path[0], &argv[1], &envp[0])
+            fail(&path[0])
+            sys_exit(127)
+        if pid < 0:
+            return fail("rfork")
+    p: Array[64, uint8]
+    ppath(&p[0], cast[uint32](pid), "/syscall")
+    fd: int32 = sys_open(&p[0])
+    if fd < 0:
+        r0: int32 = fail(&p[0])
+        if run != 0:
+            ctl(cast[uint32](pid), "kill")
+            ctl(cast[uint32](pid), "start")
+            sys_waitpid(pid)
+        return r0
+    if run != 0:
+        ctl(cast[uint32](pid), "start")
+    b: Array[256, uint8]
+    while 1 == 1:
+        r: int64 = sys_read(fd, &b[0], 256)
+        if r <= 0:
+            break
+        sys_write(2, &b[0], cast[uint64](r))
+    sys_close(fd)
+    if run == 0:
+        return 0
+    st: int64 = sys_waitpid(pid)
+    o: uint32 = num(&p[0], 0, cast[uint32](pid))
+    o = cat(&p[0], o, " exits ")
+    o = num(&p[0], o, cast[uint32](st & 255))
+    cat(&p[0], o, "\n")
+    say(2, &p[0])
+    return cast[int32](st & 255)

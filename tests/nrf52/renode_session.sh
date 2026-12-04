@@ -69,6 +69,10 @@ expect "the MPU stops a process reading kernel RAM; the shell carries on" $S '^a
 expect "... reported as an access violation" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"
 expect "/dev/kmesg (1 KB here): the boot banner is still in the kernel's message ring" $S '^HAMNIX MICRO 0\.[0-9]+ \(MILESTONE'
 expect "/dev/kmesg: ... and the fault's report" $S "^\*\*\* HAMNIX MICRO: PROCESS [0-9]+ 'PTEST' ENDED: UNPRIVILEGED ACCESS VIOLATION AT 0X20000000"
+expect "trace: a program's system calls from its first, through /proc/N/syscall (an RWPI program run in place)" $S '^[0-9]+ write\(1, "traced", 6\) = 6$'
+expect "trace: ... and its exit status" $S '^[0-9]+ exits 2$'
+expect "/proc/self/mem: a global of the program's data block read back" $S '^mem: own global read back$'
+expect "/proc/self/mem: kernel RAM gives nothing" $S '^mem: kernel RAM refused$'
 expect "Ctrl-C ends a looping program (UARTE receive interrupt)" $S '^interrupted 130$'
 expect "no /sd on this board" $S 'ls: .*/sd'
 expect "script by source: started" $S '^script started$'

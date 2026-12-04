@@ -709,6 +709,25 @@ what it rests on now: only the model):
 
 ## 9. On the real Feather
 
+### 2026-12-04: after the Teensy's driver
+
+The Teensy work changed shared code (the serial number now comes from the
+controller driver, `dc_devid`; usbdisk drops a command whose transfer the
+host lost), so the Feather got its build of that branch with
+`tools/hmflash.py` (base and overflow part, on trial and confirmed) and
+the checks again with the PC's own tools: `serial` as before (`lsusb`:
+class 2, `bcdDevice 1.00`, "Hamnix Micro console", serial
+`B6DF068B3E18A405`, the same as before); `usb set -n serial drive mtp net`
+with `usbdisk -r`, `mtpd -r /n/flash` and `netd` (class 239/2/1,
+`bcdDevice 2.3a`, `wTotalLength 0x00d5`, the six interfaces; `sdb 24K RO`
+mounted by the desktop and `README.TXT` read; gvfs's MTP volume
+`mtp://Hamnix_Micro_Hamnix_Micro_B6DF068B3E18A405/`;
+`enx02df068b3e18 UP LOWER_UP`); usbdisk read-write: a 6000-byte random
+file and a text file written from the PC, identical after a
+re-enumeration; `usb set serial 9p`: `hm9p.py --raw` listed `/dev/usb`,
+read `/proc/version`, and `get /bin/hamsh` (145,052 bytes) compared
+identical; `usb set serial` again, the board left so.
+
 ### 2026-12-02: every function
 
 The image of this work (the branch `usb`, installed with `tools/hmflash.py`

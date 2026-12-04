@@ -71,10 +71,13 @@ def _us() -> uint32:
 
 
 # Before the end (hmicro_exit): what the console has for the USB line goes,
-# as boards/teensy41/board.ad's t41_usb_flush does it.
+# as boards/teensy41/board.ad's t41_usb_flush does it, but with 500 ms
+# rather than 20 for the host: here it is a Python process on a loaded PC,
+# and QEMU ends with the image (tests/9p/mux_test.py waits for "exit
+# status 0" on the USB line).
 def _halt() -> int32:
     n: uint32 = 0
-    while n < 400 and (cons_count != 0 or cons_busy != 0) and usb_cons_ready() != 0:
+    while n < 10000 and (cons_count != 0 or cons_busy != 0) and usb_cons_ready() != 0:
         dc_poll()
         delay_us(50)
         n = n + 1

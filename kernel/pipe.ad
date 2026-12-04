@@ -202,6 +202,7 @@ def pipe_read(slot: int32, dst: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
             cpu_irq_restore(irq)
             return -4
     got: uint64 = 0
+    was_full: uint32 = cast[uint32](p[0].count == PIPE_CAP)
     while got < n and p[0].count > 0:
         # one piece: up to PIPE_COPY bytes, not across the end of the ring
         k: uint32 = p[0].count
@@ -221,6 +222,8 @@ def pipe_read(slot: int32, dst: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
         if p[0].used == 0:
             break
     wq_wake_all(&p[0].wr_wq)
+    if was_full != 0:
+        sched_poll_wake()                       # a writer that polls for room (write_nb: netd)
     cpu_irq_restore(irq)
     return cast[int64](got)
 

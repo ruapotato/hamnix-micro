@@ -884,24 +884,33 @@ def proc_exec(path: Ptr[uint8], argv: uint64, envp: uint64) -> int32:
     t[0].exec_new = 1
     note_reset(t)
     was_vfork: uint32 = t[0].pflags & PF_VFORK
+    # A vfork child is held from the moment its parent may leave rfork (see
+    # the note at the top), so PF_VFDONE, PF_HELD and the parent's count of
+    # held children change in this one critical section.  They used to be
+    # two: a child preempted between them let a parent that was already
+    # ready (any other child's end wakes vf_wq) leave rfork with
+    # held_children 0, go on into waitpid, which releases nothing then, and
+    # wait for ever for a child that then held itself for ever (the
+    # pipeline hang, docs/handbook.md 6.4).
+    par: Ptr[Thread] = cast[Ptr[Thread]](0)
+    if was_vfork != 0 and t[0].ppid != 0:
+        par = thread_by_tid(t[0].ppid)
     t[0].pflags = (t[0].pflags & (0xFFFFFFFF ^ PF_VFORK)) | PF_VFDONE
+    if par != cast[Ptr[Thread]](0):
+        t[0].pflags = t[0].pflags | PF_HELD
+        par[0].held_children = par[0].held_children + 1
+        wq_wake_all(&par[0].vf_wq)      # the parent may leave rfork now
     sched_mpu_apply(cast[uint64](t))
     cpu_irq_restore(irq)
     thread_set_name(t, &name[0])
     if old != 0:
         pfree(old)
     proc_execs = proc_execs + 1
-    if was_vfork != 0:
-        # let the parent out of rfork, then wait for it to give up the
-        # processor (see the note at the top)
+    if par != cast[Ptr[Thread]](0):
+        # wait for the parent to give up the processor
         irq = cpu_irq_save()
-        par: Ptr[Thread] = thread_by_tid(t[0].ppid)
-        if t[0].ppid != 0 and par != cast[Ptr[Thread]](0):
-            wq_wake_all(&par[0].vf_wq)
-            t[0].pflags = t[0].pflags | PF_HELD
-            par[0].held_children = par[0].held_children + 1
-            while (t[0].pflags & PF_HELD) != 0 and thread_dying() == 0:
-                wq_wait(&t[0].hold_wq, WAIT_FOREVER)
+        while (t[0].pflags & PF_HELD) != 0 and thread_dying() == 0:
+            wq_wait(&t[0].hold_wq, WAIT_FOREVER)
         cpu_irq_restore(irq)
     return 0
 

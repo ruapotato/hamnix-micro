@@ -697,8 +697,9 @@ operations. On the real Feather the refusal, the recovery with `rm` and
 ## 6. Threads, processes and the scheduler
 
 All of this is `kernel/sched/core.ad` (threads, scheduler, wait queues,
-timers, notes, the reaper), `kernel/proc.ad` (processes) and
-`arch/armv7m/switch.S` (the switch itself).
+timers, notes, the reaper), `kernel/proc.ad` (processes), `kernel/thr.ad`
+(threads inside a process, semaphores) and `arch/armv7m/switch.S` (the
+switch itself).
 
 ### 6.1 Threads
 
@@ -710,7 +711,8 @@ Feather). There are three kinds:
   `keyboard`);
 * **processes**: a thread with `TF_PROC` that runs a loaded program
   unprivileged in its own block and has a kernel stack for its system
-  calls. **A process is exactly one thread**; process ids are thread ids;
+  calls. A process starts as one thread and may make more (section 6.7);
+  the process id is the id of its first thread;
 * **in-image unprivileged threads**: unprivileged code compiled into the
   kernel image, sharing one small arena. Only the kernel test image has
   them.
@@ -841,6 +843,90 @@ row into a wait: until console input arrives, a pipe is written, a
 process ends, or 250 ms pass (`thread_poll_wait`; `kernel/syscall.ad`,
 `SYS_YIELD`). The sources are unchanged. An idle shell therefore wakes the
 processor four times a second.
+
+### 6.7 Threads inside a process
+
+Since 2026-12-03 a process may run several threads (`kernel/thr.ad`;
+programs use `lib/thread.ad`). They share everything the process has: its
+block of memory, its descriptors and `/fd` names, its directory, its
+namespace (a `bind` by one is seen by all) and its note handler. Each has
+its own registers, its own stack **inside the block**, its own kernel stack
+and its own error string.
+
+Plan 9 gets this from `rfork(RFPROC|RFMEM)`, whose child goes on running on
+a private copy of the stack at the same addresses. Without an MMU that copy
+cannot exist (section 6.4 is the same problem), so the call takes the new
+thread's stack from the caller, as `pthread_create` does:
+
+| Call | Nr | |
+|--|--|--|
+| `thr_create(entry, arg, stack, size)` | 522 | a new thread of the caller's process starts in `entry(arg)` on `[stack, stack+size)`, which must lie in the caller's block; returns its id |
+| `thr_exit(code)` | 523 | ends the calling thread only |
+| `thread_join(tid, &code)` | 513 | waits for another thread of the process and collects it (a detached one: only waits for its end) |
+| `thr_detach(tid)` | 528 | nobody will join it: its slot is freed as soon as it ends |
+| `semacquire(addr, block)`, `semrelease(addr, n)`, `tsemacquire(addr, ms)` | 524-526 | Plan 9's semaphores: a 32-bit word in the process's memory |
+| `threadint(tid)` | 527 | that thread's system call gives up with `-EINTR` (Plan 9 libthread's `threadint`); `threadint(0)` drops an interrupt the caller has not used |
+
+**The stack's guard.** When the stack starts on a multiple of 256 bytes,
+its lowest 256 bytes become a no-access MPU region (region 6, which the
+in-image test threads also use for their guards) while the thread runs. A
+thread that runs off its stack faults there (reported as a stack overflow)
+instead of writing over the heap below it; the context switch's room check
+(section 5.5) uses the guard's top. A frame larger than the guard can step
+over it, as with the kernel's 1 KB guards. The first thread keeps the
+stack at the bottom of the block, whose guard is the block's edge.
+
+**Semaphores, not a futex or rendezvous.** A semaphore is a word the
+process owns; a waiter records the word's address in its own thread slot
+and waits on one kernel queue, so the kernel keeps no table and allocates
+nothing. Blocks of different processes never overlap, so the address alone
+says whose semaphore it is. The read, test and write of the word happen
+with kernel interrupts masked, which on one core makes them one step for
+every thread. A counting semaphore is also a lock: `lib/thread.ad`'s
+`QLock` is a count of the threads that hold or want the lock and a
+semaphore for those that wait (a "benaphore"), so taking a free lock or
+releasing one nobody waits for is one LDREX/STREX loop and no system call
+(`hmicro_aadd`, `hmicro_cas` in `user/rt/crt.S`). Plan 9's older
+`rendezvous` is a few lines on top of these for a program that wants it. A
+release that nobody was waiting for wakes the threads that poll (`read_nb`
+and `yield`, section 6.6), as a pipe write does: that is how netd's reader
+thread hands frames to netd's polling main loop.
+
+**How a process with threads ends.** `exit()` (system call 1, and a return
+from `main`) ends the whole process, as in C; `thr_exit` ends one thread. A
+fault in any thread, a note's default action, `kill` and Ctrl-C end the
+process: every other thread is marked to end (`_proc_kill_rest`) with the
+same code. Every thread that ends counts itself out of its process
+(`ProcExt.nthr`); the last one releases what the process owns (its files,
+its block, its children) and settles the exit code: the one `exit`, a
+fault or a kill decided, else its own. The first thread's slot is the
+process's record: when it ends before the others it stays a zombie with
+`PF_PALIVE`, which its parent cannot collect until the last thread has
+ended. Whoever collects the process also finishes and frees the slots of
+its threads that a kill ended in their own code and of its last thread
+(the reaper would, later), so a collected process leaves no rows in
+`/proc/tasks`.
+
+**Notes** are delivered to one thread of the process: its first while that
+runs, else another. `stop` and `start` in `/proc/<pid>/ctl` apply to all of
+them. `exec` is refused while the process has other threads (POSIX ends
+them; refusing is the smaller surprise without an MMU). `rfork` works from
+any thread: the vfork child runs on that thread's stack. A thread may not
+be made by a vfork child before its `exec`.
+
+**What `/proc` shows.** `/proc/tasks` lists every thread; a process's
+other threads have the kind `thr` and their process's id in the PPID
+column. `/proc/<pid>/threads` lists one process's threads (any of their
+ids names it): id, state, kernel and own stack used, own stack's size, CPU
+time. `getpid` returns the process, `gettid` the thread.
+
+**What it costs** (the measurements are in section 16 and
+[`9p.md`](9p.md)): a thread is a slot of the thread table (`THREAD_MAX`;
+16 on the Feather, shared with processes and kernel threads), a kernel
+stack (`KSTACK_DEFAULT`: 3.5 KB on the Feather), 80 bytes of kernel heap for
+its error string, and its stack in the process's block. The thread table
+grew by 16 bytes a slot (`pid`, `sem_addr`, `gsz`, `es`); `ProcExt` by 16
+bytes a process.
 
 ## 7. System calls
 
@@ -1189,9 +1275,13 @@ three ways; [`9p.md`](9p.md) has the details of each.
 (system call 258) takes any descriptor that carries bytes both ways,
 exchanges `Tversion` and `Tattach` on it, and adds the namespace entry
 `/n/x` → `#M<n>`. From then on the file layer turns operations below
-`/n/x` into 9P requests on that connection. One request at a time per
-connection, guarded by a lock, so processes sharing a mount take turns;
-four connections; no authentication.
+`/n/x` into 9P requests on that connection. Since 2026-12-03 a connection
+has `P9C_TAGS` tags (16; the Feather 4), so the processes and threads that
+share a mount have that many requests in flight at once and a read that
+the server answers late (a pipe, a network file) holds up nobody else;
+`P9C_MAX` connections (16; the Feather 6); an interrupted request is
+flushed (`Tflush`); `/proc/9p` shows each connection. The details are in
+"Many requests at once" below.
 
 **`/srv`** (`fs/srv.ad`) is where a server leaves one end of a connection
 under a name, so that others can open and mount it: `srv_post` (275),
@@ -1201,7 +1291,10 @@ under a name, so that others can open and mount it: `srv_post` (275),
 program. It serves a directory of its own namespace by translating each
 request into ordinary system calls. `exportfs -s NAME DIR` makes a pair
 of connected descriptors (`socketpair`, two kernel pipes), posts one end
-in `/srv` and serves on the other.
+in `/srv` and serves on the other. Reads and writes, which may wait, are
+served by worker threads (section 6.7), the rest at once by the thread
+that reads the requests; `exportfs -a` requires authentication with an
+ed25519 key from `/etc/ssh/authorized_keys` ("Authentication" below).
 
 ### The console line as a 9P connection
 
@@ -1276,10 +1369,49 @@ cat (a process)            kernel                                          PC
 the route is the same except that `_tx` and `_rx` use a pair of kernel
 pipes instead of a device.
 
-A request whose caller is interrupted leaves its reply on the wire; the
-next request on that connection reads it away first. There is no
-`Tflush`. A server that never answers holds up every user of its mount;
-each of them can be interrupted. [`9p.md`](9p.md) explains why.
+### Many requests at once
+
+Every request takes a free tag of its connection. Requests go out one at a
+time (a mutex guards only the sending side); replies come back in whatever
+order the server sends them. Whoever waits for a reply and finds nobody
+reading becomes the reader: it reads one message, puts it into the buffer
+of the request whose tag it carries, wakes the waiters and gives the
+reader's part up, so that the one whose reply came can return and another
+can read the next message (Plan 9's mount driver works the same way). A
+connection keeps one message buffer for the request that runs alone, the
+usual case; a second request at the same time borrows a buffer from the
+kernel heap while it runs.
+
+A caller interrupted while it waits (Ctrl-C, a note, `threadint`) sends
+`Tflush(oldtag)` and returns "interrupted" at once; the old tag stays taken
+until the server's `Rflush` (9P2000 forbids reusing it before), and a
+late reply to it is read away. A reader interrupted in the middle of a
+message leaves what it read in the connection and the next reader goes on
+from there. A request that went out in part ends the connection.
+
+The servers on the device take part: `exportfs` serves reads and writes in
+worker threads (`EXPORTFS_NWORK`: 4, the Feather 2; started when needed,
+ended after five idle seconds) while its reader thread answers everything
+else and keeps reading, so a `Tflush` always gets through: a request
+waiting for a worker is dropped, one being served is interrupted
+(`threadint`) and its worker sends the `Rflush` after it. netd keeps up to
+four requests that it answers later (a `connect`, a read of a data file).
+`p9test` checks all of it: a read the server answers late beside another
+request, a flushed read, three reads waiting in the server beside a fourth
+request, six servers mounted (two on the Feather).
+
+### Authentication
+
+`exportfs -a` serves only clients that prove they hold an ed25519 key
+listed in `/etc/ssh/authorized_keys`, the file ssh's server reads
+(`lib/auth9p.ad`). The client makes an auth fid (`Tauth`), reads a
+challenge with a fresh nonce from it, writes an OpenSSH signature (the
+SSHSIG blob that `ssh-keygen -Y sign -n hamnix-9p` makes, from a key file
+or ssh-agent) of a message that names the nonce, the user name and the
+tree, and attaches with that auth fid, once. A PC needs nothing but
+OpenSSH: `tools/hm9p.py --key ~/.ssh/id_ed25519 ...`. The kernel's own
+client does not authenticate yet: the design of that half (`fauth` and
+the device's `/etc/ssh/id_ed25519`) is in [`9p.md`](9p.md).
 
 ## 11. Notes and services
 

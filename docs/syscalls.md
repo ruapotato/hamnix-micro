@@ -90,9 +90,9 @@ Hamnix's `sys_*` stubs keeps its meaning. Hamnix Micro-only calls start at 512.
 
 | Nr | Wrapper | Behaviour | Compared with Hamnix |
 |--|--|--|--|
-| 1 | `sys_exit(code)` | ends the caller; descriptors, `/fd` names and memory are released at once, the code waits for `waitpid` | same |
-| 4 | `sys_getpid()` | the process id (a process is one thread; the ids are the same numbers) | same |
-| 10 | `sys_execve_env(path, argv, envp)` | replaces the caller's program; returns only on failure (`-ENOENT`, `-ENOEXEC` -8, `-ENOMEM`, `-E2BIG` -7) | same; the program must be a position-independent ELF for this machine |
+| 1 | `sys_exit(code)` | ends the calling **process**, every thread of it (as C's `exit`); descriptors, `/fd` names and memory are released when its last thread has ended, the code waits for `waitpid` | same |
+| 4 | `sys_getpid()` | the process id: the id of the process's first thread (`gettid`, 515, is the calling thread's) | same |
+| 10 | `sys_execve_env(path, argv, envp)` | replaces the caller's program; returns only on failure (`-ENOENT`, `-ENOEXEC` -8, `-ENOMEM`, `-E2BIG` -7, `-EINVAL` while the process has other threads) | same; the program must be a position-independent ELF for this machine |
 | 12 | `sys_waitpid(pid)`, `sys_waitpid_nb_raw(pid, flags)` | the exit code of process `pid` once it has ended, and the process is gone; `flags` bit 0: `-EAGAIN` (-11) instead of waiting; `-ECHILD` (-10) for an unknown pid | same |
 | 24 | `sys_yield()` | give up the rest of the time slice. **After 16 empty polls in a row** (a `read_nb` that found nothing, or a `waitpid_jc` that found its process still running) **it waits instead**: until console input arrives, a pipe is written, a process ends, or 250 ms pass. A read that returns data, or any write, ends the streak | Hamnix schedules cooperatively; Hamnix Micro also preempts. The wait exists because Hamnix's shell and editor wait for a key, and the shell for its foreground job, by polling and yielding; left alone that keeps the processor awake for ever |
 | 256 | `sys_rfork(flags)` | **vfork**: with `RFPROC` the child runs on the parent's memory with its own descriptors and `/fd` names, and the parent is suspended until the child calls `exec` or `exit`; a child that has not exec'ed may itself `rfork`. `RFNOWAIT` (0x100) detaches the child. **Namespace:** shared with the parent by default; `RFNAMEG` (0x008) gives the child a copy (made only when one side changes it), `RFCNAMEG` (0x080) an empty one. Without `RFPROC`, `RFNAMEG` or `RFCNAMEG` changes the caller's own namespace that way and nothing else. Other flag bits are ignored | Hamnix copies the address space (copy on write); the namespace flags are the same |
@@ -165,7 +165,9 @@ are what Hamnix's `ps`, `free`, `df` and `date` read, with Hamnix Micro's conten
 |--|--|
 | `/proc/version` | system and board |
 | `/proc/uptime` | seconds up, seconds idle |
-| `/proc/tasks` | every thread and process: id, parent, state, priority, kind, memory block, kernel and user stack used, CPU time, name |
+| `/proc/tasks` | every thread and process: id, parent, state, priority, kind, memory block, kernel and user stack used, CPU time, name. A process's other threads have the kind `thr` and their process's id as parent |
+| `/proc/<pid>/threads` | the threads of the process `<pid>` (any of their ids names it): id, state, kernel and own stack used, own stack's size, CPU time; the first line is the first thread |
+| `/proc/9p` | the kernel's 9P connections: references, requests in flight now and at most, tags, requests sent, Tflush sent, interrupted callers, msize, whether the server has gone, the `/srv` name ([`9p.md`](9p.md)) |
 | `/proc/meminfo` | `MemTotal` and `MemFree` (kernel heap plus program arena), then both separately with their peaks and largest free block, what the files in `/` hold (`FileData`), the reserve they may not take (`KernelReserve`), the kernel stacks, and counts of refused and failed allocations |
 | `/proc/stacks` | the high-water mark of every stack: the handler stack (and the boot code's use of it), each thread's kernel stack, each process's own |
 | `/proc/mounts` | the mount table |
@@ -185,9 +187,23 @@ are what Hamnix's `ps`, `free`, `df` and `date` read, with Hamnix Micro's conten
 |--|--|--|
 | 302 | `sys_mmap(addr, len, prot, flags, fd, off)` | **anonymous memory only** (`fd` = -1). In a process this is not a system call: `user/rt/rt.ad` hands out the program's own heap, whose size is fixed when the program is linked (`HEAP_<name>` in the Makefile). In a thread of the kernel image it allocates from the shared arena |
 | 304 | `sys_munmap(addr, len)` | frees a block `mmap` returned (whole blocks only) |
-| 512 | `sys_thread_spawn(entry, arg, prio, stack)` | threads of the kernel image only (the tests); `-ENOSYS` in a process |
-| 513 | `sys_thread_join(tid, &code)` | |
-| 515 | `sys_gettid()` | |
+| 512 | `sys_thread_spawn(entry, arg, prio, stack)` | threads of the kernel image only (the tests); `-ENOSYS` in a process (a process uses 522) |
+| 513 | `sys_thread_join(tid, &code)` | waits for thread `tid` to end and collects it, its exit code into `code`. In a process: only another thread of the same process that it made (not the first thread: that one is the process, its parent collects it); a detached one is only waited for (`code` 0). `-ESRCH`, `-EINTR` |
+| 515 | `sys_gettid()` | the calling thread's id |
+| 522 | `thr_create(entry, arg, stack, size)` | a new thread of the calling process: it starts unprivileged in `entry(arg)` (Thumb code; the Adder convention: `arg` in r0:r1; it must end with `thr_exit`, not return), on the stack `[stack, stack+size)`, which must lie in the caller's block, 8-byte aligned, at least 512 bytes. When `stack` is a multiple of 256 its lowest 256 bytes are a no-access MPU guard. It shares the process's block, descriptors, `/fd` names, directory, namespace and note handler, and starts with r9 = the caller's (an RWPI program's static base). Returns its id; `-EINVAL`, `-EAGAIN` (no thread slot or kernel stack) |
+| 523 | `thr_exit(code)` | ends the calling thread; the process ends with its last thread (its exit code is that thread's unless `exit`, a fault or a kill decided it) |
+| 524 | `semacquire(addr, block)` | Plan 9's: the 32-bit word at `addr` (aligned, in the caller's memory) is a semaphore. Takes one unit: 1 when it did; with `block` 0, 0 when there was none; otherwise waits for one. `-EINTR` when interrupted (a note, `threadint`) |
+| 525 | `semrelease(addr, count)` | adds `count` units and wakes up to `count` waiters; the word's new value. When nobody was waiting, the threads that poll (`read_nb` + `yield`) are woken, as by a pipe write |
+| 526 | `tsemacquire(addr, ms)` | `semacquire` that waits at most `ms` milliseconds: 1, or 0 when the time ran out |
+| 527 | `threadint(tid)` | another thread of the process gives up the wait it is in, inside a system call, with `-EINTR`; one that is not waiting gives up its next wait at once. `threadint(0)`: drop such an interrupt meant for the caller that it has not used (exportfs, after a flushed request) |
+| 528 | `thr_detach(tid)` | nobody will join thread `tid`: when it ends its slot is freed at once instead of waiting as a zombie (`pthread_detach`) |
+
+`lib/thread.ad` wraps these for programs: `thr_new(fn, arg, stack_bytes)`
+(the stack from the program's heap, with its guard), `thr_start` (on memory
+the caller provides), `thr_join`, `thr_detach`, `thr_exit`, `thr_self`,
+`threadint`, the semaphores with a user-space fast path, and `QLock`
+(`qlock`, `qunlock`, `canqlock`): an uncontended lock or unlock makes no
+system call. [`handbook.md`](handbook.md), section 6.7, has the model.
 
 ### Namespaces
 
@@ -199,7 +215,7 @@ cost.
 | 257 | `sys_bind(new, old, flag)` | afterwards the name `new` leads to what `old` names now (`old`: a path, resolved at once, or a server name `#X/...`). `flag`: `MREPL` 0 replaces what is bound at `new`, `MBEFORE` 1 and `MAFTER` 2 add a union member in front or behind; `MCREATE` 4: creates go to this member; `MCACHE` 8: stored, no effect; `MRDONLY` 16: changes through this binding fail with `-EROFS` | same arguments, flags and search order; errors are errno values (Hamnix: -1) |
 | 259 | `sys_unmount(new, old)` | `new` = 0: remove everything bound at `old`; else remove the one binding of a source and a mount point, in either order | Hamnix: mount point first |
 | 285 | `sys_nslabel(op, label, to, from)` | op 0: label the newest binding at `to`; op 1: remove the binding carrying `label` | same; `from` is not needed |
-| 258 | `sys_mount(srvfd, afd, old, flag, spec)` | attach the 9P2000 server reached through `srvfd` (a socketpair end, or an open device file that carries bytes both ways) at the name `old`, with `bind`'s flags; `Tversion` and `Tattach` are done before it returns. `afd` and `spec` are ignored (no authentication, one tree per server). On success `srvfd` is closed. [`9p.md`](9p.md) | same arguments; Hamnix can authenticate through `afd` and leaves `srvfd` open |
+| 258 | `sys_mount(srvfd, afd, old, flag, spec)` | attach the 9P2000 server reached through `srvfd` (a socketpair end, or an open device file that carries bytes both ways) at the name `old`, with `bind`'s flags; `Tversion` and `Tattach` are done before it returns. `afd` and `spec` are ignored (the kernel's client does not authenticate yet: [`9p.md`](9p.md), "Authentication"; one tree per server). On success `srvfd` is closed. Up to `P9C_MAX` servers at once (16; the Feather 6), each with `P9C_TAGS` requests in flight (16; the Feather 4) | same arguments; Hamnix can authenticate through `afd` and leaves `srvfd` open |
 | 53 | `sys_socketpair(domain, type, protocol, sv)` | two descriptors, each reading what the other writes (two kernel pipes); the first three arguments are ignored | Hamnix's call, used by its servers the same way |
 | 275 | `sys_srv_post(name, fd)` | leave the socketpair end `fd` (or a readable and writable device file) in `/srv` under `name`; `-EEXIST`, `-ENOSPC` (8 names) | Hamnix records the poster's descriptor number; here `/srv` holds the end itself until `rm /srv/name` |
 | 276 | `sys_srv_open(name)` | a descriptor for what is posted as `/srv/name`, for `mount` | same |
@@ -230,8 +246,14 @@ syscall` (Hamnix returns -1).
   entries, shared copy-on-write between the processes that have not changed
   it, where Hamnix has a 10 KB table per namespace
   ([`namespaces.md`](namespaces.md)).
-* **9P is small too.** One request at a time per connection, four
-  connections, no cache, no authentication ([`9p.md`](9p.md)).
+* **9P is small too.** 16 requests in flight per connection and 16
+  connections (the Feather: 4 and 6), `Tflush`, no cache; servers on the
+  device can require authentication (`exportfs -a`), the kernel's client
+  cannot authenticate yet ([`9p.md`](9p.md)).
+* **Threads take their stack from the caller.** `thr_create` (522) needs
+  the stack's address: a child cannot go on running on a copy of its
+  parent's stack at the same addresses, so Plan 9's `rfork(RFMEM)` is not
+  offered ([`handbook.md`](handbook.md), section 6.7).
 * **Open modes.** As in Hamnix, `open` is read-only and `open_write` creates or
   truncates. The kernel-internal `vfs_open(path, mode)` also has read-write
   and append; `create` (260) and Hamnix Micro's `open_mode` (519) expose

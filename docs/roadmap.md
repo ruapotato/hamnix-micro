@@ -1,0 +1,56 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+# Roadmap: the most capable microcontroller OS
+
+David, 2026-12-03: "make a Linux like, Plan 9 like operating system that is as capable as possible running on the
+hardware we are planning ... the king of microcontroller operating systems. A slimmer, more efficient Linux, and
+fantastically Plan 9 like."
+
+The hardware this aims at: the hack tablet (Teensy 4.1: RT1062 at 600 MHz, 1 MB SRAM, 8 MB flash, optional
+8-16 MB PSRAM, microSD) and the v2 handheld (the same chip, 16 MB PSRAM, 16 MB flash, ESP32-C6 for Wi-Fi). The
+Feather nRF52840 stays the small-memory proving ground: what fits there is lean everywhere.
+
+What "Plan 9 like" means here: everything is a file server; every process has its own namespace; 9P is the one
+protocol between programs, devices and machines; the network is files (`/net`); remote resources are imported,
+not special-cased. What "Linux like" means: a familiar shell and tools, users get real work done, it runs for
+months, it is fast.
+
+## Wave 1: make the tablet a real computer
+
+| Item | Why | Notes |
+|--|--|--|
+| **PSRAM as process memory** (Teensy, v2) | 1 MB SRAM limits every program; 8-16 MB changes what can run (big editors, compilers, a browser-ish reader) | FlexSPI2 set-up, cache policy, the arena allocator taking a second region; the MPU covers it; tested in QEMU with a memory model, then on the board |
+| **Programs from the card** | `/bin` beyond the 8 MB flash image; install a program by copying a file | position-independent programs loaded to RAM/PSRAM (the ROPI work exists), an executable bit, `PATH` with `/sd/bin` |
+| **Teensy USB device controller** (ChipIdea) | the USB modes, `/net` over USB and ssh on the tablet itself | the class code is portable (usb.md section 7); keep the Teensy loader working |
+| **Threads in a process** (Plan 9 `rfork` sharing memory) | the Plan 9 answer to `select`/`poll`: netd would not need its netrx helper; servers handle many clients | kernel: a process owns several threads; per-thread stacks in the process block; `rendezvous`/`semacquire` |
+| **9P done properly** | 9P is the core of the system | many outstanding tags, `Tflush`, more mounts, a bigger msize where memory allows; authentication with the ed25519 keys ssh already has |
+
+## Wave 2: Plan 9 across machines
+
+| Item | Why |
+|--|--|
+| **`cpu` / `import`** | run the device's programs with the PC's files at `/mnt/term`, or mount a PC's tree on the device over TCP: the Plan 9 way to make a small machine big |
+| **`ndb` and a connection server** (`/net/cs`, `/net/dns`) | names instead of addresses; DNS resolver as a file server |
+| **`/dev/kmesg` ring, `/proc/N/syscall` trace, `/proc/N/mem`** | see what the kernel did; trace a program's system calls; a debugger reads memory through a file |
+| **Window and terminal control files** (`/dev/wctl`, `consctl`, the terminal's size) | programs learn the 53-column terminal; raw mode as a file, the Plan 9 way |
+| **Plumber-like messages** (`/mnt/plumb`) | Files opens what you tap through one rule file: text to the editor, audio to Music |
+
+## Wave 3: Linux-grade everyday use
+
+| Item | Why |
+|--|--|
+| A log-structured, power-safe file system for the card and flash (long names, permissions, crash safety) | FAT loses data on a power cut; norfs is small-flash only |
+| Time: RTC kept, NTP over the network, time zones | correct dates on files and in `ls -l` |
+| `scp`/`sftp`, `hget` (HTTP client), a small web server serving the namespace | moving files and talking to the web |
+| Audio mixer (several players), recording | Music plus notification sounds; the mic on v2 |
+| Users and permissions (Plan 9's host owner and `none`) | a remote login that is not the owner |
+| A small scripting language or Adder on the device | build and run programs on the tablet itself: the self-hosting goal |
+
+## Wave 4: v2 hardware
+
+Wi-Fi through the ESP32-C6 as `/net/ether1` (the stack is already a file server), Bluetooth keyboards, the custom
+keyboard matrix driver, fuel gauge as `/dev/battery`, power keys, suspend to RAM.
+
+## Rules for every item
+
+Each item is gated like everything else (the four test suites, the real Feather where it applies), costs are
+measured on the Feather and the Teensy, and compiler bugs found on the way are fixed in Adder.

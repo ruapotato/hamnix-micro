@@ -250,10 +250,10 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
         check(t is not None and "the server wants a key: none in /etc/ssh/id_ed25519" in t,
               "fauth: a server that wants a signature, the device without a key: refused, and said why")
         sd, pk = seed_and_key(os.path.join(kd, "dev2"))
-        t = con.sh("echo %s > /etc/ssh/id_ed25519 ; echo %s >> /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a" % (sd, pk, p_auth), 180 * slow)
+        t = con.sh("echo '%s' > /etc/ssh/id_ed25519 ; echo '%s' >> /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a" % (sd, pk, p_auth), 180 * slow)
         check(t is not None and "not one of the allowed devices" in t, "fauth: the device's key is not the one the server lists: refused with the server's reason")
         sd, pk = seed_and_key(os.path.join(kd, "dev"))
-        t = con.sh("echo %s > /etc/ssh/id_ed25519 ; echo %s >> /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a ; cat /n/a/readme ; unmount /n/a" % (sd, pk, p_auth),
+        t = con.sh("echo '%s' > /etc/ssh/id_ed25519 ; echo '%s' >> /etc/ssh/id_ed25519 ; import '192.168.7.1:%d' / /n/a ; cat /n/a/readme ; unmount /n/a" % (sd, pk, p_auth),
                    180 * slow)
         check(t is not None and "from the pc" in t, "fauth: the device signs the server's challenge with /etc/ssh/id_ed25519: attached, the tree read")
         # ---- cpu ----

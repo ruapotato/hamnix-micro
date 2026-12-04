@@ -1038,10 +1038,10 @@ grep -q '^60 180 900$' $S || { echo "[test]   /proc/console after the paste:"; t
     && ok "shell: history: twelve commands typed, ten Up keys recall the tenth-previous (echo hist-03), Enter runs it again" \
     || bad "shell: history: ten Up keys did not recall the tenth-previous command (hist-03 printed $(grep -c '^hist-03$' $S) times)"
 # milestone 5: namespaces
-expect "ns: the shell's namespace is the boot namespace (seven binds)" $S '^7 21 101$'
-expect "ns: a bind made inside \`ns { }\` (a child after rfork RFNAMEG) works there: file read, eight binds" $S '^8 24 126$'
+expect "ns: the shell's namespace is the boot namespace (eight binds: /net since the LAN9118, 2026-12-04)" $S '^8 24 120$'
+expect "ns: a bind made inside \`ns { }\` (a child after rfork RFNAMEG) works there: file read, nine binds" $S '^9 27 145$'
 expect "ns: ... and is invisible to the parent" $S '^cat: cannot open /tmp/un/afile: .*file does not exist'
-[ "$(grep -c '^7 21 101$' $S)" = 2 ] && ok "ns: the parent's namespace is unchanged after the block" || bad "ns: '7 21 101' seen $(grep -c '^7 21 101$' $S) times, expected 2"
+[ "$(grep -c '^8 24 120$' $S)" = 2 ] && ok "ns: the parent's namespace is unchanged after the block" || bad "ns: '8 24 120' seen $(grep -c '^8 24 120$' $S) times, expected 2"
 expect "union: a name both directories have comes from the first" $S '^from-a$'
 expect "union: a name only the second has is found there" $S '^only-b$'
 expect "union: the listing is both directories' names, each once (shared, afile, bfile)" $S '^3 3 19$'
@@ -1051,7 +1051,7 @@ expect "ns: /proc/self/ns lists the union in bind order with its flags" $S "^bin
 expect "ns: replay: the script ran" $S '^replay-status 0$'
 sed -n '/^saved-ns-follows$/,/^replayed-ns-follows$/p' $S | grep '^bind\|^mount' > $B/ns.saved
 sed -n '/^replayed-ns-follows$/,/^ns-texts-end$/p' $S | grep '^bind\|^mount' > $B/ns.replayed
-[ "$(grep -c . $B/ns.saved)" = 10 ] && cmp -s $B/ns.saved $B/ns.replayed && ok "ns: the 10 lines of /proc/self/ns, run in an empty namespace (\`ns clean\`), build a namespace that prints the same 10 lines" \
+[ "$(grep -c . $B/ns.saved)" = 11 ] && cmp -s $B/ns.saved $B/ns.replayed && ok "ns: the 11 lines of /proc/self/ns, run in an empty namespace (\`ns clean\`), build a namespace that prints the same 11 lines" \
     || bad "ns: replay differs: $(grep -c . $B/ns.saved) lines saved, $(grep -c . $B/ns.replayed) replayed"
 grep -q '^3 11 82$' $S && grep -q '^4 14 109$' $S && ok "ns: /proc/PID/ns of a job started before a bind has 3 lines naming /tmp, the shell's own has 4" || bad "ns: the job's and the shell's /proc/<pid>/ns do not differ as expected"
 expect "ns: unmount removes the union" $S '^cat: cannot open /tmp/un/shared: .*file does not exist'
@@ -1080,7 +1080,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, ticks, consctl, eia1, flash, flashctl and ten driver directories and files (mux since milestone 8, gpioev since the robot files, sd since the card's export for USB)" $S '^18 18 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, ticks, consctl, eia1, flash, flashctl and eleven driver directories and files (mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118)" $S '^19 19 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P

@@ -182,8 +182,8 @@ an uncontended `qlock` + `qunlock` 1.4 µs (no system call).
 up no other request on the mount; `Tflush` (the read interrupted with
 `threadint`: it gave up at once, the server's worker was interrupted, its
 `Rflush` came back, no tag left taken, the next read served); three reads
-waiting in the server at once beside a fourth request (4 tags in flight,
-the Feather's `P9C_TAGS`); a second server mounted beside the first, both
+waiting in the server at once beside a fourth request (every one of the
+Feather's 4 tags, `P9C_TAGS`, in flight); a second server mounted beside the first, both
 served; every server ending when unmounted and removed from `/srv`.
 Found on the way and fixed: p9test's fourth request queued behind two
 workers that both waited for data only its caller would write (exportfs
@@ -331,7 +331,9 @@ make a bad image this would be the solution to allow for that rule to
 change. Go ahead and implement it however you see fit." What keeps the old
 rule's point: the base image is still the whole of a UF2 copy, it boots and
 is usable alone (the shell, `halt`, `ls`, `cat`, `echo`, `ps`, `kill`, `rm`
-stay in it: `PROGS_BASE` in `board.mk`), and the kernel uses the overflow
+and, since 2026-12-03, `exportfs` stay in it: `PROGS_BASE` in `board.mk`;
+exportfs moved there when the threads and 9P work made the overflow part
+pass 0xE0000, where `/bin`'s MPU window ends), and the kernel uses the overflow
 part only when its header (magic, version, length, CRC) is right and names
 the running base image's CRC and length. A UF2 copied after an overflow
 install therefore gives the base system, with the part ignored and the

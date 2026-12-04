@@ -15,12 +15,15 @@ FPU := fpv4-sp-d16
 SOFT_DOUBLE := 1
 # Programs' code stays in flash (/bin), only their data goes to RAM.
 PROG_ABI := rwpi
-PROG_AFLAGS := --llvm-optsize
 # Everything is compiled for size: the base image must end below 0xAD000 (link.ld)
 # and /bin starts at 0x60000, so the kernel has 232 KB and /bin 308 KB.  At
 # -O2 the milestone-5 kernel alone is 228 KB and /bin 323 KB; at -Oz they
 # are 123 KB and 271 KB (docs/boards/feather-nrf52840.md, size).  -Oz makes
 # LLVM call __aeabi_llsl/llsr/lasr for 64-bit shifts (arch/armv7m/aeabi.S).
+# The Makefile gives the compiler the same -O, so every function of the kernel
+# and the programs is `minsize optsize`.  Until 2026-12-03 only clang was told:
+# the kernel's IR had no size attribute at all and the programs' only optsize
+# (PROG_AFLAGS := --llvm-optsize), so loops were still unrolled.
 OPT ?= -Oz
 # Programs left out of this board's /bin:
 #   crel         tests absolute pointers in C data, which an RWPI program

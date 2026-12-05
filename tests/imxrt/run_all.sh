@@ -8,6 +8,7 @@
 #   2. register constants against MIMXRT1062.h / fsl_clock.h   (check_regs.py)
 #   3. pin mux and pad settings against fsl_iomuxc.h and PJRC's pin table
 #   4. the boot header of build/teensy41/hmicro.{elf,bin,hex}    (check_boot.py)
+#   4a. every program of /bin an RWPI executable with nothing to relocate (check_rwpi.sh)
 #   5. the uSDHC + SD card driver against QEMU's models          (usdhc_qemu.sh)
 #   6. LPUART, LPI2C, LPSPI, GPIO, clock arithmetic against register models
 #      in a QEMU mps2-an500 image                                (drvtest.sh)
@@ -83,7 +84,19 @@ else echo "[imxrt] note: PJRC_CORES not set: the FCB and pin table are not compa
 step third_party hashes
 step regs python3 -I tests/imxrt/check_regs.py $NXP
 step pins python3 -I tests/imxrt/check_pins.py $NXP $PJ_PINS
+rwpi() {
+    bash tests/imxrt/check_rwpi.sh $B || return 1
+    # ... and it catches a program with a pointer to fix: an object built
+    # without -frwpi, whose static pointer is an R_ARM_ABS32
+    local d=$LOG/rwpi-neg; rm -rf $d; mkdir -p $d/user
+    cp $B/user/cat.elf $d/user/cat.elf
+    printf 'int x; int *p = &x; int f(void) { return *p; }\n' > $d/abs.c
+    ${CLANG:-clang} --target=thumbv7em-none-eabihf -mcpu=cortex-m7 -ffreestanding -c $d/abs.c -o $d/user/cat.o || return 1
+    if bash tests/imxrt/check_rwpi.sh $d 1 > $d/out.log; then echo "FAIL: an object with an absolute relocation was not caught"; return 1; fi
+    grep -q 'absolute relocations' $d/out.log && echo "ok: an object with an absolute relocation is caught"
+}
 step boot python3 -I tests/imxrt/check_boot.py $B/hmicro.elf $B/hmicro.bin $B/hmicro.hex $NXP $PJ_BOOT
+step rwpi rwpi
 step t41flash python3 -I tests/imxrt/t41flash_test.py $B/hmicro.elf $B/hmicro.hex
 step usdhc_qemu bash tests/imxrt/usdhc_qemu.sh
 [ -f tests/imxrt/drvtest.sh ] && step drvtest bash tests/imxrt/drvtest.sh

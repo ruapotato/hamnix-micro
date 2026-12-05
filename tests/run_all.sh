@@ -427,6 +427,8 @@ shn() { say "$1\\r"; }  # type a command line without the marker (it reads no in
 if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sleep 0.5
     sh 'echo hello from hamsh'
+    # the boot's time line (kernel/boottime.ad), before anything else fills /dev/kmesg
+    sh "grep 'boot: ' /dev/kmesg"
     sh 'ls /bin'
     sh 'ls /bin | wc'
     sh 'ls /bin | grep ha'
@@ -974,6 +976,14 @@ expect "shell: arguments reach a program" $S '^  arg: two$'
 expect "shell: the exit status of a program (argc = 3)" $S '^status was 3$'
 expect "shell: a binary file through a pipe, byte count intact" $S "^[0-9]+ [0-9]+ $(stat -c %s $B/user/hello)\$"
 expect "shell: unknown command" $S '^hamsh: command not found: no-such-command$'
+bt="$(grep -a '^boot: [0-9]* us ' $S | tr -d '\r')"
+bn="$(echo "$bt" | grep -c .)"
+if [ "$bn" -ge 10 ] && echo "$bt" | head -1 | grep -q 'kernel: banner printed' && echo "$bt" | tail -1 | grep -q "console: first read" \
+   && echo "$bt" | awk '{ if ($2 < last) bad = 1; last = $2 } END { exit bad }'; then
+    ok "boot time line in /dev/kmesg: $bn stages, from the banner to the shell's first console read at $(echo "$bt" | tail -1 | awk '{print $2}') us (QEMU's clock), never going back"
+else
+    bad "boot time line in /dev/kmesg: $bn lines: $(echo "$bt" | tr '\n' '|')"
+fi
 expect "shell: 2> redirects the error stream" $S '^ls: /nowhere: no such file or directory$'
 expect "ls: a file is listed as its name, not printed" $S '^/tmp/copy$'
 expect "ls -l: a file's one long line" $S '^-rw-r--r-- hmicro [0-9]+	/tmp/copy$'

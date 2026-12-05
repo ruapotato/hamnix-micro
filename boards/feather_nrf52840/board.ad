@@ -147,6 +147,16 @@ def _led_pin() -> uint32:
 # hmicro_start, after .data and .bss: .xbss (the tmpfs table) cleared,
 # interrupts and SysTick off, the flash cache on; the red LED on: the first
 # sign of life, before the clocks and the console.
+# Microseconds of the boot (kernel/boottime.ad): the DWT cycle counter at
+# the fixed 64 MHz, from board_init_early.  It wraps after 67 s; the boot is
+# long over by then.
+boot_cyc0: uint32 = 0
+
+
+def board_boot_us() -> uint64:
+    return cast[uint64](mmio_read32(0xE0001004) - boot_cyc0) / 64
+
+
 def board_init_early():
     p: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](&__xbss_start))
     n: uint64 = (cast[uint64](&__xbss_end) - cast[uint64](&__xbss_start)) >> 2
@@ -156,6 +166,7 @@ def board_init_early():
         i = i + 1
     nrf52840_system_init()
     delay_init()
+    boot_cyc0 = mmio_read32(0xE0001004)
     boot_reset_reason = reset_reason()
     reset_reason_clear(boot_reset_reason)
     board_id = _bootloader_board_id()

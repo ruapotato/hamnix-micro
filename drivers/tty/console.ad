@@ -72,6 +72,7 @@
 # In wire mode no XOFF is sent (it would be a byte in the 9P stream): only
 # the second level exists.
 
+from kernel.boottime import boot_mark
 from kernel.cpu import cpu_irq_save, cpu_irq_restore, mmio_read32, mmio_write32, mmio_write8
 from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, sched_running, sched_in_handler, sched_kill_group, sched_kill_waited, sched_poll_wake, thread_killed, thread_yield, tty_fg_pgid, WAIT_FOREVER, WAKE_TIMEOUT, sched_now, current_thread, sched_periodic_hook, sched_periodic_hook_set
 from kernel.kdump import kdump_print
@@ -1143,7 +1144,15 @@ def uart0_rx_handler():
 # Read up to n bytes.  Cooked mode returns at most one line.  Blocking form:
 # waits for data, returns 0 at end of file.  Non-blocking form (Hamnix's
 # read_nb contract): > 0 bytes, 0 = nothing yet, -1 = end of file.
+# The first read of the console is the boot's end: the shell has printed
+# its prompt and waits for a line (kernel/boottime.ad).
+con_read_seen: uint32 = 0
+
+
 def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
+    if con_read_seen == 0:
+        con_read_seen = 1
+        boot_mark("console: first read (the shell's prompt is out)")
     if n == 0:
         return 0
     console_mux_service()

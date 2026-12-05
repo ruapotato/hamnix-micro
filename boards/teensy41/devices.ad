@@ -38,6 +38,7 @@
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import sched_running, thread_sleep
 from kernel.print import kputs, kput_u64
+from kernel.boottime import boot_mark
 from soc.imxrt.delay import delay_us
 from soc.imxrt.iomuxc import iomuxc_pin
 from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear
@@ -46,7 +47,7 @@ from soc.imxrt.lpspi import lpspi_init, lpspi_transfer
 from soc.imxrt1062.soc import LPSPI3_BASE, LPI2C1_BASE, CCM_GATE_LPSPI3, ccm_gate_on, clk_lpspi_root_pll2
 from drivers.i2c.bus import i2c_set_controller
 from drivers.display.st7796 import st7796_init
-from drivers.display.ccon import ccon_start
+from drivers.display.ccon import ccon_start_later
 from drivers.display.draw import draw_start, draw_keyin, draw_power_hooks
 from drivers.input.cardkb import cardkb_start, cardkb_set_output, cardkb_idle
 from drivers.tty.console import console_input
@@ -142,6 +143,16 @@ def _panel_pins():
     t41_backlight_init()                # pin 7 to FlexPWM1, full brightness
 
 
+# In the display thread, with the panel's lock held: reset and wake the
+# ST7796.  0, or -1 (the console then stays off the panel).
+def _panel_hw(arg: uint32) -> int32:
+    if st7796_init(_spi_send, _dc, _rst, _ms) != 0:
+        kputs("panel: ST7796 bus errors; no panel\n")
+        return -1
+    boot_mark("panel: set up")
+    return 0
+
+
 def board_display_start() -> int32:
     if T41_PANEL == 0:
         return -1
@@ -151,10 +162,10 @@ def board_display_start() -> int32:
     if lpspi_init(LPSPI3_BASE, clk, T41_PANEL_SPI_HZ, 0) != 0:
         kputs("panel: no SPI clock; no panel\n")
         return -1
-    if st7796_init(_spi_send, _dc, _rst, _ms) != 0:
-        kputs("panel: ST7796 bus errors; no panel\n")
-        return -1
-    if ccon_start() != 0:
+    # The panel's reset and wake-up (386 ms of waits) run in the display
+    # thread once the scheduler runs (_panel_hw); the console's text cells
+    # start now, so nothing printed meanwhile is lost (drivers/display/ccon.ad).
+    if ccon_start_later(_panel_hw) != 0:
         kputs("panel: no memory for the text cells; no panel\n")
         return -1
     draw_start()                        # /dev/draw (drivers/display/draw.ad)

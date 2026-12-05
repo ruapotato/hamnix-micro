@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the boot's time line in /dev/kmesg.
+#
+# boot_mark(WHAT) puts "boot: N us WHAT" into the kernel's message ring
+# (/dev/kmesg) and nowhere else: a line on the console would cost the boot
+# its own time (at 115200 baud a byte is 87 us).  N is microseconds from the
+# board's first instructions (board_init_early) as the board counts them
+# (board_boot_us: the Teensy's cycle counter and then its GPT, the Feather's
+# cycle counter, the QEMU boards' FPGA counter); 0 where nothing counts.
+# `grep boot: /dev/kmesg` reads the time line back.
+
+from board.board import board_boot_us
+from kernel.print import kmesg_put
+from board.config import BOOT_MARKS
+
+boot_last_us: uint64 = 0
+
+
+def _put(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0:
+        kmesg_put(cast[uint32](s[i]))
+        i = i + 1
+
+
+def _put_u64(v: uint64):
+    tmp: Array[24, uint8]
+    n: uint32 = 0
+    x: uint64 = v
+    while n == 0 or x > 0:
+        tmp[n] = cast[uint8]((x % 10) + 48)
+        n = n + 1
+        x = x / 10
+    while n > 0:
+        n = n - 1
+        kmesg_put(cast[uint32](tmp[n]))
+
+
+def boot_mark(what: Ptr[uint8]):
+    if BOOT_MARKS == 0:
+        return
+    t: uint64 = board_boot_us()
+    boot_last_us = t
+    _put("boot: ")
+    _put_u64(t)
+    _put(" us ")
+    _put(what)
+    kmesg_put(10)

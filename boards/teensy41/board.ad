@@ -28,12 +28,13 @@
 # and the Teensy pin in its comment; tests/imxrt/check_pins.py compares the
 # numbers with the macro and the pad with PJRC's Teensy 4.1 pin table.
 
-from kernel.cpu import mmio_read32, mmio_write32, cpu_isb
-from kernel.print import kputs, kput_u64, kput_hex32
+from kernel.cpu import mmio_read32, mmio_write32, cpu_isb, cpu_irq_save, cpu_irq_restore
+from kernel.print import kputs, kput_u64, kput_hex32, kquiet
+from kernel.boottime import boot_mark
 from kernel.block.blk import register_blockdev
 from kernel.sched.core import thread_create, thread_sleep, sched_tick_n
 from soc.imxrt.reg import reg_rd, reg_wr
-from soc.imxrt.delay import delay_us, delay_use_ref, DWT_CYCCNT
+from soc.imxrt.delay import delay_us, delay_use_ref, delay_ref_set, DWT_CYCCNT
 from soc.imxrt.reg import reg_rd16
 from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
 from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_level, clk_lv_hz, clk_switches, clk_timeouts, clk_last_err, CLK_NLEV
@@ -109,6 +110,35 @@ def board_cpu_hz() -> uint32:
 # there (QEMU's RAM starts as zeros; DTCM does not), so here; then watchdogs,
 # SysTick, NVIC, caches (soc.ad), and the clock gates of what the console
 # and the LED use.
+# Microseconds of the boot (kernel/boottime.ad), from board_init_early: the
+# DWT cycle counter divided by the core clock of the moment (the boot ROM's,
+# from the clock registers, then each level _clock_start sets), until the
+# scheduler's tick starts GPT1, whose 1 MHz count is used from then on.
+# (Before board_init_early the boot ROM ran; that time is not counted.)
+bt_base_us: uint64 = 0
+bt_cyc0: uint32 = 0
+bt_mhz: uint32 = 0
+bt_gpt0: uint32 = 0
+
+
+def board_boot_us() -> uint64:
+    if delay_ref_set != 0:
+        return bt_base_us + cast[uint64](gpt_now() - bt_gpt0)
+    if bt_mhz == 0:
+        return 0
+    return bt_base_us + cast[uint64](reg_rd(DWT_CYCCNT) - bt_cyc0) / cast[uint64](bt_mhz)
+
+
+# The core clock changed (or the GPT took over): what was counted so far is
+# kept, the count goes on at `mhz`.
+def _bt_rebase(mhz: uint32):
+    if bt_mhz != 0:
+        c: uint32 = reg_rd(DWT_CYCCNT)
+        bt_base_us = bt_base_us + cast[uint64](c - bt_cyc0) / cast[uint64](bt_mhz)
+        bt_cyc0 = c
+    bt_mhz = mhz
+
+
 def board_init_early():
     p: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](&__xbss_start))
     n: uint64 = (cast[uint64](&__xbss_end) - cast[uint64](&__xbss_start)) >> 2
@@ -117,6 +147,9 @@ def board_init_early():
         p[i] = 0
         i = i + 1
     imxrt1062_system_init()
+    bt_cyc0 = reg_rd(DWT_CYCCNT)
+    clk_read()
+    bt_mhz = clk_freq[F_CORE] / 1000000
     clk_levels_init()
     ccm_gate_on(CCM_GATE_IOMUXC)
     ccm_gate_on(CCM_GATE_IOMUXC_GPR)
@@ -124,6 +157,7 @@ def board_init_early():
     iomuxc_pin(0x401F8148, 0x5, 0, 0, 0x401F8338, PAD_LED, 0)   # IOMUXC_GPIO_B0_03_GPIO2_IO03, Teensy pin 13
     gpio_output(LED_GPIO, LED_BIT, 1)
     t41_stage(2)
+    boot_mark("board: early set-up done (the ROM's clock)")
 
 
 # ---- first-boot stages on the LED (docs/boards/teensy41-first-boot.md) ----
@@ -138,9 +172,12 @@ def board_init_early():
 #                              scheduler; then blinking once a second
 # A boot that stops shows the last stage reached as a steady LED.  A fatal
 # error instead repeats its code forever (N flashes, a 1.5 s pause; board_halt).
-# T41_STAGE_FLASHES = 0 leaves only the steady LED and the heartbeat (the
-# flashes cost about 2.5 s of boot time).
-T41_STAGE_FLASHES: uint32 = 1     # unchecked: board policy (first-boot LED stage flashes on)
+# T41_STAGE_FLASHES = 0 (the default since 2026-12-04) leaves only the
+# steady LED and the heartbeat: the flashes cost about 4.8 s of boot time on
+# the real board (2.8 s for stages 2 and 3, 2.0 s for stage 4; their delays
+# are counted at 600 MHz while the ROM's 396 MHz runs).  1 brings them back
+# for bring-up.  A fatal error's flash code (board_halt) is always there.
+T41_STAGE_FLASHES: uint32 = 0     # unchecked: board policy (first-boot LED stage flashes off)
 
 
 def t41_stage(n: uint32):
@@ -328,6 +365,8 @@ def board_tick_start(hz: uint32):
     mmio_write32(0xE000E010, 0)         # SysTick off: GPT1 is the tick
     clk_perclk_osc()
     gpt_tick_init(GPT1_BASE, hz)
+    _bt_rebase(bt_mhz)
+    bt_gpt0 = gpt_now()
     delay_use_ref(gpt_now)              # delays on the 1 MHz count from now on (soc/imxrt/delay.ad)
     lpm_init(GPT1_IRQ)
     nvic_enable(GPT1_IRQ, 0x80)
@@ -612,7 +651,33 @@ def _lab(out: Ptr[uint8], pre: Ptr[uint8], i: uint32):
 
 
 # "wait 0|1": WAIT mode in idle on or off.  0, -22 bad value, -2 not ours.
+# `measure` (written to /dev/power/ctl): each clock level's real core clock,
+# counted as at a T41_BOOT_MEASURE boot (DWT cycles against SysTick's
+# reference, 10 ms a level; SysTick is free: GPT1 is the tick), then the
+# level it was at; /dev/power's measured_hz_* lines show the result.
+# Interrupts are off for the 40 ms.  0, or -22 when the clock does not scale.
+def _measure_levels() -> int32:
+    if _scaling() == 0 or t41_clk_broken != 0:
+        return -22
+    irq: uint32 = cpu_irq_save()
+    was: uint32 = clk_level
+    i: uint32 = CLK_NLEV
+    while i > 0:
+        i = i - 1
+        clk_set_level(i)
+        t41_lv_measured[i] = measure_core_hz(10)
+    clk_set_level(was)
+    cpu_irq_restore(irq)
+    return 0
+
+
 def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
+    m: Ptr[uint8] = "measure"
+    k: uint64 = 0
+    while m[k] != 0 and k < n and msg[k] == m[k]:
+        k = k + 1
+    if m[k] == 0 and (k == n or msg[k] == 10 or msg[k] == 32):
+        return _measure_levels()
     w: Ptr[uint8] = "wait "
     i: uint64 = 0
     while w[i] != 0:
@@ -630,6 +695,17 @@ def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
 # Before the scheduler: the core to each level in turn, measured against
 # SysTick's 100 kHz reference (a check of the whole sequence on the board),
 # and left at 600 MHz.  Interrupts are still off.
+# T41_BOOT_MEASURE = 1 measures at boot what the first boots of the real
+# board had to find out: each clock level's real core clock (four 10 ms
+# counts against SysTick's reference), the core clock the ROM left, and the
+# speed of OCRAM and PSRAM with the data cache off and on (four 256 KB
+# passes).  0 (the default since 2026-12-04): the core is set to its top
+# level without measuring (clk_set_level checks each step itself and counts
+# time-outs), /dev/power's measured_hz_* lines read 0, the memories are not
+# timed; the clock table goes to /dev/kmesg only.
+T41_BOOT_MEASURE: uint32 = 0      # unchecked: board policy (boot measurements off)
+
+
 def _clock_start():
     _est_init()
     clk_perclk_osc()
@@ -641,10 +717,22 @@ def _clock_start():
             kputs("FlexSPI's clock root follows the core's")
         kputs("); the core stays as it is\n")
         return
+    if T41_BOOT_MEASURE == 0:
+        clk_set_level(0)
+        _bt_rebase(clk_lv_hz[0] / 1000000)
+        if clk_timeouts != 0:
+            t41_clk_broken = 1
+            kputs("clock: ")
+            kput_u64(cast[uint64](clk_timeouts))
+            kputs(" TIME-OUTS setting the top level (last error ")
+            kput_u64(cast[uint64](clk_last_err))
+            kputs("); the governor leaves the clock where it is\n")
+        return
     i: uint32 = CLK_NLEV
     while i > 0:
         i = i - 1
         clk_set_level(i)
+        _bt_rebase(clk_lv_hz[i] / 1000000)
         t41_lv_measured[i] = measure_core_hz(10)
     if clk_timeouts != 0:
         t41_clk_broken = 1              # the governor leaves the clock where it is
@@ -721,9 +809,11 @@ def board_storage_init() -> int32:
     usdhc_root_hz = clk_usdhc1_root()
     ccm_gate_on(CCM_GATE_USDHC1)
     _sd_pins()
+    kquiet(1)                           # (a detail: /dev/kmesg only)
     kputs("sd: uSDHC1 root clock ")
     kput_u64(cast[uint64](usdhc_root_hz))
     kputs(" Hz\n")
+    kquiet(0)
     if usdhc_root_hz == 0:
         kputs("sd: no clock for uSDHC1 (PLL2 off?); no /sd\n")
         return -1
@@ -910,19 +1000,29 @@ def _dcache_start(hz: uint32):
     if T41_DCACHE == 0:
         kputs("cache: instruction cache on, data cache off (T41_DCACHE)\n")
         return
-    _mem_bench(hz, 0)
+    if T41_BOOT_MEASURE != 0:
+        _mem_bench(hz, 0)
     dcache_enable()
+    if T41_BOOT_MEASURE == 0:
+        kquiet(1)                       # (a detail: /dev/kmesg only)
     kputs("cache: instruction cache on, data cache on (")
     kput_u64(cast[uint64](dcache_line))
     kputs("-byte lines; OCRAM and PSRAM write-back, TCM uncached)\n")
-    _mem_bench(hz, 1)
+    kquiet(0)
+    if T41_BOOT_MEASURE != 0:
+        _mem_bench(hz, 1)
 
 
 def board_late_init():
     t41_stage(4)
+    boot_mark("board: kernel up")
     _psram_start()
+    boot_mark("board: psram")
     clk_read()
-    core_hz_measured = measure_core_hz(10)
+    if T41_BOOT_MEASURE != 0 or _scaling() == 0:
+        core_hz_measured = measure_core_hz(10)
+    else:
+        kquiet(1)                       # the table to /dev/kmesg only
     kputs("clocks as the boot ROM left them (computed from CCM registers):\n")
     _mhz("  PLL1 (ARM)  ", clk_freq[F_PLL1])
     _mhz("  PLL2 (SYS)  ", clk_freq[F_PLL2])
@@ -933,7 +1033,8 @@ def board_late_init():
     _mhz("  FlexSPI     ", clk_freq[F_FLEXSPI])
     _mhz("  LPUART root ", clk_freq[F_UART])
     _mhz("  uSDHC1 root ", clk_freq[F_USDHC1])
-    _mhz("core clock measured (DWT cycles per SysTick ms): ", core_hz_measured)
+    if core_hz_measured != 0:
+        _mhz("core clock measured (DWT cycles per SysTick ms): ", core_hz_measured)
     kputs("SYST_CALIB ")
     kput_hex32(mmio_read32(SYST_CALIB))
     kputs("  FlexRAM GPR17 ")
@@ -943,8 +1044,11 @@ def board_late_init():
     kputs(" GPR14 ")
     kput_hex32(reg_rd(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR14))
     kputs("\n")
+    kquiet(0)
     _clock_start()
+    boot_mark("board: clock at its top level")
     _dcache_start(board_cpu_hz())
+    boot_mark("board: data cache on")
     if CONSOLE_USB != 0:
         usb_cons_set_rx(_usb_rx)
         usb_init()
@@ -953,6 +1057,7 @@ def board_late_init():
             kputs("usb: VBUS is there: the console is also a USB serial port (CDC-ACM, 1209:0001, full speed)\n")
         else:
             kputs("usb: no VBUS: the USB port waits for a host\n")
+        boot_mark("board: usb started")
     thread_create("led", cast[uint64](&_led_main), 0, 6, 2048, 0)
 
 

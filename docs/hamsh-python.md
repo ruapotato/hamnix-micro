@@ -232,5 +232,10 @@ the Feather's flash, that board builds the shell as it was before
   standing in for the runtime).
 * `tests/pycompat/mpy_run.py FIRMWARE [--compare] FILE...` runs files on
   MicroPython's QEMU port.
+* `tests/pycompat/bench.py [--elf ELF] [--mpy FIRMWARE]` times the
+  benchmarks (`tests/pycompat/bench`) on the QEMU board with `-icount`
+  (millions of instructions), against MicroPython's QEMU port when given
+  its firmware; `tests/pycompat/qemush.py` is the emulator driver it uses.
+  The real Teensy's numbers: `tests/pycompat/bench/teensy/README.md`.
 * `tests/shell/diff/hamsh.ses`: the language at the prompt on the QEMU
   board (`run.sh check`).

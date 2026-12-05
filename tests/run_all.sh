@@ -1355,6 +1355,28 @@ pl="$(sed -n 's/^RESULT \([0-9]*\) pipelines.*/\1/p' $B/pipestress-line.out)"; p
 [ $prc2 -eq 0 ] && [ "${pp:-0}" -ge 500 ] && ok "pipelines: ${pp} turns of a loop of the shell's, each a two-stage and a four-stage pipeline: every one finished" \
     || { bad "pipelines in loops: $(grep -c HANG $B/pipestress-loop.out) hang(s) in ${pp:-?} ($B/pipestress-loop.out)"; sed -n '/kdump\]/,/ready:/p' $B/pipestress-loop.out | head -30; }
 fi
+if want 10; then
+echo "[test] === 10b. PJRC's bootloader from software: halt loader, echo loader > /dev/power/ctl (boards/teensy41/board.ad t41_loader)"
+# On the Teensy the command ends in BKPT #251, which the board's bootloader
+# chip answers; here there is no bootloader, so the run shows that the
+# command reaches that instruction: the fault report's pc is
+# cpu_bkpt_loader's address, and the instruction there is BKPT #251.
+qemu_start $B/hmicro.elf $B/loader1.out
+if wait_for "ed-readline-first"; then sleep 0.5; say 'halt loader\r'; fi
+qemu_wait; lrc=$?
+[ $lrc -eq 76 ] && ok "halt loader: exit status 76 (on the Teensy: the restart into PJRC's bootloader)" || bad "halt loader: status $lrc"
+qemu_start $B/hmicro.elf $B/loader2.out
+if wait_for "ed-readline-first"; then sleep 0.5; say 'echo loader > /dev/power/ctl\r'; fi
+qemu_wait
+bk="$($NM $B/hmicro.elf | awk '$3 == "cpu_bkpt_loader" {print $1}')"
+fpc="$(tr -d '\r' < $B/loader2.out | sed -n 's/^  pc    = 0x\([0-9a-f]*\)$/\1/p' | tail -1)"
+bi="$($OBJDUMP -d --triple=thumbv7em $B/hmicro.elf | grep -A1 '<cpu_bkpt_loader>:' | tail -1)"
+if grep -q '^loader: BKPT #251' $B/loader2.out && [ -n "$bk" ] && [ "$((16#${fpc:-0}))" = "$((16#$bk))" ] && echo "$bi" | grep -q 'bkpt.*#0xfb'; then
+    ok "echo loader > /dev/power/ctl reaches BKPT #251 (the fault report's pc is cpu_bkpt_loader, 0x$bk)"
+else
+    bad "echo loader > /dev/power/ctl: pc ${fpc:-none}, cpu_bkpt_loader ${bk:-none}, instruction '${bi}'"
+fi
+fi
 if want 11; then
 echo "[test] === 11. flash: the file system over a NOR chip model, power cuts; then in the running system across emulator restarts (tests/flash/)"
 # The file system's own image: every check a PASS line (tests/flash/run.sh).

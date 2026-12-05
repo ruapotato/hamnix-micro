@@ -89,6 +89,21 @@ subtracts the FlexSPI base 0x60000000, writes 1024-byte blocks (always the
 first, whose write erases the chip; then only blocks with data that is not
 all 0xFF) and accepts up to 7936 KB. The image is about 715 KB.
 
+**Without the button** (since 2026-12-04): when the Teensy runs Hamnix
+Micro, `make BOARD=teensy41 flash` (tools/t41flash.py) finds it among the
+`/dev/serial/by-id/usb-Hamnix_Micro_*` consoles (the one whose `uname -m`
+says `teensy41`; a Feather is left alone), types `echo loader >
+/dev/power/ctl` there and runs `teensy_loader_cli --mcu=TEENSY41 -w -v
+build/teensy41/hmicro.hex`. With no such Teensy it waits for the button.
+At the board's own prompt, `echo loader > /dev/power/ctl` or `halt loader`
+does the same restart: interrupts off, the USB console and the UART
+drained, then `BKPT #251`, which the Teensy's bootloader chip (an MKL02 on
+the debug port) answers by restarting into PJRC's bootloader, as PJRC's own
+core does (`_reboot_Teensyduino_`, teensy4/usb.c). A Teensy locked into
+secure mode (OCOTP CFG5 bit 1) is refused: PJRC restarts those through the
+NXP ROM instead, which is not done here. In QEMU the breakpoint ends in the
+fault report (make test checks that the command reaches it).
+
 **Recovery:** holding the program button for 13 to 17 seconds erases the
 flash and restores PJRC's blink program (PJRC's Teensy 4.1 page). Nothing
 Hamnix Micro does can prevent that.

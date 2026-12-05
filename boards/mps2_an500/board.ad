@@ -24,7 +24,8 @@
 #   board_code_loaded      after a program image was written to RAM
 #   board_halt             last call before the system reset of hmicro_exit
 
-from kernel.cpu import mmio_read32, mmio_write32
+from kernel.cpu import mmio_read32, mmio_write32, cpu_bkpt_loader
+from kernel.print import kputs
 from kernel.block.blk import blk_init
 from kernel.tickless import systick_stop_for, systick_resume, systick_suspend
 
@@ -125,8 +126,21 @@ def board_power_text(buf: Ptr[uint8], cap: uint64, util: uint64) -> uint64:
     return 0
 
 
+# `loader` (written to /dev/power/ctl): on the Teensy, the restart into
+# PJRC's bootloader (boards/teensy41/board.ad).  An emulator has no
+# bootloader: the same breakpoint (BKPT #251) is executed, and with no
+# debugger watching it ends in the fault report (HFSR.DEBUGEVT): the check
+# in make test that the command reaches the instruction.
 def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
-    return -2
+    w: Ptr[uint8] = "loader"
+    k: uint64 = 0
+    while w[k] != 0 and k < n and msg[k] == w[k]:
+        k = k + 1
+    if w[k] != 0 or (k < n and msg[k] != 10 and msg[k] != 32):
+        return -2
+    kputs("loader: BKPT #251 (no bootloader in an emulator: a fault report follows)\n")
+    cpu_bkpt_loader()
+    return -5
 
 
 # Programs are copied whole into RAM here (PROG_ABI=pie): no flash window

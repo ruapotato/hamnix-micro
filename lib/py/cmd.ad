@@ -15,11 +15,12 @@ from lib.py.obj import (
     py_list_new, py_list_append, py_llen, py_lget, py_dict_new, py_dict_set, py_dict_get,
     py_raise_c, py_raise_v, py_flush, py_memcpy, py_str_concat, py_hash, R_MAIN, py_alloc,
     PT_STR, PT_BYTES, PT_TUPLE, PT_LIST, PT_DICT, PT_INST, PT_NATIVE, PT_CLASS, V_NONE, V_TRUE,
+    PT_ITER, PT_GEN, PT_RANGE, PT_SET, PT_FSET,
     V_FALSE, R_EXCS, E_NAME, E_TYPE, E_SYSEXIT, E_VALUE,
 )
 from lib.py.ops import (
     py_sb_begin, py_sb_addc, py_sb_addstr, py_sb_byte, py_sb_end, py_str, py_getattr,
-    py_truthy, py_iter, py_type, py_contains,
+    py_truthy, py_iter, py_type, py_contains, py_next,
 )
 from lib.py.bi import R_OBJECT, py_new_class
 from lib.py.bi2 import py_str_split
@@ -247,6 +248,30 @@ def py_shquote(v: uint32, indq: int32) -> uint32:
     if py_push(v) == 0:
         return 0
     t: uint32 = py_tag_or_int(py_peek(0))
+    if t == PT_ITER or t == PT_GEN or t == PT_RANGE or t == PT_SET or t == PT_FSET:
+        # an iterator, a range, a set: its items, a word each
+        it: uint32 = py_iter(py_peek(0))
+        if it == 0:
+            py_pop()
+            return 0
+        py_stk[py_sp - 1] = it
+        l: uint32 = py_list_new(0)
+        if l == 0 or py_push(l) == 0:
+            py_pop()
+            return 0
+        while True:
+            x: uint32 = py_next(py_peek(1))
+            if x == 0:
+                break
+            if py_list_append(py_peek(0), x) == 0:
+                py_sp = py_sp - 2
+                return 0
+        if py_exc_pending != 0:
+            py_sp = py_sp - 2
+            return 0
+        l = py_pop()
+        py_stk[py_sp - 1] = l
+        t = PT_LIST
     if t == PT_LIST or t == PT_TUPLE:
         n: uint64 = 0
         if t == PT_LIST:

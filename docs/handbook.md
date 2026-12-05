@@ -1871,7 +1871,9 @@ number of checks in the source).
 is Cortex-M4F code and then runs parts 5, 8, 9 and 10 again.
 
 **`make test-teensy`** (`tests/imxrt/run_all.sh`): the boot header
-against NXP's structures; register constants and pin-mux settings against
+against NXP's structures; every program of `/bin` an RWPI executable with
+nothing to relocate (`check_rwpi.sh`, which the Feather's suite checked
+before); register constants and pin-mux settings against
 NXP's device files and PJRC's pin table; the SD driver against QEMU's own
 uSDHC and SD card models; the LPUART, LPI2C, LPSPI and GPIO drivers
 against register models; and the Teensy's exact programs in QEMU in a

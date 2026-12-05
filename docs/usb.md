@@ -195,10 +195,19 @@ been the suite's recurring failure on a loaded PC):
   with nothing taken, the console's writer (`_host_wait`, 20 such frames)
   took the host for gone and dropped output: a frame of the host tool's
   shared line failed its check.
-* **A SETUP behind a bus reset waits** until the driver has seen the reset
-  (USBSTS.URI cleared): a host waits 10 ms after a reset; over the link both
-  can come at once, and the driver's reset handling cleared the SETUP (a
-  GET_DESCRIPTOR unanswered for seconds after a replug).
+* **A SETUP behind a bus reset waits** until the driver's reset handling is
+  over (it cleared USBSTS.URI and then read ENDPTSETUPSTAT, which it writes
+  back): a host waits 10 ms after a reset; over the link both can come at
+  once, and the driver's reset handling cleared the SETUP (a GET_DESCRIPTOR
+  unanswered for seconds after a replug).
+* **No packet crosses a reset or a detach**: the host takes nothing from the
+  device between its own reset (or the cable pulled) and the device's word
+  that it saw it; packets still on the slow link from before reached the
+  host as data of the next configuration (a wrong toggle, the rest of a READ
+  as the INQUIRY's answer).
+* **The stand-in host never blocks on a busy test**: console bytes for the
+  test are queued and sent as it reads them (a blocking send while the test
+  waited for the monitor stopped both: "the monitor does not answer").
 * The **echoing PC port** is the stand-in host's own (`TtyEcho`, on the USB
   line and the UART), immediate as Linux's line discipline is, not the test
   script's, which a loaded PC made later than the console's filter looks
@@ -208,6 +217,17 @@ been the suite's recurring failure on a loaded PC):
   of fixed pauses.
 * The **full last packet** is made certain (`HoldIn`: the host does not poll
   the console's endpoint while a line is written), not hoped for.
+* The console's writer counts the host's **idle frames from its last packet
+  taken**, and reads the frame number before it polls the controller
+  (`drivers/usb/acm.ad`, `_host_wait`): frames reported in a burst were all
+  counted as idle, the writer gave the host up and dropped output, and a
+  frame of the host tool's shared line broke. `/dev/usb/stats` now has
+  `gave_up`, `gave_up_no_frames` and `lost_open` (bytes a reader with the
+  port open missed), and `port_opens`.
+* **Every NTB of a transfer is taken** (`drivers/usb/net.ad`): a host that
+  sends an NTB of whole packets without an empty packet after it puts two in
+  one transfer; the second's frames were lost (the test's bridge to passt
+  does that).
 * A **write after a reset the program did not see** is refused
   (`drivers/usb/raw.ad`, `r_rgen`): the rest of a 64 KiB READ, written after
   a bus reset that came between two of usbdisk's writes, reached the host as

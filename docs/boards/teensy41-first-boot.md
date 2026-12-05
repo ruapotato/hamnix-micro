@@ -2,7 +2,16 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Teensy 4.1 development kit: first boot
 
-**Nothing here has run on a Teensy yet.** This page is the plan for the first
+**First real boot: 2026-12-04** (main `5414cb2`, the kit with two 16 MB PSRAM chips; no panel, keyboard or card yet). What ran:
+
+* The image boots to `hamsh$` on the UART and on USB (`1209:0001`, full speed, first time); `halt 0` restarts it and it comes back on USB; the USB serial number (the chip's ID) is the same over every restart.
+* `psram: 2 chip(s): 16 MB (id 0xc9805d9d) + 16 MB`, test passed: 8 MB file data, 24 MB program memory. Data cache on: OCRAM 119 -> 533 MB/s read, PSRAM 10 -> 34 MB/s read (uncached PSRAM reads look slow; to look at).
+* Clocks as the ROM leaves them: core 396 MHz; the governor's levels measured 600 / 396 / 132 / 24 MHz.
+* Reset to prompt about 5.7 s: 2.5 s of LED stage flashes, 2.0 s PSRAM detection and test, 0.57 s panel set-up with no panel, 0.2 s shell start. Most of it can go (target: well under a second).
+* The shell binary copied into `/tmp` (PSRAM) and compared with `cmp`: identical. Namespaces: a union bind in `ns { }`, an `ns clean` template with `enter`, `with bind(...)`, `/proc/self/ns`. `/dev/random` from the TRNG.
+* USB drive (`usb set serial drive mtp`): the 64 KiB RAM disk is mounted by the desktop; 40 KB of random data written through the file system was found intact on the raw device (read with O_DIRECT). MTP: 200 KB both ways identical (about 300 KB/s to the board, 520 KB/s back). Found: a file over MTP is cut at 256 KB (`TMPFS_FILE_CAP`) and the PC is told it worked; `ls FILE` prints the file's contents.
+
+The rest of this page was written before the board arrived. This page is the plan for the first
 power-up of the kit (a ProtoSupplies "Teensy 4.1 Fully Loaded" with 32 MB of
 PSRAM, a 3.5" 320 x 480 ST7796U SPI panel with FT6336U touch, a CardKB-type
 50-key I2C keyboard) and the record of what was checked without it.

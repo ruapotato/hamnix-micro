@@ -19777,6 +19777,9 @@ def _cmd_run(line: Ptr[uint8], n: uint64) -> int32:
     return r0
 
 
+_blk_line: Array[1100, uint8]
+
+
 def _cmd_run2(line: Ptr[uint8], n: uint64) -> int32:
     # run_source for a command line of the language: arguments are words;
     # but namespace blocks (ns, enter, spawn, with) keep the runtime's own
@@ -19788,6 +19791,32 @@ def _cmd_run2(line: Ptr[uint8], n: uint64) -> int32:
         i = i + 1
     if _starts_word(line, i, n, "ns") != 0 or _starts_word(line, i, n, "enter") != 0 or _starts_word(line, i, n, "spawn") != 0 or _starts_word(line, i, n, "with") != 0:
         lex_words_mode = 0
+        # `ns clean:` and an indented block: the runtime reads braces
+        e: uint64 = i
+        while e < n and line[e] != 10:
+            e = e + 1
+        t: uint64 = e
+        while t > i and (line[t - 1] == 32 or line[t - 1] == 9 or line[t - 1] == 13):
+            t = t - 1
+        if t > i and line[t - 1] == 58 and e < n and n + 4 < 1100:
+            q: uint64 = 0
+            while q < t - 1:
+                _blk_line[q] = line[q]
+                q = q + 1
+            _blk_line[q] = 32
+            _blk_line[q + 1] = 123
+            q = q + 2
+            k: uint64 = e
+            while k < n:
+                _blk_line[q] = line[k]
+                q = q + 1
+                k = k + 1
+            _blk_line[q] = 10
+            _blk_line[q + 1] = 125
+            q = q + 2
+            r1: int32 = run_source(&_blk_line[0], q)
+            lex_words_mode = o
+            return r1
     r: int32 = run_source(line, n)
     lex_words_mode = o
     return r

@@ -101,7 +101,7 @@ ns { bind -b /tmp/mybin /bin ; ls /bin }
 ns clean { bind '#r' /bin ; ls / }
 box = ns clean { bind '#r' /bin }      # a template is a value
 enter box { ls / }
-p = spawn box { sleep 5 }              # a process is a value; p.wait()
+p = spawn box { sleep 5 }              # a process is a value: wait $p, kill $p
 with bind('/tmp/a', '/mnt') as m { ls /mnt }
 ns clean:
     bind '#r' /bin

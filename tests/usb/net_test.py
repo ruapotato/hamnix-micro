@@ -403,6 +403,19 @@ try:
     f = E.frames(5, lambda f: f[12:14] == b"\x08\x00" and f[23] == 1)
     check(f is not None and f[34] == 0 and f[38:40] == b"\x42\x42" and f[42:] == payload and csum(f[34:]) == 0 and csum(f[14:34]) == 0,
           "ping 192.168.7.2: the echo reply, its data and checksums")
+    # two NTBs in one transfer: the first of whole packets (128 bytes) and no
+    # empty packet after it, the second sent at once (the device takes the
+    # frames of both: until 2026-12-05 the second was lost)
+    got = []
+    for seq, pl in ((11, b"w" * 58), (12, b"x" * 20)):
+        ic = struct.pack("!BBHHH", 8, 0, 0, 0x4343, seq) + pl
+        ic = ic[:2] + struct.pack("!H", csum(ic)) + ic[4:]
+        E.ip(1, ic)
+    for _ in range(2):
+        f = E.frames(5, lambda f: f[12:14] == b"\x08\x00" and f[23] == 1 and f[38:40] == b"\x43\x43")
+        if f is not None:
+            got.append(struct.unpack("!H", f[40:42])[0])
+    check(sorted(got) == [11, 12], "two NTBs back to back, the first 128 bytes with no empty packet after it: both pings answered (%s)" % got)
     # ---- DHCP ----
     xid = 0x1234abcd
 

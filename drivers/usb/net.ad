@@ -225,26 +225,37 @@ def net_out_done(f: uint32, n: uint32):
             net_rx_off[0] = 0
             net_rx_len[0] = cast[uint16](n)
             net_rx_n = 1
-    elif n >= 12 and b[0] == 78 and b[1] == 67 and b[2] == 77 and b[3] == 72:      # "NCMH"
-        ndp: uint32 = _rd16(b, 10)
-        hops: uint32 = 0
-        while ndp != 0 and ndp + 8 <= n and hops < 4 and b[ndp] == 78 and b[ndp + 1] == 67 and b[ndp + 2] == 77 and b[ndp + 3] == 48:     # "NCM0"
-            e: uint32 = ndp + 8
-            end: uint32 = ndp + _rd16(b, ndp + 4)
-            while e + 4 <= end and e + 4 <= n and net_rx_n < RX_MAX:
-                o: uint32 = _rd16(b, e)
-                l: uint32 = _rd16(b, e + 2)
-                if o == 0 or l == 0:
-                    break
-                if l >= 14 and l <= FRAME_MAX and o + l <= n:
-                    net_rx_off[net_rx_n] = cast[uint16](o)
-                    net_rx_len[net_rx_n] = cast[uint16](l)
-                    net_rx_n = net_rx_n + 1
-                else:
-                    net_in_bad = net_in_bad + 1
-                e = e + 4
-            ndp = _rd16(b, ndp + 6)
-            hops = hops + 1
+    else:
+        # NTBs, one after another: a host that sends no empty packet after an
+        # NTB of whole packets (or sends the next before the transfer ended)
+        # puts two or more in one transfer, each with its own block length;
+        # all their frames are taken (until 2026-12-05 the second was lost)
+        base: uint32 = 0
+        while base + 12 <= n and b[base] == 78 and b[base + 1] == 67 and b[base + 2] == 77 and b[base + 3] == 72:      # "NCMH"
+            blk: uint32 = _rd16(b, base + 8)
+            if blk < 12 or base + blk > n:
+                blk = n - base
+            lim: uint32 = base + blk
+            ndp: uint32 = _rd16(b, base + 10)
+            hops: uint32 = 0
+            while ndp != 0 and base + ndp + 8 <= lim and hops < 4 and b[base + ndp] == 78 and b[base + ndp + 1] == 67 and b[base + ndp + 2] == 77 and b[base + ndp + 3] == 48:     # "NCM0"
+                e: uint32 = base + ndp + 8
+                end: uint32 = base + ndp + _rd16(b, base + ndp + 4)
+                while e + 4 <= end and e + 4 <= lim and net_rx_n < RX_MAX:
+                    o: uint32 = _rd16(b, e)
+                    l: uint32 = _rd16(b, e + 2)
+                    if o == 0 or l == 0:
+                        break
+                    if l >= 14 and l <= FRAME_MAX and base + o + l <= lim:
+                        net_rx_off[net_rx_n] = cast[uint16](base + o)
+                        net_rx_len[net_rx_n] = cast[uint16](l)
+                        net_rx_n = net_rx_n + 1
+                    else:
+                        net_in_bad = net_in_bad + 1
+                    e = e + 4
+                ndp = _rd16(b, base + ndp + 6)
+                hops = hops + 1
+            base = base + blk
     if net_rx_n == 0:
         net_in_bad = net_in_bad + 1
         _rx_post()

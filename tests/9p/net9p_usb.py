@@ -4,11 +4,10 @@
 """net9p_usb.py BUILD_DIR OUT_DIR
 
 tests/9p/net9p_test.py's checks (network mounts and cpu over TCP) on a board whose
-network is its USB port: the Feather image in Renode with this tree's model
-of the nRF52840's USB controller (tests/nrf52/renode/HmNrfUsbd.cs), or,
-with RENODE pointing at tests/imxrt/usbsys_renode.py, the Teensy 4.1's
-image and USB driver in QEMU (tests/imxrt/usbsys.sh).  The model's host
-side is driven through Renode's monitor as tests/nrf52/net_test.py drives
+network is its USB port: with RENODE pointing at tests/imxrt/usbsys_renode.py,
+the Teensy 4.1's image and USB driver in QEMU (tests/imxrt/usbsys.sh).
+(Written for the Feather in Renode too: tag feather-legacy.)  The model's host
+side is driven through Renode's monitor as tests/usb/net_test.py drives
 it; here the CDC-NCM frames it carries are relayed to passt(1), a user-mode
 network of this PC (no root, nothing changed on the PC): the device is
 192.168.7.2, the PC's 127.0.0.1 is 192.168.7.1, and the device's ports
@@ -31,7 +30,7 @@ sys.path.insert(0, HERE)
 import net9p_test as T    # noqa: E402
 
 ROOT = T.ROOT
-RENODE = os.environ.get("RENODE", "/var/tmp/hackerslide-agent/tools/dl-renode-1.17.1/renode_1.17.1-portable/renode")
+RENODE = os.environ.get("RENODE", os.path.join(ROOT, "tests/imxrt/usbsys_renode.py"))   # the USB host (tests/imxrt/usbsys.sh sets it)
 PASST = os.environ.get("PASST", "passt")
 
 
@@ -202,18 +201,9 @@ def main(build, out, mod=None):
     mport = 20000 + (os.getpid() * 11 + int(time.time())) % 20000
     uport, hport = mport + 1, mport + 2
     cpu_port, echo_port = mport + 3, mport + 4
-    repl = open(os.path.join(ROOT, "tests/nrf52/feather_nrf52840.repl")).read()
-    a = repl.index("clock: Miscellaneous.NRF_CLOCK")
-    b = repl.index("\n\n", a)
-    repl = repl[:a] + ("power: UART.HmNrfPower @ sysbus 0x40000000\n    -> nvic@0\n\n"
-                       "usbd: UART.HmNrfUsbd @ sysbus 0x40027000\n    power: power\n    -> nvic@39") + repl[b:]
-    replf = os.path.join(out, "feather_usb.repl")
-    open(replf, "w").write(repl)
-    env = dict(os.environ, MONITOR_ONLY="1", XONXOFF="0")
-    resc = subprocess.run(["bash", "tests/nrf52/renode_resc.sh", os.path.join(build, "hmicro.elf"), str(uport), os.path.relpath(replf, ROOT)],
-                          cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
-    resc = "include @%s/tests/nrf52/renode/HmNrfUsbd.cs\n" % ROOT + resc
-    resc += 'emulation CreateServerSocketTerminal %d "usbterm" false\nconnector Connect sysbus.usbd usbterm\n' % hport
+    # The host's script: the USB host (tests/imxrt/usbsys_renode.py, which
+    # speaks Renode's monitor protocol) reads only its two terminals from it.
+    resc = 'emulation CreateServerSocketTerminal %d "term" false\nemulation CreateServerSocketTerminal %d "usbterm" false\n' % (uport, hport)
     rescf = os.path.join(out, "net9p.resc")
     open(rescf, "w").write(resc)
     logf = os.path.join(out, "renode.log")

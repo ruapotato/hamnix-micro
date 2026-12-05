@@ -19,16 +19,13 @@ net` gives the PC a serial port, a disk, an MTP device and a network
 interface at once. Without `serial` the USB line is no console (the UART
 still is).
 
-**State: the Feather nRF52840 ran every function on the real board on
-2026-12-02** (section 9 has what was typed and what the PC said), and is
-emulator-tested in Renode (`make test-nrf52`, steps `renode_usb` and
-`renode_usbfn`). **The Teensy 4.1 has its controller driver since
-2026-12-04 (`soc/imxrt1062/usbdc.ad`, section 8a), tested only against a
-register model of the RT1062's controller**: the same class tests as the
-Feather's, unchanged, with a host written in Python on the model's bus,
-and a register-level test of the driver (`make test-teensy`, steps
-`usbdc` and `usbsys`; section 6). It has never run on a Teensy: section
-8a ends with the checklist for the first time it does.
+**State: the Teensy 4.1** has its controller driver since 2026-12-04
+(`soc/imxrt1062/usbdc.ad`, section 8a), emulator-tested against a register
+model of the RT1062's controller (`make test-teensy`, steps `usbdc` and
+`usbsys`; section 6); the console, the drive and MTP have run on the real
+Teensy (`docs/boards/teensy41-first-boot.md`). The class drivers ran every
+function on a real board first on the Feather nRF52840 (2026-12-02,
+section 9); the Feather is retired since 2026-12-05 (tag `feather-legacy`).
 
 ## 1. Choosing the functions
 
@@ -362,8 +359,8 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
    |-- net.ad        net, ecm: NTBs and frames, /net/ether0
    |
  drivers/usb/dc.ad   the controller interface (section 7); a board swaps its
-                     driver in under this name: soc/nrf52/usbd.ad (Feather),
-                     soc/imxrt1062/usbdc.ad (Teensy)
+                     driver in under this name: soc/imxrt1062/usbdc.ad
+                     (Teensy)
 ```
 
 * **Descriptors** are templates per function with interface numbers from
@@ -391,7 +388,9 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
   disabled when it goes; the crystal is held while VBUS is there
   ([`power.md`](power.md)).
 
-## 5. Cost (Feather nRF52840)
+## 5. Cost
+
+**Feather nRF52840** (retired 2026-12-05; the record of its build):
 
 | | |
 |--|--|
@@ -413,32 +412,16 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
 
 ## 6. Tests
 
-* `make test-nrf52`, step `regs`: every register, bit and interrupt of
-  `soc/nrf52/usbd.ad` against Nordic's header (the errata's registers
-  excepted).
-* Step `renode_usb` (`tests/nrf52/usb_test.py`, 59 checks): the serial
-  line as before (enumeration, the console, flow control, suspend, the
-  port closed, the cable pulled, an echoing host, the host tool and 9P on
-  it).
-* Step `renode_usbfn` (`tests/nrf52/usb_fn_test.py`, 56 checks): `usb set
-  serial drive mtp net` (descriptors, associations, endpoints, the
-  console on the composite device, the programs started); mass storage on
-  usbdisk's RAM disk (GET_MAX_LUN, INQUIRY, READ CAPACITY, the FAT12 boot
-  sector, README.TXT, WRITE read back, an unknown command and its sense, a
-  padded failing read, MODE SENSE); MTP on /tmp (device info, storage,
-  objects, GetObject whole and partial, SendObjectInfo/SendObject seen on
-  the device, a property, DeleteObject, GET_DEVICE_STATUS); NCM
-  (GET_NTB_PARAMETERS, SET_INTERFACE, the two notifications, ARP, an IPv4
-  ping, an IPv6 neighbour solicitation and ping through netd, the
-  counters, the namespace); refusals; `usb set serial 9p` with
-  `tools/hm9p.py`'s client on the second line; `usb boot` with an
-  `/etc/usb.conf`; back to `serial`; no broken rule of the model.
-* The model (`tests/nrf52/renode/HmNrfUsbd.cs`) is this tree's own reading
-  of Nordic's documents and USB's, with a host that enumerates any
-  configuration, takes the first ACM pair as the console and lets the test
-  drive other endpoints (`HostSend`, `HostRecv`, `HostCtl`,
-  `ConfigDesc`). It shows that the driver and the model agree; the real
-  board is section 9.
+* The class tests, `tests/usb/usb_test.py` (the serial line: enumeration,
+  the console, flow control, suspend, the port closed, the cable pulled, an
+  echoing host, the host tool and 9P on it), `tests/usb/usb_fn_test.py`
+  (`usb set serial drive mtp net`: mass storage, MTP, NCM with netd, 9P on
+  a second line, `usb boot`, back to `serial`) and `tests/usb/net_test.py`
+  (netd over CDC-NCM), were written for the Feather in Renode against this
+  tree's C# model of the nRF52840's controller and its host; since the
+  Feather was retired (2026-12-05; the model and the Renode steps are in
+  the tag `feather-legacy`) they run against the Teensy's driver only
+  (below).
 * `make test` (kernel tests in QEMU): the card's export through
   `/dev/sd/data` (refused with a file open; raw sectors while open, `/sd`
   not used; read afresh after).
@@ -473,8 +456,8 @@ ECM: a transfer is a frame (usbnet may add one pad byte, which IP ignores).
   QEMU (its memory, kernel, programs and USB driver, as `kitsys.sh` builds
   it) against the same model, whose bus is QEMU's second UART to a USB host
   written in Python (`tests/imxrt/usbsys_renode.py`). That host answers
-  Renode's monitor commands and logs like the Feather's C# host, so
-  **`usb_test.py`, `usb_fn_test.py` and `net_test.py` run unchanged**
+  Renode's monitor commands and logs like the retired Feather's C# host,
+  so **`tests/usb/usb_test.py`, `usb_fn_test.py` and `net_test.py` run**
   (`RENODE` points at the stand-in; `usb_fn_test.py` learned that the
   Teensy's RAM disk is 64 KiB). It also keeps the data toggles both ways,
   offers high speed at every reset, and the model checks the cache's
@@ -501,12 +484,12 @@ without a controller). A board swaps its driver in under that name in
 `board.mk`:
 
 ```make
-BOARD_SWAPS := drivers/usb/dc.ad=soc/nrf52/usbd.ad
+BOARD_SWAPS += drivers/usb/dc.ad=soc/imxrt1062/usbdc.ad
 ```
 
 so the core calls the chip's code directly. The interface is at the level
 of **transfers**, as a ChipIdea/EHCI-style controller works (queue heads,
-transfer descriptors); a packet-at-a-time controller (the nRF52840) cuts
+transfer descriptors); a packet-at-a-time controller (the retired Feather's nRF52840) cuts
 transfers into packets itself.
 
 | the core calls | |
@@ -593,38 +576,14 @@ interrupt (USB_OTG1, 113) and `usb_init` as the Feather does
   equivalent hook for the Feather's 1200-baud UF2 convention would sit in
   the same place) if it is wanted.
 
-## 8. How the nRF52840 driver works
+## 8. The nRF52840 driver (retired)
 
-`soc/nrf52/usbd.ad`; written from Nordic's product specification
-(chapters USBD and POWER), the errata document and USB 2.0.
-
-* **Power.** POWER's USBDETECTED / USBREMOVED / USBPWRRDY events
-  (interrupt 0): the controller is enabled when VBUS appears and its
-  regulator is ready (then `usb_ev_power(1)`), disabled when VBUS goes.
-  At start it is disabled first, whatever a bootloader left.
-* **One DMA transfer at a time.** Every move between an endpoint and RAM
-  is an EasyDMA transfer of at most one 64-byte packet, and only one may
-  run: the driver keeps a bit per endpoint and direction (`dc_want`) and
-  starts the next when one ends, endpoint 0 first.
-* **Endpoint 0.** SETUP in registers (EP0SETUP); data to the host one DMA
-  transfer per packet, EP0DATADONE when the host took it, TASKS_EP0STATUS
-  after the last; data from the host TASKS_EP0RCVOUT, EP0DATADONE, a DMA
-  transfer, again until all is in. SET_ADDRESS is done by the controller.
-* **IN**: a packet is loaded by DMA (ENDEPIN[n]), EPDATA with the
-  endpoint's EPDATASTATUS bit says the host took it, then the next. A
-  packet whose data is in flash goes through `dc_bounce`.
-* **OUT**: EPDATA says a packet waits in the endpoint; it is fetched by
-  DMA only while a transfer is posted (until then the host is NAKed); the
-  endpoint takes the next packet after the DMA transfer that emptied it.
-  A packet longer than what is left of the transfer is cut, so programs
-  read whole packets or exactly what their protocol says comes.
-* **Errata** worked around, with the register writes Nordic documents
-  (read in Nordic's own driver as documentation; no code taken): 171 and
-  187 around enabling, 199 around every DMA transfer. Not applied: 166
-  (isochronous endpoints, unused) and 211 (re-enabling after a suspend,
-  which Nordic's driver also leaves off by default).
-* **Suspend** is noted (the console drops output for the line), nothing
-  else: the controller's low-power bit is not set.
+The Feather's controller driver (`soc/nrf52/usbd.ad`: one 64-byte EasyDMA
+transfer at a time, endpoint 0 through EP0SETUP/EP0DATADONE, Nordic's
+errata 171, 187 and 199 worked around) is in the tag `feather-legacy`,
+with its description in this file there. It is the example of a
+packet-at-a-time controller under the transfer-level interface of
+section 7.
 
 ## 8a. How the RT1062 driver works
 
@@ -737,7 +696,7 @@ what it rests on now: only the model):
 | 10 | Clock levels | with the governor moving the core between 600 and 24 MHz (`cat /proc/power`), the console and a `drive` copy keep working; if not, the USB controller needs a higher bus clock while configured (a floor for the governor) |
 | 11 | Throughput | `dd`-like copies over `drive` and 9P: at full speed expect up to about 1 MB/s; the model cannot say anything about it |
 
-## 9. On the real Feather
+## 9. On the real Feather (a record; the board is retired)
 
 ### 2026-12-04: after the Teensy's driver
 
@@ -842,7 +801,7 @@ prompt and banner as commands. The console's echo filter
 counts it, `/dev/usb/ctl` shows a muted line, `echo echofilter off >
 /dev/consctl` turns it off, [`handbook.md`](handbook.md) section 12)
 mutes a line whose host echoes until its host opens the port afresh;
-`tests/shell/fuzz_console.py` and `tests/nrf52/usb_test.py` play such a
+`tests/shell/fuzz_console.py` and `tests/usb/usb_test.py` play such a
 host. Open the port in raw mode (`picocom`, `hmterm.py`, `stty -F
 /dev/ttyACM0 raw -echo`). ModemManager opens every new ttyACM and sends
 its probes; `tools/99-hamnix-micro.rules` makes it leave `1209:0001`

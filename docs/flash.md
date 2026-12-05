@@ -2,6 +2,8 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Flash: files that survive a reset
 
+> **The Feather nRF52840 is retired** (2026-12-05, [`decisions/2026-12-05-feather-legacy.md`](decisions/2026-12-05-feather-legacy.md)). What this page says about it is a record of what ran there; the files it names for it (`soc/nrf52/`, `tests/nrf52/`, `boards/feather_nrf52840/`, `tools/hmflash.py`, `make test-nrf52`) are in the tag `feather-legacy`.
+
 Status: **emulator-tested, and run on one real Feather.** The file system
 and everything above it run in QEMU on a model of a NOR chip and are
 tested there, power cuts included; the Feather nRF52840's driver for its

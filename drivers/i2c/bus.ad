@@ -12,17 +12,16 @@
 #   * one controller (i2c_set_controller): the board's real bus, two
 #     functions (addr, data, n) -> I2C_OK or I2C_NACK.  A transfer to an
 #     address no software device has goes there.  A board registers its
-#     controller's functions bound to the right instance: the nRF52's TWI
-#     (soc/nrf52/twi.ad, exercised in Renode against its SI70xx model), the
-#     i.MX RT's LPI2C (soc/imxrt/lpi2c.ad: written, not yet registered by
-#     the Teensy board).
+#     controller's functions bound to the right instance: the i.MX RT's
+#     LPI2C (soc/imxrt/lpi2c.ad; the retired Feather's nRF52 TWIM is in the
+#     tag feather-legacy).
 # A register read is a write of the register number followed by a read; a
 # controller that can do a repeated START between the two may; nothing here
 # depends on it.
 # One transfer at a time: the controller's transfers are serialised by
 # i2c_lock.  Without it two threads (the CardKB's poller and a shell writing
 # /dev/i2c/0/ctl, or the touch poller) interleaved their register writes on
-# the controller: tests/nrf52/renode_robot.sh caught a read started while
+# the controller: the Feather's Renode robot test (tag feather-legacy) caught a read started while
 # the other thread's NACK was still unhandled (the TWIM model's RULE).
 
 from kernel.sync import Mutex, mutex_lock, mutex_unlock

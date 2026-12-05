@@ -37,7 +37,6 @@ from any other related project.
 | `user/hamnix/head.ad` | `user/head.ad` | as taken |
 | `user/hamnix/grep.ad` | `user/grep.ad` | buffer sizes come from the board (board.progs) |
 | `user/hamnix/hamsh.ad` | `user/hamsh.ad` | arena and buffer sizes come from the board (board.shell); history is a packed ring |
-| `user/hamnix/hamsh_feather.ad` | `user/hamsh.ad` | the shell as it was before its evaluator was removed (2026-12-05), built for the Feather only until the language engine fits there |
 | `lib/p9.ad` | `lib/p9.ad` | as taken |
 | `lib/perror.ad` | `lib/perror.ad` | as taken |
 | `lib/regex.ad` | `lib/regex.ad` | table sizes come from the board (board.progs) |
@@ -167,7 +166,7 @@ place.
 * No MP3 decoder is included.  If one is wanted: minimp3 (CC0) fits the
   licence; Helix (RealNetworks RPSL/RCSL) does not ([`audio.md`](audio.md),
   section 3).
-* The USB device stack (drivers/usb/, soc/nrf52/usbd.ad, user/progs/usb.ad,
+* The USB device stack (drivers/usb/, user/progs/usb.ad,
   usbdisk.ad, mtpd.ad, pingd.ad; docs/usb.md): written from the
   specifications, no code copied: USB 2.0 (chapter 9) and the Interface
   Association ECN; CDC 1.2 with PSTN 1.2 (ACM), ECM 1.2 and NCM 1.0 (the
@@ -178,8 +177,9 @@ place.
   and 4291 (the EUI-64 interface identifier) for pingd.  How Linux's
   cdc_ncm, usbnet and libmtp use those (the NTB sizes they accept, the
   connection notification, the interface string "MTP") was read in their
-  sources as documentation.  The nRF52840 errata writes as before (Nordic's
-  errata document, nrfx_usbd.c read, not copied).
+  sources as documentation.  (The retired Feather's nRF52840 controller
+  driver, soc/nrf52/usbd.ad, is in the tag feather-legacy: Nordic's errata
+  writes from its errata document, nrfx_usbd.c read, not copied.)
 
 ## Networking and SSH (2026-12-03)
 
@@ -232,7 +232,8 @@ place.
   (16C0:0483) are not used: docs/usb.md, section 2.
 * tests/imxrt/models/usb_model.ad (the controller and PHY as a register
   model), tests/imxrt/usbsys_renode.py (a USB host in Python that answers
-  like tests/nrf52/renode/HmNrfUsbd.cs) and tests/imxrt/usb_t41_test.py:
+  like the retired Feather's Renode model, tag feather-legacy) and
+  tests/imxrt/usb_t41_test.py:
   this tree's own, from the same manual and USB 2.0.
 
 

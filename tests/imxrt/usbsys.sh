@@ -7,18 +7,19 @@
 # register model of the RT1062's USB1 controller and PHY
 # (tests/imxrt/models/usb_model.ad), the bus a link on QEMU's second UART to
 # a USB host written in Python (tests/imxrt/usbsys_renode.py).  That host
-# answers like the Feather's Renode model with its host, so the Feather's own
-# USB tests run here unchanged, with RENODE pointing at it:
+# speaks the monitor protocol of the Renode model the retired Feather's USB
+# tests were written against (tag feather-legacy), so those tests, now in
+# tests/usb/, drive the Teensy's driver with RENODE pointing at it:
 #
-#   usb      tests/nrf52/usb_test.py: enumeration, the console on the USB
+#   usb      tests/usb/usb_test.py: enumeration, the console on the USB
 #            line (long output, a pasted block, short packets), more
 #            requests and a stall, suspend and resume, the port closed and
 #            opened, echoing hosts, the cable pulled and plugged in, 9P and
 #            the host tool on the USB line (tests/9p/mux_test.py)
-#   usbfn    tests/nrf52/usb_fn_test.py: `usb set serial drive mtp net`,
+#   usbfn    tests/usb/usb_fn_test.py: `usb set serial drive mtp net`,
 #            mass storage, MTP, CDC-NCM with netd, 9P on a second ACM line,
 #            `usb boot`, back to serial
-#   net      tests/nrf52/net_test.py: netd, the TCP/IP stack, over CDC-NCM
+#   net      tests/usb/net_test.py: netd, the TCP/IP stack, over CDC-NCM
 #   net9p    tests/9p/net9p_usb.py: network mounts and cpu over TCP through CDC-NCM,
 #            the frames relayed to passt (docs/9p.md, "Network mounts and cpu")
 #   t41      tests/imxrt/usb_t41_test.py: what the Teensy's driver has of its
@@ -64,9 +65,9 @@ part() {  # part NAME SCRIPT: one of the tests, its log in $B/NAME.out
     else bad "$name: status $rc (see $B/$name.out)"; grep -E '\] FAIL' $B/$name.out | head -12 | sed 's/^/    /'; fi
     grep -h "HmNrfUsbd: RULE" $B/$name/renode.log 2>/dev/null | sort | uniq -c | head -8 | sed 's/^/    /'
 }
-part usb tests/nrf52/usb_test.py
-part usbfn tests/nrf52/usb_fn_test.py
-part net tests/nrf52/net_test.py
+part usb tests/usb/usb_test.py
+part usbfn tests/usb/usb_fn_test.py
+part net tests/usb/net_test.py
 part net9p tests/9p/net9p_usb.py
 [ -f tests/imxrt/usb_t41_test.py ] && part t41 tests/imxrt/usb_t41_test.py
 echo "[usbsys] $fails failed"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-"""soak.py ELF OUTDIR [ROUNDS [SEED [KIND]]]     (KIND: qemu, qemu-m4, feather)
+"""soak.py ELF OUTDIR [ROUNDS [SEED [KIND]]]     (KIND: qemu, qemu-m4)
 
 A long session for leaks and for state that goes wrong slowly.  A pool of
 jobs (each a few commands that clean up after themselves: loops, lists,

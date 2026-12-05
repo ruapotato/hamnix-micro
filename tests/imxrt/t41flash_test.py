@@ -83,7 +83,7 @@ flog, tlog = [], []
 def board_name(b):                      # what `uname -m` answers on the board: its board_name()
     m = re.search(r'def board_name\(\) -> Ptr\[uint8\]:\s*\n\s*return "([^"]+)"', open("boards/%s/board.ad" % b).read())
     return m.group(1)
-fname, fs = fake_board(board_name("feather_nrf52840"), flog)
+fname, fs = fake_board("Adafruit Feather nRF52840 Express (Nordic nRF52840)", flog)   # (the retired Feather's board_name, tag feather-legacy)
 tname, ts = fake_board(board_name("teensy41"), tlog)
 d = os.path.join(tmp, "by-id"); os.mkdir(d)
 os.symlink(fname, os.path.join(d, "usb-Hamnix_Micro_Hamnix_Micro_console_A-if00"))

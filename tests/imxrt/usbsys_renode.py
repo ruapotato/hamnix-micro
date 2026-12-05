@@ -3,9 +3,10 @@
 # Copyright (C) 2026 David Hamner
 """usbsys_renode.py --disable-gui --port MPORT -e "include @SCRIPT"
 
-A stand-in for Renode that runs the Teensy 4.1's USB driver instead of the
-Feather's: tests/nrf52/usb_test.py, usb_fn_test.py and net_test.py run
-UNCHANGED with RENODE pointing here (tests/imxrt/usbsys.sh does that).  It
+A stand-in for Renode that runs the Teensy 4.1's USB driver: the USB tests
+written for the retired Feather's Renode model (tests/usb/usb_test.py,
+usb_fn_test.py and net_test.py; the model itself is in the tag
+feather-legacy) run with RENODE pointing here (tests/imxrt/usbsys.sh).  It
 
   * reads from SCRIPT (what those tests write for Renode) only the two
     socket terminals: the console UART ("term") and the USB host's console
@@ -18,8 +19,8 @@ UNCHANGED with RENODE pointing here (tests/imxrt/usbsys.sh does that).  It
     device, takes the first CDC-ACM pair as the console (the "usbterm"
     socket: what /dev/ttyACM0 is on a PC) and lets a test drive the other
     endpoints, with the same monitor commands, answers and log lines as
-    tests/nrf52/renode/HmNrfUsbd.cs ("HmNrfUsbd host: ...", which the
-    tests grep), so that the tests cannot tell;
+    the Feather's Renode model (tests/nrf52/renode/HmNrfUsbd.cs in the tag
+    feather-legacy: "HmNrfUsbd host: ...", which the tests grep);
   * answers Renode's monitor on MPORT for the commands those tests use:
     start, quit, logLevel, sysbus.power Vbus, sysbus.usbd Dtr, Suspend,
     Resume, Probe, HostPacket, HostSend, HostSendZlp, HostRecv, HostCtl,

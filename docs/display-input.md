@@ -2,6 +2,8 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Hamnix Micro display and keyboard: the frameworks, and their emulated devices
 
+> **The Feather nRF52840 is retired** (2026-12-05, [`decisions/2026-12-05-feather-legacy.md`](decisions/2026-12-05-feather-legacy.md)). What this page says about it is a record of what ran there; the files it names for it (`soc/nrf52/`, `tests/nrf52/`, `boards/feather_nrf52840/`, `tools/hmflash.py`, `make test-nrf52`) are in the tag `feather-legacy`.
+
 Status: milestone 4. The code below runs in QEMU (`make test`, `make test-m4`)
 against emulated devices, so that the console, the shell and the editor can
 be developed on the device's display and keyboard before either exists.

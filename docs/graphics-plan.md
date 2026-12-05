@@ -2,6 +2,8 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Graphics for Hamnix Micro: what Hamnix has, what carries over, and a plan
 
+> **The Feather nRF52840 is retired** (2026-12-05, [`decisions/2026-12-05-feather-legacy.md`](decisions/2026-12-05-feather-legacy.md)). What this page says about it is a record of what ran there; the files it names for it (`soc/nrf52/`, `tests/nrf52/`, `boards/feather_nrf52840/`, `tools/hmflash.py`, `make test-nrf52`) are in the tag `feather-legacy`.
+
 Status: a plan (2026-11-29). Nothing here is implemented. It reviews the
 graphical stack of Hamnix (the x86 system) and proposes how Hamnix Micro
 gets a colour screen, touch and windows on the development kit (Teensy 4.1,

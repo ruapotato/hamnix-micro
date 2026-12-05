@@ -2,6 +2,8 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Hamnix Micro audio
 
+> **The Feather nRF52840 is retired** (2026-12-05, [`decisions/2026-12-05-feather-legacy.md`](decisions/2026-12-05-feather-legacy.md)). What this page says about it is a record of what ran there; the files it names for it (`soc/nrf52/`, `tests/nrf52/`, `boards/feather_nrf52840/`, `tools/hmflash.py`, `make test-nrf52`) are in the tag `feather-legacy`.
+
 Status (2026-12-02): **built for the Teensy 4.1 (the hack tablet, decision
 0011) and tested in the emulator; never heard.** Sound leaves through the
 i.MX RT1062's MQS on pins 12 (left) and 10 (right) into the tablet's

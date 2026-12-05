@@ -29,11 +29,10 @@
 BOARD   ?= qemu-mps2
 BOARD_DIR_qemu-mps2 := mps2_an500
 BOARD_DIR_teensy41  := teensy41
-BOARD_DIR_feather-nrf52840 := feather_nrf52840
 BOARD_DIR_qemu-m4   := mps2_an386
 BOARD_DIR := $(BOARD_DIR_$(BOARD))
 ifeq ($(BOARD_DIR),)
-$(error unknown BOARD=$(BOARD); known: qemu-mps2 qemu-m4 teensy41 feather-nrf52840)
+$(error unknown BOARD=$(BOARD); known: qemu-mps2 qemu-m4 teensy41 (the Feather nRF52840: tag feather-legacy))
 endif
 ADDER   ?= ../adder
 CLANG   ?= clang
@@ -70,10 +69,6 @@ endif
 #                 its device files).
 #   GROW_<prog>   bytes the program's block may grow to while it runs (it moves
 #                 its end with hmicro_brk; user/rt/grow.S).  Only the shell.
-#   PROGS_BASE    when set, only these programs go into the image's own /bin
-#                 table; every other one goes into OVF_BINS, which the
-#                 board's BOARD_IMAGE_MK puts into a part of its own (the
-#                 Feather nRF52840's overflow part: docs/update.md)
 LINK_LD       := boards/$(BOARD_DIR)/link.ld
 IMAGES        := hmicro
 PROG_AFLAGS   :=
@@ -83,11 +78,9 @@ SOFT_DOUBLE   := 0
 PROG_ABI      := pie
 PROGS_SKIP    :=
 PROGS_BOARD   :=
-PROGS_BASE    :=
 BOARD_COBJS   :=
 BOARD_SHT4X   := 0
 BOARD_SWAPS   :=
-BOARD_IMAGE_MK :=
 include boards/$(BOARD_DIR)/board.mk
 # SHMEM_STAT=1: the shell built with its memory measurement (lib/shmemstat_on.ad
 # in the place of the empty lib/shmemstat.ad) and a kernel that prints what
@@ -96,8 +89,8 @@ SHMEM_STAT ?= 0
 ifeq ($(SHMEM_STAT),1)
 BOARD_SWAPS += lib/shmemstat.ad=lib/shmemstat_on.ad kernel/ustat.ad=kernel/ustat_on.ad
 endif
-# SHMEM_SMALL=1 (QEMU board): the shell starts with the Feather's small
-# arenas, so that it has to grow as it does there (tests/shell/oom_inject.sh).
+# SHMEM_SMALL=1 (QEMU board): the shell starts with small arenas (those of
+# the retired 256 KB Feather), so that it has to grow (tests/shell/oom_inject.sh).
 SHMEM_SMALL ?= 0
 ifeq ($(SHMEM_SMALL),1)
 BOARD_SWAPS += boards/$(BOARD_DIR)/shell.ad=tests/shell/shell_small.ad
@@ -169,13 +162,7 @@ GROW_exportfs ?= 65536
 PROG_MEMFLAGS = $(if $(EXTMEM_$*),1,0)+$(if $(FASTMEM_$*),2,0)
 PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_BOARD) $(PROGS_HAMNIX))
 PROG_BINS    := $(PROGS:%=$(B)/user/%)
-ifneq ($(PROGS_BASE),)
-ROMFS_BINS   := $(filter $(PROGS_BASE:%=$(B)/user/%),$(PROG_BINS))
-OVF_BINS     := $(filter-out $(ROMFS_BINS),$(PROG_BINS))
-else
 ROMFS_BINS   := $(PROG_BINS)
-OVF_BINS     :=
-endif
 SRC_USER     := $(wildcard user/progs/*.ad user/hamnix/*.ad user/rt/*.ad lib/*.ad lib/*/*.ad kernel/rt.ad)
 ifeq ($(PROG_ABI),rwpi)
 # Adder refuses what can't be right in a program run in place from flash
@@ -206,7 +193,7 @@ endif
 STRIP   ?= llvm-strip
 
 .SECONDARY:
-.PHONY: all test run size measure irqoff clean compiler test-teensy test-nrf52 test-m4 flash
+.PHONY: all test run size measure irqoff clean compiler test-teensy test-m4 flash
 all: $(IMAGES:%=$(B)/%.elf) $(BOARD_ALL)
 
 # Bootstrap the compiler in ITS tree if its binary is missing or older than
@@ -358,7 +345,7 @@ $(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o $(B)/user/note.o user/rt/
 $(B)/user/%: $(B)/user/%.elf
 	$(STRIP) --strip-all -o $@ $<
 
-# The ROM file table: every program (or those of PROGS_BASE), under /bin.
+# The ROM file table: every program, under /bin.
 $(B)/romfs.S: $(ROMFS_BINS) scripts/mkromfs.sh
 	bash scripts/mkromfs.sh $@ $(ROMFS_BINS)
 
@@ -437,31 +424,11 @@ $(B)/sd.img: tests/sd/readme.txt $(B)/user/hello | $(B)
 
 # Flash image for the Teensy loader (Intel HEX at the flash addresses) and
 # the raw image from 0x60000000 (what tests/imxrt/check_boot.py reads).
-# A board whose image is more than the linked ELF (the nRF52840: a stage-0
-# in front, a CRC in the image; boot/nrf52/stage0.mk) names its own rules
-# for the two in BOARD_IMAGE_MK.
-ifneq ($(BOARD_IMAGE_MK),)
-include $(BOARD_IMAGE_MK)
-else
 $(B)/hmicro.hex: $(B)/hmicro.elf
 	$(OBJCOPY) -O ihex $< $@
 
 $(B)/hmicro.bin: $(B)/hmicro.elf
 	$(OBJCOPY) -O binary $< $@
-endif
-
-# UF2 for the Adafruit nRF52 bootloader's drag-and-drop drive
-# (scripts/mkuf2.py; tests/nrf52/check_uf2.py checks the result).
-$(B)/hmicro.uf2: $(B)/hmicro.hex scripts/mkuf2.py
-	python3 -I scripts/mkuf2.py --family $(UF2_FAMILY) $< $@
-
-# The nRF52840 checks that need no board, the Renode run included
-# (tests/nrf52/run_all.sh).
-test-nrf52:
-	$(MAKE) BOARD=feather-nrf52840 ADDER=$(ADDER)
-	$(MAKE) BOARD=feather-nrf52840 NRF_UARTE_RX=onebyte B=build/feather-onebyte ADDER=$(ADDER) build/feather-onebyte/hmicro.elf build/feather-onebyte/hmicro.bin build/feather-onebyte/hmicro-overflow.bin
-	$(MAKE) ADDER=$(ADDER) build/startup.o build/aeabi.o
-	ADDER=$(ADDER) bash tests/nrf52/run_all.sh
 
 # The kernel tests and the shell session on QEMU's Cortex-M4F machine
 # (tests/m4/run_all.sh).
@@ -478,7 +445,7 @@ test-teensy:
 # running Hamnix Micro on USB is restarted into PJRC's bootloader by
 # software, otherwise the program button is waited for (tools/t41flash.py).
 flash: $(B)/hmicro.hex
-	@[ "$(BOARD)" = teensy41 ] || { echo "make flash: BOARD=teensy41 only (the Feather: tools/hmflash.py, docs/update.md)"; exit 1; }
+	@[ "$(BOARD)" = teensy41 ] || { echo "make flash: BOARD=teensy41 only"; exit 1; }
 	python3 -I tools/t41flash.py $(B)/hmicro.hex
 
 run: $(B)/hmicro.elf $(B)/sd.img

@@ -3,9 +3,10 @@
 # Copyright (C) 2026 David Hamner
 """net_test.py BUILD_DIR OUT_DIR
 
-netd, the TCP/IP stack (user/progs/netd.ad, docs/net.md), in Renode on the
-Feather image, frames in and frames out through this tree's model of the
-nRF52840's USB controller (tests/nrf52/renode/HmNrfUsbd.cs) with CDC-NCM:
+netd, the TCP/IP stack (user/progs/netd.ad, docs/net.md), frames in and
+frames out through a USB host model with CDC-NCM (written for the retired
+Feather in Renode, tag feather-legacy; run on the Teensy's image by
+tests/imxrt/usbsys.sh with the stand-in tests/imxrt/usbsys_renode.py):
 this script is the PC, with a small IPv4/TCP/UDP of its own written here.
 EMULATOR ONLY; the real Feather runs are in docs/net.md.
 
@@ -29,7 +30,7 @@ Exit status 0 when all passed; 77 when there is no Renode.
 import os, re, socket, struct, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-RENODE = os.environ.get("RENODE", "/var/tmp/hackerslide-agent/tools/dl-renode-1.17.1/renode_1.17.1-portable/renode")
+RENODE = os.environ.get("RENODE", os.path.join(ROOT, "tests/imxrt/usbsys_renode.py"))   # the USB host (tests/imxrt/usbsys.sh sets it)
 BUILD, OUT = sys.argv[1], sys.argv[2]
 os.makedirs(OUT, exist_ok=True)
 fails = 0
@@ -108,18 +109,9 @@ class Line:
 
 mport = 20000 + (os.getpid() * 7 + int(time.time())) % 20000
 uport, hport = mport + 1, mport + 2
-repl = open(os.path.join(ROOT, "tests/nrf52/feather_nrf52840.repl")).read()
-a = repl.index("clock: Miscellaneous.NRF_CLOCK")
-b = repl.index("\n\n", a)
-repl = repl[:a] + ("power: UART.HmNrfPower @ sysbus 0x40000000\n    -> nvic@0\n\n"
-                   "usbd: UART.HmNrfUsbd @ sysbus 0x40027000\n    power: power\n    -> nvic@39") + repl[b:]
-replf = os.path.join(OUT, "feather_usb.repl")
-open(replf, "w").write(repl)
-env = dict(os.environ, MONITOR_ONLY="1", XONXOFF="0")
-resc = subprocess.run(["bash", "tests/nrf52/renode_resc.sh", os.path.join(BUILD, "hmicro.elf"), str(uport), os.path.relpath(replf, ROOT)],
-                      cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
-resc = "include @%s/tests/nrf52/renode/HmNrfUsbd.cs\n" % ROOT + resc
-resc += 'emulation CreateServerSocketTerminal %d "usbterm" false\nconnector Connect sysbus.usbd usbterm\n' % hport
+# The host's script: the USB host (tests/imxrt/usbsys_renode.py, which
+# speaks Renode's monitor protocol) reads only its two terminals from it.
+resc = 'emulation CreateServerSocketTerminal %d "term" false\nemulation CreateServerSocketTerminal %d "usbterm" false\n' % (uport, hport)
 rescf = os.path.join(OUT, "net.resc")
 open(rescf, "w").write(resc)
 if not os.access(RENODE, os.X_OK):

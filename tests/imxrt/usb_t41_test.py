@@ -4,9 +4,8 @@
 """usb_t41_test.py BUILD_DIR OUT_DIR
 
 What the Teensy 4.1's USB device driver (soc/imxrt1062/usbdc.ad) has of its
-own, beyond the class tests it shares with the Feather (tests/nrf52/
-usb_test.py, usb_fn_test.py, net_test.py, which tests/imxrt/usbsys.sh runs
-too).  Run by tests/imxrt/usbsys.sh with RENODE pointing at
+own, beyond the class tests in tests/usb/ (usb_test.py, usb_fn_test.py,
+net_test.py, which tests/imxrt/usbsys.sh runs too).  Run by tests/imxrt/usbsys.sh with RENODE pointing at
 tests/imxrt/usbsys_renode.py: the Teensy's system in QEMU, the driver against
 the register model of the RT1062's USB controller
 (tests/imxrt/models/usb_model.ad) with a host in Python on its bus.

@@ -2,6 +2,8 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # History: what each milestone added
 
+> **The Feather nRF52840 is retired** (2026-12-05, [`decisions/2026-12-05-feather-legacy.md`](decisions/2026-12-05-feather-legacy.md)). What this page says about it is a record of what ran there; the files it names for it (`soc/nrf52/`, `tests/nrf52/`, `boards/feather_nrf52840/`, `tools/hmflash.py`, `make test-nrf52`) are in the tag `feather-legacy`.
+
 This is the chronological record that used to be the front page: what
 each milestone brought, in the words written at the time, newest first.
 It is kept because it holds measurements and reasons that are written

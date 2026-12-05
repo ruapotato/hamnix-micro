@@ -15,22 +15,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         while s[i] >= 48 and s[i] <= 57:
             code = code * 10 + cast[uint64](s[i]) - 48
             i = i + 1
-        # `halt uf2`: on a board with a UF2 bootloader, restart into its
-        # drive so that a new image can be copied without pressing a button
-        # (status 87 = 0x57, the magic Adafruit's bootloader looks for).
-        if s[0] == 117 and s[1] == 102 and s[2] == 50 and s[3] == 0:
-            code = 87
-        # `halt fwupdate`, `halt fwconfirm`: on a board that can update its
-        # own firmware over the console (docs/update.md), hand the machine
-        # to the flasher (tools/hmflash.py types this), or confirm a newly
-        # installed system.  Elsewhere: a restart with status 70 or 71.
-        if s[0] == 102 and s[1] == 119 and s[2] == 117 and s[3] == 112 and s[4] == 100 and s[5] == 97 and s[6] == 116 and s[7] == 101 and s[8] == 0:
-            code = 70
-        if s[0] == 102 and s[1] == 119 and s[2] == 99 and s[3] == 111 and s[4] == 110 and s[5] == 102 and s[6] == 105 and s[7] == 114 and s[8] == 109 and s[9] == 0:
-            code = 71
         # `halt loader`: on the Teensy, restart into PJRC's bootloader so
         # that teensy_loader_cli can write a new image without the button
-        # (boards/teensy41/board.ad, t41_loader; tools/t41flash.sh).
+        # (boards/teensy41/board.ad, t41_loader; tools/t41flash.py).
         # Elsewhere: a restart with status 76.
         if s[0] == 108 and s[1] == 111 and s[2] == 97 and s[3] == 100 and s[4] == 101 and s[5] == 114 and s[6] == 0:
             code = 76

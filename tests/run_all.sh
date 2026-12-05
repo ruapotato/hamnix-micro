@@ -158,6 +158,14 @@ while read -r sum name; do
     [ "$have" = "$sum" ] || bad "third_party/sensirion-sht4x/$name differs from the recorded upstream file"
 done < third_party/sensirion-sht4x/UPSTREAM
 [ "$nthird" = 9 ] && ok "9 Sensirion files match the hashes in UPSTREAM" || bad "$nthird Sensirion files listed in UPSTREAM, expected 9"
+# compiler-rt's builtins (the Cortex-M4F's software float64: make test-m4),
+# byte for byte (until 2026-12-05 the Feather's tests checked these)
+ncrt=0; crtbad=0
+while read -r sum name; do
+    ncrt=$((ncrt+1))
+    [ "$(sha256sum < "third_party/llvm-compiler-rt-builtins/$name" | cut -d' ' -f1)" = "$sum" ] || { bad "third_party/llvm-compiler-rt-builtins/$name differs from UPSTREAM"; crtbad=1; }
+done < <(grep -E '^[0-9a-f]{64}  ' third_party/llvm-compiler-rt-builtins/UPSTREAM)
+[ $ncrt -gt 3 ] && [ $crtbad = 0 ] && ok "$ncrt compiler-rt builtins files match the hashes in UPSTREAM" || [ $crtbad = 1 ] || bad "compiler-rt: $ncrt hashes in UPSTREAM"
 KO="$B/startup.o $B/aeabi.o $B/cpu.o $B/switch.o $B/fptest.o"
 if bash tests/check_c_link.sh $B/ktest.ll $B/ktest.o $KO -- $B/c/*.o > $B/clink.log 2>&1; then
     ok "link rule: $(sed 's/^ok: //' $B/clink.log)"
@@ -1331,8 +1339,8 @@ after refilled '^5000 5000 23893$' 3 && ok "memory: rm gives the memory back: th
 nref="$(grep -c '^hamsh: cannot start: sleep$' $M)"; njob="$(grep -cE '^\[[0-9]+\] [0-9]+$' $M)"
 # Since the shell collects ended jobs before it starts a program, the first
 # `sleep 3` may have ended and made room before the last is started: all 34
-# can start.  (Refusals and their message: the Feather session,
-# tests/nrf52/renode_mem.sh, where fourteen do not fit.)
+# can start.  (Refusals and their message: the retired Feather's session,
+# tag feather-legacy, where fourteen did not fit.)
 [ $((nref + njob)) = 34 ] && ok "memory: 34 background jobs in a row: $njob started, $nref refused, each with a message" || bad "memory: $njob jobs started and $nref refused, of 34"
 [ "$nref" = 0 ] || expect "memory: ... and the kernel's reason on the shell's descriptor 2" $M 'hamsh: out of memory: no new process \(rfork: out of process slots or memory\)$'
 after after-bomb "^$NPROG $NPROG [0-9]+\$" 40 && ok "memory: when the jobs have ended, commands start again" || bad "memory: no pipeline after the burst of jobs"

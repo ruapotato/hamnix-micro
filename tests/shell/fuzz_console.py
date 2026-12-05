@@ -23,7 +23,7 @@ be quiet, types Ctrl-C and `echo`, and wants: the answer, and exactly one
              line.  On one line a CR there counts as the Enter of what was
              typed (the letter may run); nothing the device printed may.  (With
              two lines the CR's echo on the other line is not Enter:
-             tests/nrf52/usb_test.py.)
+             tests/usb/usb_test.py.)
   unmute     after an echo the line is muted; Ctrl-Q makes it heard again
              at once, and a command typed then runs
   repeat     a typed line that begins with what a program just printed:

@@ -16,8 +16,7 @@ How the PC reaches the device:
           network: -nic user,net=192.168.7.0/24,host=192.168.7.1 with a
           forwarded port for the device's cpu listener;
   --usb   the device's USB network function (CDC-NCM) through this tree's
-          USB host model (tests/nrf52/renode/HmNrfUsbd.cs, or the Teensy's
-          tests/imxrt/usbsys_renode.py that answers the same way), its
+          USB host model (the Teensy's tests/imxrt/usbsys_renode.py), its
           frames carried to and from passt(1), a user-mode network of this
           PC (no root): 192.168.7.1 is the PC's 127.0.0.1 there too.
 

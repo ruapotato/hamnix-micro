@@ -474,10 +474,11 @@ try:
     print("[usb] host to device %d bytes, device to host %d bytes, %d empty packets, %d setups, %d bus resets" % (
         num("sysbus.usbd BytesToDevice"), num("sysbus.usbd BytesFromDevice"), num("sysbus.usbd EmptyPackets"),
         num("sysbus.usbd Setups"), num("sysbus.usbd Resets")), flush=True)
-    usb.s.close()
-    uart.s.close()
     # ---- the host tool on the USB line: the shared console and 9P ----
     if os.environ.get("USB_NO_MUX", "0") != "1":
+        print("[usb] info: before the host tool: " + usbfile(uart).replace("\n", " | ")[:900], flush=True)
+        usb.s.close()
+        uart.s.close()
         r = subprocess.run([sys.executable, "-I", "tests/9p/mux_test.py", "--tcp", "127.0.0.1:%d" % hport,
                             os.path.join(BUILD, "user"), os.path.join(OUT, "mux"), "--small", "--halt"],
                            cwd=ROOT, capture_output=True, text=True)

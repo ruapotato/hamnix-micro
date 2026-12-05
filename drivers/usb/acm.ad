@@ -57,6 +57,9 @@ usb_cons_rx_n: uint32 = 0
 cons_n_rx: uint64 = 0
 cons_n_tx: uint64 = 0
 cons_n_dropped: uint64 = 0
+cons_n_gaveup: uint64 = 0    # times the writer gave the host up (_host_wait: it took nothing for 20 of its frames, or no frame came for 1 s)
+cons_n_dead: uint64 = 0      # ... of which: no frame from the host for 1 s (else: frames with nothing taken)
+cons_n_lost: uint64 = 0      # bytes dropped while it was given up (with the port open: what a reader on the host missed)
 cons_n_done: uint32 = 0       # packets the host has taken
 
 
@@ -197,6 +200,9 @@ def _host_wait(empty: uint32, irq: uint32) -> uint32:
         if cons_n_done != d0:
             d0 = cons_n_done
             idle = 0
+            f0 = dc_frame()         # idle frames count from the last packet taken: a controller that
+                                    # reports frames in bursts (a model over a slow link) must not
+                                    # count those before it as idle
         f: uint32 = dc_frame()
         if f != f0:
             idle = idle + ((f - f0) & 0x7FF)
@@ -210,7 +216,10 @@ def _host_wait(empty: uint32, irq: uint32) -> uint32:
                 cpu_irq_save()
             else:
                 dc_delay_us(50)
-        if idle >= TX_WAIT_FRAMES or still >= TX_DEAD_STEPS:
+        if idle >= TX_WAIT_FRAMES:
+            return 0
+        if still >= TX_DEAD_STEPS:
+            cons_n_dead = cons_n_dead + 1
             return 0
     return 0
     return 0
@@ -228,8 +237,11 @@ def usb_cons_putc(c: uint32):
     if cons_count >= TXRING:
         if cons_stalled == 0 and _host_wait(0, irq) == 0:
             cons_stalled = 1
+            cons_n_gaveup = cons_n_gaveup + 1
         if cons_count >= TXRING or usb_state != USB_CONFIGURED:
             cons_n_dropped = cons_n_dropped + 1
+            if cons_stalled != 0:
+                cons_n_lost = cons_n_lost + 1
             cpu_irq_restore(irq)
             return
     cons_ring[(cons_head + cons_count) & (TXRING - 1)] = cast[uint8](c)
@@ -290,4 +302,10 @@ def acm_render(f: uint32, o: Ptr[DtOut]):
     dt_u(o, cons_n_tx)
     dt_s(o, "\ndropped_out ")
     dt_u(o, cons_n_dropped)
+    dt_s(o, "\ngave_up ")
+    dt_u(o, cons_n_gaveup)
+    dt_s(o, "\ngave_up_no_frames ")
+    dt_u(o, cons_n_dead)
+    dt_s(o, "\nlost_open ")
+    dt_u(o, cons_n_lost)
     dt_c(o, 10)

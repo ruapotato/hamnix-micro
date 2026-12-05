@@ -104,6 +104,8 @@ class Host:
         # them (F_AHEAD * 10 ms of tokens) are on their way.  A host whose frames
         # come late is what a loaded PC is; the device waits for those in their
         # own count (drivers/usb/acm.ad _host_wait).
+        self.in_reset = False
+        self.stale = 0                   # packets the device sent before it saw a reset, dropped
         self.f_sent = 0
         self.f_acked = 0
         self.last_mask = 0
@@ -126,6 +128,7 @@ class Host:
 
     def detach_state(self):
         self.present = False
+        self.in_reset = True             # packets still on the link from before are not taken (until 'P')
         self.state = 0
         self.settle = 0
         self.queue = []
@@ -177,6 +180,10 @@ class Host:
             self.rules += 1
             log("HmNrfUsbd: RULE " + p.decode("latin1"))
             return
+        if t == "L":
+            w4 = [int.from_bytes(p[i:i + 4], "little") for i in range(0, len(p) - 3, 4)]
+            log("HmNrfUsbd: model: a SETUP taken: USBSTS %x USBINTR %x dQH0 caps %x FRINDEX %x" % tuple(w4[:4]))
+            return
         if t == "f":
             self.f_acked += 1                     # the model has taken one of our 'F' frames
             return
@@ -193,6 +200,7 @@ class Host:
             self.epin, self.epout = p[0], p[1]
             return
         if t == "P":
+            self.in_reset = False
             self.speed = p[0]
             self.say("bus reset ended: %s speed" % ("high" if p[0] == 2 else "full"))
             return
@@ -211,6 +219,11 @@ class Host:
             self.out_wait_y[ep & 7] = False
             return
         if t == "D":
+            if self.in_reset:
+                # sent before the device saw our reset, still on the slow link
+                # when the reset began: on a bus no packet crosses a reset
+                self.stale += 1
+                return
             self.on_in(ep & 7, p[0], bytes(p[1:]))
             return
         if t == "T" and (ep & 0x80):
@@ -494,6 +507,7 @@ class Host:
         keep = self.dtr
         self.detach_state()
         self.drop_data()
+        self.in_reset = True
         self.dtr = keep
         self.present = True
         self.state = 0
@@ -530,6 +544,7 @@ class Host:
             self.tog_in = [0] * 8
             self.tog_out = [0] * 8
             self.frame("R", 0, b"\x01")            # a bus reset; this host could do high speed
+            self.in_reset = True                   # until the device says it saw it ('P')
             self.resets += 1
             self.say("a device appeared: bus reset")
             self.state, self.settle = 1, 0

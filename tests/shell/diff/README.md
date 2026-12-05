@@ -10,7 +10,7 @@ These tests are how "smaller, and nothing lost" is checked and kept.
 | file | what |
 |--|--|
 | `drive.py` | types a session at the shell, one command at a time; after each it types `echo QQQ-K $status`, so every command's output and status is a block of the transcript |
-| `emu.sh` | the same in an emulator of your choice: `emu.sh qemu\|qemu-m4\|feather ELF SESSION OUT` |
+| `emu.sh` | the same in an emulator of your choice: `emu.sh qemu\|qemu-m4 ELF SESSION OUT` |
 | `lang.ses` | the language: numbers, strings and their methods, lists, dictionaries, sets, functions, recursion to the limit, lambdas, loops, errors (312 commands) |
 | `shell.ses` | the shell: quoting, expansion, globbing, redirection, pipelines, the built-in commands, scripts (`source`, `hamsh FILE`, typed blocks), jobs, Ctrl-C, history, every editing key, reverse search, completion, `newshell`, a second shell |
 | `tools.ses` | every program in `/bin` with its options, on ordinary and odd input; `vi` on a 260-line file; `cp -r`; every `ptest` case |
@@ -59,10 +59,9 @@ with `TODO` for the reason. A difference goes into `intended/` only when
 
 ## On the Feather image
 
-The same sessions and the limit sessions run on the Feather images of both
-trees in Renode (`emu.sh feather`, from the top of each tree); the results
-are in `docs/shell-memory.md`. They are not part of `make test-nrf52`:
-each takes minutes, and 0.8's Feather image has to be built for it.
+The Feather nRF52840 is retired (2026-12-05); its Renode runs of these
+sessions (`emu.sh feather`) are in the tag `feather-legacy`, with the
+results in `docs/shell-memory.md`.
 
 ## Pitfalls found while writing the sessions (0.8 and this tree alike)
 

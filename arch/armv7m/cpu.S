@@ -102,3 +102,13 @@
         dsb
         isb
         bx      lr
+
+/* cpu_bkpt_loader(): BKPT #251.  On a Teensy 4.x the board's bootloader
+ * chip (PJRC's MKL02, on the debug port) sees this breakpoint and restarts
+ * the i.MX RT into PJRC's bootloader; PJRC's core does the same
+ * (_reboot_Teensyduino_ in teensy4/usb.c).  With no debugger watching, the
+ * breakpoint becomes a HardFault (HFSR.DEBUGEVT) and the fault report is
+ * printed.  It does not return on either.                                 */
+        leaf    cpu_bkpt_loader
+        bkpt    #251
+        bx      lr

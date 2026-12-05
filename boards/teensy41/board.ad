@@ -28,7 +28,7 @@
 # and the Teensy pin in its comment; tests/imxrt/check_pins.py compares the
 # numbers with the macro and the pad with PJRC's Teensy 4.1 pin table.
 
-from kernel.cpu import mmio_read32, mmio_write32, cpu_isb, cpu_irq_save, cpu_irq_restore
+from kernel.cpu import mmio_read32, mmio_write32, cpu_isb, cpu_irq_save, cpu_irq_restore, cpu_irq_disable, cpu_bkpt_loader
 from kernel.print import kputs, kput_u64, kput_hex32, kquiet
 from kernel.boottime import boot_mark
 from kernel.block.blk import register_blockdev
@@ -671,7 +671,45 @@ def _measure_levels() -> int32:
     return 0
 
 
+# ---- PJRC's bootloader from software -----------------------------------------
+# PJRC's Teensy 4 core restarts into its bootloader (HalfKay, which
+# teensy_loader_cli talks to) with a BKPT #251: the board's second chip, an
+# MKL02 on the i.MX RT's debug port, sees the breakpoint and restarts the
+# processor into the bootloader, as when the program button is pressed
+# (teensy4/usb.c, _reboot_Teensyduino_, read 2026-12-04).  PJRC does that
+# only when OCOTP CFG5 bit 1 is clear; a Teensy locked into secure mode
+# restarts through the NXP ROM instead, which is not done here: `loader` is
+# refused there.  `echo loader > /dev/power/ctl` and `halt loader` (exit
+# status 76, board_halt) come here.  Interrupts off, the USB console and the
+# UART drained first; the USB device simply goes (the bootloader comes up
+# as its own device).  With no MKL02 watching (a bare i.MX RT board) the
+# breakpoint is a HardFault: the fault report, and the flash code 3.
+T41_LOADER_CODE: uint32 = 76         # unchecked: policy -- `halt loader`'s exit status ('L')
+OCOTP_CFG5: uint64 = 0x401F4460      # unchecked: OCOTP base 0x401F4000 + 0x460 (PJRC's HW_OCOTP_CFG5)
+T41_GATE_OCOTP: uint32 = 0x020C      # unchecked: kCLOCK_Ocotp, the same gate as soc/imxrt1062/usbdc.ad CCM_GATE_OCOTP (checked there)
+
+
+def t41_loader() -> int32:
+    ccm_gate_on(T41_GATE_OCOTP)
+    if (reg_rd(OCOTP_CFG5) & 0x02) != 0:
+        kputs("loader: this Teensy is in secure mode (OCOTP CFG5 bit 1): not supported; press the button\n")
+        return -22
+    kputs("loader: restarting into PJRC's bootloader\n")
+    cpu_irq_disable()
+    if CONSOLE_USB != 0:
+        t41_usb_flush()
+    lpuart_flush(LPUART6_BASE)
+    cpu_bkpt_loader()
+    return -5
+
+
 def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
+    l: Ptr[uint8] = "loader"
+    j: uint64 = 0
+    while l[j] != 0 and j < n and msg[j] == l[j]:
+        j = j + 1
+    if l[j] == 0 and (j == n or msg[j] == 10 or msg[j] == 32):
+        return t41_loader()
     m: Ptr[uint8] = "measure"
     k: uint64 = 0
     while m[k] != 0 and k < n and msg[k] == m[k]:
@@ -1071,6 +1109,8 @@ def board_halt(code: uint32):
     lpuart_flush(LPUART6_BASE)
     if code == 0:
         return
+    if code == T41_LOADER_CODE:
+        t41_loader()                    # (back only on a secure-mode Teensy: then the flash code)
     n: uint32 = code
     if n > 9:
         n = 9

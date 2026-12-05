@@ -114,6 +114,8 @@ Written words:
 | `cpu MHZ` | pinned to the slowest level of at least MHZ; refused if there is none |
 | `cpu floor MHZ` | the governor never goes below MHZ (0: no floor); also `power_cpu_floor(hz)` for drivers |
 | `wait 0`, `wait 1` | Teensy: WAIT mode in the idle thread's long sleeps off, or on (default) |
+| `measure` | Teensy: each clock level's core clock counted again (`measured_hz_*`; 40 ms with interrupts off) |
+| `loader` | Teensy: restart into PJRC's bootloader for `teensy_loader_cli` (BKPT #251; [`boards/teensy41-first-boot.md`](boards/teensy41-first-boot.md)); QEMU: the same breakpoint, which ends in the fault report |
 | `dcdc 0`, `dcdc 1` | Feather: REG1 on its LDO, or its DC/DC converter (default) |
 | `hfxo auto`, `hfxo on`, `hfxo off` | Feather: the 32 MHz crystal held while USB has a supply (default), always, or never (refused while USB has a supply) |
 

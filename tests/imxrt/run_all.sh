@@ -82,6 +82,7 @@ step third_party hashes
 step regs python3 -I tests/imxrt/check_regs.py $NXP
 step pins python3 -I tests/imxrt/check_pins.py $NXP $PJ_PINS
 step boot python3 -I tests/imxrt/check_boot.py $B/hmicro.elf $B/hmicro.bin $B/hmicro.hex $NXP $PJ_BOOT
+step t41flash python3 -I tests/imxrt/t41flash_test.py $B/hmicro.elf $B/hmicro.hex
 step usdhc_qemu bash tests/imxrt/usdhc_qemu.sh
 [ -f tests/imxrt/drvtest.sh ] && step drvtest bash tests/imxrt/drvtest.sh
 step pwrtest bash tests/imxrt/pwrtest.sh

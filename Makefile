@@ -206,7 +206,7 @@ endif
 STRIP   ?= llvm-strip
 
 .SECONDARY:
-.PHONY: all test run size measure irqoff clean compiler test-teensy test-nrf52 test-m4
+.PHONY: all test run size measure irqoff clean compiler test-teensy test-nrf52 test-m4 flash
 all: $(IMAGES:%=$(B)/%.elf) $(BOARD_ALL)
 
 # Bootstrap the compiler in ITS tree if its binary is missing or older than
@@ -473,6 +473,13 @@ test-m4:
 test-teensy:
 	$(MAKE) BOARD=teensy41 ADDER=$(ADDER)
 	ADDER=$(ADDER) bash tests/imxrt/run_all.sh
+
+# make BOARD=teensy41 flash: write the image to a Teensy 4.1; a Teensy
+# running Hamnix Micro on USB is restarted into PJRC's bootloader by
+# software, otherwise the program button is waited for (tools/t41flash.py).
+flash: $(B)/hmicro.hex
+	@[ "$(BOARD)" = teensy41 ] || { echo "make flash: BOARD=teensy41 only (the Feather: tools/hmflash.py, docs/update.md)"; exit 1; }
+	python3 -I tools/t41flash.py $(B)/hmicro.hex
 
 run: $(B)/hmicro.elf $(B)/sd.img
 	$(QEMU) -M mps2-an500 -nographic -no-reboot -device loader,file=$(B)/sd.img,addr=$(SD_ADDR) -kernel $<

@@ -76,6 +76,11 @@ threads
 syscall
 mem
 --- status 0
+@ 11 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
+=== ls /proc/1
+hamsh$ ls /proc/1
+ls: /proc/1: no such file or directory
+--- status 1
 @ 14 | /dev has flash and flashctl since flash storage; ticks and gpioev since the robot files; sd (the card's export) since the USB functions. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there). kmesg (the kernel's message ring) since 2026-12-04.
 === ls /dev
 hamsh$ ls /dev
@@ -152,6 +157,22 @@ bind '#s' /srv
 bind '#c/net' /net
 bind '#d' /fd
 --- status 0
+@ 63 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
+=== ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
+hamsh$ ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
+seq
+scratch
+scratch2
+ls: /mnt: no such file or directory
+seq
+scratch
+scratch2
+--- status 0
+@ 64 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
+=== ls /mnt
+hamsh$ ls /mnt
+ls: /mnt: no such file or directory
+--- status 1
 @ 76 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
 === cat /tmp/ns.replayed
 hamsh$ cat /tmp/ns.replayed
@@ -195,6 +216,20 @@ mount /srv/ex /n/ex
 hamsh$ mount /srv/ex
 mount: mount: usage: mount [-b|-a] src path [spec] [as label]
 --- status 1
+@ 124 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
+=== ls /n/ex
+hamsh$ ls /n/ex
+ls: /n/ex: no such file or directory
+--- status 1
+@ 128 | cp -r /n/ex/sub /n/ex/sub2 copies the directory (2026-12-04: cp tells a directory by its stat record), so /tmp/ex/sub2/f exists and is removed
+=== rm /tmp/ex/new /tmp/ex/a /tmp/ex/big /tmp/ex/big3 /tmp/ex/sub/f /tmp/ex/sub2/f /tmp/copy-of-a
+hamsh$ rm /tmp/ex/new /tmp/ex/a /tmp/ex/big /tmp/ex/big3 /tmp/ex/sub/f /tmp/ex/sub2/f /tmp/copy-of-a
+--- status 0
+@ 196 | 0.8's ls read every path as if it were a directory, so a file's TEXT was printed; ls now lists a file as its name, or with -l its one long line (2026-12-04): /tmp/many (a file) is listed as its name
+=== ls /tmp/many* | wc
+hamsh$ ls /tmp/many* | wc
+1 1 10
+--- status 0
 @ 206 | 0.8's sort cut every line at 256 bytes without a word; the two 300-byte lines are sorted whole now.
 === sort < /tmp/longline | uniq -c | wc
 hamsh$ sort < /tmp/longline | uniq -c | wc

@@ -1154,7 +1154,14 @@ a pin's GPIO file refuses writes while it does.  [`devices.md`](devices.md),
 **`/sd`.** Hamnix's FAT32 code over a block device
 (`kernel/block/blk.ad`). On the QEMU boards the device is a RAM disk the
 emulator preloads; on the Teensy it is the SD card driver (untested on a
-card); the Feather has none.
+card); the Feather has none. Names are VFAT's: a long name (up to 255
+characters) has long-name slots before its 8.3 entry, a name is found by
+its long or its short name, ignoring case, and a name in mixed case is
+kept with long-name slots. (Until 2026-12-04 a name longer than 8.3 was cut
+to 8.3 on the way in, so `try_else_finally.py` opened, wrote, created over
+or removed `try_else.py`, whose short name `TRY_ELSE.PY` it became; and a
+file made on the device with a long name got only that cut 8.3 entry.)
+Rename is not supported on the card.
 
 **`/n/flash`.** norfs, a file system for NOR flash written for this
 system (`fs/norfs.ad`, `fs/norvfs.ad`): a log of checksummed records
@@ -1265,6 +1272,17 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   of the time the processor was idle, from `/proc/uptime`; there is no load
   average to print), `uname [-srma]` (from `/proc/version`; `-m` is the
   board) and `cmp [-s] A B` (the first byte that differs, POSIX's output).
+
+`ls`, `cp` and `mv` tell a directory from a file by its stat record (since
+2026-12-04; before, they opened the path and read it, so `ls FILE` printed
+the file and `cp -r` of a `/tmp` directory wrote its listing to a file).
+`ls [-l] PATH...` lists a file as its name (with `-l` its one long line) and
+a directory by its entries; with several paths the files come first, then
+each directory under a `PATH:` line, as POSIX's `ls` does; a missing path is
+`ls: PATH: no such file or directory`, status 1. `cp FILE DIR` and `mv FILE
+DIR` put the file inside the directory; `cp DIR X` without `-r` and `mv DIR
+X` are refused (`mv` does not move directories); a file copied or moved onto
+itself is refused rather than emptied.
 
 Their cost in the Feather's flash, measured as the end of the image
 (which must stay below 0xAD000): the seven built-ins, `mount` alone and

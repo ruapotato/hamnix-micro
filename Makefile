@@ -430,6 +430,10 @@ $(B)/sd.img: tests/sd/readme.txt $(B)/user/hello | $(B)
 	mcopy -i $@ $(B)/user/hello ::DOCS/HELLO
 	python3 -c "import sys; sys.stdout.buffer.write(bytes((i * 7 + 3) & 255 for i in range(40000)))" > $(B)/pattern.bin
 	mcopy -i $@ $(B)/pattern.bin ::PATTERN.BIN
+	printf 'first\n' > $(B)/try1.txt && printf 'second file\n' > $(B)/try2.txt
+	mmd -i $@ ::PY
+	mcopy -i $@ $(B)/try1.txt ::PY/try_else.py
+	mcopy -i $@ $(B)/try2.txt ::PY/try_else_finally.py
 
 # Flash image for the Teensy loader (Intel HEX at the flash addresses) and
 # the raw image from 0x60000000 (what tests/imxrt/check_boot.py reads).

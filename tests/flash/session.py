@@ -127,7 +127,7 @@ def main():
     check("flash: ram model, 1024 KB: not mounted (no Hamnix Micro flash file system on the device); nothing was written to it" in r.boot,
           "boot says: the flash is not mounted, why, and that nothing was written")
     o = r.sh("ls /n/flash")
-    check("ls: listdir failed: /n/flash" in o, "ls /n/flash fails: there is no such directory")
+    check("ls: /n/flash: no such file or directory" in o, "ls /n/flash fails: there is no such directory")
     o = r.sh("cat /dev/flashctl")
     check("device ram model, 1048576 bytes, sectors of 4096, pages of 256" in o and "fs not mounted: no Hamnix Micro flash file system" in o,
           "/dev/flashctl: geometry, and why nothing is mounted")

@@ -459,6 +459,21 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'no-such-command'
     sh 'ls /nowhere 2> /tmp/err'
     sh 'cat /tmp/err'
+    # ls of a file lists it (2026-12-04: it printed the file's contents)
+    sh 'ls /tmp/copy'
+    sh 'ls -l /tmp/copy'
+    sh 'ls -l /bin/cat'
+    sh 'ls /tmp/copy /tmp/dir /bin/echo'
+    # cp and mv of a directory (they copied its listing as a file's text)
+    sh 'echo in-dir > /tmp/dir/f1'
+    sh 'cp /tmp/dir /tmp/dcopy'
+    sh 'cp -r /tmp/dir /tmp/dtree'
+    sh 'cat /tmp/dtree/f1'
+    sh 'mv /tmp/dir /tmp/dmoved'
+    sh 'mv /tmp/copy /tmp/dtree'
+    sh 'ls /tmp/dtree | sort | tr a-z A-Z'
+    sh 'cp /tmp/dtree/f1 /tmp/dtree'
+    sh 'cat /tmp/dtree/f1 | tr a-z A-Z'
     shn 'ptest peek 20000000'
     sh 'echo after the fault $status'
     # the kernel's message ring: the boot banner, the fault just reported, a
@@ -955,7 +970,17 @@ expect "shell: arguments reach a program" $S '^  arg: two$'
 expect "shell: the exit status of a program (argc = 3)" $S '^status was 3$'
 expect "shell: a binary file through a pipe, byte count intact" $S "^[0-9]+ [0-9]+ $(stat -c %s $B/user/hello)\$"
 expect "shell: unknown command" $S '^hamsh: command not found: no-such-command$'
-expect "shell: 2> redirects the error stream" $S '^ls: listdir failed: /nowhere$'
+expect "shell: 2> redirects the error stream" $S '^ls: /nowhere: no such file or directory$'
+expect "ls: a file is listed as its name, not printed" $S '^/tmp/copy$'
+expect "ls -l: a file's one long line" $S '^-rw-r--r-- hmicro [0-9]+	/tmp/copy$'
+expect "ls -l of a program is its line, not the program" $S '^-r-xr-xr-x hmicro [0-9]+	/bin/cat$'
+expect "ls with several paths: the files, then each directory under its name" $S '^/tmp/dir:$'
+expect "cp refuses a directory without -r" $S '^cp: /tmp/dir is a directory \(not copied; cp -r copies it\)$'
+expect "cp -r copies a /tmp directory as a directory" $S '^in-dir$'
+expect "mv refuses a directory" $S '^mv: /tmp/dir is a directory \(not moved\)$'
+expect "mv of a file onto a directory puts it inside" $S '^COPY$'
+expect "cp of a file onto its own directory is refused" $S '^cp: /tmp/dtree/f1 and /tmp/dtree/f1 are the same file \(not copied\)$'
+expect "... and the file is not emptied" $S '^IN-DIR$'
 expect "shell: a faulting program is ended with a report" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"
 expect "shell: ... and the shell carries on, status 139" $S '^after the fault 139$'
 expect "/dev/kmesg: the boot banner is in the kernel's message ring" $S '^HAMNIX MICRO 0\.[0-9]+ \(MILESTONE'
@@ -1127,7 +1152,7 @@ expect "9p: a file read through the mount" $S '^exported-one$'
 expect "9p: ... and one in a subdirectory (a two-name walk)" $S '^exported-deep$'
 seq_is p9-new 2 "through-the-mount appended " "9p: a file created through the mount (Tcreate, Twrite), then appended to, is in the server's directory"
 seq_is p9-five 1 "9 9 18 " "9p: a program's output redirected onto the mount with > and >>, read back with <"
-seq_is p9-errs 1 "ls: listdir failed: /nonexistent " "9p: > file 2>&1 onto the mount"
+seq_is p9-errs 1 "ls: /nonexistent: no such file or directory " "9p: > file 2>&1 onto the mount"
 expect "9p: a program copied to the mount runs from it" $S '^  arg: ran-from-9p$'
 seq_is p9-after 6 "renamed sub five errs hello made " "9p: mkdir, rm and mv through the mount"
 expect "9p: a name the server does not have" $S '^cat: cannot open /n/ex/gone: .*file does not exist'

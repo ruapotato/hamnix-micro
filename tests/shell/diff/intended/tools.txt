@@ -38,10 +38,179 @@ h
 d
 d
 --- status 0
-@ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04.
+@ 154 | cp of a file onto the directory it is in is refused as the same file (2026-12-04); 0.8 refused every directory destination
+=== cp /tmp/long /tmp
+hamsh$ cp /tmp/long /tmp
+cp: /tmp/long and /tmp/long are the same file (not copied)
+--- status 1
+@ 156 | cp copies into a directory given as the destination, as POSIX's cp does (2026-12-04; 0.8 refused it), so later listings of /tmp/d1 and /tmp/d2 hold the copied file `long`
+=== cp /tmp/long /tmp/d1
+hamsh$ cp /tmp/long /tmp/d1
+--- status 0
+@ 157 | cp copies into a directory given as the destination, as POSIX's cp does (2026-12-04; 0.8 refused it), so later listings of /tmp/d1 and /tmp/d2 hold the copied file `long`
+=== ls /tmp/d1
+hamsh$ ls /tmp/d1
+long
+--- status 0
+@ 165 | cp refuses a directory without -r, as POSIX's cp does (2026-12-04); 0.8 copied its listing into a FILE /tmp/d2 and said nothing
+=== cp /tmp/d1 /tmp/d2
+hamsh$ cp /tmp/d1 /tmp/d2
+cp: /tmp/d1 is a directory (not copied; cp -r copies it)
+--- status 1
+@ 168 | cp -r copies a /tmp directory as a tree (2026-12-04): 0.8's cp did not see /tmp directories as directories and wrote the directory's listing to a FILE /tmp/d2, which 0.8's ls then printed as if it were a listing; with several paths ls lists each under a "PATH:" line (0.8 listed only the last path)
+=== ls /tmp/d2 /tmp/d2/sub /tmp/d2/sub/deep /tmp/d2/sub/deep/deeper /tmp/d2/sub/deep/deeper/deepest
+hamsh$ ls /tmp/d2 /tmp/d2/sub /tmp/d2/sub/deep /tmp/d2/sub/deep/deeper /tmp/d2/sub/deep/deeper/deepest
+/tmp/d2:
+long
+inner
+sub
+/tmp/d2/sub:
+deep
+/tmp/d2/sub/deep:
+deeper
+mid
+/tmp/d2/sub/deep/deeper:
+deepest
+/tmp/d2/sub/deep/deeper/deepest:
+leaf
+--- status 0
+@ 169 | cp -r copies a /tmp directory as a tree (2026-12-04): 0.8's cp did not see /tmp directories as directories and wrote the directory's listing to a FILE /tmp/d2, which 0.8's ls then printed as if it were a listing
+=== cat /tmp/d2/sub/deep/deeper/deepest/leaf /tmp/d2/sub/deep/mid
+hamsh$ cat /tmp/d2/sub/deep/deeper/deepest/leaf /tmp/d2/sub/deep/mid
+leaf
+mid
+--- status 0
+@ 171 | cp -r copies a /tmp directory as a tree (2026-12-04): 0.8's cp did not see /tmp directories as directories and wrote the directory's listing to a FILE /tmp/d2, which 0.8's ls then printed as if it were a listing; the second cp -r copies d1 into the existing directory d2, as POSIX's does
+=== ls /tmp/d2
+hamsh$ ls /tmp/d2
+long
+inner
+sub
+d1
+--- status 0
+@ 176 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== mv /tmp/moved1 /tmp/d1
+hamsh$ mv /tmp/moved1 /tmp/d1
+--- status 0
+@ 177 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== ls /tmp/d1
+hamsh$ ls /tmp/d1
+moved1
+long
+inner
+sub
+--- status 0
+@ 182 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== mv /tmp/d1/moved1 /tmp/d1/renamed
+hamsh$ mv /tmp/d1/moved1 /tmp/d1/renamed
+--- status 0
+@ 183 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== mv /tmp/d1/sub /tmp/d1/sub2
+hamsh$ mv /tmp/d1/sub /tmp/d1/sub2
+mv: /tmp/d1/sub is a directory (not moved)
+--- status 1
+@ 184 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== ls /tmp/d1
+hamsh$ ls /tmp/d1
+long
+inner
+sub
+renamed
+--- status 0
+@ 186 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== ls /tmp
+hamsh$ ls /tmp
+long
+tee1
+t1
+touched
+d1
+d2
+copy3
+--- status 0
+@ 196 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== ls /tmp
+hamsh$ ls /tmp
+long
+tee1
+t1
+touched
+d1
+d2
+copy3
+touched2
+m1
+m2
+--- status 0
+@ 197 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== ls -l /tmp
+hamsh$ ls -l /tmp
+long
+tee1
+t1
+touched
+d1
+d2
+copy3
+touched2
+m1
+m2
+--- status 0
+@ 198 | /bin has five more programs since 2026-12-01 and 2026-12-03: uptime, uname and cmp (the everyday commands), thrtest and p9test (threads in a process, 9P with many requests at once). Since 2026-12-04 also cpu (9P across machines) and netd, ping and nc (the QEMU boards' network, the LAN9118). trace (/proc/N/syscall): 2026-12-04. Since 2026-12-04 /tmp/d1 also holds the file long (cp into a directory).
 === ls /tmp/d1 /bin | grep -v flash | wc
 hamsh$ ls /tmp/d1 /bin | grep -v flash | wc
-51 51 273
+58 57 312
+--- status 0
+@ 199 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
+=== ls /nonexistent
+hamsh$ ls /nonexistent
+ls: /nonexistent: no such file or directory
+--- status 1
+@ 201 | 0.8's ls read every path as if it were a directory, so a file's TEXT was printed; ls now lists a file as its name, or with -l its one long line (2026-12-04)
+=== ls /tmp/long
+hamsh$ ls /tmp/long
+/tmp/long
+--- status 0
+@ 202 | 0.8's ls read every path as if it were a directory, so a file's TEXT was printed; ls now lists a file as its name, or with -l its one long line (2026-12-04)
+=== ls -l /tmp/long
+hamsh$ ls -l /tmp/long
+-rw-r--r-- hmicro 230	/tmp/long
+--- status 0
+@ 203 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== ls -a /tmp
+hamsh$ ls -a /tmp
+long
+tee1
+t1
+touched
+d1
+d2
+copy3
+touched2
+m1
+m2
+--- status 0
+@ 204 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== ls -la /tmp/d1
+hamsh$ ls -la /tmp/d1
+long
+inner
+sub
+renamed
+--- status 0
+@ 205 | mv moves a file onto a directory into it, as POSIX's mv does (2026-12-04; 0.8 refused it), and refuses to move a directory (0.8 copied its listing to a file and then failed to remove it), so /tmp/moved1 ends up in /tmp/d1 (renamed there), /tmp/d1/sub2 is not made
+=== ls -z /tmp
+hamsh$ ls -z /tmp
+long
+tee1
+t1
+touched
+d1
+d2
+copy3
+touched2
+m1
+m2
 --- status 0
 @ 206 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
 === ls
@@ -133,6 +302,31 @@ seq
 vi
 p9srv_demo
 --- status 0
+@ 215 | /tmp/d2 is now a real directory with files in it (cp -r, 2026-12-04), so rm (no -r) does not remove it; 0.8's d2 was a file
+=== rm /tmp/d2
+hamsh$ rm /tmp/d2
+rm: cannot remove /tmp/d2
+--- status 1
+@ 218 | /tmp/d2 is a directory holding files since cp -r copies trees (2026-12-04), so rm did not remove it; /tmp/moved1 is in /tmp/d1 (mv into a directory)
+=== ls /tmp
+hamsh$ ls /tmp
+long
+tee1
+t1
+d1
+d2
+copy3
+touched2
+m1
+m2
+--- status 0
+@ 222 | /tmp/d2 is a directory holding files since cp -r copies trees (2026-12-04), so rm did not remove it; /tmp/moved1 is in /tmp/d1 (mv into a directory)
+=== ls /tmp
+hamsh$ ls /tmp
+long
+d1
+d2
+--- status 0
 @ 239 | help has more lines: flash storage, installing new firmware, the everyday built-in commands and the robot device files.
 === help | wc
 hamsh$ help | wc
@@ -180,3 +374,13 @@ srv: /dev/nonexistent: cannot open the device
 hamsh$ exportfs
 usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [DIR] | exportfs [-t SECONDS] DEVICE [DIR]
 --- status 2
+@ 331 | /tmp/d2 is a directory holding files since cp -r copies trees (2026-12-04); /tmp/moved1 is in /tmp/d1 (mv into a directory)
+=== ls /tmp
+hamsh$ ls /tmp
+redir.out
+held.txt
+mine.txt
+d1
+d2
+notelf
+--- status 0

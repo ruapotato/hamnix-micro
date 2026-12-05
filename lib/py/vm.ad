@@ -2121,7 +2121,10 @@ def py_exec_source(src: Ptr[uint8], n: uint64, file: uint32, globals: uint32, re
     py_root[R_TB] = 0
     if py_push(globals) == 0:
         return 0
+    sp0: uint64 = py_sp
     code: uint32 = py_compile(src, n, file, repl)
+    # (a compile that failed may leave what it was building on the stack)
+    py_sp = sp0
     globals = _pop()
     if code == 0:
         return 0

@@ -1496,6 +1496,59 @@ def pat(i: uint64) -> uint8:
     return cast[uint8]((i * 7 + 3) & 255)
 
 
+# A file of the card written whole (OWRITE|OTRUNC|OCREATE); bytes written or < 0.
+def fat_put(path: Ptr[uint8], text: Ptr[uint8]) -> int64:
+    n: uint64 = 0
+    while text[n] != 0:
+        n = n + 1
+    fd: int32 = vfs_open(path, OWRITE | OTRUNC | OCREATE)
+    if fd < 0:
+        return cast[int64](fd)
+    w: int64 = vfs_write(fd, text, n)
+    vfs_close(fd)
+    return w
+
+
+# Is the file at path exactly `text`?
+def fat_is(path: Ptr[uint8], text: Ptr[uint8]) -> uint32:
+    fd: int32 = vfs_open(path, OREAD)
+    if fd < 0:
+        return 0
+    n: int64 = vfs_read(fd, &fat_io[0], 4000, 0)
+    vfs_close(fd)
+    if n < 0:
+        return 0
+    return line_is(&fat_io[0], n, text)
+
+
+# How many lines of the listing of dir are `name`, ignoring case.
+def fat_count(dir: Ptr[uint8], name: Ptr[uint8]) -> uint32:
+    fd: int32 = vfs_open(dir, OREAD)
+    if fd < 0:
+        return 99
+    n: int64 = vfs_read(fd, &fat_io[0], 4000, 0)
+    vfs_close(fd)
+    cnt: uint32 = 0
+    i: int64 = 0
+    while i < n:
+        j: int64 = 0
+        ok: uint32 = 1
+        while i + j < n and fat_io[i + j] != 10:
+            a: uint8 = fat_io[i + j]
+            b: uint8 = name[j]
+            if a >= 97 and a <= 122:
+                a = a - 32
+            if b >= 97 and b <= 122:
+                b = b - 32
+            if b == 0 or a != b:
+                ok = 0
+            j = j + 1
+        if ok != 0 and name[j] == 0:
+            cnt = cnt + 1
+        i = i + j + 1
+    return cnt
+
+
 def test_fat():
     printk0("-- 13. FAT32 on the RAM disk (Hamnix fs/fat.ad through the file layer), mounted at /sd\n")
     nul: Ptr[uint8] = cast[Ptr[uint8]](0)
@@ -1581,6 +1634,50 @@ def test_fat():
     check(cast[uint32](n == 5 and fat_io[0] == 115), "fat: opening for write truncates an existing file")
     r1: int32 = vfs_unlink("/sd/NEW.BIN")
     check(cast[uint32](r1 == 0 and vfs_open("/sd/NEW.BIN", OREAD) == -2 and vfs_unlink("/sd/NEW.BIN") == -2), "fat: remove; the name is gone")
+    # Long names that share a prefix (the bug: "try_else_finally.py" was cut
+    # to the 8.3 name TRY_ELSE.PY, which is "try_else.py"'s short entry).
+    # The host made these two (mtools: tests/sd), in that order.
+    check(cast[uint32](fat_is("/sd/PY/try_else.py", "first\n") == 1 and fat_is("/sd/PY/try_else_finally.py", "second file\n") == 1 and fat_is("/sd/PY/TRY_ELSE.PY", "first\n") == 1),
+          "fat: long names sharing a prefix (made on the host): each opens its own file; the short name the 8.3 one's")
+    # ... and made here: creation, writes, a listing, a delete, a create again
+    w1: int64 = fat_put("/sd/PY/report_2026.txt", "alpha\n")
+    w2: int64 = fat_put("/sd/PY/report_2026_final.txt", "bravo bravo\n")
+    w3: int64 = fat_put("/sd/PY/try_else_finally.py", "third\n")
+    check(cast[uint32](w1 == 6 and w2 == 12 and w3 == 6 and fat_is("/sd/PY/report_2026.txt", "alpha\n") == 1 and fat_is("/sd/PY/report_2026_final.txt", "bravo bravo\n") == 1 and fat_is("/sd/PY/try_else_finally.py", "third\n") == 1 and fat_is("/sd/PY/try_else.py", "first\n") == 1),
+          "fat: long names sharing a prefix made here: created and written each as itself; a write to one leaves the other alone")
+    check(cast[uint32](fat_count("/sd/PY", "report_2026.txt") == 1 and fat_count("/sd/PY", "report_2026_final.txt") == 1 and fat_count("/sd/PY", "try_else.py") == 1 and fat_count("/sd/PY", "try_else_finally.py") == 1),
+          "fat: the listing has each long name once")
+    r2: int32 = vfs_unlink("/sd/PY/report_2026.txt")
+    check(cast[uint32](r2 == 0 and vfs_open("/sd/PY/report_2026.txt", OREAD) == -2 and fat_is("/sd/PY/report_2026_final.txt", "bravo bravo\n") == 1 and fat_count("/sd/PY", "report_2026.txt") == 0 and fat_put("/sd/PY/report_2026.txt", "again\n") == 6 and fat_is("/sd/PY/report_2026.txt", "again\n") == 1 and fat_is("/sd/PY/report_2026_final.txt", "bravo bravo\n") == 1),
+          "fat: removing a long name removes that file and its long-name slots; the other stays; the name can be made again")
+    # Names that differ only in case are one file (VFAT), kept as typed
+    w4: int64 = fat_put("/sd/PY/Case.Txt", "one\n")
+    c1: uint32 = fat_is("/sd/PY/CASE.TXT", "one\n")
+    w5: int64 = fat_put("/sd/PY/case.txt", "two\n")
+    check(cast[uint32](w4 == 4 and c1 == 1 and w5 == 4 and fat_is("/sd/PY/Case.Txt", "two\n") == 1 and fat_count("/sd/PY", "case.txt") == 1 and vfs_unlink("/sd/PY/CASE.TXT") == 0 and fat_count("/sd/PY", "case.txt") == 0),
+          "fat: names that differ only in case are one file: written, read and removed through any of them")
+    # A long name past the old 64-byte buffers; one past 255 is refused
+    lname: Array[300, uint8]
+    li: uint64 = 0
+    pre: Ptr[uint8] = "/sd/PY/"
+    while pre[li] != 0:
+        lname[li] = pre[li]
+        li = li + 1
+    while li < 7 + 120:
+        lname[li] = cast[uint8](97 + li % 26)
+        li = li + 1
+    lname[li] = 0
+    w6: int64 = fat_put(&lname[0], "long\n")
+    l1: uint32 = fat_is(&lname[0], "long\n")
+    vfs_unlink(&lname[0])
+    while li < 7 + 260:
+        lname[li] = 120
+        li = li + 1
+    lname[li] = 0
+    check(cast[uint32](w6 == 5 and l1 == 1 and vfs_open(&lname[0], OWRITE | OTRUNC | OCREATE) < 0 and vfs_rename("/sd/PY/try_else.py", "/sd/PY/x.py") < 0 and fat_is("/sd/PY/try_else.py", "first\n") == 1),
+          "fat: a 120-character name made and read; one of 260 refused; rename on the card refused, the file untouched")
+    vfs_unlink("/sd/PY/report_2026.txt")
+    vfs_unlink("/sd/PY/report_2026_final.txt")
     # the volume is still intact after the writes
     fd = vfs_open("/sd/PATTERN.BIN", OREAD)
     vfs_lseek(fd, 39990, 0)

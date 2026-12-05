@@ -177,6 +177,7 @@ def _cluster_to_lba(cluster: uint64) -> uint64:
     return fat_data_start_lba + (cluster - 2) * fat_sectors_per_clu
 
 
+FAT_NAME_MAX: uint64 = 255                 # a VFAT long name's most characters
 FAT_EOC_MIN: uint32 = 0x0FFFFFF8        # 0xFFFFFFF8..0xFFFFFFFF = end-of-chain
 
 
@@ -241,6 +242,29 @@ def _to_upper(c: uint8) -> uint8:
 def fat_name_to_83(name: Ptr[char], out: Ptr[uint8]) -> int32:
     # Fill `out[0..11]` with the 8.3-padded form. `name` is a
     # NUL-terminated cstring (already stripped of the /mnt/ prefix).
+    # Returns 0 when the name is not an 8.3 name: a stem longer than 8
+    # or empty, an extension longer than 3, a second dot, or a byte a
+    # short name cannot hold (space, + , ; = [ ], control bytes).  It
+    # used to cut a long stem to 8, so "try_else_finally.py" became
+    # TRY_ELSE.PY: the short entry of "try_else.py", which a lookup,
+    # write, create or delete then took for it.  Small letters are
+    # fine (the short form is in capitals; the case flags keep them).
+    k0: int32 = 0
+    dots: int32 = 0
+    while name[k0] != 0:
+        c0: int32 = name[k0] & 0xFF
+        if c0 == 46:
+            dots = dots + 1
+        elif c0 <= 32 or c0 == 43 or c0 == 44 or c0 == 59 or c0 == 61 or c0 == 91 or c0 == 93 or c0 == 34 or c0 == 42 or c0 == 47 or c0 == 58 or c0 == 60 or c0 == 62 or c0 == 63 or c0 == 92 or c0 == 124 or c0 >= 127:
+            return 0
+        k0 = k0 + 1
+    if dots > 1 or name[0] == 46 or name[0] == 0:
+        return 0
+    stem: int32 = 0
+    while name[stem] != 0 and name[stem] != 46:
+        stem = stem + 1
+    if stem > 8:
+        return 0
     i: int32 = 0
     # 8-char stem, space-padded
     j: int32 = 0
@@ -263,6 +287,8 @@ def fat_name_to_83(name: Ptr[char], out: Ptr[uint8]) -> int32:
     if name[i] == 0:
         return 1
     i = i + 1                                # past the '.'
+    if name[i] == 0:
+        return 0                             # "NAME." is not an 8.3 name
     # Read up to 3 chars of extension.
     k: int32 = 0
     while k < 3 and name[i] != 0:
@@ -368,7 +394,10 @@ def _lookup_in_dir(dir_cluster: uint64, target83: Ptr[uint8],
                 if first_byte == 0xE5:
                     collected = 0           # deleted: discard LFN run
                 elif attr == 0x0F:
-                    # Buffer this physical LFN slot for the next 8.3.
+                    # Buffer this physical LFN slot for the next 8.3; the
+                    # slot that starts a run (0x40) drops an orphan run
+                    if (first_byte & 0x40) != 0:
+                        collected = 0
                     if collected < 20:
                         memcpy(cast[Ptr[uint8]](
                                    cast[uint64](&_lk_lfn_collect[0])
@@ -425,16 +454,21 @@ def _path_next_component(path: Ptr[char], start: uint64,
     # NUL. NUL-terminates out_buf. Returns the index of the byte AFTER
     # the '/' (so caller can continue with `start = returned value`),
     # or -1 if NUL terminated the path (last component).
+    # out_buf holds FAT_NAME_MAX + 1 bytes; a longer component is cut
+    # there (it can then match nothing: a VFAT name has at most 255).
     i: uint64 = 0
+    o: uint64 = 0
     while True:
         c: int32 = path[start + i]
         if c == 0:
-            out_buf[i] = 0
+            out_buf[o] = 0
             return -1
         if c == 47:                              # '/'
-            out_buf[i] = 0
+            out_buf[o] = 0
             return cast[int64](start + i + 1)
-        out_buf[i] = cast[uint8](c & 0xFF)
+        if o < FAT_NAME_MAX:
+            out_buf[o] = cast[uint8](c & 0xFF)
+            o = o + 1
         i = i + 1
 
 
@@ -444,7 +478,7 @@ def fat_lookup(name: Ptr[char], out_cluster: Ptr[uint64],
     # directories. Returns 1 on hit (and fills out_cluster /
     # out_size with the FILE's metadata), 0 on miss or on a path
     # that terminates at a directory (caller asked for a file).
-    component:  Array[64, uint8]
+    component:  Array[256, uint8]
     target83:   Array[11, uint8]
     cluster:    uint64 = fat_root_cluster
     found_cluster: uint64 = 0
@@ -559,7 +593,7 @@ def _fat_resolve_dir(path: Ptr[char]) -> uint64:
     # Empty path == root.
     if path[0] == 0:
         return fat_root_cluster
-    component:     Array[64, uint8]
+    component:     Array[256, uint8]
     target83:      Array[11, uint8]
     cluster:       uint64 = fat_root_cluster
     found_cluster: uint64 = 0
@@ -1069,11 +1103,132 @@ def _fat_dir_find_entry(dir_cluster: uint64, target83: Ptr[uint8],
     return 0
 
 
+# ---- one entry by its name, long or short ----------------------------
+# Where the entry _fat_find_leaf found lives: its 8.3 entry, and the LFN
+# slots before it (physical order), for a delete that must remove both.
+_fd_lfn_lba: Array[20, uint64]
+_fd_lfn_off: Array[20, uint64]
+_fd_nlfn: uint64 = 0
+_fd_name83: Array[11, uint8]
+_fd_run_lba: Array[20, uint64]          # the LFN slots seen so far in the scan
+_fd_run_off: Array[20, uint64]
+
+
+# Find `leaf` in the directory dir_cluster: a short entry whose 8.3 name
+# is the leaf's (when the leaf is an 8.3 name), or an entry whose long
+# name equals the leaf ignoring case, its LFN slots bound to it by the
+# checksum.  Fills the 8.3 entry's place (out_lba, out_off), its first
+# cluster, size and directory bit, its short name (_fd_name83) and its
+# LFN slots (_fd_lfn_*, _fd_nlfn).  1 on a hit, 0 on a miss.
+def _fat_find_leaf(dir_cluster: uint64, leaf: Ptr[uint8],
+                   out_lba: Ptr[uint64], out_off: Ptr[uint64],
+                   out_cluster: Ptr[uint64], out_size: Ptr[uint64],
+                   out_is_dir: Ptr[uint32]) -> int32:
+    target83: Array[11, uint8]
+    if fat_name_to_83(cast[Ptr[char]](leaf), &target83[0]) == 0:
+        _fat_blank83(&target83[0])
+    cluster: uint64 = dir_cluster
+    collected: uint64 = 0
+    seen_cksum: uint8 = 0
+    hops: uint64 = _fat_chain_cap()
+    while _is_end_of_chain(cast[uint32](cluster)) == 0 and cluster >= 2:
+        sec: uint64 = 0
+        while sec < fat_sectors_per_clu:
+            lba: uint64 = _cluster_to_lba(cluster) + sec
+            if blk_read_sectors(fat_blockdev_slot, lba, 1, &fat_sector_buf[0]) != 0:
+                return 0
+            n: uint64 = _dir_entries_per_sector()
+            ei: uint64 = 0
+            while ei < n:
+                entry: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0]) + ei * 32)
+                fb: uint8 = entry[0]
+                if fb == 0:
+                    return 0
+                attr: uint8 = entry[11]
+                if fb == 0xE5:
+                    collected = 0
+                elif attr == FAT_ATTR_LFN:
+                    if (fb & LFN_LAST_MASK) != 0:
+                        collected = 0           # the first slot of a run
+                    if collected < 20:
+                        memcpy(cast[Ptr[uint8]](cast[uint64](&_lk_lfn_collect[0]) + collected * 32), entry, 32)
+                        _fd_run_lba[collected] = lba
+                        _fd_run_off[collected] = ei * 32
+                        seen_cksum = entry[13]
+                        collected = collected + 1
+                    else:
+                        collected = 0
+                elif (attr & 0x08) == 0:        # not the volume label
+                    matched: int32 = 0
+                    if _name_match(entry, &target83[0]) != 0:
+                        matched = 1
+                    elif collected > 0 and _fat_lfn_checksum(entry) == seen_cksum:
+                        _fat_decode_lfn_run(&_lk_lfn_collect[0], collected, &_lk_lfn_decoded[0], 272)
+                        if _fat_streq_ci(&_lk_lfn_decoded[0], leaf) != 0:
+                            matched = 1
+                    if matched != 0:
+                        hi: uint16 = _read_u16_le(cast[Ptr[uint8]](cast[uint64](entry) + 20))
+                        lo: uint16 = _read_u16_le(cast[Ptr[uint8]](cast[uint64](entry) + 26))
+                        out_cluster[0] = (cast[uint64](hi) << 16) | cast[uint64](lo)
+                        out_size[0] = cast[uint64](_read_u32_le(cast[Ptr[uint8]](cast[uint64](entry) + 28)))
+                        out_is_dir[0] = cast[uint32]((attr & 0x10) != 0)
+                        out_lba[0] = lba
+                        out_off[0] = ei * 32
+                        k: uint64 = 0
+                        while k < 11:
+                            _fd_name83[k] = entry[k]
+                            k = k + 1
+                        _fd_nlfn = 0
+                        if collected > 0 and _fat_lfn_checksum(entry) == seen_cksum:
+                            while _fd_nlfn < collected:
+                                _fd_lfn_lba[_fd_nlfn] = _fd_run_lba[_fd_nlfn]
+                                _fd_lfn_off[_fd_nlfn] = _fd_run_off[_fd_nlfn]
+                                _fd_nlfn = _fd_nlfn + 1
+                        return 1
+                    collected = 0
+                else:
+                    collected = 0
+                ei = ei + 1
+            sec = sec + 1
+        nxt: uint32 = _fat_next_checked(cluster, &hops)
+        if _is_end_of_chain(nxt) != 0:
+            return 0
+        cluster = cast[uint64](nxt)
+    return 0
+
+
+# Does `leaf` need long-name slots to be kept as it is written?  When it is
+# no 8.3 name, or a part of it (stem, extension) is in mixed case, which
+# the short entry's case flags cannot say.
+def _fat_leaf_needs_lfn(leaf: Ptr[uint8]) -> int32:
+    t83: Array[11, uint8]
+    if fat_name_to_83(cast[Ptr[char]](leaf), &t83[0]) == 0:
+        return 1
+    lo: uint32 = 0
+    up: uint32 = 0
+    i: uint64 = 0
+    while 1 == 1:
+        c: uint8 = leaf[i]
+        if c == 0 or c == 46:
+            if lo != 0 and up != 0:
+                return 1
+            if c == 0:
+                return 0
+            lo = 0
+            up = 0
+        elif c >= 97 and c <= 122:
+            lo = 1
+        elif c >= 65 and c <= 90:
+            up = 1
+        i = i + 1
+    return 0
+
+
 def _fat_resolve_parent_dir(path: Ptr[char],
                             leaf_out: Ptr[uint8]) -> uint64:
     # Split `path` into its parent directory + leaf name, resolve the
     # parent to a cluster, and copy the leaf (NUL-terminated) into
-    # leaf_out (64-byte buffer). Returns the parent dir cluster, or 0
+    # leaf_out (FAT_NAME_MAX + 1 bytes; a longer leaf is refused). Returns the parent dir cluster, or 0
     # on a missing parent. A bare leaf resolves the parent to root.
     n: uint64 = 0
     while path[n] != 0:
@@ -1086,17 +1241,23 @@ def _fat_resolve_parent_dir(path: Ptr[char],
         i = i + 1
     if last_slash < 0:
         j: uint64 = 0
-        while j <= n:
+        while j < n and j < FAT_NAME_MAX:
             leaf_out[j] = cast[uint8](path[j] & 0xFF)
             j = j + 1
+        leaf_out[j] = 0
+        if n > FAT_NAME_MAX:
+            return 0                            # longer than a VFAT name
         return fat_root_cluster
     ls: uint64 = cast[uint64](last_slash)
     # Copy the leaf (everything after the slash).
     src: uint64 = ls + 1
     m: uint64 = 0
-    while src + m <= n:
+    while src + m < n and m < FAT_NAME_MAX:
         leaf_out[m] = cast[uint8](path[src + m] & 0xFF)
         m = m + 1
+    leaf_out[m] = 0
+    if n - src > FAT_NAME_MAX:
+        return 0
     # Resolve the parent: temporarily NUL-terminate at the slash by
     # building a scratch copy of the parent path.
     parent: Array[256, uint8]
@@ -1111,52 +1272,60 @@ def _fat_resolve_parent_dir(path: Ptr[char],
 def fat_create(path: Ptr[char]) -> int32:
     # Create an empty regular file at `path` (caller stripped /mnt/).
     # Allocates a first data cluster, zero-fills it, and writes a
-    # directory entry. Returns 0 on success, -1 on failure. If the
-    # file already exists this truncates it to empty (O_CREAT|O_TRUNC).
+    # directory entry (with long-name slots when the name needs them).
+    # Returns 0 on success, -1 on failure. If the file already exists
+    # (by its long or its short name, ignoring case, as VFAT matches
+    # names) this truncates it to empty (O_CREAT|O_TRUNC).
     if fat_blockdev_slot < 0:
         return -1
-    leaf: Array[64, uint8]
+    leaf: Array[256, uint8]
     parent_cluster: uint64 = _fat_resolve_parent_dir(path, &leaf[0])
-    if parent_cluster == 0:
+    if parent_cluster == 0 or leaf[0] == 0:
         return -1
-    target83: Array[11, uint8]
-    if fat_name_to_83(cast[Ptr[char]](&leaf[0]), &target83[0]) == 0:
-        return -1
-    # If the name already exists, free its old chain and reuse the
-    # slot (truncate-to-empty semantics).
     ex_lba:  uint64 = 0
     ex_off:  uint64 = 0
     ex_clu:  uint64 = 0
     ex_size: uint64 = 0
-    hit: int32 = _fat_dir_find_entry(parent_cluster, &target83[0],
-                                     &ex_lba, &ex_off, &ex_clu,
-                                     &ex_size)
-    new_cluster: uint64 = _fat_alloc_cluster()
-    if new_cluster == 0:
-        return -1
-    if _fat_zero_cluster(new_cluster) != 0:
-        _fat_set_cluster(new_cluster, 0)
-        return -1
+    ex_dir:  uint32 = 0
+    hit: int32 = _fat_find_leaf(parent_cluster, &leaf[0], &ex_lba, &ex_off, &ex_clu, &ex_size, &ex_dir)
     if hit != 0:
-        # Free the previous chain, rewrite the existing dir slot.
-        if ex_clu >= 2:
-            _fat_free_chain(ex_clu)
-        if _fat_write_dir_entry(ex_lba, ex_off, &target83[0],
-                                0x20, new_cluster, 0) != 0:
+        if ex_dir != 0:
+            return -1
+        # Truncate: a new first cluster, the old chain freed, the entry
+        # keeps its own short name (and its long-name slots)
+        new_cluster: uint64 = _fat_alloc_cluster()
+        if new_cluster == 0:
+            return -1
+        if _fat_zero_cluster(new_cluster) != 0:
             _fat_set_cluster(new_cluster, 0)
             return -1
-        return _fat_set_case(ex_lba, ex_off, &leaf[0])
-    # Fresh create: find a free directory slot.
+        if ex_clu >= 2:
+            _fat_free_chain(ex_clu)
+        if _fat_write_dir_entry(ex_lba, ex_off, &_fd_name83[0], 0x20, new_cluster, 0) != 0:
+            _fat_set_cluster(new_cluster, 0)
+            return -1
+        return 0
+    if _fat_leaf_needs_lfn(&leaf[0]) != 0:
+        return _fat_create_long(path)
+    target83: Array[11, uint8]
+    if fat_name_to_83(cast[Ptr[char]](&leaf[0]), &target83[0]) == 0:
+        return -1
+    new_cluster2: uint64 = _fat_alloc_cluster()
+    if new_cluster2 == 0:
+        return -1
+    if _fat_zero_cluster(new_cluster2) != 0:
+        _fat_set_cluster(new_cluster2, 0)
+        return -1
     slot_lba: uint64 = 0
     slot_off: uint64 = 0
     if _fat_dir_find_free_slot(parent_cluster, &slot_lba,
                                &slot_off) == 0:
         printk0("fat: directory full (no free slot)\n")
-        _fat_set_cluster(new_cluster, 0)
+        _fat_set_cluster(new_cluster2, 0)
         return -1
     if _fat_write_dir_entry(slot_lba, slot_off, &target83[0],
-                            0x20, new_cluster, 0) != 0:
-        _fat_set_cluster(new_cluster, 0)
+                            0x20, new_cluster2, 0) != 0:
+        _fat_set_cluster(new_cluster2, 0)
         return -1
     return _fat_set_case(slot_lba, slot_off, &leaf[0])
 
@@ -1224,20 +1393,22 @@ def fat_write(path: Ptr[char], src: Ptr[uint8], pos: uint64,
         return -1
     if count == 0:
         return 0
-    leaf: Array[64, uint8]
+    leaf: Array[256, uint8]
     parent_cluster: uint64 = _fat_resolve_parent_dir(path, &leaf[0])
     if parent_cluster == 0:
-        return -1
-    target83: Array[11, uint8]
-    if fat_name_to_83(cast[Ptr[char]](&leaf[0]), &target83[0]) == 0:
         return -1
     d_lba:  uint64 = 0
     d_off:  uint64 = 0
     first:  uint64 = 0
     size:   uint64 = 0
-    if _fat_dir_find_entry(parent_cluster, &target83[0],
-                           &d_lba, &d_off, &first, &size) == 0:
+    d_dir:  uint32 = 0
+    if _fat_find_leaf(parent_cluster, &leaf[0], &d_lba, &d_off, &first, &size, &d_dir) == 0 or d_dir != 0:
         return -1
+    target83: Array[11, uint8]
+    k83: uint64 = 0
+    while k83 < 11:
+        target83[k83] = _fd_name83[k83]         # the entry's own short name
+        k83 = k83 + 1
     cluster_bytes: uint64 = fat_sectors_per_clu * SECTOR_SIZE
     end_off: uint64 = pos + count
     # Ensure the chain is long enough to cover end_off bytes.
@@ -1320,22 +1491,29 @@ def fat_delete(path: Ptr[char]) -> int32:
     # -1 on a missing file / I/O error.
     if fat_blockdev_slot < 0:
         return -1
-    leaf: Array[64, uint8]
+    leaf: Array[256, uint8]
     parent_cluster: uint64 = _fat_resolve_parent_dir(path, &leaf[0])
     if parent_cluster == 0:
-        return -1
-    target83: Array[11, uint8]
-    if fat_name_to_83(cast[Ptr[char]](&leaf[0]), &target83[0]) == 0:
         return -1
     d_lba:  uint64 = 0
     d_off:  uint64 = 0
     first:  uint64 = 0
     size:   uint64 = 0
-    if _fat_dir_find_entry(parent_cluster, &target83[0],
-                           &d_lba, &d_off, &first, &size) == 0:
+    d_dir:  uint32 = 0
+    if _fat_find_leaf(parent_cluster, &leaf[0], &d_lba, &d_off, &first, &size, &d_dir) == 0:
         return -1
     if first >= 2:
         _fat_free_chain(first)
+    # The long-name slots go with the entry (left behind they would be
+    # bound to whatever entry a later create puts after them)
+    li: uint64 = 0
+    while li < _fd_nlfn:
+        if blk_read_sectors(fat_blockdev_slot, _fd_lfn_lba[li], 1, &fat_sector_buf[0]) != 0:
+            return -1
+        fat_sector_buf[_fd_lfn_off[li]] = 0xE5
+        if blk_write_sectors(fat_blockdev_slot, _fd_lfn_lba[li], 1, &fat_sector_buf[0]) != 0:
+            return -1
+        li = li + 1
     # Tombstone the dirent: first byte 0xE5 marks it deleted.
     if blk_read_sectors(fat_blockdev_slot, d_lba, 1,
                         &fat_sector_buf[0]) != 0:
@@ -1630,7 +1808,7 @@ def _fat_create_long(path: Ptr[char]) -> int32:
     # failure.
     if fat_blockdev_slot < 0:
         return -1
-    leaf: Array[96, uint8]
+    leaf: Array[256, uint8]
     parent_cluster: uint64 = _fat_resolve_parent_dir(
         path, &leaf[0])
     if parent_cluster == 0:

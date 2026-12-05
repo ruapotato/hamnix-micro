@@ -1154,7 +1154,14 @@ a pin's GPIO file refuses writes while it does.  [`devices.md`](devices.md),
 **`/sd`.** Hamnix's FAT32 code over a block device
 (`kernel/block/blk.ad`). On the QEMU boards the device is a RAM disk the
 emulator preloads; on the Teensy it is the SD card driver (untested on a
-card); the Feather has none.
+card); the Feather has none. Names are VFAT's: a long name (up to 255
+characters) has long-name slots before its 8.3 entry, a name is found by
+its long or its short name, ignoring case, and a name in mixed case is
+kept with long-name slots. (Until 2026-12-04 a name longer than 8.3 was cut
+to 8.3 on the way in, so `try_else_finally.py` opened, wrote, created over
+or removed `try_else.py`, whose short name `TRY_ELSE.PY` it became; and a
+file made on the device with a long name got only that cut 8.3 entry.)
+Rename is not supported on the card.
 
 **`/n/flash`.** norfs, a file system for NOR flash written for this
 system (`fs/norfs.ad`, `fs/norvfs.ad`): a log of checksummed records

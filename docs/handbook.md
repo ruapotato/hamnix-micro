@@ -1273,6 +1273,17 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   average to print), `uname [-srma]` (from `/proc/version`; `-m` is the
   board) and `cmp [-s] A B` (the first byte that differs, POSIX's output).
 
+`ls`, `cp` and `mv` tell a directory from a file by its stat record (since
+2026-12-04; before, they opened the path and read it, so `ls FILE` printed
+the file and `cp -r` of a `/tmp` directory wrote its listing to a file).
+`ls [-l] PATH...` lists a file as its name (with `-l` its one long line) and
+a directory by its entries; with several paths the files come first, then
+each directory under a `PATH:` line, as POSIX's `ls` does; a missing path is
+`ls: PATH: no such file or directory`, status 1. `cp FILE DIR` and `mv FILE
+DIR` put the file inside the directory; `cp DIR X` without `-r` and `mv DIR
+X` are refused (`mv` does not move directories); a file copied or moved onto
+itself is refused rather than emptied.
+
 Their cost in the Feather's flash, measured as the end of the image
 (which must stay below 0xAD000): the seven built-ins, `mount` alone and
 the here-document in `$( )` 4.4 KB of shell code (`printf` 1.6 KB, `which`

@@ -1740,6 +1740,19 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
             _emit_tok(TK_OP, 0, cast[int64](OP_SLASH))
             p = p + 1
             continue
+        # `%1`, `%+`, `%-` in a command line of the language: a job spec, a word
+        if lex_words_mode != 0 and c == 37 and p + 1 < n and (_is_word_char(buf[p + 1]) != 0 or buf[p + 1] == 43):
+            wl3: uint64 = 0
+            lex_word[0] = 37
+            wl3 = 1
+            p = p + 1
+            while p < n and (_is_word_char(buf[p]) != 0 or buf[p] == 43):
+                if wl3 + 1 < LINE_MAX:
+                    lex_word[wl3] = buf[p]
+                    wl3 = wl3 + 1
+                p = p + 1
+            _emit_tok(TK_WORD, str_intern_n(&lex_word[0], wl3), 0)
+            continue
         # integer literal
         if _is_digit(c) != 0:
             # Could be `2>` / `2>&1` — handle the 2-redirect specially.
@@ -10756,7 +10769,10 @@ def builtin_unset(argc: int32) -> int32:
     ai: int32 = 1
     while ai < argc:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](ai)])
-        if scope_unset(str_intern_cstr(a)) == 0:
+        ue: int64 = env_find(a)
+        if ue >= 0:
+            env_used[cast[uint64](ue)] = 0      # an exported variable too
+        if scope_unset(str_intern_cstr(a)) == 0 and ue < 0:
             write_str(2, "unset: ")
             write_str(2, a)
             write_str(2, ": not set\n")
@@ -15082,10 +15098,14 @@ def _exec_statement_inner(node: int32) -> int32:
                 eval_status = 1
                 return EX_NORMAL
             if cstr_eq(cmd, "kill") != 0:
+                errstr_buf[0] = 0
                 _builtin_kill(node, argc)
+                _say_errstr()
                 return EX_NORMAL
             if cstr_eq(cmd, "wait") != 0:
+                errstr_buf[0] = 0
                 _builtin_wait(node, argc)
+                _say_errstr()
                 return EX_NORMAL
             # Job-control builtins MUST run in PID 1 (they hand off the
             # controlling terminal and wait on jobs), so they dispatch
@@ -15094,10 +15114,14 @@ def _exec_statement_inner(node: int32) -> int32:
                 _builtin_jobs(argc)
                 return EX_NORMAL
             if cstr_eq(cmd, "fg") != 0:
+                errstr_buf[0] = 0
                 _builtin_fg(argc)
+                _say_errstr()
                 return EX_NORMAL
             if cstr_eq(cmd, "bg") != 0:
+                errstr_buf[0] = 0
                 _builtin_bg(argc)
+                _say_errstr()
                 return EX_NORMAL
             # alias / unalias mutate the shell's own alias table, so they
             # MUST run in-process (never spawned as an external command).
@@ -16990,6 +17014,13 @@ def _handle_pid(node: int32, argpos: uint64) -> int32:
     return cast[int32](_parse_dec(v_render_str_only(v)))
 
 
+def _say_errstr():
+    # a job-control built-in that failed says why (on the standard error)
+    if eval_status != 0 and errstr_buf[0] != 0:
+        write_str(2, &errstr_buf[0])
+        write_str(2, "\n")
+
+
 def _builtin_kill(node: int32, argc: int32):
     # kill HANDLE — signal a spawned process. HANDLE is a VT_PROC
     # value (§14); §13 forbids using it outside its owning namespace.
@@ -16997,7 +17028,18 @@ def _builtin_kill(node: int32, argc: int32):
         errstr_set("kill: usage: kill handle")
         eval_status = 1
         return
-    pid: int32 = _handle_pid(node, 1)
+    pid: int32 = 0
+    a1: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[1])
+    if a1[0] == 37:
+        # kill %N: a job of this shell
+        slot: int32 = _jobspec_to_slot(argc)
+        if slot < 0:
+            errstr_set("kill: no such job")
+            eval_status = 1
+            return
+        pid = job_pid[cast[uint64](slot)]
+    else:
+        pid = _handle_pid(node, 1)
     if pid < 0:
         eval_status = 1             # cross-namespace-handle error
         return
@@ -19777,47 +19819,97 @@ def _cmd_run(line: Ptr[uint8], n: uint64) -> int32:
     return r0
 
 
-_blk_line: Array[1100, uint8]
+# --- the command-line runner (the language's commands) -------------------
+# What a command line of the language needs of the shell, and no more:
+# pipelines, && and ||, &, redirections, here-documents, globs, the built-in
+# commands.  The language itself (expressions, blocks, functions) is the
+# engine's; the shell's own evaluator is not used for it.
+def run_cmdline(buf: Ptr[uint8], n: uint64) -> int32:
+    # 1 when `exit` ran
+    if _line_is_blank(buf, n) != 0:
+        return 0
+    _rs_depth = _rs_depth + 1
+    if _rs_depth == 1:
+        _maybe_recycle_arenas()
+    r: int32 = _run_cmdline_inner(buf, n)
+    _rs_depth = _rs_depth - 1
+    if _rs_depth == 0:
+        _maybe_recycle_arenas()
+    return r
+
+
+def _run_cmdline_inner(buf: Ptr[uint8], n: uint64) -> int32:
+    call_depth = 0
+    rt_fault_clear()
+    if lex_line(buf, n) < 0:
+        write_cstr1("hamsh: lexical error (unterminated quote or token-limit exceeded)\n")
+        eval_status = 1
+        return 0
+    ps_pos = 0
+    ps_error = 0
+    ps_errmsg[0] = 0
+    while True:
+        _skip_newlines()
+        if pk_kind() == TK_EOF:
+            break
+        node: int32 = _parse_cmd_chain()
+        if ps_error != 0:
+            write_cstr1("hamsh: parse error [line ")
+            write_cstr1(render_int(cast[int64](ps_errline)))
+            write_cstr1("]: ")
+            write_cstr1(&ps_errmsg[0])
+            write_cstr1("\n")
+            return 0
+        ex: int32 = _exec_cmd_node(node)
+        if ex == EX_EXIT:
+            return 1
+    return 0
+
+
+def _parse_cmd_chain() -> int32:
+    # pipeline ( (&& | ||) pipeline )*, ended by a separator
+    lhs: int32 = parse_pipeline()
+    while pk_is_op(OP_AND) != 0 or pk_is_op(OP_OR) != 0:
+        chain: int32 = ND_AND
+        if pk_is_op(OP_OR) != 0:
+            chain = ND_OR
+        pk_advance()
+        rhs: int32 = parse_pipeline()
+        nn: int32 = nd_new(chain)
+        nd_a[cast[uint64](nn)] = lhs
+        nd_b[cast[uint64](nn)] = rhs
+        lhs = nn
+    if ps_error == 0:
+        lk: int32 = pk_kind()
+        if lk != TK_NEWLINE and lk != TK_EOF:
+            ps_set_err("unexpected token after command")
+    return lhs
+
+
+def _exec_cmd_node(node: int32) -> int32:
+    if node == 0:
+        return EX_NORMAL
+    nu: uint64 = cast[uint64](node)
+    k: int32 = nd_kind[nu]
+    if k == ND_AND or k == ND_OR:
+        l: int32 = _exec_cmd_node(nd_a[nu])
+        if l != EX_NORMAL:
+            return l
+        if (k == ND_AND and eval_status == 0) or (k == ND_OR and eval_status != 0):
+            return _exec_cmd_node(nd_b[nu])
+        return EX_NORMAL
+    if k == ND_CMD or k == ND_PIPELINE:
+        return _exec_leaf(node)
+    write_str(2, "hamsh: not a command line\n")
+    eval_status = 1
+    return EX_NORMAL
 
 
 def _cmd_run2(line: Ptr[uint8], n: uint64) -> int32:
-    # run_source for a command line of the language: arguments are words;
-    # but namespace blocks (ns, enter, spawn, with) keep the runtime's own
-    # reading of their bodies
+    # a command line of the language: its arguments are words
     o: int32 = lex_words_mode
     lex_words_mode = 1
-    i: uint64 = 0
-    while i < n and (line[i] == 32 or line[i] == 9):
-        i = i + 1
-    if _starts_word(line, i, n, "ns") != 0 or _starts_word(line, i, n, "enter") != 0 or _starts_word(line, i, n, "spawn") != 0 or _starts_word(line, i, n, "with") != 0:
-        lex_words_mode = 0
-        # `ns clean:` and an indented block: the runtime reads braces
-        e: uint64 = i
-        while e < n and line[e] != 10:
-            e = e + 1
-        t: uint64 = e
-        while t > i and (line[t - 1] == 32 or line[t - 1] == 9 or line[t - 1] == 13):
-            t = t - 1
-        if t > i and line[t - 1] == 58 and e < n and n + 4 < 1100:
-            q: uint64 = 0
-            while q < t - 1:
-                _blk_line[q] = line[q]
-                q = q + 1
-            _blk_line[q] = 32
-            _blk_line[q + 1] = 123
-            q = q + 2
-            k: uint64 = e
-            while k < n:
-                _blk_line[q] = line[k]
-                q = q + 1
-                k = k + 1
-            _blk_line[q] = 10
-            _blk_line[q + 1] = 125
-            q = q + 2
-            r1: int32 = run_source(&_blk_line[0], q)
-            lex_words_mode = o
-            return r1
-    r: int32 = run_source(line, n)
+    r: int32 = run_cmdline(line, n)
     lex_words_mode = o
     return r
 

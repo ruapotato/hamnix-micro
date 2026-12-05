@@ -312,6 +312,33 @@ def init_dst_root(src: Ptr[char], dst: Ptr[char]) -> uint64:
     return path_append(&dst_path[0], dlen, bp, blen)
 
 
+# Hamnix Micro (2026-12-04): 1 if two paths name the same file, compared
+# as text with repeated and trailing slashes ignored.  `cp /tmp/f /tmp`
+# opened /tmp/f for writing (emptying it) and then copied nothing.
+def same_path(a: Ptr[uint8], b: Ptr[uint8]) -> int32:
+    i: uint64 = 0
+    j: uint64 = 0
+    while True:
+        while a[i] == 47 and a[i + 1] == 47:
+            i = i + 1
+        while b[j] == 47 and b[j + 1] == 47:
+            j = j + 1
+        ae: int32 = 0
+        be: int32 = 0
+        if a[i] == 0 or (a[i] == 47 and a[i + 1] == 0 and i > 0):
+            ae = 1
+        if b[j] == 0 or (b[j] == 47 and b[j + 1] == 0 and j > 0):
+            be = 1
+        if ae != 0 or be != 0:
+            if ae != 0 and be != 0:
+                return 1
+            return 0
+        if a[i] != b[j]:
+            return 0
+        i = i + 1
+        j = j + 1
+
+
 # Initialize `src_path` with `src`. Returns length (NUL-terminated)
 # or 0 on overflow.
 def init_src_root(src: Ptr[char]) -> uint64:
@@ -365,6 +392,13 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         d2: uint64 = init_dst_root(src, dst)
         if d2 == 0:
             write_str(2, "cp: dst path too long\n")
+            return 1
+        if same_path(cast[Ptr[uint8]](src), &dst_path[0]) != 0:
+            write_str(2, "cp: ")
+            write_str(2, cast[Ptr[uint8]](src))
+            write_str(2, " and ")
+            write_str(2, &dst_path[0])
+            write_str(2, " are the same file (not copied)\n")
             return 1
         if copy_file(src, cast[Ptr[char]](&dst_path[0])) != 0:
             return 1

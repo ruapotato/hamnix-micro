@@ -472,6 +472,8 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'mv /tmp/dir /tmp/dmoved'
     sh 'mv /tmp/copy /tmp/dtree'
     sh 'ls /tmp/dtree | sort | tr a-z A-Z'
+    sh 'cp /tmp/dtree/f1 /tmp/dtree'
+    sh 'cat /tmp/dtree/f1 | tr a-z A-Z'
     shn 'ptest peek 20000000'
     sh 'echo after the fault $status'
     # the kernel's message ring: the boot banner, the fault just reported, a
@@ -977,6 +979,8 @@ expect "cp refuses a directory without -r" $S '^cp: /tmp/dir is a directory \(no
 expect "cp -r copies a /tmp directory as a directory" $S '^in-dir$'
 expect "mv refuses a directory" $S '^mv: /tmp/dir is a directory \(not moved\)$'
 expect "mv of a file onto a directory puts it inside" $S '^COPY$'
+expect "cp of a file onto its own directory is refused" $S '^cp: /tmp/dtree/f1 and /tmp/dtree/f1 are the same file \(not copied\)$'
+expect "... and the file is not emptied" $S '^IN-DIR$'
 expect "shell: a faulting program is ended with a report" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"
 expect "shell: ... and the shell carries on, status 139" $S '^after the fault 139$'
 expect "/dev/kmesg: the boot banner is in the kernel's message ring" $S '^HAMNIX MICRO 0\.[0-9]+ \(MILESTONE'

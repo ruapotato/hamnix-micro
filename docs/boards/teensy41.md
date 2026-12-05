@@ -356,6 +356,21 @@ clock, WAIT entries and an estimated current.
   RAM 24 bytes more; every program 40 bytes more (its note), `/bin` 6,992
   bytes in all.
 
+### The Python engine's heap in PSRAM (2026-12-05; emulator only)
+
+* A process may have a **second segment** (`hmicro_seg`, system call 530;
+  handbook 5.3a): a block of its own beside the one it was loaded into,
+  under MPU region 10 (region 4 is the `/bin` window here). The shell
+  stays in on-chip RAM (`FASTMEM_hamsh`); when its block cannot grow for
+  the Python engine, the engine's heap moves to the segment, which goes
+  to PSRAM (up to `SH_PY_SEG`, 16 MB). The board measurement of
+  2026-12-05 (`tests/pycompat/bench/teensy`) had b4, b6 and b7 run out of
+  heap in a second shell (`hamsh FILE.py`) with 24 MB of PSRAM free.
+* Tested in QEMU with the Teensy's memory and the PSRAM stand-in
+  (`t41mem.sh`: `ptest seg`, a second shell's 1.2 MB list in PSRAM; the
+  benchmarks with `bench.py --check` in that image, a step of `make
+  test-teensy`).
+
 ### The USB device controller (2026-12-04; emulator only)
 
 * `soc/imxrt1062/usbdc.ad`: USB1 (ChipIdea) as a USB device behind the

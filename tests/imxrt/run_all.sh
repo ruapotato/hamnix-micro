@@ -17,6 +17,8 @@
 #   7. the Teensy's programs and kernel table sizes, in QEMU, in a memory map
 #      the size of the Teensy's, programs run in place, programs from the
 #      card; again with a PSRAM stand-in                         (t41mem.sh)
+#      and the Python benchmarks run in that image: each prints what it
+#      should, none runs out of memory          (tests/pycompat/bench.py --check)
 #   8. the kit's drivers against register models: PSRAM on FlexSPI2, the
 #      ST7796 panel and its colour console, the CardKB's codes   (kittest.sh)
 #   9. the kit as a whole system: the Teensy's memory, the panel, touch and
@@ -89,6 +91,7 @@ step pwrtest bash tests/imxrt/pwrtest.sh
 step kittest bash tests/imxrt/kittest.sh
 [ -f tests/imxrt/t41mem.sh ] && step t41mem bash tests/imxrt/t41mem.sh
 step t41mem_psram env T41_PSRAM_MB=7 bash tests/imxrt/t41mem.sh
+step t41bench python3 -I tests/pycompat/bench.py --elf build/imxrt/t41mem-psram/hmicro.elf --out build/imxrt/t41bench --check
 step kitsys bash tests/imxrt/kitsys.sh
 step audioload bash tests/imxrt/audioload.sh
 step usbdc bash tests/imxrt/usbdctest.sh

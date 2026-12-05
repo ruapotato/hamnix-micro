@@ -131,6 +131,15 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # where the memory is: the shell, and sort (may grow to 256 KB), which
     # reads the list itself
     sh 'sort /proc/blocks'
+    if [ "$PS" != 0 ]; then
+        # a process's second segment with the Teensy's MPU plan (region 10:
+        # region 4 is the flash window), in PSRAM; a second shell's Python
+        # heap that outgrows what on-chip RAM leaves it goes there
+        sh 'ptest seg'
+        sh "echo 'x = [7] * 300000' > /tmp/big.py ; echo 'print(\"big\", len(x), sum(x))' >> /tmp/big.py ; echo 'cat /proc/blocks' >> /tmp/big.py"
+        sh 'hamsh /tmp/big.py'
+        sh 'cat /proc/blocks'
+    fi
     sh 'free'
     sh 'cat /proc/meminfo'
     say 'halt 0\r'
@@ -188,6 +197,13 @@ expect "... status 126" $S '^junk status 126$'
 expect "a program copied from the card to /tmp runs from there (its code loaded into RAM)" $S '^12$'
 expect "installed: cp /bin/uname /sd/bin/myuname; myuname" $S '^Hamnix Micro$'
 if [ "$PS" != 0 ]; then
+    for l in "made, reads as zeros" "a system call takes the segment's bytes" "/proc/self/mem reads it" "/proc/blocks lists it" \
+        "grown, contents kept, new bytes zero" "a vfork child shares it, its exec leaves it" "shrunk where it lies" \
+        "more than 64 MB refused" "freed" "gone from /proc/blocks"; do
+        expect "second segment: $l" $S "^seg: $l\$"
+    done
+    expect "a second shell's Python heap of over 1 MB runs (in its second segment)" $S '^big 300000 2100000$'
+    expect "... which is in PSRAM" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh \(seg\)$'
     expect "psram: /proc/meminfo: 7 MB of PSRAM" $S '^ExtRAM: +7168 kB$'
     expect "psram: 6 MB of it program memory" $S '^ExtArena: +6144 kB$'
     expect "psram: a quarter, in whole MB, for file data (less the heap's own words)" $S '^ExtFileHeap: +102[0-4] kB$'

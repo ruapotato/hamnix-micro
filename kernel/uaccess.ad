@@ -4,7 +4,7 @@
 #
 # A pointer from an unprivileged caller is checked against what the MPU lets
 # that caller touch before the kernel uses it:
-#   * a process: its own block, and for reading only the flash window of
+#   * a process: its own block and second segment (kernel/proc.ad proc_seg), and for reading only the flash window of
 #     /bin on a board whose programs run in place (their constants are
 #     there; kernel/mpu.ad region 4);
 #   * an unprivileged thread of the kernel image: the shared user arena
@@ -30,6 +30,8 @@ def uok(addr: uint64, len: uint64, write: uint32) -> uint32:
         return 0
     if (t[0].flags & TF_PROC) != 0:
         if addr >= cast[uint64](t[0].mem_lo) and end <= cast[uint64](t[0].mem_hi):
+            return 1
+        if addr >= cast[uint64](t[0].seg_lo) and end <= cast[uint64](t[0].seg_hi) and t[0].seg_hi != 0:
             return 1
         if write == 0 and addr >= board_xip_lo() and end <= board_xip_hi():
             return 1

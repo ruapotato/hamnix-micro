@@ -37,6 +37,7 @@ extern def hmicro_test_dirty_fp()
 extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def hmicro_test_exec_dirty(path: Ptr[uint8], argv: Ptr[uint64]) -> int64
 extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64
+extern def hmicro_seg(bytes: uint64, reach: uint64) -> int64
 
 counter: uint64 = 1000              # initialised data
 zeroed: Array[64, uint32]           # bss
@@ -216,6 +217,83 @@ def t_fork(path: Ptr[uint8]) -> int32:
     if sys_waitpid(pid) == -10:
         r = r | 64                      # it is gone
     return r
+
+
+# The second segment (kernel/proc.ad proc_seg): made, written, handed to a
+# system call, read through /proc/self/mem, listed in /proc/blocks, grown
+# (the contents go with it, new memory reads as zeros), shared with a vfork
+# child whose exec does not free it, shrunk, freed.  One line per check.
+def _blocks_seg(bl: Ptr[uint8]) -> int32:
+    # 1 when /proc/blocks has a line of this process's segment ("(seg)")
+    bf: int32 = sys_open("/proc/blocks")
+    n: int64 = sys_read(bf, bl, 1023)
+    sys_close(bf)
+    k: int64 = 0
+    while k + 4 < n:
+        if bl[k] == 0x28 and bl[k + 1] == 0x73 and bl[k + 2] == 0x65 and bl[k + 3] == 0x67:
+            return 1
+        k = k + 1
+    return 0
+
+
+def t_seg() -> int32:
+    a: int64 = hmicro_seg(1000, 1048576)
+    if a == -38:
+        puts("seg: none on this board\n")
+        return 38
+    if a <= 0:
+        puts("seg: not made\n")
+        return 1
+    p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](a))
+    if p[0] == 0 and p[999] == 0:
+        puts("seg: made, reads as zeros\n")
+    msg: Ptr[uint8] = "seg: a system call takes the segment's bytes\n"
+    i: uint64 = 0
+    while msg[i] != 0:
+        p[i] = msg[i]
+        i = i + 1
+    sys_write(1, p, i)
+    fd: int32 = sys_open("/proc/self/mem")
+    w: Array[4, uint8]
+    sys_lseek(fd, a, 0)
+    if sys_read(fd, &w[0], 4) == 4 and w[0] == 0x73 and w[1] == 0x65 and w[2] == 0x67:
+        puts("seg: /proc/self/mem reads it\n")
+    sys_close(fd)
+    bl: Array[1024, uint8]
+    if _blocks_seg(&bl[0]) != 0:
+        puts("seg: /proc/blocks lists it\n")
+    p[999] = 0x5A
+    b: int64 = hmicro_seg(300000, 1048576)
+    if b > 0:
+        q: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](b))
+        if q[0] == 0x73 and q[999] == 0x5A and q[200000] == 0 and q[299999] == 0:
+            puts("seg: grown, contents kept, new bytes zero\n")
+        q[299999] = 0x11
+        child_argv[0] = cast[uint64]("/bin/ptest")
+        child_argv[1] = cast[uint64]("nop")
+        child_argv[2] = 0
+        pid: int32 = sys_rfork(0x00D)
+        if pid == 0:
+            q[1] = 0x77                 # the child reaches the parent's segment
+            sys_execve_env("/bin/ptest", &child_argv[0], cast[Ptr[uint64]](0))
+            sys_exit(127)
+        if pid > 0:
+            sys_waitpid(pid)
+        if q[1] == 0x77 and q[299999] == 0x11:
+            puts("seg: a vfork child shares it, its exec leaves it\n")
+        c: int64 = hmicro_seg(2000, 1048576)
+        if c == b and q[999] == 0x5A:
+            puts("seg: shrunk where it lies\n")
+    if hmicro_seg(0x8000000, 0) == -22:
+        puts("seg: more than 64 MB refused\n")
+    if hmicro_seg(0, 0) == 0:
+        puts("seg: freed\n")
+    gone: int32 = 1
+    if _blocks_seg(&bl[0]) != 0:
+        gone = 0
+    if gone != 0:
+        puts("seg: gone from /proc/blocks\n")
+    return 0
 
 
 def t_forkfail() -> int32:
@@ -740,6 +818,16 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             puts("mem: kernel RAM refused\n")
         sys_close(fd)
         return 0
+    if seq(cmd, "seg") != 0:
+        return t_seg()
+    if seq(cmd, "segfree") != 0:
+        # a freed segment is not ours any more: this faults
+        sa: int64 = hmicro_seg(4096, 0)
+        if sa <= 0:
+            return 1
+        hmicro_seg(0, 0)
+        sp: Ptr[volatile uint32] = cast[Ptr[volatile uint32]](cast[uint64](sa))
+        return cast[int32](sp[0] & 0x7F)
     if seq(cmd, "peek") != 0:
         # read memory this process may or may not own
         p: Ptr[volatile uint32] = cast[Ptr[volatile uint32]](parse_hex(arg))

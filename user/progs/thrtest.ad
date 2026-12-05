@@ -36,6 +36,7 @@ extern def sys_getpid() -> int32
 extern def sys_notify(handler: uint64) -> int32
 extern def sys_noted(action: int32) -> int32
 extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+extern def hmicro_seg(bytes: uint64, reach: uint64) -> int64
 
 fails: uint32 = 0
 lk: QLock
@@ -284,6 +285,40 @@ def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
 
 
 # ---- modes ---------------------------------------------------------------------------
+# The process's second segment (kernel/proc.ad proc_seg) is its threads'
+# too: one made by the first thread is written by a second, which grows
+# it (it may move); the first sees both at the address the second got.
+seg_at: volatile uint64 = 0
+
+
+def t_seg(arg: uint64) -> int64:
+    p: Ptr[volatile uint8] = cast[Ptr[volatile uint8]](seg_at)
+    p[10] = 0x42
+    b: int64 = hmicro_seg(400000, 1048576)
+    if b <= 0:
+        return 1
+    q: Ptr[volatile uint8] = cast[Ptr[volatile uint8]](cast[uint64](b))
+    q[399999] = 0x24
+    seg_at = cast[uint64](b)
+    return 0
+
+
+def m_seg() -> int32:
+    a: int64 = hmicro_seg(1000, 1048576)
+    if a == -38:
+        puts("thr seg: none on this board\n")
+        return 0
+    seg_at = cast[uint64](a)
+    tid: int32 = thr_new(t_seg, 0, 1024)
+    code: int64 = 5
+    thr_join(tid, &code)
+    q: Ptr[volatile uint8] = cast[Ptr[volatile uint8]](seg_at)
+    if code == 0 and q[10] == 0x42 and q[399999] == 0x24:
+        puts("thr seg: a thread shares the second segment and grows it\n")
+    hmicro_seg(0, 0)
+    return 0
+
+
 def m_lastexit() -> int32:
     thr_new(t_sleep42, 0, 1024)
     thr_exit(9)                         # the first thread ends; the process goes on
@@ -534,5 +569,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return m_exec()
     if seq(m, "view") != 0:
         return m_view()
-    puts("usage: thrtest [bench|lastexit|exitall|fault|guard|block|note|exec|view]\n")
+    if seq(m, "seg") != 0:
+        return m_seg()
+    puts("usage: thrtest [bench|lastexit|exitall|fault|guard|block|note|exec|view|seg]\n")
     return 2

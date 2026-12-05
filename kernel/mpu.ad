@@ -30,6 +30,11 @@
 #   7  1 KB at the bottom of the current thread's kernel stack  none / none
 #   8+ whatever the board adds (board_mpu_extra), e.g. no-access windows over
 #      address ranges where nothing answers (teensy41)
+#   S  the current process's second segment (kernel/proc.ad proc_seg),
+#      read/write, not executable, off when it has none.  S is 10 on a core
+#      with 16 regions whose programs run in place (region 4 is the flash
+#      window there), else 4, which is free while a process runs
+#      (mpu_seg_rn; 0: no segments on this board)
 #
 # Regions 0, 2 and 3 come from the board (board_mpu_{code,kram,xram}_*); the
 # shared user arena from the linker script.
@@ -93,6 +98,8 @@ mpu_enabled: uint32 = 0
 mpu_mode: uint32 = 0
 mpu_user_base: uint32 = 0
 mpu_user_size: uint32 = 0
+mpu_seg_rn: uint32 = 0              # the region of a process's second segment; 0 = none (mpu_init)
+mpu_seg_on: uint32 = 0              # it is programmed
 
 
 # log2(size) for a power of two >= 32.
@@ -151,6 +158,11 @@ def mpu_init():
     board_mpu_extra()
     mpu_user_base = ustart
     mpu_user_size = usize
+    mpu_seg_rn = 0
+    if board_mpu_xip_rasr() == 0:
+        mpu_seg_rn = 4
+    elif mpu_regions() >= 11:
+        mpu_seg_rn = 10
     mpu_mode = MPU_MODE_SHARED
     # ENABLE | PRIVDEFENA; HFNMIENA stays 0: the MPU is off inside HardFault
     # and NMI, so the fatal-fault report can always run.
@@ -171,6 +183,16 @@ def mpu_proc_rbar(base: uint32) -> uint32:
     return (base & 0xFFFFFFE0) | 0x15           # VALID | region 5
 
 
+# The same for a process's second segment (region mpu_seg_rn): read/write,
+# never executed.
+def mpu_seg_rasr(size: uint32, k: uint32) -> uint32:
+    return MPU_XN | mpu_proc_rasr(size, k)
+
+
+def mpu_seg_rbar(base: uint32) -> uint32:
+    return (base & 0xFFFFFFE0) | 0x10 | mpu_seg_rn
+
+
 # What the MPU needs to know about a thread, precomputed when the thread is
 # made so that the context switch only copies words into registers.
 class MpuCtx:
@@ -180,6 +202,8 @@ class MpuCtx:
     rbar: uint32                    # region 5 of a process (mpu_proc_rbar/_rasr)
     rasr: uint32
     r6rasr: uint32                  # RASR of region 6 when r6 != 0; 0 = the 1 KB in-image guard
+    srbar: uint32                   # region mpu_seg_rn: a process's second segment (mpu_seg_rbar/_rasr)
+    srasr: uint32                   # 0 = it has none
 
 
 mpu_r6_on: uint32 = 0               # region 6 is programmed (a user-stack guard is in place)
@@ -232,10 +256,23 @@ def mpu_switch(c: Ptr[MpuCtx]):
                 mmio_write32(MPU_RASR, board_mpu_xip_rasr())
             mpu_region(0, board_mpu_code_base(), board_mpu_code_size(), MPU_AP_PRIV_RO, 0)
             mpu_mode = MPU_MODE_PROC
+            mpu_seg_on = 0              # (region 4 was just turned off or made the flash window)
+        if c[0].srasr != 0:
+            mmio_write32(MPU_RBAR, c[0].srbar)
+            mmio_write32(MPU_RASR, c[0].srasr)
+            mpu_seg_on = 1
+        elif mpu_seg_on != 0:
+            mmio_write32(MPU_RNR, mpu_seg_rn)
+            mmio_write32(MPU_RASR, 0)
+            mpu_seg_on = 0
     elif kind == 1:
         if mpu_mode != MPU_MODE_SHARED:
             mmio_write32(MPU_RNR, 5)
             mmio_write32(MPU_RASR, 0)
+            if mpu_seg_on != 0:
+                mmio_write32(MPU_RNR, mpu_seg_rn)
+                mmio_write32(MPU_RASR, 0)
+                mpu_seg_on = 0
             mpu_region(0, board_mpu_code_base(), board_mpu_code_size(), MPU_AP_RO, 0)
             _ram_region(4, mpu_user_base, mpu_user_size, MPU_AP_FULL, MPU_XN)
             mpu_mode = MPU_MODE_SHARED

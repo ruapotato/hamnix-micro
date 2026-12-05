@@ -331,6 +331,10 @@ def _p_simple_line() -> uint32:
             lx_next()
             if lx_kind == PK_NEWLINE or lx_kind == PK_EOF:
                 break
+            if lx_nbk > 0 and _compound_kw() != 0:
+                # `{ k = k + 1 ; if k > 5 { break } }`: in braces a compound
+                # statement may follow a `;`
+                return head
             continue
         break
     if lx_kind == PK_NEWLINE:
@@ -2852,4 +2856,13 @@ def _param_form(p: uint64, e: uint64) -> int32:
         c: uint8 = lx_src[p + 1]
         if c == 45 or c == 43 or c == 61 or c == 63:
             return 1
+    return 0
+
+
+def _compound_kw() -> int32:
+    if lx_kind != PK_KW:
+        return 0
+    k: int32 = lx_op
+    if k == KW_IF or k == KW_WHILE or k == KW_FOR or k == KW_TRY or k == KW_WITH or k == KW_DEF or k == KW_CLASS:
+        return 1
     return 0

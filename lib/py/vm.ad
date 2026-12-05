@@ -959,6 +959,10 @@ def _run() -> uint32:
                 _st(cast[uint32](sb + sp * 4), V_NONE)
                 sp = sp + 1
                 ip = ip + 1
+            elif op >= OP_DUP_TOP and op <= OP_ROT_THREE or op == OP_LOAD_TRUE or op == OP_LOAD_FALSE:
+                # the stack shuffles, True and False (_shuffle)
+                sp = _shuffle(op, sb, sp)
+                ip = ip + 1
             elif op == OP_LOAD_GLOBAL or op == OP_STORE_GLOBAL:
                 # through the instruction's hint ("global names" below)
                 gw: uint32 = cast[uint32](mem + _ld(fa + 8))                     # F_GLOBALS
@@ -1317,6 +1321,36 @@ def _call_fast(op: uint32, ip: uint32) -> int32:
         py_intr = 0
         py_raise_v(E_KBINT, 0)
     return 1
+
+
+def _shuffle(op: uint32, sb: uint32, sp: uint32) -> uint32:
+    # DUP_TOP, DUP_TOP_TWO, ROT_TWO, ROT_THREE, LOAD_TRUE, LOAD_FALSE on the
+    # stack at sb (sp values); the new sp.  (Out of the dispatch loop: in it
+    # they cost the frequent instructions registers.)
+    t: uint32 = cast[uint32](sb + sp * 4)
+    if op == OP_DUP_TOP:
+        _st(t, _ld(t - 4))
+        return sp + 1
+    if op == OP_DUP_TOP_TWO:
+        _st(t, _ld(t - 8))
+        _st(t + 4, _ld(t - 4))
+        return sp + 2
+    if op == OP_ROT_TWO:
+        v: uint32 = _ld(t - 4)
+        _st(t - 4, _ld(t - 8))
+        _st(t - 8, v)
+        return sp
+    if op == OP_ROT_THREE:
+        v2: uint32 = _ld(t - 4)
+        _st(t - 4, _ld(t - 8))
+        _st(t - 8, _ld(t - 12))
+        _st(t - 12, v2)
+        return sp
+    if op == OP_LOAD_TRUE:
+        _st(t, V_TRUE)
+    else:
+        _st(t, V_FALSE)
+    return sp + 1
 
 
 def _seq_fast(op: uint32, sb: uint32, sp: uint32, mem: uint32, pa: uint32) -> int32:

@@ -2781,6 +2781,54 @@ def py_intern_bytes_heap(base: uint64, off: uint64, n: uint64) -> uint32:
 # A stable merge sort of the list's items (keys computed first when key=
 # is given); comparisons may call back into Python, so everything is on
 # the stack.
+def _sort_small(l: uint32, rev: int32) -> int32:
+    # A list of small ints only, without key=: sorted in place as the
+    # numbers they are (a small int's 32 bits order as its value; equal
+    # ones cannot be told apart, so the order among them does not matter),
+    # by heapsort: no memory, nothing that can raise.  0: not such a list.
+    a: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](py_mem) + cast[uint64](py_r(cast[uint64](l) + 8)) + 12)
+    n: uint32 = cast[uint32](py_llen(l))
+    i: uint32 = 0
+    while i < n:
+        if (a[i] & 1) == 0:
+            return 0
+        i = i + 1
+    # build the heap (a max-heap of the int32 values), then take the top off
+    st: uint32 = n / 2
+    end: uint32 = n
+    while end > 1:
+        if st > 0:
+            st = st - 1
+        else:
+            end = end - 1
+            t: uint32 = a[end]
+            a[end] = a[0]
+            a[0] = t
+        root: uint32 = st
+        while True:
+            c: uint32 = root * 2 + 1
+            if c >= end:
+                break
+            if c + 1 < end and cast[int32](a[c + 1]) > cast[int32](a[c]):
+                c = c + 1
+            if cast[int32](a[c]) <= cast[int32](a[root]):
+                break
+            t2: uint32 = a[c]
+            a[c] = a[root]
+            a[root] = t2
+            root = c
+    if rev != 0:
+        j: uint32 = 0
+        k: uint32 = n - 1
+        while j < k:
+            t3: uint32 = a[j]
+            a[j] = a[k]
+            a[k] = t3
+            j = j + 1
+            k = k - 1
+    return 1
+
+
 def _list_sort(l: uint32, key: uint32, rev: uint32) -> int32:
     if key == V_NONE:
         key = 0
@@ -2789,6 +2837,8 @@ def _list_sort(l: uint32, key: uint32, rev: uint32) -> int32:
         r = py_truthy(rev)
     n: uint64 = py_llen(l)
     if n < 2:
+        return 1
+    if key == 0 and _sort_small(l, r) != 0:
         return 1
     if py_push(l) == 0:
         return 0

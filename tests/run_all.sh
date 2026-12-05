@@ -1364,9 +1364,11 @@ grep '^handler stack\|^kernel stack of a process\|^the most user' $M | sed 's/^/
 # finished: a vfork child preempted inside exec let its parent out of rfork
 # before it counted as held (kernel/proc.ad, proc_exec; handbook 6.4).  A
 # bounded run here, and loops of the shell's own; on a hang the kernel's
-# state (Ctrl-\, kernel/kdump.ad) is in the log.
+# state (Ctrl-\, kernel/kdump.ad) is in the log.  The loops have 40 s for
+# their 500 turns (they stop at 1000): 20 s were too few on a PC loaded
+# with other emulators (400 turns, no hang).
 python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --line --count 400 --limit 30 --stall 8 $B/pipestress-line.out > /dev/null 2>&1; prc=$?
-python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --count 1000 --limit 20 --stall 8 \
+python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --count 1000 --limit 40 --stall 8 \
     --cmd 'free | wc -l' --cmd 'seq 1 300 | sort -r | head -2 | wc' $B/pipestress-loop.out > /dev/null 2>&1; prc2=$?
 pl="$(sed -n 's/^RESULT \([0-9]*\) pipelines.*/\1/p' $B/pipestress-line.out)"; pp="$(sed -n 's/^RESULT \([0-9]*\) pipelines.*/\1/p' $B/pipestress-loop.out)"
 [ $prc -eq 0 ] && [ "${pl:-0}" -ge 200 ] && ok "pipelines: ${pl} typed one by one, the next line typed while each ran: every one finished" \

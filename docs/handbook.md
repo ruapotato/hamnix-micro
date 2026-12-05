@@ -1275,7 +1275,9 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   `\n \t \r \a \e \\ \NNN`; the format again while arguments are left;
   one write, as `echo`, for a device file), `clear`, `basename PATH
   [SUFFIX]`, `dirname PATH`, and `mount` alone, which lists this process's
-  namespace (`/proc/self/ns`).
+  namespace (`/proc/self/ns`). `kill %N` (or a job's pid) waits, half a
+  second at most, for the job to end, so that its `Done` line comes at the
+  next prompt (since 2026-12-05; it came there or one prompt later).
 * **Programs:** `cat cp cut date df echo free grep head kill ls mkdir mv od
   ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix), `sleep
   setdate halt suspend idlestat mkflashfs exportfs help`, and since
@@ -1708,7 +1710,12 @@ and random bytes.
 **Output** is polled: `console_write` holds a mutex for its whole buffer
 so that messages do not interleave, and sends byte by byte through
 `board_console_putc`. Writes from interrupt handlers and before the
-scheduler runs go straight out.
+scheduler runs go straight out. A board's `board_console_putc` looks at
+the transmitter and writes the byte with interrupts masked (the QEMU
+boards' UART, the Teensy's LPUART): an interrupt that printed between
+the look and the write (the console's `^C` for Ctrl-C) filled the
+register, and the byte written after it was lost (2026-12-05; the
+`tools.ses` flake).
 
 **Input** arrives in the UART's receive interrupt
 (`uart0_rx_handler` → `console_input`) and waits in a 1024-byte ring for

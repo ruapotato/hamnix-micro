@@ -590,15 +590,21 @@ def py_str_ascii(v: uint32) -> int32:
 
 
 def py_ulen(v: uint32) -> uint64:
-    n: uint64 = py_slen(v)
+    # characters: the bytes that do not continue one (10xxxxxx); four
+    # ASCII bytes at a time (a string's bytes start 8-aligned)
+    n: uint32 = cast[uint32](py_slen(v))
     p: Ptr[uint8] = py_sptr(v)
-    c: uint64 = 0
-    i: uint64 = 0
+    w: Ptr[uint32] = cast[Ptr[uint32]](p)
+    c: uint32 = 0
+    i: uint32 = 0
+    while i + 4 <= n and (w[i >> 2] & 0x80808080) == 0:
+        c = c + 4
+        i = i + 4
     while i < n:
         if (p[i] & 0xC0) != 0x80:
             c = c + 1
         i = i + 1
-    return c
+    return cast[uint64](c)
 
 
 def py_uoff(v: uint32, ci: uint64) -> uint64:
@@ -740,7 +746,9 @@ def _fmt_int(out: Ptr[uint8], x: int64, base: int64, upper: int32) -> uint64:
     if u == 0:
         tmp[0] = 48
         n = 1
-    while u != 0:
+    # 64-bit divides (a loop of the run-time) only while the number does
+    # not fit in 32 bits; then 32-bit ones (a hardware instruction)
+    while u > 0xFFFFFFFF:
         d: uint64 = u % cast[uint64](base)
         if d < 10:
             tmp[n] = cast[uint8](48 + d)
@@ -750,6 +758,18 @@ def _fmt_int(out: Ptr[uint8], x: int64, base: int64, upper: int32) -> uint64:
             tmp[n] = cast[uint8](87 + d)
         n = n + 1
         u = u / cast[uint64](base)
+    u32: uint32 = cast[uint32](u)
+    b32: uint32 = cast[uint32](base)
+    while u32 != 0:
+        d32: uint32 = u32 % b32
+        if d32 < 10:
+            tmp[n] = cast[uint8](48 + d32)
+        elif upper != 0:
+            tmp[n] = cast[uint8](55 + d32)
+        else:
+            tmp[n] = cast[uint8](87 + d32)
+        n = n + 1
+        u32 = u32 / b32
     k: uint64 = 0
     if neg != 0:
         out[0] = 45

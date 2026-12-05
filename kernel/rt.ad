@@ -78,6 +78,13 @@ def rt_udivmod64(n: uint64, d: uint64, rem_out: Ptr[uint64]) -> uint64:
     if n < d:
         rem_out[0] = n
         return 0
+    if (n >> 32) == 0:
+        # both fit in 32 bits (d <= n): the core's own divide (the compiler
+        # makes this a 32-bit udiv, not a call back here)
+        n32: uint32 = cast[uint32](n)
+        d32: uint32 = cast[uint32](d)
+        rem_out[0] = cast[uint64](n32 % d32)
+        return cast[uint64](n32 / d32)
     q: uint64 = 0
     r: uint64 = 0
     i: int32 = 63

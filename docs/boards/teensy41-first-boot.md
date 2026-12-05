@@ -15,8 +15,8 @@ All signals are 3.3 V. **The Teensy 4.1's pins are not 5 V tolerant.**
 | Part | Its pin | Teensy 4.1 pin | Notes |
 |--|--|--|--|
 | USB-serial cable (PL2303, 3.3 V) | black, GND | GND | |
-| | green (its RX) | pin 1 (TX1) | LPUART6 = `Serial1`, 115200 8N1 |
-| | white (its TX) | pin 0 (RX1) | |
+| | white (its RX, into the PC) | pin 1 (TX1) | LPUART6 = `Serial1`, 115200 8N1; checked on the real board 2026-12-04 (the colours were the other way round here before, and nothing arrived) |
+| | green (its TX, out of the PC) | pin 0 (RX1) | |
 | | red (5 V) | **not connected** | the Teensy is powered by its USB |
 | Panel (14-pin header) | VCC | 3.3 V | the listing recommends 5 V; power it from 3.3 V, or measure that its logic outputs (MISO, touch INT/SDA) stay at 3.3 V before connecting them |
 | | GND | GND | |

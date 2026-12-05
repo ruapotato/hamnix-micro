@@ -18,9 +18,9 @@ bg() { local c0 i=0; c0=$(njobs); sh "$1"; while [ "$(njobs)" -le "$c0" ] && [ $
 # which can take seconds on a loaded machine while the sound plays on
 tapsh() { local x=$1 y=$2; shift 2; sh "echo tap $x $y > /dev/model/touch; $*"; }
 
-# the boot's text on the panel: printed before the panel was up (its reset
-# and wake-up run in the display thread), drawn once it was
-sh "grep 'Hamnix Micro 0' /dev/screen/text"
+# the shell's first lines on the panel: printed while the panel was being
+# reset and woken (386 ms of waits in the display thread), drawn once it was
+sh "echo panel-shell-lines \$(grep -c 'Type .help' /dev/screen/text); grep boot /dev/kmesg"
 
 # ---- sound (docs/audio.md; tests/imxrt/audio_check.py checks the capture) ----
 # Each part: capture on, play, wait for the ring to drain, capture off, then

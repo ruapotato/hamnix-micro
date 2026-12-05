@@ -62,6 +62,7 @@
 from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import thread_sleep, sched_now, sched_running
 from kernel.sync import mutex_lock, mutex_unlock
+from kernel.boottime import boot_mark
 from board.board import board_tee_fn, board_tee_set
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from drivers.i2c.bus import i2c_attach
@@ -131,7 +132,9 @@ def _tee(c: uint32) -> int32:
 # As the Teensy's (boards/teensy41/devices.ad): the panel's reset and
 # wake-up in the display thread, the text cells from the start.
 def _panel_hw(arg: uint32) -> int32:
-    return st7796_init(_spi_send, _dc, _rst, _ms)
+    r: int32 = st7796_init(_spi_send, _dc, _rst, _ms)
+    boot_mark("panel: set up")
+    return r
 
 
 def board_display_start() -> int32:

@@ -224,6 +224,13 @@ been the suite's recurring failure on a loaded PC):
   frame of the host tool's shared line broke. `/dev/usb/stats` now has
   `gave_up`, `gave_up_no_frames` and `lost_open` (bytes a reader with the
   port open missed), and `port_opens`.
+* **A suspend never strands the console's output**: a transfer that ends in
+  the controller poll that also reports the suspend cannot start the next
+  one; the resume starts it, and a writer facing a full ring with nothing in
+  flight starts it first (until 2026-12-05 the line stayed dead until a
+  replug, every byte dropped). The controller driver also takes a suspend
+  and a resume latched together in the right order (it ends resumed). The
+  model reproduces the poll on demand (`sysbus.usbd Suspend late`).
 * **Every NTB of a transfer is taken** (`drivers/usb/net.ad`): a host that
   sends an NTB of whole packets without an empty packet after it puts two in
   one transfer; the second's frames were lost (the test's bridge to passt

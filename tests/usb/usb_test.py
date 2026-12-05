@@ -373,6 +373,26 @@ try:
     check(re.search(r"^suspended 0$", f, re.M) is not None, "resume: seen")
     t = usb.sh("echo after-resume")
     check(t is not None and "\nafter-resume\n" in t, "USB line: works after the resume")
+    # A suspend in the same poll as a transfer done (the model does both
+    # before the driver runs: a driver that polls late on a real bus sees
+    # the same), the ring full and the writer given up on the host: after
+    # the resume what the ring holds goes and the line works.  (Until
+    # 2026-12-05 nothing started the ring again: the line was dead until a
+    # replug, every byte dropped.)
+    g0 = re.search(r"^gave_up (\d+)$", usbfile(uart), re.M)
+    cmd("sysbus.usbd HoldIn true")
+    uart.sh("seq 1 120", 120)
+    f = usbfile_until(uart, r"^gave_up %d$" % (int(g0.group(1)) + 1 if g0 else -1))
+    g1 = re.search(r"^gave_up (\d+)$", f, re.M)
+    cmd("sysbus.usbd Suspend late")
+    usbfile_until(uart, r"^suspended 1$")
+    cmd("sysbus.usbd HoldIn false")
+    cmd("sysbus.usbd Resume")
+    f = usbfile_until(uart, r"^suspended 0$")
+    t = usb.sh("echo after-a-late-suspend")
+    check(g0 and g1 and int(g1.group(1)) > int(g0.group(1)) and t is not None and "\nafter-a-late-suspend\n" in t,
+          "a transfer done and the bus suspended in one poll, the ring full: after the resume the USB line works (the writer had given up: %s -> %s)"
+          % (g0.group(1) if g0 else "?", g1.group(1) if g1 else "?"))
     # ---- the port closed: nobody waits for a host that does not read ----
     cmd("sysbus.usbd Dtr false")
     usbfile_until(uart, r"^port_open 0$")

@@ -36,7 +36,10 @@
 #     0 retires (the status stage); without it at once
 #   * bus reset: address 0, every prime cancelled, endpoints 1..7 disabled,
 #     URI and PCI; the speed full unless the host can do high speed and
-#     PORTSC1.PFSC is clear.  Suspend: PORTSC1.SUSP and SLI; resume: PCI
+#     PORTSC1.PFSC is clear.  Suspend: PORTSC1.SUSP and SLI; resume: PCI.
+#     'U' 2, n: the host's tokens of its last frame on IN endpoint n served
+#     and then the suspend, before the driver runs (a driver that polls
+#     late sees a transfer done and the bus suspended at once)
 #   * VBUS: OTGSC.BSV and BSVIS; the device is on the bus while VBUS, the
 #     pull-up (USBCMD.RS) and a powered PHY (PWD 0, CTRL without SFTRST and
 #     CLKGATE)
@@ -720,6 +723,8 @@ def _frame(p: Ptr[uint8], n: uint32):
             _bus_reset(cast[uint32](d[0]))
     elif t == 0x55:                     # 'U' suspend / resume
         if ub_attached != 0:
+            if d[0] == 2 and n >= 8 and ub_susp == 0:
+                _in_service(cast[uint32](d[1]) & 7, 8)
             if d[0] != 0 and ub_susp == 0:
                 ub_susp = 1
                 ub_sts = ub_sts | 0x100

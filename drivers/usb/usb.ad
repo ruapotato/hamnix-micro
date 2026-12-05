@@ -33,7 +33,7 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import thread_sleep
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, dt_x2, DtIn, dt_in, dt_end, dt_word
 from drivers.usb.dc import dc_start, dc_attach, dc_ep0_in, dc_ep0_out, dc_ep0_status, dc_ep0_stall, dc_set_address, dc_ep_config, dc_ep_stall, dc_devid, dc_ready_fail, dc_dma_wait, DC_EP_MAX
-from drivers.usb.acm import acm_setup, acm_data, acm_config, acm_in_done, acm_out_done, acm_render
+from drivers.usb.acm import acm_setup, acm_data, acm_config, acm_in_done, acm_out_done, acm_render, acm_resume
 from drivers.usb.raw import raw_setup, raw_data, raw_config, raw_in_done, raw_out_done, raw_init, raw_render
 from drivers.usb.net import net_setup, net_data, net_config, net_alt, net_in_done, net_out_done, net_init, net_render
 
@@ -576,6 +576,8 @@ def usb_ev_suspend(on: uint32):
     usb_susp = on
     if on != 0:
         usb_n_suspend = usb_n_suspend + 1
+    elif usb_state == USB_CONFIGURED:
+        acm_resume()
 
 
 def _attach():

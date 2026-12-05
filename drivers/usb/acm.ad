@@ -158,6 +158,12 @@ def acm_in_done(f: uint32, ep: uint32):
     _tx_start()
 
 
+# The bus resumed: what the ring holds goes (a transfer that ended in the
+# poll that saw the suspend could not start the next one).
+def acm_resume():
+    _tx_start()
+
+
 def acm_out_done(f: uint32, n: uint32):
     cons_rx_busy = 0
     cons_n_rx = cons_n_rx + cast[uint64](n)
@@ -196,6 +202,7 @@ def _host_wait(empty: uint32, irq: uint32) -> uint32:
     while usb_cons_ready() != 0:
         if (empty == 0 and cons_count < TXRING) or (empty != 0 and cons_count == 0 and cons_busy == 0):
             return 1
+        _tx_start()                 # nothing in flight (a transfer that ended while the bus was suspended): send
         # The frame number first, then what the controller has to say: a
         # packet taken in those frames is seen before they are counted.
         # Idle frames count from the last packet taken (a controller that
@@ -240,6 +247,7 @@ def usb_cons_putc(c: uint32):
         return
     irq: uint32 = cpu_irq_save()
     if cons_count >= TXRING:
+        _tx_start()                 # a full ring with nothing in flight is started first
         if cons_stalled == 0 and _host_wait(0, irq) == 0:
             cons_stalled = 1
             cons_n_gaveup = cons_n_gaveup + 1

@@ -22,7 +22,7 @@ feather-legacy) run with RENODE pointing here (tests/imxrt/usbsys.sh).  It
     the Feather's Renode model (tests/nrf52/renode/HmNrfUsbd.cs in the tag
     feather-legacy: "HmNrfUsbd host: ...", which the tests grep);
   * answers Renode's monitor on MPORT for the commands those tests use:
-    start, quit, logLevel, sysbus.power Vbus, sysbus.usbd Dtr, Suspend,
+    start, quit, logLevel, sysbus.power Vbus, sysbus.usbd Dtr, Suspend [late],
     Resume, Probe, HostPacket, HostSend, HostSendZlp, HostRecv, HostCtl,
     HostCtlResult, ConfigDesc, Rules, Resets, Setups, BytesToDevice,
     BytesFromDevice, EmptyPackets; and, for tests/imxrt/usb_t41_test.py,
@@ -515,11 +515,16 @@ class Host:
         self.state = 0
         self.settle = 19
 
-    def suspend(self):
+    def suspend(self, late=False):
         if self.state != 2:
             return
         self.suspended = True
-        self.frame("U", 0, b"\x01")
+        if late and self.consIn:
+            # the console's IN tokens of a last frame taken and the bus
+            # suspended, before the device's driver runs (the model does both)
+            self.frame("U", 0, bytes([2, self.consIn]))
+        else:
+            self.frame("U", 0, b"\x01")
         self.say("the bus is suspended")
 
     def resume(self):
@@ -721,7 +726,7 @@ class Fake:
             if c == "Dtr":
                 h.set_dtr(w[2] == "true")
             elif c == "Suspend":
-                h.suspend()
+                h.suspend(len(w) >= 3 and w[2] == "late")
             elif c == "Resume":
                 h.resume()
             elif c == "Probe":

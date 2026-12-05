@@ -281,6 +281,9 @@ def ps_at_eof() -> int32:
 
 def ps_statement() -> uint32:
     # one statement (a compound one, or the simple ones of a line chained)
+    while py_shell_syntax != 0 and _isop(O_SEMI) != 0:
+        # `def f() { } ; def g() { }`: a ; after a block
+        lx_next()
     if lx_kind == PK_INDENT:
         lx_fail("unexpected indent")
         return 0
@@ -331,7 +334,7 @@ def _p_simple_line() -> uint32:
             lx_next()
             if lx_kind == PK_NEWLINE or lx_kind == PK_EOF:
                 break
-            if lx_nbk > 0 and _compound_kw() != 0:
+            if py_shell_syntax != 0 and _compound_kw() != 0:
                 # `{ k = k + 1 ; if k > 5 { break } }`: in braces a compound
                 # statement may follow a `;`
                 return head

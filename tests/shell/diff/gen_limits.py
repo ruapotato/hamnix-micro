@@ -244,7 +244,7 @@ s = Ses("capture", "bytes $( ) takes from a program")
 for k in (30, 100, 300, 600, 1000, 2000, 5000):
     exact = sum(len(str(i)) + 1 for i in range(1, k + 1))
     s.cmd("n = -1")
-    s.cmd("x = $(seq 1 %d) ; n = len(x)" % k)
+    s.cmd("x = $(seq 1 %d) ; n = len(str(x))" % k)   # (len() of a command result counts its lines)
     s.check(exact, "echo CAP $n", r"^CAP (%d|%d)$" % (exact, exact - 1))
     s.cmd("x = 0")
 s.done()

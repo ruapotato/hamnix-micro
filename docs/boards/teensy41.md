@@ -90,7 +90,8 @@ In this order. Each step tells you how far the boot got:
    `sd: no usable card (error N at CMDm); no /sd`. Without a card the latter
    is expected and harmless.
 4. **The boot report**, for example (values are what the ROM leaves; these
-   are the first real measurements of the board):
+   are the first real measurements of the board; since 2026-12-04 it is in
+   `/dev/kmesg` only, and the measured lines need `T41_BOOT_MEASURE = 1`):
    ```
    clocks as the boot ROM left them (computed from CCM registers):
      PLL1 (ARM)  ...
@@ -284,7 +285,9 @@ and its existing checks.
   `build/imxrt/kit/draw.png`.
 * **LPSPI clock root**: 132 MHz (was 66), the reference manual's limit.
 * **First-boot LED stages**: 2, 3, 4 flashes after the RAM set-up, the
-  console and the kernel.
+  console and the kernel; off since 2026-12-04 (`T41_STAGE_FLASHES = 1`
+  for bring-up), with the boot measurements (`T41_BOOT_MEASURE`): the boot
+  is about 0.15 s instead of 5.7 s ([`teensy41-first-boot.md`](teensy41-first-boot.md#the-boots-time)).
 
 ## 8. Notes for the HackerSlide board (i.MX RT1176)
 

@@ -86,8 +86,20 @@ def kmsg_store(c: uint32):
     cpu_irq_restore(irq)
 
 
+# Hamnix Micro (2026-12-04): while kquiet is set, kernel messages go to
+# /dev/kmesg only, not to the console line: a board's detailed boot report
+# (the Teensy's clock table) costs its bytes' time on a 115200-baud line.
+kquiet_on: uint32 = 0
+
+
+def kquiet(on: uint32):
+    kquiet_on = on
+
+
 def kputc(c: uint32):
     kmesg_put(c)
+    if kquiet_on != 0:
+        return
     if kmsg_on != 0:
         kmsg_store(c)
         return

@@ -119,6 +119,11 @@ kmax="$(sed -n 's/.*the most an ended process used: \([0-9]*\)$/\1/p' $B/shell.t
 kof="$(sed -n 's/^kernel stack of a process: \([0-9]*\) bytes above.*/\1/p' $B/shell.txt | tail -1)"
 echo "[kitsys] info: kernel stack: the deepest an ended process or thread used: ${kmax:-?} of ${kof:-?} bytes"
 [ -n "$kmax" ] && [ -n "$kof" ] && [ $((kmax * 3 / 2)) -le "$kof" ] && ok "kernel stacks: the deepest use in the session (${kmax} bytes) leaves half again as much to spare (${kof})" || bad "kernel stacks: ${kmax:-?} of ${kof:-?} bytes used: less than half again to spare"
+# the panel's set-up ran after the boot went on: its mark comes after the
+# scheduler started (kernel/boottime.ad's lines, in the order written)
+bl="$(grep -a '^boot: [0-9]* us ' $B/shell.txt)"
+[ -n "$(echo "$bl" | sed -n '/kernel: starting the scheduler/,$p' | grep 'panel: set up')" ] && ok "panel: set up in the display thread after the scheduler started ($(echo "$bl" | grep 'panel: set up' | awk '{print $2}') us; the shell's first read at $(echo "$bl" | grep 'console: first read' | awk '{print $2}') us)" || bad "panel: its set-up is not after the scheduler's start in the boot time line: $(echo "$bl" | tr '\n' '|')"
+grep -qE '^panel-shell-lines [1-9]' $B/shell.txt && ok "panel: the shell's first lines, printed while the panel was still being set up (in the display thread), are in its text cells" || bad "panel: the shell's first lines are not on the panel ($(grep -a '^panel-shell-lines' $B/shell.txt))"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"
 exit $fails

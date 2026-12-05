@@ -587,6 +587,12 @@ def _text_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 # screen cleared to black.  ccon_start does this with kernel memory; the kit
 # test (tests/imxrt/kittest_main.ad) with its own.
 def ccon_setup(cells: uint64, pix: uint64):
+    _cells_setup(cells, pix)
+    st7796_fill(0x0000, cast[Ptr[uint8]](cc_pix), CC_RUN * CC_CW * CC_CH * 2)
+    cc_on = 1
+
+
+def _cells_setup(cells: uint64, pix: uint64):
     cc_cols = st_w / CC_CW
     cc_rows = st_h / CC_CH
     if cc_cols > CC_COLS_MAX:
@@ -607,14 +613,12 @@ def ccon_setup(cells: uint64, pix: uint64):
     while y < CC_ROWS_MAX:
         cc_d1[y] = 0
         y = y + 1
-    st7796_fill(0x0000, cast[Ptr[uint8]](cc_pix), CC_RUN * CC_CW * CC_CH * 2)
     cc_x = 0
     cc_y = 0
     cc_cur_x = 0xFFFF
     cc_cur_y = 0xFFFF
     cc_full = 1
     cc_pending = 1
-    cc_on = 1
 
 
 # Start the console on an initialised ST7796 (st7796_init returned 0).
@@ -638,4 +642,61 @@ def ccon_start() -> int32:
     devtree_add("screen/text", cast[uint64](&_text_rd), cast[uint64](&_text_wr), 0)
     # above the processes (priority 4), as the e-paper console's thread
     thread_create("display", cast[uint64](&_cc_main), 0, 3, 2048, 0)
+    return 0
+
+
+# Hamnix Micro (2026-12-04): the console on a panel that is not set up yet.
+# The text cells start at once (console output from now on lands in them),
+# and the display thread first runs `hw` -- the panel's reset and wake-up,
+# 386 ms of waits on the ST7796, which there sleep instead of holding up
+# the boot -- with st_lock held, clears the screen and draws every cell:
+# what was printed meanwhile shows when the panel is ready.  If `hw` fails
+# the console stays off the panel (`ccon_failed`).
+cc_hw: Fn[int32, uint32]
+ccon_failed: uint32 = 0
+
+
+def ccon_start_later(hw: Fn[int32, uint32]) -> int32:
+    cols: uint32 = st_w / CC_CW
+    rows: uint32 = st_h / CC_CH
+    if cols > CC_COLS_MAX:
+        cols = CC_COLS_MAX
+    if rows > CC_ROWS_MAX:
+        rows = CC_ROWS_MAX
+    cells: uint64 = kmalloc(cast[uint64](cols * rows * 2))
+    pix: uint64 = kmalloc(cast[uint64](CC_RUN * CC_CW * CC_CH * 2))
+    if cells == 0 or pix == 0:
+        return -1
+    cc_hw = hw
+    wq_init(&cc_wq)
+    _cells_setup(cells, pix)
+    cc_hold = 1                         # cells only, nothing drawn, until the panel is up
+    cc_on = 1
+    proc_screen_fn = ccon_text
+    proc_screen_set = 1
+    devtree_add("screen/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
+    devtree_add("screen/text", cast[uint64](&_text_rd), cast[uint64](&_text_wr), 0)
+    thread_create("display", cast[uint64](&_cc_main_later), 0, 3, 2048, 0)
+    return 0
+
+
+def _cc_main_later(arg: uint64) -> int64:
+    mutex_lock(&st_lock)
+    h: Fn[int32, uint32] = cc_hw
+    r: int32 = h(0)
+    if r == 0:
+        st7796_fill(0x0000, cast[Ptr[uint8]](cc_pix), CC_RUN * CC_CW * CC_CH * 2)
+    irq: uint32 = cpu_irq_save()
+    if r != 0:
+        cc_on = 0
+        ccon_failed = 1
+    else:
+        cc_hold = 0
+        cc_full = 1
+        cc_pending = 1
+    cpu_irq_restore(irq)
+    mutex_unlock(&st_lock)
+    if r != 0:
+        return 0
+    _cc_main(0)
     return 0

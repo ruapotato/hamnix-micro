@@ -1708,7 +1708,12 @@ and random bytes.
 **Output** is polled: `console_write` holds a mutex for its whole buffer
 so that messages do not interleave, and sends byte by byte through
 `board_console_putc`. Writes from interrupt handlers and before the
-scheduler runs go straight out.
+scheduler runs go straight out. A board's `board_console_putc` looks at
+the transmitter and writes the byte with interrupts masked (the QEMU
+boards' UART, the Teensy's LPUART): an interrupt that printed between
+the look and the write (the console's `^C` for Ctrl-C) filled the
+register, and the byte written after it was lost (2026-12-05; the
+`tools.ses` flake).
 
 **Input** arrives in the UART's receive interrupt
 (`uart0_rx_handler` → `console_input`) and waits in a 1024-byte ring for

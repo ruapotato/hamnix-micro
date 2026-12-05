@@ -26,7 +26,10 @@ answer K-1 and answer K.  Session lines:
     # comment
 
 A command that does not answer in time is recorded as `--- TIMEOUT`; the
-driver then types Ctrl-C and goes on.  Exit status 0 always (the comparison
+driver then types Ctrl-C, waits for the mark typed ahead to be answered and
+the prompt to come back, and types Enter; if the mark is not answered in 5 s,
+Ctrl-C and Enter.  What the console prints after the timeout is the next
+command's.  Exit status 0 always (the comparison
 is compare.py's); 2 when the shell never showed its first prompt."""
 import os, re, select, socket, subprocess, sys, time
 
@@ -202,8 +205,22 @@ for line in open(session):
         for l in clean(bytes(buf[pos:])):
             if l: out.write(l + "\n")
         out.write("--- TIMEOUT\n")
-        send(b"\x03"); pump(0.5); send(b"\x03\r"); pump(0.5)
+        # What the console prints from here on belongs to the next command:
+        # Ctrl-C (the kernel's "^C"), the answer to the mark typed ahead,
+        # the prompt, and an empty line's prompt.  A second Ctrl-C (with
+        # Enter, for a program that reads the console) only when the shell
+        # has not answered the mark within 5 s: it used to follow the first
+        # after whatever output came first, and then found the shell at the
+        # prompt, or still finishing the interrupted line (tools.ses,
+        # ptest block).
         pos = len(buf)
+        send(b"\x03")
+        m2 = wait(rb"QQQ-%d (-?[0-9]+)\r?\n[^\n]*\$ " % k, 5, pos)
+        if m2:
+            send(b"\r")
+            wait(rb"\n[^\n]*\$ ", 5, m2.end())
+        else:
+            send(b"\x03\r"); pump(0.5)
     out.flush()
 if proc:
     proc.kill(); proc.wait()

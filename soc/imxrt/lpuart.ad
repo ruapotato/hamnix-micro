@@ -16,6 +16,7 @@
 
 from soc.imxrt.reg import reg_rd, reg_wr
 from soc.imxrt.delay import delay_us
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
 
 LPUART_GLOBAL: uint64 = 0x08
 LPUART_PINCFG: uint64 = 0x0C
@@ -129,14 +130,23 @@ def lpuart_init(base: uint64, clk_hz: uint32, baud: uint32) -> int32:
 # that cannot be queued in time is dropped and counted: console output must
 # never hang the kernel on a dead line.
 def lpuart_putc(base: uint64, c: uint32):
+    # The last look at the transmit register and the write with interrupts
+    # masked: an interrupt that prints in between (the console's "^C")
+    # would otherwise take the room this byte was going to have.
     waited: uint32 = 0
-    while (reg_rd(base + LPUART_STAT) & LPUART_STAT_TDRE) == 0:
-        if waited >= LPUART_TX_TIMEOUT_US:
-            lpuart_tx_timeouts = lpuart_tx_timeouts + 1
+    while True:
+        while (reg_rd(base + LPUART_STAT) & LPUART_STAT_TDRE) == 0:
+            if waited >= LPUART_TX_TIMEOUT_US:
+                lpuart_tx_timeouts = lpuart_tx_timeouts + 1
+                return
+            delay_us(1)
+            waited = waited + 1
+        irq: uint32 = cpu_irq_save()
+        if (reg_rd(base + LPUART_STAT) & LPUART_STAT_TDRE) != 0:
+            reg_wr(base + LPUART_DATA, c & 0xFF)
+            cpu_irq_restore(irq)
             return
-        delay_us(1)
-        waited = waited + 1
-    reg_wr(base + LPUART_DATA, c & 0xFF)
+        cpu_irq_restore(irq)
 
 
 # Wait (bounded) until everything queued has left the shift register.

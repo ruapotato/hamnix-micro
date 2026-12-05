@@ -13867,20 +13867,24 @@ def _intr_on():
     _intr_depth = _intr_depth + 1
     if _intr_depth > 1:
         return
+    # the handler first: a Ctrl-C that comes as soon as the terminal is
+    # ours must find it in place, or it ends the shell
+    sys_notify(cast[uint64](&_hamsh_on_note))
     me: int32 = sys_getpid()
     sys_setpgid(0, me)
     sh_tty_pgid = me
     sys_tcsetpgrp(me)
-    sys_notify(cast[uint64](&_hamsh_on_note))
 
 
 def _intr_off():
     _intr_depth = _intr_depth - 1
     if _intr_depth > 0:
         return
-    sys_notify(0)
+    # the terminal given back before the handler goes (the other order left
+    # a moment in which a Ctrl-C ended the shell: tools.ses, ptest block)
     sh_tty_pgid = 1
     sys_tcsetpgrp(1)
+    sys_notify(0)
 
 
 def hamsh_run_text(buf: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:

@@ -58,7 +58,7 @@ from lib.py.vm import (
 )
 from lib.py.comp import py_compile
 from lib.py.io import py_open, py_os_call, py_file_method
-from lib.py.cmd import py_cmdres_method, py_shv_method, py_shm_call, py_ns_method
+from lib.py.cmd import py_cmdres_method, py_ns_method
 from lib.py.pstruct import py_struct_call
 
 extern def pyport_shell(line: Ptr[uint8], n: uint64) -> int32
@@ -459,7 +459,7 @@ def py_cls_is_builtin(cls: uint32) -> int32:
 # --- the built-in names ------------------------------------------------------------
 # Functions: their number is their place in this list (+ 1).
 def _bi_names() -> Ptr[uint8]:
-    return "abs all any bin callable chr dir divmod enumerate filter format getattr globals hasattr hash hex id input isinstance issubclass iter len locals map max min next oct ord pow print repr reversed round setattr sorted sum zip delattr vars __build_class__ __import__ __replshow__ exec eval open"
+    return "abs all any bin callable chr dir divmod enumerate filter format getattr globals hasattr hash hex id input isinstance issubclass iter len locals map max min next oct ord pow print repr reversed round setattr sorted sum zip delattr vars __build_class__ __import__ __replshow__ exec eval open mounts binds"
 
 
 BI_ABS: uint32 = 1
@@ -508,6 +508,8 @@ BI_REPLSHOW: uint32 = 43
 BI_EXEC: uint32 = 44
 BI_EVAL: uint32 = 45
 BI_OPEN: uint32 = 46
+BI_MOUNTS: uint32 = 47     # hamsh: the mount points of a namespace template (kept: none)
+BI_BINDS: uint32 = 48
 
 # Type names available as builtins: the class of the tag in _type_tags.
 def _bt_names() -> Ptr[uint8]:
@@ -1056,6 +1058,10 @@ def _bi_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         return _exec(base, np, cast[int32](id == BI_EVAL))
     if id == BI_OPEN:
         return py_open(base, n, kwn)
+    if id == BI_MOUNTS or id == BI_BINDS:
+        # a template's mount points were listed by the shell's evaluator
+        # before 2026-12-04; a template is the block now: an empty list
+        return py_list_new(0)
     return py_raise_c(E_NOTIMPL, "builtin not implemented")
 
 
@@ -1756,14 +1762,6 @@ def _method_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         return py_struct_call(id - 620, base, n, kwn)
     if id >= 670 and id < 680:
         return py_ns_method(id - 670, base, n, kwn)
-    if id >= 650 and id < 660:
-        if n < 1:
-            return py_raise_c(E_TYPE, "method needs an object")
-        return py_shv_method(id - 650, base, n, kwn)
-    if id >= 660 and id < 670:
-        if n < 1:
-            return py_raise_c(E_TYPE, "method needs an object")
-        return py_shm_call(id - 660, base, n, kwn)
     if id >= 630 and id < 650:
         if n < 1:
             return py_raise_c(E_TYPE, "method needs an object")

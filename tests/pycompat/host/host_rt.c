@@ -130,11 +130,6 @@ void pyport_shvar_item(const char *p, unsigned long n) {
     memcpy(shv_buf + shv_len, p, n); shv_len += n; shv_buf[shv_len] = 0;
     setenv(shv_name, shv_buf, 1);
 }
-/* values of hamsh's runtime: none on the PC */
-long pyport_eval(const char *line, unsigned long n, unsigned long *out) { return -1; }
-void pyport_eval_item(unsigned long i, unsigned long *out) { out[0] = 0; out[1] = 0; }
-void pyport_render(unsigned long i, unsigned long *out) { out[0] = (unsigned long)""; out[1] = 0; }
-long pyport_is_rtfunc(const char *name) { return 0; }
 /* namespaces: a plain fork on the PC */
 long pyport_ns_fork(long clean, long detached) { fflush(stdout); return fork(); }
 void pyport_exit(long st) { fflush(stdout); _exit((int)st); }

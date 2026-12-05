@@ -2,6 +2,8 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Namespaces
 
+> **The Feather nRF52840 is retired** (2026-12-05, [`decisions/2026-12-05-feather-legacy.md`](decisions/2026-12-05-feather-legacy.md)). What this page says about it is a record of what ran there; the files it names for it (`soc/nrf52/`, `tests/nrf52/`, `boards/feather_nrf52840/`, `tools/hmflash.py`, `make test-nrf52`) are in the tag `feather-legacy`.
+
 Status (version 0.7): emulator-tested (QEMU's Cortex-M7 and Cortex-M4
 machines; the Feather nRF52840 image in Renode). On a real board only
 this much has run: `bind /proc /tmp`, `ls /tmp` and `unmount /tmp` on a

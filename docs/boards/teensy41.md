@@ -2,14 +2,14 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Hamnix Micro on the Teensy 4.1
 
-**Status: UNTESTED ON HARDWARE.** The development kit's first boot (wiring,
-LED stages, what to type) is in [`teensy41-first-boot.md`](teensy41-first-boot.md).
-Nothing in this port has run on a Teensy
-(the Feather nRF52840 is the only board Hamnix Micro has run on; how the
-system works in general is in [`../handbook.md`](../handbook.md)).
-It builds, it links at the right addresses, and every piece that could be
-checked without the board was checked (section 6). The first power-up is
-the first real test; section 5 is the order in which to find out what works.
+**Status: first run on the real board on 2026-12-04**; what ran is at the
+top of [`teensy41-first-boot.md`](teensy41-first-boot.md), which also has
+the wiring and what to type. Since the Feather nRF52840 was retired
+(2026-12-05) the Teensy is the only real board on main. How the system
+works in general is in [`../handbook.md`](../handbook.md). The rest of
+this page was written before the board arrived: every piece that could be
+checked without the board was checked (section 6), and section 5 is the
+order in which the first power-up was to find out what works.
 
 | | |
 |--|--|

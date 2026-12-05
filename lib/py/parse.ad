@@ -262,6 +262,7 @@ def _ok() -> int32:
 
 # --- statements -------------------------------------------------------------------
 def ps_start():
+    ps_nbrace = 0
     # first token of the input; the tree's raw object of an earlier compile
     # may have been collected since
     _pn_raw = 0
@@ -423,10 +424,20 @@ def _colon_block() -> uint32:
     return b
 
 
+ps_nbrace: int32 = 0       # { } blocks being parsed (a command line ends at the } of one)
+
+
 def _brace_block() -> uint32:
     # the current token is the `{` of a block
     if lx_block_open() == 0:
         return 0
+    ps_nbrace = ps_nbrace + 1
+    b0: uint32 = _brace_block2()
+    ps_nbrace = ps_nbrace - 1
+    return b0
+
+
+def _brace_block2() -> uint32:
     lx_next()
     head: uint32 = 0
     tail: uint32 = 0
@@ -2336,7 +2347,7 @@ def _cmd_end2(p: uint64) -> uint64:
             d = d - 1
         elif c == 125:
             if d <= 0:
-                if lx_nbk > 0:
+                if ps_nbrace > 0:
                     return p
             d = d - 1
         elif (c == 59 or c == 10 or c == 13) and d <= 0:

@@ -590,15 +590,21 @@ def py_str_ascii(v: uint32) -> int32:
 
 
 def py_ulen(v: uint32) -> uint64:
-    n: uint64 = py_slen(v)
+    # characters: the bytes that do not continue one (10xxxxxx); four
+    # ASCII bytes at a time (a string's bytes start 8-aligned)
+    n: uint32 = cast[uint32](py_slen(v))
     p: Ptr[uint8] = py_sptr(v)
-    c: uint64 = 0
-    i: uint64 = 0
+    w: Ptr[uint32] = cast[Ptr[uint32]](p)
+    c: uint32 = 0
+    i: uint32 = 0
+    while i + 4 <= n and (w[i >> 2] & 0x80808080) == 0:
+        c = c + 4
+        i = i + 4
     while i < n:
         if (p[i] & 0xC0) != 0x80:
             c = c + 1
         i = i + 1
-    return c
+    return cast[uint64](c)
 
 
 def py_uoff(v: uint32, ci: uint64) -> uint64:

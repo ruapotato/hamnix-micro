@@ -33,6 +33,7 @@ from lib.py.ops import (
 from lib.py.vm import (
     py_call0, py_call1, py_call2, py_call_n, py_exc_now, py_exc_clear, py_exc_args,
     py_exc_new, py_print_exc, py_exec_source, py_run_code, py_handled, py_fp, F_GLOBALS, py_vm_idle,
+    py_rel_p, py_rel_n,
     py_err_bytes, py_calls,
 )
 from lib.py.comp import py_compile, py_syntax_line, py_comp_file
@@ -1497,9 +1498,25 @@ def py_run_file(path: Ptr[uint8]) -> int32:
         pyport_read_done(src, n)
         return 1
     py_dict_set(g, py_name(N_FILE), fn)
+    py_rel_p = src
+    py_rel_n = n
     r: uint32 = py_exec_source(cast[Ptr[uint8]](src), n, fn, g, 0)
-    pyport_read_done(src, n)
+    if py_rel_p != 0:
+        pyport_read_done(src, n)
+        py_rel_p = 0
     return _finish(r)
+
+
+def py_run_text_rel(src: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:
+    # py_run_text, and src given back to the port (pyport_read_done) as soon
+    # as it is compiled
+    py_rel_p = cast[uint64](src)
+    py_rel_n = n
+    r: int32 = py_run_text(src, n, repl, fname)
+    if py_rel_p != 0:
+        pyport_read_done(py_rel_p, py_rel_n)
+        py_rel_p = 0
+    return r
 
 
 def py_run_text(src: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:

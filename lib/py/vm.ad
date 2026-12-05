@@ -2124,6 +2124,10 @@ def py_run_code(code: uint32, globals: uint32) -> uint32:
     return py_call_n(0, 0)
 
 
+py_rel_p: uint64 = 0      # a source to give back (pyport_read_done) once compiled
+py_rel_n: uint64 = 0
+
+
 def py_exec_source(src: Ptr[uint8], n: uint64, file: uint32, globals: uint32, repl: int32) -> uint32:
     # compile and run; the result, or 0 with an exception pending
     py_root[R_TB] = 0
@@ -2133,6 +2137,11 @@ def py_exec_source(src: Ptr[uint8], n: uint64, file: uint32, globals: uint32, re
     code: uint32 = py_compile(src, n, file, repl)
     # (a compile that failed may leave what it was building on the stack)
     py_sp = sp0
+    if py_rel_p != 0:
+        # the source is not needed once compiled: the port may have it
+        # back before the program runs (a long script must not pin it)
+        pyport_read_done(py_rel_p, py_rel_n)
+        py_rel_p = 0
     globals = _pop()
     if code == 0:
         return 0

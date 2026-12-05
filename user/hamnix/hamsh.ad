@@ -46,7 +46,7 @@ from board.shell import (
 # The Python core (lib/py, docs/hamsh-python.md): `hamsh FILE.py`, `py`.
 from lib.py.shell import (
     hpy_have, hpy_start, hpy_started, hpy_run_file, hpy_set_argv, hpy_path_add, hpy_run_string,
-    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt,
+    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt, hpy_trim, hpy_run_text_rel,
 )
 
 # Memory measurement (empty functions unless built with SHMEM_STAT=1).
@@ -666,7 +666,9 @@ def _shm_used(g: uint64) -> uint64:
             return comp_dn
         return comp_out_n
     if g == G_PY:
-        return hpy_rsize()
+        # the engine sizes its region itself (hpy_trim between lines): the
+        # group follows it (trim's want = this and a half again)
+        return hpy_rsize() * 2 / 3
     return 0
 
 
@@ -12633,9 +12635,7 @@ def builtin_source(argc: int32) -> int32:
         errstr_set("source: out of memory")
         write_str(2, "hamsh: source: out of memory: the script was NOT run\n")
         return 1
-    if got > 0:
-        hamsh_run_text(str_ptr(off), cast[uint64](got), 0, cast[Ptr[uint8]](path))
-    str_read_done(off, cast[uint64](got))
+    hamsh_run_read(off, got, cast[Ptr[uint8]](path))
     return 0
 
 
@@ -19839,6 +19839,7 @@ _cap_path: Array[48, uint8]
 def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) -> int64:
     if capture == 0:
         r: int32 = _cmd_run(line, n)
+        _shv_clear(line, n)
         _cmd_interrupted()
         if r != 0:
             return -1000 - cast[int64](eval_status)
@@ -19878,6 +19879,7 @@ def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) ->
         i = i + 1
     _cap_line[q] = 0
     r2: int32 = _cmd_run(&_cap_line[0], q)
+    _shv_clear(line, n)
     st: int64 = cast[int64](eval_status)
     _cmd_interrupted()
     fd: int32 = sys_open(cast[Ptr[char]](pb))
@@ -19968,7 +19970,9 @@ def pyport_eval(line: Ptr[uint8], n: uint64, out: Ptr[uint64]) -> int64:
         i = i + 1
     _ev_line[q] = 0
     eval_status = 0
+    scope_unset(str_intern_cstr("_r"))
     run_source(&_ev_line[0], q)
+    _shv_clear(line, n)
     if eval_status != 0:
         return -1
     v: int32 = scope_get(str_intern_cstr("_r"))
@@ -20016,11 +20020,40 @@ def pyport_render(idx: uint64, out: Ptr[uint64]):
     out[1] = cstr_len(r)
 
 
+_shv_used: Array[64, uint8]
+_shv_any: int32 = 0
+
+
+def _shv_clear(line: Ptr[uint8], n: uint64):
+    # the _hN variables a command line used (its ${_hN}) are dropped when it
+    # has run (a capture inside it has its own)
+    if _shv_any == 0:
+        return
+    i: uint64 = 0
+    while i + 4 < n:
+        if line[i] == 36 and line[i + 1] == 123 and line[i + 2] == 95 and line[i + 3] == 104:
+            k: uint64 = i + 4
+            v: uint64 = 0
+            while k < n and line[k] >= 48 and line[k] <= 57:
+                v = v * 10 + cast[uint64](line[k] - 48)
+                k = k + 1
+            if k > i + 4 and v < 64 and _shv_used[v] != 0:
+                scope_unset(_shv_ref(v))
+                _shv_used[v] = 0
+            i = k
+            continue
+        i = i + 1
+
+
 def pyport_shvar(idx: uint64, p: Ptr[uint8], n: uint64):
+    _shv_used[idx & 63] = 1
+    _shv_any = 1
     scope_set(_shv_ref(idx), v_str_ref(str_intern_n(p, n)))
 
 
 def pyport_shvar_list(idx: uint64):
+    _shv_used[idx & 63] = 1
+    _shv_any = 1
     _shv_name = _shv_ref(idx)
     _shv_list = v_list_begin()
     scope_set(_shv_name, _shv_list)
@@ -20285,6 +20318,33 @@ def hamsh_run_text(buf: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -
         return run_source(buf, n)
     _intr_on()
     st: int32 = hpy_run_text(buf, n, repl, fname)
+    _intr_off()
+    if _intr_depth == 0 and repl != 0:
+        # the line is done: the engine's heap and the shell's arenas trimmed
+        hpy_trim()
+        shm_trim()
+    if hpy_exit_asked() != 0:
+        eval_status = st
+        return 1
+    if st != 0:
+        eval_status = st
+        hpy_set_status(cast[int64](st))
+    return 0
+
+
+def hamsh_run_read(off: uint64, got: int64, fname: Ptr[uint8]) -> int32:
+    # a file read into the string arena (str_read_fd), run and given back:
+    # on the engine as soon as it is compiled, so that a long script does
+    # not pin the arena while it runs
+    if got <= 0:
+        str_read_done(off, cast[uint64](0))
+        return 0
+    if hpy_have() == 0 or _py_up() == 0:
+        r0: int32 = run_source(str_ptr(off), cast[uint64](got))
+        str_read_done(off, cast[uint64](got))
+        return r0
+    _intr_on()
+    st: int32 = hpy_run_text_rel(str_ptr(off), cast[uint64](got), 0, fname)
     _intr_off()
     if hpy_exit_asked() != 0:
         eval_status = st
@@ -20644,10 +20704,7 @@ def _run_rc_path(path: Ptr[char]) -> int32:
     if got < 0:
         write_str(2, "hamsh: out of memory: the script was NOT run\n")
         return 1
-    ex: int32 = 0
-    if got > 0:
-        ex = hamsh_run_text(str_ptr(off), cast[uint64](got), 0, cast[Ptr[uint8]](path))
-    str_read_done(off, cast[uint64](got))
+    ex: int32 = hamsh_run_read(off, got, cast[Ptr[uint8]](path))
     if ex != 0:
         return 2
     return 1

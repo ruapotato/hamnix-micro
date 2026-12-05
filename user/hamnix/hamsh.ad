@@ -19677,9 +19677,9 @@ lex_words_mode: int32 = 0      # lexing a command line of the language: digits m
 
 
 # `V=x W=y cmd ARGS`: the environment of one command (as sh does)
-_pfx_name: Array[512, uint8]     # the names set (64 bytes each; the arenas may be recycled by the run)
-_pfx_old: Array[8, int64]        # the value before (-1: none), kept as its own text
-_pfx_oldv: Array[2048, uint8]
+_pfx_name: Array[192, uint8]     # the names set (48 bytes each; the arenas may be recycled by the run)
+_pfx_old: Array[4, int64]        # the value before (-1: none), kept as its own text
+_pfx_oldv: Array[512, uint8]
 _pfx_buf: Array[256, uint8]
 
 
@@ -19687,7 +19687,7 @@ def _cmd_prefix(line: Ptr[uint8], n: uint64, k_out: Ptr[int32]) -> uint64:
     # set the leading NAME=VALUE words; returns where the command starts
     i: uint64 = 0
     k: int32 = 0
-    while i < n and k < 8:
+    while i < n and k < 4:
         while i < n and (line[i] == 32 or line[i] == 9):
             i = i + 1
         s: uint64 = i
@@ -19712,9 +19712,9 @@ def _cmd_prefix(line: Ptr[uint8], n: uint64, k_out: Ptr[int32]) -> uint64:
         if e >= n:
             i = s
             break                  # `V=x` alone is no prefix
-        nm: Array[64, uint8]
+        nm: Array[48, uint8]
         m: uint64 = 0
-        while s + m < i and m < 63:
+        while s + m < i and m < 47:
             nm[m] = line[s + m]
             m = m + 1
         nm[m] = 0
@@ -19738,17 +19738,17 @@ def _cmd_prefix(line: Ptr[uint8], n: uint64, k_out: Ptr[int32]) -> uint64:
         ku: uint64 = cast[uint64](k)
         m2: uint64 = 0
         while m2 <= m:
-            _pfx_name[ku * 64 + m2] = nm[m2]
+            _pfx_name[ku * 48 + m2] = nm[m2]
             m2 = m2 + 1
         _pfx_old[ku] = -1
         ov: Ptr[uint8] = env_get(&nm[0])
         if cast[uint64](ov) != 0:
             _pfx_old[ku] = 0
             m2 = 0
-            while ov[m2] != 0 and m2 < 255:
-                _pfx_oldv[ku * 256 + m2] = ov[m2]
+            while ov[m2] != 0 and m2 < 127:
+                _pfx_oldv[ku * 128 + m2] = ov[m2]
                 m2 = m2 + 1
-            _pfx_oldv[ku * 256 + m2] = 0
+            _pfx_oldv[ku * 128 + m2] = 0
         env_set(&nm[0], &_pfx_buf[0])
         k = k + 1
         i = e
@@ -19760,9 +19760,9 @@ def _cmd_prefix_undo(k: int32):
     while k > 0:
         k = k - 1
         ku: uint64 = cast[uint64](k)
-        nm: Ptr[uint8] = &_pfx_name[ku * 64]
+        nm: Ptr[uint8] = &_pfx_name[ku * 48]
         if _pfx_old[ku] >= 0:
-            env_set(nm, &_pfx_oldv[ku * 256])
+            env_set(nm, &_pfx_oldv[ku * 128])
         else:
             idx: int64 = env_find(nm)
             if idx >= 0:

@@ -64,6 +64,24 @@ class Xfer:
         self.data, self.zlp, self.sent = data, zlp, 0
 
 
+def tty_echo(b):
+    """What a Linux terminal line in its default mode (icrnl echo echoctl
+    onlcr) sends back for the bytes b it receives."""
+    o = bytearray()
+    for c in b:
+        if c in (13, 10):
+            o += b"\r\n"
+        elif c == 9:
+            o.append(9)
+        elif c < 32:
+            o += bytes([94, c ^ 64])
+        elif c == 127:
+            o += b"^?"
+        else:
+            o.append(c)
+    return bytes(o)
+
+
 def hx(b):
     return " ".join("%02x" % x for x in b)
 
@@ -75,6 +93,8 @@ class Host:
         self.resets = self.setups = 0
         self.bytes_to = self.bytes_from = self.empty = 0
         self.host_packet = 64
+        self.tty_echo = False            # TtyEcho: the console's port echoes what it gets, as Linux's line discipline does
+        self.hold_in = False             # HoldIn: the console's IN endpoint not polled (what the device writes stays in its ring)
         self.sof = 0                     # frames not yet told to the device ('F')
         self.dtr = True
         self.cfg = b""
@@ -220,6 +240,8 @@ class Host:
             return
         if n == self.consIn and self.consIn:
             self.cons_rx += data
+            if self.tty_echo:
+                self.hostOut += tty_echo(data)    # a PC port in its default mode: the kernel echoes at once
             self.bytes_from += len(data)
             if not data:
                 self.empty += 1
@@ -539,7 +561,7 @@ class Host:
         for e in range(1, 8):
             want = bool((self.epin >> e) & 1)
             if e == ci and ci:
-                want = want and self.port_open
+                want = want and self.port_open and not self.hold_in
             if want:
                 mask |= 1 << e
         if mask:
@@ -594,6 +616,7 @@ class Fake:
         self.elf = os.environ["T41USB_ELF"]
         self.qemu = os.environ.get("T41USB_QEMU", "qemu-system-arm")
         self.socks = {}
+        self.uart_echo = False           # sysbus.uart0 TtyEcho
         self.listen = {}
         for name, port in (("mon", self.mport), ("term", self.uport), ("usbterm", self.hport), ("qcons", 0), ("qlink", 0)):
             if port is None:
@@ -646,6 +669,8 @@ class Fake:
                 self.start_qemu()
         elif w[0] == "quit":
             self.running = False
+        elif w[0] == "sysbus.uart0" and len(w) >= 3 and w[1] == "TtyEcho":
+            self.uart_echo = w[2] == "true"      # the UART's PC side echoes what it gets, at once
         elif w[0] == "sysbus.power" and len(w) >= 3 and w[1] == "Vbus":
             h.set_vbus(w[2] == "true")
         elif w[0] == "sysbus.usbd" and len(w) >= 2:
@@ -658,6 +683,12 @@ class Fake:
                 h.resume()
             elif c == "Probe":
                 h.probe()
+            elif c == "TtyEcho" and len(w) >= 3:
+                h.tty_echo = w[2] == "true"
+            elif c == "HostPending":
+                out = str(len(h.hostOut) + sum(1 for x in h.out_busy if x is not None))
+            elif c == "HoldIn" and len(w) >= 3:
+                h.hold_in = w[2] == "true"       # no IN tokens to the console's endpoint meanwhile
             elif c == "HostPacket" and len(w) >= 3:
                 h.host_packet = int(w[2], 0)
             elif c == "HostPacket":
@@ -770,6 +801,8 @@ class Fake:
                     self.host.hostOut += d
                 elif name == "qcons":
                     self.to("term", d)
+                    if self.uart_echo:
+                        s.sendall(tty_echo(d))
                 elif name == "qlink":
                     self.linkbuf += d
                     self.parse_link()

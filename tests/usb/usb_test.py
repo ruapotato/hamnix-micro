@@ -230,6 +230,15 @@ def typed(line, other, cmd, echo_other, timeout=60):
     return line.buf[start:cut]           # the bytes the line got for the command: its echo, redraws and output
 
 
+def host_drained(uart, usb, timeout=20):
+    """Until the host has nothing left to send the device (echoes queued
+    while the device held it off arrive late otherwise: after the port was
+    opened afresh, as input)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and num("sysbus.usbd HostPending") != 0:
+        uart.pump(0.1); usb.pump(0.05)
+
+
 def usbfile(line):
     t = line.sh("cat /dev/usb/ctl /dev/usb/stats")
     return t or ""
@@ -304,18 +313,41 @@ try:
     f = usbfile(uart)
     check(re.search(r"^dropped:\s+0$", uart.sh("cat /proc/console") or "", re.M) is not None, "... and the console dropped no input byte (the host was held off by the controller)")
     # output that ends with a full 64-byte packet must be followed by an
-    # empty one, or a host's read waits.  Which line length makes the last
-    # packet full depends on what was already on its way, so several are tried.
+    # empty one, or a host's read waits.  The full last packet is made
+    # certain, not left to timing: the line is written while the host does
+    # not poll the console's endpoint (HoldIn), so it lies whole in the
+    # device's ring.  Its first byte went out alone (the endpoint was idle:
+    # drivers/usb/acm.ad starts a transfer at once), so with 63 characters
+    # the other 62 and CR LF are one packet of 64 with nothing after it for a
+    # second; 62 is tried too in case the first byte did not go alone.  Each
+    # step waits for what it needs (the typed line's echo gone out on USB,
+    # the line seen on the UART), so a stalled host or a loaded PC changes
+    # nothing.  (Until 2026-12-05 nine lengths were typed and one was hoped
+    # to end on a packet boundary: under load none did.)
     e0 = num("sysbus.usbd EmptyPackets")
     good = True
-    for k in range(57, 66):
-        t = usb.sh("echo " + "z" * k + " ; sleep 0.3")     # nothing follows the line for a while
-        if t is None or ("\n" + "z" * k + "\n") not in t:
-            print("[usb] info: the line of %d characters: %r" % (k, t[-300:] if t else t), flush=True)
+    for k in (63, 62):
+        zl = "z" * k
+        for attempt in range(3):
+            s0, u0 = len(usb.buf), len(uart.buf)
+            usb.send(("sleep 3 ; echo %s ; sleep 1\r" % zl).encode())
+            usb.wait(r"echo %s ; sleep 1\n" % zl, 20, s0)      # the typed line, and Enter's newline, out on USB
+            usb.pump(0.3)
+            cmd("sysbus.usbd HoldIn true")
+            early = re.search(r"^%s$" % zl, usb.text(s0), re.M) is not None
+            uart.wait(r"^%s$" % zl, 30, u0)                     # written: in the USB ring too
+            cmd("sysbus.usbd HoldIn false")
+            m = usb.wait(r"^%s$" % zl, 30, s0)
+            usb.pump(1.5)                                        # the second's sleep and the prompt
+            if not early:
+                break
+            print("[usb] info: the line of %d characters came out before the host held off; again" % k, flush=True)
+        if not m:
+            print("[usb] info: the line of %d characters: %r" % (k, usb.text(s0)[-300:]), flush=True)
             good = False
     usb.pump(0.5)
     e1 = num("sysbus.usbd EmptyPackets")
-    check(good and e1 > e0, "USB line: lines of 57 to 65 characters arrive whole, and a full last packet was followed by an empty one (%d times)" % (e1 - e0))
+    check(good and e1 > e0, "USB line: lines of 62 and 63 characters arrive whole, and a full last packet was followed by an empty one (%d times)" % (e1 - e0))
     cmd("sysbus.usbd HostPacket 7")
     t = usb.sh("echo short-packets-of-seven-bytes-work")
     check(t is not None and "\nshort-packets-of-seven-bytes-work\n" in t, "USB line: the host sends packets of 7 bytes")
@@ -362,7 +394,17 @@ try:
     cmd("sysbus.usbd Dtr true")
     uart.pump(1.0); usb.pump(0.5)
     p0 = len(usb.buf)
-    got = [typed(uart, usb, c, True) for c in session]
+    # The echo is the host's own (TtyEcho: what a Linux port in its default
+    # mode does, in the kernel, at once), not this script's: an echo that
+    # goes through this script on a loaded PC can come later than any real
+    # one, and the console's filter looks for it in the first 200 ms
+    # (drivers/tty/console.ad EC_WINDOW).  (Until 2026-12-05 this script
+    # echoed: under load the echo was late, not recognised, and taken as
+    # typed input.)
+    cmd("sysbus.usbd TtyEcho true")
+    got = [typed(uart, usb, c, False) for c in session]
+    cmd("sysbus.usbd TtyEcho false")
+    host_drained(uart, usb)
     echoed = len(usb.buf) - p0
     same = all(r is not None for r in ref) and got == ref
     check(same, "USB host echoing everything back (a port in its default mode): the UART session answers byte for byte as with the port closed (%d commands)" % len(session))
@@ -388,7 +430,9 @@ try:
     # the other way round: the UART's host echoes, commands are typed on USB
     ref = [typed(usb, uart, c, False) for c in session]
     uart.pump(1.0)
-    got = [typed(usb, uart, c, True) for c in session]
+    cmd("sysbus.uart0 TtyEcho true")
+    got = [typed(usb, uart, c, False) for c in session]
+    cmd("sysbus.uart0 TtyEcho false")
     same = all(r is not None for r in ref) and got == ref
     check(same, "UART host echoing everything back: the USB session answers byte for byte as without it (%d commands)" % len(session))
     if not same:

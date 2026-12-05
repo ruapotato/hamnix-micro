@@ -695,7 +695,8 @@ class Fake:
     def start_qemu(self):
         cport = self.listen["qcons"].getsockname()[1]
         lport = self.listen["qlink"].getsockname()[1]
-        self.proc = subprocess.Popen([self.qemu, "-M", "mps2-an500", "-nographic", "-monitor", "none", "-no-reboot",
+        self.qmon = os.path.join(os.path.dirname(os.path.abspath(self.elf)), "qemu-monitor.%d.sock" % os.getpid())
+        self.proc = subprocess.Popen([self.qemu, "-M", "mps2-an500", "-nographic", "-monitor", "unix:%s,server=on,wait=off" % self.qmon, "-no-reboot",
                                       "-serial", "tcp:127.0.0.1:%d" % cport, "-serial", "tcp:127.0.0.1:%d" % lport,
                                       "-kernel", self.elf], stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stdout)
 
@@ -727,6 +728,8 @@ class Fake:
                 h.probe()
             elif c == "TtyEcho" and len(w) >= 3:
                 h.tty_echo = w[2] == "true"
+            elif c == "QemuRegs":
+                out = '"%s"' % self.qemu_regs().replace("\n", " ; ")
             elif c == "HostPending":
                 out = str(len(h.hostOut) + sum(1 for x in h.out_busy if x is not None))
             elif c == "HoldIn" and len(w) >= 3:
@@ -800,18 +803,15 @@ class Fake:
                 if name:
                     c, _ = s.accept()
                     c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    if name[0] in ("term", "usbterm"):
+                        c.setblocking(False)          # (to/flush: never wait for a client)
                     old = self.conn.get(name[0])
                     if old is not None:
                         old.close()              # a client that went away and came back before its end was read
                     self.conn[name[0]] = c
                     if name[0] == "mon":
                         self.mon_out("Renode stand-in for the Teensy USB test (tests/imxrt/usbsys_renode.py)\r\n(monitor) ")
-                    if name[0] in self.pend and self.pend[name[0]]:
-                        try:
-                            c.sendall(bytes(self.pend[name[0]]))
-                        except OSError:
-                            pass
-                        self.pend[name[0]] = bytearray()
+                    self.flush()
                     continue
                 name = [k for k, v in self.conn.items() if v is s]
                 if not name:
@@ -819,6 +819,8 @@ class Fake:
                 name = name[0]
                 try:
                     d = s.recv(65536)
+                except BlockingIOError:
+                    continue
                 except OSError:
                     d = b""
                 if not d:
@@ -851,6 +853,7 @@ class Fake:
             if self.host.cons_rx:
                 self.to("usbterm", bytes(self.host.cons_rx))
                 self.host.cons_rx = bytearray()
+            self.flush()
             now = time.monotonic()
             while now - last >= 0.001:
                 last += 0.001
@@ -866,15 +869,46 @@ class Fake:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
 
-    def to(self, name, d):
-        c = self.conn.get(name)
-        if c is None:
-            self.pend[name] += d
-            return
+    def qemu_regs(self):
+        """QEMU's 'info registers' (where the processor is: for a run that hung)."""
         try:
-            c.sendall(d)
-        except OSError:
-            pass
+            m = socket.socket(socket.AF_UNIX)
+            m.settimeout(3)
+            m.connect(self.qmon)
+            m.sendall(b"info registers\n")
+            got = b""
+            end = time.monotonic() + 3
+            while time.monotonic() < end and b"PSP" not in got:
+                try:
+                    got += m.recv(65536)
+                except socket.timeout:
+                    break
+            m.close()
+            t = got.decode("latin1")
+            return " ".join(w for w in re.findall(r"R1[45]=[0-9a-f]+|PC=[0-9a-f]+|XPSR=[0-9a-f]+|MSP=[0-9a-f]+|PSP=[0-9a-f]+|PRIMASK [0-9]|BASEPRI [0-9a-f]+", t)) or t[-300:]
+        except OSError as ex:
+            return "no QEMU monitor: %s" % ex
+
+    def to(self, name, d):
+        """Bytes for a client (the console lines): queued, and sent as the
+        client takes them (flush).  A blocking send to a test that is busy
+        waiting for this monitor's answer stopped both: "the monitor does
+        not answer" on a loaded PC with a lot of console output."""
+        self.pend[name] += d
+        self.flush()
+
+    def flush(self):
+        for name in ("term", "usbterm"):
+            c = self.conn.get(name)
+            if c is None or not self.pend[name]:
+                continue
+            try:
+                n = c.send(bytes(self.pend[name][:65536]))
+                del self.pend[name][:n]
+            except BlockingIOError:
+                pass
+            except OSError:
+                self.pend[name] = bytearray()
 
     def parse_link(self):
         b = self.linkbuf

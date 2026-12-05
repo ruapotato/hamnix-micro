@@ -476,7 +476,7 @@ try:
         num("sysbus.usbd Setups"), num("sysbus.usbd Resets")), flush=True)
     # ---- the host tool on the USB line: the shared console and 9P ----
     if os.environ.get("USB_NO_MUX", "0") != "1":
-        print("[usb] info: before the host tool: " + usbfile(uart).replace("\n", " | ")[:900], flush=True)
+        print("[usb] info: before the host tool: " + " ".join(re.findall(r"^(?:dropped_out|gave_up\w*|lost_open) \d+$", usbfile(uart), re.M)), flush=True)
         usb.s.close()
         uart.s.close()
         r = subprocess.run([sys.executable, "-I", "tests/9p/mux_test.py", "--tcp", "127.0.0.1:%d" % hport,
@@ -489,6 +489,9 @@ try:
             print("    " + l[:200])
         check(r.returncode == 0 and oks >= 30, "tests/9p/mux_test.py with the host tool on the USB line: %d checks passed, status %d" % (oks, r.returncode))
         if r.returncode != 0:
+            for _ in range(3):                # where the processor is (a hang), three times a second apart
+                print("[usb] info: QEMU: " + cmd("sysbus.usbd QemuRegs"), flush=True)
+                time.sleep(1)
             try:                              # the device's own counters, for a post-mortem
                 u2 = Line(uport, "uart2")
                 u2.send(b"\r")

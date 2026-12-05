@@ -21,8 +21,8 @@ Three words are used with a fixed meaning throughout:
 
 | Word | Meaning |
 |--|--|
-| **emulator-tested** | a test suite in this tree exercises it in QEMU or Renode and checks the result |
-| **run on the real Feather** | it was typed and seen on an Adafruit Feather nRF52840 Express; the board page lists exactly what and when ([`boards/feather-nrf52840.md`](boards/feather-nrf52840.md), "What has run on the real board") |
+| **emulator-tested** | a test suite in this tree exercises it in QEMU and checks the result |
+| **run on the real board** | it was typed and seen on a Teensy 4.1 ([`boards/teensy41-first-boot.md`](boards/teensy41-first-boot.md)); "run on the real Feather", in older sections, means the Adafruit Feather nRF52840 Express, the first board, retired since 2026-12-05 (its page in the tag `feather-legacy` lists what and when) |
 | **untested** | written, perhaps compiled, never executed in a way that checks it |
 
 Most of the system is emulator-tested only. Section 16 has the table.
@@ -197,9 +197,8 @@ One command builds one image for one board: `make BOARD=<name>`
    compiled to LLVM IR by the Adder compiler and to an object by clang.
    Linked with the assembly files, the ROM table and the board's linker
    script (`boards/<dir>/link.ld`) by `ld.lld`, with `--gc-sections`.
-5. **The board's file format**: an ELF for QEMU and Renode, Intel HEX for
-   the Teensy loader, UF2 for the Feather's bootloader
-   (`scripts/mkuf2.py`).
+5. **The board's file format**: an ELF for QEMU, Intel HEX for the Teensy
+   loader.
 
 Other root files give other images from the same kernel: `tests/ktest_main.ad`
 (the kernel test image), `init/monitor_main.ad` (a kernel with a built-in
@@ -282,73 +281,21 @@ call 518) prints `[hmicro] exit status N` and requests a system reset
 `-no-reboot` ends its run there, which is the whole protocol between an
 image and the test harness.
 
-On the Feather there is one more step in front of step 1 since the
-firmware self-update: the bootloader starts **stage-0**, 8 KB at the start
-of the application area, which checks the system image's CRC and starts
-it, or stays and waits on the console UART for `tools/hmflash.py`. `halt
-fwupdate` hands the running system to the same code. [`update.md`](update.md)
-describes it. Emulator-tested only.
-
-On the Feather the red LED shows three stages without a console: on at
-step 3, blinking at 1 Hz once the scheduler and its tick run, and N short
-flashes repeated after a fatal error with code N.
+On the Teensy the LED (pin 13) is on from the first instruction, blinks
+at 1 Hz once the scheduler and its tick run, and repeats N short flashes
+after a fatal error with code N; `grep 'boot: ' /dev/kmesg` shows how long
+each stage of the boot took (`kernel/boottime.ad`).
 
 ## 5. Memory without an MMU
 
-### 5.1 The Feather's memory map
+### 5.1 The QEMU boards' memory
 
-Addresses of the image built at this commit
-(`llvm-nm build/feather-nrf52840/hmicro.elf`;
-`boards/feather_nrf52840/link.ld`).
-
-```
-RAM (256 KB)
-0x20040000 +--------------------------------+ end of RAM
-           | program arena        160 KB    | one block per process:
-           |   0x20026000..: 104 KB free    |   stack | argv | data, bss, heap
-           |   0x20020000..: hamsh, 28 KB   |   (code stays in flash)
-           |   0x20018000..: 32 KB free     |   at its prompt; it grows upwards
-0x20018000 +--------------------------------+ __prog_start
-           | shared user arena    256 bytes | unused in the system image
-0x20017F00 +--------------------------------+ __heap_end
-           | kernel heap          55 KB     | kernel stacks, pipes, file data of /,
-           |                                | 9P message buffers, namespace tables
-0x2000A470 +--------------------------------+ __heap_start
-           | fault stack          2 KB      | only for the fatal report
-0x20009C68 +--------------------------------+ __stack_top
-           | handler stack (MSP)  2 KB      | every exception handler; the boot code before
-0x20009468 +--------------------------------+
-           | .bss                 30 KB     | thread table, open files, console ring, UART buffers
-0x20001D48 +--------------------------------+
-           | .xbss                4.9 KB    | the tmpfs table (32 entries)
-0x20000A48 +--------------------------------+
-           | .data                2.6 KB    |
-0x20000000 +--------------------------------+
-
-Flash (1 MB)
-0x000F4000  Adafruit's bootloader                         never written
-0x000EA000  the bootloader layout's application-data area never written
-            (nothing at or above 0xEA000 is ever written: update.md)
-0x000DD790  end of the overflow part (below 0xE0000: /bin's MPU window)
-0x000AD000  overflow part: header + 43 programs  198,544 bytes
-            (hmflash.py only; also __uf2_limit: bootloader 0.2.6
-            writes nothing at or above this)
-0x0008D2C8  end of the base image (130,360 bytes below the limit)
-0x0008D240  initial values of .data                  136 bytes
-0x00060000  /bin of the base: 9 programs         184,896 bytes
-0x00055E78  end of kernel code and constants; unused up to 0x60000
-0x00028000  vector table, image table, kernel    188,024 bytes
-0x00026000  stage-0 of the firmware update (update.md)  8,192 bytes
-0x00001000  SoftDevice S140 (not used; left as it is)
-0x00000000  MBR
-```
-
-The shell's block starts on a 128 KB boundary, so that it can grow to
-128 KB where it lies (section 5.3); `__prog_start` is placed so that 32 KB
-are left below it for the programs it runs, beside what is free above. The QEMU boards have the same roles at
-other addresses and sizes (code at 0, kernel data at 0x20000000, a 4 MB
-kernel heap and an 11 MB program arena at 0x60000000;
-`boards/mps2_an500/link.ld`).
+Code at 0, kernel data at 0x20000000, a 4 MB kernel heap and an 11 MB
+program arena at 0x60000000 (`boards/mps2_an500/link.ld`; the Cortex-M4F
+board's RAM is at 0x21000000). The smallest memory map the system has run
+in, the retired Feather's 256 KB (a 55 KB kernel heap, a 160 KB program
+arena, programs' code in place in flash), is drawn in the handbook of the
+tag `feather-legacy`.
 
 ### 5.1a The Teensy 4.1's memory, with PSRAM
 
@@ -546,7 +493,8 @@ the static base. So the two halves need not be together. The loader
 
 No relocation is applied at load time. A program whose initialised data
 contains an absolute pointer would need one, so the build refuses such a
-program (`tests/nrf52/run_all.sh`, step `code`).
+program (Adder's RWPI checks in the build; until 2026-12-05 also the
+Feather's image check).
 
 **Which files are programs.** A FAT card keeps no permission bits, so the
 executable bit is inside the file: every program the build links carries
@@ -1170,9 +1118,9 @@ Rename is not supported on the card.
 **`/n/flash`.** norfs, a file system for NOR flash written for this
 system (`fs/norfs.ad`, `fs/norvfs.ad`): a log of checksummed records
 plus data sectors, safe against a power cut at any write, with wear
-levelling. On the Feather it is the board's 2 MB flash chip behind the
-QSPI driver (`soc/nrf52/qspi.ad`); on the QEMU boards a region of RAM
-that keeps its content across a reset. The chip is never formatted
+levelling. On the QEMU boards it is a region of RAM that keeps its
+content across a reset (the retired Feather had a 2 MB chip behind its
+QSPI driver; the Teensy's flash has no driver yet). The chip is never formatted
 without the command `mkflashfs`. `/n/flash/home` is bound over `/home`
 and `/n/flash/etc/hamsh.rc` runs when the shell starts.
 [`flash.md`](flash.md) has the format, the commands, the PC tool
@@ -1720,21 +1668,11 @@ XOFF), and when it is nearly full to stop taking bytes
 does so late. `cat /proc/console` shows the counters: bytes in, the
 ring's peak, drops, the UART's own overruns.
 
-**The Feather's UART** is UARTE0 on the header pins (board TX P0.25,
-board RX P0.24, 115200 8N1). There are two receive drivers, chosen at
-build time:
-
-| `NRF_UARTE_RX=` | File | How it receives | Interrupt may be late by |
-|--|--|--|--|
-| `dma` (default) | `soc/nrf52/uarte.ad` | two 256-byte DMA buffers in turn, bytes counted by TIMER1 through PPI | about 22 ms at 115200 baud |
-| `onebyte` | `soc/nrf52/uarte_onebyte.ad` | one byte per DMA transfer | about 430 µs |
-
-(The last column is arithmetic from the buffer sizes, checked in the
-register model and in Renode, not measured on the chip.) Both drivers
-have run on the real Feather, including 9P file transfers that came back
-byte-identical. The DMA driver relies on nine behaviours of the chip that
-were written down from memory of the product specification; the Feather
-page lists them and what the driver does if one is not so.
+**The Teensy's UART** is LPUART6 on pins 0 and 1 (`Serial1`, 115200 8N1);
+the USB socket is a second line of the console. (The retired Feather's
+two UARTE receive drivers, with the late-interrupt arithmetic and what
+ran on the chip, are described in the handbook of the tag
+`feather-legacy`.)
 
 ## 13. Power
 
@@ -1802,18 +1740,21 @@ keyboard) and its sizes: `config.ad`, `progs.ad`, `shell.ad` (section 2).
 |--|--|--|--|--|--|
 | QEMU `mps2-an500` | `qemu-mps2` | Cortex-M7, 16 MB | PIE in RAM | SysTick | RAM disk as `/sd`, emulated pins, sensor, e-paper panel, key matrix, second UART |
 | QEMU `mps2-an386` | `qemu-m4` | Cortex-M4F, 16 MB | PIE in RAM | SysTick | the same; software float64, 8-region MPU |
-| Teensy 4.1 | `teensy41` | i.MX RT1062, Cortex-M7, 1 MB RAM | PIE in RAM | SysTick | SD card driver; never run on a board |
-| Feather nRF52840 | `feather-nrf52840` | nRF52840, Cortex-M4F, 256 KB RAM | RWPI, code in flash | RTC1 | GPIO files; has run on a board |
+| Teensy 4.1 | `teensy41` | i.MX RT1062, Cortex-M7, 1 MB RAM (+ PSRAM) | RWPI, code in flash | GPT1 | SD card, USB device, the kit's panel and keyboard; on the real board since 2026-12-04 |
+
+The Feather nRF52840 (Cortex-M4F, 256 KB RAM, RWPI, RTC1 tick; run on a
+board from 2026-11-28) is retired since 2026-12-05: the tag
+`feather-legacy` builds it.
 
 [`porting.md`](porting.md) says what a new board, a new chip family and a
 new architecture (Cortex-M0+, Cortex-M33) each need, in the order to
-write it. [`boards/feather-nrf52840.md`](boards/feather-nrf52840.md) and
-[`boards/teensy41.md`](boards/teensy41.md) are the two real boards'
-pages.
+write it. [`boards/teensy41.md`](boards/teensy41.md) is the real board's
+page ([`boards/feather-nrf52840.md`](boards/feather-nrf52840.md): the
+retired one).
 
 ## 15. The test suites
 
-Four `make` targets. Each prints `ok` or `FAIL` per check, and a check
+Three `make` targets (the Feather's `make test-nrf52` went with it on 2026-12-05). Each prints `ok` or `FAIL` per check, and a check
 that does not run is a failure (the number of `PASS` lines must equal the
 number of checks in the source).
 
@@ -1821,7 +1762,6 @@ number of checks in the source).
 |--|--|--|
 | `make test` | QEMU `mps2-an500` (Cortex-M7) | the reference: everything board-independent |
 | `make test-m4` | QEMU `mps2-an386` (Cortex-M4F) | the same kernel tests and sessions on the M4: single-precision FPU, software float64, 8 MPU regions |
-| `make test-nrf52` | Renode's nRF52840, and QEMU for the driver models | the unchanged Feather image, and the nRF52 drivers against a clock that moves |
 | `make test-teensy` | QEMU, static checkers | what can be said about the Teensy port without a Teensy |
 
 **`make test`** (`tests/run_all.sh`), ten parts:
@@ -1863,19 +1803,6 @@ number of checks in the source).
 **`make test-m4`** (`tests/m4/run_all.sh`) checks that the build really
 is Cortex-M4F code and then runs parts 5, 8, 9 and 10 again.
 
-**`make test-nrf52`** (`tests/nrf52/run_all.sh`):
-
-* every register constant against Nordic's headers; the image and the UF2
-  file against the bootloader's rules; the pins against Adafruit's
-  tables; no double-precision FPU instruction anywhere; every program an
-  RWPI executable without load-time relocations;
-* **the register-model driver tests** (`tests/nrf52/drvtest.sh`): see
-  below;
-* the unchanged image in Renode: a shell session, 9P from the host over
-  the emulated UART (also with every UART interrupt 20 ms late), out of
-  memory, two users of one 9P mount; and the image with the one-byte
-  driver, which must boot, and must fail the 20 ms test.
-
 **`make test-teensy`** (`tests/imxrt/run_all.sh`): the boot header
 against NXP's structures; register constants and pin-mux settings against
 NXP's device files and PJRC's pin table; the SD driver against QEMU's own
@@ -1890,20 +1817,13 @@ counter, computes, and writes a compare register always wins the race in
 an emulator and can lose it on a chip. That is how `sleep` came to hang
 on the first real Feather although every emulator test passed.
 
-So the nRF52 RTC and UARTE drivers (and the i.MX RT drivers) are also
-run, unchanged, in a QEMU image in which their register-access functions
-are swapped (through `mkroot.sh`) for **models written in Adder**
-(`tests/nrf52/models/`, `tests/imxrt/models/`). In the nRF52 models time
-passes at every register access, and an interrupt can be delivered late
-by a chosen amount. The test then asks, for example, for 3000 ticks in
-3 s with the counter moving under the driver, or a 300-byte burst with
-the receive interrupt held off for all of its 26 ms.
-
-Two things keep these tests honest. First, they are run against old
-versions of the drivers that had known faults (`tests/nrf52/old/`, and
-the one-byte UART driver), and the suite requires them to **fail** there:
-the RTC model does reproduce the hang the real board showed. Second,
-their limits are stated: **the models are the author's reading of the
+So the i.MX RT drivers are also run, unchanged, in a QEMU image in which
+their register-access functions are swapped (through `mkroot.sh`) for
+**models written in Adder** (`tests/imxrt/models/`), with a clock that
+moves. (The retired Feather's RTC and UARTE models, in which time passed
+at every register access and an interrupt could be delivered late by a
+chosen amount, and the old faulty drivers they had to fail on, are in
+the tag `feather-legacy`.) Their limits are stated: **the models are the author's reading of the
 product specification, not the chip.** They show that a driver does what
 that reading asks.
 
@@ -1923,7 +1843,8 @@ compare race.
 
 ## 16. State of things
 
-At commit `62f77a5` (version 0.7, 2026-11-28).
+At commit `62f77a5` (version 0.7, 2026-11-28): a snapshot. Its Feather
+column is a record; the Feather is retired since 2026-12-05.
 
 Legend: **E** emulator-tested (QEMU for the two QEMU boards, Renode for
 the Feather image) · **H** run on the real board · **M** tested against

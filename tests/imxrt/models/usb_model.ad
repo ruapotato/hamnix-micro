@@ -60,7 +60,9 @@
 #     invalidated after it ended (checked at the queue's next prime)
 #   * ENDPTCTRL: an endpoint 1..7 direction that is enabled, or whose other
 #     direction is, is not of the control type
-# Not modelled: isochronous endpoints, SOF, remote wake-up, timing, the
+# SOF: the host's 'F' tells how many of its milliseconds (frames) passed
+# (every 10 of them); FRINDEX moves by that many frames.
+# Not modelled: isochronous endpoints, remote wake-up, timing, the
 # OTG and host parts, the non-core registers (USBNC), the PHY's analog side.
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
@@ -91,6 +93,8 @@ ub_otg_is: uint32 = 0                 # OTGSC's interrupt status bits (16..22)
 ub_masks: uint32 = 0                  # endpoint enables sent to the host last
 ub_rules: uint32 = 0
 ub_frames_in: uint32 = 0
+ub_frindex: uint32 = 0
+ub_bye: uint32 = 0                    # 2: the host answered the last word ('B' -> 'b')                # FRINDEX: the host's start-of-frame packets ('F'), 8 microframes each
 ub_n_cin: uint32 = 0                  # IN dTDs primed on cached memory (their lines checked)
 ub_n_cout: uint32 = 0                 # OUT dTDs ...
 ub_n_err: uint32 = 0                  # dTDs retired with an error
@@ -672,6 +676,10 @@ def _frame(p: Ptr[uint8], n: uint32):
     ub_frames_in = ub_frames_in + 1
     if t == 0x56:                       # 'V' VBUS
         _vbus(cast[uint32](d[0]))
+    elif t == 0x46:                     # 'F' start-of-frame packets: FRINDEX moves that many frames (8 microframes each)
+        ub_frindex = (ub_frindex + 8 * cast[uint32](d[0])) & 0x3FFF
+    elif t == 0x62:                     # 'b' the host has everything sent before 'B'
+        ub_bye = 2
     elif t == 0x52:                     # 'R' bus reset
         if ub_attached != 0:
             _bus_reset(cast[uint32](d[0]))
@@ -726,6 +734,24 @@ def _pump():
                 ub_rxn = 0
 
 
+# The end of a run (the image's halt): every byte this model wrote to the
+# link must reach the host before the reset ends QEMU, which drops what it
+# has not passed on to the host's socket yet (seen: the last USB packet of a
+# halt, "[hmicro] exit status 0", lost in two runs of three on a loaded PC).
+# So the last word is a handshake: 'B' to the host, which answers 'b' once
+# it has read everything before it; ub_bye_done() says whether it has.
+def ub_bye_start():
+    ub_bye = 1
+    _send(0x42, 0, cast[Ptr[uint8]](0), 0)
+
+
+def ub_bye_done() -> uint32:
+    _poll()
+    if ub_bye == 2:
+        return 1
+    return 0
+
+
 # A frame from a host that is not on the UART (0xA5, type, endpoint,
 # address, length, payload): the register-level test's.
 def ub_host(p: Ptr[uint8], n: uint32) -> int32:
@@ -769,6 +795,8 @@ def ub_in(addr: uint64) -> uint32:
 
 
 def _usb_rd(off: uint64) -> uint32:
+    if off == 0x14C:
+        return ub_frindex
     if off == 0x144:
         return ub_sts | (cast[uint32]((ub_reg[0x140 >> 2] & 1) == 0) << 12)    # HCH while stopped
     if off == 0x154:

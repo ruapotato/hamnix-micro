@@ -29,13 +29,14 @@
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from fs.devtree import DtOut, dt_c, dt_s, dt_u
-from drivers.usb.dc import dc_ep_in, dc_ep_out, dc_ep0_status, dc_poll, dc_delay_us
+from drivers.usb.dc import dc_ep_in, dc_ep_out, dc_ep0_status, dc_poll, dc_delay_us, dc_frame
 from drivers.usb.usb import usb_reply, usb_recv, usb_ep0buf, usb_state, usb_susp, fn_kind, fn_ein, fn_eout, USB_CONFIGURED, FN_SERIAL
 from drivers.tty.console import ec_muted
 from drivers.usb.raw import raw_reopen
 
 TXRING: uint32 = 256      # unchecked: this driver's choice (a power of two)
-TX_WAIT_STEPS: uint32 = 400   # unchecked: this driver's choice: x 50 us = 20 ms for the host to take a packet
+TX_WAIT_FRAMES: uint32 = 20   # unchecked: this driver's choice: the host's frames (1 ms each) in which it takes nothing: it has stopped taking data
+TX_DEAD_STEPS: uint32 = 20000 # unchecked: this driver's choice: x 50 us = 1 s with not one frame from the host and the bus not suspended (a bus that died without a word)
 
 acm_dtr: Array[2, uint8]  # per line (0 serial, 1 9p): a host program has the port open
 acm_line: Array[14, uint8]    # per line: the line coding, 7 bytes
@@ -56,6 +57,7 @@ usb_cons_rx_n: uint32 = 0
 cons_n_rx: uint64 = 0
 cons_n_tx: uint64 = 0
 cons_n_dropped: uint64 = 0
+cons_n_done: uint32 = 0       # packets the host has taken
 
 
 def _slot(f: uint32) -> uint32:
@@ -148,6 +150,7 @@ def _tx_start():
 
 def acm_in_done(f: uint32, ep: uint32):
     cons_busy = 0
+    cons_n_done = cons_n_done + 1
     cons_stalled = 0
     _tx_start()
 
@@ -168,9 +171,54 @@ def usb_cons_ready() -> uint32:
     return 0
 
 
+# Wait for the host, the controller polled: until the ring has room (empty
+# 0) or everything has gone (empty 1).  Called with interrupts masked (irq:
+# what cpu_irq_save returned); a caller that had them on gets them back
+# between polls, so a wait masks nothing for long (a halt or an interrupt
+# handler keeps them off and is served by the polls).  The wait is counted
+# in the HOST's time, its frames (dc_frame: one start-of-frame packet a
+# millisecond at full speed), not in ours: it gives up when the host has let
+# TX_WAIT_FRAMES frames pass without taking a packet (20 ms on a real bus,
+# as before), when the port closes or the bus is suspended or reset (the
+# controller says so: on a real bus 3 ms without frames is a suspend), and,
+# only for a bus that died without a word, after 1 s in which not one frame
+# came.  A host that is slow but alive (a Python model of a host on a loaded
+# PC, whose frames come late) is waited for, one that has stopped reading
+# is not.  1 when done.
+def _host_wait(empty: uint32, irq: uint32) -> uint32:
+    f0: uint32 = dc_frame()
+    d0: uint32 = cons_n_done
+    idle: uint32 = 0                # frames with nothing taken
+    still: uint32 = 0               # polls without a new frame
+    while usb_cons_ready() != 0:
+        if (empty == 0 and cons_count < TXRING) or (empty != 0 and cons_count == 0 and cons_busy == 0):
+            return 1
+        dc_poll()
+        if cons_n_done != d0:
+            d0 = cons_n_done
+            idle = 0
+        f: uint32 = dc_frame()
+        if f != f0:
+            idle = idle + ((f - f0) & 0x7FF)
+            f0 = f
+            still = 0
+        else:
+            still = still + 1
+            if irq == 0:
+                cpu_irq_restore(irq)
+                dc_delay_us(50)
+                cpu_irq_save()
+            else:
+                dc_delay_us(50)
+        if idle >= TX_WAIT_FRAMES or still >= TX_DEAD_STEPS:
+            return 0
+    return 0
+    return 0
+
+
 # One byte to the host.  Dropped (and counted) when no host has the port
-# open, or when the host has stopped taking data for 20 ms; never waits
-# longer than that, in any context.
+# open, or when the host has stopped taking data (_host_wait: 20 of its
+# frames with nothing taken); while it takes data, a full ring waits for it.
 def usb_cons_putc(c: uint32):
     if usb_cons_ready() == 0:
         if cons_f != 0xFF and usb_state == USB_CONFIGURED:
@@ -178,15 +226,8 @@ def usb_cons_putc(c: uint32):
         return
     irq: uint32 = cpu_irq_save()
     if cons_count >= TXRING:
-        if cons_stalled == 0:
-            n: uint32 = 0
-            while cons_count >= TXRING and n < TX_WAIT_STEPS and usb_state == USB_CONFIGURED:
-                dc_poll()
-                if cons_count >= TXRING:
-                    dc_delay_us(50)
-                n = n + 1
-            if cons_count >= TXRING:
-                cons_stalled = 1
+        if cons_stalled == 0 and _host_wait(0, irq) == 0:
+            cons_stalled = 1
         if cons_count >= TXRING or usb_state != USB_CONFIGURED:
             cons_n_dropped = cons_n_dropped + 1
             cpu_irq_restore(irq)
@@ -195,6 +236,20 @@ def usb_cons_putc(c: uint32):
     cons_count = cons_count + 1
     if cons_count >= 64 or c == 10 or cons_busy == 0:
         _tx_start()
+    cpu_irq_restore(irq)
+
+
+# Before a reset or a fatal halt (interrupts off): what the ring holds goes
+# to the host (_host_wait: waited for in its frames, not our clock), so
+# that the last words of a halt (a host tool waits for "exit status N") are
+# not lost to a reset that comes first.  Nothing to do when no host has the
+# port open or it had stopped reading already.
+def usb_cons_drain():
+    if usb_cons_ready() == 0 or cons_stalled != 0:
+        return
+    irq: uint32 = cpu_irq_save()
+    if (cons_count != 0 or cons_busy != 0) and _host_wait(1, irq) == 0:
+        cons_stalled = 1
     cpu_irq_restore(irq)
 
 

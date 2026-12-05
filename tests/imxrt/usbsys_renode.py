@@ -74,6 +74,7 @@ class Host:
         self.resets = self.setups = 0
         self.bytes_to = self.bytes_from = self.empty = 0
         self.host_packet = 64
+        self.sof = 0                     # frames not yet told to the device ('F')
         self.dtr = True
         self.cfg = b""
         self.ctl_result = ""
@@ -500,6 +501,13 @@ class Host:
             self.enumerate()
         if self.suspended:
             return
+        # start-of-frame: the device's FRINDEX, its clock for waiting on us,
+        # told every 10 frames with how many passed (one link frame a
+        # millisecond more would crowd the emulated UART)
+        self.sof += 1
+        if self.sof >= 10:
+            self.frame("F", 0, bytes([self.sof]))
+            self.sof = 0
         now = time.monotonic()
         if self.cur is None and self.queue:
             self.cur = self.queue.pop(0)
@@ -698,7 +706,16 @@ class Fake:
 
     def run(self):
         last = time.monotonic()
+        # T41USB_STALL=MS: the host stops for MS milliseconds every 200 ms,
+        # as a Python process on a loaded PC does (its frames come late, a
+        # whole burst of them at once); to check that the device waits for
+        # the host in the host's own time (drivers/usb/acm.ad _host_wait)
+        stall = int(os.environ.get("T41USB_STALL", "0") or 0) / 1000.0
+        next_stall = last + 0.2
         while self.running:
+            if stall and time.monotonic() >= next_stall:
+                time.sleep(stall)
+                next_stall = time.monotonic() + 0.2
             rl = list(self.listen.values()) + list(self.conn.values())
             try:
                 r, _, _ = select.select(rl, [], [], 0.001)
@@ -709,6 +726,9 @@ class Fake:
                 if name:
                     c, _ = s.accept()
                     c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    old = self.conn.get(name[0])
+                    if old is not None:
+                        old.close()              # a client that went away and came back before its end was read
                     self.conn[name[0]] = c
                     if name[0] == "mon":
                         self.mon_out("Renode stand-in for the Teensy USB test (tests/imxrt/usbsys_renode.py)\r\n(monitor) ")
@@ -719,7 +739,10 @@ class Fake:
                             pass
                         self.pend[name[0]] = bytearray()
                     continue
-                name = [k for k, v in self.conn.items() if v is s][0]
+                name = [k for k, v in self.conn.items() if v is s]
+                if not name:
+                    continue                     # closed above: replaced by a new client in this round
+                name = name[0]
                 try:
                     d = s.recv(65536)
                 except OSError:
@@ -793,6 +816,15 @@ class Fake:
                 return
             t, ep, p = b[1], b[2], bytes(b[6:6 + n])
             del b[:6 + n]
+            if t == ord("B"):
+                # the image's last word before its reset (usb_model.ad
+                # ub_bye_start): everything before it has been read; pass the
+                # console's bytes on, then say so
+                if self.host.cons_rx:
+                    self.to("usbterm", bytes(self.host.cons_rx))
+                    self.host.cons_rx = bytearray()
+                self.host.frame("b", 0, b"")
+                continue
             self.host.on_frame(t, ep, p)
 
 

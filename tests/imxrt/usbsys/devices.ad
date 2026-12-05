@@ -17,14 +17,13 @@ from kernel.cpu import mmio_write32, mmio_read32
 from kernel.print import kputs
 from soc.imxrt.reg import m_ext_in, m_ext_rd, m_ext_wr, m_ext_set, m_ccm, m_analog
 from tests.imxrt.models.cache_model import mc_maint_fn, mc_maint_set
-from tests.imxrt.models.usb_model import ub_in, ub_rd, ub_wr, ub_attach, ub_uart_irq, ub_cache_op, ub_ccgr6_p, ub_pll_p, ub_pmu_p, UB_IRQ
+from tests.imxrt.models.usb_model import ub_in, ub_rd, ub_wr, ub_attach, ub_uart_irq, ub_cache_op, ub_ccgr6_p, ub_pll_p, ub_pmu_p, ub_bye_start, ub_bye_done, UB_IRQ
 from soc.imxrt1062.soc import dcache_enable
-from soc.imxrt.delay import delay_use_ref
-from drivers.usb.dc import usbdc_irq_handler, dc_poll
+from soc.imxrt.delay import delay_use_ref, delay_us
+from drivers.usb.dc import usbdc_irq_handler
 from board.board import board_halt_fn, board_halt_set
-from soc.imxrt.delay import delay_us
 from drivers.usb.usb import usb_init, usb_state
-from drivers.usb.acm import usb_cons_set_rx, usb_cons_rx_n, usb_cons_ready, cons_count, cons_busy
+from drivers.usb.acm import usb_cons_set_rx, usb_cons_rx_n, usb_cons_drain
 from drivers.tty.console import console_line_rx
 
 ARENA_LO: uint64 = 0x60800000         # tests/imxrt/t41image.sh: the program arena (the Teensy's OCRAM)
@@ -71,14 +70,20 @@ def _us() -> uint32:
 
 
 # Before the end (hmicro_exit): what the console has for the USB line goes,
-# as boards/teensy41/board.ad's t41_usb_flush does it, but with 500 ms
-# rather than 20 for the host: here it is a Python process on a loaded PC,
-# and QEMU ends with the image (tests/9p/mux_test.py waits for "exit
-# status 0" on the USB line).
+# as boards/teensy41/board.ad's t41_usb_flush does it (usb_cons_drain: the
+# host waited for in its own frames, which the Python host sends late on a
+# loaded PC; QEMU ends with the image and tests/9p/mux_test.py waits for
+# "exit status 0" on the USB line).
+#
+# Then the link's last word (ub_bye_start): the reset ends QEMU, which drops
+# what it has not passed on to the host's socket yet, so the halt waits for
+# the host's answer, which it sends when it has read everything before;
+# 5 s at most, for a host that died.
 def _halt() -> int32:
+    usb_cons_drain()
+    ub_bye_start()
     n: uint32 = 0
-    while n < 10000 and (cons_count != 0 or cons_busy != 0) and usb_cons_ready() != 0:
-        dc_poll()
+    while ub_bye_done() == 0 and n < 100000:
         delay_us(50)
         n = n + 1
     return 0

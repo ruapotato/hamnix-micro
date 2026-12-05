@@ -82,6 +82,7 @@ OCOTP_BASE: uint64 = 0x401F4000
 # ---- USB (USB_Type): the core registers ----------------------------------
 USB_USBCMD: uint64 = 0x140
 USB_USBSTS: uint64 = 0x144
+USB_FRINDEX: uint64 = 0x14C
 USB_USBINTR: uint64 = 0x148
 USB_DEVICEADDR: uint64 = 0x154
 USB_ENDPTLISTADDR: uint64 = 0x158
@@ -706,6 +707,14 @@ def dc_attach(on: uint32):
 
 # The chip's unique id (OCOTP CFG1, CFG0) as the serial number: word 1 for
 # the first 8 hex digits, word 0 for the next (drivers/usb/usb.ad).
+# The host's frame number: FRINDEX[13:3], updated by every start-of-frame
+# packet (RM 42.7.x FRINDEX; the low three bits are the microframe).
+def dc_frame() -> uint32:
+    if dc_on == 0:
+        return 0
+    return (_rd(USB_FRINDEX) >> 3) & 0x7FF
+
+
 def dc_devid(i: uint32) -> uint32:
     if i < 8:
         return reg_rd(OCOTP_BASE + OCOTP_CFG1)

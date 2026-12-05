@@ -37,7 +37,7 @@ from drivers.tty.console import con_rx_bytes, con_rx_dropped, con_throttles, con
 # (board.mk, BOARD_SWAPS): it is imported under that name only.
 from drivers.usb.dc import usbd_irq_handler, usbd_power_irq_handler, USBD_IRQ, USBD_BASE
 from drivers.usb.usb import usb_init, usb_state
-from drivers.usb.acm import usb_cons_putc, usb_cons_hold, usb_cons_rx_n, usb_cons_opens, usb_cons_set_rx
+from drivers.usb.acm import usb_cons_putc, usb_cons_hold, usb_cons_rx_n, usb_cons_opens, usb_cons_set_rx, usb_cons_drain
 from mm.heap import heap_last_fail_size
 from mm.parena import pa_peak, pa_n_fail
 from soc.nrf52840.soc import UARTE0_BASE, UARTE0_IRQ, RTC1_BASE, RTC1_IRQ, TIMER1_BASE, PPI_BASE, P0_BASE, P1_BASE, FICR_INFO_PART, FICR_INFO_VARIANT, FICR_INFO_RAM, FICR_INFO_FLASH, FICR_DEVICEID0, FICR_DEVICEID1, CLOCK_POWER_IRQ, nvic_enable, nrf52840_system_init, nrf52840_clocks_start, nrf52840_hfxo_release, nrf52840_hfxo_request, hfxo_ok, lfclk_ok, ficr, reset_reason, reset_reason_clear, nrf52840_dcdc_set, nrf52840_dcdc_get, nrf52840_hfclk_xtal, QSPI_BASE
@@ -819,6 +819,7 @@ def _mem_report():
 # repeats `code` short flashes (at most 9) and a pause, forever.
 def board_halt(code: uint32):
     _mem_report()
+    usb_cons_drain()                    # the USB line's last words too (drivers/usb/acm.ad)
     uarte_flush(UARTE0_BASE)
     if code == 0:
         return

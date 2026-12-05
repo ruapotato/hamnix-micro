@@ -27,7 +27,7 @@ from lib.py.parse import (
     PN_EXPR, PN_ASSIGN, PN_AUG, PN_ANN, PN_DEL, PN_PASS, PN_BREAK, PN_CONTINUE, PN_RETURN,
     PN_RAISE, PN_GLOBAL, PN_NONLOCAL, PN_ASSERT, PN_IMPORT, PN_FROM, PN_ALIAS, PN_IF,
     PN_WHILE, PN_FOR, PN_TRY, PN_HANDLER, PN_WITH, PN_WITHITEM, PN_DEF, PN_CLASS, PN_SHELL,
-    PN_CMD, PN_EXPAND, PN_EITHER,
+    PN_CMD, PN_EXPAND, PN_EITHER, PN_NS, PN_NSTPL, NSF_ENTER, NSF_SPAWN, NSF_VALUE,
 )
 from lib.py.code import (
     C_CONSTS, C_NAMES, C_VARNAMES, C_NAME, C_FILE, C_LINES, C_CELLS, C_QUAL, C_ARGC, C_FLAGS,
@@ -48,7 +48,7 @@ from lib.py.code import (
     OP_SETUP_WITH, OP_WITH_EXIT, OP_WITH_EXC, OP_LOAD_BUILD_CLASS, OP_IMPORT_NAME,
     OP_IMPORT_FROM, OP_IMPORT_STAR, OP_FORMAT, OP_BUILD_STRING, OP_SHELL, OP_LIST_EXTEND,
     OP_SET_UPDATE, OP_DICT_UPDATE, OP_LIST_TO_TUPLE, OP_LOAD_ASSERT, OP_EXC_MATCH,
-    OP_CMD, OP_SHQUOTE, OP_LOAD_SHNAME, OP_ISVAR,
+    OP_CMD, OP_SHQUOTE, OP_LOAD_SHNAME, OP_ISVAR, OP_NS_FORK, OP_NS_EXIT, OP_NS_WAIT, OP_NS_TPL, OP_NS_FN,
 )
 
 # --- symbols ----------------------------------------------------------------------
@@ -251,6 +251,14 @@ def _scan_expr(n: uint32):
         _scan_expr(pn_a(n))
         _scan_expr(pn_c(n))
         return
+    if k == PN_NS:
+        if pn_c(n) != 0:
+            _scan_expr(pn_c(n))
+        _scan_body(pn_a(n))
+        return
+    if k == PN_NSTPL:
+        _child_free(pn_a(n), SC_FUNC)
+        return
     if k == PN_CMD:
         x: uint32 = pn_a(n)
         while x != 0:
@@ -290,6 +298,8 @@ def _scan_stmt(n: uint32):
     elif k == PN_EITHER:
         _scan_stmt(pn_a(n))
         _scan_stmt(pn_b(n))
+    elif k == PN_NS:
+        _scan_expr(n)
     elif k == PN_ASSIGN:
         t: uint32 = pn_a(n)
         _scan_expr(pn_b(n))
@@ -772,8 +782,10 @@ def _effect(op: uint32, arg: uint32) -> int64:
         if (arg & 0x80) != 0:
             return -1
         return 0
-    if op == OP_CMD:
+    if op == OP_CMD or op == OP_NS_WAIT:
         return -1
+    if op == OP_NS_FORK:
+        return 1
     return 0
 
 
@@ -1130,6 +1142,11 @@ def _c_expr(n: uint32):
         _c_slice(n)
     elif k == PN_CMD:
         _c_cmd(n)
+    elif k == PN_NS:
+        _c_ns(n)
+    elif k == PN_NSTPL:
+        _c_function(pn_a(n), SC_FUNC)
+        _emitb(OP_NS_TPL, pn_b(n))
     else:
         lx_fail("invalid syntax")
 
@@ -1636,6 +1653,8 @@ def _c_stmt(n: uint32):
         _c_if(n)
     elif k == PN_EITHER:
         _c_either(n)
+    elif k == PN_NS:
+        _c_ns(n)
     elif k == PN_WHILE:
         _c_while(n)
     elif k == PN_FOR:
@@ -1683,6 +1702,52 @@ def _c_aug(n: uint32):
         _emit(OP_STORE_SUBSCR)
     else:
         lx_fail("illegal expression for augmented assignment")
+
+
+def _c_ns(n: uint32):
+    # ns / enter / spawn: the block runs in a child (rfork: it borrows the
+    # shell's memory while the shell waits) in a namespace of its own; it
+    # ends with the block's last status, or 1 after an uncaught exception
+    flags: uint32 = pn_b(n)
+    enter: int32 = cast[int32]((flags & NSF_ENTER) != 0)
+    if enter != 0:
+        _c_expr(pn_c(n))
+    d0: int64 = _get_depth()
+    _emitb(OP_NS_FORK, flags)
+    _emit(OP_DUP_TOP)
+    jp: uint64 = _jump(OP_POP_JUMP_IF_TRUE)
+    # the child
+    _emit(OP_POP_TOP)
+    if enter != 0:
+        _emit(OP_NS_FN)
+        _emitb(OP_CALL, 0)
+        _emit(OP_POP_TOP)
+    d1: int64 = _get_depth()
+    jh: uint64 = _jump(OP_SETUP_EXCEPT)
+    _blk(1)
+    if _fb_push(FB_EXCEPT, 0, 0) == 0:
+        return
+    _c_body(pn_a(n))
+    _nfb = _nfb - 1
+    _emit(OP_POP_BLOCK)
+    _blk(-1)
+    _emitb(OP_NS_EXIT, 0)
+    _patch(jh, _here())
+    _set_depth(d1 + 1)
+    _emitb(OP_NS_EXIT, 1)
+    # the shell, once the child is done: [template] pid
+    _patch(jp, _here())
+    _set_depth(d0 + 1)
+    if enter != 0:
+        _emit(OP_ROT_TWO)
+        _emit(OP_POP_TOP)
+    if (flags & NSF_SPAWN) != 0:
+        if (flags & NSF_VALUE) == 0:
+            _emit(OP_POP_TOP)
+    else:
+        _emit(OP_NS_WAIT)
+        if (flags & NSF_VALUE) != 0:
+            _emit(OP_LOAD_NONE)
 
 
 def _c_either(n: uint32):

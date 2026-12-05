@@ -32,10 +32,9 @@ extern def pyport_getenv(name: Ptr[uint8], buf: Ptr[uint8], cap: uint64) -> int6
 
 NM_CMDRES: uint32 = 630        # .. 649: the command result's methods
 R_CMDCLS: uint64 = 89
-R_SHVCLS: uint64 = 90
-R_SHMCLS: uint64 = 91
-NM_SHV: uint32 = 650           # .. 659: a value of the shell's runtime (a handle)
-NM_SHM: uint32 = 660           # .. 669: one of its methods, bound
+R_NSCLS: uint64 = 92
+NM_NS: uint32 = 670            # .. 679: a namespace template's methods
+
 PY_CMD_EXIT: int64 = -1000     # pyport_cmd: `exit N` ran (status -1000 - N)
 
 
@@ -239,10 +238,6 @@ def py_shquote(v: uint32, indq: int32) -> uint32:
     # _hN of its own and the line says ${_hN}, so the shell takes it as it
     # is (one word, no globbing, no expansion; a list gives a word an
     # element)
-    pr: int64 = py_shv_ref(v)
-    if pr >= 0:
-        # a value of the runtime goes as itself
-        return _ref_text(112, cast[uint64](pr))
     idx: uint64 = _shv_next
     _shv_next = (_shv_next + 1) % 64
     if py_push(v) == 0:
@@ -381,8 +376,16 @@ def py_run_cmd(line: uint32, capture: int32) -> uint32:
 extern def pyport_cmd_done(p: uint64, n: uint64)
 
 
+_last_status: int64 = 0
+
+
+def py_last_status() -> int64:
+    return _last_status
+
+
 def py_set_status(st: int64):
     # $status: a global of __main__
+    _last_status = st
     g: uint32 = py_root[R_MAIN]
     if g != 0:
         py_dict_set(g, py_intern_cstr("status"), py_mkint(st))
@@ -423,7 +426,6 @@ def _not_var_or_cmd(name: uint32) -> uint32:
     return py_raise_v(E_NAME, m)
 
 
-extern def pyport_is_rtfunc(name: Ptr[uint8]) -> int32
 
 
 def py_command_value(name: uint32) -> uint32:
@@ -438,15 +440,6 @@ def py_command_value(name: uint32) -> uint32:
             buf[i] = py_sptr(name)[i]
             i = i + 1
         buf[n] = 0
-        if pyport_is_rtfunc(&buf[0]) != 0:
-            m: uint32 = _inst_of(R_SHMCLS, "__call__", NM_SHM, "ShellMethod")
-            if m == 0 or py_push(m) == 0:
-                return 0
-            d: uint32 = py_r(cast[uint64](py_peek(0)) + 12)
-            py_dict_set(d, py_intern_cstr("_hamsh_ref"), py_mkint(-1))
-            d = py_r(cast[uint64](py_peek(0)) + 12)
-            py_dict_set(d, py_intern_cstr("_hamsh_name"), name)
-            return py_pop()
         if pyport_is_command(&buf[0]) != 0:
             return py_run_cmd(name, 1)
     sb: uint64 = py_sb_begin()
@@ -495,136 +488,72 @@ def py_cmd_shadowed(name: uint32) -> uint32:
     return py_raise_v(E_NAME, m)
 
 
-# --- values of the shell's runtime ----------------------------------------
-# `box = ns clean { ... }`, `p = spawn box { ... }`, `m = mount ...`: the
-# runtime evaluates the line and keeps the value (as its variable _pN); the
-# language holds a ShellValue naming it.  It prints as the runtime prints
-# it, goes into a command line as itself (wait $p, kill $p), and its methods (
-# box.binds()) are the runtime's.
-extern def pyport_eval(line: Ptr[uint8], n: uint64, out: Ptr[uint64]) -> int64
-extern def pyport_eval_item(i: uint64, out: Ptr[uint64])
-extern def pyport_render(idx: uint64, out: Ptr[uint64])
+# --- namespace templates ------------------------------------------------------
+# `box = ns clean { bind '#r' /bin }`: a template is the block, as a function
+# that `enter box { }` and `spawn box { }` run first in the child, and
+# whether it starts from a clean namespace.
+def _ns_names() -> Ptr[uint8]:
+    return "__repr__ __str__"
 
 
-def _shv_names() -> Ptr[uint8]:
-    return "__str__ __repr__ __getattr__"
-
-
-def py_shell_eval(line: uint32) -> uint32:
-    n: uint64 = py_slen(line)
-    if n > 1023:
-        return py_raise_c(E_VALUE, "command line too long (1023 bytes)")
-    buf: Array[1024, uint8]
-    i: uint64 = 0
-    while i < n:
-        buf[i] = py_sptr(line)[i]
-        i = i + 1
-    buf[n] = 0
-    py_flush()
-    out: Array[2, uint64]
-    out[0] = 0
-    out[1] = 0
-    k: int64 = pyport_eval(&buf[0], n, &out[0])
-    if k < 0:
-        return py_raise_c(E_RUNTIME, "the shell could not make that value (it said why)")
-    if k == 0:
-        return V_NONE
-    if k == 1:
-        return py_mkint(cast[int64](out[0]))
-    if k == 2:
-        return py_bool(cast[int64](out[0] != 0))
-    if k == 3:
-        return py_str_from(PT_STR, cast[Ptr[uint8]](out[0]), out[1])
-    if k == 4:
-        cnt: uint64 = out[0]
-        l: uint32 = py_list_new(0)
-        if l == 0 or py_push(l) == 0:
-            return 0
-        j: uint64 = 0
-        while j < cnt:
-            pyport_eval_item(j, &out[0])
-            e: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](out[0]), out[1])
-            if e == 0 or py_list_append(py_peek(0), e) == 0:
-                py_pop()
-                return 0
-            j = j + 1
-        return py_pop()
-    o: uint32 = _inst_of(R_SHVCLS, _shv_names(), NM_SHV, "ShellValue")
-    if o == 0:
+def py_ns_template(fn: uint32, clean: uint32) -> uint32:
+    if py_push(fn) == 0:
         return 0
-    if py_push(o) == 0:
+    o: uint32 = _inst_of(R_NSCLS, _ns_names(), NM_NS, "Namespace")
+    if o == 0 or py_push(o) == 0:
+        py_pop()
         return 0
-    py_dict_set(py_r(cast[uint64](py_peek(0)) + 12), py_intern_cstr("_hamsh_ref"), py_mkint(cast[int64](out[0])))
-    return py_pop()
+    d: uint32 = py_r(cast[uint64](py_peek(0)) + 12)
+    py_dict_set(d, py_intern_cstr("_hamsh_fn"), py_peek(1))
+    d = py_r(cast[uint64](py_peek(0)) + 12)
+    py_dict_set(d, py_intern_cstr("clean"), py_bool(cast[int64](clean != 0)))
+    o = py_pop()
+    py_pop()
+    return o
 
 
-def py_shv_ref(v: uint32) -> int64:
-    # N of a ShellValue (its runtime variable _pN), or -1
-    if (v & 1) != 0 or v == 0 or py_tag(v) != PT_INST or py_root[R_SHVCLS] == 0:
+def _is_ns(v: uint32) -> int32:
+    if (v & 1) != 0 or v == 0 or py_tag(v) != PT_INST or py_root[R_NSCLS] == 0:
+        return 0
+    return cast[int32](py_r(cast[uint64](v) + 8) == py_root[R_NSCLS])
+
+
+def py_ns_clean(v: uint32) -> int32:
+    # 1 when the template starts clean; -1 (TypeError) when v is none
+    if _is_ns(v) == 0:
+        py_raise_c(E_TYPE, "enter, spawn: not a namespace (box = ns { ... } makes one)")
         return -1
-    if py_r(cast[uint64](v) + 8) != py_root[R_SHVCLS]:
-        return -1
-    r: uint32 = py_dict_get(py_r(cast[uint64](v) + 12), py_intern_cstr("_hamsh_ref"))
-    if r == 0:
-        return -1
-    return py_intval(r)
+    return cast[int32](py_dict_get(py_r(cast[uint64](v) + 12), py_intern_cstr("clean")) == V_TRUE)
 
 
-def py_shv_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
-    ref: int64 = py_shv_ref(py_stk[base])
-    if ref < 0:
-        return py_raise_c(E_TYPE, "not a value of the shell")
-    if k == 0 or k == 1:
-        out: Array[2, uint64]
-        pyport_render(cast[uint64](ref), &out[0])
-        return py_str_from(PT_STR, cast[Ptr[uint8]](out[0]), out[1])
-    if k == 2:
-        # a method of the runtime's value, bound
-        m: uint32 = _inst_of(R_SHMCLS, "__call__", NM_SHM, "ShellMethod")
-        if m == 0 or py_push(m) == 0:
-            return 0
-        d: uint32 = py_r(cast[uint64](py_peek(0)) + 12)
-        py_dict_set(d, py_intern_cstr("_hamsh_ref"), py_mkint(ref))
-        d = py_r(cast[uint64](py_peek(0)) + 12)
-        py_dict_set(d, py_intern_cstr("_hamsh_name"), py_stk[base + 1])
-        return py_pop()
-    return py_raise_c(E_TYPE, "no such method")
+def py_ns_fn(v: uint32) -> uint32:
+    if _is_ns(v) == 0:
+        return py_raise_c(E_TYPE, "enter, spawn: not a namespace (box = ns { ... } makes one)")
+    return py_dict_get(py_r(cast[uint64](v) + 12), py_intern_cstr("_hamsh_fn"))
 
 
-def py_shm_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
-    # _pN.NAME(args...) evaluated by the runtime; the arguments go as _hN
-    d: uint32 = py_r(cast[uint64](py_stk[base]) + 12)
-    ref: int64 = py_intval(py_dict_get(d, py_intern_cstr("_hamsh_ref")))
-    sb: uint64 = py_sb_begin()
-    if sb == 0:
+def py_ns_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    v: uint32 = py_stk[base]
+    if _is_ns(v) == 0:
+        return py_raise_c(E_TYPE, "not a namespace")
+    if py_dict_get(py_r(cast[uint64](v) + 12), py_intern_cstr("clean")) == V_TRUE:
+        return py_str_cstr("<namespace clean>")
+    return py_str_cstr("<namespace>")
+
+
+def py_ns_query(name: Ptr[uint8]) -> int32:
+    # a global of __main__ that is a namespace template: 1, 2 when it starts
+    # clean; 0 when there is none (a service's `ns` field, hamsh.ad)
+    g: uint32 = py_root[R_MAIN]
+    if g == 0:
         return 0
-    if ref >= 0:
-        py_sb_addc(sb, "_p")
-        nb: Array[24, uint8]
-        m: uint64 = 0
-        v: uint64 = cast[uint64](ref)
-        while v > 0 or m == 0:
-            nb[m] = cast[uint8](48 + v % 10)
-            v = v / 10
-            m = m + 1
-        while m > 0:
-            m = m - 1
-            py_sb_byte(sb, cast[uint32](nb[m]))
-        py_sb_byte(sb, 46)
-    d = py_r(cast[uint64](py_stk[base]) + 12)
-    py_sb_addstr(sb, py_dict_get(d, py_intern_cstr("_hamsh_name")))
-    py_sb_byte(sb, 40)
-    i: uint64 = 1
-    while i < n:
-        if i > 1:
-            py_sb_addc(sb, ", ")
-        a: uint32 = py_shquote(py_stk[base + i], 0)
-        if a == 0:
-            return 0
-        py_sb_addstr(sb, a)
-        i = i + 1
-    py_sb_byte(sb, 41)
-    line: uint32 = py_sb_end(sb, PT_STR)
-    if line == 0:
+    nm: uint32 = py_intern_cstr(name)
+    if nm == 0:
+        py_exc_pending = 0
         return 0
-    return py_shell_eval(line)
+    v: uint32 = py_dict_get(g, nm)
+    if v == 0 or _is_ns(v) == 0:
+        return 0
+    if py_dict_get(py_r(cast[uint64](v) + 12), py_intern_cstr("clean")) == V_TRUE:
+        return 2
+    return 1

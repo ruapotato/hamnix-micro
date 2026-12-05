@@ -205,19 +205,21 @@ The target (David, 2026-12-04) is a ratio of 1.0 or less on each.
   code.
 * A command line is handed to the shell's runtime (`pyport_cmd` in
   `user/hamnix/hamsh.ad`); a value in it travels as a shell variable
-  `_hN`; a capture goes through a file in `/tmp`. Templates, processes and
-  mounts stay values of the runtime (its variables `_pN`); the language
-  holds a handle.
+  `_hN`; a capture goes through a file in `/tmp`. A namespace template is a value of the language (its block as a
+  function); `spawn` gives the pid.
 * The engine's memory is the last group of the shell's heap
   (`SH_PY_STACK`, `SH_PY_HEAP`, `SH_PY_LIMIT` in `boards/*/shell.ad`).
 
 ### The Feather
 
 David, 2026-12-04: the language must run on the Feather too, with one
-implementation everywhere (the shell's old evaluator removed, the runtime
-keeping what commands need). Until that is done the Feather builds the
-shell as it was (`BOARD_SWAPS` puts `lib/py/shell_none.ad` in place of
-`lib/py/shell.ad`).
+implementation everywhere. Since 2026-12-05 the shell's own evaluator is
+gone from `user/hamnix/hamsh.ad`: the language is the engine's, and the
+shell keeps a command-line runner (pipelines, `&&` and `||`, `&`,
+redirections, here-documents, globs, the built-ins). Until the engine fits
+the Feather's flash, that board builds the shell as it was before
+(`user/hamnix/hamsh_feather.ad`, put in place by `BOARD_SWAPS` with
+`lib/py/shell_none.ad`).
 
 ### Testing
 

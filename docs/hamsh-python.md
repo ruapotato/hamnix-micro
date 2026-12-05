@@ -173,18 +173,24 @@ Millions of instructions counted by QEMU (`-icount shift=0`, mps2-an500)
 against MicroPython's QEMU port (commit cb9c46b, MPS2_AN500), start-up
 subtracted (`tests/pycompat/bench`):
 
-| benchmark | engine | MicroPython | ratio |
-|--|--:|--:|--:|
-| b1_loop | 158 | 77.0 | 2.1 |
-| b2_arith | 181 | 89.1 | 2.0 |
-| b3_strbuild | 118 | 168.9 | 0.7 |
-| b4_dict | 129 | 317.4 | 0.4 |
-| b5_calls | 74 | 44.0 | 1.7 |
-| b6_list | 19 | 6.9 | 2.8 |
-| b7_pystone | 94 | 106.0 | 0.9 |
-| b8_classes | 80 | 31.2 | 2.6 |
+| benchmark | engine 2026-12-04 | engine 2026-12-05 | MicroPython | ratio now |
+|--|--:|--:|--:|--:|
+| b1_loop | 158 | 75 | 76.9 | 1.0 |
+| b2_arith | 181 | 81 | 89.2 | 0.9 |
+| b3_strbuild | 118 | 78 | 168.9 | 0.5 |
+| b4_dict | 129 | 93 | 317.5 | 0.3 |
+| b5_calls | 74 | 38 | 43.9 | 0.9 |
+| b6_list | 19 | 8 | 6.5 | 1.2 |
+| b7_pystone | 94 | 62 | 105.4 | 0.6 |
+| b8_classes | 80 | 32 | 30.8 | 1.0 |
 
-The target (David, 2026-12-04) is a ratio of 1.0 or less on each.
+(QEMU's counts are of instructions. On the Teensy hamsh took 1.7 to 2.8
+cycles an instruction against MicroPython's 1.3 to 1.6 on 2026-12-05:
+hamsh runs in place from the QSPI flash through the 32 KB instruction
+cache, MicroPython keeps its interpreter in ITCM. The board's numbers:
+`tests/pycompat/bench/teensy/README.md`.)
+
+The target (David, 2026-12-04, 2026-12-05) is MicroPython's time or less on each, measured on the Teensy.
 
 ### How it works
 

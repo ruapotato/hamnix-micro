@@ -2033,6 +2033,13 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                         lex_word[wl] = wc
                         wl = wl + 1
                     p = p + 1
+                elif wc == 36 and lex_words_mode != 0 and (p + 1 >= n or (buf[p + 1] != 123 and buf[p + 1] != 40 and buf[p + 1] != 63 and _is_ident_start(buf[p + 1]) == 0)):
+                    # a `$` that starts no expansion is part of the word
+                    # (`hamsh$`, an echoed prompt, is no command `hamsh`)
+                    if wl + 1 < LINE_MAX:
+                        lex_word[wl] = wc
+                        wl = wl + 1
+                    p = p + 1
                 elif wc == 61 and wl > 0:                  # trailing '='
                     # QA-N16: a glued `=`-run with WORD content BEFORE it
                     # and a TERMINATOR (whitespace / EOL / `;` / operator /

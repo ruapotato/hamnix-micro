@@ -60,6 +60,8 @@ POOL = {
                "ns clean { bind '#r' /bin ; ls / }",
                "rm /tmp/nb/seq", "rm /tmp/nb"],
  "ninep": ["mkdir /tmp/ex ; echo one > /tmp/ex/a", "!nout", "exportfs -s ex /tmp/ex &",
+           # (the server posts /srv/ex a moment after it starts: wait for it)
+           "!nout", "import time ; n = 0 ; while 'ex' not in $(ls /srv).lines and n < 50 { time.sleep_ms(100) ; n += 1 }",
            "mount /srv/ex /n/ex", "cat /n/ex/a", "echo through 9P > /n/ex/new ; cat /tmp/ex/new",
            "echo f > /n/ex/f1 ; echo f > /n/ex/f2 ; echo f > /n/ex/f3", "ls /n/ex | wc -l", "unmount /n/ex", "rm /srv/ex",
            "!sleep 1", "!nout", "echo server gone", "rm /tmp/ex/f1 /tmp/ex/f2 /tmp/ex/f3",

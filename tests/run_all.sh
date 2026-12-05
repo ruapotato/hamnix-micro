@@ -459,6 +459,11 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'no-such-command'
     sh 'ls /nowhere 2> /tmp/err'
     sh 'cat /tmp/err'
+    # ls of a file lists it (2026-12-04: it printed the file's contents)
+    sh 'ls /tmp/copy'
+    sh 'ls -l /tmp/copy'
+    sh 'ls -l /bin/cat'
+    sh 'ls /tmp/copy /tmp/dir /bin/echo'
     shn 'ptest peek 20000000'
     sh 'echo after the fault $status'
     # the kernel's message ring: the boot banner, the fault just reported, a
@@ -955,7 +960,11 @@ expect "shell: arguments reach a program" $S '^  arg: two$'
 expect "shell: the exit status of a program (argc = 3)" $S '^status was 3$'
 expect "shell: a binary file through a pipe, byte count intact" $S "^[0-9]+ [0-9]+ $(stat -c %s $B/user/hello)\$"
 expect "shell: unknown command" $S '^hamsh: command not found: no-such-command$'
-expect "shell: 2> redirects the error stream" $S '^ls: listdir failed: /nowhere$'
+expect "shell: 2> redirects the error stream" $S '^ls: /nowhere: no such file or directory$'
+expect "ls: a file is listed as its name, not printed" $S '^/tmp/copy$'
+expect "ls -l: a file's one long line" $S '^-rw-r--r-- hmicro [0-9]+	/tmp/copy$'
+expect "ls -l of a program is its line, not the program" $S '^-r-xr-xr-x hmicro [0-9]+	/bin/cat$'
+expect "ls with several paths: the files, then each directory under its name" $S '^/tmp/dir:$'
 expect "shell: a faulting program is ended with a report" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"
 expect "shell: ... and the shell carries on, status 139" $S '^after the fault 139$'
 expect "/dev/kmesg: the boot banner is in the kernel's message ring" $S '^HAMNIX MICRO 0\.[0-9]+ \(MILESTONE'

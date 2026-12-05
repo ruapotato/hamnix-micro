@@ -17,6 +17,7 @@ answer K-1 and answer K.  Session lines:
     COMMAND            typed, then the mark
     !nowait COMMAND    typed without a mark (a line of a multi-line block)
     !keys TEXT         bytes without Enter; \\xNN, \\r, \\n, \\t, \\e escapes
+                       (when the line before ended, sent once the prompt is back)
     !sleep SECONDS
     !limit SECONDS     how long the following commands may take (default 20)
     !mask              the next command's output with every number as N
@@ -146,6 +147,7 @@ limit = 20.0
 mode = ""
 k = 0
 pending = []
+keys_fresh = True          # the shell is at the start of a line (for !keys)
 for line in open(session):
     line = line.rstrip("\n")
     if not line.strip() or line.startswith("#"):
@@ -172,10 +174,22 @@ for line in open(session):
     if line in ("!mask", "!nout"):
         mode = line; continue
     if line.startswith("!keys "):
-        send(unescape(line[6:])); pending.append(line); pump(0.15); continue
+        keys = unescape(line[6:])
+        if keys_fresh:
+            # the line before ended: wait (5 s at most) for the prompt, so
+            # that what is typed next reaches the line editor and not the
+            # line still running (a Ctrl-C typed ahead interrupted it,
+            # shell.ses #232, when the shell was slow)
+            t = time.time() + 5
+            while time.time() < t and not re.search(rb"\$ $", bytes(buf[-8:])):
+                pump(0.05)
+        send(keys); pending.append(line); pump(0.15)
+        keys_fresh = keys[-1:] in (b"\r", b"\x15", b"\x03")
+        continue
     if line.startswith("!nowait "):
-        send(line[8:].encode() + b"\r"); pending.append(line); pump(0.15); continue
+        send(line[8:].encode() + b"\r"); pending.append(line); pump(0.15); keys_fresh = True; continue
     k += 1
+    keys_fresh = True
     send(line.encode() + b"\r")
     # the mark goes only when the line's own echo has come back: a program
     # that reads the console must not get the mark as its input

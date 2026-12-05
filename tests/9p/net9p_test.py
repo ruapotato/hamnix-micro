@@ -291,16 +291,33 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
         ok1 = until(r"hamsh\$ $", 120 * slow)
         typ(inp)
         ok2 = until(r"^typed-at-the-pc$", 60 * slow)
-        time.sleep(3 * slow)
+        ok2 = until(r"hamsh\$ sleep 30\n", 60 * slow) and ok2       # its line and Enter's newline are out
+        t_typed = time.monotonic()                  # the sleep began before this: it would end by itself 30 s on
+        time.sleep(2)
+        # Ctrl-C ended the sleep when the shell's next prompt comes before the
+        # sleep would have ended by itself (30 s after it began).  What comes
+        # after the prompt goes key by key over 9P, each a round trip through
+        # the emulated USB network, slow on a loaded PC: it is waited for, not
+        # timed.  (Until 2026-12-05 the echo typed after Ctrl-C had to come
+        # within 60 s: under load the keys alone took longer.)
+        t0 = time.monotonic()
+        nprompt = clean(got.decode("latin-1")).count("hamsh$")
+        typ(b"\x03")
+        okp = False
+        end = t_typed + 25.0                         # (5 s short of it: the two latencies of the path differ)
+        while time.monotonic() < end + 30.0:
+            if clean(got.decode("latin-1")).count("hamsh$") > nprompt:
+                okp = True
+                break
+            time.sleep(0.1)
+        dt = time.monotonic() - t0
+        early = okp and time.monotonic() < end
+        typ(b"echo after-the-interrupt\r")
+        ok3 = until(r"^after-the-interrupt$", 120 * slow)
         t = con.sh("ps", 60 * slow)
         for l in (t or "").splitlines():
             if re.search(r" (cpu|hamsh|netd)$", l):
                 info("during the session: " + l.strip())
-        t0 = time.monotonic()
-        typ(b"\x03")
-        typ(b"echo after-the-interrupt\r")
-        ok3 = until(r"^after-the-interrupt$", 25 * slow)
-        dt = time.monotonic() - t0
         typ(b"exit 5\n")
         try:
             rc = p.wait(timeout=60 * slow)
@@ -308,7 +325,15 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
             p.kill()
             rc = None
         check(ok1 and ok2, "cpu: an interactive session: the prompt, a typed command answered")
-        check(ok3 and dt < 20 * slow, "cpu: Ctrl-C ends the running sleep 30 (/mnt/term/dev/cpunote), the shell goes on (%.1f s; Enter as CR)" % dt)
+        check(early and ok3, "cpu: Ctrl-C ends the running sleep 30 (/mnt/term/dev/cpunote): the next prompt %.1f s after it, before the sleep's end; the shell goes on (Enter as CR)" % dt)
+        if not (early and ok3):             # for a post-mortem: the network's own account
+            t = con.sh("ls /net/tcp", 60 * slow) or ""
+            ns = re.findall(r"^(\d+)$", t, re.M)
+            q = " ".join("/net/tcp/%s/status" % n for n in ns)
+            t = con.sh("cat /net/ipifc " + q, 60 * slow) or ""
+            for l in t.splitlines():
+                if "frames" in l or "retrans" in l or "rto" in l:
+                    info("network: " + l.strip())
         check(rc == 5, "cpu: exit 5 ends the session with status 5 (%s)" % rc)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
         check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")

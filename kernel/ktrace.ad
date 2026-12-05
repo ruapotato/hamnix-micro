@@ -32,7 +32,8 @@
 # /proc/<pid>/mem: the process's memory as a file; the position is the
 # address.  A read is allowed only inside what the process itself may touch:
 # its block of memory (code and data of a program copied into RAM, its data,
-# heap and stacks) and the program code of /bin run in place from flash
+# heap and stacks), its second segment (kernel/proc.ad proc_seg) and the
+# program code of /bin run in place from flash
 # (board_xip_lo..hi), never the kernel's.  A debugger reads memory this way.
 # Read-only.
 
@@ -320,6 +321,8 @@ def mem_read(pid: uint32, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         hi: uint64 = 0
         if a >= cast[uint64](t[0].mem_lo) and a < cast[uint64](t[0].mem_hi):
             hi = cast[uint64](t[0].mem_hi)
+        elif a >= cast[uint64](t[0].seg_lo) and a < cast[uint64](t[0].seg_hi):
+            hi = cast[uint64](t[0].seg_hi)
         elif a >= board_xip_lo() and a < board_xip_hi():
             hi = board_xip_hi()
         if hi == 0:

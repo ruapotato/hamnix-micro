@@ -109,6 +109,7 @@ SYS_TSEMACQUIRE: uint32 = 526       # (addr, ms)
 SYS_THREADINT: uint32 = 527         # (tid): its system call gives up; 0: drop one meant for the caller
 SYS_THR_DETACH: uint32 = 528        # (tid): nobody will join it
 SYS_WRITE_NB: uint32 = 529          # (fd, buf, n): a pipe or socketpair end takes what fits, never waits
+SYS_SEG: uint32 = 530               # (bytes, reach): the caller's second data segment made, resized or freed (kernel/proc.ad proc_seg)
 
 NB_IDLE_SPINS: uint32 = 16          # empty polls in a row before a yield becomes a wait
 sys_count: uint64 = 0               # system calls dispatched so far
@@ -554,6 +555,8 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
         return cast[int64](vfs_open(cast[Ptr[uint8]](a0), cast[uint32](a1) & (3 | OTRUNC)))
     if nr == SYS_BRK:
         return proc_brk(a0)
+    if nr == SYS_SEG:
+        return proc_seg(a0, a1)
     if nr == SYS_HALT:
         flashfs_sync()                  # files open on the flash are committed, the chip is idle
         hmicro_exit(cast[uint32](a0))

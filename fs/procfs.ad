@@ -432,7 +432,7 @@ def _render_tasks(b: Ptr[PBuf]):
                     ustk = _tstack_used(t)
             elif (t[0].flags & TF_PROC) != 0:
                 pb_s(b, "proc ")
-                mem = cast[uint64](t[0].mem_hi - t[0].mem_lo)
+                mem = cast[uint64](t[0].mem_hi - t[0].mem_lo) + cast[uint64](t[0].seg_hi - t[0].seg_lo)
                 if t[0].mem_base != 0:
                     ustk = proc_ustack_used(t)
             elif (t[0].flags & TF_USER) != 0:
@@ -557,7 +557,9 @@ def _render_meminfo(b: Ptr[PBuf]):
 
 
 # /proc/blocks: where each process's memory is (its block of the program
-# arena, mm/parena.ad): on-chip RAM, or a board's external RAM (PSRAM).
+# arena, mm/parena.ad): on-chip RAM, or a board's external RAM (PSRAM).  A
+# process with a second segment (kernel/proc.ad proc_seg) has a second line,
+# its name followed by " (seg)".
 def _render_blocks(b: Ptr[PBuf]):
     pb_s(b, "  PID     BASE     SIZE WHERE NAME\n")
     i: uint32 = 0
@@ -575,6 +577,20 @@ def _render_blocks(b: Ptr[PBuf]):
             else:
                 pb_s(b, "ram   ")
             pb_s(b, &t[0].name[0])
+            pb_c(b, 10)
+        if t[0].state != T_UNUSED and (t[0].flags & TF_THREAD) == 0 and t[0].seg_base != 0:      # its second segment (kernel/proc.ad proc_seg)
+            pb_u(b, cast[uint64](t[0].tid), 5, 32)
+            pb_c(b, 32)
+            pb_hex8(b, t[0].seg_lo)
+            pb_c(b, 32)
+            pb_u(b, cast[uint64](t[0].seg_hi - t[0].seg_lo), 8, 32)
+            pb_c(b, 32)
+            if EXT_RAM != 0 and parena_is_ext(t[0].seg_base) != 0:
+                pb_s(b, "psram ")
+            else:
+                pb_s(b, "ram   ")
+            pb_s(b, &t[0].name[0])
+            pb_s(b, " (seg)")
             pb_c(b, 10)
         i = i + 1
 

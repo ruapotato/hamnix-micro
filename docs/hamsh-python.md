@@ -210,7 +210,14 @@ The target (David, 2026-12-04) is a ratio of 1.0 or less on each.
   `_hN`; a capture goes through a file in `/tmp`. A namespace template is a value of the language (its block as a
   function); `spawn` gives the pid.
 * The engine's memory is the last group of the shell's heap
-  (`SH_PY_STACK`, `SH_PY_HEAP`, `SH_PY_LIMIT` in `boards/*/shell.ad`).
+  (`SH_PY_STACK`, `SH_PY_HEAP`, `SH_PY_LIMIT` in `boards/*/shell.ad`)
+  while the shell's block can grow for it. When it cannot (on the Teensy
+  the block is in on-chip RAM, and a second shell running a script has
+  what the first leaves), the engine's region moves to the process's
+  second segment (`hmicro_seg`, handbook 5.3a), up to `SH_PY_SEG` bytes:
+  in PSRAM on the Teensy, 16 MB; it comes back into the block between two
+  lines at the prompt when it fits there again. The engine keeps offsets,
+  not addresses, so a move is one copy.
 
 ### The Feather
 

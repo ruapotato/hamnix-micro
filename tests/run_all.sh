@@ -500,6 +500,9 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'cat /proc/self/syscall'
     sh 'ls /proc/self | grep -c -e syscall -e mem'
     sh 'ptest mem'
+    # a process's second segment (kernel/proc.ad proc_seg); a freed one faults
+    sh 'ptest seg'
+    sh 'ptest segfree ; echo segfree $status'
     # a file in / at its largest (FileMax: 2 MB here): the writer is told,
     # the file holds what fitted, and it can be removed
     sh 'grep FileMax /proc/meminfo'
@@ -854,6 +857,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # reads waiting at once beside a fourth request, six servers mounted
     sh 'thrtest'
     sh 'thrtest bench'
+    sh 'thrtest seg'
     sh 'p9test'
     sh 'cat /proc/9p'
     # ---- milestone 6: notes, /proc/<pid>/ctl ----
@@ -1020,6 +1024,12 @@ expect "/proc/self/syscall: a process cannot trace itself" $S 'cat: cannot open 
 expect "/proc/N: syscall and mem listed" $S '^2$'
 expect "/proc/self/mem: a global read back at its address" $S '^mem: own global read back$'
 expect "/proc/self/mem: kernel RAM gives nothing" $S '^mem: kernel RAM refused$'
+for l in "made, reads as zeros" "a system call takes the segment's bytes" "/proc/self/mem reads it" "/proc/blocks lists it" \
+    "grown, contents kept, new bytes zero" "a vfork child shares it, its exec leaves it" "shrunk where it lies" \
+    "more than 64 MB refused" "freed" "gone from /proc/blocks"; do
+    expect "second segment: $l" $S "^seg: $l\$"
+done
+expect "second segment: a freed one is not the process's any more (a fault, status 139)" $S '^segfree 139$'
 expect "/proc/meminfo: FileMax, the largest file in / (512 chunks of 4 KB here)" $S '^FileMax: +2048 kB$'
 expect "a write past the largest file: the writer is told (EFBIG, once)" $S '^seq: write: file too large \(a file in / is at most the size /proc/meminfo calls FileMax\)$'
 expect "... and the file holds exactly FileMax bytes" $S '^ *2097152$'
@@ -1202,6 +1212,7 @@ expect "9p serial: with nobody at the other end the mount fails after its 5 s, i
 nt="$(grep -c '^thr ok: ' $S)"
 [ "$nt" = 15 ] && grep -q '^thr: all checks passed$' $S && ok "threads: thrtest: all $nt checks (three threads and a qlock, a bounded buffer on semaphores, tsemacquire's timeout, threadint, shared descriptors and directory, the last thread's exit code, exit(7), a fault and a guard hit ending the process, a note with a handler and one without, exec refused, /proc/N/threads)" || bad "threads: $nt of 15 checks of thrtest passed"
 grep '^thr FAIL' $S
+expect "threads: a thread shares the process's second segment and grows it" $S '^thr seg: a thread shares the second segment and grows it$'
 grep '^thr bench' $S | sed 's/^/[test] info: /'
 np="$(grep -c '^p9 ok: ' $S)"
 [ "$np" = 9 ] && grep -q '^p9: all checks passed$' $S && ok "9p: p9test: all $np checks (a read the server answers late holds up nobody, Tflush, three reads waiting at once beside a fourth request, six servers mounted, all of them ending)" || bad "9p: $np of 9 checks of p9test passed"

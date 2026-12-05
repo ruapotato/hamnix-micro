@@ -402,6 +402,19 @@ def hmicro_brk(end: uint64) -> int64:
     return hmicro_syscall(521, end, 0, 0, 0, 0, 0)
 
 
+# hmicro_seg(bytes, reach): this program's second data segment, a block of
+# memory of its own beside the one it was loaded into, made at least `bytes`
+# long (0 frees it).  Returns its address, or a negative errno (-12 no
+# memory, the segment unchanged; -38 the board has no MPU region for it).
+# It may MOVE when it grows (the contents go with it): use the address
+# returned, and keep no pointer into it across a call.  `reach` is how
+# large it may become, which lets the kernel put it where it can grow in
+# place (and, from PROC_EXT_MIN, in the board's external RAM: the Teensy's
+# PSRAM).  Hamnix Micro only (docs/syscalls.md, 530).
+def hmicro_seg(bytes: uint64, reach: uint64) -> int64:
+    return hmicro_syscall(530, bytes, reach, 0, 0, 0, 0)
+
+
 # hmicro_heap(bytes): this program's heap, made at least `bytes` long.
 # Returns where it starts (the end of .bss, rounded up to 8; the same every
 # time) or 0 when the system has no memory for it.  The heap only grows;

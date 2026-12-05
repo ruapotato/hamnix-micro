@@ -41,12 +41,12 @@ from board.shell import (
     HIST_BYTES, SH_STR_INIT, SH_STR_LIMIT, SH_NODE_INIT, SH_NODE_LIMIT, SH_KID_INIT, SH_KID_LIMIT,
     SH_VAL_INIT, SH_VAL_LIMIT, SH_ELEM_INIT, SH_ELEM_LIMIT, SH_SCOPE_INIT, SH_SCOPE_LIMIT,
     SH_COMP_INIT, SH_COMP_LIMIT, SH_TOK_INIT, SH_TOK_LIMIT, SH_STACK_RESERVE,
-    SH_PY_STACK, SH_PY_HEAP, SH_PY_LIMIT, SH_GUI,
+    SH_PY_STACK, SH_PY_HEAP, SH_PY_LIMIT, SH_PY_SEG, SH_GUI,
 )
 # The Python core (lib/py, docs/hamsh-python.md): `hamsh FILE.py`, `py`.
 from lib.py.shell import (
     hpy_have, hpy_start, hpy_started, hpy_run_file, hpy_set_argv, hpy_path_add, hpy_run_string,
-    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt, hpy_trim, hpy_run_text_rel, hpy_ns_query,
+    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt, hpy_trim, hpy_run_text_rel, hpy_ns_query, hpy_idle,
 )
 
 # Memory measurement (empty functions unless built with SHMEM_STAT=1).
@@ -456,8 +456,10 @@ def _shm_bind():
     SCOPE_MAX     = shm_cap[G_SCOPE]
     COMP_MAX      = shm_cap[G_COMP]
     TOK_MAX       = shm_cap[G_TOK]
-    # the Python core finds its stack and heap by this address
-    hpy_rebase(cast[uint64](shm_addr[33]))
+    # the Python core finds its stack and heap by this address (unless they
+    # are in the second segment: pyport_mem)
+    if py_seg_base == 0:
+        hpy_rebase(cast[uint64](shm_addr[33]))
 
 
 def _shm_gc_room() -> uint64:
@@ -656,7 +658,10 @@ def _shm_used(g: uint64) -> uint64:
         return comp_out_n
     if g == G_PY:
         # the engine sizes its region itself (hpy_trim between lines): the
-        # group follows it (trim's want = this and a half again)
+        # group follows it (trim's want = this and a half again); nothing
+        # while the region is in the second segment
+        if py_seg_base != 0:
+            return 0
         return hpy_rsize() * 2 / 3
     return 0
 
@@ -13028,10 +13033,70 @@ def _py_up() -> int32:
     return 1
 
 
+# The engine's region is the group G_PY of the shell's block while it fits
+# there.  When the block cannot grow for it (the shell's block has a fixed
+# most it may grow to, GROW_hamsh, and the memory behind it may be taken),
+# the region moves to the process's second segment (hmicro_seg: kernel/
+# proc.ad proc_seg), which can be as large as SH_PY_SEG and lies wherever
+# the kernel finds room: on the Teensy, in PSRAM.  Between two lines at the
+# prompt (pyport_trim) it comes back to the block when it fits there again,
+# so that the console shell runs from on-chip RAM.  SH_PY_SEG = 0: never.
+extern def hmicro_seg(bytes: uint64, reach: uint64) -> int64
+py_seg_base: uint64 = 0             # the engine's region is the second segment, here; 0: G_PY
+py_seg_cap: uint64 = 0              # ... of at least this many bytes
+py_seg_moves: uint64 = 0            # times the region went to the segment
+
+
 def pyport_mem(need: uint64) -> uint64:
-    if shm_grow(G_PY, need) == 0:
+    if py_seg_base != 0:
+        if need <= py_seg_cap:
+            return py_seg_base
+        r: int64 = hmicro_seg(need, SH_PY_SEG)
+        if r <= 0:
+            return 0
+        py_seg_base = cast[uint64](r)
+        py_seg_cap = need
+        return py_seg_base
+    if shm_grow(G_PY, need) != 0:
+        return cast[uint64](shm_addr[33])
+    if SH_PY_SEG == 0 or need > SH_PY_SEG:
         return 0
-    return cast[uint64](shm_addr[33])
+    r2: int64 = hmicro_seg(need, SH_PY_SEG)
+    if r2 <= 0:
+        return 0
+    # the region so far goes with it; the group goes back to nothing
+    rt_memmove(cast[uint64](r2), cast[uint64](shm_addr[33]), shm_cap[G_PY])
+    py_seg_base = cast[uint64](r2)
+    py_seg_cap = need
+    py_seg_moves = py_seg_moves + 1
+    shm_denied = 0
+    _shm_caps_now()
+    shm_ncap[G_PY] = _shm_initial(G_PY)
+    _shm_layout()
+    return py_seg_base
+
+
+def pyport_trim():
+    # Between two lines, after the engine trimmed its heap (hpy_trim): a
+    # region in the segment comes back to the block if it fits there, or
+    # the segment is cut to it.
+    if py_seg_base == 0 or hpy_idle() == 0:
+        return
+    n: uint64 = hpy_rsize()
+    if shm_grow(G_PY, n) != 0:
+        rt_memmove(cast[uint64](shm_addr[33]), py_seg_base, n)
+        py_seg_base = 0
+        py_seg_cap = 0
+        hpy_rebase(cast[uint64](shm_addr[33]))
+        hmicro_seg(0, 0)
+        return
+    shm_denied = 0
+    r: int64 = hmicro_seg(n, SH_PY_SEG)
+    if r > 0:
+        if cast[uint64](r) != py_seg_base:
+            py_seg_base = cast[uint64](r)
+            hpy_rebase(py_seg_base)
+        py_seg_cap = n
 
 
 def pyport_mem_free() -> uint64:
@@ -13832,6 +13897,7 @@ def hamsh_run_text(buf: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -
     if _intr_depth == 0 and repl != 0:
         # the line is done: the engine's heap and the shell's arenas trimmed
         hpy_trim()
+        pyport_trim()
         shm_trim()
     if hpy_exit_asked() != 0:
         eval_status = st

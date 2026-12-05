@@ -353,10 +353,12 @@ peripherals. Unprivileged code can touch only what a region grants.
 | 6 | 1 KB at the bottom of an in-image user thread's stack | none | none | stack guard (test image only) |
 | 7 | 1 KB at the bottom of the current thread's kernel stack | none | none | stack guard |
 | 8+ | whatever a 16-region board adds (`board_mpu_extra`) | | | the Teensy covers unanswered address ranges |
+| S | the current process's second segment, if it has one (section 5.3a); S is 10 on a 16-region board whose programs run from flash (region 4 is the `/bin` window there), else 4 | read/write | read/write, never executed | a heap that outgrows the block |
 
 Regions 1 to 3 are set once (`mpu_init`). The rest depend on the thread:
-`mpu_switch` writes regions 5 to 7 at every context switch from values
-precomputed when the thread was made (`MpuCtx` in the thread structure),
+`mpu_switch` writes regions 5 to 7 (and S, or turns it off) at every
+context switch from values precomputed when the thread was made (`MpuCtx`
+in the thread structure),
 and changes regions 0 and 4 only when the *kind* of thread changes, so a
 switch costs a few register writes.
 
@@ -462,6 +464,64 @@ data cache keeps the part of it in use (giving a process its stack in fast
 RAM would need a second MPU region and changes to the context switch and
 to the kernel's checks of user addresses, while threads in a process are
 being added: not done). `cat /proc/blocks` shows where each process is.
+
+### 5.3a A second segment
+
+A block grows only where it lies, and only as far as the memory behind it
+and its alignment allow. On the Teensy the shell's block is in on-chip RAM
+(`FASTMEM`), at most 448 KB of the 704 KB, and a second shell (`hamsh
+FILE.py`) has what the first leaves: a Python program that builds a large
+dictionary ran out of heap there with 24 MB of PSRAM free. So a process
+may have **one second segment**: a block of the arena of its own, beside
+the block it was loaded into, reached by address like the first through
+its own MPU region (region S in section 5.2, read/write, never executed).
+
+`hmicro_seg(bytes, reach)` (system call 530, `proc_seg` in
+`kernel/proc.ad`):
+
+* `bytes > 0`: the segment holds at least `bytes` (in steps of an eighth
+  of its region, as a block). The first call makes it; later calls resize
+  it where it lies when the memory and the alignment allow, and otherwise
+  **move** it: a new block, the old contents copied (as much as both sizes
+  hold), the old block freed. The call returns the address, which is where
+  the segment is from then on; new memory reads as zeros. Shrinking never
+  moves it.
+* `bytes = 0`: frees it.
+* `reach`: how large it may become (at most 64 MB). The block is placed,
+  as a growing program's is, where the alignment lets it grow that far in
+  place, and the room behind it is kept as a reserve. A segment whose
+  reach is at least `PROC_EXT_MIN` goes to the external RAM first (the
+  Teensy's PSRAM); without a second range it comes from the one there is.
+* `-ENOMEM` when there is no memory (the segment is then as it was),
+  `-EINVAL` above 64 MB, `-ENOSYS` on a board with no region for it.
+
+What else sees it:
+
+* **Threads** of the process share it, as they share the block: a call by
+  any of them changes it for all (the kernel updates every thread's MPU
+  values in one critical section). A call that moves it must not race
+  another thread using it; the program decides who may call.
+* **rfork** (vfork): the child runs on the parent's memory, the segment
+  included, until it execs or ends; a call by the child changes the
+  parent's segment. The child's exec leaves the parent's segment alone.
+* **exec** frees the caller's own segment (the new program starts without
+  one). **The end of the process** frees it.
+* **System calls** take addresses in it (`uok` in `kernel/uaccess.ad`), and
+  `/proc/<pid>/mem` reads it.
+* **`/proc/blocks`** lists it on a line of its own: the process's id, the
+  segment's address and size, `ram` or `psram`, and the name followed by
+  ` (seg)`. `ps`'s memory column counts the block and the segment.
+
+The shell's Python engine is the user (`pyport_mem` in
+`user/hamnix/hamsh.ad`): its region is a group of the shell's block while
+the block can grow for it, moves to the segment (up to `SH_PY_SEG` bytes:
+16 MB on the Teensy, 8 MB on the QEMU boards) when it cannot, and comes
+back to the block between two lines at the prompt when it fits there
+again, so that the console shell runs from on-chip RAM. The engine knows
+its objects by offset, so a move costs one copy. `ptest seg`, `thrtest seg`
+and the Teensy-memory runs (`tests/imxrt/t41mem.sh` with a PSRAM stand-in,
+and the Python benchmarks in that image: `tests/pycompat/bench.py --check`)
+test it.
 
 ### 5.4 Loading a program
 

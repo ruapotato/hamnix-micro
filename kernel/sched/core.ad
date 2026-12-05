@@ -179,7 +179,10 @@ class Thread:
     mem_base: uint64                # block this process owns in the program arena, or 0
     mem_lo: uint32                  # what it may touch: [mem_lo, mem_hi)
     mem_hi: uint32
-    mpu: MpuCtx                     # stack guards, kind, region 5 (kernel/mpu.ad)
+    seg_base: uint64                # its second segment, a block of the program arena it owns, or 0
+    seg_lo: uint32                  # the second segment it may touch: [seg_lo, seg_hi), 0 0 = none
+    seg_hi: uint32                  # (kernel/proc.ad proc_seg; a thread's and a vfork child's are the process's)
+    mpu: MpuCtx                     # stack guards, kind, region 5, the segment's region (kernel/mpu.ad)
     held_children: uint32           # children with PF_HELD
     stack_top: uint32               # end of the stack area = start of the image
     vf_wq: WaitQueue                # waits here for its rfork child to exec or end
@@ -1362,6 +1365,10 @@ def thread_create_pthread(entry: uint32, arg: uint64, slo: uint32, ssz: uint32, 
     t[0].mem_base = 0                   # the process's; never freed by this thread
     t[0].mem_lo = me[0].mem_lo
     t[0].mem_hi = me[0].mem_hi
+    t[0].seg_lo = me[0].seg_lo           # the process's second segment too (seg_base stays 0)
+    t[0].seg_hi = me[0].seg_hi
+    t[0].mpu.srbar = me[0].mpu.srbar
+    t[0].mpu.srasr = me[0].mpu.srasr
     top: uint32 = slo + ssz
     t[0].stack_top = top
     t[0].ulo = slo + gsz
@@ -1529,6 +1536,9 @@ def _proc_release(t: uint64, last: uint64):
         ustat_proc(&thr(t)[0].name[0], used, cast[uint64](thr(t)[0].stack_top - thr(t)[0].mem_lo), cast[uint64](thr(t)[0].mem_hi - thr(t)[0].mem_lo))
         pfree(thr(t)[0].mem_base)
         thr(t)[0].mem_base = 0
+    if thr(t)[0].seg_base != 0:
+        pfree(thr(t)[0].seg_base)
+        thr(t)[0].seg_base = 0
     irq: uint32 = cpu_irq_save()
     i: uint32 = 0
     while i < THREAD_MAX:

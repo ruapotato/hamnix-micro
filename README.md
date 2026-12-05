@@ -25,8 +25,9 @@ repository now, changed freely for small memory
 what differs between boards is a few named sizes in each board's
 directory, the handbook, section 2). It was started for the HackerSlide hack pad (an NXP i.MX RT117x
 handheld that does not exist yet) and runs today on two QEMU machines
-and an Adafruit Feather nRF52840; a Teensy 4.1 port is built but has
-never been on a board.
+and a Teensy 4.1 (first real boot 2026-12-04). The Adafruit Feather
+nRF52840, the first board it ran on, is retired: the tag `feather-legacy`
+builds it ([`docs/boards/feather-nrf52840.md`](docs/boards/feather-nrf52840.md)).
 
 ```
 hamsh$ ls /bin | grep e | head -3 | wc
@@ -51,7 +52,7 @@ and from the PC, over the same serial cable the console is on:
 $ tools/hm9p.py --tty /dev/ttyUSB0 ls /dev -- write /dev/gpio/blue 1 -- get /tmp/note note.txt
 ```
 
-(Output of the Feather image in Renode; [`docs/tour.md`](docs/tour.md)
+(Output of the retired Feather's image in Renode; [`docs/tour.md`](docs/tour.md)
 has the whole session.)
 
 **Start here: [`docs/handbook.md`](docs/handbook.md)** explains how the
@@ -60,33 +61,34 @@ session to type.
 
 ## State: version 0.8
 
-| | QEMU Cortex-M7 | QEMU Cortex-M4F | Feather nRF52840 | Teensy 4.1 |
-|--|--|--|--|--|
-| Shell, programs, pipes, MPU isolation | emulator-tested | emulator-tested | emulator-tested; **run on the real board** | built; never run |
-| Namespaces, `/proc`, device files | emulator-tested | emulator-tested | emulator-tested; `bind`, `/proc`, GPIO files (blue LED and button seen by eye) **run on the real board**; a private namespace through `rfork` not yet | never run |
-| 9P: device's files from a PC over the console | emulator-tested | emulator-tested | emulator-tested; **run on the real board** | never run |
-| 9P between programs, notes, out-of-memory handling | emulator-tested | emulator-tested | emulator-tested; **run on the real board** | never run |
-| Files on flash that survive a reset (`/n/flash`, [`docs/flash.md`](docs/flash.md)) | emulator-tested (chip model, power cuts) | emulator-tested | emulator-tested; **run on the real board** with the build before the merge into 0.8 (a real power cut during a write: not yet) | no driver |
-| Services, `vi`, Ctrl-C | emulator-tested | emulator-tested | emulator-tested (Renode) only | never run |
-| Tickless idle, `suspend` | emulator-tested | emulator-tested | emulator-tested only; no current measured | not implemented |
-| PWM, servos, ADC, SPI, a second UART, pin changes as files ([`docs/devices.md`](docs/devices.md)) | pin changes only (emulated pins) | pin changes only | emulator-tested (Renode, models of this tree's own) only | not yet |
-| FAT, display, keyboard, sensor | emulated devices | emulated devices | none on this board | SD driver against QEMU's models only |
-| USB device: console, 9p, disk, MTP, network with ssh ([`docs/usb.md`](docs/usb.md)) | none | none | emulator-tested; **run on the real board** | against a register model of its controller only (2026-12-04) |
-| 9P across machines over TCP: `mount ADDRESS`, `cpu` with the PC's files at `/mnt/term` ([`docs/9p.md`](docs/9p.md), 2026-12-04) | emulator-tested (the MPS2's LAN9118 on QEMU's user network) | emulator-tested | emulator-tested (Renode, USB network function) only | emulator-tested (QEMU, its USB driver against the controller model) only |
+| | QEMU Cortex-M7 | QEMU Cortex-M4F | Teensy 4.1 |
+|--|--|--|--|
+| Shell, programs, pipes, MPU isolation | emulator-tested | emulator-tested | emulator-tested; **run on the real board** (2026-12-04) |
+| Namespaces, `/proc`, device files | emulator-tested | emulator-tested | emulator-tested; namespaces, `/proc`, `/dev/random` **run on the real board** |
+| 9P: device's files from a PC over the console | emulator-tested | emulator-tested | never run |
+| 9P between programs, notes, out-of-memory handling | emulator-tested | emulator-tested | never run |
+| Files on flash that survive a reset (`/n/flash`, [`docs/flash.md`](docs/flash.md)) | emulator-tested (chip model, power cuts) | emulator-tested | no driver |
+| Services, `vi`, Ctrl-C | emulator-tested | emulator-tested | never run |
+| Tickless idle, `suspend` | emulator-tested | emulator-tested | not implemented |
+| PWM, servos, ADC, SPI, a second UART, pin changes as files ([`docs/devices.md`](docs/devices.md)) | pin changes only (emulated pins) | pin changes only | not yet |
+| FAT, display, keyboard, sensor | emulated devices | emulated devices | SD driver against QEMU's models only |
+| USB device: console, 9p, disk, MTP, network with ssh ([`docs/usb.md`](docs/usb.md)) | none | none | emulator-tested (a model of its controller); console, drive and MTP **run on the real board** (2026-12-04) |
+| 9P across machines over TCP: `mount ADDRESS`, `cpu` with the PC's files at `/mnt/term` ([`docs/9p.md`](docs/9p.md), 2026-12-04) | emulator-tested (the MPS2's LAN9118 on QEMU's user network) | emulator-tested | emulator-tested (QEMU, its USB driver against the controller model) only |
 
-"Emulator-tested" means a test suite here exercises it in QEMU or Renode
-(`make test`, `make test-m4`, `make test-nrf52` and `make test-teensy`
-all pass at this version). "Run on the real board" means it was typed and seen on a
-Feather nRF52840 Express on 2026-11-28; the exact list, and what does not
-work there (`halt uf2` with the old bootloader), is in
-[`docs/boards/feather-nrf52840.md`](docs/boards/feather-nrf52840.md).
+"Emulator-tested" means a test suite here exercises it in QEMU
+(`make test`, `make test-m4` and `make test-teensy` all pass at this
+version). "Run on the real board" means it was typed and seen on a
+Teensy 4.1; the list is in
+[`docs/boards/teensy41-first-boot.md`](docs/boards/teensy41-first-boot.md).
+(Until 2026-12-05 the table had a column for the Feather nRF52840, most
+of it run on that board; its page in the tag `feather-legacy` has the
+list.)
 The full table is in the handbook, "State of things".
 
 Does not exist: threads inside a process, shared libraries, a way to
-compile on the device, radio, audio, USB host. The Feather's USB socket is
-a console and 9P line (run on the real board); a driver for the Teensy
-kit's ST7796 panel and a CardKB keyboard exists but has run only against
-emulator models (the kit has not arrived).
+compile on the device, radio, USB host. A driver for the Teensy kit's
+ST7796 panel and a CardKB keyboard exists but has run only against
+emulator models.
 
 ## Quick start: QEMU
 
@@ -109,88 +111,17 @@ make test ADDER=/path/to/adder    # build everything and run every test
 
 Then follow [`docs/tour.md`](docs/tour.md).
 
-## Quick start: Adafruit Feather nRF52840 Express
-
-```sh
-make BOARD=feather-nrf52840 ADDER=/path/to/adder
-```
-
-writes `build/feather-nrf52840/hmicro.uf2`.
-
-**Flash** through the board's UF2 bootloader; no programmer is needed.
-
-1. Plug the Feather into USB and double-tap its reset button. A drive
-   named `FTHR840BOOT` appears.
-2. Check `INFO_UF2.TXT` on the drive: it should name SoftDevice S140
-   6.1.1 (applications start at 0x26000). For S140 7.x see the board
-   page.
-3. `cp build/feather-nrf52840/hmicro.uf2 /media/$USER/FTHR840BOOT/ && sync`.
-   The drive disappears and the board starts Hamnix Micro: the red LED
-   lights, then blinks once a second.
-
-**Old bootloaders.** Adafruit's bootloader 0.2.6 (2018) silently drops
-every UF2 block at or above 0xAD000. The base image (what the `.uf2`
-holds: stage-0, the kernel, the shell and a few programs) is laid out to
-end below that address, and the link fails if it ever does not, so the
-same file works with old and new bootloaders. The other programs of `/bin`
-are in an **overflow part** at 0xAD000..0xEA000
-(`build/feather-nrf52840/hmicro-overflow.bin`), which only the update
-tool installs, over the console cable:
-
-```sh
-tools/hmflash.py --tty /dev/ttyUSB0 build/feather-nrf52840/hmicro.uf2 build/feather-nrf52840/hmicro-overflow.bin
-```
-
-The base runs alone without it (the shell, `halt`, `ls`, `cat`, `echo`,
-`ps`, `kill`, `rm`), and ignores an overflow part that does not belong to
-it; `cat /proc/overflow` says which. Nothing at or above 0xEA000 (the
-Arduino data area and the bootloader) is ever written. Approved by David
-on 2026-12-01: "That rule exists so we don't make a bad image this would
-be the solution to allow for that rule to change. Go ahead and implement
-it however you see fit." ([`docs/update.md`](docs/update.md), "The
-overflow part".) The Feather is built with `-Oz`, and its `/bin` leaves
-three programs out.
-
-**Console.** The console is the UART on the header pins (below). The
-board's USB socket is a second line of the same console, a CDC-ACM serial
-port (`/dev/ttyACM0`), run on the real board on 2026-11-29 including 9P
-and a Linux mount. Since 2026-12-02 the port offers a chosen list of
-functions (`usb set serial drive mtp net`, or `/etc/usb.conf`): the
-console line, a disk, the device's files over MTP, Ethernet over USB
-(CDC-NCM/ECM as `/net/ether0`) and a 9P line, all run on the real board
-with a Linux PC's own tools ([`docs/usb.md`](docs/usb.md)). On that Ethernet
-link runs a TCP/IP stack with ssh (netd, a file server in user space as
-Plan 9's `/net`: `ssh hamnix@192.168.7.2` from the PC; [`docs/net.md`](docs/net.md)),
-run on the real board on 2026-12-03. Firmware updates still go
-over the UART, which is
-**115200 baud, 8N1, 3.3 V logic**:
-
-| Feather pin | nRF52840 | Connect to |
-|--|--|--|
-| GND | | adapter GND |
-| RX | P0.24 (the board receives) | adapter TX |
-| TX | P0.25 (the board sends) | adapter RX |
-
-Use a 3.3 V USB serial adapter, and do not connect its 5 V or VCC pin.
-Then `picocom -b 115200 --flow x /dev/ttyUSB0`, press Enter, and follow
-[`docs/tour.md`](docs/tour.md).
-
-If the console misbehaves, `make BOARD=feather-nrf52840
-NRF_UARTE_RX=onebyte` builds with the older, simpler UART receive driver.
-Both drivers have run on the board. Details, the Raspberry Pi as a serial
-adapter, SWD debugging and everything known about this board:
-[`docs/boards/feather-nrf52840.md`](docs/boards/feather-nrf52840.md).
-
 ## The Teensy 4.1
 
 `make BOARD=teensy41` builds `build/teensy41/hmicro.hex` for a PJRC
 Teensy 4.1 (NXP i.MX RT1062): console on `Serial1` (pins 0/1, 115200),
-LED on pin 13, `/sd` on the built-in microSD socket. **None of it has run
-on a Teensy.** Its micro-USB socket is a USB device as the Feather's is
-(the console as `/dev/ttyACM0`, mass storage, MTP, a network with ssh),
-tested only against a model of the RT1062's controller; the program
-button still enters PJRC's bootloader. `make test-teensy` checks what can
-be checked without one. [`docs/boards/teensy41.md`](docs/boards/teensy41.md) has the
+LED on pin 13, `/sd` on the built-in microSD socket; it first ran on a
+Teensy on 2026-12-04 and boots to the prompt in about 0.15 s. Its
+micro-USB socket is a USB device (the console as `/dev/ttyACM0`, mass
+storage, MTP, a network with ssh). `make BOARD=teensy41 flash` writes a
+new image, restarting a running board into PJRC's bootloader itself
+(`echo loader > /dev/power/ctl`). `make test-teensy` checks what can be
+checked without one. [`docs/boards/teensy41.md`](docs/boards/teensy41.md) has the
 flashing, the expected first power-up and the order in which to check
 the untested parts.
 
@@ -199,9 +130,9 @@ the untested parts.
 | Read | For |
 |--|--|
 | [`docs/handbook.md`](docs/handbook.md) | **how the system works**: boot, memory, processes, system calls, files, namespaces, 9P, console, power, boards, tests, and the table of what is tested where |
-| [`docs/tour.md`](docs/tour.md) | a hands-on session, on a Feather or in QEMU |
+| [`docs/tour.md`](docs/tour.md) | a hands-on session, in QEMU or on a Teensy |
 | [`docs/namespaces.md`](docs/namespaces.md) | namespaces in detail: examples, lookup, cost, differences from Hamnix |
-| [`docs/devices.md`](docs/devices.md) | the files under `/dev`, which board has which, the Feather's pins, PWM, servos, ADC, SPI, a second UART, pin changes, a robot walkthrough, how a driver adds a file |
+| [`docs/devices.md`](docs/devices.md) | the files under `/dev`, which board has which, PWM, servos, ADC, SPI, a second UART, pin changes, a robot walkthrough, how a driver adds a file |
 | [`docs/9p.md`](docs/9p.md) | 9P: mounting a server, `/srv`, `exportfs`, the PC tools, what is and is not tested |
 | [`docs/flash.md`](docs/flash.md) | files that survive a reset: the flash file system norfs, `/n/flash`, `/dev/flash`, `mkflashfs`, `tools/norfs.py`, what was tested where |
 | [`docs/notes.md`](docs/notes.md) | notes (`notify`, `noted`, `/proc/<pid>/note`), `/proc/<pid>/ctl` |
@@ -211,7 +142,7 @@ the untested parts.
 | [`docs/PROVENANCE.md`](docs/PROVENANCE.md) | which files came from Hamnix, and at which commit |
 | [`docs/power.md`](docs/power.md) | tickless idle, suspend, the board's hooks, what was measured |
 | [`docs/porting.md`](docs/porting.md) | what a new board, chip family or architecture needs; the size knobs |
-| [`docs/boards/feather-nrf52840.md`](docs/boards/feather-nrf52840.md) | the Feather: reference, what has run on the real board, and the lab history |
+| [`docs/boards/feather-nrf52840.md`](docs/boards/feather-nrf52840.md) | the Feather nRF52840: retired (legacy, tag `feather-legacy`): how to build and flash that tree |
 | [`docs/boards/teensy41.md`](docs/boards/teensy41.md) | the Teensy 4.1: flashing, first power-up, bring-up checklist, memory |
 | [`docs/display-input.md`](docs/display-input.md) | frame buffer, e-paper driver model, text screen, keyboard scanner, key map (emulated hardware only) |
 | [`docs/audio.md`](docs/audio.md) | a design note for an audio path (no implementation) |
@@ -224,7 +155,7 @@ documented in the compiler tree, `docs/cortex_m7.md`.
 
 `BOARD` selects `boards/<dir>/board.mk`: `qemu-mps2` (the default; QEMU's
 `mps2-an500`, Cortex-M7), `qemu-m4` (`mps2-an386`, Cortex-M4F),
-`teensy41`, `feather-nrf52840`. Output goes to `build/` for the default
+`teensy41` (the retired `feather-nrf52840`: tag `feather-legacy`). Output goes to `build/` for the default
 board and to `build/<BOARD>/` for the others. How an image is put
 together is in the handbook, section 3.
 
@@ -234,7 +165,6 @@ together is in the handbook, section 3.
 | `make run` | the shell in QEMU on your terminal |
 | `make test` | everything below, on QEMU's Cortex-M7 machine |
 | `make test-m4` | the kernel tests, the shell session, 9P from the host and the out-of-memory session again on QEMU's Cortex-M4F machine |
-| `make test-nrf52` | the Feather checks: register constants, image and UF2 file, pins, the drivers against register models with a running clock, the unchanged image in Renode (needs Renode, see `tests/nrf52/renode_session.sh`; skipped without it) |
 | `make test-teensy` | the Teensy checks: boot header, register constants, pins, drivers against models, the Teensy's programs in QEMU in the Teensy's memory map |
 | `make size`, `make measure` | sizes; code size of small functions against the same functions in C |
 | `make irqoff` | how long interrupts stay masked, per call site, in instructions |
@@ -302,11 +232,7 @@ what emulators cannot show: the handbook, section 15.
 | `arch/armv7m/cpu.S`, `aeabi.S` | special-register access; shims from the EABI helper names to their Adder implementations (also linked into every program) |
 | `boards/mps2_an500/` | the QEMU machine: board functions, vector table, linker script, `board.mk` |
 | `boards/teensy41/` | the Teensy 4.1: boot header and vector table, linker script, board functions, sizes (`config.ad`, `progs.ad`, `shell.ad`) |
-| `boards/feather_nrf52840/` | the Feather nRF52840 Express: vector table, linker script, board functions, sizes |
-| `soc/nrf52/`, `soc/nrf52840/` | nRF52 UARTE, GPIO, RTC tick, delays; nRF52840 addresses, interrupts, clocks |
-| `user/rt/prog_rwpi.ld` | the layout of an RWPI program (code in place in flash, data at r9) |
-| `scripts/mkuf2.py` | Intel HEX to UF2 |
-| `tests/nrf52/` | the Feather checks: register checker, image/UF2 checker, Adafruit facts, the Renode platform and shell session |
+| `user/rt/prog_rwpi.ld` | the layout of an RWPI program (code in place in flash, data at r9: the Teensy) |
 | `soc/imxrt/` | i.MX RT drivers for IP blocks the RT1060 and RT1170 share: LPUART, GPIO, IOMUXC, LPI2C, LPSPI, uSDHC; register access and delays |
 | `soc/imxrt1062/` | RT1062 addresses, interrupts, clock gates and roots, clock report, watchdogs, caches |
 | `drivers/sd/` | SD card protocol over the uSDHC |
@@ -322,10 +248,8 @@ what emulators cannot show: the handbook, section 15.
 | `kernel/rt.ad` | 64-bit divide/modulo, integer/float64 conversion, memcpy/memset |
 | `kernel/fault.ad`, `kernel/print.ad`, `kernel/printk/` | fatal report, console formatting |
 | `mm/` | heap (`heap.ad`) and the allocation names Hamnix code expects; the reserve that file data may not take (`slab.ad`) |
-| `soc/nrf52/uarte.ad`, `uarte_onebyte.ad` | the UARTE driver (DMA buffers, a counting TIMER; on the chip since 0.7) and the one before it (one byte per transfer), chosen by `NRF_UARTE_RX` |
-| `drivers/flash/`, `fs/norfs.ad`, `fs/norvfs.ad`, `soc/nrf52/qspi.ad` | flash storage: the device layer and a RAM chip for QEMU, the file system norfs, its place in the file layer, the Feather's QSPI flash chip ([`docs/flash.md`](docs/flash.md)) |
+| `drivers/flash/`, `fs/norfs.ad`, `fs/norvfs.ad` | flash storage: the device layer and a RAM chip for QEMU, the file system norfs, its place in the file layer ([`docs/flash.md`](docs/flash.md)) |
 | `kernel/irqstat.ad`, `tests/measure/irqoff.sh` | the hook and the measuring build for how long interrupts stay masked (`make irqoff`) |
-| `tests/nrf52/renode/` | this tree's Renode models of the nRF52 UARTE, PPI and a counting TIMER (C#, loaded by the test scripts) |
 | `fs/hvfs.ad` | descriptors, path resolution through the caller's namespace, device files, `/bin`, `/fd` names, the FAT glue (Hamnix Micro) |
 | `fs/ns.ad` | namespaces: the per-process mount tables, shared copy-on-write; union search order; `/proc/<pid>/ns` |
 | `fs/p9c.ad`, `fs/srv.ad` | the kernel's 9P2000 client (what stands behind a mounted name); `/srv` |
@@ -381,8 +305,7 @@ fixtures.
 - **In `/bin`:** `cat cp cut date df echo free grep head kill ls mkdir mv
   od ps rm seq sort tail tee touch tr uniq vi wc` (Hamnix's), `uptime
   uname cmp sleep setdate halt suspend idlestat mkflashfs exportfs help`,
-  and test and board programs (`ptest`, `notetest`, `keypress`,
-  `servosweep` on the Feather).
+  and test and board programs (`ptest`, `notetest`, `keypress`).
 - **Not there, on purpose:** `whoami`/`id` (one user), `dmesg` (no kernel
   log), `test`/`[` (the shell's `if` takes expressions), `find`, `du`,
   `diff`, `xargs`, `top`; the handbook, section 8.6, says why for each.
@@ -404,15 +327,12 @@ linked. A C file works the same way (`user/progs/crel.c`).
 
 ## Known shortcomings
 
-- **Hardware experience is thin.** One board, a Feather nRF52840, on
-  one day; the board page lists what was typed there. Starting a
-  service, a private namespace through `rfork` (`ns { }`), unions,
-  `suspend`, the editor and Ctrl-C have run in emulators only,
-  and no current has been measured. The Feather page also lists what a
-  real nRF52840 may do differently from the emulators (its "hazard
-  audit"). The Teensy 4.1 port has never run. The QEMU board's tables are
-  sized for its 16 MB; the Teensy 4.1's (1 MB) and the Feather's (256 KB)
-  are smaller (each board's `config.ad`, `progs.ad`, `shell.ad`), with the limits listed in their
+- **Hardware experience is thin.** The Teensy 4.1 first ran on
+  2026-12-04 (its first-boot page lists what was typed there); the
+  retired Feather nRF52840 before it. Much has run in emulators only, and
+  no current has been measured. The QEMU board's tables are sized for its
+  16 MB; the Teensy 4.1's (1 MB on chip, 32 MB of PSRAM on the kit) are
+  smaller (each board's `config.ad`, `progs.ad`, `shell.ad`), with the limits listed in their
   pages.
 - **Notes, not signals** (docs/notes.md): Ctrl-C is the note `interrupt`
   (status 130 for a program that does not catch it), `kill PID` ends any
@@ -435,14 +355,14 @@ linked. A C file works the same way (`user/progs/crel.c`).
   idle.
 - The display stack has only ever driven the fake panel; scrolling costs a
   full refresh per line. The keyboard layout is provisional. No SPI
-  interface, no nRF52 I2C driver.
+  interface.
 - 9P: one request at a time per connection and no `Tflush`, so a server
   that does not answer holds up everyone using its mount (each can be
   interrupted; docs/9p.md says why `Tflush` would not help with these
   servers); no authentication, no `wstat` (`mv` across a mount copies and
   removes), four mounted servers at most. `ls -l` of a 9P directory shows
   names only. Of the serial paths, the console's wire mode has run on a
-  real line (the Feather, 115200 baud, `tools/hm9p.py`); the other
+  real line (the retired Feather, 115200 baud, `tools/hm9p.py`); the other
   direction, a PC's directory mounted on the device, has not: only the
   QEMU boards have a second serial port as a file, and the `--tty` mode
   of `tools/hm9pd.py` has never been run.
@@ -454,13 +374,10 @@ linked. A C file works the same way (`user/progs/crel.c`).
   and 16 `/fd` names each, 16 pipes. hamsh quirks seen: a word ending in `:` starts a
   block, so `cut -d:` must be written `cut -d ":"`; `kill %1` does not
   parse, `kill PID` does; a number such as `01` is printed as `1`.
-- The shell is the largest program: on the Feather a 28 KB block of RAM
-  at its prompt (it was 112 KB in version 0.8; its arenas and scratch
-  buffers are a heap that grows while a command needs more and shrinks
-  when it is done), 10 KB of that static data and 8 KB its stack; a 371 KB file and a 768 KB block (it was
-  2 MB) on the QEMU boards, where its code is in RAM too. Measured in emulators
-  and on the real Feather, where `ps` shows the shell at 28 KB with 166 kB
-  free ([`docs/shell-memory.md`](docs/shell-memory.md)).
+- The shell is the largest program (its arenas and scratch buffers are a
+  heap that grows while a command needs more and shrinks when it is
+  done); on the retired Feather its old version was a 28 KB block at the
+  prompt ([`docs/shell-memory.md`](docs/shell-memory.md)).
 - FAT: FAT32 only, new names 8.3 only, no `mkdir`, no rename, no redirection
   to a file on it, one volume.
 - A thread that faults while it holds a kernel lock no longer blocks the
@@ -487,12 +404,9 @@ AGPL-3.0-or-later. See `LICENSE`.
 
 Files that came from Hamnix (`docs/PROVENANCE.md`: the file systems, the shell, the
 programs and their libraries) are GPL-3.0-or-later by the same author. `third_party/` holds code under its own licences (currently
-BSD-3-Clause: Sensirion's driver, NXP's RT1062 device files, Nordic's
-nRF52840 device headers; Apache-2.0 WITH LLVM-exception: LLVM compiler-rt's
+BSD-3-Clause: Sensirion's driver, NXP's RT1062 device files; Apache-2.0 WITH LLVM-exception: LLVM compiler-rt's
 software double precision; public domain: Daniel Hepper's font8x8), each
-with its licence file and an `UPSTREAM` record. Of Adafruit's bootloader (MIT) and Arduino core (LGPL-2.1) nothing
-is copied: `tests/nrf52/feather_facts.txt` records extracted numbers (pins,
-addresses, keys), with the sources' commits and hashes. Nothing of PJRC's Teensy core is
+with its licence file and an `UPSTREAM` record. Nothing of PJRC's Teensy core is
 copied (its licence adds a condition to MIT's); its pin table and boot block
 were compared with, and the extracted pin table
 (`tests/imxrt/teensy41_pins.txt`) records only facts, with the source's

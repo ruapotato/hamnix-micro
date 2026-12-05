@@ -7,7 +7,9 @@ fantastically Plan 9 like."
 
 The hardware this aims at: the hack tablet (Teensy 4.1: RT1062 at 600 MHz, 1 MB SRAM, 8 MB flash, optional
 8-16 MB PSRAM, microSD) and the v2 handheld (the same chip, 16 MB PSRAM, 16 MB flash, ESP32-C6 for Wi-Fi). The
-Feather nRF52840 stays the small-memory proving ground: what fits there is lean everywhere.
+Feather nRF52840, the small-memory proving ground until then, is legacy since 2026-12-05 (David's
+ruling; only the tag `feather-legacy` builds it: [`decisions/2026-12-05-feather-legacy.md`](decisions/2026-12-05-feather-legacy.md)).
+Leanness is still measured: on the Teensy's 1 MB of on-chip RAM and in QEMU's Cortex-M4F machine.
 
 What "Plan 9 like" means here: everything is a file server; every process has its own namespace; 9P is the one
 protocol between programs, devices and machines; the network is files (`/net`); remote resources are imported,
@@ -53,5 +55,6 @@ keyboard matrix driver, fuel gauge as `/dev/battery`, power keys, suspend to RAM
 
 ## Rules for every item
 
-Each item is gated like everything else (the four test suites, the real Feather where it applies), costs are
-measured on the Feather and the Teensy, and compiler bugs found on the way are fixed in Adder.
+Each item is gated like everything else (the three test suites: `make test`, `test-m4`, `test-teensy`; the
+real Teensy where it applies), costs are measured on the Teensy and in QEMU, and compiler bugs found on the
+way are fixed in Adder.

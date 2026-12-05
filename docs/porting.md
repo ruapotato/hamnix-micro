@@ -2,12 +2,15 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Porting Hamnix Micro to a new board
 
-Hamnix Micro runs on four boards so far: QEMU `mps2-an500` (Cortex-M7, the test
-machine) and `mps2-an386` (Cortex-M4F, `BOARD=qemu-m4`), the Teensy 4.1 (i.MX RT1062, Cortex-M7) and the Adafruit
-Feather nRF52840 (Cortex-M4F). This note says what a new one needs, in
-the order to write it. The Teensy 4.1 port is UNTESTED ON HARDWARE; the
-Feather has run on a board (its page says what). Their docs in
-`docs/boards/` say how each was checked without the board. For how the
+Hamnix Micro runs on three boards: QEMU `mps2-an500` (Cortex-M7, the test
+machine) and `mps2-an386` (Cortex-M4F, `BOARD=qemu-m4`) and the Teensy 4.1
+(i.MX RT1062, Cortex-M7; on the real board since 2026-12-04). A fourth, the
+Adafruit Feather nRF52840 (Cortex-M4F, 256 KB of RAM), is retired since
+2026-12-05: the tag `feather-legacy` has its port, which is still the
+example of a small board, a second chip family and a bootloader's file
+format (UF2) where this note mentions it. This note says what a new board
+needs, in the order to write it. The docs in `docs/boards/` say how each
+was checked without the board. For how the
 kernel uses what a board supplies, read [`handbook.md`](handbook.md)
 first (boot: section 4; memory and the MPU: section 5; boards: section
 14).
@@ -37,7 +40,7 @@ A board directory holds six files (`devices.ad`, below, is the sixth):
 | `board_name`, `board_cpu_hz` | banner, delays |
 | `board_init_early()` | after `.data`/`.bss`, before the console: clear `.xbss` if the RAM is not zeroed at reset, watchdogs off, interrupts off, caches, a sign-of-life LED |
 | `board_console_init`, `_putc`, `_rx_irq_enable`, `_rx_ready`, `_getc`, `_rx_irq_ack` | the UART. Transmit polled with a time limit; receive by interrupt into the line discipline (`drivers/tty/console.ad`, whose handler is `uart0_rx_handler`: put it at the UART's vector) |
-| `board_tick_start(hz)` | start a periodic interrupt that calls `systick_handler()` `hz` times a second (SysTick on the M7 boards; RTC1 on the nRF52, because SysTick stops in WFI there) |
+| `board_tick_start(hz)` | start a periodic interrupt that calls `systick_handler()` `hz` times a second (SysTick on the QEMU boards, GPT1 on the Teensy; the retired Feather used its RTC1, because SysTick stops in WFI there) |
 | `board_systick_csr`, `board_systick_reload` | SysTick settings (`kernel/systick.ad`, `board_tick_start` on SysTick boards) |
 | `board_mpu_code_*`, `_kram_*`, `_xram_*` | MPU regions 0, 2 and 3: code (read-only), kernel RAM, large RAM; each a power of two aligned to itself |
 | `board_mpu_extra()` | regions 8.. (only where the MPU has 16 regions) |
@@ -56,7 +59,7 @@ A board directory holds six files (`devices.ad`, below, is the sixth):
 
 ## 3. A new board on a chip family Hamnix Micro knows
 
-Example: another i.MX RT1062 board, or another nRF52840 board.
+Example: another i.MX RT1062 board.
 
 1. Copy the closest `boards/<dir>/` and add `BOARD_DIR_<name>` to the Makefile.
 2. **Memory map** (`link.ld`): where the boot ROM or bootloader starts the
@@ -65,18 +68,18 @@ Example: another i.MX RT1062 board, or another nRF52840 board.
    power-of-two regions aligned to their size, so place `__prog_start` so
    that the biggest program (the shell) gets its boundary.
 3. **Pins**: console TX/RX, LED. Use the vendor's pin table or variant
-   file, and record the extracted facts as the Teensy and Feather checks do
-   (`tests/imxrt/teensy41_pins.txt`, `tests/nrf52/feather_facts.txt`).
+   file, and record the extracted facts as the Teensy's checks do
+   (`tests/imxrt/teensy41_pins.txt`).
 4. **Clocks**: start what the console's baud rate needs. Report what you
    found instead of assuming.
 5. **Sizes**: `make BOARD=x`, then `llvm-size` on the kernel and on
    `build/x/user/*.elf`. Where they do not fit, lower the sizes in the board's `progs.ad` and `shell.ad` (section 6).
 6. **Image format**: the boot header or the bootloader's file format
-   (.hex for the Teensy loader, .uf2 for Adafruit's bootloader, via
-   `scripts/mkuf2.py`).
+   (.hex for the Teensy loader; the retired Feather's .uf2 for Adafruit's
+   bootloader: `scripts/mkuf2.py` in the tag `feather-legacy`).
 7. **Checks** under `tests/<family>/`, wired into a `make test-<family>`:
-   register constants against the vendor header (`tests/nrf52/check_regs.py`,
-   `tests/imxrt/check_regs.py`), pins, the image against the boot rules,
+   register constants against the vendor header (`tests/imxrt/check_regs.py`),
+   pins, the image against the boot rules,
    and the image itself in an emulator if one models the chip (Renode has
    many: `platforms/cpus/`), else the drivers against register models
    (`tests/imxrt/drvtest.sh`).
@@ -96,7 +99,7 @@ Example: another i.MX RT1062 board, or another nRF52840 board.
    links compiler-rt's `__aeabi_d*` into the kernel and every program. The
    hard-float calling convention stays: doubles are still passed in d0-d7,
    which exist as register pairs. Check that no `v*.f64` arithmetic is
-   left (`tests/nrf52/run_all.sh`, code step).
+   left (`tests/m4/run_all.sh` checks that for the QEMU Cortex-M4F).
 4. **MPU**: count the regions (`MPU_TYPE.DREGION`). The kernel's plan uses
    0..7, so an 8-region MPU (M3/M4, some M7) leaves nothing for
    `board_mpu_extra`. The PMSAv7 rules are the same on M3/M4/M7. On an M7 with
@@ -111,9 +114,9 @@ Example: another i.MX RT1062 board, or another nRF52840 board.
 whose code and data move together. The loader copies all of it into the
 process's block and applies `R_ARM_RELATIVE` relocations. Simple, but every
 program's code sits in RAM: the shell's 200 KB of code alone is more than
-an nRF52840 can spare.
+a small board can spare.
 
-`PROG_ABI=rwpi` (the Feather): programs are compiled `-fropi -frwpi`. Code
+`PROG_ABI=rwpi` (the Teensy; the retired Feather): programs are compiled `-fropi -frwpi`. Code
 and constants reach each other PC-relative; writable data is reached
 relative to **r9**, the static base. `user/rt/prog_rwpi.ld` links code at 0
 and data at the marker address 0x40000000 (an `ET_EXEC` with two
@@ -142,9 +145,9 @@ Static arrays are real memory from boot, so sizes are compile-time
 constants, and each board names its own: `boards/<dir>/config.ad`
 (kernel), `progs.ad` (programs) and `shell.ad` (the shell), imported by the
 sources as `board.config`, `board.progs` and `board.shell`. The ones that
-matter, with the Feather's values:
+matter, with the values of the retired 256 KB Feather for a small board:
 
-| File | Knob | QEMU / Teensy / Feather |
+| File | Knob | QEMU / Teensy / Feather (legacy) |
 |--|--|--|
 | `kernel/sched/core.ad` | threads, kernel stack per process, reaper stack | 32 / 32 / 16; 16 / 16 / 3.5 KB; 8 / 8 / 2 KB |
 | `kernel/proc.ad` | exec argument buffer | 4 / 4 / 1 KB |
@@ -165,15 +168,17 @@ matter, with the Feather's values:
 **Flash is a knob too.** `OPT` is the optimisation level for everything
 in the image (default `-O2`), given to clang and to the Adder compiler
 alike: clang compiling a `.ll` takes `minsize`/`optsize` from the IR, so
-only host_ac's `-Oz` makes the Adder code small. The Feather sets `-Oz`,
-which halves its kernel (228 KB to 127 KB) and takes a fifth off `/bin`,
-because its bootloader drops everything at or above 0xAD000; since the
-compiler is given it too (2026-12-03) the kernel is another 47 KB smaller. `-Oz` makes LLVM call
+only host_ac's `-Oz` makes the Adder code small. The retired Feather set
+`-Oz`, which halved its kernel (228 KB to 127 KB) and took a fifth off
+`/bin`, because its bootloader dropped everything at or above 0xAD000;
+since the compiler is given it too (2026-12-03) the kernel was another
+47 KB smaller.  No board on main sets it now. `-Oz` makes LLVM call
 `__aeabi_llsl`, `__aeabi_llsr` and `__aeabi_lasr` for 64-bit shifts; they
 are in `arch/armv7m/aeabi.S`. `PROGS_SKIP` names the programs a board's
 `/bin` leaves out. Print the sizes with `llvm-size -A build/<board>/hmicro.elf`
-and `ls -l build/<board>/user`; `tests/nrf52/check_image.py` shows how a
-hard limit is checked.
+and `ls -l build/<board>/user`; a hard limit belongs in the link
+(`ASSERT` in `link.ld`) or a check of the image (`tests/imxrt/check_boot.py`
+checks the Teensy's).
 
 Measure, do not guess. `cat /proc/stacks` shows the high-water mark of
 every stack on a running system: the handler stack (filled with a pattern
@@ -181,26 +186,25 @@ at reset and again when the first thread starts, so the boot code's depth
 and the handlers' are both there), every thread's kernel stack, every
 process's own, and the most any ended process used. `cat /proc/meminfo`
 shows the kernel heap, its largest free block, what files hold of it, and
-the program arena with its largest gap. The Feather's board also prints a
-memory report at `halt`; `tests/nrf52/renode_session.sh` quotes it. The
-Feather's stack sizes were chosen that way, with the margins written into
-its `config.ad` and its document.
+the program arena with its largest gap. The retired Feather's stack sizes
+were chosen that way, with the margins written into its `config.ad` and
+its document (tag `feather-legacy`).
 
 **The kernel heap is shared** by kernel stacks, pipes and the files in
 `/`. `kernel/init.ad` sets a reserve that file data may not take, from
 the board's sizes: one kernel stack, one argument buffer and 4 KB
 (`mm/slab.ad`). A board with little RAM needs nothing else for a full `/`
 to be survivable, but should check with its own session what still starts
-then (`tests/nrf52/renode_mem.sh` is the Feather's).
+then (`make test`, section 10, is the QEMU board's).
 
-**A tick source that can be late** (a counter read in the handler, as on
-the nRF52) calls `sched_tick_n(n)` once with the number of tick periods
+**A tick source that can be late** (a counter read in the handler, as the
+retired Feather's RTC was) calls `sched_tick_n(n)` once with the number of tick periods
 that have passed, not the tick handler `n` times.
 
 **Two drivers for one device**: `BOARD_SWAPS` in a `board.mk` names
 `PATH=REPLACEMENT` pairs that `mkroot.sh` applies to the board's build
-tree; the Feather chooses its UARTE receive path that way
-(`NRF_UARTE_RX`).
+tree; the Teensy puts its USB controller's driver under the name of the
+generic one that way (`drivers/usb/dc.ad=soc/imxrt1062/usbdc.ad`).
 
 ## 7. A new architecture: Cortex-M0+ (RP2040) or Cortex-M33 (RP2350)
 
@@ -227,7 +231,7 @@ switch and system-call entry, special registers, EABI shims, the user's
 - Stack limit registers (PSPLIM/MSPLIM) can replace the stack-guard regions 6 and 7.
 - RP2350 boot: an IMAGE_DEF block in the first 4 KB of flash for the boot
   ROM, XIP flash at 0x10000000, 520 KB SRAM. UF2 family 0xE48BFF59
-  (ARM-S). Programs as RWPI running from XIP flash, as on the nRF52.
+  (ARM-S). Programs as RWPI running from XIP flash, as on the Teensy.
 
 **Cortex-M0+ (RP2040, ARMv6-M).** The biggest change:
 - Compiler: target `thumbv6m-none-eabi` (`-mcpu=cortex-m0plus`), **no

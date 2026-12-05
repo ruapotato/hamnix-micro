@@ -193,6 +193,27 @@ def interfaces(cfg):
     return ifs
 
 
+def listening(uart, proto, port, timeout=30):
+    """Until netd has a conversation of proto (tcp, udp) bound to port
+    (/net/PROTO/N/local, and for TCP status Listen): a program started in the
+    background listens some time later, which a loaded PC makes longer than
+    any fixed wait.  True when it does."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        t = uart.sh("ls /net/%s" % proto) or ""
+        ns = [n for n in re.findall(r"^(\d+)$", t, re.M)]
+        if ns:
+            q = " ".join("/net/%s/%s/local" % (proto, n) + (" /net/%s/%s/status" % (proto, n) if proto == "tcp" else "") for n in ns)
+            t = uart.sh("cat " + q) or ""
+            lines = t.split("\n")
+            for i, l in enumerate(lines):
+                if re.search(r"!%d$" % port, l.strip()):
+                    if proto != "tcp" or (i + 1 < len(lines) and lines[i + 1].strip().startswith("Listen")):
+                        return True
+        time.sleep(0.2)
+    return False
+
+
 def csum(b):
     if len(b) % 2:
         b += b"\0"
@@ -426,7 +447,7 @@ try:
     # be compared, call 1 larger and counted by nc -v
     uart.sh("nc -l 7000 < /dev/null > /tmp/rx0 &")
     uart.sh("nc -v -l 7001 < /dev/null > /dev/null 2> /tmp/rx1 &")
-    time.sleep(1.0)
+    listening(uart, "tcp", 7000); listening(uart, "tcp", 7001)
     texts = []
     calls = []
     for k in range(2):
@@ -519,7 +540,9 @@ try:
                     c.tx(ACK)
                     finok[k] = True
     check(all(finok), "TCP: after the PC's FIN, nc ends and the device closes too (FIN)")
-    time.sleep(1)
+    end = time.monotonic() + 30                  # both nc ended (their files written), not a guessed second
+    while time.monotonic() < end and re.search(r"\bnc$", uart.sh("ps") or "", re.M):
+        time.sleep(0.2)
     t = uart.sh("cat /tmp/rx0 /tmp/rx1", 60)
     check(t is not None and texts[0].decode() in t, "TCP: call 0: /tmp/rx0 on the device is the %d bytes that were sent, in order" % len(texts[0]))
     check(t is not None and re.search(r"^nc: 0 bytes sent, %d received" % len(texts[1]), t, re.M), "TCP: call 1: nc -v counted the %d bytes" % len(texts[1]))
@@ -569,7 +592,7 @@ try:
         check(m is not None, "nc -v reports 5000 bytes sent")
     # ---- UDP both ways ----
     uart.sh("nc -u -l 5000 < /dev/null &")
-    time.sleep(1.0)
+    listening(uart, "udp", 5000)
     start = len(uart.buf)
     E.ip(17, udpdg(5555, 5000, b"hello over udp\n"))
     check(uart.wait(r"hello over udp", 20, start) is not None, "UDP: a datagram to nc -u -l 5000 is printed on the device")
@@ -595,7 +618,7 @@ try:
     check(answered == 2 and m is not None, "ping -c 2 192.168.7.1 from the device: 2 sent, 2 received")
     # ---- status of a live conversation ----
     uart.sh("nc -l 7100 < /dev/null > /dev/null &")
-    time.sleep(1.0)
+    listening(uart, "tcp", 7100)
     c = Call(E, 42000, 7100)
     c.tx(SYN)
     t = c.rx()

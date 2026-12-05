@@ -495,6 +495,11 @@ def main(argv):
     except hm9p.P9Error as ex:
         check(False, "the session broke: %s" % ex)
         sys.stderr.write(repr(bytes(tr.log[-400:])) + "\n")
+        try:
+            for n in d.notes:                 # what the host tool saw go wrong
+                print("[mux] note: %s" % n)
+        except NameError:
+            pass
     finally:
         try:
             tr.close()

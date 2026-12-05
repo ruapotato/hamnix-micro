@@ -46,6 +46,13 @@ from drivers.usb.usb import usb_reply, usb_recv, usb_ep0buf, usb_mask, fn_kind, 
 r_f: Array[3, uint8]      # per slot (0 9p, 1 drive, 2 mtp): the configured function, 0xFF none
 r_open: Array[3, uint8]   # a program has the data file open
 r_gen: Array[3, uint32]   # changes when a transfer under way is lost
+# r_gen when the program last read: a write after a loss it did not see
+# (the host reset the device while the program was between two writes of
+# one answer) is refused with the loss's error, not sent: what it carries
+# belongs to a command the host has forgotten, and would reach its next
+# one (seen: the rest of a 64 KiB READ taken as the answer to the INQUIRY
+# after a bus reset).  The program starts again with its next read.
+r_rgen: Array[3, uint32]
 r_why: Array[3, int8]     # ... and why: -5, -32
 r_rd: Array[3, uint8]     # 1 a read's transfer is posted, 2 it ended
 r_wr: Array[3, uint8]
@@ -152,6 +159,14 @@ def _xfer(s: uint32, out: uint32, buf: Ptr[uint8], n: uint64) -> int64:
             return -4
     f: uint32 = cast[uint32](r_f[s])
     g: uint32 = r_gen[s]
+    if out != 0:
+        r_rgen[s] = g
+    elif r_rgen[s] != g:
+        w: int32 = cast[int32](r_why[s])
+        cpu_irq_restore(irq)
+        if w == -32:
+            return dt_fail(-32, "usb: the host reset the protocol")
+        return dt_fail(-5, "usb: the host reset or reconfigured the device")
     c: uint32 = cast[uint32](n)
     if n > 0x100000:
         c = 0x100000

@@ -178,6 +178,42 @@ and only then resets. The host tells the model of its frames every 10 ms
 (`F` with a count: FRINDEX), and `T41USB_STALL=MS` makes it stop for MS
 milliseconds every 200 ms, as a Python process on a loaded PC does.
 
+**What the test does not leave to timing** (2026-12-05: the usbsys step had
+been the suite's recurring failure on a loaded PC):
+
+* The host's frames are **paced by the device**: the model answers each `F`
+  with `f` when it has taken it, and the host lets at most two `F` (20 ms of
+  frames) be on their way. Before, the host wrote a frame's IN tokens every
+  millisecond whatever the link could carry (QEMU's UART, about 4 KB/s, less
+  when the PC is loaded): seconds of tokens queued in front of a SETUP, and
+  the device was told of frames it had not yet seen. A control request's
+  time limit (3 s) counts frames that happened, not the wall clock.
+* **IN tokens wait for the driver within their frame** (`ub_icredit` in the
+  model): tokens that found nothing primed are served when the driver primes
+  before the host's next frame of tokens. Over the link a frame's tokens
+  come in one burst before the driver has run; without this the frames passed
+  with nothing taken, the console's writer (`_host_wait`, 20 such frames)
+  took the host for gone and dropped output: a frame of the host tool's
+  shared line failed its check.
+* **A SETUP behind a bus reset waits** until the driver has seen the reset
+  (USBSTS.URI cleared): a host waits 10 ms after a reset; over the link both
+  can come at once, and the driver's reset handling cleared the SETUP (a
+  GET_DESCRIPTOR unanswered for seconds after a replug).
+* The **echoing PC port** is the stand-in host's own (`TtyEcho`, on the USB
+  line and the UART), immediate as Linux's line discipline is, not the test
+  script's, which a loaded PC made later than the console's filter looks
+  (200 ms); the test waits until the host has nothing queued (`HostPending`)
+  before it opens the port afresh, and waits for the driver's events
+  (`port_open`, `port_opens` in `/dev/usb/stats`, the controller off) instead
+  of fixed pauses.
+* The **full last packet** is made certain (`HoldIn`: the host does not poll
+  the console's endpoint while a line is written), not hoped for.
+* A **write after a reset the program did not see** is refused
+  (`drivers/usb/raw.ad`, `r_rgen`): the rest of a 64 KiB READ, written after
+  a bus reset that came between two of usbdisk's writes, reached the host as
+  the answer to its next INQUIRY. This one is a fix in the system, not in the
+  test: a real host would have seen the same.
+
 The console's echo filter (a PC line that echoes the device's
 output back is muted) is in `drivers/tty/console.ad`; see section 9 for
 why it exists.

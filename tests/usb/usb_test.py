@@ -375,7 +375,7 @@ try:
     check(t is not None and "\nafter-resume\n" in t, "USB line: works after the resume")
     # ---- the port closed: nobody waits for a host that does not read ----
     cmd("sysbus.usbd Dtr false")
-    uart.pump(1.0)
+    usbfile_until(uart, r"^port_open 0$")
     t1 = time.monotonic()
     t = uart.sh("seq 1 300", 120)
     check(t is not None and "\n300\n" in t, "port closed: 300 lines of output on the UART are not held up by the USB line (%.1f s)" % (time.monotonic() - t1))
@@ -383,16 +383,17 @@ try:
     m = re.search(r"^dropped_out (\d+)$", f, re.M)
     check("port_open 0" in f and m and int(m.group(1)) > 1000, "... /dev/usb/ctl, stats: the port closed, the output for it dropped and counted (%s bytes)" % (m.group(1) if m else "?"))
     cmd("sysbus.usbd Dtr true")
-    uart.pump(1.0)
+    usbfile_until(uart, r"^port_open 1$")
     t = usb.sh("echo after-reopen")
     check(t is not None and "\nafter-reopen\n" in t, "port opened again: the USB line works")
     # ---- a host that echoes: the line it is on is muted, the other one works as if it were not there ----
     session = ["echo during-echo", "ls /bin | wc", "seq 1 12", "echo a \"quoted\" word", "x = 6 ; echo $x"]
     cmd("sysbus.usbd Dtr false")
-    uart.pump(1.0)
+    usbfile_until(uart, r"^port_open 0$")
     ref = [typed(uart, usb, c, False) for c in session]
     cmd("sysbus.usbd Dtr true")
-    uart.pump(1.0); usb.pump(0.5)
+    usbfile_until(uart, r"^port_open 1$")
+    usb.pump(0.5)
     p0 = len(usb.buf)
     # The echo is the host's own (TtyEcho: what a Linux port in its default
     # mode does, in the kernel, at once), not this script's: an echo that
@@ -420,9 +421,11 @@ try:
     t = uart.sh("ps")
     check(t is not None and len(re.findall(r"\bproc\b.*\bhamsh$", t, re.M)) == 1, "... one shell: nothing printed was run")
     # the host opens the port again, raw this time (DTR 0 then 1)
+    m = re.search(r"^port_opens (\d+)$", usbfile(uart), re.M)
+    opens = int(m.group(1)) if m else 0
     cmd("sysbus.usbd Dtr false")
     cmd("sysbus.usbd Dtr true")
-    uart.pump(1.5)
+    usbfile_until(uart, r"^port_opens (?!%d$)\d+$" % opens)          # the driver saw it opened afresh
     t = usb.sh("echo heard-again-after-reopen")
     check(t is not None and "\nheard-again-after-reopen\n" in t, "the port opened afresh: the USB line is heard again and gets output")
     f = usbfile(uart)
@@ -441,8 +444,10 @@ try:
                 print("    without the echo: %r\n    with it:          %r" % (r, g))
     pc = usb.sh("cat /proc/console") or ""
     check(re.search(r"^echo_muted_uart:\s+1$", pc, re.M) is not None, "... /proc/console: the UART muted")
-    # the UART has no 'opened afresh' signal: after half a second of silence a typed byte is input
-    uart.pump(1.0)
+    # the UART has no 'opened afresh' signal: after half a second of silence a typed byte is input.
+    # The second of silence is the device's (a sleep there), not this script's, which a loaded
+    # PC may not give the device.
+    usb.sh("sleep 1")
     t = uart.sh("echo uart-heard-again")
     check(t is not None and "\nuart-heard-again\n" in t, "the UART silent for a while, then typed on: heard again")
     t = usb.sh("ps")
@@ -450,8 +455,7 @@ try:
     # ---- the cable pulled ----
     opened_before = sum("the port is open" in l for l in hostlog())
     cmd("sysbus.power Vbus false")
-    uart.pump(1.0)
-    f = usbfile(uart)
+    f = usbfile_until(uart, r"state off")
     check("state off (no VBUS)" in f, "cable pulled: the controller is off")
     t = uart.sh("ls /bin | wc")
     check(t is not None and re.search(r"^%d %d \d+$" % (NPROG, NPROG), t, re.M), "... and the UART console goes on")
@@ -483,6 +487,13 @@ try:
         for l in bad[:8]:
             print("    " + l[:200])
         check(r.returncode == 0 and oks >= 30, "tests/9p/mux_test.py with the host tool on the USB line: %d checks passed, status %d" % (oks, r.returncode))
+        if r.returncode != 0:
+            try:                              # the device's own counters, for a post-mortem
+                u2 = Line(uport, "uart2")
+                u2.send(b"\r")
+                print("[usb] info: after the host tool: " + (u2.sh("cat /dev/usb/stats /proc/console", 30) or "").replace("\n", " | ")[:1500], flush=True)
+            except (OSError, SystemExit) as ex:
+                print("[usb] info: no counters after the host tool: %s" % ex, flush=True)
         rules = num("sysbus.usbd Rules")
         check(rules == 0, "... and still no broken rule: %d" % rules)
 finally:

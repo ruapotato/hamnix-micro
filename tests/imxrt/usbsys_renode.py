@@ -40,6 +40,7 @@ EMULATOR ONLY: the model is the same reading of NXP's manual as the driver.
 import os, re, select, socket, subprocess, sys, time
 
 A5 = 0xA5
+F_AHEAD = 2                          # 'F' frames (10 ms of frames each) on the link at most
 
 
 def log(s):
@@ -56,6 +57,7 @@ class Ctl:
         self.stage = 0
         self.sent = 0
         self.t0 = time.monotonic()
+        self.f0 = 0
         self.tog = 1
 
 
@@ -93,6 +95,19 @@ class Host:
         self.resets = self.setups = 0
         self.bytes_to = self.bytes_from = self.empty = 0
         self.host_packet = 64
+        # The link to the device is QEMU's second UART, about 4 KB/s, and slower
+        # when the PC is loaded; a host that wrote a frame's tokens every
+        # millisecond regardless queued seconds of them in front of a SETUP or a
+        # data packet, and told the device of frames it had not yet seen.  So
+        # the frames are paced by the device: each 'F' is answered with 'f' when
+        # the model takes it, and a frame happens only while at most F_AHEAD of
+        # them (F_AHEAD * 10 ms of tokens) are on their way.  A host whose frames
+        # come late is what a loaded PC is; the device waits for those in their
+        # own count (drivers/usb/acm.ad _host_wait).
+        self.f_sent = 0
+        self.f_acked = 0
+        self.last_mask = 0
+        self.frames = 0                  # frames that happened (a control request's time limit counts these)
         self.tty_echo = False            # TtyEcho: the console's port echoes what it gets, as Linux's line discipline does
         self.hold_in = False             # HoldIn: the console's IN endpoint not polled (what the device writes stays in its ring)
         self.sof = 0                     # frames not yet told to the device ('F')
@@ -161,6 +176,9 @@ class Host:
         if t == "E":
             self.rules += 1
             log("HmNrfUsbd: RULE " + p.decode("latin1"))
+            return
+        if t == "f":
+            self.f_acked += 1                     # the model has taken one of our 'F' frames
             return
         if t == "C":
             if p[0]:
@@ -524,23 +542,28 @@ class Host:
             self.enumerate()
         if self.suspended:
             return
+        if self.f_sent - self.f_acked >= F_AHEAD:
+            return                                # the link is full: this frame does not happen yet
+        self.frames += 1
         # start-of-frame: the device's FRINDEX, its clock for waiting on us,
         # told every 10 frames with how many passed (one link frame a
         # millisecond more would crowd the emulated UART)
         self.sof += 1
         if self.sof >= 10:
             self.frame("F", 0, bytes([self.sof]))
+            self.f_sent += 1
             self.sof = 0
         now = time.monotonic()
         if self.cur is None and self.queue:
             self.cur = self.queue.pop(0)
             self.cur.t0 = now
+            self.cur.f0 = self.frames
             self.setups += 1
             c = self.cur
             self.frame("S", 0, bytes([c.bm, c.req, c.val & 0xFF, c.val >> 8, c.idx & 0xFF, c.idx >> 8, c.ln & 0xFF, c.ln >> 8]))
         if self.cur is not None:
             c = self.cur
-            if now - c.t0 > 3.0:
+            if self.frames - c.f0 > 3000:              # 3 s of frames that happened
                 self.say("BAD: %s: no answer in 3 s (stage %d)" % (c.name, c.stage))
                 self.cur = None
                 self.arm(0, False)
@@ -564,8 +587,10 @@ class Host:
                 want = want and self.port_open and not self.hold_in
             if want:
                 mask |= 1 << e
-        if mask:
-            self.frame("I", 0, bytes([mask, 8]))  # up to eight packets an endpoint a frame
+        if mask or self.last_mask:
+            self.frame("I", 0, bytes([mask, 8]))  # up to eight packets an endpoint a frame (and once with
+                                                  # none: the model forgets the tokens of the last one)
+        self.last_mask = mask
         retry = self.out_pending_retry
         for e in range(1, 8):
             if self.out_busy[e] is not None or self.out_stalled[e] or not (self.epout >> e) & 1:

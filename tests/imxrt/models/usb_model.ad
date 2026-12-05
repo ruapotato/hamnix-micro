@@ -488,6 +488,8 @@ def _prime(q: uint32):
     _m(h + 4)[0] = cast[uint32](d)
     if (q & 1) == 0 and ub_attached != 0:
         _send1(0x59, q >> 1, 0)         # 'Y': the host may send again
+    if (q & 1) != 0 and q > 1 and ub_icredit[q >> 1] != 0:
+        _in_service(q >> 1, ub_icredit[q >> 1])     # the host's tokens of this frame (see ub_icredit)
 
 
 # Queue q's dTD is done: the token written back, then the next one.
@@ -538,8 +540,21 @@ def _retire(q: uint32, err: uint32):
 
 # An IN token of the host for endpoint n, up to `most` packets (a frame's
 # worth): while a dTD is primed, its packets go; a stalled endpoint says so.
+# IN tokens of the host's latest frame that found nothing primed, per
+# endpoint: served when the driver primes a transfer before the host's next
+# frame of tokens for it (an 'I' frame without the endpoint, or the next
+# one, replaces them).  On a bus the driver's next transfer is primed
+# microseconds after the last one ended, within the host's frame; over this
+# link a frame's tokens come in one burst while the driver has not run yet,
+# and without the credit the frame would pass with nothing taken (the
+# console's writer counts such frames: drivers/usb/acm.ad _host_wait).
+ub_icredit: Array[8, uint32]
+
+
 def _in_service(n: uint32, most: uint32):
     q: uint32 = 2 * n + 1
+    if n > 0:
+        ub_icredit[n] = 0
     if ub_attached == 0 or ub_susp != 0:
         return
     if n > 0 and _enabled(q) == 0:
@@ -574,6 +589,8 @@ def _in_service(n: uint32, most: uint32):
                 _send(0x44, 0x80 | n, pk, 1)
                 ub_tog[q] = ub_tog[q] ^ 1
             _retire(q, 0)
+    if n > 0 and guard < most and (ub_stat & _bit(q)) == 0:
+        ub_icredit[n] = most - guard
 
 
 # An OUT packet from the host: K (taken), N (not primed), T (stalled), X (no answer).
@@ -678,6 +695,7 @@ def _frame(p: Ptr[uint8], n: uint32):
         _vbus(cast[uint32](d[0]))
     elif t == 0x46:                     # 'F' start-of-frame packets: FRINDEX moves that many frames (8 microframes each)
         ub_frindex = (ub_frindex + 8 * cast[uint32](d[0])) & 0x3FFF
+        _send(0x66, 0, cast[Ptr[uint8]](0), 0)    # 'f': taken (the host paces its frames by these: the link is slow)
     elif t == 0x62:                     # 'b' the host has everything sent before 'B'
         ub_bye = 2
     elif t == 0x52:                     # 'R' bus reset
@@ -713,12 +731,31 @@ def _frame(p: Ptr[uint8], n: uint32):
         while i < 8:
             if (cast[uint32](d[0]) & (cast[uint32](1) << i)) != 0:
                 _in_service(i, cast[uint32](d[1]))
+            else:
+                ub_icredit[i] = 0
             i = i + 1
 
 
 # Take what the host sent.  From the UART's interrupt, and from every access
 # to the controller's registers (a driver that polls with interrupts off).
+# A SETUP is not taken while the driver has not yet seen the bus reset
+# before it (USBSTS.URI still set): on a bus the host waits at least 10 ms
+# after a reset (reset recovery) before its first SETUP, by which time the
+# driver has handled the reset, which clears ENDPTSETUPSTAT; over this link
+# the reset and the SETUP can come in one burst, and the driver's handling
+# of the reset would then throw the SETUP away (seen on a loaded PC: the
+# host's GET_DESCRIPTOR unanswered for seconds after a replug).  The frame
+# is kept and taken at the first pump after the driver cleared URI.
+ub_rx_held: uint32 = 0
+
+
 def _pump():
+    if ub_rx_held != 0:
+        if (ub_sts & 0x40) != 0:
+            return
+        ub_rx_held = 0
+        _frame(&ub_rx[0], ub_rxn)
+        ub_rxn = 0
     while (mmio_read32(UB_UART + 4) & 2) != 0:
         b: uint8 = cast[uint8](mmio_read32(UB_UART) & 0xFF)
         if ub_rxn == 0 and b != 0xA5:
@@ -730,6 +767,9 @@ def _pump():
             if ln > 1090:
                 ub_rxn = 0
             elif ub_rxn == 6 + ln:
+                if ub_rx[1] == 0x53 and (ub_sts & 0x40) != 0:
+                    ub_rx_held = 1          # a SETUP behind a reset the driver has not seen (above)
+                    return
                 _frame(&ub_rx[0], ub_rxn)
                 ub_rxn = 0
 

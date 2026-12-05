@@ -460,6 +460,8 @@ def _prime(q: uint32):
     if tot > 0 and _in_mem(cast[uint64](p0), cast[uint64](tot)) == 0:
         _rule_x("prime: a buffer outside memory", p0)
         return
+    if q == 1:
+        _log(2, tot, ub_stat, 0)
     ub_td[q] = cast[uint32](d)
     ub_total[q] = tot
     ub_done[q] = 0
@@ -626,6 +628,18 @@ def _out(n: uint32, pid: uint32, p: Ptr[uint8], c: uint32):
         _retire(q, 0)
 
 
+# A line for the host's log ('L': kind, three words, FRINDEX): what the
+# controller saw, for a post-mortem of a run that failed.
+def _log(kind: uint32, a: uint32, b: uint32, c: uint32):
+    z: Array[20, uint8]
+    _put32(&z[0], kind)
+    _put32(&z[4], a)
+    _put32(&z[8], b)
+    _put32(&z[12], c)
+    _put32(&z[16], ub_frindex)
+    _send(0x4C, 0, &z[0], 20)
+
+
 def _setup(p: Ptr[uint8]):
     if ub_attached == 0:
         _send1(0x58, 0, 0)
@@ -644,12 +658,7 @@ def _setup(p: Ptr[uint8]):
     _send1(0x4B, 0, 0)
     _irq_eval()
     # for a post-mortem: the state a SETUP found ('L', logged by the host)
-    z: Array[16, uint8]
-    _put32(&z[0], ub_sts)
-    _put32(&z[4], ub_reg[0x148 >> 2])
-    _put32(&z[8], _m(h)[0])
-    _put32(&z[12], ub_frindex)
-    _send(0x4C, 0, &z[0], 16)
+    _log(1, ub_sts, ub_reg[0x148 >> 2], _m(h)[0])
 
 
 def _bus_reset(hs: uint32):
@@ -669,6 +678,7 @@ def _bus_reset(hs: uint32):
     if hs != 0 and (ub_reg[0x184 >> 2] & 0x1000000) == 0:
         ub_hs = 1
     ub_sts = ub_sts | 0x44              # URI, PCI
+    ub_rst_phase = 1
     _send1(0x50, 0, ub_hs * 2)          # 'P': the port's speed
     _masks()
     _irq_eval()
@@ -754,11 +764,15 @@ def _frame(p: Ptr[uint8], n: uint32):
 # host's GET_DESCRIPTOR unanswered for seconds after a replug).  The frame
 # is kept and taken at the first pump after the driver cleared URI.
 ub_rx_held: uint32 = 0
+# 1 from a bus reset until the driver clears USBSTS.URI, 2 until it then
+# reads ENDPTSETUPSTAT (its reset handling clears that register: a SETUP
+# that came before the read would be thrown away); 0: a SETUP may be taken.
+ub_rst_phase: uint32 = 0
 
 
 def _pump():
     if ub_rx_held != 0:
-        if (ub_sts & 0x40) != 0:
+        if ub_rst_phase != 0:
             return
         ub_rx_held = 0
         _frame(&ub_rx[0], ub_rxn)
@@ -774,7 +788,7 @@ def _pump():
             if ln > 1090:
                 ub_rxn = 0
             elif ub_rxn == 6 + ln:
-                if ub_rx[1] == 0x53 and (ub_sts & 0x40) != 0:
+                if ub_rx[1] == 0x53 and ub_rst_phase != 0:
                     ub_rx_held = 1          # a SETUP behind a reset the driver has not seen (above)
                     return
                 _frame(&ub_rx[0], ub_rxn)
@@ -878,6 +892,7 @@ def _usb_rd(off: uint64) -> uint32:
 
 
 def _reset_regs():
+    ub_rst_phase = 0
     i: uint32 = 0
     while i < 256:
         ub_reg[i] = 0
@@ -907,6 +922,8 @@ def _usb_wr(off: uint64, v: uint32):
         return
     if off == 0x144:
         ub_sts = ub_sts & (0xFFFFFFFF ^ v)
+        if (v & 0x40) != 0 and ub_rst_phase == 1:
+            ub_rst_phase = 2
         _irq_eval()
         return
     if off == 0x154:
@@ -931,6 +948,7 @@ def _usb_wr(off: uint64, v: uint32):
         return
     if off == 0x1AC:
         ub_setupstat = ub_setupstat & (0xFFFFFFFF ^ v)
+        _log(3, v, ub_setupstat, 0)
         return
     if off == 0x1B0:
         q: uint32 = 0
@@ -968,6 +986,8 @@ def _usb_wr(off: uint64, v: uint32):
 
 def ub_rd(addr: uint64) -> uint32:
     _poll()
+    if addr == UB_USB + 0x1AC and ub_rst_phase == 2:
+        ub_rst_phase = 0                # (after this read's pump: a SETUP held is taken by the next one)
     if addr == UB_OCOTP + 0x410:
         return 0x2B1A5D8E
     if addr == UB_OCOTP + 0x420:

@@ -196,15 +196,20 @@ def _host_wait(empty: uint32, irq: uint32) -> uint32:
     while usb_cons_ready() != 0:
         if (empty == 0 and cons_count < TXRING) or (empty != 0 and cons_count == 0 and cons_busy == 0):
             return 1
+        # The frame number first, then what the controller has to say: a
+        # packet taken in those frames is seen before they are counted.
+        # Idle frames count from the last packet taken (a controller that
+        # reports its frames in bursts -- the model over a slow link -- must
+        # not have the frames of a burst counted as idle when a packet went
+        # in them).
+        f: uint32 = dc_frame()
         dc_poll()
         if cons_n_done != d0:
             d0 = cons_n_done
             idle = 0
-            f0 = dc_frame()         # idle frames count from the last packet taken: a controller that
-                                    # reports frames in bursts (a model over a slow link) must not
-                                    # count those before it as idle
-        f: uint32 = dc_frame()
-        if f != f0:
+            f0 = f
+            still = 0
+        elif f != f0:
             idle = idle + ((f - f0) & 0x7FF)
             f0 = f
             still = 0

@@ -181,8 +181,10 @@ class Host:
             log("HmNrfUsbd: RULE " + p.decode("latin1"))
             return
         if t == "L":
-            w4 = [int.from_bytes(p[i:i + 4], "little") for i in range(0, len(p) - 3, 4)]
-            log("HmNrfUsbd: model: a SETUP taken: USBSTS %x USBINTR %x dQH0 caps %x FRINDEX %x" % tuple(w4[:4]))
+            w = [int.from_bytes(p[i:i + 4], "little") for i in range(0, len(p) - 3, 4)]
+            what = {1: "a SETUP taken: USBSTS %x USBINTR %x dQH0 caps %x", 2: "endpoint 0 IN primed: %d bytes, ENDPTSTAT %x %x",
+                    3: "ENDPTSETUPSTAT cleared by the driver: %x, left %x %x"}.get(w[0], "?%x %x %x")
+            log("HmNrfUsbd: model: " + (what % tuple(w[1:4])) + " FRINDEX %x" % w[4])
             return
         if t == "f":
             self.f_acked += 1                     # the model has taken one of our 'F' frames

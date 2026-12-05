@@ -134,3 +134,4 @@ void pyport_shvar_item(const char *p, unsigned long n) {
 long pyport_ns_fork(long clean, long detached) { fflush(stdout); return fork(); }
 void pyport_exit(long st) { fflush(stdout); _exit((int)st); }
 long pyport_waitpid(long pid) { int st = 0; waitpid((pid_t)pid, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 1; }
+void py_census_line(unsigned long t, unsigned long n, unsigned long b) { printf("tag %2lu: %5lu objects %7lu bytes\n", t, n, b); }

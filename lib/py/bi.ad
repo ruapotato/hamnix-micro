@@ -274,6 +274,44 @@ def _in_tails(bases: uint32, nb: uint64, h: uint32) -> int32:
     return 0
 
 
+def py_exc_class(k: uint64) -> uint32:
+    # the built-in exception class E_* k, made (with its bases) the first time
+    c: uint32 = py_root[R_EXCS + k]
+    if c != 0:
+        return c
+    base: uint32 = py_root[R_OBJECT]
+    if _exc_bases[k] != 255:
+        base = py_exc_class(cast[uint64](_exc_bases[k]))
+        if base == 0:
+            return 0
+    buf: Array[32, uint8]
+    _word(_exc_names(), k, &buf[0])
+    if py_push(base) == 0:
+        return 0
+    en: uint32 = py_intern_cstr(&buf[0])
+    if en == 0 or py_push(en) == 0:
+        py_pop()
+        return 0
+    bt: uint32 = py_tuple_new(PT_TUPLE, 1)
+    if bt == 0:
+        py_sp = py_sp - 2
+        return 0
+    py_tset(bt, 0, py_peek(1))
+    if py_push(bt) == 0:
+        py_sp = py_sp - 2
+        return 0
+    ed: uint32 = py_dict_new(PT_DICT, 4)
+    if ed == 0:
+        py_sp = py_sp - 3
+        return 0
+    c = py_new_class(py_peek(1), py_peek(0), ed, 0)
+    py_sp = py_sp - 3
+    if c == 0:
+        return 0
+    py_root[R_EXCS + k] = c
+    return c
+
+
 def py_init() -> int32:
     # the core's objects; 0 on no memory
     if py_init_names() == 0:
@@ -324,26 +362,10 @@ def py_init() -> int32:
         oi = oi + 1
     # instances of user classes report object's class (set per instance)
     py_root[R_TYPES + PT_INST] = py_root[R_OBJECT]
-    # the exception classes
-    k: uint64 = 0
-    while k < E_N:
-        _word(_exc_names(), k, &buf[0])
-        en: uint32 = py_intern_cstr(&buf[0])
-        bt: uint32 = py_tuple_new(PT_TUPLE, 1)
-        if en == 0 or bt == 0:
-            return 0
-        if _exc_bases[k] == 255:
-            py_tset(bt, 0, py_root[R_OBJECT])
-        else:
-            py_tset(bt, 0, py_root[R_EXCS + cast[uint64](_exc_bases[k])])
-        ed: uint32 = py_dict_new(PT_DICT, 4)
-        if ed == 0:
-            return 0
-        ec: uint32 = py_new_class(en, bt, ed, 0)
-        if ec == 0:
-            return 0
-        py_root[R_EXCS + k] = ec
-        k = k + 1
+    # the exception classes: BaseException, Exception and MemoryError now,
+    # the others when first wanted (py_exc_class): a few KB of heap less
+    if py_exc_class(E_BASE) == 0 or py_exc_class(E_EXC) == 0 or py_exc_class(E_MEMORY) == 0:
+        return 0
     # BaseException.__init__ / __str__ / __repr__ are natives
     bd: uint32 = py_cls_dict(py_root[R_EXCS + E_BASE])
     if _put_native(bd, "__init__", NM_EXC_INIT) == 0:
@@ -667,10 +689,10 @@ def py_builtin(name: uint32) -> uint32:
     if v == 0:
         k = _word_index(_exc_names(), name)
         if k >= 0:
-            v = py_root[R_EXCS + cast[uint64](k)]
+            v = py_exc_class(cast[uint64](k))
     if v == 0:
         if py_str_eqc(name, "EnvironmentError") != 0 or py_str_eqc(name, "IOError") != 0:
-            v = py_root[R_EXCS + E_OS]
+            v = py_exc_class(E_OS)
         elif py_str_eqc(name, "NotImplemented") != 0:
             v = py_root[R_NOTIMPL]
         elif py_str_eqc(name, "Ellipsis") != 0:
@@ -1489,6 +1511,10 @@ def _allany(src: uint32, any: int32) -> uint32:
             py_pop()
             return py_bool(cast[int64](any != 0))
     return 0
+
+
+def py_reversed(v: uint32) -> uint32:
+    return _reversed(v)
 
 
 def _reversed(v: uint32) -> uint32:

@@ -25,6 +25,7 @@
 # instructions): native code that calls back into Python keeps the values
 # it needs on the VM stack (py_push / py_peek).
 
+from lib.py.bi import py_exc_class
 extern def pyport_mem(need: uint64) -> uint64        # region of at least need bytes: its address, 0 = no memory
 extern def pyport_write(fd: int32, buf: Ptr[uint8], n: uint64)
 extern def pyport_fclose(fd: int32)
@@ -1037,7 +1038,7 @@ def py_raise_c(e: uint64, msg: Ptr[uint8]) -> uint32:
 
 def py_raise_v(e: uint64, msg: uint32) -> uint32:
     # raise e with the argument msg (0 = none)
-    x: uint32 = py_exc_new(py_root[R_EXCS + e], msg)
+    x: uint32 = py_exc_new(py_exc_class(e), msg)
     if x == 0:
         return 0
     py_root[R_EXC] = x
@@ -1263,3 +1264,31 @@ def py_gc_point() -> int32:
         n = py_live + 16384
     py_gc_at = n
     return 1
+
+
+def py_census():
+    # (a tool: pyhost -c) the heap's bytes by type tag, after a collection
+    py_gc()
+    t: Array[32, uint64]
+    c: Array[32, uint64]
+    i: uint64 = 0
+    while i < 32:
+        t[i] = 0
+        c[i] = 0
+        i = i + 1
+    o: uint64 = PY_HEAP0
+    while o < py_hp:
+        h: uint32 = _r(o)
+        sz: uint64 = cast[uint64](h >> 10) << 3
+        k: uint64 = cast[uint64](h & 31)
+        t[k] = t[k] + sz
+        c[k] = c[k] + 1
+        o = o + sz
+    i = 0
+    while i < 32:
+        if t[i] != 0:
+            py_census_line(i, c[i], t[i])
+        i = i + 1
+
+
+extern def py_census_line(tag: uint64, n: uint64, bytes: uint64)

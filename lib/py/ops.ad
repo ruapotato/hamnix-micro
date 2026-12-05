@@ -83,7 +83,27 @@ N_COUNT: uint64 = 85
 
 
 def py_name(i: uint64) -> uint32:
-    return py_tget(py_root[R_STRS], i)
+    # the interned name N_* i, interned the first time it is wanted (the
+    # table starts empty: a few KB of heap less at the start)
+    v: uint32 = py_tget(py_root[R_STRS], i)
+    if v != 0 and v != V_NONE:
+        return v
+    s: Ptr[uint8] = _names_text()
+    p: uint64 = 0
+    k: uint64 = 0
+    while k < i and s[p] != 0:
+        while s[p] != 32 and s[p] != 0:
+            p = p + 1
+        if s[p] == 32:
+            p = p + 1
+        k = k + 1
+    q: uint64 = p
+    while s[q] != 32 and s[q] != 0:
+        q = q + 1
+    v = _intern_span(s, p, q)
+    if v != 0:
+        py_tset(py_root[R_STRS], i, v)
+    return v
 
 
 def py_init_names() -> int32:
@@ -91,21 +111,6 @@ def py_init_names() -> int32:
     if t == 0:
         return 0
     py_root[R_STRS] = t
-    s: Ptr[uint8] = _names_text()
-    i: uint64 = 0
-    k: uint64 = 0
-    while s[i] != 0 and k < N_COUNT:
-        j: uint64 = i
-        while s[j] != 32 and s[j] != 0:
-            j = j + 1
-        v: uint32 = _intern_span(s, i, j)
-        if v == 0:
-            return 0
-        py_tset(py_root[R_STRS], k, v)
-        k = k + 1
-        i = j
-        if s[i] == 32:
-            i = i + 1
     return 1
 
 
@@ -178,6 +183,8 @@ def py_isinst(v: uint32, cls: uint32) -> int32:
 
 
 def py_exc_is(e: uint32, which: uint64) -> int32:
+    if py_root[R_EXCS + which] == 0:
+        return 0                        # not made yet: nothing is one
     return py_isinst(e, py_root[R_EXCS + which])
 
 

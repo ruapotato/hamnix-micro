@@ -56,8 +56,8 @@ the Python assignment.
 * `$( command )` is the explicit capture, inside an expression or a
   command line: `c = $(date)`, `echo today: $(date)`. It is command capture
   only (`$(a + b)` runs a command named `a`; write `a + b`).
-* The value is a **command result**: iterating gives the lines (without
-  their newlines), `str()` the whole output, it is true when the status is
+* The value is a **command result**: it is the list of its lines (without
+  their newlines) for iterating, indexing, slicing, `in` and `reversed()`, `str()` the whole output, it is true when the status is
   0, `.status`, `.lines`, `.text`; `len()` counts the lines; comparing it
   with a str compares the output with its last newline taken off
   (`n == "41"`); `int(n)`, `float(n)`, and the str methods (`n.strip()`,

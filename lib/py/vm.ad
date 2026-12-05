@@ -897,8 +897,9 @@ def _run() -> uint32:
     # as 32-bit addresses and numbers: the value stack's address `sb` and
     # its pointer `sp` (an index, as py_sp), the address `fa` of the frame's
     # slots (its locals follow the FH header words), the heap's
-    # address `mem`, the code object's address `cp` and the offset `ip` of
-    # the instruction in its bytecode.  The frequent instructions run on
+    # address `mem`, the code object's address `cp` and the address `pa` of
+    # the instruction (its offset in the bytecode, `ip`, is worked out only
+    # for the slow path).  The frequent instructions run on
     # these and call nothing.  Every other instruction is the slow path
     # (_run_slow): it writes the frame's ip to F_IP and `sp` to py_sp, does
     # its work through the globals (anything may allocate, and then the heap
@@ -913,6 +914,7 @@ def _run() -> uint32:
     mem: uint32 = 0
     cp: uint32 = 0
     ip: uint32 = 0
+    pa: uint32 = 0
     while True:
         # (re)load the frame's state; a pending exception first
         if py_exc_pending != 0:
@@ -925,44 +927,45 @@ def _run() -> uint32:
         fa = cast[uint32](sb + cast[uint32](py_fp) * 4)
         ip = cast[uint32](cast[int32](_ld(fa + 16)) >> 1)              # F_IP
         cp = cast[uint32](mem + _ld(fa))                               # F_CODE
+        pa = cast[uint32](cp + 64 + ip)                                # C_BC: the instruction
         # the instructions, until one leaves the loop for the slow path
         while True:
-            pa: uint32 = cast[uint32](cp + 64 + ip)                            # C_BC: the instruction
             op: uint32 = _lb(pa)
             if op == OP_LOAD_FAST:
                 v0: uint32 = _ld(cast[uint32](fa + 44 + _lh(pa) * 4))
                 if v0 == 0:
+                    ip = cast[uint32](pa - cp - 64)
                     _st(fa + 16, (ip + 3) * 2 + 1)
                     py_sp = cast[uint64](sp)
                     _unbound(_ld(fa), _lh(pa))
                     break
                 _st(cast[uint32](sb + sp * 4), v0)
                 sp = sp + 1
-                ip = ip + 3
+                pa = pa + 3
             elif op == OP_STORE_FAST:
                 sp = sp - 1
                 _st(cast[uint32](fa + 44 + _lh(pa) * 4), _ld(cast[uint32](sb + sp * 4)))
-                ip = ip + 3
+                pa = pa + 3
             elif op == OP_LOAD_CONST:
                 ct: uint32 = cast[uint32](mem + _ld(cp + 8) + 12)                 # C_CONSTS: the tuple's values
                 _st(cast[uint32](sb + sp * 4), _ld(cast[uint32](ct + _lh(pa) * 4)))
                 sp = sp + 1
-                ip = ip + 3
+                pa = pa + 3
             elif op == OP_LOAD_INT:
                 _st(cast[uint32](sb + sp * 4), cast[uint32](_lhs(pa) * 2 + 1))
                 sp = sp + 1
-                ip = ip + 3
+                pa = pa + 3
             elif op == OP_POP_TOP:
                 sp = sp - 1
-                ip = ip + 1
+                pa = pa + 1
             elif op == OP_LOAD_NONE:
                 _st(cast[uint32](sb + sp * 4), V_NONE)
                 sp = sp + 1
-                ip = ip + 1
+                pa = pa + 1
             elif op >= OP_DUP_TOP and op <= OP_ROT_THREE or op == OP_LOAD_TRUE or op == OP_LOAD_FALSE:
                 # the stack shuffles, True and False (_shuffle)
                 sp = _shuffle(op, sb, sp)
-                ip = ip + 1
+                pa = pa + 1
             elif op == OP_LOAD_GLOBAL or op == OP_STORE_GLOBAL:
                 # through the instruction's hint ("global names" below)
                 gw: uint32 = cast[uint32](mem + _ld(fa + 8))                     # F_GLOBALS
@@ -982,17 +985,18 @@ def _run() -> uint32:
                             if op == OP_LOAD_GLOBAL:
                                 _st(cast[uint32](sb + sp * 4), _ld(ea + 4))
                                 sp = sp + 1
-                                ip = ip + 9
+                                pa = pa + 9
                             else:
                                 sp = sp - 1
                                 _st(ea + 4, _ld(cast[uint32](sb + sp * 4)))
-                                ip = ip + 5
+                                pa = pa + 5
                         else:
                             ok = 0
                     else:
                         ok = 0
                 if ok == 0:
                     py_sp = cast[uint64](sp)
+                    ip = cast[uint32](pa - cp - 64)
                     _st(fa + 16, ip * 2 + 1)
                     _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
                     break
@@ -1050,9 +1054,10 @@ def _run() -> uint32:
                 if ok2 != 0:
                     sp = sp - 1
                     _st(cast[uint32](sb + sp * 4 - 4), cast[uint32](r * 2 + 1))
-                    ip = ip + 2
+                    pa = pa + 2
                 else:
                     py_sp = cast[uint64](sp)
+                    ip = cast[uint32](pa - cp - 64)
                     _st(fa + 16, ip * 2 + 1)
                     _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
                     break
@@ -1081,18 +1086,19 @@ def _run() -> uint32:
                         # the jump that follows a comparison, without the bool
                         sp = sp - 2
                         if (t2 != 0) == (nop == OP_POP_JUMP_IF_TRUE):
-                            ip = cast[uint32](cast[int32](ip) + 5 + _lhs(pa + 2))
+                            pa = cast[uint32](cast[int32](pa) + 5 + _lhs(pa + 2))
                         else:
-                            ip = ip + 5
+                            pa = pa + 5
                     else:
                         sp = sp - 1
                         if t2 != 0:
                             _st(cast[uint32](sb + sp * 4 - 4), V_TRUE)
                         else:
                             _st(cast[uint32](sb + sp * 4 - 4), V_FALSE)
-                        ip = ip + 2
+                        pa = pa + 2
                 else:
                     py_sp = cast[uint64](sp)
+                    ip = cast[uint32](pa - cp - 64)
                     _st(fa + 16, ip * 2 + 1)
                     _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
                     break
@@ -1101,20 +1107,22 @@ def _run() -> uint32:
                 if v1 == V_TRUE or v1 == V_FALSE or v1 == V_NONE:
                     sp = sp - 1
                     if (v1 == V_TRUE) == (op == OP_POP_JUMP_IF_TRUE):
-                        ip = cast[uint32](cast[int32](ip) + 3 + _lhs(pa))
+                        pa = cast[uint32](cast[int32](pa) + 3 + _lhs(pa))
                     else:
-                        ip = ip + 3
+                        pa = pa + 3
                 else:
                     py_sp = cast[uint64](sp)
+                    ip = cast[uint32](pa - cp - 64)
                     _st(fa + 16, ip * 2 + 1)
                     _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
                     break
             elif op == OP_JUMP:
                 rel: int32 = _lhs(pa)
-                j0: uint32 = ip
-                ip = cast[uint32](cast[int32](ip) + 3 + rel)
+                j0: uint32 = cast[uint32](pa - cp - 64)
+                pa = cast[uint32](cast[int32](pa) + 3 + rel)
                 if rel < 0 and (py_hp >= py_gc_at or py_intr != 0):
                     # a loop: a safe place to collect, and to be interrupted
+                    ip = cast[uint32](pa - cp - 64)
                     _st(fa + 16, ip * 2 + 1)
                     py_sp = cast[uint64](sp)
                     py_gc_point()
@@ -1158,28 +1166,29 @@ def _run() -> uint32:
                                     done = 1
                 if fast == 0:
                     py_sp = cast[uint64](sp)
+                    ip = cast[uint32](pa - cp - 64)
                     _st(fa + 16, ip * 2 + 1)
                     _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
                     break
                 elif done != 0:
                     sp = sp - 1
-                    ip = cast[uint32](cast[int32](ip) + 3 + _lhs(pa))
+                    pa = cast[uint32](cast[int32](pa) + 3 + _lhs(pa))
                 else:
                     _st(cast[uint32](sb + sp * 4), nx)
                     sp = sp + 1
-                    ip = ip + 3
+                    pa = pa + 3
             elif (op == OP_LOAD_SUBSCR or op == OP_STORE_SUBSCR or op == OP_LIST_APPEND) and _seq_fast(op, sb, sp, mem, pa) != 0:
                 # a list's or a tuple's item by a small int, a list's item set,
                 # a comprehension's append into room the list has (_seq_fast)
                 if op == OP_LOAD_SUBSCR:
                     sp = sp - 1
-                    ip = ip + 1
+                    pa = pa + 1
                 elif op == OP_STORE_SUBSCR:
                     sp = sp - 3
-                    ip = ip + 1
+                    pa = pa + 1
                 else:
                     sp = sp - 1
-                    ip = ip + 3
+                    pa = pa + 3
             elif op == OP_LOAD_ATTR or op == OP_STORE_ATTR or op == OP_LOAD_METHOD:
                 # an instance's attribute through the hint ("attributes" below)
                 o3: uint32 = _ld(cast[uint32](sb + sp * 4 - 4))
@@ -1199,7 +1208,7 @@ def _run() -> uint32:
                                     _st(cast[uint32](sb + sp * 4 - 4), fm)
                                     _st(cast[uint32](sb + sp * 4), o3)
                                     sp = sp + 1
-                                    ip = ip + 5
+                                    pa = pa + 5
                                     ok3 = 1
                     elif dw != 0 and (_ld(cw + 28) & 3) == 0 or op == OP_LOAD_ATTR and dw != 0 and (_ld(cw + 28) & 1) == 0:
                         dd: uint32 = cast[uint32](mem + dw)
@@ -1211,15 +1220,17 @@ def _run() -> uint32:
                                 else:
                                     _st(ea4 + 4, _ld(cast[uint32](sb + sp * 4 - 8)))
                                     sp = sp - 2
-                                ip = ip + 5
+                                pa = pa + 5
                                 ok3 = 1
                 if ok3 == 0:
                     py_sp = cast[uint64](sp)
+                    ip = cast[uint32](pa - cp - 64)
                     _st(fa + 16, ip * 2 + 1)
                     _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
                     break
             elif op == OP_CALL or op == OP_CALL_METHOD:
                 py_sp = cast[uint64](sp)
+                ip = cast[uint32](pa - cp - 64)
                 _st(fa + 16, ip * 2 + 1)
                 if _call_fast(op, ip) == 0:
                     _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
@@ -1235,6 +1246,7 @@ def _run() -> uint32:
             else:
                 # the slow path
                 py_sp = cast[uint64](sp)
+                ip = cast[uint32](pa - cp - 64)
                 _st(fa + 16, ip * 2 + 1)
                 if _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip)) < 0:
                     return _native_rv

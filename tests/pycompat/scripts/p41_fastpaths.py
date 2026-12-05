@@ -92,3 +92,42 @@ ys = [3, 1.5, 2, -1]
 ys.sort()
 print(ys)
 print(sorted([5, -2, 9, 0, -1073741824, 1073741823]))
+
+# Items: lists and tuples by small ints, negative ones, out of range; list
+# item stores; appends that fill a list's room and go past it.
+L = [10, 20, 30]
+T = (1, 2, 3)
+print(L[0], L[-1], L[-3], T[1], T[-2])
+for bad in (3, -4, 1073741823):
+    try:
+        print(L[bad])
+    except IndexError:
+        print("IndexError", bad)
+L[1] = 99
+L[-1] = 77
+print(L)
+try:
+    L[5] = 1
+except IndexError:
+    print("IndexError store")
+try:
+    T[0] = 5
+except TypeError:
+    print("TypeError tuple store")
+acc = []
+for i in range(40):
+    acc.append(i * i)
+print(len(acc), acc[-1], sum(acc))
+sq = [x for x in range(50) if x % 7 == 0]
+print(sq)
+class Bag:
+    def __init__(self):
+        self.items = []
+    def append(self, x):
+        self.items.append(-x)
+b = Bag()
+for i in range(3):
+    b.append(i)
+print(b.items)
+d = {"a": 1}
+print(d["a"], "abc"[1], "abc"[-1])

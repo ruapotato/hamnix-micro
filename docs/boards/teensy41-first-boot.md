@@ -7,9 +7,33 @@
 * The image boots to `hamsh$` on the UART and on USB (`1209:0001`, full speed, first time); `halt 0` restarts it and it comes back on USB; the USB serial number (the chip's ID) is the same over every restart.
 * `psram: 2 chip(s): 16 MB (id 0xc9805d9d) + 16 MB`, test passed: 8 MB file data, 24 MB program memory. Data cache on: OCRAM 119 -> 533 MB/s read, PSRAM 10 -> 34 MB/s read (uncached PSRAM reads look slow; to look at).
 * Clocks as the ROM leaves them: core 396 MHz; the governor's levels measured 600 / 396 / 132 / 24 MHz.
-* Reset to prompt about 5.7 s: 2.5 s of LED stage flashes, 2.0 s PSRAM detection and test, 0.57 s panel set-up with no panel, 0.2 s shell start. Most of it can go (target: well under a second).
+* Reset to prompt about 5.7 s: 2.5 s of LED stage flashes, 2.0 s PSRAM detection and test, 0.57 s panel set-up with no panel, 0.2 s shell start. Most of it can go (target: well under a second). Done the same day: see [the boot's time](#the-boots-time) below.
 * The shell binary copied into `/tmp` (PSRAM) and compared with `cmp`: identical. Namespaces: a union bind in `ns { }`, an `ns clean` template with `enter`, `with bind(...)`, `/proc/self/ns`. `/dev/random` from the TRNG.
 * USB drive (`usb set serial drive mtp`): the 64 KiB RAM disk is mounted by the desktop; 40 KB of random data written through the file system was found intact on the raw device (read with O_DIRECT). MTP: 200 KB both ways identical (about 300 KB/s to the board, 520 KB/s back). Found: a file over MTP is cut at 256 KB (`TMPFS_FILE_CAP`) and the PC is told it worked (fixed 2026-12-04: with PSRAM a file may fill the file-data heap, and a write that does not fit is answered Store_Full; docs/usb.md, mtpd); `ls FILE` printed the file's contents (fixed, be99f22). Checked again on the board with main `24b4714`: 1 MB of random data over MTP both ways identical (about 320 KB/s to the board, 570 KB/s back); a 9 MB file (more than the 8 MB of file data) is refused, the PC shows "Could not send object" and nothing is left in `/tmp`; `FileMax` 8188 kB; `echo before-halt; halt 0` delivers both lines over USB before the reset.
+
+### The boot's time
+
+What the 5.7 s were, read from the code (every delay before the scheduler
+is counted in cycles at 600 MHz while the core runs at the ROM's 396 MHz,
+so each lasted 1.5 times what it asks):
+
+| Part | Then | Since 2026-12-04 |
+|--|--|--|
+| LED stage flashes 2 and 3 | 2.8 s | off (`T41_STAGE_FLASHES = 1` for bring-up) |
+| LED stage flash 4 (the "2.0 s" between `sd:` and `psram:`: it runs there, at the start of `board_late_init`) | 2.0 s | off |
+| PSRAM detection and test (one word per 4 KB of the 32 MB written and read back, a walking bit) | about 10-30 ms (uncached FlexSPI reads) | the same: it is what keeps a bad chip out of the heap before anything is put there, and it is cheap; a fuller test would cost seconds every boot for a part that either answers or does not |
+| panel reset and wake-up (5 + 1 + 3 x 120 + 20 ms of waits) | 0.57 s | in the display thread, sleeping: the console's text cells start at once, the panel shows them all when it is ready |
+| clock table, four clock levels measured (4 x 10 ms), the ROM's clock measured (10 ms), four 256 KB memory-speed passes | about 0.1 s | off (`T41_BOOT_MEASURE = 1`, or `echo measure > /dev/power/ctl` for the levels) |
+| the console output itself: 115200 baud is 87 us a byte, and every byte before the prompt is waited for | about 2,000 bytes, 0.17 s | about 1,100 bytes, 0.1 s: the clock table, the uSDHC clock and the cache line go to `/dev/kmesg` only |
+| SD probe with no card (two 1 ms waits, then commands that time out in the controller after 64 card clocks) | about 3 ms | the same |
+| the shell starting (its start-up lines, about 230 bytes, are most of it) | about 0.2 s measured | the same; its debug lines are the shell's to drop |
+
+Expected now, reset to `hamsh$`: about 0.15 s (the boot ROM, then about
+0.1 s of console bytes and 20-40 ms of work). The boot writes its own time
+line into `/dev/kmesg`: `grep 'boot: ' /dev/kmesg` prints a line per stage,
+in microseconds from the first instructions (the cycle counter at the
+clock of the moment, then GPT1's 1 MHz count once the scheduler runs),
+ending at `console: first read (the shell's prompt is out)`.
 
 The rest of this page was written before the board arrived. This page is the plan for the first
 power-up of the kit (a ProtoSupplies "Teensy 4.1 Fully Loaded" with 32 MB of
@@ -75,23 +99,25 @@ Open the console first: `picocom -b 115200 /dev/ttyUSB0`.
 
 | What you see | Meaning |
 |--|--|
-| LED on at once, steady | stage 1: the boot ROM started our image (`vectors.S`, the first instruction) |
-| LED: 2 quick flashes, then on | stage 2: RAM laid out, watchdogs off, caches on |
-| LED: 3 quick flashes, then on | stage 3: the console UART is set up; the banner follows |
+| LED on at once, steady | the boot ROM started our image (`vectors.S`, the first instruction) |
 | the banner `Hamnix Micro 0.8 (milestone 8) -- ARM Cortex-M7, Teensy 4.1 (NXP i.MX RT1062)` | the console works |
-| LED: 4 quick flashes, then on | stage 4: the kernel is up |
 | `psram: 1 chip(s): 8 MB (id ...) at 0x70000000`, then `psram: test passed; 2 MB for file data, 6 MB of program memory` (two 8 MB chips: 4 and 12) | the PSRAM works (section 4) |
-| the clock report, `core clock measured ...` | the ROM's clocks (they are kept) |
-| `memory speed, D-cache off:` and `on:`, a line each for OCRAM and PSRAM in MB/s; `cache: instruction cache on, data cache on (32-byte lines; ...)` | the first real numbers of both memories, and the data cache is on (section 4) |
-| `panel: ST7796 480 x 320 on LPSPI3 ... the console, 80 x 24` | the panel was set up (it says this even with no panel attached: the bus is write-only) |
+| `panel: ST7796 480 x 320 on LPSPI3 ... the console, 80 x 24` | the panel's console was started; the panel itself is reset and woken in the background (it says this even with no panel attached: the bus is write-only) |
 | `keys: CardKB polled at 0x5F on I2C (pins 18/19)` | the keyboard is polled |
 | the LED blinks once a second | the scheduler runs |
 | `hamsh$` on the UART **and** on the panel | the shell |
 
-**If the boot stops**, the LED stays on steady after the last stage it
-reached. A fatal error instead repeats its code forever: N short flashes and
-a 1.5 s pause (3 = a fault before the scheduler). `T41_STAGE_FLASHES = 0`
-in `boards/teensy41/board.ad` removes the stage flashes (about 2.5 s).
+Since 2026-12-04 the clock table, the uSDHC clock and the cache line go to
+`/dev/kmesg` only (`cat /dev/kmesg`), and nothing is measured at boot.
+
+**If the boot stops**, the LED stays on steady. `T41_STAGE_FLASHES = 1` in
+`boards/teensy41/board.ad` brings back the first-boot stage flashes (2, 3
+and 4 flashes after the RAM set-up, the console and the kernel; they cost
+4.8 s). A fatal error always repeats its code forever: N short flashes and
+a 1.5 s pause (3 = a fault before the scheduler). `T41_BOOT_MEASURE = 1`
+brings back the boot measurements (each clock level, the ROM's core clock,
+OCRAM and PSRAM speed with the data cache off and on); `echo measure >
+/dev/power/ctl` measures the clock levels at any time.
 
 Then try, at the prompt (on either the UART or the CardKB):
 

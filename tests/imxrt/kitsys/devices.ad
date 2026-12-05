@@ -60,13 +60,13 @@
 #                      backlight and keyboard as /dev/draw set them)
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import thread_sleep, sched_now
+from kernel.sched.core import thread_sleep, sched_now, sched_running
 from kernel.sync import mutex_lock, mutex_unlock
 from board.board import board_tee_fn, board_tee_set
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from drivers.i2c.bus import i2c_attach
 from drivers.display.st7796 import st7796_init, st_lock, st_bytes, st_windows
-from drivers.display.ccon import ccon_start, ccon_putc
+from drivers.display.ccon import ccon_start_later, ccon_putc
 from drivers.display.draw import draw_start, draw_keyin, draw_power_hooks
 from drivers.input.cardkb import cardkb_start, cardkb_set_output, cardkb_idle, ck_idle
 from drivers.tty.console import console_input
@@ -105,6 +105,8 @@ def _rst(level: uint32) -> int32:
 
 
 def _ms(ms: uint32) -> int32:
+    if sched_running != 0:
+        thread_sleep(cast[uint64](ms))  # as on the board: the panel comes up while the boot goes on
     return 0
 
 
@@ -126,11 +128,15 @@ def _tee(c: uint32) -> int32:
     return 0
 
 
+# As the Teensy's (boards/teensy41/devices.ad): the panel's reset and
+# wake-up in the display thread, the text cells from the start.
+def _panel_hw(arg: uint32) -> int32:
+    return st7796_init(_spi_send, _dc, _rst, _ms)
+
+
 def board_display_start() -> int32:
     sm_reset()
-    if st7796_init(_spi_send, _dc, _rst, _ms) != 0:
-        return -1
-    if ccon_start() != 0:
+    if ccon_start_later(_panel_hw) != 0:
         return -1
     draw_start()
     draw_power_hooks(_bl, _idle)

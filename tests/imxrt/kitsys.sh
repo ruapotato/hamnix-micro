@@ -119,7 +119,7 @@ kmax="$(sed -n 's/.*the most an ended process used: \([0-9]*\)$/\1/p' $B/shell.t
 kof="$(sed -n 's/^kernel stack of a process: \([0-9]*\) bytes above.*/\1/p' $B/shell.txt | tail -1)"
 echo "[kitsys] info: kernel stack: the deepest an ended process or thread used: ${kmax:-?} of ${kof:-?} bytes"
 [ -n "$kmax" ] && [ -n "$kof" ] && [ $((kmax * 3 / 2)) -le "$kof" ] && ok "kernel stacks: the deepest use in the session (${kmax} bytes) leaves half again as much to spare (${kof})" || bad "kernel stacks: ${kmax:-?} of ${kof:-?} bytes used: less than half again to spare"
-grep -q '^HAMNIX MICRO 0\.[0-9]* (MILESTONE' $B/shell.txt && ok "panel: the boot banner, printed before the panel was set up (in the display thread), is in its text cells" || bad "panel: the boot banner is not on the panel"
+[ "$(grep -c '^Hamnix Micro 0\.[0-9]* (milestone' $B/shell.txt)" -ge 2 ] && ok "panel: the boot banner, printed before the panel was set up (in the display thread), is in its text cells" || bad "panel: the boot banner is not on the panel"
 grep -q 'exit status 0' $B/shell.txt && ok "halt 0" || bad "no clean halt"
 echo "[kitsys] $fails failed"
 exit $fails

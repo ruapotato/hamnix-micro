@@ -1166,6 +1166,18 @@ def _run() -> uint32:
                 _st(cast[uint32](sb + sp * 4), nx)
                 sp = sp + 1
                 ip = ip + 3
+        elif (op == OP_LOAD_SUBSCR or op == OP_STORE_SUBSCR or op == OP_LIST_APPEND) and _seq_fast(op, sb, sp, mem, pa) != 0:
+            # a list's or a tuple's item by a small int, a list's item set,
+            # a comprehension's append into room the list has (_seq_fast)
+            if op == OP_LOAD_SUBSCR:
+                sp = sp - 1
+                ip = ip + 1
+            elif op == OP_STORE_SUBSCR:
+                sp = sp - 3
+                ip = ip + 1
+            else:
+                sp = sp - 1
+                ip = ip + 3
         elif op == OP_LOAD_ATTR or op == OP_STORE_ATTR or op == OP_LOAD_METHOD:
             # an instance's attribute through the hint ("attributes" below)
             o3: uint32 = _ld(cast[uint32](sb + sp * 4 - 4))
@@ -1248,7 +1260,25 @@ def _call_fast(op: uint32, ip: uint32) -> int32:
             ab = sp - n
             ret = ab - 1
     f: uint32 = _ld(cast[uint32](sb + ab * 4 - 4))
-    if (f & 1) != 0 or (_ld(mem + f) & 0xFF) != PT_FUNC:
+    if (f & 1) != 0:
+        return 0
+    if (_ld(mem + f) & 0xFF) == PT_NATIVE and _ld(mem + f + 16) == 300 and n == 2:
+        # list.append(x) on a list with room (lib/py/bi3.ad py_list_method 0)
+        lv: uint32 = _ld(cast[uint32](sb + ab * 4))
+        if (lv & 1) != 0 or (_ld(mem + lv) & 0xFF) != PT_LIST:
+            return 0
+        lw: uint32 = cast[uint32](mem + lv)
+        ln: uint32 = _ld(lw + 12)
+        aw: uint32 = cast[uint32](mem + _ld(lw + 8))
+        if ln >= _ld(aw + 8):
+            return 0
+        _st(cast[uint32](aw + 12 + ln * 4), _ld(cast[uint32](sb + ab * 4 + 4)))
+        _st(lw + 12, ln + 1)
+        _st(cast[uint32](sb + ret * 4), V_NONE)
+        _st(cast[uint32](sb + fb * 4 + 16), (ip + 2) * 2 + 1)                  # the caller's F_IP: after the call
+        py_sp = cast[uint64](ret + 1)
+        return 2
+    if (_ld(mem + f) & 0xFF) != PT_FUNC:
         return 0
     ca: uint32 = cast[uint32](mem + _ld(cast[uint32](mem + f + 8)))
     nlw: uint32 = _ld(ca + 48)                                                   # C_NLOCALS
@@ -1288,6 +1318,51 @@ def _call_fast(op: uint32, ip: uint32) -> int32:
     if py_intr != 0:
         py_intr = 0
         py_raise_v(E_KBINT, 0)
+    return 1
+
+
+def _seq_fast(op: uint32, sb: uint32, sp: uint32, mem: uint32, pa: uint32) -> int32:
+    # LOAD_SUBSCR of a list or tuple by a small int in range (the result
+    # left in the container's slot), STORE_SUBSCR of a list's item,
+    # LIST_APPEND into a list with room: done in place, 1; else 0 (the slow
+    # path does it, and raises where it must)
+    if op == OP_LIST_APPEND:
+        lv: uint32 = _ld(cast[uint32](sb + (sp - 1 - _lh(pa)) * 4))
+        if (lv & 1) != 0 or (_ld(mem + lv) & 0xFF) != PT_LIST:
+            return 0
+        lw: uint32 = cast[uint32](mem + lv)
+        ln: uint32 = _ld(lw + 12)
+        aw: uint32 = cast[uint32](mem + _ld(lw + 8))
+        if ln >= _ld(aw + 8):
+            return 0
+        _st(cast[uint32](aw + 12 + ln * 4), _ld(cast[uint32](sb + sp * 4 - 4)))
+        _st(lw + 12, ln + 1)
+        return 1
+    cv: uint32 = _ld(cast[uint32](sb + sp * 4 - 8))
+    iv: uint32 = _ld(cast[uint32](sb + sp * 4 - 4))
+    if (iv & 1) == 0 or (cv & 1) != 0:
+        return 0
+    cw: uint32 = cast[uint32](mem + cv)
+    t: uint32 = _ld(cw) & 0xFF
+    items: uint32 = 0
+    n: uint32 = 0
+    if t == PT_LIST:
+        items = cast[uint32](mem + _ld(cw + 8) + 12)
+        n = _ld(cw + 12)
+    elif t == PT_TUPLE and op == OP_LOAD_SUBSCR:
+        items = cw + 12
+        n = _ld(cw + 8)
+    else:
+        return 0
+    i: int32 = cast[int32](iv) >> 1
+    if i < 0:
+        i = i + cast[int32](n)
+    if i < 0 or cast[uint32](i) >= n:
+        return 0
+    if op == OP_LOAD_SUBSCR:
+        _st(cast[uint32](sb + sp * 4 - 8), _ld(cast[uint32](items + cast[uint32](i) * 4)))
+    else:
+        _st(cast[uint32](items + cast[uint32](i) * 4), _ld(cast[uint32](sb + sp * 4 - 12)))
     return 1
 
 

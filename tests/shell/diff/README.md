@@ -15,6 +15,7 @@ These tests are how "smaller, and nothing lost" is checked and kept.
 | `shell.ses` | the shell: quoting, expansion, globbing, redirection, pipelines, the built-in commands, scripts (`source`, `hamsh FILE`, typed blocks), jobs, Ctrl-C, history, every editing key, reverse search, completion, `newshell`, a second shell |
 | `tools.ses` | every program in `/bin` with its options, on ordinary and odd input; `vi` on a 260-line file; `cp -r`; every `ptest` case |
 | `sys.ses` | `/proc`, `/dev`, namespaces (`bind`, `ns`, `ns clean`, replaying a namespace), 9P with twelve files open over one mount and two users at once, services, notes and `ctl`, forty files, 300-byte lines |
+| `hamsh.ses` | hamsh as one language (2026-12-04): commands as values, the line dispatch, braces and indented blocks, command arguments as words (`tr 0-9 a-j`), `V=x cmd`, namespace templates, Ctrl-C in a loop at the prompt, in a loop of commands and in a script. `expected/hamsh.ref` is this tree's answer |
 | `expected/NAME.ref` | what 0.8 printed for each (QEMU, Cortex-M7 board) |
 | `intended/NAME.txt` | the commands this tree answers differently **on purpose**, each with the reason and with what it prints now |
 | `compare.py` | compares a transcript with `expected/`, block by block; anything that differs and is not in `intended/` (or differs from what is recorded there) fails; an entry in `intended/` that no longer differs fails too |

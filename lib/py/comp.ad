@@ -27,7 +27,7 @@ from lib.py.parse import (
     PN_EXPR, PN_ASSIGN, PN_AUG, PN_ANN, PN_DEL, PN_PASS, PN_BREAK, PN_CONTINUE, PN_RETURN,
     PN_RAISE, PN_GLOBAL, PN_NONLOCAL, PN_ASSERT, PN_IMPORT, PN_FROM, PN_ALIAS, PN_IF,
     PN_WHILE, PN_FOR, PN_TRY, PN_HANDLER, PN_WITH, PN_WITHITEM, PN_DEF, PN_CLASS, PN_SHELL,
-    PN_CMD, PN_EXPAND, PN_EITHER, PN_EITHERX,
+    PN_CMD, PN_EXPAND, PN_EITHER,
 )
 from lib.py.code import (
     C_CONSTS, C_NAMES, C_VARNAMES, C_NAME, C_FILE, C_LINES, C_CELLS, C_QUAL, C_ARGC, C_FLAGS,
@@ -250,10 +250,6 @@ def _scan_expr(n: uint32):
     if k == PN_FMT:
         _scan_expr(pn_a(n))
         _scan_expr(pn_c(n))
-        return
-    if k == PN_EITHERX:
-        _scan_expr(pn_a(n))
-        _scan_expr(pn_b(n))
         return
     if k == PN_CMD:
         x: uint32 = pn_a(n)
@@ -1134,8 +1130,6 @@ def _c_expr(n: uint32):
         _c_slice(n)
     elif k == PN_CMD:
         _c_cmd(n)
-    elif k == PN_EITHERX:
-        _c_eitherx(n)
     else:
         lx_fail("invalid syntax")
 
@@ -1689,26 +1683,6 @@ def _c_aug(n: uint32):
         _emit(OP_STORE_SUBSCR)
     else:
         lx_fail("illegal expression for augmented assignment")
-
-
-def _c_eitherx(n: uint32):
-    # $( a + b ): the expression's value when a is a variable, else the
-    # command's output
-    nm: uint32 = pn_c(n)
-    if _cu_sc[cu] != 1:
-        sc: uint64 = _cu_sc[cu]
-        f: int64 = _sym_find(sc, nm)
-        if f >= 0 and (_symr(cast[uint64](f), 1) & (S_LOCAL | S_FREE | S_CELL)) != 0:
-            _c_expr(pn_a(n))
-            return
-    _emith(OP_ISVAR, _name_index(nm))
-    j: uint64 = _jump(OP_POP_JUMP_IF_FALSE)
-    _c_expr(pn_a(n))
-    jend: uint64 = _jump(OP_JUMP)
-    _patch(j, _here())
-    _depth(-1)
-    _c_expr(pn_b(n))
-    _patch(jend, _here())
 
 
 def _c_either(n: uint32):

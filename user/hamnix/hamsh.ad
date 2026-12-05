@@ -46,7 +46,7 @@ from board.shell import (
 # The Python core (lib/py, docs/hamsh-python.md): `hamsh FILE.py`, `py`.
 from lib.py.shell import (
     hpy_have, hpy_start, hpy_started, hpy_run_file, hpy_set_argv, hpy_path_add, hpy_run_string,
-    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status,
+    hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt,
 )
 
 # Memory measurement (empty functions unless built with SHMEM_STAT=1).
@@ -104,6 +104,10 @@ extern def sys_pgrp_kill(pgid: uint32, sig: int32) -> int32
 # section below for the encoding), or 0 when there is nothing new.
 extern def sys_setpgid(pid: int32, pgid: int32) -> int32
 extern def sys_tcsetpgrp(pgid: int32) -> int32
+# the group the shell gives the terminal back to after a foreground job: 1
+# (none), or, while the language engine runs, the shell's own group, so
+# that Ctrl-C reaches the shell's note handler (hamsh_run_text)
+sh_tty_pgid: int32 = 1
 extern def sys_waitpid_jc(pid: int32, status: Ptr[int64]) -> int64
 extern def sys_exit(code: uint64)
 # HAMSH §7: the `#d`-fd-device namespace primitives. /fd/N is a NAME
@@ -13604,7 +13608,7 @@ def _job_wait_foreground(slot: uint64) -> int32:
                 break
         sys_yield()
     # Reclaim the controlling terminal for the shell (pgid 1).
-    sys_tcsetpgrp(1)
+    sys_tcsetpgrp(sh_tty_pgid)
     return rc
 
 
@@ -13660,7 +13664,7 @@ def launch_foreground_pid(pid: int32) -> int32:
                 rc = 0
                 break
         sys_yield()
-    sys_tcsetpgrp(1)
+    sys_tcsetpgrp(sh_tty_pgid)
     return rc
 
 
@@ -19661,7 +19665,108 @@ _cap_seq: uint64 = 0
 lex_words_mode: int32 = 0      # lexing a command line of the language: digits make words
 
 
+# `V=x W=y cmd ARGS`: the environment of one command (as sh does)
+_pfx_name: Array[512, uint8]     # the names set (64 bytes each; the arenas may be recycled by the run)
+_pfx_old: Array[8, int64]        # the value before (-1: none), kept as its own text
+_pfx_oldv: Array[2048, uint8]
+_pfx_buf: Array[256, uint8]
+
+
+def _cmd_prefix(line: Ptr[uint8], n: uint64, k_out: Ptr[int32]) -> uint64:
+    # set the leading NAME=VALUE words; returns where the command starts
+    i: uint64 = 0
+    k: int32 = 0
+    while i < n and k < 8:
+        while i < n and (line[i] == 32 or line[i] == 9):
+            i = i + 1
+        s: uint64 = i
+        if i >= n or _is_ident_start(line[i]) == 0:
+            break
+        while i < n and _is_ident(line[i]) != 0:
+            i = i + 1
+        if i >= n or line[i] != 61 or i == s:
+            i = s
+            break
+        # the value: up to a blank, quotes taken off; ${_hN} is the value
+        # of the language's expression
+        v: uint64 = i + 1
+        e: uint64 = v
+        q: uint8 = 0
+        while e < n and (q != 0 or (line[e] != 32 and line[e] != 9)):
+            if q != 0 and line[e] == q:
+                q = 0
+            elif q == 0 and (line[e] == 39 or line[e] == 34):
+                q = line[e]
+            e = e + 1
+        if e >= n:
+            i = s
+            break                  # `V=x` alone is no prefix
+        nm: Array[64, uint8]
+        m: uint64 = 0
+        while s + m < i and m < 63:
+            nm[m] = line[s + m]
+            m = m + 1
+        nm[m] = 0
+        b: uint64 = 0
+        p: uint64 = v
+        while p < e and b < 255:
+            c: uint8 = line[p]
+            if c != 39 and c != 34:
+                _pfx_buf[b] = c
+                b = b + 1
+            p = p + 1
+        _pfx_buf[b] = 0
+        if b > 4 and _pfx_buf[0] == 36 and _pfx_buf[1] == 123 and _pfx_buf[b - 1] == 125:
+            _pfx_buf[b - 1] = 0
+            r: Ptr[uint8] = v_render(scope_get(str_intern_cstr(&_pfx_buf[2])))
+            b = 0
+            while r[b] != 0 and b < 255:
+                _pfx_buf[b] = r[b]
+                b = b + 1
+            _pfx_buf[b] = 0
+        ku: uint64 = cast[uint64](k)
+        m2: uint64 = 0
+        while m2 <= m:
+            _pfx_name[ku * 64 + m2] = nm[m2]
+            m2 = m2 + 1
+        _pfx_old[ku] = -1
+        ov: Ptr[uint8] = env_get(&nm[0])
+        if cast[uint64](ov) != 0:
+            _pfx_old[ku] = 0
+            m2 = 0
+            while ov[m2] != 0 and m2 < 255:
+                _pfx_oldv[ku * 256 + m2] = ov[m2]
+                m2 = m2 + 1
+            _pfx_oldv[ku * 256 + m2] = 0
+        env_set(&nm[0], &_pfx_buf[0])
+        k = k + 1
+        i = e
+    k_out[0] = k
+    return i
+
+
+def _cmd_prefix_undo(k: int32):
+    while k > 0:
+        k = k - 1
+        ku: uint64 = cast[uint64](k)
+        nm: Ptr[uint8] = &_pfx_name[ku * 64]
+        if _pfx_old[ku] >= 0:
+            env_set(nm, &_pfx_oldv[ku * 256])
+        else:
+            idx: int64 = env_find(nm)
+            if idx >= 0:
+                env_used[cast[uint64](idx)] = 0
+
+
 def _cmd_run(line: Ptr[uint8], n: uint64) -> int32:
+    k: int32 = 0
+    st: uint64 = _cmd_prefix(line, n, &k)
+    r0: int32 = _cmd_run2(cast[Ptr[uint8]](cast[uint64](line) + st), n - st)
+    _cmd_prefix_undo(k)
+    return r0
+
+
+def _cmd_run2(line: Ptr[uint8], n: uint64) -> int32:
     # run_source for a command line of the language: arguments are words;
     # but namespace blocks (ns, enter, spawn, with) keep the runtime's own
     # reading of their bodies
@@ -19694,6 +19799,7 @@ _cap_path: Array[48, uint8]
 def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) -> int64:
     if capture == 0:
         r: int32 = _cmd_run(line, n)
+        _cmd_interrupted()
         if r != 0:
             return -1000 - cast[int64](eval_status)
         return cast[int64](eval_status)
@@ -19733,6 +19839,7 @@ def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) ->
     _cap_line[q] = 0
     r2: int32 = _cmd_run(&_cap_line[0], q)
     st: int64 = cast[int64](eval_status)
+    _cmd_interrupted()
     fd: int32 = sys_open(cast[Ptr[char]](pb))
     out[0] = 0
     out[1] = 0
@@ -19749,6 +19856,13 @@ def pyport_cmd(line: Ptr[uint8], n: uint64, capture: int32, out: Ptr[uint64]) ->
     if r2 != 0:
         return -1000 - st
     return st
+
+
+def _cmd_interrupted():
+    # a command Ctrl-C ended (130, docs/notes.md) ends the loop or script
+    # that ran it too, as in sh
+    if eval_status == 130:
+        hpy_interrupt()
 
 
 def _cap_num(b: Ptr[uint8], k: uint64, v: uint64) -> uint64:
@@ -20035,6 +20149,13 @@ def pyport_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
     return 0
 
 
+def _phys_starts_brace(b: Ptr[uint8], n: uint64) -> int32:
+    i: uint64 = 0
+    while i < n and (b[i] == 32 or b[i] == 9):
+        i = i + 1
+    return cast[int32](i < n and b[i] == 123)
+
+
 def _phys_opens_block(b: Ptr[uint8], n: uint64) -> int32:
     # a line that starts with a compound statement's keyword and has no `{`
     i: uint64 = 0
@@ -20073,6 +20194,46 @@ def _is_rc_path(p: Ptr[uint8]) -> int32:
     return 1
 
 
+# Ctrl-C while the language runs (a loop at the prompt, a script): the
+# note `interrupt` comes to the shell itself; the handler asks the engine
+# for a KeyboardInterrupt at its next loop turn or call (docs/notes.md).
+# Only while the engine runs: at the prompt the line editor takes Ctrl-C.
+extern def sys_notify(handler: uint64) -> int32
+extern def sys_noted(action: int32) -> int32
+
+
+def _hamsh_on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
+    if cstr_eq(msg, "interrupt") != 0:
+        hpy_interrupt()
+        sys_noted(0)
+    sys_noted(1)
+
+
+_intr_depth: int32 = 0
+
+
+def _intr_on():
+    # the shell in a group of its own (its children follow it), the
+    # terminal given to that group, the handler in place
+    _intr_depth = _intr_depth + 1
+    if _intr_depth > 1:
+        return
+    me: int32 = sys_getpid()
+    sys_setpgid(0, me)
+    sh_tty_pgid = me
+    sys_tcsetpgrp(me)
+    sys_notify(cast[uint64](&_hamsh_on_note))
+
+
+def _intr_off():
+    _intr_depth = _intr_depth - 1
+    if _intr_depth > 0:
+        return
+    sys_notify(0)
+    sh_tty_pgid = 1
+    sys_tcsetpgrp(1)
+
+
 def hamsh_run_text(buf: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:
     # Run hamsh source (a typed block, a script, the rc, `-c`): on a board
     # with the language engine it is compiled and run there (commands in it
@@ -20082,7 +20243,9 @@ def hamsh_run_text(buf: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -
         return run_source(buf, n)
     if _py_up() == 0:
         return run_source(buf, n)
+    _intr_on()
     st: int32 = hpy_run_text(buf, n, repl, fname)
+    _intr_off()
     if hpy_exit_asked() != 0:
         eval_status = st
         return 1
@@ -20097,7 +20260,9 @@ def hamsh_run_script(argc: int32, argv: Ptr[uint64]) -> int32:
     if hpy_have() == 0 or _py_up() == 0:
         return -1
     hpy_set_argv(argc, argv)
+    _intr_on()
     st: int32 = hpy_run_file(cast[Ptr[uint8]](argv[0]))
+    _intr_off()
     hpy_exit_asked()
     return st
 
@@ -20378,6 +20543,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             # (the colon is optional: `for f in files` alone opens a block too)
             if hd_open == 0 and hpy_have() != 0 and _phys_opens_block(&ed_buf[0], cast[uint64](el)) != 0:
                 indent_mode = 1
+            # (`if x` and then a line that starts with `{`: the braces decide)
+            if indent_mode != 0 and hpy_have() != 0 and _phys_starts_brace(&ed_buf[0], cast[uint64](el)) != 0:
+                indent_mode = 0
             # Continuation decision:
             #   * unbalanced `{ }` -> always keep reading (brace form).
             #   * indentation mode -> keep reading until a BLANK line, so

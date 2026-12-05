@@ -1,0 +1,208 @@
+=== files = ls /bin
+hamsh$ files = ls /bin
+--- status 0
+=== print(len(files.lines) > 20, files.status, bool(files))
+hamsh$ print(len(files.lines) > 20, files.status, bool(files))
+True 0 True
+--- status 0
+=== for f in files.lines[:2] { echo first $f }
+hamsh$ for f in files.lines[:2] { echo first $f }
+first hello
+first help
+--- status 0
+=== n = echo 41
+hamsh$ n = echo 41
+--- status 0
+=== print(int(n) + 1, n == "41")
+hamsh$ print(int(n) + 1, n == "41")
+42 True
+--- status 0
+=== r = false
+hamsh$ r = false
+--- status 1
+=== print(bool(r), r.status)
+hamsh$ print(bool(r), r.status)
+False 1
+--- status 0
+=== x = 6 * 7
+hamsh$ x = 6 * 7
+--- status 0
+=== x
+hamsh$ x
+42
+--- status 0
+=== echo x is $x and ${x + 1}
+hamsh$ echo x is $x and ${x + 1}
+x is 42 and 43
+--- status 0
+=== name = "two words"
+hamsh$ name = "two words"
+--- status 0
+=== printf '[%s]\n' $name
+hamsh$ printf '[%s]\n' $name
+[two words]
+--- status 0
+=== words = ["a b", "c"]
+hamsh$ words = ["a b", "c"]
+--- status 0
+=== printf '[%s]\n' $words
+hamsh$ printf '[%s]\n' $words
+[a b]
+[c]
+--- status 0
+=== printf '[%s]\n' ${range(3)}
+hamsh$ printf '[%s]\n' ${range(3)}
+[0]
+[1]
+[2]
+--- status 0
+=== echo 15 | tr 0-9 a-j
+hamsh$ echo 15 | tr 0-9 a-j
+bf
+--- status 0
+=== seq 1 3 | tr 0-9 a-j
+hamsh$ seq 1 3 | tr 0-9 a-j
+b
+c
+d
+--- status 0
+=== echo 0-9 007 1e3 3.14
+hamsh$ echo 0-9 007 1e3 3.14
+0-9 007 1e3 3.14
+--- status 0
+=== V=local env | grep '^V='
+hamsh$ V=local env | grep '^V='
+V=local
+--- status 0
+=== env | grep -c '^V='
+hamsh$ env | grep -c '^V='
+0
+--- status 1
+=== x=5
+hamsh$ x=5
+--- status 0
+=== print(x)
+hamsh$ print(x)
+5
+--- status 0
+=== c = $(echo captured text)
+hamsh$ c = $(echo captured text)
+--- status 0
+=== print(repr(str(c)), c == "captured text")
+hamsh$ print(repr(str(c)), c == "captured text")
+'captured text\n' True
+--- status 0
+=== echo inside "$(echo quoted capture)" end
+hamsh$ echo inside "$(echo quoted capture)" end
+inside quoted capture end
+--- status 0
+=== def sq(v) { return v * v }
+hamsh$ def sq(v) { return v * v }
+--- status 0
+=== print(sq(9))
+hamsh$ print(sq(9))
+81
+--- status 0
+=== for i in range(3) { if i == 1 { continue } ; echo loop $i }
+hamsh$ for i in range(3) { if i == 1 { continue } ; echo loop $i }
+loop 0
+loop 2
+--- status 0
+=== k = 0 ; while k < 5 { k = k + 1 } ; echo k $k
+hamsh$ k = 0 ; while k < 5 { k = k + 1 } ; echo k $k
+k 5
+--- status 0
+=== try { 1 / 0 } except ZeroDivisionError { echo caught }
+hamsh$ try { 1 / 0 } except ZeroDivisionError { echo caught }
+caught
+--- status 0
+=== !nowait if 1 < 2
+=== !nowait {
+=== !nowait     echo brace on the next line
+=== }
+hamsh$ if 1 < 2
+> {
+>     echo brace on the next line
+> }
+brace on the next line
+--- status 0
+=== !nowait for i in range(2)
+=== !nowait     echo indented without a colon $i
+=== !keys \r
+=== nosuch_cmd_xyz
+hamsh$ for i in range(2)
+>     echo indented without a colon $i
+>
+indented without a colon 0
+indented without a colon 1
+hamsh$ nosuch_cmd_xyz
+Traceback (most recent call last):
+  File "<stdin>", line 1, in <module>
+NameError: nosuch_cmd_xyz: not a variable or command
+--- status 1
+=== ls = 3
+hamsh$ ls = 3
+--- status 0
+=== ls -l
+hamsh$ ls -l
+Traceback (most recent call last):
+  File "<stdin>", line 1, in <module>
+NameError: ls is a variable here, not a command (del ls to run the command)
+--- status 1
+=== del ls
+hamsh$ del ls
+--- status 0
+=== echo ls is a command again
+hamsh$ echo ls is a command again
+ls is a command again
+--- status 0
+=== box = ns clean { bind '#r' /bin }
+hamsh$ box = ns clean { bind '#r' /bin }
+--- status 0
+=== enter box { ls / }
+hamsh$ enter box { ls / }
+fd
+bin
+--- status 0
+=== !nowait while True { pass }
+=== !keys \x03
+=== echo after an interrupted loop
+hamsh$ while True { pass }
+^C
+Traceback (most recent call last):
+  File "<stdin>", line 1, in <module>
+KeyboardInterrupt
+hamsh$ echo after an interrupted loop
+after an interrupted loop
+--- status 0
+=== !nowait for i in range(100000) { echo a > /dev/null }
+=== !keys \x03
+=== echo after an interrupted command loop
+hamsh$ for i in range(100000) { echo a > /dev/null }
+^C
+Traceback (most recent call last):
+  File "<stdin>", line 1, in <module>
+KeyboardInterrupt
+hamsh$ echo after an interrupted command loop
+after an interrupted command loop
+--- status 0
+=== echo 'i = 0' > /tmp/loop.hsh
+hamsh$ echo 'i = 0' > /tmp/loop.hsh
+--- status 0
+=== echo 'while True { i = i + 1 }' >> /tmp/loop.hsh
+hamsh$ echo 'while True { i = i + 1 }' >> /tmp/loop.hsh
+--- status 0
+=== !nowait hamsh /tmp/loop.hsh
+=== !keys \x03
+=== echo after an interrupted script $status
+hamsh$ hamsh /tmp/loop.hsh
+^C
+Traceback (most recent call last):
+  File "/tmp/loop.hsh", line 2, in <module>
+KeyboardInterrupt
+hamsh$ echo after an interrupted script $status
+after an interrupted script 1
+--- status 0
+=== rm /tmp/loop.hsh
+hamsh$ rm /tmp/loop.hsh
+--- status 0

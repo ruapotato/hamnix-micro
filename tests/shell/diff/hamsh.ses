@@ -1,0 +1,63 @@
+# hamsh as one language (David, 2026-12-04; docs/hamsh-python.md): commands
+# as values, the line dispatch, blocks, command words, the environment of
+# one command, Ctrl-C in a loop.  expected/hamsh.ref is this tree's answer.
+files = ls /bin
+print(len(files.lines) > 20, files.status, bool(files))
+for f in files.lines[:2] { echo first $f }
+n = echo 41
+print(int(n) + 1, n == "41")
+r = false
+print(bool(r), r.status)
+x = 6 * 7
+x
+echo x is $x and ${x + 1}
+name = "two words"
+printf '[%s]\n' $name
+words = ["a b", "c"]
+printf '[%s]\n' $words
+printf '[%s]\n' ${range(3)}
+echo 15 | tr 0-9 a-j
+seq 1 3 | tr 0-9 a-j
+echo 0-9 007 1e3 3.14
+V=local env | grep '^V='
+env | grep -c '^V='
+x=5
+print(x)
+c = $(echo captured text)
+print(repr(str(c)), c == "captured text")
+echo inside "$(echo quoted capture)" end
+def sq(v) { return v * v }
+print(sq(9))
+for i in range(3) { if i == 1 { continue } ; echo loop $i }
+k = 0 ; while k < 5 { k = k + 1 } ; echo k $k
+try { 1 / 0 } except ZeroDivisionError { echo caught }
+!nowait if 1 < 2
+!nowait {
+!nowait     echo brace on the next line
+}
+!nowait for i in range(2)
+!nowait     echo indented without a colon $i
+!keys \r
+
+nosuch_cmd_xyz
+ls = 3
+ls -l
+del ls
+echo ls is a command again
+box = ns clean { bind '#r' /bin }
+enter box { ls / }
+!nowait while True { pass }
+!sleep 1
+!keys \x03
+echo after an interrupted loop
+!nowait for i in range(100000) { echo a > /dev/null }
+!sleep 1.5
+!keys \x03
+echo after an interrupted command loop
+echo 'i = 0' > /tmp/loop.hsh
+echo 'while True { i = i + 1 }' >> /tmp/loop.hsh
+!nowait hamsh /tmp/loop.hsh
+!sleep 1
+!keys \x03
+echo after an interrupted script $status
+rm /tmp/loop.hsh

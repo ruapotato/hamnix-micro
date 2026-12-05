@@ -92,7 +92,6 @@ PN_DEF: uint32 = 63        # a: name, b: args, c: body, d: decorators
 PN_CLASS: uint32 = 64      # a: name, b: bases (call args), c: body, d: decorators
 PN_SHELL: uint32 = 65      # (unused)
 PN_CMD: uint32 = 66        # a command line: a: parts (PN_CONST strs, PN_EXPAND), b: 1 = capture its output (a value) | 2 = a name alone; c: the first word (a name) or 0
-PN_EITHERX: uint32 = 69    # an expression: a: an expression, b: a command capture, c: the name that decides (0: a)
 PN_EITHER: uint32 = 68     # a: an expression statement, b: the same line as a command (PN_EXPR), c: the name that decides
 PN_EXPAND: uint32 = 67     # $name / ${expr} in a command line: a: the expression (c = 1: a is the name), b: 1 inside "..."
 
@@ -2454,44 +2453,10 @@ def _p_capture_atom() -> uint32:
     return n
 
 
-# $( ) dispatched as a line (an expression's value or a command's output):
-# pending David's decision (2026-12-04); 0 makes $( ) a plain capture again
-# (and PN_EITHERX / OP_ISVAR in it unused).
-py_capture_expr: int32 = 1
-
-
 def _p_capture_range(s: uint64, e: uint64, line: int32) -> uint32:
-    # the inside of $( ): dispatched as a line is (docs/hamsh-python.md):
-    # `f(x)`, `x.y`, a literal, `(`: an expression, its value; a command
-    # line: its output; `a + b`: the first when a is a variable
-    while s < e and (lx_src[s] == 32 or lx_src[s] == 9):
-        s = s + 1
-    if py_capture_expr == 0:
-        return _p_cmd_range(s, e, 1, line)
-    of: int32 = lx_failed
-    oe: Ptr[uint8] = lx_err
-    ex: uint32 = _p_sub_expr_q(s, e)
-    if lx_failed != 0 and of == 0:
-        lx_failed = 0
-        lx_err = oe
-        ex = 0
-    c0: uint8 = _src(s)
-    if ex != 0 and (lx_isid0(c0) == 0 or c0 >= 128):
-        if c0 != 36 and c0 != 47 and c0 != 46 and c0 != 126:
-            return ex
-    cm: uint32 = _p_cmd_range(s, e, 1, line)
-    if cm == 0 or ex == 0:
-        return cm
-    w: uint64 = s
-    while w < e and lx_isid(lx_src[w]) != 0:
-        w = w + 1
-    if w < e and (lx_src[w] == 40 or lx_src[w] == 46 or lx_src[w] == 91):
-        return ex
-    if pn_c(cm) == 0:
-        return cm
-    x: uint32 = pn_mk(PN_EITHERX, ex, cm, pn_c(cm))
-    pn_setline(x, line)
-    return x
+    # the inside of $( ): a command line, its output (David, 2026-12-04:
+    # $( ) is command capture only)
+    return _p_cmd_range(s, e, 1, line)
 
 
 def _p_cmd_range(s: uint64, e: uint64, capture: int32, line: int32) -> uint32:

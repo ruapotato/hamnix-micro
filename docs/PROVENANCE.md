@@ -37,6 +37,7 @@ from any other related project.
 | `user/hamnix/head.ad` | `user/head.ad` | as taken |
 | `user/hamnix/grep.ad` | `user/grep.ad` | buffer sizes come from the board (board.progs) |
 | `user/hamnix/hamsh.ad` | `user/hamsh.ad` | arena and buffer sizes come from the board (board.shell); history is a packed ring |
+| `user/hamnix/hamsh_feather.ad` | `user/hamsh.ad` | the shell as it was before its evaluator was removed (2026-12-05), built for the Feather only until the language engine fits there |
 | `lib/p9.ad` | `lib/p9.ad` | as taken |
 | `lib/perror.ad` | `lib/perror.ad` | as taken |
 | `lib/regex.ad` | `lib/regex.ad` | table sizes come from the board (board.progs) |

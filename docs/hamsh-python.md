@@ -205,6 +205,30 @@ The target (David, 2026-12-04) is a ratio of 1.0 or less on each.
   prompt).
 * A line is compiled to bytecode and run; calls do not recurse in native
   code.
+* The dispatch loop (`_run` in `lib/py/vm.ad`) keeps the current frame's
+  state in 32-bit locals (Adder computes on 64-bit words; every address is
+  cut to 32 bits, so the loop is 32-bit code on the Cortex-M): the frequent
+  instructions (locals, constants, small-int arithmetic and comparisons, a
+  comparison followed by its jump as one step, jumps, `for` over a range
+  or a list, global names, an instance's attributes and methods, calls of
+  Python functions with their exact positional arguments, returns) run
+  there and call nothing; every other instruction goes through the slow
+  path (`_run_slow`, `_op_other`), after which the locals are read again
+  (anything may allocate, and then the heap may move or be compacted).
+* `LOAD_GLOBAL` and `STORE_GLOBAL` carry a hint where their name was found
+  (the entry in the module's dict, or in the builtins' dict with the
+  module dict's version, a number that changes whenever a key is added or
+  removed); `LOAD_ATTR`, `STORE_ATTR` and `LOAD_METHOD` the entry in an
+  instance's dict or its class's. A hint is believed only where the slow
+  path would find the same (the entry still holds the name; no property,
+  no `__setattr__`; for a method, an instance dict that surely lacks the
+  name), so a wrong or stale hint costs a lookup, never a wrong answer
+  (`tests/pycompat/scripts/p41_fastpaths.py`).
+* A list of small ints is sorted in place (heapsort; equal small ints
+  cannot be told apart); others by a stable merge sort.
+* The shell's hottest functions are first and together in its file
+  (`user/hamnix/hamsh.order`), for the instruction cache when it runs in
+  place from flash.
 * A command line is handed to the shell's runtime (`pyport_cmd` in
   `user/hamnix/hamsh.ad`); a value in it travels as a shell variable
   `_hN`; a capture goes through a file in `/tmp`. A namespace template is a value of the language (its block as a

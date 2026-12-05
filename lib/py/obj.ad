@@ -41,7 +41,7 @@ PT_RAW:    uint32 = 7      # [len][pad][bytes]: storage, no references
 PT_TUPLE:  uint32 = 8      # [n][v * n]
 PT_ARR:    uint32 = 9      # [n][v * n]: storage of lists, dicts, sets
 PT_LIST:   uint32 = 10     # [items arr][len]
-PT_DICT:   uint32 = 11     # [entries arr][index raw][used][fill]
+PT_DICT:   uint32 = 11     # [entries arr][index raw][used][fill][version]
 PT_SET:    uint32 = 12     # as a dict; the values are True
 PT_FSET:   uint32 = 13     # frozenset
 PT_BARR:   uint32 = 14     # bytearray: [data raw][len]
@@ -292,6 +292,21 @@ def _py_memmove(dst: uint64, src: uint64, n: uint64):
     s: Ptr[uint8] = cast[Ptr[uint8]](src)
     if dst == src or n == 0:
         return
+    if ((dst | src | n) & 3) == 0:
+        # words (the heap's objects are 8-aligned)
+        dw: Ptr[uint32] = cast[Ptr[uint32]](dst)
+        sw: Ptr[uint32] = cast[Ptr[uint32]](src)
+        nw: uint32 = cast[uint32](n >> 2)
+        if dst < src:
+            iw: uint32 = 0
+            while iw < nw:
+                dw[iw] = sw[iw]
+                iw = iw + 1
+        else:
+            while nw > 0:
+                nw = nw - 1
+                dw[nw] = sw[nw]
+        return
     if dst < src:
         i: uint64 = 0
         while i < n:
@@ -305,6 +320,15 @@ def _py_memmove(dst: uint64, src: uint64, n: uint64):
 
 
 def py_memcpy(dst: Ptr[uint8], src: Ptr[uint8], n: uint64):
+    if ((cast[uint64](dst) | cast[uint64](src) | n) & 3) == 0:
+        dw: Ptr[uint32] = cast[Ptr[uint32]](dst)
+        sw: Ptr[uint32] = cast[Ptr[uint32]](src)
+        nw: uint32 = cast[uint32](n >> 2)
+        iw: uint32 = 0
+        while iw < nw:
+            dw[iw] = sw[iw]
+            iw = iw + 1
+        return
     i: uint64 = 0
     while i < n:
         dst[i] = src[i]
@@ -633,9 +657,20 @@ def py_list_setlen(l: uint32, n: uint64):
 # entries: an arr of 2*cap values (key, value) in insertion order; a
 # deleted entry has key 0.  index: with cap > 8, a raw table of 2*cap
 # uint32 slots (entry number + 1; 0 = empty), linear probing; with cap <= 8
-# none, and lookups scan the entries.
+# none, and lookups scan the entries.  version: a new number (py_dver)
+# whenever a key is added or removed, so that the dispatch loop can tell
+# that a name is still absent from a module's globals (lib/py/vm.ad,
+# "global names"); values that change in place do not change it.
+py_dver: uint32 = 0
+
+
+def _py_dict_touch(d: uint32):
+    py_dver = py_dver + 1
+    _w(cast[uint64](d) + 24, py_dver)
+
+
 def py_dict_new(tag: uint32, cap: uint64) -> uint32:
-    d: uint32 = py_alloc(tag, 16)
+    d: uint32 = py_alloc(tag, 20)
     if d == 0:
         return 0
     if cap < 4:
@@ -662,6 +697,7 @@ def _py_dict_alloc(d: uint32, cap: uint64) -> int32:
         _w(cast[uint64](d) + 12, ix)
     _w(cast[uint64](d) + 16, 0)
     _w(cast[uint64](d) + 20, 0)
+    _py_dict_touch(d)
     return 1
 
 
@@ -777,7 +813,7 @@ def _py_dict_find_h(d: uint32, key: uint32, h: uint32) -> int64:
             i = i + 1
         return -1
     nslot: uint64 = py_dcap(d) * 2
-    s: uint64 = cast[uint64](h) % nslot
+    s: uint64 = cast[uint64](cast[uint32](h) % cast[uint32](nslot))     # (32-bit: a hardware divide)
     while True:
         slot: uint32 = _r(cast[uint64](ix) + 16 + s * 4)
         if slot == 0:
@@ -813,7 +849,7 @@ def _py_set_find_bytes(d: uint32, p: Ptr[uint8], n: uint64) -> uint32:
             i = i + 1
         return 0
     nslot: uint64 = py_dcap(d) * 2
-    s: uint64 = cast[uint64](h) % nslot
+    s: uint64 = cast[uint64](cast[uint32](h) % cast[uint32](nslot))     # (32-bit: a hardware divide)
     while True:
         slot: uint32 = _r(cast[uint64](ix) + 16 + s * 4)
         if slot == 0:
@@ -870,7 +906,7 @@ def _py_dict_resize(d: uint32, cap: uint64) -> int32:
             if ix != 0:
                 h: uint32 = py_hash(k)
                 nslot: uint64 = cap * 2
-                s: uint64 = cast[uint64](h) % nslot
+                s: uint64 = cast[uint64](cast[uint32](h) % cast[uint32](nslot))     # (32-bit: a hardware divide)
                 while _r(cast[uint64](ix) + 16 + s * 4) != 0:
                     s = s + 1
                     if s >= nslot:
@@ -918,7 +954,7 @@ def py_dict_set(d: uint32, key: uint32, val: uint32) -> int32:
     ix: uint32 = _r(cast[uint64](d) + 12)
     if ix != 0:
         nslot: uint64 = py_dcap(d) * 2
-        s: uint64 = cast[uint64](h) % nslot
+        s: uint64 = cast[uint64](cast[uint32](h) % cast[uint32](nslot))     # (32-bit: a hardware divide)
         while _r(cast[uint64](ix) + 16 + s * 4) != 0:
             s = s + 1
             if s >= nslot:
@@ -926,6 +962,7 @@ def py_dict_set(d: uint32, key: uint32, val: uint32) -> int32:
         _w(cast[uint64](ix) + 16 + s * 4, cast[uint32](fill + 1))
     _w(cast[uint64](d) + 20, cast[uint32](fill + 1))
     _w(cast[uint64](d) + 16, cast[uint32](py_dlen(d) + 1))
+    _py_dict_touch(d)
     return 1
 
 
@@ -960,6 +997,7 @@ def py_dict_del(d: uint32, key: uint32) -> int64:
     py_tset(e, cast[uint64](f) * 2, 0)
     py_tset(e, cast[uint64](f) * 2 + 1, 0)
     _w(cast[uint64](d) + 16, cast[uint32](py_dlen(d) - 1))
+    _py_dict_touch(d)
     # the index keeps pointing at the dead entry; lookups skip key 0.
     # Rebuild when a quarter of the entries are dead.
     if py_dfill(d) > 8 and py_dlen(d) * 4 < py_dfill(d) * 3:

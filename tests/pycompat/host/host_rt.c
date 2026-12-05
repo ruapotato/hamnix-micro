@@ -2,6 +2,7 @@
 // Copyright (C) 2026 David Hamner
 // The port of hamsh's Python core for the PC test program (pyhost.ad).
 // Adder passes every integer as 64 bits.
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,11 +12,13 @@
 #include <sys/wait.h>
 
 static unsigned char *region;
-static unsigned long region_cap = 1UL << 30;
+static unsigned long region_cap = 1UL << 28;          /* 256 MB, below 2 GB (MAP_32BIT) */
 
 long pyport_mem(unsigned long need) {
     if (!region) {
-        region = mmap(0, region_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        /* below 4 GB: the dispatch loop keeps addresses in the region as
+           32-bit numbers (lib/py/vm.ad _run), as they are on the device */
+        region = mmap(0, region_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_32BIT, -1, 0);
         if (region == MAP_FAILED) { region = 0; return 0; }
     }
     if (need > region_cap) return 0;

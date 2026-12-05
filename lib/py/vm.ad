@@ -15,7 +15,7 @@ from lib.py.obj import (
     py_list_new, py_llen, py_lget, py_lset, py_list_append, py_list_setlen, py_dict_new,
     py_dlen, py_dfill, py_dkey, py_dval, py_dict_set, py_dict_get, py_dict_find, py_dict_del,
     py_set_add, py_raise_c, py_raise_v, py_raise_obj, py_gc_point, py_gc, py_flush, py_out,
-    py_outc, py_err_out, py_memcpy, py_uid_next, py_hp, py_gc_at,
+    py_outc, py_err_out, py_memcpy, py_uid_next, py_hp, py_gc_at, SMALL_MIN, SMALL_MAX,
     PT_NONE, PT_BOOL, PT_INT, PT_FLOAT, PT_STR, PT_BYTES, PT_RAW, PT_TUPLE, PT_ARR, PT_LIST,
     PT_DICT, PT_SET, PT_FSET, PT_BARR, PT_FUNC, PT_CODE, PT_CELL, PT_CLASS, PT_INST,
     PT_BOUND, PT_NATIVE, PT_MODULE, PT_GEN, PT_RANGE, PT_ITER, PT_SLICE, PT_PROP, PT_SMETH,
@@ -25,7 +25,8 @@ from lib.py.obj import (
     E_ASSERT, E_KBINT, E_MODNF, E_INDEX, E_SYNTAX, E_MEMORY, E_OS,
 )
 from lib.py.lex import (
-    O_ADD, O_SUB, O_MUL, O_LT, O_GT, O_LE, O_GE, O_EQ, O_NE, O_IN, O_NOTIN, O_IS, O_ISNOT,
+    O_ADD, O_SUB, O_MUL, O_LT, O_GT, O_LE, O_GE, O_EQ, O_NE, O_IN, O_NOTIN, O_IS, O_ISNOT, O_AND, O_OR, O_XOR,
+    O_MOD, O_FLOORDIV, O_LSHIFT, O_RSHIFT,
 )
 from lib.py.code import (
     C_CONSTS, C_NAMES, C_VARNAMES, C_NAME, C_FILE, C_LINES, C_CELLS, C_QUAL, C_ARGC, C_FLAGS,
@@ -892,352 +893,719 @@ def py_run(stop_native: int32) -> uint32:
 
 
 def _run() -> uint32:
-    fb: uint64 = cast[uint64](py_fp)
-    ip: uint64 = cast[uint64](_is(py_stk[fb + F_IP]))
-    lb: uint64 = fb + FH
+    # The dispatch loop.  The state of the current frame is kept in locals,
+    # as 32-bit addresses and numbers: the value stack's address `sb` and
+    # its pointer `sp` (an index, as py_sp), the address `fa` of the frame's
+    # slots (its locals follow the FH header words), the heap's
+    # address `mem`, the code object's address `cp` and the offset `ip` of
+    # the instruction in its bytecode.  The frequent instructions run on
+    # these and call nothing.  Every other instruction is the slow path
+    # (_run_slow): it writes the frame's ip to F_IP and `sp` to py_sp, does
+    # its work through the globals (anything may allocate, and then the heap
+    # or the stack may move, and the collector moves objects), and sets
+    # `rs`: at the top of the loop the locals are then read again from the
+    # globals and the frame, and a pending exception is handled.
+    # (Adder computes on 64-bit words: every sum here that becomes an
+    # address is cast to uint32 first, so that the code is 32-bit code.)
+    sb: uint32 = 0
+    sp: uint32 = 0
+    fa: uint32 = 0
+    mem: uint32 = 0
+    cp: uint32 = 0
+    ip: uint32 = 0
+    rs: int32 = 1
     while True:
-        if py_exc_pending != 0:
-            # an exception: a handler in this frame, or leave it
-            code0: uint32 = py_stk[fb + F_CODE]
-            exc: uint32 = py_root[R_EXC]
-            if ip > 0:
-                _tb_add(fb, ip - 1)
-            else:
-                _tb_add(fb, 0)
-            handled: int32 = 0
-            while _is(py_stk[fb + F_NBLK]) > 0:
-                nb: int64 = _is(py_stk[fb + F_NBLK]) - 1
-                bs: uint64 = fb + FH + _code_nslots(py_stk[fb + F_CODE]) + cast[uint64](nb) * 3
-                kind: int64 = _is(py_stk[bs]) & 0xFF
-                hip: int64 = _is(py_stk[bs]) >> 8
-                lvl: uint64 = cast[uint64](_is(py_stk[bs + 1]))
-                py_stk[fb + F_NBLK] = _si(nb)
-                if kind == cast[int64](B_HANDLER):
-                    py_handled = py_stk[bs + 2]
-                    continue
-                # B_EXCEPT, B_FINALLY, B_WITH: go to the handler
-                py_sp = lvl
-                exc = py_root[R_EXC]
-                py_exc_pending = 0
-                py_root[R_EXC] = 0
-                _push(exc)
-                # a handler block keeps the exception being handled
-                nb2: int64 = _is(py_stk[fb + F_NBLK])
-                hs: uint64 = fb + FH + _code_nslots(py_stk[fb + F_CODE]) + cast[uint64](nb2) * 3
-                py_stk[hs] = _si(cast[int64](B_HANDLER))
-                py_stk[hs + 1] = _si(cast[int64](lvl))
-                py_stk[hs + 2] = py_handled
-                py_stk[fb + F_NBLK] = _si(nb2 + 1)
-                py_handled = exc
-                py_root[R_TB] = 0
-                ip = cast[uint64](hip)
-                handled = 1
-                break
-            if handled == 0:
-                # leave the frame
-                flags: int64 = _is(py_stk[fb + F_FLAGS])
-                if (flags & FL_GEN) != 0:
-                    g: uint32 = py_stk[fb + F_AUX]
-                    py_w(cast[uint64](g) + 16, _si(3))
-                    exc = py_root[R_EXC]
-                    if py_exc_is(exc, E_STOPITER) != 0:
-                        # StopIteration inside a generator is a RuntimeError
-                        py_raise_c(E_RUNTIME, "generator raised StopIteration")
-                ret: uint64 = cast[uint64](_is(py_stk[fb + F_RET]))
-                py_fp = _is(py_stk[fb + F_PREV])
-                py_sp = ret
-                if (flags & FL_NATIVE) != 0:
+        if rs != 0:
+            rs = 0
+            if py_exc_pending != 0:
+                if _run_exc() != 0:
                     return 0
-                fb = cast[uint64](py_fp)
-                lb = fb + FH
-                ip = cast[uint64](_is(py_stk[fb + F_IP]))
-                if (flags & FL_FORITER) != 0:
-                    # the loop's iterator goes; the exception continues
-                    py_sp = ret - 1
-            continue
-        code: uint32 = py_stk[fb + F_CODE]
-        bc: uint64 = cast[uint64](code) + C_BC
-        op: uint32 = cast[uint32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip])
-        if op == OP_LOAD_FAST:
-            v0: uint32 = py_stk[lb + cast[uint64](_rd16(bc, ip + 1))]
-            if v0 == 0:
-                _unbound(code, _rd16(bc, ip + 1))
-                ip = ip + 3
+                rs = 1
                 continue
-            _push(v0)
+            sb = cast[uint32](cast[uint64](py_stk))
+            mem = cast[uint32](cast[uint64](py_mem))
+            sp = cast[uint32](py_sp)
+            fa = cast[uint32](sb + cast[uint32](py_fp) * 4)
+            ip = cast[uint32](cast[int32](_ld(fa + 16)) >> 1)              # F_IP
+            cp = cast[uint32](mem + _ld(fa))                               # F_CODE
+        pa: uint32 = cast[uint32](cp + 64 + ip)                            # C_BC: the instruction
+        op: uint32 = _lb(pa)
+        if op == OP_LOAD_FAST:
+            v0: uint32 = _ld(cast[uint32](fa + 44 + _lh(pa) * 4))
+            if v0 == 0:
+                _st(fa + 16, (ip + 3) * 2 + 1)
+                py_sp = cast[uint64](sp)
+                _unbound(_ld(fa), _lh(pa))
+                rs = 1
+                continue
+            _st(cast[uint32](sb + sp * 4), v0)
+            sp = sp + 1
             ip = ip + 3
         elif op == OP_STORE_FAST:
-            py_stk[lb + cast[uint64](_rd16(bc, ip + 1))] = _pop()
+            sp = sp - 1
+            _st(cast[uint32](fa + 44 + _lh(pa) * 4), _ld(cast[uint32](sb + sp * 4)))
             ip = ip + 3
         elif op == OP_LOAD_CONST:
-            _push(_const(code, _rd16(bc, ip + 1)))
+            ct: uint32 = cast[uint32](mem + _ld(cp + 8) + 12)                 # C_CONSTS: the tuple's values
+            _st(cast[uint32](sb + sp * 4), _ld(cast[uint32](ct + _lh(pa) * 4)))
+            sp = sp + 1
             ip = ip + 3
         elif op == OP_LOAD_INT:
-            _push(_si(_rel(_rd16(bc, ip + 1))))
+            _st(cast[uint32](sb + sp * 4), cast[uint32](_lhs(pa) * 2 + 1))
+            sp = sp + 1
             ip = ip + 3
+        elif op == OP_POP_TOP:
+            sp = sp - 1
+            ip = ip + 1
+        elif op == OP_LOAD_NONE:
+            _st(cast[uint32](sb + sp * 4), V_NONE)
+            sp = sp + 1
+            ip = ip + 1
+        elif op == OP_LOAD_GLOBAL or op == OP_STORE_GLOBAL:
+            # through the instruction's hint ("global names" below)
+            gw: uint32 = cast[uint32](mem + _ld(fa + 8))                     # F_GLOBALS
+            h: uint32 = _lb(pa + 3) | (_lb(pa + 4) << 8)
+            en: uint32 = h - 1
+            ok: int32 = 0
+            if h != 0:
+                ok = 1
+                if (h & 0x8000) != 0:
+                    if op == OP_STORE_GLOBAL or _ld(gw + 24) != (_lb(pa + 5) | (_lb(pa + 6) << 8) | (_lb(pa + 7) << 16) | (_lb(pa + 8) << 24)):
+                        ok = 0
+                    gw = cast[uint32](mem + py_root[R_BUILTINS])
+                    en = h & 0x7FFF
+                if ok != 0 and en < _ld(gw + 20):
+                    ea: uint32 = cast[uint32](mem + _ld(gw + 8) + 12 + en * 8)
+                    if _ld(ea) == _ld(cast[uint32](mem + _ld(cp + 12) + 12 + _lh(pa) * 4)):      # C_NAMES
+                        if op == OP_LOAD_GLOBAL:
+                            _st(cast[uint32](sb + sp * 4), _ld(ea + 4))
+                            sp = sp + 1
+                            ip = ip + 9
+                        else:
+                            sp = sp - 1
+                            _st(ea + 4, _ld(cast[uint32](sb + sp * 4)))
+                            ip = ip + 5
+                    else:
+                        ok = 0
+                else:
+                    ok = 0
+            if ok == 0:
+                py_sp = cast[uint64](sp)
+                _st(fa + 16, ip * 2 + 1)
+                rs = 1
+                _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
         elif op == OP_BINARY or op == OP_INPLACE:
-            o: int32 = cast[int32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
-            b: uint32 = py_stk[py_sp - 1]
-            a: uint32 = py_stk[py_sp - 2]
-            r: uint32 = 0
-            if (a & b & 1) != 0 and (o == O_ADD or o == O_SUB):
-                x: int64 = cast[int64](cast[int32](a) >> 1)
-                y: int64 = cast[int64](cast[int32](b) >> 1)
+            a: uint32 = _ld(cast[uint32](sb + sp * 4 - 8))
+            b: uint32 = _ld(cast[uint32](sb + sp * 4 - 4))
+            o: int32 = cast[int32](_lb(pa + 1))
+            r: int32 = 0
+            ok2: int32 = 0
+            if (a & b & 1) != 0:
+                # small ints: + - * & | ^ in place, when the result is one too
+                x: int32 = cast[int32](a) >> 1
+                y: int32 = cast[int32](b) >> 1
+                ok2 = 1
                 if o == O_ADD:
-                    r = py_mkint(x + y)
+                    r = x + y
+                elif o == O_SUB:
+                    r = x - y
+                elif o == O_AND:
+                    r = x & y
+                elif o == O_OR:
+                    r = x | y
+                elif o == O_XOR:
+                    r = x ^ y
+                elif o == O_MUL:
+                    z: int64 = cast[int64](x) * cast[int64](y)
+                    r = cast[int32](z)
+                    if z != cast[int64](r):
+                        ok2 = 0
+                elif (o == O_MOD or o == O_FLOORDIV) and y != 0:
+                    # Python's: the quotient rounded down, the remainder
+                    # with the divisor's sign
+                    q: int32 = x / y
+                    m: int32 = x - q * y
+                    if m != 0 and (m ^ y) < 0:
+                        m = m + y
+                        q = q - 1
+                    if o == O_MOD:
+                        r = m
+                    else:
+                        r = q
+                elif o == O_RSHIFT and y >= 0:
+                    if y > 31:
+                        y = 31
+                    r = x >> y
+                elif o == O_LSHIFT and y >= 0 and y < 31:
+                    z2: int64 = cast[int64](x) << y
+                    r = cast[int32](z2)
+                    if z2 != cast[int64](r):
+                        ok2 = 0
                 else:
-                    r = py_mkint(x - y)
+                    ok2 = 0
+                if ok2 != 0 and (r < -1073741824 or r > 1073741823):
+                    ok2 = 0
+            if ok2 != 0:
+                sp = sp - 1
+                _st(cast[uint32](sb + sp * 4 - 4), cast[uint32](r * 2 + 1))
+                ip = ip + 2
             else:
-                py_stk[fb + F_IP] = _si(cast[int64](ip))
-                if op == OP_INPLACE:
-                    r = py_inplace(o, a, b)
-                else:
-                    r = py_binop(o, a, b)
-            ip = ip + 2
-            if r == 0:
-                continue
-            py_sp = py_sp - 1
-            py_stk[py_sp - 1] = r
+                py_sp = cast[uint64](sp)
+                _st(fa + 16, ip * 2 + 1)
+                rs = 1
+                _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
         elif op == OP_COMPARE:
-            o2: int32 = cast[int32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
-            b2: uint32 = py_stk[py_sp - 1]
-            a2: uint32 = py_stk[py_sp - 2]
-            r2: uint32 = 0
-            if (a2 & b2 & 1) != 0:
-                x2: int64 = cast[int64](cast[int32](a2))
-                y2: int64 = cast[int64](cast[int32](b2))
+            a2: uint32 = _ld(cast[uint32](sb + sp * 4 - 8))
+            b2: uint32 = _ld(cast[uint32](sb + sp * 4 - 4))
+            o2: int32 = cast[int32](_lb(pa + 1))
+            if (a2 & b2 & 1) != 0 and o2 >= O_LT and o2 <= O_ISNOT and o2 != O_IN and o2 != O_NOTIN:
+                x2: int32 = cast[int32](a2)
+                y2: int32 = cast[int32](b2)
+                t2: int32 = 0
                 if o2 == O_LT:
-                    r2 = py_bool(cast[int64](x2 < y2))
+                    t2 = cast[int32](x2 < y2)
                 elif o2 == O_GT:
-                    r2 = py_bool(cast[int64](x2 > y2))
+                    t2 = cast[int32](x2 > y2)
                 elif o2 == O_LE:
-                    r2 = py_bool(cast[int64](x2 <= y2))
+                    t2 = cast[int32](x2 <= y2)
                 elif o2 == O_GE:
-                    r2 = py_bool(cast[int64](x2 >= y2))
+                    t2 = cast[int32](x2 >= y2)
                 elif o2 == O_EQ or o2 == O_IS:
-                    r2 = py_bool(cast[int64](x2 == y2))
-                elif o2 == O_NE or o2 == O_ISNOT:
-                    r2 = py_bool(cast[int64](x2 != y2))
+                    t2 = cast[int32](x2 == y2)
                 else:
-                    py_stk[fb + F_IP] = _si(cast[int64](ip))
-                    r2 = py_compare(o2, a2, b2)
+                    t2 = cast[int32](x2 != y2)
+                nop: uint32 = _lb(pa + 2)
+                if nop == OP_POP_JUMP_IF_FALSE or nop == OP_POP_JUMP_IF_TRUE:
+                    # the jump that follows a comparison, without the bool
+                    sp = sp - 2
+                    if (t2 != 0) == (nop == OP_POP_JUMP_IF_TRUE):
+                        ip = cast[uint32](cast[int32](ip) + 5 + _lhs(pa + 2))
+                    else:
+                        ip = ip + 5
+                else:
+                    sp = sp - 1
+                    if t2 != 0:
+                        _st(cast[uint32](sb + sp * 4 - 4), V_TRUE)
+                    else:
+                        _st(cast[uint32](sb + sp * 4 - 4), V_FALSE)
+                    ip = ip + 2
             else:
-                py_stk[fb + F_IP] = _si(cast[int64](ip))
-                r2 = py_compare(o2, a2, b2)
-            ip = ip + 2
-            if r2 == 0:
-                continue
-            py_sp = py_sp - 1
-            py_stk[py_sp - 1] = r2
+                py_sp = cast[uint64](sp)
+                _st(fa + 16, ip * 2 + 1)
+                rs = 1
+                _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
         elif op == OP_POP_JUMP_IF_FALSE or op == OP_POP_JUMP_IF_TRUE:
-            v1: uint32 = _pop()
-            t1: int32 = 0
-            if v1 == V_TRUE:
-                t1 = 1
-            elif v1 == V_FALSE or v1 == V_NONE:
-                t1 = 0
-            else:
-                py_stk[fb + F_IP] = _si(cast[int64](ip))
-                t1 = py_truthy(v1)
-                if t1 < 0:
+            v1: uint32 = _ld(cast[uint32](sb + sp * 4 - 4))
+            if v1 == V_TRUE or v1 == V_FALSE or v1 == V_NONE:
+                sp = sp - 1
+                if (v1 == V_TRUE) == (op == OP_POP_JUMP_IF_TRUE):
+                    ip = cast[uint32](cast[int32](ip) + 3 + _lhs(pa))
+                else:
                     ip = ip + 3
-                    continue
-            if (t1 != 0) == (op == OP_POP_JUMP_IF_TRUE):
-                ip = cast[uint64](cast[int64](ip) + 3 + _rel(_rd16(bc, ip + 1)))
             else:
-                ip = ip + 3
+                py_sp = cast[uint64](sp)
+                _st(fa + 16, ip * 2 + 1)
+                rs = 1
+                _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
         elif op == OP_JUMP:
-            rel: int64 = _rel(_rd16(bc, ip + 1))
-            j0: uint64 = ip
-            ip = cast[uint64](cast[int64](ip) + 3 + rel)
-            if rel < 0:
-                # a loop: a safe place to collect
-                py_stk[fb + F_IP] = _si(cast[int64](ip))
+            rel: int32 = _lhs(pa)
+            j0: uint32 = ip
+            ip = cast[uint32](cast[int32](ip) + 3 + rel)
+            if rel < 0 and (py_hp >= py_gc_at or py_intr != 0):
+                # a loop: a safe place to collect, and to be interrupted
+                _st(fa + 16, ip * 2 + 1)
+                py_sp = cast[uint64](sp)
                 py_gc_point()
                 if py_intr != 0:
                     py_intr = 0
                     py_raise_v(E_KBINT, 0)
-                    ip = j0 + 1          # (the traceback names the loop's line)
+                    py_stk[cast[uint64]((fa - sb) >> 2) + F_IP] = _si(cast[int64](j0 + 1))      # (the traceback names the loop's line)
+                rs = 1
         elif op == OP_FOR_ITER:
-            it: uint32 = py_stk[py_sp - 1]
+            # a range of small ints, or a list, stepped in place
+            it: uint32 = _ld(cast[uint32](sb + sp * 4 - 4))
             nx: uint32 = 0
             done: int32 = 0
-            if (it & 1) == 0 and py_tag(it) == PT_ITER and py_r(cast[uint64](it) + 24) == IT_RANGE and (py_r(cast[uint64](it) + 8) & py_r(cast[uint64](it) + 12) & py_r(cast[uint64](it) + 16) & 1) != 0:
-                cur: int64 = _is(py_r(cast[uint64](it) + 8))
-                stop: int64 = _is(py_r(cast[uint64](it) + 12))
-                step: int64 = _is(py_r(cast[uint64](it) + 16))
-                if (step > 0 and cur < stop) or (step < 0 and cur > stop):
-                    nc: int64 = cur + step
-                    if nc >= -1073741824 and nc <= 1073741823:
-                        py_w(cast[uint64](it) + 8, _si(nc))
-                        nx = _si(cur)
-                    else:
-                        nx = py_next(it)
-                else:
-                    done = 1
-            elif (it & 1) == 0 and py_tag(it) == PT_ITER and py_r(cast[uint64](it) + 24) == IT_SEQ and py_r(cast[uint64](it) + 8) != 0 and py_tag(py_r(cast[uint64](it) + 8)) == PT_LIST:
-                lst: uint32 = py_r(cast[uint64](it) + 8)
-                ix: uint32 = py_r(cast[uint64](it) + 20)
-                if cast[uint64](ix) < py_llen(lst):
-                    py_w(cast[uint64](it) + 20, ix + 1)
-                    nx = py_lget(lst, cast[uint64](ix))
-                else:
-                    py_w(cast[uint64](it) + 8, 0)
-                    done = 1
-            elif (it & 1) == 0 and py_tag(it) == PT_GEN:
-                # run the generator's frame in this loop
-                py_stk[fb + F_IP] = _si(cast[int64](ip))
-                st: int64 = _is(py_r(cast[uint64](it) + 16))
-                if st == 3:
-                    done = 1
-                elif st == 2:
-                    py_raise_c(E_VALUE, "generator already executing")
-                    continue
-                else:
-                    nfb: int64 = _gen_restore(it, py_sp, FL_FORITER)
-                    if nfb < 0:
-                        continue
-                    py_stk[cast[uint64](nfb) + F_TARGET] = _si(cast[int64](ip) + 3 + _rel(_rd16(bc, ip + 1)))
-                    if st != 0:
-                        _push(V_NONE)
-                    fb = cast[uint64](nfb)
-                    lb = fb + FH
-                    ip = cast[uint64](_is(py_stk[fb + F_IP]))
-                    continue
+            fast: int32 = 0
+            if (it & 1) == 0:
+                iw: uint32 = cast[uint32](mem + it)
+                if (_ld(iw) & 0xFF) == PT_ITER:
+                    kind: uint32 = _ld(iw + 24)
+                    if kind == IT_RANGE and (_ld(iw + 8) & _ld(iw + 12) & _ld(iw + 16) & 1) != 0:
+                        cur: int32 = cast[int32](_ld(iw + 8)) >> 1
+                        stop: int32 = cast[int32](_ld(iw + 12)) >> 1
+                        step: int32 = cast[int32](_ld(iw + 16)) >> 1
+                        nc: int32 = cur + step
+                        if (step > 0 and cur >= stop) or (step < 0 and cur <= stop):
+                            done = 1
+                            fast = 1
+                        elif nc >= -1073741824 and nc <= 1073741823:
+                            _st(iw + 8, cast[uint32](nc * 2 + 1))
+                            nx = cast[uint32](cur * 2 + 1)
+                            fast = 1
+                    elif kind == IT_SEQ and _ld(iw + 8) != 0:
+                        lw: uint32 = cast[uint32](mem + _ld(iw + 8))
+                        if (_ld(lw) & 0xFF) == PT_LIST:
+                            ix: uint32 = _ld(iw + 20)
+                            fast = 1
+                            if ix < _ld(lw + 12):
+                                _st(iw + 20, ix + 1)
+                                nx = _ld(cast[uint32](mem + _ld(lw + 8) + 12 + ix * 4))
+                            else:
+                                _st(iw + 8, 0)
+                                done = 1
+            if fast == 0:
+                py_sp = cast[uint64](sp)
+                _st(fa + 16, ip * 2 + 1)
+                rs = 1
+                _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
+            elif done != 0:
+                sp = sp - 1
+                ip = cast[uint32](cast[int32](ip) + 3 + _lhs(pa))
             else:
-                py_stk[fb + F_IP] = _si(cast[int64](ip))
-                nx = py_next(it)
-                if nx == 0:
-                    if py_exc_pending != 0:
-                        continue
-                    done = 1
-            if done != 0:
-                py_sp = py_sp - 1
-                ip = cast[uint64](cast[int64](ip) + 3 + _rel(_rd16(bc, ip + 1)))
-            else:
-                if nx == 0:
-                    continue
-                _push(nx)
+                _st(cast[uint32](sb + sp * 4), nx)
+                sp = sp + 1
                 ip = ip + 3
-        elif op == OP_LOAD_GLOBAL:
-            nm: uint32 = _cname(code, _rd16(bc, ip + 1))
-            py_stk[fb + F_IP] = _si(cast[int64](ip))
-            gv: uint32 = py_dict_get(py_stk[fb + F_GLOBALS], nm)
-            if gv == 0:
-                gv = py_builtin(nm)
-                if gv == 0:
-                    if py_exc_pending == 0:
-                        gv = py_command_value(nm)
-                    if gv == 0:
-                        ip = ip + 3
-                        continue
-            _push(gv)
-            ip = ip + 3
-        elif op == OP_STORE_GLOBAL:
-            py_stk[fb + F_IP] = _si(cast[int64](ip))
-            if py_dict_set(py_stk[fb + F_GLOBALS], _cname(code, _rd16(bc, ip + 1)), _top()) == 0:
-                ip = ip + 3
-                continue
-            py_sp = py_sp - 1
-            ip = ip + 3
-        elif op == OP_CALL or op == OP_CALL_METHOD or op == OP_CALL_KW:
-            n: uint64 = cast[uint64](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
-            kwn: uint32 = 0
-            if op == OP_CALL_KW:
-                kwn = _pop()
-            ret0: uint64 = py_sp - n - 1
-            if op == OP_CALL_METHOD:
-                if py_stk[py_sp - n - 2] == 0:
-                    # [NULL, f, args]: drop the NULL
-                    j0: uint64 = py_sp - n - 2
-                    while j0 + 1 < py_sp:
-                        py_stk[j0] = py_stk[j0 + 1]
-                        j0 = j0 + 1
-                    py_sp = py_sp - 1
-                    ret0 = py_sp - n - 1
-                else:
-                    n = n + 1
-                    ret0 = py_sp - n - 1
-            ip = ip + 2
-            py_stk[fb + F_IP] = _si(cast[int64](ip))
-            cr: int32 = _call_at(ret0, n, kwn, 0)
-            if cr == 1:
-                fb = cast[uint64](py_fp)
-                lb = fb + FH
-                ip = 0
-                if py_hp > 0:
-                    py_stk[fb + F_IP] = _si(0)
-                    if py_gc_point() != 0:
-                        fb = cast[uint64](py_fp)
-                if py_intr != 0:
-                    py_intr = 0
-                    py_raise_v(E_KBINT, 0)
-            elif cr == 0:
-                py_sp = ret0
-        elif op == OP_RETURN:
-            rv: uint32 = _pop()
-            flags2: int64 = _is(py_stk[fb + F_FLAGS])
-            ret2: uint64 = cast[uint64](_is(py_stk[fb + F_RET]))
-            if (flags2 & FL_INIT) != 0:
-                if rv != V_NONE:
-                    py_raise_c(E_TYPE, "__init__() should return None")
-                    continue
-                rv = py_stk[fb + F_AUX]
-            if (flags2 & FL_GEN) != 0:
-                g2: uint32 = py_stk[fb + F_AUX]
-                py_w(cast[uint64](g2) + 16, _si(3))
-                py_root[R_STOPV] = rv
-                py_fp = _is(py_stk[fb + F_PREV])
-                if (flags2 & FL_NATIVE) != 0:
-                    py_sp = ret2
-                    return 0
-                # FOR_ITER: the loop ends; drop the generator, jump
-                tgt: uint64 = cast[uint64](_is(py_stk[fb + F_TARGET]))
-                py_sp = ret2 - 1
-                fb = cast[uint64](py_fp)
-                lb = fb + FH
-                ip = tgt
-                continue
-            py_fp = _is(py_stk[fb + F_PREV])
-            py_sp = ret2
-            py_stk[py_sp] = rv
-            py_sp = py_sp + 1
-            if (flags2 & FL_NATIVE) != 0:
-                return rv
-            fb = cast[uint64](py_fp)
-            lb = fb + FH
-            ip = cast[uint64](_is(py_stk[fb + F_IP]))
-        elif op == OP_YIELD:
-            yv: uint32 = _pop()
-            ip = ip + 1
-            py_stk[fb + F_IP] = _si(cast[int64](ip))
-            flags3: int64 = _is(py_stk[fb + F_FLAGS])
-            ret3: uint64 = cast[uint64](_is(py_stk[fb + F_RET]))
-            if _gen_save(fb) == 0:
-                continue
-            py_fp = _is(py_stk[fb + F_PREV])
-            py_sp = ret3
-            if (flags3 & FL_NATIVE) != 0:
-                return yv
-            # FOR_ITER: the value is the loop's next item
-            _push(yv)
-            fb = cast[uint64](py_fp)
-            lb = fb + FH
-            ip = cast[uint64](_is(py_stk[fb + F_IP])) + 3
+        elif op == OP_LOAD_ATTR or op == OP_STORE_ATTR or op == OP_LOAD_METHOD:
+            # an instance's attribute through the hint ("attributes" below)
+            o3: uint32 = _ld(cast[uint32](sb + sp * 4 - 4))
+            h3: uint32 = _lb(pa + 3) | (_lb(pa + 4) << 8)
+            ok3: int32 = 0
+            if h3 != 0 and (o3 & 1) == 0 and (_ld(mem + o3) & 0xFF) == PT_INST:
+                cw: uint32 = cast[uint32](mem + _ld(mem + o3 + 8))                 # its class
+                nm3: uint32 = _ld(cast[uint32](mem + _ld(cp + 12) + 12 + _lh(pa) * 4))   # C_NAMES
+                dw: uint32 = _ld(mem + o3 + 12)                                     # its dict
+                if op == OP_LOAD_METHOD:
+                    if _absent(mem, dw, nm3) != 0:
+                        cd: uint32 = cast[uint32](mem + _ld(cw + 20))               # the class's dict
+                        if h3 <= _ld(cd + 20):
+                            ea3: uint32 = cast[uint32](mem + _ld(cd + 8) + 4 + h3 * 8)
+                            fm: uint32 = _ld(ea3 + 4)
+                            if _ld(ea3) == nm3 and (fm & 1) == 0 and (_ld(mem + fm) & 0xFF) == PT_FUNC:
+                                _st(cast[uint32](sb + sp * 4 - 4), fm)
+                                _st(cast[uint32](sb + sp * 4), o3)
+                                sp = sp + 1
+                                ip = ip + 5
+                                ok3 = 1
+                elif dw != 0 and (_ld(cw + 28) & 3) == 0 or op == OP_LOAD_ATTR and dw != 0 and (_ld(cw + 28) & 1) == 0:
+                    dd: uint32 = cast[uint32](mem + dw)
+                    if h3 <= _ld(dd + 20):
+                        ea4: uint32 = cast[uint32](mem + _ld(dd + 8) + 4 + h3 * 8)
+                        if _ld(ea4) == nm3:
+                            if op == OP_LOAD_ATTR:
+                                _st(cast[uint32](sb + sp * 4 - 4), _ld(ea4 + 4))
+                            else:
+                                _st(ea4 + 4, _ld(cast[uint32](sb + sp * 4 - 8)))
+                                sp = sp - 2
+                            ip = ip + 5
+                            ok3 = 1
+            if ok3 == 0:
+                py_sp = cast[uint64](sp)
+                _st(fa + 16, ip * 2 + 1)
+                rs = 1
+                _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
+        elif op == OP_CALL or op == OP_CALL_METHOD:
+            py_sp = cast[uint64](sp)
+            _st(fa + 16, ip * 2 + 1)
+            rs = 1
+            if _call_fast(op, ip) == 0:
+                _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip))
+        elif op == OP_RETURN and _ld(fa + 24) == 1:
+            # from a frame without flags (not a generator's, an __init__'s or
+            # the native caller's): back to the calling frame
+            ret2: uint32 = _ld(fa + 36) >> 1                                 # F_RET
+            _st(cast[uint32](sb + ret2 * 4), _ld(cast[uint32](sb + sp * 4 - 4)))
+            py_sp = cast[uint64](ret2 + 1)
+            py_fp = cast[int64](cast[int32](_ld(fa + 20)) >> 1)              # F_PREV
+            rs = 1
         else:
-            py_stk[fb + F_IP] = _si(cast[int64](ip))
-            nip: int64 = _op_other(op, fb, ip, code, bc)
-            if nip == -2:
-                # the frame changed (a call pushed one, or a return)
-                fb = cast[uint64](py_fp)
-                lb = fb + FH
-                ip = cast[uint64](_is(py_stk[fb + F_IP]))
-                continue
-            if nip == -3:
+            # the slow path
+            py_sp = cast[uint64](sp)
+            _st(fa + 16, ip * 2 + 1)
+            rs = 1
+            if _run_slow(op, cast[uint64]((fa - sb) >> 2), cast[uint64](ip)) < 0:
                 return _native_rv
-            if nip < 0:
-                continue
-            ip = cast[uint64](nip)
+    return 0
+
+
+def _call_fast(op: uint32, ip: uint32) -> int32:
+    # CALL or CALL_METHOD at ip, in the frame py_fp, of a Python function
+    # with exactly its positional parameters (no defaults used, no * or **,
+    # no cells, not a generator): its frame made here, as _push_frame makes
+    # it.  1 when done (py_fp is the new frame); 0: _run_slow does the call.
+    sb: uint32 = cast[uint32](cast[uint64](py_stk))
+    mem: uint32 = cast[uint32](cast[uint64](py_mem))
+    sp: uint32 = cast[uint32](py_sp)
+    fb: uint32 = cast[uint32](py_fp)
+    n: uint32 = _lb(cast[uint32](mem + _ld(cast[uint32](sb + fb * 4)) + 64 + ip + 1))   # F_CODE, C_BC
+    ab: uint32 = sp - n
+    ret: uint32 = ab - 1
+    if op == OP_CALL_METHOD:
+        if _ld(cast[uint32](sb + (sp - n - 2) * 4)) == 0:
+            ret = sp - n - 2            # [NULL, f, args]: the result goes where the NULL is
+        else:
+            n = n + 1                   # [method, self, args]
+            ab = sp - n
+            ret = ab - 1
+    f: uint32 = _ld(cast[uint32](sb + ab * 4 - 4))
+    if (f & 1) != 0 or (_ld(mem + f) & 0xFF) != PT_FUNC:
+        return 0
+    ca: uint32 = cast[uint32](mem + _ld(cast[uint32](mem + f + 8)))
+    nlw: uint32 = _ld(ca + 48)                                                   # C_NLOCALS
+    if (_ld(ca + 44) & (CF_VARARGS | CF_VARKW | CF_GEN)) != 0 or _ld(ca + 40) != n or (nlw >> 16) != 0:    # C_FLAGS, C_ARGC
+        return 0
+    if _ld(cast[uint32](mem + _ld(ca + 32) + 8)) != 0:                           # C_CELLS: none
+        return 0
+    stw: uint32 = _ld(ca + 52)                                                   # C_STACK
+    s0: uint32 = sp + 11 + nlw + 3 * (stw >> 16)
+    if cast[uint64](s0 + (stw & 0xFFFF) + 8) > py_stkcap:
+        return 0
+    _st(cast[uint32](sb + fb * 4 + 16), (ip + 2) * 2 + 1)                      # the caller's F_IP
+    nfa: uint32 = cast[uint32](sb + sp * 4)
+    _st(nfa, cast[uint32](ca - mem))                         # F_CODE
+    _st(nfa + 4, f)                                          # F_FUNC
+    _st(nfa + 8, _ld(cast[uint32](mem + f + 12)))            # F_GLOBALS
+    _st(nfa + 12, 0)                                         # F_LOCALS
+    _st(nfa + 16, 1)                                         # F_IP 0
+    _st(nfa + 20, fb * 2 + 1)                                # F_PREV
+    _st(nfa + 24, 1)                                         # F_FLAGS 0
+    _st(nfa + 28, 1)                                         # F_NBLK 0
+    _st(nfa + 32, 0)                                         # F_AUX
+    _st(nfa + 36, ret * 2 + 1)                               # F_RET
+    _st(nfa + 40, 1)                                         # F_TARGET
+    k: uint32 = 0
+    while k < n:
+        _st(cast[uint32](nfa + 44 + k * 4), _ld(cast[uint32](sb + (ab + k) * 4)))
+        k = k + 1
+    while sp + 11 + k < s0:
+        _st(cast[uint32](nfa + 44 + k * 4), 0)
+        k = k + 1
+    py_fp = cast[int64](sp)
+    py_sp = cast[uint64](s0)
+    py_calls = py_calls + 1
+    if py_hp >= py_gc_at:
+        py_gc_point()
+    if py_intr != 0:
+        py_intr = 0
+        py_raise_v(E_KBINT, 0)
+    return 1
+
+
+def _absent(mem: uint32, d: uint32, nm: uint32) -> int32:
+    # 1 when the dict at offset d (0: none) surely has no key nm: every key
+    # is another object, and a string whose known hash differs from nm's
+    if d == 0:
+        return 1
+    hn: uint32 = _ld(mem + nm + 12)
+    dw: uint32 = cast[uint32](mem + d)
+    fill: uint32 = _ld(dw + 20)
+    if hn == 0 or fill > 8:
+        return 0
+    ea: uint32 = cast[uint32](mem + _ld(dw + 8) + 12)
+    i: uint32 = 0
+    while i < fill:
+        k: uint32 = _ld(cast[uint32](ea + i * 8))
+        if k != 0:
+            if k == nm or (k & 1) != 0 or (_ld(mem + k) & 0xFF) != PT_STR:
+                return 0
+            hk: uint32 = _ld(mem + k + 12)
+            if hk == 0 or hk == hn:
+                return 0
+        i = i + 1
+    return 1
+
+
+# 32-bit memory access for the dispatch loop (inlined)
+def _ld(a: uint32) -> uint32:
+    return cast[Ptr[uint32]](cast[uint64](a))[0]
+
+
+def _st(a: uint32, v: uint32):
+    cast[Ptr[uint32]](cast[uint64](a))[0] = v
+
+
+def _lb(a: uint32) -> uint32:
+    return cast[uint32](cast[Ptr[uint8]](cast[uint64](a))[0])
+
+
+def _lh(a: uint32) -> uint32:
+    # the 16-bit operand of the instruction at a
+    p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](a))
+    return cast[uint32](p[1]) | (cast[uint32](p[2]) << 8)
+
+
+def _lhs(a: uint32) -> int32:
+    # ... read as signed (a jump's distance, LOAD_INT's number)
+    return cast[int32](cast[int16](cast[uint16](_lh(a))))
+
+
+# --- global names ----------------------------------------------------------------
+# LOAD_GLOBAL and STORE_GLOBAL carry a hint where their name was found last
+# (lib/py/comp.ad _emit_global): the entry number + 1 in the frame's
+# globals, or 0x8000 | the entry number in the builtins' dict, with the
+# globals' version (lib/py/obj.ad py_dver) at that time: the name was not
+# among the globals then, and is not now if no key was added or removed
+# since.  A hint is only believed when the entry it names still has the
+# name (names are interned: the same string object); any other case is the
+# slow path, which looks the name up and writes the hint again.
+def _ghint(fb: uint64, ip: uint64, nm: uint32, store: int32):
+    # write the hint of the LOAD_GLOBAL or STORE_GLOBAL at ip (after a
+    # lookup by name found nm)
+    gd: uint32 = py_stk[fb + F_GLOBALS]
+    f: int64 = py_dict_find(gd, nm)
+    ver: uint32 = py_r(cast[uint64](gd) + 24)
+    h: uint32 = 0
+    if f >= 0:
+        if f + 1 < 0x8000:
+            h = cast[uint32](f + 1)
+    elif store == 0:
+        f = py_dict_find(py_root[R_BUILTINS], nm)
+        if f >= 0 and f < 0x8000:
+            h = 0x8000 | cast[uint32](f)
+    p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](py_stk[fb + F_CODE]) + C_BC + ip)
+    p[3] = cast[uint8](h & 0xFF)
+    p[4] = cast[uint8]((h >> 8) & 0xFF)
+    if store == 0:
+        p[5] = cast[uint8](ver & 0xFF)
+        p[6] = cast[uint8]((ver >> 8) & 0xFF)
+        p[7] = cast[uint8]((ver >> 16) & 0xFF)
+        p[8] = cast[uint8]((ver >> 24) & 0xFF)
+
+
+def _run_exc() -> int32:
+    # An exception is pending in the current frame: go to a handler in it,
+    # or leave the frame.  1: the frame was the native caller's (the loop
+    # returns 0); 0: go on with the frame py_fp names.
+    fb: uint64 = cast[uint64](py_fp)
+    ip: uint64 = cast[uint64](_is(py_stk[fb + F_IP]))
+    exc: uint32 = py_root[R_EXC]
+    if ip > 0:
+        _tb_add(fb, ip - 1)
+    else:
+        _tb_add(fb, 0)
+    while _is(py_stk[fb + F_NBLK]) > 0:
+        nb: int64 = _is(py_stk[fb + F_NBLK]) - 1
+        bs: uint64 = fb + FH + _code_nslots(py_stk[fb + F_CODE]) + cast[uint64](nb) * 3
+        kind: int64 = _is(py_stk[bs]) & 0xFF
+        hip: int64 = _is(py_stk[bs]) >> 8
+        lvl: uint64 = cast[uint64](_is(py_stk[bs + 1]))
+        py_stk[fb + F_NBLK] = _si(nb)
+        if kind == cast[int64](B_HANDLER):
+            py_handled = py_stk[bs + 2]
+            continue
+        # B_EXCEPT, B_FINALLY, B_WITH: go to the handler
+        py_sp = lvl
+        exc = py_root[R_EXC]
+        py_exc_pending = 0
+        py_root[R_EXC] = 0
+        _push(exc)
+        # a handler block keeps the exception being handled
+        nb2: int64 = _is(py_stk[fb + F_NBLK])
+        hs: uint64 = fb + FH + _code_nslots(py_stk[fb + F_CODE]) + cast[uint64](nb2) * 3
+        py_stk[hs] = _si(cast[int64](B_HANDLER))
+        py_stk[hs + 1] = _si(cast[int64](lvl))
+        py_stk[hs + 2] = py_handled
+        py_stk[fb + F_NBLK] = _si(nb2 + 1)
+        py_handled = exc
+        py_root[R_TB] = 0
+        py_stk[fb + F_IP] = _si(hip)
+        return 0
+    # leave the frame
+    flags: int64 = _is(py_stk[fb + F_FLAGS])
+    if (flags & FL_GEN) != 0:
+        g: uint32 = py_stk[fb + F_AUX]
+        py_w(cast[uint64](g) + 16, _si(3))
+        exc = py_root[R_EXC]
+        if py_exc_is(exc, E_STOPITER) != 0:
+            # StopIteration inside a generator is a RuntimeError
+            py_raise_c(E_RUNTIME, "generator raised StopIteration")
+    ret: uint64 = cast[uint64](_is(py_stk[fb + F_RET]))
+    py_fp = _is(py_stk[fb + F_PREV])
+    py_sp = ret
+    if (flags & FL_NATIVE) != 0:
+        return 1
+    if (flags & FL_FORITER) != 0:
+        # the loop's iterator goes; the exception continues
+        py_sp = ret - 1
+    return 0
+
+
+def _run_slow(op: uint32, fb: uint64, ip: uint64) -> int32:
+    # The instructions the dispatch loop leaves to the globals (_run).  The
+    # frame's F_IP is ip, the instruction's own offset; on the way out it
+    # holds where the current frame (py_fp, which may be another one now)
+    # goes on.  -1: a native frame returned, its value in _native_rv.
+    code: uint32 = py_stk[fb + F_CODE]
+    bc: uint64 = cast[uint64](code) + C_BC
+    lb: uint64 = fb + FH
+    if op == OP_BINARY or op == OP_INPLACE:
+        o: int32 = cast[int32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
+        b: uint32 = py_stk[py_sp - 1]
+        a: uint32 = py_stk[py_sp - 2]
+        py_stk[fb + F_IP] = _si(cast[int64](ip + 2))
+        r: uint32 = 0
+        if op == OP_INPLACE:
+            r = py_inplace(o, a, b)
+        else:
+            r = py_binop(o, a, b)
+        if r != 0:
+            py_sp = py_sp - 1
+            py_stk[py_sp - 1] = r
+        return 0
+    if op == OP_COMPARE:
+        o2: int32 = cast[int32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
+        b2: uint32 = py_stk[py_sp - 1]
+        a2: uint32 = py_stk[py_sp - 2]
+        py_stk[fb + F_IP] = _si(cast[int64](ip + 2))
+        r2: uint32 = py_compare(o2, a2, b2)
+        if r2 != 0:
+            py_sp = py_sp - 1
+            py_stk[py_sp - 1] = r2
+        return 0
+    if op == OP_POP_JUMP_IF_FALSE or op == OP_POP_JUMP_IF_TRUE:
+        v1: uint32 = _pop()
+        py_stk[fb + F_IP] = _si(cast[int64](ip + 3))
+        t1: int32 = py_truthy(v1)
+        if t1 < 0:
+            return 0
+        if (t1 != 0) == (op == OP_POP_JUMP_IF_TRUE):
+            py_stk[fb + F_IP] = _si(cast[int64](ip) + 3 + _rel(_rd16(bc, ip + 1)))
+        return 0
+    if op == OP_FOR_ITER:
+        it: uint32 = py_stk[py_sp - 1]
+        if (it & 1) == 0 and py_tag(it) == PT_GEN:
+            # run the generator's frame in this loop
+            st: int64 = _is(py_r(cast[uint64](it) + 16))
+            if st == 3:
+                py_sp = py_sp - 1
+                py_stk[fb + F_IP] = _si(cast[int64](ip) + 3 + _rel(_rd16(bc, ip + 1)))
+                return 0
+            if st == 2:
+                py_raise_c(E_VALUE, "generator already executing")
+                return 0
+            nfb: int64 = _gen_restore(it, py_sp, FL_FORITER)
+            if nfb < 0:
+                return 0
+            py_stk[cast[uint64](nfb) + F_TARGET] = _si(cast[int64](ip) + 3 + _rel(_rd16(bc, ip + 1)))
+            if st != 0:
+                _push(V_NONE)
+            return 0
+        nx: uint32 = py_next(it)
+        if nx == 0:
+            if py_exc_pending != 0:
+                return 0
+            py_sp = py_sp - 1
+            py_stk[fb + F_IP] = _si(cast[int64](ip) + 3 + _rel(_rd16(bc, ip + 1)))
+            return 0
+        _push(nx)
+        py_stk[fb + F_IP] = _si(cast[int64](ip + 3))
+        return 0
+    if op == OP_JUMP:
+        py_stk[fb + F_IP] = _si(cast[int64](ip) + 3 + _rel(_rd16(bc, ip + 1)))
+        return 0
+    if op == OP_LOAD_GLOBAL:
+        nm: uint32 = _cname(code, _rd16(bc, ip + 1))
+        py_stk[fb + F_IP] = _si(cast[int64](ip + 9))
+        gv: uint32 = py_dict_get(py_stk[fb + F_GLOBALS], nm)
+        if gv == 0:
+            gv = py_builtin(nm)
+            if gv == 0:
+                if py_exc_pending == 0:
+                    gv = py_command_value(nm)
+                if gv == 0:
+                    return 0
+        _push(gv)
+        _ghint(fb, ip, _cname(py_stk[fb + F_CODE], _rd16(cast[uint64](py_stk[fb + F_CODE]) + C_BC, ip + 1)), 0)
+        return 0
+    if op == OP_STORE_GLOBAL:
+        py_stk[fb + F_IP] = _si(cast[int64](ip + 5))
+        if py_dict_set(py_stk[fb + F_GLOBALS], _cname(code, _rd16(bc, ip + 1)), _top()) == 0:
+            return 0
+        py_sp = py_sp - 1
+        _ghint(fb, ip, _cname(py_stk[fb + F_CODE], _rd16(cast[uint64](py_stk[fb + F_CODE]) + C_BC, ip + 1)), 1)
+        return 0
+    if op == OP_CALL or op == OP_CALL_METHOD or op == OP_CALL_KW:
+        n: uint64 = cast[uint64](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
+        kwn: uint32 = 0
+        if op == OP_CALL_KW:
+            kwn = _pop()
+        ret0: uint64 = py_sp - n - 1
+        if op == OP_CALL_METHOD:
+            if py_stk[py_sp - n - 2] == 0:
+                # [NULL, f, args]: drop the NULL
+                j0: uint64 = py_sp - n - 2
+                while j0 + 1 < py_sp:
+                    py_stk[j0] = py_stk[j0 + 1]
+                    j0 = j0 + 1
+                py_sp = py_sp - 1
+                ret0 = py_sp - n - 1
+            else:
+                n = n + 1
+                ret0 = py_sp - n - 1
+        py_stk[fb + F_IP] = _si(cast[int64](ip + 2))
+        cr: int32 = _call_at(ret0, n, kwn, 0)
+        if cr == 1:
+            # a new frame (its F_IP is 0)
+            if py_hp >= py_gc_at:
+                py_gc_point()
+            if py_intr != 0:
+                py_intr = 0
+                py_raise_v(E_KBINT, 0)
+        elif cr == 0:
+            py_sp = ret0
+        return 0
+    if op == OP_RETURN:
+        rv: uint32 = _pop()
+        flags2: int64 = _is(py_stk[fb + F_FLAGS])
+        ret2: uint64 = cast[uint64](_is(py_stk[fb + F_RET]))
+        if (flags2 & FL_INIT) != 0:
+            if rv != V_NONE:
+                py_stk[fb + F_IP] = _si(cast[int64](ip + 1))
+                py_raise_c(E_TYPE, "__init__() should return None")
+                return 0
+            rv = py_stk[fb + F_AUX]
+        if (flags2 & FL_GEN) != 0:
+            g2: uint32 = py_stk[fb + F_AUX]
+            py_w(cast[uint64](g2) + 16, _si(3))
+            py_root[R_STOPV] = rv
+            py_fp = _is(py_stk[fb + F_PREV])
+            if (flags2 & FL_NATIVE) != 0:
+                py_sp = ret2
+                _native_rv = 0
+                return -1
+            # FOR_ITER: the loop ends; drop the generator, jump
+            py_sp = ret2 - 1
+            py_stk[cast[uint64](py_fp) + F_IP] = py_stk[fb + F_TARGET]
+            return 0
+        py_fp = _is(py_stk[fb + F_PREV])
+        py_sp = ret2
+        py_stk[py_sp] = rv
+        py_sp = py_sp + 1
+        if (flags2 & FL_NATIVE) != 0:
+            _native_rv = rv
+            return -1
+        return 0
+    if op == OP_YIELD:
+        yv: uint32 = _pop()
+        py_stk[fb + F_IP] = _si(cast[int64](ip + 1))
+        flags3: int64 = _is(py_stk[fb + F_FLAGS])
+        ret3: uint64 = cast[uint64](_is(py_stk[fb + F_RET]))
+        if _gen_save(fb) == 0:
+            return 0
+        py_fp = _is(py_stk[fb + F_PREV])
+        py_sp = ret3
+        if (flags3 & FL_NATIVE) != 0:
+            _native_rv = yv
+            return -1
+        # FOR_ITER: the value is the loop's next item
+        _push(yv)
+        py_stk[cast[uint64](py_fp) + F_IP] = _si(_is(py_stk[cast[uint64](py_fp) + F_IP]) + 3)
+        return 0
+    nip: int64 = _op_other(op, fb, ip, code, bc)
+    if nip == -3:
+        return -1
+    if nip >= 0:
+        py_stk[fb + F_IP] = _si(nip)
     return 0
 
 
@@ -1330,18 +1698,23 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
         py_sp = py_sp - 1
         return cast[int64](ip) + 3
     if op == OP_LOAD_ATTR:
-        r2: uint32 = py_getattr(_top(), _cname(code, _rd16(bc, ip + 1)))
+        o0: uint32 = _top()
+        r2: uint32 = py_getattr(o0, _cname(code, _rd16(bc, ip + 1)))
         if r2 == 0:
             return -1
+        o0 = py_stk[py_sp - 1]
         py_stk[py_sp - 1] = r2
-        return cast[int64](ip) + 3
+        _ahint(fb, ip, o0, 0)
+        return cast[int64](ip) + 5
     if op == OP_STORE_ATTR:
         o: uint32 = py_stk[py_sp - 1]
         v: uint32 = py_stk[py_sp - 2]
         if py_setattr(o, _cname(code, _rd16(bc, ip + 1)), v) == 0:
             return -1
+        o = py_stk[py_sp - 1]
         py_sp = py_sp - 2
-        return cast[int64](ip) + 3
+        _ahint(fb, ip, o, 0)
+        return cast[int64](ip) + 5
     if op == OP_DELETE_ATTR:
         if py_delattr(_top(), _cname(code, _rd16(bc, ip + 1))) == 0:
             return -1
@@ -1881,19 +2254,54 @@ def _load_method(ip: uint64, code: uint32, bc: uint64) -> int64:
                 # [func, self]
                 py_stk[py_sp - 1] = f
                 _push(o)
-                return cast[int64](ip) + 3
+                _ahint(cast[uint64](py_fp), ip, o, 1)
+                return cast[int64](ip) + 5
     elif (o & 1) != 0 or (py_tag(o) != PT_CLASS and py_tag(o) != PT_MODULE and py_tag(o) != PT_SUPER):
         f2: uint32 = py_lookup(py_type(o), nm)
         if f2 != 0 and (f2 & 1) == 0 and py_tag(f2) == PT_NATIVE:
             py_stk[py_sp - 1] = f2
             _push(o)
-            return cast[int64](ip) + 3
+            return cast[int64](ip) + 5
     a: uint32 = py_getattr(o, nm)
     if a == 0:
         return -1
     py_stk[py_sp - 1] = 0
     _push(a)
-    return cast[int64](ip) + 3
+    return cast[int64](ip) + 5
+
+
+# --- attributes ---------------------------------------------------------------------
+# LOAD_ATTR, STORE_ATTR and LOAD_METHOD carry a hint (lib/py/comp.ad
+# _emit_attr): for an instance, the entry number + 1 of the name in the
+# instance's dict (LOAD_ATTR, STORE_ATTR) or in its class's own dict
+# (LOAD_METHOD, a function found there).  The dispatch loop believes a hint
+# only where the slow path would find the same: LOAD_ATTR when the class
+# has no property (class flags bit 0; py_getattr_opt then looks at the
+# instance's dict first), STORE_ATTR when it has neither a property nor
+# __setattr__ (bits 0 and 1; py_setattr then sets the dict's entry),
+# LOAD_METHOD when the instance's dict does not have the name: every key
+# in it is another object than the name, and a string whose hash differs
+# from the name's (its hash already known).
+def _ahint(fb: uint64, ip: uint64, o: uint32, meth: int32):
+    # after the slow path: the hint of the instruction at ip for o
+    if (o & 1) != 0 or py_tag(o) != PT_INST:
+        return
+    code: uint32 = py_stk[fb + F_CODE]
+    nm: uint32 = _cname(code, _rd16(cast[uint64](code) + C_BC, ip + 1))
+    d: uint32 = py_r(cast[uint64](o) + 12)
+    if meth != 0:
+        d = py_cls_dict(py_r(cast[uint64](o) + 8))
+    if d == 0:
+        return
+    f: int64 = py_dict_find(d, nm)
+    if py_exc_pending != 0:
+        return
+    h: uint32 = 0
+    if f >= 0 and f < 0xFFFF:
+        h = cast[uint32](f + 1)
+    p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](code) + C_BC + ip)
+    p[3] = cast[uint8](h & 0xFF)
+    p[4] = cast[uint8](h >> 8)
 
 
 def _unpack(ip: uint64, before: uint64, after: uint64, star: int32) -> int64:

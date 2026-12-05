@@ -1014,10 +1014,10 @@ def _name_op(name: uint32, which: uint32):
     if f >= 0:
         fl = _symr(cast[uint64](f), 1)
     if kind == SC_MODULE:
-        _emith(_pick(which, OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL), _name_index(name))
+        _emit_global(which, _name_index(name))
         return
     if (fl & S_GLOBAL) != 0:
-        _emith(_pick(which, OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL), _name_index(name))
+        _emit_global(which, _name_index(name))
         return
     slot: uint32 = 0
     if f >= 0:
@@ -1031,7 +1031,31 @@ def _name_op(name: uint32, which: uint32):
     if (fl & S_LOCAL) != 0:
         _emith(_pick(which, OP_LOAD_FAST, OP_STORE_FAST, OP_DELETE_FAST), slot)
         return
-    _emith(_pick(which, OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL), _name_index(name))
+    _emit_global(which, _name_index(name))
+
+
+def _emit_global(which: uint32, k: uint32):
+    # LOAD_GLOBAL and STORE_GLOBAL carry room for the dispatch loop's cache
+    # of where the name was found (lib/py/vm.ad, "global names"): LOAD_GLOBAL
+    # H name, H hint, W version (9 bytes); STORE_GLOBAL H name, H hint.
+    op: uint32 = _pick(which, OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL)
+    _emith(op, k)
+    if op == OP_LOAD_GLOBAL or op == OP_STORE_GLOBAL:
+        _byte(0)
+        _byte(0)
+    if op == OP_LOAD_GLOBAL:
+        _byte(0)
+        _byte(0)
+        _byte(0)
+        _byte(0)
+
+
+def _emit_attr(op: uint32, k: uint32):
+    # LOAD_ATTR, STORE_ATTR and LOAD_METHOD: H name, H hint (the entry the
+    # name was found at: lib/py/vm.ad, "attributes")
+    _emith(op, k)
+    _byte(0)
+    _byte(0)
 
 
 def _pick(w: uint32, a: uint32, b: uint32, c: uint32) -> uint32:
@@ -1108,7 +1132,7 @@ def _c_expr(n: uint32):
         _c_dict(n)
     elif k == PN_ATTR:
         _c_expr(pn_a(n))
-        _emith(OP_LOAD_ATTR, _name_index(pn_b(n)))
+        _emit_attr(OP_LOAD_ATTR, _name_index(pn_b(n)))
     elif k == PN_SUBSCR:
         _c_expr(pn_a(n))
         _c_index(pn_b(n))
@@ -1387,7 +1411,7 @@ def _c_call(n: uint32):
         return
     if pn_kind(f) == PN_ATTR and nkw == 0:
         _c_expr(pn_a(f))
-        _emith(OP_LOAD_METHOD, _name_index(pn_b(f)))
+        _emit_attr(OP_LOAD_METHOD, _name_index(pn_b(f)))
         cnt: uint32 = 0
         x = args
         while x != 0:
@@ -1466,7 +1490,7 @@ def _c_store(t: uint32):
         _store_name(pn_a(t))
     elif k == PN_ATTR:
         _c_expr(pn_a(t))
-        _emith(OP_STORE_ATTR, _name_index(pn_b(t)))
+        _emit_attr(OP_STORE_ATTR, _name_index(pn_b(t)))
     elif k == PN_SUBSCR:
         _c_expr(pn_a(t))
         _c_index(pn_b(t))
@@ -1559,7 +1583,7 @@ def _c_stmt(n: uint32):
             return
         if py_comp_repl != 0 and _cu_sc[cu] == 1:
             # interactive: show the value (__replshow__, sys.displayhook)
-            _emith(OP_LOAD_GLOBAL, _name_index(py_intern_cstr("__replshow__")))
+            _emit_global(0, _name_index(py_intern_cstr("__replshow__")))
             _c_expr(e)
             _emitb(OP_CALL, 1)
             _emit(OP_POP_TOP)
@@ -1686,11 +1710,11 @@ def _c_aug(n: uint32):
     elif k == PN_ATTR:
         _c_expr(pn_a(t))
         _emit(OP_DUP_TOP)
-        _emith(OP_LOAD_ATTR, _name_index(pn_b(t)))
+        _emit_attr(OP_LOAD_ATTR, _name_index(pn_b(t)))
         _c_expr(pn_b(n))
         _emitb(OP_INPLACE, op)
         _emit(OP_ROT_TWO)
-        _emith(OP_STORE_ATTR, _name_index(pn_b(t)))
+        _emit_attr(OP_STORE_ATTR, _name_index(pn_b(t)))
     elif k == PN_SUBSCR:
         _c_expr(pn_a(t))
         _c_index(pn_b(t))

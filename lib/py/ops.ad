@@ -740,7 +740,9 @@ def _fmt_int(out: Ptr[uint8], x: int64, base: int64, upper: int32) -> uint64:
     if u == 0:
         tmp[0] = 48
         n = 1
-    while u != 0:
+    # 64-bit divides (a loop of the run-time) only while the number does
+    # not fit in 32 bits; then 32-bit ones (a hardware instruction)
+    while u > 0xFFFFFFFF:
         d: uint64 = u % cast[uint64](base)
         if d < 10:
             tmp[n] = cast[uint8](48 + d)
@@ -750,6 +752,18 @@ def _fmt_int(out: Ptr[uint8], x: int64, base: int64, upper: int32) -> uint64:
             tmp[n] = cast[uint8](87 + d)
         n = n + 1
         u = u / cast[uint64](base)
+    u32: uint32 = cast[uint32](u)
+    b32: uint32 = cast[uint32](base)
+    while u32 != 0:
+        d32: uint32 = u32 % b32
+        if d32 < 10:
+            tmp[n] = cast[uint8](48 + d32)
+        elif upper != 0:
+            tmp[n] = cast[uint8](55 + d32)
+        else:
+            tmp[n] = cast[uint8](87 + d32)
+        n = n + 1
+        u32 = u32 / b32
     k: uint64 = 0
     if neg != 0:
         out[0] = 45

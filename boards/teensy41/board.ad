@@ -46,7 +46,7 @@ from soc.imxrt.lpuart import lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_r
 from drivers.tty.console import console_hw_errors, console_line_rx
 from drivers.usb.dc import usbdc_irq_handler, dc_poll, USB_OTG1_IRQ
 from drivers.usb.usb import usb_init, usb_state
-from drivers.usb.acm import usb_cons_putc, usb_cons_hold, usb_cons_rx_n, usb_cons_opens, usb_cons_set_rx, usb_cons_ready, cons_count, cons_busy
+from drivers.usb.acm import usb_cons_putc, usb_cons_hold, usb_cons_rx_n, usb_cons_opens, usb_cons_set_rx, usb_cons_ready, usb_cons_drain
 from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear, gpio_toggle
 from soc.imxrt.lpi2c import lpi2c_init
 from soc.imxrt.lpspi import lpspi_init
@@ -206,14 +206,11 @@ def board_usb1_handler():           # IRQ 113: USB_OTG1
 
 
 # What the console still has for the USB line goes to the host before a
-# reset or a fatal halt (a host tool waits for "exit status"): at most
-# 20 ms, interrupts off, the controller polled.
+# reset or a fatal halt (a host tool waits for "exit status"): interrupts
+# off, the controller polled, the host waited for while it takes data
+# (drivers/usb/acm.ad usb_cons_drain: counted in its frames).
 def t41_usb_flush():
-    n: uint32 = 0
-    while n < 400 and (cons_count != 0 or cons_busy != 0) and usb_cons_ready() != 0:
-        dc_poll()
-        delay_us(50)
-        n = n + 1
+    usb_cons_drain()
 
 
 def board_console_init():

@@ -242,6 +242,18 @@ def usbfile(line):
     return t or ""
 
 
+def usbfile_until(line, pattern, timeout=10):
+    """/dev/usb/ctl and stats once they say pattern (an event the host has
+    just sent reaches the driver some time later: on a loaded PC the
+    emulated link is slow), or as they are after timeout seconds."""
+    end = time.monotonic() + timeout
+    while True:
+        f = usbfile(line)
+        if re.search(pattern, f, re.M) or time.monotonic() > end:
+            return f
+        time.sleep(0.2)
+
+
 try:
     mprompt(120)
     cmd("logLevel 1 sysbus.usbd")
@@ -305,7 +317,9 @@ try:
     good = True
     for k in range(57, 66):
         t = usb.sh("echo " + "z" * k + " ; sleep 0.3")     # nothing follows the line for a while
-        good = good and t is not None and ("\n" + "z" * k + "\n") in t
+        if t is None or ("\n" + "z" * k + "\n") not in t:
+            print("[usb] info: the line of %d characters: %r" % (k, t[-300:] if t else t), flush=True)
+            good = False
     usb.pump(0.5)
     e1 = num("sysbus.usbd EmptyPackets")
     check(good and e1 > e0, "USB line: lines of 57 to 65 characters arrive whole, and a full last packet was followed by an empty one (%d times)" % (e1 - e0))
@@ -327,10 +341,10 @@ try:
     check(t is not None and "\nafter-the-requests\n" in t, "USB line: works after them (the halt was cleared with data toggles reset)")
     # ---- suspend, resume ----
     cmd("sysbus.usbd Suspend")
-    f = usbfile(uart)
+    f = usbfile_until(uart, r"^suspended 1$")
     check(re.search(r"^suspended 1$", f, re.M) is not None, "suspend: the driver saw it (/dev/usb), the UART console goes on")
     cmd("sysbus.usbd Resume")
-    f = usbfile(uart)
+    f = usbfile_until(uart, r"^suspended 0$")
     check(re.search(r"^suspended 0$", f, re.M) is not None, "resume: seen")
     t = usb.sh("echo after-resume")
     check(t is not None and "\nafter-resume\n" in t, "USB line: works after the resume")

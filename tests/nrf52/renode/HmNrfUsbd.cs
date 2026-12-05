@@ -253,6 +253,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 case 0x504: return pullup;
                 case 0x510: return epinen;
                 case 0x514: return epouten;
+                case 0x520: return framecntr;
                 case 0x52C: return lowpower;
                 case 0xC1C: return errata199;
                 default: return 0;
@@ -593,6 +594,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 }
                 if(host == 1) { if(++settle < 10) return; host = 2; Enumerate(); }
                 if(suspended) return;
+                framecntr = (framecntr + 1) & 0x7FF;   // the start-of-frame: FRAMECNTR
                 if(cur == null && queue.Count > 0) cur = queue.Dequeue();
                 if(cur != null) { Control(); return; }
                 if(!configured) return;
@@ -718,6 +720,7 @@ namespace Antmicro.Renode.Peripherals.UART
         private readonly IMachine machine;
         private readonly HmNrfPower power;
         private readonly LimitTimer frame, dma;
+        private uint framecntr;
         private readonly object sync = new object();
         private readonly uint[] ev = new uint[25];
         private readonly uint[] setup = new uint[8];

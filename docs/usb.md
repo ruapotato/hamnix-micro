@@ -158,7 +158,30 @@ goes to both lines, what is typed on either is input; `tools/hmterm.py
 console's input ring has room (otherwise the host is NAKed: USB's flow
 control, no byte lost); output goes through a 256-byte ring, is dropped
 while no program has the port open (DTR) or the host has taken nothing for
-20 ms. The console's echo filter (a PC line that echoes the device's
+20 ms. Before a reset or a fatal halt the ring is drained
+(`usb_cons_drain`, from the board's halt on the Feather and the Teensy):
+the halt waits until the host has taken everything, counted in the host's
+time, the frame numbers its start-of-frame packets carry (`dc_frame`), not
+in the device's clock. It gives up after 20 of the host's frames with
+nothing taken (20 ms on a real bus), when the port closes or the bus is
+suspended or reset, and, for a bus that died without either, after 1 s with
+not one frame. So a halt's last words, the `[hmicro] exit status N` a host
+tool waits for, reach a host that is slow but alive.
+
+The Teensy's USB test in QEMU (`tests/imxrt/usbsys_renode.py`, `make
+test-teensy` step `usbsys`) failed about two runs in three on a loaded PC
+until 2026-12-04, with the end of a halt's output missing. The device had
+drained its ring: the model of the controller had handed the last packet to
+QEMU's UART to the Python host, and QEMU, ended by the reset (`-no-reboot`),
+dropped what it had not yet passed to the host's socket (the same happened
+to text on the other UART). The image's halt therefore ends with a
+handshake on the link: `B` to the host, which answers `b` when it has read
+everything before it (`ub_bye_start` in `tests/imxrt/models/usb_model.ad`),
+and only then resets. The host tells the model of its frames every 10 ms
+(`F` with a count: FRINDEX), and `T41USB_STALL=MS` makes it stop for MS
+milliseconds every 200 ms, as a Python process on a loaded PC does.
+
+The console's echo filter (a PC line that echoes the device's
 output back is muted) is in `drivers/tty/console.ad`; see section 9 for
 why it exists.
 
@@ -494,6 +517,7 @@ transfers into packets itself.
 | `dc_ep_abort(ep)` | forget a transfer, no done call, buf free on return |
 | `dc_ep_stall(ep, on)` | halt / clear (toggle DATA0) |
 | `dc_poll()`, `dc_delay_us(us)` | handle events with interrupts off (a writer that waits); a busy wait |
+| `dc_frame()` | the host's frame number, 11 bits, from its start-of-frame packets (nRF: FRAMECNTR; RT1062: FRINDEX[13:3]): the clock a writer waiting for the host counts in |
 | `dc_devid(i)` | the chip's unique id for the serial number (nRF: FICR DEVICEID; RT1062: OCOTP CFG1/CFG0), the word holding hex digit i of 16 |
 
 | the controller calls (interrupts masked) | |

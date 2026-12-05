@@ -1136,7 +1136,7 @@ expect "9p: a file read through the mount" $S '^exported-one$'
 expect "9p: ... and one in a subdirectory (a two-name walk)" $S '^exported-deep$'
 seq_is p9-new 2 "through-the-mount appended " "9p: a file created through the mount (Tcreate, Twrite), then appended to, is in the server's directory"
 seq_is p9-five 1 "9 9 18 " "9p: a program's output redirected onto the mount with > and >>, read back with <"
-seq_is p9-errs 1 "ls: listdir failed: /nonexistent " "9p: > file 2>&1 onto the mount"
+seq_is p9-errs 1 "ls: /nonexistent: no such file or directory " "9p: > file 2>&1 onto the mount"
 expect "9p: a program copied to the mount runs from it" $S '^  arg: ran-from-9p$'
 seq_is p9-after 6 "renamed sub five errs hello made " "9p: mkdir, rm and mv through the mount"
 expect "9p: a name the server does not have" $S '^cat: cannot open /n/ex/gone: .*file does not exist'

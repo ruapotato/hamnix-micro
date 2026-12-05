@@ -175,14 +175,14 @@ subtracted (`tests/pycompat/bench`):
 
 | benchmark | engine 2026-12-04 | engine 2026-12-05 | MicroPython | ratio now |
 |--|--:|--:|--:|--:|
-| b1_loop | 158 | 64 | 76.9 | 0.8 |
-| b2_arith | 181 | 68 | 89.2 | 0.8 |
-| b3_strbuild | 118 | 69 | 168.9 | 0.4 |
+| b1_loop | 158 | 60 | 76.9 | 0.8 |
+| b2_arith | 181 | 61 | 89.2 | 0.7 |
+| b3_strbuild | 118 | 68 | 168.9 | 0.4 |
 | b4_dict | 129 | 91 | 317.5 | 0.3 |
-| b5_calls | 74 | 35 | 43.9 | 0.8 |
-| b6_list | 19 | 6 | 6.5 | 0.9 |
-| b7_pystone | 94 | 51 | 105.4 | 0.5 |
-| b8_classes | 80 | 25 | 30.8 | 0.8 |
+| b5_calls | 74 | 33 | 43.9 | 0.8 |
+| b6_list | 19 | 5 | 6.5 | 0.8 |
+| b7_pystone | 94 | 48 | 105.4 | 0.5 |
+| b8_classes | 80 | 24 | 30.8 | 0.8 |
 
 (QEMU's counts are of instructions. On the Teensy hamsh took 1.7 to 2.8
 cycles an instruction against MicroPython's 1.3 to 1.6 on 2026-12-05:

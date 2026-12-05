@@ -170,7 +170,7 @@ a window on memory (`kernel/ktrace.ad`).
 | `/proc/tasks` | every thread and process: id, parent, state, priority, kind, memory block, kernel and user stack used, CPU time, name. A process's other threads have the kind `thr` and their process's id as parent |
 | `/proc/<pid>/threads` | the threads of the process `<pid>` (any of their ids names it): id, state, kernel and own stack used, own stack's size, CPU time; the first line is the first thread |
 | `/proc/9p` | the kernel's 9P connections: references, requests in flight now and at most, tags, requests sent, Tflush sent, interrupted callers, msize, whether the server has gone, the `/srv` name ([`9p.md`](9p.md)) |
-| `/proc/meminfo` | `MemTotal` and `MemFree` (kernel heap plus program arena), then both separately with their peaks and largest free block, what the files in `/` hold (`FileData`), the reserve they may not take (`KernelReserve`), the kernel stacks, and counts of refused and failed allocations |
+| `/proc/meminfo` | `MemTotal` and `MemFree` (kernel heap plus program arena), then both separately with their peaks and largest free block, what the files in `/` hold (`FileData`) and the largest one may be (`FileMax`: the board's chunks per file, or all of the file-data heap in external RAM where there is one), the reserve they may not take (`KernelReserve`), the kernel stacks, and counts of refused and failed allocations |
 | `/proc/stacks` | the high-water mark of every stack: the handler stack (and the boot code's use of it), each thread's kernel stack, each process's own |
 | `/proc/mounts` | the mount table |
 | `/proc/realtime` | `YYYY-MM-DDTHH:MM:SSZ <seconds since 1970>`, or `unavailable 0` until the clock has been set. **Writing** a number of seconds sets it (`/bin/setdate`) |

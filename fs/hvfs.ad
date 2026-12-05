@@ -75,7 +75,7 @@ from kernel.ktrace import trace_open, trace_close, trace_read, mem_read
 from kernel.power import power_ctl
 from kernel.pipe import pipe_init, pipe_alloc_chan, pipe_valid, pipe_owner, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_release_unbound
 from fs.norvfs import nv_kind, nv_stat, nv_list, nv_open, nv_close, nv_read, nv_write, nv_size, nv_mkdir, nv_unlink, nv_rename
-from fs.tmpfs import tmpfs_lookup, tmpfs_open_for_write_t, tmpfs_read, tmpfs_write, tmpfs_size, tmpfs_ftruncate, tmpfs_unlink, tmpfs_rename, tmpfs_mkdir, tmpfs_listdir, tmpfs_path_is_dir, tmpfs_path_exists, tmpfs_mtime, tmpfs_is_dir, tmpfs_table, TmpfsEntry, TMPFS_MAX_FILES
+from fs.tmpfs import tmpfs_lookup, tmpfs_open_for_write_t, tmpfs_read, tmpfs_write, tmpfs_size, tmpfs_ftruncate, tmpfs_unlink, tmpfs_rename, tmpfs_mkdir, tmpfs_listdir, tmpfs_path_is_dir, tmpfs_path_exists, tmpfs_mtime, tmpfs_is_dir, tmpfs_table, TmpfsEntry, TMPFS_MAX_FILES, tmpfs_file_cap
 
 # errno values (Linux numbering, as Hamnix returns them)
 ENOENT: int32 = -2
@@ -89,6 +89,7 @@ EISDIR: int32 = -21
 EINVAL: int32 = -22
 EMFILE: int32 = -24
 ENOSPC: int32 = -28
+EFBIG: int32 = -27
 ESPIPE: int32 = -29
 ESRCH: int32 = -3
 EROFS: int32 = -30
@@ -1706,9 +1707,10 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
             t[0].px[0].fdn_pos[fdn] = tmpfs_size(arg)
         w: uint64 = tmpfs_write(arg, buf, t[0].px[0].fdn_pos[fdn], n)
         t[0].px[0].fdn_pos[fdn] = t[0].px[0].fdn_pos[fdn] + w
+        wpos: uint64 = t[0].px[0].fdn_pos[fdn]
         mutex_unlock(&fs_lock)
         if w == 0 and n != 0:
-            return cast[int64](_err(ENOSPC, "tmpfs: no space"))
+            return cast[int64](_tmpfs_full(wpos))
         return cast[int64](w)
     if _chan_is_of(kind, arg) != 0:
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
@@ -2276,10 +2278,20 @@ def vfs_write_nb(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int
         f[0].pos = tmpfs_size(f[0].slot)
     w: uint64 = tmpfs_write(f[0].slot, buf, f[0].pos, n)
     f[0].pos = f[0].pos + w
+    wpos: uint64 = f[0].pos
     mutex_unlock(&fs_lock)
     if w == 0 and n != 0:
-        return cast[int64](_err(ENOSPC, "tmpfs: no space"))
+        return cast[int64](_tmpfs_full(wpos))
     return cast[int64](w)
+
+
+# A write to a file in / that took nothing (a short one returns what it
+# took; the next is refused here): the file is as large as one may be
+# (EFBIG), or the memory for file data is gone (ENOSPC).
+def _tmpfs_full(pos: uint64) -> int32:
+    if pos >= tmpfs_file_cap():
+        return _err(EFBIG, "file too large: a file in / is as large as it may be")
+    return _err(ENOSPC, "tmpfs: no space")
 
 
 # Where a /bin file's bytes are, if `fd` is one: the ROM table is in the

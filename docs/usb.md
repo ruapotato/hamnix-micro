@@ -280,7 +280,13 @@ at file level, while the device goes on using them (unlike `drive`).
   GetDevicePropDesc/Value (the friendly name), and the object properties a
   Windows host asks for (GetObjectPropsSupported, GetObjectPropDesc,
   GetObjectPropValue: storage, format, protection, size, file name, parent,
-  unique id, name). The class requests (GET_DEVICE_STATUS, CANCEL, DEVICE
+  unique id, name). A SendObject whose data the file system does not all
+  take (the storage is full, or the file would be larger than a file there
+  may be: `FileMax` in `/proc/meminfo` for `/tmp`) is answered Store_Full
+  (0x200C), any other write error General_Error, and the partial file is
+  removed: the PC reports the failure (until 2026-12-04 the rest was
+  dropped, OK was sent and a cut file stayed: found on the real Teensy with
+  a 1 MB file cut at 256 KB). The class requests (GET_DEVICE_STATUS, CANCEL, DEVICE
   RESET) are the kernel's; CANCEL and RESET end a transfer under way with
   EPIPE and mtpd waits for the next command.
 * Objects: a table of 96 files and folders (handle = entry), made as the

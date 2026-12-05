@@ -9,7 +9,7 @@
 * Clocks as the ROM leaves them: core 396 MHz; the governor's levels measured 600 / 396 / 132 / 24 MHz.
 * Reset to prompt about 5.7 s: 2.5 s of LED stage flashes, 2.0 s PSRAM detection and test, 0.57 s panel set-up with no panel, 0.2 s shell start. Most of it can go (target: well under a second).
 * The shell binary copied into `/tmp` (PSRAM) and compared with `cmp`: identical. Namespaces: a union bind in `ns { }`, an `ns clean` template with `enter`, `with bind(...)`, `/proc/self/ns`. `/dev/random` from the TRNG.
-* USB drive (`usb set serial drive mtp`): the 64 KiB RAM disk is mounted by the desktop; 40 KB of random data written through the file system was found intact on the raw device (read with O_DIRECT). MTP: 200 KB both ways identical (about 300 KB/s to the board, 520 KB/s back). Found: a file over MTP is cut at 256 KB (`TMPFS_FILE_CAP`) and the PC is told it worked; `ls FILE` prints the file's contents.
+* USB drive (`usb set serial drive mtp`): the 64 KiB RAM disk is mounted by the desktop; 40 KB of random data written through the file system was found intact on the raw device (read with O_DIRECT). MTP: 200 KB both ways identical (about 300 KB/s to the board, 520 KB/s back). Found: a file over MTP is cut at 256 KB (`TMPFS_FILE_CAP`) and the PC is told it worked (fixed 2026-12-04: with PSRAM a file may fill the file-data heap, and a write that does not fit is answered Store_Full; docs/usb.md, mtpd); `ls FILE` prints the file's contents.
 
 The rest of this page was written before the board arrived. This page is the plan for the first
 power-up of the kit (a ProtoSupplies "Teensy 4.1 Fully Loaded" with 32 MB of

@@ -458,7 +458,11 @@ immediate coalescing, a 16-byte header per block. Everything the kernel
 allocates at run time comes from it: a kernel stack per thread, pipe
 buffers, the data of files in `/`, a 9P message buffer per mounted server,
 namespace tables, `exec`'s argument buffer, `rfork`'s copy of the caller's
-stack.
+stack. (File data goes first to a board's heap for it in external RAM, the
+Teensy's PSRAM; one file may then fill that heap, else it has at most the
+board's `TMPFS_MAX_CHUNKS` chunks: `FileMax` in `/proc/meminfo`. A write
+past either is refused, EFBIG at the largest file and ENOSPC when the
+memory is gone, and the writer is told once.)
 
 **The program arena** (`mm/parena.ad`): one block per process, first fit
 by address over *aligned* candidates. Its bookkeeping is a table in kernel

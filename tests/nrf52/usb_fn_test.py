@@ -468,6 +468,49 @@ try:
     _, code, _ = mtp(M, 0x100B, (newh,))
     t = uart.sh("ls /tmp")
     check(code == 0x2001 and t is not None and "frompc.txt" not in t, "mtp: DeleteObject: gone from /tmp")
+    # more than /tmp can take: the host is told the store is full (not OK),
+    # and no truncated file is left behind.  FileMax in /proc/meminfo is the
+    # largest file there: the board's chunks (the Feather: 64 KB, so the
+    # object is simply larger than a file may be), or the whole file-data
+    # heap in PSRAM (the Teensy: about 1 MB here, more than the emulated link
+    # carries in a test's time; there /tmp is first filled from the device
+    # itself, a file of two copies of /bin/hamsh among them, larger than the
+    # 256 KB a file was cut at before 2026-12-04, until a copy finds no
+    # room, and the object is 16 KB)
+    def meminfo(key):
+        mm = re.search(key + r":\s+(\d+) kB", uart.sh("cat /proc/meminfo") or "")
+        return int(mm.group(1)) * 1024 if mm else 0
+    fmax = meminfo("FileMax")
+    room = fmax
+    bigfile = True
+    if fmax > 128 * 1024:
+        t = uart.sh("cat /bin/hamsh /bin/hamsh > /tmp/fill0 ; wc -c /tmp/fill0 ; wc -c /bin/hamsh")
+        sz = [int(x) for x in re.findall(r"^\s*(\d+)\s", t or "", re.M)]
+        bigfile = len(sz) >= 2 and sz[0] == 2 * sz[1] and sz[0] > 256 * 1024
+        k = 1
+        while k < 12:                       # until a copy finds no room (the kernel heap takes file data too, after PSRAM)
+            t = uart.sh("cp /bin/hamsh /tmp/fill%d" % k, 60)
+            k += 1
+            if t is None or "short write" in t or "cannot" in t:
+                break
+        room = 0
+    big = bytes(range(256)) * ((room + 16384) // 256)
+    info = struct.pack("<IHHIHIIIIIIIHII", 0x10001, 0x3000, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + mtp_pstr("toobig.bin") + b"\0\0\0"
+    _, code, prm = mtp(M, 0x100C, (0x10001, 0xFFFFFFFF), info)
+    t0 = time.monotonic()
+    mtid[0] += 1
+    M.send(struct.pack("<IHHI", 12, 1, 0x100D, mtid[0]))
+    whole = struct.pack("<IHHI", 12 + len(big), 2, 0x100D, mtid[0]) + big
+    for k in range(0, len(whole), 16384):                # in pieces: one monitor line each
+        M.send(whole[k:k + 16384], zlp=(k + 16384 >= len(whole)))
+    hdr = M.read(12, 240)
+    code2 = struct.unpack("<IHHI", hdr)[2] if len(hdr) == 12 else None
+    if len(hdr) == 12:
+        M.read(struct.unpack("<I", hdr[:4])[0] - 12)
+    t = uart.sh("ls /tmp ; rm /tmp/fill0 /tmp/fill1 /tmp/fill2 /tmp/fill3 /tmp/fill4 /tmp/fill5 /tmp/fill6 /tmp/fill7 /tmp/fill8 /tmp/fill9 /tmp/fill10 /tmp/fill11", 60)
+    check(code == 0x2001 and code2 == 0x200C and t is not None and "toobig.bin" not in t and bigfile,
+          "mtp: SendObject of %d bytes, more than /tmp can take (FileMax %d kB, %d kB left): Store_Full (0x%04x), no truncated file left%s (%.0f s)"
+          % (len(big), fmax // 1024, room // 1024, code2 or 0, "" if fmax <= 128 * 1024 else "; a file of two copies of /bin/hamsh was whole" if bigfile else "; a file of two copies of /bin/hamsh was CUT", time.monotonic() - t0))
     st = ctl(0xA1, 0x67, 0, [f[0] for f in ifs if f[2] == 6][0], 4)
     check(st == b"\x04\x00\x01\x20", "mtp: GET_DEVICE_STATUS: OK (%r)" % st)
     # ---- net ----

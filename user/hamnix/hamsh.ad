@@ -20076,6 +20076,32 @@ def pyport_is_command(name: Ptr[uint8]) -> int32:
     return r
 
 
+def pyport_ns_fork(clean: int32, detached: int32) -> int32:
+    # ns / enter / spawn of the language: a child in a namespace of its own
+    # (a clean one, or a copy of this one), the shell's stdio given to it;
+    # rfork is vfork here: this returns in the shell when the child is done
+    flags: int32 = RFPROC | RFNAMEG
+    if clean != 0:
+        flags = RFPROC | RFCNAMEG
+    if detached != 0:
+        flags = flags | RFNOWAIT
+    _ns_capture_parent_stdio()
+    pid: int32 = sh_rfork(flags)
+    if pid == 0:
+        _ns_child_ensure_stdio(clean)
+    elif pid < 0:
+        errstr_pull_kernel()
+    return pid
+
+
+def pyport_exit(st: int64):
+    sys_exit(cast[uint64](st))
+
+
+def pyport_waitpid(pid: int32) -> int64:
+    return _waitpid(pid)
+
+
 def pyport_is_rtfunc(name: Ptr[uint8]) -> int32:
     # functions of the shell's runtime the language calls through it
     return _word_in_list("mounts binds errstr", name)

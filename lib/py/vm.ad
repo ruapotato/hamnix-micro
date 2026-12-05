@@ -14,14 +14,14 @@ from lib.py.obj import (
     py_list_new, py_llen, py_lget, py_lset, py_list_append, py_list_setlen, py_dict_new,
     py_dlen, py_dfill, py_dkey, py_dval, py_dict_set, py_dict_get, py_dict_find, py_dict_del,
     py_set_add, py_raise_c, py_raise_v, py_raise_obj, py_gc_point, py_gc, py_flush, py_out,
-    py_outc, py_err_out, py_memcpy, py_uid_next, py_hp,
+    py_outc, py_err_out, py_memcpy, py_uid_next, py_hp, py_gc_at,
     PT_NONE, PT_BOOL, PT_INT, PT_FLOAT, PT_STR, PT_BYTES, PT_RAW, PT_TUPLE, PT_ARR, PT_LIST,
     PT_DICT, PT_SET, PT_FSET, PT_BARR, PT_FUNC, PT_CODE, PT_CELL, PT_CLASS, PT_INST,
     PT_BOUND, PT_NATIVE, PT_MODULE, PT_GEN, PT_RANGE, PT_ITER, PT_SLICE, PT_PROP, PT_SMETH,
     PT_CMETH, PT_SUPER, V_NONE, V_TRUE, V_FALSE, R_EXC, R_EXCS, R_MAIN, R_BUILTINS, py_intr,
     R_MODULES, R_TB, R_STOPV, R_TYPES, R_PATH, E_BASE, E_EXC, E_TYPE, E_NAME, E_ATTR,
     E_RUNTIME, E_RECURSION, E_STOPITER, E_GENEXIT, E_UNBOUND, E_IMPORT, E_VALUE, E_SYSEXIT,
-    E_ASSERT, E_KBINT, E_MODNF, E_INDEX, E_SYNTAX, E_MEMORY,
+    E_ASSERT, E_KBINT, E_MODNF, E_INDEX, E_SYNTAX, E_MEMORY, E_OS,
 )
 from lib.py.lex import (
     O_ADD, O_SUB, O_MUL, O_LT, O_GT, O_LE, O_GE, O_EQ, O_NE, O_IN, O_NOTIN, O_IS, O_ISNOT,
@@ -44,7 +44,7 @@ from lib.py.code import (
     OP_SETUP_EXCEPT, OP_SETUP_FINALLY, OP_POP_BLOCK, OP_POP_EXCEPT, OP_RERAISE, OP_RAISE,
     OP_SETUP_WITH, OP_WITH_EXIT, OP_WITH_EXC, OP_LOAD_BUILD_CLASS, OP_IMPORT_NAME,
     OP_IMPORT_FROM, OP_IMPORT_STAR, OP_FORMAT, OP_BUILD_STRING, OP_SHELL, OP_LIST_EXTEND,
-    OP_CMD, OP_SHQUOTE, OP_LOAD_SHNAME, OP_ISVAR,
+    OP_CMD, OP_SHQUOTE, OP_LOAD_SHNAME, OP_ISVAR, OP_NS_FORK, OP_NS_EXIT, OP_NS_WAIT, OP_NS_TPL, OP_NS_FN,
     OP_SET_UPDATE, OP_DICT_UPDATE, OP_LIST_TO_TUPLE, OP_LOAD_ASSERT, OP_EXC_MATCH,
     B_EXCEPT, B_FINALLY, B_WITH, B_HANDLER,
 )
@@ -59,7 +59,10 @@ from lib.py.ops import (
     N_INIT_SUBCLASS, N_MODULE, N_QUALNAME, N_FILE, N_MAIN, IT_SEQ, IT_RANGE,
 )
 from lib.py.comp import py_compile, py_syntax_line
-from lib.py.cmd import py_run_cmd, py_shquote, py_shname, py_command_value, py_cmd_shadowed, py_command_value_run, py_shell_eval
+from lib.py.cmd import (
+    py_run_cmd, py_shquote, py_shname, py_command_value, py_cmd_shadowed, py_command_value_run, py_shell_eval,
+    py_ns_template, py_ns_fn, py_ns_clean, py_last_status, py_set_status,
+)
 
 extern def pyport_shell(line: Ptr[uint8], n: uint64) -> int32     # run a hamsh command line: its status
 extern def pyport_read_file(path: Ptr[uint8], n_out: Ptr[uint64]) -> uint64   # the file's bytes (stable until pyport_read_done), 0 = none
@@ -1659,6 +1662,61 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
             rr = V_NONE
         py_stk[py_sp - 1] = rr
         return cast[int64](ip) + 2
+    if op == OP_NS_FORK:
+        # the child borrows this memory while the shell waits (rfork is
+        # vfork here): it must not move the heap (no collection in it), and
+        # the shell takes its own stack and frame back when the child is done
+        nfl: uint32 = cast[uint32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
+        py_stk[fb + F_IP] = _si(cast[int64](ip))
+        clean: int32 = cast[int32]((nfl & 1) != 0)
+        if (nfl & 2) != 0:
+            c0: int32 = py_ns_clean(_top())
+            if c0 < 0:
+                return -1
+            if c0 != 0:
+                clean = 1
+        sp0: uint64 = py_sp
+        fp0: int64 = py_fp
+        gc0: uint64 = py_gc_at
+        pid: int32 = pyport_ns_fork(clean, cast[int32]((nfl & 8) != 0))
+        if pid == 0:
+            py_gc_at = 0xFFFFFFFFFFFF
+            _push(py_mkint(0))
+            return cast[int64](ip) + 2
+        py_sp = sp0
+        py_fp = fp0
+        py_gc_at = gc0
+        if pid < 0:
+            py_raise_c(E_OS, "a namespace could not be made (rfork)")
+            return -1
+        _push(py_mkint(cast[int64](pid)))
+        return cast[int64](ip) + 2
+    if op == OP_NS_EXIT:
+        nb2: uint32 = cast[uint32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
+        st3: int64 = py_last_status()
+        if nb2 != 0:
+            py_print_exc(_top())
+            st3 = 1
+        py_flush()
+        pyport_exit(st3)
+        return -1
+    if op == OP_NS_WAIT:
+        wp: int64 = py_intval(_pop())
+        py_set_status(pyport_waitpid(cast[int32](wp)))
+        return cast[int64](ip) + 1
+    if op == OP_NS_TPL:
+        tc: uint32 = cast[uint32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
+        tv: uint32 = py_ns_template(_top(), tc)
+        if tv == 0:
+            return -1
+        py_stk[py_sp - 1] = tv
+        return cast[int64](ip) + 2
+    if op == OP_NS_FN:
+        fv: uint32 = py_ns_fn(_top())
+        if fv == 0:
+            return -1
+        py_stk[py_sp - 1] = fv
+        return cast[int64](ip) + 1
     if op == OP_ISVAR:
         inm: uint32 = _cname(code, _rd16(bc, ip + 1))
         iv: uint32 = 0
@@ -2123,6 +2181,10 @@ def py_run_code(code: uint32, globals: uint32) -> uint32:
         return 0
     return py_call_n(0, 0)
 
+
+extern def pyport_ns_fork(clean: int32, detached: int32) -> int32
+extern def pyport_exit(st: int64)
+extern def pyport_waitpid(pid: int32) -> int64
 
 py_rel_p: uint64 = 0      # a source to give back (pyport_read_done) once compiled
 py_rel_n: uint64 = 0

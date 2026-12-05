@@ -135,3 +135,7 @@ long pyport_eval(const char *line, unsigned long n, unsigned long *out) { return
 void pyport_eval_item(unsigned long i, unsigned long *out) { out[0] = 0; out[1] = 0; }
 void pyport_render(unsigned long i, unsigned long *out) { out[0] = (unsigned long)""; out[1] = 0; }
 long pyport_is_rtfunc(const char *name) { return 0; }
+/* namespaces: a plain fork on the PC */
+long pyport_ns_fork(long clean, long detached) { fflush(stdout); return fork(); }
+void pyport_exit(long st) { fflush(stdout); _exit((int)st); }
+long pyport_waitpid(long pid) { int st = 0; waitpid((pid_t)pid, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 1; }

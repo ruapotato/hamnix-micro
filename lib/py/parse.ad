@@ -92,6 +92,8 @@ PN_DEF: uint32 = 63        # a: name, b: args, c: body, d: decorators
 PN_CLASS: uint32 = 64      # a: name, b: bases (call args), c: body, d: decorators
 PN_SHELL: uint32 = 65      # (unused)
 PN_CMD: uint32 = 66        # a command line: a: parts (PN_CONST strs, PN_EXPAND), b: 1 = capture its output (a value) | 2 = a name alone; c: the first word (a name) or 0
+PN_NS: uint32 = 69         # ns/enter/spawn: a: the block, b: flags (NSF_*), c: the template (enter, spawn) or 0
+PN_NSTPL: uint32 = 70      # a namespace template: a: a PN_DEF of its block, b: 1 = clean
 PN_EITHER: uint32 = 68     # a: an expression statement, b: the same line as a command (PN_EXPR), c: the name that decides
 PN_EXPAND: uint32 = 67     # $name / ${expr} in a command line: a: the expression (c = 1: a is the name), b: 1 inside "..."
 
@@ -284,6 +286,12 @@ def ps_statement() -> uint32:
     while py_shell_syntax != 0 and _isop(O_SEMI) != 0:
         # `def f() { } ; def g() { }`: a ; after a block
         lx_next()
+    if py_shell_syntax != 0:
+        nw: int32 = _ns_word_here()
+        if nw == 1:
+            return _p_ns(0)
+        if nw == 2:
+            return _p_with_ns()
     if lx_kind == PK_INDENT:
         lx_fail("unexpected indent")
         return 0
@@ -334,7 +342,7 @@ def _p_simple_line() -> uint32:
             lx_next()
             if lx_kind == PK_NEWLINE or lx_kind == PK_EOF:
                 break
-            if py_shell_syntax != 0 and _compound_kw() != 0:
+            if py_shell_syntax != 0 and (_compound_kw() != 0 or _ns_word_here() != 0):
                 # `{ k = k + 1 ; if k > 5 { break } }`: in braces a compound
                 # statement may follow a `;`
                 return head
@@ -1024,6 +1032,9 @@ def _p_expr_stmt() -> uint32:
                 lx_next()
                 if _iskw(KW_YIELD) != 0:
                     v = _p_yield()
+                elif py_shell_syntax != 0 and _ns_word_here() == 1 and _word_at(lx_tstart, "enter") == 0:
+                    # `box = ns clean { ... }`: a template; `p = spawn box { }`: its pid
+                    v = _p_ns(1)
                 elif py_shell_syntax != 0 and lx_kind == PK_NAME and (_words_follow() != 0 or _is_rt_value_word() != 0):
                     # `files = ls -l /tmp`: the rest of the line is a command;
                     # `box = ns clean { ... }`: a value the runtime makes
@@ -2100,15 +2111,6 @@ def _cmd_at_start() -> int32:
         # `> file`, `| x`, `;`, `! cmd`, `!!`, a backquote: the shell's
         return 1
     if k == PK_NAME:
-        if _word_at(lx_tstart, "ns") != 0 or _word_at(lx_tstart, "enter") != 0 or _word_at(lx_tstart, "spawn") != 0:
-            # namespaces: ns [clean] { }, enter T { }, spawn T { } (and with
-            # a colon and an indented block)
-            wl: uint64 = 5
-            if _src(lx_tstart + 1) == 115:
-                wl = 2
-            p6: uint64 = _skip_bl(lx_tstart + wl, lx_end)
-            if _src(p6) != 61 and _src(p6) != 40 and _src(p6) != 46 and _src(p6) != 91:
-                return 1
         lx_peek()
         nk: int32 = lx_peek_kind()
         no: int32 = lx_peek_op()
@@ -2777,7 +2779,7 @@ def _is_rt_value_word() -> int32:
     # the current token is a word whose line the shell's runtime makes a
     # value of: ns, spawn, mount
     p: uint64 = lx_tstart
-    if _word_at(p, "ns") != 0 or _word_at(p, "spawn") != 0 or _word_at(p, "mount") != 0:
+    if _word_at(p, "mount") != 0:
         return 1
     return 0
 
@@ -2901,3 +2903,161 @@ def _env_prefix(p: uint64) -> int32:
         if for_kw[i] == 32:
             i = i + 1
     return 1
+
+
+# --- namespaces (docs/namespaces.md) ----------------------------------------
+NSF_CLEAN: uint32 = 1      # ns clean / enter clean: a hermetic base
+NSF_ENTER: uint32 = 2      # enter T { }: T applied first
+NSF_SPAWN: uint32 = 4      # spawn T { }: the pid is the value
+NSF_DETACHED: uint32 = 8   # spawn detached: not waited for
+NSF_VALUE: uint32 = 16     # (spawn) its value is wanted
+
+
+def _ns_word_here() -> int32:
+    # 1: the statement is ns/enter/spawn (not `ns = 3`, `ns(x)`, `ns.x`);
+    # 2: `with bind(`, `with mount(`, `with enter(`; else 0
+    if lx_kind == PK_KW and lx_op == KW_WITH:
+        p5: uint64 = _skip_bl(lx_tstart + 4, lx_end)
+        if _word_at_paren(p5, "bind") != 0 or _word_at_paren(p5, "mount") != 0 or _word_at_paren(p5, "enter") != 0:
+            return 2
+        return 0
+    if lx_kind != PK_NAME:
+        return 0
+    wl: uint64 = 0
+    if _word_at(lx_tstart, "ns") != 0:
+        wl = 2
+    elif _word_at(lx_tstart, "enter") != 0 or _word_at(lx_tstart, "spawn") != 0:
+        wl = 5
+    else:
+        return 0
+    p6: uint64 = _skip_bl(lx_tstart + wl, lx_end)
+    c: uint8 = _src(p6)
+    if c == 61 or c == 40 or c == 46 or c == 91 or c == 44 or c == 41:
+        return 0
+    if wl == 5 and (c == 10 or c == 0 or c == 59):
+        return 0
+    return 1
+
+
+def _p_ns(value: int32) -> uint32:
+    # ns [clean] BLOCK | enter [clean] T BLOCK | spawn [detached] T BLOCK;
+    # value: an expression (a template, a pid)
+    line: int32 = lx_tline
+    isns: int32 = _word_at(lx_tstart, "ns")
+    isspawn: int32 = _word_at(lx_tstart, "spawn")
+    lx_next()
+    flags: uint32 = 0
+    if lx_kind == PK_NAME and (_word_at(lx_tstart, "clean") != 0 or (isspawn != 0 and _word_at(lx_tstart, "detached") != 0)):
+        if _word_at(lx_tstart, "clean") != 0:
+            flags = NSF_CLEAN
+        else:
+            flags = NSF_DETACHED
+        lx_next()
+    t: uint32 = 0
+    if isns == 0:
+        t = p_test()
+        if t == 0:
+            return 0
+        flags = flags | NSF_ENTER
+        if isspawn != 0:
+            flags = flags | NSF_SPAWN
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    if isns != 0 and value != 0:
+        # a template: its block as a function, run in the namespace's child
+        d: uint32 = pn_new(PN_DEF)
+        pn_setline(d, line)
+        pn_seta(d, py_intern_cstr("<namespace>"))
+        pn_setc(d, b)
+        x: uint32 = pn_mk(PN_NSTPL, d, flags & NSF_CLEAN, 0)
+        pn_setline(x, line)
+        return x
+    if value != 0:
+        flags = flags | NSF_VALUE
+    n: uint32 = pn_mk(PN_NS, b, flags, t)
+    pn_setline(n, line)
+    return n
+
+
+def _p_with_ns() -> uint32:
+    # with bind(SRC, DST) [as NAME] BLOCK, with mount(...), with enter(T):
+    # the block in a namespace of its own with that bind or mount made
+    line: int32 = lx_tline
+    lx_next()
+    isenter: int32 = _word_at(lx_tstart, "enter")
+    ismount: int32 = _word_at(lx_tstart, "mount")
+    lx_next()
+    if _isop(O_LPAR) == 0:
+        lx_fail("expected '('")
+        return 0
+    first: uint32 = 0
+    t: uint32 = 0
+    if isenter != 0:
+        lx_next()
+        t = p_test()
+        if t == 0 or _expect_op(O_RPAR, "expected ')'") == 0:
+            return 0
+    else:
+        s: uint64 = lx_tstart + 1
+        c: uint64 = _close_paren(s, lx_end)
+        if c >= lx_end:
+            lx_fail("expected ')'")
+            return 0
+        # the words between the parentheses, the commas made blanks
+        cm: uint32 = 0
+        if ismount != 0:
+            cm = pn_mk(PN_CONST, py_str_cstr("mount "), 0, 0)
+        else:
+            cm = pn_mk(PN_CONST, py_str_cstr("bind "), 0, 0)
+        tail: uint32 = cm
+        a: uint64 = s
+        q: uint8 = 0
+        i: uint64 = s
+        while i <= c:
+            ch: uint8 = 0
+            if i < c:
+                ch = lx_src[i]
+            if q != 0:
+                if ch == q:
+                    q = 0
+            elif ch == 39 or ch == 34:
+                q = ch
+            elif ch == 44 or i == c:
+                part: uint32 = _p_cmd_range(a, i, 0, line)
+                if part == 0:
+                    return 0
+                if pn_a(part) != 0:
+                    pn_setnext(tail, pn_a(part))
+                    while pn_next(tail) != 0:
+                        tail = pn_next(tail)
+                if i < c:
+                    sp: uint32 = pn_mk(PN_CONST, py_str_cstr(" "), 0, 0)
+                    pn_setnext(tail, sp)
+                    tail = sp
+                a = i + 1
+            i = i + 1
+        cmd: uint32 = pn_new(PN_CMD)
+        pn_setline(cmd, line)
+        pn_seta(cmd, cm)
+        first = pn_mk(PN_EXPR, cmd, 0, 0)
+        pn_setline(first, line)
+        lx_seek(c + 1, line + _nl_count(s, c))
+    if _iskw(KW_AS) != 0:
+        lx_next()
+        if lx_kind != PK_NAME:
+            lx_fail("expected a name after 'as'")
+            return 0
+        lx_next()
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    flags: uint32 = 0
+    if isenter != 0:
+        flags = NSF_ENTER
+    else:
+        pn_setnext(first, b)
+        b = first
+    n: uint32 = pn_mk(PN_NS, b, flags, t)
+    pn_setline(n, line)
+    return n

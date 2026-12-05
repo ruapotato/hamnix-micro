@@ -19,6 +19,22 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_unlink(path: Ptr[char]) -> int32
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+
+
+# Hamnix Micro (2026-12-04): is the path a directory?  From its 9P stat
+# record: the qid type's QTDIR bit (byte 8) or the mode's DMDIR bit.
+mv_st: Array[512, uint8]
+mv_dst: Array[256, uint8]
+
+
+def mv_is_dir(path: Ptr[char]) -> int32:
+    n: int64 = sys_stat_p9(cast[Ptr[uint8]](path), &mv_st[0], 512)
+    if n < 25:
+        return 0
+    if (mv_st[8] & 0x80) != 0 or (mv_st[24] & 0x80) != 0:
+        return 1
+    return 0
 
 
 # CP_BUF (one read or write): boards/<board>/progs.ad
@@ -44,6 +60,40 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return 1
     src: Ptr[char] = cast[Ptr[char]](argv[1])
     dst: Ptr[char] = cast[Ptr[char]](argv[2])
+    # A directory is not moved (its listing was copied as a file's text
+    # until 2026-12-04); a file moved onto a directory lands inside it as
+    # DIR/NAME, as POSIX mv does.
+    if mv_is_dir(src) != 0:
+        write_str(2, "mv: ")
+        write_str(2, cast[Ptr[uint8]](src))
+        write_str(2, " is a directory (not moved)\n")
+        return 1
+    if mv_is_dir(dst) != 0:
+        base: uint64 = 0
+        k: uint64 = 0
+        sp: Ptr[uint8] = cast[Ptr[uint8]](src)
+        while sp[k] != 0:
+            if sp[k] == 47:
+                base = k + 1
+            k = k + 1
+        dp: Ptr[uint8] = cast[Ptr[uint8]](dst)
+        dl: uint64 = strlen_u8(dp)
+        if dl + 1 + (k - base) + 1 > 256:
+            write_str(2, "mv: path too long\n")
+            return 1
+        k = 0
+        while k < dl:
+            mv_dst[k] = dp[k]
+            k = k + 1
+        if dl == 0 or mv_dst[dl - 1] != 47:
+            mv_dst[dl] = 47
+            dl = dl + 1
+        while sp[base] != 0:
+            mv_dst[dl] = sp[base]
+            dl = dl + 1
+            base = base + 1
+        mv_dst[dl] = 0
+        dst = cast[Ptr[char]](&mv_dst[0])
     in_fd: int32 = sys_open(src)
     if in_fd < 0:
         write_str(2, "mv: cannot open ")

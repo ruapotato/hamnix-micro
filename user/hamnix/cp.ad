@@ -36,7 +36,8 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_mkdir(path: Ptr[char]) -> int32
-from lib.p9 import p9_listdir, p9_chan_dir_mode
+extern def sys_stat_p9(path: Ptr[uint8], buf: Ptr[uint8], nbuf: uint64) -> int64
+from lib.p9 import p9_listdir
 
 
 # CP_BUF (one read or write) and CP_LIST_CAP (a directory's names, per level
@@ -167,13 +168,19 @@ def copy_file(src: Ptr[char], dst: Ptr[char]) -> int32:
 # (real directories) and returns -1 for any other backing (regular
 # files), so a 0 return is a reliable "this is a directory". Mirrors
 # user/tar.ad's fixed path_is_dir (commit 0371b1fa).
+#
+# Hamnix Micro (2026-12-04): the Dir-record probe refused directories of
+# the RAM file system (/tmp) too, so cp -r copied a /tmp directory's
+# listing as a file.  The 9P stat record says it plainly: the qid type's
+# QTDIR bit (byte 8) or the mode's DMDIR bit (bit 31 of bytes 21..24).
+cp_st: Array[512, uint8]
+
+
 def path_is_dir(path: Ptr[char]) -> int32:
-    fd: int32 = sys_open(path)
-    if fd < 0:
+    n: int64 = sys_stat_p9(cast[Ptr[uint8]](path), &cp_st[0], 512)
+    if n < 25:
         return 0
-    r: int32 = p9_chan_dir_mode(fd, 1, path)
-    sys_close(fd)
-    if r == 0:
+    if (cp_st[8] & 0x80) != 0 or (cp_st[24] & 0x80) != 0:
         return 1
     return 0
 
@@ -343,8 +350,15 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     dst: Ptr[char] = cast[Ptr[char]](argv[cast[uint64](dst_idx)])
 
     if recursive == 0:
+        # A directory without -r is refused, as POSIX cp does (until
+        # 2026-12-04 its listing was copied as if it were a file's text).
+        if path_is_dir(src) != 0:
+            write_str(2, "cp: ")
+            write_str(2, cast[Ptr[uint8]](src))
+            write_str(2, " is a directory (not copied; cp -r copies it)\n")
+            return 1
         # Single-file mode. If DST is an existing directory (tested
-        # reliably via p9_chan_dir_mode — a p9_listdir probe also
+        # reliably via its stat record — a p9_listdir probe also
         # succeeds on a regular file and would misroute the copy), land
         # the copy INSIDE it as DST/<basename SRC>; otherwise copy to
         # DST verbatim (creating or overwriting a plain file).

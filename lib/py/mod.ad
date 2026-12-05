@@ -16,7 +16,7 @@ from lib.py.obj import (
     py_tset, py_list_new, py_llen, py_lget, py_lset, py_list_append, py_list_setlen,
     py_dict_new, py_dlen, py_dfill, py_dkey, py_dval, py_dict_set, py_dict_get,
     py_dict_find, py_dict_del, py_raise_c, py_raise_v, py_raise_obj, py_memcpy, py_flush,
-    py_init_heap, py_gc, py_hp, py_hcap, py_live, py_gcs, py_stkcap, py_ofd, py_out, py_outc,
+    py_init_heap, py_gc, py_gc_point, py_intr, py_hp, py_hcap, py_live, py_gcs, py_stkcap, py_ofd, py_out, py_outc,
     py_err_out,
     PT_STR, PT_BYTES, PT_TUPLE, PT_LIST, PT_DICT, PT_SET, PT_MODULE, PT_INST, PT_CLASS,
     PT_NATIVE, PT_FUNC, PT_FLOAT, V_NONE, V_TRUE, V_FALSE, R_MODULES, R_BUILTINS, R_EXC,
@@ -32,7 +32,8 @@ from lib.py.ops import (
 )
 from lib.py.vm import (
     py_call0, py_call1, py_call2, py_call_n, py_exc_now, py_exc_clear, py_exc_args,
-    py_exc_new, py_print_exc, py_exec_source, py_run_code, py_handled, py_fp, F_GLOBALS,
+    py_exc_new, py_print_exc, py_exec_source, py_run_code, py_handled, py_fp, F_GLOBALS, py_vm_idle,
+    py_rel_p, py_rel_n,
     py_err_bytes, py_calls,
 )
 from lib.py.comp import py_compile, py_syntax_line, py_comp_file
@@ -1465,7 +1466,7 @@ def py_run_file(path: Ptr[uint8]) -> int32:
     n: uint64 = 0
     src: uint64 = pyport_read_file(path, &n)
     if src == 0:
-        py_err_out("hamsh: python: cannot open ")
+        py_err_out("hamsh: cannot open ")
         py_err_out(path)
         py_err_out("\n")
         return 2
@@ -1497,9 +1498,51 @@ def py_run_file(path: Ptr[uint8]) -> int32:
         pyport_read_done(src, n)
         return 1
     py_dict_set(g, py_name(N_FILE), fn)
+    py_rel_p = src
+    py_rel_n = n
     r: uint32 = py_exec_source(cast[Ptr[uint8]](src), n, fn, g, 0)
-    pyport_read_done(src, n)
+    if py_rel_p != 0:
+        pyport_read_done(src, n)
+        py_rel_p = 0
     return _finish(r)
+
+
+def py_run_text_rel(src: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:
+    # py_run_text, and src given back to the port (pyport_read_done) as soon
+    # as it is compiled
+    py_rel_p = cast[uint64](src)
+    py_rel_n = n
+    r: int32 = py_run_text(src, n, repl, fname)
+    if py_rel_p != 0:
+        pyport_read_done(py_rel_p, py_rel_n)
+        py_rel_p = 0
+    return r
+
+
+def py_run_text(src: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:
+    # hamsh source with a file name for its tracebacks
+    if py_vm_idle() != 0:
+        py_intr = 0
+        # between two lines nothing but the roots is live: a safe point
+        # (the prompt runs no loop and no call for many lines)
+        py_gc_point()
+    g: uint32 = _main_globals()
+    if g == 0:
+        return 1
+    fn: uint32 = py_str_cstr(fname)
+    if fn == 0:
+        return _finish(0)
+    r: uint32 = py_exec_source(src, n, fn, g, repl)
+    return _finish(r)
+
+
+py_exit_asked: int32 = 0      # the last run ended with SystemExit (exit)
+
+
+def py_take_exit() -> int32:
+    r: int32 = py_exit_asked
+    py_exit_asked = 0
+    return r
 
 
 def py_run_string(src: Ptr[uint8], n: uint64, repl: int32) -> int32:
@@ -1519,6 +1562,7 @@ def _finish(r: uint32) -> int32:
         return 0
     e: uint32 = py_exc_now()
     if py_exc_is(e, E_SYSEXIT) != 0:
+        py_exit_asked = 1
         a: uint32 = py_exc_args(e)
         py_exc_clear()
         if a == 0 or py_tlen(a) == 0 or py_tget(a, 0) == V_NONE:
@@ -1558,8 +1602,8 @@ def _print_syntax(e: uint32):
     if a != 0 and py_tlen(a) > 0:
         py_sb_addstr(sb, py_tget(a, 0))
     py_sb_addc(sb, "\n")
+    # (py_sb_end drops the buffer and e above it)
     s: uint32 = py_sb_end(sb, PT_STR)
-    py_pop()
     if s != 0:
         py_err_bytes(py_sptr(s), py_slen(s))
 

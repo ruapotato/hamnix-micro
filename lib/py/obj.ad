@@ -79,6 +79,7 @@ py_rsize:  uint64 = 0      # its size
 py_stk:    Ptr[uint32]     # the VM's value stack (bottom of the region)
 py_stkcap: uint64 = 0      # in values
 py_sp:     uint64 = 0      # values in use
+py_intr:   int32 = 0       # Ctrl-C came (the port's note handler): KeyboardInterrupt at the next loop turn or call
 py_mem:    Ptr[uint8]      # the heap: offset 0
 py_hp:     uint64 = 0      # the next free offset
 py_hcap:   uint64 = 0      # the heap's size in bytes
@@ -110,6 +111,7 @@ py_uid_next: uint32 = 1
 def py_init_heap(stack_values: uint64, heap_bytes: uint64) -> int32:
     py_stkcap = stack_values
     py_hcap = (heap_bytes + 7) & 0xFFFFFFFFFFFFFFF8
+    py_hcap0 = py_hcap
     py_rsize = py_stkcap * 4 + py_hcap
     a: uint64 = pyport_mem(py_rsize)
     if a == 0:
@@ -203,6 +205,26 @@ def _py_grow_heap(need: uint64) -> int32:
     py_rsize = py_stkcap * 4 + n
     _py_bind()
     return 1
+
+
+py_hcap0: uint64 = 0       # the heap's size at the start (it is not trimmed below)
+
+
+def py_trim():
+    # Between two lines, after a collection: the heap back to half again
+    # what is live (not below its start size), so that the port can take
+    # the memory back.  Only where nothing runs.
+    py_gc()
+    want: uint64 = (py_hp + py_hp / 2 + 4095) & 0xFFFFFFFFFFFFF000
+    if want < py_hcap0:
+        want = py_hcap0
+    if want < py_hcap - py_hcap / 4:
+        py_hcap = want
+        py_rsize = py_stkcap * 4 + py_hcap
+    n: uint64 = py_live * 2
+    if n < py_live + 16384:
+        n = py_live + 16384
+    py_gc_at = n
 
 
 def py_alloc(tag: uint32, body: uint64) -> uint32:
@@ -1227,7 +1249,7 @@ def py_gc():
 
 
 # What the heap may grow to before the next collection.
-py_gc_at: uint64 = 32768
+py_gc_at: uint64 = 12288
 
 
 def py_gc_point() -> int32:

@@ -1306,13 +1306,27 @@ Looked at and left out, with the reason:
 | `whoami`, `id` | one user, uid 1, and no names (`setuid` alone prints the uid; the kernel refuses a change: "there is one user") |
 | `dmesg` | the kernel keeps no log: its messages go to the console as they happen; a ring for them would be kernel RAM taken for good |
 | `test`, `[` | the shell's `if` takes expressions (`if n == 42 { }`, `if $(cat /dev/gpio/26) == "0"`); `[` starts a list in its language |
-| `xargs` | `for w in $(cmd) { ... }` does it in the shell, without a process per batch |
+| `xargs` | `for w in $(cmd) { ... }` (a command result gives its lines) does it in the shell, without a process per batch |
 | `find`, `du` | a walk of the tree with a table of names per level: 2-3 KB each of the 20 KB left; `ls -l` gives sizes, `df` the totals |
 | `diff` | a line diff needs both files in RAM and a table between them; `cmp` answers "are they the same, and where not" |
 | `xxd`, `hexdump` | `od` prints hex bytes, 16 a line |
 | `yes` | writes until the reader of its pipe has gone; seldom wanted here, and `for i in range(N) { echo y }` does it in the shell |
 | `top` | a screen that redraws: `ps` and `uptime` give the snapshot, `idlestat N` the idle share over N seconds |
-| `env NAME=V CMD` | `export NAME=V` then `CMD`, or `ns { }` for a namespace of its own |
+| `env NAME=V CMD` | `NAME=V CMD` (the environment of one command, since 2026-12-04), or `ns { }` for a namespace of its own |
+
+### 8.7 The shell's language
+
+Since 2026-12-04 hamsh is one language, Python with commands in it, on
+the QEMU boards and the Teensy ([`hamsh-python.md`](hamsh-python.md)): a
+line that is not a Python statement or expression is a command with
+arguments (its arguments are words); a command is a value (`files = ls
+/bin`, then `for f in files { }`); blocks are in braces or indented, the
+colon optional; `$name`, `${expr}` and `$( )` put values and output into
+a command line; scripts (`hamsh FILE`, `source FILE`) are the same
+language; Ctrl-C interrupts a loop of the language as it does a program.
+MicroPython programs run with small edits at most (`import machine` works
+over the device files). The Feather keeps the shell's earlier language
+until the engine fits there.
 
 ## 9. Namespaces
 

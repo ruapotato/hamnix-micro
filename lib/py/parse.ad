@@ -15,7 +15,8 @@ from lib.py.obj import (
 from lib.py.lex import (
     lx_next, lx_peek, lx_peek_kind, lx_peek_op, lx_fail, lx_kind, lx_op, lx_val, lx_tline,
     lx_fs, lx_fe, lx_fraw, lx_failed, lx_src, lx_end, lx_pos, lx_line, lx_bol, lx_depth,
-    lx_decode, lx_tstart, lx_dedents, lx_eofnl, lx_nind,
+    lx_decode, lx_tstart, lx_dedents, lx_eofnl, lx_nind, lx_block_open, lx_glued, lx_seek,
+    lx_nbk, lx_isid, lx_isid0, lx_peek_glued, lx_peek_start, lx_err, lx_lk_push, lx_lk_pop,
     PK_EOF, PK_NEWLINE, PK_INDENT, PK_DEDENT, PK_NAME, PK_NUM, PK_STR, PK_BYTES, PK_FSTR,
     PK_OP, PK_KW, PK_SHELL, PK_ERR,
     O_LPAR, O_RPAR, O_LSQB, O_RSQB, O_LBRACE, O_RBRACE, O_COMMA, O_COLON, O_SEMI, O_DOT,
@@ -89,7 +90,10 @@ PN_WITH: uint32 = 61       # a: items, b: body
 PN_WITHITEM: uint32 = 62   # a: expr, b: target or 0
 PN_DEF: uint32 = 63        # a: name, b: args, c: body, d: decorators
 PN_CLASS: uint32 = 64      # a: name, b: bases (call args), c: body, d: decorators
-PN_SHELL: uint32 = 65      # a: the command line (str)
+PN_SHELL: uint32 = 65      # (unused)
+PN_CMD: uint32 = 66        # a command line: a: parts (PN_CONST strs, PN_EXPAND), b: 1 = capture its output (a value) | 2 = a name alone; c: the first word (a name) or 0
+PN_EITHER: uint32 = 68     # a: an expression statement, b: the same line as a command (PN_EXPR), c: the name that decides
+PN_EXPAND: uint32 = 67     # $name / ${expr} in a command line: a: the expression (c = 1: a is the name), b: 1 inside "..."
 
 # --- the tree -------------------------------------------------------------------
 _pn_raw: uint32 = 0       # the raw object
@@ -258,6 +262,7 @@ def _ok() -> int32:
 
 # --- statements -------------------------------------------------------------------
 def ps_start():
+    ps_nbrace = 0
     # first token of the input; the tree's raw object of an earlier compile
     # may have been collected since
     _pn_raw = 0
@@ -276,6 +281,9 @@ def ps_at_eof() -> int32:
 
 def ps_statement() -> uint32:
     # one statement (a compound one, or the simple ones of a line chained)
+    while py_shell_syntax != 0 and _isop(O_SEMI) != 0:
+        # `def f() { } ; def g() { }`: a ; after a block
+        lx_next()
     if lx_kind == PK_INDENT:
         lx_fail("unexpected indent")
         return 0
@@ -293,6 +301,8 @@ def ps_statement() -> uint32:
         if k == KW_TRY:
             return _p_try()
         if k == KW_WITH:
+            if py_shell_syntax != 0 and _cmd_at_start() == 1:
+                return _p_simple_line()
             return _p_with()
         if k == KW_DEF:
             return _p_def(0)
@@ -324,18 +334,26 @@ def _p_simple_line() -> uint32:
             lx_next()
             if lx_kind == PK_NEWLINE or lx_kind == PK_EOF:
                 break
+            if py_shell_syntax != 0 and _compound_kw() != 0:
+                # `{ k = k + 1 ; if k > 5 { break } }`: in braces a compound
+                # statement may follow a `;`
+                return head
             continue
         break
     if lx_kind == PK_NEWLINE:
         lx_next()
-    elif lx_kind != PK_EOF and lx_kind != PK_DEDENT:
+    elif lx_kind != PK_EOF and lx_kind != PK_DEDENT and _isop(O_RBRACE) == 0:
         lx_fail("invalid syntax")
         return 0
     return head
 
 
+_blk_colon: int32 = 0
+
+
 def _p_block() -> uint32:
-    # after the ':' of a compound statement
+    # after the ':' of a compound statement (_blk_colon) or a header
+    # without one
     if lx_kind != PK_NEWLINE:
         return _p_simple_line()
     lx_next()
@@ -343,6 +361,16 @@ def _p_block() -> uint32:
         lx_fail("expected an indented block")
         return 0
     lx_next()
+    if _isop(O_LBRACE) != 0 and _blk_colon == 0:
+        # an indented `{ }` block (after a colon it is a display)
+        bb: uint32 = _brace_block()
+        if bb == 0:
+            return 0
+        while lx_kind == PK_NEWLINE:
+            lx_next()
+        if lx_kind == PK_DEDENT:
+            lx_next()
+        return bb
     head: uint32 = 0
     tail: uint32 = 0
     while lx_kind != PK_DEDENT and lx_kind != PK_EOF:
@@ -365,12 +393,86 @@ def _p_block() -> uint32:
 
 
 def _colon_block() -> uint32:
-    if _expect_op(O_COLON, "expected ':'") == 0:
+    # the body of a compound statement: `:` and a line or an indented
+    # suite, or `{ ... }` (the brace on this line or the next), or, without
+    # the colon, an indented suite (hamsh: the colon is optional)
+    b: uint32 = 0
+    if _isop(O_COLON) != 0:
+        lx_next()
+        if _isop(O_LBRACE) != 0:
+            return _brace_block()
+        _blk_colon = 1
+        b = _p_block()
+    elif _isop(O_LBRACE) != 0:
+        return _brace_block()
+    elif lx_kind == PK_NEWLINE:
+        k: int32 = lx_peek_kind()
+        if k == PK_OP and lx_peek_op() == O_LBRACE:
+            lx_next()
+            return _brace_block()
+        if k == PK_INDENT:
+            _blk_colon = 0
+            b = _p_block()
+        else:
+            lx_fail("expected ':' or a block")
+            return 0
+    else:
+        lx_fail("expected ':'")
         return 0
-    b: uint32 = _p_block()
     if b == 0 and lx_failed == 0:
         b = pn_new(PN_PASS)
     return b
+
+
+ps_nbrace: int32 = 0       # { } blocks being parsed (a command line ends at the } of one)
+
+
+def _brace_block() -> uint32:
+    # the current token is the `{` of a block
+    if lx_block_open() == 0:
+        return 0
+    ps_nbrace = ps_nbrace + 1
+    b0: uint32 = _brace_block2()
+    ps_nbrace = ps_nbrace - 1
+    return b0
+
+
+def _brace_block2() -> uint32:
+    lx_next()
+    head: uint32 = 0
+    tail: uint32 = 0
+    while lx_failed == 0:
+        if lx_kind == PK_NEWLINE or lx_kind == PK_INDENT or lx_kind == PK_DEDENT or _isop(O_SEMI) != 0:
+            lx_next()
+            continue
+        if _isop(O_RBRACE) != 0:
+            lx_next()
+            break
+        if lx_kind == PK_EOF:
+            lx_fail("expected '}' (an unclosed block)")
+            return 0
+        st: uint32 = ps_statement()
+        if st == 0:
+            return 0
+        if head == 0:
+            head = st
+        else:
+            pn_setnext(tail, st)
+        tail = st
+        while pn_next(tail) != 0:
+            tail = pn_next(tail)
+    if lx_failed != 0:
+        return 0
+    # `}` then a line with else/elif/except/finally: the statement goes on
+    if lx_kind == PK_NEWLINE:
+        k: int32 = lx_peek_kind()
+        if k == PK_KW:
+            o: int32 = lx_peek_op()
+            if o == KW_ELSE or o == KW_ELIF or o == KW_EXCEPT or o == KW_FINALLY:
+                lx_next()
+    if head == 0:
+        head = pn_new(PN_PASS)
+    return head
 
 
 def _p_if() -> uint32:
@@ -487,7 +589,7 @@ def _p_try() -> uint32:
     while _iskw(KW_EXCEPT) != 0:
         h: uint32 = pn_new(PN_HANDLER)
         lx_next()
-        if _isop(O_COLON) == 0:
+        if _isop(O_COLON) == 0 and _isop(O_LBRACE) == 0 and lx_kind != PK_NEWLINE:
             ty: uint32 = p_test()
             if ty == 0:
                 return 0
@@ -706,6 +808,10 @@ def _p_class(decos: uint32) -> uint32:
 
 
 def _p_small() -> uint32:
+    if py_shell_syntax != 0:
+        how: int32 = _cmd_at_start()
+        if how != 0:
+            return _p_cmd_stmt(how)
     if lx_kind == PK_KW:
         k: int32 = lx_op
         if k == KW_PASS:
@@ -795,7 +901,7 @@ def _p_small() -> uint32:
 
 
 def _end_of_small() -> int32:
-    if lx_kind == PK_NEWLINE or lx_kind == PK_EOF or _isop(O_SEMI) != 0 or lx_kind == PK_DEDENT:
+    if lx_kind == PK_NEWLINE or lx_kind == PK_EOF or _isop(O_SEMI) != 0 or lx_kind == PK_DEDENT or _isop(O_RBRACE) != 0:
         return 1
     return 0
 
@@ -918,6 +1024,13 @@ def _p_expr_stmt() -> uint32:
                 lx_next()
                 if _iskw(KW_YIELD) != 0:
                     v = _p_yield()
+                elif py_shell_syntax != 0 and lx_kind == PK_NAME and (_words_follow() != 0 or _is_rt_value_word() != 0):
+                    # `files = ls -l /tmp`: the rest of the line is a command;
+                    # `box = ns clean { ... }`: a value the runtime makes
+                    rtv: int32 = _is_rt_value_word()
+                    v = _p_command(1)
+                    if v != 0 and rtv != 0:
+                        pn_setb(v, pn_b(v) | 4)
                 else:
                     v = p_testlist(1)
                 if v == 0:
@@ -1440,6 +1553,8 @@ def _const(v: uint32) -> uint32:
 
 def _p_atom() -> uint32:
     k: int32 = lx_kind
+    if k == PK_OP and lx_op == O_DOLLAR and py_shell_syntax != 0 and _src(lx_tstart + 1) == 40:
+        return _p_capture_atom()
     if k == PK_NAME:
         n: uint32 = pn_mk(PN_NAME, lx_val, 0, 0)
         lx_next()
@@ -1894,6 +2009,17 @@ def _fstr_lit(s: uint64, e: uint64, raw: int32) -> uint32:
     return pn_mk(PN_CONST, v, 0, 0)
 
 
+def _p_sub_expr_q(s: uint64, e: uint64) -> uint32:
+    # an expression statement's text, tried (the caller drops a failure)
+    _sub_stmt = 1
+    x: uint32 = _p_sub_expr(s, e)
+    _sub_stmt = 0
+    return x
+
+
+_sub_stmt: int32 = 0
+
+
 def _p_sub_expr(s: uint64, e: uint64) -> uint32:
     # an expression in src[s..e), with the lexer pointed there and back
     o_end: uint64 = lx_end
@@ -1908,6 +2034,8 @@ def _p_sub_expr(s: uint64, e: uint64) -> uint32:
     o_eofnl: int32 = lx_eofnl
     o_nind: uint64 = lx_nind
     o_ded: int32 = lx_dedents
+    o_ts: uint64 = lx_tstart
+    o_gl: int32 = lx_glued
     lx_end = e
     lx_pos = s
     lx_bol = 0
@@ -1915,6 +2043,7 @@ def _p_sub_expr(s: uint64, e: uint64) -> uint32:
     lx_eofnl = 1
     lx_nind = 1
     lx_dedents = 0
+    lx_lk_push()
     lx_next()
     x: uint32 = p_testlist(1)
     if x != 0 and lx_kind != PK_EOF and lx_kind != PK_NEWLINE:
@@ -1932,6 +2061,9 @@ def _p_sub_expr(s: uint64, e: uint64) -> uint32:
     lx_eofnl = o_eofnl
     lx_nind = o_nind
     lx_dedents = o_ded
+    lx_tstart = o_ts
+    lx_glued = o_gl
+    lx_lk_pop()
     return x
 
 
@@ -1941,3 +2073,831 @@ _ellipsis: uint32 = 0
 def py_ellipsis() -> uint32:
     # Ellipsis: a singleton (the builtins module keeps it alive)
     return py_root_ellipsis()
+
+
+# --- commands (hamsh) ---------------------------------------------------------
+# hamsh is Python with commands in it (docs/hamsh-python.md).  A statement
+# that is not a keyword statement, an assignment or an expression is a
+# command line, taken as raw text (pipes, redirections, `&`, globs,
+# here-documents are the shell runtime's); $name and ${expr} in it are
+# compiled here and their values put in at run time, quoted.
+py_shell_syntax: int32 = 1
+
+
+def _src(i: uint64) -> uint8:
+    if i < lx_end:
+        return lx_src[i]
+    return 0
+
+
+def _cmd_at_start() -> int32:
+    # 0: the statement at the current token is Python; 1: a command line;
+    # 2: either (a name, then what may be an operator: `a << 1` or
+    # `ls > out`): the name decides when it runs, a variable or not
+    k: int32 = lx_kind
+    c0: uint8 = _src(lx_tstart)
+    if c0 == 62 or c0 == 60 or c0 == 124 or c0 == 59 or c0 == 33 or c0 == 96:
+        # `> file`, `| x`, `;`, `! cmd`, `!!`, a backquote: the shell's
+        return 1
+    if k == PK_NAME:
+        if _word_at(lx_tstart, "ns") != 0 or _word_at(lx_tstart, "enter") != 0 or _word_at(lx_tstart, "spawn") != 0:
+            # namespaces: ns [clean] { }, enter T { }, spawn T { } (and with
+            # a colon and an indented block)
+            wl: uint64 = 5
+            if _src(lx_tstart + 1) == 115:
+                wl = 2
+            p6: uint64 = _skip_bl(lx_tstart + wl, lx_end)
+            if _src(p6) != 61 and _src(p6) != 40 and _src(p6) != 46 and _src(p6) != 91:
+                return 1
+        lx_peek()
+        nk: int32 = lx_peek_kind()
+        no: int32 = lx_peek_op()
+        if nk == PK_NEWLINE or nk == PK_EOF or nk == PK_DEDENT:
+            return 1
+        if nk == PK_OP:
+            if no == O_ASSIGN and _env_prefix(lx_tstart) != 0:
+                # `V=local cmd`: the environment of one command, as in sh
+                return 1
+            if no == O_ASSIGN or no == O_WALRUS:
+                return 0
+            if no >= O_IADD and no <= O_IADD + 12:
+                return 0
+            if (no == O_LPAR or no == O_DOT or no == O_LSQB) and _peek_glued() != 0:
+                return 0
+            if no == O_COLON:
+                return 0
+            if no == O_COMMA:
+                if _line_has_assign(lx_tstart) != 0:
+                    return 0
+                return 2
+            if no == O_SEMI or no == O_RBRACE:
+                return 1
+            # `-l`, `>out`, `/x`, `*.c`: a blank before, none after: words
+            if _peek_glued() == 0 and _src(_peek_end()) != 32 and _src(_peek_end()) != 9:
+                if no == O_SUB or no == O_GT or no == O_LT or no == O_TRUEDIV or no == O_MUL or no == O_RSHIFT or no == O_DOLLAR or no == O_TILDE:
+                    return 1
+            if no == O_DOLLAR:
+                return 1
+            return 2
+        if nk == PK_KW:
+            return 2
+        return 1
+    if k == PK_KW and lx_op == KW_WITH:
+        p5: uint64 = _skip_bl(lx_tstart + 4, lx_end)
+        if _word_at_paren(p5, "bind") != 0 or _word_at_paren(p5, "mount") != 0 or _word_at_paren(p5, "enter") != 0:
+            return 1
+        return 0
+    if k == PK_OP:
+        # paths, `./x`, `~`, `$cmd`, globs start a command
+        if c0 == 47 or c0 == 36:
+            return 1
+        if c0 == 126:
+            # `~/bin/x`, `~` alone: a path; `~x`: Python's invert
+            c1: uint8 = _src(lx_tstart + 1)
+            if c1 == 47 or c1 == 32 or c1 == 10 or c1 == 0:
+                return 1
+            return 0
+        if c0 == 46 and (_src(lx_tstart + 1) == 47 or _src(lx_tstart + 1) == 46 or _src(lx_tstart + 1) == 32):
+            return 1
+        return 0
+    return 0
+
+
+def _peek_glued() -> int32:
+    lx_peek()
+    return _lk_glued_v()
+
+
+def _lk_glued_v() -> int32:
+    return lx_peek_glued()
+
+
+def _peek_start_v() -> uint64:
+    return lx_peek_start()
+
+
+def _line_has_assign(p: uint64) -> int32:
+    # a top-level `=` (not ==, <=, >=, !=) further on this logical line
+    d: int32 = 0
+    q: uint8 = 0
+    while p < lx_end:
+        c: uint8 = lx_src[p]
+        if q != 0:
+            if c == q:
+                q = 0
+        elif c == 39 or c == 34:
+            q = c
+        elif c == 40 or c == 91 or c == 123:
+            d = d + 1
+        elif c == 41 or c == 93 or c == 125:
+            d = d - 1
+        elif c == 10 and d <= 0:
+            return 0
+        elif c == 35:
+            return 0
+        elif c == 61 and d == 0:
+            pc: uint8 = _src(p - 1)
+            nc: uint8 = _src(p + 1)
+            if nc != 61 and pc != 61 and pc != 60 and pc != 62 and pc != 33:
+                return 1
+        p = p + 1
+    return 0
+
+
+def _words_follow() -> int32:
+    # after `=`: the current token is a name; 1 when what follows it is not
+    # the rest of an expression (so the line is a command: `x = ls -l /tmp`)
+    lx_peek()
+    nk: int32 = lx_peek_kind()
+    no: int32 = lx_peek_op()
+    if nk == PK_NEWLINE or nk == PK_EOF or nk == PK_DEDENT:
+        return 0
+    if nk == PK_KW:
+        return 0
+    if nk == PK_OP:
+        if no == O_RPAR or no == O_RSQB or no == O_RBRACE or no == O_COMMA or no == O_SEMI or no == O_ASSIGN or no == O_COLON:
+            return 0
+        if no == O_LPAR or no == O_DOT or no == O_LSQB:
+            if _peek_glued() != 0:
+                return 0
+            return 1
+        # an operator with blanks on both sides or none is arithmetic;
+        # `-l`, `$p`, `/tmp`, `*.c`, `>out` (a blank before, none after)
+        # are words
+        if _peek_glued() != 0:
+            return 0
+        ce: uint8 = _src(_peek_end())
+        if ce == 32 or ce == 9 or ce == 10 or ce == 0:
+            return 0
+        if no == O_SUB or no == O_TRUEDIV or no == O_MUL or no == O_LT or no == O_GT or no == O_RSHIFT or no == O_DOLLAR or no == O_TILDE:
+            return 1
+        return 0
+    # a name, a number, a string after the name: shell words
+    return 1
+
+
+def _peek_end() -> uint64:
+    # where the peeked token ends (an operator: 1 or 2 characters)
+    p: uint64 = _peek_start_v()
+    c: uint8 = _src(p)
+    n: uint8 = _src(p + 1)
+    if (c == 42 and n == 42) or (c == 47 and n == 47) or (c == 60 and (n == 60 or n == 61)) or (c == 62 and (n == 62 or n == 61)) or (c == 61 and n == 61) or (c == 33 and n == 61):
+        return p + 2
+    return p + 1
+
+
+_cmd_s0: uint64 = 0
+
+
+def _cmd_end(p: uint64) -> uint64:
+    _cmd_s0 = p
+    return _cmd_end2(p)
+
+
+def _ns_line(s: uint64) -> int32:
+    if _word_at(s, "ns") != 0 or _word_at(s, "enter") != 0 or _word_at(s, "spawn") != 0 or _word_at(s, "with") != 0:
+        return 1
+    return 0
+
+
+def _line_col(s: uint64) -> uint64:
+    # the column of s in its line
+    b: uint64 = s
+    while b > 0 and lx_src[b - 1] != 10:
+        b = b - 1
+    col: uint64 = 0
+    while b < s:
+        if lx_src[b] == 9:
+            col = (col + 8) & 0xFFFFFFFFFFFFFFF8
+        else:
+            col = col + 1
+        b = b + 1
+    return col
+
+
+def _ns_block_end(s: uint64, nlp: uint64) -> uint64:
+    # nlp: the newline that ends the head line s..; where the head's block
+    # ends (nlp when there is none)
+    t: uint64 = nlp
+    while t > s and (lx_src[t - 1] == 32 or lx_src[t - 1] == 9 or lx_src[t - 1] == 13):
+        t = t - 1
+    col: uint64 = _line_col(s)
+    if t > s and lx_src[t - 1] == 58:
+        # an indented block: the lines after, blank or indented more
+        p: uint64 = nlp + 1
+        last: uint64 = nlp
+        while p < lx_end:
+            q: uint64 = p
+            c2: uint64 = 0
+            while q < lx_end and (lx_src[q] == 32 or lx_src[q] == 9):
+                if lx_src[q] == 9:
+                    c2 = (c2 + 8) & 0xFFFFFFFFFFFFFFF8
+                else:
+                    c2 = c2 + 1
+                q = q + 1
+            if q >= lx_end:
+                break
+            if lx_src[q] == 10:
+                p = q + 1
+                continue
+            if c2 <= col:
+                break
+            while q < lx_end and lx_src[q] != 10:
+                q = q + 1
+            last = q
+            p = q + 1
+        return last
+    # `{` on the next line
+    p2: uint64 = nlp + 1
+    while p2 < lx_end and (lx_src[p2] == 32 or lx_src[p2] == 9 or lx_src[p2] == 10):
+        p2 = p2 + 1
+    if p2 < lx_end and lx_src[p2] == 123:
+        return p2
+    return nlp
+
+
+def _cmd_end2(p: uint64) -> uint64:
+    # the end of the command line starting at p (the newline, a `;`, the
+    # `}` of an enclosing block, a comment), with quotes, $( ), ${ },
+    # backslash-newline and here-document bodies taken in
+    q: uint8 = 0
+    d: int32 = 0
+    hdw: Array[8, uint64]
+    nhd: uint64 = 0
+    while p < lx_end:
+        c: uint8 = lx_src[p]
+        if q != 0:
+            if c == 92 and q == 34 and p + 1 < lx_end:
+                p = p + 2
+                continue
+            if c == q:
+                q = 0
+            p = p + 1
+            continue
+        if c == 39 or c == 34:
+            q = c
+            p = p + 1
+            continue
+        if c == 92 and p + 1 < lx_end:
+            p = p + 2
+            continue
+        if c == 40 or c == 123 or c == 91:
+            d = d + 1
+        elif c == 41 or c == 93:
+            d = d - 1
+        elif c == 125:
+            if d <= 0:
+                if ps_nbrace > 0:
+                    return p
+            d = d - 1
+        elif (c == 59 or c == 10 or c == 13) and d <= 0:
+            if c == 59 and nhd > 0:
+                # `cat << A ; cat << B`: the bodies come after the line
+                p = p + 1
+                continue
+            if c == 10 and nhd > 0:
+                # here-document bodies follow: each to its end word's line
+                b: uint64 = p + 1
+                h: uint64 = 0
+                while h < nhd:
+                    b = _hd_body_end(b, lx_end, hdw[h * 2], hdw[h * 2 + 1]) + 1
+                    h = h + 1
+                if b > lx_end:
+                    b = lx_end
+                return b - 1
+            if c == 10 and _ns_line(_cmd_s0) != 0:
+                # `ns clean:` and an indented block, or `ns clean` and a
+                # `{` on the next line: the block is part of the line
+                bl: uint64 = _ns_block_end(_cmd_s0, p)
+                if bl > p:
+                    p = bl
+                    continue
+            return p
+        elif c == 35 and d <= 0 and (p == 0 or lx_src[p - 1] == 32 or lx_src[p - 1] == 9):
+            return p
+        elif c == 60 and _src(p + 1) == 60 and nhd < 4:
+            # << WORD: remember the end word
+            r: uint64 = p + 2
+            if _src(r) == 45:
+                r = r + 1
+            while _src(r) == 32:
+                r = r + 1
+            qq: uint8 = 0
+            if _src(r) == 39 or _src(r) == 34:
+                qq = _src(r)
+                r = r + 1
+            ws: uint64 = r
+            while r < lx_end and lx_src[r] != qq and lx_src[r] != 32 and lx_src[r] != 9 and lx_src[r] != 10 and lx_src[r] != 59 and (qq != 0 or lx_src[r] != 39):
+                r = r + 1
+            # (only when a line with the end word follows: `a << -1` is
+            # Python's shift)
+            nl2: uint64 = r
+            while nl2 < lx_end and lx_src[nl2] != 10:
+                nl2 = nl2 + 1
+            if r > ws and _hd_body_end(nl2 + 1, lx_end, ws, r - ws) < lx_end:
+                hdw[nhd * 2] = ws
+                hdw[nhd * 2 + 1] = r - ws
+                nhd = nhd + 1
+            if qq != 0:
+                r = r + 1
+            p = r
+            continue
+        p = p + 1
+    return p
+
+
+def _p_command(capture: int32) -> uint32:
+    # the command line from the current token; mode capture (a value) or
+    # run (a statement)
+    line: int32 = lx_tline
+    s: uint64 = lx_tstart
+    e: uint64 = _cmd_end(s)
+    n: uint32 = _p_cmd_range(s, e, capture, line)
+    if n == 0:
+        return 0
+    lx_seek(e, line + _nl_count(s, e))
+    return n
+
+
+def _nl_count(s: uint64, e: uint64) -> int32:
+    c: int32 = 0
+    while s < e:
+        if lx_src[s] == 10:
+            c = c + 1
+        s = s + 1
+    return c
+
+
+def _close_paren(p: uint64, e: uint64) -> uint64:
+    # p: just after a `(`; the position of its `)` (quotes skipped), or e
+    d: int32 = 1
+    q: uint8 = 0
+    while p < e:
+        c: uint8 = lx_src[p]
+        if q != 0:
+            if c == q:
+                q = 0
+        elif c == 39 or c == 34:
+            q = c
+        elif c == 40:
+            d = d + 1
+        elif c == 41:
+            d = d - 1
+            if d == 0:
+                return p
+        p = p + 1
+    return e
+
+
+def _p_capture_atom() -> uint32:
+    # `$( command )` in an expression: the current token is the `$`
+    s: uint64 = lx_tstart + 2
+    c: uint64 = _close_paren(s, lx_end)
+    if c >= lx_end:
+        lx_fail("unclosed $( in an expression")
+        return 0
+    line: int32 = lx_tline
+    n: uint32 = _p_capture_range(s, c, line)
+    if n == 0:
+        return 0
+    lx_seek(c + 1, line + _nl_count(s, c))
+    return n
+
+
+def _p_capture_range(s: uint64, e: uint64, line: int32) -> uint32:
+    # the inside of $( ): a command line, its output (David, 2026-12-04:
+    # $( ) is command capture only)
+    return _p_cmd_range(s, e, 1, line)
+
+
+def _p_cmd_range(s: uint64, e: uint64, capture: int32, line: int32) -> uint32:
+    # the command line in src[s..e): literal text and the expansions in it
+    # ($name, ${expr}, $( command ), and the template's name after enter
+    # and spawn), compiled; here-document bodies whose end word is quoted
+    # stay as they are
+    while s < e and (lx_src[s] == 32 or lx_src[s] == 9):
+        s = s + 1
+    n: uint32 = pn_new(PN_CMD)
+    pn_setline(n, line)
+    # c: the first word when it is a name (the compiler checks it is not a
+    # variable); b bit 1: the line is that name alone
+    fw: uint64 = s
+    while fw < e and lx_isid(lx_src[fw]) != 0 and (fw > s or lx_isid0(lx_src[fw]) != 0):
+        fw = fw + 1
+    bare: uint32 = 0
+    if fw > s and (fw == e or lx_src[fw] == 32 or lx_src[fw] == 9 or lx_src[fw] == 10 or lx_src[fw] == 59):
+        fnm: uint32 = py_intern_bytes_src(s, fw - s)
+        if fnm == 0:
+            return 0
+        pn_setc(n, fnm)
+        r: uint64 = fw
+        while r < e and (lx_src[r] == 32 or lx_src[r] == 9):
+            r = r + 1
+        if r == e:
+            bare = 2
+    pn_setb(n, cast[uint32](capture) | bare)
+    o_head: uint32 = _cr_head
+    o_tail: uint32 = _cr_tail
+    _cr_head = 0
+    _cr_tail = 0
+    lit: uint64 = s
+    i: uint64 = s
+    q: uint8 = 0
+    np: uint64 = _ns_name_pos(s, e)
+    # here-documents met on this line: their end words (offset, length,
+    # quoted) until the line's newline
+    hw: Array[8, uint64]
+    nhw: uint64 = 0
+    while i < e:
+        c: uint8 = lx_src[i]
+        if i == np and np != 0:
+            k4: uint64 = i
+            while k4 < e and lx_isid(lx_src[k4]) != 0:
+                k4 = k4 + 1
+            nm4: uint32 = py_intern_bytes_src(i, k4 - i)
+            if nm4 == 0 or _cr_add(lit, i, pn_mk(PN_EXPAND, nm4, 0, 1)) == 0:
+                return 0
+            i = k4
+            lit = k4
+            continue
+        if q == 39:
+            if c == 39:
+                q = 0
+            i = i + 1
+            continue
+        if c == 92 and i + 1 < e:
+            i = i + 2
+            continue
+        if c == 39 and q == 0:
+            q = 39
+            i = i + 1
+            continue
+        if c == 34:
+            if q == 34:
+                q = 0
+            else:
+                q = 34
+            i = i + 1
+            continue
+        if q == 0 and c == 60 and i + 1 < e and lx_src[i + 1] == 60 and nhw < 4:
+            # << WORD (<<- WORD): remember the end word
+            r2: uint64 = i + 2
+            if r2 < e and lx_src[r2] == 45:
+                r2 = r2 + 1
+            r2 = _skip_bl(r2, e)
+            qq: uint8 = 0
+            if r2 < e and (lx_src[r2] == 39 or lx_src[r2] == 34):
+                qq = lx_src[r2]
+                r2 = r2 + 1
+            ws: uint64 = r2
+            while r2 < e and lx_src[r2] != qq and lx_src[r2] != 32 and lx_src[r2] != 9 and lx_src[r2] != 10 and lx_src[r2] != 59 and (qq != 0 or lx_src[r2] != 39):
+                r2 = r2 + 1
+            hw[nhw * 2] = ws
+            hw[nhw * 2 + 1] = (r2 - ws) | (cast[uint64](qq != 0) << 32)
+            nhw = nhw + 1
+            if qq != 0 and r2 < e:
+                r2 = r2 + 1
+            i = r2
+            continue
+        if q == 0 and c == 10 and nhw > 0:
+            # the bodies, one after the other
+            b: uint64 = i + 1
+            h: uint64 = 0
+            while h < nhw and b < e:
+                wl: uint64 = hw[h * 2 + 1] & 0xFFFFFFFF
+                quoted: uint64 = hw[h * 2 + 1] >> 32
+                be: uint64 = _hd_body_end(b, e, hw[h * 2], wl)
+                if quoted == 0:
+                    if _cr_body(lit, b, be, line) == 0:
+                        return 0
+                    lit = _cr_lit
+                b = be + 1
+                h = h + 1
+            nhw = 0
+            if b > e:
+                b = e
+            i = b
+            continue
+        if c == 36 and i + 1 < e:
+            j2: uint64 = _cr_expand(lit, i, e, q, line)
+            if lx_failed != 0:
+                return 0
+            if j2 > i:
+                i = j2
+                lit = j2
+                continue
+        i = i + 1
+    if lit < e:
+        if _cr_add(lit, e, 0) == 0:
+            return 0
+    pn_seta(n, _cr_head)
+    _cr_head = o_head
+    _cr_tail = o_tail
+    return n
+
+
+_cr_head: uint32 = 0
+_cr_tail: uint32 = 0
+_cr_lit: uint64 = 0
+
+
+def _cr_add(lit: uint64, i: uint64, x: uint32) -> int32:
+    # the literal text lit..i, then the part x (0: none)
+    if lit < i:
+        cp: uint32 = _lit_part(lit, i)
+        if cp == 0:
+            return 0
+        if _cr_head == 0:
+            _cr_head = cp
+        else:
+            pn_setnext(_cr_tail, cp)
+        _cr_tail = cp
+    if x != 0:
+        if _cr_head == 0:
+            _cr_head = x
+        else:
+            pn_setnext(_cr_tail, x)
+        _cr_tail = x
+    return 1
+
+
+def _hd_body_end(b: uint64, e: uint64, w: uint64, wl: uint64) -> uint64:
+    # b: the start of a here-document's body; the newline (or e) that ends
+    # the line of its end word
+    while b < e:
+        s2: uint64 = b
+        while s2 < e and lx_src[s2] == 9:
+            s2 = s2 + 1
+        le: uint64 = s2
+        while le < e and lx_src[le] != 10:
+            le = le + 1
+        if le - s2 == wl:
+            k: uint64 = 0
+            while k < wl and lx_src[s2 + k] == lx_src[w + k]:
+                k = k + 1
+            if k == wl:
+                return le
+        b = le + 1
+    return e
+
+
+def _cr_body(lit: uint64, b: uint64, be: uint64, line: int32) -> int32:
+    # an unquoted here-document's body: its expansions (quotes in it are
+    # text); _cr_lit: where the literal text goes on from
+    i: uint64 = b
+    while i < be:
+        if lx_src[i] == 92 and i + 1 < be:
+            i = i + 2
+            continue
+        if lx_src[i] == 36 and i + 1 < be:
+            j: uint64 = _cr_expand(lit, i, be, 0, line)
+            if lx_failed != 0:
+                return 0
+            if j > i:
+                i = j
+                lit = j
+                continue
+        i = i + 1
+    _cr_lit = lit
+    return 1
+
+
+def _cr_expand(lit: uint64, i: uint64, e: uint64, q: uint8, line: int32) -> uint64:
+    # a $ at i: the expansion there added (with the literal text before
+    # it); where the text goes on, or i when it is no expansion
+    c1: uint8 = lx_src[i + 1]
+    x: uint32 = 0
+    j: uint64 = i
+    if c1 == 40:
+        # $( command ): its output, as one word
+        k3: uint64 = _close_paren(i + 2, e)
+        if k3 >= e:
+            lx_fail("unclosed $( in a command")
+            return i
+        inner: uint32 = _p_capture_range(i + 2, k3, line)
+        if inner == 0:
+            return i
+        x = pn_mk(PN_EXPAND, inner, cast[uint32](q == 34), 0)
+        j = k3 + 1
+    elif c1 == 123 and _param_form(i + 2, e) != 0:
+        # ${name:-word}, ${name:+word}, ${name:=word}: the shell's, on the
+        # variable's value
+        k5: uint64 = i + 2
+        while lx_isid(lx_src[k5]) != 0:
+            k5 = k5 + 1
+        nm5: uint32 = py_intern_bytes_src(i + 2, k5 - i - 2)
+        if nm5 == 0:
+            lx_fail("out of memory")
+            return i
+        if _cr_add(lit, i + 2, pn_mk(PN_EXPAND, nm5, 2, 1)) == 0:
+            lx_fail("out of memory")
+            return i
+        return k5
+    elif c1 == 123:
+        # ${expr}
+        k: uint64 = i + 2
+        dd: int32 = 1
+        while k < e and dd > 0:
+            if lx_src[k] == 123:
+                dd = dd + 1
+            elif lx_src[k] == 125:
+                dd = dd - 1
+                if dd == 0:
+                    break
+            k = k + 1
+        if k >= e:
+            lx_fail("unclosed ${ in a command")
+            return i
+        ex: uint32 = _p_sub_expr(i + 2, k)
+        if ex == 0:
+            return i
+        x = pn_mk(PN_EXPAND, ex, cast[uint32](q == 34), 0)
+        j = k + 1
+    elif lx_isid0(c1) != 0 and c1 < 128:
+        k2: uint64 = i + 1
+        while k2 < e and lx_isid(lx_src[k2]) != 0 and lx_src[k2] < 128:
+            k2 = k2 + 1
+        nm: uint32 = py_intern_bytes_src(i + 1, k2 - i - 1)
+        if nm == 0:
+            lx_fail("out of memory")
+            return i
+        x = pn_mk(PN_EXPAND, nm, cast[uint32](q == 34), 1)
+        j = k2
+    if x == 0:
+        return i
+    if _cr_add(lit, i, x) == 0:
+        lx_fail("out of memory")
+        return i
+    return j
+
+
+def _lit_part(s: uint64, e: uint64) -> uint32:
+    v: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](lx_src) + s), e - s)
+    if v == 0:
+        lx_fail("out of memory")
+        return 0
+    return pn_mk(PN_CONST, v, 0, 0)
+
+
+def py_intern_bytes_src(s: uint64, n: uint64) -> uint32:
+    return py_intern_bytes(cast[Ptr[uint8]](cast[uint64](lx_src) + s), n)
+
+
+def _p_cmd_stmt(how: int32) -> uint32:
+    # a command line as a statement; how 2: or an expression, decided by
+    # the first name when it runs
+    line0: int32 = lx_tline
+    s0: uint64 = lx_tstart
+    ex: uint32 = 0
+    if how == 2:
+        e0: uint64 = _cmd_end(s0)
+        of: int32 = lx_failed
+        oe: Ptr[uint8] = lx_err
+        ex = _p_sub_expr_q(s0, e0)
+        if lx_failed != 0 and of == 0:
+            # not an expression: a command
+            lx_failed = 0
+            lx_err = oe
+            ex = 0
+    cm: uint32 = _p_command(0)
+    if cm == 0:
+        return 0
+    st0: uint32 = pn_mk(PN_EXPR, cm, 0, 0)
+    pn_setline(st0, line0)
+    if ex == 0 or pn_c(cm) == 0:
+        return st0
+    se: uint32 = pn_mk(PN_EXPR, ex, 0, 0)
+    pn_setline(se, line0)
+    ei: uint32 = pn_mk(PN_EITHER, se, st0, pn_c(cm))
+    pn_setline(ei, line0)
+    return ei
+
+
+def _is_rt_value_word() -> int32:
+    # the current token is a word whose line the shell's runtime makes a
+    # value of: ns, spawn, mount
+    p: uint64 = lx_tstart
+    if _word_at(p, "ns") != 0 or _word_at(p, "spawn") != 0 or _word_at(p, "mount") != 0:
+        return 1
+    return 0
+
+
+def _word_at(p: uint64, w: Ptr[uint8]) -> int32:
+    i: uint64 = 0
+    while w[i] != 0:
+        if _src(p + i) != w[i]:
+            return 0
+        i = i + 1
+    c: uint8 = _src(p + i)
+    if c == 32 or c == 9 or c == 123 or c == 58 or c == 10 or c == 0:
+        return 1
+    return 0
+
+
+def _skip_bl(p: uint64, e: uint64) -> uint64:
+    while p < e and (lx_src[p] == 32 or lx_src[p] == 9):
+        p = p + 1
+    return p
+
+
+def _ns_name_pos(s: uint64, e: uint64) -> uint64:
+    # where the template's name is in `enter [clean] NAME`, `spawn
+    # [detached] NAME`, `with enter(NAME)`; 0 when there is none
+    p: uint64 = 0
+    if _word_at(s, "enter") != 0:
+        p = _skip_bl(s + 5, e)
+        if _word_at(p, "clean") != 0:
+            p = _skip_bl(p + 5, e)
+    elif _word_at(s, "spawn") != 0:
+        p = _skip_bl(s + 5, e)
+        if _word_at(p, "detached") != 0:
+            p = _skip_bl(p + 8, e)
+    elif _word_at(s, "with") != 0:
+        p = _skip_bl(s + 4, e)
+        if _src(p) == 101 and _src(p + 1) == 110 and _src(p + 2) == 116 and _src(p + 3) == 101 and _src(p + 4) == 114 and _src(p + 5) == 40:
+            p = _skip_bl(p + 6, e)
+        else:
+            return 0
+    else:
+        return 0
+    if p >= e or lx_isid0(lx_src[p]) == 0 or lx_src[p] >= 128:
+        return 0
+    if _word_at(p, "clean") != 0 or _word_at(p, "detached") != 0:
+        return 0
+    return p
+
+
+def _word_at_paren(p: uint64, w: Ptr[uint8]) -> int32:
+    i: uint64 = 0
+    while w[i] != 0:
+        if _src(p + i) != w[i]:
+            return 0
+        i = i + 1
+    return cast[int32](_src(p + i) == 40)
+
+
+def _param_form(p: uint64, e: uint64) -> int32:
+    # NAME:- NAME:+ NAME:= NAME:? at p
+    if p >= e or lx_isid0(lx_src[p]) == 0:
+        return 0
+    while p < e and lx_isid(lx_src[p]) != 0:
+        p = p + 1
+    if p + 1 < e and lx_src[p] == 58:
+        c: uint8 = lx_src[p + 1]
+        if c == 45 or c == 43 or c == 61 or c == 63:
+            return 1
+    return 0
+
+
+def _compound_kw() -> int32:
+    if lx_kind != PK_KW:
+        return 0
+    k: int32 = lx_op
+    if k == KW_IF or k == KW_WHILE or k == KW_FOR or k == KW_TRY or k == KW_WITH or k == KW_DEF or k == KW_CLASS:
+        return 1
+    return 0
+
+
+def _env_prefix(p: uint64) -> int32:
+    # NAME=WORD (no blank around the =) and then a blank and a word that is
+    # no Python (not an operator, a keyword, a comment, the end): sh's
+    # `V=x cmd ARGS`.  `x=5` alone, `x=a + b`, `x=1 if y else 2` stay Python.
+    while p < lx_end and lx_isid(lx_src[p]) != 0:
+        p = p + 1
+    if _src(p) != 61 or _src(p + 1) == 61 or _src(p + 1) == 32:
+        return 0
+    p = p + 1
+    q: uint8 = 0
+    while p < lx_end:
+        c: uint8 = lx_src[p]
+        if q != 0:
+            if c == q:
+                q = 0
+        elif c == 39 or c == 34:
+            q = c
+        elif c == 32 or c == 9 or c == 10 or c == 59:
+            break
+        elif c == 40 or c == 91 or c == 123:
+            return 0
+        p = p + 1
+    if _src(p) != 32 and _src(p) != 9:
+        return 0
+    p = _skip_bl(p, lx_end)
+    c2: uint8 = _src(p)
+    if lx_isid0(c2) == 0 and c2 != 47 and c2 != 46 and c2 != 36 and c2 != 126:
+        return 0
+    for_kw: Ptr[uint8] = "if else and or not in is for lambda"
+    i: uint64 = 0
+    while for_kw[i] != 0:
+        j: uint64 = i
+        while for_kw[j] != 32 and for_kw[j] != 0:
+            j = j + 1
+        k: uint64 = 0
+        while i + k < j and _src(p + k) == for_kw[i + k]:
+            k = k + 1
+        if i + k == j and lx_isid(_src(p + k)) == 0:
+            return 0
+        i = j
+        if for_kw[i] == 32:
+            i = i + 1
+    return 1

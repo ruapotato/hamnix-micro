@@ -18,7 +18,7 @@ from lib.py.obj import (
     PT_NONE, PT_BOOL, PT_INT, PT_FLOAT, PT_STR, PT_BYTES, PT_RAW, PT_TUPLE, PT_ARR, PT_LIST,
     PT_DICT, PT_SET, PT_FSET, PT_BARR, PT_FUNC, PT_CODE, PT_CELL, PT_CLASS, PT_INST,
     PT_BOUND, PT_NATIVE, PT_MODULE, PT_GEN, PT_RANGE, PT_ITER, PT_SLICE, PT_PROP, PT_SMETH,
-    PT_CMETH, PT_SUPER, V_NONE, V_TRUE, V_FALSE, R_EXC, R_EXCS, R_MAIN, R_BUILTINS,
+    PT_CMETH, PT_SUPER, V_NONE, V_TRUE, V_FALSE, R_EXC, R_EXCS, R_MAIN, R_BUILTINS, py_intr,
     R_MODULES, R_TB, R_STOPV, R_TYPES, R_PATH, E_BASE, E_EXC, E_TYPE, E_NAME, E_ATTR,
     E_RUNTIME, E_RECURSION, E_STOPITER, E_GENEXIT, E_UNBOUND, E_IMPORT, E_VALUE, E_SYSEXIT,
     E_ASSERT, E_KBINT, E_MODNF, E_INDEX, E_SYNTAX, E_MEMORY,
@@ -44,6 +44,7 @@ from lib.py.code import (
     OP_SETUP_EXCEPT, OP_SETUP_FINALLY, OP_POP_BLOCK, OP_POP_EXCEPT, OP_RERAISE, OP_RAISE,
     OP_SETUP_WITH, OP_WITH_EXIT, OP_WITH_EXC, OP_LOAD_BUILD_CLASS, OP_IMPORT_NAME,
     OP_IMPORT_FROM, OP_IMPORT_STAR, OP_FORMAT, OP_BUILD_STRING, OP_SHELL, OP_LIST_EXTEND,
+    OP_CMD, OP_SHQUOTE, OP_LOAD_SHNAME, OP_ISVAR,
     OP_SET_UPDATE, OP_DICT_UPDATE, OP_LIST_TO_TUPLE, OP_LOAD_ASSERT, OP_EXC_MATCH,
     B_EXCEPT, B_FINALLY, B_WITH, B_HANDLER,
 )
@@ -58,6 +59,7 @@ from lib.py.ops import (
     N_INIT_SUBCLASS, N_MODULE, N_QUALNAME, N_FILE, N_MAIN, IT_SEQ, IT_RANGE,
 )
 from lib.py.comp import py_compile, py_syntax_line
+from lib.py.cmd import py_run_cmd, py_shquote, py_shname, py_command_value, py_cmd_shadowed, py_command_value_run, py_shell_eval
 
 extern def pyport_shell(line: Ptr[uint8], n: uint64) -> int32     # run a hamsh command line: its status
 extern def pyport_read_file(path: Ptr[uint8], n_out: Ptr[uint64]) -> uint64   # the file's bytes (stable until pyport_read_done), 0 = none
@@ -1042,11 +1044,16 @@ def _run() -> uint32:
                 ip = ip + 3
         elif op == OP_JUMP:
             rel: int64 = _rel(_rd16(bc, ip + 1))
+            j0: uint64 = ip
             ip = cast[uint64](cast[int64](ip) + 3 + rel)
             if rel < 0:
                 # a loop: a safe place to collect
                 py_stk[fb + F_IP] = _si(cast[int64](ip))
                 py_gc_point()
+                if py_intr != 0:
+                    py_intr = 0
+                    py_raise_v(E_KBINT, 0)
+                    ip = j0 + 1          # (the traceback names the loop's line)
         elif op == OP_FOR_ITER:
             it: uint32 = py_stk[py_sp - 1]
             nx: uint32 = 0
@@ -1116,9 +1123,10 @@ def _run() -> uint32:
                 gv = py_builtin(nm)
                 if gv == 0:
                     if py_exc_pending == 0:
-                        _name_error(nm)
-                    ip = ip + 3
-                    continue
+                        gv = py_command_value(nm)
+                    if gv == 0:
+                        ip = ip + 3
+                        continue
             _push(gv)
             ip = ip + 3
         elif op == OP_STORE_GLOBAL:
@@ -1157,6 +1165,9 @@ def _run() -> uint32:
                     py_stk[fb + F_IP] = _si(0)
                     if py_gc_point() != 0:
                         fb = cast[uint64](py_fp)
+                if py_intr != 0:
+                    py_intr = 0
+                    py_raise_v(E_KBINT, 0)
             elif cr == 0:
                 py_sp = ret0
         elif op == OP_RETURN:
@@ -1398,8 +1409,9 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
             v3 = py_builtin(nm)
         if v3 == 0:
             if py_exc_pending == 0:
-                _name_error(nm)
-            return -1
+                v3 = py_command_value(nm)
+            if v3 == 0:
+                return -1
         _push(v3)
         return cast[int64](ip) + 3
     if op == OP_STORE_NAME:
@@ -1609,6 +1621,67 @@ def _op_other(op: uint32, fb: uint64, ip: uint64, code: uint32, bc: uint64) -> i
             return -1
         py_stk[py_sp - 1] = r7
         return cast[int64](ip) + 2
+    if op == OP_CMD:
+        # a command line: TOS the first word (a name, or None), TOS1 the line
+        fl2: uint32 = cast[uint32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1])
+        py_stk[fb + F_IP] = _si(cast[int64](ip))
+        fw: uint32 = _pop()
+        if fw != V_NONE:
+            vv: uint32 = 0
+            if py_stk[fb + F_LOCALS] != 0:
+                vv = py_dict_get(py_stk[fb + F_LOCALS], fw)
+            if vv == 0:
+                vv = py_dict_get(py_stk[fb + F_GLOBALS], fw)
+            if vv == 0 and (fl2 & 2) != 0:
+                vv = py_builtin(fw)
+                if vv == 0:
+                    # a name alone: a command, or the error naming both
+                    vv = py_command_value_run(fw, cast[int32](fl2 & 1))
+                    if vv == 0:
+                        return -1
+                    py_stk[py_sp - 1] = vv
+                    return cast[int64](ip) + 2
+            if vv != 0:
+                if (fl2 & 2) != 0:
+                    # a name alone that is a variable: its value
+                    py_stk[py_sp - 1] = vv
+                    return cast[int64](ip) + 2
+                py_cmd_shadowed(fw)
+                return -1
+        rr: uint32 = 0
+        if (fl2 & 4) != 0:
+            rr = py_shell_eval(_top())
+        else:
+            rr = py_run_cmd(_top(), cast[int32](fl2 & 1))
+        if rr == 0:
+            return -1
+        if (fl2 & 3) == 2:
+            rr = V_NONE
+        py_stk[py_sp - 1] = rr
+        return cast[int64](ip) + 2
+    if op == OP_ISVAR:
+        inm: uint32 = _cname(code, _rd16(bc, ip + 1))
+        iv: uint32 = 0
+        if py_stk[fb + F_LOCALS] != 0:
+            iv = py_dict_get(py_stk[fb + F_LOCALS], inm)
+        if iv == 0:
+            iv = py_dict_get(py_stk[fb + F_GLOBALS], inm)
+        if iv == 0:
+            iv = py_builtin(inm)
+        _push(py_bool(cast[int64](iv != 0)))
+        return cast[int64](ip) + 3
+    if op == OP_SHQUOTE:
+        q2: uint32 = py_shquote(_top(), cast[int32](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[ip + 1]))
+        if q2 == 0:
+            return -1
+        py_stk[py_sp - 1] = q2
+        return cast[int64](ip) + 2
+    if op == OP_LOAD_SHNAME:
+        sv2: uint32 = py_shname(_cname(code, _rd16(bc, ip + 1)), py_stk[fb + F_GLOBALS])
+        if sv2 == 0:
+            return -1
+        _push(sv2)
+        return cast[int64](ip) + 3
     if op == OP_BUILD_STRING:
         n4: uint64 = cast[uint64](_rd16(bc, ip + 1))
         s4: uint32 = py_join_n(n4)
@@ -2051,13 +2124,30 @@ def py_run_code(code: uint32, globals: uint32) -> uint32:
     return py_call_n(0, 0)
 
 
+py_rel_p: uint64 = 0      # a source to give back (pyport_read_done) once compiled
+py_rel_n: uint64 = 0
+
+
 def py_exec_source(src: Ptr[uint8], n: uint64, file: uint32, globals: uint32, repl: int32) -> uint32:
     # compile and run; the result, or 0 with an exception pending
     py_root[R_TB] = 0
     if py_push(globals) == 0:
         return 0
+    sp0: uint64 = py_sp
     code: uint32 = py_compile(src, n, file, repl)
+    # (a compile that failed may leave what it was building on the stack)
+    py_sp = sp0
+    if py_rel_p != 0:
+        # the source is not needed once compiled: the port may have it
+        # back before the program runs (a long script must not pin it)
+        pyport_read_done(py_rel_p, py_rel_n)
+        py_rel_p = 0
     globals = _pop()
     if code == 0:
         return 0
     return py_run_code(code, globals)
+
+
+def py_vm_idle() -> int32:
+    # 1 when no frame runs (not inside a command a line started)
+    return cast[int32](py_fp < 0)

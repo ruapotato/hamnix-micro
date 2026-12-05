@@ -27,6 +27,7 @@ from lib.py.parse import (
     PN_EXPR, PN_ASSIGN, PN_AUG, PN_ANN, PN_DEL, PN_PASS, PN_BREAK, PN_CONTINUE, PN_RETURN,
     PN_RAISE, PN_GLOBAL, PN_NONLOCAL, PN_ASSERT, PN_IMPORT, PN_FROM, PN_ALIAS, PN_IF,
     PN_WHILE, PN_FOR, PN_TRY, PN_HANDLER, PN_WITH, PN_WITHITEM, PN_DEF, PN_CLASS, PN_SHELL,
+    PN_CMD, PN_EXPAND, PN_EITHER,
 )
 from lib.py.code import (
     C_CONSTS, C_NAMES, C_VARNAMES, C_NAME, C_FILE, C_LINES, C_CELLS, C_QUAL, C_ARGC, C_FLAGS,
@@ -47,6 +48,7 @@ from lib.py.code import (
     OP_SETUP_WITH, OP_WITH_EXIT, OP_WITH_EXC, OP_LOAD_BUILD_CLASS, OP_IMPORT_NAME,
     OP_IMPORT_FROM, OP_IMPORT_STAR, OP_FORMAT, OP_BUILD_STRING, OP_SHELL, OP_LIST_EXTEND,
     OP_SET_UPDATE, OP_DICT_UPDATE, OP_LIST_TO_TUPLE, OP_LOAD_ASSERT, OP_EXC_MATCH,
+    OP_CMD, OP_SHQUOTE, OP_LOAD_SHNAME, OP_ISVAR,
 )
 
 # --- symbols ----------------------------------------------------------------------
@@ -249,6 +251,16 @@ def _scan_expr(n: uint32):
         _scan_expr(pn_a(n))
         _scan_expr(pn_c(n))
         return
+    if k == PN_CMD:
+        x: uint32 = pn_a(n)
+        while x != 0:
+            if pn_kind(x) == PN_EXPAND:
+                if pn_c(x) != 0:
+                    _use(pn_a(x))
+                else:
+                    _scan_expr(pn_a(x))
+            x = pn_next(x)
+        return
     if k == PN_COMPARE:
         _scan_expr(pn_a(n))
         c: uint32 = pn_b(n)
@@ -275,6 +287,9 @@ def _scan_stmt(n: uint32):
     k: uint32 = pn_kind(n)
     if k == PN_EXPR or k == PN_RETURN:
         _scan_expr(pn_a(n))
+    elif k == PN_EITHER:
+        _scan_stmt(pn_a(n))
+        _scan_stmt(pn_b(n))
     elif k == PN_ASSIGN:
         t: uint32 = pn_a(n)
         _scan_expr(pn_b(n))
@@ -688,7 +703,7 @@ def _effect(op: uint32, arg: uint32) -> int64:
         return -1
     if op == OP_DUP_TOP or op == OP_LOAD_CONST or op == OP_LOAD_INT or op == OP_LOAD_NONE or op == OP_LOAD_TRUE or op == OP_LOAD_FALSE:
         return 1
-    if op == OP_LOAD_FAST or op == OP_LOAD_DEREF or op == OP_LOAD_CLOSURE or op == OP_LOAD_GLOBAL or op == OP_LOAD_NAME:
+    if op == OP_LOAD_FAST or op == OP_LOAD_DEREF or op == OP_LOAD_CLOSURE or op == OP_LOAD_GLOBAL or op == OP_LOAD_NAME or op == OP_LOAD_SHNAME or op == OP_ISVAR:
         return 1
     if op == OP_DUP_TOP_TWO:
         return 2
@@ -757,6 +772,8 @@ def _effect(op: uint32, arg: uint32) -> int64:
         if (arg & 0x80) != 0:
             return -1
         return 0
+    if op == OP_CMD:
+        return -1
     return 0
 
 
@@ -1111,8 +1128,78 @@ def _c_expr(n: uint32):
         lx_fail("can't use starred expression here")
     elif k == PN_SLICE:
         _c_slice(n)
+    elif k == PN_CMD:
+        _c_cmd(n)
     else:
         lx_fail("invalid syntax")
+
+
+def _c_cmd(n: uint32):
+    # a command line: its text with the expansions put in, then run
+    cnt: uint32 = 0
+    x: uint32 = pn_a(n)
+    while x != 0:
+        if pn_kind(x) == PN_CONST:
+            _load_const(pn_a(x))
+        else:
+            if pn_c(x) != 0:
+                _load_shname(pn_a(x))
+            else:
+                _c_expr(pn_a(x))
+            _emitb(OP_SHQUOTE, pn_b(x))
+        cnt = cnt + 1
+        x = pn_next(x)
+    if cnt == 0:
+        _load_const(py_str_cstr(""))
+        cnt = 1
+    if cnt > 1:
+        _emith(OP_BUILD_STRING, cnt)
+    # the first word: a variable of this function is not a command
+    fw: uint32 = pn_c(n)
+    if fw != 0 and _cu_sc[cu] != 1:
+        sc: uint64 = _cu_sc[cu]
+        f: int64 = _sym_find(sc, fw)
+        if f >= 0 and (_symr(cast[uint64](f), 1) & (S_LOCAL | S_FREE | S_CELL)) != 0:
+            if (pn_b(n) & 2) != 0:
+                _emit(OP_POP_TOP)
+                _load_name(fw)
+                return
+            _cerr_name(fw, " is a variable here, not a command")
+            return
+    if fw != 0:
+        _emith(OP_LOAD_CONST, _const_index(fw))
+    else:
+        _load_const(V_NONE)
+    _emitb(OP_CMD, pn_b(n))
+
+
+_cerr_buf: Array[96, uint8]
+
+
+def _cerr_name(nm: uint32, msg: Ptr[uint8]):
+    # a compile error naming a name
+    i: uint64 = 0
+    n: uint64 = py_slen(nm)
+    while i < n and i < 40:
+        _cerr_buf[i] = py_sptr(nm)[i]
+        i = i + 1
+    j: uint64 = 0
+    while msg[j] != 0 and i < 95:
+        _cerr_buf[i] = msg[j]
+        i = i + 1
+        j = j + 1
+    _cerr_buf[i] = 0
+    lx_fail(&_cerr_buf[0])
+
+
+def _load_shname(name: uint32):
+    # $name: a local of this function if it is one, else the shell's lookup
+    sc: uint64 = _cu_sc[cu]
+    f: int64 = _sym_find(sc, name)
+    if f >= 0 and (_symr(cast[uint64](f), 1) & (S_LOCAL | S_FREE | S_CELL)) != 0 and _sc_kind[sc - 1] != SC_MODULE:
+        _load_name(name)
+        return
+    _emith(OP_LOAD_SHNAME, _name_index(name))
 
 
 def _c_index(n: uint32):
@@ -1449,6 +1536,10 @@ def _c_stmt(n: uint32):
     k: uint32 = pn_kind(n)
     if k == PN_EXPR:
         e: uint32 = pn_a(n)
+        if pn_kind(e) == PN_CMD and ((pn_b(e) & 2) == 0 or py_comp_repl == 0 or _cu_sc[cu] != 1):
+            _c_expr(e)
+            _emit(OP_POP_TOP)
+            return
         if py_comp_repl != 0 and _cu_sc[cu] == 1:
             # interactive: show the value (__replshow__, sys.displayhook)
             _emith(OP_LOAD_GLOBAL, _name_index(py_intern_cstr("__replshow__")))
@@ -1543,6 +1634,8 @@ def _c_stmt(n: uint32):
         _c_from(n)
     elif k == PN_IF:
         _c_if(n)
+    elif k == PN_EITHER:
+        _c_either(n)
     elif k == PN_WHILE:
         _c_while(n)
     elif k == PN_FOR:
@@ -1590,6 +1683,24 @@ def _c_aug(n: uint32):
         _emit(OP_STORE_SUBSCR)
     else:
         lx_fail("illegal expression for augmented assignment")
+
+
+def _c_either(n: uint32):
+    # an expression or a command, by whether the name is a variable
+    nm: uint32 = pn_c(n)
+    if _cu_sc[cu] != 1:
+        sc: uint64 = _cu_sc[cu]
+        f: int64 = _sym_find(sc, nm)
+        if f >= 0 and (_symr(cast[uint64](f), 1) & (S_LOCAL | S_FREE | S_CELL)) != 0:
+            _c_stmt(pn_a(n))
+            return
+    _emith(OP_ISVAR, _name_index(nm))
+    j: uint64 = _jump(OP_POP_JUMP_IF_FALSE)
+    _c_stmt(pn_a(n))
+    jend: uint64 = _jump(OP_JUMP)
+    _patch(j, _here())
+    _c_stmt(pn_b(n))
+    _patch(jend, _here())
 
 
 def _c_if(n: uint32):

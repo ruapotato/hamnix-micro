@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/shell.ad -- what hamsh uses of its Python core, in one module, so
+# that a board without room for the core swaps this file for
+# lib/py/shell_none.ad (boards/<board>/board.mk: BOARD_SWAPS) and none of
+# lib/py is linked.
+from lib.py.mod import py_start, py_run_file, py_set_argv, py_path_add, py_run_string, py_started, py_run_text, py_take_exit, py_run_text_rel
+from lib.py.cmd import py_set_status
+from lib.py.obj import py_rebase, py_rsize, py_intr, py_trim
+from lib.py.vm import py_vm_idle
+
+
+def hpy_have() -> int32:
+    return 1
+
+
+def hpy_start(stack_values: uint64, heap_bytes: uint64) -> int32:
+    return py_start(stack_values, heap_bytes)
+
+
+def hpy_started() -> int32:
+    return py_started
+
+
+def hpy_run_file(path: Ptr[uint8]) -> int32:
+    return py_run_file(path)
+
+
+def hpy_set_argv(argc: int32, argv: Ptr[uint64]):
+    py_set_argv(argc, argv)
+
+
+def hpy_path_add(dir: Ptr[uint8]):
+    py_path_add(dir)
+
+
+def hpy_run_string(src: Ptr[uint8], n: uint64, repl: int32) -> int32:
+    return py_run_string(src, n, repl)
+
+
+def hpy_rebase(addr: uint64):
+    py_rebase(addr)
+
+
+def hpy_rsize() -> uint64:
+    return py_rsize
+
+
+def hpy_run_text(src: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:
+    return py_run_text(src, n, repl, fname)
+
+
+def hpy_exit_asked() -> int32:
+    return py_take_exit()
+
+
+def hpy_set_status(st: int64):
+    py_set_status(st)
+
+
+def hpy_interrupt():
+    py_intr = 1
+
+
+def hpy_trim():
+    # (only when the engine is not running a line)
+    if py_vm_idle() != 0:
+        py_trim()
+
+
+def hpy_run_text_rel(src: Ptr[uint8], n: uint64, repl: int32, fname: Ptr[uint8]) -> int32:
+    return py_run_text_rel(src, n, repl, fname)

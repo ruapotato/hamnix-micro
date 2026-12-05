@@ -1,145 +1,232 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- Copyright (C) 2026 David Hamner -->
-# hamsh's language engine
+# The hamsh language
 
-David, 2026-12-04: hamsh becomes ONE language: Python, with commands as
-first-class parts of it. A script and a line typed at the prompt follow the
-same grammar; blocks are indented or in `{ }`; a command is a value
-(`files = ls -l /tmp`, then `for f in files`); MicroPython programs run
-with small edits at most.
+David, 2026-12-04: hamsh is **one language: Python, with commands in it**.
+A line typed at the prompt and a script follow the same grammar; a command
+is a value; MicroPython programs run with small edits at most. There is no
+separate Python mode, no `py` command and no `sh()`.
 
-This page describes the first stage, merged 2026-12-04: **the engine**
-(`lib/py`), the compiler and virtual machine the unified language will run
-on, with its compatibility corpus. The shell does not use it yet: the
-front end that reads hamsh's grammar (blocks, the line dispatch, command
-words) and the opcodes for commands, pipelines, redirections, jobs and
-namespaces are the next stage, and this page becomes the hamsh language
-reference then. The plan is in the roadmap (Wave 3) and section 6.
+```
+files = ls /bin                      # a command's output, as a value
+for f in files.lines[:3] {           # a block in braces ...
+    echo first $f
+}
+for i in range(2)                    # ... or indented, the colon optional
+    print("turn", i)
+n = len(files.lines) ; echo $n programs
+if cat /etc/hostname > /dev/null { echo there is a host name }
+```
 
-## 1. What the engine runs
+The QEMU boards and the Teensy run it on the language engine (`lib/py`);
+the Feather runs the shell as it was before 2026-12-04 until the engine
+fits there too (section 9).
+
+## 1. A line: a statement, an expression or a command
+
+How a line (or a statement inside a block) is read:
+
+| the line starts with | it is | example |
+|--|--|--|
+| a keyword | that Python statement | `for f in files`, `def f(x) { }`, `import os` |
+| `name =`, `name +=` ..., `a, b =` | an assignment | `x = 6 * 7` |
+| `name(`, `name.`, `name[` (no blank), a literal, `(`, `-`, `~x` | an expression; at the prompt its value is shown (not `None`) | `len(files)`, `"ab" * 3` |
+| a name alone | the variable's value if it is one, else the command | `x`, `ls` |
+| a name and an operator with blanks (`a + b`, `a << 1`, `ls > out`) | the expression when the name is a variable, else the command | |
+| anything else | a command with arguments | `ls -l /tmp`, `grep x f \| wc -l &` |
+| `/`, `./`, `~/`, `$`, `>`, `<`, `\|`, `;`, `!`, a backquote | a command line | `./run.sh`, `> /tmp/empty` |
+
+A command line is the shell's: pipes, redirections (`>`, `>>`, `<`,
+`2>`, `2>&1`), `&` and jobs, globs, here-documents (`<<`, `<<-`, quoted end
+words are not expanded), `cd`, `bind`, `mount`, `export`, aliases ...
+(handbook 8.5, 8.6). **Its arguments are words**: `tr 0-9 a-j`, `echo 007
+1e3` pass the text as typed, never numbers.
+
+`V=x cmd ARGS` (no blanks around the `=`) gives `cmd` the environment
+variable `V` for that one command, as in sh. `x=5` alone, or `x=a + b`, is
+the Python assignment.
+
+## 2. Commands are values
+
+* A name that is no variable but a command runs it when an expression
+  needs its value: `w = whoami`. After `=`, a name followed by words is a
+  command line: `files = ls -l /tmp`, `n = cat f | wc -l`.
+* `$( command )` is the explicit capture, inside an expression or a
+  command line: `c = $(date)`, `echo today: $(date)`. It is command capture
+  only (`$(a + b)` runs a command named `a`; write `a + b`).
+* The value is a **command result**: iterating gives the lines (without
+  their newlines), `str()` the whole output, it is true when the status is
+  0, `.status`, `.lines`, `.text`; `len()` counts the lines; comparing it
+  with a str compares the output with its last newline taken off
+  (`n == "41"`); `int(n)`, `float(n)`, and the str methods (`n.strip()`,
+  `n.split()`) work on the output.
+* `status` is the last command's exit status (`echo $status`).
+
+## 3. Names
+
+Names are variables first, then commands. A variable that hides a command
+says so: after `ls = 3`, `ls -l` gives `NameError: ls is a variable here,
+not a command (del ls to run the command)`. A name that is neither gives
+`NameError: x: not a variable or command`.
+
+## 4. Values in a command line
+
+* `$name` is the variable's value (a variable of the language, else one
+  the shell set: `read v`, the environment). `${expr}` is any expression's
+  value: `echo ${x + 1}`.
+* A value goes in as **one word**, inside `"..."` too, never globbed or
+  split. A list, tuple, iterator, range or set gives one word an item:
+  `printf '[%s]\n' $words`.
+* `${name:-word}`, `${name:+word}`, `${name:=word}` are sh's.
+
+## 5. Blocks
+
+A compound statement's body is
+
+* `{ ... }`, the brace on the same line or the next: `if x > 1 { echo big }
+  else { echo small }`; statements inside are separated by newlines or `;`
+  (in braces a `;` may be followed by another compound statement), or
+* indented, after a colon or without one (`for i in xs` and an indented
+  body).
+
+At the prompt an indented block ends with an empty line, a braced one at
+its `}`.
+
+## 6. Namespaces
+
+Unchanged in both block forms (docs/namespaces.md):
+
+```
+ns { bind -b /tmp/mybin /bin ; ls /bin }
+ns clean { bind '#r' /bin ; ls / }
+box = ns clean { bind '#r' /bin }      # a template is a value
+enter box { ls / }
+p = spawn box { sleep 5 }              # a process is a value: wait $p, kill $p
+with bind('/tmp/a', '/mnt') as m { ls /mnt }
+ns clean:
+    bind '#r' /bin
+    ls /
+```
+
+`mounts()`, `binds()` and `errstr()` are the shell's. The bodies of `ns`,
+`enter`, `spawn` and `with bind/mount/enter` blocks run in the shell's
+runtime (its reading of a body predates the language: a namespace body is
+a list of commands and simple assignments); `$x` in them is the language's
+variable.
+
+## 7. Scripts and the prompt
+
+* `hamsh FILE [ARGS]` runs any script (the name's ending does not matter)
+  and ends with its status; `sys.argv` is `[FILE, ARGS...]`. The start-up
+  files `/etc/rc.*` leave a prompt behind. `source FILE` runs a script in
+  this shell; `hamsh -c TEXT` runs TEXT.
+* An uncaught exception prints a traceback (file, line, function) and the
+  status is 1.
+* **Ctrl-C** interrupts what runs: a program, or the language itself (a
+  loop at the prompt or in a script) with `KeyboardInterrupt`; a loop
+  whose command Ctrl-C ended stops too.
+
+## 8. What changed from the shell's language before 2026-12-04
+
+The language is Python's now, so `lang.ses` and `shell.ses` record these on
+purpose (`tests/shell/diff/intended/`): `True`/`False`/`None` print as
+Python prints them; `17 / 5` is `3.4`, floats print as Python prints them;
+errors are tracebacks; `upper(s)` and `lower(s)` are gone (`s.upper()`);
+`x = "a $n"` is a plain string (`$` is a command line's); `$( )` is
+command capture; a function is called as `f(x)`, not `f x`; `V=local`
+alone is the Python assignment of the variable `local` (so: an error), use
+`V = "local"`; recursion is limited by memory, not to 12 levels; `hamsh
+FILE` prints no start-up banner.
+
+## 9. The engine
+
+### What it runs
 
 The Python language as MicroPython programs use it: int, bool, float, str
-(UTF-8; `len` and indexes count characters), bytes, bytearray, list, tuple,
-dict (insertion order, hashed), set, frozenset, range, slice; functions with
-defaults, `*args`, `**kwargs`, keyword-only arguments; closures, `global`,
-`nonlocal`, `lambda`; classes with inheritance (C3 order), `super()`,
-special methods, `@property`, `@staticmethod`, `@classmethod`; exceptions
-with classes of their own, `except E as e`, `finally`, `raise ... from`;
-generators, `yield from`, comprehensions; `with`; f-strings, `%` and
-`str.format`; unpacking with `*`; `:=`; `import` of modules from files;
-tracebacks with file, line and function. Modules: `sys`, `math`,
-`time`/`utime`, `gc`, `micropython`, `os`/`uos`, `struct`/`ustruct`, and
-`machine` (Pin, Signal, I2C, SPI, UART, PWM, ADC), a module written in
-Python and kept in flash (`lib/py/frozen.ad`) that reads and writes the
-device files of `docs/devices.md`. `open()` gives file objects.
+(UTF-8), bytes, bytearray, list, tuple, dict, set, frozenset, range, slice;
+functions with defaults, `*args`, `**kwargs`, keyword-only arguments;
+closures, `global`, `nonlocal`, `lambda`; classes (C3 order), `super()`,
+special methods, `@property`, `@staticmethod`, `@classmethod`; exceptions;
+generators, `yield from`, comprehensions; `with`; f-strings, `%`,
+`str.format`; `*` unpacking; `:=`; `import` of modules from files. Modules:
+`sys`, `math`, `time`/`utime`, `gc`, `micropython`, `os`/`uos`,
+`struct`/`ustruct`, and `machine` (Pin, Signal, I2C, SPI, UART, PWM, ADC)
+over the device files of `docs/devices.md`. `open()` gives file objects.
 
-**Integers are 64-bit.** A result outside -2^63 .. 2^63-1 raises
-`OverflowError: integer overflow (hamsh integers are 64-bit)`; it never
-wraps silently. MicroPython's integers are unbounded; that is the one
+**Integers are 64-bit**: a result outside -2^63 .. 2^63-1 raises
+`OverflowError`, never wraps. MicroPython's are unbounded; that is the one
 deliberate difference.
 
-## 2. Compatibility
+### Compatibility
 
-`tests/pycompat`: 40 scripts written the way MicroPython programs are
-(`scripts`, checked to run under MicroPython's QEMU port too) and 410 of
-MicroPython's own `tests/basics` (`basics`, MIT, `basics/PROVENANCE`); the
-expected output of each is CPython's. On the PC build of the engine
-(`make test`, part 13):
+`tests/pycompat`: 40 scripts written the way MicroPython programs are and
+410 of MicroPython's `tests/basics` (MIT, `basics/PROVENANCE`), against
+CPython's output. On the PC build (`make test` part 13): 349 of 450 (the 40
+scripts all pass, unchanged under the new grammar). The shell's language
+before passed 1 of 450.
 
-| | |
-|--|--:|
-| scripts | 40 of 40 |
-| MicroPython's tests/basics | 308 of 410 |
-| all | 348 of 450 (77.3%) |
+### Speed
 
-The shell's language as it is (before the engine) passed 1 of the 450.
-What fails is listed by `hostrun.py`: mostly bytes/bytearray details,
-error cases that should raise `TypeError`, `__slots__`, subclasses of the
-built-in types other than exceptions, a few formatting corners.
-
-## 3. Speed
-
-Instructions counted by QEMU (`-icount shift=0`: a guest millisecond is a
-million instructions) on the same machine (mps2-an500, Cortex-M7), against
-MicroPython's QEMU port (commit cb9c46b, `ports/qemu BOARD=MPS2_AN500`,
-double floats); millions of instructions, the start of a program
-subtracted (the benchmarks are `tests/pycompat/bench`; they were run
-through a development build of the shell that could run the engine):
+Millions of instructions counted by QEMU (`-icount shift=0`, mps2-an500)
+against MicroPython's QEMU port (commit cb9c46b, MPS2_AN500), start-up
+subtracted (`tests/pycompat/bench`):
 
 | benchmark | engine | MicroPython | ratio |
 |--|--:|--:|--:|
-| b1_loop: `while i < 200000: i += 1` | 158 | 77.0 | 2.1 |
-| b2_arith: integer arithmetic, 100,000 turns | 181 | 89.1 | 2.0 |
-| b3_strbuild: building strings | 118 | 168.9 | 0.7 |
-| b4_dict: 1,000 keys, 30,000 lookups | 129 | 317.4 | 0.4 |
-| b5_calls: 30,000 calls and fib(20) | 74 | 44.0 | 1.7 |
-| b6_list: a list of 3,000, sorted, a comprehension | 19 | 6.9 | 2.8 |
-| b7_pystone: a pystone-like mix | 94 | 106.0 | 0.9 |
-| b8_classes: attribute access and method calls | 80 | 31.2 | 2.6 |
+| b1_loop | 158 | 77.0 | 2.1 |
+| b2_arith | 181 | 89.1 | 2.0 |
+| b3_strbuild | 118 | 168.9 | 0.7 |
+| b4_dict | 129 | 317.4 | 0.4 |
+| b5_calls | 74 | 44.0 | 1.7 |
+| b6_list | 19 | 6.9 | 2.8 |
+| b7_pystone | 94 | 106.0 | 0.9 |
+| b8_classes | 80 | 31.2 | 2.6 |
 
-The shell's evaluator as it is needed 43 million instructions for a loop
-of 20,000 turns (b1 is ten times that), and its arithmetic, dictionary and
-recursion benchmarks did not finish in 400 seconds or stopped at its limit
-of 12 levels of recursion. The engine's recursion is limited by memory (900
-levels on the QEMU board; MicroPython's QEMU port stops before 50).
+The target (David, 2026-12-04) is a ratio of 1.0 or less on each.
 
-## 4. How it works
+### How it works
 
 | file | |
 |--|--|
-| `lib/py/obj.ad` | values, the heap, the collector, str/int/float/tuple/list/dict primitives |
-| `lib/py/lex.ad`, `parse.ad` | the tokenizer and the parser, to a compact tree (6 words a node) |
-| `lib/py/comp.ad`, `code.ad` | scopes (locals, cells, free variables), the compiler, the opcodes |
+| `lib/py/obj.ad` | values, the heap, the collector, the primitive types |
+| `lib/py/lex.ad`, `parse.ad` | the tokenizer and the parser (with the line dispatch and command lines) |
+| `lib/py/comp.ad`, `code.ad` | scopes, the compiler, the opcodes |
 | `lib/py/vm.ad` | frames, calls, the dispatch loop, exceptions, generators |
-| `lib/py/ops.ad` | attributes, operators, comparisons, iteration, repr/str, float to text |
-| `lib/py/bi.ad`, `bi2.ad`, `bi3.ad` | start-up, the built-in functions, the methods of the built-in types, formatting |
+| `lib/py/ops.ad`, `bi.ad`, `bi2.ad`, `bi3.ad` | operators, the built-in functions and methods |
+| `lib/py/cmd.ad` | commands as values: command results, values in a command line, the runtime's values |
 | `lib/py/mod.ad`, `io.ad`, `pstruct.ad`, `frozen.ad` | import and the modules |
+| `lib/py/shell.ad` | what hamsh uses of the engine |
 
-* **Values** are 32 bits: a small integer in the value itself (-2^30 ..
-  2^30-1), or the offset of an object in the heap.
-* **The heap** is one region the port gives (`pyport_mem`); objects are
-  found by offset only, so the region may move and the collector may move
-  objects.
-* **The collector** marks from the roots and the VM's stack and slides the
-  live objects down (mark-compact), only between instructions (at a loop's
-  jump back and at a call), where every live value is on the VM's stack.
-* **Code** is compiled one top-level statement at a time (the tree of each
-  is dropped after it) to a stack bytecode in the manner of CPython before
-  3.11; locals are slots, globals a dictionary.
-* **Calls** do not recurse in native code: a call pushes a frame on the
-  VM's stack. A generator is a frame copied out at each `yield` and back.
-* **The port** is a handful of functions (`pyport_*`: memory, files,
-  ticks, a shell command line for `os.system`): `tests/pycompat/host/
-  host_rt.c` for the PC; hamsh's own in the next stage.
+* Values are 32 bits (a small integer, or an offset into the heap); the
+  heap is one region that may move; the collector marks and slides (only at
+  safe points: a loop's jump back, a call, between two lines at the
+  prompt).
+* A line is compiled to bytecode and run; calls do not recurse in native
+  code.
+* A command line is handed to the shell's runtime (`pyport_cmd` in
+  `user/hamnix/hamsh.ad`); a value in it travels as a shell variable
+  `_hN`; a capture goes through a file in `/tmp`. Templates, processes and
+  mounts stay values of the runtime (its variables `_pN`); the language
+  holds a handle.
+* The engine's memory is the last group of the shell's heap
+  (`SH_PY_STACK`, `SH_PY_HEAP`, `SH_PY_LIMIT` in `boards/*/shell.ad`).
 
-## 5. Testing
+### The Feather
 
-* `tests/pycompat/host.sh` builds the engine for the PC (the Adder
-  compiler's x86-64 LLVM lane, `host/host_rt.c` as the port);
-  `tests/pycompat/hostrun.py build/pyhost/pyhost` runs the corpus in
-  seconds; `--check tests/pycompat/passing.txt` is `make test` part 13.
+David, 2026-12-04: the language must run on the Feather too, with one
+implementation everywhere (the shell's old evaluator removed, the runtime
+keeping what commands need). Until that is done the Feather builds the
+shell as it was (`BOARD_SWAPS` puts `lib/py/shell_none.ad` in place of
+`lib/py/shell.ad`).
+
+### Testing
+
+* `tests/pycompat/host.sh` builds the engine for the PC;
+  `tests/pycompat/hostrun.py build/pyhost/pyhost` runs the corpus;
+  `pyhost` with no file runs standard input line by line as the prompt
+  does (`PYHOST_SHELL=1`: names may be the PC's commands, `/bin/sh`
+  standing in for the runtime).
 * `tests/pycompat/mpy_run.py FIRMWARE [--compare] FILE...` runs files on
-  MicroPython's QEMU port (for the expected behaviour and the benchmarks).
-
-## 6. The next stage: one language
-
-* One grammar for the prompt and scripts: blocks indented or `{ }` (the
-  brace on the same or the next line, the colon optional).
-* The line dispatch: a keyword starts a statement; `name =`, augmented
-  and unpacking assignments; `name(`, `name.`, `name[`, a literal or `(`
-  start an expression (echoed at the prompt as Python's REPL does);
-  anything else is a command with arguments, bash-style (pipes,
-  redirections, `&`, globs, `$name`, `${expr}`, here-documents).
-* Commands are values: an unbound name that is a command runs it in an
-  expression; `files = ls -l /tmp` takes shell words after the `=`; the
-  result iterates its lines, `str()` is the output, it is true when the
-  status is 0, `.status`, `.lines`; `$( )` is the explicit capture.
-* `|` between commands is a pipe, a value `|` a command feeds its text to
-  the command, between values it is `or`.
-* Names are variables first, then commands; `import` is Python's.
-* Namespaces stay exactly as they are (`ns`, `ns clean`, templates as
-  values, `enter`, `with bind(...)`, replaying `/proc/self/ns`), in both
-  block forms; templates, processes and mounts are values of the engine.
-* The QEMU boards and the Teensy run everything on the engine and the old
-  evaluator is retired there; the Feather keeps today's hamsh (the engine
-  is about 150 KB of code at -Oz there).
+  MicroPython's QEMU port.
+* `tests/shell/diff/hamsh.ses`: the language at the prompt on the QEMU
+  board (`run.sh check`).

@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 static unsigned char *region;
 static unsigned long region_cap = 1UL << 30;
@@ -73,3 +74,64 @@ long pyport_fsop(long op, const char *a, const char *b) {
     }
     return -1;
 }
+
+/* commands (lib/py/cmd.ad): /bin/sh stands in for hamsh's runtime on the PC;
+   names are commands only with PYHOST_SHELL=1 (the corpus runs without) */
+long pyport_cmd(const char *line, unsigned long n, long capture, unsigned long *out) {
+    fflush(stdout);
+    if (!capture) {
+        int st = system(line);
+        return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    }
+    FILE *p = popen(line, "r");
+    if (!p) return 127;
+    size_t cap = 256, len = 0;
+    char *b = malloc(cap);
+    size_t r;
+    while ((r = fread(b + len, 1, cap - len, p)) > 0) {
+        len += r;
+        if (len == cap) { cap *= 2; b = realloc(b, cap); }
+    }
+    int st = pclose(p);
+    out[0] = (unsigned long)b;
+    out[1] = len;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+void pyport_cmd_done(unsigned long p, unsigned long n) { free((void *)p); }
+long pyport_is_command(const char *name) {
+    const char *e = getenv("PYHOST_SHELL");
+    if (!e || *e != '1') return 0;
+    char buf[160];
+    snprintf(buf, sizeof buf, "command -v '%s' >/dev/null 2>&1", name);
+    return system(buf) == 0;
+}
+long pyport_getenv(const char *name, char *buf, unsigned long cap) {
+    const char *v = getenv(name);
+    if (!v) return -1;
+    size_t n = strlen(v);
+    if (n > cap) n = cap;
+    memcpy(buf, v, n);
+    return (long)n;
+}
+/* a value in a command line: the variable _hN (/bin/sh: the environment) */
+static char shv_name[8];
+static char *shv_buf; static size_t shv_len;
+void pyport_shvar(unsigned long idx, const char *p, unsigned long n) {
+    char nm[8]; snprintf(nm, sizeof nm, "_h%lu", idx);
+    char *v = strndup(p, n); setenv(nm, v, 1); free(v);
+}
+void pyport_shvar_list(unsigned long idx) {
+    snprintf(shv_name, sizeof shv_name, "_h%lu", idx);
+    setenv(shv_name, "", 1); free(shv_buf); shv_buf = NULL; shv_len = 0;
+}
+void pyport_shvar_item(const char *p, unsigned long n) {
+    shv_buf = realloc(shv_buf, shv_len + n + 2);
+    if (shv_len) shv_buf[shv_len++] = ' ';
+    memcpy(shv_buf + shv_len, p, n); shv_len += n; shv_buf[shv_len] = 0;
+    setenv(shv_name, shv_buf, 1);
+}
+/* values of hamsh's runtime: none on the PC */
+long pyport_eval(const char *line, unsigned long n, unsigned long *out) { return -1; }
+void pyport_eval_item(unsigned long i, unsigned long *out) { out[0] = 0; out[1] = 0; }
+void pyport_render(unsigned long i, unsigned long *out) { out[0] = (unsigned long)""; out[1] = 0; }
+long pyport_is_rtfunc(const char *name) { return 0; }

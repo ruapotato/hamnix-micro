@@ -64,6 +64,16 @@ from lib.p9 import (
     P9_PIPE_PIN_W, P9_PIPE_PIN_R, P9_PIPE_PIN_RA, P9_PIPE_PIN_RB,
 )
 extern def sys_waitpid(pid: int32) -> int64
+
+
+def _waitpid(pid: int32) -> int64:
+    # sys_waitpid, again when a note interrupted it (-EINTR: Ctrl-C while
+    # the language engine runs reaches the shell's handler too; the child
+    # still has to be waited for)
+    while True:
+        r: int64 = sys_waitpid(pid)
+        if r != -4:
+            return r
 extern def sys_execve_env(path: Ptr[char], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_write(path: Ptr[char]) -> int32
@@ -1806,9 +1816,10 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                 sref: uint64 = str_intern_n(&lex_word[0], wl)
                 _emit_tok(TK_WORD, sref, 0)
                 continue
-            if lex_words_mode != 0:
+            if lex_words_mode != 0 and (p == 0 or buf[p - 1] != 45):
                 # a command line of the language: its arguments are words
-                # (`tr 0-9 a-j`), never numbers
+                # (`tr 0-9 a-j`), never numbers (`-2` keeps its own path:
+                # the parser makes the word of `-` and the digits)
                 wl2: uint64 = 0
                 while p < n and _is_word_char(buf[p]) != 0:
                     if wl2 + 1 < LINE_MAX:
@@ -10548,7 +10559,7 @@ def _mount_net(src: Ptr[uint8], path: Ptr[uint8], flag: int32, spec: Ptr[uint8])
         sys_execve_env(cast[Ptr[char]]("/bin/srv"), &av[0], envp)
         write_str(2, "mount: no /bin/srv\n")
         sys_exit(127)
-    if sys_waitpid(pid) != 0:
+    if _waitpid(pid) != 0:
         errstr_buf[0] = 0               # srv said why itself
         return 1
     return 0
@@ -11862,10 +11873,10 @@ def _newshell_become(target_uid: uint32, target_user: Ptr[uint8],
         if sub_pid < 0:
             write_str(2, "newshell: spawn /bin/hamsh failed\n")
             sys_exit(127)
-        wstat: int64 = sys_waitpid(sub_pid)
+        wstat: int64 = _waitpid(sub_pid)
         sys_exit(cast[uint64](wstat & 0xFF))
     # Parent: wait for the child shell session.
-    sys_waitpid(pid)
+    _waitpid(pid)
     return 0
 
 
@@ -13095,7 +13106,7 @@ def _run_builtin_in_pipeline(cmdnode: int32, cmd: Ptr[uint8], argc: int32,
         sys_fdbind(0, P9_PIPE_PIN_R, DEVFD_CONS, 0)
     if do_wait == 0:
         return pid
-    return cast[int32](sys_waitpid(pid))
+    return cast[int32](_waitpid(pid))
 
 
 def run_one_command_x(cmdnode: int32, in_pipe: int32, out_pipe: int32,
@@ -13220,7 +13231,7 @@ def run_one_command_x(cmdnode: int32, in_pipe: int32, out_pipe: int32,
     if do_wait == 0:
         # caller manages the pid (pipeline / background)
         return pid
-    code: int64 = sys_waitpid(pid)
+    code: int64 = _waitpid(pid)
     return cast[int32](code)
 
 
@@ -13336,7 +13347,7 @@ def run_pipeline(plnode: int32) -> int32:
     si = 0
     while si < nstages:
         if pl_pids[si] >= 0:
-            code: int64 = sys_waitpid(pl_pids[si])
+            code: int64 = _waitpid(pl_pids[si])
             if si == nstages - 1:
                 last = cast[int32](code)
         si = si + 1
@@ -13502,7 +13513,7 @@ def _untracked_add(pid: int32):
             return
         k = k + 1
     # no entry left: wait for it here rather than lose it
-    sys_waitpid(pid)
+    _waitpid(pid)
 
 
 def _untracked_reap():
@@ -13849,7 +13860,7 @@ def _run_and_capture(cmdnode: int32) -> uint64:
         if cgot >= 0:
             total = cast[uint64](cgot)
             str_pins = str_pins - 1         # unpinned, and kept: they are the value
-        sys_waitpid(pid)
+        _waitpid(pid)
     if rfd >= 0:
         sys_close(rfd)
     # Release the shell's scratch /fd/9 binding so the pipe Chan is
@@ -14154,7 +14165,7 @@ def exec_ns(node: int32) -> int32:
         errstr_pull_kernel()
         eval_status = 1
         return EX_NORMAL
-    code: int64 = sys_waitpid(pid)
+    code: int64 = _waitpid(pid)
     eval_status = cast[int32](code)
     return EX_NORMAL
 
@@ -14226,7 +14237,7 @@ def exec_enter(node: int32) -> int32:
         errstr_pull_kernel()
         eval_status = 1
         return EX_NORMAL
-    code: int64 = sys_waitpid(pid)
+    code: int64 = _waitpid(pid)
     eval_status = cast[int32](code)
     return EX_NORMAL
 
@@ -14799,7 +14810,7 @@ def _exec_with_enter(node: int32) -> int32:
         errstr_pull_kernel()
         eval_status = 1
         return EX_NORMAL
-    code: int64 = sys_waitpid(pid)
+    code: int64 = _waitpid(pid)
     eval_status = cast[int32](code)
     return EX_NORMAL
 
@@ -15867,7 +15878,7 @@ def _svc_spawn_into_ns(idx: int32) -> int32:
                 write_str(2, "svc: spawn() failed in uid-switched wrapper\n")
                 sys_exit(127)
                 return EX_NORMAL
-            code_i: int64 = sys_waitpid(cpid_i)
+            code_i: int64 = _waitpid(cpid_i)
             sys_exit(cast[uint64](code_i))
             return EX_NORMAL
         if pid_i < 0:
@@ -15907,7 +15918,7 @@ def _svc_spawn_into_ns(idx: int32) -> int32:
         if cpid < 0:
             sys_exit(127)
             return EX_NORMAL
-        code: int64 = sys_waitpid(cpid)
+        code: int64 = _waitpid(cpid)
         sys_exit(cast[uint64](code))
         return EX_NORMAL
     if pid < 0:
@@ -16308,7 +16319,7 @@ def _svc_restart_now(idx: int32):
         old_pid: int32 = svc_pid[u]
         # #450 F6: SIGTERM → Plan-9 note "terminate" /proc/<pid>/note.
         p9_note(old_pid, cast[Ptr[uint8]]("terminate"))
-        sys_waitpid(old_pid)
+        _waitpid(old_pid)
         svc_pid[u] = 0
         svc_state[u] = SVC_STATE_STOPPED
         _svc_publish_to_kernel(idx)
@@ -16820,7 +16831,7 @@ def builtin_svc(argc: int32) -> int32:
             # Reap synchronously so the next svc_start sees a clean
             # SVC_STATE_STOPPED. sys_waitpid blocks here — acceptable
             # at an interactive `svc restart` (the user typed it).
-            sys_waitpid(old_pid)
+            _waitpid(old_pid)
             svc_pid[u] = 0
             svc_state[u] = SVC_STATE_STOPPED
             # /proc/svc Phase 6: publish the STOPPED intermediate so a
@@ -17054,7 +17065,7 @@ def _builtin_wait(node: int32, argc: int32):
         eval_status = 1             # cross-namespace-handle error
         return
     if pid > 0:
-        code: int64 = sys_waitpid(pid)
+        code: int64 = _waitpid(pid)
         eval_status = cast[int32](code)
     else:
         eval_status = 1

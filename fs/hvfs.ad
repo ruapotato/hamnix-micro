@@ -347,25 +347,15 @@ def _tree_io(dev: int32, write: uint32, buf: Ptr[uint8], n: uint64, pos: uint64)
 
 
 # ---------------------------------------------------------------- /bin (ROM)
-# A second table in the same format, whose entries follow the image's own:
-# set once at boot, before init runs, by a board that found one it trusts
-# (the Feather nRF52840's overflow part: soc/nrf52/overflow.ad checks it).
-rom_x_table: uint64 = 0
-rom_x_count: uint32 = 0
-
-
 def _rom_n0() -> uint32:
     return cast[Ptr[uint32]](cast[uint64](&romfs_count))[0]
 
 
 def rom_count() -> uint32:
-    return _rom_n0() + rom_x_count
+    return _rom_n0()
 
 
 def _rom_word(i: uint32, w: uint32) -> uint32:
-    n0: uint32 = _rom_n0()
-    if i >= n0:
-        return cast[Ptr[uint32]](rom_x_table)[(i - n0) * 4 + w]
     return cast[Ptr[uint32]](cast[uint64](&romfs_table))[i * 4 + w]
 
 

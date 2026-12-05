@@ -15,8 +15,8 @@
 #                   (the driver tests swap soc/imxrt/reg.ad and delay.ad for
 #                   register models this way; tests/imxrt/t41mem.sh gives the
 #                   QEMU board the Teensy's config.ad; a board.mk names such
-#                   pairs in BOARD_SWAPS to choose between two drivers:
-#                   boards/feather_nrf52840/board.mk, NRF_UARTE_RX)
+#                   pairs in BOARD_SWAPS to choose between two drivers,
+#                   as boards/teensy41/board.mk does for the USB controller)
 #
 # Run from the firmware root.  OUT is removed and made again.
 set -euo pipefail

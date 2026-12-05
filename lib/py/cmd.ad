@@ -20,9 +20,9 @@ from lib.py.obj import (
 )
 from lib.py.ops import (
     py_sb_begin, py_sb_addc, py_sb_addstr, py_sb_byte, py_sb_end, py_str, py_getattr,
-    py_truthy, py_iter, py_type, py_contains, py_next,
+    py_truthy, py_iter, py_type, py_contains, py_next, py_getitem,
 )
-from lib.py.bi import R_OBJECT, py_new_class
+from lib.py.bi import R_OBJECT, py_new_class, py_reversed
 from lib.py.bi2 import py_str_split
 from lib.py.bi3 import py_parse_int, py_to_float
 
@@ -39,7 +39,7 @@ PY_CMD_EXIT: int64 = -1000     # pyport_cmd: `exit N` ran (status -1000 - N)
 
 
 def _cmd_methods() -> Ptr[uint8]:
-    return "__str__ __repr__ __iter__ __bool__ __eq__ __ne__ __len__ __int__ __float__ __getattr__ __contains__ __add__ __radd__ __hash__"
+    return "__str__ __repr__ __iter__ __bool__ __eq__ __ne__ __len__ __int__ __float__ __getattr__ __contains__ __add__ __radd__ __hash__ __getitem__ __reversed__"
 
 
 def _cmd_class() -> uint32:
@@ -175,8 +175,8 @@ def py_cmdres_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
     if k == 4 or k == 5 or k == 10:
         other: uint32 = py_stk[base + 1]
         if k == 10:
-            # `x in result`: in its text
-            t0: uint32 = _field(o, "text")
+            # `x in result`: one of its lines
+            t0: uint32 = _field(o, "lines")
             from_c: int32 = py_contains(t0, other)
             if from_c < 0:
                 return 0
@@ -226,6 +226,11 @@ def py_cmdres_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         return py_str_concat(s4, _field(py_stk[base], "text"))
     if k == 13:
         return py_hash(_stripped(o))
+    if k == 14:
+        # result[i], result[a:b]: its lines, as a list's
+        return py_getitem(_field(o, "lines"), py_stk[base + 1])
+    if k == 15:
+        return py_reversed(_field(o, "lines"))
     return py_raise_c(E_TYPE, "no such method")
 
 

@@ -147,6 +147,11 @@ HEAP_p9test  := 8192
 PROGS_HAMNIX := echo cat ls cp rm mkdir wc head grep hamsh mv touch tail sort uniq tr date df free ps kill od tee cut seq vi p9srv_demo
 STACK_hamsh  ?= 65536
 GROW_hamsh   ?= 2097152
+# The order of the shell's functions in its file: the language engine's hot
+# ones first and together (user/hamnix/hamsh.order, from instruction counts
+# of the benchmarks: tests/pycompat/bench), so that the instruction cache
+# holds them when the shell runs in place from a board's flash.
+ORDER_hamsh  ?= user/hamnix/hamsh.order
 # Programs whose memory is their input's (hmicro_heap in user/rt/rt.ad): how
 # large the block of each may become.  A board with little RAM sets its own.
 GROW_sort    ?= 2097152
@@ -339,8 +344,8 @@ $(B)/user/grow.o: user/rt/grow.S | $(B)/user
 $(B)/user/note.o: user/rt/note.S | $(B)/user
 	$(CLANG) $(UAFLAGS) '-DHMICRO_BOARD="$(BOARD)"' -c $< -o $@
 
-$(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o $(B)/user/note.o user/rt/prog.ld user/rt/prog_rwpi.ld
-	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__hmicro_stack=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $< $(B)/user/note.o --defsym=__hmicro_flags=$(PROG_MEMFLAGS) $(if $(GROW_$*),$(B)/user/grow.o --defsym=__hmicro_grow=$(GROW_$*))
+$(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o $(B)/user/note.o user/rt/prog.ld user/rt/prog_rwpi.ld $(wildcard user/hamnix/*.order)
+	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__hmicro_stack=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $< $(B)/user/note.o --defsym=__hmicro_flags=$(PROG_MEMFLAGS) $(if $(GROW_$*),$(B)/user/grow.o --defsym=__hmicro_grow=$(GROW_$*)) $(if $(ORDER_$*),--symbol-ordering-file=$(ORDER_$*) --no-warn-symbol-ordering)
 
 $(B)/user/%: $(B)/user/%.elf
 	$(STRIP) --strip-all -o $@ $<

@@ -471,15 +471,35 @@ def object_data(h: uint32, off: uint32, n: uint32) -> uint32:
     return 0x2001
 
 
+# Writes into file f, all of n bytes at p, or the first error in werr (the
+# file system refused: full, or the file at its largest).  Once an error is
+# there nothing more is written; the host's data is still read to its end.
+werr: int64 = 0
+
+
+def f_write(f: int32, p: Ptr[uint8], n: uint32):
+    o: uint32 = 0
+    while o < n and werr == 0:
+        r: int64 = sys_write(f, &p[o], cast[uint64](n - o))
+        if r <= 0:
+            werr = r
+            if r == 0:
+                werr = -28
+            return
+        o = o + cast[uint32](r)
+
+
 # The data container of a SendObjectInfo or SendObject from the host: its
 # first part is in io (got bytes); the rest is read into io too, `sink`
-# taking each piece (0: kept in io as far as it fits, 1: written to file f).
+# taking each piece (0: kept in io as far as it fits, 1: written to file f,
+# its first error in werr).
 def d_in(got: uint32, sink: uint32, f: int32) -> int32:
     len: uint32 = g32(&io[0], 0)
+    werr = 0
     if got < 12 or g16(&io[0], 4) != 2:
         return -1
     if sink != 0 and got > 12:
-        sys_write(f, &io[12], cast[uint64](got - 12))
+        f_write(f, &io[12], got - 12)
     while got < len:
         c: uint32 = len - got
         if c > BUF:
@@ -493,7 +513,7 @@ def d_in(got: uint32, sink: uint32, f: int32) -> int32:
         if r <= 0:
             return -1
         if sink != 0:
-            sys_write(f, &io[0], cast[uint64](r))
+            f_write(f, &io[0], cast[uint32](r))
         got = got + cast[uint32](r)
     return cast[int32](len)
 
@@ -677,6 +697,18 @@ def command(n: int64):
             return
         ln: int32 = d_in(cast[uint32](got2), 1, f)
         sys_close(f)
+        if ln >= 0 and werr != 0:
+            # the file system took only part of it: no truncated file is
+            # left, and the host is told (Store_Full when it was full or
+            # the file would be larger than a file there may be)
+            sys_remove(&path[0])
+            obj_free(pend)
+            pend = 0
+            if werr == -28 or werr == -27:
+                respond(0x200C, 0, 0, 0, 0)
+            else:
+                respond(0x2002, 0, 0, 0, 0)
+            return
         if ln < 0:
             respond(0x2007, 0, 0, 0, 0)
             return

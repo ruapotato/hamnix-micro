@@ -103,7 +103,7 @@
 # buffer of an unlinked file is deliberately NOT kfreed (reused on the
 # next create into the same slot) — see tmpfs_unlink.
 
-from mm.slab import kmalloc, kfree, km_set_site, KM_SITE_TMPFS
+from mm.slab import kmalloc, kfree, km_set_site, KM_SITE_TMPFS, xheap, xheap_on
 # §shared-mmap coherence: tmpfs DATA chunks are allocated PAGE-ALIGNED via
 # the buddy allocator (alloc_pages) — NOT kmalloc, whose large path returns
 # base+8 — so a MAP_SHARED writable mmap of a tmpfs file can map the chunk's
@@ -116,7 +116,7 @@ from mm.slab import kmalloc, kfree, km_set_site, KM_SITE_TMPFS
 from mm.page_alloc import alloc_pages, free_pages, pa_set_site, PA_SITE_TMPFS
 from kernel.printk.printk import printk0, printk1
 from kernel.sched.core import set_current_errstr, current_task_uid
-from board.config import TMPFS_MAX_FILES, TMPFS_CHUNK_SIZE, TMPFS_MAX_CHUNKS, TMPFS_FILE_CAP, TMPFS_LOGICAL_CAP, TMPFS_NAME_LEN
+from board.config import TMPFS_MAX_FILES, TMPFS_CHUNK_SIZE, TMPFS_MAX_CHUNKS, TMPFS_NAME_LEN
 # §stat-mtime: tmpfs files carry a STABLE stored mtime (Unix epoch
 # seconds) stamped at creation and refreshed only on a real content
 # change (write / truncate / rename). The RTC is the wall-clock source,
@@ -236,6 +236,34 @@ def tmpfs_perm_check(name: Ptr[char], want: int32) -> int32:
 # (boards/<board>/config.ad, imported above); the notes below are Hamnix's,
 # about its PC sizes.
 TMPFS_CHUNK_ORDER: int32 = 0                  # Hamnix Micro: 2^0 pages = one chunk (was 4)
+# Hamnix Micro: the largest file follows the file storage there is
+# (2026-12-04).  A board's TMPFS_MAX_CHUNKS is the chunks a file may have
+# when file data lives in the kernel heap; where a board has a heap for
+# file data in external RAM (the Teensy 4.1's PSRAM: mm/slab.ad
+# kmem_add_ext), one file may fill all of it.  tmpfs_file_cap() is that
+# size; there is no sparse band above it (the logical cap is the same).
+# A file's chunk-pointer table grows with the file (8, 16, 32 ... entries,
+# word 0 holding how many), in file-data memory: no static data, and a
+# small file's table is 72 bytes, not TMPFS_MAX_CHUNKS * 8.  Growing frees
+# the old table, so the lock-free read in _tmpfs_get_chunk relies on what
+# Hamnix Micro does anyway: every tmpfs call is made under fs/hvfs.ad's
+# fs_lock (there is no mmap of files here).
+TMPFS_TBL_FIRST: uint64 = 8                   # entries of a file's first chunk table
+
+
+# Chunks a file may have: the board's number, or as many as the external
+# file-data heap holds.
+def _tmpfs_maxc() -> uint64:
+    if xheap_on != 0:
+        n: uint64 = cast[uint64](xheap.end - xheap.base) / TMPFS_CHUNK_SIZE
+        if n > TMPFS_MAX_CHUNKS:
+            return n
+    return TMPFS_MAX_CHUNKS
+
+
+# The largest file, in bytes.
+def tmpfs_file_cap() -> uint64:
+    return _tmpfs_maxc() * TMPFS_CHUNK_SIZE
 # BACKED-STORAGE cap: the highest file offset that can hold a real chunk
 # (= CHUNK_SIZE * MAX_CHUNKS = 512 MiB). Was 64 MiB, was 16 MiB. This bounds
 # the per-file chunk-pointer table (TMPFS_MAX_CHUNKS * 8 bytes = 64 KiB,
@@ -1108,7 +1136,7 @@ def tmpfs_open_for_append(name: Ptr[char]) -> int32:
 
 
 def tmpfs_capacity() -> uint64:
-    return TMPFS_FILE_CAP
+    return tmpfs_file_cap()
 
 
 def _tmpfs_get_chunk(slot: int32, chunk_idx: uint64,
@@ -1121,18 +1149,21 @@ def _tmpfs_get_chunk(slot: int32, chunk_idx: uint64,
     # write). With create=1 (write path) lazily allocates the
     # chunk-pointer table and the chunk itself; returns 0 only if
     # kmalloc fails or chunk_idx >= TMPFS_MAX_CHUNKS.
-    if chunk_idx >= TMPFS_MAX_CHUNKS:
+    maxc: uint64 = _tmpfs_maxc()
+    if chunk_idx >= maxc:
         return 0
     su: uint64 = cast[uint64](slot)
     # Fast path (no lock): a chunk-table + chunk already published are
     # immutable once set (chunks are never freed except at file teardown,
     # which is not concurrent with a live fault), so a non-zero read is
-    # safe lockless.
+    # safe lockless.  Hamnix Micro: word 0 of the table is its number of
+    # entries, chunk i is word i + 1.
     if tmpfs_table[su].data != 0:
         tbl0: Ptr[uint64] = cast[Ptr[uint64]](tmpfs_table[su].data)
-        a0: uint64 = tbl0[chunk_idx]
-        if a0 != 0:
-            return a0
+        if chunk_idx < tbl0[0]:
+            a0: uint64 = tbl0[chunk_idx + 1]
+            if a0 != 0:
+                return a0
     if create == 0:
         return 0
     # §SMP coherence: serialise the allocate-and-publish so two CPUs
@@ -1140,18 +1171,33 @@ def _tmpfs_get_chunk(slot: int32, chunk_idx: uint64,
     # chunk and end up with incoherent mappings. Double-check under the
     # lock before allocating.
     spinlock_lock(&tmpfs_chunk_lock)
-    # Lazily allocate the chunk-pointer table on first need.
-    if tmpfs_table[su].data == 0:
+    # Lazily allocate the chunk-pointer table on first need, and grow it
+    # (doubling, up to maxc entries) when the file outgrows it.
+    oldn: uint64 = 0
+    if tmpfs_table[su].data != 0:
+        oldn = cast[Ptr[uint64]](tmpfs_table[su].data)[0]
+    if chunk_idx >= oldn:
+        newn: uint64 = TMPFS_TBL_FIRST
+        if oldn > newn:
+            newn = oldn
+        while newn <= chunk_idx:
+            newn = newn * 2
+        if newn > maxc:
+            newn = maxc
         km_set_site(KM_SITE_TMPFS)
-        tbl: uint64 = kmalloc(TMPFS_MAX_CHUNKS * 8)
+        tbl: uint64 = kmalloc((newn + 1) * 8)
         if tbl == 0:
             spinlock_unlock(&tmpfs_chunk_lock)
             return 0
         # Zero the table — every entry starts "not yet allocated".
-        memset(cast[Ptr[uint8]](tbl), 0, TMPFS_MAX_CHUNKS * 8)
+        memset(cast[Ptr[uint8]](tbl), 0, (newn + 1) * 8)
+        if oldn != 0:
+            memcpy(cast[Ptr[uint8]](tbl + 8), cast[Ptr[uint8]](tmpfs_table[su].data + 8), oldn * 8)
+            kfree(tmpfs_table[su].data)
+        cast[Ptr[uint64]](tbl)[0] = newn
         tmpfs_table[su].data = tbl
     table: Ptr[uint64] = cast[Ptr[uint64]](tmpfs_table[su].data)
-    addr: uint64 = table[chunk_idx]
+    addr: uint64 = table[chunk_idx + 1]
     if addr != 0:
         # A peer published it while we waited for the lock — use theirs.
         spinlock_unlock(&tmpfs_chunk_lock)
@@ -1167,7 +1213,7 @@ def _tmpfs_get_chunk(slot: int32, chunk_idx: uint64,
         spinlock_unlock(&tmpfs_chunk_lock)
         return 0
     memset(cast[Ptr[uint8]](chunk), 0, TMPFS_CHUNK_SIZE)
-    table[chunk_idx] = chunk
+    table[chunk_idx + 1] = chunk
     spinlock_unlock(&tmpfs_chunk_lock)
     return chunk
 
@@ -1185,8 +1231,8 @@ def tmpfs_extend_size(slot: int32, new_size: uint64):
     # apt's length-prefixed cache parse).
     su: uint64 = cast[uint64](_tmpfs_canon(slot))
     cap: uint64 = new_size
-    if cap > TMPFS_FILE_CAP:
-        cap = TMPFS_FILE_CAP
+    if cap > tmpfs_file_cap():
+        cap = tmpfs_file_cap()
     if tmpfs_table[su].size < cap:
         tmpfs_table[su].size = cap
         # §stat-mtime: a MAP_SHARED writable mmap stores DIRECTLY into the
@@ -1213,7 +1259,7 @@ def tmpfs_page_phys(slot: int32, file_offset: uint64) -> uint64:
     # [0, TMPFS_FILE_CAP) range gets a real backing chunk. A fault above
     # the backed cap resolves to 0 (unbacked hole) — _tmpfs_get_chunk also
     # guards chunk_idx >= TMPFS_MAX_CHUNKS, so this stays in-bounds.
-    if file_offset >= TMPFS_LOGICAL_CAP:
+    if file_offset >= tmpfs_file_cap():
         return 0
     cslot: int32 = _tmpfs_canon(slot)
     chunk_idx: uint64 = file_offset / TMPFS_CHUNK_SIZE
@@ -1236,7 +1282,7 @@ def tmpfs_data(slot: int32) -> Ptr[uint8]:
     if tmpfs_table[su].data == 0:
         return cast[Ptr[uint8]](0)
     table: Ptr[uint64] = cast[Ptr[uint64]](tmpfs_table[su].data)
-    return cast[Ptr[uint8]](table[0])
+    return cast[Ptr[uint8]](table[1])          # Hamnix Micro: word 0 is the table's length
 
 
 def tmpfs_read(slot: int32, dst: Ptr[uint8], pos: uint64,
@@ -1292,8 +1338,8 @@ def _tmpfs_free_storage(su: uint64):
         return
     if tmpfs_table[su].kind == TMPFS_KIND_FILE:
         table: Ptr[uint64] = cast[Ptr[uint64]](tmpfs_table[su].data)
-        ci: uint64 = 0
-        while ci < TMPFS_MAX_CHUNKS:
+        ci: uint64 = 1
+        while ci <= table[0]:
             chunk_addr: uint64 = table[ci]
             if chunk_addr != 0:
                 # §shared-mmap coherence: DATA chunks are buddy-allocated
@@ -1612,7 +1658,7 @@ def tmpfs_write(slot: int32, src: Ptr[uint8], pos: uint64,
     sealb: uint64 = tmpfs_table[su].seals
     if (sealb & F_SEAL_WRITE) != 0:
         return 0
-    cap: uint64 = TMPFS_FILE_CAP
+    cap: uint64 = tmpfs_file_cap()
     if pos >= cap:
         return 0
     if (sealb & F_SEAL_GROW) != 0:
@@ -2080,7 +2126,7 @@ def tmpfs_ftruncate(slot: int32, length: uint64) -> int32:
     # generous ceiling and touches only its low buffers) — bounded by the
     # logical cap, NOT the backed-chunk cap. Offsets above TMPFS_FILE_CAP
     # simply never get a backing chunk (tmpfs_page_phys returns 0 there).
-    if length > TMPFS_LOGICAL_CAP:
+    if length > tmpfs_file_cap():
         return TMPFS_EINVAL
     sealb: uint64 = tmpfs_table[cu].seals
     cur: uint64 = tmpfs_table[cu].size

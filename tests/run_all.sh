@@ -490,6 +490,10 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'cat /proc/self/syscall'
     sh 'ls /proc/self | grep -c -e syscall -e mem'
     sh 'ptest mem'
+    # a file in / at its largest (FileMax: 2 MB here): the writer is told,
+    # the file holds what fitted, and it can be removed
+    sh 'grep FileMax /proc/meminfo'
+    sh 'seq 1 320000 > /tmp/toobig ; wc -c < /tmp/toobig ; rm /tmp/toobig'
     # Ctrl-C: a program that loops for ever, then one that waits for input
     shn 'ptest loop'; sleep 1; say '\x03'
     sh 'echo interrupted $status'
@@ -998,6 +1002,9 @@ expect "/proc/self/syscall: a process cannot trace itself" $S 'cat: cannot open 
 expect "/proc/N: syscall and mem listed" $S '^2$'
 expect "/proc/self/mem: a global read back at its address" $S '^mem: own global read back$'
 expect "/proc/self/mem: kernel RAM gives nothing" $S '^mem: kernel RAM refused$'
+expect "/proc/meminfo: FileMax, the largest file in / (512 chunks of 4 KB here)" $S '^FileMax: +2048 kB$'
+expect "a write past the largest file: the writer is told (EFBIG, once)" $S '^seq: write: file too large \(a file in / is at most the size /proc/meminfo calls FileMax\)$'
+expect "... and the file holds exactly FileMax bytes" $S '^ *2097152$'
 expect "shell: script file run by a second hamsh" $S '^script started$'
 expect "shell: script: pipeline into a file" $S "^$NPROG $NPROG [0-9]+\$"
 expect "shell: script: for loop" $S '^script word beta$'

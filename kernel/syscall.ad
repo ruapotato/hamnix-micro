@@ -230,6 +230,8 @@ def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uin
         w: int64 = vfs_write(cast[int32](a0), cast[Ptr[uint8]](a1), a2)
         if w >= 0:
             _told(PF_TOLD_NOSPACE, 0)
+        elif w == -27 and a0 != 2 and _told(PF_TOLD_NOSPACE, 1) == 0:
+            _tell("write: file too large (a file in / is at most the size /proc/meminfo calls FileMax)\n", cast[Ptr[uint8]](0))
         elif w == -28 and a0 != 2 and _told(PF_TOLD_NOSPACE, 1) == 0:
             if vfs_fd_is_flash(cast[int32](a0)) != 0:
                 _tell("write: no space left on the flash (rm something; df; cat /dev/flashctl)\n", cast[Ptr[uint8]](0))

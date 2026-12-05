@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/code.ad -- hamsh's Python core: the bytecode (opcodes, the code
+# object's layout), shared by the compiler and the VM.
+#
+# An instruction is one byte, then its operand: none, one byte (B), or two
+# (H: little endian; jumps are signed and relative to the next instruction).
+#
+# The code object (PT_CODE):
+#   +8  consts (tuple)      +12 names (tuple of interned strs)
+#   +16 varnames (tuple)    +20 name (str)
+#   +24 filename (str)      +28 line table (raw: u16 offset, u16 line pairs)
+#   +32 cell slots (tuple of small ints: the locals that are cells)
+#   +36 qualname (str)
+#   +40 argcount u16 | kwonlycount u16 << 16
+#   +44 flags
+#   +48 nlocals u16 | nfree u16 << 16  (the free variables are the last slots)
+#   +52 stacksize u16 | nblocks u16 << 16
+#   +56 first line
+#   +60 bytecode length
+#   +64 the bytecode
+
+C_CONSTS: uint64 = 8
+C_NAMES: uint64 = 12
+C_VARNAMES: uint64 = 16
+C_NAME: uint64 = 20
+C_FILE: uint64 = 24
+C_LINES: uint64 = 28
+C_CELLS: uint64 = 32
+C_QUAL: uint64 = 36
+C_ARGC: uint64 = 40
+C_FLAGS: uint64 = 44
+C_NLOCALS: uint64 = 48
+C_STACK: uint64 = 52
+C_LINE0: uint64 = 56
+C_BCLEN: uint64 = 60
+C_BC: uint64 = 64
+
+CF_VARARGS: uint32 = 1
+CF_VARKW: uint32 = 2
+CF_GEN: uint32 = 4
+CF_CLASS: uint32 = 8         # a class body: names go to its dict
+CF_MODULE: uint32 = 16       # a module's top level: names are globals
+CF_CLASSCELL: uint32 = 32    # the class body has a __class__ cell (returned)
+
+# opcodes
+OP_NOP: uint32 = 0
+OP_POP_TOP: uint32 = 1
+OP_DUP_TOP: uint32 = 2
+OP_DUP_TOP_TWO: uint32 = 3
+OP_ROT_TWO: uint32 = 4
+OP_ROT_THREE: uint32 = 5
+OP_LOAD_CONST: uint32 = 6        # H
+OP_LOAD_INT: uint32 = 7          # H: a signed 16-bit int
+OP_LOAD_NONE: uint32 = 8
+OP_LOAD_TRUE: uint32 = 9
+OP_LOAD_FALSE: uint32 = 10
+OP_LOAD_FAST: uint32 = 11        # H
+OP_STORE_FAST: uint32 = 12       # H
+OP_DELETE_FAST: uint32 = 13      # H
+OP_LOAD_DEREF: uint32 = 14       # H
+OP_STORE_DEREF: uint32 = 15      # H
+OP_DELETE_DEREF: uint32 = 16     # H
+OP_LOAD_CLOSURE: uint32 = 17     # H: the cell itself
+OP_LOAD_GLOBAL: uint32 = 18      # H: name
+OP_STORE_GLOBAL: uint32 = 19     # H
+OP_DELETE_GLOBAL: uint32 = 20    # H
+OP_LOAD_NAME: uint32 = 21        # H: class body
+OP_STORE_NAME: uint32 = 22       # H
+OP_DELETE_NAME: uint32 = 23      # H
+OP_LOAD_ATTR: uint32 = 24        # H
+OP_STORE_ATTR: uint32 = 25       # H: TOS.name = TOS1
+OP_DELETE_ATTR: uint32 = 26      # H
+OP_LOAD_METHOD: uint32 = 27      # H: pushes (method, self) or (func, NULL)
+OP_CALL_METHOD: uint32 = 28      # B: positional args
+OP_LOAD_SUBSCR: uint32 = 29
+OP_STORE_SUBSCR: uint32 = 30     # TOS1[TOS] = TOS2
+OP_DELETE_SUBSCR: uint32 = 31
+OP_BINARY: uint32 = 32           # B: O_ADD ..
+OP_INPLACE: uint32 = 33          # B
+OP_UNARY_NEG: uint32 = 34
+OP_UNARY_POS: uint32 = 35
+OP_UNARY_INV: uint32 = 36
+OP_UNARY_NOT: uint32 = 37
+OP_COMPARE: uint32 = 38          # B: O_LT .. O_ISNOT, or 99 = exception match
+OP_JUMP: uint32 = 39             # H
+OP_POP_JUMP_IF_FALSE: uint32 = 40
+OP_POP_JUMP_IF_TRUE: uint32 = 41
+OP_JUMP_IF_FALSE_OR_POP: uint32 = 42
+OP_JUMP_IF_TRUE_OR_POP: uint32 = 43
+OP_GET_ITER: uint32 = 44
+OP_FOR_ITER: uint32 = 45         # H: at the end, pop the iterator and jump
+OP_CALL: uint32 = 46             # B: positional args
+OP_CALL_KW: uint32 = 47          # B: all args; TOS = tuple of keyword names
+OP_CALL_EX: uint32 = 48          # B: 1 = a kwargs dict on top
+OP_MAKE_FUNCTION: uint32 = 49    # B: 1 defaults, 2 kwdefaults, 8 closure; TOS = code
+OP_RETURN: uint32 = 50
+OP_YIELD: uint32 = 51
+OP_YIELD_FROM: uint32 = 52
+OP_BUILD_TUPLE: uint32 = 53      # H
+OP_BUILD_LIST: uint32 = 54       # H
+OP_BUILD_SET: uint32 = 55        # H
+OP_BUILD_MAP: uint32 = 56        # H: pairs
+OP_BUILD_SLICE: uint32 = 57      # B: 2 or 3
+OP_LIST_APPEND: uint32 = 58      # H: depth
+OP_SET_ADD: uint32 = 59          # H
+OP_MAP_ADD: uint32 = 60          # H
+OP_UNPACK_SEQ: uint32 = 61       # H
+OP_UNPACK_EX: uint32 = 62        # H: before | after << 8
+OP_SETUP_EXCEPT: uint32 = 63     # H
+OP_SETUP_FINALLY: uint32 = 64    # H
+OP_POP_BLOCK: uint32 = 65
+OP_POP_EXCEPT: uint32 = 66
+OP_RERAISE: uint32 = 67          # raise TOS again
+OP_RAISE: uint32 = 68            # B: 0 re-raise, 1 exc, 2 exc from cause
+OP_SETUP_WITH: uint32 = 69       # H
+OP_WITH_EXIT: uint32 = 70        # normal end of a with: exit(None, None, None)
+OP_WITH_EXC: uint32 = 71         # H: the exception path: exit(...), swallow -> jump
+OP_LOAD_BUILD_CLASS: uint32 = 72
+OP_IMPORT_NAME: uint32 = 73      # H: TOS fromlist, TOS1 level
+OP_IMPORT_FROM: uint32 = 74      # H
+OP_IMPORT_STAR: uint32 = 75
+OP_FORMAT: uint32 = 76           # B: conversion ('r','s','a') | 0x80 with a spec on top
+OP_BUILD_STRING: uint32 = 77     # H
+OP_SHELL: uint32 = 78            # H: const index of a command line
+OP_LIST_EXTEND: uint32 = 79      # H: depth
+OP_SET_UPDATE: uint32 = 80       # H
+OP_DICT_UPDATE: uint32 = 81      # H
+OP_LIST_TO_TUPLE: uint32 = 82
+OP_LOAD_ASSERT: uint32 = 83      # AssertionError
+OP_SETUP_CLEAN: uint32 = 84      # H: an except handler's own cleanup (as name)
+OP_DUP_TOP_N: uint32 = 85        # B
+OP_POP_N: uint32 = 86            # B
+OP_STORE_LOCALS: uint32 = 87
+OP_ENTER_HANDLER: uint32 = 88    # in an except block: TOS is the exception
+OP_EXC_MATCH: uint32 = 89        # TOS type, TOS1 exc: push bool, keep exc
+OP_NOPS: uint32 = 90
+
+# block kinds in a frame
+B_EXCEPT: uint32 = 1
+B_FINALLY: uint32 = 2
+B_WITH: uint32 = 3
+B_HANDLER: uint32 = 4        # inside an except clause: keeps the exception being handled

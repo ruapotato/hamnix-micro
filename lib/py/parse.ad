@@ -1,0 +1,1943 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/parse.ad -- hamsh's Python core: the parser.  Recursive descent
+# over lib/py/lex.ad's tokens, to a compact tree that lib/py/comp.ad turns
+# into bytecode.  The tree lives in one raw heap object (6 words a node:
+# kind | line << 8, a, b, c, d, next) and is dropped after each top-level
+# statement is compiled, so a long module needs no more tree than its
+# largest statement.  Lists (statements of a block, arguments ...) are
+# chained through `next`.
+from lib.py.obj import (
+    py_alloc, py_mem, py_r, py_w, py_tag, PT_RAW, py_intern_bytes, py_intern_cstr,
+    py_str_concat, py_mkint, V_NONE, V_TRUE, V_FALSE, PT_STR, PT_BYTES, py_exc_pending,
+    py_str_from, py_slen,
+)
+from lib.py.lex import (
+    lx_next, lx_peek, lx_peek_kind, lx_peek_op, lx_fail, lx_kind, lx_op, lx_val, lx_tline,
+    lx_fs, lx_fe, lx_fraw, lx_failed, lx_src, lx_end, lx_pos, lx_line, lx_bol, lx_depth,
+    lx_decode, lx_tstart, lx_dedents, lx_eofnl, lx_nind,
+    PK_EOF, PK_NEWLINE, PK_INDENT, PK_DEDENT, PK_NAME, PK_NUM, PK_STR, PK_BYTES, PK_FSTR,
+    PK_OP, PK_KW, PK_SHELL, PK_ERR,
+    O_LPAR, O_RPAR, O_LSQB, O_RSQB, O_LBRACE, O_RBRACE, O_COMMA, O_COLON, O_SEMI, O_DOT,
+    O_ASSIGN, O_ARROW, O_WALRUS, O_ELLIPSIS, O_AT, O_ADD, O_SUB, O_MUL, O_TRUEDIV,
+    O_FLOORDIV, O_MOD, O_POW, O_LSHIFT, O_RSHIFT, O_AND, O_OR, O_XOR, O_MATMUL, O_IADD,
+    O_LT, O_GT, O_LE, O_GE, O_EQ, O_NE, O_IN, O_NOTIN, O_IS, O_ISNOT, O_TILDE,
+    KW_FALSE, KW_NONE, KW_TRUE, KW_AND, KW_AS, KW_ASSERT, KW_ASYNC, KW_AWAIT, KW_BREAK,
+    KW_CLASS, KW_CONTINUE, KW_DEF, KW_DEL, KW_ELIF, KW_ELSE, KW_EXCEPT, KW_FINALLY, KW_FOR,
+    KW_FROM, KW_GLOBAL, KW_IF, KW_IMPORT, KW_IN, KW_IS, KW_LAMBDA, KW_NONLOCAL, KW_NOT,
+    KW_OR, KW_PASS, KW_RAISE, KW_RETURN, KW_TRY, KW_WHILE, KW_WITH, KW_YIELD,
+)
+
+# node kinds: expressions
+PN_NAME: uint32 = 1        # a: name
+PN_CONST: uint32 = 2       # a: value
+PN_FSTR: uint32 = 3        # a: parts (PN_CONST strs and PN_FMT)
+PN_FMT: uint32 = 4         # a: expr, b: conversion ('r','s','a' or 0), c: spec (PN_FSTR or 0)
+PN_TUPLE: uint32 = 5       # a: items
+PN_LIST: uint32 = 6
+PN_SET: uint32 = 7
+PN_DICT: uint32 = 8        # a: key, value, key, value ... (key PN_DSTAR for **d, its value 0)
+PN_BINOP: uint32 = 9       # a, b, c: op
+PN_UNARY: uint32 = 10      # a, c: op (O_SUB, O_ADD, O_TILDE)
+PN_AND: uint32 = 11        # a, b
+PN_OR: uint32 = 12
+PN_NOT: uint32 = 13        # a
+PN_COMPARE: uint32 = 14    # a: first, b: PN_CMPOP chain
+PN_CMPOP: uint32 = 15      # c: op, a: operand
+PN_IFEXP: uint32 = 16      # a: cond, b: then, c: else
+PN_LAMBDA: uint32 = 17     # a: args (PN_ARG chain), b: body
+PN_CALL: uint32 = 18       # a: func, b: args (exprs, PN_STARRED, PN_KWARG, PN_DSTAR)
+PN_ATTR: uint32 = 19       # a: obj, b: name
+PN_SUBSCR: uint32 = 20     # a: obj, b: index
+PN_SLICE: uint32 = 21      # a, b, c (0 = absent)
+PN_STARRED: uint32 = 22    # a
+PN_KWARG: uint32 = 23      # a: name, b: value
+PN_DSTAR: uint32 = 24      # a
+PN_LISTCOMP: uint32 = 25   # a: elt, b: clauses (PN_COMPFOR, PN_COMPIF)
+PN_SETCOMP: uint32 = 26
+PN_GENEXP: uint32 = 27
+PN_DICTCOMP: uint32 = 28   # a: key, b: clauses, c: value
+PN_COMPFOR: uint32 = 29    # a: target, b: iter
+PN_COMPIF: uint32 = 30     # a: cond
+PN_YIELD: uint32 = 31      # a: value or 0
+PN_YIELDFROM: uint32 = 32  # a
+PN_WALRUS: uint32 = 33     # a: PN_NAME, b: value
+PN_ARG: uint32 = 34        # a: name, b: default or 0, c: 0 normal, 1 *args, 2 keyword-only, 3 **kw
+# statements
+PN_EXPR: uint32 = 40       # a
+PN_ASSIGN: uint32 = 41     # a: targets (chain), b: value
+PN_AUG: uint32 = 42        # a: target, b: value, c: op
+PN_ANN: uint32 = 43        # a: target, b: value or 0
+PN_DEL: uint32 = 44        # a: targets
+PN_PASS: uint32 = 45
+PN_BREAK: uint32 = 46
+PN_CONTINUE: uint32 = 47
+PN_RETURN: uint32 = 48     # a
+PN_RAISE: uint32 = 49      # a: exc, b: cause
+PN_GLOBAL: uint32 = 50     # a: PN_NAME chain
+PN_NONLOCAL: uint32 = 51
+PN_ASSERT: uint32 = 52     # a: test, b: msg
+PN_IMPORT: uint32 = 53     # a: PN_ALIAS chain
+PN_FROM: uint32 = 54       # a: module name or 0, b: PN_ALIAS chain or 0 (*), c: level
+PN_ALIAS: uint32 = 55      # a: name (dotted, a str), b: as-name or 0
+PN_IF: uint32 = 56         # a: test, b: body, c: else
+PN_WHILE: uint32 = 57      # a: test, b: body, c: else
+PN_FOR: uint32 = 58        # a: target, b: iter, c: body, d: else
+PN_TRY: uint32 = 59        # a: body, b: handlers, c: else, d: finally
+PN_HANDLER: uint32 = 60    # a: type or 0, b: name or 0, c: body
+PN_WITH: uint32 = 61       # a: items, b: body
+PN_WITHITEM: uint32 = 62   # a: expr, b: target or 0
+PN_DEF: uint32 = 63        # a: name, b: args, c: body, d: decorators
+PN_CLASS: uint32 = 64      # a: name, b: bases (call args), c: body, d: decorators
+PN_SHELL: uint32 = 65      # a: the command line (str)
+
+# --- the tree -------------------------------------------------------------------
+_pn_raw: uint32 = 0       # the raw object
+_pn_cap: uint64 = 0       # nodes it holds
+pn_count: uint64 = 1      # node 0 = none
+
+
+def _pn_base() -> uint64:
+    return cast[uint64](py_mem) + cast[uint64](_pn_raw) + 16
+
+
+def pn_reset():
+    pn_count = 1
+
+
+def pn_new(kind: uint32) -> uint32:
+    if pn_count >= _pn_cap:
+        n: uint64 = _pn_cap * 2
+        if n < 256:
+            n = 256
+        r: uint32 = py_alloc(PT_RAW, 8 + n * 24)
+        if r == 0:
+            lx_fail("out of memory (syntax tree)")
+            return 0
+        py_w(cast[uint64](r) + 8, cast[uint32](n * 24))
+        if _pn_raw != 0:
+            src: Ptr[uint32] = cast[Ptr[uint32]](_pn_base())
+            dst: Ptr[uint32] = cast[Ptr[uint32]](cast[uint64](py_mem) + cast[uint64](r) + 16)
+            i: uint64 = 0
+            while i < pn_count * 6:
+                dst[i] = src[i]
+                i = i + 1
+        _pn_raw = r
+        _pn_cap = n
+    id: uint64 = pn_count
+    pn_count = pn_count + 1
+    p: Ptr[uint32] = cast[Ptr[uint32]](_pn_base() + id * 24)
+    p[0] = kind | (cast[uint32](lx_tline) << 8)
+    p[1] = 0
+    p[2] = 0
+    p[3] = 0
+    p[4] = 0
+    p[5] = 0
+    return cast[uint32](id)
+
+
+def _f(n: uint32, i: uint64) -> uint32:
+    return cast[Ptr[uint32]](_pn_base() + cast[uint64](n) * 24)[i]
+
+
+def _sf(n: uint32, i: uint64, v: uint32):
+    cast[Ptr[uint32]](_pn_base() + cast[uint64](n) * 24)[i] = v
+
+
+def pn_kind(n: uint32) -> uint32:
+    return _f(n, 0) & 0xFF
+
+
+def pn_line(n: uint32) -> int32:
+    return cast[int32](_f(n, 0) >> 8)
+
+
+def pn_setline(n: uint32, l: int32):
+    _sf(n, 0, (_f(n, 0) & 0xFF) | (cast[uint32](l) << 8))
+
+
+def pn_setkind(n: uint32, k: uint32):
+    _sf(n, 0, (_f(n, 0) & 0xFFFFFF00) | k)
+
+
+def pn_a(n: uint32) -> uint32:
+    return _f(n, 1)
+
+
+def pn_b(n: uint32) -> uint32:
+    return _f(n, 2)
+
+
+def pn_c(n: uint32) -> uint32:
+    return _f(n, 3)
+
+
+def pn_d(n: uint32) -> uint32:
+    return _f(n, 4)
+
+
+def pn_next(n: uint32) -> uint32:
+    return _f(n, 5)
+
+
+def pn_seta(n: uint32, v: uint32):
+    _sf(n, 1, v)
+
+
+def pn_setb(n: uint32, v: uint32):
+    _sf(n, 2, v)
+
+
+def pn_setc(n: uint32, v: uint32):
+    _sf(n, 3, v)
+
+
+def pn_setd(n: uint32, v: uint32):
+    _sf(n, 4, v)
+
+
+def pn_setnext(n: uint32, v: uint32):
+    _sf(n, 5, v)
+
+
+def pn_mk(kind: uint32, a: uint32, b: uint32, c: uint32) -> uint32:
+    n: uint32 = pn_new(kind)
+    if n == 0:
+        return 0
+    _sf(n, 1, a)
+    _sf(n, 2, b)
+    _sf(n, 3, c)
+    return n
+
+
+def pn_count_list(n: uint32) -> uint64:
+    c: uint64 = 0
+    while n != 0:
+        c = c + 1
+        n = pn_next(n)
+    return c
+
+
+# A list being built: head and tail.
+_lh: Array[1, uint32]
+
+
+def _append(head: uint32, tail: uint32, n: uint32) -> uint32:
+    # returns the new tail; the caller keeps the head
+    if tail != 0:
+        pn_setnext(tail, n)
+    return n
+
+
+# --- token helpers --------------------------------------------------------------
+def _isop(o: int32) -> int32:
+    if lx_kind == PK_OP and lx_op == o:
+        return 1
+    return 0
+
+
+def _iskw(k: int32) -> int32:
+    if lx_kind == PK_KW and lx_op == k:
+        return 1
+    return 0
+
+
+def _expect_op(o: int32, msg: Ptr[uint8]) -> int32:
+    if _isop(o) != 0:
+        lx_next()
+        return 1
+    lx_fail(msg)
+    return 0
+
+
+def _ok() -> int32:
+    if lx_failed != 0:
+        return 0
+    return 1
+
+
+# --- statements -------------------------------------------------------------------
+def ps_start():
+    # first token of the input; the tree's raw object of an earlier compile
+    # may have been collected since
+    _pn_raw = 0
+    _pn_cap = 0
+    pn_reset()
+    lx_next()
+
+
+def ps_at_eof() -> int32:
+    while lx_kind == PK_NEWLINE:
+        lx_next()
+    if lx_kind == PK_EOF:
+        return 1
+    return 0
+
+
+def ps_statement() -> uint32:
+    # one statement (a compound one, or the simple ones of a line chained)
+    if lx_kind == PK_INDENT:
+        lx_fail("unexpected indent")
+        return 0
+    if lx_kind == PK_DEDENT:
+        lx_fail("unindent does not match any outer indentation level")
+        return 0
+    if lx_kind == PK_KW:
+        k: int32 = lx_op
+        if k == KW_IF:
+            return _p_if()
+        if k == KW_WHILE:
+            return _p_while()
+        if k == KW_FOR:
+            return _p_for()
+        if k == KW_TRY:
+            return _p_try()
+        if k == KW_WITH:
+            return _p_with()
+        if k == KW_DEF:
+            return _p_def(0)
+        if k == KW_CLASS:
+            return _p_class(0)
+        if k == KW_ASYNC:
+            lx_fail("async is not supported")
+            return 0
+    if _isop(O_AT) != 0:
+        return _p_decorated()
+    return _p_simple_line()
+
+
+def _p_simple_line() -> uint32:
+    head: uint32 = 0
+    tail: uint32 = 0
+    while True:
+        s: uint32 = _p_small()
+        if s == 0:
+            return 0
+        if head == 0:
+            head = s
+        else:
+            pn_setnext(tail, s)
+        tail = s
+        while pn_next(tail) != 0:
+            tail = pn_next(tail)
+        if _isop(O_SEMI) != 0:
+            lx_next()
+            if lx_kind == PK_NEWLINE or lx_kind == PK_EOF:
+                break
+            continue
+        break
+    if lx_kind == PK_NEWLINE:
+        lx_next()
+    elif lx_kind != PK_EOF and lx_kind != PK_DEDENT:
+        lx_fail("invalid syntax")
+        return 0
+    return head
+
+
+def _p_block() -> uint32:
+    # after the ':' of a compound statement
+    if lx_kind != PK_NEWLINE:
+        return _p_simple_line()
+    lx_next()
+    if lx_kind != PK_INDENT:
+        lx_fail("expected an indented block")
+        return 0
+    lx_next()
+    head: uint32 = 0
+    tail: uint32 = 0
+    while lx_kind != PK_DEDENT and lx_kind != PK_EOF:
+        if lx_kind == PK_NEWLINE:
+            lx_next()
+            continue
+        s: uint32 = ps_statement()
+        if s == 0:
+            return 0
+        if head == 0:
+            head = s
+        else:
+            pn_setnext(tail, s)
+        tail = s
+        while pn_next(tail) != 0:
+            tail = pn_next(tail)
+    if lx_kind == PK_DEDENT:
+        lx_next()
+    return head
+
+
+def _colon_block() -> uint32:
+    if _expect_op(O_COLON, "expected ':'") == 0:
+        return 0
+    b: uint32 = _p_block()
+    if b == 0 and lx_failed == 0:
+        b = pn_new(PN_PASS)
+    return b
+
+
+def _p_if() -> uint32:
+    n: uint32 = pn_new(PN_IF)
+    lx_next()
+    t: uint32 = p_namedexpr()
+    if t == 0:
+        return 0
+    pn_seta(n, t)
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    pn_setb(n, b)
+    if _iskw(KW_ELIF) != 0:
+        e: uint32 = _p_if()
+        if e == 0:
+            return 0
+        pn_setc(n, e)
+    elif _iskw(KW_ELSE) != 0:
+        lx_next()
+        e2: uint32 = _colon_block()
+        if e2 == 0:
+            return 0
+        pn_setc(n, e2)
+    return n
+
+
+def _p_while() -> uint32:
+    n: uint32 = pn_new(PN_WHILE)
+    lx_next()
+    t: uint32 = p_namedexpr()
+    if t == 0:
+        return 0
+    pn_seta(n, t)
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    pn_setb(n, b)
+    if _iskw(KW_ELSE) != 0:
+        lx_next()
+        e: uint32 = _colon_block()
+        if e == 0:
+            return 0
+        pn_setc(n, e)
+    return n
+
+
+def _p_for() -> uint32:
+    n: uint32 = pn_new(PN_FOR)
+    lx_next()
+    t: uint32 = _p_target_list()
+    if t == 0:
+        return 0
+    pn_seta(n, t)
+    if _iskw(KW_IN) == 0:
+        lx_fail("expected 'in'")
+        return 0
+    lx_next()
+    it: uint32 = p_testlist(1)
+    if it == 0:
+        return 0
+    pn_setb(n, it)
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    pn_setc(n, b)
+    if _iskw(KW_ELSE) != 0:
+        lx_next()
+        e: uint32 = _colon_block()
+        if e == 0:
+            return 0
+        pn_setd(n, e)
+    return n
+
+
+def _p_target_list() -> uint32:
+    # for-targets: a, b / (a, b) / a.x, ... (no 'in' comparison)
+    first: uint32 = _p_target_one()
+    if first == 0 or _isop(O_COMMA) == 0:
+        return first
+    t: uint32 = pn_new(PN_TUPLE)
+    pn_seta(t, first)
+    tail: uint32 = first
+    while _isop(O_COMMA) != 0:
+        lx_next()
+        if _iskw(KW_IN) != 0 or _isop(O_ASSIGN) != 0:
+            break
+        x: uint32 = _p_target_one()
+        if x == 0:
+            return 0
+        pn_setnext(tail, x)
+        tail = x
+    return t
+
+
+def _p_target_one() -> uint32:
+    if _isop(O_MUL) != 0:
+        lx_next()
+        x: uint32 = p_bitor()
+        if x == 0:
+            return 0
+        return pn_mk(PN_STARRED, x, 0, 0)
+    return p_bitor()
+
+
+def _p_try() -> uint32:
+    n: uint32 = pn_new(PN_TRY)
+    lx_next()
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    pn_seta(n, b)
+    tail: uint32 = 0
+    while _iskw(KW_EXCEPT) != 0:
+        h: uint32 = pn_new(PN_HANDLER)
+        lx_next()
+        if _isop(O_COLON) == 0:
+            ty: uint32 = p_test()
+            if ty == 0:
+                return 0
+            if _isop(O_COMMA) != 0:
+                # except A, B: is an error in Python 3; take it as a tuple
+                tt: uint32 = pn_new(PN_TUPLE)
+                pn_seta(tt, ty)
+                tl: uint32 = ty
+                while _isop(O_COMMA) != 0:
+                    lx_next()
+                    y: uint32 = p_test()
+                    if y == 0:
+                        return 0
+                    pn_setnext(tl, y)
+                    tl = y
+                ty = tt
+            pn_seta(h, ty)
+            if _iskw(KW_AS) != 0:
+                lx_next()
+                if lx_kind != PK_NAME:
+                    lx_fail("expected a name after 'as'")
+                    return 0
+                pn_setb(h, lx_val)
+                lx_next()
+        hb: uint32 = _colon_block()
+        if hb == 0:
+            return 0
+        pn_setc(h, hb)
+        if tail == 0:
+            pn_setb(n, h)
+        else:
+            pn_setnext(tail, h)
+        tail = h
+    if _iskw(KW_ELSE) != 0:
+        lx_next()
+        e: uint32 = _colon_block()
+        if e == 0:
+            return 0
+        pn_setc(n, e)
+    if _iskw(KW_FINALLY) != 0:
+        lx_next()
+        f: uint32 = _colon_block()
+        if f == 0:
+            return 0
+        pn_setd(n, f)
+    if pn_b(n) == 0 and pn_d(n) == 0:
+        lx_fail("expected 'except' or 'finally' block")
+        return 0
+    return n
+
+
+def _p_with() -> uint32:
+    n: uint32 = pn_new(PN_WITH)
+    lx_next()
+    tail: uint32 = 0
+    paren: int32 = 0
+    if _isop(O_LPAR) != 0:
+        # with (a as b, c as d): -- only when an 'as' follows inside
+        paren = 0
+    while True:
+        it: uint32 = pn_new(PN_WITHITEM)
+        e: uint32 = p_test()
+        if e == 0:
+            return 0
+        pn_seta(it, e)
+        if _iskw(KW_AS) != 0:
+            lx_next()
+            t: uint32 = _p_target_one()
+            if t == 0:
+                return 0
+            pn_setb(it, t)
+        if tail == 0:
+            pn_seta(n, it)
+        else:
+            pn_setnext(tail, it)
+        tail = it
+        if _isop(O_COMMA) == 0:
+            break
+        lx_next()
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    pn_setb(n, b)
+    return n
+
+
+def _p_decorated() -> uint32:
+    head: uint32 = 0
+    tail: uint32 = 0
+    while _isop(O_AT) != 0:
+        lx_next()
+        d: uint32 = p_namedexpr()
+        if d == 0:
+            return 0
+        if lx_kind != PK_NEWLINE:
+            lx_fail("invalid syntax")
+            return 0
+        lx_next()
+        if head == 0:
+            head = d
+        else:
+            pn_setnext(tail, d)
+        tail = d
+    if _iskw(KW_DEF) != 0:
+        return _p_def(head)
+    if _iskw(KW_CLASS) != 0:
+        return _p_class(head)
+    lx_fail("a decorator must come before def or class")
+    return 0
+
+
+def _p_def(decos: uint32) -> uint32:
+    n: uint32 = pn_new(PN_DEF)
+    lx_next()
+    if lx_kind != PK_NAME:
+        lx_fail("expected a function name")
+        return 0
+    pn_seta(n, lx_val)
+    lx_next()
+    if _expect_op(O_LPAR, "expected '('") == 0:
+        return 0
+    args: uint32 = _p_params(O_RPAR)
+    if lx_failed != 0:
+        return 0
+    pn_setb(n, args)
+    if _expect_op(O_RPAR, "expected ')'") == 0:
+        return 0
+    if _isop(O_ARROW) != 0:
+        lx_next()
+        if p_test() == 0:
+            return 0
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    pn_setc(n, b)
+    pn_setd(n, decos)
+    return n
+
+
+def _p_params(close: int32) -> uint32:
+    # parameters up to `close` (')' for def, ':' for lambda)
+    head: uint32 = 0
+    tail: uint32 = 0
+    kind: uint32 = 0
+    while lx_kind != PK_EOF and _isop(close) == 0:
+        a: uint32 = pn_new(PN_ARG)
+        if _isop(O_MUL) != 0:
+            lx_next()
+            if _isop(O_COMMA) != 0 or _isop(close) != 0:
+                # a bare * : the rest are keyword-only
+                kind = 2
+                if _isop(O_COMMA) != 0:
+                    lx_next()
+                continue
+            pn_setc(a, 1)
+            kind = 2
+        elif _isop(O_POW) != 0:
+            lx_next()
+            pn_setc(a, 3)
+        elif _isop(O_TRUEDIV) != 0:
+            # positional-only marker
+            lx_next()
+            if _isop(O_COMMA) != 0:
+                lx_next()
+            continue
+        else:
+            pn_setc(a, kind)
+        if lx_kind != PK_NAME:
+            lx_fail("expected a parameter name")
+            return 0
+        pn_seta(a, lx_val)
+        lx_next()
+        if close == O_RPAR and _isop(O_COLON) != 0:
+            lx_next()
+            if p_test() == 0:
+                return 0
+        if _isop(O_ASSIGN) != 0:
+            lx_next()
+            d: uint32 = p_test()
+            if d == 0:
+                return 0
+            pn_setb(a, d)
+        if head == 0:
+            head = a
+        else:
+            pn_setnext(tail, a)
+        tail = a
+        if _isop(O_COMMA) == 0:
+            break
+        lx_next()
+    return head
+
+
+def _p_class(decos: uint32) -> uint32:
+    n: uint32 = pn_new(PN_CLASS)
+    lx_next()
+    if lx_kind != PK_NAME:
+        lx_fail("expected a class name")
+        return 0
+    pn_seta(n, lx_val)
+    lx_next()
+    if _isop(O_LPAR) != 0:
+        lx_next()
+        args: uint32 = _p_call_args()
+        if lx_failed != 0:
+            return 0
+        pn_setb(n, args)
+        if _expect_op(O_RPAR, "expected ')'") == 0:
+            return 0
+    b: uint32 = _colon_block()
+    if b == 0:
+        return 0
+    pn_setc(n, b)
+    pn_setd(n, decos)
+    return n
+
+
+def _p_small() -> uint32:
+    if lx_kind == PK_KW:
+        k: int32 = lx_op
+        if k == KW_PASS:
+            lx_next()
+            return pn_new(PN_PASS)
+        if k == KW_BREAK:
+            lx_next()
+            return pn_new(PN_BREAK)
+        if k == KW_CONTINUE:
+            lx_next()
+            return pn_new(PN_CONTINUE)
+        if k == KW_RETURN:
+            n: uint32 = pn_new(PN_RETURN)
+            lx_next()
+            if _end_of_small() == 0:
+                v: uint32 = p_testlist(1)
+                if v == 0:
+                    return 0
+                pn_seta(n, v)
+            return n
+        if k == KW_RAISE:
+            r: uint32 = pn_new(PN_RAISE)
+            lx_next()
+            if _end_of_small() == 0:
+                e: uint32 = p_test()
+                if e == 0:
+                    return 0
+                pn_seta(r, e)
+                if _iskw(KW_FROM) != 0:
+                    lx_next()
+                    c: uint32 = p_test()
+                    if c == 0:
+                        return 0
+                    pn_setb(r, c)
+            return r
+        if k == KW_GLOBAL or k == KW_NONLOCAL:
+            g: uint32 = pn_new(PN_GLOBAL)
+            if k == KW_NONLOCAL:
+                pn_setkind(g, PN_NONLOCAL)
+            lx_next()
+            tail: uint32 = 0
+            while lx_kind == PK_NAME:
+                nm: uint32 = pn_mk(PN_NAME, lx_val, 0, 0)
+                lx_next()
+                if tail == 0:
+                    pn_seta(g, nm)
+                else:
+                    pn_setnext(tail, nm)
+                tail = nm
+                if _isop(O_COMMA) == 0:
+                    break
+                lx_next()
+            if tail == 0:
+                lx_fail("expected a name")
+                return 0
+            return g
+        if k == KW_DEL:
+            d: uint32 = pn_new(PN_DEL)
+            lx_next()
+            t: uint32 = p_testlist(0)
+            if t == 0:
+                return 0
+            if pn_kind(t) == PN_TUPLE:
+                pn_seta(d, pn_a(t))
+            else:
+                pn_seta(d, t)
+            return d
+        if k == KW_ASSERT:
+            a: uint32 = pn_new(PN_ASSERT)
+            lx_next()
+            te: uint32 = p_test()
+            if te == 0:
+                return 0
+            pn_seta(a, te)
+            if _isop(O_COMMA) != 0:
+                lx_next()
+                m: uint32 = p_test()
+                if m == 0:
+                    return 0
+                pn_setb(a, m)
+            return a
+        if k == KW_IMPORT:
+            return _p_import()
+        if k == KW_FROM:
+            return _p_from()
+    return _p_expr_stmt()
+
+
+def _end_of_small() -> int32:
+    if lx_kind == PK_NEWLINE or lx_kind == PK_EOF or _isop(O_SEMI) != 0 or lx_kind == PK_DEDENT:
+        return 1
+    return 0
+
+
+def _p_dotted() -> uint32:
+    # a.b.c as one interned str
+    if lx_kind != PK_NAME:
+        lx_fail("expected a module name")
+        return 0
+    s: uint32 = lx_val
+    lx_next()
+    while _isop(O_DOT) != 0:
+        lx_next()
+        if lx_kind != PK_NAME:
+            lx_fail("expected a name after '.'")
+            return 0
+        dot: uint32 = py_intern_cstr(".")
+        s = py_str_concat(py_str_concat(s, dot), lx_val)
+        lx_next()
+    return py_intern(s)
+
+
+def _p_import() -> uint32:
+    n: uint32 = pn_new(PN_IMPORT)
+    lx_next()
+    tail: uint32 = 0
+    while True:
+        al: uint32 = pn_new(PN_ALIAS)
+        nm: uint32 = _p_dotted()
+        if nm == 0:
+            return 0
+        pn_seta(al, nm)
+        if _iskw(KW_AS) != 0:
+            lx_next()
+            if lx_kind != PK_NAME:
+                lx_fail("expected a name after 'as'")
+                return 0
+            pn_setb(al, lx_val)
+            lx_next()
+        if tail == 0:
+            pn_seta(n, al)
+        else:
+            pn_setnext(tail, al)
+        tail = al
+        if _isop(O_COMMA) == 0:
+            break
+        lx_next()
+    return n
+
+
+def _p_from() -> uint32:
+    n: uint32 = pn_new(PN_FROM)
+    lx_next()
+    level: uint32 = 0
+    while _isop(O_DOT) != 0 or _isop(O_ELLIPSIS) != 0:
+        if _isop(O_DOT) != 0:
+            level = level + 1
+        else:
+            level = level + 3
+        lx_next()
+    pn_setc(n, level)
+    if lx_kind == PK_NAME:
+        m: uint32 = _p_dotted()
+        if m == 0:
+            return 0
+        pn_seta(n, m)
+    if _iskw(KW_IMPORT) == 0:
+        lx_fail("expected 'import'")
+        return 0
+    lx_next()
+    if _isop(O_MUL) != 0:
+        lx_next()
+        return n
+    paren: int32 = 0
+    if _isop(O_LPAR) != 0:
+        paren = 1
+        lx_next()
+    tail: uint32 = 0
+    while lx_kind == PK_NAME:
+        al: uint32 = pn_mk(PN_ALIAS, lx_val, 0, 0)
+        lx_next()
+        if _iskw(KW_AS) != 0:
+            lx_next()
+            if lx_kind != PK_NAME:
+                lx_fail("expected a name after 'as'")
+                return 0
+            pn_setb(al, lx_val)
+            lx_next()
+        if tail == 0:
+            pn_setb(n, al)
+        else:
+            pn_setnext(tail, al)
+        tail = al
+        if _isop(O_COMMA) == 0:
+            break
+        lx_next()
+    if paren != 0:
+        if _expect_op(O_RPAR, "expected ')'") == 0:
+            return 0
+    if tail == 0:
+        lx_fail("expected a name to import")
+        return 0
+    return n
+
+
+def _p_expr_stmt() -> uint32:
+    line: int32 = lx_tline
+    e: uint32 = p_testlist(1)
+    if e == 0:
+        return 0
+    if lx_kind == PK_OP:
+        o: int32 = lx_op
+        if o == O_ASSIGN:
+            n: uint32 = pn_new(PN_ASSIGN)
+            pn_setline(n, line)
+            tail: uint32 = e
+            pn_seta(n, e)
+            v: uint32 = 0
+            while _isop(O_ASSIGN) != 0:
+                lx_next()
+                if _iskw(KW_YIELD) != 0:
+                    v = _p_yield()
+                else:
+                    v = p_testlist(1)
+                if v == 0:
+                    return 0
+                if _isop(O_ASSIGN) != 0:
+                    pn_setnext(tail, v)
+                    tail = v
+            pn_setb(n, v)
+            return n
+        if o >= O_IADD and o <= O_IADD + 12:
+            a: uint32 = pn_new(PN_AUG)
+            pn_setline(a, line)
+            lx_next()
+            v2: uint32 = 0
+            if _iskw(KW_YIELD) != 0:
+                v2 = _p_yield()
+            else:
+                v2 = p_testlist(1)
+            if v2 == 0:
+                return 0
+            pn_seta(a, e)
+            pn_setb(a, v2)
+            pn_setc(a, cast[uint32](o - 20))
+            return a
+        if o == O_COLON:
+            an: uint32 = pn_new(PN_ANN)
+            pn_setline(an, line)
+            lx_next()
+            if p_test() == 0:
+                return 0
+            pn_seta(an, e)
+            if _isop(O_ASSIGN) != 0:
+                lx_next()
+                v3: uint32 = p_testlist(1)
+                if v3 == 0:
+                    return 0
+                pn_setb(an, v3)
+            return an
+    x: uint32 = pn_mk(PN_EXPR, e, 0, 0)
+    pn_setline(x, line)
+    return x
+
+
+# --- expressions ------------------------------------------------------------------
+def p_testlist(allow_star: int32) -> uint32:
+    # test (',' test)* [','] -> a tuple when there is a comma
+    if _iskw(KW_YIELD) != 0:
+        return _p_yield()
+    first: uint32 = _p_test_or_star(allow_star)
+    if first == 0 or _isop(O_COMMA) == 0:
+        return first
+    t: uint32 = pn_new(PN_TUPLE)
+    pn_setline(t, pn_line(first))
+    pn_seta(t, first)
+    tail: uint32 = first
+    while _isop(O_COMMA) != 0:
+        lx_next()
+        if _testlist_end() != 0:
+            break
+        x: uint32 = _p_test_or_star(allow_star)
+        if x == 0:
+            return 0
+        pn_setnext(tail, x)
+        tail = x
+    return t
+
+
+def _testlist_end() -> int32:
+    if lx_kind == PK_NEWLINE or lx_kind == PK_EOF or lx_kind == PK_DEDENT:
+        return 1
+    if lx_kind == PK_OP:
+        o: int32 = lx_op
+        if o == O_ASSIGN or o == O_RPAR or o == O_RSQB or o == O_RBRACE or o == O_SEMI or o == O_COLON:
+            return 1
+        if o >= O_IADD and o <= O_IADD + 12:
+            return 1
+    if _iskw(KW_IN) != 0:
+        return 1
+    return 0
+
+
+def _p_test_or_star(allow_star: int32) -> uint32:
+    if _isop(O_MUL) != 0 and allow_star != 0:
+        lx_next()
+        x: uint32 = p_bitor()
+        if x == 0:
+            return 0
+        return pn_mk(PN_STARRED, x, 0, 0)
+    return p_namedexpr()
+
+
+def _p_yield() -> uint32:
+    lx_next()
+    if _iskw(KW_FROM) != 0:
+        lx_next()
+        e: uint32 = p_test()
+        if e == 0:
+            return 0
+        return pn_mk(PN_YIELDFROM, e, 0, 0)
+    n: uint32 = pn_new(PN_YIELD)
+    if _testlist_end() == 0 and _isop(O_RPAR) == 0:
+        v: uint32 = p_testlist(1)
+        if v == 0:
+            return 0
+        pn_seta(n, v)
+    return n
+
+
+def p_namedexpr() -> uint32:
+    if lx_kind == PK_NAME and lx_peek_kind() == PK_OP and lx_peek_op() == O_WALRUS:
+        nm: uint32 = pn_mk(PN_NAME, lx_val, 0, 0)
+        lx_next()
+        lx_next()
+        v: uint32 = p_test()
+        if v == 0:
+            return 0
+        return pn_mk(PN_WALRUS, nm, v, 0)
+    return p_test()
+
+
+def p_test() -> uint32:
+    if _iskw(KW_LAMBDA) != 0:
+        return _p_lambda()
+    e: uint32 = _p_or()
+    if e == 0:
+        return 0
+    if _iskw(KW_IF) != 0:
+        lx_next()
+        c: uint32 = _p_or()
+        if c == 0:
+            return 0
+        if _iskw(KW_ELSE) == 0:
+            lx_fail("expected 'else' after 'if' expression")
+            return 0
+        lx_next()
+        o: uint32 = p_test()
+        if o == 0:
+            return 0
+        return pn_mk(PN_IFEXP, c, e, o)
+    return e
+
+
+def _p_test_nocond() -> uint32:
+    if _iskw(KW_LAMBDA) != 0:
+        return _p_lambda()
+    return _p_or()
+
+
+def _p_lambda() -> uint32:
+    n: uint32 = pn_new(PN_LAMBDA)
+    lx_next()
+    args: uint32 = _p_params(O_COLON)
+    if lx_failed != 0:
+        return 0
+    if _expect_op(O_COLON, "expected ':'") == 0:
+        return 0
+    b: uint32 = p_test()
+    if b == 0:
+        return 0
+    pn_seta(n, args)
+    pn_setb(n, b)
+    return n
+
+
+def _p_or() -> uint32:
+    a: uint32 = _p_and()
+    while a != 0 and _iskw(KW_OR) != 0:
+        lx_next()
+        b: uint32 = _p_and()
+        if b == 0:
+            return 0
+        a = pn_mk(PN_OR, a, b, 0)
+    return a
+
+
+def _p_and() -> uint32:
+    a: uint32 = _p_not()
+    while a != 0 and _iskw(KW_AND) != 0:
+        lx_next()
+        b: uint32 = _p_not()
+        if b == 0:
+            return 0
+        a = pn_mk(PN_AND, a, b, 0)
+    return a
+
+
+def _p_not() -> uint32:
+    if _iskw(KW_NOT) != 0:
+        lx_next()
+        a: uint32 = _p_not()
+        if a == 0:
+            return 0
+        return pn_mk(PN_NOT, a, 0, 0)
+    return _p_comparison()
+
+
+def _cmp_op() -> int32:
+    # the comparison operator at the current token (consumed), 0 if none
+    if lx_kind == PK_OP:
+        o: int32 = lx_op
+        if o >= O_LT and o <= O_NE:
+            lx_next()
+            return o
+        return 0
+    if _iskw(KW_IN) != 0:
+        lx_next()
+        return O_IN
+    if _iskw(KW_NOT) != 0:
+        lx_peek()
+        if lx_peek_kind() == PK_KW and lx_peek_op() == KW_IN:
+            lx_next()
+            lx_next()
+            return O_NOTIN
+        return 0
+    if _iskw(KW_IS) != 0:
+        lx_next()
+        if _iskw(KW_NOT) != 0:
+            lx_next()
+            return O_ISNOT
+        return O_IS
+    return 0
+
+
+def _p_comparison() -> uint32:
+    a: uint32 = p_bitor()
+    if a == 0:
+        return 0
+    op: int32 = _cmp_op()
+    if op == 0:
+        return a
+    n: uint32 = pn_new(PN_COMPARE)
+    pn_setline(n, pn_line(a))
+    pn_seta(n, a)
+    tail: uint32 = 0
+    while op != 0:
+        b: uint32 = p_bitor()
+        if b == 0:
+            return 0
+        c: uint32 = pn_mk(PN_CMPOP, b, 0, cast[uint32](op))
+        if tail == 0:
+            pn_setb(n, c)
+        else:
+            pn_setnext(tail, c)
+        tail = c
+        op = _cmp_op()
+    return n
+
+
+def _binop(a: uint32, op: int32, b: uint32) -> uint32:
+    n: uint32 = pn_mk(PN_BINOP, a, b, cast[uint32](op))
+    if n != 0:
+        pn_setline(n, pn_line(a))
+    return n
+
+
+def p_bitor() -> uint32:
+    a: uint32 = _p_xor()
+    while a != 0 and _isop(O_OR) != 0:
+        lx_next()
+        b: uint32 = _p_xor()
+        if b == 0:
+            return 0
+        a = _binop(a, O_OR, b)
+    return a
+
+
+def _p_xor() -> uint32:
+    a: uint32 = _p_band()
+    while a != 0 and _isop(O_XOR) != 0:
+        lx_next()
+        b: uint32 = _p_band()
+        if b == 0:
+            return 0
+        a = _binop(a, O_XOR, b)
+    return a
+
+
+def _p_band() -> uint32:
+    a: uint32 = _p_shift()
+    while a != 0 and _isop(O_AND) != 0:
+        lx_next()
+        b: uint32 = _p_shift()
+        if b == 0:
+            return 0
+        a = _binop(a, O_AND, b)
+    return a
+
+
+def _p_shift() -> uint32:
+    a: uint32 = _p_arith()
+    while a != 0 and (_isop(O_LSHIFT) != 0 or _isop(O_RSHIFT) != 0):
+        op: int32 = lx_op
+        lx_next()
+        b: uint32 = _p_arith()
+        if b == 0:
+            return 0
+        a = _binop(a, op, b)
+    return a
+
+
+def _p_arith() -> uint32:
+    a: uint32 = _p_term()
+    while a != 0 and (_isop(O_ADD) != 0 or _isop(O_SUB) != 0):
+        op: int32 = lx_op
+        lx_next()
+        b: uint32 = _p_term()
+        if b == 0:
+            return 0
+        a = _binop(a, op, b)
+    return a
+
+
+def _p_term() -> uint32:
+    a: uint32 = _p_factor()
+    while a != 0 and lx_kind == PK_OP and (lx_op == O_MUL or lx_op == O_TRUEDIV or lx_op == O_FLOORDIV or lx_op == O_MOD or lx_op == O_AT):
+        op: int32 = lx_op
+        if op == O_AT:
+            op = O_MATMUL
+        lx_next()
+        b: uint32 = _p_factor()
+        if b == 0:
+            return 0
+        a = _binop(a, op, b)
+    return a
+
+
+def _p_factor() -> uint32:
+    if lx_kind == PK_OP and (lx_op == O_SUB or lx_op == O_ADD or lx_op == O_TILDE):
+        op: int32 = lx_op
+        line: int32 = lx_tline
+        lx_next()
+        a: uint32 = _p_factor()
+        if a == 0:
+            return 0
+        n: uint32 = pn_mk(PN_UNARY, a, 0, cast[uint32](op))
+        pn_setline(n, line)
+        return n
+    return _p_power()
+
+
+def _p_power() -> uint32:
+    if _iskw(KW_AWAIT) != 0:
+        lx_fail("await is not supported")
+        return 0
+    a: uint32 = _p_atom_expr()
+    if a != 0 and _isop(O_POW) != 0:
+        lx_next()
+        b: uint32 = _p_factor()
+        if b == 0:
+            return 0
+        return _binop(a, O_POW, b)
+    return a
+
+
+def _p_atom_expr() -> uint32:
+    a: uint32 = _p_atom()
+    while a != 0 and lx_kind == PK_OP:
+        o: int32 = lx_op
+        if o == O_LPAR:
+            line: int32 = lx_tline
+            lx_next()
+            args: uint32 = _p_call_args()
+            if lx_failed != 0:
+                return 0
+            if _expect_op(O_RPAR, "expected ')'") == 0:
+                return 0
+            a = pn_mk(PN_CALL, a, args, 0)
+            pn_setline(a, line)
+        elif o == O_LSQB:
+            lx_next()
+            ix: uint32 = _p_subscript_list()
+            if ix == 0:
+                return 0
+            if _expect_op(O_RSQB, "expected ']'") == 0:
+                return 0
+            a = pn_mk(PN_SUBSCR, a, ix, 0)
+        elif o == O_DOT:
+            lx_next()
+            if lx_kind != PK_NAME:
+                lx_fail("expected an attribute name")
+                return 0
+            a = pn_mk(PN_ATTR, a, lx_val, 0)
+            lx_next()
+        else:
+            break
+    return a
+
+
+def _p_call_args() -> uint32:
+    # arguments up to ')' (not consumed)
+    head: uint32 = 0
+    tail: uint32 = 0
+    while _isop(O_RPAR) == 0 and lx_kind != PK_EOF:
+        x: uint32 = 0
+        if _isop(O_MUL) != 0:
+            lx_next()
+            e: uint32 = p_test()
+            if e == 0:
+                return 0
+            x = pn_mk(PN_STARRED, e, 0, 0)
+        elif _isop(O_POW) != 0:
+            lx_next()
+            e2: uint32 = p_test()
+            if e2 == 0:
+                return 0
+            x = pn_mk(PN_DSTAR, e2, 0, 0)
+        elif lx_kind == PK_NAME and lx_peek_kind() == PK_OP and lx_peek_op() == O_ASSIGN:
+            nm: uint32 = lx_val
+            lx_next()
+            lx_next()
+            v: uint32 = p_test()
+            if v == 0:
+                return 0
+            x = pn_mk(PN_KWARG, nm, v, 0)
+        else:
+            x = p_namedexpr()
+            if x == 0:
+                return 0
+            if _iskw(KW_FOR) != 0:
+                # f(x for x in y): a generator as the only argument
+                cl: uint32 = _p_comp_clauses()
+                if cl == 0:
+                    return 0
+                x = pn_mk(PN_GENEXP, x, cl, 0)
+        if head == 0:
+            head = x
+        else:
+            pn_setnext(tail, x)
+        tail = x
+        if _isop(O_COMMA) == 0:
+            break
+        lx_next()
+    return head
+
+
+def _p_subscript_list() -> uint32:
+    first: uint32 = _p_subscript()
+    if first == 0 or _isop(O_COMMA) == 0:
+        return first
+    t: uint32 = pn_new(PN_TUPLE)
+    pn_seta(t, first)
+    tail: uint32 = first
+    while _isop(O_COMMA) != 0:
+        lx_next()
+        if _isop(O_RSQB) != 0:
+            break
+        x: uint32 = _p_subscript()
+        if x == 0:
+            return 0
+        pn_setnext(tail, x)
+        tail = x
+    return t
+
+
+def _p_subscript() -> uint32:
+    lo: uint32 = 0
+    if _isop(O_COLON) == 0:
+        lo = p_namedexpr()
+        if lo == 0:
+            return 0
+        if _isop(O_COLON) == 0:
+            return lo
+    s: uint32 = pn_new(PN_SLICE)
+    pn_seta(s, lo)
+    lx_next()
+    if _isop(O_COLON) == 0 and _isop(O_RSQB) == 0 and _isop(O_COMMA) == 0:
+        hi: uint32 = p_test()
+        if hi == 0:
+            return 0
+        pn_setb(s, hi)
+    if _isop(O_COLON) != 0:
+        lx_next()
+        if _isop(O_RSQB) == 0 and _isop(O_COMMA) == 0:
+            st: uint32 = p_test()
+            if st == 0:
+                return 0
+            pn_setc(s, st)
+    return s
+
+
+def _p_comp_clauses() -> uint32:
+    # for ... in ... [if ...]* [for ...]*
+    head: uint32 = 0
+    tail: uint32 = 0
+    while _iskw(KW_FOR) != 0 or _iskw(KW_IF) != 0:
+        c: uint32 = 0
+        if _iskw(KW_FOR) != 0:
+            lx_next()
+            t: uint32 = _p_target_list()
+            if t == 0:
+                return 0
+            if _iskw(KW_IN) == 0:
+                lx_fail("expected 'in'")
+                return 0
+            lx_next()
+            it: uint32 = _p_or()
+            if it == 0:
+                return 0
+            c = pn_mk(PN_COMPFOR, t, it, 0)
+        else:
+            lx_next()
+            cond: uint32 = _p_test_nocond()
+            if cond == 0:
+                return 0
+            c = pn_mk(PN_COMPIF, cond, 0, 0)
+        if head == 0:
+            head = c
+        else:
+            pn_setnext(tail, c)
+        tail = c
+    return head
+
+
+def _const(v: uint32) -> uint32:
+    if v == 0:
+        lx_fail("out of memory")
+        return 0
+    return pn_mk(PN_CONST, v, 0, 0)
+
+
+def _p_atom() -> uint32:
+    k: int32 = lx_kind
+    if k == PK_NAME:
+        n: uint32 = pn_mk(PN_NAME, lx_val, 0, 0)
+        lx_next()
+        return n
+    if k == PK_NUM:
+        n2: uint32 = _const(lx_val)
+        lx_next()
+        return n2
+    if k == PK_STR or k == PK_BYTES or k == PK_FSTR:
+        return _p_strings()
+    if k == PK_KW:
+        if lx_op == KW_NONE:
+            lx_next()
+            return _const(V_NONE)
+        if lx_op == KW_TRUE:
+            lx_next()
+            return _const(V_TRUE)
+        if lx_op == KW_FALSE:
+            lx_next()
+            return _const(V_FALSE)
+        if lx_op == KW_YIELD:
+            lx_fail("'yield' outside parentheses")
+            return 0
+    if k == PK_OP:
+        o: int32 = lx_op
+        if o == O_LPAR:
+            return _p_paren()
+        if o == O_LSQB:
+            return _p_listdisp()
+        if o == O_LBRACE:
+            return _p_dictset()
+        if o == O_ELLIPSIS:
+            lx_next()
+            return _const(py_ellipsis())
+    if lx_failed == 0:
+        if k == PK_NEWLINE or k == PK_EOF:
+            lx_fail("invalid syntax (unexpected end of line)")
+        elif k == PK_INDENT:
+            lx_fail("unexpected indent")
+        else:
+            lx_fail("invalid syntax")
+    return 0
+
+
+def _p_paren() -> uint32:
+    line: int32 = lx_tline
+    lx_next()
+    if _isop(O_RPAR) != 0:
+        lx_next()
+        t0: uint32 = pn_new(PN_TUPLE)
+        pn_setline(t0, line)
+        return t0
+    if _iskw(KW_YIELD) != 0:
+        y: uint32 = _p_yield()
+        if y == 0:
+            return 0
+        if _expect_op(O_RPAR, "expected ')'") == 0:
+            return 0
+        return y
+    first: uint32 = _p_test_or_star(1)
+    if first == 0:
+        return 0
+    if _iskw(KW_FOR) != 0:
+        cl: uint32 = _p_comp_clauses()
+        if cl == 0:
+            return 0
+        if _expect_op(O_RPAR, "expected ')'") == 0:
+            return 0
+        g: uint32 = pn_mk(PN_GENEXP, first, cl, 0)
+        pn_setline(g, line)
+        return g
+    if _isop(O_COMMA) == 0:
+        if _expect_op(O_RPAR, "expected ')'") == 0:
+            return 0
+        return first
+    t: uint32 = pn_new(PN_TUPLE)
+    pn_setline(t, line)
+    pn_seta(t, first)
+    tail: uint32 = first
+    while _isop(O_COMMA) != 0:
+        lx_next()
+        if _isop(O_RPAR) != 0:
+            break
+        x: uint32 = _p_test_or_star(1)
+        if x == 0:
+            return 0
+        pn_setnext(tail, x)
+        tail = x
+    if _expect_op(O_RPAR, "expected ')'") == 0:
+        return 0
+    return t
+
+
+def _p_listdisp() -> uint32:
+    line: int32 = lx_tline
+    lx_next()
+    l: uint32 = pn_new(PN_LIST)
+    pn_setline(l, line)
+    if _isop(O_RSQB) != 0:
+        lx_next()
+        return l
+    first: uint32 = _p_test_or_star(1)
+    if first == 0:
+        return 0
+    if _iskw(KW_FOR) != 0:
+        cl: uint32 = _p_comp_clauses()
+        if cl == 0:
+            return 0
+        if _expect_op(O_RSQB, "expected ']'") == 0:
+            return 0
+        pn_setkind(l, PN_LISTCOMP)
+        pn_seta(l, first)
+        pn_setb(l, cl)
+        return l
+    pn_seta(l, first)
+    tail: uint32 = first
+    while _isop(O_COMMA) != 0:
+        lx_next()
+        if _isop(O_RSQB) != 0:
+            break
+        x: uint32 = _p_test_or_star(1)
+        if x == 0:
+            return 0
+        pn_setnext(tail, x)
+        tail = x
+    if _expect_op(O_RSQB, "expected ']'") == 0:
+        return 0
+    return l
+
+
+def _p_dictset() -> uint32:
+    line: int32 = lx_tline
+    lx_next()
+    if _isop(O_RBRACE) != 0:
+        lx_next()
+        d0: uint32 = pn_new(PN_DICT)
+        pn_setline(d0, line)
+        return d0
+    # the first item decides: k: v / **d -> dict, otherwise a set
+    first: uint32 = 0
+    isdict: int32 = 0
+    if _isop(O_POW) != 0:
+        lx_next()
+        e: uint32 = p_bitor()
+        if e == 0:
+            return 0
+        first = pn_mk(PN_DSTAR, e, 0, 0)
+        isdict = 1
+    else:
+        first = _p_test_or_star(1)
+        if first == 0:
+            return 0
+        if _isop(O_COLON) != 0:
+            isdict = 1
+    if isdict != 0:
+        d: uint32 = pn_new(PN_DICT)
+        pn_setline(d, line)
+        val: uint32 = 0
+        if pn_kind(first) != PN_DSTAR:
+            lx_next()
+            val = p_test()
+            if val == 0:
+                return 0
+            if _iskw(KW_FOR) != 0:
+                cl: uint32 = _p_comp_clauses()
+                if cl == 0:
+                    return 0
+                if _expect_op(O_RBRACE, "expected '}'") == 0:
+                    return 0
+                dc: uint32 = pn_mk(PN_DICTCOMP, first, cl, val)
+                pn_setline(dc, line)
+                return dc
+        else:
+            val = pn_mk(PN_CONST, V_NONE, 0, 0)
+        pn_seta(d, first)
+        pn_setnext(first, val)
+        tail: uint32 = val
+        while _isop(O_COMMA) != 0:
+            lx_next()
+            if _isop(O_RBRACE) != 0:
+                break
+            k: uint32 = 0
+            v: uint32 = 0
+            if _isop(O_POW) != 0:
+                lx_next()
+                e3: uint32 = p_bitor()
+                if e3 == 0:
+                    return 0
+                k = pn_mk(PN_DSTAR, e3, 0, 0)
+                v = pn_mk(PN_CONST, V_NONE, 0, 0)
+            else:
+                k = p_test()
+                if k == 0:
+                    return 0
+                if _expect_op(O_COLON, "expected ':'") == 0:
+                    return 0
+                v = p_test()
+                if v == 0:
+                    return 0
+            pn_setnext(tail, k)
+            pn_setnext(k, v)
+            tail = v
+        if _expect_op(O_RBRACE, "expected '}'") == 0:
+            return 0
+        return d
+    s: uint32 = pn_new(PN_SET)
+    pn_setline(s, line)
+    if _iskw(KW_FOR) != 0:
+        cl2: uint32 = _p_comp_clauses()
+        if cl2 == 0:
+            return 0
+        if _expect_op(O_RBRACE, "expected '}'") == 0:
+            return 0
+        pn_setkind(s, PN_SETCOMP)
+        pn_seta(s, first)
+        pn_setb(s, cl2)
+        return s
+    pn_seta(s, first)
+    tail2: uint32 = first
+    while _isop(O_COMMA) != 0:
+        lx_next()
+        if _isop(O_RBRACE) != 0:
+            break
+        x: uint32 = _p_test_or_star(1)
+        if x == 0:
+            return 0
+        pn_setnext(tail2, x)
+        tail2 = x
+    if _expect_op(O_RBRACE, "expected '}'") == 0:
+        return 0
+    return s
+
+
+def _p_strings() -> uint32:
+    # adjacent literals concatenate; an f-string among them makes the
+    # whole a PN_FSTR
+    line: int32 = lx_tline
+    isb: int32 = 0
+    if lx_kind == PK_BYTES:
+        isb = 1
+    acc: uint32 = 0           # the str so far (no f-string yet)
+    fs: uint32 = 0            # the PN_FSTR when there is one
+    ftail: uint32 = 0
+    while lx_kind == PK_STR or lx_kind == PK_BYTES or lx_kind == PK_FSTR:
+        if (lx_kind == PK_BYTES) != (isb != 0):
+            lx_fail("cannot mix bytes and nonbytes literals")
+            return 0
+        if lx_kind == PK_FSTR:
+            if fs == 0:
+                fs = pn_new(PN_FSTR)
+                pn_setline(fs, line)
+                if acc != 0:
+                    c0: uint32 = pn_mk(PN_CONST, acc, 0, 0)
+                    pn_seta(fs, c0)
+                    ftail = c0
+                    acc = 0
+            s: uint64 = lx_fs
+            e: uint64 = lx_fe
+            raw: int32 = lx_fraw
+            # parse the body; the lexer is saved and restored around it
+            parts: uint32 = _p_fstr_body(s, e, raw)
+            if lx_failed != 0:
+                return 0
+            if parts != 0:
+                if ftail == 0:
+                    pn_seta(fs, parts)
+                else:
+                    pn_setnext(ftail, parts)
+                ftail = parts
+                while pn_next(ftail) != 0:
+                    ftail = pn_next(ftail)
+        else:
+            if fs != 0:
+                c1: uint32 = pn_mk(PN_CONST, lx_val, 0, 0)
+                if ftail == 0:
+                    pn_seta(fs, c1)
+                else:
+                    pn_setnext(ftail, c1)
+                ftail = c1
+            elif acc == 0:
+                acc = lx_val
+            else:
+                acc = py_str_concat(acc, lx_val)
+                if acc == 0:
+                    lx_fail("out of memory")
+                    return 0
+        lx_next()
+    if fs != 0:
+        return fs
+    n: uint32 = _const(acc)
+    if n != 0:
+        pn_setline(n, line)
+    return n
+
+
+# The lexer's state, saved while an f-string's expressions are parsed.
+_sv: Array[16, uint64]
+
+
+def _lx_save(depth: uint64):
+    b: uint64 = depth * 8
+    _sv[b] = lx_end
+    _sv[b + 1] = lx_pos
+    _sv[b + 2] = cast[uint64](lx_line)
+    _sv[b + 3] = cast[uint64](lx_bol)
+    _sv[b + 4] = cast[uint64](lx_depth)
+    _sv[b + 5] = cast[uint64](lx_kind)
+
+
+_fdepth: uint64 = 0
+
+
+def _p_fstr_body(s: uint64, e: uint64, raw: int32) -> uint32:
+    # the parts of an f-string body src[s..e): PN_CONST strs and PN_FMT
+    if _fdepth >= 2:
+        lx_fail("f-string nested too deeply")
+        return 0
+    head: uint32 = 0
+    tail: uint32 = 0
+    i: uint64 = s
+    lit: uint64 = s
+    while i <= e:
+        c: uint8 = 0
+        if i < e:
+            c = lx_src[i]
+        if i == e or c == 123 or c == 125:
+            if i < e and i + 1 < e and lx_src[i + 1] == c:
+                # {{ or }}: the literal up to and with one brace
+                x: uint32 = _fstr_lit(lit, i + 1, raw)
+                if x != 0:
+                    if head == 0:
+                        head = x
+                    else:
+                        pn_setnext(tail, x)
+                    tail = x
+                i = i + 2
+                lit = i
+                continue
+            if lit < i:
+                x2: uint32 = _fstr_lit(lit, i, raw)
+                if x2 == 0 and lx_failed != 0:
+                    return 0
+                if x2 != 0:
+                    if head == 0:
+                        head = x2
+                    else:
+                        pn_setnext(tail, x2)
+                    tail = x2
+            if i == e:
+                break
+            if c == 125:
+                lx_fail("f-string: single '}' is not allowed")
+                return 0
+            # an expression: up to the matching } at depth 0
+            j: uint64 = i + 1
+            d: int32 = 0
+            ee: uint64 = 0
+            conv: uint32 = 0
+            spec_s: uint64 = 0
+            q: uint8 = 0
+            while j < e:
+                cj: uint8 = lx_src[j]
+                if q != 0:
+                    if cj == q:
+                        q = 0
+                elif cj == 39 or cj == 34:
+                    q = cj
+                elif cj == 40 or cj == 91 or cj == 123:
+                    d = d + 1
+                elif cj == 41 or cj == 93:
+                    d = d - 1
+                elif cj == 125:
+                    if d == 0:
+                        break
+                    d = d - 1
+                elif d == 0 and cj == 33 and j + 1 < e and lx_src[j + 1] != 61:
+                    if ee == 0:
+                        ee = j
+                        conv = cast[uint32](lx_src[j + 1])
+                        j = j + 1
+                elif d == 0 and cj == 58 and spec_s == 0:
+                    if ee == 0:
+                        ee = j
+                    spec_s = j + 1
+                    # the spec runs to the matching }
+                    j = j + 1
+                    sd: int32 = 0
+                    while j < e:
+                        if lx_src[j] == 123:
+                            sd = sd + 1
+                        elif lx_src[j] == 125:
+                            if sd == 0:
+                                break
+                            sd = sd - 1
+                        j = j + 1
+                    break
+                j = j + 1
+            if j >= e:
+                lx_fail("f-string: expecting '}'")
+                return 0
+            if ee == 0:
+                ee = j
+            # `=` at the end: f"{x=}" prints "x=" then the repr
+            selfdoc: int32 = 0
+            ex: uint64 = ee
+            while ex > i + 1 and (lx_src[ex - 1] == 32):
+                ex = ex - 1
+            if ex > i + 1 and lx_src[ex - 1] == 61 and lx_src[ex - 2] != 61 and lx_src[ex - 2] != 33 and lx_src[ex - 2] != 60 and lx_src[ex - 2] != 62:
+                selfdoc = 1
+                t0: uint32 = _fstr_lit(i + 1, ee, 1)
+                if t0 != 0:
+                    if head == 0:
+                        head = t0
+                    else:
+                        pn_setnext(tail, t0)
+                    tail = t0
+                ee = ex - 1
+                if conv == 0 and spec_s == 0:
+                    conv = 114
+            fm: uint32 = pn_new(PN_FMT)
+            ex2: uint32 = _p_sub_expr(i + 1, ee)
+            if ex2 == 0:
+                return 0
+            pn_seta(fm, ex2)
+            pn_setb(fm, conv)
+            if spec_s != 0:
+                _fdepth = _fdepth + 1
+                sp: uint32 = _p_fstr_body(spec_s, j, raw)
+                _fdepth = _fdepth - 1
+                if lx_failed != 0:
+                    return 0
+                spn: uint32 = pn_new(PN_FSTR)
+                pn_seta(spn, sp)
+                pn_setc(fm, spn)
+            if head == 0:
+                head = fm
+            else:
+                pn_setnext(tail, fm)
+            tail = fm
+            i = j + 1
+            lit = i
+            continue
+        i = i + 1
+    return head
+
+
+def _fstr_lit(s: uint64, e: uint64, raw: int32) -> uint32:
+    v: uint32 = lx_decode(s, e, raw, PT_STR)
+    if v == 0:
+        lx_fail("out of memory")
+        return 0
+    return pn_mk(PN_CONST, v, 0, 0)
+
+
+def _p_sub_expr(s: uint64, e: uint64) -> uint32:
+    # an expression in src[s..e), with the lexer pointed there and back
+    o_end: uint64 = lx_end
+    o_pos: uint64 = lx_pos
+    o_line: int32 = lx_line
+    o_bol: int32 = lx_bol
+    o_depth: int32 = lx_depth
+    o_kind: int32 = lx_kind
+    o_op: int32 = lx_op
+    o_val: uint32 = lx_val
+    o_tline: int32 = lx_tline
+    o_eofnl: int32 = lx_eofnl
+    o_nind: uint64 = lx_nind
+    o_ded: int32 = lx_dedents
+    lx_end = e
+    lx_pos = s
+    lx_bol = 0
+    lx_depth = 1
+    lx_eofnl = 1
+    lx_nind = 1
+    lx_dedents = 0
+    lx_next()
+    x: uint32 = p_testlist(1)
+    if x != 0 and lx_kind != PK_EOF and lx_kind != PK_NEWLINE:
+        lx_fail("f-string: invalid expression")
+        x = 0
+    lx_end = o_end
+    lx_pos = o_pos
+    lx_line = o_line
+    lx_bol = o_bol
+    lx_depth = o_depth
+    lx_kind = o_kind
+    lx_op = o_op
+    lx_val = o_val
+    lx_tline = o_tline
+    lx_eofnl = o_eofnl
+    lx_nind = o_nind
+    lx_dedents = o_ded
+    return x
+
+
+_ellipsis: uint32 = 0
+
+
+def py_ellipsis() -> uint32:
+    # Ellipsis: a singleton (the builtins module keeps it alive)
+    return py_root_ellipsis()

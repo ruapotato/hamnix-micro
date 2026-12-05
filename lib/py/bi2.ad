@@ -1,0 +1,2931 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/bi2.ad -- hamsh's Python core: the built-in types' constructors and
+# methods (str, list, dict, set, tuple, bytes, bytearray, int, float,
+# generators), sequences and slices, sorting, and formatting (format(),
+# the format mini-language, % and str.format).
+from lib.py.obj import (
+    py_mem, py_r, py_w, py_tag, py_alloc, py_root, py_exc_pending, py_push, py_pop, py_peek,
+    py_sp, py_stk, py_mkint, py_intval, py_isint, py_small, py_mkfloat, py_floatval,
+    py_isfloat, py_bool, py_str_new, py_str_from, py_str_cstr, py_slen, py_sptr, py_isstr,
+    py_str_hash, py_str_eq, py_str_eqc, py_str_cmp, py_str_concat, py_intern, py_intern_cstr,
+    py_tuple_new, py_tlen, py_tget, py_tset, py_list_new, py_llen, py_lget, py_lset,
+    py_list_append, py_list_reserve, py_list_setlen, py_dict_new, py_dlen, py_dfill, py_dcap,
+    py_dkey, py_dval, py_dsetval, py_dict_set, py_dict_get, py_dict_find, py_dict_del,
+    py_dict_clear, py_set_add, py_set_find, py_hash, py_raise_c, py_raise_v, py_raise_obj,
+    py_memcpy, py_p8, py_bytes_hash,
+    PT_NONE, PT_BOOL, PT_INT, PT_FLOAT, PT_STR, PT_BYTES, PT_RAW, PT_TUPLE, PT_ARR, PT_LIST,
+    PT_DICT, PT_SET, PT_FSET, PT_BARR, PT_FUNC, PT_CLASS, PT_INST, PT_BOUND, PT_NATIVE,
+    PT_MODULE, PT_GEN, PT_RANGE, PT_ITER, PT_SLICE, PT_PROP, PT_SMETH, PT_CMETH, PT_SUPER,
+    PT_NTAGS, V_NONE, V_TRUE, V_FALSE, R_TYPES, R_EXCS, R_STOPV, E_INDEX, E_KEY, E_VALUE,
+    E_TYPE, E_ATTR, E_OVERFLOW, E_ZERODIV, E_STOPITER, E_GENEXIT, E_RUNTIME, E_UNICODE,
+    E_NOTIMPL,
+)
+from lib.py.lex import (
+    O_ADD, O_SUB, O_MUL, O_MOD, O_AND, O_OR, O_XOR, O_LT, O_GT, lx_parse_float,
+)
+from lib.py.ops import (
+    py_type, py_cls_name, py_cls_dict, py_cls_mro, py_cls_native, py_issub, py_isinst,
+    py_exc_is, py_lookup, py_getattr, py_getattr_opt, py_bind, py_truthy, py_len, py_binop,
+    py_compare, py_eq_v, py_order, py_getitem, py_iter, py_next, py_iter_new, py_repr,
+    py_str, py_name, py_sb_begin, py_sb_addc, py_sb_addstr, py_sb_addspan, py_sb_byte,
+    py_sb_room, py_sb_end, py_sb_drop, py_sb_int, py_sb_str, py_sb_repr, py_sb_len,
+    py_raise_type, py_pair, py_char, py_contains, py_tofloat, py_isnum, py_ulen, py_uoff,
+    py_str_ascii, py_float_digits, py_isnan, py_isinf, py_fmod, py_range_len, py_range_item,
+    py_set_subset, py_p8_, py_sb_float_repr, py_fdig,
+    N_INIT, N_STR, N_REPR, N_FORMAT, N_INT, N_FLOAT, N_INDEX, N_NEXT,
+    IT_SEQ, IT_RANGE, IT_DICT, IT_DVAL, IT_DITEM, IT_CALL, IT_ENUM, IT_ZIP, IT_MAP,
+    IT_FILTER, IT_REV, IT_USER, IT_STR,
+)
+from lib.py.vm import (
+    py_call0, py_call1, py_call2, py_call3, py_call_n, py_exc_now, py_exc_clear,
+    py_exc_args, py_exc_new, py_exc_is_base, py_new_instance, py_gen_resume, py_fp, F_CODE,
+    py_make_exc,
+)
+from lib.py.bi import (
+    py_toint, py_kwarg, R_OBJECT, R_EMPTY, py_callable, py_cls_is_builtin,
+)
+
+# --- helpers --------------------------------------------------------------------
+def _a(base: uint64, i: uint64) -> uint32:
+    return py_stk[base + i]
+
+
+def _npos2(n: uint64, kwn: uint32) -> uint64:
+    if kwn == 0:
+        return n
+    return n - py_tlen(kwn)
+
+
+def _kw(base: uint64, n: uint64, kwn: uint32, name: Ptr[uint8]) -> uint32:
+    return py_kwarg(base, n, kwn, name)
+
+
+def _is_str(v: uint32) -> int32:
+    if (v & 1) == 0 and py_tag(v) == PT_STR:
+        return 1
+    return 0
+
+
+def _ints(v: uint32) -> int64:
+    return py_intval(v)
+
+
+def py_list_tuple(l: uint32) -> uint32:
+    n: uint64 = py_llen(l)
+    if py_push(l) == 0:
+        return 0
+    t: uint32 = py_tuple_new(PT_TUPLE, n)
+    l = py_pop()
+    if t == 0:
+        return 0
+    i: uint64 = 0
+    while i < n:
+        py_tset(t, i, py_lget(l, i))
+        i = i + 1
+    return t
+
+
+def py_list_of(v: uint32) -> uint32:
+    # a new list of the items of any iterable
+    if (v & 1) == 0:
+        t: uint32 = py_tag(v)
+        if t == PT_LIST or t == PT_TUPLE:
+            n: uint64 = 0
+            if t == PT_LIST:
+                n = py_llen(v)
+            else:
+                n = py_tlen(v)
+            if py_push(v) == 0:
+                return 0
+            l: uint32 = py_list_new(n)
+            v = py_pop()
+            if l == 0:
+                return 0
+            i: uint64 = 0
+            while i < n:
+                if t == PT_LIST:
+                    py_lset(l, i, py_lget(v, i))
+                else:
+                    py_lset(l, i, py_tget(v, i))
+                i = i + 1
+            py_list_setlen(l, n)
+            return l
+    it: uint32 = py_iter(v)
+    if it == 0 or py_push(it) == 0:
+        return 0
+    l2: uint32 = py_list_new(8)
+    if l2 == 0 or py_push(l2) == 0:
+        py_pop()
+        return 0
+    while True:
+        x: uint32 = py_next(py_peek(1))
+        if x == 0:
+            if py_exc_pending != 0:
+                py_sp = py_sp - 2
+                return 0
+            break
+        if py_list_append(py_peek(0), x) == 0:
+            py_sp = py_sp - 2
+            return 0
+    r: uint32 = py_pop()
+    py_pop()
+    return r
+
+
+def py_list_extend(l: uint32, src: uint32) -> int32:
+    if py_push(l) == 0:
+        return 0
+    if (src & 1) == 0 and (py_tag(src) == PT_LIST or py_tag(src) == PT_TUPLE):
+        t: uint32 = py_tag(src)
+        n: uint64 = 0
+        if t == PT_LIST:
+            n = py_llen(src)
+        else:
+            n = py_tlen(src)
+        if py_push(src) == 0:
+            return 0
+        ln: uint64 = py_llen(py_peek(1))
+        if py_list_reserve(py_peek(1), ln + n) == 0:
+            py_sp = py_sp - 2
+            return 0
+        i: uint64 = 0
+        while i < n:
+            x: uint32 = 0
+            if t == PT_LIST:
+                x = py_lget(py_peek(0), i)
+            else:
+                x = py_tget(py_peek(0), i)
+            py_lset(py_peek(1), ln + i, x)
+            i = i + 1
+        py_list_setlen(py_peek(1), ln + n)
+        py_sp = py_sp - 2
+        return 1
+    it: uint32 = py_iter(src)
+    if it == 0 or py_push(it) == 0:
+        py_pop()
+        return 0
+    while True:
+        x2: uint32 = py_next(py_peek(0))
+        if x2 == 0:
+            py_sp = py_sp - 2
+            if py_exc_pending != 0:
+                return 0
+            return 1
+        if py_list_append(py_peek(1), x2) == 0:
+            py_sp = py_sp - 2
+            return 0
+    return 1
+
+
+def py_set_update(s: uint32, src: uint32) -> int32:
+    if py_push(s) == 0:
+        return 0
+    it: uint32 = py_iter(src)
+    if it == 0 or py_push(it) == 0:
+        py_pop()
+        return 0
+    while True:
+        x: uint32 = py_next(py_peek(0))
+        if x == 0:
+            py_sp = py_sp - 2
+            if py_exc_pending != 0:
+                return 0
+            return 1
+        if py_set_add(py_peek(1), x) == 0:
+            py_sp = py_sp - 2
+            return 0
+    return 1
+
+
+def py_dict_update(d: uint32, src: uint32) -> int32:
+    if py_push(d) == 0 or py_push(src) == 0:
+        return 0
+    if (src & 1) == 0 and py_tag(src) == PT_DICT:
+        i: uint64 = 0
+        while i < py_dfill(py_peek(0)):
+            k: uint32 = py_dkey(py_peek(0), i)
+            if k != 0:
+                if py_dict_set(py_peek(1), k, py_dval(py_peek(0), i)) == 0:
+                    py_sp = py_sp - 2
+                    return 0
+            i = i + 1
+        py_sp = py_sp - 2
+        return 1
+    if (src & 1) == 0 and py_tag(src) == PT_INST and py_getattr_opt(src, py_intern_cstr("keys")) != 0:
+        ks: uint32 = py_call0(py_getattr(src, py_intern_cstr("keys")))
+        if ks == 0:
+            py_sp = py_sp - 2
+            return 0
+        kl: uint32 = py_list_of(ks)
+        if kl == 0 or py_push(kl) == 0:
+            py_sp = py_sp - 2
+            return 0
+        j: uint64 = 0
+        while j < py_llen(py_peek(0)):
+            v: uint32 = py_getitem(py_peek(1), py_lget(py_peek(0), j))
+            if v == 0 or py_dict_set(py_peek(2), py_lget(py_peek(0), j), v) == 0:
+                py_sp = py_sp - 3
+                return 0
+            j = j + 1
+        py_sp = py_sp - 3
+        return 1
+    # pairs
+    it: uint32 = py_iter(src)
+    if it == 0 or py_push(it) == 0:
+        py_sp = py_sp - 2
+        return 0
+    while True:
+        p: uint32 = py_next(py_peek(0))
+        if p == 0:
+            py_sp = py_sp - 3
+            if py_exc_pending != 0:
+                return 0
+            return 1
+        pl: uint32 = py_list_of(p)
+        if pl == 0:
+            py_sp = py_sp - 3
+            return 0
+        if py_llen(pl) != 2:
+            py_sp = py_sp - 3
+            py_raise_c(E_VALUE, "dictionary update sequence element has the wrong length")
+            return 0
+        if py_dict_set(py_peek(2), py_lget(pl, 0), py_lget(pl, 1)) == 0:
+            py_sp = py_sp - 3
+            return 0
+    return 1
+
+
+def py_join_n(n: uint64) -> uint32:
+    # the n strs on top of the stack, joined (f-strings)
+    total: uint64 = 0
+    i: uint64 = 0
+    while i < n:
+        total = total + py_slen(py_stk[py_sp - n + i])
+        i = i + 1
+    s: uint32 = py_str_new(PT_STR, total)
+    if s == 0:
+        return 0
+    k: uint64 = 0
+    i = 0
+    while i < n:
+        p: uint32 = py_stk[py_sp - n + i]
+        m: uint64 = py_slen(p)
+        py_memcpy(cast[Ptr[uint8]](cast[uint64](py_sptr(s)) + k), py_sptr(p), m)
+        k = k + m
+        i = i + 1
+    return s
+
+
+# --- the other iterators -------------------------------------------------------------
+def py_iter_next_other(it: uint32, kind: uint32) -> uint32:
+    o: uint64 = cast[uint64](it)
+    if kind == IT_ENUM:
+        if py_push(it) == 0:
+            return 0
+        v: uint32 = py_next(py_r(o + 8))
+        it = py_pop()
+        o = cast[uint64](it)
+        if v == 0:
+            return 0
+        if py_push(it) == 0 or py_push(v) == 0:
+            return 0
+        c: uint32 = py_r(cast[uint64](py_peek(1)) + 12)
+        nc: uint32 = py_binop(O_ADD, c, py_mkint(1))
+        if nc == 0:
+            py_sp = py_sp - 2
+            return 0
+        py_w(cast[uint64](py_peek(1)) + 12, nc)
+        v = py_pop()
+        it = py_pop()
+        return py_pair(c, v)
+    if kind == IT_ZIP:
+        ts: uint32 = py_r(o + 8)
+        n: uint64 = py_tlen(ts)
+        if n == 0:
+            return 0
+        if py_push(it) == 0:
+            return 0
+        r: uint32 = py_tuple_new(PT_TUPLE, n)
+        if r == 0 or py_push(r) == 0:
+            py_pop()
+            return 0
+        i: uint64 = 0
+        while i < n:
+            x: uint32 = py_next(py_tget(py_r(cast[uint64](py_peek(1)) + 8), i))
+            if x == 0:
+                py_sp = py_sp - 2
+                return 0
+            py_tset(py_peek(0), i, x)
+            i = i + 1
+        r = py_pop()
+        py_pop()
+        return r
+    if kind == IT_MAP:
+        ts2: uint32 = py_r(o + 12)
+        n2: uint64 = py_tlen(ts2)
+        if py_push(it) == 0:
+            return 0
+        # [it, f, args...]
+        if py_push(py_r(cast[uint64](py_peek(0)) + 8)) == 0:
+            return 0
+        j: uint64 = 0
+        while j < n2:
+            x2: uint32 = py_next(py_tget(py_r(cast[uint64](py_stk[py_sp - 2 - j]) + 12), j))
+            if x2 == 0:
+                py_sp = py_sp - 2 - j
+                return 0
+            if py_push(x2) == 0:
+                return 0
+            j = j + 1
+        r2: uint32 = py_call_n(n2, 0)
+        py_pop()
+        return r2
+    if kind == IT_FILTER:
+        if py_push(it) == 0:
+            return 0
+        while True:
+            x3: uint32 = py_next(py_r(cast[uint64](py_peek(0)) + 12))
+            if x3 == 0:
+                py_pop()
+                return 0
+            f: uint32 = py_r(cast[uint64](py_peek(0)) + 8)
+            t: int32 = 0
+            if f == V_NONE:
+                t = py_truthy(x3)
+            else:
+                if py_push(x3) == 0:
+                    return 0
+                rr: uint32 = py_call1(f, x3)
+                x3 = py_pop()
+                if rr == 0:
+                    py_pop()
+                    return 0
+                t = py_truthy(rr)
+            if t < 0:
+                py_pop()
+                return 0
+            if t != 0:
+                py_pop()
+                return x3
+        return 0
+    if kind == IT_CALL:
+        if py_push(it) == 0:
+            return 0
+        x4: uint32 = py_call0(py_r(cast[uint64](py_peek(0)) + 8))
+        it = py_pop()
+        if x4 == 0:
+            return 0
+        e: int32 = py_eq_v(x4, py_r(cast[uint64](it) + 12))
+        if e < 0:
+            return 0
+        if e != 0:
+            return 0
+        return x4
+    if kind == IT_USER:
+        f2: uint32 = py_lookup(py_type(py_r(o + 8)), py_name(N_NEXT))
+        r3: uint32 = py_call1(f2, py_r(o + 8))
+        if r3 == 0 and py_exc_pending != 0 and py_exc_is(py_exc_now(), E_STOPITER) != 0:
+            py_exc_clear()
+        return r3
+    return 0
+
+
+# --- sequences and slices --------------------------------------------------------------
+def py_barr_ptr(b: uint32) -> Ptr[uint8]:
+    return cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](py_r(cast[uint64](b) + 8)) + 16)
+
+
+def py_barr_bytes(b: uint32) -> uint32:
+    # a bytes copy of a bytearray
+    n: uint64 = py_llen(b)
+    if py_push(b) == 0:
+        return 0
+    s: uint32 = py_str_new(PT_BYTES, n)
+    b = py_pop()
+    if s == 0:
+        return 0
+    py_memcpy(py_sptr(s), py_barr_ptr(b), n)
+    return s
+
+
+def _bytes_ptr(v: uint32) -> Ptr[uint8]:
+    if py_tag(v) == PT_BARR:
+        return py_barr_ptr(v)
+    return py_sptr(v)
+
+
+def _bytes_len(v: uint32) -> uint64:
+    if py_tag(v) == PT_BARR:
+        return py_llen(v)
+    return py_slen(v)
+
+
+def py_barr_new(n: uint64) -> uint32:
+    b: uint32 = py_alloc(PT_BARR, 8)
+    if b == 0 or py_push(b) == 0:
+        return 0
+    cap: uint64 = n
+    if cap < 8:
+        cap = 8
+    r: uint32 = py_alloc(PT_RAW, 8 + cap)
+    b = py_pop()
+    if r == 0:
+        return 0
+    py_w(cast[uint64](r) + 8, cast[uint32](cap))
+    py_w(cast[uint64](b) + 8, r)
+    py_w(cast[uint64](b) + 12, cast[uint32](n))
+    return b
+
+
+def _barr_reserve(b: uint32, need: uint64) -> int32:
+    r: uint32 = py_r(cast[uint64](b) + 8)
+    cap: uint64 = cast[uint64](py_r(cast[uint64](r) + 8))
+    if need <= cap:
+        return 1
+    nc: uint64 = cap * 2
+    if nc < need:
+        nc = need
+    if py_push(b) == 0:
+        return 0
+    nr: uint32 = py_alloc(PT_RAW, 8 + nc)
+    b = py_pop()
+    if nr == 0:
+        return 0
+    py_w(cast[uint64](nr) + 8, cast[uint32](nc))
+    py_memcpy(cast[Ptr[uint8]](cast[uint64](py_mem) + cast[uint64](nr) + 16), py_barr_ptr(b), py_llen(b))
+    py_w(cast[uint64](b) + 8, nr)
+    return 1
+
+
+def _slice_ix(sl: uint32, n: int64, lo: Ptr[int64], hi: Ptr[int64], st: Ptr[int64]) -> int32:
+    # Python's slice.indices(n); 0 on an exception
+    s: int64 = 1
+    sv: uint32 = py_r(cast[uint64](sl) + 16)
+    if sv != V_NONE:
+        if py_isint(sv) == 0:
+            py_raise_c(E_TYPE, "slice indices must be integers or None")
+            return 0
+        s = py_intval(sv)
+        if s == 0:
+            py_raise_c(E_VALUE, "slice step cannot be zero")
+            return 0
+    a: int64 = 0
+    b: int64 = 0
+    av: uint32 = py_r(cast[uint64](sl) + 8)
+    bv: uint32 = py_r(cast[uint64](sl) + 12)
+    if av == V_NONE:
+        if s > 0:
+            a = 0
+        else:
+            a = n - 1
+    else:
+        if py_isint(av) == 0:
+            py_raise_c(E_TYPE, "slice indices must be integers or None")
+            return 0
+        a = py_intval(av)
+        if a < 0:
+            a = a + n
+            if a < 0:
+                if s > 0:
+                    a = 0
+                else:
+                    a = -1
+        elif a >= n:
+            if s > 0:
+                a = n
+            else:
+                a = n - 1
+    if bv == V_NONE:
+        if s > 0:
+            b = n
+        else:
+            b = -1
+    else:
+        if py_isint(bv) == 0:
+            py_raise_c(E_TYPE, "slice indices must be integers or None")
+            return 0
+        b = py_intval(bv)
+        if b < 0:
+            b = b + n
+            if b < 0:
+                if s > 0:
+                    b = 0
+                else:
+                    b = -1
+        elif b >= n:
+            if s > 0:
+                b = n
+            else:
+                b = n - 1
+    lo[0] = a
+    hi[0] = b
+    st[0] = s
+    return 1
+
+
+def _slice_count(a: int64, b: int64, s: int64) -> int64:
+    if s > 0:
+        if b <= a:
+            return 0
+        return (b - a + s - 1) / s
+    if b >= a:
+        return 0
+    return (a - b - s - 1) / (0 - s)
+
+
+def py_seq_getitem(o: uint32, k: uint32, t: uint32) -> uint32:
+    # list/tuple with a slice or a non-small int; str, bytes, bytearray, range
+    n: int64 = 0
+    if t == PT_LIST or t == PT_BARR:
+        n = cast[int64](py_llen(o))
+    elif t == PT_TUPLE:
+        n = cast[int64](py_tlen(o))
+    elif t == PT_STR:
+        if py_str_ascii(o) != 0:
+            n = cast[int64](py_slen(o))
+        else:
+            n = cast[int64](py_ulen(o))
+    elif t == PT_BYTES:
+        n = cast[int64](py_slen(o))
+    elif t == PT_RANGE:
+        n = py_range_len(o)
+    else:
+        return py_raise_type("'", o, "' object is not subscriptable")
+    if (k & 1) == 0 and py_tag(k) == PT_SLICE:
+        lo: int64 = 0
+        hi: int64 = 0
+        st: int64 = 0
+        if _slice_ix(k, n, &lo, &hi, &st) == 0:
+            return 0
+        cnt: int64 = _slice_count(lo, hi, st)
+        return _slice_get(o, t, lo, st, cnt)
+    ok: int32 = 0
+    i: int64 = py_toint(k, &ok)
+    if ok == 0:
+        if py_exc_pending == 0 or py_exc_is(py_exc_now(), E_TYPE) != 0:
+            py_exc_clear()
+            sb: uint64 = py_sb_begin()
+            if sb != 0:
+                py_sb_addstr(sb, py_cls_name(py_type(o)))
+                py_sb_addc(sb, " indices must be integers or slices, not ")
+                py_sb_addstr(sb, py_cls_name(py_type(k)))
+                m: uint32 = py_sb_end(sb, PT_STR)
+                if m != 0:
+                    py_raise_v(E_TYPE, m)
+        return 0
+    if i < 0:
+        i = i + n
+    if i < 0 or i >= n:
+        if t == PT_STR:
+            return py_raise_c(E_INDEX, "string index out of range")
+        if t == PT_TUPLE:
+            return py_raise_c(E_INDEX, "tuple index out of range")
+        if t == PT_RANGE:
+            return py_raise_c(E_INDEX, "range object index out of range")
+        if t == PT_BYTES or t == PT_BARR:
+            return py_raise_c(E_INDEX, "index out of range")
+        return py_raise_c(E_INDEX, "list index out of range")
+    u: uint64 = cast[uint64](i)
+    if t == PT_LIST:
+        return py_lget(o, u)
+    if t == PT_TUPLE:
+        return py_tget(o, u)
+    if t == PT_STR:
+        if py_str_ascii(o) != 0:
+            return py_char(cast[uint32](py_sptr(o)[u]))
+        off: uint64 = py_uoff(o, u)
+        e: uint64 = off + 1
+        while e < py_slen(o) and (py_sptr(o)[e] & 0xC0) == 0x80:
+            e = e + 1
+        return py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(o)) + off), e - off)
+    if t == PT_BYTES:
+        return py_mkint(cast[int64](py_sptr(o)[u]))
+    if t == PT_BARR:
+        return py_mkint(cast[int64](py_barr_ptr(o)[u]))
+    return py_mkint(py_range_item(o, i))
+
+
+def _slice_get(o: uint32, t: uint32, lo: int64, st: int64, cnt: int64) -> uint32:
+    if cnt < 0:
+        cnt = 0
+    c: uint64 = cast[uint64](cnt)
+    if t == PT_LIST or t == PT_TUPLE:
+        if py_push(o) == 0:
+            return 0
+        r: uint32 = 0
+        if t == PT_LIST:
+            r = py_list_new(c)
+        else:
+            r = py_tuple_new(PT_TUPLE, c)
+        o = py_pop()
+        if r == 0:
+            return 0
+        i: uint64 = 0
+        while i < c:
+            ix: uint64 = cast[uint64](lo + cast[int64](i) * st)
+            if t == PT_LIST:
+                py_lset(r, i, py_lget(o, ix))
+            else:
+                py_tset(r, i, py_tget(o, ix))
+            i = i + 1
+        if t == PT_LIST:
+            py_list_setlen(r, c)
+        return r
+    if t == PT_STR and py_str_ascii(o) == 0:
+        # by characters
+        sb: uint64 = py_sb_begin()
+        if sb == 0:
+            return 0
+        if py_push(o) == 0:
+            return 0
+        j: uint64 = 0
+        while j < c:
+            ci: uint64 = cast[uint64](lo + cast[int64](j) * st)
+            off: uint64 = py_uoff(py_peek(0), ci)
+            e: uint64 = off + 1
+            while e < py_slen(py_peek(0)) and (py_sptr(py_peek(0))[e] & 0xC0) == 0x80:
+                e = e + 1
+            py_sb_addspan(sb, py_peek(0), off, e - off)
+            j = j + 1
+        py_pop()
+        return py_sb_end(sb, PT_STR)
+    if t == PT_STR or t == PT_BYTES:
+        if py_push(o) == 0:
+            return 0
+        s: uint32 = py_str_new(t, c)
+        o = py_pop()
+        if s == 0:
+            return 0
+        k: uint64 = 0
+        while k < c:
+            py_sptr(s)[k] = py_sptr(o)[cast[uint64](lo + cast[int64](k) * st)]
+            k = k + 1
+        return s
+    if t == PT_BARR:
+        if py_push(o) == 0:
+            return 0
+        b: uint32 = py_barr_new(c)
+        o = py_pop()
+        if b == 0:
+            return 0
+        m: uint64 = 0
+        while m < c:
+            py_barr_ptr(b)[m] = py_barr_ptr(o)[cast[uint64](lo + cast[int64](m) * st)]
+            m = m + 1
+        return b
+    # range
+    a0: int64 = py_range_item(o, lo)
+    s0: int64 = py_intval(py_r(cast[uint64](o) + 16)) * st
+    return _mk_range(a0, a0 + cnt * s0, s0)
+
+
+def _mk_range(a: int64, b: int64, s: int64) -> uint32:
+    r: uint32 = py_alloc(PT_RANGE, 12)
+    if r == 0:
+        return 0
+    py_w(cast[uint64](r) + 8, py_mkint(a))
+    py_w(cast[uint64](r) + 12, py_mkint(b))
+    py_w(cast[uint64](r) + 16, py_mkint(s))
+    return r
+
+
+def py_seq_setitem(o: uint32, k: uint32, v: uint32) -> int32:
+    t: uint32 = py_tag(o)
+    n: int64 = cast[int64](py_llen(o))
+    if (k & 1) == 0 and py_tag(k) == PT_SLICE:
+        lo: int64 = 0
+        hi: int64 = 0
+        st: int64 = 0
+        if _slice_ix(k, n, &lo, &hi, &st) == 0:
+            return 0
+        if py_push(o) == 0:
+            return 0
+        src: uint32 = 0
+        if t == PT_BARR:
+            src = py_bytes_of(v)
+        else:
+            src = py_list_of(v)
+        if src == 0 or py_push(src) == 0:
+            py_pop()
+            return 0
+        m: int64 = 0
+        if t == PT_BARR:
+            m = cast[int64](_bytes_len(src))
+        else:
+            m = cast[int64](py_llen(src))
+        cnt: int64 = _slice_count(lo, hi, st)
+        if st != 1:
+            if m != cnt:
+                py_sp = py_sp - 2
+                py_raise_c(E_VALUE, "attempt to assign sequence of wrong size to extended slice")
+                return 0
+            i: int64 = 0
+            while i < cnt:
+                if t == PT_BARR:
+                    py_barr_ptr(py_peek(1))[cast[uint64](lo + i * st)] = _bytes_ptr(py_peek(0))[cast[uint64](i)]
+                else:
+                    py_lset(py_peek(1), cast[uint64](lo + i * st), py_lget(py_peek(0), cast[uint64](i)))
+                i = i + 1
+            py_sp = py_sp - 2
+            return 1
+        if hi < lo:
+            hi = lo
+        # replace [lo, hi) with the m items
+        nn: int64 = n - (hi - lo) + m
+        if t == PT_BARR:
+            if _barr_reserve(py_peek(1), cast[uint64](nn)) == 0:
+                py_sp = py_sp - 2
+                return 0
+        else:
+            if py_list_reserve(py_peek(1), cast[uint64](nn)) == 0:
+                py_sp = py_sp - 2
+                return 0
+        o = py_peek(1)
+        src = py_peek(0)
+        if m != hi - lo:
+            # move the tail
+            if m > hi - lo:
+                j: int64 = n - 1
+                while j >= hi:
+                    _seq_mv(o, t, j + m - (hi - lo), j)
+                    j = j - 1
+            else:
+                j2: int64 = hi
+                while j2 < n:
+                    _seq_mv(o, t, j2 + m - (hi - lo), j2)
+                    j2 = j2 + 1
+        q: int64 = 0
+        while q < m:
+            if t == PT_BARR:
+                py_barr_ptr(o)[cast[uint64](lo + q)] = _bytes_ptr(src)[cast[uint64](q)]
+            else:
+                py_lset(o, cast[uint64](lo + q), py_lget(src, cast[uint64](q)))
+            q = q + 1
+        py_list_setlen(o, cast[uint64](nn))
+        py_sp = py_sp - 2
+        return 1
+    ok: int32 = 0
+    i2: int64 = py_toint(k, &ok)
+    if ok == 0:
+        return 0
+    if i2 < 0:
+        i2 = i2 + n
+    if i2 < 0 or i2 >= n:
+        if t == PT_BARR:
+            py_raise_c(E_INDEX, "bytearray index out of range")
+        else:
+            py_raise_c(E_INDEX, "list assignment index out of range")
+        return 0
+    if t == PT_BARR:
+        ok2: int32 = 0
+        bv: int64 = py_toint(v, &ok2)
+        if ok2 == 0:
+            return 0
+        if bv < 0 or bv > 255:
+            py_raise_c(E_VALUE, "byte must be in range(0, 256)")
+            return 0
+        py_barr_ptr(o)[cast[uint64](i2)] = cast[uint8](bv)
+        return 1
+    py_lset(o, cast[uint64](i2), v)
+    return 1
+
+
+def _seq_mv(o: uint32, t: uint32, dst: int64, src: int64):
+    if t == PT_BARR:
+        py_barr_ptr(o)[cast[uint64](dst)] = py_barr_ptr(o)[cast[uint64](src)]
+    else:
+        py_lset(o, cast[uint64](dst), py_lget(o, cast[uint64](src)))
+
+
+def py_seq_delitem(o: uint32, k: uint32) -> int32:
+    t: uint32 = py_tag(o)
+    n: int64 = cast[int64](py_llen(o))
+    if (k & 1) == 0 and py_tag(k) == PT_SLICE:
+        lo: int64 = 0
+        hi: int64 = 0
+        st: int64 = 0
+        if _slice_ix(k, n, &lo, &hi, &st) == 0:
+            return 0
+        cnt: int64 = _slice_count(lo, hi, st)
+        if cnt <= 0:
+            return 1
+        if st < 0:
+            # walk forward over the same items
+            lo = lo + (cnt - 1) * st
+            st = 0 - st
+        # keep the items not in the slice
+        w: int64 = 0
+        r: int64 = 0
+        while r < n:
+            dele: int32 = 0
+            if r >= lo and (r - lo) % st == 0 and (r - lo) / st < cnt:
+                dele = 1
+            if dele == 0:
+                _seq_mv(o, t, w, r)
+                w = w + 1
+            r = r + 1
+        py_list_setlen(o, cast[uint64](w))
+        return 1
+    ok: int32 = 0
+    i: int64 = py_toint(k, &ok)
+    if ok == 0:
+        return 0
+    if i < 0:
+        i = i + n
+    if i < 0 or i >= n:
+        py_raise_c(E_INDEX, "list assignment index out of range")
+        return 0
+    j: int64 = i
+    while j + 1 < n:
+        _seq_mv(o, t, j, j + 1)
+        j = j + 1
+    py_list_setlen(o, cast[uint64](n - 1))
+    return 1
+
+
+def py_dict_missing(d: uint32) -> int32:
+    return 0
+
+
+# --- sequence operators ---------------------------------------------------------------
+def py_seq_binop(op: int32, a: uint32, b: uint32, ta: uint32, tb: uint32) -> uint32:
+    if op == O_ADD and ta == tb:
+        if ta == PT_STR or ta == PT_BYTES:
+            return py_str_concat(a, b)
+        if ta == PT_LIST:
+            l: uint32 = py_list_of(a)
+            if l == 0:
+                return 0
+            if py_push(l) == 0:
+                return 0
+            if py_list_extend(l, b) == 0:
+                py_pop()
+                return 0
+            return py_pop()
+        if ta == PT_TUPLE:
+            na: uint64 = py_tlen(a)
+            nb: uint64 = py_tlen(b)
+            if py_push(a) == 0 or py_push(b) == 0:
+                return 0
+            t: uint32 = py_tuple_new(PT_TUPLE, na + nb)
+            b = py_pop()
+            a = py_pop()
+            if t == 0:
+                return 0
+            i: uint64 = 0
+            while i < na:
+                py_tset(t, i, py_tget(a, i))
+                i = i + 1
+            while i < na + nb:
+                py_tset(t, i, py_tget(b, i - na))
+                i = i + 1
+            return t
+        if ta == PT_BARR:
+            return _barr_concat(a, b)
+    if op == O_ADD and ((ta == PT_BARR and tb == PT_BYTES) or (ta == PT_BYTES and tb == PT_BARR)):
+        return _barr_concat(a, b)
+    if op == O_MUL:
+        if (ta == PT_INT or ta == PT_BOOL) and tb != PT_INT and tb != PT_BOOL and tb != PT_FLOAT:
+            return _seq_repeat(b, tb, py_intval(a))
+        if (tb == PT_INT or tb == PT_BOOL) and ta != PT_FLOAT:
+            return _seq_repeat(a, ta, py_intval(b))
+    if op == O_MOD and (ta == PT_STR or ta == PT_BYTES):
+        return py_str_percent(a, b)
+    if (ta == PT_SET or ta == PT_FSET) and (tb == PT_SET or tb == PT_FSET):
+        if op == O_OR or op == O_AND or op == O_SUB or op == O_XOR:
+            return _set_op(op, a, b, ta)
+    if ta == PT_DICT and tb == PT_DICT and op == O_OR:
+        d: uint32 = py_dict_copy(a)
+        if d == 0 or py_push(d) == 0:
+            return 0
+        if py_dict_update(py_peek(0), b) == 0:
+            py_pop()
+            return 0
+        return py_pop()
+    return 0
+
+
+def _seq_repeat(s: uint32, t: uint32, n: int64) -> uint32:
+    if n < 0:
+        n = 0
+    if t == PT_STR or t == PT_BYTES:
+        m: uint64 = py_slen(s)
+        if py_push(s) == 0:
+            return 0
+        r: uint32 = py_str_new(t, m * cast[uint64](n))
+        s = py_pop()
+        if r == 0:
+            return 0
+        i: int64 = 0
+        while i < n:
+            py_memcpy(cast[Ptr[uint8]](cast[uint64](py_sptr(r)) + cast[uint64](i) * m), py_sptr(s), m)
+            i = i + 1
+        return r
+    if t == PT_LIST or t == PT_TUPLE:
+        m2: uint64 = 0
+        if t == PT_LIST:
+            m2 = py_llen(s)
+        else:
+            m2 = py_tlen(s)
+        if py_push(s) == 0:
+            return 0
+        total: uint64 = m2 * cast[uint64](n)
+        r2: uint32 = 0
+        if t == PT_LIST:
+            r2 = py_list_new(total)
+        else:
+            r2 = py_tuple_new(PT_TUPLE, total)
+        s = py_pop()
+        if r2 == 0:
+            return 0
+        k: uint64 = 0
+        while k < total:
+            x: uint32 = 0
+            if t == PT_LIST:
+                x = py_lget(s, k % m2)
+                py_lset(r2, k, x)
+            else:
+                x = py_tget(s, k % m2)
+                py_tset(r2, k, x)
+            k = k + 1
+        if t == PT_LIST:
+            py_list_setlen(r2, total)
+        return r2
+    if t == PT_BARR:
+        m3: uint64 = py_llen(s)
+        if py_push(s) == 0:
+            return 0
+        b: uint32 = py_barr_new(m3 * cast[uint64](n))
+        s = py_pop()
+        if b == 0:
+            return 0
+        q: uint64 = 0
+        while q < m3 * cast[uint64](n):
+            py_barr_ptr(b)[q] = py_barr_ptr(s)[q % m3]
+            q = q + 1
+        return b
+    return 0
+
+
+def _barr_concat(a: uint32, b: uint32) -> uint32:
+    na: uint64 = _bytes_len(a)
+    nb: uint64 = _bytes_len(b)
+    if py_push(a) == 0 or py_push(b) == 0:
+        return 0
+    r: uint32 = py_barr_new(na + nb)
+    b = py_pop()
+    a = py_pop()
+    if r == 0:
+        return 0
+    py_memcpy(py_barr_ptr(r), _bytes_ptr(a), na)
+    py_memcpy(cast[Ptr[uint8]](cast[uint64](py_barr_ptr(r)) + na), _bytes_ptr(b), nb)
+    return r
+
+
+def py_dict_copy(d: uint32) -> uint32:
+    if py_push(d) == 0:
+        return 0
+    r: uint32 = py_dict_new(py_tag(d), py_dlen(d) + 2)
+    if r == 0 or py_push(r) == 0:
+        py_pop()
+        return 0
+    i: uint64 = 0
+    while i < py_dfill(py_peek(1)):
+        k: uint32 = py_dkey(py_peek(1), i)
+        if k != 0:
+            if py_dict_set(py_peek(0), k, py_dval(py_peek(1), i)) == 0:
+                py_sp = py_sp - 2
+                return 0
+        i = i + 1
+    r = py_pop()
+    py_pop()
+    return r
+
+
+def _set_op(op: int32, a: uint32, b: uint32, ta: uint32) -> uint32:
+    if py_push(a) == 0 or py_push(b) == 0:
+        return 0
+    r: uint32 = py_dict_new(ta, 8)
+    if r == 0 or py_push(r) == 0:
+        py_sp = py_sp - 2
+        return 0
+    if op == O_OR:
+        if _set_addall(py_peek(0), py_peek(2), 0, 0) == 0 or _set_addall(py_peek(0), py_peek(1), 0, 0) == 0:
+            py_sp = py_sp - 3
+            return 0
+    elif op == O_AND:
+        if _set_addall(py_peek(0), py_peek(2), py_peek(1), 1) == 0:
+            py_sp = py_sp - 3
+            return 0
+    elif op == O_SUB:
+        if _set_addall(py_peek(0), py_peek(2), py_peek(1), 2) == 0:
+            py_sp = py_sp - 3
+            return 0
+    else:
+        if _set_addall(py_peek(0), py_peek(2), py_peek(1), 2) == 0 or _set_addall(py_peek(0), py_peek(1), py_peek(2), 2) == 0:
+            py_sp = py_sp - 3
+            return 0
+    r = py_pop()
+    py_sp = py_sp - 2
+    return r
+
+
+def _set_addall(dst: uint32, src: uint32, other: uint32, mode: int32) -> int32:
+    # add src's items to dst: all (0), those in other (1), not in other (2)
+    i: uint64 = 0
+    while i < py_dfill(src):
+        k: uint32 = py_dkey(src, i)
+        if k != 0:
+            keep: int32 = 1
+            if mode != 0:
+                f: int64 = py_dict_find(other, k)
+                if f == -2:
+                    return 0
+                if mode == 1:
+                    keep = cast[int32](f >= 0)
+                else:
+                    keep = cast[int32](f < 0)
+            if keep != 0:
+                if py_set_add(dst, k) == 0:
+                    return 0
+        i = i + 1
+    return 1
+
+
+def py_set_inplace(op: int32, a: uint32, b: uint32) -> uint32:
+    r: uint32 = _set_op(op, a, b, PT_SET)
+    if r == 0:
+        return 0
+    # make a hold r's items (a keeps its identity)
+    py_w(cast[uint64](a) + 8, py_r(cast[uint64](r) + 8))
+    py_w(cast[uint64](a) + 12, py_r(cast[uint64](r) + 12))
+    py_w(cast[uint64](a) + 16, py_r(cast[uint64](r) + 16))
+    py_w(cast[uint64](a) + 20, py_r(cast[uint64](r) + 20))
+    return a
+
+
+# --- str searching -----------------------------------------------------------------
+def py_str_find(s: uint32, sub: uint32, start: uint64, end: uint64) -> int64:
+    # the byte offset of sub in s[start:end], -1
+    n: uint64 = py_slen(sub)
+    if end > py_slen(s):
+        end = py_slen(s)
+    if n == 0:
+        if start <= end:
+            return cast[int64](start)
+        return -1
+    if n > end or start > end - n:
+        return -1
+    p: Ptr[uint8] = py_sptr(s)
+    q: Ptr[uint8] = py_sptr(sub)
+    i: uint64 = start
+    while i + n <= end:
+        if p[i] == q[0]:
+            j: uint64 = 1
+            while j < n and p[i + j] == q[j]:
+                j = j + 1
+            if j == n:
+                return cast[int64](i)
+        i = i + 1
+    return -1
+
+
+def _str_rfind(s: uint32, sub: uint32, start: uint64, end: uint64) -> int64:
+    n: uint64 = py_slen(sub)
+    if end > py_slen(s):
+        end = py_slen(s)
+    if n > end:
+        return -1
+    i: int64 = cast[int64](end - n)
+    p: Ptr[uint8] = py_sptr(s)
+    q: Ptr[uint8] = py_sptr(sub)
+    while i >= cast[int64](start):
+        j: uint64 = 0
+        while j < n and p[cast[uint64](i) + j] == q[j]:
+            j = j + 1
+        if j == n:
+            return i
+        i = i - 1
+    return -1
+
+
+def py_bytes_contains(c: uint32, x: uint32) -> int32:
+    if py_isint(x) != 0:
+        v: int64 = py_intval(x)
+        n: uint64 = _bytes_len(c)
+        p: Ptr[uint8] = _bytes_ptr(c)
+        i: uint64 = 0
+        while i < n:
+            if cast[int64](p[i]) == v:
+                return 1
+            i = i + 1
+        return 0
+    b: uint32 = py_bytes_of(x)
+    if b == 0:
+        return -1
+    if py_tag(c) == PT_BARR:
+        if py_push(b) == 0:
+            return -1
+        cb: uint32 = py_barr_bytes(c)
+        b = py_pop()
+        if cb == 0:
+            return -1
+        c = cb
+    return cast[int32](py_str_find(c, b, 0, py_slen(c)) >= 0)
+
+
+def _isspace(c: uint8) -> int32:
+    if c == 32 or c == 9 or c == 10 or c == 13 or c == 11 or c == 12:
+        return 1
+    return 0
+
+
+def _clamp_ix(v: uint32, n: int64, dflt: int64) -> int64:
+    if v == 0 or v == V_NONE:
+        return dflt
+    i: int64 = py_intval(v)
+    if i < 0:
+        i = i + n
+        if i < 0:
+            i = 0
+    if i > n:
+        i = n
+    return i
+
+
+# --- str methods -------------------------------------------------------------------
+def py_str_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    np: uint64 = _npos2(n, kwn)
+    s: uint32 = _a(base, 0)
+    if _is_str(s) == 0:
+        return py_raise_c(E_TYPE, "descriptor requires a 'str' object")
+    ln: uint64 = py_slen(s)
+    a1: uint32 = 0
+    if np > 1:
+        a1 = _a(base, 1)
+    if k == 0 or k == 1 or k == 33:
+        # upper, lower, swapcase
+        r: uint32 = py_str_new(PT_STR, ln)
+        if r == 0:
+            return 0
+        s = _a(base, 0)
+        i: uint64 = 0
+        while i < ln:
+            c: uint8 = py_sptr(s)[i]
+            if (k == 0 or k == 33) and c >= 97 and c <= 122:
+                c = c - 32
+            elif (k == 1 or k == 33) and c >= 65 and c <= 90:
+                c = c + 32
+            py_sptr(r)[i] = c
+            i = i + 1
+        return r
+    if k == 34:
+        return py_str_method(1, base, n, kwn)
+    if k == 2 or k == 3 or k == 4:
+        # strip, lstrip, rstrip
+        a: uint64 = 0
+        b: uint64 = ln
+        chars: uint32 = 0
+        if np > 1 and a1 != V_NONE:
+            chars = a1
+        if k != 4:
+            while a < b and _strip_ch(py_sptr(s)[a], chars) != 0:
+                a = a + 1
+        if k != 3:
+            while b > a and _strip_ch(py_sptr(s)[b - 1], chars) != 0:
+                b = b - 1
+        if a == 0 and b == ln:
+            return s
+        return py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(s)) + a), b - a)
+    if k == 5 or k == 6:
+        sep: uint32 = _kw(base, n, kwn, "sep")
+        if np > 1:
+            sep = a1
+        mx: int64 = -1
+        mv: uint32 = _kw(base, n, kwn, "maxsplit")
+        if np > 2:
+            mv = _a(base, 2)
+        if mv != 0:
+            mx = py_intval(mv)
+        return py_str_split(_a(base, 0), sep, mx, cast[int32](k == 6), PT_STR)
+    if k == 7:
+        return py_str_join(s, a1, PT_STR)
+    if k == 8:
+        if np < 3:
+            return py_raise_c(E_TYPE, "replace() takes at least 2 arguments")
+        cnt: int64 = -1
+        if np > 3:
+            cnt = py_intval(_a(base, 3))
+        return py_str_replace(s, a1, _a(base, 2), cnt, PT_STR)
+    if k >= 9 and k <= 13:
+        # find rfind index rindex count
+        if np < 2 or _is_str(a1) == 0:
+            return py_raise_c(E_TYPE, "must be str")
+        st: int64 = 0
+        en: int64 = cast[int64](ln)
+        asc: int32 = py_str_ascii(s)
+        nch: int64 = cast[int64](ln)
+        if asc == 0:
+            nch = cast[int64](py_ulen(s))
+        if np > 2:
+            st = _clamp_ix(_a(base, 2), nch, 0)
+        if np > 3:
+            en = _clamp_ix(_a(base, 3), nch, nch)
+        if asc == 0:
+            st = cast[int64](py_uoff(s, cast[uint64](st)))
+            en = cast[int64](py_uoff(s, cast[uint64](en)))
+        if k == 13:
+            if en < st:
+                return py_mkint(0)
+            return py_mkint(_str_count(s, a1, cast[uint64](st), cast[uint64](en)))
+        f: int64 = -1
+        if en >= st:
+            if k == 9 or k == 11:
+                f = py_str_find(s, a1, cast[uint64](st), cast[uint64](en))
+            else:
+                f = _str_rfind(s, a1, cast[uint64](st), cast[uint64](en))
+        if f < 0 and (k == 11 or k == 12):
+            return py_raise_c(E_VALUE, "substring not found")
+        if f >= 0 and asc == 0:
+            f = _char_index(s, cast[uint64](f))
+        return py_mkint(f)
+    if k == 14 or k == 15:
+        # startswith endswith
+        if np < 2:
+            return py_raise_c(E_TYPE, "startswith() takes at least 1 argument")
+        st2: uint64 = 0
+        en2: uint64 = ln
+        if np > 2:
+            st2 = cast[uint64](_clamp_ix(_a(base, 2), cast[int64](ln), 0))
+        if np > 3:
+            en2 = cast[uint64](_clamp_ix(_a(base, 3), cast[int64](ln), cast[int64](ln)))
+        if (a1 & 1) == 0 and py_tag(a1) == PT_TUPLE:
+            j: uint64 = 0
+            while j < py_tlen(a1):
+                if _starts(s, py_tget(a1, j), st2, en2, cast[int32](k == 15)) != 0:
+                    return V_TRUE
+                j = j + 1
+            return V_FALSE
+        if _is_str(a1) == 0:
+            return py_raise_c(E_TYPE, "startswith first arg must be str or a tuple of str")
+        return py_bool(cast[int64](_starts(s, a1, st2, en2, cast[int32](k == 15))))
+    if k >= 16 and k <= 21:
+        return _str_is(s, k)
+    if k == 36 or k == 37:
+        return _str_is(s, 16)
+    if k == 38:
+        if ln == 0 or (py_sptr(s)[0] >= 48 and py_sptr(s)[0] <= 57):
+            return V_FALSE
+        q: uint64 = 0
+        while q < ln:
+            ch: uint8 = py_sptr(s)[q]
+            if not ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95 or ch >= 128):
+                return V_FALSE
+            q = q + 1
+        return V_TRUE
+    if k == 39:
+        q2: uint64 = 0
+        while q2 < ln:
+            if py_sptr(s)[q2] < 32 or py_sptr(s)[q2] == 127:
+                return V_FALSE
+            q2 = q2 + 1
+        return V_TRUE
+    if k == 22:
+        return py_str_format(base, n, kwn)
+    if k >= 23 and k <= 26:
+        # center ljust rjust zfill
+        if np < 2:
+            return py_raise_c(E_TYPE, "takes at least 1 argument")
+        w: int64 = py_intval(a1)
+        fill: uint32 = 32
+        if np > 2:
+            fs: uint32 = _a(base, 2)
+            if _is_str(fs) == 0 or py_ulen(fs) != 1:
+                return py_raise_c(E_TYPE, "The fill character must be exactly one character long")
+            fill = cast[uint32](py_sptr(fs)[0])
+        return _pad(s, w, k, fill)
+    if k == 27:
+        # encode: str -> bytes (UTF-8)
+        return py_str_from(PT_BYTES, py_sptr(s), ln)
+    if k == 28 or k == 29:
+        if np < 2 or _is_str(a1) == 0:
+            return py_raise_c(E_TYPE, "must be str")
+        if py_slen(a1) == 0:
+            return py_raise_c(E_VALUE, "empty separator")
+        f2: int64 = 0
+        if k == 28:
+            f2 = py_str_find(s, a1, 0, ln)
+        else:
+            f2 = _str_rfind(s, a1, 0, ln)
+        return _partition(s, a1, f2, cast[int32](k == 29))
+    if k == 30:
+        ke: uint32 = _kw(base, n, kwn, "keepends")
+        if np > 1:
+            ke = a1
+        keep: int32 = 0
+        if ke != 0 and py_truthy(ke) > 0:
+            keep = 1
+        return _splitlines(_a(base, 0), keep)
+    if k == 31:
+        return _title(s, 0)
+    if k == 32:
+        return _title(s, 1)
+    if k == 35:
+        return _expandtabs(s, np, a1)
+    if k == 40 or k == 41:
+        # removeprefix removesuffix
+        if _is_str(a1) == 0:
+            return py_raise_c(E_TYPE, "must be str")
+        if _starts(s, a1, 0, ln, cast[int32](k == 41)) != 0:
+            m: uint64 = py_slen(a1)
+            if k == 40:
+                return py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(s)) + m), ln - m)
+            return py_str_from(PT_STR, py_sptr(s), ln - m)
+        return s
+    if k == 42:
+        return py_str_percent(s, a1)
+    if k == 43:
+        return py_getitem(s, a1)
+    if k == 44:
+        return py_mkint(cast[int64](py_ulen(s)))
+    if k == 45:
+        c2: int32 = py_contains(s, a1)
+        if c2 < 0:
+            return 0
+        return py_bool(cast[int64](c2))
+    if k == 46:
+        return py_binop(O_ADD, s, a1)
+    if k == 47:
+        return py_binop(O_MUL, s, a1)
+    if k == 48:
+        return py_compare(64, s, a1)
+    if k == 49:
+        return py_compare(O_LT, s, a1)
+    return py_raise_c(E_NOTIMPL, "str method not implemented")
+
+
+def _char_index(s: uint32, off: uint64) -> int64:
+    p: Ptr[uint8] = py_sptr(s)
+    c: int64 = 0
+    i: uint64 = 0
+    while i < off:
+        if (p[i] & 0xC0) != 0x80:
+            c = c + 1
+        i = i + 1
+    return c
+
+
+def _strip_ch(c: uint8, chars: uint32) -> int32:
+    if chars == 0:
+        return _isspace(c)
+    n: uint64 = py_slen(chars)
+    p: Ptr[uint8] = py_sptr(chars)
+    i: uint64 = 0
+    while i < n:
+        if p[i] == c:
+            return 1
+        i = i + 1
+    return 0
+
+
+def _starts(s: uint32, pre: uint32, st: uint64, en: uint64, ends: int32) -> int32:
+    m: uint64 = py_slen(pre)
+    if en > py_slen(s):
+        en = py_slen(s)
+    if st > en or en - st < m:
+        return 0
+    off: uint64 = st
+    if ends != 0:
+        off = en - m
+    p: Ptr[uint8] = py_sptr(s)
+    q: Ptr[uint8] = py_sptr(pre)
+    i: uint64 = 0
+    while i < m:
+        if p[off + i] != q[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def _str_count(s: uint32, sub: uint32, st: uint64, en: uint64) -> int64:
+    m: uint64 = py_slen(sub)
+    if m == 0:
+        return cast[int64](en - st) + 1
+    c: int64 = 0
+    i: uint64 = st
+    while True:
+        f: int64 = py_str_find(s, sub, i, en)
+        if f < 0:
+            break
+        c = c + 1
+        i = cast[uint64](f) + m
+    return c
+
+
+def _str_is(s: uint32, k: uint32) -> uint32:
+    n: uint64 = py_slen(s)
+    if n == 0:
+        return V_FALSE
+    p: Ptr[uint8] = py_sptr(s)
+    cased: int32 = 0
+    i: uint64 = 0
+    while i < n:
+        c: uint8 = p[i]
+        dig: int32 = cast[int32](c >= 48 and c <= 57)
+        up: int32 = cast[int32](c >= 65 and c <= 90)
+        lo: int32 = cast[int32](c >= 97 and c <= 122)
+        if k == 16 and dig == 0:
+            return V_FALSE
+        if k == 17 and up == 0 and lo == 0 and c < 128:
+            return V_FALSE
+        if k == 18 and up == 0 and lo == 0 and dig == 0 and c < 128:
+            return V_FALSE
+        if k == 19 and _isspace(c) == 0:
+            return V_FALSE
+        if k == 20:
+            if lo != 0:
+                return V_FALSE
+            if up != 0:
+                cased = 1
+        if k == 21:
+            if up != 0:
+                return V_FALSE
+            if lo != 0:
+                cased = 1
+        i = i + 1
+    if (k == 20 or k == 21) and cased == 0:
+        return V_FALSE
+    return V_TRUE
+
+
+def _pad(s: uint32, w: int64, k: uint32, fill: uint32) -> uint32:
+    n: int64 = cast[int64](py_ulen(s))
+    if w <= n:
+        return s
+    extra: int64 = w - n
+    left: int64 = 0
+    if k == 23:
+        left = extra / 2 + (extra & w & 1)
+    elif k == 25:
+        left = extra
+    elif k == 26:
+        left = extra
+        fill = 48
+    right: int64 = extra - left
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    if py_push(s) == 0:
+        return 0
+    if k == 26 and py_slen(s) > 0 and (py_sptr(s)[0] == 45 or py_sptr(s)[0] == 43):
+        py_sb_byte(sb, cast[uint32](py_sptr(py_peek(0))[0]))
+        q: int64 = 0
+        while q < left:
+            py_sb_byte(sb, 48)
+            q = q + 1
+        py_sb_addspan(sb, py_peek(0), 1, py_slen(py_peek(0)) - 1)
+        py_pop()
+        return py_sb_end(sb, PT_STR)
+    i: int64 = 0
+    while i < left:
+        py_sb_byte(sb, fill)
+        i = i + 1
+    py_sb_addstr(sb, py_peek(0))
+    j: int64 = 0
+    while j < right:
+        py_sb_byte(sb, fill)
+        j = j + 1
+    py_pop()
+    return py_sb_end(sb, PT_STR)
+
+
+def _partition(s: uint32, sep: uint32, f: int64, right: int32) -> uint32:
+    if py_push(s) == 0 or py_push(sep) == 0:
+        return 0
+    t: uint32 = py_tuple_new(PT_TUPLE, 3)
+    if t == 0 or py_push(t) == 0:
+        py_sp = py_sp - 2
+        return 0
+    e: uint32 = py_str_new(PT_STR, 0)
+    if e == 0:
+        py_sp = py_sp - 3
+        return 0
+    if f < 0:
+        if right != 0:
+            py_tset(py_peek(0), 0, e)
+            py_tset(py_peek(0), 1, e)
+            py_tset(py_peek(0), 2, py_peek(2))
+        else:
+            py_tset(py_peek(0), 0, py_peek(2))
+            py_tset(py_peek(0), 1, e)
+            py_tset(py_peek(0), 2, e)
+    else:
+        u: uint64 = cast[uint64](f)
+        a: uint32 = py_str_from(PT_STR, py_sptr(py_peek(2)), u)
+        if a == 0:
+            py_sp = py_sp - 3
+            return 0
+        py_tset(py_peek(0), 0, a)
+        py_tset(py_peek(0), 1, py_peek(1))
+        m: uint64 = py_slen(py_peek(1))
+        ln: uint64 = py_slen(py_peek(2))
+        b: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(py_peek(2))) + u + m), ln - u - m)
+        if b == 0:
+            py_sp = py_sp - 3
+            return 0
+        py_tset(py_peek(0), 2, b)
+    t = py_pop()
+    py_sp = py_sp - 2
+    return t
+
+
+def _splitlines(s: uint32, keep: int32) -> uint32:
+    if py_push(s) == 0:
+        return 0
+    l: uint32 = py_list_new(4)
+    if l == 0 or py_push(l) == 0:
+        py_pop()
+        return 0
+    n: uint64 = py_slen(py_peek(1))
+    i: uint64 = 0
+    st: uint64 = 0
+    while i < n:
+        c: uint8 = py_sptr(py_peek(1))[i]
+        if c == 10 or c == 13:
+            e: uint64 = i
+            nx: uint64 = i + 1
+            if c == 13 and nx < n and py_sptr(py_peek(1))[nx] == 10:
+                nx = nx + 1
+            if keep != 0:
+                e = nx
+            x: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(py_peek(1))) + st), e - st)
+            if x == 0 or py_list_append(py_peek(0), x) == 0:
+                py_sp = py_sp - 2
+                return 0
+            i = nx
+            st = nx
+            continue
+        i = i + 1
+    if st < n:
+        x2: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(py_peek(1))) + st), n - st)
+        if x2 == 0 or py_list_append(py_peek(0), x2) == 0:
+            py_sp = py_sp - 2
+            return 0
+    l = py_pop()
+    py_pop()
+    return l
+
+
+def _title(s: uint32, cap_only: int32) -> uint32:
+    n: uint64 = py_slen(s)
+    if py_push(s) == 0:
+        return 0
+    r: uint32 = py_str_new(PT_STR, n)
+    s = py_pop()
+    if r == 0:
+        return 0
+    prev: int32 = 0
+    i: uint64 = 0
+    while i < n:
+        c: uint8 = py_sptr(s)[i]
+        alpha: int32 = cast[int32]((c >= 65 and c <= 90) or (c >= 97 and c <= 122))
+        first: int32 = 0
+        if cap_only != 0:
+            first = cast[int32](i == 0)
+        else:
+            first = cast[int32](prev == 0)
+        if alpha != 0:
+            if first != 0 and c >= 97:
+                c = c - 32
+            elif first == 0 and c <= 90:
+                c = c + 32
+        py_sptr(r)[i] = c
+        prev = alpha
+        i = i + 1
+    return r
+
+
+def _expandtabs(s: uint32, np: uint64, ts: uint32) -> uint32:
+    w: int64 = 8
+    if np > 1:
+        w = py_intval(ts)
+    sb: uint64 = py_sb_begin()
+    if sb == 0 or py_push(s) == 0:
+        return 0
+    col: int64 = 0
+    i: uint64 = 0
+    while i < py_slen(py_peek(0)):
+        c: uint8 = py_sptr(py_peek(0))[i]
+        if c == 9:
+            if w > 0:
+                sp: int64 = w - (col % w)
+                while sp > 0:
+                    py_sb_byte(sb, 32)
+                    sp = sp - 1
+                    col = col + 1
+        else:
+            py_sb_byte(sb, cast[uint32](c))
+            col = col + 1
+            if c == 10 or c == 13:
+                col = 0
+        i = i + 1
+    py_pop()
+    return py_sb_end(sb, PT_STR)
+
+
+def py_str_split(s: uint32, sep: uint32, mx: int64, right: int32, tag: uint32) -> uint32:
+    if py_push(s) == 0 or py_push(sep) == 0:
+        return 0
+    l: uint32 = py_list_new(4)
+    if l == 0 or py_push(l) == 0:
+        py_sp = py_sp - 2
+        return 0
+    # stack: s, sep, list
+    n: uint64 = py_slen(py_peek(2))
+    if sep == 0 or sep == V_NONE:
+        # runs of whitespace
+        if right == 0:
+            i: uint64 = 0
+            cnt: int64 = 0
+            while True:
+                while i < n and _isspace(py_sptr(py_peek(2))[i]) != 0:
+                    i = i + 1
+                if i >= n:
+                    break
+                st: uint64 = i
+                if mx >= 0 and cnt >= mx:
+                    i = n
+                else:
+                    while i < n and _isspace(py_sptr(py_peek(2))[i]) == 0:
+                        i = i + 1
+                x: uint32 = py_str_from(tag, cast[Ptr[uint8]](cast[uint64](py_sptr(py_peek(2))) + st), i - st)
+                if x == 0 or py_list_append(py_peek(0), x) == 0:
+                    py_sp = py_sp - 3
+                    return 0
+                cnt = cnt + 1
+        else:
+            j: int64 = cast[int64](n)
+            cnt2: int64 = 0
+            while True:
+                while j > 0 and _isspace(py_sptr(py_peek(2))[cast[uint64](j) - 1]) != 0:
+                    j = j - 1
+                if j <= 0:
+                    break
+                e: int64 = j
+                if mx >= 0 and cnt2 >= mx:
+                    j = 0
+                else:
+                    while j > 0 and _isspace(py_sptr(py_peek(2))[cast[uint64](j) - 1]) == 0:
+                        j = j - 1
+                x2: uint32 = py_str_from(tag, cast[Ptr[uint8]](cast[uint64](py_sptr(py_peek(2))) + cast[uint64](j)), cast[uint64](e - j))
+                if x2 == 0 or py_list_append(py_peek(0), x2) == 0:
+                    py_sp = py_sp - 3
+                    return 0
+                cnt2 = cnt2 + 1
+            _list_rev(py_peek(0))
+        l = py_pop()
+        py_sp = py_sp - 2
+        return l
+    m: uint64 = py_slen(sep)
+    if m == 0:
+        py_sp = py_sp - 3
+        return py_raise_c(E_VALUE, "empty separator")
+    if right == 0:
+        st2: uint64 = 0
+        cnt3: int64 = 0
+        while True:
+            f: int64 = -1
+            if mx < 0 or cnt3 < mx:
+                f = py_str_find(py_peek(2), py_peek(1), st2, n)
+            if f < 0:
+                break
+            x3: uint32 = py_str_from(tag, cast[Ptr[uint8]](cast[uint64](py_sptr(py_peek(2))) + st2), cast[uint64](f) - st2)
+            if x3 == 0 or py_list_append(py_peek(0), x3) == 0:
+                py_sp = py_sp - 3
+                return 0
+            st2 = cast[uint64](f) + m
+            cnt3 = cnt3 + 1
+        x4: uint32 = py_str_from(tag, cast[Ptr[uint8]](cast[uint64](py_sptr(py_peek(2))) + st2), n - st2)
+        if x4 == 0 or py_list_append(py_peek(0), x4) == 0:
+            py_sp = py_sp - 3
+            return 0
+    else:
+        en: uint64 = n
+        cnt4: int64 = 0
+        while True:
+            f2: int64 = -1
+            if mx < 0 or cnt4 < mx:
+                f2 = _str_rfind(py_peek(2), py_peek(1), 0, en)
+            if f2 < 0:
+                break
+            u: uint64 = cast[uint64](f2) + m
+            x5: uint32 = py_str_from(tag, cast[Ptr[uint8]](cast[uint64](py_sptr(py_peek(2))) + u), en - u)
+            if x5 == 0 or py_list_append(py_peek(0), x5) == 0:
+                py_sp = py_sp - 3
+                return 0
+            en = cast[uint64](f2)
+            cnt4 = cnt4 + 1
+        x6: uint32 = py_str_from(tag, py_sptr(py_peek(2)), en)
+        if x6 == 0 or py_list_append(py_peek(0), x6) == 0:
+            py_sp = py_sp - 3
+            return 0
+        _list_rev(py_peek(0))
+    l = py_pop()
+    py_sp = py_sp - 2
+    return l
+
+
+def _list_rev(l: uint32):
+    n: uint64 = py_llen(l)
+    i: uint64 = 0
+    while i < n / 2:
+        t: uint32 = py_lget(l, i)
+        py_lset(l, i, py_lget(l, n - 1 - i))
+        py_lset(l, n - 1 - i, t)
+        i = i + 1
+
+
+def py_str_join(sep: uint32, seq: uint32, tag: uint32) -> uint32:
+    if py_push(sep) == 0:
+        return 0
+    l: uint32 = py_list_of(seq)
+    if l == 0 or py_push(l) == 0:
+        py_pop()
+        return 0
+    n: uint64 = py_llen(l)
+    total: uint64 = 0
+    i: uint64 = 0
+    while i < n:
+        x: uint32 = py_lget(py_peek(0), i)
+        if (x & 1) != 0 or (py_tag(x) != tag and not (tag == PT_BYTES and py_tag(x) == PT_BARR)):
+            py_sp = py_sp - 2
+            sb: uint64 = py_sb_begin()
+            if sb != 0:
+                py_sb_addc(sb, "sequence item ")
+                py_sb_int(sb, cast[int64](i))
+                if tag == PT_STR:
+                    py_sb_addc(sb, ": expected str instance, ")
+                else:
+                    py_sb_addc(sb, ": expected a bytes-like object, ")
+                py_sb_addstr(sb, py_cls_name(py_type(x)))
+                py_sb_addc(sb, " found")
+                m: uint32 = py_sb_end(sb, PT_STR)
+                if m != 0:
+                    py_raise_v(E_TYPE, m)
+            return 0
+        total = total + _bytes_len(x)
+        i = i + 1
+    sl: uint64 = _bytes_len(py_peek(1))
+    if n > 1:
+        total = total + sl * (n - 1)
+    r: uint32 = py_str_new(tag, total)
+    if r == 0:
+        py_sp = py_sp - 2
+        return 0
+    k: uint64 = 0
+    i = 0
+    while i < n:
+        if i > 0:
+            py_memcpy(cast[Ptr[uint8]](cast[uint64](py_sptr(r)) + k), _bytes_ptr(py_peek(1)), sl)
+            k = k + sl
+        x2: uint32 = py_lget(py_peek(0), i)
+        m2: uint64 = _bytes_len(x2)
+        py_memcpy(cast[Ptr[uint8]](cast[uint64](py_sptr(r)) + k), _bytes_ptr(x2), m2)
+        k = k + m2
+        i = i + 1
+    py_sp = py_sp - 2
+    return r
+
+
+def py_str_replace(s: uint32, old: uint32, new: uint32, cnt: int64, tag: uint32) -> uint32:
+    if (old & 1) != 0 or (new & 1) != 0 or py_tag(old) != tag or py_tag(new) != tag:
+        return py_raise_c(E_TYPE, "replace() arguments must be str")
+    if py_push(s) == 0 or py_push(old) == 0 or py_push(new) == 0:
+        return 0
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        py_sp = py_sp - 3
+        return 0
+    # stack: s old new buf
+    n: uint64 = py_slen(py_stk[sb - 4])
+    m: uint64 = py_slen(py_stk[sb - 3])
+    i: uint64 = 0
+    done: int64 = 0
+    if m == 0:
+        # between every character
+        while i <= n:
+            if cnt < 0 or done < cnt:
+                py_sb_addstr(sb, py_stk[sb - 2])
+                done = done + 1
+            if i < n:
+                py_sb_addspan(sb, py_stk[sb - 4], i, 1)
+            i = i + 1
+    else:
+        while i < n:
+            f: int64 = -1
+            if cnt < 0 or done < cnt:
+                f = py_str_find(py_stk[sb - 4], py_stk[sb - 3], i, n)
+            if f < 0:
+                py_sb_addspan(sb, py_stk[sb - 4], i, n - i)
+                break
+            py_sb_addspan(sb, py_stk[sb - 4], i, cast[uint64](f) - i)
+            py_sb_addstr(sb, py_stk[sb - 2])
+            i = cast[uint64](f) + m
+            done = done + 1
+    r: uint32 = py_sb_end(sb, tag)
+    py_sp = py_sp - 3
+    return r
+
+
+# --- formatting -----------------------------------------------------------------
+# A format spec: [[fill]align][sign][#][0][width][,|_][.precision][type]
+_fs_fill: uint32 = 32
+_fs_align: uint32 = 0
+_fs_sign: uint32 = 0
+_fs_alt: int32 = 0
+_fs_zero: int32 = 0
+_fs_width: int64 = -1
+_fs_group: uint32 = 0
+_fs_prec: int64 = -1
+_fs_type: uint32 = 0
+
+
+def _parse_spec(p: Ptr[uint8], n: uint64) -> int32:
+    _fs_fill = 32
+    _fs_align = 0
+    _fs_sign = 0
+    _fs_alt = 0
+    _fs_zero = 0
+    _fs_width = -1
+    _fs_group = 0
+    _fs_prec = -1
+    _fs_type = 0
+    i: uint64 = 0
+    if n >= 2 and (p[1] == 60 or p[1] == 62 or p[1] == 94 or p[1] == 61):
+        _fs_fill = cast[uint32](p[0])
+        _fs_align = cast[uint32](p[1])
+        i = 2
+    elif n >= 1 and (p[0] == 60 or p[0] == 62 or p[0] == 94 or p[0] == 61):
+        _fs_align = cast[uint32](p[0])
+        i = 1
+    if i < n and (p[i] == 43 or p[i] == 45 or p[i] == 32):
+        _fs_sign = cast[uint32](p[i])
+        i = i + 1
+    if i < n and p[i] == 35:
+        _fs_alt = 1
+        i = i + 1
+    if i < n and p[i] == 48:
+        _fs_zero = 1
+        i = i + 1
+    if i < n and p[i] >= 48 and p[i] <= 57:
+        _fs_width = 0
+        while i < n and p[i] >= 48 and p[i] <= 57:
+            _fs_width = _fs_width * 10 + cast[int64](p[i] - 48)
+            i = i + 1
+    if i < n and (p[i] == 44 or p[i] == 95):
+        _fs_group = cast[uint32](p[i])
+        i = i + 1
+    if i < n and p[i] == 46:
+        i = i + 1
+        _fs_prec = 0
+        while i < n and p[i] >= 48 and p[i] <= 57:
+            _fs_prec = _fs_prec * 10 + cast[int64](p[i] - 48)
+            i = i + 1
+    if i < n:
+        _fs_type = cast[uint32](p[i])
+        i = i + 1
+    if i != n:
+        py_raise_c(E_VALUE, "Invalid format specifier")
+        return 0
+    return 1
+
+
+def py_format_value(v: uint32, conv: uint32, spec: uint32) -> uint32:
+    # format(v, spec) after the !r / !s / !a conversion (f-strings)
+    if conv == 114 or conv == 97:
+        v = py_repr(v)
+        if v == 0:
+            return 0
+    elif conv == 115:
+        v = py_str(v)
+        if v == 0:
+            return 0
+    if spec == 0 or py_slen(spec) == 0:
+        if (v & 1) == 0 and py_tag(v) == PT_STR:
+            return v
+        if (v & 1) == 0 and py_tag(v) == PT_INST:
+            f: uint32 = py_lookup(py_type(v), py_name(N_FORMAT))
+            if f != 0:
+                if spec == 0:
+                    spec = py_str_new(PT_STR, 0)
+                    if spec == 0:
+                        return 0
+                return py_call2(f, v, spec)
+        return py_str(v)
+    if (v & 1) == 0 and py_tag(v) == PT_INST:
+        f2: uint32 = py_lookup(py_type(v), py_name(N_FORMAT))
+        if f2 != 0:
+            return py_call2(f2, v, spec)
+        v = py_str(v)
+        if v == 0:
+            return 0
+    if py_push(v) == 0 or py_push(spec) == 0:
+        return 0
+    # copy the spec out of the heap
+    buf: Array[64, uint8]
+    sn: uint64 = py_slen(spec)
+    if sn > 63:
+        sn = 63
+    i: uint64 = 0
+    while i < sn:
+        buf[i] = py_sptr(spec)[i]
+        i = i + 1
+    py_sp = py_sp - 2
+    if _parse_spec(&buf[0], sn) == 0:
+        return 0
+    return _format_spec(v)
+
+
+def _format_spec(v: uint32) -> uint32:
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    if py_push(v) == 0:
+        return 0
+    t: uint32 = _fs_type
+    body_start: uint64 = py_sb_len(sb)
+    if py_isint(v) != 0 and (v & 1) == 0 and py_tag(v) == PT_BOOL and t == 0:
+        if v == V_TRUE:
+            py_sb_addc(sb, "True")
+        else:
+            py_sb_addc(sb, "False")
+    elif py_isint(v) != 0 and t != 101 and t != 69 and t != 102 and t != 70 and t != 103 and t != 71 and t != 37:
+        if t == 115:
+            py_sp = py_sp - 2
+            return py_raise_c(E_VALUE, "Unknown format code 's' for object of type 'int'")
+        x: int64 = py_intval(v)
+        _fmt_int_spec(sb, x, t)
+    elif py_isnum(v) != 0:
+        _fmt_float_spec(sb, py_tofloat(v), t)
+    elif (v & 1) == 0 and py_tag(v) == PT_STR:
+        if t != 0 and t != 115:
+            py_sp = py_sp - 2
+            return py_raise_c(E_VALUE, "Unknown format code for object of type 'str'")
+        if _fs_prec >= 0 and cast[uint64](_fs_prec) < py_ulen(v):
+            py_sb_addspan(sb, v, 0, py_uoff(v, cast[uint64](_fs_prec)))
+        else:
+            py_sb_addstr(sb, v)
+        if _fs_align == 0:
+            _fs_align = 60
+    else:
+        s: uint32 = py_str(v)
+        if s == 0:
+            py_sp = py_sp - 2
+            return 0
+        py_sb_addstr(sb, s)
+        if _fs_align == 0:
+            _fs_align = 60
+    py_pop()
+    # padding to the width
+    if _fs_width >= 0:
+        cur: Ptr[uint8] = py_p8_(py_stk[sb - 1] + 16)
+        bl: uint64 = py_sb_len(sb) - body_start
+        # count characters, not bytes
+        chars: uint64 = 0
+        q: uint64 = 0
+        while q < bl:
+            if (cur[body_start + q] & 0xC0) != 0x80:
+                chars = chars + 1
+            q = q + 1
+        if cast[int64](chars) < _fs_width:
+            pad: uint64 = cast[uint64](_fs_width) - chars
+            align: uint32 = _fs_align
+            fill: uint32 = _fs_fill
+            if align == 0:
+                if _fs_zero != 0:
+                    align = 61
+                    fill = 48
+                else:
+                    align = 62
+            # rebuild: copy the body out, then lay it out
+            r: uint32 = py_sb_end(sb, PT_STR)
+            if r == 0:
+                return 0
+            sb2: uint64 = py_sb_begin()
+            if sb2 == 0 or py_push(r) == 0:
+                return 0
+            left: uint64 = 0
+            if align == 62:
+                left = pad
+            elif align == 94:
+                left = pad / 2
+            if align == 61:
+                # after the sign
+                rr: uint32 = py_peek(0)
+                sk: uint64 = 0
+                if py_slen(rr) > 0 and (py_sptr(rr)[0] == 45 or py_sptr(rr)[0] == 43 or py_sptr(rr)[0] == 32):
+                    sk = 1
+                if py_slen(rr) > sk + 1 and py_sptr(rr)[sk] == 48 and (py_sptr(rr)[sk + 1] == 120 or py_sptr(rr)[sk + 1] == 88 or py_sptr(rr)[sk + 1] == 98 or py_sptr(rr)[sk + 1] == 111):
+                    sk = sk + 2
+                py_sb_addspan(sb2, py_peek(0), 0, sk)
+                k: uint64 = 0
+                while k < pad:
+                    py_sb_byte(sb2, fill)
+                    k = k + 1
+                py_sb_addspan(sb2, py_peek(0), sk, py_slen(py_peek(0)) - sk)
+            else:
+                k2: uint64 = 0
+                while k2 < left:
+                    py_sb_byte(sb2, fill)
+                    k2 = k2 + 1
+                py_sb_addstr(sb2, py_peek(0))
+                while k2 < pad:
+                    py_sb_byte(sb2, fill)
+                    k2 = k2 + 1
+            py_pop()
+            return py_sb_end(sb2, PT_STR)
+    return py_sb_end(sb, PT_STR)
+
+
+def _fmt_int_spec(sb: uint64, x: int64, t: uint32):
+    neg: int32 = cast[int32](x < 0)
+    u: uint64 = cast[uint64](x)
+    if neg != 0:
+        u = cast[uint64](0 - x)
+        py_sb_byte(sb, 45)
+    elif _fs_sign == 43:
+        py_sb_byte(sb, 43)
+    elif _fs_sign == 32:
+        py_sb_byte(sb, 32)
+    base: uint64 = 10
+    if t == 120 or t == 88:
+        base = 16
+        if _fs_alt != 0:
+            py_sb_byte(sb, 48)
+            py_sb_byte(sb, t)
+    elif t == 111:
+        base = 8
+        if _fs_alt != 0:
+            py_sb_addc(sb, "0o")
+    elif t == 98:
+        base = 2
+        if _fs_alt != 0:
+            py_sb_addc(sb, "0b")
+    elif t == 99:
+        b: Array[4, uint8]
+        nb: uint64 = _utf8(cast[uint32](u), &b[0])
+        i0: uint64 = 0
+        while i0 < nb:
+            py_sb_byte(sb, cast[uint32](b[i0]))
+            i0 = i0 + 1
+        return
+    tmp: Array[72, uint8]
+    n: uint64 = 0
+    if u == 0:
+        tmp[0] = 48
+        n = 1
+    while u != 0:
+        d: uint64 = u % base
+        if d < 10:
+            tmp[n] = cast[uint8](48 + d)
+        elif t == 88:
+            tmp[n] = cast[uint8](55 + d)
+        else:
+            tmp[n] = cast[uint8](87 + d)
+        n = n + 1
+        u = u / base
+    gw: uint64 = 3
+    if base != 10:
+        gw = 4
+    while n > 0:
+        n = n - 1
+        py_sb_byte(sb, cast[uint32](tmp[n]))
+        if _fs_group != 0 and n > 0 and n % gw == 0:
+            py_sb_byte(sb, _fs_group)
+
+
+def _utf8(cp: uint32, out: Ptr[uint8]) -> uint64:
+    if cp < 0x80:
+        out[0] = cast[uint8](cp)
+        return 1
+    if cp < 0x800:
+        out[0] = cast[uint8](0xC0 | (cp >> 6))
+        out[1] = cast[uint8](0x80 | (cp & 0x3F))
+        return 2
+    if cp < 0x10000:
+        out[0] = cast[uint8](0xE0 | (cp >> 12))
+        out[1] = cast[uint8](0x80 | ((cp >> 6) & 0x3F))
+        out[2] = cast[uint8](0x80 | (cp & 0x3F))
+        return 3
+    out[0] = cast[uint8](0xF0 | (cp >> 18))
+    out[1] = cast[uint8](0x80 | ((cp >> 12) & 0x3F))
+    out[2] = cast[uint8](0x80 | ((cp >> 6) & 0x3F))
+    out[3] = cast[uint8](0x80 | (cp & 0x3F))
+    return 4
+
+
+
+
+def _fmt_float_spec(sb: uint64, x: float64, t: uint32):
+    bits: uint64 = cast[Ptr[uint64]](&x)[0]
+    neg: int32 = cast[int32]((bits >> 63) != 0)
+    if py_isnan(x) != 0:
+        neg = 0
+    if neg != 0:
+        py_sb_byte(sb, 45)
+        x = 0.0 - x
+    elif _fs_sign == 43:
+        py_sb_byte(sb, 43)
+    elif _fs_sign == 32:
+        py_sb_byte(sb, 32)
+    upper: int32 = cast[int32](t == 69 or t == 70 or t == 71)
+    if py_isnan(x) != 0 or py_isinf(x) != 0:
+        if py_isnan(x) != 0:
+            if upper != 0:
+                py_sb_addc(sb, "NAN")
+            else:
+                py_sb_addc(sb, "nan")
+        elif upper != 0:
+            py_sb_addc(sb, "INF")
+        else:
+            py_sb_addc(sb, "inf")
+        return
+    prec: int64 = _fs_prec
+    if t == 0:
+        if prec < 0:
+            # like repr, without the sign
+            _sb_repr_nosign(sb, x)
+            return
+        t = 103
+        if prec == 0:
+            prec = 1
+    if t == 37:
+        x = x * 100.0
+        t = 102
+        if prec < 0:
+            prec = 6
+        _fixed(sb, x, prec)
+        py_sb_byte(sb, 37)
+        return
+    if prec < 0:
+        prec = 6
+    if t == 102 or t == 70:
+        _fixed(sb, x, prec)
+        return
+    if t == 101 or t == 69:
+        _expo(sb, x, prec, upper)
+        return
+    # g / G / n
+    p: int64 = prec
+    if p == 0:
+        p = 1
+    if x == 0.0:
+        if _fs_alt != 0:
+            _fixed(sb, 0.0, p - 1)
+        else:
+            py_sb_byte(sb, 48)
+        return
+    dp: int32 = 0
+    nd: int32 = py_float_digits(x, 2, cast[int32](p), &py_fdig[0], &dp)
+    e: int64 = cast[int64](dp) - 1
+    if e >= -4 and e < p:
+        # fixed with p - 1 - e decimals, trailing zeros removed
+        _fixed_trim(sb, x, p - 1 - e)
+    else:
+        _expo_trim(sb, x, p - 1, upper)
+
+
+def _sb_repr_nosign(sb: uint64, x: float64):
+    py_sb_float_repr(sb, x)
+
+
+def _fixed(sb: uint64, x: float64, prec: int64):
+    if x == 0.0:
+        py_sb_byte(sb, 48)
+        if prec > 0:
+            py_sb_byte(sb, 46)
+            i: int64 = 0
+            while i < prec:
+                py_sb_byte(sb, 48)
+                i = i + 1
+        elif _fs_alt != 0:
+            py_sb_byte(sb, 46)
+        return
+    dp: int32 = 0
+    nd: int32 = py_float_digits(x, 3, cast[int32](prec), &py_fdig[0], &dp)
+    # digits D (nd of them), x ~ 0.D * 10^dp, nd = dp + prec (or fewer if 0)
+    if nd <= 0 or nd < dp:
+        # all zeros (rounded away), or an integer part longer than the digits
+        j0: int32 = 0
+        if dp <= 0:
+            py_sb_byte(sb, 48)
+        else:
+            while j0 < dp:
+                if j0 < nd:
+                    py_sb_byte(sb, cast[uint32](py_fdig[cast[uint64](j0)]))
+                else:
+                    py_sb_byte(sb, 48)
+                j0 = j0 + 1
+        if prec > 0:
+            py_sb_byte(sb, 46)
+            k0: int64 = 0
+            while k0 < prec:
+                py_sb_byte(sb, 48)
+                k0 = k0 + 1
+        return
+    if dp <= 0:
+        py_sb_byte(sb, 48)
+    else:
+        j: int32 = 0
+        while j < dp:
+            py_sb_byte(sb, cast[uint32](py_fdig[cast[uint64](j)]))
+            j = j + 1
+    if prec > 0 or _fs_alt != 0:
+        py_sb_byte(sb, 46)
+    k: int64 = 0
+    while k < prec:
+        pos: int64 = cast[int64](dp) + k
+        if pos < 0 or pos >= cast[int64](nd):
+            py_sb_byte(sb, 48)
+        else:
+            py_sb_byte(sb, cast[uint32](py_fdig[cast[uint64](pos)]))
+        k = k + 1
+
+
+def _fixed_trim(sb: uint64, x: float64, prec: int64):
+    if prec < 0:
+        prec = 0
+    start: uint64 = py_sb_len(sb)
+    _fixed(sb, x, prec)
+    if _fs_alt != 0:
+        return
+    # drop trailing zeros and a trailing point
+    p: Ptr[uint8] = py_p8_(py_stk[sb - 1] + 16)
+    n: uint64 = py_sb_len(sb)
+    has_point: int32 = 0
+    i: uint64 = start
+    while i < n:
+        if p[i] == 46:
+            has_point = 1
+        i = i + 1
+    if has_point == 0:
+        return
+    while n > start and p[n - 1] == 48:
+        n = n - 1
+    if n > start and p[n - 1] == 46:
+        n = n - 1
+    py_w(cast[uint64](py_stk[sb - 1]) + 12, cast[uint32](n))
+
+
+def _expo(sb: uint64, x: float64, prec: int64, upper: int32):
+    dp: int32 = 0
+    nd: int32 = 0
+    if x == 0.0:
+        py_fdig[0] = 48
+        nd = 1
+        dp = 1
+    else:
+        nd = py_float_digits(x, 2, cast[int32](prec + 1), &py_fdig[0], &dp)
+    py_sb_byte(sb, cast[uint32](py_fdig[0]))
+    if prec > 0 or _fs_alt != 0:
+        py_sb_byte(sb, 46)
+    k: int64 = 1
+    while k <= prec:
+        if k < cast[int64](nd):
+            py_sb_byte(sb, cast[uint32](py_fdig[cast[uint64](k)]))
+        else:
+            py_sb_byte(sb, 48)
+        k = k + 1
+    if upper != 0:
+        py_sb_byte(sb, 69)
+    else:
+        py_sb_byte(sb, 101)
+    e: int64 = cast[int64](dp) - 1
+    if x == 0.0:
+        e = 0
+    if e < 0:
+        py_sb_byte(sb, 45)
+        e = 0 - e
+    else:
+        py_sb_byte(sb, 43)
+    if e < 10:
+        py_sb_byte(sb, 48)
+    py_sb_int(sb, e)
+
+
+def _expo_trim(sb: uint64, x: float64, prec: int64, upper: int32):
+    start: uint64 = py_sb_len(sb)
+    _expo(sb, x, prec, upper)
+    if _fs_alt != 0:
+        return
+    # trailing zeros of the mantissa
+    p: Ptr[uint8] = py_p8_(py_stk[sb - 1] + 16)
+    n: uint64 = py_sb_len(sb)
+    e: uint64 = start
+    while e < n and p[e] != 101 and p[e] != 69:
+        e = e + 1
+    m: uint64 = e
+    has_point: int32 = 0
+    i: uint64 = start
+    while i < e:
+        if p[i] == 46:
+            has_point = 1
+        i = i + 1
+    if has_point == 0:
+        return
+    while m > start and p[m - 1] == 48:
+        m = m - 1
+    if m > start and p[m - 1] == 46:
+        m = m - 1
+    # move the exponent down
+    k: uint64 = 0
+    while e + k < n:
+        p[m + k] = p[e + k]
+        k = k + 1
+    py_w(cast[uint64](py_stk[sb - 1]) + 12, cast[uint32](m + k))
+
+
+# --- % formatting ---------------------------------------------------------------
+def py_str_percent(fmt: uint32, args: uint32) -> uint32:
+    tag: uint32 = py_tag(fmt)
+    if py_push(fmt) == 0 or py_push(args) == 0:
+        return 0
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        py_sp = py_sp - 2
+        return 0
+    # stack: fmt args buf
+    isdict: int32 = 0
+    ai: uint64 = 0
+    na: uint64 = 1
+    a0: uint32 = py_stk[sb - 2]
+    if (a0 & 1) == 0 and py_tag(a0) == PT_TUPLE:
+        na = py_tlen(a0)
+    elif (a0 & 1) == 0 and (py_tag(a0) == PT_DICT or (py_tag(a0) == PT_INST and py_lookup(py_type(a0), py_intern_cstr("__getitem__")) != 0)):
+        isdict = 1
+    n: uint64 = py_slen(py_stk[sb - 3])
+    i: uint64 = 0
+    while i < n:
+        c: uint8 = py_sptr(py_stk[sb - 3])[i]
+        if c != 37:
+            # copy up to the next %
+            j: uint64 = i
+            while j < n and py_sptr(py_stk[sb - 3])[j] != 37:
+                j = j + 1
+            py_sb_addspan(sb, py_stk[sb - 3], i, j - i)
+            i = j
+            continue
+        i = i + 1
+        if i >= n:
+            py_sp = sb - 3
+            return py_raise_c(E_VALUE, "incomplete format")
+        # %(name)
+        key: uint32 = 0
+        if py_sptr(py_stk[sb - 3])[i] == 40:
+            k0: uint64 = i + 1
+            depth: int32 = 1
+            k: uint64 = k0
+            while k < n:
+                ch: uint8 = py_sptr(py_stk[sb - 3])[k]
+                if ch == 40:
+                    depth = depth + 1
+                if ch == 41:
+                    depth = depth - 1
+                    if depth == 0:
+                        break
+                k = k + 1
+            key = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(py_stk[sb - 3])) + k0), k - k0)
+            if key == 0:
+                py_sp = sb - 3
+                return 0
+            i = k + 1
+        # flags, width, precision
+        spec: Array[24, uint8]
+        sn: uint64 = 0
+        flag_minus: int32 = 0
+        flag_zero: int32 = 0
+        flag_plus: int32 = 0
+        flag_space: int32 = 0
+        flag_alt: int32 = 0
+        while i < n:
+            f: uint8 = py_sptr(py_stk[sb - 3])[i]
+            if f == 45:
+                flag_minus = 1
+            elif f == 48:
+                flag_zero = 1
+            elif f == 43:
+                flag_plus = 1
+            elif f == 32:
+                flag_space = 1
+            elif f == 35:
+                flag_alt = 1
+            else:
+                break
+            i = i + 1
+        width: int64 = -1
+        if i < n and py_sptr(py_stk[sb - 3])[i] == 42:
+            if ai >= na:
+                py_sp = sb - 3
+                return py_raise_c(E_TYPE, "not enough arguments for format string")
+            width = py_intval(_pct_arg(sb, ai, na))
+            ai = ai + 1
+            i = i + 1
+            if width < 0:
+                flag_minus = 1
+                width = 0 - width
+        else:
+            while i < n and py_sptr(py_stk[sb - 3])[i] >= 48 and py_sptr(py_stk[sb - 3])[i] <= 57:
+                if width < 0:
+                    width = 0
+                width = width * 10 + cast[int64](py_sptr(py_stk[sb - 3])[i] - 48)
+                i = i + 1
+        prec: int64 = -1
+        if i < n and py_sptr(py_stk[sb - 3])[i] == 46:
+            i = i + 1
+            prec = 0
+            if i < n and py_sptr(py_stk[sb - 3])[i] == 42:
+                prec = py_intval(_pct_arg(sb, ai, na))
+                ai = ai + 1
+                i = i + 1
+            else:
+                while i < n and py_sptr(py_stk[sb - 3])[i] >= 48 and py_sptr(py_stk[sb - 3])[i] <= 57:
+                    prec = prec * 10 + cast[int64](py_sptr(py_stk[sb - 3])[i] - 48)
+                    i = i + 1
+        if i >= n:
+            py_sp = sb - 3
+            return py_raise_c(E_VALUE, "incomplete format")
+        conv: uint8 = py_sptr(py_stk[sb - 3])[i]
+        i = i + 1
+        if conv == 37:
+            py_sb_byte(sb, 37)
+            continue
+        v: uint32 = 0
+        if key != 0:
+            v = py_getitem(py_stk[sb - 2], key)
+            if v == 0:
+                py_sp = sb - 3
+                return 0
+        elif isdict != 0 and na == 1 and (py_tag(py_stk[sb - 2]) == PT_DICT):
+            v = py_stk[sb - 2]
+            ai = ai + 1
+        else:
+            if ai >= na:
+                py_sp = sb - 3
+                return py_raise_c(E_TYPE, "not enough arguments for format string")
+            v = _pct_arg(sb, ai, na)
+            ai = ai + 1
+        # build the spec for the format mini-language
+        if flag_minus != 0:
+            spec[sn] = 60
+            sn = sn + 1
+        elif conv == 115 or conv == 114 or conv == 97 or conv == 99:
+            spec[sn] = 62
+            sn = sn + 1
+        if flag_plus != 0:
+            spec[sn] = 43
+            sn = sn + 1
+        elif flag_space != 0:
+            spec[sn] = 32
+            sn = sn + 1
+        if flag_alt != 0:
+            spec[sn] = 35
+            sn = sn + 1
+        if flag_zero != 0 and flag_minus == 0 and conv != 115 and conv != 114:
+            spec[sn] = 48
+            sn = sn + 1
+        if width >= 0:
+            sn = sn + _put_num(&spec[0], sn, width)
+        if prec >= 0 and conv != 100 and conv != 105 and conv != 120 and conv != 88 and conv != 111 and conv != 117:
+            spec[sn] = 46
+            sn = sn + 1
+            sn = sn + _put_num(&spec[0], sn, prec)
+        tc: uint8 = conv
+        if conv == 105 or conv == 117:
+            tc = 100
+        if conv == 115 or conv == 114 or conv == 97:
+            if conv == 114 or conv == 97:
+                v = py_repr(v)
+            else:
+                v = py_str(v)
+            if v == 0:
+                py_sp = sb - 3
+                return 0
+            tc = 115
+        elif conv == 100 or conv == 105 or conv == 117:
+            if py_isint(v) == 0:
+                if py_isfloat(v) != 0:
+                    v = py_mkint(cast[int64](py_floatval(v)))
+                elif (v & 1) == 0 and py_tag(v) == PT_INST and py_lookup(py_type(v), py_name(N_INT)) != 0:
+                    iv0: uint32 = py_call1(py_lookup(py_type(v), py_name(N_INT)), v)
+                    if iv0 == 0:
+                        py_sp = sb - 3
+                        return 0
+                    v = iv0
+                elif (v & 1) == 0 and py_tag(v) == PT_INST:
+                    ok: int32 = 0
+                    iv: int64 = py_toint(v, &ok)
+                    if ok == 0:
+                        py_sp = sb - 3
+                        return 0
+                    v = py_mkint(iv)
+                else:
+                    py_sp = sb - 3
+                    return py_raise_type("%d format: a real number is required, not ", v, "")
+        elif conv == 99:
+            if (v & 1) == 0 and py_tag(v) == PT_STR:
+                tc = 115
+            else:
+                tc = 99
+        elif conv == 120 or conv == 88 or conv == 111:
+            if py_isint(v) == 0:
+                py_sp = sb - 3
+                return py_raise_type("%x format: an integer is required, not ", v, "")
+        elif conv == 102 or conv == 70 or conv == 101 or conv == 69 or conv == 103 or conv == 71:
+            if py_isnum(v) == 0:
+                py_sp = sb - 3
+                return py_raise_type("must be real number, not ", v, "")
+            if prec < 0:
+                spec[sn] = 46
+                spec[sn + 1] = 54
+                sn = sn + 2
+        else:
+            py_sp = sb - 3
+            return py_raise_c(E_VALUE, "unsupported format character")
+        spec[sn] = tc
+        sn = sn + 1
+        if py_push(v) == 0:
+            return 0
+        if _parse_spec(&spec[0], sn) == 0:
+            py_sp = sb - 3
+            return 0
+        r: uint32 = _format_spec(py_peek(0))
+        py_pop()
+        if r == 0:
+            py_sp = sb - 3
+            return 0
+        py_sb_addstr(sb, r)
+    if isdict == 0 and ai < na:
+        py_sp = sb - 3
+        return py_raise_c(E_TYPE, "not all arguments converted during string formatting")
+    r2: uint32 = py_sb_end(sb, tag)
+    py_sp = py_sp - 2
+    return r2
+
+
+def _pct_arg(sb: uint64, ai: uint64, na: uint64) -> uint32:
+    a: uint32 = py_stk[sb - 2]
+    if (a & 1) == 0 and py_tag(a) == PT_TUPLE:
+        return py_tget(a, ai)
+    return a
+
+
+def _put_num(p: Ptr[uint8], at: uint64, x: int64) -> uint64:
+    tmp: Array[24, uint8]
+    n: uint64 = 0
+    if x == 0:
+        tmp[0] = 48
+        n = 1
+    while x > 0 and n < 20:
+        tmp[n] = cast[uint8](48 + x % 10)
+        x = x / 10
+        n = n + 1
+    k: uint64 = 0
+    while n > 0:
+        n = n - 1
+        p[at + k] = tmp[n]
+        k = k + 1
+    return k
+
+
+# --- str.format -------------------------------------------------------------------
+def py_str_format(base: uint64, n: uint64, kwn: uint32) -> uint32:
+    np: uint64 = _npos2(n, kwn)
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    fmtv: uint32 = py_stk[base]
+    ln: uint64 = py_slen(fmtv)
+    autoi: uint64 = 1
+    i: uint64 = 0
+    while i < ln:
+        c: uint8 = py_sptr(py_stk[base])[i]
+        if c == 123 or c == 125:
+            if i + 1 < ln and py_sptr(py_stk[base])[i + 1] == c:
+                py_sb_byte(sb, cast[uint32](c))
+                i = i + 2
+                continue
+            if c == 125:
+                py_sb_drop(sb)
+                return py_raise_c(E_VALUE, "Single '}' encountered in format string")
+            # a field: {name!conv:spec}
+            j: uint64 = i + 1
+            depth: int32 = 0
+            while j < ln:
+                cj: uint8 = py_sptr(py_stk[base])[j]
+                if cj == 123:
+                    depth = depth + 1
+                elif cj == 125:
+                    if depth == 0:
+                        break
+                    depth = depth - 1
+                j = j + 1
+            if j >= ln:
+                py_sb_drop(sb)
+                return py_raise_c(E_VALUE, "expected '}' before end of string")
+            # the field text [i+1, j)
+            fs: uint64 = i + 1
+            fe: uint64 = j
+            ne: uint64 = fs
+            while ne < fe and py_sptr(py_stk[base])[ne] != 33 and py_sptr(py_stk[base])[ne] != 58:
+                ne = ne + 1
+            conv: uint32 = 0
+            sp: uint64 = fe
+            if ne < fe and py_sptr(py_stk[base])[ne] == 33:
+                conv = cast[uint32](py_sptr(py_stk[base])[ne + 1])
+                sp = ne + 2
+                if sp < fe and py_sptr(py_stk[base])[sp] == 58:
+                    sp = sp + 1
+            elif ne < fe:
+                sp = ne + 1
+            # the value: index, name, then .attr / [key]
+            v: uint32 = _fmt_field(base, n, kwn, np, fs, ne, &autoi)
+            if v == 0:
+                py_sb_drop(sb)
+                return 0
+            if py_push(v) == 0:
+                return 0
+            spec: uint32 = 0
+            if sp < fe:
+                # the spec may hold nested fields: format it first
+                sub: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(py_stk[base])) + sp), fe - sp)
+                if sub == 0:
+                    py_sb_drop(sb)
+                    return 0
+                if py_str_find(sub, py_char(123), 0, py_slen(sub)) >= 0:
+                    # format(sub, *args, **kw) recursively
+                    if py_push(sub) == 0:
+                        return 0
+                    saved: uint32 = py_stk[base]
+                    py_stk[base] = sub
+                    spec = py_str_format(base, n, kwn)
+                    py_stk[base] = saved
+                    py_pop()
+                    if spec == 0:
+                        py_sb_drop(sb)
+                        return 0
+                else:
+                    spec = sub
+            r: uint32 = py_format_value(py_peek(0), conv, spec)
+            py_pop()
+            if r == 0:
+                py_sb_drop(sb)
+                return 0
+            py_sb_addstr(sb, r)
+            i = j + 1
+            continue
+        j2: uint64 = i
+        while j2 < ln and py_sptr(py_stk[base])[j2] != 123 and py_sptr(py_stk[base])[j2] != 125:
+            j2 = j2 + 1
+        py_sb_addspan(sb, py_stk[base], i, j2 - i)
+        i = j2
+    return py_sb_end(sb, PT_STR)
+
+
+def _fmt_field(base: uint64, n: uint64, kwn: uint32, np: uint64, fs: uint64, fe: uint64, autoi: Ptr[uint64]) -> uint32:
+    s: Ptr[uint8] = py_sptr(py_stk[base])
+    k: uint64 = fs
+    while k < fe and s[k] != 46 and s[k] != 91:
+        k = k + 1
+    v: uint32 = 0
+    if k == fs:
+        if autoi[0] >= np:
+            return py_raise_c(E_INDEX, "Replacement index out of range for positional args tuple")
+        v = py_stk[base + autoi[0]]
+        autoi[0] = autoi[0] + 1
+    elif s[fs] >= 48 and s[fs] <= 57:
+        ix: uint64 = 0
+        q: uint64 = fs
+        while q < k:
+            ix = ix * 10 + cast[uint64](s[q] - 48)
+            q = q + 1
+        if ix + 1 >= np:
+            return py_raise_c(E_INDEX, "Replacement index out of range for positional args tuple")
+        v = py_stk[base + 1 + ix]
+    else:
+        nm: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](s) + fs), k - fs)
+        if nm == 0:
+            return 0
+        if kwn != 0:
+            nk: uint64 = py_tlen(kwn)
+            j: uint64 = 0
+            while j < nk:
+                if py_str_eq(py_tget(kwn, j), nm) != 0:
+                    v = py_stk[base + n - nk + j]
+                j = j + 1
+        if v == 0:
+            return py_raise_v(E_KEY, nm)
+    # .attr and [key]
+    while k < fe:
+        s = py_sptr(py_stk[base])
+        if s[k] == 46:
+            e: uint64 = k + 1
+            while e < fe and s[e] != 46 and s[e] != 91:
+                e = e + 1
+            if py_push(v) == 0:
+                return 0
+            an: uint32 = py_intern_bytes_heap(base, k + 1, e - k - 1)
+            v = py_pop()
+            if an == 0:
+                return 0
+            v = py_getattr(v, an)
+            if v == 0:
+                return 0
+            k = e
+        elif s[k] == 91:
+            e2: uint64 = k + 1
+            while e2 < fe and s[e2] != 93:
+                e2 = e2 + 1
+            kv: uint32 = 0
+            if py_push(v) == 0:
+                return 0
+            if s[k + 1] >= 48 and s[k + 1] <= 57:
+                x: int64 = 0
+                q2: uint64 = k + 1
+                while q2 < e2:
+                    x = x * 10 + cast[int64](py_sptr(py_stk[base])[q2] - 48)
+                    q2 = q2 + 1
+                kv = py_mkint(x)
+            else:
+                kv = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(py_stk[base])) + k + 1), e2 - k - 1)
+            v = py_pop()
+            if kv == 0:
+                return 0
+            v = py_getitem(v, kv)
+            if v == 0:
+                return 0
+            k = e2 + 1
+        else:
+            break
+    return v
+
+
+def py_intern_bytes_heap(base: uint64, off: uint64, n: uint64) -> uint32:
+    t: uint32 = py_str_from(PT_STR, cast[Ptr[uint8]](cast[uint64](py_sptr(py_stk[base])) + off), n)
+    if t == 0:
+        return 0
+    return py_intern(t)
+
+
+# --- sorting -------------------------------------------------------------------
+# A stable merge sort of the list's items (keys computed first when key=
+# is given); comparisons may call back into Python, so everything is on
+# the stack.
+def _list_sort(l: uint32, key: uint32, rev: uint32) -> int32:
+    if key == V_NONE:
+        key = 0
+    r: int32 = 0
+    if rev != 0 and rev != V_NONE:
+        r = py_truthy(rev)
+    n: uint64 = py_llen(l)
+    if n < 2:
+        return 1
+    if py_push(l) == 0:
+        return 0
+    # keys: an arr of n (the items themselves without key=)
+    ks: uint32 = py_tuple_new(PT_ARR, n)
+    if ks == 0 or py_push(ks) == 0:
+        py_pop()
+        return 0
+    i: uint64 = 0
+    while i < n:
+        x: uint32 = py_lget(py_stk[py_sp - 2], i)
+        if key != 0:
+            if py_push(key) == 0:
+                return 0
+            kv: uint32 = py_call1(key, x)
+            key = py_pop()
+            if kv == 0:
+                py_sp = py_sp - 2
+                return 0
+            x = kv
+        py_tset(py_stk[py_sp - 1], i, x)
+        i = i + 1
+    # a permutation: indexes 0..n-1 as small ints, sorted by key
+    ix: uint32 = py_tuple_new(PT_ARR, n)
+    tmp: uint32 = 0
+    if ix == 0 or py_push(ix) == 0:
+        py_sp = py_sp - 2
+        return 0
+    tmp = py_tuple_new(PT_ARR, n)
+    if tmp == 0 or py_push(tmp) == 0:
+        py_sp = py_sp - 3
+        return 0
+    i = 0
+    while i < n:
+        py_tset(py_stk[py_sp - 2], i, py_mkint(cast[int64](i)))
+        i = i + 1
+    # stack: list, keys, ix, tmp
+    w: uint64 = 1
+    while w < n:
+        lo: uint64 = 0
+        while lo < n:
+            mid: uint64 = lo + w
+            if mid > n:
+                mid = n
+            hi: uint64 = lo + 2 * w
+            if hi > n:
+                hi = n
+            a: uint64 = lo
+            b: uint64 = mid
+            o: uint64 = lo
+            while a < mid and b < hi:
+                ka: uint32 = py_tget(py_stk[py_sp - 3], cast[uint64](py_small(py_tget(py_stk[py_sp - 2], a))))
+                kb: uint32 = py_tget(py_stk[py_sp - 3], cast[uint64](py_small(py_tget(py_stk[py_sp - 2], b))))
+                c: int32 = 0
+                if r != 0:
+                    c = py_order(O_LT, ka, kb)
+                else:
+                    c = py_order(O_LT, kb, ka)
+                if c < 0:
+                    py_sp = py_sp - 4
+                    return 0
+                # take b first only when strictly smaller (stable)
+                if c != 0:
+                    py_tset(py_stk[py_sp - 1], o, py_tget(py_stk[py_sp - 2], b))
+                    b = b + 1
+                else:
+                    py_tset(py_stk[py_sp - 1], o, py_tget(py_stk[py_sp - 2], a))
+                    a = a + 1
+                o = o + 1
+            while a < mid:
+                py_tset(py_stk[py_sp - 1], o, py_tget(py_stk[py_sp - 2], a))
+                a = a + 1
+                o = o + 1
+            while b < hi:
+                py_tset(py_stk[py_sp - 1], o, py_tget(py_stk[py_sp - 2], b))
+                b = b + 1
+                o = o + 1
+            lo = lo + 2 * w
+        # swap ix and tmp
+        t: uint32 = py_stk[py_sp - 1]
+        py_stk[py_sp - 1] = py_stk[py_sp - 2]
+        py_stk[py_sp - 2] = t
+        w = w * 2
+    # put the items in order (through tmp)
+    i = 0
+    while i < n:
+        py_tset(py_stk[py_sp - 1], i, py_lget(py_stk[py_sp - 4], cast[uint64](py_small(py_tget(py_stk[py_sp - 2], i)))))
+        i = i + 1
+    i = 0
+    while i < n and i < py_llen(py_stk[py_sp - 4]):
+        py_lset(py_stk[py_sp - 4], i, py_tget(py_stk[py_sp - 1], i))
+        i = i + 1
+    py_sp = py_sp - 4
+    return 1
+
+
+# --- bytes -------------------------------------------------------------------
+def py_bytes_of(v: uint32) -> uint32:
+    # bytes(v) for bytes, bytearray, iterables of ints
+    if (v & 1) == 0:
+        t: uint32 = py_tag(v)
+        if t == PT_BYTES:
+            return v
+        if t == PT_BARR:
+            return py_barr_bytes(v)
+        if t == PT_STR:
+            return py_raise_c(E_TYPE, "string argument without an encoding")
+    if py_isint(v) != 0:
+        x: int64 = py_intval(v)
+        if x < 0:
+            return py_raise_c(E_VALUE, "negative count")
+        s0: uint32 = py_str_new(PT_BYTES, cast[uint64](x))
+        if s0 == 0:
+            return 0
+        i0: uint64 = 0
+        while i0 < cast[uint64](x):
+            py_sptr(s0)[i0] = 0
+            i0 = i0 + 1
+        return s0
+    l: uint32 = py_list_of(v)
+    if l == 0:
+        return 0
+    n: uint64 = py_llen(l)
+    if py_push(l) == 0:
+        return 0
+    s: uint32 = py_str_new(PT_BYTES, n)
+    l = py_pop()
+    if s == 0:
+        return 0
+    i: uint64 = 0
+    while i < n:
+        e: uint32 = py_lget(l, i)
+        if py_isint(e) == 0:
+            return py_raise_type("'", e, "' object cannot be interpreted as an integer")
+        b: int64 = py_intval(e)
+        if b < 0 or b > 255:
+            return py_raise_c(E_VALUE, "bytes must be in range(0, 256)")
+        py_sptr(s)[i] = cast[uint8](b)
+        i = i + 1
+    return s

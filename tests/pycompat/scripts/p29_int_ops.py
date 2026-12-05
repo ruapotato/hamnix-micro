@@ -1,0 +1,7 @@
+print(int("ff", 16), int("0b101", 0), int("-12"), int(" 7 "))
+print(hex(255), oct(8), bin(5), hex(-1))
+print(7 // 2, -7 // 2, 7 % -3, pow(2, 10), pow(3, 4, 5))
+print(abs(-7), 10 ** 6, 2 ** 62)
+print(1000000 * 1000000, 12345678 * 87654321)
+print(int(2.9), int(-2.9), round(1.5), round(2.5), round(-0.5))
+print(True + True, False * 3, int(True))

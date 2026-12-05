@@ -1,0 +1,1805 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/bi.ad -- hamsh's Python core: start-up (the built-in types and
+# exception classes), the built-in functions, the methods of the built-in
+# types, sequences and slices, formatting, classes, and import.
+#
+# A built-in function is a PT_NATIVE object with a number; the names live
+# in packed tables in flash (no array of string pointers: programs run in
+# place from flash, and a pointer table would hold absolute addresses), and
+# the objects are made the first time a name is looked up.
+from lib.py.obj import (
+    py_mem, py_r, py_w, py_tag, py_alloc, py_root, py_exc_pending, py_push, py_pop, py_peek,
+    py_sp, py_stk, py_mkint, py_intval, py_isint, py_is_small, py_small, py_mkfloat,
+    py_floatval, py_isfloat, py_bool, py_str_new, py_str_from, py_str_cstr, py_slen, py_sptr,
+    py_isstr, py_str_hash, py_str_eq, py_str_eqc, py_str_cmp, py_str_concat, py_intern,
+    py_intern_cstr, py_intern_bytes, py_tuple_new, py_tlen, py_tget, py_tset, py_list_new,
+    py_llen, py_lget, py_lset, py_list_append, py_list_reserve, py_list_setlen, py_dict_new,
+    py_dlen, py_dfill, py_dcap, py_dkey, py_dval, py_dsetval, py_dict_set, py_dict_get,
+    py_dict_find, py_dict_del, py_dict_getc, py_dict_clear, py_set_add, py_set_find, py_hash,
+    py_keq, py_raise_c, py_raise_v, py_raise_obj, py_raise_nomem, py_memcpy, py_out, py_outc,
+    py_flush, py_ofd, py_gc, py_hp, py_hcap, py_live, py_gcs, py_uid_next, py_p8,
+    PT_NONE, PT_BOOL, PT_INT, PT_FLOAT, PT_STR, PT_BYTES, PT_RAW, PT_TUPLE, PT_ARR, PT_LIST,
+    PT_DICT, PT_SET, PT_FSET, PT_BARR, PT_FUNC, PT_CODE, PT_CELL, PT_CLASS, PT_INST, PT_BOUND,
+    PT_NATIVE, PT_MODULE, PT_GEN, PT_RANGE, PT_ITER, PT_SLICE, PT_PROP, PT_SMETH, PT_CMETH,
+    PT_SUPER, PT_NTAGS, V_NONE, V_TRUE, V_FALSE, R_INTERN, R_MODULES, R_BUILTINS, R_EXC,
+    R_MAIN, R_STRS, R_PATH, R_ARGV, R_TB, R_STOPV, R_TYPES, R_EXCS, SMALL_MAX, SMALL_MIN,
+    E_BASE, E_EXC, E_ARITH, E_ZERODIV, E_OVERFLOW, E_LOOKUP, E_INDEX, E_KEY, E_VALUE, E_TYPE,
+    E_NAME, E_ATTR, E_RUNTIME, E_NOTIMPL, E_RECURSION, E_STOPITER, E_GENEXIT, E_KBINT,
+    E_SYSEXIT, E_ASSERT, E_IMPORT, E_OS, E_MEMORY, E_UNBOUND, E_SYNTAX, E_INDENT, E_UNICODE,
+    E_EOF, E_MODNF, E_STOPASYNC, E_N,
+)
+from lib.py.lex import (
+    O_ADD, O_SUB, O_MUL, O_TRUEDIV, O_FLOORDIV, O_MOD, O_POW, O_LSHIFT, O_RSHIFT, O_AND,
+    O_OR, O_XOR, O_LT, O_GT, O_LE, O_GE, O_EQ, lx_parse_float,
+)
+from lib.py.code import C_VARNAMES, C_NLOCALS, C_FLAGS, CF_CLASSCELL, C_NAME
+from lib.py.ops import (
+    py_type, py_cls_name, py_cls_dict, py_cls_mro, py_cls_native, py_issub, py_isinst,
+    py_exc_is, py_lookup, py_getattr, py_getattr_opt, py_setattr, py_delattr, py_bind,
+    py_truthy, py_len, py_binop, py_compare, py_eq_v, py_order, py_getitem, py_setitem,
+    py_delitem, py_iter, py_next, py_iter_new, py_repr, py_str, py_name, py_sb_begin,
+    py_sb_addc, py_sb_addstr, py_sb_addspan, py_sb_byte, py_sb_room, py_sb_end, py_sb_drop,
+    py_sb_int, py_sb_str, py_sb_repr, py_sb_len, py_raise_type, py_pair, py_char,
+    py_int_binop, py_float_binop, py_contains, py_tofloat, py_isnum, py_ulen, py_uoff,
+    py_str_ascii, py_float_digits, py_isnan, py_isinf, py_fmod, py_id, py_range_len,
+    py_range_item, py_set_subset, py_init_names, py_p8_,
+    N_INIT, N_NEW, N_REPR, N_STR, N_LEN, N_ITER, N_NEXT, N_HASH, N_EQ, N_NAME, N_ARGS, N_SETATTR, N_GETATTR,
+    N_FORMAT, N_INDEX, N_INT, N_FLOAT, N_ABS, N_MODULE, N_QUALNAME, N_DICT, N_CLASS, N_FILE,
+    N_MAIN, N_CALL,
+    IT_SEQ, IT_RANGE, IT_DICT, IT_DVAL, IT_DITEM, IT_CALL, IT_ENUM, IT_ZIP, IT_MAP,
+    IT_FILTER, IT_REV, IT_USER, IT_STR,
+)
+from lib.py.vm import (
+    py_call0, py_call1, py_call2, py_call3, py_call_n, py_exc_now, py_exc_clear,
+    py_exc_args, py_exc_new, py_exc_is_base, py_new_instance, py_gen_resume, py_fp, F_CODE,
+    F_FUNC, F_GLOBALS, F_LOCALS, FH, py_run_code, py_exec_source, py_print_exc, py_handled,
+    py_make_exc, py_err_bytes,
+)
+from lib.py.comp import py_compile
+from lib.py.io import py_open, py_os_call, py_file_method
+from lib.py.pstruct import py_struct_call
+
+extern def pyport_shell(line: Ptr[uint8], n: uint64) -> int32
+extern def pyport_read_file(path: Ptr[uint8], n_out: Ptr[uint64]) -> uint64
+extern def pyport_read_done(p: uint64, n: uint64)
+extern def pyport_ticks_ms() -> uint64
+extern def pyport_ticks_us() -> uint64
+extern def pyport_sleep_ms(ms: uint64)
+extern def pyport_readline(buf: Ptr[uint8], cap: uint64) -> int64
+extern def pyport_module(name: Ptr[uint8], n: uint64) -> int32       # a built-in module of the port (machine, os ...): 1 when it filled py_port_mod
+extern def pyport_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32
+
+# --- start-up ---------------------------------------------------------------------
+# The classes of the type tags, in py_root[R_TYPES + tag].
+def _type_names() -> Ptr[uint8]:
+    # by tag: 0 1 NoneType 2 bool 3 int 4 float 5 str ...
+    return "object NoneType bool int float str bytes rawbuffer tuple array list dict set frozenset bytearray function code cell type object bound_method builtin_function_or_method module generator range iterator slice property staticmethod classmethod super"
+
+
+def _exc_names() -> Ptr[uint8]:
+    # E_* order, then each one's base (E_* index) in _exc_bases
+    return "BaseException Exception ArithmeticError ZeroDivisionError OverflowError LookupError IndexError KeyError ValueError TypeError NameError AttributeError RuntimeError NotImplementedError RecursionError StopIteration GeneratorExit KeyboardInterrupt SystemExit AssertionError ImportError OSError MemoryError UnboundLocalError SyntaxError IndentationError UnicodeError EOFError ModuleNotFoundError StopAsyncIteration"
+
+
+_exc_bases: Array[30, uint8] = [255, 0, 1, 2, 2, 1, 5, 5, 1, 1, 1, 1, 1, 12, 12, 1, 0, 0, 0, 1, 1, 1, 1, 10, 1, 24, 8, 1, 20, 1]
+
+R_OBJECT: uint64 = 80        # the class object
+R_NOTIMPL: uint64 = 81
+R_ELLIPSIS: uint64 = 82
+R_CHARS: uint64 = 83         # one-character strs 0..127
+R_SYSMOD: uint64 = 84
+R_EMPTY: uint64 = 85         # the empty tuple
+R_PORTMOD: uint64 = 86       # the module a port is filling
+R_SCRIPTDIR: uint64 = 87
+
+
+def _word(s: Ptr[uint8], k: uint64, out: Ptr[uint8]) -> uint64:
+    # the k-th space-separated word of s into out; its length (0 if none)
+    i: uint64 = 0
+    w: uint64 = 0
+    while s[i] != 0:
+        if w == k:
+            n: uint64 = 0
+            while s[i + n] != 32 and s[i + n] != 0 and n < 31:
+                out[n] = s[i + n]
+                n = n + 1
+            out[n] = 0
+            return n
+        while s[i] != 32 and s[i] != 0:
+            i = i + 1
+        if s[i] == 32:
+            i = i + 1
+        w = w + 1
+    out[0] = 0
+    return 0
+
+
+def _word_index(s: Ptr[uint8], name: uint32) -> int64:
+    # the position of the str `name` among the words of s, -1
+    n: uint64 = py_slen(name)
+    i: uint64 = 0
+    k: int64 = 0
+    while s[i] != 0:
+        j: uint64 = i
+        while s[j] != 32 and s[j] != 0:
+            j = j + 1
+        if j - i == n:
+            p: Ptr[uint8] = py_sptr(name)
+            m: uint64 = 0
+            while m < n and p[m] == s[i + m]:
+                m = m + 1
+            if m == n:
+                return k
+        i = j
+        if s[i] == 32:
+            i = i + 1
+        k = k + 1
+    return -1
+
+
+def py_new_class(name: uint32, bases: uint32, dct: uint32, native: uint32) -> uint32:
+    # a class object; its MRO is worked out from the bases
+    if py_push(name) == 0 or py_push(bases) == 0 or py_push(dct) == 0:
+        return 0
+    c: uint32 = py_alloc(PT_CLASS, 28)
+    if c == 0:
+        py_sp = py_sp - 3
+        return 0
+    dct = py_pop()
+    bases = py_pop()
+    name = py_pop()
+    py_w(cast[uint64](c) + 8, name)
+    py_w(cast[uint64](c) + 12, bases)
+    py_w(cast[uint64](c) + 20, dct)
+    py_w(cast[uint64](c) + 24, native)
+    py_w(cast[uint64](c) + 32, py_uid_next)
+    py_uid_next = py_uid_next + 1
+    if py_push(c) == 0:
+        return 0
+    m: uint32 = _mro(c)
+    c = py_pop()
+    if m == 0:
+        return 0
+    py_w(cast[uint64](c) + 16, m)
+    py_class_flags(c)
+    return c
+
+
+def py_class_flags(c: uint32):
+    # +28: 1 a property somewhere in the MRO, 2 a __setattr__ of its own
+    # (not object's), 4 a __getattr__: the instance fast paths look at this
+    fl: uint32 = 0
+    m: uint32 = py_cls_mro(c)
+    i: uint64 = 0
+    while m != 0 and i < py_tlen(m):
+        d: uint32 = py_cls_dict(py_tget(m, i))
+        j: uint64 = 0
+        while d != 0 and j < py_dfill(d):
+            k: uint32 = py_dkey(d, j)
+            if k != 0:
+                v: uint32 = py_dval(d, j)
+                if (v & 1) == 0 and py_tag(v) == PT_PROP:
+                    fl = fl | 1
+                if k == py_name(N_SETATTR):
+                    fl = fl | 2
+                if k == py_name(N_GETATTR):
+                    fl = fl | 4
+            j = j + 1
+        i = i + 1
+    py_w(cast[uint64](c) + 28, fl)
+
+
+def _mro(c: uint32) -> uint32:
+    # C3 linearisation of c's bases (simple cases: one base, or bases that
+    # do not share ancestors, the usual ones)
+    if py_push(c) == 0:
+        return 0
+    l: uint32 = py_list_new(8)
+    if l == 0 or py_push(l) == 0:
+        py_pop()
+        return 0
+    py_list_append(py_peek(0), py_peek(1))
+    bases: uint32 = py_r(cast[uint64](py_peek(1)) + 12)
+    nb: uint64 = 0
+    if bases != 0:
+        nb = py_tlen(bases)
+    # merge: the MROs of the bases, each in order, keeping a class only
+    # after every class that must precede it (C3)
+    i: uint64 = 0
+    while True:
+        bases = py_r(cast[uint64](py_peek(1)) + 12)
+        # pick the first head (of any base's remaining MRO) not in a tail
+        cand: uint32 = 0
+        k: uint64 = 0
+        while k < nb and cand == 0:
+            bm: uint32 = py_cls_mro(py_tget(bases, k))
+            j: uint64 = 0
+            while j < py_tlen(bm):
+                h: uint32 = py_tget(bm, j)
+                if _in_list(py_peek(0), h) == 0:
+                    if _in_tails(bases, nb, h) == 0:
+                        cand = h
+                    break
+                j = j + 1
+            k = k + 1
+        if cand == 0:
+            break
+        if py_list_append(py_peek(0), cand) == 0:
+            py_sp = py_sp - 2
+            return 0
+        i = i + 1
+        if i > 64:
+            break
+    # anything left over (an inconsistent order): append in base order
+    k2: uint64 = 0
+    while k2 < nb:
+        bases = py_r(cast[uint64](py_peek(1)) + 12)
+        bm2: uint32 = py_cls_mro(py_tget(bases, k2))
+        j2: uint64 = 0
+        while j2 < py_tlen(bm2):
+            if _in_list(py_peek(0), py_tget(bm2, j2)) == 0:
+                py_list_append(py_peek(0), py_tget(bm2, j2))
+                bases = py_r(cast[uint64](py_peek(1)) + 12)
+                bm2 = py_cls_mro(py_tget(bases, k2))
+            j2 = j2 + 1
+        k2 = k2 + 1
+    r: uint32 = py_list_tuple(py_peek(0))
+    py_sp = py_sp - 2
+    return r
+
+
+def _in_list(l: uint32, v: uint32) -> int32:
+    n: uint64 = py_llen(l)
+    i: uint64 = 0
+    while i < n:
+        if py_lget(l, i) == v:
+            return 1
+        i = i + 1
+    return 0
+
+
+def _in_tails(bases: uint32, nb: uint64, h: uint32) -> int32:
+    # h appears after the first place of some base's MRO
+    k: uint64 = 0
+    while k < nb:
+        bm: uint32 = py_cls_mro(py_tget(bases, k))
+        j: uint64 = 1
+        while j < py_tlen(bm):
+            if py_tget(bm, j) == h:
+                return 1
+            j = j + 1
+        k = k + 1
+    return 0
+
+
+def py_init() -> int32:
+    # the core's objects; 0 on no memory
+    if py_init_names() == 0:
+        return 0
+    e: uint32 = py_tuple_new(PT_TUPLE, 0)
+    if e == 0:
+        return 0
+    py_root[R_EMPTY] = e
+    # object, then every built-in type deriving from it
+    on: uint32 = py_intern_cstr("object")
+    od: uint32 = py_dict_new(PT_DICT, 4)
+    if on == 0 or od == 0:
+        return 0
+    obj: uint32 = py_new_class(on, py_root[R_EMPTY], od, PT_INST)
+    if obj == 0:
+        return 0
+    py_root[R_OBJECT] = obj
+    buf: Array[32, uint8]
+    # (bool after int: it derives from it)
+    oi: uint64 = 0
+    while oi < PT_NTAGS:
+        t: uint64 = oi + 1
+        if oi + 1 == PT_NTAGS:
+            t = PT_BOOL
+        elif t >= PT_BOOL:
+            t = t + 1
+        if t >= PT_NTAGS:
+            oi = oi + 1
+            continue
+        n: uint64 = _word(_type_names(), t, &buf[0])
+        nm: uint32 = py_intern_cstr(&buf[0])
+        if nm == 0:
+            return 0
+        b1: uint32 = py_tuple_new(PT_TUPLE, 1)
+        if b1 == 0:
+            return 0
+        if t == PT_BOOL:
+            py_tset(b1, 0, py_root[R_TYPES + PT_INT])
+        else:
+            py_tset(b1, 0, py_root[R_OBJECT])
+        d: uint32 = py_dict_new(PT_DICT, 4)
+        if d == 0:
+            return 0
+        c: uint32 = py_new_class(nm, b1, d, cast[uint32](t))
+        if c == 0:
+            return 0
+        py_root[R_TYPES + t] = c
+        oi = oi + 1
+    # instances of user classes report object's class (set per instance)
+    py_root[R_TYPES + PT_INST] = py_root[R_OBJECT]
+    # the exception classes
+    k: uint64 = 0
+    while k < E_N:
+        _word(_exc_names(), k, &buf[0])
+        en: uint32 = py_intern_cstr(&buf[0])
+        bt: uint32 = py_tuple_new(PT_TUPLE, 1)
+        if en == 0 or bt == 0:
+            return 0
+        if _exc_bases[k] == 255:
+            py_tset(bt, 0, py_root[R_OBJECT])
+        else:
+            py_tset(bt, 0, py_root[R_EXCS + cast[uint64](_exc_bases[k])])
+        ed: uint32 = py_dict_new(PT_DICT, 4)
+        if ed == 0:
+            return 0
+        ec: uint32 = py_new_class(en, bt, ed, 0)
+        if ec == 0:
+            return 0
+        py_root[R_EXCS + k] = ec
+        k = k + 1
+    # BaseException.__init__ / __str__ / __repr__ are natives
+    bd: uint32 = py_cls_dict(py_root[R_EXCS + E_BASE])
+    if _put_native(bd, "__init__", NM_EXC_INIT) == 0:
+        return 0
+    # MemoryError, made now (raising it must not need memory)
+    me: uint32 = py_exc_new(py_root[R_EXCS + E_MEMORY], 0)
+    if me == 0:
+        return 0
+    py_root[R_EXCS + E_N] = me
+    # NotImplemented, Ellipsis: instances of classes of their own
+    ni: uint32 = _singleton("NotImplementedType")
+    if ni == 0:
+        return 0
+    py_root[R_NOTIMPL] = ni
+    el: uint32 = _singleton("ellipsis")
+    if el == 0:
+        return 0
+    py_root[R_ELLIPSIS] = el
+    # one-character strings
+    ch: uint32 = py_tuple_new(PT_TUPLE, 128)
+    if ch == 0:
+        return 0
+    py_root[R_CHARS] = ch
+    c2: uint32 = 0
+    while c2 < 128:
+        b: Array[2, uint8]
+        b[0] = cast[uint8](c2)
+        s: uint32 = py_str_from(PT_STR, &b[0], 1)
+        if s == 0:
+            return 0
+        py_tset(py_root[R_CHARS], cast[uint64](c2), s)
+        c2 = c2 + 1
+    bi: uint32 = py_dict_new(PT_DICT, 32)
+    if bi == 0:
+        return 0
+    py_root[R_BUILTINS] = bi
+    mods: uint32 = py_dict_new(PT_DICT, 16)
+    if mods == 0:
+        return 0
+    py_root[R_MODULES] = mods
+    pl: uint32 = py_list_new(4)
+    if pl == 0:
+        return 0
+    py_root[R_PATH] = pl
+    al: uint32 = py_list_new(4)
+    if al == 0:
+        return 0
+    py_root[R_ARGV] = al
+    return 1
+
+
+def _singleton(name: Ptr[uint8]) -> uint32:
+    nm: uint32 = py_intern_cstr(name)
+    if nm == 0:
+        return 0
+    b: uint32 = py_tuple_new(PT_TUPLE, 1)
+    if b == 0:
+        return 0
+    py_tset(b, 0, py_root[R_OBJECT])
+    d: uint32 = py_dict_new(PT_DICT, 4)
+    if d == 0:
+        return 0
+    c: uint32 = py_new_class(nm, b, d, 0)
+    if c == 0:
+        return 0
+    return py_new_instance(c)
+
+
+def _put_native(d: uint32, name: Ptr[uint8], id: uint32) -> int32:
+    if py_push(d) == 0:
+        return 0
+    f: uint32 = _mk_native(py_intern_cstr(name), id)
+    d = py_pop()
+    if f == 0:
+        return 0
+    return py_dict_set(d, py_r(cast[uint64](f) + 12), f)
+
+
+def _mk_native(name: uint32, id: uint32) -> uint32:
+    if name == 0:
+        return 0
+    if py_push(name) == 0:
+        return 0
+    f: uint32 = py_alloc(PT_NATIVE, 12)
+    name = py_pop()
+    if f == 0:
+        return 0
+    py_w(cast[uint64](f) + 12, name)
+    py_w(cast[uint64](f) + 16, id)
+    return f
+
+
+def py_root_ellipsis() -> uint32:
+    return py_root[R_ELLIPSIS]
+
+
+def py_root_notimpl_v() -> uint32:
+    return py_root[R_NOTIMPL]
+
+
+def py_root_chars() -> uint32:
+    return py_root[R_CHARS]
+
+
+def py_cls_is_builtin(cls: uint32) -> int32:
+    # a built-in type itself (not a user subclass of one)
+    nt: uint32 = py_cls_native(cls)
+    if nt == 0 or nt >= PT_NTAGS:
+        return 0
+    return cast[int32](py_root[R_TYPES + cast[uint64](nt)] == cls)
+
+
+# --- the built-in names ------------------------------------------------------------
+# Functions: their number is their place in this list (+ 1).
+def _bi_names() -> Ptr[uint8]:
+    return "abs all any bin callable chr dir divmod enumerate filter format getattr globals hasattr hash hex id input isinstance issubclass iter len locals map max min next oct ord pow print repr reversed round setattr sorted sum zip delattr vars __build_class__ __import__ __replshow__ exec eval open"
+
+
+BI_ABS: uint32 = 1
+BI_ALL: uint32 = 2
+BI_ANY: uint32 = 3
+BI_BIN: uint32 = 4
+BI_CALLABLE: uint32 = 5
+BI_CHR: uint32 = 6
+BI_DIR: uint32 = 7
+BI_DIVMOD: uint32 = 8
+BI_ENUMERATE: uint32 = 9
+BI_FILTER: uint32 = 10
+BI_FORMAT: uint32 = 11
+BI_GETATTR: uint32 = 12
+BI_GLOBALS: uint32 = 13
+BI_HASATTR: uint32 = 14
+BI_HASH: uint32 = 15
+BI_HEX: uint32 = 16
+BI_ID: uint32 = 17
+BI_INPUT: uint32 = 18
+BI_ISINSTANCE: uint32 = 19
+BI_ISSUBCLASS: uint32 = 20
+BI_ITER: uint32 = 21
+BI_LEN: uint32 = 22
+BI_LOCALS: uint32 = 23
+BI_MAP: uint32 = 24
+BI_MAX: uint32 = 25
+BI_MIN: uint32 = 26
+BI_NEXT: uint32 = 27
+BI_OCT: uint32 = 28
+BI_ORD: uint32 = 29
+BI_POW: uint32 = 30
+BI_PRINT: uint32 = 31
+BI_REPR: uint32 = 32
+BI_REVERSED: uint32 = 33
+BI_ROUND: uint32 = 34
+BI_SETATTR: uint32 = 35
+BI_SORTED: uint32 = 36
+BI_SUM: uint32 = 37
+BI_ZIP: uint32 = 38
+BI_DELATTR: uint32 = 39
+BI_VARS: uint32 = 40
+BI_BUILD_CLASS: uint32 = 41
+BI_IMPORT: uint32 = 42
+BI_REPLSHOW: uint32 = 43
+BI_EXEC: uint32 = 44
+BI_EVAL: uint32 = 45
+BI_OPEN: uint32 = 46
+
+# Type names available as builtins: the class of the tag in _type_tags.
+def _bt_names() -> Ptr[uint8]:
+    return "int float str bool list tuple dict set frozenset bytes bytearray range type object slice property staticmethod classmethod super"
+
+
+_bt_tags: Array[19, uint8] = [3, 4, 5, 2, 10, 8, 11, 12, 13, 6, 14, 24, 18, 0, 26, 27, 28, 29, 30]
+
+# native method numbers: NM_* (methods of the built-in types)
+NM_EXC_INIT: uint32 = 100
+
+# methods by type: base number, names
+NM_STR: uint32 = 200
+NM_LIST: uint32 = 300
+NM_DICT: uint32 = 340
+NM_SET: uint32 = 380
+NM_TUPLE: uint32 = 420
+NM_BYTES: uint32 = 430
+NM_INT: uint32 = 470
+NM_FLOAT: uint32 = 480
+NM_GEN: uint32 = 490
+NM_OBJ: uint32 = 500
+NM_TYPE: uint32 = 510
+NM_BARR: uint32 = 520
+NM_RANGE: uint32 = 540
+NM_MOD: uint32 = 1000      # functions of built-in modules: lib/py/mod.ad
+
+
+def _str_methods() -> Ptr[uint8]:
+    return "upper lower strip lstrip rstrip split rsplit join replace find rfind index rindex count startswith endswith isdigit isalpha isalnum isspace isupper islower format center ljust rjust zfill encode partition rpartition splitlines title capitalize swapcase casefold expandtabs isdecimal isnumeric isidentifier isprintable removeprefix removesuffix __mod__ __getitem__ __len__ __contains__ __add__ __mul__ __eq__ __lt__"
+
+
+def _list_methods() -> Ptr[uint8]:
+    return "append extend pop insert remove index count sort reverse clear copy __getitem__ __setitem__ __len__ __iter__ __contains__ __add__ __eq__"
+
+
+def _dict_methods() -> Ptr[uint8]:
+    return "get keys values items pop setdefault update clear copy popitem fromkeys __getitem__ __setitem__ __delitem__ __contains__ __len__ __iter__ __eq__"
+
+
+def _set_methods() -> Ptr[uint8]:
+    return "add discard remove pop clear copy update union intersection difference symmetric_difference issubset issuperset isdisjoint intersection_update difference_update symmetric_difference_update __contains__ __len__ __iter__"
+
+
+def _tuple_methods() -> Ptr[uint8]:
+    return "index count __getitem__ __len__ __contains__"
+
+
+def _bytes_methods() -> Ptr[uint8]:
+    return "decode hex find index count startswith endswith split replace strip join upper lower isdigit isalpha isspace rstrip lstrip fromhex __getitem__ __len__ rfind partition rsplit center"
+
+
+def _int_methods() -> Ptr[uint8]:
+    return "to_bytes from_bytes bit_length conjugate __add__ __sub__ __mul__ __index__ __int__ __float__"
+
+
+def _float_methods() -> Ptr[uint8]:
+    return "is_integer as_integer_ratio conjugate __int__ __float__ hex fromhex"
+
+
+def _gen_methods() -> Ptr[uint8]:
+    return "send throw close __next__ __iter__"
+
+
+def _obj_methods() -> Ptr[uint8]:
+    return "__init__ __new__ __repr__ __str__ __eq__ __ne__ __hash__ __setattr__ __getattribute__ __delattr__"
+
+
+def _type_methods() -> Ptr[uint8]:
+    return "mro __subclasses__ __call__ __init__"
+
+
+def _barr_methods() -> Ptr[uint8]:
+    return "append extend decode hex pop insert remove clear copy reverse find index count startswith endswith __getitem__ __setitem__ __len__"
+
+
+def _range_methods() -> Ptr[uint8]:
+    return "index count"
+
+
+def py_native_method(cls: uint32, tag: uint32, name: uint32) -> uint32:
+    # the method `name` of a built-in type, made (and kept in the class's
+    # dict) the first time; 0 if it has none
+    tbl: Ptr[uint8] = cast[Ptr[uint8]](0)
+    base: uint32 = 0
+    if tag == PT_STR:
+        tbl = _str_methods()
+        base = NM_STR
+    elif tag == PT_LIST:
+        tbl = _list_methods()
+        base = NM_LIST
+    elif tag == PT_DICT:
+        tbl = _dict_methods()
+        base = NM_DICT
+    elif tag == PT_SET or tag == PT_FSET:
+        tbl = _set_methods()
+        base = NM_SET
+    elif tag == PT_TUPLE:
+        tbl = _tuple_methods()
+        base = NM_TUPLE
+    elif tag == PT_BYTES:
+        tbl = _bytes_methods()
+        base = NM_BYTES
+    elif tag == PT_BARR:
+        tbl = _barr_methods()
+        base = NM_BARR
+    elif tag == PT_INT or tag == PT_BOOL:
+        tbl = _int_methods()
+        base = NM_INT
+    elif tag == PT_FLOAT:
+        tbl = _float_methods()
+        base = NM_FLOAT
+    elif tag == PT_GEN:
+        tbl = _gen_methods()
+        base = NM_GEN
+    elif tag == PT_INST:
+        tbl = _obj_methods()
+        base = NM_OBJ
+    elif tag == PT_CLASS:
+        tbl = _type_methods()
+        base = NM_TYPE
+    elif tag == PT_RANGE:
+        tbl = _range_methods()
+        base = NM_RANGE
+    else:
+        return 0
+    k: int64 = _word_index(tbl, name)
+    if k < 0:
+        return 0
+    if py_push(cls) == 0 or py_push(name) == 0:
+        return 0
+    f: uint32 = _mk_native(name, base + cast[uint32](k))
+    name = py_pop()
+    cls = py_pop()
+    if f == 0:
+        return 0
+    if py_dict_set(py_cls_dict(cls), name, f) == 0:
+        return 0
+    return f
+
+
+def py_builtin(name: uint32) -> uint32:
+    # a builtin by name (made when first asked for), 0 if there is none
+    bd: uint32 = py_root[R_BUILTINS]
+    v: uint32 = py_dict_get(bd, name)
+    if v != 0:
+        return v
+    k: int64 = _word_index(_bt_names(), name)
+    if k >= 0:
+        tag: uint64 = cast[uint64](_bt_tags[cast[uint64](k)])
+        if tag == 0:
+            v = py_root[R_OBJECT]
+        else:
+            v = py_root[R_TYPES + tag]
+    if v == 0:
+        k = _word_index(_exc_names(), name)
+        if k >= 0:
+            v = py_root[R_EXCS + cast[uint64](k)]
+    if v == 0:
+        if py_str_eqc(name, "EnvironmentError") != 0 or py_str_eqc(name, "IOError") != 0:
+            v = py_root[R_EXCS + E_OS]
+        elif py_str_eqc(name, "NotImplemented") != 0:
+            v = py_root[R_NOTIMPL]
+        elif py_str_eqc(name, "Ellipsis") != 0:
+            v = py_root[R_ELLIPSIS]
+        elif py_str_eqc(name, "__debug__") != 0:
+            v = V_TRUE
+        elif py_str_eqc(name, "__name__") != 0:
+            v = py_intern_cstr("builtins")
+    if v == 0:
+        k = _word_index(_bi_names(), name)
+        if k < 0:
+            return 0
+        if py_push(name) == 0:
+            return 0
+        v = _mk_native(name, cast[uint32](k) + 1)
+        name = py_pop()
+        if v == 0:
+            return 0
+    if py_push(v) == 0:
+        return 0
+    if py_dict_set(py_root[R_BUILTINS], name, v) == 0:
+        py_pop()
+        return 0
+    return py_pop()
+
+
+# --- argument helpers ------------------------------------------------------------
+_kw_n: uint64 = 0
+
+
+def _npos(n: uint64, kwn: uint32) -> uint64:
+    if kwn == 0:
+        return n
+    return n - py_tlen(kwn)
+
+
+def py_kwarg(base: uint64, n: uint64, kwn: uint32, name: Ptr[uint8]) -> uint32:
+    # the value of keyword argument `name`, 0 if not given
+    if kwn == 0:
+        return 0
+    nk: uint64 = py_tlen(kwn)
+    i: uint64 = 0
+    while i < nk:
+        if py_str_eqc(py_tget(kwn, i), name) != 0:
+            return py_stk[base + n - nk + i]
+        i = i + 1
+    return 0
+
+
+def _argc_error(name: Ptr[uint8], want: Ptr[uint8], got: uint64) -> uint32:
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    py_sb_addc(sb, name)
+    py_sb_addc(sb, " expected ")
+    py_sb_addc(sb, want)
+    py_sb_addc(sb, " argument(s), got ")
+    py_sb_int(sb, cast[int64](got))
+    m: uint32 = py_sb_end(sb, PT_STR)
+    if m == 0:
+        return 0
+    return py_raise_v(E_TYPE, m)
+
+
+def _need_int(v: uint32, what: Ptr[uint8]) -> int32:
+    if py_isint(v) != 0:
+        return 1
+    if (v & 1) == 0 and py_tag(v) == PT_INST:
+        return 1
+    _raise_t3("'", v, what)
+    return 0
+
+
+def _raise_t3(a: Ptr[uint8], v: uint32, b: Ptr[uint8]):
+    py_raise_type(a, v, b)
+
+
+def py_toint(v: uint32, ok: Ptr[int32]) -> int64:
+    # an int argument: ints, bools, objects with __index__
+    ok[0] = 1
+    if py_isint(v) != 0:
+        return py_intval(v)
+    if (v & 1) == 0 and py_tag(v) == PT_INST:
+        f: uint32 = py_lookup(py_type(v), py_name(N_INDEX))
+        if f != 0:
+            r: uint32 = py_call1(f, v)
+            if r != 0 and py_isint(r) != 0:
+                return py_intval(r)
+    ok[0] = 0
+    if py_exc_pending == 0:
+        py_raise_type("'", v, "' object cannot be interpreted as an integer")
+    return 0
+
+
+# --- native calls ------------------------------------------------------------------
+def py_native_call(f: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    id: uint32 = py_r(cast[uint64](f) + 16)
+    if id < 100:
+        return _bi_call(id, base, n, kwn)
+    if id >= NM_MOD:
+        return py_mod_call(id, base, n, kwn)
+    return _method_call(id, base, n, kwn)
+
+
+def _bi_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    np: uint64 = _npos(n, kwn)
+    a0: uint32 = 0
+    if np > 0:
+        a0 = py_stk[base]
+    if id == BI_PRINT:
+        return _print(base, n, kwn)
+    if id == BI_LEN:
+        if np != 1:
+            return _argc_error("len()", "1", np)
+        l: int64 = py_len(a0)
+        if l < 0:
+            return 0
+        return py_mkint(l)
+    if id == BI_ABS:
+        if np != 1:
+            return _argc_error("abs()", "1", np)
+        if py_isint(a0) != 0:
+            x: int64 = py_intval(a0)
+            if x < 0:
+                if x == -9223372036854775807 - 1:
+                    return py_raise_c(E_OVERFLOW, "integer overflow (hamsh integers are 64-bit)")
+                x = 0 - x
+            return py_mkint(x)
+        if py_isfloat(a0) != 0:
+            fx: float64 = py_floatval(a0)
+            if fx < 0.0:
+                fx = 0.0 - fx
+            return py_mkfloat(fx)
+        return _dunder1(a0, N_ABS, "bad operand type for abs(): '")
+    if id == BI_REPR:
+        if np != 1:
+            return _argc_error("repr()", "1", np)
+        return py_repr(a0)
+    if id == BI_ISINSTANCE or id == BI_ISSUBCLASS:
+        if np != 2:
+            return _argc_error("isinstance()", "2", np)
+        c: uint32 = py_stk[base + 1]
+        if id == BI_ISSUBCLASS and ((a0 & 1) != 0 or py_tag(a0) != PT_CLASS):
+            return py_raise_c(E_TYPE, "issubclass() arg 1 must be a class")
+        r: int32 = _isinst_any(a0, c, cast[int32](id == BI_ISSUBCLASS))
+        if r < 0:
+            return 0
+        return py_bool(cast[int64](r))
+    if id == BI_RANGE_DUMMY:
+        return 0
+    if id == BI_CHR:
+        if np != 1:
+            return _argc_error("chr()", "1", np)
+        ok: int32 = 0
+        cp: int64 = py_toint(a0, &ok)
+        if ok == 0:
+            return 0
+        if cp < 0 or cp > 0x10FFFF:
+            return py_raise_c(E_VALUE, "chr() arg not in range(0x110000)")
+        if cp < 128:
+            return py_char(cast[uint32](cp))
+        b: Array[4, uint8]
+        nb: uint64 = _utf8_enc(cast[uint32](cp), &b[0])
+        return py_str_from(PT_STR, &b[0], nb)
+    if id == BI_ORD:
+        if np != 1:
+            return _argc_error("ord()", "1", np)
+        if (a0 & 1) == 0 and (py_tag(a0) == PT_STR):
+            if py_ulen(a0) != 1:
+                return py_raise_c(E_TYPE, "ord() expected a character")
+            return py_mkint(cast[int64](_utf8_dec(py_sptr(a0), py_slen(a0))))
+        if (a0 & 1) == 0 and (py_tag(a0) == PT_BYTES or py_tag(a0) == PT_BARR):
+            if py_len(a0) != 1:
+                return py_raise_c(E_TYPE, "ord() expected a character")
+            return py_mkint(cast[int64](_bytes_ptr(a0)[0]))
+        return py_raise_type("ord() expected string of length 1, but ", a0, " found")
+    if id == BI_HEX or id == BI_OCT or id == BI_BIN:
+        if np != 1:
+            return _argc_error("hex()", "1", np)
+        ok2: int32 = 0
+        x2: int64 = py_toint(a0, &ok2)
+        if ok2 == 0:
+            return 0
+        bs: int64 = 16
+        pre: Ptr[uint8] = "0x"
+        if id == BI_OCT:
+            bs = 8
+            pre = "0o"
+        elif id == BI_BIN:
+            bs = 2
+            pre = "0b"
+        return _int_text(x2, bs, pre, 0)
+    if id == BI_CALLABLE:
+        return py_bool(cast[int64](py_callable(a0)))
+    if id == BI_HASH:
+        if np != 1:
+            return _argc_error("hash()", "1", np)
+        h: uint32 = py_hash(a0)
+        if h == 0:
+            return 0
+        if py_isint(a0) != 0:
+            return py_mkint(py_intval(a0))
+        return py_mkint(cast[int64](h))
+    if id == BI_ID:
+        return py_mkint(cast[int64](py_id(a0)))
+    if id == BI_ITER:
+        if np == 2:
+            return py_iter_new(IT_CALL, a0, py_stk[base + 1], 0, 0)
+        return py_iter(a0)
+    if id == BI_NEXT:
+        if np < 1:
+            return _argc_error("next()", "1", np)
+        v: uint32 = py_next(a0)
+        if v == 0 and py_exc_pending == 0:
+            if np >= 2:
+                return py_stk[base + 1]
+            if (py_stk[base] & 1) == 0 and py_tag(py_stk[base]) == PT_GEN and py_root[R_STOPV] != V_NONE and py_root[R_STOPV] != 0:
+                return py_raise_v(E_STOPITER, py_root[R_STOPV])
+            return _stop_iteration()
+        return v
+    if id == BI_GETATTR:
+        if np < 2:
+            return _argc_error("getattr()", "2", np)
+        nm: uint32 = py_stk[base + 1]
+        if (nm & 1) != 0 or py_tag(nm) != PT_STR:
+            return py_raise_c(E_TYPE, "attribute name must be string")
+        nm = py_intern(nm)
+        if nm == 0:
+            return 0
+        r2: uint32 = py_getattr_opt(py_stk[base], nm)
+        if r2 == 0 and py_exc_pending == 0:
+            if np >= 3:
+                return py_stk[base + 2]
+            return py_getattr(py_stk[base], nm)
+        if r2 == 0 and np >= 3 and py_exc_is(py_exc_now(), E_ATTR) != 0:
+            py_exc_clear()
+            return py_stk[base + 2]
+        return r2
+    if id == BI_HASATTR:
+        if np != 2:
+            return _argc_error("hasattr()", "2", np)
+        nm2: uint32 = py_intern(py_stk[base + 1])
+        if nm2 == 0:
+            return 0
+        r3: uint32 = py_getattr_opt(py_stk[base], nm2)
+        if r3 == 0:
+            if py_exc_pending != 0:
+                if py_exc_is(py_exc_now(), E_ATTR) == 0:
+                    return 0
+                py_exc_clear()
+            return V_FALSE
+        return V_TRUE
+    if id == BI_SETATTR:
+        if np != 3:
+            return _argc_error("setattr()", "3", np)
+        nm3: uint32 = py_intern(py_stk[base + 1])
+        if nm3 == 0:
+            return 0
+        if py_setattr(py_stk[base], nm3, py_stk[base + 2]) == 0:
+            return 0
+        return V_NONE
+    if id == BI_DELATTR:
+        nm4: uint32 = py_intern(py_stk[base + 1])
+        if nm4 == 0:
+            return 0
+        if py_delattr(py_stk[base], nm4) == 0:
+            return 0
+        return V_NONE
+    if id == BI_DIVMOD:
+        if np != 2:
+            return _argc_error("divmod()", "2", np)
+        q: uint32 = py_binop(O_FLOORDIV, a0, py_stk[base + 1])
+        if q == 0:
+            return 0
+        if py_push(q) == 0:
+            return 0
+        m: uint32 = py_binop(O_MOD, py_stk[base], py_stk[base + 1])
+        q = py_pop()
+        if m == 0:
+            return 0
+        return py_pair(q, m)
+    if id == BI_POW:
+        if np == 3:
+            return _pow3(py_stk[base], py_stk[base + 1], py_stk[base + 2])
+        if np != 2:
+            return _argc_error("pow()", "2", np)
+        return py_binop(O_POW, a0, py_stk[base + 1])
+    if id == BI_ROUND:
+        return _round(base, np, kwn, n)
+    if id == BI_MIN or id == BI_MAX:
+        return _minmax(base, n, kwn, cast[int32](id == BI_MAX))
+    if id == BI_SUM:
+        return _sum(base, np)
+    if id == BI_ALL or id == BI_ANY:
+        return _allany(a0, cast[int32](id == BI_ANY))
+    if id == BI_SORTED:
+        l2: uint32 = py_list_of(a0)
+        if l2 == 0:
+            return 0
+        if py_push(l2) == 0:
+            return 0
+        if _list_sort(l2, py_kwarg(base, n, kwn, "key"), py_kwarg(base, n, kwn, "reverse")) == 0:
+            py_pop()
+            return 0
+        return py_pop()
+    if id == BI_REVERSED:
+        return _reversed(a0)
+    if id == BI_ENUMERATE:
+        st: uint32 = py_kwarg(base, n, kwn, "start")
+        if np >= 2:
+            st = py_stk[base + 1]
+        if st == 0:
+            st = py_mkint(0)
+        it: uint32 = py_iter(py_stk[base])
+        if it == 0:
+            return 0
+        return py_iter_new(IT_ENUM, it, st, 0, 0)
+    if id == BI_ZIP:
+        t: uint32 = py_tuple_new(PT_TUPLE, np)
+        if t == 0 or py_push(t) == 0:
+            return 0
+        i: uint64 = 0
+        while i < np:
+            it2: uint32 = py_iter(py_stk[base + i])
+            if it2 == 0:
+                py_pop()
+                return 0
+            py_tset(py_peek(0), i, it2)
+            i = i + 1
+        return py_iter_new(IT_ZIP, py_pop(), 0, 0, 0)
+    if id == BI_MAP:
+        if np < 2:
+            return _argc_error("map()", "2", np)
+        t2: uint32 = py_tuple_new(PT_TUPLE, np - 1)
+        if t2 == 0 or py_push(t2) == 0:
+            return 0
+        j: uint64 = 1
+        while j < np:
+            it3: uint32 = py_iter(py_stk[base + j])
+            if it3 == 0:
+                py_pop()
+                return 0
+            py_tset(py_peek(0), j - 1, it3)
+            j = j + 1
+        return py_iter_new(IT_MAP, py_stk[base], py_pop(), 0, 0)
+    if id == BI_FILTER:
+        if np != 2:
+            return _argc_error("filter()", "2", np)
+        it4: uint32 = py_iter(py_stk[base + 1])
+        if it4 == 0:
+            return 0
+        return py_iter_new(IT_FILTER, py_stk[base], it4, 0, 0)
+    if id == BI_FORMAT:
+        spec: uint32 = 0
+        if np >= 2:
+            spec = py_stk[base + 1]
+        return py_format_value(a0, 0, spec)
+    if id == BI_GLOBALS:
+        return py_stk[cast[uint64](py_fp) + F_GLOBALS]
+    if id == BI_LOCALS or id == BI_VARS:
+        if id == BI_VARS and np == 1:
+            return py_getattr(a0, py_name(N_DICT))
+        lo: uint32 = py_stk[cast[uint64](py_fp) + F_LOCALS]
+        if lo != 0:
+            return lo
+        return _frame_locals()
+    if id == BI_DIR:
+        return _dir(base, np)
+    if id == BI_INPUT:
+        return _input(base, np)
+    if id == BI_BUILD_CLASS:
+        return _build_class(base, n, kwn)
+    if id == BI_IMPORT:
+        return py_import(a0, V_NONE, 0, py_stk[cast[uint64](py_fp) + F_GLOBALS])
+    if id == BI_REPLSHOW:
+        if a0 != V_NONE:
+            r4: uint32 = py_repr(a0)
+            if r4 == 0:
+                return 0
+            _out_str(r4)
+            py_out(cast[Ptr[uint8]]("\n"), 1)
+            py_dict_set(py_root[R_BUILTINS], py_intern_cstr("_"), py_stk[base])
+        return V_NONE
+    if id == BI_EXEC or id == BI_EVAL:
+        return _exec(base, np, cast[int32](id == BI_EVAL))
+    if id == BI_OPEN:
+        return py_open(base, n, kwn)
+    return py_raise_c(E_NOTIMPL, "builtin not implemented")
+
+
+BI_RANGE_DUMMY: uint32 = 99
+
+
+def _stop_iteration() -> uint32:
+    return py_raise_v(E_STOPITER, 0)
+
+
+def _dunder1(v: uint32, k: uint64, msg: Ptr[uint8]) -> uint32:
+    if (v & 1) == 0 and py_tag(v) == PT_INST:
+        f: uint32 = py_lookup(py_type(v), py_name(k))
+        if f != 0:
+            return py_call1(f, v)
+    return py_raise_type(msg, v, "'")
+
+
+def py_callable(v: uint32) -> int32:
+    if (v & 1) != 0:
+        return 0
+    t: uint32 = py_tag(v)
+    if t == PT_FUNC or t == PT_NATIVE or t == PT_BOUND or t == PT_CLASS:
+        return 1
+    if t == PT_INST and py_lookup(py_type(v), py_name(N_CALL)) != 0:
+        return 1
+    return 0
+
+
+def _isinst_any(v: uint32, c: uint32, sub: int32) -> int32:
+    if (c & 1) == 0 and py_tag(c) == PT_TUPLE:
+        n: uint64 = py_tlen(c)
+        i: uint64 = 0
+        while i < n:
+            r: int32 = _isinst_any(v, py_tget(c, i), sub)
+            if r != 0:
+                return r
+            i = i + 1
+        return 0
+    if (c & 1) != 0 or py_tag(c) != PT_CLASS:
+        py_raise_c(E_TYPE, "isinstance() arg 2 must be a type or tuple of types")
+        return -1
+    if sub != 0:
+        return py_issub(v, c)
+    # bool is an int; an instance of a user class is an object
+    if c == py_root[R_OBJECT]:
+        return 1
+    return py_isinst(v, c)
+
+
+def _utf8_enc(cp: uint32, out: Ptr[uint8]) -> uint64:
+    if cp < 0x80:
+        out[0] = cast[uint8](cp)
+        return 1
+    if cp < 0x800:
+        out[0] = cast[uint8](0xC0 | (cp >> 6))
+        out[1] = cast[uint8](0x80 | (cp & 0x3F))
+        return 2
+    if cp < 0x10000:
+        out[0] = cast[uint8](0xE0 | (cp >> 12))
+        out[1] = cast[uint8](0x80 | ((cp >> 6) & 0x3F))
+        out[2] = cast[uint8](0x80 | (cp & 0x3F))
+        return 3
+    out[0] = cast[uint8](0xF0 | (cp >> 18))
+    out[1] = cast[uint8](0x80 | ((cp >> 12) & 0x3F))
+    out[2] = cast[uint8](0x80 | ((cp >> 6) & 0x3F))
+    out[3] = cast[uint8](0x80 | (cp & 0x3F))
+    return 4
+
+
+def _utf8_dec(p: Ptr[uint8], n: uint64) -> uint32:
+    c: uint32 = cast[uint32](p[0])
+    if c < 0x80 or n < 2:
+        return c
+    if c < 0xE0:
+        return ((c & 0x1F) << 6) | (cast[uint32](p[1]) & 0x3F)
+    if c < 0xF0 or n < 4:
+        return ((c & 0x0F) << 12) | ((cast[uint32](p[1]) & 0x3F) << 6) | (cast[uint32](p[2]) & 0x3F)
+    return ((c & 0x07) << 18) | ((cast[uint32](p[1]) & 0x3F) << 12) | ((cast[uint32](p[2]) & 0x3F) << 6) | (cast[uint32](p[3]) & 0x3F)
+
+
+def _int_text(x: int64, base: int64, pre: Ptr[uint8], upper: int32) -> uint32:
+    buf: Array[80, uint8]
+    k: uint64 = 0
+    u: uint64 = cast[uint64](x)
+    if x < 0:
+        buf[0] = 45
+        k = 1
+        u = cast[uint64](0 - x)
+    i: uint64 = 0
+    while pre[i] != 0:
+        buf[k] = pre[i]
+        k = k + 1
+        i = i + 1
+    tmp: Array[72, uint8]
+    n: uint64 = 0
+    if u == 0:
+        tmp[0] = 48
+        n = 1
+    while u != 0:
+        d: uint64 = u % cast[uint64](base)
+        if d < 10:
+            tmp[n] = cast[uint8](48 + d)
+        elif upper != 0:
+            tmp[n] = cast[uint8](55 + d)
+        else:
+            tmp[n] = cast[uint8](87 + d)
+        n = n + 1
+        u = u / cast[uint64](base)
+    while n > 0:
+        n = n - 1
+        buf[k] = tmp[n]
+        k = k + 1
+    return py_str_from(PT_STR, &buf[0], k)
+
+
+def _out_str(s: uint32):
+    # write a str's bytes (they may move: in pieces through a local buffer)
+    n: uint64 = py_slen(s)
+    buf: Array[64, uint8]
+    i: uint64 = 0
+    while i < n:
+        k: uint64 = 0
+        while k < 64 and i + k < n:
+            buf[k] = py_sptr(s)[i + k]
+            k = k + 1
+        py_out(&buf[0], k)
+        i = i + k
+
+
+def _print(base: uint64, n: uint64, kwn: uint32) -> uint32:
+    np: uint64 = _npos(n, kwn)
+    sep: uint32 = py_kwarg(base, n, kwn, "sep")
+    end: uint32 = py_kwarg(base, n, kwn, "end")
+    file: uint32 = py_kwarg(base, n, kwn, "file")
+    ofd: int32 = py_ofd
+    if file != 0 and file != V_NONE:
+        fd: uint32 = py_getattr_opt(file, py_intern_cstr("_fd"))
+        if fd != 0 and py_isint(fd) != 0:
+            py_flush()
+            py_ofd = cast[int32](py_intval(fd))
+    i: uint64 = 0
+    while i < np:
+        if i > 0:
+            sep = py_kwarg(base, n, kwn, "sep")
+            if sep == 0 or sep == V_NONE:
+                py_out(cast[Ptr[uint8]](" "), 1)
+            else:
+                _out_str(sep)
+        v: uint32 = py_stk[base + i]
+        if (v & 1) == 0 and py_tag(v) == PT_STR:
+            _out_str(v)
+        else:
+            s: uint32 = py_str(v)
+            if s == 0:
+                py_flush()
+                py_ofd = ofd
+                return 0
+            _out_str(s)
+        i = i + 1
+    end = py_kwarg(base, n, kwn, "end")
+    if end == 0 or end == V_NONE:
+        py_out(cast[Ptr[uint8]]("\n"), 1)
+    else:
+        _out_str(end)
+    if py_ofd != ofd:
+        py_flush()
+        py_ofd = ofd
+    fl: uint32 = py_kwarg(base, n, kwn, "flush")
+    if fl != 0 and fl != V_FALSE:
+        py_flush()
+    return V_NONE
+
+
+def _pow3(a: uint32, b: uint32, m: uint32) -> uint32:
+    if py_isint(a) == 0 or py_isint(b) == 0 or py_isint(m) == 0:
+        return py_raise_c(E_TYPE, "pow() 3rd argument not allowed unless all arguments are integers")
+    x: int64 = py_intval(a)
+    e: int64 = py_intval(b)
+    md: int64 = py_intval(m)
+    if md == 0:
+        return py_raise_c(E_VALUE, "pow() 3rd argument cannot be 0")
+    if e < 0:
+        return py_raise_c(E_VALUE, "pow() 2nd argument cannot be negative when 3rd argument specified")
+    neg: int32 = 0
+    if md < 0:
+        neg = 1
+        md = 0 - md
+    r: int64 = 1 % md
+    x = x % md
+    if x < 0:
+        x = x + md
+    while e > 0:
+        if (e & 1) != 0:
+            r = _mulmod(r, x, md)
+        x = _mulmod(x, x, md)
+        e = e >> 1
+    if neg != 0 and r != 0:
+        r = r - md
+    return py_mkint(r)
+
+
+def _mulmod(a: int64, b: int64, m: int64) -> int64:
+    # (a * b) % m without overflow, a, b in [0, m)
+    if a < 3037000499 and b < 3037000499:
+        return (a * b) % m
+    r: int64 = 0
+    a = a % m
+    while b > 0:
+        if (b & 1) != 0:
+            r = r + a
+            if r >= m:
+                r = r - m
+        a = a + a
+        if a >= m:
+            a = a - m
+        b = b >> 1
+    return r
+
+
+def _round(base: uint64, np: uint64, kwn: uint32, n: uint64) -> uint32:
+    if np < 1:
+        return _argc_error("round()", "1", np)
+    x: uint32 = py_stk[base]
+    nd: uint32 = 0
+    if np >= 2:
+        nd = py_stk[base + 1]
+    else:
+        nd = py_kwarg(base, n, kwn, "ndigits")
+    if nd == V_NONE:
+        nd = 0
+    if py_isint(x) != 0:
+        if nd == 0:
+            return py_mkint(py_intval(x))
+        d: int64 = py_intval(nd)
+        if d >= 0:
+            return py_mkint(py_intval(x))
+        # round to tens, hundreds ... half to even
+        p: int64 = 1
+        k: int64 = 0
+        while k < 0 - d and p < 1000000000000000000:
+            p = p * 10
+            k = k + 1
+        v: int64 = py_intval(x)
+        q: int64 = v / p
+        r: int64 = v % p
+        if r < 0:
+            r = r + p
+            q = q - 1
+        if r * 2 > p or (r * 2 == p and (q & 1) != 0):
+            q = q + 1
+        return py_mkint(q * p)
+    if py_isfloat(x) == 0:
+        return _dunder1(x, N_INT, "type doesn't define __round__ method: '")
+    f: float64 = py_floatval(x)
+    if nd == 0:
+        if py_isnan(f) != 0:
+            return py_raise_c(E_VALUE, "cannot convert float NaN to integer")
+        if py_isinf(f) != 0:
+            return py_raise_c(E_OVERFLOW, "cannot convert float infinity to integer")
+        fl: float64 = _floor(f)
+        diff: float64 = f - fl
+        r2: float64 = fl
+        if diff > 0.5:
+            r2 = fl + 1.0
+        elif diff == 0.5:
+            hl: float64 = fl / 2.0
+            if hl != _floor(hl):
+                r2 = fl + 1.0
+        return py_mkint(cast[int64](r2))
+    # round to nd digits: exactly, through the decimal digits
+    dd: int64 = py_intval(nd)
+    if py_isnan(f) != 0 or py_isinf(f) != 0:
+        return x
+    if f == 0.0:
+        return x
+    neg: int32 = 0
+    if f < 0.0:
+        neg = 1
+        f = 0.0 - f
+    dig: Array[808, uint8]
+    dp: int32 = 0
+    cnt: int32 = py_float_digits(f, 3, cast[int32](dd), &dig[0], &dp)
+    # rebuild the value from the digits
+    y: float64 = 0.0
+    if cnt > 0:
+        y = lx_parse_float(&dig[0], cast[uint64](cnt))
+        e: int32 = dp - cnt
+        while e > 0:
+            y = y * 10.0
+            e = e - 1
+        if e < 0:
+            pw: float64 = 1.0
+            while e < 0:
+                pw = pw * 10.0
+                e = e + 1
+            y = y / pw
+    if neg != 0:
+        y = 0.0 - y
+    return py_mkfloat(y)
+
+
+def _floor(x: float64) -> float64:
+    if x >= 9.0e15 or x <= -9.0e15:
+        return x
+    t: float64 = cast[float64](cast[int64](x))
+    if t > x:
+        return t - 1.0
+    return t
+
+
+def _minmax(base: uint64, n: uint64, kwn: uint32, want_max: int32) -> uint32:
+    np: uint64 = _npos(n, kwn)
+    key: uint32 = py_kwarg(base, n, kwn, "key")
+    dflt: uint32 = py_kwarg(base, n, kwn, "default")
+    if key == V_NONE:
+        key = 0
+    src: uint32 = 0
+    if np == 1:
+        src = py_stk[base]
+    else:
+        t: uint32 = py_tuple_new(PT_TUPLE, np)
+        if t == 0:
+            return 0
+        i: uint64 = 0
+        while i < np:
+            py_tset(t, i, py_stk[base + i])
+            i = i + 1
+        src = t
+    it: uint32 = py_iter(src)
+    if it == 0:
+        return 0
+    # stack: iterator, best, best key
+    if py_push(it) == 0 or py_push(0) == 0 or py_push(0) == 0:
+        return 0
+    while True:
+        v: uint32 = py_next(py_stk[py_sp - 3])
+        if v == 0:
+            if py_exc_pending != 0:
+                py_sp = py_sp - 3
+                return 0
+            break
+        kv: uint32 = v
+        if key != 0:
+            if py_push(v) == 0:
+                return 0
+            kv = py_call1(py_kwarg(base, n, kwn, "key"), v)
+            v = py_pop()
+            if kv == 0:
+                py_sp = py_sp - 3
+                return 0
+        if py_stk[py_sp - 2] == 0:
+            py_stk[py_sp - 2] = v
+            py_stk[py_sp - 1] = kv
+            continue
+        op: int32 = O_LT
+        if want_max != 0:
+            op = O_GT
+        if py_push(v) == 0 or py_push(kv) == 0:
+            return 0
+        c: int32 = py_order(op, py_stk[py_sp - 1], py_stk[py_sp - 3])
+        kv = py_pop()
+        v = py_pop()
+        if c < 0:
+            py_sp = py_sp - 3
+            return 0
+        if c != 0:
+            py_stk[py_sp - 2] = v
+            py_stk[py_sp - 1] = kv
+    r: uint32 = py_stk[py_sp - 2]
+    py_sp = py_sp - 3
+    if r == 0:
+        if dflt != 0:
+            return py_kwarg(base, n, kwn, "default")
+        if want_max != 0:
+            return py_raise_c(E_VALUE, "max() arg is an empty sequence")
+        return py_raise_c(E_VALUE, "min() arg is an empty sequence")
+    return r
+
+
+def _sum(base: uint64, np: uint64) -> uint32:
+    if np < 1:
+        return _argc_error("sum()", "1", np)
+    acc: uint32 = py_mkint(0)
+    if np >= 2:
+        acc = py_stk[base + 1]
+    it: uint32 = py_iter(py_stk[base])
+    if it == 0:
+        return 0
+    if py_push(it) == 0 or py_push(acc) == 0:
+        return 0
+    while True:
+        v: uint32 = py_next(py_stk[py_sp - 2])
+        if v == 0:
+            if py_exc_pending != 0:
+                py_sp = py_sp - 2
+                return 0
+            break
+        r: uint32 = py_binop(O_ADD, py_stk[py_sp - 1], v)
+        if r == 0:
+            py_sp = py_sp - 2
+            return 0
+        py_stk[py_sp - 1] = r
+    r2: uint32 = py_stk[py_sp - 1]
+    py_sp = py_sp - 2
+    return r2
+
+
+def _allany(src: uint32, any: int32) -> uint32:
+    it: uint32 = py_iter(src)
+    if it == 0 or py_push(it) == 0:
+        return 0
+    while True:
+        v: uint32 = py_next(py_peek(0))
+        if v == 0:
+            py_pop()
+            if py_exc_pending != 0:
+                return 0
+            return py_bool(cast[int64](any == 0))
+        t: int32 = py_truthy(v)
+        if t < 0:
+            py_pop()
+            return 0
+        if (t != 0) == (any != 0):
+            py_pop()
+            return py_bool(cast[int64](any != 0))
+    return 0
+
+
+def _reversed(v: uint32) -> uint32:
+    if (v & 1) == 0:
+        t: uint32 = py_tag(v)
+        if t == PT_LIST or t == PT_TUPLE or t == PT_STR or t == PT_BYTES or t == PT_BARR or t == PT_RANGE:
+            l: int64 = py_len(v)
+            if l < 0:
+                return 0
+            return py_iter_new(IT_REV, v, 0, 0, cast[uint32](l))
+        if t == PT_INST:
+            f: uint32 = py_lookup(py_type(v), py_intern_cstr("__reversed__"))
+            if f != 0:
+                return py_call1(f, v)
+            l2: int64 = py_len(v)
+            if l2 < 0:
+                return 0
+            return py_iter_new(IT_REV, v, 0, 0, cast[uint32](l2))
+        if t == PT_DICT:
+            l3: uint32 = py_list_of(v)
+            if l3 == 0:
+                return 0
+            return py_iter_new(IT_REV, l3, 0, 0, cast[uint32](py_llen(l3)))
+    return py_raise_type("'", v, "' object is not reversible")
+
+
+def _frame_locals() -> uint32:
+    # a dict of the current function's locals
+    fb: uint64 = cast[uint64](py_fp)
+    d: uint32 = py_dict_new(PT_DICT, 8)
+    if d == 0 or py_push(d) == 0:
+        return 0
+    code: uint32 = py_stk[fb + F_CODE]
+    vn: uint32 = py_r(cast[uint64](code) + C_VARNAMES)
+    n: uint64 = py_tlen(vn)
+    i: uint64 = 0
+    while i < n:
+        v: uint32 = py_stk[fb + FH + i]
+        if v != 0:
+            if (v & 1) == 0 and py_tag(v) == PT_CELL:
+                v = py_r(cast[uint64](v) + 8)
+            if v != 0:
+                code = py_stk[fb + F_CODE]
+                if py_dict_set(py_peek(0), py_tget(py_r(cast[uint64](code) + C_VARNAMES), i), v) == 0:
+                    py_pop()
+                    return 0
+        i = i + 1
+    return py_pop()
+
+
+def _dir(base: uint64, np: uint64) -> uint32:
+    l: uint32 = py_list_new(8)
+    if l == 0 or py_push(l) == 0:
+        return 0
+    if np == 0:
+        g: uint32 = py_stk[cast[uint64](py_fp) + F_GLOBALS]
+        if _dir_add(g) == 0:
+            py_pop()
+            return 0
+    else:
+        o: uint32 = py_stk[base]
+        if (o & 1) == 0:
+            t: uint32 = py_tag(o)
+            if t == PT_INST:
+                d: uint32 = py_r(cast[uint64](o) + 12)
+                if d != 0:
+                    _dir_add(d)
+            if t == PT_MODULE:
+                _dir_add(py_r(cast[uint64](o) + 12))
+        c: uint32 = py_type(py_stk[base])
+        if (py_stk[base] & 1) == 0 and py_tag(py_stk[base]) == PT_CLASS:
+            c = py_stk[base]
+        m: uint32 = py_cls_mro(c)
+        j: uint64 = 0
+        while m != 0 and j < py_tlen(m):
+            _dir_add(py_cls_dict(py_tget(m, j)))
+            c = py_type(py_stk[base])
+            if (py_stk[base] & 1) == 0 and py_tag(py_stk[base]) == PT_CLASS:
+                c = py_stk[base]
+            m = py_cls_mro(c)
+            j = j + 1
+    if _list_sort(py_peek(0), 0, 0) == 0:
+        py_pop()
+        return 0
+    return py_pop()
+
+
+def _dir_add(d: uint32) -> int32:
+    i: uint64 = 0
+    while i < py_dfill(d):
+        k: uint32 = py_dkey(d, i)
+        if k != 0 and _in_list(py_peek(0), k) == 0:
+            if py_list_append(py_peek(0), k) == 0:
+                return 0
+        i = i + 1
+    return 1
+
+
+def _input(base: uint64, np: uint64) -> uint32:
+    if np >= 1:
+        s: uint32 = py_str(py_stk[base])
+        if s == 0:
+            return 0
+        _out_str(s)
+    py_flush()
+    buf: Array[256, uint8]
+    n: int64 = pyport_readline(&buf[0], 256)
+    if n < 0:
+        return py_raise_v(E_EOF, 0)
+    while n > 0 and (buf[cast[uint64](n) - 1] == 10 or buf[cast[uint64](n) - 1] == 13):
+        n = n - 1
+    return py_str_from(PT_STR, &buf[0], cast[uint64](n))
+
+
+def _exec(base: uint64, np: uint64, is_eval: int32) -> uint32:
+    if np < 1:
+        return _argc_error("exec()", "1", np)
+    src: uint32 = py_stk[base]
+    if (src & 1) != 0 or py_tag(src) != PT_STR:
+        return py_raise_c(E_TYPE, "exec() arg 1 must be a string")
+    g: uint32 = py_stk[cast[uint64](py_fp) + F_GLOBALS]
+    if np >= 2 and py_stk[base + 1] != V_NONE:
+        g = py_stk[base + 1]
+    # the source is copied out of the heap (it must not move while it compiles)
+    n: uint64 = py_slen(src)
+    if py_push(g) == 0:
+        return 0
+    copy: uint32 = py_alloc(PT_RAW, 8 + n + 16)
+    if copy == 0:
+        py_pop()
+        return 0
+    if is_eval != 0:
+        # eval: the value of the expression
+        pre: Ptr[uint8] = "__evalresult__ = ("
+        k: uint64 = 0
+        while pre[k] != 0:
+            k = k + 1
+        r0: uint32 = py_alloc(PT_RAW, 8 + n + k + 8)
+        if r0 == 0:
+            py_pop()
+            return 0
+        p0: Ptr[uint8] = py_p8(cast[uint64](r0) + 16)
+        py_memcpy(p0, pre, k)
+        py_memcpy(cast[Ptr[uint8]](cast[uint64](p0) + k), py_sptr(py_stk[base]), n)
+        p0 = py_p8(cast[uint64](r0) + 16)
+        p0[k + n] = 41
+        p0[k + n + 1] = 10
+        if py_push(r0) == 0:
+            return 0
+        res: uint32 = py_exec_buf(cast[uint64](r0) + 16, k + n + 2, py_peek(1))
+        py_pop()
+        g = py_pop()
+        if res == 0:
+            return 0
+        return py_dict_get(g, py_intern_cstr("__evalresult__"))
+    py_memcpy(py_p8(cast[uint64](copy) + 16), py_sptr(py_stk[base]), n)
+    if py_push(copy) == 0:
+        return 0
+    r: uint32 = py_exec_buf(cast[uint64](copy) + 16, n, py_peek(1))
+    py_pop()
+    py_pop()
+    if r == 0:
+        return 0
+    return V_NONE
+
+
+def py_exec_buf(off: uint64, n: uint64, g: uint32) -> uint32:
+    # compile source held in the heap at offset off (nothing collects
+    # while it compiles), run it with globals g
+    if py_push(g) == 0:
+        return 0
+    code: uint32 = py_compile(py_p8(off), n, py_intern_cstr("<string>"), 0)
+    g = py_pop()
+    if code == 0:
+        return 0
+    return py_run_code(code, g)
+
+
+def py_shell_line(s: uint32) -> int32:
+    n: uint64 = py_slen(s)
+    buf: Array[512, uint8]
+    if n > 511:
+        n = 511
+    i: uint64 = 0
+    while i < n:
+        buf[i] = py_sptr(s)[i]
+        i = i + 1
+    buf[n] = 0
+    return pyport_shell(&buf[0], n)
+
+
+# --- classes -------------------------------------------------------------------------
+def _build_class(base: uint64, n: uint64, kwn: uint32) -> uint32:
+    # __build_class__(body, name, *bases, **kw)
+    np: uint64 = _npos(n, kwn)
+    if np < 2:
+        return py_raise_c(E_TYPE, "__build_class__: not enough arguments")
+    nb: uint64 = np - 2
+    bases: uint32 = py_tuple_new(PT_TUPLE, nb)
+    if bases == 0:
+        return 0
+    if nb == 0:
+        py_tset(bases, 0, 0)
+        bases = py_tuple_new(PT_TUPLE, 1)
+        if bases == 0:
+            return 0
+        py_tset(bases, 0, py_root[R_OBJECT])
+    else:
+        i: uint64 = 0
+        while i < nb:
+            b: uint32 = py_stk[base + 2 + i]
+            if (b & 1) != 0 or py_tag(b) != PT_CLASS:
+                return py_raise_c(E_TYPE, "bases must be classes")
+            py_tset(bases, i, b)
+            i = i + 1
+    if py_push(bases) == 0:
+        return 0
+    ns: uint32 = py_dict_new(PT_DICT, 8)
+    if ns == 0 or py_push(ns) == 0:
+        py_pop()
+        return 0
+    py_dict_set(py_peek(0), py_name(N_MODULE), py_intern_cstr("__main__"))
+    py_dict_set(py_peek(0), py_name(N_QUALNAME), py_stk[base + 1])
+    # run the body with ns as its locals
+    cell: uint32 = py_call_body(py_stk[base], py_peek(0))
+    if cell == 0:
+        py_sp = py_sp - 2
+        return 0
+    # __new__ is a static method without being declared one
+    nwf: uint32 = py_dict_get(py_peek(0), py_name(N_NEW))
+    if nwf != 0 and (nwf & 1) == 0 and py_tag(nwf) == PT_FUNC:
+        if py_push(cell) == 0:
+            return 0
+        sm: uint32 = py_alloc(PT_SMETH, 4)
+        cell = py_pop()
+        if sm == 0:
+            py_sp = py_sp - 2
+            return 0
+        py_w(cast[uint64](sm) + 8, py_dict_get(py_peek(0), py_name(N_NEW)))
+        if py_dict_set(py_peek(0), py_name(N_NEW), sm) == 0:
+            py_sp = py_sp - 2
+            return 0
+    if py_push(cell) == 0:
+        return 0
+    # the instances are of the native type of a built-in base (other than
+    # object and the exceptions, whose instances are ordinary)
+    native: uint32 = 0
+    bs: uint32 = py_peek(2)
+    j: uint64 = 0
+    while j < py_tlen(bs):
+        nt: uint32 = py_cls_native(py_tget(bs, j))
+        if nt != 0 and nt != PT_INST:
+            native = nt
+        j = j + 1
+    c: uint32 = py_new_class(py_stk[base + 1], py_peek(2), py_peek(1), native)
+    cell = py_pop()
+    py_sp = py_sp - 2
+    if c == 0:
+        return 0
+    if cell != V_NONE and (cell & 1) == 0 and py_tag(cell) == PT_CELL:
+        py_w(cast[uint64](cell) + 8, c)
+    # staticmethod/classmethod/property objects are in the dict already
+    return c
+
+
+# --- the methods ---------------------------------------------------------------------
+def _method_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
+    if id >= 600 and id < 620:
+        return py_os_call(id - 600, base, n, kwn)
+    if id >= 620 and id < 630:
+        return py_struct_call(id - 620, base, n, kwn)
+    if id >= 580 and id < 600:
+        if n < 1:
+            return py_raise_c(E_TYPE, "method needs an object")
+        return py_file_method(id - 580, base, n, kwn)
+    if n < 1:
+        return py_raise_c(E_TYPE, "method needs an object")
+    sv: uint32 = py_stk[base]
+    np: uint64 = _npos(n, kwn)
+    if id == NM_EXC_INIT:
+        # BaseException.__init__(sv, *args)
+        t: uint32 = py_tuple_new(PT_TUPLE, np - 1)
+        if t == 0:
+            return 0
+        i: uint64 = 1
+        while i < np:
+            py_tset(t, i - 1, py_stk[base + i])
+            i = i + 1
+        sv = py_stk[base]
+        if (sv & 1) == 0 and py_tag(sv) == PT_INST:
+            py_w(cast[uint64](sv) + 16, t)
+        return V_NONE
+    if id >= NM_STR and id < NM_LIST:
+        return py_str_method(id - NM_STR, base, n, kwn)
+    if id >= NM_LIST and id < NM_DICT:
+        return py_list_method(id - NM_LIST, base, n, kwn)
+    if id >= NM_DICT and id < NM_SET:
+        return py_dict_method(id - NM_DICT, base, n, kwn)
+    if id >= NM_SET and id < NM_TUPLE:
+        return py_set_method(id - NM_SET, base, n, kwn)
+    if id >= NM_TUPLE and id < NM_BYTES:
+        return py_tuple_method(id - NM_TUPLE, base, n, kwn)
+    if id >= NM_BYTES and id < NM_INT:
+        return py_bytes_method(id - NM_BYTES, base, n, kwn)
+    if id >= NM_INT and id < NM_FLOAT:
+        return py_int_method(id - NM_INT, base, n, kwn)
+    if id >= NM_FLOAT and id < NM_GEN:
+        return py_float_method(id - NM_FLOAT, base, n, kwn)
+    if id >= NM_GEN and id < NM_OBJ:
+        return py_gen_method(id - NM_GEN, base, n, kwn)
+    if id >= NM_OBJ and id < NM_TYPE:
+        return py_obj_method(id - NM_OBJ, base, n, kwn)
+    if id >= NM_TYPE and id < NM_BARR:
+        return py_type_method(id - NM_TYPE, base, n, kwn)
+    if id >= NM_BARR and id < NM_RANGE:
+        return py_barr_method(id - NM_BARR, base, n, kwn)
+    if id >= NM_RANGE and id < NM_RANGE + 10:
+        return py_range_method(id - NM_RANGE, base, n, kwn)
+    if id >= 560 and id < 563:
+        return py_prop_set(id - 560, base, n)
+    return py_raise_c(E_NOTIMPL, "method not implemented")

@@ -12,7 +12,7 @@ Python standard library only, plus PJRC's teensy_loader_cli.
 What it does:
   1. looks at every Hamnix Micro USB console (/dev/serial/by-id/
      usb-Hamnix_Micro_*): types Ctrl-C and `uname -m` at its shell, and
-     takes the one that answers `teensy41` (a Feather on the same PC
+     takes the one whose `uname -m` names the Teensy 4.1 (a Feather on the same PC
      answers otherwise and is left alone);
   2. types `echo loader > /dev/power/ctl` there: the Teensy drains its
      USB console and restarts into PJRC's bootloader (BKPT #251, as PJRC's
@@ -67,7 +67,7 @@ def find_teensy():
             out = talk(fd, "uname -m\r", 1.5)
         finally:
             os.close(fd)
-        if "teensy41" in out:
+        if "Teensy 4.1" in out:                 # board_name() of boards/teensy41
             return path
         print("t41flash: %s is not a Teensy 4.1 running Hamnix Micro; left alone" % path)
     return None
@@ -103,7 +103,14 @@ def main():
     print("t41flash: " + " ".join(cmd))
     if dry:
         return 0
-    return subprocess.call(cmd)
+    # The bootloader stays up after a failed write ("error writing to Teensy", seen on the real board through a
+    # USB hub now and then), so another try needs no button.
+    for attempt in range(5):
+        rc = subprocess.call(cmd)
+        if rc == 0:
+            return 0
+        print("t41flash: %s failed (status %d); trying again" % (LOADER, rc))
+    return rc
 
 
 if __name__ == "__main__":

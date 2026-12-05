@@ -1275,7 +1275,9 @@ while it runs: [`shell-memory.md`](shell-memory.md), section 6).
   `\n \t \r \a \e \\ \NNN`; the format again while arguments are left;
   one write, as `echo`, for a device file), `clear`, `basename PATH
   [SUFFIX]`, `dirname PATH`, and `mount` alone, which lists this process's
-  namespace (`/proc/self/ns`).
+  namespace (`/proc/self/ns`). `kill %N` (or a job's pid) waits, half a
+  second at most, for the job to end, so that its `Done` line comes at the
+  next prompt (since 2026-12-05; it came there or one prompt later).
 * **Programs:** `cat cp cut date df echo free grep head kill ls mkdir mv od
   ps rm seq sort tail tee touch tr uniq vi wc` (from Hamnix), `sleep
   setdate halt suspend idlestat mkflashfs exportfs help`, and since

@@ -10512,9 +10512,28 @@ def _builtin_kill(node: int32, argc: int32):
         # #450 F6: SIGKILL → Plan-9 note "kill" written to /proc/<pid>/note.
         p9_note(pid, cast[Ptr[uint8]]("kill"))
         eval_status = 0
+        _kill_settle(pid)
     else:
         errstr_set("kill: bad handle")
         eval_status = 1
+
+
+def _kill_settle(pid: int32):
+    # A job of this shell that was just killed: wait (half a second at
+    # most) until it has ended and is collected, so that its "Done" comes
+    # at the very next prompt.  It used to come there or one prompt later,
+    # by how soon the process had its turn to end (tools.ses, nogrow.ses).
+    j: uint64 = 0
+    while j < JOBS_MAX and not (job_state[j] == JOB_RUNNING and job_pid[j] == pid):
+        j = j + 1
+    if j == JOBS_MAX:
+        return
+    k: int32 = 0
+    while k < 100 and job_state[j] == JOB_RUNNING:
+        _jobs_reap_quiet()
+        if job_state[j] == JOB_RUNNING:
+            sys_sleep_ms(5)
+        k = k + 1
 
 
 def _job_wait_block(slot: uint64) -> int32:

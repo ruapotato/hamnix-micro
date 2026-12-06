@@ -230,6 +230,15 @@ def typed(line, other, cmd, echo_other, timeout=60):
     return line.buf[start:cut]           # the bytes the line got for the command: its echo, redraws and output
 
 
+def host_drained(uart, usb, timeout=20):
+    """Until the host has nothing left to send the device (echoes queued
+    while the device held it off arrive late otherwise: after the port was
+    opened afresh, as input)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and num("sysbus.usbd HostPending") != 0:
+        uart.pump(0.1); usb.pump(0.05)
+
+
 def usbfile(line):
     t = line.sh("cat /dev/usb/ctl /dev/usb/stats")
     return t or ""
@@ -304,18 +313,41 @@ try:
     f = usbfile(uart)
     check(re.search(r"^dropped:\s+0$", uart.sh("cat /proc/console") or "", re.M) is not None, "... and the console dropped no input byte (the host was held off by the controller)")
     # output that ends with a full 64-byte packet must be followed by an
-    # empty one, or a host's read waits.  Which line length makes the last
-    # packet full depends on what was already on its way, so several are tried.
+    # empty one, or a host's read waits.  The full last packet is made
+    # certain, not left to timing: the line is written while the host does
+    # not poll the console's endpoint (HoldIn), so it lies whole in the
+    # device's ring.  Its first byte went out alone (the endpoint was idle:
+    # drivers/usb/acm.ad starts a transfer at once), so with 63 characters
+    # the other 62 and CR LF are one packet of 64 with nothing after it for a
+    # second; 62 is tried too in case the first byte did not go alone.  Each
+    # step waits for what it needs (the typed line's echo gone out on USB,
+    # the line seen on the UART), so a stalled host or a loaded PC changes
+    # nothing.  (Until 2026-12-05 nine lengths were typed and one was hoped
+    # to end on a packet boundary: under load none did.)
     e0 = num("sysbus.usbd EmptyPackets")
     good = True
-    for k in range(57, 66):
-        t = usb.sh("echo " + "z" * k + " ; sleep 0.3")     # nothing follows the line for a while
-        if t is None or ("\n" + "z" * k + "\n") not in t:
-            print("[usb] info: the line of %d characters: %r" % (k, t[-300:] if t else t), flush=True)
+    for k in (63, 62):
+        zl = "z" * k
+        for attempt in range(3):
+            s0, u0 = len(usb.buf), len(uart.buf)
+            usb.send(("sleep 3 ; echo %s ; sleep 1\r" % zl).encode())
+            usb.wait(r"echo %s ; sleep 1\n" % zl, 20, s0)      # the typed line, and Enter's newline, out on USB
+            usb.pump(0.3)
+            cmd("sysbus.usbd HoldIn true")
+            early = re.search(r"^%s$" % zl, usb.text(s0), re.M) is not None
+            uart.wait(r"^%s$" % zl, 30, u0)                     # written: in the USB ring too
+            cmd("sysbus.usbd HoldIn false")
+            m = usb.wait(r"^%s$" % zl, 30, s0)
+            usb.pump(1.5)                                        # the second's sleep and the prompt
+            if not early:
+                break
+            print("[usb] info: the line of %d characters came out before the host held off; again" % k, flush=True)
+        if not m:
+            print("[usb] info: the line of %d characters: %r" % (k, usb.text(s0)[-300:]), flush=True)
             good = False
     usb.pump(0.5)
     e1 = num("sysbus.usbd EmptyPackets")
-    check(good and e1 > e0, "USB line: lines of 57 to 65 characters arrive whole, and a full last packet was followed by an empty one (%d times)" % (e1 - e0))
+    check(good and e1 > e0, "USB line: lines of 62 and 63 characters arrive whole, and a full last packet was followed by an empty one (%d times)" % (e1 - e0))
     cmd("sysbus.usbd HostPacket 7")
     t = usb.sh("echo short-packets-of-seven-bytes-work")
     check(t is not None and "\nshort-packets-of-seven-bytes-work\n" in t, "USB line: the host sends packets of 7 bytes")
@@ -341,9 +373,29 @@ try:
     check(re.search(r"^suspended 0$", f, re.M) is not None, "resume: seen")
     t = usb.sh("echo after-resume")
     check(t is not None and "\nafter-resume\n" in t, "USB line: works after the resume")
+    # A suspend in the same poll as a transfer done (the model does both
+    # before the driver runs: a driver that polls late on a real bus sees
+    # the same), the ring full and the writer given up on the host: after
+    # the resume what the ring holds goes and the line works.  (Until
+    # 2026-12-05 nothing started the ring again: the line was dead until a
+    # replug, every byte dropped.)
+    g0 = re.search(r"^gave_up (\d+)$", usbfile(uart), re.M)
+    cmd("sysbus.usbd HoldIn true")
+    uart.sh("seq 1 120", 120)
+    f = usbfile_until(uart, r"^gave_up %d$" % (int(g0.group(1)) + 1 if g0 else -1))
+    g1 = re.search(r"^gave_up (\d+)$", f, re.M)
+    cmd("sysbus.usbd Suspend late")
+    usbfile_until(uart, r"^suspended 1$")
+    cmd("sysbus.usbd HoldIn false")
+    cmd("sysbus.usbd Resume")
+    f = usbfile_until(uart, r"^suspended 0$")
+    t = usb.sh("echo after-a-late-suspend")
+    check(g0 and g1 and int(g1.group(1)) > int(g0.group(1)) and t is not None and "\nafter-a-late-suspend\n" in t,
+          "a transfer done and the bus suspended in one poll, the ring full: after the resume the USB line works (the writer had given up: %s -> %s)"
+          % (g0.group(1) if g0 else "?", g1.group(1) if g1 else "?"))
     # ---- the port closed: nobody waits for a host that does not read ----
     cmd("sysbus.usbd Dtr false")
-    uart.pump(1.0)
+    usbfile_until(uart, r"^port_open 0$")
     t1 = time.monotonic()
     t = uart.sh("seq 1 300", 120)
     check(t is not None and "\n300\n" in t, "port closed: 300 lines of output on the UART are not held up by the USB line (%.1f s)" % (time.monotonic() - t1))
@@ -351,25 +403,42 @@ try:
     m = re.search(r"^dropped_out (\d+)$", f, re.M)
     check("port_open 0" in f and m and int(m.group(1)) > 1000, "... /dev/usb/ctl, stats: the port closed, the output for it dropped and counted (%s bytes)" % (m.group(1) if m else "?"))
     cmd("sysbus.usbd Dtr true")
-    uart.pump(1.0)
+    usbfile_until(uart, r"^port_open 1$")
     t = usb.sh("echo after-reopen")
     check(t is not None and "\nafter-reopen\n" in t, "port opened again: the USB line works")
     # ---- a host that echoes: the line it is on is muted, the other one works as if it were not there ----
     session = ["echo during-echo", "ls /bin | wc", "seq 1 12", "echo a \"quoted\" word", "x = 6 ; echo $x"]
     cmd("sysbus.usbd Dtr false")
-    uart.pump(1.0)
+    usbfile_until(uart, r"^port_open 0$")
     ref = [typed(uart, usb, c, False) for c in session]
     cmd("sysbus.usbd Dtr true")
-    uart.pump(1.0); usb.pump(0.5)
+    usbfile_until(uart, r"^port_open 1$")
+    usb.pump(0.5)
     p0 = len(usb.buf)
-    got = [typed(uart, usb, c, True) for c in session]
+    # The echo is the host's own (TtyEcho: what a Linux port in its default
+    # mode does, in the kernel, at once), not this script's: an echo that
+    # goes through this script on a loaded PC can come later than any real
+    # one, and the console's filter looks for it in the first 200 ms
+    # (drivers/tty/console.ad EC_WINDOW).  (Until 2026-12-05 this script
+    # echoed: under load the echo was late, not recognised, and taken as
+    # typed input.)  And the host stalls 300 ms before each echo (no
+    # frames meanwhile): the echo comes 300 ms of the device's time late but
+    # at once in the host's, the clock the filter counts the USB line in
+    # (its frames).  (Until 2026-12-05 it counted our milliseconds: the
+    # echo of a redraw's CR came after the window and ran the line typed.)
+    cmd("sysbus.usbd TtyEcho true 300")
+    got = [typed(uart, usb, c, False) for c in session]
+    cmd("sysbus.usbd TtyEcho false")
+    host_drained(uart, usb)
     echoed = len(usb.buf) - p0
     same = all(r is not None for r in ref) and got == ref
-    check(same, "USB host echoing everything back (a port in its default mode): the UART session answers byte for byte as with the port closed (%d commands)" % len(session))
+    check(same, "USB host echoing everything back (a port in its default mode), 300 ms late in our time (a stalled host): the UART session answers byte for byte as with the port closed (%d commands)" % len(session))
     if not same:
         for r, g in zip(ref, got):
             if r != g:
                 print("    with the port closed: %r\n    with it echoing:      %r" % (r, g))
+        print("[usb] info: /proc/console: " + " ".join(l.strip() for l in (uart.sh("cat /proc/console") or "").splitlines() if re.search(r"echo|squelch|held|overflow|mute", l)), flush=True)
+        print("[usb] info: /dev/usb/stats: " + " ".join(l.strip() for l in usbfile(uart).splitlines()), flush=True)
     f = usbfile(uart)
     check(re.search(r"^console_muted 1$", f, re.M) is not None, "... /dev/usb/ctl, stats: the echoing line is muted (it got %d bytes before that)" % echoed)
     pc = uart.sh("cat /proc/console") or ""
@@ -378,17 +447,77 @@ try:
     t = uart.sh("ps")
     check(t is not None and len(re.findall(r"\bproc\b.*\bhamsh$", t, re.M)) == 1, "... one shell: nothing printed was run")
     # the host opens the port again, raw this time (DTR 0 then 1)
+    m = re.search(r"^port_opens (\d+)$", usbfile(uart), re.M)
+    opens = int(m.group(1)) if m else 0
     cmd("sysbus.usbd Dtr false")
     cmd("sysbus.usbd Dtr true")
-    uart.pump(1.5)
+    usbfile_until(uart, r"^port_opens (?!%d$)\d+$" % opens)          # the driver saw it opened afresh
     t = usb.sh("echo heard-again-after-reopen")
     check(t is not None and "\nheard-again-after-reopen\n" in t, "the port opened afresh: the USB line is heard again and gets output")
     f = usbfile(uart)
     check(re.search(r"^console_muted 0$", f, re.M) is not None, "... /dev/usb/ctl, stats: not muted")
+    # One burst of output (a command's answer, then silence) echoed by a
+    # USB host that stalls 1 s before each echo:
+    # late in the device's time, at once in the host's frames, which the
+    # filter counts this line in.  (Until 2026-12-05 the window was 200 of
+    # the device's milliseconds: the echo came after it and was typed in.)
+    # The line is typed and entered with the echo off (its redraws would
+    # start heads of their own); the echo goes on once the USB host has the
+    # whole line, while the sleep runs: the answer is the only burst.
+    def uptime():
+        t = uart.sh("cat /proc/uptime /proc/console") or ""
+        m = re.search(r"^(\d+\.\d+) ", t, re.M)
+        c = re.search(r"^echo_clock_usb:\s+(\d+)", t, re.M)
+        clocks.append(c.group(1) if c else "?")
+        return float(m.group(1)) if m else 0.0
+    clocks = []
+    up0, w0 = uptime(), time.monotonic()
+    u0 = len(uart.buf)
+    s0 = len(usb.buf)
+    uart.send(b"sleep 5 ; echo one-burst-then-silence\r")
+    end = time.monotonic() + 60
+    while time.monotonic() < end and not re.search(r"sleep 5 ; echo one-burst-then-silence\s*\n", usb.text(s0)):
+        uart.pump(0.05); usb.pump(0.05)
+    quiet, last = time.monotonic(), len(usb.buf)
+    while time.monotonic() - quiet < 0.5 and time.monotonic() < end:     # Enter's newline and the last redraw: all in
+        uart.pump(0.05); usb.pump(0.05)
+        if len(usb.buf) != last:
+            quiet, last = time.monotonic(), len(usb.buf)
+    cmd("sysbus.usbd TtyEcho true 1000")
+    end = time.monotonic() + 60
+    while time.monotonic() < end and not re.search(r"^one-burst-then-silence\s*$", uart.text(u0), re.M):
+        uart.pump(0.05); usb.pump(0.05)
+    t = uart.text(u0)
+    usb.pump(1.0)
+    host_drained(uart, usb, 30)
+    cmd("sysbus.usbd TtyEcho false")
+    uart.pump(1.0)
+    f = usbfile(uart)
+    after = uart.text(u0)
+    ps = uart.sh("ps") or ""
+    up1, w1 = uptime(), time.monotonic()
+    print("[usb] info: the device's clock ran %.1f s in %.1f s of this PC's; the USB line's (frames): %s" % (up1 - up0, w1 - w0, " ".join(clocks)), flush=True)
+    check(re.search(r"^one-burst-then-silence\s*$", t, re.M) is not None and re.search(r"^console_muted 1$", f, re.M) is not None
+          and "not a variable or command" not in after and len(re.findall(r"\bproc\b.*\bhamsh$", ps, re.M)) == 1,
+          "a USB host echoing one burst of output 1 s late in our time (stalled, no frames): recognised, the line muted, nothing run")
+    if re.search(r"^console_muted 1$", f, re.M) is None or "not a variable or command" in after:
+        print("[usb] info: the UART after it: %r" % after[:1500], flush=True)
+        print("[usb] info: the USB line after it: %r" % usb.text(s0)[-600:], flush=True)
+        print("[usb] info: /proc/console: " + " ".join(l.strip() for l in (uart.sh("cat /proc/console") or "").splitlines() if re.search(r"echo|squelch|held|overflow|mute", l)), flush=True)
+        print("[usb] info: /dev/usb/stats: " + " ".join(l.strip() for l in f.splitlines()), flush=True)
+    m = re.search(r"^port_opens (\d+)$", f, re.M)
+    opens = int(m.group(1)) if m else 0
+    cmd("sysbus.usbd Dtr false")
+    cmd("sysbus.usbd Dtr true")
+    usbfile_until(uart, r"^port_opens (?!%d$)\d+$" % opens)
+    t = usb.sh("echo heard-after-the-burst")
+    check(t is not None and "\nheard-after-the-burst\n" in t, "... the port opened afresh: heard again")
     # the other way round: the UART's host echoes, commands are typed on USB
     ref = [typed(usb, uart, c, False) for c in session]
     uart.pump(1.0)
-    got = [typed(usb, uart, c, True) for c in session]
+    cmd("sysbus.uart0 TtyEcho true")
+    got = [typed(usb, uart, c, False) for c in session]
+    cmd("sysbus.uart0 TtyEcho false")
     same = all(r is not None for r in ref) and got == ref
     check(same, "UART host echoing everything back: the USB session answers byte for byte as without it (%d commands)" % len(session))
     if not same:
@@ -397,8 +526,10 @@ try:
                 print("    without the echo: %r\n    with it:          %r" % (r, g))
     pc = usb.sh("cat /proc/console") or ""
     check(re.search(r"^echo_muted_uart:\s+1$", pc, re.M) is not None, "... /proc/console: the UART muted")
-    # the UART has no 'opened afresh' signal: after half a second of silence a typed byte is input
-    uart.pump(1.0)
+    # the UART has no 'opened afresh' signal: after half a second of silence a typed byte is input.
+    # The second of silence is the device's (a sleep there), not this script's, which a loaded
+    # PC may not give the device.
+    usb.sh("sleep 1")
     t = uart.sh("echo uart-heard-again")
     check(t is not None and "\nuart-heard-again\n" in t, "the UART silent for a while, then typed on: heard again")
     t = usb.sh("ps")
@@ -406,8 +537,7 @@ try:
     # ---- the cable pulled ----
     opened_before = sum("the port is open" in l for l in hostlog())
     cmd("sysbus.power Vbus false")
-    uart.pump(1.0)
-    f = usbfile(uart)
+    f = usbfile_until(uart, r"state off")
     check("state off (no VBUS)" in f, "cable pulled: the controller is off")
     t = uart.sh("ls /bin | wc")
     check(t is not None and re.search(r"^%d %d \d+$" % (NPROG, NPROG), t, re.M), "... and the UART console goes on")
@@ -426,10 +556,11 @@ try:
     print("[usb] host to device %d bytes, device to host %d bytes, %d empty packets, %d setups, %d bus resets" % (
         num("sysbus.usbd BytesToDevice"), num("sysbus.usbd BytesFromDevice"), num("sysbus.usbd EmptyPackets"),
         num("sysbus.usbd Setups"), num("sysbus.usbd Resets")), flush=True)
-    usb.s.close()
-    uart.s.close()
     # ---- the host tool on the USB line: the shared console and 9P ----
     if os.environ.get("USB_NO_MUX", "0") != "1":
+        print("[usb] info: before the host tool: " + " ".join(re.findall(r"^(?:dropped_out|gave_up\w*|lost_open) \d+$", usbfile(uart), re.M)), flush=True)
+        usb.s.close()
+        uart.s.close()
         r = subprocess.run([sys.executable, "-I", "tests/9p/mux_test.py", "--tcp", "127.0.0.1:%d" % hport,
                             os.path.join(BUILD, "user"), os.path.join(OUT, "mux"), "--small", "--halt"],
                            cwd=ROOT, capture_output=True, text=True)
@@ -439,6 +570,16 @@ try:
         for l in bad[:8]:
             print("    " + l[:200])
         check(r.returncode == 0 and oks >= 30, "tests/9p/mux_test.py with the host tool on the USB line: %d checks passed, status %d" % (oks, r.returncode))
+        if r.returncode != 0:
+            for _ in range(3):                # where the processor is (a hang), three times a second apart
+                print("[usb] info: QEMU: " + cmd("sysbus.usbd QemuRegs"), flush=True)
+                time.sleep(1)
+            try:                              # the device's own counters, for a post-mortem
+                u2 = Line(uport, "uart2")
+                u2.send(b"\r")
+                print("[usb] info: after the host tool: " + (u2.sh("cat /dev/usb/stats /proc/console", 30) or "").replace("\n", " | ")[:1500], flush=True)
+            except (OSError, SystemExit) as ex:
+                print("[usb] info: no counters after the host tool: %s" % ex, flush=True)
         rules = num("sysbus.usbd Rules")
         check(rules == 0, "... and still no broken rule: %d" % rules)
 finally:

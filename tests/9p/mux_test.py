@@ -495,6 +495,18 @@ def main(argv):
     except hm9p.P9Error as ex:
         check(False, "the session broke: %s" % ex)
         sys.stderr.write(repr(bytes(tr.log[-400:])) + "\n")
+        try:
+            for n in d.notes:                 # what the host tool saw go wrong
+                print("[mux] note: %s" % n)
+        except NameError:
+            pass
+        try:                                  # the device's counters, over the plain console it fell back to
+            time.sleep(2.0)
+            tr.write(b"\rcat /dev/usb/stats ; echo stats-end\r")
+            got = tr.read_until(b"stats-end\r\n", 20)
+            print("[mux] info: device after the break: %r" % got[-700:])
+        except Exception as ex2:             # (a post-mortem only)
+            print("[mux] info: no counters: %s" % ex2)
     finally:
         try:
             tr.close()

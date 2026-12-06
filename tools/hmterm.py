@@ -245,10 +245,11 @@ class Mux:
                 break
             p = bytes(self.rx[4:4 + n])
             if binascii.crc_hqx(p, c) != self.rx[4 + n] | (self.rx[5 + n] << 8):
+                bad = bytes(self.rx[:6 + n + 16]).hex()
                 plain.append(self.rx[0])
                 del self.rx[:1]
                 if self.up:
-                    self._broken("a frame from the device failed its check")
+                    self._broken("a frame from the device failed its check (%d bytes, then 16 more: %s)" % (6 + n, bad))
                 continue
             del self.rx[:6 + n]
             self.rx_since = now

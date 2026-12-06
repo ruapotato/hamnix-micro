@@ -2,8 +2,8 @@
 # Copyright (C) 2026 David Hamner
 """board_patch.py BOARD_AD: the QEMU board file of the USB system test
 (tests/imxrt/usbsys.sh, through t41image.sh's T41_BOARD_EXTRA) gets the
-Teensy's second console line on USB: board_console_line, _epoch, _putc and
-_rx_throttle as boards/teensy41/board.ad has them (copied from there, so
+Teensy's second console line on USB: board_console_line, _epoch, _clock,
+_putc and _rx_throttle as boards/teensy41/board.ad has them (copied from there, so
 the test runs the Teensy's own console wiring)."""
 import re, sys
 
@@ -18,14 +18,14 @@ def fn(src, name):
     return m.group(0)
 
 
-for name in ('board_console_line', 'board_console_epoch', 'board_console_putc'):
+for name in ('board_console_line', 'board_console_epoch', 'board_console_clock', 'board_console_putc'):
     q = q.replace(fn(q, name), fn(t, name).replace('lpuart_putc(LPUART6_BASE, c)', '_uart0_putc(c)'))
 # the throttle: the USB line held as on the Teensy, the UART as on this board
 old = fn(q, 'board_console_rx_throttle')
 q = q.replace(old, old.replace('def board_console_rx_throttle(on: uint32):\n',
                                'def board_console_rx_throttle(on: uint32):\n    if CONSOLE_USB != 0:\n        usb_cons_hold(cast[uint32](on != 0))     # tests/imxrt/usbsys: as boards/teensy41/board.ad\n'))
 q = q.replace('from kernel.cpu import mmio_read32, mmio_write32\n',
-              'from kernel.cpu import mmio_read32, mmio_write32\nfrom drivers.usb.acm import usb_cons_putc, usb_cons_hold, usb_cons_opens\n', 1)
+              'from kernel.cpu import mmio_read32, mmio_write32\nfrom drivers.usb.acm import usb_cons_putc, usb_cons_hold, usb_cons_opens, usb_cons_clock\n', 1)
 q += '''
 
 # tests/imxrt/usbsys/board_patch.py: the Teensy's console lines

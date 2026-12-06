@@ -80,7 +80,7 @@ from kernel.exit import exit_report_hook, exit_report_set
 from kernel.print import kmsg_hold, kmsg_release, kmsg_store, kmsg_take, kmsg_pending, kputs, kput_u64
 from drivers.tty.conmux import mux_leave_drops, mux_init, mux_on, mux_leave_req, mux_work, mux_session, mux_idle, mux_last_rx, mux_share_want, mux_share_on, mux_grace_until, mux_fbuf, mux_rxn, mux_echo_n, mux_rx_byte, mux_frame_out, mux_ctl_out, mux_hello_out, mux_flags, mux_ack_due, mux_ack_out, mux_used0, mux_ring_get, mux_reset_take, mux_reset_set, mux_reader, mux_touch, mux_work_done, mux_echo_put, mux_echo_take, mux_enter_state, mux_leave_state, mux_request_leave, mux_wq, MUX_MAXP, MUX_WK_HELLO, MUX_WK_PONG, MUX_WK_SHARE, MUX_END_QUIT, MUX_END_SILENCE, MUX_END_GARBAGE, MUX_SQUELCH
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock
-from board.board import board_console_putc, board_console_rx_ready, board_console_getc, board_console_rx_irq_enable, board_console_rx_irq_ack, board_console_rx_throttle, board_console_tee, board_console_line, board_console_epoch
+from board.board import board_console_putc, board_console_rx_ready, board_console_getc, board_console_rx_irq_enable, board_console_rx_irq_ack, board_console_rx_throttle, board_console_tee, board_console_line, board_console_epoch, board_console_clock
 
 CON_RING: uint32 = 1024
 CON_LINE: uint32 = 256
@@ -184,15 +184,18 @@ con_tmp: Array[64, uint8]          # ... and echo or held messages on their way 
 EC_HEAD: uint32 = 24
 EC_WINDOW: uint64 = 200
 EC_HOLD: uint64 = 30
+EC_CAP: uint64 = 5000               # ms: a window or a hold never outlasts this, on a line whose clock has stopped
 EC_K: uint32 = 8
 EC_MIN: uint32 = 4
 ec_head: Array[24, uint8]
 ec_len: uint32 = 0
 ec_t: uint64 = 0                    # tick of the head's first byte
+ec_tc: Array[2, uint64]             # ... and each line's clock then (board_console_clock)
 ec_pos: Array[2, uint32]            # per line: the head byte whose echo is expected next
 ec_sub: Array[2, uint32]            # ... and which of its two echo bytes
 ec_n: Array[2, uint32]              # ... and how many bytes are held
 ec_ht: Array[2, uint64]             # ... since when
+ec_htc: Array[2, uint64]            # ... and the line's clock then
 ec_marks: Array[2, uint32]          # ... and how many of them were the two-byte echo of a CR, an LF or a control character
 ec_skip: Array[2, uint32]           # ... 1: the head's first byte (a CR or LF) came as a typed Enter and was given; matching goes on from its LF
 ec_typed: uint32 = 0                # the line the last input byte came on (held and muted bytes not counted)
@@ -254,15 +257,44 @@ def _ec_is_echo(l: uint32, enough: uint32) -> uint32:
 
 
 # A byte a process writes to the plain console.  Thread context.
+#
+# The window and the hold are counted in each line's own clock
+# (board_console_clock): milliseconds on the UART, the host's frames on USB,
+# where the output first waits in the ring and on the bus for the host to
+# take it, and the echo comes back in the host's time, not ours (a slow
+# host, the emulator's over a slow link on a loaded PC, saw its echo come
+# after 200 of our milliseconds and taken as typed: the echo of a CR ran
+# the line being typed).  EC_CAP of our milliseconds ends either on a line
+# whose clock has stopped (no host, a suspended bus).
+def _ec_clock(l: uint32) -> uint64:
+    c: uint64 = board_console_clock(l)
+    if c == 0xFFFFFFFFFFFFFFFF:     # the board's word for "your milliseconds"
+        return sched_now()
+    return c
+
+
+# For /proc/console: line l's clock now.
+def console_ec_clock(l: uint32) -> uint64:
+    return _ec_clock(l)
+
+
+def _ec_over(l: uint32, tc: uint64, t: uint64, lim: uint64) -> uint32:
+    if _ec_clock(l) - tc >= lim or sched_now() - t >= EC_CAP:
+        return 1
+    return 0
+
+
 def _ec_tx(c: uint32):
     if ec_on == 0:
         return
     irq: uint32 = cpu_irq_save()
     if ec_len != 0 and ec_n[0] == 0 and ec_n[1] == 0:
-        if sched_now() - ec_t > EC_WINDOW:
+        if _ec_over(0, ec_tc[0], ec_t, EC_WINDOW + 1) != 0 and _ec_over(1, ec_tc[1], ec_t, EC_WINDOW + 1) != 0:
             ec_len = 0
     if ec_len == 0:
         ec_t = sched_now()
+        ec_tc[0] = _ec_clock(0)
+        ec_tc[1] = _ec_clock(1)
         ec_pos[0] = 0
         ec_sub[0] = 0
         ec_pos[1] = 0
@@ -360,7 +392,7 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
     if ec_len == 0:
         return 0
     now: uint64 = sched_now()
-    if ec_n[l] == 0 and now - ec_t > EC_WINDOW:
+    if ec_n[l] == 0 and _ec_over(l, ec_tc[l], ec_t, EC_WINDOW + 1) != 0:
         return 0
     if ec_n[l] != 0 and ec_pos[l] >= ec_len:
         if _ec_is_echo(l, EC_MIN) != 0:
@@ -376,6 +408,7 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
             return 0
         if ec_n[l] == 0:
             ec_ht[l] = now
+            ec_htc[l] = _ec_clock(l)
         _ec_step(l)
         if _ec_is_echo(l, EC_K) != 0:
             _ec_confirm(l)
@@ -388,6 +421,7 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
     _ec_flush(l)
     if ec_len != 0 and c == _ec_expect(l):
         ec_ht[l] = now
+        ec_htc[l] = _ec_clock(l)
         _ec_step(l)
         return 1
     return 0
@@ -402,7 +436,7 @@ def _ec_timeout():
     l: uint32 = 0
     while l < 2:
         if ec_n[l] != 0:
-            if now - ec_ht[l] >= EC_HOLD:
+            if _ec_over(l, ec_htc[l], ec_ht[l], EC_HOLD) != 0:
                 if ec_pos[l] >= ec_len and _ec_is_echo(l, EC_MIN) != 0:
                     _ec_confirm(l)
                 else:
@@ -425,6 +459,7 @@ def _wire_off():
 # Once a second, from the reaper thread: has the other side of a wire
 # session been silent for too long?
 def _con_watchdog(arg: uint64) -> int64:
+    board_console_clock(1)          # read at least once a second (a counter that wraps: board.ad)
     if ec_n[0] != 0 or ec_n[1] != 0:
         _ec_timeout()
     if ec_muted[0] != 0 or ec_muted[1] != 0:

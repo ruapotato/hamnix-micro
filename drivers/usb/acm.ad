@@ -57,6 +57,9 @@ usb_cons_rx_n: uint32 = 0
 cons_n_rx: uint64 = 0
 cons_n_tx: uint64 = 0
 cons_n_dropped: uint64 = 0
+cons_n_gaveup: uint64 = 0    # times the writer gave the host up (_host_wait: it took nothing for 20 of its frames, or no frame came for 1 s)
+cons_n_dead: uint64 = 0      # ... of which: no frame from the host for 1 s (else: frames with nothing taken)
+cons_n_lost: uint64 = 0      # bytes dropped while it was given up (with the port open: what a reader on the host missed)
 cons_n_done: uint32 = 0       # packets the host has taken
 
 
@@ -155,6 +158,12 @@ def acm_in_done(f: uint32, ep: uint32):
     _tx_start()
 
 
+# The bus resumed: what the ring holds goes (a transfer that ended in the
+# poll that saw the suspend could not start the next one).
+def acm_resume():
+    _tx_start()
+
+
 def acm_out_done(f: uint32, n: uint32):
     cons_rx_busy = 0
     cons_n_rx = cons_n_rx + cast[uint64](n)
@@ -162,6 +171,24 @@ def acm_out_done(f: uint32, n: uint32):
         usb_cons_rx_n = n
         usb_cons_rx_fn(cast[uint64](&cons_rx[0]))
     _rx_post()
+
+
+# The host's frames, counted since boot from the 11-bit frame number (the
+# console's echo filter waits in them: drivers/tty/console.ad).  Read at
+# least once every 2048 frames or the count falls short (the console reads
+# it once a second).
+cons_fclk: uint64 = 0
+cons_flast: uint32 = 0
+
+
+def usb_cons_clock() -> uint64:
+    irq: uint32 = cpu_irq_save()
+    f: uint32 = dc_frame()
+    cons_fclk = cons_fclk + cast[uint64]((f - cons_flast) & 0x7FF)
+    cons_flast = f
+    v: uint64 = cons_fclk
+    cpu_irq_restore(irq)
+    return v
 
 
 # 1 when a byte written now reaches a host: configured and the port open.
@@ -193,12 +220,21 @@ def _host_wait(empty: uint32, irq: uint32) -> uint32:
     while usb_cons_ready() != 0:
         if (empty == 0 and cons_count < TXRING) or (empty != 0 and cons_count == 0 and cons_busy == 0):
             return 1
+        _tx_start()                 # nothing in flight (a transfer that ended while the bus was suspended): send
+        # The frame number first, then what the controller has to say: a
+        # packet taken in those frames is seen before they are counted.
+        # Idle frames count from the last packet taken (a controller that
+        # reports its frames in bursts -- the model over a slow link -- must
+        # not have the frames of a burst counted as idle when a packet went
+        # in them).
+        f: uint32 = dc_frame()
         dc_poll()
         if cons_n_done != d0:
             d0 = cons_n_done
             idle = 0
-        f: uint32 = dc_frame()
-        if f != f0:
+            f0 = f
+            still = 0
+        elif f != f0:
             idle = idle + ((f - f0) & 0x7FF)
             f0 = f
             still = 0
@@ -210,7 +246,10 @@ def _host_wait(empty: uint32, irq: uint32) -> uint32:
                 cpu_irq_save()
             else:
                 dc_delay_us(50)
-        if idle >= TX_WAIT_FRAMES or still >= TX_DEAD_STEPS:
+        if idle >= TX_WAIT_FRAMES:
+            return 0
+        if still >= TX_DEAD_STEPS:
+            cons_n_dead = cons_n_dead + 1
             return 0
     return 0
     return 0
@@ -226,10 +265,14 @@ def usb_cons_putc(c: uint32):
         return
     irq: uint32 = cpu_irq_save()
     if cons_count >= TXRING:
+        _tx_start()                 # a full ring with nothing in flight is started first
         if cons_stalled == 0 and _host_wait(0, irq) == 0:
             cons_stalled = 1
+            cons_n_gaveup = cons_n_gaveup + 1
         if cons_count >= TXRING or usb_state != USB_CONFIGURED:
             cons_n_dropped = cons_n_dropped + 1
+            if cons_stalled != 0:
+                cons_n_lost = cons_n_lost + 1
             cpu_irq_restore(irq)
             return
     cons_ring[(cons_head + cons_count) & (TXRING - 1)] = cast[uint8](c)
@@ -282,10 +325,18 @@ def acm_render(f: uint32, o: Ptr[DtOut]):
     dt_u(o, cast[uint64](acm_dtr[0]))
     dt_s(o, "\nconsole_muted ")
     dt_u(o, cast[uint64](ec_muted[1]))      # its host echoed the output back (drivers/tty/console.ad)
+    dt_s(o, "\nport_opens ")
+    dt_u(o, cast[uint64](usb_cons_opens))   # opened afresh: DTR 0 -> 1, bus resets, the cable
     dt_s(o, "\nbytes_in ")
     dt_u(o, cons_n_rx)
     dt_s(o, "\nbytes_out ")
     dt_u(o, cons_n_tx)
     dt_s(o, "\ndropped_out ")
     dt_u(o, cons_n_dropped)
+    dt_s(o, "\ngave_up ")
+    dt_u(o, cons_n_gaveup)
+    dt_s(o, "\ngave_up_no_frames ")
+    dt_u(o, cons_n_dead)
+    dt_s(o, "\nlost_open ")
+    dt_u(o, cons_n_lost)
     dt_c(o, 10)

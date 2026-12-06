@@ -22,7 +22,7 @@ feather-legacy) run with RENODE pointing here (tests/imxrt/usbsys.sh).  It
     the Feather's Renode model (tests/nrf52/renode/HmNrfUsbd.cs in the tag
     feather-legacy: "HmNrfUsbd host: ...", which the tests grep);
   * answers Renode's monitor on MPORT for the commands those tests use:
-    start, quit, logLevel, sysbus.power Vbus, sysbus.usbd Dtr, Suspend,
+    start, quit, logLevel, sysbus.power Vbus, sysbus.usbd Dtr, Suspend [late],
     Resume, Probe, HostPacket, HostSend, HostSendZlp, HostRecv, HostCtl,
     HostCtlResult, ConfigDesc, Rules, Resets, Setups, BytesToDevice,
     BytesFromDevice, EmptyPackets; and, for tests/imxrt/usb_t41_test.py,
@@ -40,6 +40,7 @@ EMULATOR ONLY: the model is the same reading of NXP's manual as the driver.
 import os, re, select, socket, subprocess, sys, time
 
 A5 = 0xA5
+F_AHEAD = 2                          # 'F' frames (10 ms of frames each) on the link at most
 
 
 def log(s):
@@ -56,12 +57,31 @@ class Ctl:
         self.stage = 0
         self.sent = 0
         self.t0 = time.monotonic()
+        self.f0 = 0
         self.tog = 1
 
 
 class Xfer:
     def __init__(self, data, zlp):
         self.data, self.zlp, self.sent = data, zlp, 0
+
+
+def tty_echo(b):
+    """What a Linux terminal line in its default mode (icrnl echo echoctl
+    onlcr) sends back for the bytes b it receives."""
+    o = bytearray()
+    for c in b:
+        if c in (13, 10):
+            o += b"\r\n"
+        elif c == 9:
+            o.append(9)
+        elif c < 32:
+            o += bytes([94, c ^ 64])
+        elif c == 127:
+            o += b"^?"
+        else:
+            o.append(c)
+    return bytes(o)
 
 
 def hx(b):
@@ -75,6 +95,25 @@ class Host:
         self.resets = self.setups = 0
         self.bytes_to = self.bytes_from = self.empty = 0
         self.host_packet = 64
+        # The link to the device is QEMU's second UART, about 4 KB/s, and slower
+        # when the PC is loaded; a host that wrote a frame's tokens every
+        # millisecond regardless queued seconds of them in front of a SETUP or a
+        # data packet, and told the device of frames it had not yet seen.  So
+        # the frames are paced by the device: each 'F' is answered with 'f' when
+        # the model takes it, and a frame happens only while at most F_AHEAD of
+        # them (F_AHEAD * 10 ms of tokens) are on their way.  A host whose frames
+        # come late is what a loaded PC is; the device waits for those in their
+        # own count (drivers/usb/acm.ad _host_wait).
+        self.in_reset = False
+        self.stale = 0                   # packets the device sent before it saw a reset, dropped
+        self.f_sent = 0
+        self.f_acked = 0
+        self.last_mask = 0
+        self.frames = 0                  # frames that happened (a control request's time limit counts these)
+        self.tty_echo = False            # TtyEcho: the console's port echoes what it gets, as Linux's line discipline does
+        self.tty_echo_stall = 0.0        # TtyEcho true MS: this host's USB side stops MS ms (no frames, nothing sent) before each echo
+        self.frozen_until = 0.0          # ... until when (the UART goes on)
+        self.hold_in = False             # HoldIn: the console's IN endpoint not polled (what the device writes stays in its ring)
         self.sof = 0                     # frames not yet told to the device ('F')
         self.dtr = True
         self.cfg = b""
@@ -91,6 +130,7 @@ class Host:
 
     def detach_state(self):
         self.present = False
+        self.in_reset = True             # packets still on the link from before are not taken (until 'P')
         self.state = 0
         self.settle = 0
         self.queue = []
@@ -142,6 +182,15 @@ class Host:
             self.rules += 1
             log("HmNrfUsbd: RULE " + p.decode("latin1"))
             return
+        if t == "L":
+            w = [int.from_bytes(p[i:i + 4], "little") for i in range(0, len(p) - 3, 4)]
+            what = {1: "a SETUP taken: USBSTS %x USBINTR %x dQH0 caps %x", 2: "endpoint 0 IN primed: %d bytes, ENDPTSTAT %x %x",
+                    3: "ENDPTSETUPSTAT cleared by the driver: %x, left %x %x"}.get(w[0], "?%x %x %x")
+            log("HmNrfUsbd: model: " + (what % tuple(w[1:4])) + " FRINDEX %x" % w[4])
+            return
+        if t == "f":
+            self.f_acked += 1                     # the model has taken one of our 'F' frames
+            return
         if t == "C":
             if p[0]:
                 if not self.present:
@@ -155,6 +204,7 @@ class Host:
             self.epin, self.epout = p[0], p[1]
             return
         if t == "P":
+            self.in_reset = False
             self.speed = p[0]
             self.say("bus reset ended: %s speed" % ("high" if p[0] == 2 else "full"))
             return
@@ -173,6 +223,11 @@ class Host:
             self.out_wait_y[ep & 7] = False
             return
         if t == "D":
+            if self.in_reset:
+                # sent before the device saw our reset, still on the slow link
+                # when the reset began: on a bus no packet crosses a reset
+                self.stale += 1
+                return
             self.on_in(ep & 7, p[0], bytes(p[1:]))
             return
         if t == "T" and (ep & 0x80):
@@ -220,6 +275,13 @@ class Host:
             return
         if n == self.consIn and self.consIn:
             self.cons_rx += data
+            if self.tty_echo:
+                if self.tty_echo_stall and data:
+                    # a USB host stalled between taking the packet and
+                    # echoing it: the device's time goes on, the host's
+                    # frames do not (tick); the echo goes when it is over
+                    self.frozen_until = time.monotonic() + self.tty_echo_stall
+                self.hostOut += tty_echo(data)    # a PC port in its default mode: the kernel echoes at once
             self.bytes_from += len(data)
             if not data:
                 self.empty += 1
@@ -454,16 +516,22 @@ class Host:
         keep = self.dtr
         self.detach_state()
         self.drop_data()
+        self.in_reset = True
         self.dtr = keep
         self.present = True
         self.state = 0
         self.settle = 19
 
-    def suspend(self):
+    def suspend(self, late=False):
         if self.state != 2:
             return
         self.suspended = True
-        self.frame("U", 0, b"\x01")
+        if late and self.consIn:
+            # the console's IN tokens of a last frame taken and the bus
+            # suspended, before the device's driver runs (the model does both)
+            self.frame("U", 0, bytes([2, self.consIn]))
+        else:
+            self.frame("U", 0, b"\x01")
         self.say("the bus is suspended")
 
     def resume(self):
@@ -490,6 +558,7 @@ class Host:
             self.tog_in = [0] * 8
             self.tog_out = [0] * 8
             self.frame("R", 0, b"\x01")            # a bus reset; this host could do high speed
+            self.in_reset = True                   # until the device says it saw it ('P')
             self.resets += 1
             self.say("a device appeared: bus reset")
             self.state, self.settle = 1, 0
@@ -502,23 +571,30 @@ class Host:
             self.enumerate()
         if self.suspended:
             return
+        if self.frozen_until and time.monotonic() < self.frozen_until:
+            return                                # stalled (TtyEcho true MS): no frame, no packet
+        if self.f_sent - self.f_acked >= F_AHEAD:
+            return                                # the link is full: this frame does not happen yet
+        self.frames += 1
         # start-of-frame: the device's FRINDEX, its clock for waiting on us,
         # told every 10 frames with how many passed (one link frame a
         # millisecond more would crowd the emulated UART)
         self.sof += 1
         if self.sof >= 10:
             self.frame("F", 0, bytes([self.sof]))
+            self.f_sent += 1
             self.sof = 0
         now = time.monotonic()
         if self.cur is None and self.queue:
             self.cur = self.queue.pop(0)
             self.cur.t0 = now
+            self.cur.f0 = self.frames
             self.setups += 1
             c = self.cur
             self.frame("S", 0, bytes([c.bm, c.req, c.val & 0xFF, c.val >> 8, c.idx & 0xFF, c.idx >> 8, c.ln & 0xFF, c.ln >> 8]))
         if self.cur is not None:
             c = self.cur
-            if now - c.t0 > 3.0:
+            if self.frames - c.f0 > 3000:              # 3 s of frames that happened
                 self.say("BAD: %s: no answer in 3 s (stage %d)" % (c.name, c.stage))
                 self.cur = None
                 self.arm(0, False)
@@ -539,11 +615,13 @@ class Host:
         for e in range(1, 8):
             want = bool((self.epin >> e) & 1)
             if e == ci and ci:
-                want = want and self.port_open
+                want = want and self.port_open and not self.hold_in
             if want:
                 mask |= 1 << e
-        if mask:
-            self.frame("I", 0, bytes([mask, 8]))  # up to eight packets an endpoint a frame
+        if mask or self.last_mask:
+            self.frame("I", 0, bytes([mask, 8]))  # up to eight packets an endpoint a frame (and once with
+                                                  # none: the model forgets the tokens of the last one)
+        self.last_mask = mask
         retry = self.out_pending_retry
         for e in range(1, 8):
             if self.out_busy[e] is not None or self.out_stalled[e] or not (self.epout >> e) & 1:
@@ -594,6 +672,7 @@ class Fake:
         self.elf = os.environ["T41USB_ELF"]
         self.qemu = os.environ.get("T41USB_QEMU", "qemu-system-arm")
         self.socks = {}
+        self.uart_echo = False           # sysbus.uart0 TtyEcho
         self.listen = {}
         for name, port in (("mon", self.mport), ("term", self.uport), ("usbterm", self.hport), ("qcons", 0), ("qlink", 0)):
             if port is None:
@@ -630,7 +709,8 @@ class Fake:
     def start_qemu(self):
         cport = self.listen["qcons"].getsockname()[1]
         lport = self.listen["qlink"].getsockname()[1]
-        self.proc = subprocess.Popen([self.qemu, "-M", "mps2-an500", "-nographic", "-monitor", "none", "-no-reboot",
+        self.qmon = os.path.join(os.path.dirname(os.path.abspath(self.elf)), "qemu-monitor.%d.sock" % os.getpid())
+        self.proc = subprocess.Popen([self.qemu, "-M", "mps2-an500", "-nographic", "-monitor", "unix:%s,server=on,wait=off" % self.qmon, "-no-reboot",
                                       "-serial", "tcp:127.0.0.1:%d" % cport, "-serial", "tcp:127.0.0.1:%d" % lport,
                                       "-kernel", self.elf], stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stdout)
 
@@ -646,6 +726,8 @@ class Fake:
                 self.start_qemu()
         elif w[0] == "quit":
             self.running = False
+        elif w[0] == "sysbus.uart0" and len(w) >= 3 and w[1] == "TtyEcho":
+            self.uart_echo = w[2] == "true"      # the UART's PC side echoes what it gets, at once
         elif w[0] == "sysbus.power" and len(w) >= 3 and w[1] == "Vbus":
             h.set_vbus(w[2] == "true")
         elif w[0] == "sysbus.usbd" and len(w) >= 2:
@@ -653,11 +735,20 @@ class Fake:
             if c == "Dtr":
                 h.set_dtr(w[2] == "true")
             elif c == "Suspend":
-                h.suspend()
+                h.suspend(len(w) >= 3 and w[2] == "late")
             elif c == "Resume":
                 h.resume()
             elif c == "Probe":
                 h.probe()
+            elif c == "TtyEcho" and len(w) >= 3:
+                h.tty_echo = w[2] == "true"
+                h.tty_echo_stall = int(w[3]) / 1000.0 if len(w) >= 4 else 0.0
+            elif c == "QemuRegs":
+                out = '"%s"' % self.qemu_regs().replace("\n", " ; ")
+            elif c == "HostPending":
+                out = str(len(h.hostOut) + sum(1 for x in h.out_busy if x is not None))
+            elif c == "HoldIn" and len(w) >= 3:
+                h.hold_in = w[2] == "true"       # no IN tokens to the console's endpoint meanwhile
             elif c == "HostPacket" and len(w) >= 3:
                 h.host_packet = int(w[2], 0)
             elif c == "HostPacket":
@@ -727,18 +818,15 @@ class Fake:
                 if name:
                     c, _ = s.accept()
                     c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    if name[0] in ("term", "usbterm"):
+                        c.setblocking(False)          # (to/flush: never wait for a client)
                     old = self.conn.get(name[0])
                     if old is not None:
                         old.close()              # a client that went away and came back before its end was read
                     self.conn[name[0]] = c
                     if name[0] == "mon":
                         self.mon_out("Renode stand-in for the Teensy USB test (tests/imxrt/usbsys_renode.py)\r\n(monitor) ")
-                    if name[0] in self.pend and self.pend[name[0]]:
-                        try:
-                            c.sendall(bytes(self.pend[name[0]]))
-                        except OSError:
-                            pass
-                        self.pend[name[0]] = bytearray()
+                    self.flush()
                     continue
                 name = [k for k, v in self.conn.items() if v is s]
                 if not name:
@@ -746,6 +834,8 @@ class Fake:
                 name = name[0]
                 try:
                     d = s.recv(65536)
+                except BlockingIOError:
+                    continue
                 except OSError:
                     d = b""
                 if not d:
@@ -770,12 +860,15 @@ class Fake:
                     self.host.hostOut += d
                 elif name == "qcons":
                     self.to("term", d)
+                    if self.uart_echo:
+                        s.sendall(tty_echo(d))
                 elif name == "qlink":
                     self.linkbuf += d
                     self.parse_link()
             if self.host.cons_rx:
                 self.to("usbterm", bytes(self.host.cons_rx))
                 self.host.cons_rx = bytearray()
+            self.flush()
             now = time.monotonic()
             while now - last >= 0.001:
                 last += 0.001
@@ -791,15 +884,46 @@ class Fake:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
 
-    def to(self, name, d):
-        c = self.conn.get(name)
-        if c is None:
-            self.pend[name] += d
-            return
+    def qemu_regs(self):
+        """QEMU's 'info registers' (where the processor is: for a run that hung)."""
         try:
-            c.sendall(d)
-        except OSError:
-            pass
+            m = socket.socket(socket.AF_UNIX)
+            m.settimeout(3)
+            m.connect(self.qmon)
+            m.sendall(b"info registers\n")
+            got = b""
+            end = time.monotonic() + 3
+            while time.monotonic() < end and b"PSP" not in got:
+                try:
+                    got += m.recv(65536)
+                except socket.timeout:
+                    break
+            m.close()
+            t = got.decode("latin1")
+            return " ".join(w for w in re.findall(r"R1[45]=[0-9a-f]+|PC=[0-9a-f]+|XPSR=[0-9a-f]+|MSP=[0-9a-f]+|PSP=[0-9a-f]+|PRIMASK [0-9]|BASEPRI [0-9a-f]+", t)) or t[-300:]
+        except OSError as ex:
+            return "no QEMU monitor: %s" % ex
+
+    def to(self, name, d):
+        """Bytes for a client (the console lines): queued, and sent as the
+        client takes them (flush).  A blocking send to a test that is busy
+        waiting for this monitor's answer stopped both: "the monitor does
+        not answer" on a loaded PC with a lot of console output."""
+        self.pend[name] += d
+        self.flush()
+
+    def flush(self):
+        for name in ("term", "usbterm"):
+            c = self.conn.get(name)
+            if c is None or not self.pend[name]:
+                continue
+            try:
+                n = c.send(bytes(self.pend[name][:65536]))
+                del self.pend[name][:n]
+            except BlockingIOError:
+                pass
+            except OSError:
+                self.pend[name] = bytearray()
 
     def parse_link(self):
         b = self.linkbuf

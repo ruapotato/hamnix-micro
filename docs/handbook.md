@@ -1652,7 +1652,9 @@ output as typed commands; on the real Feather this started a second shell,
 and in the emulator it ran every name `ls /bin` printed.  The console
 recognises such an echo and drops it (`drivers/tty/console.ad`, "the echo
 of the other end"): input that is exactly the echo of what a program
-printed within the last 200 ms, **and** that carries the line
+printed within the last 200 ms (on the USB line 200 of the host's frames,
+its own time: the output waits in the ring and on the bus first, and a
+slow host's echo comes late in ours), **and** that carries the line
 discipline's mark (a line end that came back as CR LF, or a control
 character as `^X`) is held back; after eight such bytes it is an echo.
 The output that starts it may begin with a CR (the shell's line editor
@@ -1871,7 +1873,9 @@ number of checks in the source).
 is Cortex-M4F code and then runs parts 5, 8, 9 and 10 again.
 
 **`make test-teensy`** (`tests/imxrt/run_all.sh`): the boot header
-against NXP's structures; register constants and pin-mux settings against
+against NXP's structures; every program of `/bin` an RWPI executable with
+nothing to relocate (`check_rwpi.sh`, which the Feather's suite checked
+before); register constants and pin-mux settings against
 NXP's device files and PJRC's pin table; the SD driver against QEMU's own
 uSDHC and SD card models; the LPUART, LPI2C, LPSPI and GPIO drivers
 against register models; and the Teensy's exact programs in QEMU in a

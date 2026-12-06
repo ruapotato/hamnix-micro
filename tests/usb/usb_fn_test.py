@@ -629,8 +629,11 @@ try:
     usb.send(b"\r")
     t = usb.sh("echo back-to-serial")
     check(t is not None and "\nback-to-serial\n" in t, "the console on the USB line works")
-    uart.pump(2.0)
+    end = time.monotonic() + 30                  # it ends some time after its line went away
     t = uart.sh("ps")
+    while time.monotonic() < end and t is not None and "exportfs" in t:
+        uart.pump(0.3)
+        t = uart.sh("ps")
     check(t is not None and "exportfs" not in t, "exportfs ended with its function")
     h = hostlog()
     bad = [l for l in h if l.startswith("BAD")]

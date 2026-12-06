@@ -36,7 +36,10 @@
 #     0 retires (the status stage); without it at once
 #   * bus reset: address 0, every prime cancelled, endpoints 1..7 disabled,
 #     URI and PCI; the speed full unless the host can do high speed and
-#     PORTSC1.PFSC is clear.  Suspend: PORTSC1.SUSP and SLI; resume: PCI
+#     PORTSC1.PFSC is clear.  Suspend: PORTSC1.SUSP and SLI; resume: PCI.
+#     'U' 2, n: the host's tokens of its last frame on IN endpoint n served
+#     and then the suspend, before the driver runs (a driver that polls
+#     late sees a transfer done and the bus suspended at once)
 #   * VBUS: OTGSC.BSV and BSVIS; the device is on the bus while VBUS, the
 #     pull-up (USBCMD.RS) and a powered PHY (PWD 0, CTRL without SFTRST and
 #     CLKGATE)
@@ -460,6 +463,8 @@ def _prime(q: uint32):
     if tot > 0 and _in_mem(cast[uint64](p0), cast[uint64](tot)) == 0:
         _rule_x("prime: a buffer outside memory", p0)
         return
+    if q == 1:
+        _log(2, tot, ub_stat, 0)
     ub_td[q] = cast[uint32](d)
     ub_total[q] = tot
     ub_done[q] = 0
@@ -488,6 +493,8 @@ def _prime(q: uint32):
     _m(h + 4)[0] = cast[uint32](d)
     if (q & 1) == 0 and ub_attached != 0:
         _send1(0x59, q >> 1, 0)         # 'Y': the host may send again
+    if (q & 1) != 0 and q > 1 and ub_icredit[q >> 1] != 0:
+        _in_service(q >> 1, ub_icredit[q >> 1])     # the host's tokens of this frame (see ub_icredit)
 
 
 # Queue q's dTD is done: the token written back, then the next one.
@@ -538,8 +545,21 @@ def _retire(q: uint32, err: uint32):
 
 # An IN token of the host for endpoint n, up to `most` packets (a frame's
 # worth): while a dTD is primed, its packets go; a stalled endpoint says so.
+# IN tokens of the host's latest frame that found nothing primed, per
+# endpoint: served when the driver primes a transfer before the host's next
+# frame of tokens for it (an 'I' frame without the endpoint, or the next
+# one, replaces them).  On a bus the driver's next transfer is primed
+# microseconds after the last one ended, within the host's frame; over this
+# link a frame's tokens come in one burst while the driver has not run yet,
+# and without the credit the frame would pass with nothing taken (the
+# console's writer counts such frames: drivers/usb/acm.ad _host_wait).
+ub_icredit: Array[8, uint32]
+
+
 def _in_service(n: uint32, most: uint32):
     q: uint32 = 2 * n + 1
+    if n > 0:
+        ub_icredit[n] = 0
     if ub_attached == 0 or ub_susp != 0:
         return
     if n > 0 and _enabled(q) == 0:
@@ -574,6 +594,8 @@ def _in_service(n: uint32, most: uint32):
                 _send(0x44, 0x80 | n, pk, 1)
                 ub_tog[q] = ub_tog[q] ^ 1
             _retire(q, 0)
+    if n > 0 and guard < most and (ub_stat & _bit(q)) == 0:
+        ub_icredit[n] = most - guard
 
 
 # An OUT packet from the host: K (taken), N (not primed), T (stalled), X (no answer).
@@ -609,6 +631,18 @@ def _out(n: uint32, pid: uint32, p: Ptr[uint8], c: uint32):
         _retire(q, 0)
 
 
+# A line for the host's log ('L': kind, three words, FRINDEX): what the
+# controller saw, for a post-mortem of a run that failed.
+def _log(kind: uint32, a: uint32, b: uint32, c: uint32):
+    z: Array[20, uint8]
+    _put32(&z[0], kind)
+    _put32(&z[4], a)
+    _put32(&z[8], b)
+    _put32(&z[12], c)
+    _put32(&z[16], ub_frindex)
+    _send(0x4C, 0, &z[0], 20)
+
+
 def _setup(p: Ptr[uint8]):
     if ub_attached == 0:
         _send1(0x58, 0, 0)
@@ -626,6 +660,8 @@ def _setup(p: Ptr[uint8]):
         ub_sts = ub_sts | 1
     _send1(0x4B, 0, 0)
     _irq_eval()
+    # for a post-mortem: the state a SETUP found ('L', logged by the host)
+    _log(1, ub_sts, ub_reg[0x148 >> 2], _m(h)[0])
 
 
 def _bus_reset(hs: uint32):
@@ -645,6 +681,7 @@ def _bus_reset(hs: uint32):
     if hs != 0 and (ub_reg[0x184 >> 2] & 0x1000000) == 0:
         ub_hs = 1
     ub_sts = ub_sts | 0x44              # URI, PCI
+    ub_rst_phase = 1
     _send1(0x50, 0, ub_hs * 2)          # 'P': the port's speed
     _masks()
     _irq_eval()
@@ -678,6 +715,7 @@ def _frame(p: Ptr[uint8], n: uint32):
         _vbus(cast[uint32](d[0]))
     elif t == 0x46:                     # 'F' start-of-frame packets: FRINDEX moves that many frames (8 microframes each)
         ub_frindex = (ub_frindex + 8 * cast[uint32](d[0])) & 0x3FFF
+        _send(0x66, 0, cast[Ptr[uint8]](0), 0)    # 'f': taken (the host paces its frames by these: the link is slow)
     elif t == 0x62:                     # 'b' the host has everything sent before 'B'
         ub_bye = 2
     elif t == 0x52:                     # 'R' bus reset
@@ -685,6 +723,8 @@ def _frame(p: Ptr[uint8], n: uint32):
             _bus_reset(cast[uint32](d[0]))
     elif t == 0x55:                     # 'U' suspend / resume
         if ub_attached != 0:
+            if d[0] == 2 and n >= 8 and ub_susp == 0:
+                _in_service(cast[uint32](d[1]) & 7, 8)
             if d[0] != 0 and ub_susp == 0:
                 ub_susp = 1
                 ub_sts = ub_sts | 0x100
@@ -713,12 +753,35 @@ def _frame(p: Ptr[uint8], n: uint32):
         while i < 8:
             if (cast[uint32](d[0]) & (cast[uint32](1) << i)) != 0:
                 _in_service(i, cast[uint32](d[1]))
+            else:
+                ub_icredit[i] = 0
             i = i + 1
 
 
 # Take what the host sent.  From the UART's interrupt, and from every access
 # to the controller's registers (a driver that polls with interrupts off).
+# A SETUP is not taken while the driver has not yet seen the bus reset
+# before it (USBSTS.URI still set): on a bus the host waits at least 10 ms
+# after a reset (reset recovery) before its first SETUP, by which time the
+# driver has handled the reset, which clears ENDPTSETUPSTAT; over this link
+# the reset and the SETUP can come in one burst, and the driver's handling
+# of the reset would then throw the SETUP away (seen on a loaded PC: the
+# host's GET_DESCRIPTOR unanswered for seconds after a replug).  The frame
+# is kept and taken at the first pump after the driver cleared URI.
+ub_rx_held: uint32 = 0
+# 1 from a bus reset until the driver clears USBSTS.URI, 2 until it then
+# reads ENDPTSETUPSTAT (its reset handling clears that register: a SETUP
+# that came before the read would be thrown away); 0: a SETUP may be taken.
+ub_rst_phase: uint32 = 0
+
+
 def _pump():
+    if ub_rx_held != 0:
+        if ub_rst_phase != 0:
+            return
+        ub_rx_held = 0
+        _frame(&ub_rx[0], ub_rxn)
+        ub_rxn = 0
     while (mmio_read32(UB_UART + 4) & 2) != 0:
         b: uint8 = cast[uint8](mmio_read32(UB_UART) & 0xFF)
         if ub_rxn == 0 and b != 0xA5:
@@ -730,6 +793,9 @@ def _pump():
             if ln > 1090:
                 ub_rxn = 0
             elif ub_rxn == 6 + ln:
+                if ub_rx[1] == 0x53 and ub_rst_phase != 0:
+                    ub_rx_held = 1          # a SETUP behind a reset the driver has not seen (above)
+                    return
                 _frame(&ub_rx[0], ub_rxn)
                 ub_rxn = 0
 
@@ -831,6 +897,7 @@ def _usb_rd(off: uint64) -> uint32:
 
 
 def _reset_regs():
+    ub_rst_phase = 0
     i: uint32 = 0
     while i < 256:
         ub_reg[i] = 0
@@ -860,6 +927,8 @@ def _usb_wr(off: uint64, v: uint32):
         return
     if off == 0x144:
         ub_sts = ub_sts & (0xFFFFFFFF ^ v)
+        if (v & 0x40) != 0 and ub_rst_phase == 1:
+            ub_rst_phase = 2
         _irq_eval()
         return
     if off == 0x154:
@@ -884,6 +953,7 @@ def _usb_wr(off: uint64, v: uint32):
         return
     if off == 0x1AC:
         ub_setupstat = ub_setupstat & (0xFFFFFFFF ^ v)
+        _log(3, v, ub_setupstat, 0)
         return
     if off == 0x1B0:
         q: uint32 = 0
@@ -921,6 +991,8 @@ def _usb_wr(off: uint64, v: uint32):
 
 def ub_rd(addr: uint64) -> uint32:
     _poll()
+    if addr == UB_USB + 0x1AC and ub_rst_phase == 2:
+        ub_rst_phase = 0                # (after this read's pump: a SETUP held is taken by the next one)
     if addr == UB_OCOTP + 0x410:
         return 0x2B1A5D8E
     if addr == UB_OCOTP + 0x420:

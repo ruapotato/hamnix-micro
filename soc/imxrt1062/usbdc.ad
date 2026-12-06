@@ -661,15 +661,17 @@ def dc_poll():
         return
     if (st & USB_USBSTS_URI) != 0:
         _bus_reset()
+    # The suspend first, then the port change: a suspend and a resume both
+    # latched by one late poll end resumed (PORTSC1.SUSP says which holds).
+    if (st & USB_USBSTS_SLI) != 0 and dc_susp == 0:
+        dc_susp = 1
+        usb_ev_suspend(1)
     if (st & USB_USBSTS_PCI) != 0:
         p: uint32 = _rd(USB_PORTSC1)
         dc_speed = (p & USB_PORTSC1_PSPD) >> USB_PORTSC1_PSPD_SHIFT
         if dc_susp != 0 and (p & USB_PORTSC1_SUSP) == 0:
             dc_susp = 0
             usb_ev_suspend(0)
-    if (st & USB_USBSTS_SLI) != 0 and dc_susp == 0:
-        dc_susp = 1
-        usb_ev_suspend(1)
     if (st & (USB_USBSTS_UI | USB_USBSTS_UEI)) != 0:
         while (_rd(USB_ENDPTSETUPSTAT) & 1) != 0:
             _setup()

@@ -173,6 +173,24 @@ def acm_out_done(f: uint32, n: uint32):
     _rx_post()
 
 
+# The host's frames, counted since boot from the 11-bit frame number (the
+# console's echo filter waits in them: drivers/tty/console.ad).  Read at
+# least once every 2048 frames or the count falls short (the console reads
+# it once a second).
+cons_fclk: uint64 = 0
+cons_flast: uint32 = 0
+
+
+def usb_cons_clock() -> uint64:
+    irq: uint32 = cpu_irq_save()
+    f: uint32 = dc_frame()
+    cons_fclk = cons_fclk + cast[uint64]((f - cons_flast) & 0x7FF)
+    cons_flast = f
+    v: uint64 = cons_fclk
+    cpu_irq_restore(irq)
+    return v
+
+
 # 1 when a byte written now reaches a host: configured and the port open.
 def usb_cons_ready() -> uint32:
     if cons_f != 0xFF and usb_state == USB_CONFIGURED and acm_dtr[0] != 0 and usb_susp == 0:

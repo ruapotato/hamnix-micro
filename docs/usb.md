@@ -211,7 +211,13 @@ been the suite's recurring failure on a loaded PC):
 * The **echoing PC port** is the stand-in host's own (`TtyEcho`, on the USB
   line and the UART), immediate as Linux's line discipline is, not the test
   script's, which a loaded PC made later than the console's filter looks
-  (200 ms); the test waits until the host has nothing queued (`HostPending`)
+  (200 ms); and the filter counts the USB line in the host's frames, not the
+  device's milliseconds: a host stalled between taking the output and
+  echoing it (`TtyEcho true MS`: MS ms without frames, the UART going on)
+  still has its echo recognised; the test echoes one burst of output 1 s
+  late (until 2026-12-05 such an echo came after the window and its CR ran
+  the line being typed; `/proc/console` shows each line's clock,
+  `echo_clock_uart` and `echo_clock_usb`); the test waits until the host has nothing queued (`HostPending`)
   before it opens the port afresh, and waits for the driver's events
   (`port_open`, `port_opens` in `/dev/usb/stats`, the controller off) instead
   of fixed pauses.

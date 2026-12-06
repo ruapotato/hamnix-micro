@@ -111,6 +111,8 @@ class Host:
         self.last_mask = 0
         self.frames = 0                  # frames that happened (a control request's time limit counts these)
         self.tty_echo = False            # TtyEcho: the console's port echoes what it gets, as Linux's line discipline does
+        self.tty_echo_stall = 0.0        # TtyEcho true MS: this host's USB side stops MS ms (no frames, nothing sent) before each echo
+        self.frozen_until = 0.0          # ... until when (the UART goes on)
         self.hold_in = False             # HoldIn: the console's IN endpoint not polled (what the device writes stays in its ring)
         self.sof = 0                     # frames not yet told to the device ('F')
         self.dtr = True
@@ -274,6 +276,11 @@ class Host:
         if n == self.consIn and self.consIn:
             self.cons_rx += data
             if self.tty_echo:
+                if self.tty_echo_stall and data:
+                    # a USB host stalled between taking the packet and
+                    # echoing it: the device's time goes on, the host's
+                    # frames do not (tick); the echo goes when it is over
+                    self.frozen_until = time.monotonic() + self.tty_echo_stall
                 self.hostOut += tty_echo(data)    # a PC port in its default mode: the kernel echoes at once
             self.bytes_from += len(data)
             if not data:
@@ -564,6 +571,8 @@ class Host:
             self.enumerate()
         if self.suspended:
             return
+        if self.frozen_until and time.monotonic() < self.frozen_until:
+            return                                # stalled (TtyEcho true MS): no frame, no packet
         if self.f_sent - self.f_acked >= F_AHEAD:
             return                                # the link is full: this frame does not happen yet
         self.frames += 1
@@ -733,6 +742,7 @@ class Fake:
                 h.probe()
             elif c == "TtyEcho" and len(w) >= 3:
                 h.tty_echo = w[2] == "true"
+                h.tty_echo_stall = int(w[3]) / 1000.0 if len(w) >= 4 else 0.0
             elif c == "QemuRegs":
                 out = '"%s"' % self.qemu_regs().replace("\n", " ; ")
             elif c == "HostPending":

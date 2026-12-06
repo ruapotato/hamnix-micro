@@ -421,18 +421,24 @@ try:
     # one, and the console's filter looks for it in the first 200 ms
     # (drivers/tty/console.ad EC_WINDOW).  (Until 2026-12-05 this script
     # echoed: under load the echo was late, not recognised, and taken as
-    # typed input.)
-    cmd("sysbus.usbd TtyEcho true")
+    # typed input.)  And the host stalls 300 ms before each echo (no
+    # frames meanwhile): the echo comes 300 ms of the device's time late but
+    # at once in the host's, the clock the filter counts the USB line in
+    # (its frames).  (Until 2026-12-05 it counted our milliseconds: the
+    # echo of a redraw's CR came after the window and ran the line typed.)
+    cmd("sysbus.usbd TtyEcho true 300")
     got = [typed(uart, usb, c, False) for c in session]
     cmd("sysbus.usbd TtyEcho false")
     host_drained(uart, usb)
     echoed = len(usb.buf) - p0
     same = all(r is not None for r in ref) and got == ref
-    check(same, "USB host echoing everything back (a port in its default mode): the UART session answers byte for byte as with the port closed (%d commands)" % len(session))
+    check(same, "USB host echoing everything back (a port in its default mode), 300 ms late in our time (a stalled host): the UART session answers byte for byte as with the port closed (%d commands)" % len(session))
     if not same:
         for r, g in zip(ref, got):
             if r != g:
                 print("    with the port closed: %r\n    with it echoing:      %r" % (r, g))
+        print("[usb] info: /proc/console: " + " ".join(l.strip() for l in (uart.sh("cat /proc/console") or "").splitlines() if re.search(r"echo|squelch|held|overflow|mute", l)), flush=True)
+        print("[usb] info: /dev/usb/stats: " + " ".join(l.strip() for l in usbfile(uart).splitlines()), flush=True)
     f = usbfile(uart)
     check(re.search(r"^console_muted 1$", f, re.M) is not None, "... /dev/usb/ctl, stats: the echoing line is muted (it got %d bytes before that)" % echoed)
     pc = uart.sh("cat /proc/console") or ""
@@ -450,6 +456,62 @@ try:
     check(t is not None and "\nheard-again-after-reopen\n" in t, "the port opened afresh: the USB line is heard again and gets output")
     f = usbfile(uart)
     check(re.search(r"^console_muted 0$", f, re.M) is not None, "... /dev/usb/ctl, stats: not muted")
+    # One burst of output (a command's answer, then silence) echoed by a
+    # USB host that stalls 1 s before each echo:
+    # late in the device's time, at once in the host's frames, which the
+    # filter counts this line in.  (Until 2026-12-05 the window was 200 of
+    # the device's milliseconds: the echo came after it and was typed in.)
+    # The line is typed and entered with the echo off (its redraws would
+    # start heads of their own); the echo goes on once the USB host has the
+    # whole line, while the sleep runs: the answer is the only burst.
+    def uptime():
+        t = uart.sh("cat /proc/uptime /proc/console") or ""
+        m = re.search(r"^(\d+\.\d+) ", t, re.M)
+        c = re.search(r"^echo_clock_usb:\s+(\d+)", t, re.M)
+        clocks.append(c.group(1) if c else "?")
+        return float(m.group(1)) if m else 0.0
+    clocks = []
+    up0, w0 = uptime(), time.monotonic()
+    u0 = len(uart.buf)
+    s0 = len(usb.buf)
+    uart.send(b"sleep 5 ; echo one-burst-then-silence\r")
+    end = time.monotonic() + 60
+    while time.monotonic() < end and not re.search(r"sleep 5 ; echo one-burst-then-silence\s*\n", usb.text(s0)):
+        uart.pump(0.05); usb.pump(0.05)
+    quiet, last = time.monotonic(), len(usb.buf)
+    while time.monotonic() - quiet < 0.5 and time.monotonic() < end:     # Enter's newline and the last redraw: all in
+        uart.pump(0.05); usb.pump(0.05)
+        if len(usb.buf) != last:
+            quiet, last = time.monotonic(), len(usb.buf)
+    cmd("sysbus.usbd TtyEcho true 1000")
+    end = time.monotonic() + 60
+    while time.monotonic() < end and not re.search(r"^one-burst-then-silence\s*$", uart.text(u0), re.M):
+        uart.pump(0.05); usb.pump(0.05)
+    t = uart.text(u0)
+    usb.pump(1.0)
+    host_drained(uart, usb, 30)
+    cmd("sysbus.usbd TtyEcho false")
+    uart.pump(1.0)
+    f = usbfile(uart)
+    after = uart.text(u0)
+    ps = uart.sh("ps") or ""
+    up1, w1 = uptime(), time.monotonic()
+    print("[usb] info: the device's clock ran %.1f s in %.1f s of this PC's; the USB line's (frames): %s" % (up1 - up0, w1 - w0, " ".join(clocks)), flush=True)
+    check(re.search(r"^one-burst-then-silence\s*$", t, re.M) is not None and re.search(r"^console_muted 1$", f, re.M) is not None
+          and "not a variable or command" not in after and len(re.findall(r"\bproc\b.*\bhamsh$", ps, re.M)) == 1,
+          "a USB host echoing one burst of output 1 s late in our time (stalled, no frames): recognised, the line muted, nothing run")
+    if re.search(r"^console_muted 1$", f, re.M) is None or "not a variable or command" in after:
+        print("[usb] info: the UART after it: %r" % after[:1500], flush=True)
+        print("[usb] info: the USB line after it: %r" % usb.text(s0)[-600:], flush=True)
+        print("[usb] info: /proc/console: " + " ".join(l.strip() for l in (uart.sh("cat /proc/console") or "").splitlines() if re.search(r"echo|squelch|held|overflow|mute", l)), flush=True)
+        print("[usb] info: /dev/usb/stats: " + " ".join(l.strip() for l in f.splitlines()), flush=True)
+    m = re.search(r"^port_opens (\d+)$", f, re.M)
+    opens = int(m.group(1)) if m else 0
+    cmd("sysbus.usbd Dtr false")
+    cmd("sysbus.usbd Dtr true")
+    usbfile_until(uart, r"^port_opens (?!%d$)\d+$" % opens)
+    t = usb.sh("echo heard-after-the-burst")
+    check(t is not None and "\nheard-after-the-burst\n" in t, "... the port opened afresh: heard again")
     # the other way round: the UART's host echoes, commands are typed on USB
     ref = [typed(usb, uart, c, False) for c in session]
     uart.pump(1.0)

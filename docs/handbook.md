@@ -1652,7 +1652,9 @@ output as typed commands; on the real Feather this started a second shell,
 and in the emulator it ran every name `ls /bin` printed.  The console
 recognises such an echo and drops it (`drivers/tty/console.ad`, "the echo
 of the other end"): input that is exactly the echo of what a program
-printed within the last 200 ms, **and** that carries the line
+printed within the last 200 ms (on the USB line 200 of the host's frames,
+its own time: the output waits in the ring and on the bus first, and a
+slow host's echo comes late in ours), **and** that carries the line
 discipline's mark (a line end that came back as CR LF, or a control
 character as `^X`) is held back; after eight such bytes it is an echo.
 The output that starts it may begin with a CR (the shell's line editor

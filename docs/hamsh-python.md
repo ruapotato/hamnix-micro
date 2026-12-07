@@ -244,9 +244,11 @@ The target (David, 2026-12-04, 2026-12-05) is MicroPython's time or less on each
   while the shell's block can grow for it. When it cannot (on the Teensy
   the block is in on-chip RAM, and a second shell running a script has
   what the first leaves), the engine's region moves to the process's
-  second segment (`hmicro_seg`, handbook 5.3a), up to `SH_PY_SEG` bytes:
-  in PSRAM on the Teensy, 16 MB; it comes back into the block between two
-  lines at the prompt when it fits there again. The engine keeps offsets,
+  second segment (`hmicro_seg`, handbook 5.3a), up to `SH_PY_SEG` bytes
+  (16 MB on the Teensy): in on-chip RAM while it is at most 256 KB and
+  there is room (since 2026-12-07; before, always PSRAM), then in PSRAM;
+  it comes back into the block between two lines at the prompt when it
+  fits there again. The engine keeps offsets,
   not addresses, so a move is one copy.
 
 ### The Feather

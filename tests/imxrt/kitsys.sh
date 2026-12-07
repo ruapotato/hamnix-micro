@@ -58,7 +58,7 @@ mcopy -i $B/card.img "$B/gen/music/Tone mp3.mp3" "::music/Tone mp3.mp3" || exit 
 # in /sd/mp3, which the Files app is not shown (in the image's /bin, or in
 # the card's top folder, they would move the rows the session taps)
 mmd -i $B/card.img ::mp3/tbin || exit 1
-for p in thrtest p9test exportfs hello; do mcopy -i $B/card.img $T/user/$p ::mp3/tbin/$p || exit 1; done
+for p in thrtest p9test exportfs hello ptest; do mcopy -i $B/card.img $T/user/$p ::mp3/tbin/$p || exit 1; done
 mkdir -p $B/mp3ref && ${HOSTCC:-cc} -O2 -Ithird_party/minimp3 -o $B/mp3ref/mp3ref tests/imxrt/mp3ref.c || exit 1
 for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .mp3).raw > /dev/null || exit 1; done
 

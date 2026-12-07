@@ -454,6 +454,7 @@ is first is the loader's choice (`_place` in `kernel/proc.ad`):
 | that asks for fast memory: `FASTMEM_<name> := 1` | on-chip RAM, whatever its size |
 | whose block is, or may grow to, `PROC_EXT_MIN` bytes (128 KB on the Teensy) | PSRAM |
 | any other | on-chip RAM |
+| a second segment (5.3a) of at most `PROC_SEG_FAST` bytes (256 KB) | on-chip RAM, without the fallback's reserve |
 
 On the Teensy the shell is `FASTMEM` (everything waits on it, and it may
 grow to 448 KB), flick (Files' tables and the editor's text are its heap),
@@ -489,9 +490,13 @@ its own MPU region (region S in section 5.2, read/write, never executed).
 * `bytes = 0`: frees it.
 * `reach`: how large it may become (at most 64 MB). The block is placed,
   as a growing program's is, where the alignment lets it grow that far in
-  place, and the room behind it is kept as a reserve. A segment whose
-  reach is at least `PROC_EXT_MIN` goes to the external RAM first (the
-  Teensy's PSRAM); without a second range it comes from the one there is.
+  place, and the room behind it is kept as a reserve. A segment of at most
+  `PROC_SEG_FAST` bytes (256 KB) goes to on-chip RAM first where there is
+  room (with no reserve behind it), else to the external RAM (the Teensy's
+  PSRAM), where it can grow; a larger one goes to the external RAM first.
+  Without a second range it comes from the one there is. (Until 2026-12-07
+  every segment went to PSRAM first: the Python benchmarks b4 and b7 had
+  their heaps there, 112 KB and 80 KB, with 250 KB of OCRAM free.)
 * `-ENOMEM` when there is no memory (the segment is then as it was),
   `-EINVAL` above 64 MB, `-ENOSYS` on a board with no region for it.
 
@@ -674,7 +679,7 @@ hamsh$ echo $status
 memory. The same command ended with status 139 on the real Feather with
 the milestone-3 image.)
 
-### 5.6a Looking back and looking in: /dev/kmesg, /proc/N/syscall, /proc/N/mem
+### 5.6a Looking back and looking in: /dev/kmesg, /proc/N/syscall, /proc/N/mem, /proc/prof
 
 Everything the kernel prints (`kputc` and `printk`: the boot report,
 drivers' messages, every fault report like the one above, the state report
@@ -713,6 +718,21 @@ code it runs in place are readable through it, a piece at a time with
 interrupts held so that the block cannot be freed under the copy; anything
 else reads as nothing. Costs on the Feather: kernel code +328 bytes for the
 ring and +3,848 for the trace and mem files, static data +1,032 and +112.
+
+`/proc/prof` says where the processor's time goes, by sampling
+(`kernel/prof.ad`, 2026-12-07): `echo start > /proc/prof` takes, at every
+tick of the kernel's clock (1 kHz while anything runs), the address the
+interrupted thread was at from the exception frame on its stack, up to
+4096 samples (16 KB of kernel heap from the first `start` on); `echo stop`
+ends it; `cat /proc/prof` prints `prof samples N in_handlers H lost L
+running R`, then each address rounded to 16 bytes with its count. A tick
+that interrupted another handler counts in `in_handlers`. On the PC,
+`tools/prof.py build/teensy41/hmicro.elf build/teensy41/user/hamsh.elf <
+prof.txt` names the functions (a program run in place from `/bin` is found
+in the image by its code's bytes). It is for the board, where flash wait
+states, the caches and PSRAM decide what an emulator's instruction counts
+cannot: `tests/pycompat/bench/teensy/mkdiag.py` makes a script that times
+the Python benchmarks with it (README there).
 
 ### 5.7 Running out of memory
 

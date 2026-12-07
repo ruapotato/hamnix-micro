@@ -47,6 +47,7 @@ pa2_start: uint32 = 0
 pa2_end: uint32 = 0
 PA_FAST: uint32 = 0                 # the first range first, then the second
 PA_EXT: uint32 = 1                  # the second range first, then the first
+PA_FAST_ONLY: uint32 = 2            # the first range only (no fallback)
 
 
 def parena_add_range(start: uint64, end: uint64):
@@ -178,6 +179,8 @@ def parena_alloc_in(size: uint64, align: uint64, where: uint32) -> uint64:
         return p
     if where == PA_EXT and pa2_end != 0:
         p = _pa_alloc_in(size, align, cast[uint64](pa2_start), cast[uint64](pa2_end))
+    if where == PA_FAST_ONLY:
+        return _pa_alloc_in(size, align, cast[uint64](pa_start), cast[uint64](pa_end))
     if p == 0:
         p = _pa_alloc_in(size, align, cast[uint64](pa_start), cast[uint64](pa_end))
     if p == 0 and where != PA_EXT and pa2_end != 0:

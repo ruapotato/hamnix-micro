@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- /proc/prof: where the processor's time goes, by sampling.
+#
+#   echo start > /proc/prof     samples from now on (the old ones dropped)
+#   echo stop > /proc/prof      no more samples (they are kept)
+#   cat /proc/prof              the samples, counted by address
+#
+# At every tick of the kernel's clock (1 kHz while something runs; kernel/
+# sched/core.ad sched_tick_n) the address the interrupted thread was at is
+# taken from the exception frame on its stack (PSP + 24) and kept, up to
+# PROF_N samples (4 s at 1 kHz; more are counted as lost).  A tick that
+# interrupted another handler is counted as `in_handlers`, not by address
+# (that handler's own address is not on the thread's stack).  An emulator
+# has no flash wait states or PSRAM latency: this is for the board, where
+# the time a piece of code takes is what is in question.
+#
+# What `cat` gives, after a header line:
+#
+#   prof samples 412 in_handlers 3 lost 0 running 0
+#   000522d0 17
+#   6001c4a0 112
+#
+# each address rounded down to 16 bytes, with how many samples fell there,
+# in address order (at most what fits in PROF_OUT bytes).  The addresses are
+# the kernel's (its image) and the programs' (code run in place from /bin,
+# or copied into a block): tools/prof.py turns them into function names with
+# the image and the programs' ELF files.
+
+from kernel.cpu import cpu_psp, cpu_ipsr, cpu_irq_save, cpu_irq_restore
+from mm.slab import kmalloc, kfree
+
+PROF_N: uint32 = 4096               # unchecked: this kernel's choice (16 KB of kernel heap while it is on)
+PROF_OUT: uint64 = 8192             # bytes of /proc/prof's text at most (fs/hvfs.ad)
+prof_buf: uint64 = 0                # Ptr[uint32]: the samples, while there are some
+prof_n: uint32 = 0
+prof_on: uint32 = 0
+prof_nested: uint32 = 0
+prof_lost: uint32 = 0
+
+
+# From the tick's interrupt handler (sched_tick_n), when prof_on.
+def prof_tick():
+    if prof_buf == 0 or cpu_ipsr() == 0:
+        return                      # (a tick counted by the idle thread on waking: no frame)
+    if prof_n >= PROF_N:
+        prof_lost = prof_lost + 1
+        return
+    # ICSR.RETTOBASE (bit 11): no other handler is active, so the frame on
+    # the process stack is the interrupted thread's.
+    if (cast[Ptr[volatile uint32]](0xE000ED04)[0] & 0x800) == 0:
+        prof_nested = prof_nested + 1
+        return
+    pc: uint32 = cast[Ptr[uint32]](cast[uint64](cpu_psp()) + 24)[0]
+    cast[Ptr[uint32]](prof_buf)[prof_n] = pc
+    prof_n = prof_n + 1
+
+
+# "start" or "stop" (a write to /proc/prof).  0, or -1 for anything else,
+# -12 when the samples' memory cannot be had.
+def prof_ctl(msg: Ptr[uint8], n: uint64) -> int32:
+    k: uint64 = n
+    while k > 0 and (msg[k - 1] == 10 or msg[k - 1] == 13 or msg[k - 1] == 32):
+        k = k - 1
+    if k == 5 and msg[0] == 115 and msg[1] == 116 and msg[2] == 97 and msg[3] == 114 and msg[4] == 116:     # start
+        if prof_buf == 0:
+            b: uint64 = kmalloc(cast[uint64](PROF_N) * 4)
+            if b == 0:
+                return -12
+            prof_buf = b
+        irq: uint32 = cpu_irq_save()
+        prof_n = 0
+        prof_nested = 0
+        prof_lost = 0
+        prof_on = 1
+        cpu_irq_restore(irq)
+        return 0
+    if k == 4 and msg[0] == 115 and msg[1] == 116 and msg[2] == 111 and msg[3] == 112:                      # stop
+        prof_on = 0
+        return 0
+    return -1
+
+
+def _put(buf: Ptr[uint8], cap: uint64, at: uint64, c: uint32) -> uint64:
+    if at < cap:
+        buf[at] = cast[uint8](c)
+    return at + 1
+
+
+def _dec(buf: Ptr[uint8], cap: uint64, at: uint64, v: uint32) -> uint64:
+    d: Array[12, uint8]
+    k: uint32 = 0
+    d[0] = 48
+    while v != 0 or k == 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        at = _put(buf, cap, at, cast[uint32](d[k]))
+    return at
+
+
+def _str(buf: Ptr[uint8], cap: uint64, at: uint64, s: Ptr[uint8]) -> uint64:
+    i: uint32 = 0
+    while s[i] != 0:
+        at = _put(buf, cap, at, cast[uint32](s[i]))
+        i = i + 1
+    return at
+
+
+# The text of /proc/prof into buf (at most cap bytes); its length.  The
+# samples are sorted where they are (a shell sort), rounded to 16 bytes.
+def prof_render(buf: Ptr[uint8], cap: uint64) -> uint64:
+    n: uint32 = prof_n
+    at: uint64 = 0
+    at = _str(buf, cap, at, "prof samples ")
+    at = _dec(buf, cap, at, n)
+    at = _str(buf, cap, at, " in_handlers ")
+    at = _dec(buf, cap, at, prof_nested)
+    at = _str(buf, cap, at, " lost ")
+    at = _dec(buf, cap, at, prof_lost)
+    at = _str(buf, cap, at, " running ")
+    at = _dec(buf, cap, at, prof_on)
+    at = _put(buf, cap, at, 10)
+    if prof_buf == 0 or n == 0:
+        return at
+    on: uint32 = prof_on
+    prof_on = 0                     # (the samples are reordered below)
+    s: Ptr[uint32] = cast[Ptr[uint32]](prof_buf)
+    gap: uint32 = n / 2
+    while gap > 0:
+        i: uint32 = gap
+        while i < n:
+            v: uint32 = s[i] & 0xFFFFFFF0
+            j: uint32 = i
+            while j >= gap and (s[j - gap] & 0xFFFFFFF0) > v:
+                s[j] = s[j - gap] & 0xFFFFFFF0
+                j = j - gap
+            s[j] = v
+            i = i + 1
+        gap = gap / 2
+    i2: uint32 = 0
+    while i2 < n and at + 20 <= cap:
+        a: uint32 = s[i2]
+        c: uint32 = 0
+        while i2 < n and s[i2] == a:
+            c = c + 1
+            i2 = i2 + 1
+        sh: uint32 = 32
+        while sh > 0:
+            sh = sh - 4
+            hd: uint32 = (a >> sh) & 15
+            if hd < 10:
+                at = _put(buf, cap, at, 48 + hd)
+            else:
+                at = _put(buf, cap, at, 87 + hd)
+        at = _put(buf, cap, at, 32)
+        at = _dec(buf, cap, at, c)
+        at = _put(buf, cap, at, 10)
+    prof_on = on
+    if at > cap:
+        at = cap
+    return at

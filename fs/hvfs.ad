@@ -58,6 +58,7 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import Thread, thr, threads, current_thread, thread_by_tid, sched_current, set_current_errstr, thread_dying, sched_exit_hook, sched_exit_hook_set, sched_spawn_hook, sched_spawn_hook_set, sched_thr_exit_hook, sched_thr_exit_hook_set, T_UNUSED, THREAD_MAX, TF_PROC, PF_VFORK
 from kernel.sync import Mutex, mutex_init, mutex_register, mutex_lock, mutex_unlock, memcpy, memset, spinlock_lock, spinlock_unlock
 from kernel.rt import rt_memcpy, rt_memset
+from kernel.prof import prof_ctl, PROF_OUT
 from mm.slab import kmalloc, kfree
 from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
@@ -70,7 +71,7 @@ from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUN
 from kernel.pipe import pipe_readers, pipe_writers
 from fs.devtree import devtree_find, devtree_is_dir, devtree_list, devtree_read, devtree_write, devtree_can, devtree_valid, devtree_take_err, dt_errmsg, devtree_open, devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_s, dt_u
 from fs.svcfs import svc_lookup, svc_render, svc_listdir, svc_ctl_text
-from fs.procfs import proc_threads_pid, proc_syscall_pid, proc_mem_pid, proc_render_threads, proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_REALTIME, PROC_POWER, PROC_KEYS
+from fs.procfs import proc_threads_pid, proc_syscall_pid, proc_mem_pid, proc_render_threads, proc_lookup, proc_note_pid, proc_ctl_pid, proc_ctl, proc_ns_pid, proc_pid_dir, proc_render, proc_listdir, proc_note, proc_set_time, proc_fat_mounted, proc_keys, PROC_BUF, PROC_REALTIME, PROC_POWER, PROC_KEYS, PROC_PROF
 from kernel.ktrace import trace_open, trace_close, trace_read, mem_read
 from kernel.power import power_ctl
 from kernel.pipe import pipe_init, pipe_alloc_chan, pipe_valid, pipe_owner, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_release_unbound
@@ -656,6 +657,8 @@ def _proc_open(rel0: Ptr[uint8], wants_write: uint32) -> int32:
             return _install(OF_PROCW, -2, OWRITE, 0, 0)
         if which == PROC_KEYS:
             return _install(OF_PROCW, -3, OWRITE, 0, 0)
+        if which == PROC_PROF:
+            return _install(OF_PROCW, -5, OWRITE, 0, 0)
         if _seq(rel, "svc/ctl") != 0:
             return _install(OF_PROCW, -4, OWRITE, 0, 0)
         if rel[0] == 0 or proc_pid_dir(rel) != 0 or _seq(rel, "svc") != 0:
@@ -684,7 +687,10 @@ def _proc_open(rel0: Ptr[uint8], wants_write: uint32) -> int32:
     svi: uint32 = svc_lookup(rel)
     if which == 0 and nspid == 0 and svi == 0 and thpid == 0:
         return _err(ENOENT, "file does not exist")
-    pb: uint64 = kmalloc(PROC_BUF)
+    pcap: uint64 = PROC_BUF
+    if which == PROC_PROF:
+        pcap = PROF_OUT
+    pb: uint64 = kmalloc(pcap)
     if pb == 0:
         return _err(ENOMEM, "out of memory")
     pn: uint64 = 0
@@ -697,7 +703,7 @@ def _proc_open(rel0: Ptr[uint8], wants_write: uint32) -> int32:
     elif svi != 0:
         pn = svc_render(svi, cast[Ptr[uint8]](pb), PROC_BUF)
     else:
-        pn = proc_render(which, cast[Ptr[uint8]](pb), PROC_BUF)
+        pn = proc_render(which, cast[Ptr[uint8]](pb), pcap)
     pfd: int32 = _install(OF_DIR, 0, OREAD, pb, pn)
     if pfd < 0:
         kfree(pb)
@@ -2233,6 +2239,13 @@ def vfs_write_nb(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int
                 return cast[int64](_err(EBUSY, "svc: the supervisor's mailbox is full"))
             if prc < 0:
                 return cast[int64](_err(EINVAL, "svc/ctl: start NAME, stop NAME, restart NAME, enable NAME, disable NAME, runlevel N"))
+            return cast[int64](n)
+        if pslot == -5:
+            prc = prof_ctl(buf, n)
+            if prc == -12:
+                return cast[int64](_err(ENOMEM, "prof: no memory for the samples"))
+            if prc < 0:
+                return cast[int64](_err(EINVAL, "prof: start or stop"))
             return cast[int64](n)
         if pslot == -3:
             prc = proc_keys(buf, n)

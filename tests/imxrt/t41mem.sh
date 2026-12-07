@@ -133,12 +133,19 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'sort /proc/blocks'
     if [ "$PS" != 0 ]; then
         # a process's second segment with the Teensy's MPU plan (region 10:
-        # region 4 is the flash window), in PSRAM; a second shell's Python
-        # heap that outgrows what on-chip RAM leaves it goes there
+        # region 4 is the flash window), on-chip while it is small and there
+        # is room, else in PSRAM; a second shell's Python heap that outgrows
+        # what on-chip RAM leaves it goes there
         sh 'ptest seg'
         sh "echo 'x = [7] * 300000' > /tmp/big.py ; echo 'print(\"big\", len(x), sum(x))' >> /tmp/big.py ; echo 'cat /proc/blocks' >> /tmp/big.py"
         sh 'hamsh /tmp/big.py'
         sh 'cat /proc/blocks'
+        # /proc/prof: samples of a Python loop, named on the PC (tools/prof.py)
+        sh "echo 't = 0' > /tmp/spin.py ; echo 'for i in range(300000): t = t + i' >> /tmp/spin.py ; echo 'print(\"spun\", t)' >> /tmp/spin.py"
+        sh 'echo start > /proc/prof'
+        sh 'hamsh /tmp/spin.py'
+        sh 'echo stop > /proc/prof'
+        sh 'cat /proc/prof'
     fi
     sh 'free'
     sh 'cat /proc/meminfo'
@@ -204,6 +211,9 @@ if [ "$PS" != 0 ]; then
     done
     expect "a second shell's Python heap of over 1 MB runs (in its second segment)" $S '^big 300000 2100000$'
     expect "... which is in PSRAM" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh \(seg\)$'
+    expect "/proc/prof: a Python loop sampled at every tick" $S '^prof samples [1-9][0-9]+ in_handlers [0-9]+ lost 0 running 0$'
+    top="$(sed -n '/^prof samples/,/^0 0 0$/p' $S | python3 -I tools/prof.py $B/hmicro.elf $T/user/hamsh.elf 2>&1 | sed -n 3p)"
+    [[ "$top" == *"hamsh:lib_py_vm__run" ]] && ok "/proc/prof named on the PC (tools/prof.py): most samples in the engine's dispatch loop ($top)" || bad "/proc/prof: the most samples not in hamsh:lib_py_vm__run: $top"
     expect "psram: /proc/meminfo: 7 MB of PSRAM" $S '^ExtRAM: +7168 kB$'
     expect "psram: 6 MB of it program memory" $S '^ExtArena: +6144 kB$'
     expect "psram: a quarter, in whole MB, for file data (less the heap's own words)" $S '^ExtFileHeap: +102[0-4] kB$'

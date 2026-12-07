@@ -56,7 +56,7 @@ from board.config import PROC_ARG_MAX, PROC_EXT_MIN
 from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar, mpu_seg_rasr, mpu_seg_rbar, mpu_seg_rn
 from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, PF_HANG, PF_STOPPED, WAIT_FOREVER
 from mm.slab import kmalloc, kfree, palloc_in, pfree, presize, preserve
-from mm.parena import PA_FAST, PA_EXT, parena_is_ext
+from mm.parena import PA_FAST, PA_EXT, PA_FAST_ONLY, parena_is_ext
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL, ENOSYS
 from kernel.ustat import ustat_brk
 from kernel.pipe import EAGAIN
@@ -382,8 +382,13 @@ def proc_brk(want: uint64) -> int64:
 #   reach       how large it may become (at most 64 MB): the block is placed
 #               where the alignment allows it to grow that far in place, and
 #               the room behind it is asked to be kept free (mm/parena.ad),
-#               as a growing program's block is.  A segment whose reach is at
-#               least PROC_EXT_MIN goes to the board's external RAM first.
+#               as a growing program's block is.  A segment of at most
+#               PROC_SEG_FAST bytes goes to on-chip RAM first, where there is
+#               room (without asking for room behind it), then to the board's
+#               external RAM, where it can grow: on the Teensy a Python heap
+#               of up to 256 KB stays in OCRAM (cached, about 10 times the
+#               speed of PSRAM when the data cache misses), and a larger one
+#               moves to PSRAM.
 #
 # -ENOMEM when there is no memory (the old segment is then unchanged),
 # -EINVAL for sizes over 64 MB, -ENOSYS on a board without an MPU region for
@@ -393,6 +398,7 @@ def proc_brk(want: uint64) -> int64:
 # does the end of the process.  /proc/<pid>/mem reads it; /proc/blocks
 # lists it as a line of its own.
 proc_segs: uint64 = 0               # calls that made, resized or freed a segment
+PROC_SEG_FAST: uint32 = 262144      # unchecked: this kernel's choice (about a third of the Teensy's 704 KB arena)
 proc_seg_moves: uint64 = 0          # ... of them, resizes that moved it
 
 
@@ -456,7 +462,11 @@ def proc_seg(bytes: uint64, reach: uint64) -> int64:
             _seg_set(o, t, old, bsize, rsize, k)
             proc_segs = proc_segs + 1
             return cast[int64](old)
-    nb: uint64 = _block_alloc(bsize, rsize, cast[uint32](reach), PROG_EXTMEM)
+    nb: uint64 = 0
+    if bsize <= PROC_SEG_FAST:
+        nb = palloc_in(cast[uint64](bsize), cast[uint64](rsize), PA_FAST_ONLY)
+    if nb == 0:
+        nb = _block_alloc(bsize, rsize, cast[uint32](reach), PROG_EXTMEM)
     if nb == 0:
         return cast[int64](_fail(ENOMEM, "seg: out of program memory"))
     keep: uint32 = 0

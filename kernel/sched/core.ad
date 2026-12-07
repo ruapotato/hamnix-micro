@@ -43,7 +43,7 @@ from kernel.mpu import mpu_switch, mpu_ctx_set, mpu_ctx_guard, MpuCtx
 from board.board import board_tick_start, board_tick_stop_for, board_tick_resume, board_tick_frac_us
 from board.config import THREAD_MAX, KSTACK_DEFAULT, KSTACK_THREAD, REAPER_STACK, SCHED_EV
 from kernel.ustat import ustat_proc
-from kernel.prof import prof_on, prof_tick
+from kernel.prof import prof_on, prof_tick, prof_block, prof_late
 
 # THREAD_MAX (threads and processes at once), KSTACK_DEFAULT (a process's
 # kernel stack) and REAPER_STACK are the board's: boards/<board>/config.ad.
@@ -477,6 +477,8 @@ def _timer_remove(t: uint64):
 # ticks (WAIT_FOREVER = none).  Returns WAKE_OK or WAKE_TIMEOUT.
 def _block_current(timeout: uint64) -> uint32:
     t: uint64 = sched_current
+    w0: uint64 = sched_ticks
+    wqa: uint32 = cast[uint32](thr(t)[0].wq)
     sched_ev(98, cast[uint32](thr(t)[0].wq))
     thr(t)[0].state = T_BLOCKED
     thr(t)[0].wake_reason = WAKE_OK
@@ -489,6 +491,8 @@ def _block_current(timeout: uint64) -> uint32:
     while thr(t)[0].state == T_BLOCKED:
         t = t
     cpu_irq_save()
+    if prof_on != 0:
+        prof_block(thr(t)[0].tid, wqa, sched_ticks - w0, thr(t)[0].wake_reason)
     return thr(t)[0].wake_reason
 
 
@@ -680,6 +684,7 @@ def sched_tick_n(n: uint32):
     thr(cur)[0].cpu_ticks = thr(cur)[0].cpu_ticks + cast[uint64](n)
     if prof_on != 0:
         prof_tick()                 # /proc/prof (kernel/prof.ad)
+        prof_late(n)
     while timer_head != 0 and thr(timer_head)[0].wake_tick <= now:
         _wake(timer_head, WAKE_TIMEOUT)
     if sched_tick_hook_set != 0:

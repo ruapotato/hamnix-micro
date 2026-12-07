@@ -37,6 +37,23 @@ if code:
             break
 
 
+import bisect, subprocess
+_dsyms = []
+for _l in subprocess.check_output(["llvm-nm", "-n", "--defined-only", image], text=True).splitlines():
+    _p = _l.split()
+    if len(_p) == 3 and _p[1] in "dDbB":
+        _dsyms.append((int(_p[0], 16), _p[2]))
+_dsyms.sort()
+_dadr = [a for a, _ in _dsyms]
+
+
+def data_name(a):
+    i = bisect.bisect_right(_dadr, a) - 1
+    if i < 0:
+        return "%08x" % a
+    return "%s+%d" % (_dsyms[i][1], a - _dsyms[i][0])
+
+
 def where(a):
     for s in spaces:
         f = s.find(a)
@@ -68,17 +85,24 @@ for i in range(1, len(parts) - 2, 3):
     for a, c in re.findall(r"^([0-9a-f]{8}) (\d+)$", body, re.M):
         k = where(int(a, 16))
         fn[k] = fn.get(k, 0) + int(c)
-    runs.setdefault(name, []).append((rnd, us, mem, levels, ph.groups() if ph else None, fn))
+    evs = []
+    for ms, tid, wq, rs in re.findall(r"^wait (\d+) tid (\d+) wq ([0-9a-f]{8}) reason (\d+)$", body, re.M):
+        evs.append("wait %s ms: tid %s on %s (woken %s)" % (ms, tid, data_name(int(wq, 16)), {"0": "ok", "1": "timeout"}.get(rs, rs)))
+    for ms, pc in re.findall(r"^late (\d+) pc ([0-9a-f]{8})$", body, re.M):
+        evs.append("tick %s ms late at %s" % (ms, where(int(pc, 16))))
+    runs.setdefault(name, []).append((rnd, us, mem, levels, ph.groups() if ph else None, fn, evs))
 
 for name in sorted(runs):
     print("== %s" % name)
     tot = {}
-    for rnd, us, mem, levels, ph, fn in runs[name]:
+    for rnd, us, mem, levels, ph, fn, evs in runs[name]:
         # the shell at the prompt is the first hamsh in /proc/blocks; the run's are the rest
         print("  round %d: %s ms  memory %s  clock %s  samples %s" % (
             rnd, "-" if us is None else "%.0f" % (us / 1000.0), " ".join(mem[1:]) or "?",
             " ".join("%sMHz:%dms" % kv for kv in sorted(levels.items())) or "-",
             "%s (handlers %s, lost %s)" % ph if ph else "-"))
+        for e in evs:
+            print("      " + e)
         for k, c in fn.items():
             tot[k] = tot.get(k, 0) + c
     n = sum(tot.values())

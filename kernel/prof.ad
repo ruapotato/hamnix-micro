@@ -39,6 +39,45 @@ prof_nested: uint32 = 0
 prof_lost: uint32 = 0
 
 
+# Besides the samples, while it runs: every wait of a thread of 20 ms or more
+# (_block_current: the thread, the wait queue's address, how long, why it
+# ended) and every tick that came 5 ms or more late (interrupts held off:
+# the address the thread was at), PROF_EV of them; `cat` lists them after
+# the samples as `wait MS tid T wq ADDR reason R` and `late MS pc ADDR`.
+PROF_EV: uint32 = 64
+prof_ev_kind: Array[64, uint8]      # 1 wait, 2 late tick
+prof_ev_ms: Array[64, uint32]
+prof_ev_a: Array[64, uint32]        # tid / pc
+prof_ev_b: Array[64, uint32]        # wait queue / 0
+prof_ev_c: Array[64, uint8]         # wake reason
+prof_ev_n: uint32 = 0
+
+
+def prof_block(tid: uint32, wq: uint32, ms: uint64, reason: uint32):
+    if ms < 20 or prof_ev_n >= PROF_EV:
+        return
+    prof_ev_kind[prof_ev_n] = 1
+    prof_ev_ms[prof_ev_n] = cast[uint32](ms)
+    prof_ev_a[prof_ev_n] = tid
+    prof_ev_b[prof_ev_n] = wq
+    prof_ev_c[prof_ev_n] = cast[uint8](reason)
+    prof_ev_n = prof_ev_n + 1
+
+
+def prof_late(n: uint32):
+    if n < 5 or prof_ev_n >= PROF_EV or cpu_ipsr() == 0:
+        return
+    pc: uint32 = 0
+    if (cast[Ptr[volatile uint32]](0xE000ED04)[0] & 0x800) != 0:
+        pc = cast[Ptr[uint32]](cast[uint64](cpu_psp()) + 24)[0]
+    prof_ev_kind[prof_ev_n] = 2
+    prof_ev_ms[prof_ev_n] = n
+    prof_ev_a[prof_ev_n] = pc
+    prof_ev_b[prof_ev_n] = 0
+    prof_ev_c[prof_ev_n] = 0
+    prof_ev_n = prof_ev_n + 1
+
+
 # From the tick's interrupt handler (sched_tick_n), when prof_on.
 def prof_tick():
     if prof_buf == 0 or cpu_ipsr() == 0:
@@ -72,6 +111,7 @@ def prof_ctl(msg: Ptr[uint8], n: uint64) -> int32:
         prof_n = 0
         prof_nested = 0
         prof_lost = 0
+        prof_ev_n = 0
         prof_on = 1
         cpu_irq_restore(irq)
         return 0
@@ -101,6 +141,18 @@ def _dec(buf: Ptr[uint8], cap: uint64, at: uint64, v: uint32) -> uint64:
     return at
 
 
+def _hex8(buf: Ptr[uint8], cap: uint64, at: uint64, a: uint32) -> uint64:
+    sh: uint32 = 32
+    while sh > 0:
+        sh = sh - 4
+        hd: uint32 = (a >> sh) & 15
+        if hd < 10:
+            at = _put(buf, cap, at, 48 + hd)
+        else:
+            at = _put(buf, cap, at, 87 + hd)
+    return at
+
+
 def _str(buf: Ptr[uint8], cap: uint64, at: uint64, s: Ptr[uint8]) -> uint64:
     i: uint32 = 0
     while s[i] != 0:
@@ -123,6 +175,24 @@ def prof_render(buf: Ptr[uint8], cap: uint64) -> uint64:
     at = _str(buf, cap, at, " running ")
     at = _dec(buf, cap, at, prof_on)
     at = _put(buf, cap, at, 10)
+    e: uint32 = 0
+    while e < prof_ev_n and at + 64 <= cap:
+        if prof_ev_kind[e] == 1:
+            at = _str(buf, cap, at, "wait ")
+            at = _dec(buf, cap, at, prof_ev_ms[e])
+            at = _str(buf, cap, at, " tid ")
+            at = _dec(buf, cap, at, prof_ev_a[e])
+            at = _str(buf, cap, at, " wq ")
+            at = _hex8(buf, cap, at, prof_ev_b[e])
+            at = _str(buf, cap, at, " reason ")
+            at = _dec(buf, cap, at, cast[uint32](prof_ev_c[e]))
+        else:
+            at = _str(buf, cap, at, "late ")
+            at = _dec(buf, cap, at, prof_ev_ms[e])
+            at = _str(buf, cap, at, " pc ")
+            at = _hex8(buf, cap, at, prof_ev_a[e])
+        at = _put(buf, cap, at, 10)
+        e = e + 1
     if prof_buf == 0 or n == 0:
         return at
     on: uint32 = prof_on

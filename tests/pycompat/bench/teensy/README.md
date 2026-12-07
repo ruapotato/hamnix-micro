@@ -87,3 +87,20 @@ hamsh is faster than MicroPython on all eight on the real board. b3's third roun
 David's ruling: arithmetic in a 32-bit type wraps at 32 bits, as in C (Adder fork/cortex-m7; LANGUAGE.md "Signedness of operations"). Before, every result was the 64-bit word. On the Teensy build the code got smaller: the image's text 1,539,128 -> 1,520,040 bytes (kernel and the programs in its /bin), the programs' text 1,315,048 -> 1,306,896, hamsh 417,782 -> 417,510. In QEMU (`bench.py`, millions of instructions, the whole run) b1 60 -> 56, b2 62 -> 57, b3 68 -> 67, b4 90 -> 92, b5 33 -> 32, b6 5 -> 6, b7 48 -> 46, b8 23 -> 22; hamsh's own instructions in b4 went down (91.2 -> 90.6 M, qprof), the rest of b4's and b6's change is the kernel and the millisecond rounding. Not yet re-measured on the board.
 
 **8151984 on the board: every ELAPSED_US was 0.** System call 531 (`hmicro_ticks_us`) had been added to the kernel's chain for the low call numbers, which a 531 never reaches (the numbers from 512 have a chain of their own), so every call answered ENOSYS, and the shell took the -38 for a time (`ticks_us()` 1073741786, the error cut to 30 bits). The emulator's check passed by luck: it counted readings that were not whole milliseconds, and -38 is not one. Fixed: 531 is in the right chain; the shell reads `/dev/ticks` (milliseconds) if the call fails, never the error; `ptest ticks` reads the call directly (no error, a 50 ms sleep reads 45-90 ms, readings inside the millisecond) and Python times a 50 ms sleep, both in t41mem and in kitsys (the kitsys image is the Teensy's kernel).
+
+## Re-measured on the board: hamsh at `fd2a613` (2026-12-07)
+
+After `ticks_us` as a system call with real microseconds (2433f45, fixed in fd2a613: on 8151984 the call answered ENOSYS on every board and each benchmark read 0), Serial1's transmit ring, and Adder's 32-bit wrap (8151984). Clock pinned at 600 MHz, each script run alone (`hamsh /tmp/t_NAME.py`), three rounds. Raw: `hamsh-fd2a613-raw.txt`; the profiled run (`diag.hsh`): `hamsh-fd2a613-diag.txt`.
+
+| benchmark | MicroPython 1.29 (target), ms | hamsh fd2a613, ms (3 rounds) | hamsh / MicroPython (median) |
+|--|--:|--:|--:|
+| b1_loop | 173.6 | 89.5, 89.6, 266.8 | **0.52** |
+| b2_arith | 201.0 | 94.1, 94.4, 93.3 | **0.47** |
+| b3_strbuild | 369.1 | 147.4, 147.5, 147.6 | **0.40** |
+| b4_dict | 813.8 | 298.4, 297.7, 298.6 | **0.37** |
+| b5_calls | 107.4 | 48.2, 48.2, 48.3 | **0.45** |
+| b6_list | 17.6 | 11.6, 11.6, 11.7 | **0.66** |
+| b7_pystone | 160.9 | 128.4, 129.0, 128.0 | **0.80** |
+| b8_classes | 78.1 | 47.5, 47.5, 47.3 | **0.61** |
+
+Faster than MicroPython on all eight (medians). **Open: a run now and then takes about 177 ms longer** (b1's third round here; in the profiled run also b2, b3, b6 and b8 rounds: 89 -> 267, 94 -> 271, 148 -> 326, 12 -> 189, 47 -> 225 ms), always by the same amount and with no more profile samples, so the process sleeps or is held for 177 ms somewhere between the two clock readings (the 321 ms round of 48c8c04 was the same thing: 144 + 177). Not the old `/dev/ticks` read, which is gone.

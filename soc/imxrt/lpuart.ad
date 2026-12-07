@@ -8,9 +8,11 @@
 # model (tests/imxrt/models/lpuart_model.ad) written from the reference
 # manual's description, not against the chip.
 #
-# What the console needs: 8N1, polled transmit, receive through the RX FIFO
-# with an interrupt when it is not empty, error flags cleared by the
-# interrupt handler (an overrun stops the receiver until OR is cleared).
+# What the console needs: 8N1, receive through the RX FIFO with an interrupt
+# when it is not empty, error flags cleared by the interrupt handler (an
+# overrun stops the receiver until OR is cleared), and transmit either
+# polled (lpuart_putc) or through a ring that the transmit interrupt empties
+# (lpuart_putq, lpuart_tx_service: the console's, since 2026-12-07).
 #
 # Every function takes the instance's base address; the SoC files name them.
 
@@ -52,6 +54,7 @@ LPUART_CTRL_TE: uint32 = 0x80000
 LPUART_CTRL_RE: uint32 = 0x40000
 LPUART_CTRL_RIE: uint32 = 0x200000
 LPUART_CTRL_ORIE: uint32 = 0x8000000
+LPUART_CTRL_TIE: uint32 = 0x800000
 LPUART_DATA_RXEMPT: uint32 = 0x1000
 LPUART_FIFO_TXFE: uint32 = 0x80
 LPUART_FIFO_RXFE: uint32 = 0x8
@@ -211,3 +214,97 @@ def lpuart_rx_hold(base: uint64, on: uint32):
         return
     lpuart_rx_held = 0
     reg_wr(base + LPUART_CTRL, reg_rd(base + LPUART_CTRL) | LPUART_CTRL_RIE | LPUART_CTRL_ORIE)
+
+
+# ---- transmit through a ring (one instance: the console's) ----------------
+# A byte for the line goes into the 4-word FIFO when there is room, else
+# into a ring of LPUART_TXQ bytes that the transmit interrupt (TIE: TDRE,
+# the FIFO has room) moves into the FIFO; the interrupt is on only while the
+# ring holds something.  So a writer does not wait the 87 us a character
+# takes at 115200 baud: on the Teensy every byte of console output used to
+# cost that in a busy wait (delay_us polling TDRE), 10-38 % of the samples
+# of a short Python benchmark (/proc/prof: gpt_now, the delay's clock), and
+# all of it with nothing on the pins.  A full ring waits as lpuart_putc does
+# (interrupts on between polls when the caller had them on; with them off
+# the writer moves the ring itself), and a byte that cannot be queued
+# within LPUART_TX_TIMEOUT_US is dropped and counted.
+LPUART_TXQ: uint32 = 1024                # unchecked: driver policy (89 ms of output at 115200)
+lpuart_txq: Array[1024, uint8]
+lpuart_txq_head: uint32 = 0
+lpuart_txq_n: uint32 = 0
+lpuart_txq_peak: uint32 = 0
+lpuart_txq_waits: uint32 = 0             # bytes that found the ring full and waited
+
+
+# Ring -> FIFO while both allow; the interrupt on while bytes are left.
+# Interrupts masked.
+def _txq_move(base: uint64):
+    while lpuart_txq_n != 0 and (reg_rd(base + LPUART_STAT) & LPUART_STAT_TDRE) != 0:
+        reg_wr(base + LPUART_DATA, cast[uint32](lpuart_txq[lpuart_txq_head]))
+        lpuart_txq_head = (lpuart_txq_head + 1) & (LPUART_TXQ - 1)
+        lpuart_txq_n = lpuart_txq_n - 1
+    c: uint32 = reg_rd(base + LPUART_CTRL)
+    if lpuart_txq_n != 0:
+        if (c & LPUART_CTRL_TIE) == 0:
+            reg_wr(base + LPUART_CTRL, c | LPUART_CTRL_TIE)
+    elif (c & LPUART_CTRL_TIE) != 0:
+        reg_wr(base + LPUART_CTRL, c & (0xFFFFFFFF ^ LPUART_CTRL_TIE))
+
+
+def lpuart_putq(base: uint64, c: uint32):
+    irq: uint32 = cpu_irq_save()
+    if lpuart_txq_n == 0 and (reg_rd(base + LPUART_STAT) & LPUART_STAT_TDRE) != 0:
+        reg_wr(base + LPUART_DATA, c & 0xFF)
+        cpu_irq_restore(irq)
+        return
+    if lpuart_txq_n >= LPUART_TXQ:
+        lpuart_txq_waits = lpuart_txq_waits + 1
+        waited: uint32 = 0
+        while lpuart_txq_n >= LPUART_TXQ:
+            _txq_move(base)
+            if lpuart_txq_n < LPUART_TXQ:
+                break
+            if waited >= LPUART_TX_TIMEOUT_US:
+                lpuart_tx_timeouts = lpuart_tx_timeouts + 1
+                cpu_irq_restore(irq)
+                return
+            if irq == 0:
+                cpu_irq_restore(irq)
+                delay_us(1)
+                cpu_irq_save()
+            else:
+                delay_us(1)
+            waited = waited + 1
+    lpuart_txq[(lpuart_txq_head + lpuart_txq_n) & (LPUART_TXQ - 1)] = cast[uint8](c)
+    lpuart_txq_n = lpuart_txq_n + 1
+    if lpuart_txq_n > lpuart_txq_peak:
+        lpuart_txq_peak = lpuart_txq_n
+    _txq_move(base)
+    cpu_irq_restore(irq)
+
+
+# From the instance's interrupt handler (interrupts masked).
+def lpuart_tx_service(base: uint64):
+    if lpuart_txq_n != 0 or (reg_rd(base + LPUART_CTRL) & LPUART_CTRL_TIE) != 0:
+        _txq_move(base)
+
+
+# Everything in the ring into the FIFO, waiting for room (bounded as a
+# full ring is): before a reset or a halt, then lpuart_flush.
+def lpuart_tx_drain(base: uint64):
+    irq: uint32 = cpu_irq_save()
+    waited: uint32 = 0                  # since the last byte moved: a dead line ends it
+    while lpuart_txq_n != 0 and waited < LPUART_TX_TIMEOUT_US:
+        n0: uint32 = lpuart_txq_n
+        _txq_move(base)
+        if lpuart_txq_n == n0:
+            delay_us(1)
+            waited = waited + 1
+        else:
+            waited = 0
+    if lpuart_txq_n != 0:
+        lpuart_tx_timeouts = lpuart_tx_timeouts + 1
+    lpuart_txq_n = 0
+    _txq_move(base)
+    cpu_irq_restore(irq)
+

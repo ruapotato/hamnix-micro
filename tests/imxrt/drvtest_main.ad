@@ -20,12 +20,12 @@ from kernel.start import hmicro_start
 from kernel.fault import hmicro_fault
 from kernel.print import kputs, kputc, kput_u64, kput_hex32
 from soc.imxrt.reg import reg_rd, m_iomuxc, m_ccm, m_analog, m_gpr, m_unmodelled, m_unmodelled_addr
-from soc.imxrt.delay import model_time_us
+from soc.imxrt.delay import model_time_us, delay_us
 from tests.imxrt.models.lpuart_model import mu_reset_all, mu_rx_inject, mu_irq, mu_baud_hz, mu_wire, mu_wire_n, mu_tx_lost, mu_stuck, mu_cfg, mu_ctrl, mu_fifo, mu_baud, mu_flags, mu_tick
 from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_mem, mi_busy, mi_log, mi_log_n, mi_nack_autostop, mi_arb_lose, mi_stall, mi_mcr, mi_mccr0, mi_cfg, mi_starts, mi_stops, mi_txn, mi_tx_lost
 from tests.imxrt.models.lpspi_model import ms_reset_all, ms_sck_hz, ms_win_n, ms_win_pcs, ms_win_len, ms_win_bytes, ms_pcs, ms_rx_lost, ms_tx_lost, ms_bad_frames, ms_cfgr1, ms_tcr
 from tests.imxrt.models.gpio_model import mg_reset, mg_dr, mg_gdir, mg_ext, mg_dr_writes
-from soc.imxrt.lpuart import lpuart_baud_value, lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_tx_timeouts, LPUART_TX_TIMEOUT_US, lpuart_rx_hold, lpuart_rx_overruns
+from soc.imxrt.lpuart import lpuart_putq, lpuart_tx_service, lpuart_tx_drain, lpuart_txq_n, lpuart_txq_waits, LPUART_TXQ, lpuart_baud_value, lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_tx_timeouts, LPUART_TX_TIMEOUT_US, lpuart_rx_hold, lpuart_rx_overruns
 from soc.imxrt.lpi2c import lpi2c_timing, lpi2c_init, lpi2c_write, lpi2c_read, I2C_OK, I2C_NACK, I2C_ARB_LOST, I2C_TIMEOUT, I2C_BAD_ARG, LPI2C_TIMEOUT_US
 from soc.imxrt.lpspi import lpspi_divider, lpspi_init, lpspi_transfer
 from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, gpio_read
@@ -185,6 +185,63 @@ def test_lpuart():
     t = model_time_us - t0
     check(cast[uint32](lpuart_tx_timeouts == before + 2 and t >= cast[uint64](2 * LPUART_TX_TIMEOUT_US) and t <= cast[uint64](2 * LPUART_TX_TIMEOUT_US + 100)), "lpuart: a transmitter that never empties: two bytes dropped after the time limit each, no hang")
     mu_stuck = 0
+    lpuart_flush(LPUART6_T)
+    test_lpuart_ring()
+
+
+# The console's transmit ring (lpuart_putq): the writer does not wait for the
+# line; the transmit interrupt (here: the test, whenever the model raises
+# the request) moves the ring into the FIFO.
+def _byte_k(k: uint32) -> uint32:
+    return 33 + (k * 7) % 90
+
+
+def test_lpuart_ring():
+    w0: uint32 = mu_wire_n
+    t0: uint64 = model_time_us
+    k: uint32 = 0
+    while k < 40:
+        lpuart_putq(LPUART6_T, _byte_k(k))
+        k = k + 1
+    t: uint64 = model_time_us - t0
+    q: uint32 = lpuart_txq_n
+    tie: uint32 = cast[uint32]((mu_ctrl & 0x800000) != 0)
+    # the line runs; the request is served as an interrupt would be
+    irqs: uint32 = 0
+    n: uint32 = 0
+    while (lpuart_txq_n != 0 or mu_wire_n < w0 + 40) and n < 100000:
+        delay_us(1)
+        if mu_irq() != 0:
+            lpuart_tx_service(LPUART6_T)
+            irqs = irqs + 1
+        n = n + 1
+    lpuart_flush(LPUART6_T)
+    ok: uint32 = cast[uint32](mu_wire_n == w0 + 40)
+    k = 0
+    while k < 40 and ok != 0:
+        if cast[uint32](mu_wire[w0 + k]) != _byte_k(k):
+            ok = 0
+        k = k + 1
+    check(cast[uint32](t == 0 and q == 36 and tie == 1) & ok & cast[uint32]((mu_ctrl & 0x800000) == 0 and mu_irq() == 0 and mu_tx_lost == 0), "lpuart ring: 40 bytes written without waiting (4 into the FIFO, 36 queued, TIE on); served by the transmit interrupt they reach the wire in order, then TIE is off and the request down")
+    info("lpuart ring: transmit interrupts for 36 queued bytes", cast[uint64](irqs))
+    # more than the ring holds, nobody serving it (interrupts off, early
+    # boot): the writer moves the ring itself while it waits; nothing lost
+    w0 = mu_wire_n
+    wt0: uint32 = lpuart_txq_waits
+    total: uint32 = LPUART_TXQ + 100
+    k = 0
+    while k < total:
+        lpuart_putq(LPUART6_T, _byte_k(k))
+        k = k + 1
+    lpuart_tx_drain(LPUART6_T)
+    lpuart_flush(LPUART6_T)
+    ok = cast[uint32](mu_wire_n == w0 + total)
+    k = 0
+    while k < total and ok != 0:
+        if cast[uint32](mu_wire[w0 + k]) != _byte_k(k):
+            ok = 0
+        k = k + 1
+    check(ok & cast[uint32](lpuart_txq_waits > wt0 and lpuart_txq_n == 0 and (mu_ctrl & 0x800000) == 0 and mu_tx_lost == 0), "lpuart ring: 1124 bytes into a 1024-byte ring with nobody serving it: the writer waits and moves the ring itself, then drain; all on the wire in order")
 
 
 # ---- GPIO and IOMUXC -----------------------------------------------------------

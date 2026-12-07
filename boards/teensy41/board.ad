@@ -38,12 +38,12 @@ from soc.imxrt.delay import delay_us, delay_use_ref, delay_ref_set, DWT_CYCCNT
 from soc.imxrt.reg import reg_rd16
 from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
 from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_level, clk_lv_hz, clk_switches, clk_timeouts, clk_last_err, CLK_NLEV
-from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_late, GPT1_BASE, GPT1_IRQ
+from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_late, gpt_last, GPT1_BASE, GPT1_IRQ
 from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits
 from drivers.display.st7796 import st_asleep, st_ready
 from drivers.input.ft6336 import ft_pmode, ft_present
 from soc.imxrt.iomuxc import iomuxc_pin
-from soc.imxrt.lpuart import lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_rx_hold, lpuart_rx_errors, lpuart_rx_overruns
+from soc.imxrt.lpuart import lpuart_init, lpuart_putc, lpuart_putq, lpuart_tx_service, lpuart_tx_drain, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_rx_hold, lpuart_rx_errors, lpuart_rx_overruns
 from drivers.tty.console import console_hw_errors, console_line_rx
 from drivers.usb.dc import usbdc_irq_handler, dc_poll, USB_OTG1_IRQ
 from drivers.usb.usb import usb_init, usb_state
@@ -271,7 +271,7 @@ def board_console_init():
 
 def board_console_putc(c: uint32):
     if cons_only == 0 or cons_only == 1:
-        lpuart_putc(LPUART6_BASE, c)
+        lpuart_putq(LPUART6_BASE, c)        # into the FIFO or the ring the transmit interrupt empties
     if (cons_only == 0 or cons_only == 2) and CONSOLE_USB != 0:
         usb_cons_putc(c)
 
@@ -321,6 +321,7 @@ def board_console_rx_throttle(on: uint32):
 
 
 def board_console_rx_irq_ack():
+    lpuart_tx_service(LPUART6_BASE)     # the same interrupt: the transmit ring (lpuart_putq)
     lpuart_clear_errors(LPUART6_BASE)
     console_hw_errors(cast[uint64](lpuart_rx_overruns), cast[uint64](lpuart_rx_errors - lpuart_rx_overruns))
 
@@ -352,6 +353,19 @@ def board_tick_stop_for(ticks: uint32) -> uint32:
     if T41_WAIT != 0:
         lpm_wait_arm()
     return 1
+
+
+# How far into the current tick GPT1 has counted, in microseconds (its
+# 1 MHz count past the last tick accounted for; kernel/sched/core.ad
+# sched_now_us).  999 for a tick that is due but not yet counted.  0 before
+# the tick runs on GPT1.
+def board_tick_frac_us() -> uint32:
+    if delay_ref_set == 0:
+        return 0
+    d: uint32 = cast[uint32](gpt_now() - gpt_last)
+    if d > 999:
+        return 999
+    return d
 
 
 def board_tick_resume() -> uint32:
@@ -708,6 +722,7 @@ def t41_loader() -> int32:
     cpu_irq_disable()
     if CONSOLE_USB != 0:
         t41_usb_flush()
+    lpuart_tx_drain(LPUART6_BASE)
     lpuart_flush(LPUART6_BASE)
     cpu_bkpt_loader()
     return -5
@@ -1116,6 +1131,7 @@ def board_late_init():
 def board_halt(code: uint32):
     if CONSOLE_USB != 0:
         t41_usb_flush()
+    lpuart_tx_drain(LPUART6_BASE)
     lpuart_flush(LPUART6_BASE)
     if code == 0:
         return

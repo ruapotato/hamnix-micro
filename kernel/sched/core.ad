@@ -40,7 +40,7 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore, cpu_ipsr, cpu_wfi, cpu_irq
 from kernel.rt import rt_memset
 from mm.slab import kmalloc, kmalloc_aligned, kfree, umalloc_aligned, ufree, pfree
 from kernel.mpu import mpu_switch, mpu_ctx_set, mpu_ctx_guard, MpuCtx
-from board.board import board_tick_start, board_tick_stop_for, board_tick_resume
+from board.board import board_tick_start, board_tick_stop_for, board_tick_resume, board_tick_frac_us
 from board.config import THREAD_MAX, KSTACK_DEFAULT, KSTACK_THREAD, REAPER_STACK, SCHED_EV
 from kernel.ustat import ustat_proc
 from kernel.prof import prof_on, prof_tick
@@ -708,6 +708,20 @@ def sched_tick_n(n: uint32):
 def sched_now() -> uint64:
     irq: uint32 = cpu_irq_save()
     t: uint64 = sched_ticks
+    cpu_irq_restore(irq)
+    return t
+
+
+# The same clock in microseconds: the ticks (1 ms each, SCHED_HZ) and the
+# part of the current tick the board's tick timer has counted
+# (board_tick_frac_us: 0..999; 0 where a board cannot say).  A program reads
+# it with one system call (hmicro_ticks_us, 531) instead of opening
+# /dev/ticks, whose open, read and close go through the file system's lock
+# (2026-12-07: a benchmark's end time on the Teensy came 178 ms late, the
+# process asleep in that open while another held the lock).
+def sched_now_us() -> uint64:
+    irq: uint32 = cpu_irq_save()
+    t: uint64 = sched_ticks * 1000 + cast[uint64](board_tick_frac_us())
     cpu_irq_restore(irq)
     return t
 

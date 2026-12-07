@@ -147,6 +147,11 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
         sh 'echo stop > /proc/prof'
         sh 'cat /proc/prof'
     fi
+    # time.ticks_us() is the kernel's clock in microseconds (system call 531),
+    # not milliseconds times 1000: readings 300 loop turns apart fall inside
+    # the millisecond
+    sh "echo 'import time' > /tmp/tk.py ; echo 'fr = 0' >> /tmp/tk.py ; echo 'for k in range(50):' >> /tmp/tk.py ; echo '    if time.ticks_us() %% 1000 != 0: fr = fr + 1' >> /tmp/tk.py ; echo '    for j in range(300): pass' >> /tmp/tk.py ; echo 'print(\"subms\", fr)' >> /tmp/tk.py"
+    sh 'hamsh /tmp/tk.py'
     sh 'free'
     sh 'cat /proc/meminfo'
     say 'halt 0\r'
@@ -199,6 +204,7 @@ expect "a program on the card found by PATH (/sd/bin/seq, not in /bin)" $S '^9$'
 expect "which finds it there" $S '^/sd/bin/seq$'
 expect "a program built for another board is refused, with the reason" $S '^/sd/bin/qseq: exec: built for qemu-mps2, this is teensy41$'
 expect "... status 126" $S '^foreign status 126$'
+expect "time.ticks_us(): microseconds, not milliseconds times 1000 (system call 531)" $S '^subms [1-9][0-9]$'
 expect "a file that is not a program is refused, with the reason" $S '^/sd/bin/junk: exec: not a 32-bit little-endian ELF file$'
 expect "... status 126" $S '^junk status 126$'
 expect "a program copied from the card to /tmp runs from there (its code loaded into RAM)" $S '^12$'

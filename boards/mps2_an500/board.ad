@@ -62,6 +62,23 @@ def board_boot_us() -> uint64:
     return cast[uint64](mmio_read32(0x40028018)) / 25
 
 
+# How far into the current tick SysTick has counted, in microseconds
+# (kernel/sched/core.ad sched_now_us): its reload less its value, in 25 MHz
+# cycles.  A tick that has come but not yet been counted (its interrupt
+# pending: ICSR.PENDSTSET) is the end of this one: 999.
+def board_tick_frac_us() -> uint32:
+    if (mmio_read32(0xE000ED04) & 0x04000000) != 0:
+        return 999
+    r: uint32 = mmio_read32(0xE000E014)
+    v: uint32 = mmio_read32(0xE000E018)
+    if v > r:
+        return 0
+    us: uint32 = (r - v) / (board_cpu_hz() / 1000000)
+    if us > 999:
+        return 999
+    return us
+
+
 # After kernel_init, before the scheduler starts.
 def board_late_init():
     return

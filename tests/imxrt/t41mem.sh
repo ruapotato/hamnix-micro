@@ -147,10 +147,10 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
         sh 'echo stop > /proc/prof'
         sh 'cat /proc/prof'
     fi
-    # time.ticks_us() is the kernel's clock in microseconds (system call 531),
-    # not milliseconds times 1000: readings 300 loop turns apart fall inside
-    # the millisecond
-    sh "echo 'import time' > /tmp/tk.py ; echo 'fr = 0' >> /tmp/tk.py ; echo 'for k in range(50):' >> /tmp/tk.py ; echo '    if time.ticks_us() %% 1000 != 0: fr = fr + 1' >> /tmp/tk.py ; echo '    for j in range(300): pass' >> /tmp/tk.py ; echo 'print(\"subms\", fr)' >> /tmp/tk.py"
+    # the kernel's clock in microseconds (system call 531): read directly
+    # (ptest ticks), and through Python: two readings around a 50 ms sleep
+    sh 'ptest ticks'
+    sh "echo 'import time' > /tmp/tk.py ; echo 'a = time.ticks_us()' >> /tmp/tk.py ; echo 'time.sleep_ms(50)' >> /tmp/tk.py ; echo 'b = time.ticks_us()' >> /tmp/tk.py ; echo 'c = time.ticks_ms()' >> /tmp/tk.py ; echo 'd = time.ticks_diff(b, a)' >> /tmp/tk.py ; echo 'print(\"slept\", 45000 <= d <= 90000, abs(time.ticks_diff(c * 1000, b)) < 5000)' >> /tmp/tk.py"
     sh 'hamsh /tmp/tk.py'
     sh 'free'
     sh 'cat /proc/meminfo'
@@ -204,7 +204,8 @@ expect "a program on the card found by PATH (/sd/bin/seq, not in /bin)" $S '^9$'
 expect "which finds it there" $S '^/sd/bin/seq$'
 expect "a program built for another board is refused, with the reason" $S '^/sd/bin/qseq: exec: built for qemu-mps2, this is teensy41$'
 expect "... status 126" $S '^foreign status 126$'
-expect "time.ticks_us(): microseconds, not milliseconds times 1000 (system call 531)" $S '^subms [1-9][0-9]$'
+expect "system call 531 (the kernel's clock in microseconds) read directly: no error, 50 ms slept reads 45-90 ms, readings within the millisecond (ptest ticks)" $S '^ticks: ok$'
+expect "time.ticks_us() and ticks_ms() around time.sleep_ms(50): 45-90 ms apart, and they agree" $S '^slept True True$'
 expect "a file that is not a program is refused, with the reason" $S '^/sd/bin/junk: exec: not a 32-bit little-endian ELF file$'
 expect "... status 126" $S '^junk status 126$'
 expect "a program copied from the card to /tmp runs from there (its code loaded into RAM)" $S '^12$'

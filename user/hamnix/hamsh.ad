@@ -13703,13 +13703,35 @@ def pyport_getenv(name: Ptr[uint8], buf: Ptr[uint8], cap: uint64) -> int64:
 # since boot.  Until 2026-12-07 this opened, read and closed /dev/ticks:
 # milliseconds only, three system calls through the file system's lock, and
 # on the Teensy a benchmark's end time once came 178 ms late, the shell
-# asleep in that open while another process held the lock.
+# asleep in that open while another process held the lock.  A kernel that
+# answers the call with an error (an older one: ENOSYS) is read through
+# /dev/ticks, in milliseconds, as before: the error is never taken for a
+# time (the first build with the call answered ENOSYS on the board, and
+# every reading was -38).
+def _ticks_dev_ms() -> uint64:
+    fd: int32 = sys_open(cast[Ptr[char]]("/dev/ticks"))
+    if fd < 0:
+        return sys_get_jiffies() * 10
+    b: Array[24, uint8]
+    k: int64 = sys_read(fd, &b[0], 23)
+    sys_close(fd)
+    v: uint64 = 0
+    i: int64 = 0
+    while i < k and b[cast[uint64](i)] >= 48 and b[cast[uint64](i)] <= 57:
+        v = v * 10 + cast[uint64](b[cast[uint64](i)] - 48)
+        i = i + 1
+    return v
+
+
 def pyport_ticks_us() -> uint64:
-    return hmicro_ticks_us()
+    t: int64 = cast[int64](hmicro_ticks_us())
+    if t < 0:
+        return _ticks_dev_ms() * 1000
+    return cast[uint64](t)
 
 
 def pyport_ticks_ms() -> uint64:
-    return hmicro_ticks_us() / 1000
+    return pyport_ticks_us() / 1000
 
 
 def pyport_sleep_ms(ms: uint64):

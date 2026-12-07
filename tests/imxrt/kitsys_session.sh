@@ -432,6 +432,10 @@ for p in $(tr -d '\r' < $B/shell.out | awk '/PID  PPID/{n=0; delete l} {l[n++]=$
 sh 'sleep 1'
 sh 'cat /proc/meminfo'
 sh 'bind -a /sd/mp3/tbin /bin'
+# the kernel's clock in microseconds (system call 531), directly and from
+# Python around a 50 ms sleep (tests/imxrt/kitsys.sh checks both lines)
+sh 'ptest ticks'
+sh "echo 'import time' > /tmp/tk.py ; echo 'a = time.ticks_us()' >> /tmp/tk.py ; echo 'time.sleep_ms(50)' >> /tmp/tk.py ; echo 'd = time.ticks_diff(time.ticks_us(), a)' >> /tmp/tk.py ; echo 'print(\"slept\", 45000 <= d <= 90000)' >> /tmp/tk.py ; hamsh /tmp/tk.py"
 sh 'thrtest'
 sh 'p9test 1 2'                        # two reads waiting beside a third request, two servers,
                                         # as on the Feather: every thread and exportfs is a kernel

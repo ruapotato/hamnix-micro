@@ -100,18 +100,18 @@ def gpt_now() -> uint32:
 # compare is written the counter is read again: if it already passed the
 # new compare (the match would then come only after the 71-minute wrap)
 # that tick is accounted for too and the compare moved on.  The counter's
-# distance from gpt_last is cut to 32 bits: across the counter's wrap the
-# 64-bit word of `CNT - gpt_last` is 2^64 - k (LANGUAGE.md, "Signedness of
-# operations"), which counted billions of ticks at the 71.6-minute mark
+# distance from gpt_last is a uint32 difference, which wraps at 32 bits;
+# until 2026-12-07 Adder made it a 64-bit word, 2^64 - k across the
+# counter's wrap, which counted billions of ticks at the 71.6-minute mark
 # (pwrtest: "the counter's wrap").
 def _catch_up() -> uint32:
     n: uint32 = 0
     while 1 == 1:
-        k: uint32 = cast[uint32](reg_rd(gpt_base + GPT_CNT) - gpt_last) / gpt_period
+        k: uint32 = (reg_rd(gpt_base + GPT_CNT) - gpt_last) / gpt_period
         n = n + k
         gpt_last = gpt_last + k * gpt_period
         reg_wr(gpt_base + GPT_OCR, gpt_last + gpt_period)
-        if cast[uint32](reg_rd(gpt_base + GPT_CNT) - gpt_last) < gpt_period:
+        if reg_rd(gpt_base + GPT_CNT) - gpt_last < gpt_period:
             return n
         gpt_late = gpt_late + 1
 
@@ -133,10 +133,10 @@ def gpt_tick_ack() -> uint32:
 def gpt_tick_stop_for(ticks: uint32) -> uint32:
     if ticks > GPT_MAX_TICKS:
         ticks = GPT_MAX_TICKS
-    if cast[uint32](reg_rd(gpt_base + GPT_CNT) - gpt_last) >= gpt_period:
+    if reg_rd(gpt_base + GPT_CNT) - gpt_last >= gpt_period:
         return 0
     reg_wr(gpt_base + GPT_OCR, gpt_last + ticks * gpt_period)
-    if cast[uint32](reg_rd(gpt_base + GPT_CNT) - gpt_last) >= gpt_period:
+    if reg_rd(gpt_base + GPT_CNT) - gpt_last >= gpt_period:
         reg_wr(gpt_base + GPT_OCR, gpt_last + gpt_period)
         reg_wr(NVIC_ISPR0 + cast[uint64](GPT1_IRQ / 32) * 4, cast[uint32](1) << (GPT1_IRQ % 32))
         gpt_late = gpt_late + 1

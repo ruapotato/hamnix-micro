@@ -58,3 +58,20 @@ A model of the Cortex-M7's caches on that image (QEMU's cache plugin, 32 KB 2-wa
 So the engine's hot code fits the instruction cache (some 7,000 misses a run, most of them the program's start: running it from ITCM instead of the flash would gain a few ms at most), and the data fits the data cache, except where the heap was in PSRAM: b4 and b7, whose second segments (112 KB and 80 KB) went to PSRAM with 250 KB of OCRAM free. Since 2026-12-07 a segment of up to 256 KB goes to on-chip RAM first (handbook 5.3a). b2's later runs and b5 are not explained by the model (on-chip, cached, almost no misses): the board has to say.
 
 **What the board can say now:** `/proc/prof` (handbook 5.6a) samples the address at every tick; `python3 tests/pycompat/bench/teensy/mkdiag.py OUT` makes `t_NAME.py` (the timed benchmark, then `cat /proc/blocks` from inside the run) and `diag.hsh`, which runs three rounds of all eight, each with `/proc/prof`, the clock's time per level (`/proc/power`) and `/proc/tasks`. Copy OUT's files to `/tmp`, `echo cpu 600 > /dev/power/ctl`, `source /tmp/diag.hsh`, keep the console's text, and `python3 tests/pycompat/bench/teensy/diagsum.py build/teensy41 < console.txt` gives per run: the time, where the run's memory was, the clock levels, and the functions the samples fell in.
+
+## Re-measured on the board: hamsh at `48c8c04` (2026-12-07)
+
+After the USB/clock fixes (1c4a712) and the on-chip-first second segment (48c8c04). Clock pinned at 600 MHz, `source /tmp/diag.hsh` (three rounds, each with `/proc/prof` sampling). Raw console: `hamsh-48c8c04-diag.txt` (summarise with `diagsum.py build/teensy41 < hamsh-48c8c04-diag.txt`).
+
+| benchmark | MicroPython 1.29 (target), ms | hamsh 48c8c04, ms (3 rounds) | hamsh / MicroPython (median) |
+|--|--:|--:|--:|
+| b1_loop | 173.6 | 98, 94, 94 | **0.54** |
+| b2_arith | 201.0 | 97, 97, 97 | **0.48** |
+| b3_strbuild | 369.1 | 144, 143, 321 | **0.39** |
+| b4_dict | 813.8 | 329, 328, 328 | **0.40** |
+| b5_calls | 107.4 | 53, 52, 52 | **0.48** |
+| b6_list | 17.6 | 12, 12, 12 | **0.68** |
+| b7_pystone | 160.9 | 121, 124, 120 | **0.75** |
+| b8_classes | 78.1 | 47, 47, 47 | **0.60** |
+
+hamsh is faster than MicroPython on all eight on the real board. b3's third round read 321 ms although its profile took the same number of samples (178) as the 144 ms rounds: the measurement, not the work, looks wrong there (a clock reading; to look at).

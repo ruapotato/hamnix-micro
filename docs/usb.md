@@ -246,6 +246,19 @@ been the suite's recurring failure on a loaded PC):
   a bus reset that came between two of usbdisk's writes, reached the host as
   the answer to its next INQUIRY. This one is a fix in the system, not in the
   test: a real host would have seen the same.
+* **The writer's wait no longer hangs at its clock's wrap** (2026-12-07;
+  about 2 runs in 25 under load, the host tool's session over USB dying
+  mid-run and the USB line silent after it): `_host_wait` sleeps 50 us at a
+  time with `delay_us`, which counts on the board's microsecond clock (the
+  GPT on the Teensy, QEMU's timer in this test, wrapping after 171 s). A
+  delay that straddled the wrap compared the count's difference signed (an
+  Adder bug: a call through a `Fn[uint32]` had no known type) and spun until
+  the clock came round to its start, 171 s here and 71.6 minutes on the
+  board. A fix in the system (and the compiler), not the test: on the board
+  the console, and anything else that waits, would have hung for 71.6
+  minutes once an hour and a bit. The test image runs `delay_us` across its
+  clock's wrap at boot (`usb_t41_test.py` checks the 52 clock reads it
+  takes), and `pwrtest.sh` the GPT tick across its counter's wrap.
 
 The console's echo filter (a PC line that echoes the device's
 output back is muted) is in `drivers/tty/console.ad`; see section 9 for

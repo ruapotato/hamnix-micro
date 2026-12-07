@@ -14,7 +14,7 @@
 # display, no keyboard.
 
 from kernel.cpu import mmio_write32, mmio_read32
-from kernel.print import kputs
+from kernel.print import kputs, kput_u64
 from soc.imxrt.reg import m_ext_in, m_ext_rd, m_ext_wr, m_ext_set, m_ccm, m_analog
 from tests.imxrt.models.cache_model import mc_maint_fn, mc_maint_set
 from tests.imxrt.models.usb_model import ub_in, ub_rd, ub_wr, ub_attach, ub_uart_irq, ub_cache_op, ub_ccgr6_p, ub_pll_p, ub_pmu_p, ub_bye_start, ub_bye_done, UB_IRQ
@@ -89,6 +89,30 @@ def _halt() -> int32:
     return 0
 
 
+# delay_us across its reference clock's wrap, at boot, on a clock of our own
+# that reads 16 before the wrap and steps 1 a read: 52 reads for 50 us (the
+# first, then up to a difference of 51).  Before 2026-12-07 the difference
+# was compared signed (an Adder bug: a call through a Fn variable was of no
+# known type) and the delay spun until the clock came round to its start:
+# the console writer's hang in this test, 171 s on QEMU's timer, 71.6
+# minutes on the board's GPT.  tests/imxrt/usb_t41_test.py reads the line.
+dw_clk: uint32 = 0
+
+
+def _dw_clock() -> uint32:
+    dw_clk = dw_clk + 1
+    return dw_clk
+
+
+def _delay_wrap_check():
+    dw_clk = 0xFFFFFFF0
+    delay_use_ref(_dw_clock)
+    delay_us(50)
+    kputs("usbsys: delay_us(50) across its clock's wrap: ")
+    kput_u64(cast[uint64](cast[uint32](dw_clk - 0xFFFFFFF0)))
+    kputs(" clock reads\n")
+
+
 def _nvic_on(irq: uint32):
     cast[Ptr[volatile uint8]](cast[uint64](0xE000E400 + irq))[0] = cast[uint8](0x80)
     mmio_write32(0xE000E100, cast[uint32](1) << irq)
@@ -109,6 +133,7 @@ def board_devices_start() -> int32:
     mmio_write32(TIMER1 + 8, 0xFFFFFFFF)  # RELOAD
     mmio_write32(TIMER1 + 4, 0xFFFFFFFF)  # VALUE
     mmio_write32(TIMER1, 1)               # enabled, no interrupt
+    _delay_wrap_check()
     delay_use_ref(_us)
     ub_attach(ARENA_LO)
     dcache_enable()

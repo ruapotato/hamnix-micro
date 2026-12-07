@@ -281,6 +281,9 @@ try:
     uart = Line(uport, "uart")
     usb = Line(hport, "usb")
     check(uart.wait(r"hamsh\$ ", 120) is not None, "the system starts; a prompt on the UART")
+    m = re.search(rb"delay_us\(50\) across its clock's wrap: (\d+) clock reads", uart.buf)
+    check(m is not None and m.group(1) == b"52",
+          "delay_us(50) across its reference clock's wrap (soc/imxrt/delay.ad): 52 clock reads (%s), not a wait for the clock to come round" % (m.group(1).decode() if m else "no line"))
     t0 = time.monotonic()
     while time.monotonic() - t0 < 30 and opens() == 0:
         uart.pump(0.2)

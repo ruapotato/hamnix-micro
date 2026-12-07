@@ -277,6 +277,24 @@ def test_gpt():
         k = k + 1
     check(cast[uint32](total == cast[uint64]((gm_cnt - start_last) / 1000) and gm_cnt - gpt_last < 1000 and gm_ocr1 == gpt_last + 1000), "gpt: 2000 interrupts each 1 to 5 ms late: ticks counted = counter / 1000 exactly")
     info("ticks counted in the latency run", total)
+    # the counter's wrap (71.6 minutes after it started): 2 ms before it,
+    # 20 ticks each 1 to 2 ms late across it; ticks counted = distance / 1000
+    late0: uint32 = gpt_late
+    gm_cnt = 0xFFFFF830
+    gpt_last = gm_cnt
+    gm_ocr1 = gpt_last + 1000
+    gm_sr = 0
+    start_last = gpt_last
+    total = 0
+    k = 0
+    while k < 20:
+        seed = seed * 1103515245 + 12345
+        gm_run(1000 + ((seed >> 16) % 1000))
+        total = total + cast[uint64](gpt_tick_ack())
+        k = k + 1
+    gone: uint32 = gm_cnt - start_last
+    check(cast[uint32](gm_cnt < start_last and total == cast[uint64](gone / 1000) and cast[uint32](gm_cnt - gpt_last) < 1000 and gm_ocr1 == cast[uint32](gpt_last + 1000) and gpt_late == late0), "gpt: across the counter's wrap: ticks counted = distance / 1000 exactly, the compare at the next tick")
+    info("ticks counted across the wrap", total)
 
 
 # ---- WAIT mode -------------------------------------------------------------

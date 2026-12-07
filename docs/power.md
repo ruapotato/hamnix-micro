@@ -205,6 +205,19 @@ oscillator at 950 mV, the time-out counted.
 Delays (`soc/imxrt/delay.ad`) count GPT1's microseconds once the tick has
 started; before that, core cycles at 600 MHz (always long enough).
 
+**The counter's wrap** (fixed 2026-12-07; it had not been reached on the
+board): GPT1's count goes round every 71.6 minutes, CYCCNT every 7 s at
+600 MHz. A distance between two counts is taken as `cast[uint32](now -
+then)`: Adder's `uint32 - uint32` is a 64-bit word, `2^64 - k` when the
+count went round (LANGUAGE.md, "Signedness of operations"). Before, the
+tick handler (`_catch_up`) counted about 1.27 billion ticks at the wrap (the
+kernel's clock jumping two weeks), and a delay that straddled it spun until
+the count came round to its start again (71.6 minutes), because the
+compiler also took the reference clock's result (a call through a
+`Fn[uint32]`) as signed, an Adder bug now fixed. `tests/imxrt/pwrtest.sh`
+runs the tick across the wrap; the USB system test runs `delay_us` across
+its clock's wrap at boot.
+
 **For the audio work (fw-audio):** this code never touches PLL4, PLL3 or
 the SAI/MQS roots. The SAI's register bus is IPG and follows the core
 clock; its bit clock does not. If decoding needs a minimum clock, call

@@ -50,17 +50,25 @@ def delay_use_ref(f: Fn[uint32]):
     delay_ref_set = 1
 
 
+# The counts wrap (the GPT's 1 MHz count every 71.6 minutes, CYCCNT every
+# 7 s at 600 MHz): the time passed is the difference cut to 32 bits
+# (Adder's uint32 - uint32 is a 64-bit word, 2^64 - k when the count went
+# round: LANGUAGE.md, "Signedness of operations").  Until 2026-12-07 the
+# reference's difference was also compared signed (an Adder bug: the call's
+# type through a Fn variable was not known), so a delay that straddled the
+# wrap spun until the count came round to its start again: 71.6 minutes on
+# the board, 171 s in the USB system test, where the console's writer hung.
 def delay_us(us: uint32):
     if delay_ref_set != 0:
         r: Fn[uint32] = delay_ref
         t0: uint32 = r()
-        while r() - t0 < us + 1:        # + 1: a partial first microsecond
+        while cast[uint32](r() - t0) < us + 1:     # + 1: a partial first microsecond
             pass
         return
     need: uint32 = us * delay_cycles_per_us
     start: uint32 = reg_rd(DWT_CYCCNT)
     spins: uint32 = 0
     while spins < need:
-        if reg_rd(DWT_CYCCNT) - start >= need:
+        if cast[uint32](reg_rd(DWT_CYCCNT) - start) >= need:
             return
         spins = spins + 1

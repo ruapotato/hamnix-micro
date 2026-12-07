@@ -146,6 +146,8 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
         sh 'hamsh /tmp/spin.py'
         sh 'echo stop > /proc/prof'
         sh 'cat /proc/prof'
+        # ... and the waits of 20 ms or more: sleep's 300 ms
+        sh 'echo start > /proc/prof ; sleep 0.3 ; echo stop > /proc/prof ; grep wait /proc/prof'
     fi
     # the kernel's clock in microseconds (system call 531): read directly
     # (ptest ticks), and through Python: two readings around a 50 ms sleep
@@ -218,6 +220,7 @@ if [ "$PS" != 0 ]; then
     done
     expect "a second shell's Python heap of over 1 MB runs (in its second segment)" $S '^big 300000 2100000$'
     expect "... which is in PSRAM" $S '^ +[0-9]+ 60[2-7][0-9a-f]{5} +[0-9]+ psram hamsh \(seg\)$'
+    expect "/proc/prof lists the waits of 20 ms or more: sleep 0.3, its timer (no wait queue), ended by the time-out" $S '^wait (29[5-9]|30[0-9]) tid [0-9]+ wq 00000000 reason 1$'
     expect "/proc/prof: a Python loop sampled at every tick" $S '^prof samples [1-9][0-9]+ in_handlers [0-9]+ lost 0 running 0$'
     top="$(sed -n '/^prof samples/,/^0 0 0$/p' $S | python3 -I tools/prof.py $B/hmicro.elf $T/user/hamsh.elf 2>&1 | sed -n 3p)"
     [[ "$top" == *"hamsh:lib_py_vm__run" ]] && ok "/proc/prof named on the PC (tools/prof.py): most samples in the engine's dispatch loop ($top)" || bad "/proc/prof: the most samples not in hamsh:lib_py_vm__run: $top"

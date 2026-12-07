@@ -725,8 +725,13 @@ tick of the kernel's clock (1 kHz while anything runs), the address the
 interrupted thread was at from the exception frame on its stack, up to
 4096 samples (16 KB of kernel heap from the first `start` on); `echo stop`
 ends it; `cat /proc/prof` prints `prof samples N in_handlers H lost L
-running R`, then each address rounded to 16 bytes with its count. A tick
-that interrupted another handler counts in `in_handlers`. On the PC,
+running R`, then the waits of 20 ms or more while it ran (`wait MS tid T
+wq ADDR reason R`: the thread, the wait queue's address, 0 for a plain
+timer, and whether a wake-up (0) or the time-out (1) ended it) and the
+ticks that came 5 ms or more late (`late MS pc ADDR`: interrupts were held
+off that long, at that address), 64 of them at most, then each address
+rounded to 16 bytes with its count. A tick that interrupted another handler
+counts in `in_handlers`. `diagsum.py` names the wait queues and addresses. On the PC,
 `tools/prof.py build/teensy41/hmicro.elf build/teensy41/user/hamsh.elf <
 prof.txt` names the functions (a program run in place from `/bin` is found
 in the image by its code's bytes). It is for the board, where flash wait

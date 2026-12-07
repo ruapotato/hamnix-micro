@@ -38,6 +38,7 @@ extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def hmicro_test_exec_dirty(path: Ptr[uint8], argv: Ptr[uint64]) -> int64
 extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uint64, a5: uint64) -> int64
 extern def hmicro_seg(bytes: uint64, reach: uint64) -> int64
+extern def hmicro_ticks_us() -> uint64
 
 counter: uint64 = 1000              # initialised data
 zeroed: Array[64, uint32]           # bss
@@ -667,6 +668,40 @@ def t_ns() -> int32:
     return r
 
 
+# `ptest ticks`: system call 531 (the kernel's clock in microseconds) read
+# directly: not an error, two readings around a 50 ms sleep 45-90 ms apart,
+# readings within the millisecond (not milliseconds times 1000).  A line
+# each; the tests look for "ticks: ok".  (The first build with the call
+# answered ENOSYS on the board, and the shell's time functions returned
+# the error as a time.)
+def t_ticks() -> int32:
+    a: int64 = cast[int64](hmicro_ticks_us())
+    if a < 0:
+        puts("ticks: the call failed\n")
+        return 1
+    sys_sleep_ms(50)
+    b: int64 = cast[int64](hmicro_ticks_us())
+    d: int64 = b - a
+    sub_ms: uint32 = 0
+    k: uint32 = 0
+    while k < 200:
+        if cast[int64](hmicro_ticks_us()) % 1000 != 0:
+            sub_ms = sub_ms + 1
+        j: uint32 = 0
+        while j < 2000:
+            j = j + 1
+        k = k + 1
+    if d >= 45000 and d <= 90000 and sub_ms >= 20:
+        puts("ticks: ok\n")
+        return 0
+    puts("ticks: wrong: 50 ms slept read as ")
+    put_hex(cast[uint64](d))
+    puts(" us (hex); readings within the millisecond: ")
+    put_hex(cast[uint64](sub_ms))
+    puts("\n")
+    return 1
+
+
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if argc < 2:
         return 200
@@ -820,6 +855,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return 0
     if seq(cmd, "seg") != 0:
         return t_seg()
+    if seq(cmd, "ticks") != 0:
+        return t_ticks()
     if seq(cmd, "segfree") != 0:
         # a freed segment is not ours any more: this faults
         sa: int64 = hmicro_seg(4096, 0)

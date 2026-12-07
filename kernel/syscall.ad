@@ -312,8 +312,6 @@ def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uin
         return cast[int64](current_thread()[0].pid)
     if nr == SYS_GET_JIFFIES:
         return cast[int64](sched_now() / 10)        # 100 Hz, as in Hamnix
-    if nr == SYS_TICKS_US:
-        return cast[int64](sched_now_us())
     if nr == SYS_PUTC:
         ch: Array[8, uint8]
         ch[0] = cast[uint8](a0)
@@ -560,6 +558,11 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
         return proc_brk(a0)
     if nr == SYS_SEG:
         return proc_seg(a0, a1)
+    if nr == SYS_TICKS_US:
+        # (here, among the numbers from 512: until 2026-12-07 it sat in the
+        # chain for the low numbers, which a 531 never reaches, and every
+        # call answered ENOSYS)
+        return cast[int64](sched_now_us())
     if nr == SYS_HALT:
         flashfs_sync()                  # files open on the flash are committed, the chip is idle
         hmicro_exit(cast[uint32](a0))

@@ -123,10 +123,10 @@ bt_gpt0: uint32 = 0
 
 def board_boot_us() -> uint64:
     if delay_ref_set != 0:
-        return bt_base_us + cast[uint64](cast[uint32](gpt_now() - bt_gpt0))
+        return bt_base_us + cast[uint64](gpt_now() - bt_gpt0)
     if bt_mhz == 0:
         return 0
-    return bt_base_us + cast[uint64](cast[uint32](reg_rd(DWT_CYCCNT) - bt_cyc0)) / cast[uint64](bt_mhz)
+    return bt_base_us + cast[uint64](reg_rd(DWT_CYCCNT) - bt_cyc0) / cast[uint64](bt_mhz)
 
 
 # The core clock changed (or the GPT took over): what was counted so far is
@@ -362,7 +362,7 @@ def board_tick_stop_for(ticks: uint32) -> uint32:
 def board_tick_frac_us() -> uint32:
     if delay_ref_set == 0:
         return 0
-    d: uint32 = cast[uint32](gpt_now() - gpt_last)
+    d: uint32 = gpt_now() - gpt_last
     if d > 999:
         return 999
     return d

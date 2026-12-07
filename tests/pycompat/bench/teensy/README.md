@@ -37,3 +37,24 @@ After the PSRAM data segment (0ec7f56) and the dispatch-loop rewrite (2aa16b5). 
 | b8_classes | 78.1 | 47 | **0.60** |
 
 Faster than MicroPython on three of eight, within 15 % on two; behind on b2, b4 and b5. b2's first run took 98 ms and the next two 276 ms: probably the heap moving to the PSRAM segment once it can't grow on chip (98 ms is what it costs in on-chip RAM), worth a look. QEMU's instruction counts put hamsh ahead on all eight, so what remains is memory: code running from QSPI flash, the heap in PSRAM (b4's dictionary, b2's integers), and calls (b5).
+
+## Where the time goes (2026-12-07)
+
+Cycles per instruction on the board, from the 2aa16b5 times above (600 MHz) and the instructions the same build takes in the Teensy-memory image (QEMU, `-icount`): b1 0.92, b2 0.95 in its first run and 2.7 in the next two, b3 1.1, b4 6.4, b5 3.9, b6 2.0, b7 2.0, b8 1.2. The same instruction stream runs at under one cycle an instruction in some runs and at four in others, so it is not the code alone.
+
+A model of the Cortex-M7's caches on that image (QEMU's cache plugin, 32 KB 2-way I-cache and 32 KB 4-way D-cache with 32-byte lines, counted from the shell's `exec` to the next) says:
+
+| benchmark | M instructions | I-cache misses | D-cache misses | where the D misses are |
+|--|--:|--:|--:|--|
+| b1_loop | 62.8 | 6,599 | 14,121 | the block (on-chip) |
+| b2_arith | 64.2 | 6,724 | 14,149 | the block |
+| b3_strbuild | 80.7 | 7,894 | 42,914 | the block |
+| b4_dict | 107.0 | 102,534 | 860,264 | 831,449 in PSRAM (the engine's heap in its second segment) |
+| b5_calls | 36.7 | 7,320 | 14,218 | the block |
+| b6_list | 7.4 | 7,683 | 17,326 | the block |
+| b7_pystone | 53.5 | 10,045 | 66,081 | 46,614 in PSRAM |
+| b8_classes | 26.2 | 9,120 | 14,548 | the block |
+
+So the engine's hot code fits the instruction cache (some 7,000 misses a run, most of them the program's start: running it from ITCM instead of the flash would gain a few ms at most), and the data fits the data cache, except where the heap was in PSRAM: b4 and b7, whose second segments (112 KB and 80 KB) went to PSRAM with 250 KB of OCRAM free. Since 2026-12-07 a segment of up to 256 KB goes to on-chip RAM first (handbook 5.3a). b2's later runs and b5 are not explained by the model (on-chip, cached, almost no misses): the board has to say.
+
+**What the board can say now:** `/proc/prof` (handbook 5.6a) samples the address at every tick; `python3 tests/pycompat/bench/teensy/mkdiag.py OUT` makes `t_NAME.py` (the timed benchmark, then `cat /proc/blocks` from inside the run) and `diag.hsh`, which runs three rounds of all eight, each with `/proc/prof`, the clock's time per level (`/proc/power`) and `/proc/tasks`. Copy OUT's files to `/tmp`, `echo cpu 600 > /dev/power/ctl`, `source /tmp/diag.hsh`, keep the console's text, and `python3 tests/pycompat/bench/teensy/diagsum.py build/teensy41 < console.txt` gives per run: the time, where the run's memory was, the clock levels, and the functions the samples fell in.

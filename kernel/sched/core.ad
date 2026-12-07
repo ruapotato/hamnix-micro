@@ -43,6 +43,7 @@ from kernel.mpu import mpu_switch, mpu_ctx_set, mpu_ctx_guard, MpuCtx
 from board.board import board_tick_start, board_tick_stop_for, board_tick_resume
 from board.config import THREAD_MAX, KSTACK_DEFAULT, KSTACK_THREAD, REAPER_STACK, SCHED_EV
 from kernel.ustat import ustat_proc
+from kernel.prof import prof_on, prof_tick
 
 # THREAD_MAX (threads and processes at once), KSTACK_DEFAULT (a process's
 # kernel stack) and REAPER_STACK are the board's: boards/<board>/config.ad.
@@ -677,6 +678,8 @@ def sched_tick_n(n: uint32):
     now: uint64 = sched_ticks
     cur: uint64 = sched_current
     thr(cur)[0].cpu_ticks = thr(cur)[0].cpu_ticks + cast[uint64](n)
+    if prof_on != 0:
+        prof_tick()                 # /proc/prof (kernel/prof.ad)
     while timer_head != 0 and thr(timer_head)[0].wake_tick <= now:
         _wake(timer_head, WAKE_TIMEOUT)
     if sched_tick_hook_set != 0:

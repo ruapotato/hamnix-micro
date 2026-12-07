@@ -19,7 +19,7 @@ def fn(src, name):
 
 
 for name in ('board_console_line', 'board_console_epoch', 'board_console_clock', 'board_console_putc'):
-    q = q.replace(fn(q, name), fn(t, name).replace('lpuart_putc(LPUART6_BASE, c)', '_uart0_putc(c)'))
+    q = q.replace(fn(q, name), fn(t, name).replace('lpuart_putq(LPUART6_BASE, c)', '_uart0_putc(c)').replace('lpuart_putc(LPUART6_BASE, c)', '_uart0_putc(c)'))
 # the throttle: the USB line held as on the Teensy, the UART as on this board
 old = fn(q, 'board_console_rx_throttle')
 q = q.replace(old, old.replace('def board_console_rx_throttle(on: uint32):\n',

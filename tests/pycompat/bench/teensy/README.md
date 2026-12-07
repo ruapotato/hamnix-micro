@@ -5,7 +5,7 @@ Measured once, 2026-12-05, on David's Teensy 4.1 (32 MB PSRAM kit), and kept as 
 
 * **MicroPython**: v1.29.0, the official TEENSY41 build `TEENSY41-20260824-v1.29.0.hex` from micropython.org (sha256 `c6a64f5dd10557dd2ccf6a0b1ccb89169f0c7a30b560d4163375c325dee2472f`), its default 600 MHz. Run through the raw REPL.
 * **hamsh**: main `b1e3d23`, `echo cpu 600 > /dev/power/ctl` (clock pinned), each script copied to `/tmp` over MTP and run with `hamsh /tmp/t_NAME.py`.
-* **The scripts**: `tests/pycompat/bench/bN_*.py`, each wrapped as `import time; _t0 = time.ticks_us()` ... `print('ELAPSED_US', time.ticks_diff(time.ticks_us(), _t0))`, so start-up is not counted. Three runs each; the median is below. hamsh's `ticks_us` steps in milliseconds.
+* **The scripts**: `tests/pycompat/bench/bN_*.py`, each wrapped as `import time; _t0 = time.ticks_us()` ... `print('ELAPSED_US', time.ticks_diff(time.ticks_us(), _t0))`, so start-up is not counted. Three runs each; the median is below. hamsh's `ticks_us` stepped in milliseconds until 2026-12-07 (now microseconds: system call 531).
 * Raw output: `micropython-1.29.0-raw.txt`, `hamsh-b1e3d23-raw.txt`.
 
 | benchmark | MicroPython 1.29 (target), ms | hamsh b1e3d23, ms | hamsh / MicroPython |
@@ -75,3 +75,9 @@ After the USB/clock fixes (1c4a712) and the on-chip-first second segment (48c8c0
 | b8_classes | 78.1 | 47, 47, 47 | **0.60** |
 
 hamsh is faster than MicroPython on all eight on the real board. b3's third round read 321 ms although its profile took the same number of samples (178) as the 144 ms rounds: the measurement, not the work, looks wrong there (a clock reading; to look at).
+
+### Two things diagsum showed on 48c8c04 (followed up 2026-12-07)
+
+* **`kernel:gpt_now`, 10-38 % of every run's samples** (about 18 ms a run, the same in every benchmark, so not the engine's loop): console output. Every byte went to Serial1 (LPUART6, 115200 baud) with a busy wait of 87 us a character, `delay_us(1)` polling the FIFO and reading GPT1 each time, whether or not anything was on the pins: a run's `cat /proc/blocks`, its result line and the shell's echo are a couple of hundred bytes. The UART now has a 1 KB transmit ring emptied by its interrupt (handbook 12, "The Teensy's UART"); the samples were the shell's start and end, outside `ELAPSED_US`, so the benchmark times do not change, but every command's output stops costing the processor a busy wait.
+* **b3 round 3: 321 ms with the samples of a 144 ms run.** No samples means the processor was idle (the tick stops when idle) or had interrupts off, not that the clock jumped: `ticks_us` read `/dev/ticks` (open, read, close through the file system's lock), and with mtpd running for the PC's MTP client the end-time read could wait on that lock, the process asleep. `time.ticks_us()` is now one system call (531, `hmicro_ticks_us`) with microsecond resolution (SysTick or GPT1's count within the tick), no file and no lock.
+

@@ -38,7 +38,7 @@ mu_rx: Array[4, uint32]
 mu_rxn: uint32 = 0
 mu_shift_left: uint32 = 0                # microseconds until the shift register is empty
 mu_shift_byte: uint32 = 0
-mu_wire: Array[512, uint8]
+mu_wire: Array[4096, uint8]
 mu_wire_n: uint32 = 0
 mu_tx_lost: uint32 = 0
 mu_rx_lost: uint32 = 0
@@ -169,7 +169,7 @@ def mu_tick():
         return
     if mu_shift_left > 0:
         mu_shift_left = mu_shift_left - 1
-        if mu_shift_left == 0 and mu_wire_n < 512:
+        if mu_shift_left == 0 and mu_wire_n < 4096:
             mu_wire[mu_wire_n] = cast[uint8](mu_shift_byte)
             mu_wire_n = mu_wire_n + 1
         return
@@ -215,6 +215,8 @@ def mu_rx_inject(byte: uint32, err: uint32):
 def mu_irq() -> uint32:
     if (mu_ctrl & 0x200000) != 0 and mu_rxn > ((mu_water >> 16) & 3):
         return 1
+    if (mu_ctrl & 0x800000) != 0 and mu_txn <= (mu_water & 3):
+        return 1                         # TIE and TDRE
     if (mu_ctrl & 0x8000000) != 0 and (mu_flags & 0x80000) != 0:
         return 1
     return 0

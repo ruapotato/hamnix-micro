@@ -19,7 +19,7 @@
 # Pointers from an unprivileged caller are checked against what the MPU lets
 # that caller touch before the kernel uses them.
 
-from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, thread_create, thread_exit, thread_exit_proc, thread_intr_clear, thread_errstr, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
+from kernel.sched.core import Thread, thr, current_thread, sched_current, sched_now, sched_now_us, thread_create, thread_exit, thread_exit_proc, thread_intr_clear, thread_errstr, thread_join, thread_yield, thread_sleep, thread_by_tid, set_current_errstr, thread_killed, thread_dying, thread_poll_wait, note_notify, note_noted, note_at_sysret, thread_park_if_stopped, tty_fg_pgid, KILL_EXIT_CODE, TF_USER, TF_PROC, T_UNUSED, PF_TOLD_NOSPACE, PF_TOLD_NOPROC
 from kernel.uaccess import uok, ustr
 from kernel.ktrace import trace_n, trace_sys
 from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys_tsemacquire, sys_threadint, sys_thr_detach
@@ -110,6 +110,7 @@ SYS_THREADINT: uint32 = 527         # (tid): its system call gives up; 0: drop o
 SYS_THR_DETACH: uint32 = 528        # (tid): nobody will join it
 SYS_WRITE_NB: uint32 = 529          # (fd, buf, n): a pipe or socketpair end takes what fits, never waits
 SYS_SEG: uint32 = 530               # (bytes, reach): the caller's second data segment made, resized or freed (kernel/proc.ad proc_seg)
+SYS_TICKS_US: uint32 = 531          # (): the kernel's clock in microseconds since boot (sched_now_us)
 
 NB_IDLE_SPINS: uint32 = 16          # empty polls in a row before a yield becomes a wait
 sys_count: uint64 = 0               # system calls dispatched so far
@@ -311,6 +312,8 @@ def sys_call(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64, a4: uin
         return cast[int64](current_thread()[0].pid)
     if nr == SYS_GET_JIFFIES:
         return cast[int64](sched_now() / 10)        # 100 Hz, as in Hamnix
+    if nr == SYS_TICKS_US:
+        return cast[int64](sched_now_us())
     if nr == SYS_PUTC:
         ch: Array[8, uint8]
         ch[0] = cast[uint8](a0)

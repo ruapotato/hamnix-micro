@@ -1758,7 +1758,17 @@ does so late. `cat /proc/console` shows the counters: bytes in, the
 ring's peak, drops, the UART's own overruns.
 
 **The Teensy's UART** is LPUART6 on pins 0 and 1 (`Serial1`, 115200 8N1);
-the USB socket is a second line of the console. (The retired Feather's
+the USB socket is a second line of the console. Its output goes through a
+1 KB ring that the UART's transmit interrupt empties into the 4-word FIFO
+(`lpuart_putq`, `soc/imxrt/lpuart.ad`; since 2026-12-07): a writer no
+longer waits the 87 us a character takes on the line. Before, each byte of
+console output was a busy wait, whether or not anything was on the pins:
+`/proc/prof` put 10-38 % of the samples of a Python benchmark's run there
+(in `gpt_now`, the delay's clock). A full ring waits as before (moving the
+ring itself when interrupts are off), and a halt or the restart into the
+bootloader drains it first. The transmit interrupt is the console's
+receive vector, so `/proc/console`'s count of receive interrupts includes
+them. (The retired Feather's
 two UARTE receive drivers, with the late-interrupt arithmetic and what
 ran on the chip, are described in the handbook of the tag
 `feather-legacy`.)
@@ -2043,7 +2053,8 @@ These follow from the design above; the README has the full list.
   command needs it and give it back when the command is done
   ([`shell-memory.md`](shell-memory.md)). Measured in Renode, not yet on
   the board.
-* **All interrupts have one priority**, console output is polled, and a
+* **All interrupts have one priority**, console output is polled (except
+  the Teensy's UART, through a ring since 2026-12-07), and a
   few critical sections are long (`make irqoff` measures them).
 * **9P**: the kernel's client does not authenticate (servers on the device
   can require it: `exportfs -a`), keeps no cache, and has 16 requests in

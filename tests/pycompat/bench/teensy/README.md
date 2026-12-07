@@ -106,3 +106,20 @@ After `ticks_us` as a system call with real microseconds (2433f45, fixed in fd2a
 Faster than MicroPython on all eight (medians). **Open: a run now and then takes about 177 ms longer** (b1's third round here; in the profiled run also b2, b3, b6 and b8 rounds: 89 -> 267, 94 -> 271, 148 -> 326, 12 -> 189, 47 -> 225 ms), always by the same amount and with no more profile samples, so the process sleeps or is held for 177 ms somewhere between the two clock readings (the 321 ms round of 48c8c04 was the same thing: 144 + 177). Not the old `/dev/ticks` read, which is gone.
 
 **The +177 ms runs (found, 2026-12-07): the panel console's display thread.** The diag of fd2a613 shows the whole command (the clock between the `grep cpu_ms` before and after) took the same time in the slow rounds as in the fast ones (b1 477 ms in all three), and the profile the same samples: the 177 ms are not extra time but work that happens in every round and sometimes falls between the two `ticks_us` readings. `/proc/tasks` after each round says whose: the `display` thread (the colour console on the ST7796, `drivers/display/ccon.ad`) gained 708, 1062, 1239, 1416, 2124 ms in a round: 4, 6, 7, 8, 12 times 177 ms, and the idle thread nothing. A scroll redraws the whole 480 x 320 screen, 307,200 bytes at the panel's 15 MHz SPI (164 ms on the wire, 177 with the windows), the processor feeding the LPSPI; the thread ran at priority 3, above the processes (4), so a redraw for the lines printed just before (or by) a benchmark took its processor for 177 ms; with diag.hsh's stream of output it had about 80 % of the processor. The display thread now runs below the processes (priority 5, with the keyboard's and touch panel's threads): the panel follows when the processes leave it time. Moving the panel's pixels by DMA would free the processor altogether (not done). `/proc/prof` also lists every wait of 20 ms or more and every tick 5 ms or more late, which `diagsum.py` prints under each round.
+
+## Re-measured on the board: hamsh at `87c500d` (2026-12-07)
+
+After the panel console's display thread was put below the processes (the +177 ms runs were a full-screen redraw over SPI taking the processor from the benchmark). Clock pinned at 600 MHz, each script alone, five rounds. Raw: `hamsh-87c500d-raw.txt`.
+
+| benchmark | MicroPython 1.29 (target), ms | hamsh 87c500d, ms (5 rounds) | hamsh / MicroPython (median) |
+|--|--:|--:|--:|
+| b1_loop | 173.6 | 89.4, 89.4, 89.8, 89.3, 90.1 | **0.52** |
+| b2_arith | 201.0 | 93.4, 94.5, 94.0, 93.2, 94.1 | **0.47** |
+| b3_strbuild | 369.1 | 148.2, 148.4, 148.4, 148.5, 148.5 | **0.40** |
+| b4_dict | 813.8 | 289.4, 290.6, 289.5, 288.6, 289.8 | **0.36** |
+| b5_calls | 107.4 | 48.2, 47.9, 48.1, 48.0, 47.9 | **0.45** |
+| b6_list | 17.6 | 12.0, 11.8, 11.8, 12.2, 12.0 | **0.68** |
+| b7_pystone | 160.9 | 123.0, 122.9, 123.2, 123.3, 122.9 | **0.76** |
+| b8_classes | 78.1 | 46.5, 46.4, 46.5, 46.4, 46.4 | **0.59** |
+
+Faster than MicroPython on all eight, and no slow round in 40 runs.

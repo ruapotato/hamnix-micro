@@ -1079,6 +1079,7 @@ def lx_parse_float(p: Ptr[uint8], n: uint64) -> float64:
             i = i + 1
         exp = exp + es * ev
     x: float64 = cast[float64](m)
+    exp0: int32 = exp
     if m == 0:
         x = 0.0
     elif exp > 0:
@@ -1092,6 +1093,63 @@ def lx_parse_float(p: Ptr[uint8], n: uint64) -> float64:
             x = x / 1.0e22
             e2 = e2 - 22
         x = x / _F10[e2]
+    if m != 0 and (exp0 > 22 or exp0 < -22 or m > 9007199254740992):
+        x = _fl_nearest(x, m, exp0)
     if neg != 0:
-        return 0.0 - x
+        return py_fneg(x)
+    return x
+
+
+def py_fneg(x: float64) -> float64:
+    # -x, the sign of a zero too (0.0 - 0.0 is +0.0)
+    b: uint64 = cast[Ptr[uint64]](&x)[0] ^ 0x8000000000000000
+    return cast[Ptr[float64]](&b)[0]
+
+
+# x was computed from the digits m and the exponent e10 with more than one
+# rounding (a power of ten above 10^22, or more digits than a float64
+# holds), so it may be a neighbour of the float the text names.  The float
+# whose shortest form IS the text is taken, of x and its four neighbours:
+# 1e100, 1.7976931348623157e308 and every repr() read back are then exact.
+def _fl_nearest(x: float64, m: uint64, e10: int32) -> float64:
+    md: Array[24, uint8]
+    while m % 10 == 0:
+        m = m / 10
+        e10 = e10 + 1
+    nd: int32 = 0
+    t: uint64 = m
+    while t != 0:
+        nd = nd + 1
+        t = t / 10
+    if nd > 17:
+        return x
+    t = m
+    k: int32 = nd
+    while k > 0:
+        k = k - 1
+        md[k] = cast[uint8](48 + t % 10)
+        t = t / 10
+    b0: uint64 = cast[Ptr[uint64]](&x)[0]
+    c: int32 = 0
+    while c < 5:
+        b: uint64 = b0
+        if c == 1:
+            b = b0 + 1
+        elif c == 2:
+            b = b0 - 1
+        elif c == 3:
+            b = b0 + 2
+        elif c == 4:
+            b = b0 - 2
+        cand: float64 = cast[Ptr[float64]](&b)[0]
+        if cand == cand and (cand - cand) == (cand - cand) and cand > 0.0:
+            dp: int32 = 0
+            n: int32 = py_float_digits(cand, 0, 0, &py_fdig[0], &dp)
+            if n == nd and dp == e10 + nd:
+                q: int32 = 0
+                while q < n and py_fdig[q] == md[q]:
+                    q = q + 1
+                if q == n:
+                    return cand
+        c = c + 1
     return x

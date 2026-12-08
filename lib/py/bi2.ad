@@ -1972,8 +1972,14 @@ _fs_prec: int64 = -1
 _fs_type: uint32 = 0
 
 
+_fs_hasfill: uint32 = 0      # the spec names its fill character
+_fs_iprec: int64 = -1        # `%8.4d`: an integer's least number of digits
+
+
 def _parse_spec(p: Ptr[uint8], n: uint64) -> int32:
     _fs_fill = 32
+    _fs_hasfill = 0
+    _fs_iprec = -1
     _fs_align = 0
     _fs_sign = 0
     _fs_alt = 0
@@ -1985,6 +1991,7 @@ def _parse_spec(p: Ptr[uint8], n: uint64) -> int32:
     i: uint64 = 0
     if n >= 2 and (p[1] == 60 or p[1] == 62 or p[1] == 94 or p[1] == 61):
         _fs_fill = cast[uint32](p[0])
+        _fs_hasfill = 1
         _fs_align = cast[uint32](p[1])
         i = 2
     elif n >= 1 and (p[0] == 60 or p[0] == 62 or p[0] == 94 or p[0] == 61):
@@ -2076,12 +2083,7 @@ def _format_spec(v: uint32) -> uint32:
         return 0
     t: uint32 = _fs_type
     body_start: uint64 = py_sb_len(sb)
-    if py_isint(v) != 0 and (v & 1) == 0 and py_tag(v) == PT_BOOL and t == 0:
-        if v == V_TRUE:
-            py_sb_addc(sb, "True")
-        else:
-            py_sb_addc(sb, "False")
-    elif py_isint(v) != 0 and t != 101 and t != 69 and t != 102 and t != 70 and t != 103 and t != 71 and t != 37:
+    if py_isint(v) != 0 and t != 101 and t != 69 and t != 102 and t != 70 and t != 103 and t != 71 and t != 37:
         if t == 115:
             py_sp = py_sp - 2
             return py_raise_c(E_VALUE, "Unknown format code 's' for object of type 'int'")
@@ -2093,6 +2095,9 @@ def _format_spec(v: uint32) -> uint32:
         if t != 0 and t != 115:
             py_sp = py_sp - 2
             return py_raise_c(E_VALUE, "Unknown format code for object of type 'str'")
+        if _fs_align == 61:
+            py_sp = py_sp - 2
+            return py_raise_c(E_VALUE, "'=' alignment not allowed in string format specifier")
         if _fs_prec >= 0 and cast[uint64](_fs_prec) < py_ulen(v):
             py_sb_addspan(sb, v, 0, py_uoff(v, cast[uint64](_fs_prec)))
         else:
@@ -2123,10 +2128,11 @@ def _format_spec(v: uint32) -> uint32:
             pad: uint64 = cast[uint64](_fs_width) - chars
             align: uint32 = _fs_align
             fill: uint32 = _fs_fill
+            if _fs_zero != 0 and _fs_hasfill == 0:
+                fill = 48
             if align == 0:
                 if _fs_zero != 0:
                     align = 61
-                    fill = 48
                 else:
                     align = 62
             # rebuild: copy the body out, then lay it out
@@ -2151,6 +2157,30 @@ def _format_spec(v: uint32) -> uint32:
                     sk = sk + 2
                 py_sb_addspan(sb2, py_peek(0), 0, sk)
                 k: uint64 = 0
+                if _fs_group != 0 and fill == 48 and pad < 100:
+                    # zeros in groups too ({:012,d} is 0,000,001,234): the
+                    # filling goes on from the digits' first group, and may
+                    # be one longer than asked so that no group mark leads
+                    gw2: uint64 = 3
+                    if _fs_type == 120 or _fs_type == 88 or _fs_type == 98 or _fs_type == 111:
+                        gw2 = 4
+                    g: uint64 = 0
+                    while sk + g < py_slen(rr) and py_sptr(rr)[sk + g] != _fs_group:
+                        g = g + 1
+                    zb: Array[104, uint8]
+                    zn: uint64 = 0
+                    while zn < pad:
+                        if g == gw2:
+                            zb[zn] = cast[uint8](_fs_group)
+                            zn = zn + 1
+                            g = 0
+                        zb[zn] = 48
+                        zn = zn + 1
+                        g = g + 1
+                    while zn > 0:
+                        zn = zn - 1
+                        py_sb_byte(sb2, cast[uint32](zb[zn]))
+                    k = pad
                 while k < pad:
                     py_sb_byte(sb2, fill)
                     k = k + 1
@@ -2216,6 +2246,9 @@ def _fmt_int_spec(sb: uint64, x: int64, t: uint32):
             tmp[n] = cast[uint8](87 + d)
         n = n + 1
         u = u / base
+    while cast[int64](n) < _fs_iprec and n < 70:
+        tmp[n] = 48
+        n = n + 1
     gw: uint64 = 3
     if base != 10:
         gw = 4
@@ -2612,6 +2645,7 @@ def py_str_percent(fmt: uint32, args: uint32) -> uint32:
         if flag_alt != 0:
             spec[sn] = 35
             sn = sn + 1
+        intconv: int32 = cast[int32](conv == 100 or conv == 105 or conv == 120 or conv == 88 or conv == 111 or conv == 117)
         if flag_zero != 0 and flag_minus == 0 and conv != 115 and conv != 114:
             spec[sn] = 48
             sn = sn + 1
@@ -2680,6 +2714,8 @@ def py_str_percent(fmt: uint32, args: uint32) -> uint32:
         if _parse_spec(&spec[0], sn) == 0:
             py_sp = sb - 3
             return 0
+        if intconv != 0:
+            _fs_iprec = prec
         r: uint32 = _format_spec(py_peek(0))
         py_pop()
         if r == 0:
@@ -2720,14 +2756,25 @@ def _put_num(p: Ptr[uint8], at: uint64, x: int64) -> uint64:
 
 
 # --- str.format -------------------------------------------------------------------
+# the automatic field number, and whether fields are numbered by hand (2)
+# or automatically (1): one count for a format string and its nested specs
+_fmt_auto: uint64 = 1
+_fmt_mode: uint32 = 0
+
+
 def py_str_format(base: uint64, n: uint64, kwn: uint32) -> uint32:
+    _fmt_auto = 1
+    _fmt_mode = 0
+    return _str_format(base, n, kwn)
+
+
+def _str_format(base: uint64, n: uint64, kwn: uint32) -> uint32:
     np: uint64 = _npos2(n, kwn)
     sb: uint64 = py_sb_begin()
     if sb == 0:
         return 0
     fmtv: uint32 = py_stk[base]
     ln: uint64 = py_slen(fmtv)
-    autoi: uint64 = 1
     i: uint64 = 0
     while i < ln:
         c: uint8 = py_sptr(py_stk[base])[i]
@@ -2763,14 +2810,21 @@ def py_str_format(base: uint64, n: uint64, kwn: uint32) -> uint32:
             conv: uint32 = 0
             sp: uint64 = fe
             if ne < fe and py_sptr(py_stk[base])[ne] == 33:
-                conv = cast[uint32](py_sptr(py_stk[base])[ne + 1])
+                if ne + 1 < fe:
+                    conv = cast[uint32](py_sptr(py_stk[base])[ne + 1])
+                if conv != 114 and conv != 115 and conv != 97:
+                    py_sb_drop(sb)
+                    return py_raise_c(E_VALUE, "unknown conversion specifier (!r, !s and !a are the ones)")
                 sp = ne + 2
-                if sp < fe and py_sptr(py_stk[base])[sp] == 58:
+                if sp < fe and py_sptr(py_stk[base])[sp] != 58:
+                    py_sb_drop(sb)
+                    return py_raise_c(E_VALUE, "expected ':' after conversion specifier")
+                if sp < fe:
                     sp = sp + 1
             elif ne < fe:
                 sp = ne + 1
             # the value: index, name, then .attr / [key]
-            v: uint32 = _fmt_field(base, n, kwn, np, fs, ne, &autoi)
+            v: uint32 = _fmt_field(base, n, kwn, np, fs, ne)
             if v == 0:
                 py_sb_drop(sb)
                 return 0
@@ -2789,7 +2843,7 @@ def py_str_format(base: uint64, n: uint64, kwn: uint32) -> uint32:
                         return 0
                     saved: uint32 = py_stk[base]
                     py_stk[base] = sub
-                    spec = py_str_format(base, n, kwn)
+                    spec = _str_format(base, n, kwn)
                     py_stk[base] = saved
                     py_pop()
                     if spec == 0:
@@ -2797,7 +2851,11 @@ def py_str_format(base: uint64, n: uint64, kwn: uint32) -> uint32:
                         return 0
                 else:
                     spec = sub
+            sv_auto: uint64 = _fmt_auto     # (a __format__ may call format itself)
+            sv_mode: uint32 = _fmt_mode
             r: uint32 = py_format_value(py_peek(0), conv, spec)
+            _fmt_auto = sv_auto
+            _fmt_mode = sv_mode
             py_pop()
             if r == 0:
                 py_sb_drop(sb)
@@ -2813,18 +2871,24 @@ def py_str_format(base: uint64, n: uint64, kwn: uint32) -> uint32:
     return py_sb_end(sb, PT_STR)
 
 
-def _fmt_field(base: uint64, n: uint64, kwn: uint32, np: uint64, fs: uint64, fe: uint64, autoi: Ptr[uint64]) -> uint32:
+def _fmt_field(base: uint64, n: uint64, kwn: uint32, np: uint64, fs: uint64, fe: uint64) -> uint32:
     s: Ptr[uint8] = py_sptr(py_stk[base])
     k: uint64 = fs
     while k < fe and s[k] != 46 and s[k] != 91:
         k = k + 1
     v: uint32 = 0
     if k == fs:
-        if autoi[0] >= np:
+        if _fmt_mode == 2:
+            return py_raise_c(E_VALUE, "cannot switch from manual field specification to automatic field numbering")
+        _fmt_mode = 1
+        if _fmt_auto >= np:
             return py_raise_c(E_INDEX, "Replacement index out of range for positional args tuple")
-        v = py_stk[base + autoi[0]]
-        autoi[0] = autoi[0] + 1
+        v = py_stk[base + _fmt_auto]
+        _fmt_auto = _fmt_auto + 1
     elif s[fs] >= 48 and s[fs] <= 57:
+        if _fmt_mode == 1:
+            return py_raise_c(E_VALUE, "cannot switch from automatic field numbering to manual field specification")
+        _fmt_mode = 2
         ix: uint64 = 0
         q: uint64 = fs
         while q < k:

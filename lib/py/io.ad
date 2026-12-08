@@ -49,17 +49,33 @@ def _cpath(v: uint32, out: Ptr[uint8]) -> int32:
     return 1
 
 
-def _oserr(what: Ptr[uint8], path: Ptr[uint8]) -> uint32:
+def _oserr(errno: int64, what: Ptr[uint8], path: Ptr[uint8]) -> uint32:
+    # OSError(errno, "what: path"): e.errno and e.args[0] are the number
+    # (MicroPython's and CPython's), str(e) is "[Errno N] what: path"
     sb: uint64 = py_sb_begin()
     if sb == 0:
         return 0
     py_sb_addc(sb, what)
-    py_sb_addc(sb, ": ")
-    py_sb_addc(sb, path)
+    if path != cast[Ptr[uint8]](0):
+        py_sb_addc(sb, ": ")
+        py_sb_addc(sb, path)
     m: uint32 = py_sb_end(sb, PT_STR)
-    if m == 0:
+    if m == 0 or py_push(m) == 0:
         return 0
-    return py_raise_v(E_OS, m)
+    t: uint32 = py_tuple_new(PT_TUPLE, 2)
+    m = py_pop()
+    if t == 0:
+        return 0
+    py_tset(t, 0, py_mkint(errno))
+    py_tset(t, 1, m)
+    if py_push(t) == 0:
+        return 0
+    x: uint32 = py_exc_new(py_exc_class(E_OS), 0)
+    t = py_pop()
+    if x == 0:
+        return 0
+    py_w(cast[uint64](x) + 16, t)
+    return py_raise_obj(x)
 
 
 def _file_class() -> uint32:
@@ -152,8 +168,8 @@ def py_open(base: uint64, n: uint64, kwn: uint32) -> uint32:
     fd: int32 = pyport_open(&path[0], m)
     if fd < 0:
         if m == 0:
-            return _oserr("[Errno 2] No such file or directory", &path[0])
-        return _oserr("[Errno 13] cannot open", &path[0])
+            return _oserr(2, "No such file or directory", &path[0])
+        return _oserr(13, "cannot open", &path[0])
     c2: uint32 = _file_class()
     if c2 == 0:
         pyport_fclose(fd)
@@ -274,7 +290,7 @@ def py_file_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
                 c = c + 1
             w: int64 = pyport_fwrite(fd, &buf[0], c)
             if w < 0:
-                return py_raise_c(E_OS, "[Errno 5] write failed")
+                return _oserr(5, "write failed", cast[Ptr[uint8]](0))
             done = done + c
         return py_mkint(cast[int64](m))
     if k == 4:
@@ -317,7 +333,7 @@ def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
             p = &path[0]
         fd: int32 = pyport_open(p, 0)
         if fd < 0:
-            return _oserr("[Errno 2] No such file or directory", p)
+            return _oserr(2, "No such file or directory", p)
         text: uint32 = _read_all(fd, -1, 0, 0)
         pyport_fclose(fd)
         if text == 0:
@@ -355,7 +371,7 @@ def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
             return 0
         st: Array[2, int64]
         if pyport_fsop(6, &path[0], cast[Ptr[uint8]](&st[0])) < 0:
-            return _oserr("[Errno 2] No such file or directory", &path[0])
+            return _oserr(2, "No such file or directory", &path[0])
         t: uint32 = py_tuple_new(PT_TUPLE, 10)
         if t == 0:
             return 0
@@ -385,7 +401,7 @@ def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
     elif k == 7:
         op = 5
     if pyport_fsop(op, &path[0], &path2[0]) < 0:
-        return _oserr("[Errno 2] cannot", &path[0])
+        return _oserr(2, "cannot", &path[0])
     return V_NONE
 
 

@@ -1223,6 +1223,45 @@ def _out_str(s: uint32):
         i = i + k
 
 
+# print(..., file=f) for an f that is no stream of the system's (an open
+# file, a StringIO, any object with write): the text is made, then written
+# with one f.write(text).
+def _print_to(base: uint64, n: uint64, kwn: uint32) -> uint32:
+    np: uint64 = _npos(n, kwn)
+    sb: uint64 = py_sb_begin()
+    if sb == 0:
+        return 0
+    i: uint64 = 0
+    while i < np:
+        if i > 0:
+            sep: uint32 = py_kwarg(base, n, kwn, "sep")
+            if sep == 0 or sep == V_NONE:
+                py_sb_byte(sb, 32)
+            elif py_sb_str(sb, sep) == 0:
+                py_sb_drop(sb)
+                return 0
+        if py_sb_str(sb, py_stk[base + i]) == 0:
+            py_sb_drop(sb)
+            return 0
+        i = i + 1
+    end: uint32 = py_kwarg(base, n, kwn, "end")
+    if end == 0 or end == V_NONE:
+        py_sb_byte(sb, 10)
+    elif py_sb_str(sb, end) == 0:
+        py_sb_drop(sb)
+        return 0
+    t: uint32 = py_sb_end(sb, PT_STR)
+    if t == 0 or py_push(t) == 0:
+        return 0
+    w: uint32 = py_getattr(py_kwarg(base, n, kwn, "file"), py_intern_cstr("write"))
+    t = py_pop()
+    if w == 0:
+        return 0
+    if py_call1(w, t) == 0:
+        return 0
+    return V_NONE
+
+
 def _print(base: uint64, n: uint64, kwn: uint32) -> uint32:
     np: uint64 = _npos(n, kwn)
     sep: uint32 = py_kwarg(base, n, kwn, "sep")
@@ -1234,6 +1273,8 @@ def _print(base: uint64, n: uint64, kwn: uint32) -> uint32:
         if fd != 0 and py_isint(fd) != 0:
             py_flush()
             py_ofd = cast[int32](py_intval(fd))
+        else:
+            return _print_to(base, n, kwn)
     i: uint64 = 0
     while i < np:
         if i > 0:

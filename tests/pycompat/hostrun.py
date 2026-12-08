@@ -39,7 +39,7 @@ def run(t):
     try:
         r = subprocess.run([exe, p], capture_output=True, timeout=5, cwd=os.path.dirname(p))
         out = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
-        st = "PASS" if norm(out) == norm(open(p[:-3] + ".exp", encoding="utf-8", errors="replace").read()) else "FAIL"
+        st = "PASS" if norm(out) == norm(open(p[:-3] + ".exp", encoding="utf-8", errors="replace", newline="").read()) else "FAIL"
         if r.returncode < 0:
             st = "CRASH"
     except subprocess.TimeoutExpired:

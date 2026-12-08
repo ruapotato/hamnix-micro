@@ -557,6 +557,7 @@ NM_OBJ: uint32 = 500
 NM_TYPE: uint32 = 510
 NM_BARR: uint32 = 520
 NM_RANGE: uint32 = 540
+NM_BSTR: uint32 = 700      # bytes and bytearray methods that are str's (+ the str method's number)
 NM_MOD: uint32 = 1000      # functions of built-in modules: lib/py/mod.ad
 
 
@@ -582,6 +583,11 @@ def _tuple_methods() -> Ptr[uint8]:
 
 def _bytes_methods() -> Ptr[uint8]:
     return "decode hex find index count startswith endswith split replace strip join upper lower isdigit isalpha isspace rstrip lstrip fromhex __getitem__ __len__ rfind partition rsplit center"
+
+
+# the methods of bytes and bytearray that are str's, run by str's code
+def _bstr_methods() -> Ptr[uint8]:
+    return "upper lower strip lstrip rstrip split rsplit join replace find rfind index rindex count startswith endswith isdigit isalpha isalnum isspace isupper islower center ljust rjust zfill partition rpartition splitlines title capitalize swapcase expandtabs removeprefix removesuffix"
 
 
 def _int_methods() -> Ptr[uint8]:
@@ -632,12 +638,15 @@ def py_native_method(cls: uint32, tag: uint32, name: uint32) -> uint32:
     elif tag == PT_TUPLE:
         tbl = _tuple_methods()
         base = NM_TUPLE
-    elif tag == PT_BYTES:
+    elif tag == PT_BYTES or tag == PT_BARR:
         tbl = _bytes_methods()
         base = NM_BYTES
-    elif tag == PT_BARR:
-        tbl = _barr_methods()
-        base = NM_BARR
+        if tag == PT_BARR:
+            tbl = _barr_methods()
+            base = NM_BARR
+        if _word_index(_bstr_methods(), name) >= 0:
+            tbl = _str_methods()        # one of str's: the same body (py_bstr_method)
+            base = NM_BSTR
     elif tag == PT_INT or tag == PT_BOOL:
         tbl = _int_methods()
         base = NM_INT
@@ -1841,4 +1850,6 @@ def _method_call(id: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         return py_range_method(id - NM_RANGE, base, n, kwn)
     if id >= 560 and id < 563:
         return py_prop_set(id - 560, base, n)
+    if id >= NM_BSTR and id < NM_BSTR + 60:
+        return py_bstr_method(id - NM_BSTR, base, n, kwn)
     return py_raise_c(E_NOTIMPL, "method not implemented")

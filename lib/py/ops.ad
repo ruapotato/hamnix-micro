@@ -2157,6 +2157,18 @@ def py_order(op: int32, a: uint32, b: uint32) -> int32:
     if ta == tb and (ta == PT_STR or ta == PT_BYTES):
         c: int32 = py_str_cmp(a, b)
         return _ord_res(op, cast[int64](c), 0)
+    if (ta == PT_BYTES or ta == PT_BARR) and (tb == PT_BYTES or tb == PT_BARR):
+        # bytes and bytearray order together, byte by byte
+        na: uint64 = _bytes_len(a)
+        nb: uint64 = _bytes_len(b)
+        pa: Ptr[uint8] = _bytes_ptr(a)
+        pb: Ptr[uint8] = _bytes_ptr(b)
+        bi: uint64 = 0
+        while bi < na and bi < nb:
+            if pa[bi] != pb[bi]:
+                return _ord_res(op, cast[int64](pa[bi]), cast[int64](pb[bi]))
+            bi = bi + 1
+        return _ord_res(op, cast[int64](na), cast[int64](nb))
     if ta == tb and (ta == PT_TUPLE or ta == PT_LIST):
         return _seq_order(op, a, b, ta)
     if ta == tb and (ta == PT_SET or ta == PT_FSET) or (ta == PT_SET and tb == PT_FSET) or (ta == PT_FSET and tb == PT_SET):

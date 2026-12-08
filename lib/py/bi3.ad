@@ -125,7 +125,11 @@ def py_native_construct(cls: uint32, base: uint64, n: uint64, kwn: uint32) -> ui
     if t == PT_BYTES:
         if np == 0:
             return py_str_new(PT_BYTES, 0)
+        if np > 3:
+            return py_raise_c(E_TYPE, "bytes() takes at most 3 arguments")
         if (a0 & 1) == 0 and py_tag(a0) == PT_STR:
+            if np < 2:
+                return py_raise_c(E_TYPE, "string argument without an encoding")
             return py_str_from(PT_BYTES, py_sptr(a0), py_slen(a0))
         return py_bytes_of(a0)
     if t == PT_BARR:

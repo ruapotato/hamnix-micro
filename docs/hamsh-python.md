@@ -149,11 +149,33 @@ The Python language as MicroPython programs use it: int, bool, float, str
 functions with defaults, `*args`, `**kwargs`, keyword-only arguments;
 closures, `global`, `nonlocal`, `lambda`; classes (C3 order), `super()`,
 special methods, `@property`, `@staticmethod`, `@classmethod`; exceptions;
-generators, `yield from`, comprehensions; `with`; f-strings, `%`,
-`str.format`; `*` unpacking; `:=`; `import` of modules from files. Modules:
-`sys`, `math`, `time`/`utime`, `gc`, `micropython`, `os`/`uos`,
-`struct`/`ustruct`, and `machine` (Pin, Signal, I2C, SPI, UART, PWM, ADC)
-over the device files of `docs/devices.md`. `open()` gives file objects.
+generators, `yield from` (with `send`, `throw` and `close` passed on to
+the iterator it waits for), comprehensions; `with`; f-strings, `%`,
+`str.format`; `*` unpacking; `:=`; `import` of modules from files;
+`async def` and `await` (a coroutine is a generator, `await` is `yield
+from`; `async with` and `async for` are refused by name). `open()` gives
+file objects; `bytes` and `bytearray` have str's methods (`find`, `split`,
+`strip`, `partition`, `center` ...: one implementation for both).
+
+Modules in the engine: `sys`, `math`, `time`/`utime`, `gc`, `micropython`,
+`os`/`uos`, `struct`/`ustruct`. Modules written in Python and kept in
+flash as their text (`lib/py/frozen/*.py`, made into `lib/py/frozen.ad` by
+`scripts/pyfrozen.py`; compiled when first imported; `NAME` is also
+`uNAME`), since 2026-12-08:
+
+| module | |
+|--|--|
+| `machine` | Pin, Signal, I2C, SPI, UART, PWM, ADC over the device files of `docs/devices.md` |
+| `json` | `dumps` (with `separators`, `indent`), `dump`, `loads`, `load` |
+| `re` | a backtracking matcher: `compile match search fullmatch sub subn split findall finditer escape`; classes, groups, named groups, lazy and counted repeats, `\|`, `\d \w \s \b`, flags `I M S`; match objects with `group groups groupdict start end span`. Patterns and subjects are str |
+| `asyncio` | `run create_task sleep sleep_ms gather wait_for wait_for_ms Event Lock`, tasks with `cancel`, `get_event_loop`; the processor sleeps while every task waits |
+| `binascii` | `hexlify unhexlify b2a_base64 a2b_base64 crc32` |
+| `collections` | `namedtuple deque defaultdict Counter`; `OrderedDict` is `dict` (which keeps its order) |
+| `io` | `StringIO`, `BytesIO` |
+| `errno`, `random` | the error numbers; `seed getrandbits randrange randint random uniform choice shuffle` |
+
+An `OSError` from the system carries its number (`e.errno`, `e.args[0]`);
+`print(..., file=f)` writes through `f.write` for any object.
 
 **Integers are 64-bit**: a result outside -2^63 .. 2^63-1 raises
 `OverflowError`, never wraps. MicroPython's are unbounded; that is the one
@@ -161,11 +183,33 @@ deliberate difference.
 
 ### Compatibility
 
-`tests/pycompat`: 40 scripts written the way MicroPython programs are and
+`tests/pycompat`: 45 scripts written the way MicroPython programs are and
 410 of MicroPython's `tests/basics` (MIT, `basics/PROVENANCE`), against
-CPython's output. On the PC build (`make test` part 13): 349 of 450 (the 40
-scripts all pass, unchanged under the new grammar). The shell's language
-before passed 1 of 450.
+CPython's output. On the PC build (`make test` part 13): **383 of 455**
+since 2026-12-08 (350 of 451 before: the 45 scripts all pass; of the
+basics, 338 of 410). The shell's language before 2026-12-04 passed 1 of
+450. `tests/pycompat/ondev` runs the modules written in Python on the
+board, in the emulator (`make test`) and in the Teensy's memory
+(`make test-teensy`).
+
+What still fails, by kind (72 of the basics): features left out on
+purpose (below); `memoryview`; classes that inherit from `dict`, `list`,
+`tuple` or `str`; descriptors and `__set_name__`, `__delattr__` /
+`__setattr__` hooks; code objects (`fun.__code__`); the walrus inside a
+comprehension binding in the enclosing scope; error cases that MicroPython
+or CPython report and hamsh lets pass (a wrong keyword argument to a
+built-in, `**` with a duplicate key); `%` formatting with a dict in odd
+places; f-strings nested with the same quote (Python 3.12).
+
+**Left out because the shell would change** (the line dispatch of section
+1 stays as it is; David, 2026-12-08: "as long as we don't take it too far
+by breaking the shell use"):
+
+* a line that is a bare tuple of names, `enumerate, exec` (MicroPython's
+  tests use it to ask whether a name exists): a name followed by words is
+  a command line, here the command `enumerate,`. Write `(enumerate, exec)`.
+* a line that starts with `{` (a dict or set display as a statement,
+  `{print(1): print(2)}`): `{` starts a block. Write `({ ... })` or assign it.
 
 ### Speed
 
@@ -191,6 +235,12 @@ cache, MicroPython keeps its interpreter in ITCM. The board's numbers:
 `tests/pycompat/bench/teensy/README.md`.)
 
 The target (David, 2026-12-04, 2026-12-05) is MicroPython's time or less on each, measured on the Teensy.
+
+2026-12-08 (the modules, `async`/`await`, bytes methods, formatting): the
+eight counts are unchanged within one million instructions (57 58 67 90 32
+5 46 22 against 57 58 68 91 34 5 46 22 for the tree before, same compiler);
+the shell's code on the Teensy grew from 417,678 to SIZE_AFTER bytes, of which
+about 33 KB is the text of the modules written in Python.
 
 ### How it works
 

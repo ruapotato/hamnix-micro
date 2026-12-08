@@ -114,6 +114,11 @@ done < docs/PROVENANCE.md
 [ "$nfrom" -ge 30 ] && ok "$nfrom files from Hamnix listed, each present and naming its origin" || bad "$nfrom files listed in docs/PROVENANCE.md, expected at least 30"
 # The shell's line buffers are taken on demand: every use must come after
 # a request for the buffer, on every path (tests/shell/check_linebuf.py).
+# The modules written in Python (lib/py/frozen/*.py) are in the image as
+# lib/py/frozen.ad, which scripts/pyfrozen.py makes from them.
+python3 -I scripts/pyfrozen.py lib/py/frozen $B/frozen.ad && cmp -s $B/frozen.ad lib/py/frozen.ad \
+    && ok "hamsh: lib/py/frozen.ad is what scripts/pyfrozen.py makes of lib/py/frozen/*.py ($(ls lib/py/frozen/*.py | wc -l) modules)" \
+    || bad "hamsh: lib/py/frozen.ad differs from scripts/pyfrozen.py's output (run: python3 scripts/pyfrozen.py lib/py/frozen lib/py/frozen.ad)"
 python3 -I tests/shell/check_linebuf.py user/hamnix/hamsh.ad > $B/check_linebuf.log 2>&1 \
     && ok "hamsh: $(tail -1 $B/check_linebuf.log | sed 's/^check_linebuf: //')" \
     || bad "hamsh: a line buffer is used without a request before it ($B/check_linebuf.log)"
@@ -1473,6 +1478,11 @@ if B=$B/pyhost ADDER=$ADDER bash tests/pycompat/host.sh > $B/pyhost.log 2>&1; th
 else
     bad "engine: the PC build failed ($B/pyhost.log)"
 fi
+# ... and on the board: the modules written in Python, imported and used by
+# hamsh in the emulator (instructions counted: no clock of the PC's in it)
+python3 -I tests/pycompat/bench.py --dir tests/pycompat/ondev --elf $B/hmicro.elf --machine $MACHINE --out $B/pyondev --check > $B/pyondev.log 2>&1 \
+    && ok "engine: on the board, the modules written in Python: $(grep -c '^ok: ' $B/pyondev.log) scripts print what they should (json, re, asyncio, binascii collections io errno random)" \
+    || { bad "engine: a module script on the board ($B/pyondev.log)"; grep '^FAIL' $B/pyondev.log | cut -c1-300; }
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

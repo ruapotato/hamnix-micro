@@ -5,8 +5,8 @@
 (lib/py/frozen/*.py): hamsh's modules that are written in Python and kept in
 flash as their source text.  A module NAME.py is also importable as uNAME
 (MicroPython's old names).  Comment lines and blank lines are left out of
-the text (a line number in a traceback of a frozen module counts the lines
-kept).  tests/run_all.sh checks that lib/py/frozen.ad is this script's
+the text and a level of indentation is one blank there (a line number in a
+traceback of a frozen module counts the lines kept).  tests/run_all.sh checks that lib/py/frozen.ad is this script's
 output."""
 import os, sys
 
@@ -50,7 +50,10 @@ def text_of(path):
     for line in open(path, encoding="ascii").read().split("\n"):
         if line.strip() == "" or line.lstrip().startswith("#"):
             continue
-        keep.append(line)
+        # a level of indentation is one blank in the text (four in the file)
+        n = len(line) - len(line.lstrip(" "))
+        assert n % 4 == 0, (path, line)
+        keep.append(" " * (n // 4) + line[n:])
     return "\n".join(keep) + "\n"
 
 

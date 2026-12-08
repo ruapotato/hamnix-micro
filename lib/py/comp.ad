@@ -295,6 +295,8 @@ def _scan_stmt(n: uint32):
     k: uint32 = pn_kind(n)
     if k == PN_EXPR or k == PN_RETURN:
         _scan_expr(pn_a(n))
+    elif k == PN_CORO:
+        _sc_gen[_nsc - 1] = 1
     elif k == PN_EITHER:
         _scan_stmt(pn_a(n))
         _scan_stmt(pn_b(n))
@@ -1613,7 +1615,7 @@ def _c_stmt(n: uint32):
         while x != 0:
             _c_delete(x)
             x = pn_next(x)
-    elif k == PN_PASS:
+    elif k == PN_PASS or k == PN_CORO:
         return
     elif k == PN_BREAK:
         f: int64 = _loop_fb()

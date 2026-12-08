@@ -71,6 +71,7 @@ PN_AUG: uint32 = 42        # a: target, b: value, c: op
 PN_ANN: uint32 = 43        # a: target, b: value or 0
 PN_DEL: uint32 = 44        # a: targets
 PN_PASS: uint32 = 45
+PN_CORO: uint32 = 71       # first statement of an `async def` body: the function is a generator
 PN_BREAK: uint32 = 46
 PN_CONTINUE: uint32 = 47
 PN_RETURN: uint32 = 48     # a
@@ -317,8 +318,7 @@ def ps_statement() -> uint32:
         if k == KW_CLASS:
             return _p_class(0)
         if k == KW_ASYNC:
-            lx_fail("async is not supported")
-            return 0
+            return _p_async(0)
     if _isop(O_AT) != 0:
         return _p_decorated()
     return _p_simple_line()
@@ -705,8 +705,28 @@ def _p_decorated() -> uint32:
         return _p_def(head)
     if _iskw(KW_CLASS) != 0:
         return _p_class(head)
+    if _iskw(KW_ASYNC) != 0:
+        return _p_async(head)
     lx_fail("a decorator must come before def or class")
     return 0
+
+
+# `async def`: a coroutine is a generator here (calling it makes the
+# object, nothing runs; `await x` is `yield from x`; the module asyncio
+# runs them).  The body gets a PN_CORO in front, which makes the function a
+# generator even when it awaits nothing.
+def _p_async(decos: uint32) -> uint32:
+    lx_next()
+    if _iskw(KW_DEF) == 0:
+        lx_fail("async: only `async def` is supported (not async with, async for)")
+        return 0
+    n: uint32 = _p_def(decos)
+    if n == 0:
+        return 0
+    m: uint32 = pn_new(PN_CORO)
+    pn_setnext(m, pn_c(n))
+    pn_setc(n, m)
+    return n
 
 
 def _p_def(decos: uint32) -> uint32:
@@ -1380,8 +1400,15 @@ def _p_factor() -> uint32:
 
 def _p_power() -> uint32:
     if _iskw(KW_AWAIT) != 0:
-        lx_fail("await is not supported")
-        return 0
+        # await x: yield from x (x: a coroutine, a task, anything asyncio gives)
+        aline: int32 = lx_tline
+        lx_next()
+        aw: uint32 = _p_atom_expr()
+        if aw == 0:
+            return 0
+        an: uint32 = pn_mk(PN_YIELDFROM, aw, 0, 0)
+        pn_setline(an, aline)
+        return an
     a: uint32 = _p_atom_expr()
     if a != 0 and _isop(O_POW) != 0:
         lx_next()

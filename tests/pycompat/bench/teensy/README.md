@@ -127,3 +127,20 @@ After the panel console's display thread was put below the processes (the +177 m
 | b8_classes | 78.1 | 46.5, 46.4, 46.5, 46.4, 46.4 | **0.59** |
 
 Faster than MicroPython on all eight, and no slow round in 40 runs.
+
+## Re-measured on the board: hamsh at `ff8d0ce` (2026-12-08)
+
+After Adder's integer promotion and literal-fit error (adder `14a3287`; no firmware source changed, the image is rebuilt with the new compiler). Same method: clock pinned at 600 MHz, each script alone, five rounds (in run order sorted by time). Raw: `hamsh-ff8d0ce-raw.txt`.
+
+| benchmark | MicroPython 1.29 (target), ms | hamsh ff8d0ce, ms (5 rounds, sorted) | hamsh / MicroPython (median) |
+|--|--:|--:|--:|
+| b1_loop | 173.6 | 89.0, 89.1, 89.1, 90.0, 90.1 | **0.51** |
+| b2_arith | 201.0 | 93.1, 93.3, 93.4, 93.5, 93.5 | **0.46** |
+| b3_strbuild | 369.1 | 147.1, 147.3, 147.3, 147.4, 147.4 | **0.40** |
+| b4_dict | 813.8 | 281.2, 281.5, 286.4, 290.9, 291.0 | **0.35** |
+| b5_calls | 107.4 | 48.1, 48.1, 48.2, 48.3, 48.4 | **0.45** |
+| b6_list | 17.6 | 11.7, 11.8, 11.8, 11.9, 11.9 | **0.67** |
+| b7_pystone | 160.9 | 100.0, 100.2, 100.8, 100.9, 102.2 | **0.63** |
+| b8_classes | 78.1 | 46.5, 46.5, 46.6, 46.6, 46.7 | **0.60** |
+
+No slower anywhere and no slow round in 40 runs. b7 is 18 % faster than at `87c500d` (123.0 -> 100.8 ms); the cause was not looked for (the image differs only by what the compiler changed).

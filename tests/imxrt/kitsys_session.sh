@@ -19,8 +19,13 @@ bg() { local c0 i=0; c0=$(njobs); sh "$1"; while [ "$(njobs)" -le "$c0" ] && [ $
 tapsh() { local x=$1 y=$2; shift 2; sh "echo tap $x $y > /dev/model/touch; $*"; }
 
 # the shell's first lines on the panel: printed while the panel was being
-# reset and woken (386 ms of waits in the display thread), drawn once it was
-sh "echo panel-shell-lines \$(grep -c 'Type .help' /dev/screen/text); grep boot /dev/kmesg"
+# reset and woken (386 ms of waits in the display thread), drawn once it was.
+# The second of sleep is the guest's: the set-up is over when the boot lines
+# are read, however soon after the prompt the host types this (the first
+# command came at 437 to 473 ms of guest time on an idle host, less on a busy
+# one: the guest's clock runs behind the host's while it waits, and once the
+# panel's mark was not there yet).
+sh "sleep 1; echo panel-shell-lines \$(grep -c 'Type .help' /dev/screen/text); grep boot /dev/kmesg"
 
 # ---- sound (docs/audio.md; tests/imxrt/audio_check.py checks the capture) ----
 # Each part: capture on, play, wait for the ring to drain, capture off, then

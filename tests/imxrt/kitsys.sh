@@ -76,7 +76,7 @@ for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .m
 # (kitsys_session.sh, `tapsh`).
 QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=on"
 rm -f $B/uart.in $B/frames.bin $B/audio.bin; mkfifo $B/uart.in; : > $B/shell.out
-timeout 900 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
+timeout 1800 "$QEMU" $QFLAGS -serial file:$B/frames.bin -serial file:$B/audio.bin -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
 wait_for() { local n="${2:-1}" i=0; while [ "$(grep -cF -- "$1" $B/shell.out 2>/dev/null)" -lt "$n" ]; do i=$((i+1)); [ $i -gt 900 ] && return 1; kill -0 $QPID 2>/dev/null || return 1; sleep 0.1; done; }
 say() { printf '%s' "$1" >&9; }
@@ -84,9 +84,20 @@ m=0
 # a command, then a marker command whose output says the first has finished
 sh() { m=$((m+1)); say "$1"; say $'\r'; say "echo mark-$m-done"; say $'\r'; wait_for "mark-$m-done" 2 || { bad "no answer to command #$m ($1)"; return 1; }; }
 frame() { sh "echo frame $1 > /dev/model/panel"; }
-touch_() { sh "echo $* > /dev/model/touch"; }
-key() { sh "echo key $* > /dev/model/cardkb"; }
-typ() { sh "echo 'type $*' > /dev/model/cardkb"; }
+# An input, and then SETTLE seconds of the guest's own time on the same line
+# before the shell answers: flick takes the input and draws after the model's
+# file has returned (the switcher's opening goes on for 100 ms of guest time,
+# three more commits), and the next command, a photograph or a pixel count,
+# must not race it.  It did: how soon the next command arrives is the host's
+# business (its polling of the output, its load), how far flick has got by
+# then is how many instructions QEMU has run, and on a busy host the count
+# was taken mid-way (the switcher's 153248 pixels counted as 31152, a scroll
+# step with the rest in it as 103868).  A sleep in the guest is guest time:
+# flick has the processor for all of it, however slow the host is.
+SETTLE=0.3
+touch_() { sh "echo $* > /dev/model/touch; sleep $SETTLE"; }
+key() { sh "echo key $* > /dev/model/cardkb; sleep $SETTLE"; }
+typ() { sh "echo 'type $*' > /dev/model/cardkb; sleep $SETTLE"; }
 if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sleep 0.5       # the shell flushes its input once at the start (tests/run_all.sh, section 8)
     if [ -n "${KITSYS_SCRIPT:-}" ]; then

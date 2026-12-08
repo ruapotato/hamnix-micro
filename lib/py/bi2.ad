@@ -386,7 +386,12 @@ def py_iter_next_other(it: uint32, kind: uint32) -> uint32:
         f2: uint32 = py_lookup(py_type(py_r(o + 8)), py_name(N_NEXT))
         r3: uint32 = py_call1(f2, py_r(o + 8))
         if r3 == 0 and py_exc_pending != 0 and py_exc_is(py_exc_now(), E_STOPITER) != 0:
+            # (its value, for a `yield from` over this iterator)
+            sa: uint32 = py_exc_args(py_exc_now())
             py_exc_clear()
+            py_root[R_STOPV] = V_NONE
+            if sa != 0 and py_tlen(sa) > 0:
+                py_root[R_STOPV] = py_tget(sa, 0)
         return r3
     return 0
 

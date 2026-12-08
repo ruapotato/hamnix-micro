@@ -445,6 +445,68 @@ def _gen_save(fb: uint64) -> int32:
     return 1
 
 
+# The iterator a suspended generator waits for in a `yield from` (its frame
+# stopped at that instruction, the iterator on top of its stack); 0 if it
+# waits at a plain yield.
+def _gen_yf_sub(g: uint32) -> uint32:
+    a: uint32 = py_r(cast[uint64](g) + 8)
+    n: uint64 = cast[uint64](py_r(cast[uint64](g) + 20))
+    if n <= FH:
+        return 0
+    code: uint32 = py_tget(a, F_CODE)
+    ip: uint64 = cast[uint64](_is(py_tget(a, F_IP)))
+    if cast[uint32](py_p8_(code + cast[uint32](C_BC + ip))[0]) != OP_YIELD_FROM:
+        return 0
+    return py_tget(a, n - 1)
+
+
+# The exception ex given to the iterator of a `yield from`: the value it
+# yields in answer; 0 with an exception pending (its own, or ex when it has
+# no throw()), or 0 with none when it returned (py_root[R_STOPV]).
+def _yf_obj(it: uint32) -> uint32:
+    # the object behind the iterator of a `yield from`: an instance with
+    # __next__ is iterated through a built-in iterator; send, throw and
+    # close are the instance's
+    if (it & 1) == 0 and py_tag(it) == PT_ITER and py_r(cast[uint64](it) + 24) == 12:    # IT_USER
+        return py_r(cast[uint64](it) + 8)
+    return it
+
+
+def _yf_throw(sub: uint32, ex: uint32) -> uint32:
+    sub = _yf_obj(sub)
+    if py_push(sub) == 0 or py_push(ex) == 0:
+        return 0
+    if py_exc_is(ex, E_GENEXIT) != 0:
+        # close() it, then the generator itself gets the GeneratorExit
+        c: uint32 = py_getattr_opt(py_peek(1), py_intern_cstr("close"))
+        if c != 0:
+            if py_call0(c) == 0:
+                py_sp = py_sp - 2
+                return 0
+        ex = py_pop()
+        py_pop()
+        return py_raise_obj(ex)
+    v: uint32 = 0
+    if (sub & 1) == 0 and py_tag(sub) == PT_GEN:
+        v = py_gen_resume(sub, V_NONE, ex)
+        py_sp = py_sp - 2
+        return v
+    m: uint32 = py_getattr_opt(py_peek(1), py_intern_cstr("throw"))
+    if m == 0:
+        ex = py_pop()
+        py_pop()
+        return py_raise_obj(ex)
+    v = py_call1(m, py_peek(0))
+    py_sp = py_sp - 2
+    if v == 0 and py_exc_pending != 0 and py_exc_is(py_exc_now(), E_STOPITER) != 0:
+        a: uint32 = py_exc_args(py_exc_now())
+        py_exc_clear()
+        py_root[R_STOPV] = V_NONE
+        if a != 0 and py_tlen(a) > 0:
+            py_root[R_STOPV] = py_tget(a, 0)
+    return v
+
+
 def py_gen_resume(g: uint32, send: uint32, throw: uint32) -> uint32:
     # resume from native code: the yielded value; 0 at the end (no
     # exception pending: the return value is in py_root[R_STOPV]) or on an error
@@ -460,6 +522,31 @@ def py_gen_resume(g: uint32, send: uint32, throw: uint32) -> uint32:
         return py_raise_c(E_TYPE, "can't send non-None value to a just-started generator")
     if py_depth >= PY_DEPTH_MAX:
         return py_raise_c(E_RECURSION, "maximum recursion depth exceeded (native nesting)")
+    past_yf: int32 = 0
+    if throw != 0 and st == 1:
+        sub: uint32 = _gen_yf_sub(g)
+        if sub != 0:
+            # g waits in `yield from sub`: the exception is sub's first
+            # (throw(), and close() for a GeneratorExit); what sub yields in
+            # answer, g yields; what sub raises, g gets at the yield from;
+            # when sub returns, the yield from has its value
+            if py_push(g) == 0:
+                return 0
+            v: uint32 = _yf_throw(sub, throw)
+            g = py_pop()
+            if v != 0:
+                return v
+            if py_exc_pending != 0:
+                throw = py_exc_now()
+                py_exc_clear()
+            else:
+                ga: uint32 = py_r(cast[uint64](g) + 8)
+                gn: uint64 = cast[uint64](py_r(cast[uint64](g) + 20))
+                py_tset(ga, gn - 1, py_root[R_STOPV])
+                py_tset(ga, F_IP, _si(_is(py_tget(ga, F_IP)) + 1))
+                throw = 0
+                send = V_NONE
+                past_yf = 1
     if py_push(send) == 0:
         return 0
     if py_push(throw) == 0:
@@ -472,7 +559,7 @@ def py_gen_resume(g: uint32, send: uint32, throw: uint32) -> uint32:
         return 0
     throw = py_stk[ret + 1]
     send = py_stk[ret]
-    if st != 0 and throw == 0:
+    if st != 0 and throw == 0 and past_yf == 0:
         # the value of the yield expression
         py_stk[py_sp] = send
         py_sp = py_sp + 1
@@ -2601,7 +2688,7 @@ def _yield_from(fb: uint64, ip: uint64) -> int64:
     if (it & 1) == 0 and py_tag(it) == PT_GEN:
         v = py_gen_resume(it, send, 0)
     elif send != V_NONE:
-        m: uint32 = py_getattr(it, py_intern_cstr("send"))
+        m: uint32 = py_getattr(_yf_obj(it), py_intern_cstr("send"))
         if m == 0:
             return -1
         v = py_call1(m, send)
@@ -2613,8 +2700,8 @@ def _yield_from(fb: uint64, ip: uint64) -> int64:
                 py_root[R_STOPV] = py_tget(a, 0)
     else:
         v = py_next(it)
-        if v == 0 and py_exc_pending == 0:
-            py_root[R_STOPV] = V_NONE
+        if v == 0 and py_exc_pending == 0 and _yf_obj(it) == it:
+            py_root[R_STOPV] = V_NONE       # (an instance's __next__ left its StopIteration's value there)
     if v == 0:
         if py_exc_pending != 0:
             return -1

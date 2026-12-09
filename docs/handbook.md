@@ -1392,7 +1392,10 @@ bind '#d' /fd
   member before what is there, `-a` after, plain `bind` replaces. A
   lookup asks the members in order and the first that has the name wins;
   a listing is every member's names, each once; a create goes to the
-  first member, or to the member bound with `-c` if there is one.
+  first member, or to the member bound with `-c` if there is one. The
+  first union bind at a directory that nothing is bound at keeps the
+  directory as a member (an entry made for it, between the `-b` and the
+  `-a` members; never the `-c` one).
 * **Lookup** (`ns_walk`): find the deepest bound name that covers the
   path, and for the n-th member at that name rewrite the path by
   replacing the covered part. `fs/hvfs.ad` asks for members in turn and
@@ -1441,10 +1444,10 @@ hamsh$ seq 3
 shadowed the real `seq`.)
 
 [`namespaces.md`](namespaces.md) has more examples, the system calls, the
-measured cost and the differences from Hamnix and Plan 9. One difference
-matters in daily use: a union is made only of what was *bound* at a name,
-so `bind -a` onto a directory nothing was bound at hides the directory's
-own files.
+measured cost and the differences from Hamnix and Plan 9. A union bind
+(`-a`, `-b`) at a directory nothing was bound at keeps the directory as a
+member, as in Plan 9 (since 2026-12-09): `bind -a B DIR` is DIR's own
+files, then B's; `unmount DIR` gives DIR back.
 
 ## 10. 9P
 

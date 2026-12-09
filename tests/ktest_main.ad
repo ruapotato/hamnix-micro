@@ -40,7 +40,7 @@ from fs.hvfs import fat_mounted
 from kernel.block.blk import blkdevs
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
-from fs.ns import ns_win, ns_stat, ns_render, ns_tab_copies, ns_tabs_live, NS_TAB_MAX, MREPL, MBEFORE, MAFTER, MCREATE, MRDONLY
+from fs.ns import ns_win, ns_stat, ns_render, ns_line_in, ns_tab_copies, ns_tabs_live, NS_TAB_MAX, MREPL, MBEFORE, MAFTER, MCREATE, MRDONLY
 from kernel.sched.core import current_thread
 from drivers.i2c.sht4x_model import sht4x_model_attach, sht4x_model_plug
 from drivers.i2c.sht4xfs import sht4xfs_init
@@ -2638,10 +2638,10 @@ def nsh_thread(arg: uint64) -> int64:
     ns_put("/tmp/nhp/own", "P")
     ok: uint32 = cast[uint32](vfs_bind("/tmp/nhp/sub", "/tmp/nh1", MREPL) == 0 and ns_is("/tmp/nhp/sub/one", "1") == 1 and ns_is("/tmp/nhp", "own\nsub\n") == 1)
     check(ok, "ns below: a name bound below a directory is listed in it and leads to its target")
-    # (a union bind at a name nothing was bound at: its members are what was
-    # bound, the directory's own files are not among them; the listing is
-    # not looked at here)
-    ok = cast[uint32](vfs_bind("/tmp/nhp", "/tmp/nh2", MAFTER) == 0 and ns_is("/tmp/nhp/sub/one", "1") == 1 and ns_is("/tmp/nhp/two", "2") == 1 and vfs_unmount("/tmp/nhp", "/tmp/nh2") == 0)
+    # (a union bind at a name nothing was bound at: the directory that was
+    # there stays a member, in front of an -a member; the name bound below
+    # is still seen)
+    ok = cast[uint32](vfs_bind("/tmp/nhp", "/tmp/nh2", MAFTER) == 0 and ns_is("/tmp/nhp/sub/one", "1") == 1 and ns_is("/tmp/nhp/two", "2") == 1 and ns_is("/tmp/nhp", "own\ntwo\nsub\n") == 1 and vfs_unmount("/tmp/nhp", "/tmp/nh2") == 0)
     check(ok, "ns below: a union bind at the directory hides nothing")
     ok = cast[uint32](vfs_bind("/tmp/nhp", "/tmp/nh2", MREPL) == 0 and ns_is("/tmp/nhp", "two\n") == 1 and vfs_open("/tmp/nhp/sub/one", OREAD) == -2 and vfs_open("/tmp/nhp/sub", OREAD) == -2 and ns_is("/tmp/nhp/two", "2") == 1)
     check(ok, "ns below: the directory bound anew (bind DIR POINT) is DIR and nothing else: the name bound below before is neither listed nor reachable")
@@ -2665,6 +2665,46 @@ def nsh_thread(arg: uint64) -> int64:
     return 0
 
 
+# A union bind (-a, -b) at a directory nothing is bound at keeps the
+# directory as a member: Plan 9's rule (fs/ns.ad MSELF; David, 2026-12-09).
+# In a group of its own.
+def nsu_thread(arg: uint64) -> int64:
+    me: Ptr[Thread] = current_thread()
+    vfs_ns_split(me, 0)
+    vfs_mkdir("/tmp/su")
+    vfs_mkdir("/tmp/sa")
+    ns_put("/tmp/su/own", "O")
+    ns_put("/tmp/su/shared", "S")
+    ns_put("/tmp/sa/shared", "A")
+    ns_put("/tmp/sa/extra", "E")
+    base: uint32 = ns_entries()
+    ok: uint32 = cast[uint32](vfs_bind("/tmp/su", "/tmp/sa", MAFTER) == 0 and ns_is("/tmp/su", "own\nshared\nextra\n") == 1 and ns_is("/tmp/su/shared", "S") == 1 and ns_is("/tmp/su/own", "O") == 1 and ns_is("/tmp/su/extra", "E") == 1)
+    check(ok, "ns union: bind -a at a directory nothing is bound at: the directory's own files first, then the bound one's")
+    n: uint64 = ns_render(me[0].nsg, &ns_io[0], 511)
+    check(cast[uint32](ns_entries() == base + 2 and ns_line_in(&ns_io[0], n, "bind -a '#t/tmp/sa' /tmp/su", 27) != 0 and ns_line_in(&ns_io[0], n, "bind '#t/tmp/su' /tmp/su", 24) == 0), "ns union: the directory is an entry of its own in the table; /proc/N/ns shows the bind alone (which makes both again)")
+    ok = cast[uint32](ns_put("/tmp/su/made", "M") >= 0 and vfs_unmount("/tmp/su", "/tmp/sa") == 0 and ns_entries() == base and ns_is("/tmp/su", "own\nshared\nmade\n") == 1 and vfs_open("/tmp/sa/made", OREAD) == -2)
+    check(ok, "ns union: a create without -c goes to the first member, the directory itself; with the bound member unmounted the name is the directory again, and its entry is gone")
+    ok = cast[uint32](vfs_bind("/tmp/su", "/tmp/sa", MBEFORE) == 0 and ns_is("/tmp/su", "shared\nextra\nown\nmade\n") == 1 and ns_is("/tmp/su/shared", "A") == 1 and ns_is("/tmp/su/own", "O") == 1)
+    check(ok, "ns union: bind -b: the bound directory first, then the one that was there")
+    ok = cast[uint32](vfs_unmount(cast[Ptr[uint8]](0), "/tmp/su") == 0 and ns_entries() == base and ns_is("/tmp/su", "own\nshared\nmade\n") == 1 and ns_is("/tmp/su/shared", "S") == 1)
+    check(ok, "ns union: unmount of the name restores the directory")
+    ok = cast[uint32](vfs_bind("/tmp/su", "/tmp/sa", MAFTER | MCREATE) == 0 and ns_put("/tmp/su/viac", "C") >= 0 and ns_is("/tmp/sa/viac", "C") == 1 and vfs_unmount(cast[Ptr[uint8]](0), "/tmp/su") == 0 and vfs_open("/tmp/su/viac", OREAD) == -2)
+    check(ok, "ns union: bind -ac: creates go to the member bound with -c, not to the directory that was there")
+    ok = cast[uint32](vfs_bind("/tmp/su", "/tmp/sa", MBEFORE) == 0 and vfs_bind("/tmp/su", "#c", MAFTER) == 0 and ns_entries() == base + 3 and vfs_unmount("/tmp/su", "/tmp/sa") == 0 and ns_entries() == base + 2 and ns_is("/tmp/su/own", "O") == 1 and ns_is("/tmp/su/null", "") == 1 and vfs_bind("/tmp/su", "/tmp/sa", MREPL) == 0 and ns_entries() == base + 1 and ns_is("/tmp/su", "shared\nextra\nviac\n") == 1 and vfs_unmount(cast[Ptr[uint8]](0), "/tmp/su") == 0)
+    check(ok, "ns union: the directory is kept once, stays while a member is left, and a replacing bind replaces it with the rest")
+    ok = cast[uint32](vfs_bind("/tmp/snone", "/tmp/sa", MAFTER) == 0 and ns_entries() == base + 1 and ns_is("/tmp/snone", "shared\nextra\nviac\n") == 1 and vfs_unmount(cast[Ptr[uint8]](0), "/tmp/snone") == 0)
+    check(ok, "ns union: at a name that is no directory the union is the bound one alone, as before")
+    vfs_unlink("/tmp/su/own")
+    vfs_unlink("/tmp/su/shared")
+    vfs_unlink("/tmp/su/made")
+    vfs_unlink("/tmp/sa/shared")
+    vfs_unlink("/tmp/sa/extra")
+    vfs_unlink("/tmp/sa/viac")
+    vfs_unlink("/tmp/su")
+    vfs_unlink("/tmp/sa")
+    return 0
+
+
 def test_ns():
     printk0("-- 17. namespaces: per-process mount tables, bind, union directories\n")
     nul: Ptr[uint8] = cast[Ptr[uint8]](0)
@@ -2676,6 +2716,8 @@ def test_ns():
     check(cast[uint32](ns_entries() == base and vfs_open("/tmp/nsu/onlya", OREAD) == -2 and ns_is("/tmp/nsa/onlya", "A") == 1 and ns_is("/dev", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\n") == 1), "ns: none of that thread's binds reached the boot namespace")
     ht: Ptr[Thread] = thread_create("nsh", cast[uint64](&nsh_thread), 0, 2, 8192, 0)
     join(ht[0].tid)
+    ut: Ptr[Thread] = thread_create("nsu", cast[uint64](&nsu_thread), 0, 2, 8192, 0)
+    join(ut[0].tid)
     check(cast[uint32](ns_tabs_live == tabs0), "ns: a group's table is freed with its last thread")
     code: int64 = run_prog("/bin/ptest", "ns", nul, nul)
     printk1("   ptest ns -> %d\n", cast[uint64](code))

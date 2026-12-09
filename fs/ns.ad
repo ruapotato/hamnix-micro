@@ -56,6 +56,14 @@ MORDER: uint32 = 3
 MCREATE: uint32 = 4
 MCACHE: uint32 = 8                  # accepted and stored; no effect (as in Hamnix)
 MRDONLY: uint32 = 16                # Hamnix's kernel-enforced read-only view
+# Not a flag a caller passes: the entry is the directory that was at the
+# name when the first union bind (-a, -b) was made there, kept as a member
+# (Plan 9's cmount: "if this is a union mount, add the old node to the
+# mount chain").  It sits in the MREPL band (after the -b members, before
+# the -a ones), replaces and hides nothing, is not rendered (the union bind
+# that follows it makes it again), and goes when the last member bound at
+# the name goes.
+MSELF: uint32 = 32
 
 NS_BIND: uint32 = 1
 NS_MOUNT: uint32 = 2                # made by mount: `to` is "#M<conn>", rendered as "mount /srv/NAME ..."
@@ -348,11 +356,24 @@ def ns_spec_conn(to: Ptr[uint8]) -> uint32:
     return n
 
 
+# Is something bound (and in sight) at exactly `frm`?
+def _point(t: Ptr[NsTab], frm: Ptr[uint8]) -> uint32:
+    off: uint32 = 0
+    while off < t[0].len:
+        e: Ptr[uint8] = _at(t, off)
+        if _eq(_e_from(e), frm) != 0 and _hidden(t, off) == 0:
+            return 1
+        off = off + _e_size(e)
+    return 0
+
+
 # Add `frm` -> `to`.  MREPL replaces every entry at `frm` (Hamnix's
-# _mtab_zap_from); MBEFORE and MAFTER stack.  An entry whose target is on a
-# 9P connection takes a reference to it.  0 or a negative errno (-2: no
-# such connection).
-def ns_add(g: uint32, frm: Ptr[uint8], to: Ptr[uint8], flag: uint32, kind: uint32) -> int32:
+# _mtab_zap_from); MBEFORE and MAFTER stack.  `own` (0: none) is what `frm`
+# itself names now: a union bind at a name nothing is bound at keeps it as
+# a member (MSELF), as Plan 9 does.  An entry whose target is on a 9P
+# connection takes a reference to it.  0 or a negative errno (-2: no such
+# connection).
+def ns_add_union(g: uint32, frm: Ptr[uint8], own: Ptr[uint8], to: Ptr[uint8], flag: uint32, kind: uint32) -> int32:
     fl: uint32 = _len(frm)
     tl: uint32 = _len(to)
     if fl == 0 or fl > NS_NAME_MAX or tl == 0 or tl > NS_NAME_MAX:
@@ -363,15 +384,60 @@ def ns_add(g: uint32, frm: Ptr[uint8], to: Ptr[uint8], flag: uint32, kind: uint3
         if ns_conn_hooks == 0 or ns_conn_get(cast[uint64](conn)) < 0:
             mutex_unlock(&ns_lock)
             return -2
-    rc: int32 = _writable(g, NS_EHDR + fl + tl + 3)
+    need: uint32 = NS_EHDR + fl + tl + 3
+    oconn: uint32 = NS_NOCONN
+    if own != cast[Ptr[uint8]](0):
+        ol: uint32 = _len(own)
+        if (flag & MORDER) == MREPL or ol == 0 or ol > NS_NAME_MAX or _point(_tab(g), frm) != 0:
+            own = cast[Ptr[uint8]](0)
+        else:
+            oconn = ns_spec_conn(own)
+            if oconn != NS_NOCONN and (ns_conn_hooks == 0 or ns_conn_get(cast[uint64](oconn)) < 0):
+                own = cast[Ptr[uint8]](0)
+                oconn = NS_NOCONN
+            else:
+                need = need + NS_EHDR + fl + ol + 3
+    rc: int32 = _writable(g, need)
     if rc == 0:
         if (flag & MORDER) == MREPL:
             _zap_from(g, frm)
+        if own != cast[Ptr[uint8]](0):
+            _append(g, frm, own, "", MSELF, NS_BIND, oconn)
         _append(g, frm, to, "", flag, kind, conn)
-    elif conn != NS_NOCONN:
-        ns_conn_put(cast[uint64](conn))
+    else:
+        if conn != NS_NOCONN:
+            ns_conn_put(cast[uint64](conn))
+        if oconn != NS_NOCONN:
+            ns_conn_put(cast[uint64](oconn))
     mutex_unlock(&ns_lock)
     return rc
+
+
+def ns_add(g: uint32, frm: Ptr[uint8], to: Ptr[uint8], flag: uint32, kind: uint32) -> int32:
+    return ns_add_union(g, frm, cast[Ptr[uint8]](0), to, flag, kind)
+
+
+# With the last member bound at a name gone, the directory kept beside
+# them (MSELF) goes too: the name is what it was before the first union
+# bind.  g's table is private already.
+def _drop_self(g: uint32):
+    t: Ptr[NsTab] = _tab(g)
+    off: uint32 = 0
+    while off < t[0].len:
+        e: Ptr[uint8] = _at(t, off)
+        alone: uint32 = 0
+        if (cast[uint32](e[2]) & MSELF) != 0:
+            alone = 1
+            o: uint32 = 0
+            while o < t[0].len and alone != 0:
+                x: Ptr[uint8] = _at(t, o)
+                if (cast[uint32](x[2]) & MSELF) == 0 and _eq(_e_from(x), _e_from(e)) != 0:
+                    alone = 0
+                o = o + _e_size(x)
+        if alone != 0:
+            _remove_at(g, off)
+        else:
+            off = off + _e_size(e)
 
 
 # Remove entries: every entry at `frm`, or (to != 0) the ones at `frm` that
@@ -399,6 +465,7 @@ def ns_remove(g: uint32, frm: Ptr[uint8], to: Ptr[uint8]) -> int32:
                 _remove_at(g, off)
             else:
                 off = off + _e_size(e2)
+        _drop_self(g)
     mutex_unlock(&ns_lock)
     return hits
 
@@ -473,6 +540,7 @@ def ns_remove_label(g: uint32, label: Ptr[uint8]) -> int32:
         mutex_unlock(&ns_lock)
         return -1
     _remove_at(g, cast[uint32](_find(g, cast[Ptr[uint8]](0), label)))
+    _drop_self(g)
     mutex_unlock(&ns_lock)
     return 0
 
@@ -521,7 +589,7 @@ def _hidden(t: Ptr[NsTab], off: uint32) -> uint32:
     while o < t[0].len:
         r: Ptr[uint8] = _at(t, o)
         rl: uint32 = cast[uint32](r[6])
-        if (cast[uint32](r[2]) & MORDER) == MREPL and rl < fl and rl > 1:
+        if (cast[uint32](r[2]) & (MORDER | MSELF)) == MREPL and rl < fl and rl > 1:
             rp: Ptr[uint8] = _e_from(r)
             k: uint32 = 0
             while k < rl and rp[k] == fp[k]:
@@ -785,6 +853,9 @@ def ns_render(g: uint32, buf: Ptr[uint8], cap: uint64) -> uint64:
     while off < t[0].len:
         e: Ptr[uint8] = _at(t, off)
         fl: uint32 = cast[uint32](e[2])
+        if (fl & MSELF) != 0:
+            off = off + _e_size(e)
+            continue
         mount: uint32 = 0
         if cast[uint32](e[3]) == NS_MOUNT:
             mount = 1

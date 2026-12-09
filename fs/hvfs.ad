@@ -64,7 +64,7 @@ from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
 from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
-from fs.ns import ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
+from fs.ns import ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
 from fs.p9c import p9c_init, p9c_connect, p9c_auth, p9c_same, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
 from fs.srv import srv_find, srv_post, srv_get, srv_remove, srv_name_of, srv_name, SRV_MAX, SRV_DEVICE
 from fs.ns import ns_conn_get, ns_conn_put, ns_conn_name, ns_conn_hooks, NS_MOUNT
@@ -2877,6 +2877,21 @@ def _bind_source(old: Ptr[uint8], spec: Ptr[uint8], tmp: Ptr[uint8]) -> int32:
     return 0
 
 
+# For a union bind or mount (-a, -b) at `newp`: own = the server name of
+# the directory that is at that name now ("" when there is none, or for a
+# replacing bind), which fs/ns.ad keeps as a member when nothing is bound
+# at the name yet: Plan 9's rule (until 2026-12-09 the union was the bound
+# things only).  cn = the canonical mount point.  0 or a negative errno.
+def _union_own(newp: Ptr[uint8], flag: uint32, own: Ptr[uint8], cn: Ptr[uint8]) -> int32:
+    own[0] = 0
+    if (flag & MORDER) != 0:
+        if _resolve(newp, own, cn, RES_LOOKUP) >= 0 and cn[0] != 0 and _key_kind(own) == 2:
+            _key_spec(own)
+        else:
+            own[0] = 0
+    return vfs_canon(newp, cn)
+
+
 def _ns_err(rc: int32, what: Ptr[uint8]) -> int32:
     if rc == ENOSPC:
         return _err(rc, "mount table full")
@@ -2900,10 +2915,11 @@ def vfs_bind(newp: Ptr[uint8], oldp: Ptr[uint8], flag: uint32) -> int32:
         return _err(EINVAL, "bind failed: the mount point must be a path")
     if _bind_source(oldp, &spec[0], &cn[0]) < 0:
         return _err(ENOENT, "bind failed: source does not resolve in this namespace")
-    rc: int32 = vfs_canon(newp, &cn[0])
+    own: Array[256, uint8]
+    rc: int32 = _union_own(newp, flag, &own[0], &cn[0])
     if rc < 0:
         return _err(rc, "bind failed: new path too long")
-    rc = ns_add(_nsg(), &cn[0], &spec[0], flag, NS_BIND)
+    rc = ns_add_union(_nsg(), &cn[0], &own[0], &spec[0], flag, NS_BIND)
     if rc < 0:
         return _ns_err(rc, "bind failed: no such connection")
     return 0
@@ -3129,7 +3145,9 @@ def vfs_mount_9p(srvfd: int32, afd: int32, oldp: Ptr[uint8], flag: uint32, aname
     spec[0] = 35
     spec[1] = 77
     spec[_put_dec(&spec[0], 2, cast[uint32](conn))] = 0
-    rc: int32 = ns_add(_nsg(), &cn[0], &spec[0], flag, NS_MOUNT)
+    own: Array[256, uint8]
+    _union_own(oldp, flag, &own[0], &cn[0])
+    rc: int32 = ns_add_union(_nsg(), &cn[0], &own[0], &spec[0], flag, NS_MOUNT)
     if rc < 0:
         p9c_discard(cast[uint32](conn))
         return _ns_err(rc, "mount failed")

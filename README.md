@@ -368,8 +368,8 @@ linked. A C file works the same way (`user/progs/crel.c`).
   of `tools/hm9pd.py` has never been run.
 - Services: the supervisor is the interactive shell; a service's record in
   `/proc/svc` cuts its command line at 63 characters; no runlevel scripts.
-- A union is only what was bound at a name (Hamnix's rule): `bind -a` onto
-  a directory with nothing bound hides the directory's own files.
+- A create in a union without a `-c` member goes to the first member
+  (Plan 9 refuses it).
 - A process is one thread. 32 threads and processes in all, 16 descriptors
   and 16 `/fd` names each, 16 pipes. hamsh quirks seen: a word ending in `:` starts a
   block, so `cut -d:` must be written `cut -d ":"`; `kill %1` does not

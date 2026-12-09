@@ -90,15 +90,35 @@ greeting
 extra
 ```
 
-A union is made of what was *bound* at the name, and nothing else (Hamnix's
-rule; Plan 9 would keep the directory that was there as a member). So `bind
--a /tmp/b /tmp/x` on a `/tmp/x` that nothing was bound at leaves only
-`/tmp/b` visible there; bind the directory onto itself first (`bind /tmp/x
-/tmp/x`) to keep it in the union. `mount -a /srv/name /tmp/x` adds a 9P
-server as a member the same way ([`9p.md`](9p.md)).
+A directory that nothing was bound at stays a member of the union the
+first `-a` or `-b` makes there, as in Plan 9 (since 2026-12-09; before,
+the union was the bound things alone and the directory's own files went
+out of sight):
+
+```
+hamsh$ unmount /tmp/x
+hamsh$ echo mine > /tmp/x/own
+hamsh$ bind -a /tmp/b /tmp/x        # /tmp/x itself first, then /tmp/b
+hamsh$ ls /tmp/x
+own
+extra
+hamsh$ unmount /tmp/x               # /tmp/x is the directory again
+hamsh$ bind -b /tmp/b /tmp/x        # /tmp/b first, then /tmp/x itself
+```
+
+The directory is kept as what the name led to when the bind was made (an
+entry of its own in the table, which `/proc/<pid>/ns` does not print: the
+`bind -a` line makes it again). It goes with the last member bound there
+(`unmount /tmp/b /tmp/x`) or with all of them (`unmount /tmp/x`), and a
+plain `bind` at the name replaces it with the rest. It is never the `-c`
+member: `bind -ac /tmp/b /tmp/x` sends creates to `/tmp/b`. A name that is
+no directory (the mount point need not exist) has only what is bound at it.
+`mount -a /srv/name /tmp/x` adds a 9P server as a member the same way
+([`9p.md`](9p.md)).
 
 * **Lookup** tries the members in order: `-b` members, the most recently
-  bound first; then the plain one; then `-a` members in the order bound. The
+  bound first; then the plain one (or the directory that was there); then
+  `-a` members in the order bound. The
   first member that has the name wins.
 * **Listing** is every member's names, in that order, each name once.
 * **Creating** a file goes to the first member, unless a member was bound
@@ -232,6 +252,7 @@ duplicated only when one of its users binds or unmounts.
 | a process that inherits its namespace (`RFNAMEG` or not) | 0 bytes of heap |
 | the first bind in an inherited namespace (a private copy) | one heap block: 16 bytes of header plus the table, rounded up to 64; 224 bytes of heap for 8 binds |
 | one more bind | 9 bytes + the two names + 3 (30 bytes for `/tmp/nsu` -> `#t/tmp/nsb`); the block grows by 64 bytes when it is full |
+| the first `-a`/`-b` at a directory nothing is bound at | one more entry of that size, for the directory itself |
 | limit of one table | 4096 bytes (about 225 short binds); 1024 on the Feather nRF52840 |
 
 ## System calls
@@ -261,6 +282,9 @@ Hamnix Micro: `bind failed: source does not resolve in this namespace` (-2),
   and limits it by bytes, not entries. `fs/ns.ad` is therefore new code, not
   a copy of `chan.ad`; `fs/vfs_mount.ad` (the backend table underneath) is
   Hamnix's file, unmodified.
+* **A create in a union without a `-c` member** goes to the first member.
+  Plan 9 refuses it ("mounted directory forbids creation"); so after `bind
+  -a B DIR` a new file lands in DIR itself here, and is an error there.
 * **Order of a union** is the order of the binds. Hamnix orders by table
   slot, which is the same until a slot freed by `unmount` is reused.
 * **Directory reads merge** all members of a union (Plan 9). Hamnix lists

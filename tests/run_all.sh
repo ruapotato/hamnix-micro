@@ -799,6 +799,14 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'mount -a /srv/ex /tmp/u9'
     sh 'echo p9-union ; ls /tmp/u9 | wc ; cat /tmp/u9/lfile /tmp/u9/sub/d'
     sh 'cat /proc/self/ns | grep u9'
+    # a union bind or mount at a directory nothing is bound at keeps the
+    # directory as a member (Plan 9's rule, 2026-12-09); unmount restores it
+    sh 'mkdir /tmp/pu ; echo mine > /tmp/pu/own ; mkdir /tmp/pv ; echo theirs > /tmp/pv/other ; echo theirs > /tmp/pv/own'
+    sh 'bind -a /tmp/pv /tmp/pu ; echo p9rule-a ; ls /tmp/pu ; cat /tmp/pu/own ; cat /proc/self/ns | grep /tmp/pu'
+    sh 'unmount /tmp/pu ; bind -b /tmp/pv /tmp/pu ; echo p9rule-b ; ls /tmp/pu ; cat /tmp/pu/own ; unmount /tmp/pu ; ls /tmp/pu'
+    sh 'bind -ac /tmp/pv /tmp/pu ; echo viac > /tmp/pu/created ; unmount /tmp/pu ; echo p9rule-c ; ls /tmp/pu ; cat /tmp/pv/created'
+    sh 'mount -a /srv/ex /tmp/pu ; echo p9rule-m ; ls /tmp/pu | wc ; cat /tmp/pu/own /tmp/pu/sub/d ; unmount /tmp/pu ; ls /tmp/pu'
+    sh 'rm /tmp/pv/created ; rm /tmp/pv/other ; rm /tmp/pv/own ; rm /tmp/pu/own ; rm /tmp/pv ; rm /tmp/pu'
     # milestone 6: one mount, several processes at the same moment: three
     # background copies of a 59 KB file and one in the foreground, then two
     # writers at once
@@ -1267,6 +1275,10 @@ seq_is p9-after 6 "renamed sub five errs hello made " "9p: mkdir, rm and mv thro
 expect "9p: a name the server does not have" $S '^cat: cannot open /n/ex/gone: .*file does not exist'
 seq_is p9-union 3 "7 7 39 local-file exported-deep " "9p: mount -a adds the server after a local directory: one listing, files of both"
 expect "9p: ... /proc/self/ns shows the flag" $S '^mount -a /srv/ex /tmp/u9$'
+seq_is p9rule-a 4 "own other mine bind -a '#t/tmp/pv' /tmp/pu " "union: bind -a at a directory nothing is bound at: its own files first, then the bound directory's; /proc/self/ns shows the one bind"
+seq_is p9rule-b 4 "other own theirs own " "union: bind -b there: the bound directory first; unmount restores the directory"
+seq_is p9rule-c 2 "own viac " "union: bind -ac there: a create goes to the member bound with -c"
+seq_is p9rule-m 4 "7 7 37 mine exported-deep own " "9p: mount -a at a directory nothing is bound at: the directory first, then the server; unmount restores the directory"
 expect "9p: a mount made inside ns { } works there" $S '^EXPORTED-DEEP$'
 expect "9p: ... and is not in the shell's namespace" $S '^cat: cannot open /n/inner/sub/d: .*file does not exist'
 expect "9p: the server killed while mounted: an error, not a hang" $S '^cat: cannot open /n/ex/sub/d: .*(the server has gone|file does not exist)'

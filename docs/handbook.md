@@ -1872,10 +1872,17 @@ unmounts; a namespace made with `ns clean` has it after `bind '#c/plumb'
 /mnt/plumb`.
 
 Costs on the Teensy 4.1 (12a and 12b together): kernel code +6.4 KB
-(601,896 to 608,288 bytes), kernel data and bss +1.0 KB (the sizes of
-32 namespace groups, 8 more device-file slots, the four ports' messages);
-from the kernel heap 1 KB for rules that were replaced; the `plumb` program 3.3 KB in `/bin`; flick +2.0 KB of code and
-192 bytes, `vi` +0.5 KB, the shell +0.5 KB. Not Plan 9's: messages have no
+(601,896 to 608,288 bytes), kernel data and bss +160 bytes (16 bits a
+namespace group for the window's size, the ports' state; the device table
+stays at 48 files). A port's message is in the kernel heap only from
+`send` until it is read (160 bytes), the rules only once they were
+replaced (1 KB at most). The `plumb` program is 3.3 KB in `/bin`; flick
++2.0 KB of code and 192 bytes, `vi` +0.5 KB, the shell +0.5 KB. With what
+was merged the same day (a 9P client whose requests take no memory, the
+namespace rule of section 9, redirections to the card) the kernel is
+607,656 bytes of code (+5,760 over the kernel before all of it), its data
+and bss +88 bytes, and the 62 programs in `/bin` 934,223 bytes (+6,255:
+`plumb` 3,279, flick +1,980, `vi` +464, the shell +532). Not Plan 9's: messages have no
 attributes, source or working directory (the text is a whole path), a port
 holds one message and has no queue, a reader does not wait (it polls), and
 the rules have no regular expressions and no `plumb start`.

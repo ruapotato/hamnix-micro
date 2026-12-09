@@ -1717,7 +1717,8 @@ console).  A muted line is heard again when its host opens it afresh
 (USB: the port opened again, which raises DTR; a bus reset; the cable),
 when Ctrl-Q comes on it, or when something comes on it after it has been
 silent for half a second (nothing is sent to a muted line, so nothing can
-be an echo by then).  On a board with one line (QEMU, the Teensy) the
+be an echo by then; on USB the half second is the host's, 500 of its
+frames, as an echo comes back in the host's time: [`usb.md`](usb.md)).  On a board with one line (QEMU, the Teensy) the
 output goes on and only the line's input is ignored while it echoes.
 Text a person types never has the mark, and is never held for more than a
 moment (0.03 s for a reader that waits, up to 0.25 s for the shell, which

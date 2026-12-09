@@ -166,7 +166,14 @@ con_tmp: Array[64, uint8]          # ... and echo or held messages on their way 
 # through board_console_epoch), when Ctrl-Q comes on it, or when a byte
 # comes on it after it has been silent for MUX_SQUELCH ms: nothing is sent
 # to a muted line, so after that silence nothing can be an echo any more,
-# and that byte is input.
+# and that byte is input.  The silence, and the most a muted line may drop
+# (EC_MUTE_MAX), are counted in the line's own clock like the window and
+# the hold (_ec_clock: the host's frames on USB), with EC_CAP of our
+# milliseconds for a clock that has stopped: what a host took before the
+# line was muted comes back in the host's time.  (Until 2026-12-08 both
+# were our milliseconds: a stalled host's echo of the prompt that followed
+# the recognised burst came a second later, was "after the silence", and
+# was typed in; its redraws were echoed in turn.)
 # Anything else gives the held bytes back in order, EC_HOLD ms late at the
 # most for a reader that waits (a program that polls, as the shell does,
 # gets them at its next poll: at most IDLE_POLL_TICKS later).  The echo expected for a byte is what that line discipline sends:
@@ -206,6 +213,8 @@ ec_muted: Array[2, uint32]          # per line: 1 = muted (an echoing host on it
 ec_mute_t: Array[2, uint64]         # ... the tick of the last byte that came on it
 ec_mute_ep: Array[2, uint32]        # ... the board's open count for it when it was muted
 ec_mute_t0: Array[2, uint64]        # ... when it was muted: its input is dropped for EC_MUTE_MAX at the most
+ec_mute_tc: Array[2, uint64]        # ... the line's clock at that last byte
+ec_mute_tc0: Array[2, uint64]       # ... and when it was muted
 con_echo_unmutes: uint64 = 0        # statistics: lines heard again
 con_echo_mute_drops: uint64 = 0     # ... bytes ignored on muted lines
 con_squelch_drops: uint64 = 0       # input bytes dropped by the squelch after a broken shared line
@@ -356,6 +365,8 @@ def _ec_confirm(l: uint32):
     ec_muted[l] = 1
     ec_mute_t[l] = sched_now()
     ec_mute_t0[l] = ec_mute_t[l]
+    ec_mute_tc[l] = _ec_clock(l)
+    ec_mute_tc0[l] = ec_mute_tc[l]
     ec_mute_ep[l] = board_console_epoch(l)
     _lines_apply()
 
@@ -1125,13 +1136,16 @@ def console_line_input(src: uint32, ch: uint32):
     if mux_on != 0 and src != con_mux_src:
         return
     if src < 2 and ec_muted[src] != 0 and _ec_reopened(src) == 0:
-        now: uint64 = sched_now()
-        quiet: uint64 = now - ec_mute_t[src]
-        ec_mute_t[src] = now
+        # silent long enough, or muted long enough?  In the line's clock
+        # (the host's frames on USB), or EC_CAP of ours if that has stopped
+        quiet: uint32 = _ec_over(src, ec_mute_tc[src], ec_mute_t[src], MUX_SQUELCH)
+        aged: uint32 = _ec_over(src, ec_mute_tc0[src], ec_mute_t0[src], EC_MUTE_MAX)
+        ec_mute_t[src] = sched_now()
+        ec_mute_tc[src] = _ec_clock(src)
         if (ch & 255) == 17:
             _ec_unmute(src)             # Ctrl-Q on a muted line: heard again, and the byte is used up
             return
-        if quiet < MUX_SQUELCH and now - ec_mute_t0[src] < EC_MUTE_MAX:
+        if quiet == 0 and aged == 0:
             con_echo_mute_drops = con_echo_mute_drops + 1
             return
         _ec_unmute(src)                 # silent long enough, or muted long enough: input again (an echo that

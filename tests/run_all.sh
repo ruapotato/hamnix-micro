@@ -529,6 +529,16 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'echo from the card $status'
     sh 'rm /sd/BACK.BIN'
     sh 'cat /sd/BACK.BIN'
+    # a program redirected to and from a file on the card (the shell opens
+    # the file as a channel and binds it at the program's /fd name: refused
+    # for the card until 2026-12-08, "cannot redirect to this kind of file")
+    sh 'cat /sd/README.TXT > /sd/REDIR.TXT ; echo card-redir-out $status'
+    sh 'cat /proc/version >> /sd/REDIR.TXT ; echo card-redir-app $status'
+    sh 'wc -l < /sd/REDIR.TXT > /tmp/rl ; echo card-redir-in $status $(cat /tmp/rl) $(wc -l < /sd/README.TXT)'
+    sh 'grep -c Hamnix < /sd/REDIR.TXT ; cmp /sd/README.TXT /sd/REDIR.TXT ; echo card-redir-cmp $status'
+    sh 'cat /sd/PATTERN.BIN > /sd/REDIR.BIN ; cmp /sd/PATTERN.BIN /sd/REDIR.BIN ; echo card-redir-40k $status $(wc -c < /sd/REDIR.BIN)'
+    sh 'wc < /sd/NONE.TXT ; echo card-redir-none $status'
+    sh 'rm /sd/REDIR.TXT /sd/REDIR.BIN /tmp/rl'
     # a script file, written with the shell itself, run by a second hamsh
     sh "echo 'echo script started' > /tmp/s.hsh"
     sh "echo 'ls /bin | wc > /tmp/count' >> /tmp/s.hsh"
@@ -1099,6 +1109,13 @@ n40k="$(grep -c '^157 627 40000$' $S)"
 [ "$n40k" = 2 ] && ok "shell: cp card -> tmpfs -> card, 40000 bytes each way" || bad "shell: the 40000-byte copies were counted $n40k times, expected 2"
 expect "shell: a program run from the card" $S '^from the card 2$'
 expect "shell: rm on the card" $S '^cat: cannot open /sd/BACK.BIN: .*file does not exist'
+expect "shell: a program's output redirected to a new file on the card (cat F > /sd/G)" $S '^card-redir-out 0$'
+expect "shell: ... and appended to it (>>)" $S '^card-redir-app 0$'
+rl="$(sed -n 's/^card-redir-in 0 \([0-9]*\) \([0-9]*\)$/\1 \2/p' $S | head -1)"
+[ -n "$rl" ] && [ "${rl% *}" = "$(( ${rl#* } + 1 ))" ] && ok "shell: a program's input redirected from a file on the card: the file has its lines and the appended one ($rl)" || bad "shell: wc -l < a file on the card: $(grep -a '^card-redir-in' $S | head -1)"
+expect "shell: ... the file differs from the original only by the appended line (cmp: status 1)" $S '^card-redir-cmp 1$'
+expect "shell: 40000 bytes through a redirection to the card arrive whole" $S '^card-redir-40k 0 40000$'
+expect "shell: input from a file the card does not have is refused by name" $S '^hamsh: cannot open /sd/NONE.TXT for reading: .*file does not exist'
 # milestone 4
 expect "shell: a background job is listed by jobs" $S '^\[1\]\+ Running ptest loop$'
 expect "shell: ps (Hamnix's, reading /proc/tasks) shows the job as a process" $S '^ +[0-9]+ +[0-9]+ (ready|run) +4 proc +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ ptest$'

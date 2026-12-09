@@ -1635,6 +1635,20 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
         if of[0].kind == OF_FLASH:
             return _fl_read(of, buf, n, nonblock)
+        if of[0].kind == OF_FATW:
+            return cast[int64](_err(EBADF, "read: not open for reading"))
+        if of[0].kind == OF_FAT:
+            # a file on the card
+            mutex_lock(&fs_lock)
+            cfr: int64 = fat_read(of[0].aux0, of[0].aux1, of[0].pos, n, buf)
+            if cfr > 0:
+                of[0].pos = of[0].pos + cast[uint64](cfr)
+            mutex_unlock(&fs_lock)
+            if cfr < 0:
+                cfr = 0
+            if cfr == 0 and nonblock != 0:
+                return -1
+            return cfr
         if of[0].dirbuf != 0:
             # a /proc file: its text was made when it was opened
             mutex_lock(&fs_lock)
@@ -1712,6 +1726,18 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
         of: Ptr[OpenFile] = &ofiles[arg & 0xFFFF]
         if of[0].kind == OF_FLASH:
             return _fl_write(of, buf, n)
+        if of[0].kind == OF_FATW:
+            # a file on the card (dirbuf is its path there)
+            mutex_lock(&fs_lock)
+            cfw: int64 = fat_write(_pc(cast[Ptr[uint8]](of[0].dirbuf)), buf, of[0].pos, n)
+            if cfw > 0:
+                of[0].pos = of[0].pos + cast[uint64](cfw)
+                if of[0].pos > of[0].aux1:
+                    of[0].aux1 = of[0].pos
+            mutex_unlock(&fs_lock)
+            if cfw <= 0 and n != 0:
+                return cast[int64](_err(ENOSPC, "FAT: write failed (volume full?)"))
+            return cfw
         if (of[0].mode & 3) == OREAD or of[0].dirbuf != 0:
             return cast[int64](_err(EBADF, "write: not open for writing"))
         pw: int64 = p9c_write(cast[uint32](of[0].slot), cast[uint32](of[0].aux0), of[0].pos, buf, n)
@@ -1926,10 +1952,11 @@ def vfs_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32:
         # exactly the values vfs_openchan hands out, nothing a caller made up
         cok: uint32 = 0
         if (arg & (CHAN_INLINE_TAG | CHAN_OF | 0xFFFF)) == arg and (arg & CHAN_INLINE_TAG) != 0 and (arg & CHAN_OF) != 0:
-            # a 9P file: the caller opened it just now (the waiting reference
-            # becomes this name's), or holds it at a name already
+            # a 9P file (or one of the flash, of the card, a /proc text): the
+            # caller opened it just now (the waiting reference becomes this
+            # name's), or holds it at a name already
             oi: int32 = arg & 0xFFFF
-            if oi < cast[int32](VFS_NR_OPEN) and ofiles[oi].refs != 0 and (ofiles[oi].kind == OF_9P or ofiles[oi].kind == OF_FLASH or ofiles[oi].dirbuf != 0):
+            if oi < cast[int32](VFS_NR_OPEN) and ofiles[oi].refs != 0 and (ofiles[oi].kind == OF_9P or ofiles[oi].kind == OF_FLASH or ofiles[oi].kind == OF_FAT or ofiles[oi].kind == OF_FATW or ofiles[oi].dirbuf != 0):
                 alt: uint32 = 0
                 if (me[0].pflags & PF_VFORK) != 0:
                     alt = me[0].ppid
@@ -2034,20 +2061,30 @@ def vfs_openchan(path: Ptr[uint8], mode: int32) -> int32:
         # made then, in a buffer), and the entry of the open-file table is
         # the channel, as for a file on a 9P server.  (`wc < /proc/version`
         # was refused here, and Hamnix's shell then left the program on the
-        # console.)  Other kinds, and writing, stay refused: the shell says
-        # so before it starts the program.
-        if mode != 0 or kind != FS_KIND_PROC:
+        # console.)  A file on the card (FAT) the same way, for reading, for
+        # writing and for appending: until 2026-12-08 it was refused, so no
+        # program could be redirected from or to /sd (`ls > /sd/list.txt`
+        # ended with status 1 and no file; the shell's built-ins, which open
+        # the file themselves, could).  Other kinds, and writing to /proc,
+        # stay refused: the shell says so before it starts the program.
+        isfat: uint32 = cast[uint32](kind == FS_KIND_FAT and fat_mounted != 0)
+        if isfat == 0 and (mode != 0 or kind != FS_KIND_PROC):
             return _err(EINVAL, "cannot redirect to this kind of file")
+        gmode: uint32 = OREAD
+        if mode == 1:
+            gmode = OWRITE | OCREATE | OTRUNC
+        elif mode == 2:
+            gmode = OWRITE | OCREATE | OAPPEND
         gme: uint32 = current_thread()[0].pid
         _chan_pend_reap(gme, 1)
         mutex_lock(&fs_lock)
-        gfd: int32 = _open_locked(&canon[0], OREAD)
+        gfd: int32 = _open_locked(&canon[0], gmode)
         gidx: int32 = -1
         if gfd >= 0:
             gt: Ptr[Thread] = current_thread()
             gidx = gt[0].px[0].fd[gfd]
             gt[0].px[0].fd[gfd] = -1        # the reference is the channel's now
-            if ofiles[gidx].dirbuf == 0:
+            if isfat == 0 and ofiles[gidx].dirbuf == 0:
                 _close_index(gidx)
                 gfd = _err(EINVAL, "cannot redirect to this kind of file")
         mutex_unlock(&fs_lock)

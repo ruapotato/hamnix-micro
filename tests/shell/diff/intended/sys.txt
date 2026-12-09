@@ -1,7 +1,7 @@
 # Commands of sys.ses that this tree answers differently from Hamnix Micro 0.8
 # on purpose, with what it prints now (compare.py; run.sh).  Number = the
 # command's place in the session.
-@ 2 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+@ 2 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === ls /
 hamsh$ ls /
 tmp
@@ -11,6 +11,7 @@ dev
 bin
 proc
 srv
+mnt
 net
 fd
 --- status 0
@@ -78,7 +79,7 @@ mux_last_end: N
 mux_frames_in: N
 mux_frames_out: N
 --- status 0
-@ 8 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+@ 8 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === cat /proc/self/ns
 hamsh$ cat /proc/self/ns
 bind '#t' /
@@ -86,6 +87,7 @@ bind '#c' /dev
 bind '#r' /bin
 bind '#p' /proc
 bind '#s' /srv
+bind '#c/plumb' /mnt/plumb
 bind '#c/net' /net
 bind '#d' /fd
 --- status 0
@@ -156,7 +158,7 @@ flashctl
 screen
 keys
 --- status 0
-@ 29 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+@ 29 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === cat /proc/self/ns
 hamsh$ cat /proc/self/ns
 bind '#t' /
@@ -164,6 +166,7 @@ bind '#c' /dev
 bind '#r' /bin
 bind '#p' /proc
 bind '#s' /srv
+bind '#c/plumb' /mnt/plumb
 bind '#c/net' /net
 bind '#d' /fd
 bind -b '#t/tmp/mybin' /bin
@@ -173,7 +176,7 @@ bind -b '#t/tmp/mybin' /bin
 hamsh$ ls /bin | grep -v flash | wc
 52 52 279
 --- status 0
-@ 45 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+@ 45 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === cat /proc/self/ns
 hamsh$ cat /proc/self/ns
 bind '#t' /
@@ -181,26 +184,27 @@ bind '#c' /dev
 bind '#r' /bin
 bind '#p' /proc
 bind '#s' /srv
+bind '#c/plumb' /mnt/plumb
 bind '#c/net' /net
 bind '#d' /fd
 --- status 0
-@ 63 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
+@ 63 | /mnt is a name since 2026-12-08: the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it), so `ls /mnt` lists plumb where there was no such directory (0.8: "ls: listdir failed: /mnt"). A directory bound over /mnt shows its own files and nothing else (the listing inside the block is as it was), and the plumber is there again after the unmount.
 === ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
 hamsh$ ns { bind /tmp/mybin /mnt ; ns { ls /mnt ; unmount /mnt ; ls /mnt } ; ls /mnt }
 seq
 scratch
 scratch2
-ls: /mnt: no such file or directory
+plumb
 seq
 scratch
 scratch2
 --- status 0
-@ 64 | ls now lists a path as POSIX's ls does (2026-12-04): a missing path is "ls: PATH: no such file or directory" (0.8: "ls: listdir failed: PATH")
+@ 64 | /mnt is a name since 2026-12-08: the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it), so `ls /mnt` lists plumb where there was no such directory (0.8: "ls: listdir failed: /mnt"). A directory bound over /mnt shows its own files and nothing else (the listing inside the block is as it was), and the plumber is there again after the unmount.
 === ls /mnt
 hamsh$ ls /mnt
-ls: /mnt: no such file or directory
---- status 1
-@ 76 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+plumb
+--- status 0
+@ 76 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === cat /tmp/ns.replayed
 hamsh$ cat /tmp/ns.replayed
 bind '#t' /
@@ -208,11 +212,12 @@ bind '#c' /dev
 bind '#r' /bin
 bind '#p' /proc
 bind '#s' /srv
+bind '#c/plumb' /mnt/plumb
 bind '#c/net' /net
 bind '#d' /fd
 bind '#t/tmp/mybin' /tmp/mybin
 --- status 0
-@ 118 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04).
+@ 118 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === cat /proc/self/ns
 hamsh$ cat /proc/self/ns
 bind '#t' /
@@ -220,12 +225,13 @@ bind '#c' /dev
 bind '#r' /bin
 bind '#p' /proc
 bind '#s' /srv
+bind '#c/plumb' /mnt/plumb
 bind '#c/net' /net
 bind '#d' /fd
 bind '#t/tmp/mybin' /tmp/mybin
 mount /srv/ex /n/ex
 --- status 0
-@ 121 | `mount` alone lists this process's namespace (/proc/self/ns) since the everyday commands of 2026-12-01, as Unix's mount lists what is mounted; 0.8 printed its usage. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there).
+@ 121 | `mount` alone lists this process's namespace (/proc/self/ns) since the everyday commands of 2026-12-01, as Unix's mount lists what is mounted; 0.8 printed its usage. Since 2026-12-04 the QEMU boards have /net (the LAN9118 Ethernet controller as /net/ether0: the boot namespace binds #c/net there). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === mount
 hamsh$ mount
 bind '#t' /
@@ -233,6 +239,7 @@ bind '#c' /dev
 bind '#r' /bin
 bind '#p' /proc
 bind '#s' /srv
+bind '#c/plumb' /mnt/plumb
 bind '#c/net' /net
 bind '#d' /fd
 bind '#t/tmp/mybin' /tmp/mybin

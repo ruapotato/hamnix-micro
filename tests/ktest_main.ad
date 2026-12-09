@@ -2701,17 +2701,17 @@ def test_ns():
 # ============================================================ 18. device files
 # ============================================================ 18b. wctl, the plumber
 def test_plumb():
-    printk0("-- 18b. the terminal's size as a file, the plumber (/dev/wctl, /dev/plumb)\n")
+    printk0("-- 18b. the terminal's size as a file, the plumber (/dev/wctl, /mnt/plumb)\n")
     check(cast[uint32](ns_is("/dev/wctl", "80 25\n") == 1), "wctl: a namespace group nobody told a size reads the console's (80 x 25 without a display)")
     check(cast[uint32](ns_put("/dev/wctl", "size 53 35\n") == 0 and ns_is("/dev/wctl", "53 35\n") == 1), "wctl: 'size COLS ROWS' says the size of the writer's terminal; its group reads it back")
     check(cast[uint32](ns_put("/dev/wctl", "size 0 5") == -22 and ns_put("/dev/wctl", "hide") == -22 and ns_is("/dev/wctl", "53 35\n") == 1), "wctl: a size of 0 and rio's window words are refused, the size stays")
     ns_win[0] = 0
-    check(cast[uint32](ns_is("/dev/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\n") == 1 and ns_is("#c/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\n") == 1), "plumb: the plumber's files are #c/plumb, in /dev")
-    check(cast[uint32](ns_put("/dev/plumb/send", "edit /tmp/note.txt\n") == -2 and ns_err_is("plumb: no application reads that port") == 1), "plumb: a message for a port nobody reads is refused, with the reason")
-    check(cast[uint32](ns_is("/dev/plumb/edit", "") == 1 and ns_put("/dev/plumb/send", "edit /tmp/note.txt\n") == 0 and ns_put("/dev/plumb/send", "edit /tmp/other") == -16), "plumb: once the port was read (an application is there) a message is taken; a second one waits its turn (EBUSY)")
-    check(cast[uint32](ns_is("/dev/plumb/edit", "/tmp/note.txt\n") == 1 and ns_is("/dev/plumb/edit", "") == 1 and ns_is("/dev/plumb/music", "") == 1), "plumb: the port's reader gets the message, once; the other ports have none")
-    check(cast[uint32](ns_put("/dev/plumb/send", "print /tmp/x") == -22 and ns_put("/dev/plumb/send", "music") == -22 and ns_put("/dev/plumb/send", "music /sd/a.mp3") == 0 and ns_is("/dev/plumb/music", "/sd/a.mp3\n") == 1), "plumb: an unknown port and an empty message are refused; each port has its own message")
-    check(cast[uint32](ns_put("/dev/plumb/rules", "*.txt edit edit $file\n") == 0 and ns_is("/dev/plumb/rules", "*.txt edit edit $file\n") == 1), "plumb: rules is a text anybody may replace")
+    check(cast[uint32](ns_is("/mnt/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\n") == 1 and ns_is("#c/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\n") == 1 and ns_is("/mnt", "plumb\n") == 1), "plumb: the plumber's files are #c/plumb, bound at /mnt/plumb in the boot namespace (Plan 9's name)")
+    check(cast[uint32](ns_put("/mnt/plumb/send", "edit /tmp/note.txt\n") == -2 and ns_err_is("plumb: no application reads that port") == 1), "plumb: a message for a port nobody reads is refused, with the reason")
+    check(cast[uint32](ns_is("/mnt/plumb/edit", "") == 1 and ns_put("/mnt/plumb/send", "edit /tmp/note.txt\n") == 0 and ns_put("/mnt/plumb/send", "edit /tmp/other") == -16), "plumb: once the port was read (an application is there) a message is taken; a second one waits its turn (EBUSY)")
+    check(cast[uint32](ns_is("/mnt/plumb/edit", "/tmp/note.txt\n") == 1 and ns_is("/mnt/plumb/edit", "") == 1 and ns_is("/mnt/plumb/music", "") == 1), "plumb: the port's reader gets the message, once; the other ports have none")
+    check(cast[uint32](ns_put("/mnt/plumb/send", "print /tmp/x") == -22 and ns_put("/mnt/plumb/send", "music") == -22 and ns_put("/mnt/plumb/send", "music /sd/a.mp3") == 0 and ns_is("/mnt/plumb/music", "/sd/a.mp3\n") == 1), "plumb: an unknown port and an empty message are refused; each port has its own message")
+    check(cast[uint32](ns_put("/mnt/plumb/rules", "*.txt edit edit $file\n") == 0 and ns_is("/mnt/plumb/rules", "*.txt edit edit $file\n") == 1), "plumb: rules is a text anybody may replace")
 
 
 def test_devfiles():

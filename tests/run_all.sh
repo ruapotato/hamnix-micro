@@ -968,16 +968,16 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'echo wctl-python ${__import__("os").get_terminal_size()}'
     sh 'echo hide > /dev/wctl ; echo wctl-hide $status'
     sh 'echo size 80 25 > /dev/wctl'
-    sh 'ls /dev/plumb > /tmp/pls ; echo plumb-ls $(grep -c . /tmp/pls) $(grep -c "^send$" /tmp/pls) $(grep -c "^music$" /tmp/pls) ; rm /tmp/pls'
-    sh 'grep mp3 /dev/plumb/rules'
-    sh "printf '*.txt edit echo plumbed-by-rule \$file\\\\ndir files\\\\n' > /dev/plumb/rules ; cat /dev/plumb/rules"
+    sh 'ls /mnt/plumb > /tmp/pls ; echo plumb-ls $(grep -c . /tmp/pls) $(grep -c "^send$" /tmp/pls) $(grep -c "^music$" /tmp/pls) ; rm /tmp/pls'
+    sh 'grep mp3 /mnt/plumb/rules'
+    sh "printf '*.txt edit echo plumbed-by-rule \$file\\\\ndir files\\\\n' > /mnt/plumb/rules ; cat /mnt/plumb/rules"
     sh 'echo text > /tmp/pl.txt ; plumb /tmp/pl.txt ; echo plumb-cmd $status'
     sh 'cd /tmp ; plumb pl.txt ; cd /'
     sh 'plumb /tmp/both ; echo plumb-norule $status'
     sh 'plumb -p music /tmp/pl.txt ; echo plumb-noreader $status'
-    sh 'cat /dev/plumb/edit ; plumb /tmp/pl.txt ; echo plumb-sent $status ; echo plumb-got $(cat /dev/plumb/edit) ; echo plumb-empty x$(cat /dev/plumb/edit)x'
-    sh 'cat /dev/plumb/files ; plumb /tmp ; echo plumb-dir $status $(cat /dev/plumb/files)'
-    sh 'cat /dev/plumb/music ; plumb -p music /tmp/pl.txt ; plumb -p music /tmp/pl.txt ; echo plumb-busy $status ; cat /dev/plumb/music'
+    sh 'cat /mnt/plumb/edit ; plumb /tmp/pl.txt ; echo plumb-sent $status ; echo plumb-got $(cat /mnt/plumb/edit) ; echo plumb-empty x$(cat /mnt/plumb/edit)x'
+    sh 'cat /mnt/plumb/files ; plumb /tmp ; echo plumb-dir $status $(cat /mnt/plumb/files)'
+    sh 'cat /mnt/plumb/music ; plumb -p music /tmp/pl.txt ; plumb -p music /tmp/pl.txt ; echo plumb-busy $status ; cat /mnt/plumb/music'
     # a pasted block: 60 command lines in one write, more than the console's
     # input ring would hold if the sender were not held off
     paste=""; for i in $(seq -w 1 60); do paste="${paste}echo paste line x$i >> /tmp/paste\\r"; done
@@ -1006,13 +1006,13 @@ expect "wctl: the size belongs to the namespace group: said inside ns { }, it is
 expect "wctl: ... and the shell's own is as it was" $S '^wctl-after-ns 100 30$'
 expect "wctl: Python reads it: os.get_terminal_size()" $S '^wctl-python 100 30$'
 expect "wctl: rio's window words are refused" $S '^wctl-hide 1$'
-expect "plumb: /dev/plumb has the rules, send and the four ports" $S '^plumb-ls 6 1 1$'
+expect "plumb: /mnt/plumb has the rules, send and the four ports" $S '^plumb-ls 6 1 1$'
 expect "plumb: the built-in rules send sound files to Music" $S '^\*\.mp3 music play \$file$'
 expect "plumb: the rules can be replaced" $S '^\*\.txt edit echo plumbed-by-rule \$file$'
 expect "plumb: no application reads the port: plumb runs the rule's command, \$file the path" $S '^plumbed-by-rule /tmp/pl\.txt$'
 expect "plumb: ... with the command's status" $S '^plumb-cmd 0$'
 [ "$(grep -c '^plumbed-by-rule /tmp/pl\.txt$' $S)" = 2 ] && ok "plumb: a relative name is sent as the whole path" || bad "plumb: 'cd /tmp ; plumb pl.txt' did not plumb /tmp/pl.txt"
-expect "plumb: a name no rule matches is refused" $S '^plumb: no rule of /dev/plumb/rules matches /tmp/both$'
+expect "plumb: a name no rule matches is refused" $S '^plumb: no rule of /mnt/plumb/rules matches /tmp/both$'
 expect "plumb: ... status 1" $S '^plumb-norule 1$'
 expect "plumb: -p PORT with nobody reading it is refused" $S '^plumb: music: no application reads that port$'
 expect "plumb: ... status 1" $S '^plumb-noreader 1$'
@@ -1197,10 +1197,10 @@ grep -q '^60 180 900$' $S || { echo "[test]   /proc/console after the paste:"; t
     && ok "shell: history: twelve commands typed, ten Up keys recall the tenth-previous (echo hist-03), Enter runs it again" \
     || bad "shell: history: ten Up keys did not recall the tenth-previous command (hist-03 printed $(grep -c '^hist-03$' $S) times)"
 # milestone 5: namespaces
-expect "ns: the shell's namespace is the boot namespace (eight binds: /net since the LAN9118, 2026-12-04)" $S '^8 24 120$'
-expect "ns: a bind made inside \`ns { }\` (a child after rfork RFNAMEG) works there: file read, nine binds" $S '^9 27 145$'
+expect "ns: the shell's namespace is the boot namespace (nine binds: /net since the LAN9118, 2026-12-04, /mnt/plumb since 2026-12-08)" $S '^9 27 147$'
+expect "ns: a bind made inside \`ns { }\` (a child after rfork RFNAMEG) works there: file read, ten binds" $S '^10 30 172$'
 expect "ns: ... and is invisible to the parent" $S '^cat: cannot open /tmp/un/afile: .*file does not exist'
-[ "$(grep -c '^8 24 120$' $S)" = 2 ] && ok "ns: the parent's namespace is unchanged after the block" || bad "ns: '8 24 120' seen $(grep -c '^8 24 120$' $S) times, expected 2"
+[ "$(grep -c '^9 27 147$' $S)" = 2 ] && ok "ns: the parent's namespace is unchanged after the block" || bad "ns: '9 27 147' seen $(grep -c '^9 27 147$' $S) times, expected 2"
 expect "union: a name both directories have comes from the first" $S '^from-a$'
 expect "union: a name only the second has is found there" $S '^only-b$'
 expect "union: the listing is both directories' names, each once (shared, afile, bfile)" $S '^3 3 19$'
@@ -1210,7 +1210,7 @@ expect "ns: /proc/self/ns lists the union in bind order with its flags" $S "^bin
 expect "ns: replay: the script ran" $S '^replay-status 0$'
 sed -n '/^saved-ns-follows$/,/^replayed-ns-follows$/p' $S | grep '^bind\|^mount' > $B/ns.saved
 sed -n '/^replayed-ns-follows$/,/^ns-texts-end$/p' $S | grep '^bind\|^mount' > $B/ns.replayed
-[ "$(grep -c . $B/ns.saved)" = 11 ] && cmp -s $B/ns.saved $B/ns.replayed && ok "ns: the 11 lines of /proc/self/ns, run in an empty namespace (\`ns clean\`), build a namespace that prints the same 11 lines" \
+[ "$(grep -c . $B/ns.saved)" = 12 ] && cmp -s $B/ns.saved $B/ns.replayed && ok "ns: the 12 lines of /proc/self/ns, run in an empty namespace (\`ns clean\`), build a namespace that prints the same 12 lines" \
     || bad "ns: replay differs: $(grep -c . $B/ns.saved) lines saved, $(grep -c . $B/ns.replayed) replayed"
 grep -q '^3 11 82$' $S && grep -q '^4 14 109$' $S && ok "ns: /proc/PID/ns of a job started before a bind has 3 lines naming /tmp, the shell's own has 4" || bad "ns: the job's and the shell's /proc/<pid>/ns do not differ as expected"
 expect "ns: unmount removes the union" $S '^cat: cannot open /tmp/un/shared: .*file does not exist'

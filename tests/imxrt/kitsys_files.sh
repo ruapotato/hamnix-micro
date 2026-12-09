@@ -17,6 +17,8 @@
 # Cancel (94, 177) and OK (226, 177); the editor's toolbar buttons at
 # x 168 + 34 i, y 34, its text rows at y 54 + 13 r, column c at x 4 + 6 c;
 # its close prompt's Save, Discard, Cancel at (72 | 160 | 248, 177).
+# (the rows of /: bin dev etc fd home mnt proc sd srv tmp; mnt since the
+# plumber is bound at /mnt/plumb, 2026-12-08)
 frow() { echo $((84 + $1 * 40)); }
 fmenu() { echo $((137 + $1 * 36)); }
 etb() { echo $((168 + $1 * 34)); }
@@ -27,7 +29,7 @@ touch_ tap 54 276                       # Files: /
 sh 'sleep 1'
 frame files
 sh 'echo fx-ps; ps'                     # flick's block with Files' tables
-touch_ tap 160 "$(frow 8)"              # /tmp
+touch_ tap 160 "$(frow 9)"              # /tmp
 touch_ tap 298 42                       # the menu button: the folder's menu
 frame files-menu-dir
 touch_ tap 160 "$(fmenu 0)"             # New folder: the name dialog and the keyboard
@@ -37,7 +39,7 @@ otype 'docs'
 okey enter
 frame files-newdir
 touch_ tap 22 42                        # /
-touch_ tap 160 "$(frow 6)"              # /sd (the card, FAT)
+touch_ tap 160 "$(frow 7)"              # /sd (the card, FAT)
 touch_ tap 298 42
 touch_ tap 160 "$(fmenu 0)"             # New folder: FAT makes none
 olayer=0
@@ -118,7 +120,7 @@ touch_ swipe 160 2 160 200
 touch_ tap 54 276
 touch_ tap 22 42                        # /dev
 touch_ tap 22 42                        # /
-touch_ tap 160 "$(frow 6)"              # /sd
+touch_ tap 160 "$(frow 7)"              # /sd
 touch_ tap 160 "$(frow 2)"              # /sd/music
 frame files-music-dir
 touch_ tap 160 "$(frow 0)"              # A long tone.wav: Music plays it
@@ -188,7 +190,7 @@ touch_ swipe 160 2 160 200              # the terminal closed
 sh 'cat /proc/meminfo /proc/tasks /proc/meminfo > /tmp/long.txt'
 touch_ tap 54 276                       # Files (at /bin still)
 touch_ tap 22 42                        # /
-touch_ tap 160 "$(frow 8)"              # /tmp
+touch_ tap 160 "$(frow 9)"              # /tmp
 touch_ tap 160 "$(frow 1)"              # long.txt
 sh 'sleep 1'
 frame editor-long

@@ -1,21 +1,25 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# Hamnix Micro -- the plumber: /dev/plumb (the files #c/plumb).
+# Hamnix Micro -- the plumber: /mnt/plumb (the files #c/plumb).
 #
-# Plan 9 has it at /mnt/plumb.  Here a mount point below /mnt would show in
-# every listing of /mnt, also after `bind DIR /mnt` (the scratch mount point
-# of the shell's users and tests), so the boot namespace does not bind it
-# there; who wants the name: bind '#c/plumb' /mnt/plumb.
+# Plan 9 has it at /mnt/plumb, and so does the boot namespace here:
+# plumb_init binds '#c/plumb' there (so `ls /mnt` shows plumb, and `ls /`
+# shows mnt, where there was no such name).  The files are the device
+# tree's, so they are /dev/plumb as well, as /dev/net is /net's.  A process
+# that binds a directory of its own over /mnt (`bind DIR /mnt`) sees DIR
+# there and nothing else, as in Plan 9 (fs/ns.ad _hidden), and has the
+# plumber back when it unmounts; in a namespace made with `ns clean`, who
+# wants it says `bind '#c/plumb' /mnt/plumb`.
 #
 # Plan 9's plumber passes a piece of text ("open this") from the program
 # where it was pointed at to the program that handles such a thing, by a
 # file of rules.  This is the small form of it (docs/handbook.md 12b):
 #
-#   /dev/plumb/rules   the rules, a text anybody may read and replace (a
+#   /mnt/plumb/rules   the rules, a text anybody may read and replace (a
 #                      write at offset 0 starts a new text, later writes
 #                      add to it; 1 KB at most.  The shell's `>>` on a
 #                      device file writes at 0 as well: a text is replaced
-#                      whole, `cp myrules /dev/plumb/rules`).  A line is
+#                      whole, `cp myrules /mnt/plumb/rules`).  A line is
 #                          PATTERN  PORT  [COMMAND ...]
 #                      PATTERN: `dir` (a directory), `exec` (a file with an
 #                      execute bit), or a name with `*` for any run of
@@ -27,13 +31,13 @@
 #                      terminal `plumb notes.txt` is `edit notes.txt`).
 #                      Matching is done by the senders (lib/plumb.ad): the
 #                      kernel keeps the text and carries the messages.
-#   /dev/plumb/send    write "PORT TEXT": TEXT (a path) becomes the port's
+#   /mnt/plumb/send    write "PORT TEXT": TEXT (a path) becomes the port's
 #                      message.  Refused, with the reason, when the port
 #                      does not exist, when no application has read the
 #                      port in the last two seconds (ENOENT: nobody is
 #                      there to take it), or when the port's last message
 #                      was not taken yet (EBUSY)
-#   /dev/plumb/edit, music, run, files
+#   /mnt/plumb/edit, music, run, files
 #                      the ports (a text or control file, a sound file, a
 #                      program, a directory).  A read gives the waiting message and a
 #                      newline, or nothing (end of file) when there is
@@ -47,6 +51,7 @@ from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, 
 from kernel.sched.core import sched_now
 from kernel.rt import rt_memcpy
 from mm.slab import kmalloc, kfree
+from fs.ns import ns_add, NS_BIND
 
 PL_PORTS: uint32 = 4
 PL_MSG: uint32 = 160                # longest message (a path), with its end
@@ -65,7 +70,7 @@ pl_sent: uint32 = 0                 # messages carried (the tests look)
 
 
 def _default() -> Ptr[uint8]:
-    return "# /dev/plumb/rules: PATTERN PORT [COMMAND when no application reads the port]\ndir files\n*.mp3 music play $file\n*.wav music play $file\nexec run $file\n* edit edit $file\n"
+    return "# /mnt/plumb/rules: PATTERN PORT [COMMAND when no application reads the port]\ndir files\n*.mp3 music play $file\n*.wav music play $file\nexec run $file\n* edit edit $file\n"
 
 
 def _slen(s: Ptr[uint8]) -> uint64:
@@ -161,3 +166,4 @@ def plumb_init():
     devtree_add("plumb/music", cast[uint64](&_port_rd), 0, 1)
     devtree_add("plumb/run", cast[uint64](&_port_rd), 0, 2)
     devtree_add("plumb/files", cast[uint64](&_port_rd), 0, 3)
+    ns_add(0, "/mnt/plumb", "#c/plumb", 0, NS_BIND)    # Plan 9's name for it, in the boot namespace

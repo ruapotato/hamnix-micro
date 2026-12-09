@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # Hamnix Micro -- the plumber's sender side: which port a path goes to by
-# the rules of /dev/plumb/rules, and the message to it (drivers/plumb.ad has
+# the rules of /mnt/plumb/rules, and the message to it (drivers/plumb.ad has
 # the files; docs/handbook.md 12b).  Used by the `plumb` program and by
 # flick's Files.
 
@@ -69,7 +69,7 @@ def _is(p: Ptr[uint8], n: uint32, w: Ptr[uint8]) -> uint32:
 # when no rule matches or the rules cannot be read.
 def pl_route(path: Ptr[uint8], kind: uint32, port: Ptr[uint8], cmd: Ptr[uint8], cmdcap: uint32) -> uint32:
     r: Array[1028, uint8]
-    fd: int32 = sys_open(cast[Ptr[char]]("/dev/plumb/rules"))
+    fd: int32 = sys_open(cast[Ptr[char]]("/mnt/plumb/rules"))
     if fd < 0:
         return 0
     n: uint32 = 0
@@ -140,7 +140,7 @@ def pl_route(path: Ptr[uint8], kind: uint32, port: Ptr[uint8], cmd: Ptr[uint8], 
     return 0
 
 
-# "PORT PATH" to /dev/plumb/send.  0, or the error (-2: no application
+# "PORT PATH" to /mnt/plumb/send.  0, or the error (-2: no application
 # reads the port; -16: its last message was not taken yet; -22: no such port).
 def pl_send(port: Ptr[uint8], path: Ptr[uint8]) -> int32:
     m: Array[192, uint8]
@@ -157,7 +157,7 @@ def pl_send(port: Ptr[uint8], path: Ptr[uint8]) -> int32:
         q = q + 1
     if path[q] != 0:
         return -22
-    fd: int32 = sys_open_mode("/dev/plumb/send", 1)
+    fd: int32 = sys_open_mode("/mnt/plumb/send", 1)
     if fd < 0:
         return fd
     w: int64 = sys_write(fd, &m[0], cast[uint64](o))

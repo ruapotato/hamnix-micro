@@ -104,8 +104,8 @@ def main(fdir, font, shell):
     f = need('files')
     if f:
         check(K.title(f, 'Files') and fpath(f) == '/', f'files: the Files tile opens it at / (path "{fpath(f)}")')
-        n = fnames(f, 9)
-        check(n == ['bin', 'dev', 'etc', 'fd', 'home', 'proc', 'sd', 'srv', 'tmp'], f'files: the boot namespace listed, folders sorted ({n})')
+        n = fnames(f, 10)
+        check(n == ['bin', 'dev', 'etc', 'fd', 'home', 'mnt', 'proc', 'sd', 'srv', 'tmp'], f'files: the boot namespace listed, folders sorted ({n})')
         check(fmeta(f, 0) == 'folder' and f.at(14, 84) == c565(0x1e3a5f), 'files: an entry: a folder icon on its tile, "folder" below the name')
     f = need('files-menu-dir')
     if f:

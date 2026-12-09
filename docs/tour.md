@@ -216,7 +216,9 @@ bind '#d' /fd
 ```
 
 `#t` is the RAM file system, `#c` the devices, `#r` the programs in the
-image, and so on (in QEMU there is a seventh line, `bind '#f' /sd`). The
+image, and so on (in QEMU there is a seventh line, `bind '#f' /sd`; since
+2026-12-08 every board has `bind '#c/plumb' /mnt/plumb`, the plumber, and
+one with a network `bind '#c/net' /net`). The
 output is a list of commands that would build the same namespace.
 
 Make a directory with a program called `seq` in it that is really

@@ -1839,13 +1839,13 @@ plumber (`drivers/plumb.ad`, `lib/plumb.ad`, `user/progs/plumb.ad`):
 
 | File | |
 |--|--|
-| `/dev/plumb/rules` | the rules, a text anybody may read and replace (1 KB at most; a write at offset 0 starts a new text, as `cp myrules /dev/plumb/rules` or one `printf ... >` does, and the shell's `>>` starts at 0 too on a device file: to add a rule, copy the rules to a file, edit it, copy it back). A line is `PATTERN PORT [COMMAND]`: `dir` (a directory), `exec` (a file with an execute bit) or a name with `*` for any run of characters, matched against the whole path; the first line that matches decides |
-| `/dev/plumb/send` | `PORT TEXT` written here becomes the port's message. Refused with the reason when no application has read the port in the last two seconds, or when the port's last message was not taken yet |
-| `/dev/plumb/edit`, `music`, `run`, `files` | the ports: a read gives the waiting message (the path) and a newline, or nothing. An application polls its ports, and that is how the plumber knows it is there |
+| `/mnt/plumb/rules` | the rules, a text anybody may read and replace (1 KB at most; a write at offset 0 starts a new text, as `cp myrules /mnt/plumb/rules` or one `printf ... >` does, and the shell's `>>` starts at 0 too on a device file: to add a rule, copy the rules to a file, edit it, copy it back). A line is `PATTERN PORT [COMMAND]`: `dir` (a directory), `exec` (a file with an execute bit) or a name with `*` for any run of characters, matched against the whole path; the first line that matches decides |
+| `/mnt/plumb/send` | `PORT TEXT` written here becomes the port's message. Refused with the reason when no application has read the port in the last two seconds, or when the port's last message was not taken yet |
+| `/mnt/plumb/edit`, `music`, `run`, `files` | the ports: a read gives the waiting message (the path) and a newline, or nothing. An application polls its ports, and that is how the plumber knows it is there |
 
 ```
-hamsh$ cat /dev/plumb/rules
-# /dev/plumb/rules: PATTERN PORT [COMMAND when no application reads the port]
+hamsh$ cat /mnt/plumb/rules
+# /mnt/plumb/rules: PATTERN PORT [COMMAND when no application reads the port]
 dir files
 *.mp3 music play $file
 *.wav music play $file
@@ -1862,11 +1862,14 @@ Files, or `plumb` typed in its terminal or at the PC. When no application
 reads the port, `plumb` runs the rule's command itself through the shell
 (`$file` is the path), so the same line works at a PC terminal without
 flick. `plumb -p PORT FILE` sends to a port whatever the rules say. The
-plumber's files are `#c/plumb`, so they are in `/dev`. Plan 9 has them at
-`/mnt/plumb`; the boot namespace does not bind them there, because a mount
-point below `/mnt` shows in every listing of `/mnt`, also after `bind DIR
-/mnt`, which is how people (and this tree's tests) use `/mnt`. Who wants
-the name: `bind '#c/plumb' /mnt/plumb`.
+plumber's files are `#c/plumb`, bound at `/mnt/plumb` in the boot
+namespace, Plan 9's name for them (they are the device tree's, so
+`/dev/plumb` names them too, as `/dev/net` does `/net`). `ls /mnt` shows
+`plumb` and `ls /` shows `mnt` since then. A process that binds a
+directory of its own over `/mnt` sees that directory and nothing else
+(section 9, "a name bound anew"), and has the plumber back when it
+unmounts; a namespace made with `ns clean` has it after `bind '#c/plumb'
+/mnt/plumb`.
 
 Costs on the Teensy 4.1 (12a and 12b together): kernel code +6.4 KB
 (601,896 to 608,288 bytes), kernel data and bss +1.0 KB (the sizes of

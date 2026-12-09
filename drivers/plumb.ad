@@ -40,8 +40,8 @@
 #                      none: an application polls its ports (flick does,
 #                      every turn of its loop) and so says it is there.
 #
-# RAM: the four ports' messages (4 x 160 bytes) and the rules' text when it
-# was replaced, taken from the kernel heap the first time they are needed.
+# RAM: from the kernel heap, a message from send until it is read, and the
+# rules' text once it was replaced; about 80 bytes of state besides.
 
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_fail
 from kernel.sched.core import sched_now
@@ -53,7 +53,10 @@ PL_MSG: uint32 = 160                # longest message (a path), with its end
 PL_RULES_MAX: uint32 = 1024
 PL_ALIVE_MS: uint64 = 2000          # a port read this long ago has no reader
 
-pl_buf: Array[4, uint32]            # address of the port's message, 0 = never used
+pl_buf: Array[4, uint32]            # address of the port's waiting message, 0 = none (from the
+                                    # kernel heap from send until it is read: the kernel's RAM
+                                    # is the heap's, and the kit has none to spare for buffers
+                                    # that mostly wait empty)
 pl_len: Array[4, uint32]            # bytes waiting, 0 = none
 pl_read: Array[4, uint64]           # when the port was last read, + 1 (0: never)
 pl_rules: uint32 = 0                # the text written to rules, 0 = the built-in one
@@ -125,7 +128,11 @@ def _send_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         return dt_fail(-2, "plumb: no application reads that port")
     if pl_len[p] != 0:
         return dt_fail(-16, "plumb: the port's last message was not taken yet")
-    rt_memcpy(cast[uint64](pl_buf[p]), cast[uint64](buf) + a, e - a)
+    t: uint64 = kmalloc(e - a)
+    if t == 0:
+        return -12
+    pl_buf[p] = cast[uint32](t)
+    rt_memcpy(t, cast[uint64](buf) + a, e - a)
     pl_len[p] = cast[uint32](e - a)
     pl_sent = pl_sent + 1
     return cast[int64](n)
@@ -133,11 +140,6 @@ def _send_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 def _port_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     p: uint32 = cast[uint32](arg)
-    if pl_buf[p] == 0:
-        t: uint64 = kmalloc(cast[uint64](PL_MSG))
-        if t == 0:
-            return -12
-        pl_buf[p] = cast[uint32](t)
     pl_read[p] = sched_now() + 1
     if pl_len[p] == 0 or n == 0:
         return 0                        # (wherever the descriptor's offset is: a port is no text)
@@ -146,6 +148,8 @@ def _port_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         return dt_fail(-22, "plumb: read a port with room for 160 bytes")
     rt_memcpy(cast[uint64](buf), cast[uint64](pl_buf[p]), l)
     buf[l] = 10
+    kfree(cast[uint64](pl_buf[p]))
+    pl_buf[p] = 0
     pl_len[p] = 0
     return cast[int64](l + 1)
 

@@ -27,8 +27,9 @@
 from kernel.rt import rt_memcpy
 from kernel.sched.core import current_thread, Thread
 from mm.slab import kmalloc, kfree
+from kernel.printk.printk import printk1
 
-DT_MAX: uint32 = 56                 # = the dimension of dt_nodes
+DT_MAX: uint32 = 48                 # = the dimension of dt_nodes
 DT_ENOENT: int64 = -2
 DT_EBADF: int64 = -9
 DT_EINVAL: int64 = -22
@@ -41,12 +42,14 @@ class DevNode:
     arg: uint32
 
 
-dt_nodes: Array[56, DevNode]
+dt_nodes: Array[48, DevNode]
 dt_count: uint32 = 0
 
 
 def devtree_add(path: Ptr[uint8], rd: uint64, wr: uint64, arg: uint64) -> int32:
     if dt_count >= DT_MAX:
+        # (said, not silent: the file would simply be missing from /dev)
+        printk1("devtree: the table is full (%d files): a device file was not added\n", cast[uint64](DT_MAX))
         return -1
     dt_nodes[dt_count].path = cast[uint32](cast[uint64](path))
     dt_nodes[dt_count].rd = cast[uint32](rd)

@@ -1793,11 +1793,12 @@ Plan 9 gives a program its terminal as files, and so does this system
 * **`/dev/wctl`**: a read gives `COLS ROWS`, the size in characters of the
   terminal the reader writes to; `size COLS ROWS` written to it says the
   size. The size belongs to the writer's **namespace group** and to the
-  groups made from it afterwards: flick's terminal says `size 53 35` for
+  groups made from it afterwards: flick's terminal says its 53 columns and
+  the rows it shows (`size 53 20` with the on-screen keyboard up) for
   the shell it starts (which has a group of its own), so the programs
   under that shell read 53 columns, while the shell on the PC's line reads
   the console's. A group nobody told has the console's size: the panel's
-  text console where the board has one, else 80 x 25. For
+  text console where the board has one, else 80 x 25 (the kit's console, landscape: 80 x 24). For
   a PC terminal of another size: `echo size 120 40 > /dev/wctl`. `vi`
   takes its rows and columns from it, and Python has
   `os.get_terminal_size()`. Plan 9's rio answers a window's rectangle here
@@ -1847,10 +1848,9 @@ point below `/mnt` shows in every listing of `/mnt`, also after `bind DIR
 the name: `bind '#c/plumb' /mnt/plumb`.
 
 Costs on the Teensy 4.1 (12a and 12b together): kernel code +6.4 KB
-(601,896 to 608,288 bytes), kernel data and bss +352 bytes (the sizes of
-32 namespace groups, 8 more device-file slots, the ports' state); from the
-kernel heap 160 bytes a port once it was read and 1 KB for rules that were
-replaced; the `plumb` program 3.3 KB in `/bin`; flick +2.0 KB of code and
+(601,896 to 608,288 bytes), kernel data and bss +1.0 KB (the sizes of
+32 namespace groups, 8 more device-file slots, the four ports' messages);
+from the kernel heap 1 KB for rules that were replaced; the `plumb` program 3.3 KB in `/bin`; flick +2.0 KB of code and
 192 bytes, `vi` +0.5 KB, the shell +0.5 KB. Not Plan 9's: messages have no
 attributes, source or working directory (the text is a whole path), a port
 holds one message and has no queue, a reader does not wait (it polls), and

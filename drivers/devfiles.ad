@@ -97,16 +97,16 @@ def _ticks_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 # console says its (drivers/display/ccon.ad), else 80 x 25: what the
 # programs took a PC terminal to be before there was this file (vi: 24
 # rows of text and its status line).
-wctl_default: uint32 = 1638480       # 80 | 25 << 16 (a global takes a literal)
+wctl_default: uint32 = 6480          # 80 | 25 << 8 (a global takes a literal)
 
 
 def wctl_set_default(cols: uint32, rows: uint32):
-    if cols != 0 and rows != 0 and cols < 1000 and rows < 1000:
-        wctl_default = cols | (rows << 16)
+    if cols != 0 and rows != 0 and cols < 256 and rows < 256:
+        wctl_default = cols | (rows << 8)
 
 
 def _wctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    w: uint32 = ns_win[current_thread()[0].nsg]
+    w: uint32 = cast[uint32](ns_win[current_thread()[0].nsg])
     if w == 0:
         w = wctl_default
     text: Array[16, uint8]
@@ -114,9 +114,9 @@ def _wctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     o.p = &text[0]
     o.n = 0
     o.cap = 16
-    dt_u(&o, cast[uint64](w & 0xFFFF))
+    dt_u(&o, cast[uint64](w & 0xFF))
     dt_c(&o, 32)
-    dt_u(&o, cast[uint64](w >> 16))
+    dt_u(&o, cast[uint64](w >> 8))
     dt_c(&o, 10)
     return devtree_text(&text[0], o.n, buf, n, pos)
 
@@ -133,9 +133,9 @@ def _wctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     r: uint64 = 0
     if ok != 0:
         r = dt_num(&s, 0, &ok)
-    if ok == 0 or dt_end(&s) == 0 or c == 0 or r == 0 or c > 999 or r > 999:
-        return dt_fail(-22, "wctl: size COLS ROWS, each 1 to 999")
-    ns_win[current_thread()[0].nsg] = cast[uint32](c) | (cast[uint32](r) << 16)
+    if ok == 0 or dt_end(&s) == 0 or c == 0 or r == 0 or c > 255 or r > 255:
+        return dt_fail(-22, "wctl: size COLS ROWS, each 1 to 255")
+    ns_win[current_thread()[0].nsg] = cast[uint16](c | (r << 8))
     return cast[int64](n)
 
 

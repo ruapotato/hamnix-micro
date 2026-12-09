@@ -239,7 +239,7 @@ The target (David, 2026-12-04, 2026-12-05) is MicroPython's time or less on each
 2026-12-08 (the modules, `async`/`await`, bytes methods, formatting): the
 eight counts are unchanged within one million instructions (57 58 67 90 32
 5 46 22 against 57 58 68 91 34 5 46 22 for the tree before, same compiler);
-the shell's code on the Teensy grew from 417,678 to SIZE_AFTER bytes, of which
+the shell's code on the Teensy grew from 417,678 to 455,394 bytes (+37.7 KB), of which
 about 33 KB is the text of the modules written in Python.
 
 ### How it works

@@ -54,7 +54,11 @@ t41_image || exit 1
 # the card: build/sd.img and a /bin of programs to run from it
 cp build/sd.img $B/card.img && mmd -i $B/card.img ::bin && mcopy -i $B/card.img $T/user/seq ::bin/seq \
     && mcopy -i $B/card.img build/user/seq ::bin/qseq && mcopy -i $B/card.img tests/sd/readme.txt ::bin/junk || exit 1
-QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot"
+# Guest time, not the host's (as tests/imxrt/kitsys.sh, which says how):
+# the checks below that read the board's clock (50 ms slept reads 45 to
+# 90 ms, a sleep of 0.3 s is a wait of 295 to 309 ms in /proc/prof) then
+# measure the kernel, not how late a busy PC ran the emulator's timers.
+QFLAGS="-M mps2-an500 -nographic -monitor none -serial stdio -no-reboot -icount shift=0,sleep=on"
 rm -f $B/uart.in; mkfifo $B/uart.in; : > $B/shell.out
 timeout 400 "$QEMU" $QFLAGS -device loader,file=$B/card.img,addr=0x20200000 -kernel $B/hmicro.elf <$B/uart.in >$B/shell.out 2>$B/shell.err &
 QPID=$!; exec 9>$B/uart.in
@@ -64,7 +68,6 @@ m=0
 sh() { m=$((m+1)); say "$1\\r"; say 'wc < /dev/null\r'; wait_for "0 0 0" $m || { bad "no answer to command #$m ($1)"; return 1; }; }
 shn() { say "$1\\r"; }
 if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
-    sleep 0.5       # the shell flushes its input once at the start (tests/run_all.sh, section 8)
     sh 'echo hello from hamsh'
     sh 'ls /bin'
     sh 'ls /bin | wc'

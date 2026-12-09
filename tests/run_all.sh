@@ -429,11 +429,12 @@ sh() {  # type one command line, then the marker command; wait for the marker
 }
 shn() { say "$1\\r"; }  # type a command line without the marker (it reads no input, so the next line may be typed ahead)
 # (The shell throws away what is typed before its first read: it flushes its
-# input once when the session starts, right after "ed-readline-first".
-# Typing at the first sight of the prompt lost the first command once in a
-# handful of runs.)
+# input once when the session starts, and prints "ed-readline-first" when
+# that is done.  Typing at the first sight of the prompt lost the first
+# command once in a handful of runs; so did, on a busy PC, typing half a
+# second of the PC's time after the mark, when the mark came before the
+# flush.)
 if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
-    sleep 0.5
     sh 'echo hello from hamsh'
     # the boot's time line (kernel/boottime.ad), before anything else fills /dev/kmesg
     sh "grep 'boot: ' /dev/kmesg"
@@ -938,6 +939,11 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sleep 0.5
     say '\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\r'
     sh 'echo hist-end'
+    # for the display check below: one character printed alone while the
+    # panel is idle is a partial refresh, whatever the PC's speed (the two
+    # sleeps are the board's time: the first lets the full refresh of the
+    # scrolled screen end, 1.5 s on the fake panel)
+    sh 'printf a ; sleep 3 ; printf b ; sleep 1 ; echo'
     # a pasted block: 60 command lines in one write, more than the console's
     # input ring would hold if the sender were not held off
     paste=""; for i in $(seq -w 1 60); do paste="${paste}echo paste line x$i >> /tmp/paste\\r"; done
@@ -1255,7 +1261,10 @@ awk '/^text:$/{f=1; next} f' $P | grep -v '^$' | tail -8 | sed 's/^/    | /'
 [ $prc -eq 0 ] && ok "display: the session's panel stream is well-formed" || bad "display: panel2png.py failed on the session's stream ($prc)"
 nfull="$(sed -n 's/^records: full \([0-9]*\) partial \([0-9]*\).*/\1/p' $P)"; npart="$(sed -n 's/^records: full \([0-9]*\) partial \([0-9]*\).*/\2/p' $P)"
 # (how many of each depends on how the session's output falls into the
-# display thread's flushes, which is host timing: 2 to 4 partial ones seen)
+# display thread's flushes, which is host timing: 2 to 4 partial ones seen
+# on an idle PC, none at all on a busy one, where every flush found the
+# screen scrolled; the `printf a ; sleep 3 ; printf b` above is one partial
+# refresh on any PC)
 [ "${npart:-0}" -ge 1 ] && [ "${nfull:-0}" -ge 2 ] && ok "display: the console reached the panel in $nfull full and $npart partial refreshes" || bad "display: $nfull full and $npart partial refreshes"
 awk '/^text:$/{f=1; next} f' $P | grep -q '^60 180 900$' && awk '/^text:$/{f=1; next} f' $P | grep -q '^hamsh\$ halt 0$' \
     && ok "display: the last frame, read back from its pixels, shows the end of the session (the paste count, 'hamsh\$ halt 0')" \
@@ -1310,7 +1319,6 @@ e=0
 # built-in's output is the second line that holds the mark)
 she() { e=$((e+1)); say "$1\\r"; say "echo she-$e-done\\r"; wait_for "she-$e-done" 2 || { bad "memory: no answer to command #$e ($1)"; return 1; }; }
 if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
-    sleep 0.5
     she 'cat /proc/meminfo'
     she 'seq 1 200000 > /tmp/a'
     she 'cp /tmp/a /tmp/b'
@@ -1364,16 +1372,18 @@ grep '^handler stack\|^kernel stack of a process\|^the most user' $M | sed 's/^/
 # finished: a vfork child preempted inside exec let its parent out of rfork
 # before it counted as held (kernel/proc.ad, proc_exec; handbook 6.4).  A
 # bounded run here, and loops of the shell's own; on a hang the kernel's
-# state (Ctrl-\, kernel/kdump.ad) is in the log.  The loops have 40 s for
-# their 500 turns (they stop at 1000): 20 s were too few on a PC loaded
-# with other emulators (400 turns, no hang).
-python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --line --count 400 --limit 30 --stall 8 $B/pipestress-line.out > /dev/null 2>&1; prc=$?
-python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --count 1000 --limit 40 --stall 8 \
+# state (Ctrl-\, kernel/kdump.ad) is in the log.  Both runs are a number
+# of pipelines, not a time: with 30 s and 40 s of the PC's time for at least
+# 200 and 500 of them, a PC loaded with other emulators got through 400 of
+# the loops' and the check failed without a hang (and 20 s before that).
+# What says "hang" is 8 s without a single pipeline finishing.
+python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --line --count 400 --stall 8 $B/pipestress-line.out > /dev/null 2>&1; prc=$?
+python3 -I tests/shell/pipestress.py --qemu $B/hmicro.elf --machine $MACHINE --count 1000 --stall 8 \
     --cmd 'free | wc -l' --cmd 'seq 1 300 | sort -r | head -2 | wc' $B/pipestress-loop.out > /dev/null 2>&1; prc2=$?
 pl="$(sed -n 's/^RESULT \([0-9]*\) pipelines.*/\1/p' $B/pipestress-line.out)"; pp="$(sed -n 's/^RESULT \([0-9]*\) pipelines.*/\1/p' $B/pipestress-loop.out)"
-[ $prc -eq 0 ] && [ "${pl:-0}" -ge 200 ] && ok "pipelines: ${pl} typed one by one, the next line typed while each ran: every one finished" \
+[ $prc -eq 0 ] && [ "${pl:-0}" -eq 400 ] && ok "pipelines: ${pl} typed one by one, the next line typed while each ran: every one finished" \
     || { bad "pipelines typed one by one: $(grep -c HANG $B/pipestress-line.out) hang(s) in ${pl:-?} ($B/pipestress-line.out has the kernel's state)"; sed -n '/kdump\]/,/ready:/p' $B/pipestress-line.out | head -30; }
-[ $prc2 -eq 0 ] && [ "${pp:-0}" -ge 500 ] && ok "pipelines: ${pp} turns of a loop of the shell's, each a two-stage and a four-stage pipeline: every one finished" \
+[ $prc2 -eq 0 ] && [ "${pp:-0}" -eq 1000 ] && ok "pipelines: ${pp} turns of a loop of the shell's, each a two-stage and a four-stage pipeline: every one finished" \
     || { bad "pipelines in loops: $(grep -c HANG $B/pipestress-loop.out) hang(s) in ${pp:-?} ($B/pipestress-loop.out)"; sed -n '/kdump\]/,/ready:/p' $B/pipestress-loop.out | head -30; }
 fi
 if want 10; then
@@ -1383,11 +1393,11 @@ echo "[test] === 10b. PJRC's bootloader from software: halt loader, echo loader 
 # command reaches that instruction: the fault report's pc is
 # cpu_bkpt_loader's address, and the instruction there is BKPT #251.
 qemu_start $B/hmicro.elf $B/loader1.out
-if wait_for "ed-readline-first"; then sleep 0.5; say 'halt loader\r'; fi
+if wait_for "ed-readline-first"; then say 'halt loader\r'; fi
 qemu_wait; lrc=$?
 [ $lrc -eq 76 ] && ok "halt loader: exit status 76 (on the Teensy: the restart into PJRC's bootloader)" || bad "halt loader: status $lrc"
 qemu_start $B/hmicro.elf $B/loader2.out
-if wait_for "ed-readline-first"; then sleep 0.5; say 'echo loader > /dev/power/ctl\r'; fi
+if wait_for "ed-readline-first"; then say 'echo loader > /dev/power/ctl\r'; fi
 qemu_wait
 bk="$($NM $B/hmicro.elf | awk '$3 == "cpu_bkpt_loader" {print $1}')"
 fpc="$(tr -d '\r' < $B/loader2.out | sed -n 's/^  pc    = 0x\([0-9a-f]*\)$/\1/p' | tail -1)"

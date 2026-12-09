@@ -18,7 +18,17 @@ answer K-1 and answer K.  Session lines:
     !nowait COMMAND    typed without a mark (a line of a multi-line block)
     !keys TEXT         bytes without Enter; \\xNN, \\r, \\n, \\t, \\e escapes
                        (when the line before ended, sent once the prompt is back)
-    !sleep SECONDS
+    !sleep SECONDS     the PC's time: only where nothing can be typed at
+                       the shell (a program in the foreground reads the keys)
+    !gsleep SECONDS    the board's time: the shell itself sleeps (a line of
+                       the language, no process, $status as it was) and the
+                       driver waits for the answer to a mark typed after it;
+                       neither is recorded (they are two lines of the
+                       shell's history, though: not before a command that
+                       prints history numbers).  For work the board does in the
+                       background after a command has returned (a process
+                       ending, the supervisor's turn): however slow the PC
+                       is, the board has had that long
     !limit SECONDS     how long the following commands may take (default 20)
     !mask              the next command's output with every number as N
                        (memory sizes, process numbers, times)
@@ -112,7 +122,7 @@ def clean(b):
         while "\b" in l:
             l = re.sub(r"[^\b]?\b", "", l, count=1)
         lines.append(l.rstrip())
-    return [l for l in lines if "echo QQQ-" not in l and "LVL[" not in l]
+    return [l for l in lines if "echo QQQ-" not in l and "LVL[" not in l and "GGG-" not in l and '__import__("time").sleep(' not in l]
 
 
 out = open(outpath, "w")
@@ -146,6 +156,7 @@ pos = len(buf)
 limit = 20.0
 mode = ""
 k = 0
+g = 0
 pending = []
 keys_fresh = True          # the shell is at the start of a line (for !keys)
 for line in open(session):
@@ -155,6 +166,16 @@ for line in open(session):
     if line.startswith("!sleep "):
         t = time.time() + float(line[7:])
         while time.time() < t: pump(0.05)
+        continue
+    if line.startswith("!gsleep "):
+        g += 1
+        p0 = len(buf)
+        send(b'__import__("time").sleep(%s)\r' % line[8:].strip().encode())
+        send(b"echo GGG-%d\r" % g)
+        wait(rb"\nGGG-%d\r?\n" % g, 60, p0)
+        # (what the shell printed meanwhile, a job's "Done" line, is the
+        # next command's output as before; the two typed lines and the
+        # mark's answer are left out by clean())
         continue
     if line.startswith("!limit "):
         limit = float(line[7:]); continue

@@ -63,8 +63,8 @@ POOL = {
            # (the server posts /srv/ex a moment after it starts: wait for it)
            "!nout", "import time ; n = 0 ; while 'ex' not in $(ls /srv).lines and n < 50 { time.sleep_ms(100) ; n += 1 }",
            "mount /srv/ex /n/ex", "cat /n/ex/a", "echo through 9P > /n/ex/new ; cat /tmp/ex/new",
-           "echo f > /n/ex/f1 ; echo f > /n/ex/f2 ; echo f > /n/ex/f3", "ls /n/ex | wc -l", "unmount /n/ex", "rm /srv/ex",
-           "!sleep 1", "!nout", "echo server gone", "rm /tmp/ex/f1 /tmp/ex/f2 /tmp/ex/f3",
+           "echo f > /n/ex/f1 ; echo f > /n/ex/f2 ; echo f > /n/ex/f3", "ls /n/ex | wc -l", "unmount /n/ex", "!nout", "rm /srv/ex",
+           "!gsleep 1", "!nout", "echo server gone", "rm /tmp/ex/f1 /tmp/ex/f2 /tmp/ex/f3",
            "rm /tmp/ex/a /tmp/ex/new", "rm /tmp/ex"],
  "jobs": ["!nout", "sleep 0.3 &", "!nout", "sleep 0.3 &", "!nout", "sleep 0.3 &", "!nout", "wait", "!nout", "echo jobs reported", "jobs"],
  # processes that end while /proc is read; many made and gone
@@ -73,7 +73,7 @@ POOL = {
            "for i in range(25) { hello > /dev/null }", "echo procs done $status",
            "!nout", "sleep 5 &",
            "p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)",
-           "cat /proc/$p/ns | wc -l", "echo kill > /proc/$p/ctl", "!sleep 0.3",
+           "cat /proc/$p/ns | wc -l", "echo kill > /proc/$p/ctl", "!gsleep 0.3",
            "!nout", "cat /proc/$p/ns", "!nout", "cat /proc/$p/status", "!nout", "echo x > /proc/$p/note",
            "wait", "!nout", "echo jobs reported"],
  "service": [ "echo \"name: nap\" > /etc/services.d/nap.svc",

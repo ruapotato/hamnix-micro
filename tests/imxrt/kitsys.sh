@@ -99,7 +99,6 @@ touch_() { sh "echo $* > /dev/model/touch; sleep $SETTLE"; }
 key() { sh "echo key $* > /dev/model/cardkb; sleep $SETTLE"; }
 typ() { sh "echo 'type $*' > /dev/model/cardkb; sleep $SETTLE"; }
 if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
-    sleep 0.5       # the shell flushes its input once at the start (tests/run_all.sh, section 8)
     if [ -n "${KITSYS_SCRIPT:-}" ]; then
         while IFS= read -r line; do sh "$line"; done < "$KITSYS_SCRIPT"
     else

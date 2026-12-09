@@ -16,13 +16,19 @@ bad=0; n=0
 for f in "$B"/user/*.elf; do
     n=$((n+1)); p=$(basename "$f" .elf)
     h=$(llvm-readelf -h -l "$f")
-    echo "$h" | grep -q 'Type: *EXEC' || { echo "FAIL: $p is not ET_EXEC"; bad=1; }
-    nl=$(echo "$h" | grep -c ' LOAD ')
+    # (the text is read from a here-string, not from `echo "$h" |`: under
+    # pipefail a `grep -q` that has its match and leaves ends the echo with
+    # SIGPIPE when the echo has not written all of it yet, and the line
+    # failed though the program was right: seen on a busy PC, "idlestat is
+    # not ET_EXEC")
+    grep -q 'Type: *EXEC' <<< "$h" || { echo "FAIL: $p is not ET_EXEC"; bad=1; }
+    nl=$(grep -c ' LOAD ' <<< "$h")
     [ "$nl" = 2 ] || [ "$p" = regprobe ] || { echo "FAIL: $p has $nl LOAD segments (code and data expected)"; bad=1; }
-    echo "$h" | awk '$1=="LOAD" && NR>0 {print $3}' | head -1 | grep -qE '^0x0+$' || { echo "FAIL: $p: code not linked at 0"; bad=1; }
-    [ "$nl" = 2 ] && { echo "$h" | awk '$1=="LOAD" {print $3}' | sed -n 2p | grep -qE '^0x0*40000000$' || { echo "FAIL: $p: data not at 0x40000000"; bad=1; }; }
-    echo "$h" | grep -qE 'GNU_STACK +0x0+ 0x0+ 0x0+ 0x0+ 0x0*[1-9a-f]' || { echo "FAIL: $p: no stack size in PT_GNU_STACK"; bad=1; }
-    off=$(echo "$h" | awk '$1=="LOAD"{print $2; exit}')
+    la=$(awk '$1=="LOAD" {print $3}' <<< "$h")
+    grep -qE '^0x0+$' <<< "$(sed -n 1p <<< "$la")" || { echo "FAIL: $p: code not linked at 0"; bad=1; }
+    [ "$nl" = 2 ] && { grep -qE '^0x0*40000000$' <<< "$(sed -n 2p <<< "$la")" || { echo "FAIL: $p: data not at 0x40000000"; bad=1; }; }
+    grep -qE 'GNU_STACK +0x0+ 0x0+ 0x0+ 0x0+ 0x0*[1-9a-f]' <<< "$h" || { echo "FAIL: $p: no stack size in PT_GNU_STACK"; bad=1; }
+    off=$(awk '$1=="LOAD"{print $2}' <<< "$h" | sed -n 1p)
     [ $((off % 8)) = 0 ] || { echo "FAIL: $p: code at file offset $off, not 8-aligned (the loader would copy it)"; bad=1; }
     r=$(llvm-readelf -S "$f" | grep -cE ' \.rela?\.')
     [ "$r" = 0 ] || { echo "FAIL: $p has $r relocation sections"; bad=1; }

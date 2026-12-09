@@ -12039,12 +12039,6 @@ def ed_readline() -> int64:
     # is in the sys_read_nb / sys_yield loop on real silicon.
     if ed_first_entry != 0:
         ed_first_entry = 0
-        # Dev-only bringup marker — kernel console only; suppress on a
-        # bridged session (SSH / DE terminal) so it doesn't leak onto the
-        # user's interactive stdout.
-        if _diag_fd2_is_bridged() == 0:
-            sys_write(2, cast[Ptr[uint8]]("[hamsh:stage-08] ed-readline-first\n"),
-                      cstr_len(cast[Ptr[uint8]]("[hamsh:stage-08] ed-readline-first\n")))
         # Getty-style input flush at session start. Bytes that show up in
         # the very first instants of the interactive prompt did NOT come
         # from the user typing at the live shell — they are pre-prompt
@@ -12081,11 +12075,28 @@ def ed_readline() -> int64:
                     drained = sys_read_nb(0, &flush_buf[0], 1)
                 settle = settle + 1
                 sys_yield()
+        # Dev-only bringup marker — kernel console only; suppress on a
+        # bridged session (SSH / DE terminal) so it doesn't leak onto the
+        # user's interactive stdout.
+        # Hamnix Micro: printed AFTER the flush above (it was before it), so
+        # it is also the word that the flush is over: what is typed once
+        # this line has been seen is read.  The tests wait for it instead of
+        # waiting half a second of the host's time for the flush.
+        if _diag_fd2_is_bridged() == 0:
+            sys_write(2, cast[Ptr[uint8]]("[hamsh:stage-08] ed-readline-first\n"),
+                      cstr_len(cast[Ptr[uint8]]("[hamsh:stage-08] ed-readline-first\n")))
     ed_len = 0
     ed_cur = 0
     ed_truncated = 0
     ed_esc_state = 0
     ed_esc_param = 0
+    # Hamnix Micro: the supervisor's turn at every prompt, not only while
+    # the keyboard is idle (below).  With the next line already typed (a
+    # paste, a script fed to the console, a test) the idle branch was never
+    # reached, so a service stopped by one line was still listed as running
+    # by the next: `service nap stop ; service` at any speed of typing above
+    # the shell's own.
+    svc_supervisor_tick()
     rb: Array[1, uint8]
     while True:
         n: int64 = sys_read_nb(0, &rb[0], 1)

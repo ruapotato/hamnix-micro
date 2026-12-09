@@ -67,8 +67,7 @@ class Run:
         self.tr = hm9p.Transport.command(argv)
         runs.append(self.tr.proc)
         self.boot = self.tr.read_until(b"hamsh$ ", 90).decode("latin-1")
-        self.boot += self.tr.read_until(b"ed-readline-first", 30).decode("latin-1")
-        time.sleep(0.5)
+        self.boot += self.tr.read_until(b"ed-readline-first", 30).decode("latin-1")     # (the shell's input flush is over)
 
     def sh(self, cmd, timeout=60):
         """Type a command; what the console showed until the marker command's answer."""

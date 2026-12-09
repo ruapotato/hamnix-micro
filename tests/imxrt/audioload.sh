@@ -37,7 +37,6 @@ wait_for() { local i=0; while [ "$(grep -cF -- "$1" $O/out 2>/dev/null)" -lt "${
 m=0
 sh() { m=$((m+1)); printf '%s\r' "$1" >&9; printf 'echo mark-%d-done\r' $m >&9; wait_for "mark-$m-done" 2 || { bad "no answer to: $1"; return 1; }; }
 if wait_for 'hamsh$ ' && wait_for ed-readline-first; then
-    sleep 0.5
     sh 'cat /dev/ticks'                         # warm: the card's directory read once
     for f in bad-24bit bad-24bit sine-marker adpcm low-8bit high-96k; do
         sh "echo T-$f; cat /dev/ticks; play -q -o /dev/null /sd/music/$f.wav; cat /dev/ticks"

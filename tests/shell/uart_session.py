@@ -98,10 +98,9 @@ for line in script:
             print(f"uart_session: no '{arg}'", file=sys.stderr)
             fails += 1
             break
-        # the shell flushes its input once, just after its first prompt:
-        # what is typed before that is thrown away
+        # the shell flushes its input once, just after its first prompt
+        # (what is typed before that is thrown away), then prints this
         wait_for('ed-readline-first', 1, 10)
-        time.sleep(0.5)
     elif op == 'sh':
         marks += 1
         send(arg + '\r')

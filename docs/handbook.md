@@ -1030,9 +1030,11 @@ before them (53be6e4): the Feather (`-Oz`) 8,992 bytes more code and 8
 bytes less static data (its room below `/bin` went from 50,344 to 41,352
 bytes); the Teensy (`-O2`) 40,520 bytes more code and 272 more bytes of
 static data; the QEMU M7 336 more bytes of static data. A 9P connection
-costs 8 bytes of static data (P9C_MAX of them); its 232-byte record comes
+costs 8 bytes of static data (P9C_MAX of them); its record (232 bytes;
+528 since 2026-12-08, with the 256 bytes replies pass through) comes
 from the kernel heap the first time its slot is used and stays, and its
-tags (24 bytes each) come from the heap while it is mounted. A first
+tags (24 bytes each; 48 since 2026-12-08) come from the heap while it is
+mounted. A first
 version kept the records static, 2.4 KB on the Teensy, and the Teensy's
 kernel heap, which is what DTCM leaves, was then too small for the kit
 system's session.
@@ -1545,9 +1547,16 @@ reading becomes the reader: it reads one message, puts it into the buffer
 of the request whose tag it carries, wakes the waiters and gives the
 reader's part up, so that the one whose reply came can return and another
 can read the next message (Plan 9's mount driver works the same way). A
-connection keeps one message buffer for the request that runs alone, the
-usual case; a second request at the same time borrows a buffer from the
-kernel heap while it runs.
+connection keeps one message buffer from its mount to its end, for the
+request being built and sent (whoever holds the sending mutex has it). A
+reply needs none: each waiting caller has said where its reply goes (the
+fixed first bytes into a small array on its kernel stack, the data of a
+read straight into the buffer it was given), and the reader moves the
+message there as it arrives. No request takes memory, so a request that
+waits for its server holds none, and the state of the kernel heap does
+not decide whether another gets through (until 2026-12-08 every request
+beside the first borrowed a buffer from the heap and waited when there
+was none of that size: `9p.md`, "Many requests at once").
 
 A caller interrupted while it waits (Ctrl-C, a note, `threadint`) sends
 `Tflush(oldtag)` and returns "interrupted" at once; the old tag stays taken

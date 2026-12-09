@@ -33,6 +33,9 @@ from kernel.proc import proc_spawn, proc_waitpid, proc_waitpid_jc, proc_spawned,
 from mm.parena import parena_live, parena_check, parena_init, parena_add_range, parena_alloc_in, parena_free, parena_resize, parena_reserve, parena_is_ext, parena_used_ext, parena_largest_free, parena_largest_free_ext, pa_start, pa_end, pa_n, pa_used, PA_FAST, PA_EXT
 from kernel.pipe import pipe_alloc_chan, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_live
 from fs.tmpfs import TmpfsEntry
+from fs.p9c import p9c_connect, p9c_get, p9c_put, p9c_walk, p9c_open, p9c_read, p9c_clunk, p9c_conn, P9Conn, P9C_PIPES, P9C_NOFID
+from mm.heap import heap_free_bytes
+from board.config import P9C_MSIZE
 from fs.hvfs import fat_mounted
 from kernel.block.blk import blkdevs
 from fs.hvfs import fs_lock
@@ -1488,6 +1491,303 @@ def test_nomem():
     check(cast[uint32](nm_errs == before2), "nomem: ... and with memory again everything works as before")
 
 
+# ============================================================ 12c. 9P, the heap in pieces
+# Requests on one mount at the same time must not depend on what the kernel
+# heap looks like (fs/p9c.ad, "Buffers").  Until 2026-12-08 every request
+# beside the first borrowed a message buffer (P9C_MSIZE bytes) from the heap
+# and waited when there was no such piece: with two reads waiting in the
+# server and the heap in pieces a third request waited for ever (the kit
+# session's `p9test 1 2` on a tree whose heap was 144 bytes smaller).  Here
+# a small 9P server (a kernel thread at the other end of two pipes) holds
+# back two reads; then the heap is cut into pieces of a kilobyte with
+# nothing as large as a message left free, and a third request, with a reply
+# as long as a message can be, has to be answered; then with every kernel
+# allocation refused as well (km_fail_after).
+f9_rp: int32 = -1                   # the server reads requests here
+f9_wp: int32 = -1                   # ... and writes replies here
+f9_in: Array[512, uint8]
+f9_out: Array[P9C_MSIZE, uint8]
+f9_kind: Array[32, uint8]           # per fid: 1 "slow" (held back), 2 "go" (lets them go), 0 anything else
+f9_held_tag: Array[4, uint32]
+f9_held_cnt: Array[4, uint32]
+f9_held: uint32 = 0
+f9_res: Array[2, int64]
+f9_buf: Array[1024, uint8]          # two readers, 512 bytes each
+f9_big: Array[P9C_MSIZE, uint8]
+f9_third: int64 = -9999
+f9_third_done: uint32 = 0
+f9_third_go: uint32 = 0
+f9_conn: uint32 = 0
+f9_fid: Array[4, uint32]
+
+
+def f9_p32(o: uint32, v: uint32) -> uint32:
+    f9_out[o] = cast[uint8](v & 255)
+    f9_out[o + 1] = cast[uint8]((v >> 8) & 255)
+    f9_out[o + 2] = cast[uint8]((v >> 16) & 255)
+    f9_out[o + 3] = cast[uint8]((v >> 24) & 255)
+    return o + 4
+
+
+def f9_g32(o: uint32) -> uint32:
+    return cast[uint32](f9_in[o]) | (cast[uint32](f9_in[o + 1]) << 8) | (cast[uint32](f9_in[o + 2]) << 16) | (cast[uint32](f9_in[o + 3]) << 24)
+
+
+def f9_all(n: uint32) -> uint32:
+    done: uint32 = 0
+    while done < n:
+        r: int64 = pipe_read(f9_rp, &f9_in[done], cast[uint64](n - done), 0)
+        if r <= 0:
+            return 0
+        done = done + cast[uint32](r)
+    return 1
+
+
+# One reply: type, tag, and `body` bytes after the 7 of the header (already
+# in f9_out from offset 7).
+def f9_reply(ty: uint32, tag: uint32, body: uint32):
+    f9_p32(0, 7 + body)
+    f9_out[4] = cast[uint8](ty)
+    f9_out[5] = cast[uint8](tag & 255)
+    f9_out[6] = cast[uint8]((tag >> 8) & 255)
+    done: uint32 = 0
+    while done < 7 + body:
+        w: int64 = pipe_write(f9_wp, &f9_out[done], cast[uint64](7 + body - done), 0)
+        if w <= 0:
+            return
+        done = done + cast[uint32](w)
+
+
+# Rread of `cnt` bytes, byte i being (i * 7 + cnt) & 255.
+def f9_rread(tag: uint32, cnt: uint32):
+    f9_p32(7, cnt)
+    i: uint32 = 0
+    while i < cnt:
+        f9_out[11 + i] = cast[uint8]((i * 7 + cnt) & 255)
+        i = i + 1
+    f9_reply(117, tag, 4 + cnt)
+
+
+def f9_data_ok(b: Ptr[uint8], cnt: uint32) -> uint32:
+    i: uint32 = 0
+    while i < cnt:
+        if b[i] != cast[uint8]((i * 7 + cnt) & 255):
+            return 0
+        i = i + 1
+    return 1
+
+
+def f9_server(arg: uint64) -> int64:
+    served: int64 = 0
+    while f9_all(4) != 0:
+        size: uint32 = f9_g32(0)
+        if size < 7 or size > 512:
+            break
+        k: uint32 = 4                           # the rest of the message, after its size
+        while k < size:
+            r: int64 = pipe_read(f9_rp, &f9_in[k], cast[uint64](size - k), 0)
+            if r <= 0:
+                return served
+            k = k + cast[uint32](r)
+        ty: uint32 = cast[uint32](f9_in[4])
+        tag: uint32 = cast[uint32](f9_in[5]) | (cast[uint32](f9_in[6]) << 8)
+        fid: uint32 = f9_g32(7) & 31
+        served = served + 1
+        if ty == 100:                           # Tversion: the msize asked for, "9P2000"
+            f9_p32(7, f9_g32(7))
+            f9_out[11] = 6
+            f9_out[12] = 0
+            f9_out[13] = 57
+            f9_out[14] = 80
+            f9_out[15] = 50
+            f9_out[16] = 48
+            f9_out[17] = 48
+            f9_out[18] = 48
+            f9_reply(101, tag, 12)
+        elif ty == 104:                         # Tattach
+            f9_reply(105, tag, 13)
+        elif ty == 110:                         # Twalk: fid newfid nwname name...
+            nf: uint32 = f9_g32(11) & 31
+            nw: uint32 = cast[uint32](f9_in[15])
+            f9_kind[nf] = 0
+            if nw == 1 and f9_in[19] == 115:    # "slow"
+                f9_kind[nf] = 1
+            if nw == 1 and f9_in[19] == 103:    # "go"
+                f9_kind[nf] = 2
+            f9_out[7] = cast[uint8](nw)
+            f9_out[8] = 0
+            q: uint32 = 0
+            while q < nw * 13:
+                f9_out[9 + q] = 0
+                q = q + 1
+            f9_reply(111, tag, 2 + nw * 13)
+        elif ty == 112:                         # Topen
+            f9_reply(113, tag, 17)
+        elif ty == 116:                         # Tread: fid offset[8] count
+            cnt: uint32 = f9_g32(19)
+            if f9_kind[fid] == 1 and f9_held < 4:
+                f9_held_tag[f9_held] = tag
+                f9_held_cnt[f9_held] = cnt
+                f9_held = f9_held + 1
+            else:
+                if f9_kind[fid] == 2:
+                    h: uint32 = 0
+                    while h < f9_held:
+                        f9_rread(f9_held_tag[h], f9_held_cnt[h])
+                        h = h + 1
+                    f9_held = 0
+                f9_rread(tag, cnt)
+        elif ty == 120:                         # Tclunk
+            f9_reply(121, tag, 0)
+        elif ty == 108:                         # Tflush
+            f9_reply(109, tag, 0)
+        else:
+            f9_out[7] = 1
+            f9_out[8] = 0
+            f9_out[9] = 63
+            f9_reply(107, tag, 3)
+    return served
+
+
+def f9_reader(arg: uint64) -> int64:
+    f9_res[arg] = p9c_read(f9_conn, f9_fid[arg], 0, &f9_buf[arg * 512], 512)
+    return 0
+
+
+def f9_third_req(arg: uint64) -> int64:
+    while f9_third_go == 0:
+        thread_sleep(5)
+    f9_third = p9c_read(f9_conn, f9_fid[2], 0, &f9_big[0], cast[uint64](P9C_MSIZE - 24))
+    f9_third_done = 1
+    return 0
+
+
+# A file of the server opened: its fid, or < 0.
+def f9_open(name: Ptr[uint8]) -> int32:
+    last: uint32 = 0
+    qt: uint32 = 0
+    f: int32 = p9c_walk(f9_conn, name, 0, &last, &qt)
+    if f >= 0 and p9c_open(f9_conn, cast[uint32](f), 0) < 0:
+        p9c_clunk(f9_conn, cast[uint32](f))
+        return -1
+    return f
+
+
+def test_9p_pieces():
+    printk0("-- 12c. 9P: requests at once with the kernel heap in pieces\n")
+    klive0: uint32 = kheap.n_live
+    a: int32 = pipe_alloc_chan(1)       # requests
+    b: int32 = pipe_alloc_chan(1)       # replies
+    f9_rp = a
+    f9_wp = b
+    pipe_inc_reader(a)
+    pipe_inc_writer(b)
+    f9_held = 0
+    srv: uint32 = spawn("f9srv", cast[uint64](&f9_server), 0, 3, 0)
+    cn: int32 = p9c_connect(P9C_PIPES, b, a, "", P9C_NOFID, "")
+    ok: uint32 = cast[uint32](a >= 0 and b >= 0 and srv != 0 and cn >= 0)
+    if ok != 0:
+        f9_conn = cast[uint32](cn)
+        p9c_get(cast[uint64](cn))
+        fs1: int32 = f9_open("/slow")
+        fs2: int32 = f9_open("/slow")
+        ff: int32 = f9_open("/fast")
+        fg: int32 = f9_open("/go")
+        ok = cast[uint32](fs1 >= 0 and fs2 >= 0 and ff >= 0 and fg >= 0)
+        f9_fid[0] = cast[uint32](fs1)
+        f9_fid[1] = cast[uint32](fs2)
+        f9_fid[2] = cast[uint32](ff)
+        f9_fid[3] = cast[uint32](fg)
+    check(ok, "9p pieces: a server on two pipes mounted from a kernel thread, four files of it open")
+    if ok == 0:
+        return
+    f9_res[0] = -9999
+    f9_res[1] = -9999
+    r1: uint32 = spawn("f9r1", cast[uint64](&f9_reader), 0, 3, 0)
+    r2: uint32 = spawn("f9r2", cast[uint64](&f9_reader), 1, 3, 0)
+    t3: uint32 = spawn("f9r3", cast[uint64](&f9_third_req), 0, 3, 0)    # (waits below: f9_third_go)
+    thread_sleep(30)
+    c: Ptr[P9Conn] = p9c_conn(f9_conn)
+    check(cast[uint32](r1 != 0 and r2 != 0 and c[0].inflight == 2 and f9_held == 2 and f9_res[0] == -9999 and f9_res[1] == -9999), "9p pieces: two reads wait in the server")
+    # the heap in pieces: kilobyte blocks until none is left, the last room
+    # in 64-byte ones, then every second kilobyte free again
+    head: uint64 = 0
+    nblk: uint32 = 0
+    while 1 == 1:
+        p: uint64 = kmalloc(1024)
+        if p == 0:
+            break
+        cast[Ptr[uint64]](p)[0] = head
+        head = p
+        nblk = nblk + 1
+    small: uint64 = 0
+    while 1 == 1:
+        p2: uint64 = kmalloc(64)
+        if p2 == 0:
+            break
+        cast[Ptr[uint64]](p2)[0] = small
+        small = p2
+    keep: uint64 = 0
+    odd: uint32 = 0
+    while head != 0:
+        nx: uint64 = cast[Ptr[uint64]](head)[0]
+        if odd != 0:
+            kfree(head)
+        else:
+            cast[Ptr[uint64]](head)[0] = keep
+            keep = head
+        odd = odd ^ 1
+        head = nx
+    fails0: uint32 = kheap.n_fail
+    freeb: uint64 = heap_free_bytes(&kheap)
+    largest: uint64 = heap_largest_free(&kheap)
+    printk3("   %d blocks of 1 KiB taken, every second one given back: %d bytes free, the largest piece %d\n", cast[uint64](nblk), freeb, largest)
+    check(cast[uint32](nblk > 32 and largest < cast[uint64](P9C_MSIZE) and freeb > 4 * cast[uint64](P9C_MSIZE)), "9p pieces: the heap has room for four messages and no piece as large as one")
+    f9_third_go = 1
+    w: uint32 = 0
+    while f9_third_done == 0 and w < 200:
+        thread_sleep(10)
+        w = w + 1
+    third_in_time: uint32 = f9_third_done
+    check(cast[uint32](third_in_time != 0 and f9_third == cast[int64](P9C_MSIZE - 24) and f9_data_ok(&f9_big[0], P9C_MSIZE - 24) != 0), "9p pieces: a third request beside the two waiting reads is answered (a reply as long as a message can be)")
+    check(cast[uint32](kheap.n_fail == fails0 and c[0].inflight == 2), "9p pieces: ... and it asked the heap for nothing it could not have")
+    # and with every allocation refused: a request takes no memory at all
+    got: int64 = -9999
+    if third_in_time != 0:
+        km_fail_after(1)
+        got = p9c_read(f9_conn, f9_fid[2], 0, &f9_big[0], 100)
+        km_fail_after(0)
+    check(cast[uint32](got == 100 and f9_data_ok(&f9_big[0], 100) != 0), "9p pieces: a request while every kernel allocation is refused is answered too")
+    # the heap whole again (which also lets a waiting third request go on,
+    # on a kernel that borrows)
+    while keep != 0:
+        nk: uint64 = cast[Ptr[uint64]](keep)[0]
+        kfree(keep)
+        keep = nk
+    while small != 0:
+        ns: uint64 = cast[Ptr[uint64]](small)[0]
+        kfree(small)
+        small = ns
+    join(t3)
+    g: int64 = p9c_read(f9_conn, f9_fid[3], 0, &f9_big[0], 8)
+    join(r1)
+    join(r2)
+    check(cast[uint32](g == 8 and f9_res[0] == 512 and f9_res[1] == 512 and f9_data_ok(&f9_buf[0], 512) != 0 and f9_data_ok(&f9_buf[512], 512) != 0 and c[0].inflight == 0), "9p pieces: the two waiting reads get their data when the server lets them go")
+    i: uint32 = 0
+    while i < 4:
+        p9c_clunk(f9_conn, f9_fid[i])
+        i = i + 1
+    p9c_put(cast[uint64](f9_conn))      # the last reference: the transport closes, the server sees the end
+    served: int64 = join(srv)
+    pipe_close_reader(a)
+    pipe_close_writer(b)
+    thread_sleep(5)
+    printk1("   the server answered %d requests\n", cast[uint64](served))
+    check(cast[uint32](served == 19 and pipe_live == 0 and heap_check(&kheap) == 0), "9p pieces: the connection closed, the server ended, no pipe left, the heap consistent")
+    printk2("   kernel heap blocks live: %d before, %d after (a connection's record stays with its slot)\n", cast[uint64](klive0), cast[uint64](kheap.n_live))
+    check(cast[uint32](kheap.n_live <= klive0 + 1), "9p pieces: nothing left allocated but the connection slot's record")
+
+
 # ============================================================ 13. FAT
 fat_io: Array[4096, uint8]
 
@@ -2463,6 +2763,7 @@ def runner(arg: uint64) -> int64:
     test_proc()
     test_pipes()
     test_nomem()
+    test_9p_pieces()
     test_fat()
     test_ns()
     test_devfiles()

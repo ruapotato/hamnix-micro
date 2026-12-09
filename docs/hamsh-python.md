@@ -154,7 +154,7 @@ the iterator it waits for), comprehensions; `with`; f-strings, `%`,
 `str.format`; `*` unpacking; `:=`; `import` of modules from files;
 `async def` and `await` (a coroutine is a generator, `await` is `yield
 from`; `async with` and `async for` are refused by name). `open()` gives
-file objects; `bytes` and `bytearray` have str's methods (`find`, `split`,
+file objects (below); `bytes` and `bytearray` have str's methods (`find`, `split`,
 `strip`, `partition`, `center` ...: one implementation for both).
 
 Modules in the engine: `sys`, `math`, `time`/`utime`, `gc`, `micropython`,
@@ -174,8 +174,27 @@ flash as their text (`lib/py/frozen/*.py`, made into `lib/py/frozen.ad` by
 | `io` | `StringIO`, `BytesIO` |
 | `errno`, `random` | the error numbers; `seed getrandbits randrange randint random uniform choice shuffle` |
 
-An `OSError` from the system carries its number (`e.errno`, `e.args[0]`);
+An `OSError` from the system carries its number (`e.errno`, `e.args[0]`)
+and the C library's text for it: `open()` and the `os` functions raise what
+the kernel answered (`[Errno 2] No such file or directory: PATH`, `[Errno
+21] Is a directory`, `[Errno 30] Read-only file system`, `[Errno 24] Too
+many open files` ...), since 2026-12-09; before, every failed `open` for
+reading said errno 2.
 `print(..., file=f)` writes through `f.write` for any object.
+
+**A file object nobody holds is closed** (since 2026-12-09), as
+MicroPython closes it: at a collection, not at once as CPython does. A
+process has 16 descriptors, so the engine does not wait for the heap to
+fill: it collects when four files have been opened and not closed since
+the last collection, before a command runs while file objects are open
+(the command needs descriptors of its own), and when the system refuses a
+descriptor or says a file is busy (`open`, `os.listdir`, `os.stat`,
+`os.remove`, `os.rename` are then tried once more). So `open(F).read()` in
+a loop runs for any number of turns, a generator left in the middle of a
+file and a `with` block left by an exception hold nothing, and a file that
+was read that way can be removed. `/proc/self/fd` lists a process's open
+descriptors. Not in a `ns { }` block: its child borrows the shell's heap
+and collects nothing; close files there with `with` or `close()`.
 
 **Integers are 64-bit**: a result outside -2^63 .. 2^63-1 raises
 `OverflowError`, never wraps. MicroPython's are unbounded; that is the one

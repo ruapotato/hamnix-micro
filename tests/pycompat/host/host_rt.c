@@ -51,6 +51,7 @@ long pyport_readline(char *buf, unsigned long cap) {
 long pyport_module(const char *name, unsigned long n) { return 0; }
 long pyport_call(long id, unsigned long base, unsigned long n, long kwn) { return 0; }
 void pyhost_exit(long code) { exit((int)code); }
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 long pyport_open(const char *path, long mode) {
@@ -58,7 +59,13 @@ long pyport_open(const char *path, long mode) {
     if (mode == 1) fl = O_WRONLY | O_CREAT | O_TRUNC;
     else if (mode == 2) fl = O_WRONLY | O_CREAT | O_APPEND;
     else if (mode == 3) fl = O_RDWR;
-    return open(path, fl, 0644);
+    /* as the device: 16 descriptors a process (PYHOST_NFD), -errno on failure */
+    static int lim = -1;
+    if (lim < 0) { const char *e = getenv("PYHOST_NFD"); lim = e ? atoi(e) : 16; }
+    int fd = open(path, fl, 0644);
+    if (fd < 0) return -errno;
+    if (fd >= lim) { close(fd); return -EMFILE; }
+    return fd;
 }
 long pyport_fread(long fd, char *buf, unsigned long n) { return read((int)fd, buf, n); }
 long pyport_fwrite(long fd, const char *buf, unsigned long n) { return write((int)fd, buf, n); }
@@ -68,12 +75,12 @@ long pyport_getcwd(char *buf, unsigned long n) { return getcwd(buf, n) ? 0 : -1;
 long pyport_fsop(long op, const char *a, const char *b) {
     struct stat st;
     switch (op) {
-    case 1: return unlink(a);
-    case 2: return mkdir(a, 0755);
-    case 3: return rename(a, b);
-    case 4: return chdir(a);
-    case 5: return rmdir(a);
-    case 6: if (stat(a, &st) < 0) return -1; ((long *)b)[0] = st.st_size; ((long *)b)[1] = S_ISDIR(st.st_mode); return 0;
+    case 1: return unlink(a) < 0 ? -errno : 0;
+    case 2: return mkdir(a, 0755) < 0 ? -errno : 0;
+    case 3: return rename(a, b) < 0 ? -errno : 0;
+    case 4: return chdir(a) < 0 ? -errno : 0;
+    case 5: return rmdir(a) < 0 ? -errno : 0;
+    case 6: if (stat(a, &st) < 0) return -errno; ((long *)b)[0] = st.st_size; ((long *)b)[1] = S_ISDIR(st.st_mode); return 0;
     }
     return -1;
 }

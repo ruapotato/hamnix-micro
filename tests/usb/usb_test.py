@@ -541,14 +541,10 @@ try:
     up0, w0 = uptime(), time.monotonic()
     m = re.search(r"^setups (\d+)$", usbfile(uart), re.M)
     setups = int(m.group(1)) if m else -1
-    # (the file is closed after each look: `open(...).read()` in the loop's
-    # condition leaves one descriptor open a turn, and the shell has no more
-    # after some twenty)
-    uart.sh('def usb_stats() { f = open("/dev/usb/stats") ; s = f.read() ; f.close() ; return s }')
     at_prompt(uart)
     u0 = len(uart.buf)
     s0 = len(usb.buf)
-    uart.send(b'while "setups %d\\n" in usb_stats() { __import__("time").sleep(0.1) } ; echo one-burst-then-silence\r' % setups)
+    uart.send(b'while "setups %d\\n" in open("/dev/usb/stats").read() { __import__("time").sleep(0.1) } ; echo one-burst-then-silence\r' % setups)
     end = time.monotonic() + 60
     while time.monotonic() < end and not (b"\r\r\n" in usb.buf[s0:]                  # Enter's newline, the last thing printed: all in
                                           and re.search(r"sleep\(0\.1\) \} ; echo one-burst-then-silence\s*\n", usb.text(s0))):

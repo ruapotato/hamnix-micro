@@ -10,7 +10,7 @@ from lib.py.obj import (
     py_sp, py_stk, py_mkint, py_intval, py_isint, py_small, py_bool, py_str_new, py_str_from,
     py_str_cstr, py_slen, py_sptr, py_str_eqc, py_intern_cstr, py_tuple_new, py_tset,
     py_list_new, py_list_append, py_llen, py_dict_new, py_dict_set, py_dict_get, py_raise_c,
-    py_raise_v, py_flush,
+    py_raise_v, py_flush, py_fd_reclaim, py_fopen, py_fnew,
     PT_STR, PT_BYTES, PT_BARR, PT_TUPLE, PT_DICT, PT_INST, PT_NATIVE, PT_CLASS, V_NONE, V_TRUE,
     V_FALSE, R_EXCS, E_OS, E_VALUE, E_TYPE,
 )
@@ -76,6 +76,74 @@ def _oserr(errno: int64, what: Ptr[uint8], path: Ptr[uint8]) -> uint32:
         return 0
     py_w(cast[uint64](x) + 16, t)
     return py_raise_obj(x)
+
+
+def _strerror(e: int64) -> Ptr[uint8]:
+    # CPython's (the C library's) text for the errors the system gives
+    if e == 2:
+        return "No such file or directory"
+    if e == 24:
+        return "Too many open files"
+    if e == 13:
+        return "Permission denied"
+    if e == 21:
+        return "Is a directory"
+    if e == 20:
+        return "Not a directory"
+    if e == 17:
+        return "File exists"
+    if e == 28:
+        return "No space left on device"
+    if e == 30:
+        return "Read-only file system"
+    if e == 12:
+        return "Cannot allocate memory"
+    if e == 5:
+        return "Input/output error"
+    if e == 16:
+        return "Device or resource busy"
+    if e == 22:
+        return "Invalid argument"
+    if e == 36:
+        return "File name too long"
+    if e == 39:
+        return "Directory not empty"
+    if e == 9:
+        return "Bad file descriptor"
+    if e == 19:
+        return "No such device"
+    if e == 1:
+        return "Operation not permitted"
+    if e == 32:
+        return "Broken pipe"
+    return "Error"
+
+
+def _oserr_rc(rc: int64, path: Ptr[uint8]) -> uint32:
+    # the OSError of a system call that answered rc (a negative errno)
+    e: int64 = 0 - rc
+    if e <= 0 or e > 200:
+        e = 5
+    return _oserr(e, _strerror(e), path)
+
+
+def _open_fd(path: Ptr[uint8], mode: int32) -> int32:
+    # pyport_open; when the system has no descriptor left, the files of
+    # file objects nobody holds are closed (a collection) and it is tried
+    # once more.  The caller holds no offset here.
+    fd: int32 = pyport_open(path, mode)
+    if (fd == -24 or fd == -23) and py_fd_reclaim(2) != 0:
+        fd = pyport_open(path, mode)
+    return fd
+
+
+def _fsop(op: int32, a: Ptr[uint8], b: Ptr[uint8]) -> int64:
+    # (also "busy": a file that an unreachable file object still has open
+    # cannot be removed or renamed here)
+    r: int64 = pyport_fsop(op, a, b)
+    if (r == -24 or r == -23 or r == -16) and py_fd_reclaim(2) != 0:
+        r = pyport_fsop(op, a, b)
+    return r
 
 
 def _file_class() -> uint32:
@@ -165,11 +233,11 @@ def py_open(base: uint64, n: uint64, kwn: uint32) -> uint32:
             elif c == 98:
                 binary = 1
             i = i + 1
-    fd: int32 = pyport_open(&path[0], m)
+    # (nothing below uses an offset read above: a collection may run)
+    py_fd_reclaim(0)
+    fd: int32 = _open_fd(&path[0], m)
     if fd < 0:
-        if m == 0:
-            return _oserr(2, "No such file or directory", &path[0])
-        return _oserr(13, "cannot open", &path[0])
+        return _oserr_rc(cast[int64](fd), &path[0])
     c2: uint32 = _file_class()
     if c2 == 0:
         pyport_fclose(fd)
@@ -181,7 +249,18 @@ def py_open(base: uint64, n: uint64, kwn: uint32) -> uint32:
     py_w(cast[uint64](o) + 8, py_root[R_FILECLS])
     # the native slot: fd << 1 | binary, as a small int (fd -1: closed)
     py_w(cast[uint64](o) + 16, py_mkint(cast[int64](fd) * 2 + cast[int64](binary)))
+    py_fopen = py_fopen + 1
+    py_fnew = py_fnew + 1
     return o
+
+
+def _closed(f: uint32, fd: int32):
+    pyport_fclose(fd)
+    py_w(cast[uint64](f) + 16, py_mkint(-2))
+    if py_fopen > 0:
+        py_fopen = py_fopen - 1
+    if py_fnew > 0:
+        py_fnew = py_fnew - 1
 
 
 def py_tlen_(t: uint32) -> uint64:
@@ -294,8 +373,7 @@ def py_file_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
             done = done + c
         return py_mkint(cast[int64](m))
     if k == 4:
-        pyport_fclose(fd)
-        py_w(cast[uint64](py_stk[base]) + 16, py_mkint(-2))
+        _closed(py_stk[base], fd)
         return V_NONE
     if k == 5:
         return V_NONE
@@ -312,8 +390,7 @@ def py_file_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
     if k == 9 or k == 11:
         return f
     if k == 10:
-        pyport_fclose(fd)
-        py_w(cast[uint64](py_stk[base]) + 16, py_mkint(-2))
+        _closed(py_stk[base], fd)
         return V_FALSE
     return py_raise_c(E_VALUE, "no such file method")
 
@@ -330,7 +407,7 @@ def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         # the terminal this process writes to; (80, 24) without the file
         tc: int64 = 80
         tr: int64 = 24
-        wfd: int32 = pyport_open("/dev/wctl", 0)
+        wfd: int32 = _open_fd("/dev/wctl", 0)
         if wfd >= 0:
             wb: Array[24, uint8]
             wn: int64 = pyport_fread(wfd, &wb[0], 23)
@@ -361,9 +438,9 @@ def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
             if _cpath(py_stk[base], &path[0]) == 0:
                 return 0
             p = &path[0]
-        fd: int32 = pyport_open(p, 0)
+        fd: int32 = _open_fd(p, 0)
         if fd < 0:
-            return _oserr(2, "No such file or directory", p)
+            return _oserr_rc(cast[int64](fd), p)
         text: uint32 = _read_all(fd, -1, 0, 0)
         pyport_fclose(fd)
         if text == 0:
@@ -400,8 +477,9 @@ def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         if _cpath(py_stk[base], &path[0]) == 0:
             return 0
         st: Array[2, int64]
-        if pyport_fsop(6, &path[0], cast[Ptr[uint8]](&st[0])) < 0:
-            return _oserr(2, "No such file or directory", &path[0])
+        sr: int64 = _fsop(6, &path[0], cast[Ptr[uint8]](&st[0]))
+        if sr < 0:
+            return _oserr_rc(sr, &path[0])
         t: uint32 = py_tuple_new(PT_TUPLE, 10)
         if t == 0:
             return 0
@@ -430,8 +508,9 @@ def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         op = 4
     elif k == 7:
         op = 5
-    if pyport_fsop(op, &path[0], &path2[0]) < 0:
-        return _oserr(2, "cannot", &path[0])
+    fr: int64 = _fsop(op, &path[0], &path2[0])
+    if fr < 0:
+        return _oserr_rc(fr, &path[0])
     return V_NONE
 
 

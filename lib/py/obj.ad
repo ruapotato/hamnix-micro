@@ -108,6 +108,31 @@ R_FILECLS_: uint64 = 88    # the class of file objects (lib/py/io.ad R_FILECLS)
 py_exc_pending: int32 = 0
 py_uid_next: uint32 = 1
 
+# File objects that hold a descriptor (lib/py/io.ad).  One that nobody holds
+# any more is closed by the next collection; a collection is made for that
+# (py_fd_reclaim) when a few have been opened and not closed since the last
+# one, before a command runs, and when the system has no descriptor left.
+py_fopen: uint32 = 0       # file objects with an open descriptor
+py_fnew:  uint32 = 0       # ... of them, opened since the last collection
+PY_FD_SLACK: uint32 = 4    # so many may wait for a collection
+PY_GC_NEVER: uint64 = 0xFFFFFFFFFFFF   # py_gc_at in a namespace child: it borrows the heap, nothing may move
+
+
+def py_fd_reclaim(need: uint32) -> int32:
+    # Close what unreachable file objects hold.  need 0: when PY_FD_SLACK
+    # files wait; 1: when any file opened since the last collection may be
+    # garbage, or PY_FD_SLACK are open (a command is about to run); 2: whenever a file object is open (a descriptor was refused).
+    # 1 when a collection ran.  Only where a native function may call back
+    # into Python (nothing but the stack and the roots holds an offset).
+    if py_fopen == 0 or py_gc_at >= PY_GC_NEVER:
+        return 0
+    if need == 0 and py_fnew < PY_FD_SLACK:
+        return 0
+    if need == 1 and py_fnew == 0 and py_fopen < PY_FD_SLACK:
+        return 0
+    py_gc()
+    return 1
+
 
 def py_init_heap(stack_values: uint64, heap_bytes: uint64) -> int32:
     py_stkcap = stack_values
@@ -1250,6 +1275,8 @@ def py_gc():
             fv: uint32 = _r(o + 16)
             if (fv & 1) != 0 and cast[int32](fv) >= 0:
                 pyport_fclose(cast[int32](fv) >> 2)
+                if py_fopen > 0:
+                    py_fopen = py_fopen - 1
         o = o + sz
     # rewrite references
     i = 0
@@ -1287,6 +1314,7 @@ def py_gc():
     py_live = to
     py_gcs = py_gcs + 1
     py_nomem = 0
+    py_fnew = 0
     py_gc_moved()
 
 

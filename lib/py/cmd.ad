@@ -14,6 +14,7 @@ from lib.py.obj import (
     py_slen, py_sptr, py_str_eq, py_intern_cstr, py_tuple_new, py_tlen, py_tget, py_tset,
     py_list_new, py_list_append, py_llen, py_lget, py_dict_new, py_dict_set, py_dict_get,
     py_raise_c, py_raise_v, py_flush, py_memcpy, py_str_concat, py_hash, R_MAIN, py_alloc,
+    py_fd_reclaim, py_fopen,
     PT_STR, PT_BYTES, PT_TUPLE, PT_LIST, PT_DICT, PT_INST, PT_NATIVE, PT_CLASS, V_NONE, V_TRUE,
     PT_ITER, PT_GEN, PT_RANGE, PT_SET, PT_FSET,
     V_FALSE, R_EXCS, E_NAME, E_TYPE, E_SYSEXIT, E_VALUE,
@@ -351,6 +352,13 @@ def _text_of(v: uint32) -> uint32:
 
 def py_run_cmd(line: uint32, capture: int32) -> uint32:
     # run a command line; statement: its status, capture: a command result
+    if py_fopen != 0:
+        # the command needs descriptors (pipes, redirections, the capture
+        # file): what file objects nobody holds keep open is closed first
+        if py_push(line) == 0:
+            return 0
+        py_fd_reclaim(1)
+        line = py_pop()
     n: uint64 = py_slen(line)
     py_flush()
     # the line goes to the port through a buffer of its own (the heap may move)

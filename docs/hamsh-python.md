@@ -122,6 +122,10 @@ variable.
   and ends with its status; `sys.argv` is `[FILE, ARGS...]`. The start-up
   files `/etc/rc.*` leave a prompt behind. `source FILE` runs a script in
   this shell; `hamsh -c TEXT` runs TEXT.
+* `hamsh` alone starts a nested shell: a prompt and nothing else, the
+  parent's environment (`SHLVL` one higher), a copy of its namespace;
+  `exit N` or Ctrl-D on an empty line ends it with the status (handbook,
+  section 8.6a).
 * An uncaught exception prints a traceback (file, line, function) and the
   status is 1.
 * **Ctrl-C** interrupts what runs: a program, or the language itself (a

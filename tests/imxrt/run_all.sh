@@ -23,6 +23,7 @@
 #      and the modules written in Python (json, re, asyncio, binascii,
 #      collections, io, errno, random) imported and used there
 #                       (tests/pycompat/bench.py --dir tests/pycompat/ondev --check)
+#   t41subshell  a shell inside the shell on that image: tests/shell/subshell_test.py
 #   8. the kit's drivers against register models: PSRAM on FlexSPI2, the
 #      ST7796 panel and its colour console, the CardKB's codes   (kittest.sh)
 #   9. the kit as a whole system: the Teensy's memory, the panel, touch and
@@ -109,6 +110,7 @@ step kittest bash tests/imxrt/kittest.sh
 step t41mem_psram env T41_PSRAM_MB=7 bash tests/imxrt/t41mem.sh
 step t41bench python3 -I tests/pycompat/bench.py --elf build/imxrt/t41mem-psram/hmicro.elf --out build/imxrt/t41bench --check
 step t41mods python3 -I tests/pycompat/bench.py --dir tests/pycompat/ondev --elf build/imxrt/t41mem-psram/hmicro.elf --out build/imxrt/t41mods --check
+step t41subshell python3 -I tests/shell/subshell_test.py --elf build/imxrt/t41mem-psram/hmicro.elf --img build/imxrt/t41bench/card.img --out build/imxrt/t41subshell
 step kitsys bash tests/imxrt/kitsys.sh
 step audioload bash tests/imxrt/audioload.sh
 step usbdc bash tests/imxrt/usbdctest.sh

@@ -208,7 +208,60 @@ def hmcpu(where, kd, key, share, cmd=None, devices=None, inp=None, timeout=240):
 
 
 # ---------------------------------------------------------------- the checks
-def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
+def ssh_session(kd, port, slow):
+    """An ssh login from the PC's OpenSSH (docs/net.md) with a shell started
+    inside the session's shell: handbook 8.6a.  Every wait is for something
+    the device prints."""
+    if shutil.which("ssh") is None:
+        info("no ssh client on this PC: the ssh session is not tried")
+        return
+    argv = ["ssh", "-tt", "-p", str(port), "-i", os.path.join(kd, "pc"), "-F", "/dev/null",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes", "-o", "LogLevel=" + os.environ.get("NET9P_SSH_LOG", "ERROR"), "-o", "ConnectTimeout=120", "hamnix@127.0.0.1"]
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    got = bytearray()
+    threading.Thread(target=lambda: [got.extend(d) for d in iter(lambda: os.read(p.stdout.fileno(), 4096), b"")], daemon=True).start()
+
+    def shown():
+        return clean(got.decode("latin-1"))
+
+    def until(pat, tmo):
+        end = time.monotonic() + tmo
+        while time.monotonic() < end and p.poll() is None:
+            if re.search(pat, shown(), re.M):
+                return True
+            time.sleep(0.1)
+        return re.search(pat, shown(), re.M) is not None
+
+    def typ(b):
+        try:
+            p.stdin.write(b)
+            p.stdin.flush()
+        except OSError:
+            pass
+    ok1 = until(r"hamsh\$ $", 240 * slow)
+    typ(b"echo \"sshlvl-$SHLVL-\"\r")
+    ok1 = until(r"^sshlvl-1-$", 120 * slow) and ok1
+    nb = shown().count("Hamnix shell")
+    typ(b"hamsh\recho \"sshsub-$SHLVL-\"\r")
+    ok2 = until(r"^sshsub-2-$", 120 * slow)
+    quiet = shown().count("Hamnix shell") == nb and "[hamsh:" not in shown()
+    typ(b"exit 6\recho \"sshback-$status-$SHLVL-\"\r")
+    ok3 = until(r"^sshback-6-1-$", 120 * slow)
+    typ(b"exit 4\r")
+    try:
+        rc = p.wait(timeout=120 * slow)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        rc = None
+    if not (ok1 and ok2 and ok3):
+        info("ssh: %r %r" % (shown()[-400:], p.stderr.read()[-1500:] if rc is not None else b""))
+    check(ok1, "ssh: a login from the PC's ssh: the session's shell (SHLVL 1)")
+    check(ok2 and quiet and ok3, "ssh: `hamsh` in the session starts a nested shell (SHLVL 2) that prints only its prompt; exit 6 gives the session's shell the status")
+    check(rc == 4, "ssh: exit 4 ends the session with status 4 (%s)" % rc)
+
+
+def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
     DIAG[0] = con
     kd = keys(out)
     share = os.path.join(out, "share")
@@ -318,6 +371,17 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
         for l in (t or "").splitlines():
             if re.search(r" (cpu|hamsh|netd)$", l):
                 info("during the session: " + l.strip())
+        # a shell inside the session's shell (handbook 8.6a): only a prompt,
+        # the next line typed behind it without a wait, its exit status
+        nb = clean(got.decode("latin-1")).count("Hamnix shell")
+        typ(b"hamsh\recho \"cpusub-$SHLVL-\"\r")
+        ok4 = until(r"^cpusub-2-$", 120 * slow)
+        quiet = clean(got.decode("latin-1")).count("Hamnix shell") == nb and "[hamsh:" not in clean(got.decode("latin-1"))
+        typ(b"exit 6\recho \"cpuback-$status-$SHLVL-\"\r")
+        ok5 = until(r"^cpuback-6-1-$", 120 * slow)
+        if not (ok4 and quiet and ok5):
+            info("cpu, nested shell: %r %r %r: %r" % (ok4, quiet, ok5, clean(got.decode("latin-1"))[-500:]))
+        check(ok4 and quiet and ok5, "cpu: `hamsh` in the session starts a nested shell (SHLVL 2) that prints only its prompt; exit 6 gives the session's shell the status")
         typ(b"exit 5\n")
         try:
             rc = p.wait(timeout=60 * slow)
@@ -335,6 +399,8 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0):
                 if "frames" in l or "retrans" in l or "rto" in l:
                     info("network: " + l.strip())
         check(rc == 5, "cpu: exit 5 ends the session with status 5 (%s)" % rc)
+        if ssh_port is not None:
+            ssh_session(kd, ssh_port, slow)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
         check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")
         open(os.path.join(out, "devices2"), "w").write(pub(kd, "dev2") + "\n")
@@ -410,6 +476,8 @@ def qemu_main(argv):
         t = con.sh("mount -a /srv/net /net ; cat /net/ipifc ; cat /net/ether0/ctl", 60)
         check(t is not None and "listen tcp 17013 raw /bin/cpu -R" in t and "lan9118" in t,
               "netd on the LAN9118 (/net/ether0): its default listeners include cpu -R on 17013, a raw stream")
+        # (no ssh session here: the QEMU boards' images have no /bin/ssh; the
+        # Teensy's has, and net9p_usb.py passes a port for it)
         run_checks(con, "127.0.0.1:%d" % cpu_port, "127.0.0.1:%d" % echo_port, out, build)
     finally:
         open(os.path.join(out, "console.txt"), "wb").write(con.buf)

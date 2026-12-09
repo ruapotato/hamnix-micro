@@ -200,7 +200,7 @@ def main(build, out, mod=None):
         sys.exit(77)
     mport = 20000 + (os.getpid() * 11 + int(time.time())) % 20000
     uport, hport = mport + 1, mport + 2
-    cpu_port, echo_port = mport + 3, mport + 4
+    cpu_port, echo_port, ssh_port = mport + 3, mport + 4, mport + 5
     # The host's script: the USB host (tests/imxrt/usbsys_renode.py, which
     # speaks Renode's monitor protocol) reads only its two terminals from it.
     resc = 'emulation CreateServerSocketTerminal %d "term" false\nemulation CreateServerSocketTerminal %d "usbterm" false\n' % (uport, hport)
@@ -245,6 +245,7 @@ def main(build, out, mod=None):
         passt = subprocess.Popen([PASST, "-f", "-1", "-q", "--socket", psock, "-4", "-a", "192.168.7.2", "-n", "24",
                                   "-g", "192.168.7.1", "--no-dhcp", "--no-ndp", "--no-ra", "--no-dhcpv6",
                                   "-t", "127.0.0.1/%d:17013" % cpu_port, "-t", "127.0.0.1/%d:7007" % echo_port,
+                                  "-t", "127.0.0.1/%d:22" % ssh_port,
                                   "-u", "none"],
                                  stdout=open(os.path.join(out, "passt.log"), "wb"), stderr=subprocess.STDOUT)
         sk = None
@@ -264,7 +265,7 @@ def main(build, out, mod=None):
         t = con.sh("mount -a /srv/net /net ; cat /net/ipifc", 60)
         T.check(t is not None and "listen tcp 17013 raw /bin/cpu -R" in t,
                 "netd on the USB link: its default listeners include cpu -R on 17013, a raw stream")
-        T.run_checks(con, "127.0.0.1:%d" % cpu_port, "127.0.0.1:%d" % echo_port, out, build, slow=3.0)
+        T.run_checks(con, "127.0.0.1:%d" % cpu_port, "127.0.0.1:%d" % echo_port, out, build, slow=3.0, ssh_port=ssh_port)
         T.info("frames relayed: %d to the device, %d from it" % (br.frames_in, br.frames_out))
     finally:
         if br is not None:

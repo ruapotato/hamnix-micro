@@ -1352,6 +1352,16 @@ awk '/^text:$/{f=1; next} f' $P | grep -q '^60 180 900$' && awk '/^text:$/{f=1; 
 nmark="$(grep -c '^0 0 0$' $S)"
 [ "$nmark" = "$m" ] && ok "shell: all $m commands were answered" || bad "shell: $nmark of $m commands answered"
 
+# A shell started from the shell is a nested shell (handbook 8.6a): only a
+# prompt, the parent's environment, history and window, a namespace of its
+# own, Ctrl-C to what is in front, exit and Ctrl-D with the status, as deep
+# as memory allows.  Waits for what the device prints, in counted
+# instructions.
+echo "[test] --- 8b. a shell inside the shell (tests/shell/subshell_test.py)"
+python3 -I tests/shell/subshell_test.py --elf $B/hmicro.elf --machine $MACHINE --img $B/sd.img --out $B/subshell > $B/subshell.txt 2>&1; sbrc=$?
+cat $B/subshell.txt
+nsb="$(grep -c '^\[subshell\] ok: ' $B/subshell.txt)"
+[ $sbrc -eq 0 ] && [ "$nsb" = 28 ] && ok "nested shells: $nsb checks" || bad "nested shells: status $sbrc, $nsb of 28 checks ok"
 fi
 if want 9; then
 echo "[test] === 9. 9P from the host: the device's own tree exported over its console line (tests/9p/host_test.py, tools/hm9p.py)"
@@ -1383,7 +1393,7 @@ echo "[test] === 9c. 9P across machines over TCP: network mounts and cpu (tests/
 python3 -I tests/9p/net9p_test.py --qemu "$QEMU $QFLAGS -kernel $B/hmicro.elf" $B $B/net9p > $B/net9p.txt 2>&1; nrc=$?
 cat $B/net9p.txt
 nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
-[ $nrc -eq 0 ] && [ "$nn" = 27 ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of 27 checks ok"
+[ $nrc -eq 0 ] && [ "$nn" = 28 ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of 28 checks ok"
 fi
 if want 10; then
 echo "[test] === 10. out of memory: / filled until the kernel refuses, a burst of background jobs; the session goes on"

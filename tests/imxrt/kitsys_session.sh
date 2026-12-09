@@ -383,6 +383,17 @@ sh 'echo books-10; cat /dev/audioctl'
 # itself: empty when flick took the message.
 sh "plumb -p run 'cat /dev/wctl > /sd/wctl.txt'; echo plumb-kit \$status; sleep 3; echo plumb-taken x\$(cat /mnt/plumb/run)x; echo plumb-term-size \$(cat /sd/wctl.txt); rm /sd/wctl.txt"
 sh 'echo plumb-wctl $(cat /dev/wctl)'
+# a shell inside a shell (handbook 8.6a), on the Teensy's image: in flick's
+# terminal (the lines go there through the plumber, as above; the terminal's
+# shell is a session's first, SHLVL 1), and at this console.  The nested
+# shell answers the line typed behind `hamsh` without a wait; `exit N` gives
+# the status.
+sh "plumb -p run 'hamsh'; sleep 3; plumb -p run 'echo \$SHLVL > /sd/tsub.txt'; sleep 3; plumb -p run 'exit 6'; sleep 3"
+sh "plumb -p run 'echo \$status \$SHLVL > /sd/tback.txt'; sleep 3; echo term-sub x\$(cat /sd/tsub.txt)x term-back x\$(cat /sd/tback.txt)x; rm /sd/tsub.txt /sd/tback.txt"
+say $'hamsh\r'
+sh 'echo "kit-sub-$SHLVL-"'
+say $'exit 5\r'
+sh 'echo "kit-back-$status-$SHLVL-"'
 touch_ swipe 160 2 160 200              # the terminal closed: home
 sh 'cat /dev/draw/scene | wc'
 sh 'cat /proc/meminfo'

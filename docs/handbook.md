@@ -1351,6 +1351,65 @@ Looked at and left out, with the reason:
 | `top` | a screen that redraws: `ps` and `uptime` give the snapshot, `idlestat N` the idle share over N seconds |
 | `env NAME=V CMD` | `NAME=V CMD` (the environment of one command, since 2026-12-04), or `ns { }` for a namespace of its own |
 
+### 8.6a A shell inside a shell
+
+`hamsh` typed at a prompt (or `newshell USER`) starts a nested shell, as
+`sh` inside `sh` does on Unix (David, 2026-12-09). What it is:
+
+* **A prompt and nothing else.** The bring-up marks (`[hamsh:_start hit]`,
+  `[hamsh:stage-NN] ...`), the banner and `[hamsh] M16.35 shell ready`
+  are the first shell's of a session: the one init starts (its marks say
+  how far a boot came) and the one flick's terminal, ssh or cpu starts. A
+  shell knows it is nested by `SHLVL` in its environment: every shell
+  gives its children the variable, one higher than its own (1 in the first).
+  A nested shell does not throw away what is typed before its first read
+  (the first shell does, against line noise at boot): a line typed right
+  behind `hamsh` and Enter is the new shell's.
+* **The parent's environment**, as every program has it (`export V=x`, the
+  variables the shell set). Until 2026-12-09 a shell took only `PATH` and
+  `HOME`, its own, whatever it was given; `hamsh FILE` and `hamsh -c` see
+  the environment too now. The language's variables (`x = 5`) are the
+  shell's own and are not handed on.
+* **A copy of the namespace**, as every command gets (section 9): a `bind`
+  or `mount` in the nested shell is gone with it and was never the
+  parent's. Plan 9's `rc` started from `rc` shares its parent's namespace
+  unless told `rfork n`; here every command is started with a copy, and a
+  shell is no exception. To change the first shell's namespace, do it
+  there (or `source` a file).
+* **The window** (`/dev/wctl`) is the parent's at the start; a size
+  written there in the nested shell is its own. Raw mode (`/dev/consctl`)
+  is asked for again at its start and not given back at its end: the
+  parent's terminal is as it was.
+* **Ctrl-C** goes to what is in front: the program the innermost shell
+  runs, that shell's own loop (`KeyboardInterrupt`), or its line editor.
+  The shells above wait and are not touched. (A shell is started like any
+  program, in a group that is given the terminal; a nested shell takes a
+  group of its own and names no foreground group while it reads a line.)
+  Background jobs belong to the shell that started them.
+* **`exit N`, or Ctrl-D on an empty line**, ends it; the parent's `$status`
+  is N, or the last command's. (The first shell of a session ignores
+  Ctrl-D, as before.)
+* **History**: the parent writes its history file before it starts the
+  shell, so Up recalls the parent's lines there; the nested shell writes
+  the file when it ends, and the parent when it ends: whole files, one
+  after the other. Lines typed in a nested shell are in the file until the
+  parent writes its own.
+* **Memory** sets the depth: a shell is a process with its own block.
+  On the QEMU boards (1280 KB a shell) five shells in all; one too many
+  is refused with `exec: OUT OF MEMORY (ENOMEM) loading /bin/hamsh - the
+  machine is out of usable RAM; the binary is fine`. With the Teensy's
+  memory and 7 MB of PSRAM (the emulated image of `make test-teensy`; 448
+  KB a shell) seventeen, and then `hamsh: out of memory: no new process
+  (rfork: out of process slots or memory)`: the 32 threads and processes
+  of the system are in use (without PSRAM: not measured). The shell that
+  asked goes on in every case.
+
+`tests/shell/subshell_test.py` checks each of these at the serial console
+(`make test`, `test-m4`, and on the Teensy's image in `test-teensy`); the
+kit system's session does it in flick's terminal, the network tests in a
+cpu session and, on the Teensy's image, in an ssh session from the PC's
+OpenSSH.
+
 ### 8.7 The shell's language
 
 Since 2026-12-04 hamsh is one language, Python with commands in it, on

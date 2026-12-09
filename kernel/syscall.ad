@@ -667,6 +667,15 @@ def syscall_dispatch(frame: uint64):
     while i < 5:
         a[i] = 0
         i = i + 1
+    # Asked to end (Ctrl-C, a note it has no handler for) while it ran its
+    # own code, and it has made a system call before the next tick ended it
+    # there (kernel/sched/core.ad, sched_tick_n): it ends here, before the
+    # call.  Until 2026-12-09 the call was made, and one that waits (a read
+    # of the console) waited: `cat` that had just written a line and was
+    # interrupted on its way to the next read stayed, deaf to the Ctrl-C
+    # that had already been taken, until a key woke it.
+    if (t[0].flags & TF_PROC) != 0 and thread_dying() != 0:
+        thread_exit(cast[int64](t[0].kill_code))
     n: uint32 = _stack_args(nr)
     r: int64 = 0
     if n != 0 and uok(args, cast[uint64](n) * 8, 0) == 0:

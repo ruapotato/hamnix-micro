@@ -1241,6 +1241,11 @@ def console_read(buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
             irq = cpu_irq_save()
             continue
         serviced = 0
+        if thread_killed() != 0:
+            # asked to end, or a note waits, since this call began: not to
+            # sleep on it (nothing would wake it but the next key)
+            cpu_irq_restore(irq)
+            return -4
         if ec_n[0] != 0 or ec_n[1] != 0:
             wq_wait(&con_wq, EC_HOLD)   # until the held bytes are due
         else:

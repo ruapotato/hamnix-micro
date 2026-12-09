@@ -107,8 +107,23 @@ class Line:
         return t[:t.rindex(mark)]
 
 
-mport = 20000 + (os.getpid() * 7 + int(time.time())) % 20000
-uport, hport = mport + 1, mport + 2
+def _free_ports(n):
+    # n TCP ports of 127.0.0.1 that are free now, asked of the kernel.  (Until
+    # 2026-12-09 the ports were made of the process number and the time: one
+    # that a program of this PC was listening on was taken once, and the
+    # test's own server could not start.)
+    ss = []
+    for _ in range(n):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        ss.append(s)
+    ps = [s.getsockname()[1] for s in ss]
+    for s in ss:
+        s.close()
+    return ps
+
+
+mport, uport, hport = _free_ports(3)
 # The host's script: the USB host (tests/imxrt/usbsys_renode.py, which
 # speaks Renode's monitor protocol) reads only its two terminals from it.
 resc = 'emulation CreateServerSocketTerminal %d "term" false\nemulation CreateServerSocketTerminal %d "usbterm" false\n' % (uport, hport)

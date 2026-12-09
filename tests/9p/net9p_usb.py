@@ -198,9 +198,7 @@ def main(build, out, mod=None):
     except (OSError, subprocess.CalledProcessError):
         print("[net9p] SKIP: no passt (the PC's user-mode network for the frames)")
         sys.exit(77)
-    mport = 20000 + (os.getpid() * 11 + int(time.time())) % 20000
-    uport, hport = mport + 1, mport + 2
-    cpu_port, echo_port, ssh_port = mport + 3, mport + 4, mport + 5
+    mport, uport, hport, cpu_port, echo_port, ssh_port = T._free_ports(6)
     # The host's script: the USB host (tests/imxrt/usbsys_renode.py, which
     # speaks Renode's monitor protocol) reads only its two terminals from it.
     resc = 'emulation CreateServerSocketTerminal %d "term" false\nemulation CreateServerSocketTerminal %d "usbterm" false\n' % (uport, hport)

@@ -206,7 +206,9 @@ try:
     t = typed(b"cho \"editing-works-$SHLVL-\"\x01e\r", r"^editing-works-1-$")
     check(t is not None, "the first shell's line editor works as before (raw mode: Ctrl-A, a character put in front)")
     t = typed("cat $HOME/.hamsh_history ; echo h-done-", r"^h-done-$") or ""
-    hl = [l for l in t.split("\n")[1:] if l and l != "h-done-"]
+    # (the lines between the command and its end mark: under load the next
+    # prompt can be in the same piece of output as the mark)
+    hl = [l for l in t.split("\nh-done-")[0].split("\n")[1:] if l]
     whole = [l for l in hl if re.match(r"^(echo |cat|hamsh$|exit|false$|bind |export |print\(|sleep |jobs |kill |abc$|parentok |zq)", l)]
     check(len(hl) >= 8 and len(whole) == len(hl) and "echo hist-from-parent" in hl and "exit 7" in hl,
           "the history file after all of them: %d lines, each a whole line that was typed" % len(hl))

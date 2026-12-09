@@ -64,6 +64,22 @@ def check(cond, what):
     return cond
 
 
+def _free_ports(n):
+    # n TCP ports of 127.0.0.1 that are free now, asked of the kernel.  (Until
+    # 2026-12-09 the ports were made of the process number and the time: one
+    # that a program of this PC was listening on was taken once, and the
+    # test's own server could not start.)
+    ss = []
+    for _ in range(n):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        ss.append(s)
+    ps = [s.getsockname()[1] for s in ss]
+    for s in ss:
+        s.close()
+    return ps
+
+
 def info(s):
     print("[net9p] info: " + s, flush=True)
 
@@ -272,8 +288,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
     big = bytes((i * 131 + 7) & 255 for i in range(20000))
     open(os.path.join(share, "big"), "wb").write(big)
     open(os.path.join(out, "devices"), "w").write(pub(kd, "dev") + " the-device\n")
-    base = 21000 + (os.getpid() * 13 + int(time.time())) % 20000
-    p_open, p_auth = base, base + 1
+    p_open, p_auth = _free_ports(2)
     servers = [hm9pd(p_open, share, out, "hm9pd-open"), hm9pd(p_auth, share, out, "hm9pd-auth", os.path.join(out, "devices"))]
     try:
         t = con.sh("mkdir /etc/ssh ; echo '%s' > /etc/ssh/authorized_keys ; cat /etc/ssh/authorized_keys" % pub(kd, "pc"), 30)
@@ -462,8 +477,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
 def qemu_main(argv):
     cmdline, build, out = argv[0].split(), argv[1], argv[2]
     os.makedirs(out, exist_ok=True)
-    base = 41000 + (os.getpid() * 7 + int(time.time())) % 20000
-    cpu_port, echo_port = base, base + 1
+    cpu_port, echo_port = _free_ports(2)
     nic = "user,net=192.168.7.0/24,host=192.168.7.1,hostfwd=tcp:127.0.0.1:%d-192.168.7.2:17013,hostfwd=tcp:127.0.0.1:%d-192.168.7.2:7007" % (cpu_port, echo_port)
     k = cmdline.index("-kernel")
     cmdline[k:k] = ["-nic", nic]

@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the plumber: /dev/plumb (the files #c/plumb).
+#
+# Plan 9 has it at /mnt/plumb.  Here a mount point below /mnt would show in
+# every listing of /mnt, also after `bind DIR /mnt` (the scratch mount point
+# of the shell's users and tests), so the boot namespace does not bind it
+# there; who wants the name: bind '#c/plumb' /mnt/plumb.
+#
+# Plan 9's plumber passes a piece of text ("open this") from the program
+# where it was pointed at to the program that handles such a thing, by a
+# file of rules.  This is the small form of it (docs/handbook.md 12b):
+#
+#   /dev/plumb/rules   the rules, a text anybody may read and replace (a
+#                      write at offset 0 starts a new text, later writes
+#                      add to it; 1 KB at most.  The shell's `>>` on a
+#                      device file writes at 0 as well: a text is replaced
+#                      whole, `cp myrules /dev/plumb/rules`).  A line is
+#                          PATTERN  PORT  [COMMAND ...]
+#                      PATTERN: `dir` (a directory), `exec` (a file with an
+#                      execute bit), or a name with `*` for any run of
+#                      characters, matched against the whole path; the
+#                      first line that matches decides.  PORT names the
+#                      port file the message goes to.  COMMAND, with $file
+#                      for the path, is what `plumb` runs itself when no
+#                      application reads that port (no flick: at a PC
+#                      terminal `plumb notes.txt` is `edit notes.txt`).
+#                      Matching is done by the senders (lib/plumb.ad): the
+#                      kernel keeps the text and carries the messages.
+#   /dev/plumb/send    write "PORT TEXT": TEXT (a path) becomes the port's
+#                      message.  Refused, with the reason, when the port
+#                      does not exist, when no application has read the
+#                      port in the last two seconds (ENOENT: nobody is
+#                      there to take it), or when the port's last message
+#                      was not taken yet (EBUSY)
+#   /dev/plumb/edit, music, run, files
+#                      the ports (a text or control file, a sound file, a
+#                      program, a directory).  A read gives the waiting message and a
+#                      newline, or nothing (end of file) when there is
+#                      none: an application polls its ports (flick does,
+#                      every turn of its loop) and so says it is there.
+#
+# RAM: the four ports' messages (4 x 160 bytes) and the rules' text when it
+# was replaced, taken from the kernel heap the first time they are needed.
+
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_fail
+from kernel.sched.core import sched_now
+from kernel.rt import rt_memcpy
+from mm.slab import kmalloc, kfree
+
+PL_PORTS: uint32 = 4
+PL_MSG: uint32 = 160                # longest message (a path), with its end
+PL_RULES_MAX: uint32 = 1024
+PL_ALIVE_MS: uint64 = 2000          # a port read this long ago has no reader
+
+pl_buf: Array[4, uint32]            # address of the port's message, 0 = never used
+pl_len: Array[4, uint32]            # bytes waiting, 0 = none
+pl_read: Array[4, uint64]           # when the port was last read, + 1 (0: never)
+pl_rules: uint32 = 0                # the text written to rules, 0 = the built-in one
+pl_rules_len: uint32 = 0
+pl_sent: uint32 = 0                 # messages carried (the tests look)
+
+
+def _default() -> Ptr[uint8]:
+    return "# /dev/plumb/rules: PATTERN PORT [COMMAND when no application reads the port]\ndir files\n*.mp3 music play $file\n*.wav music play $file\nexec run $file\n* edit edit $file\n"
+
+
+def _slen(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def _rules_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if pl_rules != 0:
+        return devtree_text(cast[Ptr[uint8]](cast[uint64](pl_rules)), cast[uint64](pl_rules_len), buf, n, pos)
+    return devtree_text(_default(), _slen(_default()), buf, n, pos)
+
+
+def _rules_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if pl_rules == 0:
+        t: uint64 = kmalloc(cast[uint64](PL_RULES_MAX))
+        if t == 0:
+            return -12
+        pl_rules = cast[uint32](t)
+        pl_rules_len = 0
+    if pos == 0:
+        pl_rules_len = 0
+    if cast[uint64](pl_rules_len) + n > cast[uint64](PL_RULES_MAX):
+        return dt_fail(-27, "plumb: the rules are 1 KB at most")
+    rt_memcpy(cast[uint64](pl_rules) + cast[uint64](pl_rules_len), cast[uint64](buf), n)
+    pl_rules_len = pl_rules_len + cast[uint32](n)
+    return cast[int64](n)
+
+
+def _port_name(i: uint32) -> Ptr[uint8]:
+    if i == 0:
+        return "edit"
+    if i == 1:
+        return "music"
+    if i == 2:
+        return "run"
+    return "files"
+
+
+def _send_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    p: uint32 = 0
+    while p < PL_PORTS and dt_word(&s, _port_name(p)) == 0:
+        p = p + 1
+    if p == PL_PORTS:
+        return dt_fail(-22, "plumb: send PORT TEXT; the ports are edit, music, run, files")
+    dt_end(&s)                          # (the blanks before the text)
+    a: uint64 = s.i
+    e: uint64 = n
+    while e > a and (buf[e - 1] == 10 or buf[e - 1] == 13):
+        e = e - 1
+    if e == a or e - a >= cast[uint64](PL_MSG):
+        return dt_fail(-22, "plumb: a message is 1 to 159 bytes")
+    if pl_read[p] == 0 or sched_now() + 1 - pl_read[p] > PL_ALIVE_MS:
+        return dt_fail(-2, "plumb: no application reads that port")
+    if pl_len[p] != 0:
+        return dt_fail(-16, "plumb: the port's last message was not taken yet")
+    rt_memcpy(cast[uint64](pl_buf[p]), cast[uint64](buf) + a, e - a)
+    pl_len[p] = cast[uint32](e - a)
+    pl_sent = pl_sent + 1
+    return cast[int64](n)
+
+
+def _port_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    p: uint32 = cast[uint32](arg)
+    if pl_buf[p] == 0:
+        t: uint64 = kmalloc(cast[uint64](PL_MSG))
+        if t == 0:
+            return -12
+        pl_buf[p] = cast[uint32](t)
+    pl_read[p] = sched_now() + 1
+    if pl_len[p] == 0 or n == 0:
+        return 0                        # (wherever the descriptor's offset is: a port is no text)
+    l: uint64 = cast[uint64](pl_len[p])
+    if l + 1 > n:
+        return dt_fail(-22, "plumb: read a port with room for 160 bytes")
+    rt_memcpy(cast[uint64](buf), cast[uint64](pl_buf[p]), l)
+    buf[l] = 10
+    pl_len[p] = 0
+    return cast[int64](l + 1)
+
+
+def plumb_init():
+    devtree_add("plumb/rules", cast[uint64](&_rules_rd), cast[uint64](&_rules_wr), 0)
+    devtree_add("plumb/send", 0, cast[uint64](&_send_wr), 0)
+    devtree_add("plumb/edit", cast[uint64](&_port_rd), 0, 0)
+    devtree_add("plumb/music", cast[uint64](&_port_rd), 0, 1)
+    devtree_add("plumb/run", cast[uint64](&_port_rd), 0, 2)
+    devtree_add("plumb/files", cast[uint64](&_port_rd), 0, 3)

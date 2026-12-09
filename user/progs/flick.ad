@@ -36,7 +36,7 @@ from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk
 from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield, mu_open
 from lib.flick.books import bk_scan, bk_refresh, bk_draw, bk_tap, bk_key, bk_sub, bk_stop, bk_toggle, bk_skip, bk_active, bk_playing, bk_title, bk_chtitle, bk_note, bk_note_new, bk_yield, bk_minute
 from lib.flick.media import md_src, md_yield_music, md_yield_books, md_hooks, MD_BOOKS
-from lib.flick.files import fx_open, fx_refresh, fx_close, fx_draw, fx_touch, fx_tick, fx_busy, fx_cancel, fx_lp, fx_key, fx_kb, fx_sub, fx_act, fx_target, FX_EDIT, FX_PLAY, FX_RUN
+from lib.flick.files import fx_goto, fx_open, fx_refresh, fx_close, fx_draw, fx_touch, fx_tick, fx_busy, fx_cancel, fx_lp, fx_key, fx_kb, fx_sub, fx_act, fx_target, FX_EDIT, FX_PLAY, FX_RUN
 from lib.flick.edit import ed_open, ed_new, ed_close, ed_draw, ed_touch, ed_tick, ed_busy, ed_cancel, ed_lp, ed_key, ed_sub, ed_may_close, ed_want_close, ed_on, ed_msg
 from lib.flick.fheap import clip_n, clip_text
 from lib.flick.apps import sys_refresh, sys_draw, sys_sub, clk_refresh, clk_draw, clk_sub, calc_reset, calc_key, calc_tap, calc_draw, calc_sub, read_file, field, uptime_s, realtime
@@ -1365,6 +1365,49 @@ def open_editor(path: Ptr[uint8]):
     open_app(A_EDIT)
 
 
+# The plumber's ports (/dev/plumb/edit, music, run, files; drivers/
+# plumb.ad): what Files or a `plumb FILE` typed anywhere sent there is
+# opened here.  Read every turn of the loop, which also tells the plumber
+# that an application takes the ports' messages.
+pl_fd: Array[4, int32]
+pl_msg: Array[164, uint8]
+
+
+def plumb_open():
+    pl_fd[0] = sys_open_mode("/dev/plumb/edit", 0)
+    pl_fd[1] = sys_open_mode("/dev/plumb/music", 0)
+    pl_fd[2] = sys_open_mode("/dev/plumb/run", 0)
+    pl_fd[3] = sys_open_mode("/dev/plumb/files", 0)
+
+
+def plumb_poll():
+    k: uint32 = 0
+    while k < 4:
+        n: int64 = 0
+        if pl_fd[k] >= 0:
+            n = sys_read(pl_fd[k], &pl_msg[0], 162)
+        if n > 1:
+            pl_msg[n - 1] = 0
+            dirty = 1
+            if k == 0:
+                open_editor(&pl_msg[0])
+            elif k == 1:
+                if mu_open(&pl_msg[0]) != 0:
+                    notify("Music: cannot play that file")
+                open_app(A_MUSIC)
+            elif k == 2:
+                # a program: typed at the terminal's shell (started if need be)
+                open_app(A_TERM)
+                if run_find(A_TERM) == 0:
+                    term_type(&pl_msg[0], slen(&pl_msg[0]))
+                    term_key(13)
+            else:
+                open_app(A_FILES)
+                if run_find(A_FILES) == 0:
+                    fx_goto(&pl_msg[0])
+        k = k + 1
+
+
 def app_after():
     if fx_act != 0:
         dirty = 1
@@ -1554,6 +1597,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         wr(2, "flick: no /dev/draw (a board with a colour panel)\n")
         return 1
     ctl("portrait")
+    plumb_open()
     notify("Welcome to Flick Micro")
     note_unread = 0
     status_refresh()
@@ -1597,6 +1641,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 notify(&line[0])
                 if scr == SCR_APP and run_find(A_TERM) == 0:
                     dirty = 1
+        plumb_poll()
         s: uint64 = uptime_s()
         if s != md_sec:
             md_sec = s

@@ -20,7 +20,7 @@ Hamnix Micro's.
 
 ```
 hamsh$ ls /dev
-console  null  zero  consctl  power  i2c  mux  model  sht4x  gpio  eia1  screen  keys
+console  null  zero  consctl  power  i2c  mux  wctl  plumb  model  sht4x  gpio  eia1  screen  keys
 hamsh$ cat /dev/sht4x/temperature
 24.998
 hamsh$ echo 1 > /dev/gpio/2
@@ -37,6 +37,8 @@ exist depends on the board, below.)
 |--|--|--|
 | `/dev/console` (`cons`), `null`, `zero` | as before | as before |
 | `/dev/consctl` | | `echofilter off`, `echofilter on`: the console's filter for a PC port that echoes the output back ([`handbook.md`](handbook.md), section 12; default on). `rawon`, `rawoff` (Plan 9's), `wireon`, `wireoff`: the console's mode. In wire mode the console is a plain byte channel: no Ctrl-C, no CR before LF, nothing to the display; `exportfs /dev/console` uses it ([`9p.md`](9p.md)). Wire mode belongs to the process that wrote `wireon` and ends with it; `wireon N` also ends it after N seconds without a received byte (`wireon` alone: 30; `wireon 0`: no limit). Kernel messages and other processes' console output are held meanwhile |
+| `/dev/wctl` | `COLS ROWS`: the size in characters of the terminal the reader writes to (its namespace group's, else the console's: [`handbook.md`](handbook.md) 12a) | `size COLS ROWS` |
+| `/dev/plumb/rules`, `send`, `edit`, `music`, `run`, `files` | the plumber's rules; a port's waiting message | the rules; `PORT TEXT` to `send` ([`handbook.md`](handbook.md) 12b) |
 | `/dev/mux/export`, `/dev/mux/pc` | bytes of 9P | bytes of 9P. Milestone 8: the two 9P channels of a console line shared with `tools/hmterm.py` on a PC ([`9p.md`](9p.md), "The console line shared"): `exportfs /dev/mux/export &` serves the device's tree to the PC; `/dev/mux/pc` leads to the PC's server and is posted as `/srv/pc` while a directory is shared. Both fail with an I/O error while no tool is attached |
 | `/dev/eia1` | bytes that arrived on the second serial port (waits; 0 after 5 s of silence) | bytes to send. For 9P to another machine: `srv /dev/eia1 pc` ([`9p.md`](9p.md)) |
 | `/dev/power/ctl` | the idle and wake-up counters, the CPU clock and its governor, the board's readbacks and current estimate (the text of `/proc/power`; [`power.md`](power.md)) | `tickless 0\|1`, `cpu auto`, `cpu MHZ`, `cpu floor MHZ`; Teensy `wait 0\|1`; Feather `dcdc 0\|1`, `hfxo auto\|on\|off` |

@@ -37,7 +37,7 @@ from fs.hvfs import fat_mounted
 from kernel.block.blk import blkdevs
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
-from fs.ns import ns_stat, ns_render, ns_tab_copies, ns_tabs_live, NS_TAB_MAX, MREPL, MBEFORE, MAFTER, MCREATE, MRDONLY
+from fs.ns import ns_win, ns_stat, ns_render, ns_tab_copies, ns_tabs_live, NS_TAB_MAX, MREPL, MBEFORE, MAFTER, MCREATE, MRDONLY
 from kernel.sched.core import current_thread
 from drivers.i2c.sht4x_model import sht4x_model_attach, sht4x_model_plug
 from drivers.i2c.sht4xfs import sht4xfs_init
@@ -2280,8 +2280,8 @@ def ns_thread(arg: uint64) -> int64:
     check(cast[uint32](vfs_bind("/tmp/nsu", "/tmp/nsa", MRDONLY) == 0 and ns_is("/tmp/nsu/onlya", "A") == 1 and ns_put("/tmp/nsu/x", "X") == -30 and vfs_unlink("/tmp/nsu/onlya") == -30 and vfs_mkdir("/tmp/nsu/d") == -30 and ns_is("/tmp/nsa/onlya", "A") == 1), "bind MRDONLY: reads pass, create, remove and mkdir through the binding fail with EROFS")
     vfs_unmount(cast[Ptr[uint8]](0), "/tmp/nsu")
     # servers by name, and a label
-    check(cast[uint32](ns_is("#c", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and ns_is("#t/tmp/nsa/onlya", "A") == 1 and vfs_open("#q/x", OREAD) == -2 and ns_put("#q/x", "X") == -2), "a server can be named directly (#c, #t/...); an unknown one does not exist")
-    check(cast[uint32](vfs_bind("/n/devices", "#c", MREPL) == 0 and ns_is("/n", "devices\n") == 1 and ns_is("/n/devices", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and vfs_chdir("/n") == 0 and vfs_stat("devices", &ns_io[0], 256) > 0 and vfs_chdir("/") == 0), "a mount point shows up in its parent's listing though no file system holds the parent; cd and stat work there")
+    check(cast[uint32](ns_is("#c", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\n") == 1 and ns_is("#t/tmp/nsa/onlya", "A") == 1 and vfs_open("#q/x", OREAD) == -2 and ns_put("#q/x", "X") == -2), "a server can be named directly (#c, #t/...); an unknown one does not exist")
+    check(cast[uint32](vfs_bind("/n/devices", "#c", MREPL) == 0 and ns_is("/n", "devices\n") == 1 and ns_is("/n/devices", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\n") == 1 and vfs_chdir("/n") == 0 and vfs_stat("devices", &ns_io[0], 256) > 0 and vfs_chdir("/") == 0), "a mount point shows up in its parent's listing though no file system holds the parent; cd and stat work there")
     check(cast[uint32](vfs_nslabel(0, "devs", "/n/devices") == 0 and vfs_nslabel(1, "nolabel", cast[Ptr[uint8]](0)) == -2 and vfs_nslabel(1, "devs", cast[Ptr[uint8]](0)) == 0 and vfs_open("/n/devices/null", OREAD) == -2), "nslabel: a binding is labelled and then removed by its label")
     # the namespace as text
     vfs_bind("/tmp/nsu", "/tmp/nsa", MREPL)
@@ -2332,7 +2332,7 @@ def test_ns():
     base: uint32 = ns_entries()
     nt: Ptr[Thread] = thread_create("ns", cast[uint64](&ns_thread), 0, 2, 8192, 0)
     join(nt[0].tid)
-    check(cast[uint32](ns_entries() == base and vfs_open("/tmp/nsu/onlya", OREAD) == -2 and ns_is("/tmp/nsa/onlya", "A") == 1 and ns_is("/dev", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\n") == 1), "ns: none of that thread's binds reached the boot namespace")
+    check(cast[uint32](ns_entries() == base and vfs_open("/tmp/nsu/onlya", OREAD) == -2 and ns_is("/tmp/nsa/onlya", "A") == 1 and ns_is("/dev", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\n") == 1), "ns: none of that thread's binds reached the boot namespace")
     check(cast[uint32](ns_tabs_live == tabs0), "ns: a group's table is freed with its last thread")
     code: int64 = run_prog("/bin/ptest", "ns", nul, nul)
     printk1("   ptest ns -> %d\n", cast[uint64](code))
@@ -2356,6 +2356,21 @@ def test_ns():
 
 
 # ============================================================ 18. device files
+# ============================================================ 18b. wctl, the plumber
+def test_plumb():
+    printk0("-- 18b. the terminal's size as a file, the plumber (/dev/wctl, /dev/plumb)\n")
+    check(cast[uint32](ns_is("/dev/wctl", "80 25\n") == 1), "wctl: a namespace group nobody told a size reads the console's (80 x 25 without a display)")
+    check(cast[uint32](ns_put("/dev/wctl", "size 53 35\n") == 0 and ns_is("/dev/wctl", "53 35\n") == 1), "wctl: 'size COLS ROWS' says the size of the writer's terminal; its group reads it back")
+    check(cast[uint32](ns_put("/dev/wctl", "size 0 5") == -22 and ns_put("/dev/wctl", "hide") == -22 and ns_is("/dev/wctl", "53 35\n") == 1), "wctl: a size of 0 and rio's window words are refused, the size stays")
+    ns_win[0] = 0
+    check(cast[uint32](ns_is("/dev/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\n") == 1 and ns_is("#c/plumb", "rules\nsend\nedit\nmusic\nrun\nfiles\n") == 1), "plumb: the plumber's files are #c/plumb, in /dev")
+    check(cast[uint32](ns_put("/dev/plumb/send", "edit /tmp/note.txt\n") == -2 and ns_err_is("plumb: no application reads that port") == 1), "plumb: a message for a port nobody reads is refused, with the reason")
+    check(cast[uint32](ns_is("/dev/plumb/edit", "") == 1 and ns_put("/dev/plumb/send", "edit /tmp/note.txt\n") == 0 and ns_put("/dev/plumb/send", "edit /tmp/other") == -16), "plumb: once the port was read (an application is there) a message is taken; a second one waits its turn (EBUSY)")
+    check(cast[uint32](ns_is("/dev/plumb/edit", "/tmp/note.txt\n") == 1 and ns_is("/dev/plumb/edit", "") == 1 and ns_is("/dev/plumb/music", "") == 1), "plumb: the port's reader gets the message, once; the other ports have none")
+    check(cast[uint32](ns_put("/dev/plumb/send", "print /tmp/x") == -22 and ns_put("/dev/plumb/send", "music") == -22 and ns_put("/dev/plumb/send", "music /sd/a.mp3") == 0 and ns_is("/dev/plumb/music", "/sd/a.mp3\n") == 1), "plumb: an unknown port and an empty message are refused; each port has its own message")
+    check(cast[uint32](ns_put("/dev/plumb/rules", "*.txt edit edit $file\n") == 0 and ns_is("/dev/plumb/rules", "*.txt edit edit $file\n") == 1), "plumb: rules is a text anybody may replace")
+
+
 def test_devfiles():
     printk0("-- 18. drivers as files under /dev (fs/devtree.ad)\n")
     open0: uint32 = vfs_open_count()
@@ -2364,11 +2379,11 @@ def test_devfiles():
     # every board has these (drivers/devfiles.ad: kmesg since 2026-12-04), a board with a card its
     # sd/data and sd/ctl (fs/hvfs.ad); the emulated sensor and pins are
     # what the QEMU boards' system image adds (board.devices)
-    check(cast[uint32](n0 == 10 and ns_is("/dev", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\n") == 1 and ns_is("/dev/i2c", "0\n") == 1 and ns_is("/dev/i2c/0", "ctl\ndata\n") == 1), "devtree: /dev lists the built-in devices and the drivers' directories; directories exist because files lie below them")
+    check(cast[uint32](n0 == 17 and ns_is("/dev", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\n") == 1 and ns_is("/dev/i2c", "0\n") == 1 and ns_is("/dev/i2c/0", "ctl\ndata\n") == 1), "devtree: /dev lists the built-in devices and the drivers' directories; directories exist because files lie below them")
     sht4x_model_attach()
     sht4xfs_init()
     gpio_model_attach()
-    check(cast[uint32](ns_is("/dev", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nmodel\nsht4x\ngpio\ngpioev\n") == 1 and ns_is("/dev/sht4x", "temperature\nhumidity\nserial\n") == 1 and vfs_chdir("/dev/gpio") == 0 and vfs_stat("7", &ns_io[0], 256) > 0 and vfs_stat("8", &ns_io[0], 256) == -2 and vfs_chdir("/") == 0 and vfs_open("/dev/gpio", OWRITE) == -21), "devtree: a driver's files appear when it registers them; cd, stat, a directory cannot be written")
+    check(cast[uint32](ns_is("/dev", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\nmodel\nsht4x\ngpio\ngpioev\n") == 1 and ns_is("/dev/sht4x", "temperature\nhumidity\nserial\n") == 1 and vfs_chdir("/dev/gpio") == 0 and vfs_stat("7", &ns_io[0], 256) > 0 and vfs_stat("8", &ns_io[0], 256) == -2 and vfs_chdir("/") == 0 and vfs_open("/dev/gpio", OWRITE) == -21), "devtree: a driver's files appear when it registers them; cd, stat, a directory cannot be written")
     # the sensor as text files, through the vendor's C driver and the I2C bus
     check(cast[uint32](ns_put("/dev/model/sht4x", "ticks 26214 32768\n") == 0 and ns_is("/dev/sht4x/temperature", "24.998\n") == 1 and ns_is("/dev/sht4x/humidity", "56.500\n") == 1 and ns_is("/dev/sht4x/serial", "0f3a9b2c\n") == 1), "sht4x: temperature and humidity read as text (25 C, 56.5 %RH set in the model), the serial number")
     check(cast[uint32](ns_put("/dev/model/sht4x", "ticks 4096 1024") == 0 and ns_is("/dev/sht4x/temperature", "-34.063\n") == 1 and ns_is("/dev/sht4x/humidity", "-4.047\n") == 1), "sht4x: negative values")
@@ -2451,6 +2466,7 @@ def runner(arg: uint64) -> int64:
     test_fat()
     test_ns()
     test_devfiles()
+    test_plumb()
     bench_switch()
     bench_proc()
     test_power()

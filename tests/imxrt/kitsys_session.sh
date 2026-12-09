@@ -372,6 +372,16 @@ sh 'sleep 1'
 sh 'echo books-10; cat /dev/audioctl'
 # ---- Files and the editor (tests/imxrt/kitsys_files.sh) --------------------
 . tests/imxrt/kitsys_files.sh
+# the plumber from the PC's shell (drivers/plumb.ad): a line for the port
+# run, which flick reads: it opens its terminal and types the line there
+# (the taps above went the same way: Files sends what is tapped to the port
+# the rules name).  The line asks the terminal's shell for its window
+# (/dev/wctl: flick said 53 x 35 for that shell's namespace group), into a
+# file on the card.  The probe reads the port itself: empty when flick took
+# the message.
+sh "plumb -p run 'cat /dev/wctl > /sd/wctl.txt'; echo plumb-kit \$status; sleep 3; echo plumb-taken x\$(cat /dev/plumb/run)x; echo plumb-term-size \$(cat /sd/wctl.txt); rm /sd/wctl.txt"
+sh 'echo plumb-wctl $(cat /dev/wctl)'
+touch_ swipe 160 2 160 200              # the terminal closed: home
 sh 'cat /dev/draw/scene | wc'
 sh 'cat /proc/meminfo'
 sh 'ps'

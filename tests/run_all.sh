@@ -949,6 +949,25 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # sleeps are the board's time: the first lets the full refresh of the
     # scrolled screen end, 1.5 s on the fake panel)
     sh 'printf a ; sleep 3 ; printf b ; sleep 1 ; echo'
+    # the terminal's size as a file, per namespace group (/dev/wctl); the
+    # plumber: its rules, a message to a port an application reads, the
+    # rule's command when nobody does (drivers/plumb.ad, user/progs/plumb.ad)
+    sh 'echo wctl-default $(cat /dev/wctl)'
+    sh 'echo size 100 30 > /dev/wctl ; echo wctl-set $(cat /dev/wctl)'
+    sh 'ns { echo size 40 10 > /dev/wctl ; echo wctl-in-ns $(cat /dev/wctl) } ; echo wctl-after-ns $(cat /dev/wctl)'
+    sh 'echo wctl-python ${__import__("os").get_terminal_size()}'
+    sh 'echo hide > /dev/wctl ; echo wctl-hide $status'
+    sh 'echo size 80 25 > /dev/wctl'
+    sh 'ls /dev/plumb > /tmp/pls ; echo plumb-ls $(grep -c . /tmp/pls) $(grep -c "^send$" /tmp/pls) $(grep -c "^music$" /tmp/pls) ; rm /tmp/pls'
+    sh 'grep mp3 /dev/plumb/rules'
+    sh "printf '*.txt edit echo plumbed-by-rule \$file\\\\ndir files\\\\n' > /dev/plumb/rules ; cat /dev/plumb/rules"
+    sh 'echo text > /tmp/pl.txt ; plumb /tmp/pl.txt ; echo plumb-cmd $status'
+    sh 'cd /tmp ; plumb pl.txt ; cd /'
+    sh 'plumb /tmp/both ; echo plumb-norule $status'
+    sh 'plumb -p music /tmp/pl.txt ; echo plumb-noreader $status'
+    sh 'cat /dev/plumb/edit ; plumb /tmp/pl.txt ; echo plumb-sent $status ; echo plumb-got $(cat /dev/plumb/edit) ; echo plumb-empty x$(cat /dev/plumb/edit)x'
+    sh 'cat /dev/plumb/files ; plumb /tmp ; echo plumb-dir $status $(cat /dev/plumb/files)'
+    sh 'cat /dev/plumb/music ; plumb -p music /tmp/pl.txt ; plumb -p music /tmp/pl.txt ; echo plumb-busy $status ; cat /dev/plumb/music'
     # a pasted block: 60 command lines in one write, more than the console's
     # input ring would hold if the sender were not held off
     paste=""; for i in $(seq -w 1 60); do paste="${paste}echo paste line x$i >> /tmp/paste\\r"; done
@@ -971,6 +990,28 @@ NPROG="$(echo $(grep -c . <<< "$(ls $B/user | grep -v '\.')"))"
 expect "shell: banner of the system image" $S '^Hamnix Micro 0\.[0-9]+ \(milestone [0-9]+\)'
 expect "shell: hamsh's own banner (it is running as a process)" $S "^hamsh . Hamnix shell"
 expect "shell: a built-in" $S '^hello from hamsh$'
+expect "wctl: the terminal's size as a file: the console's while nobody said one" $S '^wctl-default 80 25$'
+expect "wctl: size COLS ROWS says it" $S '^wctl-set 100 30$'
+expect "wctl: the size belongs to the namespace group: said inside ns { }, it is that block's" $S '^wctl-in-ns 40 10$'
+expect "wctl: ... and the shell's own is as it was" $S '^wctl-after-ns 100 30$'
+expect "wctl: Python reads it: os.get_terminal_size()" $S '^wctl-python 100 30$'
+expect "wctl: rio's window words are refused" $S '^wctl-hide 1$'
+expect "plumb: /dev/plumb has the rules, send and the four ports" $S '^plumb-ls 6 1 1$'
+expect "plumb: the built-in rules send sound files to Music" $S '^\*\.mp3 music play \$file$'
+expect "plumb: the rules can be replaced" $S '^\*\.txt edit echo plumbed-by-rule \$file$'
+expect "plumb: no application reads the port: plumb runs the rule's command, \$file the path" $S '^plumbed-by-rule /tmp/pl\.txt$'
+expect "plumb: ... with the command's status" $S '^plumb-cmd 0$'
+[ "$(grep -c '^plumbed-by-rule /tmp/pl\.txt$' $S)" = 2 ] && ok "plumb: a relative name is sent as the whole path" || bad "plumb: 'cd /tmp ; plumb pl.txt' did not plumb /tmp/pl.txt"
+expect "plumb: a name no rule matches is refused" $S '^plumb: no rule of /dev/plumb/rules matches /tmp/both$'
+expect "plumb: ... status 1" $S '^plumb-norule 1$'
+expect "plumb: -p PORT with nobody reading it is refused" $S '^plumb: music: no application reads that port$'
+expect "plumb: ... status 1" $S '^plumb-noreader 1$'
+expect "plumb: a port that is read takes the message" $S '^plumb-sent 0$'
+expect "plumb: ... its reader gets the path" $S '^plumb-got /tmp/pl\.txt$'
+expect "plumb: ... once" $S '^plumb-empty xx$'
+expect "plumb: a directory goes to the port files" $S '^plumb-dir 0 /tmp$'
+expect "plumb: a second message before the first was taken is refused" $S '^plumb: music: the port.s last message was not taken yet$'
+expect "plumb: ... status 1, and the first message is the one read" $S '^plumb-busy 1$'
 if [ -f $B/user/cryptotest ]; then
     expect "crypto: every known-answer test of lib/crypto passes on this machine ($(grep -c '^kat: ok' $S) checks: cryptotest)" $S '^cryptotest: all passed$'
 fi
@@ -1181,7 +1222,7 @@ expect "devices: ls /dev/sht4x" $S '^temperature$'
 expect "devices: text written to /dev/screen/text is on the screen (read back from /dev/screen/text)" $S '^Shown-On-Panel$'
 expect "devices: /dev/screen/data is the frame buffer, 48000 bytes" $S '^[0-9]+ [0-9]+ 48000$'
 expect "devices: text written to /dev/keys is typed on the emulated key matrix and runs as a command" $S '^Typed-Via-Dev-Keys$'
-expect "devices: ls /dev: console, null, zero, ticks, consctl, kmesg, eia1, flash, flashctl and eleven driver directories and files (mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^20 20 [0-9]+$'
+expect "devices: ls /dev: console, null, zero, ticks, consctl, kmesg, eia1, flash, flashctl, wctl and twelve driver directories and files (plumb and wctl since 2026-12-08, mux since milestone 8, gpioev since the robot files, sd since the card's export for USB, net since the LAN9118, kmesg since 2026-12-04)" $S '^22 22 [0-9]+$'
 expect "help: /bin/help names the namespace commands" $S '^  namespace +bind \[-b\|-a\|-c\] SRC NAME +unmount NAME'
 expect "help: ... 9P and the device files" $S '^  9P +exportfs -s N DIR & +mount /srv/N NAME'
 # milestone 5: 9P

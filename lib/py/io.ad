@@ -319,12 +319,42 @@ def py_file_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
 
 
 def _os_names() -> Ptr[uint8]:
-    return "listdir remove mkdir rename chdir getcwd stat rmdir system uname getenv sync urandom ilistdir unlink"
+    return "listdir remove mkdir rename chdir getcwd stat rmdir system uname getenv sync urandom ilistdir unlink get_terminal_size"
 
 
 def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
     path: Array[256, uint8]
     path2: Array[256, uint8]
+    if k == 15:
+        # os.get_terminal_size(): (columns, lines), what /dev/wctl says of
+        # the terminal this process writes to; (80, 24) without the file
+        tc: int64 = 80
+        tr: int64 = 24
+        wfd: int32 = pyport_open("/dev/wctl", 0)
+        if wfd >= 0:
+            wb: Array[24, uint8]
+            wn: int64 = pyport_fread(wfd, &wb[0], 23)
+            pyport_fclose(wfd)
+            wc: int64 = 0
+            wr: int64 = 0
+            wi: int64 = 0
+            while wi < wn and wb[wi] >= 48 and wb[wi] <= 57:
+                wc = wc * 10 + cast[int64](wb[wi] - 48)
+                wi = wi + 1
+            while wi < wn and wb[wi] == 32:
+                wi = wi + 1
+            while wi < wn and wb[wi] >= 48 and wb[wi] <= 57:
+                wr = wr * 10 + cast[int64](wb[wi] - 48)
+                wi = wi + 1
+            if wc > 0 and wr > 0:
+                tc = wc
+                tr = wr
+        tt: uint32 = py_tuple_new(PT_TUPLE, 2)
+        if tt == 0:
+            return 0
+        py_tset(tt, 0, py_mkint(tc))
+        py_tset(tt, 1, py_mkint(tr))
+        return tt
     if k == 0 or k == 13:
         p: Ptr[uint8] = "."
         if n > 0:

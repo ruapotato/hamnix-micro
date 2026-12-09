@@ -1778,6 +1778,84 @@ two UARTE receive drivers, with the late-interrupt arithmetic and what
 ran on the chip, are described in the handbook of the tag
 `feather-legacy`.)
 
+### 12a. The terminal as files: raw mode and size
+
+Plan 9 gives a program its terminal as files, and so does this system
+(roadmap, Wave 2; 2026-12-08):
+
+* **`/dev/consctl`**: `rawon` and `rawoff` switch the console's line
+  discipline (raw: every byte at once, unechoed; cooked: the kernel echoes
+  and edits a line). The console starts cooked. The shell edits its line
+  itself, so it writes `rawon` when it starts with the console as its
+  input (until 2026-12-08 the kernel's init set the mode for it before
+  starting it, which no other program could do for itself). `wireon` /
+  `wireoff` are the 9P wire mode of section 10.
+* **`/dev/wctl`**: a read gives `COLS ROWS`, the size in characters of the
+  terminal the reader writes to; `size COLS ROWS` written to it says the
+  size. The size belongs to the writer's **namespace group** and to the
+  groups made from it afterwards: flick's terminal says `size 53 35` for
+  the shell it starts (which has a group of its own), so the programs
+  under that shell read 53 columns, while the shell on the PC's line reads
+  the console's. A group nobody told has the console's size: the panel's
+  text console where the board has one, else 80 x 25. For
+  a PC terminal of another size: `echo size 120 40 > /dev/wctl`. `vi`
+  takes its rows and columns from it, and Python has
+  `os.get_terminal_size()`. Plan 9's rio answers a window's rectangle here
+  and takes `resize`, `move`, `hide`, `current`, `delete`; flick shows one
+  application at a time, there is no window to move or hide, and those
+  words are refused. Left: the size does not follow flick's on-screen
+  keyboard (it is said once, when the terminal's shell starts), and a PC
+  terminal is not asked for its size.
+
+### 12b. The plumber
+
+`plumb FILE` opens what is named: the editor for a text, Music for a sound
+file, the terminal for a program, Files for a directory. Which, is said in
+one place, the rules, and flick's Files asks the same rules when an entry
+is tapped (roadmap, Wave 2; 2026-12-08). It is the small form of Plan 9's
+plumber (`drivers/plumb.ad`, `lib/plumb.ad`, `user/progs/plumb.ad`):
+
+| File | |
+|--|--|
+| `/dev/plumb/rules` | the rules, a text anybody may read and replace (1 KB at most; a write at offset 0 starts a new text, as `cp myrules /dev/plumb/rules` or one `printf ... >` does, and the shell's `>>` starts at 0 too on a device file: to add a rule, copy the rules to a file, edit it, copy it back). A line is `PATTERN PORT [COMMAND]`: `dir` (a directory), `exec` (a file with an execute bit) or a name with `*` for any run of characters, matched against the whole path; the first line that matches decides |
+| `/dev/plumb/send` | `PORT TEXT` written here becomes the port's message. Refused with the reason when no application has read the port in the last two seconds, or when the port's last message was not taken yet |
+| `/dev/plumb/edit`, `music`, `run`, `files` | the ports: a read gives the waiting message (the path) and a newline, or nothing. An application polls its ports, and that is how the plumber knows it is there |
+
+```
+hamsh$ cat /dev/plumb/rules
+# /dev/plumb/rules: PATTERN PORT [COMMAND when no application reads the port]
+dir files
+*.mp3 music play $file
+*.wav music play $file
+exec run $file
+* edit edit $file
+hamsh$ plumb /sd/music/song.mp3          # flick running: Music opens and plays it
+hamsh$ plumb notes.txt                   # no flick (a PC terminal): the rule's command, `edit notes.txt`
+```
+
+The senders match (`lib/plumb.ad`: `plumb` and Files); the kernel keeps
+the rules' text and carries one message a port. flick reads the four ports
+every turn of its loop and opens what arrives, whoever sent it: a tap in
+Files, or `plumb` typed in its terminal or at the PC. When no application
+reads the port, `plumb` runs the rule's command itself through the shell
+(`$file` is the path), so the same line works at a PC terminal without
+flick. `plumb -p PORT FILE` sends to a port whatever the rules say. The
+plumber's files are `#c/plumb`, so they are in `/dev`. Plan 9 has them at
+`/mnt/plumb`; the boot namespace does not bind them there, because a mount
+point below `/mnt` shows in every listing of `/mnt`, also after `bind DIR
+/mnt`, which is how people (and this tree's tests) use `/mnt`. Who wants
+the name: `bind '#c/plumb' /mnt/plumb`.
+
+Costs on the Teensy 4.1 (12a and 12b together): kernel code +6.4 KB
+(601,896 to 608,288 bytes), kernel data and bss +352 bytes (the sizes of
+32 namespace groups, 8 more device-file slots, the ports' state); from the
+kernel heap 160 bytes a port once it was read and 1 KB for rules that were
+replaced; the `plumb` program 3.3 KB in `/bin`; flick +2.0 KB of code and
+192 bytes, `vi` +0.5 KB, the shell +0.5 KB. Not Plan 9's: messages have no
+attributes, source or working directory (the text is a whole path), a port
+holds one message and has no queue, a reader does not wait (it polls), and
+the rules have no regular expressions and no `plumb start`.
+
 ## 13. Power
 
 Three levels ([`power.md`](power.md)):

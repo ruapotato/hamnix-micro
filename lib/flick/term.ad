@@ -610,6 +610,23 @@ def term_start() -> int32:
         _route(0, "/fd/0")
         _route(1, "/fd/1")
         _route(2, "/fd/2")
+        # the shell's window, for the programs it runs (/dev/wctl: the
+        # size belongs to this process's own namespace group, RFNAMEG above)
+        wm: Array[16, uint8]
+        wm[0] = 115
+        wm[1] = 105
+        wm[2] = 122
+        wm[3] = 101
+        wm[4] = 32
+        wm[5] = cast[uint8](48 + TERM_COLS / 10)
+        wm[6] = cast[uint8](48 + TERM_COLS % 10)
+        wm[7] = 32
+        wm[8] = cast[uint8](48 + tm_rows / 10)
+        wm[9] = cast[uint8](48 + tm_rows % 10)
+        wf: int32 = sys_open_mode("/dev/wctl", 1)
+        if wf >= 0:
+            sys_write(wf, &wm[0], 10)
+            sys_close(wf)
         k: int32 = 3
         while k < 64:
             sys_close(k)

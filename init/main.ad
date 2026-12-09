@@ -17,7 +17,7 @@ from board.config import INIT_STACK
 from board.devices import board_display_start, board_input_start, board_devices_start
 from kernel.printk.printk import printk1, printk2
 from kernel.proc import proc_spawn, proc_waitpid
-from drivers.tty.console import console_rx_enable, console_set_mode, CON_RAW
+from drivers.tty.console import console_rx_enable
 from drivers.flash.flashfs import flashfs_start, flashfs_profile
 from fs.hvfs import vfs_open_stdio, vfs_open, vfs_write, vfs_close, vfs_mkdir, OWRITE, OTRUNC, OCREATE
 
@@ -60,7 +60,8 @@ def init_main(arg: uint64) -> int64:
     vfs_mkdir("/home")
     flashfs_profile()                   # /n/flash/home and /n/flash/etc, if the flash has them (docs/flash.md)
     _usb_conf()                         # the USB port's functions, if /etc/usb.conf names them (docs/usb.md)
-    console_set_mode(CON_RAW)
+    # (the console stays cooked: the shell asks for raw mode itself, through
+    # /dev/consctl, as any program that wants it does)
     boot_mark("init: starting the shell")
     while 1 == 1:
         init_argv[0] = cast[uint64]("/bin/hamsh")

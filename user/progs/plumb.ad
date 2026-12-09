@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- plumb [-p PORT] FILE: open what is named, by the rules of
+# /dev/plumb/rules (docs/handbook.md 12b; drivers/plumb.ad).  The file's
+# path goes to the port of the first rule that matches it; the application
+# that reads the port opens it (flick: the editor, Music, the terminal).
+# When no application reads the port (a PC terminal, no flick), plumb runs
+# the rule's command itself, in the shell: `plumb notes.txt` is then
+# `edit notes.txt`.  -p PORT sends to that port whatever the rules say.
+# Status: 0 sent (or the command's status), 1 no rule or nobody to take it,
+# 2 usage.
+
+from lib.plumb import pl_kind, pl_route, pl_send, PL_NONE
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_getcwd(buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+
+pb_argv: Array[4, uint64]
+pb_envp: Array[1, uint64]
+
+
+def _len(s: Ptr[uint8]) -> uint64:
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def _say(s: Ptr[uint8]):
+    sys_write(2, s, _len(s))
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    port: Array[16, uint8]
+    cmd: Array[256, uint8]
+    path: Array[192, uint8]
+    forced: Ptr[uint8] = cast[Ptr[uint8]](0)
+    i: int32 = 1
+    if argc >= 4 and cast[Ptr[uint8]](argv[1])[0] == 45 and cast[Ptr[uint8]](argv[1])[1] == 112 and cast[Ptr[uint8]](argv[1])[2] == 0:
+        forced = cast[Ptr[uint8]](argv[2])
+        i = 3
+    if argc != i + 1:
+        _say("usage: plumb [-p PORT] FILE\n")
+        return 2
+    a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+    # the whole path: the application that takes it has another directory
+    o: uint64 = 0
+    if a[0] != 47 and pl_kind(a) != PL_NONE:
+        g: int64 = sys_getcwd(&path[0], 120)
+        if g > 0:
+            o = _len(&path[0])
+            if o > 0 and path[o - 1] != 47:
+                path[o] = 47
+                o = o + 1
+    k: uint64 = 0
+    while a[k] != 0 and o < 190:
+        path[o] = a[k]
+        o = o + 1
+        k = k + 1
+    path[o] = 0
+    if a[k] != 0:
+        _say("plumb: the name is too long\n")
+        return 1
+    cmd[0] = 0
+    if pl_route(&path[0], pl_kind(&path[0]), &port[0], &cmd[0], 256) == 0:
+        if forced == cast[Ptr[uint8]](0):
+            _say("plumb: no rule of /dev/plumb/rules matches ")
+            _say(&path[0])
+            _say("\n")
+            return 1
+    pn: Ptr[uint8] = &port[0]
+    if forced != cast[Ptr[uint8]](0):
+        pn = forced
+        cmd[0] = 0
+    r: int32 = pl_send(pn, &path[0])
+    if r == 0:
+        return 0
+    if r == -2 and cmd[0] != 0:
+        # nobody reads the port: the rule's command, run by the shell
+        pb_argv[0] = cast[uint64]("hamsh")
+        pb_argv[1] = cast[uint64]("-c")
+        pb_argv[2] = cast[uint64](&cmd[0])
+        pb_argv[3] = 0
+        pb_envp[0] = 0
+        sys_execve_env("/bin/hamsh", &pb_argv[0], &pb_envp[0])
+        _say("plumb: cannot start the shell for the rule's command\n")
+        return 1
+    _say("plumb: ")
+    _say(pn)
+    if r == -2:
+        _say(": no application reads that port\n")
+    elif r == -16:
+        _say(": the port's last message was not taken yet\n")
+    elif r == -22:
+        _say(": no such port (edit, music, run, files)\n")
+    else:
+        _say(": cannot send\n")
+    return 1

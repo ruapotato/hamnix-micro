@@ -14037,6 +14037,16 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # or one of its peers; if we don't see this, control never reached
     # main() at all (call from _start in runtime.S broke).
     _dbg_stage(cast[Ptr[uint8]]("[hamsh:stage-01] main-enter\n"))
+    # The shell edits its line itself: it asks for the console's raw mode
+    # the Plan 9 way, by writing "rawon" to /dev/consctl (until 2026-12-08
+    # the kernel's init set the mode for it before starting it).  Only when
+    # its input is the console: a shell on a pipe or a 9P file has no line
+    # discipline to turn off.
+    if sys_fdslot_kind(0, 0) == DEVFD_CONS:
+        ccfd: int32 = sys_open_mode(cast[Ptr[uint8]]("/dev/consctl"), 1)
+        if ccfd >= 0:
+            sys_write(ccfd, cast[Ptr[uint8]]("rawon"), 5)
+            sys_close(ccfd)
     _stack_init(argc, argv)
     if sb_init() == 0:
         write_str(2, "hamsh: a line buffer is larger than SH_SB_EMERG_WORDS (boards/<board>/shell.ad)\n")

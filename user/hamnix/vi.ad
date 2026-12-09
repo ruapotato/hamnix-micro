@@ -832,11 +832,40 @@ def feed_movement_key(hjkl: uint8):
                 clamp_col()
 
 
+# The window: /dev/wctl says "COLS ROWS" (the panel's console, flick's
+# terminal, or what a PC terminal was said to be); the last row is the
+# status line's.  Without the file the sizes stay 80 x 24 + 1.
+def win_size():
+    fd: int32 = sys_open(cast[Ptr[char]]("/dev/wctl"))
+    if fd < 0:
+        return
+    b: Array[24, uint8]
+    n: int64 = sys_read(fd, &b[0], 23)
+    sys_close(fd)
+    if n <= 0:
+        return
+    c: uint64 = 0
+    r: uint64 = 0
+    i: int64 = 0
+    while i < n and b[i] >= 48 and b[i] <= 57:
+        c = c * 10 + cast[uint64](b[i] - 48)
+        i = i + 1
+    while i < n and b[i] == 32:
+        i = i + 1
+    while i < n and b[i] >= 48 and b[i] <= 57:
+        r = r * 10 + cast[uint64](b[i] - 48)
+        i = i + 1
+    if c >= 20 and c <= 250 and r >= 4 and r <= 200:
+        SCREEN_COLS = c
+        SCREEN_ROWS = r - 1
+
+
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if argc < 2:
         write_cstr(2, cast[Ptr[uint8]]("vi: usage: vi FILE\n"))
         return 1
     fname = cast[Ptr[char]](argv[1])
+    win_size()
     if rows_have(1) == 0:
         write_cstr(2, cast[Ptr[uint8]]("vi: out of memory\n"))
         return 1

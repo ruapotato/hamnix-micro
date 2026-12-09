@@ -11,6 +11,20 @@
 #   /dev/i2c/0/ctl, /dev/i2c/0/data     the I2C bus (drivers/i2c/i2cfs.ad)
 #   /dev/consctl      write: "rawon", "rawoff", "wireon", "wireoff": the
 #                     console's mode (drivers/tty/console.ad)
+#   /dev/wctl         read: "COLS ROWS\n", the size in characters of the
+#                     terminal the reading process writes to; write:
+#                     "size COLS ROWS" says it, for the writer's namespace
+#                     group (and the groups made from it afterwards): a
+#                     terminal program does that for the shell it starts
+#                     (flick's terminal: 53 columns), a person for the PC's
+#                     terminal (`echo size 120 40 > /dev/wctl`).  A group
+#                     nobody told has the console's: the panel's text
+#                     console where there is one, else 80 x 25.  Plan 9's
+#                     rio answers a window's rectangle here; there are no
+#                     overlapping windows to move, hide or raise, so those
+#                     words are refused
+#   /dev/plumb/...    the plumber (drivers/plumb.ad): rules, send, and the
+#                     ports edit, music, run
 #   /dev/ticks        read: the kernel's clock in milliseconds since it
 #                     started, as a decimal number and a newline (the
 #                     clock /dev/gpioev's lines are stamped with)
@@ -26,9 +40,12 @@ from kernel.power import power_render, power_ctl
 from drivers.tty.console import console_ctl
 from drivers.i2c.i2cfs import i2cfs_init
 from drivers.tty.muxfs import muxfs_init
-from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, DtOut, dt_u, dt_c
+from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_u, dt_c
 from kernel.sched.core import sched_now
 from kernel.print import kmesg_read, kmesg_write
+from kernel.sched.core import current_thread
+from fs.ns import ns_win
+from drivers.plumb import plumb_init
 
 PW_TEXT: uint64 = 2048
 
@@ -76,6 +93,52 @@ def _ticks_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return devtree_text(&text[0], o.n, buf, n, 0)
 
 
+# The console's own size, for a group nobody told one: a display's text
+# console says its (drivers/display/ccon.ad), else 80 x 25: what the
+# programs took a PC terminal to be before there was this file (vi: 24
+# rows of text and its status line).
+wctl_default: uint32 = 1638480       # 80 | 25 << 16 (a global takes a literal)
+
+
+def wctl_set_default(cols: uint32, rows: uint32):
+    if cols != 0 and rows != 0 and cols < 1000 and rows < 1000:
+        wctl_default = cols | (rows << 16)
+
+
+def _wctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    w: uint32 = ns_win[current_thread()[0].nsg]
+    if w == 0:
+        w = wctl_default
+    text: Array[16, uint8]
+    o: DtOut
+    o.p = &text[0]
+    o.n = 0
+    o.cap = 16
+    dt_u(&o, cast[uint64](w & 0xFFFF))
+    dt_c(&o, 32)
+    dt_u(&o, cast[uint64](w >> 16))
+    dt_c(&o, 10)
+    return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+def _wctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    if dt_word(&s, "size") == 0:
+        return dt_fail(-22, "wctl: size COLS ROWS (there are no windows to move, hide or raise)")
+    ok: uint32 = 1
+    c: uint64 = dt_num(&s, 0, &ok)
+    r: uint64 = 0
+    if ok != 0:
+        r = dt_num(&s, 0, &ok)
+    if ok == 0 or dt_end(&s) == 0 or c == 0 or r == 0 or c > 999 or r > 999:
+        return dt_fail(-22, "wctl: size COLS ROWS, each 1 to 999")
+    ns_win[current_thread()[0].nsg] = cast[uint32](c) | (cast[uint32](r) << 16)
+    return cast[int64](n)
+
+
 def _km_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     return cast[int64](kmesg_read(buf, n, pos))
 
@@ -92,3 +155,5 @@ def devfiles_init():
     devtree_add("power/ctl", cast[uint64](&_pw_rd), cast[uint64](&_pw_wr), 0)
     i2cfs_init()
     muxfs_init()
+    devtree_add("wctl", cast[uint64](&_wctl_rd), cast[uint64](&_wctl_wr), 0)
+    plumb_init()

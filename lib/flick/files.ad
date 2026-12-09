@@ -10,9 +10,11 @@
 #                             type (folder, text, audio, program, device),
 #                             the name, the size and the date where known
 #   touch:                    drag or fling to scroll; tap opens (a folder
-#                             in place; text and ctl files in the editor;
-#                             .wav and .mp3 in Music; a program runs in the
-#                             terminal); a long press gives the menu (open,
+#                             in place; anything else goes where the
+#                             plumber's rules say, /dev/plumb/rules: text
+#                             and ctl files to the editor, .wav and .mp3
+#                             to Music, a program to the terminal); a long
+#                             press gives the menu (open,
 #                             rename, delete, copy, cut, and for the folder
 #                             new folder, new file, paste here); the menu
 #                             button gives the folder's part of it
@@ -35,6 +37,7 @@
 # (lib/flick/fheap.ad), there only while the app is open.
 
 from lib.flick.sb import op_fill, op_filla, op_rfill, op_rfilla, op_text, op_textn, op_textc, op_icon, op_clip, put_u, put_s, slen, sb_sc
+from lib.plumb import pl_route, pl_send, PL_FILE, PL_EXEC
 from lib.flick.fheap import fh_files_want, fh_ptr, FH_CLIP, clip_set, clip_text, clip_n, clip_kind, clip_clear, CLIP_COPY, CLIP_CUT
 
 extern def sys_open(path: Ptr[char]) -> int32
@@ -434,6 +437,13 @@ def fx_open() -> int32:
     return 0                            # listed when it comes to the front (fx_refresh)
 
 
+# The folder `path` shown (a directory plumbed to the port files).
+def fx_goto(path: Ptr[uint8]):
+    _cpy(&fx_path[0], path, 128)
+    if fx_tmp != cast[Ptr[uint8]](0):
+        _list(cast[Ptr[uint8]](0))
+
+
 # The folder read again, where it was scrolled to (Files came to the front:
 # what the editor or the terminal changed shows).
 def fx_refresh():
@@ -488,16 +498,23 @@ def _open(k: uint32):
     if t == T_DIR:
         _cpy(&fx_path[0], &fx_target[0], 128)
         _list(cast[Ptr[uint8]](0))
-    elif t == T_AUDIO:
-        fx_act = FX_PLAY
-    elif t == T_PROG:
-        fx_act = FX_RUN
     elif t == T_DEV and _ends(nm, "ctl") == 0:
         # reading most devices waits for input (a key, a pin, a pipe), and
         # flick must not wait: a ctl file answers at once
         _msg(nm, " is a device: use the terminal", 1)
     else:
-        fx_act = FX_EDIT
+        # the plumber's rules say where it goes (/dev/plumb/rules: a sound
+        # file to Music, a program to the terminal, the rest to the
+        # editor); flick reads the ports and opens it (plumb_poll)
+        pk: uint32 = PL_FILE
+        if t == T_PROG:
+            pk = PL_EXEC
+        port: Array[16, uint8]
+        cmd: Array[4, uint8]
+        if pl_route(&fx_target[0], pk, &port[0], &cmd[0], 4) == 0:
+            _msg("no rule of /dev/plumb/rules for ", nm, 1)
+        elif pl_send(&port[0], &fx_target[0]) != 0:
+            _msg("the plumber could not send to ", &port[0], 1)
 
 
 # ---- changes ---------------------------------------------------------------------

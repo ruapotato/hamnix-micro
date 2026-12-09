@@ -87,6 +87,10 @@ class NsGroup:
 
 
 ns_groups: Array[32, NsGroup]
+# The window of a group's terminal, columns | rows << 16 (0: not said, the
+# console's): what /dev/wctl answers a process of the group (drivers/
+# devfiles.ad).  A new group starts with its parent's.
+ns_win: Array[32, uint32]
 ns_lock: Mutex
 ns_ready: uint32 = 0
 # Statistics (reported by /proc/meminfo and the tests).
@@ -313,6 +317,7 @@ def ns_split(src: uint32, clean: uint32) -> int32:
         s[0].ref = s[0].ref + 1
         ns_groups[g].tab = ns_groups[src].tab
     ns_groups[g].ref = 1
+    ns_win[g] = ns_win[src]
     mutex_unlock(&ns_lock)
     return cast[int32](g)
 

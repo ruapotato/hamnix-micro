@@ -1011,6 +1011,11 @@ expect "plumb: the built-in rules send sound files to Music" $S '^\*\.mp3 music 
 expect "plumb: the rules can be replaced" $S '^\*\.txt edit echo plumbed-by-rule \$file$'
 expect "plumb: no application reads the port: plumb runs the rule's command, \$file the path" $S '^plumbed-by-rule /tmp/pl\.txt$'
 expect "plumb: ... with the command's status" $S '^plumb-cmd 0$'
+# the shell plumb starts for the rule's command (hamsh -c) prints nothing of
+# its own: until 2026-12-08 its five bring-up marks ([hamsh:_start hit],
+# [hamsh:stage-01] .. 04) came before the command's output on the terminal
+nmarks="$(awk '/^\*\.txt edit echo plumbed-by-rule / { on = 1; n = 0; next } on && /^\[hamsh:/ { n++ } /^plumb-cmd 0$/ { if (on) { print n + 0; exit } }' $S)"
+[ "$nmarks" = 0 ] && ok "plumb: ... and nothing of the shell that ran it (no bring-up marks on the terminal)" || bad "plumb: the rule's command came with ${nmarks:-no transcript: ?} lines of the shell's bring-up marks ([hamsh:...])"
 [ "$(grep -c '^plumbed-by-rule /tmp/pl\.txt$' $S)" = 2 ] && ok "plumb: a relative name is sent as the whole path" || bad "plumb: 'cd /tmp ; plumb pl.txt' did not plumb /tmp/pl.txt"
 expect "plumb: a name no rule matches is refused" $S '^plumb: no rule of /mnt/plumb/rules matches /tmp/both$'
 expect "plumb: ... status 1" $S '^plumb-norule 1$'

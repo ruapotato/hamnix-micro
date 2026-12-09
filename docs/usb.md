@@ -221,6 +221,45 @@ been the suite's recurring failure on a loaded PC):
   before it opens the port afresh, and waits for the driver's events
   (`port_open`, `port_opens` in `/dev/usb/stats`, the controller off) instead
   of fixed pauses.
+* The **echo checks wait in the device's clocks** (2026-12-08), not the
+  PC's. The filter remembers the first bytes printed after a line was
+  still, for 200 ms on the UART and 200 of the host's frames on USB, and
+  forgets them only when both are over. The test left the lines still for
+  half a second of the PC's time before it switched an echo on; on a loaded
+  PC that was fewer than 200 frames (the stand-in host's frames are paced by
+  the device and come as its process gets to run), the last command's
+  output was still the remembered head, and the echo of the next key's
+  redraw was not its echo: the CR LF was given back as two Enters and the
+  rest typed in (the 300 ms check, and once the UART's: 9 runs of this part
+  in 82 at load 40 on 12 processors, 9 in 36 on the commit before the
+  console's last changes, none in 24 at load 20). Now the test asks the
+  device for its milliseconds and the frames it has seen (`sysbus.usbd
+  DeviceClock`: the model answers over the link) and waits for 300 of each
+  with no byte on either line (`still()`); a typed command's end is its
+  prompt and then such a stillness, not "nothing for 0.5 s here" (which
+  once came in the middle of the typing: the reference session ended at
+  `x = 6 ; e`); and the one burst is let go by the test (the command loops
+  until `/dev/usb/stats` counts one more SETUP, which the host sends once
+  the echo is on and the lines are still) instead of coming after `sleep
+  5`, within which the echo had to be switched on. Nothing the checks
+  assert changed. These were faults in the test: a real host's frames are
+  milliseconds.
+* **A muted line's silence is counted in the line's clock** (2026-12-08; a
+  fix in the system). A muted line is heard again at the first byte after
+  half a second of silence, "after which nothing can be an echo any more".
+  That half second was the device's, while an echo comes back in the
+  host's time: the stalled host took the burst, and in a later packet the
+  prompt after it; the burst's echo muted the line, the prompt's echo came
+  a second later, counted as a byte after the silence, and was typed in;
+  its redraws were echoed in turn (the "one burst" check, 1 run in 48 at
+  load 40 once the waits above were the device's, and the likely cause of
+  the failure this was looked into for). The silence and the most a muted
+  line may drop (2 s) are now the line's clock, the host's frames on USB,
+  with 5 s of the device's for a clock that has stopped, as the window and
+  the hold have been since 2026-12-05. The test has the host stop when its
+  echo is out (`sysbus.usbd Stall echo`) and send a command 600 of the
+  device's milliseconds and none of its frames later: dropped; on the code
+  before, typed in and run, every time.
 * The **full last packet** is made certain (`HoldIn`: the host does not poll
   the console's endpoint while a line is written), not hoped for.
 * The console's writer counts the host's **idle frames from its last packet

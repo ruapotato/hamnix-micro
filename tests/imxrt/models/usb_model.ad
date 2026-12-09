@@ -96,6 +96,11 @@ ub_otg_is: uint32 = 0                 # OTGSC's interrupt status bits (16..22)
 ub_masks: uint32 = 0                  # endpoint enables sent to the host last
 ub_rules: uint32 = 0
 ub_frames_in: uint32 = 0
+ub_sof_n: uint32 = 0                  # the host's frames this model was told of ('F'), all of them
+# The system's milliseconds, for a test that must wait in the device's time
+# (tests/imxrt/usbsys/devices.ad sets it; 0 without it)
+ub_ms_fn: Fn[uint64]
+ub_ms_set: uint32 = 0
 ub_frindex: uint32 = 0
 ub_bye: uint32 = 0                    # 2: the host answered the last word ('B' -> 'b')                # FRINDEX: the host's start-of-frame packets ('F'), 8 microframes each
 ub_n_cin: uint32 = 0                  # IN dTDs primed on cached memory (their lines checked)
@@ -715,6 +720,7 @@ def _frame(p: Ptr[uint8], n: uint32):
         _vbus(cast[uint32](d[0]))
     elif t == 0x46:                     # 'F' start-of-frame packets: FRINDEX moves that many frames (8 microframes each)
         ub_frindex = (ub_frindex + 8 * cast[uint32](d[0])) & 0x3FFF
+        ub_sof_n = ub_sof_n + cast[uint32](d[0])
         _send(0x66, 0, cast[Ptr[uint8]](0), 0)    # 'f': taken (the host paces its frames by these: the link is slow)
     elif t == 0x62:                     # 'b' the host has everything sent before 'B'
         ub_bye = 2
@@ -740,14 +746,22 @@ def _frame(p: Ptr[uint8], n: uint32):
     elif t == 0x4F:                     # 'O' OUT: pid, data
         _out(ep & 7, cast[uint32](d[0]), &d[1], n - 7)
     elif t == 0x5A:                     # 'Z' the model's counters
-        z: Array[24, uint8]
+        z: Array[32, uint8]
         _put32(&z[0], ub_rules)
         _put32(&z[4], ub_n_cin)
         _put32(&z[8], ub_n_cout)
         _put32(&z[12], ub_seq)
         _put32(&z[16], ub_n_err)
         _put32(&z[20], ub_frames_in)
-        _send(0x5A, 0, &z[0], 24)
+        # ... and the device's two clocks as they are now: its milliseconds
+        # and the frames it has seen (what the console's echo filter counts
+        # its lines in: a test waits in these, not in the PC's time)
+        ms: uint32 = 0
+        if ub_ms_set != 0:
+            ms = cast[uint32](ub_ms_fn())
+        _put32(&z[24], ms)
+        _put32(&z[28], ub_sof_n)
+        _send(0x5A, 0, &z[0], 32)
     elif t == 0x49:                     # 'I' IN tokens: a mask of endpoints, packets each
         i: uint32 = 0
         while i < 8:

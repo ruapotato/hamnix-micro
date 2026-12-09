@@ -29,7 +29,10 @@ feather-legacy) run with RENODE pointing here (tests/imxrt/usbsys.sh).  It
     Speed (0 full, 2 high), BusReset (a reset of the host's own and the
     enumeration again), ZlpIn EP, StallIn EP, StallOut EP (counts),
     ModelStats (the model's rules, IN and OUT dTDs on cached memory checked,
-    cache operations seen, dTDs ended in error, frames from the host).
+    cache operations seen, dTDs ended in error, frames from the host);
+    and DeviceClock (the device's milliseconds and the frames it has seen,
+    read from it: what a test waits in when the device must be left still),
+    Stall echo | false and Stalled (a host that stops once its echo is out).
 
 Besides what the C# model's host does, this host keeps data toggles both
 ways (a wrong one is a BAD line), offers high speed at every bus reset (the
@@ -112,6 +115,8 @@ class Host:
         self.frames = 0                  # frames that happened (a control request's time limit counts these)
         self.tty_echo = False            # TtyEcho: the console's port echoes what it gets, as Linux's line discipline does
         self.tty_echo_stall = 0.0        # TtyEcho true MS: this host's USB side stops MS ms (no frames, nothing sent) before each echo
+        self.stall = 0                   # Stall echo: 1 = stop (no frames, nothing sent) once the echo queued has all been sent and taken;
+                                         # 2 = stopped, until Stall false
         self.frozen_until = 0.0          # ... until when (the UART goes on)
         self.hold_in = False             # HoldIn: the console's IN endpoint not polled (what the device writes stays in its ring)
         self.sof = 0                     # frames not yet told to the device ('F')
@@ -211,6 +216,7 @@ class Host:
         if t == "Z":
             import struct
             self.model_stats = struct.unpack("<6I", p[:24])
+            self.dev_clock = struct.unpack("<2I", p[24:32]) if len(p) >= 32 else (0, 0)
             return
         if t == "Q":
             self.addr_seen = p[0]
@@ -573,6 +579,10 @@ class Host:
             return
         if self.frozen_until and time.monotonic() < self.frozen_until:
             return                                # stalled (TtyEcho true MS): no frame, no packet
+        if self.stall == 1 and self.bytes_to > self.stall_from and not self.hostOut and all(x is None for x in self.out_busy) and not self.out_pending_retry:
+            self.stall = 2                        # the echo has gone and was taken: stopped from here (Stall echo)
+        if self.stall == 2:
+            return
         if self.f_sent - self.f_acked >= F_AHEAD:
             return                                # the link is full: this frame does not happen yet
         self.frames += 1
@@ -740,6 +750,17 @@ class Fake:
                 h.resume()
             elif c == "Probe":
                 h.probe()
+            elif c == "Stall" and len(w) >= 3:
+                # Stall echo: this host stops (no frames, nothing sent) as soon
+                # as what it has queued for the console (its echo) has been
+                # sent and taken, however long that takes; Stall false: it
+                # goes on.  What the test sends on the USB line meanwhile is
+                # queued, and reaches the device late in the device's time and
+                # at once in this host's frames, whatever the PC's load.
+                h.stall = 1 if w[2] == "echo" else 0
+                h.stall_from = h.bytes_to
+            elif c == "Stalled":
+                out = str(1 if h.stall == 2 else 0)
             elif c == "TtyEcho" and len(w) >= 3:
                 h.tty_echo = w[2] == "true"
                 h.tty_echo_stall = int(w[3]) / 1000.0 if len(w) >= 4 else 0.0
@@ -774,10 +795,10 @@ class Fake:
                            "BytesFromDevice": h.bytes_from, "EmptyPackets": h.empty}[c])
             elif c == "Speed":
                 out = str(h.speed if h.speed is not None else -1)
-            elif c == "ModelStats":
+            elif c in ("ModelStats", "DeviceClock"):
                 h.model_stats = None
                 h.frame("Z", 0, b"")
-                end = time.monotonic() + 5
+                end = time.monotonic() + (5 if c == "ModelStats" else 60)
                 while h.model_stats is None and time.monotonic() < end:
                     q = self.conn.get("qlink")
                     if q is None:
@@ -789,7 +810,16 @@ class Fake:
                             break
                         self.linkbuf += d
                         self.parse_link()
-                out = '"%s"' % (" ".join(str(x) for x in h.model_stats) if h.model_stats else "none")
+                if c == "ModelStats":
+                    out = '"%s"' % (" ".join(str(x) for x in h.model_stats) if h.model_stats else "none")
+                else:
+                    # the device's own clocks, read from it: its milliseconds and
+                    # the frames it has seen of ours.  A test that must leave the
+                    # console's lines still for the echo filter's window waits in
+                    # these: the PC's time says little about either on a loaded
+                    # PC (frames are paced by the device and come as this process
+                    # gets to run: under load a few hundred a second).
+                    out = "%d %d" % h.dev_clock if h.model_stats else "none"
             elif c == "BusReset":
                 h.bus_reset()
             elif c in ("ZlpIn", "StallIn", "StallOut") and len(w) >= 3:
@@ -833,7 +863,13 @@ class Fake:
                     continue                     # closed above: replaced by a new client in this round
                 name = name[0]
                 try:
-                    d = s.recv(65536)
+                    # (never waited for: a monitor command handled earlier in
+                    # this round may have read what select saw on the link --
+                    # ModelStats and DeviceClock wait for the model's answer
+                    # there -- and a read that waits then stops this host for
+                    # good when the device has nothing more to say: "the
+                    # monitor does not answer")
+                    d = s.recv(65536, socket.MSG_DONTWAIT)
                 except BlockingIOError:
                     continue
                 except OSError:

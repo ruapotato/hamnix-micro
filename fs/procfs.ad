@@ -283,6 +283,15 @@ def proc_threads_pid(rel: Ptr[uint8]) -> uint32:
     return pid
 
 
+# "<pid>/fd" of a process -> pid, else 0 (rendered by fs/hvfs.ad, which
+# holds the descriptors).
+def proc_fd_pid(rel: Ptr[uint8]) -> uint32:
+    pid: uint32 = _pid_sub(rel, "/fd")
+    if pid == 0 or _is_proc(pid) == 0:
+        return 0
+    return pid
+
+
 # The bytes of a process thread's own stack used so far: the stack was
 # given cleared (lib/thread.ad), so the lowest non-zero word above the guard
 # is the high-water mark.

@@ -110,7 +110,7 @@ sh 'sleep 1'
 frame files-fling
 touch_ tap 22 42                        # /
 touch_ tap 160 "$(frow 1)"              # /dev
-touch_ tap 160 "$(frow 4)"              # /dev/power
+touch_ tap 160 "$(frow 5)"              # /dev/power (the sixth folder since /dev/plumb, 2026-12-08)
 touch_ tap 160 "$(frow 0)"              # ctl: in the editor
 sh 'sleep 1'
 frame editor-ctl

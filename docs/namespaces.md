@@ -194,6 +194,12 @@ canonical, and then:
 1. The deepest bound name that covers the path is found (`/tmp/x` covers
    `/tmp/x/greeting`; `/` covers everything else). A path that nothing
    covers does not exist: there is no global root behind the namespace.
+   A name that was bound below a name which was bound anew afterwards
+   (`bind A /mnt/x`, then `bind DIR /mnt`) is out of sight while that
+   later bind stands: `/mnt` is DIR, as in Plan 9; `unmount /mnt` brings
+   `/mnt/x` back (since 2026-12-08; a union bind, `-a` or `-b`, hides
+   nothing, and neither does a bind of `/`: names bound before the root
+   stay).
 2. The bindings at that name are the union. Each member turns the path into
    a server name by replacing the covered part: `#t/tmp/a/greeting`.
 3. The members are asked in search order whether the name exists; the first
@@ -222,7 +228,7 @@ duplicated only when one of its users binds or unmounts.
 |--|--|
 | per thread: its group number | 4 (in the thread table; a thread's entry is 864 bytes in all) |
 | namespace groups | 8 each, 32 of them: 256 bytes of static data |
-| the boot namespace, 7 binds | 122 bytes of table |
+| the boot namespace, 9 binds (the six of every board, the card, the network, the plumber; 7 before them) | 184 bytes of table (122) |
 | a process that inherits its namespace (`RFNAMEG` or not) | 0 bytes of heap |
 | the first bind in an inherited namespace (a private copy) | one heap block: 16 bytes of header plus the table, rounded up to 64; 224 bytes of heap for 8 binds |
 | one more bind | 9 bytes + the two names + 3 (30 bytes for `/tmp/nsu` -> `#t/tmp/nsb`); the block grows by 64 bytes when it is full |

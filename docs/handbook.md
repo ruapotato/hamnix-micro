@@ -1397,6 +1397,18 @@ bind '#d' /fd
   path, and for the n-th member at that name rewrite the path by
   replacing the covered part. `fs/hvfs.ad` asks for members in turn and
   probes whether each has the file.
+* **A name bound anew hides what was bound below it before** (since
+  2026-12-08, as in Plan 9): after `bind '#c/plumb' /mnt/plumb` and then
+  `bind DIR /mnt`, `/mnt` is DIR and nothing else: `plumb` is not listed
+  there and `/mnt/plumb/rules` is DIR's or does not exist. The deeper
+  binding is not removed; `unmount /mnt` brings it back. A name bound
+  below afterwards is a name in the new tree and is seen; a union bind
+  (`-a`, `-b`) replaces nothing and hides nothing, and neither does a
+  bind of `/` itself: the root is the name that covers what no other name
+  does, and a namespace made from nothing has names before it has a root
+  (the shell gives it `/fd` first). Before, the deeper
+  name stayed in sight whatever was bound above it later, which no other
+  system with mount points does.
 
 **Who shares what.** Every thread holds a *group* number. `spawn` and
 plain `rfork(RFPROC)` put the child in the parent's group: a bind by

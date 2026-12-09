@@ -497,6 +497,41 @@ def _match_len(e: Ptr[uint8], input: Ptr[uint8]) -> uint32:
     return 0
 
 
+# Is the entry at `off` out of sight?  A name that was bound BELOW a name
+# which was afterwards bound anew (MREPL) is: `bind '#c/plumb' /mnt/plumb`,
+# then `bind DIR /mnt`: /mnt is DIR now, and /mnt/plumb is DIR's plumb or
+# nothing, as in Plan 9, where a mount point is a place in the tree that
+# was there when it was mounted on, and a replacing bind puts another tree
+# in front of it.  (Until 2026-12-08 the deeper name stayed: it was listed
+# in DIR and led to the old target.)  The entry is not removed: `unmount
+# /mnt` takes the replacing bind away and the name below is back, as in
+# Plan 9.  A name bound below AFTER the replacing bind is a name in the new
+# tree and is seen; a union bind (-a, -b) replaces nothing and hides
+# nothing.  Nor does a bind of the root: `/` is not a place in a tree here
+# but the name that covers what no other name does, a namespace has names
+# before it has a root (`ns clean { bind '#r' /bin ; ... }`, and the shell
+# gives a clean namespace its /fd before the user's binds, `bind DIR /`
+# among them, are made), and they stay.  The table is in the order the
+# binds were made, so "afterwards" is "further on in the table".
+def _hidden(t: Ptr[NsTab], off: uint32) -> uint32:
+    e: Ptr[uint8] = _at(t, off)
+    fp: Ptr[uint8] = _e_from(e)
+    fl: uint32 = cast[uint32](e[6])
+    o: uint32 = off + _e_size(e)
+    while o < t[0].len:
+        r: Ptr[uint8] = _at(t, o)
+        rl: uint32 = cast[uint32](r[6])
+        if (cast[uint32](r[2]) & MORDER) == MREPL and rl < fl and rl > 1:
+            rp: Ptr[uint8] = _e_from(r)
+            k: uint32 = 0
+            while k < rl and rp[k] == fp[k]:
+                k = k + 1
+            if k == rl and fp[rl] == 47:
+                return 1
+        o = o + _e_size(r)
+    return 0
+
+
 # Depth of the deepest bound name covering `input`: that name is the
 # namespace point, and the entries bound exactly there are its union.
 def _best_len(t: Ptr[NsTab], input: Ptr[uint8]) -> uint32:
@@ -505,7 +540,7 @@ def _best_len(t: Ptr[NsTab], input: Ptr[uint8]) -> uint32:
     while off < t[0].len:
         e: Ptr[uint8] = _at(t, off)
         m: uint32 = _match_len(e, input)
-        if m > best:
+        if m > best and _hidden(t, off) == 0:
             best = m
         off = off + _e_size(e)
     return best
@@ -530,7 +565,7 @@ def _pick(t: Ptr[NsTab], input: Ptr[uint8], blen: uint32, nth: uint32, mask: uin
         off: uint32 = 0
         while off < t[0].len:
             e: Ptr[uint8] = _at(t, off)
-            if _band(e) == band and _match_len(e, input) == blen and (mask == 0 or (cast[uint32](e[2]) & mask) != 0):
+            if _band(e) == band and _match_len(e, input) == blen and (mask == 0 or (cast[uint32](e[2]) & mask) != 0) and _hidden(t, off) == 0:
                 cnt = cnt + 1
             off = off + _e_size(e)
         if nth < cnt:
@@ -540,7 +575,7 @@ def _pick(t: Ptr[NsTab], input: Ptr[uint8], blen: uint32, nth: uint32, mask: uin
             off = 0
             while off < t[0].len:
                 e2: Ptr[uint8] = _at(t, off)
-                if _band(e2) == band and _match_len(e2, input) == blen and (mask == 0 or (cast[uint32](e2[2]) & mask) != 0):
+                if _band(e2) == band and _match_len(e2, input) == blen and (mask == 0 or (cast[uint32](e2[2]) & mask) != 0) and _hidden(t, off) == 0:
                     if want == 0:
                         return e2
                     want = want - 1
@@ -634,7 +669,7 @@ def ns_is_point(g: uint32, path: Ptr[uint8]) -> uint32:
     off: uint32 = 0
     while off < t[0].len and r == 0:
         e: Ptr[uint8] = _at(t, off)
-        if _eq(_e_from(e), path) != 0:
+        if _eq(_e_from(e), path) != 0 and _hidden(t, off) == 0:
             r = 1
         off = off + _e_size(e)
     mutex_unlock(&ns_lock)
@@ -660,8 +695,9 @@ def ns_line_in(buf: Ptr[uint8], n: uint64, name: Ptr[uint8], nl: uint32) -> uint
 # Append a "NAME\n" line to buf[0..start) for every mount point that is, or
 # lies below, an immediate child of directory `dir`, unless the name is
 # listed already (Hamnix's chan_dir_mount_children): a bound name shows up
-# in its parent's listing although no file system holds it.  Returns the new
-# length.
+# in its parent's listing although no file system holds it.  Not the names
+# out of sight (_hidden: bound below a name that was bound anew since).
+# Returns the new length.
 def ns_children(g: uint32, dir: Ptr[uint8], buf: Ptr[uint8], cap: uint64, start: uint64) -> uint64:
     dl: uint32 = _len(dir)
     root: uint32 = 0
@@ -683,6 +719,8 @@ def ns_children(g: uint32, dir: Ptr[uint8], buf: Ptr[uint8], cap: uint64, start:
                 k = k + 1
             if k == dl and fp[k] == 47:
                 cs = dl + 1
+        if cs != 0 and _hidden(t, off) != 0:
+            cs = 0
         if cs != 0:
             cl: uint32 = 0
             while fp[cs + cl] != 0 and fp[cs + cl] != 47:

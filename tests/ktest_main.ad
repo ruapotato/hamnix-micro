@@ -2624,6 +2624,47 @@ def ns_thread(arg: uint64) -> int64:
     return 0
 
 
+# A name bound below a name that is afterwards bound anew is out of sight
+# (fs/ns.ad _hidden), and back when the replacing bind goes.  In a group of
+# its own.
+def nsh_thread(arg: uint64) -> int64:
+    me: Ptr[Thread] = current_thread()
+    vfs_ns_split(me, 0)
+    vfs_mkdir("/tmp/nh1")
+    vfs_mkdir("/tmp/nh2")
+    vfs_mkdir("/tmp/nhp")
+    ns_put("/tmp/nh1/one", "1")
+    ns_put("/tmp/nh2/two", "2")
+    ns_put("/tmp/nhp/own", "P")
+    ok: uint32 = cast[uint32](vfs_bind("/tmp/nhp/sub", "/tmp/nh1", MREPL) == 0 and ns_is("/tmp/nhp/sub/one", "1") == 1 and ns_is("/tmp/nhp", "own\nsub\n") == 1)
+    check(ok, "ns below: a name bound below a directory is listed in it and leads to its target")
+    # (a union bind at a name nothing was bound at: its members are what was
+    # bound, the directory's own files are not among them; the listing is
+    # not looked at here)
+    ok = cast[uint32](vfs_bind("/tmp/nhp", "/tmp/nh2", MAFTER) == 0 and ns_is("/tmp/nhp/sub/one", "1") == 1 and ns_is("/tmp/nhp/two", "2") == 1 and vfs_unmount("/tmp/nhp", "/tmp/nh2") == 0)
+    check(ok, "ns below: a union bind at the directory hides nothing")
+    ok = cast[uint32](vfs_bind("/tmp/nhp", "/tmp/nh2", MREPL) == 0 and ns_is("/tmp/nhp", "two\n") == 1 and vfs_open("/tmp/nhp/sub/one", OREAD) == -2 and vfs_open("/tmp/nhp/sub", OREAD) == -2 and ns_is("/tmp/nhp/two", "2") == 1)
+    check(ok, "ns below: the directory bound anew (bind DIR POINT) is DIR and nothing else: the name bound below before is neither listed nor reachable")
+    ok = cast[uint32](vfs_bind("/tmp/nhp/late", "/tmp/nh1", MREPL) == 0 and ns_is("/tmp/nhp/late/one", "1") == 1 and ns_is("/tmp/nhp", "two\nlate\n") == 1)
+    check(ok, "ns below: a name bound below afterwards is seen")
+    ok = cast[uint32](vfs_unmount(cast[Ptr[uint8]](0), "/tmp/nhp") == 0 and ns_is("/tmp/nhp/sub/one", "1") == 1 and ns_is("/tmp/nhp", "own\nsub\nlate\n") == 1)
+    check(ok, "ns below: with the replacing bind unmounted the name below is back")
+    # the root bound anew hides nothing: a namespace has names before it has
+    # a root (the shell's clean namespaces: /fd first, the user's `bind DIR /`
+    # after it)
+    ok = cast[uint32](vfs_bind("/", "#t", MREPL) == 0 and ns_is("/tmp/nhp/sub/one", "1") == 1 and ns_is("/dev/null", "") == 1 and ns_is("/tmp/nhp", "own\nsub\nlate\n") == 1)
+    check(ok, "ns below: the root bound anew hides nothing (the names bound before it stay)")
+    vfs_unmount(cast[Ptr[uint8]](0), "/tmp/nhp/sub")
+    vfs_unmount(cast[Ptr[uint8]](0), "/tmp/nhp/late")
+    vfs_unlink("/tmp/nh1/one")
+    vfs_unlink("/tmp/nh2/two")
+    vfs_unlink("/tmp/nhp/own")
+    vfs_unlink("/tmp/nh1")
+    vfs_unlink("/tmp/nh2")
+    vfs_unlink("/tmp/nhp")
+    return 0
+
+
 def test_ns():
     printk0("-- 17. namespaces: per-process mount tables, bind, union directories\n")
     nul: Ptr[uint8] = cast[Ptr[uint8]](0)
@@ -2633,6 +2674,8 @@ def test_ns():
     nt: Ptr[Thread] = thread_create("ns", cast[uint64](&ns_thread), 0, 2, 8192, 0)
     join(nt[0].tid)
     check(cast[uint32](ns_entries() == base and vfs_open("/tmp/nsu/onlya", OREAD) == -2 and ns_is("/tmp/nsa/onlya", "A") == 1 and ns_is("/dev", "console\nnull\nzero\nsd\nkmesg\nticks\nconsctl\npower\ni2c\nmux\nwctl\nplumb\n") == 1), "ns: none of that thread's binds reached the boot namespace")
+    ht: Ptr[Thread] = thread_create("nsh", cast[uint64](&nsh_thread), 0, 2, 8192, 0)
+    join(ht[0].tid)
     check(cast[uint32](ns_tabs_live == tabs0), "ns: a group's table is freed with its last thread")
     code: int64 = run_prog("/bin/ptest", "ns", nul, nul)
     printk1("   ptest ns -> %d\n", cast[uint64](code))

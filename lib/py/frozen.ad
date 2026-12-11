@@ -10,6 +10,8 @@
 
 def py_frozen(name: Ptr[uint8], n: uint64, len_out: Ptr[uint64]) -> Ptr[uint8]:
     # the source of a frozen module, null if there is none
+    if _eq(name, n, "_osenv") != 0 or _eq(name, n, "u_osenv") != 0:
+        return _ret(__osenv(), len_out)
     if _eq(name, n, "asyncio") != 0 or _eq(name, n, "uasyncio") != 0:
         return _ret(_asyncio(), len_out)
     if _eq(name, n, "binascii") != 0 or _eq(name, n, "ubinascii") != 0:
@@ -48,6 +50,10 @@ def _ret(s: Ptr[uint8], len_out: Ptr[uint64]) -> Ptr[uint8]:
         n = n + 1
     len_out[0] = n
     return s
+
+
+def __osenv() -> Ptr[uint8]:
+    return "import os\nclass _Environ:\n def __getitem__(self, k):\n  v = os.getenv(k)\n  if v is None:\n   raise KeyError(k)\n  return v\n def __setitem__(self, k, v):\n  os.putenv(k, v)\n def __delitem__(self, k):\n  if os.getenv(k) is None:\n   raise KeyError(k)\n  os.unsetenv(k)\n def __contains__(self, k):\n  return os.getenv(k) is not None\n def __iter__(self):\n  return iter(self.keys())\n def __len__(self):\n  return len(os._env())\n def keys(self):\n  return [e.split(\"=\", 1)[0] for e in os._env()]\n def values(self):\n  return [e.split(\"=\", 1)[1] for e in os._env()]\n def items(self):\n  return [tuple(e.split(\"=\", 1)) for e in os._env()]\n def get(self, k, d=None):\n  return os.getenv(k, d)\n def setdefault(self, k, d):\n  v = os.getenv(k)\n  if v is None:\n   os.putenv(k, d)\n   return d\n  return v\n def pop(self, k, *d):\n  v = os.getenv(k)\n  if v is None:\n   if d:\n    return d[0]\n   raise KeyError(k)\n  os.unsetenv(k)\n  return v\n def update(self, d):\n  for k in d:\n   os.putenv(k, d[k])\n def copy(self):\n  return dict(self.items())\n def __repr__(self):\n  return \"environ(\" + repr(self.copy()) + \")\"\nenviron = _Environ()\n"
 
 
 def _asyncio() -> Ptr[uint8]:

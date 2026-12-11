@@ -26,6 +26,13 @@ extern def pyport_fclose(fd: int32)
 extern def pyport_fseek(fd: int32, off: int64, whence: int32) -> int64
 extern def pyport_fsop(op: int32, a: Ptr[uint8], b: Ptr[uint8]) -> int64
 extern def pyport_getcwd(buf: Ptr[uint8], n: uint64) -> int64
+# the environment the shell hands to the programs it starts (`export`):
+# op 0 the value of `name` into val (cap bytes): its length, -1 not set;
+# 1 set name=val: 0, -1 no room for another variable, -2 name or value too
+# long; 2 unset: 0.  pyport_env_at: the i-th "NAME=value" into buf: its
+# length, -2 an empty place, -1 past the last
+extern def pyport_env(op: int32, name: Ptr[uint8], val: Ptr[uint8], cap: uint64) -> int64
+extern def pyport_env_at(i: uint64, buf: Ptr[uint8], cap: uint64) -> int64
 
 NM_FILE: uint32 = 580          # .. 599: the file object's methods
 NM_OS: uint32 = 600            # .. 619: os's functions
@@ -396,7 +403,82 @@ def py_file_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
 
 
 def _os_names() -> Ptr[uint8]:
-    return "listdir remove mkdir rename chdir getcwd stat rmdir system uname getenv sync urandom ilistdir unlink get_terminal_size"
+    return "listdir remove mkdir rename chdir getcwd stat rmdir system uname getenv sync urandom ilistdir unlink get_terminal_size putenv unsetenv _env"
+
+
+def _envstr(v: uint32, out: Ptr[uint8], isname: int32) -> int32:
+    # a str argument of getenv/putenv as a C string (255 bytes at most)
+    if (v & 1) != 0 or py_tag(v) != PT_STR:
+        py_raise_c(E_TYPE, "str expected (an environment name or value)")
+        return 0
+    n: uint64 = py_slen(v)
+    if n > 255:
+        py_raise_c(E_VALUE, "environment name or value too long")
+        return 0
+    i: uint64 = 0
+    while i < n:
+        c: uint8 = py_sptr(v)[i]
+        if c == 0 or (isname != 0 and c == 61):
+            py_raise_c(E_VALUE, "illegal environment variable name")
+            return 0
+        out[i] = c
+        i = i + 1
+    out[n] = 0
+    if isname != 0 and n == 0:
+        py_raise_c(E_VALUE, "illegal environment variable name")
+        return 0
+    return 1
+
+
+def _os_env(k: uint32, base: uint64, n: uint64) -> uint32:
+    # os.getenv(name, default=None), os.putenv(name, value),
+    # os.unsetenv(name), os._env() (the "NAME=value" strings; os.environ,
+    # lib/py/frozen/_osenv.py, is made of these four): the shell's own
+    # environment, the one `export` sets and a command started afterwards
+    # gets (since 2026-12-11; getenv answered None before)
+    nm: Array[256, uint8]
+    val: Array[1024, uint8]
+    if k == 18:
+        l: uint32 = py_list_new(8)
+        if l == 0 or py_push(l) == 0:
+            return 0
+        i: uint64 = 0
+        while True:
+            r: int64 = pyport_env_at(i, &val[0], 1023)
+            i = i + 1
+            if r == -1:
+                break
+            if r < 0:
+                continue
+            s: uint32 = py_str_from(PT_STR, &val[0], cast[uint64](r))
+            if s == 0 or py_list_append(py_peek(0), s) == 0:
+                py_pop()
+                return 0
+        return py_pop()
+    if n < 1:
+        return py_raise_c(E_TYPE, "an environment variable's name is missing")
+    if _envstr(py_stk[base], &nm[0], 1) == 0:
+        return 0
+    if k == 10:
+        g: int64 = pyport_env(0, &nm[0], &val[0], 1023)
+        if g < 0:
+            if n > 1:
+                return py_stk[base + 1]
+            return V_NONE
+        return py_str_from(PT_STR, &val[0], cast[uint64](g))
+    if k == 17:
+        pyport_env(2, &nm[0], &val[0], 0)
+        return V_NONE
+    if n < 2:
+        return py_raise_c(E_TYPE, "putenv(name, value)")
+    if _envstr(py_stk[base + 1], &val[0], 0) == 0:
+        return 0
+    p: int64 = pyport_env(1, &nm[0], &val[0], 0)
+    if p == -2:
+        return py_raise_c(E_VALUE, "environment name or value too long (31 and 191 bytes)")
+    if p < 0:
+        return _oserr(12, "no room for another environment variable", &nm[0])
+    return V_NONE
 
 
 def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
@@ -469,8 +551,8 @@ def py_os_call(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         return py_mkint(cast[int64](py_shell_line(py_stk[base])))
     if k == 9:
         return py_str_cstr("hamnix")
-    if k == 10:
-        return V_NONE
+    if k == 10 or k >= 16:
+        return _os_env(k, base, n)
     if k == 11:
         return V_NONE
     if k == 6:

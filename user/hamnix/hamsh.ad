@@ -13792,6 +13792,48 @@ def pyport_getenv(name: Ptr[uint8], buf: Ptr[uint8], cap: uint64) -> int64:
     return cast[int64](n)
 
 
+def pyport_env(op: int32, name: Ptr[uint8], val: Ptr[uint8], cap: uint64) -> int64:
+    # os.getenv, os.putenv, os.unsetenv, os.environ: the exported
+    # variables, what `export` sets and `env` lists and a program started
+    # now is handed.  A variable set here is also the shell's `$NAME`, as
+    # after `export NAME=value`; one removed is removed as `unset` does it.
+    if op == 0:
+        v: Ptr[uint8] = env_get(name)
+        if cast[uint64](v) == 0:
+            return -1
+        n: uint64 = 0
+        while v[n] != 0 and n < cap:
+            val[n] = v[n]
+            n = n + 1
+        return cast[int64](n)
+    if op == 1:
+        if cstr_len(name) + 1 >= ENV_NAME_MAX or cstr_len(val) + 1 >= ENV_VAL_MAX:
+            return -2
+        env_set(name, val)
+        if env_find(name) < 0:
+            return -1
+        scope_set(str_intern_cstr(name), v_str_cstr(val))
+        return 0
+    ue: int64 = env_find(name)
+    if ue >= 0:
+        env_used[cast[uint64](ue)] = 0
+    scope_unset(str_intern_cstr(name))
+    return 0
+
+
+def pyport_env_at(i: uint64, buf: Ptr[uint8], cap: uint64) -> int64:
+    if i >= env_count:
+        return -1
+    if env_used[i] == 0:
+        return -2
+    kv: Ptr[uint8] = str_ptr(cast[uint64](env_ref[i]))
+    n: uint64 = 0
+    while kv[n] != 0 and n < cap:
+        buf[n] = kv[n]
+        n = n + 1
+    return cast[int64](n)
+
+
 # The kernel's clock: one system call (hmicro_ticks_us, 531), microseconds
 # since boot.  Until 2026-12-07 this opened, read and closed /dev/ticks:
 # milliseconds only, three system calls through the file system's lock, and

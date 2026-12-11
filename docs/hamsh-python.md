@@ -164,7 +164,21 @@ file objects (below); `bytes` and `bytearray` have str's methods (`find`, `split
 `strip`, `partition`, `center` ...: one implementation for both).
 
 Modules in the engine: `sys`, `math`, `time`/`utime`, `gc`, `micropython`,
-`os`/`uos`, `struct`/`ustruct`. Modules written in Python and kept in
+`os`/`uos`, `struct`/`ustruct`.
+
+**`os.environ`, `os.getenv`, `os.putenv`, `os.unsetenv`** are the shell's
+own environment (since 2026-12-11; `os.getenv` answered `None` for every
+name before): the exported variables, what `export NAME=value` sets, `env`
+lists and a command started afterwards is handed. `os.environ["V"] = "x"`
+is `export V=x` (and `$V` in a command line is `x`); `del os.environ["V"]`
+and `os.unsetenv("V")` are `unset V`; `"V" in os.environ`, iteration,
+`keys`, `values`, `items`, `get`, `pop`, `setdefault`, `update`, `copy`
+and `len` work on it. A variable of the language (`x = 5`) is not in the
+environment and is not handed on, as section 4 and the handbook (8.6a)
+say; names and values are str. The shell's limits are the environment's:
+32 variables (`OSError` 12 beyond), a name of 31 bytes and a value of 191
+(`ValueError`: nothing is cut short). `os.putenv` and `os.environ` are one
+table here (in CPython `putenv` does not change `os.environ`). Modules written in Python and kept in
 flash as their text (`lib/py/frozen/*.py`, made into `lib/py/frozen.ad` by
 `scripts/pyfrozen.py`; compiled when first imported; `NAME` is also
 `uNAME`), since 2026-12-08:

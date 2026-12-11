@@ -123,6 +123,23 @@ long pyport_getenv(const char *name, char *buf, unsigned long cap) {
     memcpy(buf, v, n);
     return (long)n;
 }
+/* os.getenv, os.putenv, os.unsetenv, os.environ: the process's environment */
+extern char **environ;
+long pyport_env(int op, const char *name, char *val, unsigned long cap) {
+    if (op == 0) return pyport_getenv(name, val, cap);
+    if (op == 1) return setenv(name, val, 1) == 0 ? 0 : -1;
+    unsetenv(name);
+    return 0;
+}
+long pyport_env_at(unsigned long i, char *buf, unsigned long cap) {
+    unsigned long k = 0;
+    while (environ[k] && k < i) k++;
+    if (!environ[k]) return -1;
+    size_t n = strlen(environ[k]);
+    if (n > cap) n = cap;
+    memcpy(buf, environ[k], n);
+    return (long)n;
+}
 /* a value in a command line: the variable _hN (/bin/sh: the environment) */
 static char shv_name[8];
 static char *shv_buf; static size_t shv_len;

@@ -669,6 +669,29 @@ def _tb_join(outer: uint32):
         i = i + 1
 
 
+def py_mod_lazy(m: uint32, name: uint32) -> uint32:
+    # os.environ, asked for the first time: the mapping is written in
+    # Python (lib/py/frozen/_osenv.py) and made now, so `import os` alone
+    # costs nothing for it.  0 without an exception: no such attribute.
+    mn: uint32 = py_r(cast[uint64](m) + 8)
+    if py_str_eqc(mn, "os") == 0 and py_str_eqc(mn, "uos") == 0:
+        return 0
+    if py_push(m) == 0 or py_push(name) == 0:
+        return 0
+    em: uint32 = py_import(py_intern_cstr("_osenv"), V_NONE, 0, py_root[R_MAIN])
+    if em == 0:
+        py_sp = py_sp - 2
+        return 0
+    v: uint32 = py_dict_get(py_r(cast[uint64](em) + 12), py_peek(0))
+    if v != 0:
+        if py_dict_set(py_r(cast[uint64](py_peek(1)) + 12), py_peek(0), v) == 0:
+            py_sp = py_sp - 2
+            return 0
+        v = py_dict_get(py_r(cast[uint64](em) + 12), py_peek(0))
+    py_sp = py_sp - 2
+    return v
+
+
 def py_import_from(m: uint32, name: uint32) -> uint32:
     v: uint32 = py_getattr_opt(m, name)
     if v != 0 or py_exc_pending != 0:

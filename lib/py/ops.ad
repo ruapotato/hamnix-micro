@@ -23,6 +23,7 @@ from lib.py.obj import (
     SMALL_MIN, E_BASE, E_EXC, E_ARITH, E_ZERODIV, E_OVERFLOW, E_LOOKUP, E_INDEX, E_KEY,
     E_VALUE, E_TYPE, E_NAME, E_ATTR, E_RUNTIME, E_NOTIMPL, E_RECURSION, E_STOPITER,
 )
+from lib.py.mod import py_mod_lazy
 from lib.py.lex import (
     O_ADD, O_SUB, O_MUL, O_TRUEDIV, O_FLOORDIV, O_MOD, O_POW, O_LSHIFT, O_RSHIFT, O_AND,
     O_OR, O_XOR, O_MATMUL, O_LT, O_GT, O_LE, O_GE, O_EQ, O_NE, O_IN, O_NOTIN, O_IS,
@@ -337,6 +338,8 @@ def py_getattr_opt(o: uint32, name: uint32) -> uint32:
             return md
         if name == py_name(N_NAME):
             return py_r(cast[uint64](o) + 8)
+        if py_slen(name) == 7 and py_str_eqc(name, "environ") != 0:
+            return py_mod_lazy(o, name)
         return 0
     if t == PT_FUNC:
         if name == py_name(N_NAME) or name == py_name(N_QUALNAME):

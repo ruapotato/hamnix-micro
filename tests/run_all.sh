@@ -1366,7 +1366,7 @@ echo "[test] --- 8b. a shell inside the shell (tests/shell/subshell_test.py)"
 python3 -I tests/shell/subshell_test.py --elf $B/hmicro.elf --machine $MACHINE --img $B/sd.img --out $B/subshell > $B/subshell.txt 2>&1; sbrc=$?
 cat $B/subshell.txt
 nsb="$(grep -c '^\[subshell\] ok: ' $B/subshell.txt)"
-[ $sbrc -eq 0 ] && [ "$nsb" = 28 ] && ok "nested shells: $nsb checks" || bad "nested shells: status $sbrc, $nsb of 28 checks ok"
+[ $sbrc -eq 0 ] && [ "$nsb" = 30 ] && ok "nested shells: $nsb checks" || bad "nested shells: status $sbrc, $nsb of 30 checks ok"
 fi
 if want 9; then
 echo "[test] === 9. 9P from the host: the device's own tree exported over its console line (tests/9p/host_test.py, tools/hm9p.py)"

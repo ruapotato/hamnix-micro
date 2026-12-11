@@ -1402,9 +1402,13 @@ Looked at and left out, with the reason:
   the only prompt away.
 * **History**: the parent writes its history file before it starts the
   shell, so Up recalls the parent's lines there; the nested shell writes
-  the file when it ends, and the parent when it ends: whole files, one
-  after the other. Lines typed in a nested shell are in the file until the
-  parent writes its own.
+  the file when it ends, and the parent then takes the file for its own
+  history (since 2026-12-11): Up at the parent recalls what was typed in
+  the nested shell, and those lines are in the file the parent writes when
+  it ends. (Before, they were lost from the file at that moment.) Whole
+  files, one shell after the other: the parent waits while the nested
+  shell runs, so two never write at once. The file holds the last 48
+  lines.
 * **Memory** sets the depth: a shell is a process with its own block.
   On the QEMU boards (1280 KB a shell) five shells in all; one too many
   is refused with `exec: OUT OF MEMORY (ENOMEM) loading /bin/hamsh - the

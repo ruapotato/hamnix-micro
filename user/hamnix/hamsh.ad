@@ -4718,6 +4718,7 @@ def spawn_resolved(cmd: Ptr[uint8], argv: Ptr[uint64]) -> int32:
         # file), and writes the file whole when it ends; so does this one,
         # later: one after the other, never two writers at once
         hist_save_file()
+        hist_reload_due = 1             # ... and its lines are ours when it has ended
     hmicro_rfork_refused()              # Hamnix Micro: forget an earlier refusal
     # Background jobs that have ended hold their process slots until the
     # shell has waited for them; spawn() forks in lib/p9.ad, not through
@@ -11844,6 +11845,31 @@ def hist_load_file():
     str_read_done(hoff, total)
 
 
+# A nested shell was started (`hamsh`): it began with this shell's history
+# (written to the file just before) and writes the file whole when it ends,
+# its own lines after ours.  At the next prompt this shell takes the file
+# for its history, so the nested shell's lines are recalled here with Up
+# and are in the file this shell writes later.  (Until 2026-12-11 they
+# were lost from the file when this shell wrote its own.)  One shell reads
+# or writes at a time: the parent waits while the nested one runs.  A file
+# that cannot be opened leaves the ring as it is.
+hist_reload_due: int32 = 0
+
+
+def hist_reload_file():
+    hist_reload_due = 0
+    fd: int32 = sys_open(_hist_path())
+    if fd < 0:
+        return
+    sys_close(fd)
+    hist_live = 0
+    hist_used = 0
+    hist_head = 0
+    hist_count = 0
+    hist_view = -1
+    hist_load_file()
+
+
 def hist_save_file():
     # Persist the live ring on a clean exit, oldest entry first so a
     # reload preserves chronological order. O_TRUNC (via sys_open_write)
@@ -14427,6 +14453,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 # the prompt, not asynchronously.
                 jobs_reap_and_report()
                 _heredoc_at_prompt()
+                if hist_reload_due != 0:
+                    hist_reload_file()
                 prompt()
                 ed_prompt_kind = 0
                 ed_prompt_len = 7

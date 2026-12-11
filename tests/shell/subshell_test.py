@@ -195,6 +195,13 @@ try:
         emu.send(b"exit\r")
         deep -= 1
     check(level() == 2, "all of them left again with `exit`: SHLVL 2")
+    # ---- history: what was typed in a shell below is kept by the one above ----
+    emu.send(b"hamsh\r")
+    typed("echo zq-typed-two-below", r"^zq-typed-two-below$")
+    emu.send(b"exit\r")
+    typed("echo zq-typed-one-below", r"^zq-typed-one-below$")
+    t = typed(b"\x1b[A\x1b[A\x1b[A\r", r"^zq-typed-two-below$")
+    check(t is not None and level() == 2, "history: back from a nested shell, Up recalls the line typed in it (three up: echo zq-typed-two-below)")
 
     # ---- back in the first shell ----
     t = typed(b"exit 7\recho \"back-$status-$SHLVL-\"\r", r"^back-\d*-\d+-$") or ""
@@ -210,8 +217,13 @@ try:
     # prompt can be in the same piece of output as the mark)
     hl = [l for l in t.split("\nh-done-")[0].split("\n")[1:] if l]
     whole = [l for l in hl if re.match(r"^(echo |cat|hamsh$|exit|false$|bind |export |print\(|sleep |jobs |kill |abc$|parentok |zq)", l)]
-    check(len(hl) >= 8 and len(whole) == len(hl) and "echo hist-from-parent" in hl and "exit 7" in hl,
+    check(len(hl) >= 8 and len(whole) == len(hl) and "exit 7" in hl,
           "the history file after all of them: %d lines, each a whole line that was typed" % len(hl))
+    # (the file holds the last 48 lines: the first lines of this test have left it)
+    def at(l):
+        return hl.index(l) if l in hl else -1
+    a, b, c = at("echo zq-typed-two-below"), at("echo zq-typed-one-below"), at("exit 7")
+    check(0 <= a < b < c, "... with the lines typed two shells below and one below, in the order typed: a nested shell's lines are not lost when its parent writes the file (%d %d %d)" % (a, b, c))
 
     # ---- newshell ----
     p0 = len(emu.buf)

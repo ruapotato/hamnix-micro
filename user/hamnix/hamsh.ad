@@ -1222,6 +1222,7 @@ OP_POW:      int32 = 37   # **  (power / exponentiation)
 # unchanged.
 OP_TILDE:    int32 = 38   # ~   (integer bitwise NOT, unary)
 OP_HEREDOC:  int32 = 60   # << WORD (Hamnix Micro): the next token is a TK_STR with the body
+OP_AT:       int32 = 61   # @ (Hamnix Micro): a plain character in a command's argument; skipped anywhere else, as before
 
 # Parallel token arrays. tok_kind drives, the other two carry payload.
 tok_kind: Ptr[uint8]
@@ -2347,6 +2348,8 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
             op = OP_PERCENT
         elif c == 58:
             op = OP_COLON
+        elif c == 64 and lex_words_mode != 0:
+            op = OP_AT
         else:
             # unknown char — skip it defensively
             p = p + 1
@@ -2748,6 +2751,69 @@ def _glue_adjacent(w: int32) -> int32:
     return cat
 
 
+def _cmd_punct_ahead() -> int32:
+    # Hamnix Micro: in a command's ARGUMENTS the punctuation a POSIX shell
+    # takes as plain characters is plain here too: , : . + % ^ @ = [ ]
+    # (`echo Hello David, the panel works`, `echo [x]`, `echo $a=$b`,
+    # `echo $a:`, `echo a + b`).  Each was "unexpected token after
+    # command".  Only the command-line runner parses with this (the line
+    # was already found to be a command), and only after the command word.
+    # The character, or 0 if the current token is not one of them.
+    if pk_kind() != TK_OP:
+        return 0
+    o: int64 = tok_int[ps_pos]
+    if o == cast[int64](OP_COMMA):
+        return 44
+    if o == cast[int64](OP_COLON):
+        return 58
+    if o == cast[int64](OP_DOT):
+        return 46
+    if o == cast[int64](OP_PLUS):
+        return 43
+    if o == cast[int64](OP_PERCENT):
+        return 37
+    if o == cast[int64](OP_CARET):
+        return 94
+    if o == cast[int64](OP_AT):
+        return 64
+    if o == cast[int64](OP_ASSIGN) or o == cast[int64](OP_ASSIGN_LIT):
+        return 61
+    if o == cast[int64](OP_LBRACKET):
+        return 91
+    if o == cast[int64](OP_RBRACKET):
+        return 93
+    return 0
+
+
+def _cmd_punct_to_node() -> int32:
+    pc: Array[2, uint8]
+    pc[0] = cast[uint8](_cmd_punct_ahead())
+    pc[1] = 0
+    pk_advance()
+    n: int32 = nd_new(ND_STR)
+    nd_str[cast[uint64](n)] = str_intern_n(&pc[0], 1)
+    return n
+
+
+def _glue_arg(w: int32) -> int32:
+    # _glue_adjacent for an ARGUMENT: what abuts it is the same word, the
+    # plain punctuation too (`David,` `$a=$b` `$a:` `[x]` `a,b`).
+    if pk_glued() == 0 or (_cmd_word_ahead() == 0 and _cmd_punct_ahead() == 0):
+        return w
+    cat: int32 = w
+    if nd_kind[cast[uint64](w)] != ND_ARGCAT:
+        cat = nd_new(ND_ARGCAT)
+        nd_kid_push(cat, w)
+    while pk_glued() != 0:
+        if _cmd_word_ahead() != 0:
+            nd_kid_push(cat, _word_token_to_node())
+        elif _cmd_punct_ahead() != 0:
+            nd_kid_push(cat, _cmd_punct_to_node())
+        else:
+            break
+    return cat
+
+
 def _cmd_dash_arg_ahead() -> int32:
     # §2/§4: in a command statement, an argument beginning with '-' is a
     # LITERAL bare word — `-1`, `-c`, `--help`, a lone `-`. The lexer
@@ -2835,8 +2901,21 @@ def parse_simple_command() -> int32:
             # QA-N20: fuse a `$var`/word run GLUED to `w` (no whitespace)
             # into one argv word (`Kpre$s`, `$s.txt`, `$s$s`, `p/$s/q`).
             w = _glue_adjacent(w)
+            if got != 0:
+                w = _glue_arg(w)
             nd_kid_push(n, w)
             got = 1
+            continue
+        # Hamnix Micro: plain punctuation starting an argument
+        # (_cmd_punct_ahead); glued to the command word itself or to a
+        # redirection's target it stays the error it was
+        if got != 0 and _cmd_punct_ahead() != 0 and pk_glued() == 0:
+            w: int32 = _cmd_punct_to_node()
+            w = _glue_arg(w)
+            nd_kid_push(n, w)
+            continue
+        if got == 0 and pk_is_op(OP_AT) != 0:
+            pk_advance()                      # an '@' before the command word: skipped, as it always was
             continue
         # An argument starting with '-' (`-1`, `-c`, a lone `-`) is a
         # literal option word once we already have the command word.
@@ -2848,6 +2927,7 @@ def parse_simple_command() -> int32:
             # Hamnix Micro: what abuts it is the same word (`-$n`, `-"x y"`;
             # `echo -$b` printed `- B`)
             w = _glue_adjacent(w)
+            w = _glue_arg(w)
             nd_kid_push(n, w)
             continue
         if pk_is_op(OP_GT) != 0:

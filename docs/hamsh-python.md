@@ -43,6 +43,16 @@ A command line is the shell's: pipes, redirections (`>`, `>>`, `<`,
 words are not expanded), `cd`, `bind`, `mount`, `export`, aliases ...
 (handbook 8.5, 8.6). **Its arguments are words**: `tr 0-9 a-j`, `echo 007
 1e3` pass the text as typed, never numbers.
+Punctuation that a POSIX shell takes as plain characters is plain in a
+command's arguments too (since 2026-12-11): `, : . + % ^ @ = [ ]`, alone
+or inside a word: `echo Hello David, the panel works`, `cut -f 1,3`, `cut
+-d :`, `date +%s`, `echo [x]`, `echo $a=$b`, `echo $a: done`, `echo a + b`.
+Each was "parse error: unexpected token after command" before. Which lines
+are commands is unchanged, and so are the cases left as they were: such a
+character glued to the command word itself (`ls,x`) or to a redirection's
+target (`> /tmp/a,b`) is still that error, and **a line that ends in `:`**
+(`echo Note:`) is still read as the start of an indented block: quote it
+(`echo "Note:"`).
 
 `V=x cmd ARGS` (no blanks around the `=`) gives `cmd` the environment
 variable `V` for that one command, as in sh. `x=5` alone, or `x=a + b`, is

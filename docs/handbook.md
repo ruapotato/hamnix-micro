@@ -2044,7 +2044,7 @@ keyboard) and its sizes: `config.ad`, `progs.ad`, `shell.ad` (section 2).
 |--|--|--|--|--|--|
 | QEMU `mps2-an500` | `qemu-mps2` | Cortex-M7, 16 MB | PIE in RAM | SysTick | RAM disk as `/sd`, emulated pins, sensor, e-paper panel, key matrix, second UART |
 | QEMU `mps2-an386` | `qemu-m4` | Cortex-M4F, 16 MB | PIE in RAM | SysTick | the same; software float64, 8-region MPU |
-| Teensy 4.1 | `teensy41` | i.MX RT1062, Cortex-M7, 1 MB RAM (+ PSRAM) | RWPI, code in flash | GPT1 | SD card, USB device, the kit's panel and keyboard; on the real board since 2026-12-04 |
+| Teensy 4.1 | `teensy41` | i.MX RT1062, Cortex-M7, 1 MB RAM (+ PSRAM) | RWPI, code in flash | GPT1 | SD card, USB device, the kit's panel and keyboard; on the real board since 2026-12-04, the panel (console) and touch since 2026-12-11 |
 
 The Feather nRF52840 (Cortex-M4F, 256 KB RAM, RWPI, RTC1 tick; run on a
 board from 2026-11-28) is retired since 2026-12-05: the tag

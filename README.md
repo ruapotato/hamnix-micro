@@ -86,8 +86,9 @@ list.)
 The full table is in the handbook, "State of things".
 
 Does not exist: threads inside a process, shared libraries, a way to
-compile on the device, radio, USB host. A driver for the Teensy kit's
-ST7796 panel and a CardKB keyboard exists but has run only against
+compile on the device, radio, USB host. The Teensy kit's ST7796 panel
+shows the console and its touch controller answers on the real board
+(since 2026-12-11); the CardKB keyboard driver has run only against
 emulator models.
 
 ## Quick start: QEMU

@@ -261,6 +261,19 @@ and its existing checks.
 * **Panel and keyboard**: the ST7796 on LPSPI3 as a second console (80 x 24,
   colour), `/dev/screen/ctl` and `/dev/screen/text`; the CardKB on LPI2C1 as
   console input; LPI2C1 is now the controller behind `/dev/i2c/0`.
+  **On the real panel since 2026-12-11**: the console shows, after a fault
+  the models had not caught. The panel's chip select (pin 38) is a GPIO of
+  the display driver, low from a command through its parameters and pixel
+  data, and the LPSPI sends plain frames (8-bit for commands, 32-bit
+  transmit-only for pixel data); with the LPSPI's own chip select no
+  parameter and no pixel reached the panel. At its start the driver reads
+  the pixel format and MADCTL back (pin 39, at 1 MHz) and says `panel: read
+  back colmod 0x55 madctl 0x28 (ok)` in `/dev/kmesg`; `/dev/screen/ctl`
+  shows the same, and `wide off` there sends pixel data as bytes. The
+  record, the wiring by the module's labels and what is still unverified:
+  [`teensy41-first-boot.md`](teensy41-first-boot.md). The bus code is
+  `boards/teensy41/panel.ad`; the test images run that same file against
+  models that mind the chip select.
   What the panel model shows is saved as a picture: `make test-teensy`
   writes every `dump_panel("tag")` of `tests/imxrt/kittest_main.ad` as
   `build/imxrt/kit/<tag>.png` (`tests/display/rgb565png.py`), for example
@@ -274,7 +287,12 @@ and its existing checks.
   and maps the touch's portrait frame to the landscape screen (`swap 1` by
   default; `flipx`, `flipy` if the glass turns out mirrored on the board).
   Tested against a register model of the chip on the LPI2C model
-  (`tests/imxrt/models/ft6336_model.ad`), not on a chip.
+  (`tests/imxrt/models/ft6336_model.ad`). On the real chip since
+  2026-12-11: it answers (chip 0x64, vendor 0x11) and events arrive, **once
+  the module's CTP_RST pin is tied to 3.3 V**; coordinates and orientation
+  are not checked there yet. `/dev/touchctl`'s `errors` are polls the chip
+  did not answer (one is only counted; five in a row and the chip is looked
+  for anew), `dropped` events pushed out of the ring of 16 unread.
 * **`/dev/draw`** (graphics stage b, first step: [`../graphics-plan.md`](../graphics-plan.md)
   4.4): a display list in Hamnix's scene grammar (`fill`/`rect`, `stroke`,
   `text`, `glyphs`, colours `#RRGGBB`) written to `/dev/draw/scene` and

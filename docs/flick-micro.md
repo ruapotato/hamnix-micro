@@ -107,7 +107,7 @@ rasterizing is not where the time goes:
 
 | | |
 |--|--|
-| SPI at 15 MHz (the ST7796S's write limit, `T41_PANEL_SPI_HZ`) | full screen 164 ms; at 30 MHz 82 ms; at 40 MHz 61 ms |
+| SPI at 15 MHz (the ST7796S's write limit, `T41_PANEL_SPI_HZ`) | full screen 164 ms of bits; at 30 MHz 82 ms; at 40 MHz 61 ms. With the LPSPI's gaps between frames: 211 ms measured on the board in 8-bit frames (2026-12-11), about 178 ms expected in the 32-bit frames used now ([`boards/teensy41-first-boot.md`](boards/teensy41-first-boot.md) section 6) |
 | rasterizing 320 x 480 at 600 MHz, about 20 cycles a pixel (fills, glyphs, blending, all ops tested per band) | about 5 ms |
 
 **Decision: bands, no frame buffer.** The damage is what costs, so the

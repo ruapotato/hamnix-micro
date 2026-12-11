@@ -113,7 +113,12 @@ def _slow(on: uint32) -> int32:
         hz = T41_PANEL_READ_HZ
     if lpspi_init(LPSPI3_BASE, panel_clk, hz, 0) != 0:
         return -1
-    return lpspi_frames(LPSPI3_BASE, 0, 8, 0)
+    # (its result is not this function's: the bus was reset a moment ago.
+    # If the LPSPI's busy flag did not behave on the board as the manual
+    # says, the panel must still start; pixel runs would then count errors
+    # in /dev/screen/ctl, and `wide off` avoids the flag altogether)
+    lpspi_frames(LPSPI3_BASE, 0, 8, 0)
+    return 0
 
 
 # The pins: SCK, MOSI, MISO to LPSPI3; chip select, D/C and reset as GPIO

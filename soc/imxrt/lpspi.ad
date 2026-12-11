@@ -186,19 +186,19 @@ def _lpspi_wait_idle(base: uint64) -> int32:
 # Plain frames of `bits` bits (8 for lpspi_put, 32 for lpspi_put32) from
 # now on: one frame per word written, no continuous transfer.  tx_only:
 # the frames' receive words are not stored (RXMSK).  The command word is
-# written only when the bus is idle (as PJRC's drivers change TCR), with
-# the FIFOs flushed and the flags cleared.  0, or -1 if the bus did not
-# go idle.
+# written when the bus is idle (as PJRC's drivers change TCR), with the
+# FIFOs flushed and the flags cleared.  0; or -1 if the bus did not go
+# idle in 20 ms -- the command word is written all the same (the frames
+# that were still queued are lost), so a caller may go on.
 def lpspi_frames(base: uint64, pcs: uint32, bits: uint32, tx_only: uint32) -> int32:
     tcr: uint32 = lpspi_tcr_base | ((pcs & 3) << LPSPI_TCR_PCS_SHIFT) | ((bits - 1) & LPSPI_TCR_FRAMESZ)
     if tx_only != 0:
         tcr = tcr | LPSPI_TCR_RXMSK
-    if _lpspi_wait_idle(base) != 0:
-        return -1
+    r: int32 = _lpspi_wait_idle(base)
     reg_wr(base + LPSPI_CR, LPSPI_CR_MEN | LPSPI_CR_RTF | LPSPI_CR_RRF)
     reg_wr(base + LPSPI_SR, LPSPI_SR_WCF | LPSPI_SR_FCF | LPSPI_SR_TCF | LPSPI_SR_TEF | LPSPI_SR_REF | LPSPI_SR_DMF)
     reg_wr(base + LPSPI_TCR, tcr)
-    return 0
+    return r
 
 
 # n bytes as 8-bit plain frames (after lpspi_frames(.., 8, 0)), full

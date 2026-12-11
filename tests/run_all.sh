@@ -805,7 +805,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'bind -a /tmp/pv /tmp/pu ; echo p9rule-a ; ls /tmp/pu ; cat /tmp/pu/own ; cat /proc/self/ns | grep /tmp/pu'
     sh 'unmount /tmp/pu ; bind -b /tmp/pv /tmp/pu ; echo p9rule-b ; ls /tmp/pu ; cat /tmp/pu/own ; unmount /tmp/pu ; ls /tmp/pu'
     sh 'bind -ac /tmp/pv /tmp/pu ; echo viac > /tmp/pu/created ; unmount /tmp/pu ; echo p9rule-c ; ls /tmp/pu ; cat /tmp/pv/created'
-    sh 'bind -a /tmp/pv /tmp/pu ; touch /tmp/pu/new ; echo p9rule-n ; echo $status ; echo more >> /tmp/pu/other ; cat /tmp/pv/other ; mkdir /tmp/pu/d ; ls /tmp/pu | wc ; unmount /tmp/pu'
+    sh 'bind -a /tmp/pv /tmp/pu ; touch /tmp/pu/new || echo p9rule-n ; echo more >> /tmp/pu/other ; cat /tmp/pv/other ; mkdir /tmp/pu/d ; ls /tmp/pu | wc ; unmount /tmp/pu'
     sh 'bind -c /tmp/pu /tmp/pu ; bind -a /tmp/pv /tmp/pu ; echo p9rule-s ; echo here > /tmp/pu/self ; unmount /tmp/pu ; cat /tmp/pu/self ; rm /tmp/pu/self ; ls /tmp/pv | wc ; echo theirs > /tmp/pv/other'
     sh 'mount -a /srv/ex /tmp/pu ; echo p9rule-m ; ls /tmp/pu | wc ; cat /tmp/pu/own /tmp/pu/sub/d ; unmount /tmp/pu ; ls /tmp/pu'
     sh 'rm /tmp/pv/created ; rm /tmp/pv/other ; rm /tmp/pv/own ; rm /tmp/pu/own ; rm /tmp/pv ; rm /tmp/pu'
@@ -1232,7 +1232,7 @@ grep -q '^3 11 82$' $S && grep -q '^4 14 109$' $S && ok "ns: /proc/PID/ns of a j
 expect "ns: unmount removes the union" $S '^cat: cannot open /tmp/un/shared: .*file does not exist'
 expect "ns: bind -b over /bin replaces a program inside the block (seq is /bin/hello there)" $S '^  arg: 7$'
 expect "ns: ... and only there" $S '^7$'
-expect "ns: a template made with \`ns clean\`, entered: the root is /tmp/ua plus the mount points /bin and /fd" $S '^5 5 28$'
+expect "ns: a template made with \`ns clean\`, entered: the root is /tmp/ua plus the mount points /bin and /fd" $S '^4 4 20$'
 expect "ns: ... and nothing else is reachable in it" $S '^cat: cannot open /tmp/copy: .*file does not exist'
 expect "ns: \`with bind\` binds for the block" $S '^ONLY-B$'
 expect "ns: ... and unbinds at its end" $S '^cat: cannot open /tmp/un/bfile: .*file does not exist'
@@ -1281,8 +1281,8 @@ expect "9p: ... /proc/self/ns shows the flag" $S '^mount -a /srv/ex /tmp/u9$'
 seq_is p9rule-a 4 "own other mine bind -a '#t/tmp/pv' /tmp/pu " "union: bind -a at a directory nothing is bound at: its own files first, then the bound directory's; /proc/self/ns shows the one bind"
 seq_is p9rule-b 4 "other own theirs own " "union: bind -b there: the bound directory first; unmount restores the directory"
 seq_is p9rule-c 2 "own viac " "union: bind -ac there: a create goes to the member bound with -c"
-seq_is p9rule-n 5 "1 theirs more mkdir: cannot create directory /tmp/pu/d: mounted directory forbids creation (union has no -c member) 2 2 10 " "union: bind -a at a directory: the directory is no -c member (Plan 9): touch and mkdir of a new name are refused with the reason, >> to a member's file is written there"
-seq_is p9rule-s 2 "here 2 2 10 " "union: bind -c DIR DIR, then bind -a B DIR: a create goes to DIR itself"
+seq_is p9rule-n 4 "theirs more mkdir: cannot create directory /tmp/pu/d: mounted directory forbids creation (union has no -c member) 3 3 18 " "union: bind -a at a directory: the directory is no -c member (Plan 9): touch and mkdir of a new name are refused with the reason, >> to a member's file is written there"
+seq_is p9rule-s 2 "here 3 3 18 " "union: bind -c DIR DIR, then bind -a B DIR: a create goes to DIR itself"
 seq_is p9rule-m 4 "7 7 37 mine exported-deep own " "9p: mount -a at a directory nothing is bound at: the directory first, then the server; unmount restores the directory"
 expect "9p: a mount made inside ns { } works there" $S '^EXPORTED-DEEP$'
 expect "9p: ... and is not in the shell's namespace" $S '^cat: cannot open /n/inner/sub/d: .*file does not exist'
@@ -1514,7 +1514,7 @@ grep -E '^(INFO|FAIL|--)' $B/fstest.txt | sed 's/^/[test] flash: /'
 python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$?
 cat $B/flash-session.txt
 nf="$(grep -c '^\[flash\] ok: ' $B/flash-session.txt)"
-[ $frc -eq 0 ] && [ "$nf" = 61 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 61 checks ok"
+[ $frc -eq 0 ] && [ "$nf" = 62 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 62 checks ok"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

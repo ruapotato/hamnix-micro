@@ -1569,8 +1569,7 @@ def _proc_release(t: uint64, last: uint64):
             c[0].ppid = 0
             c[0].flags = c[0].flags | TF_DETACHED
             if c[0].state == T_ZOMBIE:      # already ended: now the reaper's to collect
-                while reaper_wq.head != 0:
-                    _wake(reaper_wq.head, WAKE_OK)
+                _reaper_kick()
             if (c[0].pflags & PF_HELD) != 0:
                 c[0].pflags = c[0].pflags & (0xFFFFFFFF ^ PF_HELD)
                 wq_wake_all(&c[0].hold_wq)
@@ -1659,8 +1658,7 @@ def _proc_settle(t: Ptr[Thread], code: int64):
     if lead[0].state == T_ZOMBIE and (lead[0].flags & TF_DETACHED) != 0:
         left = left + 1                 # a detached process's first thread: the reaper skipped it while PALIVE
     if left != 0:
-        while reaper_wq.head != 0:
-            _wake(reaper_wq.head, WAKE_OK)
+        _reaper_kick()
 
 
 # Release everything a thread holds except its slot and kernel stack: open
@@ -1735,8 +1733,7 @@ def thread_exit(code: int64) -> int64:
         _wake(idle_poll_wq.head, WAKE_OK)
     # the reaper releases a detached thread, and the kernel stack of any
     # other (_zombie_stack)
-    while reaper_wq.head != 0:
-        _wake(reaper_wq.head, WAKE_OK)
+    _reaper_kick()
     sched_pend_switch()
     cpu_irq_restore(0)
     while 1 == 1:
@@ -1771,8 +1768,7 @@ def thread_kill_current_from_fault(code: int64, kind: uint32, addr: uint32):
     _proc_kill_rest(thr(t), code)
     while thr(t)[0].join_wq.head != 0:
         _wake(thr(t)[0].join_wq.head, WAKE_OK)
-    while reaper_wq.head != 0:
-        _wake(reaper_wq.head, WAKE_OK)
+    _reaper_kick()
     while idle_poll_wq.head != 0:
         _wake(idle_poll_wq.head, WAKE_OK)
     sched_pend_switch()
@@ -1907,8 +1903,7 @@ def thread_detach_wake(t: Ptr[Thread]):
     irq: uint32 = cpu_irq_save()
     t[0].flags = t[0].flags | TF_DETACHED
     if t[0].state == T_ZOMBIE:
-        while reaper_wq.head != 0:
-            _wake(reaper_wq.head, WAKE_OK)
+        _reaper_kick()
     cpu_irq_restore(irq)
 
 
@@ -2069,8 +2064,39 @@ def _zombie_stack(t: Ptr[Thread]):
         zombie_stacks_freed = zombie_stacks_freed + 1
 
 
+# There is work for the reaper (a zombie to release, a fault report to
+# print).  Critical section only.  The reaper waits at the lowest priority
+# but one, so that its periodic look disturbs nothing; but work must not
+# wait behind the processes, which is what it did until 2026-12-11: a
+# process that stays ready (a 9P server answering a stream of requests
+# without a gap, the shell polling beside it) kept the reaper off the
+# processor for as long as the stream lasted, and a process that a fault
+# had ended kept its memory and its report came when the stream stopped
+# (tests/9p/host_test.py: 12 s and more).  So work raises the reaper above
+# every process (REAPER_WORK_PRIO, the display thread's) until it has
+# looked at every thread once with nothing new asked meanwhile; then it is
+# back at its own priority.  The work is short: a table walk, the releases,
+# a report of a hundred characters.
+REAPER_WORK_PRIO: uint32 = 3
+reaper_thr: uint64 = 0
+reaper_work: uint32 = 0
+reaper_kicks: uint64 = 0
+
+
+def _reaper_kick():
+    reaper_work = 1
+    reaper_kicks = reaper_kicks + 1
+    if reaper_thr != 0:
+        thr(reaper_thr)[0].base_prio = REAPER_WORK_PRIO
+        if thr(reaper_thr)[0].prio > REAPER_WORK_PRIO:
+            sched_set_prio(reaper_thr, REAPER_WORK_PRIO)
+    while reaper_wq.head != 0:
+        _wake(reaper_wq.head, WAKE_OK)
+
+
 def _reaper_main(arg: uint64) -> int64:
     while 1 == 1:
+        reaper_work = 0                 # what is asked from here on is seen by this walk, or asks again
         i: uint32 = 0
         while i < THREAD_MAX:
             _zombie_stack(&threads[i])
@@ -2090,6 +2116,14 @@ def _reaper_main(arg: uint64) -> int64:
         if sched_periodic_hook_set != 0:
             sched_periodic_hook(0)
         irq: uint32 = cpu_irq_save()
+        if reaper_work != 0:
+            # asked again during the walk: once more, above the processes
+            thr(sched_current)[0].base_prio = REAPER_WORK_PRIO
+            sched_set_prio(sched_current, REAPER_WORK_PRIO)
+            cpu_irq_restore(irq)
+            continue
+        thr(sched_current)[0].base_prio = SCHED_PRIOS - 2
+        sched_set_prio(sched_current, SCHED_PRIOS - 2)
         wq_wait(&reaper_wq, REAPER_PERIOD)
         cpu_irq_restore(irq)
     return 0
@@ -2109,7 +2143,7 @@ def sched_init():
     wq_init(&idle_poll_wq)
     wq_init(&sem_wq)
     thread_create("idle", cast[uint64](&_idle_main), 0, SCHED_PRIOS - 1, 2048, 0)
-    thread_create("reaper", cast[uint64](&_reaper_main), 0, SCHED_PRIOS - 2, REAPER_STACK, 0)
+    reaper_thr = cast[uint64](thread_create("reaper", cast[uint64](&_reaper_main), 0, SCHED_PRIOS - 2, REAPER_STACK, 0))
 
 
 # Start scheduling: never returns.  Interrupt priorities: SVCall, SysTick and

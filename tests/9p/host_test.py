@@ -122,28 +122,43 @@ def main(argv):
         c = s.start("/")
         t0 = time.monotonic()
         n, good, held = 0, True, 0
-        # The fault report is printed by the kernel's reaper thread, whose
-        # priority (6) is below every process's: it runs when no process is
-        # ready.  A stream of requests without a gap keeps exportfs ready,
-        # and the report waits as long as the stream lasts (seen 2026-12-11:
-        # the job ended, 32 bytes held, the reaper `ready` for 12 s of the
-        # device's clock; with three test suites side by side one run of
-        # test-m4 had no gap in 20 s and failed here).  So once the job's
-        # line is held, the stream pauses for a fifth of a second after
-        # every eighth request: the gap the reaper needs.
-        while time.monotonic() - t0 < 60.0 and held <= 60:
+        # The stream has no gap: the next request leaves when the answer is
+        # here, and exportfs (and the shell, which polls beside it) is ready
+        # all the time.  The fault report and the release of the job's
+        # memory are the kernel's reaper thread's, which waits at priority
+        # 6, below every process: until 2026-12-11 it did not run while such
+        # a stream lasted (the job `ended`, its block held, the reaper
+        # `ready`, for as long as the requests came; with three test suites
+        # side by side a run of test-m4 failed here after 20 s).  Work now
+        # raises the reaper above the processes (kernel/sched/core.ad,
+        # _reaper_kick).  The wait is counted on the device's clock
+        # (/dev/ticks, through the same session; the read of a device file
+        # also starts exportfs's worker thread, with which the kernel
+        # before did not once print the report in 12 s): the job speaks 4 s
+        # after its start and faults 0.3 s later, so 6 s is the bound.
+        def ticks():
+            return int(c.read("/dev/ticks").decode().split()[0])
+        tk0 = tk = ticks()
+        before = c.read("/proc/blocks").decode()
+        while tk - tk0 < 12000 and time.monotonic() - t0 < 240.0 and held <= 60:
             good = good and c.read("/proc/version").decode().startswith("Hamnix Micro ")
             n += 1
             if n % 8 == 0:
                 st = dict(l.split(":") for l in c.read("/proc/console").decode().splitlines())
                 held = int(st["held_bytes"])
-                if held > 0:
-                    time.sleep(0.2)
+                tk = ticks()
+        dev = (tk - tk0) / 1000.0
+        # ... and it goes on: the job's memory is back while it does
+        blocks = c.read("/proc/blocks").decode()
+        row = [l.split() for l in c.read("/proc/tasks").decode().splitlines() if l.endswith(" ptest")]
         for i in range(8):
             good = good and c.read("/proc/version").decode().startswith("Hamnix Micro ")
         st = dict(l.split(":") for l in c.read("/proc/console").decode().splitlines())
         held = int(st["held_bytes"])
-        check(good and held > 60, "%d requests over %.1f s while a background job printed and then faulted: every reply intact, %d bytes held back" % (n + 8, time.monotonic() - t0, held))
+        check(good and held > 60, "%d requests without a gap over %.1f s while a background job printed and then faulted: every reply intact, %d bytes held back" % (n + 8, time.monotonic() - t0, held))
+        check(held > 60 and dev < 6.0, "... the fault report within %.1f s of the device's clock (the job faults about 4 s after the clock was first read): the reaper runs although the 9P server is never idle" % dev)
+        check(" ptest" in before and " ptest" not in blocks and (not row or row[0][2] == "ended"),
+              "... and the dead job is reaped while the stream goes on: its memory block is in /proc/blocks before and gone after (%s)" % (row[0][2] if row else "no row"))
         tail = s.end().decode("utf-8", "replace")
         check("late line from a background job" in tail and "ended: unprivileged access violation" in tail,
               "... and both the job's line and the kernel's fault report are printed when the session ends")

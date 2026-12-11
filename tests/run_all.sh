@@ -1377,7 +1377,7 @@ echo "[test] === 9. 9P from the host: the device's own tree exported over its co
 python3 -I tests/9p/host_test.py --cmd "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello --halt > $B/9p-host.txt 2>&1; hrc=$?
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
-[ $hrc -eq 0 ] && [ "$nh" = 27 ] && ok "9p: host client against exportfs on the console: $nh checks (authentication with an ed25519 key among them)" || bad "9p: host client: status $hrc, $nh of 27 checks ok"
+[ $hrc -eq 0 ] && [ "$nh" = 29 ] && ok "9p: host client against exportfs on the console: $nh checks (authentication with an ed25519 key among them)" || bad "9p: host client: status $hrc, $nh of 29 checks ok"
 
 echo "[test] === 9b. the console line shared: a terminal, 9P served by the device and 9P served by the host at once (tests/9p/mux_test.py, tools/hmterm.py)"
 # The console UART on a Unix socket this time, so that one host program

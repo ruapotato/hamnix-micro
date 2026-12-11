@@ -799,7 +799,8 @@ Feather). There are three kinds:
 Scheduling is preemptive with fixed priorities 0 (highest) to 7 (the idle
 thread), round robin within a priority with a time slice of 10 ticks
 (10 ms). Processes run at priority 4 unless started otherwise, `init` at
-2, the reaper at 6.
+2, the reaper at 6 while it has nothing to do and at 3, above every
+process, while it has work (since 2026-12-11).
 
 ```
 hamsh$ ps
@@ -923,7 +924,15 @@ has ended is detached and collected by the **reaper thread**, which also
 releases what a thread killed by a fault held (it could not do that
 itself), and frees a zombie's kernel stack as soon as the thread is off
 the processor, not when its parent gets round to collecting it: on the
-Feather that stack is 3.5 KB of a 67 KB heap.
+Feather that stack is 3.5 KB of a 67 KB heap. The reaper waits at
+priority 6; whoever gives it work raises it to 3 until it has walked the
+thread table once with nothing new asked, so a dead process is released
+and a fault is reported within a walk's time however busy the processes
+are. Until 2026-12-11 it stayed at 6, and a process that was always ready
+(a 9P server answering a stream of requests without a gap) kept it off
+the processor: the dead process's memory stayed held and the report was
+not printed until the stream stopped (`tests/9p/host_test.py` checks it:
+the report 4 s into such a stream, the block gone from `/proc/blocks`).
 
 ### 6.6 Polling programs
 

@@ -99,7 +99,7 @@ steps (only the corners are sent).
 | full frame, RGB565, 320 x 480 | 307,200 | 44 % of the 704 KB program arena, or PSRAM (not fitted on every kit); it does not fit the 172 KB kernel heap |
 | one band of 16 rows, portrait (320 wide) | 10,240 | kernel heap |
 | one band, landscape (480 wide; the console) | 15,360 | kernel heap (the buffer is sized for this) |
-| `/dev/draw` in all: band 15 KB, two display lists of 8 KB (the new one and the one shown), two op tables of 256 x 24 bytes | 44,032 | kernel heap, taken at the first use |
+| `/dev/draw` in all: band 15 KB, two display lists of 8 KB (the new one and the one shown), two op tables of 256 x 24 bytes | 44,032 | taken at the first use: from the PSRAM's data heap on a board that has PSRAM (since 2026-12-11), else from the kernel heap |
 
 What a frame buffer would buy is small: the panel keeps its own picture
 (GRAM), so a frame buffer only saves re-rasterizing the damaged area, and
@@ -624,7 +624,7 @@ Memory, with the Teensy's kernel heap (180 KB) and program arena (704 KB):
 | | |
 |--|--|
 | flick | 25 KB of code (run in place from flash), a 24 KB block in the arena (15 KB of data and buffers, an 8 KB stack) |
-| `/dev/draw` | 44,032 bytes of kernel heap, from the first use on |
+| `/dev/draw` | 44,032 bytes from the first use on: of the PSRAM's data heap since 2026-12-11 (of the kernel heap before, and on a board without PSRAM). The two rows below were measured before that: the kernel heap has 44 KB more free now |
 | at the home screen | kernel heap 56 KB free (peak use 143 KB), arena 534 KB free (the console's shell 160 KB, flick 24 KB) |
 | with the terminal open (a second hamsh) | kernel heap **15 KB** free, arena 350 KB free |
 

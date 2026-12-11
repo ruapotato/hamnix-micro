@@ -137,6 +137,22 @@ def kmalloc_data(size: uint64) -> uint64:
     return p
 
 
+# A large block that lives as long as the system and that only the
+# processor reads and writes (no DMA): from the board's external data RAM
+# when it has one (the Teensy 4.1's PSRAM: the heap file data is in), else
+# from the kernel heap as before.  For /dev/draw's 44 KB (2026-12-11): on
+# the Teensy the kernel heap is what is left of DTCM (166 KB), and with
+# that block in it a session with flick, its terminal and three 9P mounts
+# came within 10 KB of its end, where the next request of 4 KB was refused
+# or not by the order of the blocks (tests/imxrt/kitsys.sh, p9test).
+def kmalloc_big(size: uint64) -> uint64:
+    if xheap_on != 0:
+        px: uint64 = heap_alloc(&xheap, size)
+        if px != 0:
+            return px
+    return kmalloc(size)
+
+
 def kmalloc(size: uint64) -> uint64:
     if km_site == KM_SITE_TMPFS:
         km_site = KM_SITE_NONE

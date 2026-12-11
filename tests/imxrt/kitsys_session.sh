@@ -482,3 +482,6 @@ sh 'sleep 9'
 # the above (display, touch, sound, the card, 9P, threads): what
 # KSTACK_DEFAULT and KSTACK_THREAD are chosen from (boards/teensy41/config.ad)
 sh 'cat /proc/stacks'
+
+# the kernel heap over the whole session (kitsys.sh: its headroom as numbers)
+sh 'echo heap-at-the-end ; cat /proc/meminfo'

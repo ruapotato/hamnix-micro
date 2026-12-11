@@ -67,14 +67,16 @@
 # `console` and after a change of orientation): band by band, DRAW_BAND rows
 # at a time, every op clipped to the band, each band sent to the panel as
 # one window.  The memory (the band, 480 x 16 x 2 = 15 KB; two lists of 8
-# KB, two op tables of 256 x 24 bytes: 43 KB in all) is taken from the
-# kernel heap at the first use.
+# KB, two op tables of 256 x 24 bytes: 43 KB in all) is taken at the first
+# use: from the board's external RAM where there is some (the Teensy's
+# PSRAM, since 2026-12-11; the panel is fed by the processor, no DMA reads
+# the band), else from the kernel heap.
 #
 # Not yet: `image`, more than DRAW_OPS ops.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER, current_thread, thread_by_tid, Thread, T_ZOMBIE
-from mm.slab import kmalloc
+from mm.slab import kmalloc_big
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
 from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_apply, st7796_sleep, st7796_wake, st_w, st_h, st_lock, st_madctl, st_asleep
@@ -214,7 +216,7 @@ def _tmp() -> Ptr[DrawOp]:
 def _mem() -> int64:
     if dr_mem != 0:
         return 0
-    m: uint64 = kmalloc(draw_mem_size())
+    m: uint64 = kmalloc_big(draw_mem_size())
     if m == 0:
         return dt_fail(-12, "draw: no memory (43 KB)")
     draw_setup(m)

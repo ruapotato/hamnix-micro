@@ -189,6 +189,49 @@ def start_server(name: Ptr[uint8], dir: Ptr[uint8]) -> int32:
     return -1
 
 
+dumpb: Array[2048, uint8]
+
+
+def dump(path: Ptr[uint8]):
+    # a /proc file as it is at this moment, for the log of a failed check
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        return
+    n: int64 = sys_read(fd, &dumpb[0], 2047)
+    sys_close(fd)
+    if n > 0:
+        dumpb[n] = 0
+        puts(&dumpb[0])
+
+
+# The number after `key` in /proc/meminfo (kB), -1 if it is not there.
+def meminfo(key: Ptr[uint8]) -> int64:
+    fd: int32 = sys_open("/proc/meminfo")
+    if fd < 0:
+        return -1
+    n: int64 = sys_read(fd, &dumpb[0], 2047)
+    sys_close(fd)
+    if n <= 0:
+        return -1
+    dumpb[n] = 0
+    i: int64 = 0
+    while i < n:
+        k: uint32 = 0
+        while key[k] != 0 and dumpb[i + cast[int64](k)] == key[k]:
+            k = k + 1
+        if key[k] == 0 and (i == 0 or dumpb[i - 1] == 10):
+            j: int64 = i + cast[int64](k)
+            while dumpb[j] == 32:
+                j = j + 1
+            v: int64 = 0
+            while dumpb[j] >= 48 and dumpb[j] <= 57:
+                v = v * 10 + cast[int64](dumpb[j] - 48)
+                j = j + 1
+            return v
+        i = i + 1
+    return -1
+
+
 def mount_at(name: Ptr[uint8], at: Ptr[uint8]) -> int32:
     fd: int32 = sys_srv_open(name)
     if fd < 0:
@@ -349,9 +392,26 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             pa[3 + j] = nm0[j]
             j = j + 1
         pids[k] = start_server(nm0, "/tmp")
-        if pids[k] > 0 and mount_at(nm0, pa) == 0:
+        mrc: int32 = -1
+        if pids[k] > 0:
+            mrc = mount_at(nm0, pa)
+        if mrc == 0:
             nm = nm + 1
+        else:
+            # which of the two, and the kernel's reason
+            me: Array[64, uint8]
+            me[0] = 0
+            sys_errstr(&me[0], 64)
+            info("a server more: its pid, the mount's result", cast[int64](pids[k]), cast[int64](mrc))
+            puts("p9 info: ... the reason: ")
+            puts(&me[0])
+            puts("\n")
+            dump("/proc/meminfo")
+            dump("/proc/tasks")
         k = k + 1
+    # the kernel heap with every server up and mounted, where this test
+    # uses the most of it (tests/imxrt/kitsys.sh checks the two numbers)
+    info("kernel heap with the mounts made: kB free, largest block", meminfo("KernelHeapFree:"), meminfo("KernelHeapBlock:"))
     seen: uint32 = 0
     k = 0
     while k < nmore:

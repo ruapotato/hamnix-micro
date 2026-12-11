@@ -131,6 +131,19 @@ grep -Eq '^plumb-wctl [0-9]+ [0-9]+$' $B/shell.txt && ok "wctl: the PC's shell m
 grep -q '^slept True$' $B/shell.txt && ok "time.ticks_us() around time.sleep_ms(50) on the Teensy's image: 45-90 ms apart" || bad "time.ticks_us() around a 50 ms sleep: $(grep '^slept' $B/shell.txt | head -1)"
 grep -q '^thr: all checks passed' $B/shell.txt && ok "threads in a process: thrtest's checks on the Teensy's image ($(grep -c '^thr ok:' $B/shell.txt))" || bad "thrtest: $(grep '^thr FAIL' $B/shell.txt | head -3)"
 grep -q '^p9: all checks passed' $B/shell.txt && ok "9P: p9test 1 2 (two reads waiting beside a third request, Tflush, two servers) on the Teensy's image ($(grep -c '^p9 ok:' $B/shell.txt))" || bad "p9test: $(grep '^p9 FAIL' $B/shell.txt | head -3)"
+# The kernel heap's headroom (2026-12-11).  It is what is left of DTCM, 166
+# KB, and until /dev/draw's 44 KB went to the PSRAM the session came within
+# 10 KB of its end at p9test's mounts, where a 4 KB request was granted or
+# refused by the order of the blocks: twice a change elsewhere in the
+# kernel made p9test hang there.  Now as numbers: at that point (p9test
+# prints them) at least 40 KB free with a block of 16 KB among them; over
+# the whole session the peak leaves 40 KB, and no request was refused.
+hp="$(sed -n 's/^p9 info: kernel heap with the mounts made: kB free, largest block \([0-9]*\) \([0-9]*\)$/\1 \2/p' $B/shell.txt | tail -1)"
+hfree="${hp% *}"; hblk="${hp#* }"
+[ -n "$hp" ] && [ "$hfree" -ge 40 ] && [ "$hblk" -ge 16 ] && ok "kernel heap at p9test's mounts, the session's fullest point: $hfree KB free, the largest block $hblk KB (at least 40 and 16)" || bad "kernel heap at p9test's mounts: ${hfree:-?} KB free, largest block ${hblk:-?} KB: less than 40 KB, or no block of 16"
+hend="$(sed -n '/^heap-at-the-end$/,$p' $B/shell.txt)"
+htot="$(echo "$hend" | sed -n 's/^KernelHeap: *\([0-9]*\) kB$/\1/p' | head -1)"; hpeak="$(echo "$hend" | sed -n 's/^KernelHeapPeak: *\([0-9]*\) kB$/\1/p' | head -1)"; hfail="$(echo "$hend" | sed -n 's/^KernelHeapFailed: *\([0-9]*\)$/\1/p' | head -1)"
+[ -n "$htot" ] && [ -n "$hpeak" ] && [ $((htot - hpeak)) -ge 40 ] && [ "$hfail" = 0 ] && ok "kernel heap over the whole session: peak $hpeak of $htot KB ($((htot - hpeak)) KB never used, at least 40), no request refused" || bad "kernel heap over the session: peak ${hpeak:-?} of ${htot:-?} KB, ${hfail:-?} requests refused: less than 40 KB of headroom, or a refusal"
 # The kernel stacks (boards/teensy41/config.ad): the deepest any ended
 # process or thread used in all of the session, against what it has
 kmax="$(sed -n 's/.*the most an ended process used: \([0-9]*\)$/\1/p' $B/shell.txt | tail -1)"

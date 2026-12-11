@@ -38,7 +38,7 @@ from soc.imxrt.lpi2c import lpi2c_init, lpi2c_write, lpi2c_read
 from drivers.i2c.bus import i2c_set_controller
 from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_ck_key, mi_ck_present, mi_ck_reads, mi_tx_lost
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_touch2, ftm_lift, ftm_present, ftm_reg, ftm_bad_writes, ftm_writes
-from drivers.input.ft6336 import ft_idle, ft6336_probe, ft6336_poll, ft6336_event_text, ft6336_ctl, ft6336_ctl_text, ft6336_pending, ft_chip, ft_vendor, ft_present, ft_dropped
+from drivers.input.ft6336 import ft_idle, ft6336_probe, ft6336_poll, ft6336_event_text, ft6336_ctl, ft6336_ctl_text, ft6336_pending, ft_chip, ft_vendor, ft_present, ft_dropped, ft_errors, ft_down
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 
@@ -648,8 +648,20 @@ def test_bus():
     ftm_reg[2] = 0x0F
     check(cast[uint32](ft6336_poll() == 0 and ft6336_pending() == 0), "touch: TD_STATUS of 15 points (no report) is ignored")
     ftm_reg[2] = 0
+    e0: uint64 = ft_errors
     ftm_present = 0
-    check(cast[uint32](ft6336_poll() == -1 and ft_present == 0 and ft6336_probe() == -1), "touch: the controller gone: poll and probe fail, present 0")
+    check(cast[uint32](ft6336_poll() == -1 and ft_present == 1 and ft_errors == e0 + 1), "touch: one poll not answered: counted, the chip not given up")
+    ftm_present = 1
+    ftm_touch(100, 200)
+    check(cast[uint32](ft6336_poll() == 1 and ft_down == 1 and ft_present == 1), "touch: the next poll is answered: a press, no new probe needed")
+    ftm_present = 0
+    np: uint32 = 0
+    while np < 4:
+        ft6336_poll()
+        np = np + 1
+    check(cast[uint32](ft_present == 1 and ft_down == 1 and ft6336_poll() == -1 and ft_present == 0 and ft_down == 0 and ft_errors == e0 + 6 and ft6336_probe() == -1), "touch: five polls in a row not answered: the controller gone (present 0), the finger that was down lifted; probe fails")
+    ftm_lift()
+    check(ev("200 100 1 0 1\n") & ev("200 100 0 0 1\n") & cast[uint32](ft6336_pending() == 0), "touch: that press and the lift at its place are the two events queued")
     ftm_present = 1
     check(cast[uint32](ft6336_probe() == 0 and ft_present == 1), "touch: back: found again")
     l: uint64 = ft6336_ctl_text(&evbuf[0], 64)

@@ -6,7 +6,11 @@
 #
 # Written from FocalTech's FT6336U data sheet and its register application
 # note (tests/imxrt/models/ft6336_model.ad is the same reading, and lists
-# the registers).  UNTESTED ON HARDWARE.  The chip's INT line is not wired
+# the registers).  ON HARDWARE (Teensy 4.1 kit, 2026-12-11): the chip
+# answers (chip 0x64, vendor 0x11) and events arrive -- once the module's
+# CTP_RST pin is tied to 3.3 V; left open, the chip stays in reset and
+# nothing answers at 0x38.  Coordinates, orientation and the monitor mode
+# are not yet checked there.  The chip's INT line is not read
 # on the kit, so the panel is polled (every FT_POLL_MS) by a kernel thread:
 # one read of TD_STATUS and the first point, 5 bytes.  Only the first point
 # is used; a second finger is ignored.
@@ -33,6 +37,26 @@
 # Events wait in a ring of FT_RING; moves while a reader is away are merged
 # into the last queued move (a reader gets where the finger is now), and a
 # full ring drops the oldest event (counted).
+#
+# The counters of /dev/touchctl:
+#   events   presses, moves and lifts put in the ring
+#   dropped  events pushed out of a full ring unread.  With nobody reading
+#            /dev/mouse (or /dev/draw's event file) this is simply events
+#            minus the 16 the ring holds: "dropped 7 after 23 events" on
+#            the board was a ring nobody read, not a fault.
+#   errors   polls the chip did not answer (an I2C NACK or time-out).  A
+#            few are to be expected on the real chip: it goes to its
+#            monitor mode by itself after some seconds without a touch
+#            (ID_G_CTRL, the data sheet's default) and may not acknowledge
+#            its address while it wakes -- an assumption from the data
+#            sheet and other drivers' notes, not measured here; 5 were
+#            counted in the first session on the board.  One unanswered
+#            poll is only counted; FT_GIVE_UP in a row and the chip is
+#            taken for gone (present 0, a finger that was down is lifted)
+#            and looked for again every FT_PROBE_MS.  (Until 2026-12-11 a
+#            single unanswered poll did that: every such poll cost a new
+#            probe, and a second of deafness if the probe was not
+#            answered either.)
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import thread_create, thread_sleep, WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, WAIT_FOREVER
@@ -49,6 +73,7 @@ FT_REG_PMODE: uint32 = 0xA5         # ID_G_PMODE: 0 active, 1 monitor, 3 hiberna
 FT_POLL_MS: uint64 = 20
 FT_IDLE_POLL_MS: uint64 = 100       # while the screen is off (ft6336_idle): a touch still wakes it
 FT_PROBE_MS: uint64 = 1000          # while no chip answers, look again this often
+FT_GIVE_UP: uint32 = 5               # polls unanswered in a row before the chip is taken for gone
 FT_RING: uint32 = 16
 
 ft_w: uint32 = 480                  # the screen, in the orientation drawn
@@ -68,6 +93,7 @@ ft_y: uint32 = 0
 ft_events: uint64 = 0
 ft_dropped: uint64 = 0
 ft_errors: uint64 = 0               # polls the chip did not answer
+ft_fails: uint32 = 0                # ... in a row
 ft_on: uint32 = 0
 
 # the ring: x, y, buttons (bit 0), kind (1 press, 2 move, 3 lift) per entry
@@ -166,13 +192,21 @@ def ft6336_map(nx: uint32, ny: uint32, sx: Ptr[uint32], sy: Ptr[uint32]):
 
 
 # One poll: read TD_STATUS and the first point, queue what changed.
-# 1 when an event was queued, 0 when none, -1 when the chip did not answer.
+# 1 when an event was queued, 0 when none, -1 when the chip did not answer
+# (after FT_GIVE_UP of those in a row, present 0).
 def ft6336_poll() -> int32:
     d: Array[5, uint8]
     if _rd_regs(FT_REG_TD_STATUS, &d[0], 5) != 0:
         ft_errors = ft_errors + 1
-        ft_present = 0
+        ft_fails = ft_fails + 1
+        if ft_fails >= FT_GIVE_UP:
+            ft_fails = 0
+            ft_present = 0
+            if ft_down != 0:            # nobody knows where the finger is now
+                ft_down = 0
+                _queue(ft_x, ft_y, 3)
         return -1
+    ft_fails = 0
     pts: uint32 = cast[uint32](d[0]) & 15
     if pts > 2:
         return 0                        # not a report (the chip busy, or noise on the bus)

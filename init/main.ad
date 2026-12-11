@@ -64,8 +64,13 @@ def init_main(arg: uint64) -> int64:
     # /dev/consctl, as any program that wants it does)
     boot_mark("init: starting the shell")
     while 1 == 1:
+        # --boot: this is the boot shell, the one that enters the default
+        # runlevel after /etc/hamsh.rc and supervises the services
+        # (docs/services.md)
         init_argv[0] = cast[uint64]("/bin/hamsh")
-        pid: int32 = proc_spawn("/bin/hamsh", 1, &init_argv[0], 4)
+        init_argv[1] = cast[uint64]("--boot")
+        init_argv[2] = 0
+        pid: int32 = proc_spawn("/bin/hamsh", 2, &init_argv[0], 4)
         if pid < 0:
             printk1("init: cannot start /bin/hamsh (error %d); trying again in 5 s\n", cast[uint64](cast[int64](pid)))
             thread_sleep(5000)

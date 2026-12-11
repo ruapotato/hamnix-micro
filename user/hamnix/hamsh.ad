@@ -7243,6 +7243,8 @@ def _builtin_dispatch(cmd: Ptr[uint8], argc: int32) -> int32:
         return builtin_init(argc)
     if cstr_eq(cmd, "telinit") != 0:
         return builtin_init(argc)
+    if cstr_eq(cmd, "runlevel") != 0:
+        return builtin_runlevel()
     # docs/security.md Phase 8.
     if cstr_eq(cmd, "read") != 0:
         return builtin_read(argc)
@@ -7309,6 +7311,8 @@ def _builtin_dispatch_kind_check(cmd: Ptr[uint8]) -> int32:
     if cstr_eq(cmd, "init") != 0:
         return 1
     if cstr_eq(cmd, "telinit") != 0:
+        return 1
+    if cstr_eq(cmd, "runlevel") != 0:
         return 1
     if cstr_eq(cmd, "read") != 0:
         return 1
@@ -8861,8 +8865,10 @@ svc_name:          Array[SVC_MAX * 32, uint8]      # 2 * 32 bytes, NUL-terminate
 svc_ns:            Array[SVC_MAX * 16, uint8]       # 2 * 16 bytes, NUL-terminated
 svc_cmd:           Array[SVC_MAX, uint32]           # Hamnix Micro: string refs (_svc_keep)
 svc_desc:          Array[SVC_MAX, uint32]           # Hamnix Micro: string refs (_svc_keep)
+svc_release:       Array[SVC_MAX, uint32]           # Hamnix Micro: `release: PATH TEXT` (string ref, 0 = none): written when the service has ended
 svc_state:         Array[SVC_MAX, int32]
 svc_restart_pol:   Array[SVC_MAX, int32]
+svc_pol_cfg:       Array[SVC_MAX, int32]        # Hamnix Micro: the policy as defined (svc stop sets svc_restart_pol to never for that run; a start brings this back)
 svc_pid:           Array[SVC_MAX, int32]        # 0 when not running
 svc_last_exit:     Array[SVC_MAX, int32]
 # docs/security.md Phase 11: per-service uid. Defaults to 1
@@ -8987,7 +8993,11 @@ def svc_register(name: Ptr[uint8], ns: Ptr[uint8], cmdline: Ptr[uint8],
     _svc_copy_in(_svc_ns_at(u), ns, SVC_NS_MAX)
     svc_cmd[u] = _svc_keep(cmdline, SVC_CMD_MAX)
     svc_desc[u] = _svc_keep(desc, SVC_DESC_MAX)
+    svc_release[u] = 0
+    if svc_pf_release[0] != 0:
+        svc_release[u] = _svc_keep(&svc_pf_release[0], 64)
     svc_restart_pol[u] = restart_pol
+    svc_pol_cfg[u] = restart_pol
     svc_backoff_init[u] = backoff_ms
     svc_backoff_max[u]  = backoff_max_ms
     svc_backoff_ms[u]   = backoff_ms
@@ -9555,6 +9565,13 @@ def svc_start(idx: int32) -> int32:
         return -1
     if svc_state[u] == SVC_STATE_RUNNING:
         return 0
+    # Hamnix Micro: a stop made the policy `never` for that run only; a
+    # service stopped and started again (by hand, or by leaving and
+    # entering its runlevel) is restarted as its definition says.  Until
+    # 2026-12-11 it stayed `never` until a reload.
+    if svc_state[u] != SVC_STATE_RESTARTING:
+        svc_restart_pol[u] = svc_pol_cfg[u]
+        svc_backoff_ms[u] = svc_backoff_init[u]
     pid: int32 = _svc_spawn_into_ns(idx)
     if pid < 0:
         svc_state[u] = SVC_STATE_FAILED
@@ -9630,6 +9647,14 @@ def _svc_persist_enabled(idx: int32):
                       &path_buf[0], 128)
     total: int64 = _svc_read_def_file(cast[Ptr[char]](&path_buf[0]))
     if total < 0:
+        # Hamnix Micro: a built-in definition (flick) has no file yet: the
+        # choice is kept by writing one, the built-in text and the
+        # `enabled:` line (in /etc/services.d, made if it is not there:
+        # on the flash where /etc is the flash's union, docs/flash.md)
+        if _svc_builtin_text(_svc_name_at(u)) != cast[Ptr[uint8]](0):
+            sys_mkdir(cast[Ptr[uint8]]("/etc/services.d"))
+            total = _svc_builtin_into_buf(_svc_name_at(u))
+    if total < 0:
         # Not a .svc-managed service (e.g. legacy /etc/svc/*.hamsh) —
         # nothing to persist. The in-memory flag still applies.
         return
@@ -9662,8 +9687,11 @@ def _svc_persist_enabled(idx: int32):
         if col >= 0:
             is_enabled_line = _svc_key_eq(&sb_svc_def_buf[0], s,
                                           cast[uint64](col), "enabled")
-        if is_enabled_line == 0:
-            sys_write(wfd, &sb_svc_def_buf[p], e - p + 1)   # incl newline
+        if is_enabled_line == 0 and e > p:
+            # (Hamnix Micro: a last line without a newline was written with
+            # the byte after the buffer's text; now with a newline)
+            sys_write(wfd, &sb_svc_def_buf[p], e - p)
+            sys_write(wfd, "\n", 1)
         if e < n:
             p = e + 1
         else:
@@ -9745,6 +9773,10 @@ def svc_load_all_defs():
     # ".svc" is loaded by its base name (svc_def_load strips nothing, so
     # we pass the leading name; svc_def_load rebuilds the full path).
     soff: uint64 = 0
+    # Hamnix Micro: the built-in definitions first (flick, where /bin has
+    # it); a file of the same name in /etc/services.d replaces it below
+    if svc_lookup(cast[Ptr[uint8]]("flick")) < 0:
+        svc_def_load(cast[Ptr[uint8]]("flick"))
     nlist: int64 = _dir_listing("/etc/services.d", &soff, 1)
     if nlist <= 0:
         return
@@ -9788,7 +9820,6 @@ def svc_start_enabled_for_level(level: int32):
     # .svc file is picked up on the next runlevel entry.
     if level < 0:
         return
-    svc_load_all_defs()
     bit: int32 = 1 << level
     i: uint64 = 0
     while i < svc_count:
@@ -9802,64 +9833,102 @@ def svc_start_enabled_for_level(level: int32):
 svc_in_runlevel_xition: int32 = 0
 
 
-def svc_enter_runlevel(level: int32):
-    # Transition to runlevel `level`. Two parts, in order:
-    #   1. The BUILT-IN action for the level (so a transition works with
-    #      no rc files at all): runlevel 0 -> stop-all + poweroff,
-    #      runlevel 6 -> stop-all + reboot, any other level -> start
-    #      every enabled service whose runlevel mask includes `level`.
-    #   2. A best-effort `source /etc/rc.d/rc.<level>` for operator
-    #      customisation (extra commands, custom service order). The rc
-    #      script runs in THIS (PID 1) process so its binds/spawns
-    #      persist. rc scripts must NOT re-invoke `init`/`svc runlevel`
-    #      (that would recurse) — they layer extra work on top.
-    # A re-entrancy guard makes an accidental recursive transition a
-    # no-op rather than an infinite loop.
+def _svc_tell_level(level: int32):
+    # the kernel keeps it for the `runlevel` command of every shell
+    lv: Array[2, uint8]
+    lv[0] = cast[uint8](48 + level)
+    lv[1] = 0
+    sys_svc_ctl(8, &lv[0], 0)
+
+
+def _svc_stop_not_in_level(level: int32):
+    # Hamnix Micro: leaving a runlevel stops what does not belong to the
+    # new one: every running (or about to be restarted) service whose
+    # `runlevel:` list does not name `level`, enabled or started by hand,
+    # as SysV init does.  (Hamnix only ever started: `init 3` after `init
+    # 5` left the GUI running.)
+    bit: int32 = 1 << level
+    i: uint64 = 0
+    while i < svc_count:
+        if svc_in_use[i] != 0 and (svc_runlevel[i] & bit) == 0:
+            if svc_state[i] == SVC_STATE_RUNNING or svc_state[i] == SVC_STATE_RESTARTING:
+                svc_stop(cast[int32](i))
+        i = i + 1
+
+
+def svc_enter_runlevel_q(level: int32, quiet: int32):
+    # Transition to runlevel `level`, in order:
+    #   1. a best-effort `source /etc/rc.d/rc.<level>` (extra commands of
+    #      the user's; it runs in this shell, first, so a hook of level 0
+    #      or 6 runs before the machine stops).  rc scripts must NOT call
+    #      `init` (the guard below makes that a no-op).
+    #   2. the built-in action: 0 and 6 stop every service and halt the
+    #      machine; any other level stops the services that do not
+    #      belong to it and starts the enabled ones that do.
+    # quiet: the entry at boot prints nothing (the boot's output is as it
+    # was); `init N` prints "[init] entering runlevel N".
     if svc_in_runlevel_xition != 0:
         return
     svc_in_runlevel_xition = 1
     svc_current_runlevel = level
-    write_cstr1("[init] entering runlevel ")
-    write_cstr1(render_int(cast[int64](level)))
-    write_cstr1("\n")
-    # 1. Operator customisation via the rc script (optional). Runs
-    #    FIRST so a runlevel 0/6 hook (flush, sync, notify) fires before
-    #    the irreversible poweroff/reboot below.
+    _svc_tell_level(level)
+    if quiet == 0:
+        write_cstr1("[init] entering runlevel ")
+        write_cstr1(render_int(cast[int64](level)))
+        write_cstr1("\n")
     _svc_rl_path_build(level)
     _svc_source_path(cast[Ptr[char]](&svc_rl_path[0]))
-    # 2. Built-in action for the level.
     if level == 0:
         svc_runlevel_halt()
     elif level == 6:
         svc_runlevel_reboot()
     else:
+        svc_load_all_defs()
+        _svc_stop_not_in_level(level)
         svc_start_enabled_for_level(level)
     svc_in_runlevel_xition = 0
 
 
+def svc_enter_runlevel(level: int32):
+    svc_enter_runlevel_q(level, 0)
+
+
+def svc_boot_runlevel():
+    # The boot shell, after /etc/hamsh.rc: the default runlevel, the first
+    # character of /etc/runlevel if it is 1..5, else 3.
+    level: int32 = SVC_DEFAULT_RUNLEVEL
+    fd: int32 = sys_open(cast[Ptr[char]]("/etc/runlevel"))
+    if fd >= 0:
+        b: Array[4, uint8]
+        b[0] = 0
+        n: int64 = sys_read(fd, &b[0], 1)
+        sys_close(fd)
+        if n == 1 and b[0] >= 49 and b[0] <= 53:
+            level = cast[int32](b[0]) - 48
+    svc_enter_runlevel_q(level, 1)
+
+
+def _svc_halt_machine():
+    # Hamnix Micro has one way to stop: `halt 0`, the status reported and
+    # the machine reset (an emulator ends; a board starts again).  Levels
+    # 0 and 6 both end there: no board here can switch itself off.
+    # (Hamnix wrote "poweroff" / "reboot" to /dev/reboot, which is not here.)
+    hl: Ptr[uint8] = cast[Ptr[uint8]]("/bin/halt 0")
+    _cmd_run(hl, 11)
+
+
 def svc_runlevel_halt():
-    # init 0 — stop services, then poweroff via the existing primitive
-    # (/dev/reboot <- "poweroff"). We print a grep-able marker first so
-    # a test can assert the shutdown path was taken without the VM
-    # actually having to power off.
     write_cstr1("[init] runlevel 0: shutdown -- stopping services\n")
     _svc_stop_all()
-    write_cstr1("[init] runlevel 0: powering off\n")
-    pfd: int32 = sys_open_write("/dev/reboot")
-    if pfd >= 0:
-        sys_write(pfd, "poweroff\n", 9)
-        sys_close(pfd)
+    write_cstr1("[init] runlevel 0: halting\n")
+    _svc_halt_machine()
 
 
 def svc_runlevel_reboot():
-    # init 6 — stop services, then reboot via /dev/reboot <- "reboot".
     write_cstr1("[init] runlevel 6: reboot -- stopping services\n")
     _svc_stop_all()
-    write_cstr1("[init] runlevel 6: rebooting\n")
-    rfd: int32 = sys_open_write("/dev/reboot")
-    if rfd >= 0:
-        sys_write(rfd, "reboot\n", 7)
-        sys_close(rfd)
+    write_cstr1("[init] runlevel 6: restarting\n")
+    _svc_halt_machine()
 
 
 def _svc_stop_all():
@@ -9889,6 +9958,11 @@ svc_ctl_name_buf: Array[32, uint8]
 def _svc_ctl_drain():
     # Pop and dispatch every pending control request. Bounded by the
     # kernel queue depth so this can't spin.
+    # Hamnix Micro: the mailbox is the boot shell's.  Another shell at its
+    # prompt takes requests only if it started services of its own (as it
+    # always could), and never a change of runlevel.
+    if boot_shell == 0 and svc_count == 0:
+        return
     guard: int32 = 0
     while guard < 64:
         guard = guard + 1
@@ -9901,7 +9975,8 @@ def _svc_ctl_drain():
         if v == 6:
             # runlevel: name buffer holds the level digit as text.
             lvl: int32 = cast[int32](_parse_dec(&svc_ctl_name_buf[0]))
-            svc_enter_runlevel(lvl)
+            if boot_shell != 0 and lvl >= 0 and lvl <= 6:
+                svc_enter_runlevel(lvl)
             continue
         # All other verbs take a service name. Resolve (auto-loading
         # the definition the first time it's referenced).
@@ -9952,6 +10027,35 @@ def _svc_restart_now(idx: int32):
 WAITPID_WNOHANG: int64 = 1
 
 
+def _svc_release(idx: uint64):
+    # `release: PATH TEXT` of a service that has just ended
+    if svc_release[idx] == 0:
+        return
+    r: Ptr[uint8] = str_ptr(cast[uint64](svc_release[idx]))
+    pb: Array[64, uint8]
+    i: uint64 = 0
+    while r[i] != 0 and r[i] != 32 and i < 63:
+        pb[i] = r[i]
+        i = i + 1
+    pb[i] = 0
+    while r[i] == 32:
+        i = i + 1
+    n: uint64 = 0
+    while r[i + n] != 0:
+        n = n + 1
+    fd: int32 = sys_open_write(cast[Ptr[char]](&pb[0]))
+    if fd < 0:
+        return
+    tb: Array[64, uint8]
+    k: uint64 = 0
+    while k < n and k < 62:
+        tb[k] = r[i + k]
+        k = k + 1
+    tb[k] = 10
+    sys_write(fd, &tb[0], k + 1)
+    sys_close(fd)
+
+
 def _svc_reap_one(idx: uint64):
     if svc_state[idx] != SVC_STATE_RUNNING:
         return
@@ -9967,6 +10071,7 @@ def _svc_reap_one(idx: uint64):
     # it as exited and apply the restart policy.
     svc_pid[idx] = 0
     svc_last_exit[idx] = cast[int32](code)
+    _svc_release(idx)
     # Reset backoff if the service ran cleanly for at least 60 s —
     # the brief's heuristic for "actually working".
     now: uint64 = sys_get_jiffies()
@@ -10095,6 +10200,11 @@ svc_pf_backoff_x: int64 = 0
 # docs/security.md Phase 11: parsed `uid:` field from the service
 # definition. Default 1 (hostowner) when omitted.
 svc_pf_uid:       uint32 = 1
+# Hamnix Micro: `release: PATH TEXT`: when the service has ended, for any
+# reason, the supervisor writes TEXT and a newline to PATH -- what gives
+# back something the service held.  flick: `release: /dev/draw/ctl
+# console`, the panel back to the console's text.
+svc_pf_release:   Array[64, uint8]
 # init-system layer: parsed `enabled:` (yes/no) and `runlevel:` (a
 # space-separated list of digits) fields. Default: enabled, default
 # multi-user runlevel (3).
@@ -10107,6 +10217,7 @@ def _svc_pf_reset():
     sb_svc_pf_desc: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     svc_pf_name[0] = 0
     svc_pf_ns[0] = 0
+    svc_pf_release[0] = 0
     sb_svc_pf_exec = cast[Ptr[uint8]](sb_need(SB_SVC_PF_EXEC))
     sb_svc_pf_exec[0] = 0
     sb_svc_pf_desc = cast[Ptr[uint8]](sb_need(SB_SVC_PF_DESC))
@@ -10115,7 +10226,7 @@ def _svc_pf_reset():
     svc_pf_backoff = 1000              # 1 s default initial
     svc_pf_backoff_x = 30000           # 30 s default ceiling
     svc_pf_uid = 1                     # default hostowner
-    svc_pf_enabled = 1                 # default enabled
+    svc_pf_enabled = 0                 # Hamnix Micro: not started at boot unless the file says `enabled: yes` (Hamnix: enabled); `svc enable NAME` writes that line
     svc_pf_runlevel = 1 << SVC_DEFAULT_RUNLEVEL   # default multi-user (3)
 
 
@@ -10197,7 +10308,7 @@ def _svc_apply_enabled(buf: Ptr[uint8], lo: uint64, hi: uint64):
             or _svc_key_eq(buf, lo, hi, "0") != 0:
         svc_pf_enabled = 0
         return
-    # Unknown — keep the default (enabled).
+    # Unknown — keep the default.
 
 
 def _svc_apply_runlevel(buf: Ptr[uint8], lo: uint64, hi: uint64):
@@ -10266,6 +10377,8 @@ def _svc_parse_buf(n: uint64) -> int32:
             elif _svc_key_eq(base, key_lo, key_hi, "description") != 0:
                 sb_svc_pf_desc = cast[Ptr[uint8]](sb_need(SB_SVC_PF_DESC))
                 _svc_trim_copy(&sb_svc_pf_desc[0], 128, base, val_lo, val_hi)
+            elif _svc_key_eq(base, key_lo, key_hi, "release") != 0:
+                _svc_trim_copy(&svc_pf_release[0], 64, base, val_lo, val_hi)
             elif _svc_key_eq(base, key_lo, key_hi, "restart") != 0:
                 _svc_apply_restart(base, val_lo, val_hi)
             elif _svc_key_eq(base, key_lo, key_hi, "backoff_ms") != 0:
@@ -10338,6 +10451,40 @@ def _svc_read_def_file(path: Ptr[char]) -> int64:
     return cast[int64](total)
 
 
+# Hamnix Micro: definitions built into the shell, used when no file of
+# that name is in /etc/services.d.  One: flick, the touch shell, the
+# service of runlevel 5 (docs/services.md, docs/flick-micro.md) -- only
+# where /bin/flick exists.  In the shell's own namespace, as `flick &`
+# typed at the console: it takes /dev/draw and the touch events from
+# there.  on-failure: flick ended by `svc stop` or a change of runlevel
+# stays down; one that dies or is killed comes back after 1 s, then 2, 4
+# ... up to 30 s.
+
+
+def _svc_builtin_text(name: Ptr[uint8]) -> Ptr[uint8]:
+    if cstr_eq(name, "flick") != 0:
+        ffd: int32 = sys_open(cast[Ptr[char]]("/bin/flick"))
+        if ffd >= 0:
+            sys_close(ffd)
+            return cast[Ptr[uint8]]("name: flick\nns: init\nexec: /bin/flick\nrestart: on-failure\nrelease: /dev/draw/ctl console\nbackoff_ms: 1000\nbackoff_max_ms: 30000\ndescription: Flick, the touch shell\nrunlevel: 5\nenabled: yes\n")
+    return cast[Ptr[uint8]](0)
+
+
+def _svc_builtin_into_buf(name: Ptr[uint8]) -> int64:
+    # the built-in text into the definition buffer, as _svc_read_def_file
+    # leaves a file's: its length, or -1 if there is none of that name
+    t: Ptr[uint8] = _svc_builtin_text(name)
+    if t == cast[Ptr[uint8]](0):
+        return -1
+    b: Ptr[uint8] = cast[Ptr[uint8]](sb_need(SB_SVC_DEF_BUF))
+    i: uint64 = 0
+    while t[i] != 0 and i + 1 < SVC_DEF_BUF_MAX:
+        b[i] = t[i]
+        i = i + 1
+    b[i] = 0
+    return cast[int64](i)
+
+
 def svc_def_load(name: Ptr[uint8]) -> int32:
     sb_svc_pf_exec: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     sb_svc_pf_desc: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
@@ -10358,6 +10505,8 @@ def svc_def_load(name: Ptr[uint8]) -> int32:
         _svc_path_compose(name, "/etc/svc/", ".hamsh", &path_buf[0], 128)
         total = _svc_read_def_file(cast[Ptr[char]](&path_buf[0]))
         if total < 0:
+            total = _svc_builtin_into_buf(name)     # Hamnix Micro: built in (flick)
+        if total < 0:
             errstr_set("svc: no such service definition")
             return -1
     if total == 0:
@@ -10372,6 +10521,38 @@ def svc_def_load(name: Ptr[uint8]) -> int32:
                         svc_pf_backoff, svc_pf_backoff_x,
                         &sb_svc_pf_desc[0], svc_pf_uid,
                         svc_pf_enabled, svc_pf_runlevel)
+
+
+def builtin_runlevel() -> int32:
+    # `runlevel`: the level the boot shell is in, from the kernel's copy
+    # (any shell may ask); "unknown" before the boot shell entered one
+    lv: int64 = sys_svc_ctl(9, cast[Ptr[uint8]](0), 0)
+    if lv < 0:
+        write_cstr1("runlevel unknown\n")
+        return 1
+    write_cstr1("runlevel ")
+    write_cstr1(render_int(lv))
+    write_cstr1("\n")
+    return 0
+
+
+def svc_init_level(arg: Ptr[uint8]) -> int32:
+    # `init N`, `telinit N`, `svc runlevel N`: 0..6.  The boot shell does
+    # it; any other shell leaves the request in the supervisor's mailbox,
+    # and the boot shell takes it when it is next at its prompt.
+    if arg[0] < 48 or arg[0] > 54 or arg[1] != 0:
+        errstr_set("the runlevel is 0..6 (0 and 6 halt; 3 the console; 5 the console and flick)")
+        return 1
+    if boot_shell != 0:
+        svc_enter_runlevel(cast[int32](arg[0]) - 48)
+        return 0
+    if sys_svc_ctl(6, arg, 0) < 0:
+        write_str(2, "init: the supervisor's mailbox is full\n")
+        return 1
+    write_cstr1("init: runlevel ")
+    write_cstr1(arg)
+    write_cstr1(" asked of the boot shell (it changes when that shell is at its prompt)\n")
+    return 0
 
 
 # --- svc builtin ----------------------------------------------------
@@ -10482,14 +10663,8 @@ def builtin_svc(argc: int32) -> int32:
         return 0
     if cstr_eq(verb, "runlevel") != 0:
         if argc < 3:
-            # Report the current runlevel.
-            write_cstr1("runlevel ")
-            write_cstr1(render_int(cast[int64](svc_current_runlevel)))
-            write_cstr1("\n")
-            return 0
-        lvl: int32 = cast[int32](_parse_dec(cast[Ptr[uint8]](argv_ptr[2])))
-        svc_enter_runlevel(lvl)
-        return 0
+            return builtin_runlevel()
+        return svc_init_level(cast[Ptr[uint8]](argv_ptr[2]))
     errstr_set("svc: unknown verb (status/start/stop/restart/reload/enable/disable/runlevel)")
     return 1
 
@@ -10563,30 +10738,11 @@ def builtin_service(argc: int32) -> int32:
 
 
 def builtin_init(argc: int32) -> int32:
-    # `init <N>` / `telinit <N>` — change runlevel. Runs the transition
-    # in THIS (PID 1) process so the runlevel rc's binds/spawns persist.
+    # init N / telinit N: enter runlevel N; with no argument, as `runlevel`
     if argc < 2:
-        write_cstr1("runlevel ")
-        write_cstr1(render_int(cast[int64](svc_current_runlevel)))
-        write_cstr1("\n")
-        return 0
-    lvl: int32 = cast[int32](_parse_dec(cast[Ptr[uint8]](argv_ptr[1])))
-    if lvl < 0 or lvl > 9:
-        errstr_set("init: runlevel must be 0..9")
-        return 1
-    svc_enter_runlevel(lvl)
-    return 0
+        return builtin_runlevel()
+    return svc_init_level(cast[Ptr[uint8]](argv_ptr[1]))
 
-
-# --- §13 live-handle resolution -------------------------------------
-# A live handle (VT_PROC / VT_MOUNT) is valid ONLY in the namespace
-# that created it. The handle value carries its creating-namespace id
-# in val_aux; using it where sys_nsid() now differs is a loud error,
-# not undefined behaviour (§13, §17). _handle_pid resolves a kill/wait
-# argument node to a pid, applying that check.
-#
-# Return: a pid > 0 on success; 0 on a plain bad argument; -1 on the
-# cross-namespace-handle error (errstr already set).
 
 def _handle_pid(node: int32, argpos: uint64) -> int32:
     argkid: int32 = nd_kid_at(node, argpos)
@@ -11278,11 +11434,14 @@ def _gc_str_pass(mode: int32):
         if svc_in_use[vi] == 0:
             svc_cmd[vi] = 0
             svc_desc[vi] = 0
+            svc_release[vi] = 0
         rc: uint64 = _gc_str_take(cast[uint64](svc_cmd[vi]), mode)
         rd: uint64 = _gc_str_take(cast[uint64](svc_desc[vi]), mode)
+        rl: uint64 = _gc_str_take(cast[uint64](svc_release[vi]), mode)
         if mode != 0:
             svc_cmd[vi] = cast[uint32](rc)
             svc_desc[vi] = cast[uint32](rd)
+            svc_release[vi] = cast[uint32](rl)
         vi = vi + 1
     di: uint64 = 0
     while di < dir_stack_n:
@@ -13218,6 +13377,12 @@ sub_shell: int32 = 0
 # console's shell and flick's terminal's are not login shells: nothing is
 # behind them to go back to, so they ignore the key as before.
 login_shell: int32 = 0
+# Hamnix Micro: the boot shell, started by init with `--boot` (David,
+# 2026-12-11).  It alone enters the default runlevel after /etc/hamsh.rc
+# (/etc/runlevel, else 3), handles `init N`, and takes the supervisor's
+# mailbox; a nested shell, a login over ssh or cpu, flick's terminal, a
+# script or `hamsh -c` never do (docs/services.md).
+boot_shell: int32 = 0
 
 
 def _env_inherit(argc: int32, argv: Ptr[uint64]):
@@ -14422,6 +14587,10 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if a1 != cast[Ptr[uint8]](0) and cstr_eq(a1, "--no-echo") != 0:
             ed_local_echo = 0
             argbase = 2
+        elif a1 != cast[Ptr[uint8]](0) and cstr_eq(a1, "--boot") != 0:
+            if sub_shell == 0 and login_shell == 0:
+                boot_shell = 1
+            argbase = 2
     # Hamnix Micro: `hamsh -c COMMANDS` runs COMMANDS and ends with their
     # status, printing nothing of its own (ssh's exec requests: docs/net.md).
     if argc >= argbase + 2 and argv != cast[Ptr[uint64]](0):
@@ -14475,6 +14644,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     else:
         # If a per-user startup script exists, run it first (init/rc).
         _run_rc_path(cast[Ptr[char]]("/etc/hamsh.rc"))
+        if boot_shell != 0:
+            svc_boot_runlevel()
     # docs/security.md Phase 9: per-user namespace recipe loading.
     # When `newshell <user>` spawned us, it stamped HAMNIX_NEWSHELL_USER
     # in the env BEFORE forking the exec'd hamsh. On detecting that

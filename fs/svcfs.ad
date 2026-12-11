@@ -20,7 +20,10 @@
 #                     leaves a request (verbs 1..6: start, stop, restart,
 #                     enable, disable, runlevel); the supervisor polls
 #                     (verb 0: the next request's verb, 0 = none) at its
-#                     prompt and fetches the name (verb 7).  The file
+#                     prompt and fetches the name (verb 7).  Since
+#                     2026-12-11 the boot shell also leaves the runlevel
+#                     it is in (verb 8) for anyone to ask (verb 9: the
+#                     `runlevel` command of every shell).  The file
 #                         /proc/svc/ctl    takes the same as text: "start
 #                                          NAME", "stop NAME", "restart NAME"
 #                     so `echo "restart blink" > /proc/svc/ctl` works from
@@ -56,6 +59,7 @@ svcq_name: Array[128, uint8]        # 4 x 32
 svcq_head: uint32 = 0
 svcq_n: uint32 = 0
 svcq_out: Array[32, uint8]          # the name of the request last polled
+svc_level: int32 = -1               # the runlevel the boot shell is in (svc_ctl verbs 8 and 9)
 svc_requests: uint64 = 0            # statistics
 svc_requests_lost: uint64 = 0
 
@@ -312,6 +316,8 @@ def svc_ctl_text(msg: Ptr[uint8], n: uint64) -> int32:
 # svc_ctl.  verb 0: the next request's verb (its name is kept for verb 7),
 # 0 when there is none.  verb 7: the name of the request last polled, into
 # `name` (`cap` bytes, checked by the caller).  verbs 1..6: leave a request.
+# verb 8: the boot shell tells its runlevel ("3"); verb 9: any process asks
+# for it (-1 before a shell has entered one).
 def svc_ctl(verb: int32, name: Ptr[uint8], cap: uint64) -> int64:
     if verb == 0:
         irq: uint32 = cpu_irq_save()
@@ -336,4 +342,13 @@ def svc_ctl(verb: int32, name: Ptr[uint8], cap: uint64) -> int64:
         if name == cast[Ptr[uint8]](0):
             return -22
         return cast[int64](_enqueue(verb, name))
+    if verb == 8:
+        # the boot shell: the runlevel it is in now (the first character
+        # of `name`, a digit)
+        if name == cast[Ptr[uint8]](0) or name[0] < 48 or name[0] > 57:
+            return -22
+        svc_level = cast[int32](name[0]) - 48
+        return 0
+    if verb == 9:
+        return cast[int64](svc_level)   # -1: no shell has entered one
     return -22

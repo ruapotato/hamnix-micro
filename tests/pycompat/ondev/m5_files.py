@@ -65,4 +65,9 @@ except OSError as e:
 os.remove(F)
 gc.collect()
 r.append(nfd() - base)
+# a directory is read as a file, as in Plan 9: its names, a line each
+d = open("/dev")
+names = d.read().split("\n")
+d.close()
+r.append(names[:-1] == os.listdir("/dev") and "null" in names and names[-1] == "")
 print(r)

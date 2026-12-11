@@ -202,6 +202,15 @@ many open files` ...), since 2026-12-09; before, every failed `open` for
 reading said errno 2.
 `print(..., file=f)` writes through `f.write` for any object.
 
+**`open(DIR)` opens a directory for reading**, as Plan 9 reads a
+directory as a file (CPython refuses with `IsADirectoryError`): `read()`
+gives the names in it, a line each, in the order `ls` shows them (a union
+directory: every member's names, each once); `readline()`, `readlines()`
+and iteration give a name at a time; `os.listdir` reads the same text.
+Opening a directory for writing or appending raises `OSError` 21 (`Is a
+directory`). Decided as documented behaviour on 2026-12-11; nothing was
+changed for it.
+
 **A file object nobody holds is closed** (since 2026-12-09), as
 MicroPython closes it: at a collection, not at once as CPython does. A
 process has 16 descriptors, so the engine does not wait for the heap to

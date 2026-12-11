@@ -118,6 +118,38 @@ PY_FD_SLACK: uint32 = 4    # so many may wait for a collection
 PY_GC_NEVER: uint64 = 0xFFFFFFFFFFFF   # py_gc_at in a namespace child: it borrows the heap, nothing may move
 
 
+# A descriptor belongs to the process that opened it, and a `ns { }` block
+# runs in a child that borrows this heap.  py_ns_floor is, in such a child,
+# the heap's end when the child was made (0 in a process with a heap of its
+# own): a file object above it is the child's, one below it the parent's.
+py_ns_floor: uint64 = 0
+
+
+def py_fd_disown(frm: uint64):
+    # The namespace child that was made when the heap ended at `frm` has
+    # ended.  A file object it opened and left open holds a descriptor
+    # number of THAT process, which is gone with it: here the number is no
+    # file, or another one.  Such an object is closed from now on (reading
+    # it says so) and no descriptor is touched for it, now or by a
+    # collection.  (Until 2026-12-11 it stayed open, and the shell's next
+    # collection closed that number in the shell.)
+    o: uint64 = frm
+    while o < py_hp:
+        h: uint32 = _r(o)
+        sz: uint64 = cast[uint64](h >> 10) << 3
+        if sz == 0:
+            return
+        if (h & 0xFF) == PT_INST and py_root[R_FILECLS_] != 0 and _r(o + 8) == py_root[R_FILECLS_]:
+            fv: uint32 = _r(o + 16)
+            if (fv & 1) != 0 and cast[int32](fv) >= 0:
+                _w(o + 16, py_mkint(-2))
+                if py_fopen > 0:
+                    py_fopen = py_fopen - 1
+                if py_fnew > 0:
+                    py_fnew = py_fnew - 1
+        o = o + sz
+
+
 def py_fd_reclaim(need: uint32) -> int32:
     # Close what unreachable file objects hold.  need 0: when PY_FD_SLACK
     # files wait; 1: when any file opened since the last collection may be

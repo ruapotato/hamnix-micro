@@ -10,7 +10,7 @@ from lib.py.obj import (
     py_sp, py_stk, py_mkint, py_intval, py_isint, py_small, py_bool, py_str_new, py_str_from,
     py_str_cstr, py_slen, py_sptr, py_str_eqc, py_intern_cstr, py_tuple_new, py_tset,
     py_list_new, py_list_append, py_llen, py_dict_new, py_dict_set, py_dict_get, py_raise_c,
-    py_raise_v, py_flush, py_fd_reclaim, py_fopen, py_fnew,
+    py_raise_v, py_flush, py_fd_reclaim, py_fopen, py_fnew, py_ns_floor,
     PT_STR, PT_BYTES, PT_BARR, PT_TUPLE, PT_DICT, PT_INST, PT_NATIVE, PT_CLASS, V_NONE, V_TRUE,
     V_FALSE, R_EXCS, E_OS, E_VALUE, E_TYPE,
 )
@@ -263,6 +263,11 @@ def py_open(base: uint64, n: uint64, kwn: uint32) -> uint32:
 
 def _closed(f: uint32, fd: int32):
     pyport_fclose(fd)
+    if py_ns_floor != 0 and cast[uint64](f) < py_ns_floor:
+        # in a `ns { }` block, a file the shell opened before it: the
+        # block's process closes its own copy of the descriptor; the
+        # shell's is open and the object stays the shell's open file
+        return
     py_w(cast[uint64](f) + 16, py_mkint(-2))
     if py_fopen > 0:
         py_fopen = py_fopen - 1

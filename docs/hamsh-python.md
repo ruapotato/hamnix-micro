@@ -215,6 +215,13 @@ file and a `with` block left by an exception hold nothing, and a file that
 was read that way can be removed. `/proc/self/fd` lists a process's open
 descriptors. Not in a `ns { }` block: its child borrows the shell's heap
 and collects nothing; close files there with `with` or `close()`.
+A descriptor belongs to the process that opened it (since 2026-12-11): a
+file opened in a `ns { }` block and left open is a closed file once the
+block has ended (`ValueError: I/O operation on closed file`), its
+descriptor gone with the block's process, and the shell closes nothing of
+its own for it (before, the shell's next collection closed whatever had
+that number in the shell). A file the shell opened before the block and
+closed inside it is still the shell's open file afterwards.
 
 **Integers are 64-bit**: a result outside -2^63 .. 2^63-1 raises
 `OverflowError`, never wraps. MicroPython's are unbounded; that is the one

@@ -39,3 +39,47 @@ def mg_wr(off: uint64, v: uint32):
         mg_dr = mg_dr & (0xFFFFFFFF ^ v)
     elif off == 0x8C:
         mg_dr = mg_dr ^ v
+
+
+# GPIO1, a second instance of the same registers.  Its bit 28 (Teensy pin
+# 38) is the ST7796 panel's chip select on the kit: the panel model
+# (st7796_model.ad) reads the level here and counts the rising edges, each
+# of which ends the command the panel was taking data for.
+mg1_dr: uint32 = 0
+mg1_gdir: uint32 = 0
+mg1_cs_rises: uint32 = 0    # rising edges of bit 28 while it is an output
+
+
+def mg1_reset():
+    mg1_dr = 0
+    mg1_gdir = 0
+    mg1_cs_rises = 0
+
+
+def mg1_rd(off: uint64) -> uint32:
+    if off == 0x00:
+        return mg1_dr
+    if off == 0x04:
+        return mg1_gdir
+    if off == 0x08:
+        return mg1_dr & mg1_gdir
+    return 0
+
+
+def _mg1_set(v: uint32):
+    if (v & 0x10000000) != 0 and (mg1_dr & 0x10000000) == 0 and (mg1_gdir & 0x10000000) != 0:
+        mg1_cs_rises = mg1_cs_rises + 1
+    mg1_dr = v
+
+
+def mg1_wr(off: uint64, v: uint32):
+    if off == 0x00:
+        _mg1_set(v)
+    elif off == 0x04:
+        mg1_gdir = v
+    elif off == 0x84:
+        _mg1_set(mg1_dr | v)
+    elif off == 0x88:
+        _mg1_set(mg1_dr & (0xFFFFFFFF ^ v))
+    elif off == 0x8C:
+        _mg1_set(mg1_dr ^ v)

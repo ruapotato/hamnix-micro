@@ -23,11 +23,11 @@ from soc.imxrt.reg import reg_rd, m_iomuxc, m_ccm, m_analog, m_gpr, m_unmodelled
 from soc.imxrt.delay import model_time_us, delay_us
 from tests.imxrt.models.lpuart_model import mu_reset_all, mu_rx_inject, mu_irq, mu_baud_hz, mu_wire, mu_wire_n, mu_tx_lost, mu_stuck, mu_cfg, mu_ctrl, mu_fifo, mu_baud, mu_flags, mu_tick
 from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_mem, mi_busy, mi_log, mi_log_n, mi_nack_autostop, mi_arb_lose, mi_stall, mi_mcr, mi_mccr0, mi_cfg, mi_starts, mi_stops, mi_txn, mi_tx_lost
-from tests.imxrt.models.lpspi_model import ms_reset_all, ms_sck_hz, ms_win_n, ms_win_pcs, ms_win_len, ms_win_bytes, ms_pcs, ms_rx_lost, ms_tx_lost, ms_bad_frames, ms_cfgr1, ms_tcr
+from tests.imxrt.models.lpspi_model import ms_reset_all, ms_sck_hz, ms_win_n, ms_win_pcs, ms_win_len, ms_win_bytes, ms_pcs, ms_rx_lost, ms_tx_lost, ms_bad_frames, ms_cfgr1, ms_tcr, ms_frames, ms_underruns, ms_rxn, ms_wr, ms_tick
 from tests.imxrt.models.gpio_model import mg_reset, mg_dr, mg_gdir, mg_ext, mg_dr_writes
 from soc.imxrt.lpuart import lpuart_putq, lpuart_tx_service, lpuart_tx_drain, lpuart_txq_n, lpuart_txq_waits, LPUART_TXQ, lpuart_baud_value, lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_tx_timeouts, LPUART_TX_TIMEOUT_US, lpuart_rx_hold, lpuart_rx_overruns
 from soc.imxrt.lpi2c import lpi2c_timing, lpi2c_init, lpi2c_write, lpi2c_read, I2C_OK, I2C_NACK, I2C_ARB_LOST, I2C_TIMEOUT, I2C_BAD_ARG, LPI2C_TIMEOUT_US
-from soc.imxrt.lpspi import lpspi_divider, lpspi_init, lpspi_transfer
+from soc.imxrt.lpspi import lpspi_divider, lpspi_init, lpspi_transfer, lpspi_frames, lpspi_put, lpspi_put32
 from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, gpio_read
 from soc.imxrt.iomuxc import iomuxc_pin
 from soc.imxrt.usdhc import usdhc_clock_fields, usdhc_sdclk_hz
@@ -477,6 +477,38 @@ def test_lpspi():
     lpspi_init(LPSPI4_T, 66000000, 1000000, 3)
     r = lpspi_transfer(LPSPI4_T, 0, &buf[0], &rbuf[0], 1)
     check(cast[uint32](r == 0 and (ms_tcr & 0xC0000000) == 0xC0000000 and ms_win_n == 5), "lpspi: mode 3 puts CPOL and CPHA in the command word")
+    # plain frames (the path the panel uses)
+    ms_reset_all()
+    lpspi_init(LPSPI4_T, 66000000, 4000000, 0)
+    check(cast[uint32]((ms_cfgr1 & 8) == 0), "lpspi_init: CFGR1.NOSTALL clear (a continuous transfer stalls, it does not underrun)")
+    r = lpspi_frames(LPSPI4_T, 0, 8, 0)
+    buf[0] = 0x11
+    buf[1] = 0x22
+    buf[2] = 0x33
+    r2: int32 = lpspi_put(LPSPI4_T, &buf[0], &rbuf[0], 3)
+    check(cast[uint32](r == 0 and r2 == 0 and (ms_tcr & 0x200FFF) == 7 and rbuf[0] == 0x4B and rbuf[1] == 0x78 and rbuf[2] == 0x69), "lpspi_put: 3 bytes as plain 8-bit frames (no CONT), the replies in order")
+    check(cast[uint32](ms_win_n == 3 and ms_win_len[0] == 1 and ms_win_len[2] == 1 and ms_pcs == -1), "lpspi_put: every plain frame is a chip-select window of its own (PCS rises after each byte)")
+    i = 0
+    while i < 40:
+        buf[i] = cast[uint8](0x80 + i)
+        i = i + 1
+    f0: uint32 = ms_frames
+    r = lpspi_frames(LPSPI4_T, 0, 32, 1)
+    r2 = lpspi_put32(LPSPI4_T, &buf[0], 10)
+    r3: int32 = lpspi_frames(LPSPI4_T, 0, 8, 0)
+    check(cast[uint32](r == 0 and r2 == 0 and r3 == 0 and ms_frames - f0 == 10 and ms_rxn == 0 and ms_rx_lost == 0 and ms_bad_frames == 0 and (ms_tcr & 0x80FFF) == 7), "lpspi_put32: 40 bytes as 10 transmit-only 32-bit frames (more than the FIFO waits for room), no receive words, then 8-bit frames again")
+    check(cast[uint32](ms_win_bytes[3 * 8] == 0x83 and ms_win_bytes[4 * 8] == 0x87), "lpspi_put32: a frame is four bytes of the buffer in order, most significant first (the frame's low byte is the fourth)")
+    r = lpspi_put(LPSPI4_T, &buf[0], &rbuf[0], 1)
+    check(cast[uint32](r == 0 and rbuf[0] == 0xDA), "lpspi_put: full duplex again after the transmit-only frames")
+    # the model's reading of NOSTALL: a continuous transfer with an empty FIFO
+    ms_wr(0x24, 0x9)
+    ms_wr(0x60, 0x00200007)
+    ms_wr(0x64, 0x42)
+    i = 0
+    while i < 20:
+        ms_tick()
+        i = i + 1
+    check(cast[uint32](ms_underruns >= 2 and ms_pcs == 0), "lpspi model: CONT with NOSTALL and nothing to send: frames nobody wrote are clocked (an assumption, marked so in the model)")
 
 
 # ---- MQS: SAI3 + eDMA + PLL4 (soc/imxrt1062/mqs.ad) ------------------------------

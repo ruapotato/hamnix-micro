@@ -8,8 +8,10 @@
 #           controller (FT6336U, 0x38: drivers/input/ft6336.ad, /dev/mouse
 #           and /dev/touchctl)
 #   panel   ST7796U 480 x 320 (landscape) on LPSPI3 = the Teensy's SPI1:
-#           pin 27 SCK, pin 26 MOSI, pin 39 MISO (not needed), pin 38 CS
-#           (LPSPI3_PCS0); pin 9 D/C, pin 8 RESET, and the backlight from
+#           pin 27 SCK, pin 26 MOSI, pin 39 MISO (the read-back self-test;
+#           the panel works without it), pin 38 CS (a GPIO, held low
+#           through a command and its data: boards/teensy41/panel.ad has
+#           the bus and why), pin 9 D/C, pin 8 RESET, and the backlight from
 #           pin 7: FlexPWM1 submodule 3 channel B (PWM dimming, `backlight`,
 #           `dim`, `blank` in /dev/draw/ctl).  The panel module switches its
 #           LEDs with its own MOSFET (a BSS138 with a pull-up on the LED pin,
@@ -30,10 +32,13 @@
 #           LPSPI4's CS and MISO: t41_spi_init (board.ad) would take them.
 #   random  the TRNG: /dev/random (soc/imxrt1062/trng.ad, docs/net.md)
 #
-# UNTESTED ON HARDWARE.  Without a panel the drawing goes nowhere (an SPI
-# write is not answered); without a keyboard its reads are refused and
-# counted, and the board boots as before.  T41_PANEL = 0 leaves the panel
-# pins alone.
+# ON HARDWARE (2026-12-11, docs/boards/teensy41-first-boot.md): the panel
+# shows the console; the touch controller answers once the module's
+# CTP_RST pin is tied to 3.3 V; LPI2C1 works.  Not yet seen there: the
+# CardKB, the sound, backlight dimming.  Without a panel the drawing goes
+# nowhere (an SPI write is not answered); without a keyboard its reads are
+# refused and counted, and the board boots as before.  T41_PANEL = 0 leaves
+# the panel pins alone.
 
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import sched_running, thread_sleep
@@ -41,12 +46,10 @@ from kernel.print import kputs, kput_u64
 from kernel.boottime import boot_mark
 from soc.imxrt.delay import delay_us
 from soc.imxrt.iomuxc import iomuxc_pin
-from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear
 from soc.imxrt.lpi2c import lpi2c_write, lpi2c_read
-from soc.imxrt.lpspi import lpspi_init, lpspi_transfer
-from soc.imxrt1062.soc import LPSPI3_BASE, LPI2C1_BASE, CCM_GATE_LPSPI3, ccm_gate_on, clk_lpspi_root_pll2
+from soc.imxrt1062.soc import LPI2C1_BASE, clk_lpspi_root_pll2
 from drivers.i2c.bus import i2c_set_controller
-from drivers.display.st7796 import st7796_init
+from board.panel import t41_panel_pins, t41_panel_bus, t41_panel_init, T41_PANEL_SPI_HZ
 from drivers.display.ccon import ccon_start_later
 from drivers.display.draw import draw_start, draw_keyin, draw_power_hooks
 from drivers.input.cardkb import cardkb_start, cardkb_set_output, cardkb_idle
@@ -63,14 +66,8 @@ extern def __audio_mem_start()
 extern def __audio_mem_end()
 
 T41_PANEL: uint32 = 1
-T41_PANEL_SPI_HZ: uint32 = 15000000 # unchecked: ST7796S serial write cycle >= 66 ns (data sheet); LPSPI <= 30 MHz (IMXRT1060CEC)
 T41_I2C_HZ: uint32 = 100000         # unchecked: I2C standard mode (the CardKB's ATmega8A runs the bus as a slave at 100 kHz)
 
-PANEL_GPIO: uint64 = 0x401BC000     # unchecked: = GPIO2_BASE (checked in soc.ad)
-PANEL_DC_BIT: uint32 = 11           # unchecked: GPIO2_IO11, Teensy pin 9 (check_pins.py)
-PANEL_RST_BIT: uint32 = 16          # unchecked: GPIO2_IO16, Teensy pin 8 (check_pins.py)
-PAD_PANEL_GPIO: uint32 = 0x00038    # pad: DSE=7 (PJRC pinMode OUTPUT)
-PAD_PANEL_SPI: uint32 = 0x010B0     # pad: DSE=6 SPEED=2 PKE
 PAD_MQS: uint32 = 0x000B0           # pad: DSE=6 SPEED=2
 T41_AUDIO: uint32 = 1
 T41_AUDIO_DMABUF: uint64 = 2048     # unchecked: 2 x MQS_BLOCK frames x 4 bytes (soc/imxrt1062/mqs.ad)
@@ -93,26 +90,6 @@ def _i2c_rd(addr: uint32, data: Ptr[uint8], n: uint32) -> int32:
     return 0
 
 
-def _spi_send(buf: Ptr[uint8], n: uint32) -> int32:
-    return lpspi_transfer(LPSPI3_BASE, 0, buf, cast[Ptr[uint8]](0), n)
-
-
-def _dc(level: uint32) -> int32:
-    if level != 0:
-        gpio_set(PANEL_GPIO, PANEL_DC_BIT)
-    else:
-        gpio_clear(PANEL_GPIO, PANEL_DC_BIT)
-    return 0
-
-
-def _rst(level: uint32) -> int32:
-    if level != 0:
-        gpio_set(PANEL_GPIO, PANEL_RST_BIT)
-    else:
-        gpio_clear(PANEL_GPIO, PANEL_RST_BIT)
-    return 0
-
-
 def _ms(ms: uint32) -> int32:
     if sched_running != 0:
         thread_sleep(cast[uint64](ms))  # the panel's 120 ms waits (wake from sleep) let others run
@@ -131,22 +108,11 @@ def _idle(on: uint32) -> int32:
     return 0
 
 
-def _panel_pins():
-    iomuxc_pin(0x401F8138, 0x2, 0x401F8510, 0x1, 0x401F8328, PAD_PANEL_SPI, 0)   # IOMUXC_GPIO_AD_B1_15_LPSPI3_SCK, Teensy pin 27
-    iomuxc_pin(0x401F8134, 0x2, 0x401F8518, 0x1, 0x401F8324, PAD_PANEL_SPI, 0)   # IOMUXC_GPIO_AD_B1_14_LPSPI3_SDO, Teensy pin 26
-    iomuxc_pin(0x401F8130, 0x2, 0x401F8514, 0x1, 0x401F8320, PAD_PANEL_SPI, 0)   # IOMUXC_GPIO_AD_B1_13_LPSPI3_SDI, Teensy pin 39
-    iomuxc_pin(0x401F812C, 0x2, 0x401F850C, 0x1, 0x401F831C, PAD_PANEL_SPI, 0)   # IOMUXC_GPIO_AD_B1_12_LPSPI3_PCS0, Teensy pin 38
-    iomuxc_pin(0x401F8168, 0x5, 0, 0, 0x401F8358, PAD_PANEL_GPIO, 0)             # IOMUXC_GPIO_B0_11_GPIO2_IO11, Teensy pin 9
-    iomuxc_pin(0x401F817C, 0x5, 0, 0, 0x401F836C, PAD_PANEL_GPIO, 0)             # IOMUXC_GPIO_B1_00_GPIO2_IO16, Teensy pin 8
-    gpio_output(PANEL_GPIO, PANEL_DC_BIT, 1)
-    gpio_output(PANEL_GPIO, PANEL_RST_BIT, 1)
-    t41_backlight_init()                # pin 7 to FlexPWM1, full brightness
-
-
 # In the display thread, with the panel's lock held: reset and wake the
-# ST7796.  0, or -1 (the console then stays off the panel).
+# ST7796, read its settings back.  0, or -1 (the console then stays off
+# the panel).
 def _panel_hw(arg: uint32) -> int32:
-    if st7796_init(_spi_send, _dc, _rst, _ms) != 0:
+    if t41_panel_init(_ms) != 0:
         kputs("panel: ST7796 bus errors; no panel\n")
         return -1
     boot_mark("panel: set up")
@@ -157,9 +123,9 @@ def board_display_start() -> int32:
     if T41_PANEL == 0:
         return -1
     clk: uint32 = clk_lpspi_root_pll2()
-    ccm_gate_on(CCM_GATE_LPSPI3)
-    _panel_pins()
-    if lpspi_init(LPSPI3_BASE, clk, T41_PANEL_SPI_HZ, 0) != 0:
+    t41_panel_pins()
+    t41_backlight_init()                # pin 7 to FlexPWM1, full brightness
+    if t41_panel_bus(clk) != 0:
         kputs("panel: no SPI clock; no panel\n")
         return -1
     # The panel's reset and wake-up (386 ms of waits) run in the display
@@ -172,7 +138,7 @@ def board_display_start() -> int32:
     draw_power_hooks(_bl, _idle)
     panel_up = 1
     t41_panel_on()
-    kputs("panel: ST7796 480 x 320 on LPSPI3 (pins 26/27/38, D/C 9, reset 8) at ")
+    kputs("panel: ST7796 480 x 320 on LPSPI3 (pins 26/27, CS 38, D/C 9, reset 8) at ")
     kput_u64(cast[uint64](T41_PANEL_SPI_HZ / 1000))
     kputs(" kHz: the console, 80 x 24\n")
     return 0

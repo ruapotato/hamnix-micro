@@ -7,6 +7,8 @@
 # behaviour that matters here (IOMUXC, CCM, CCM_ANALOG, IOMUXC_GPR) are plain
 # memory that the tests read back (CCM_ANALOG with its SET/CLR/TOG aliases),
 # unless the power test turns on their behaviour (ccm_model.ad: cm_live).
+# GPIO1 and GPIO2 are models (gpio_model.ad); the mux of pin 38 also tells
+# the panel model where its chip select comes from.
 # GPT1, FlexPWM1, DCDC, the GPC, the TRNG and the core's cache registers
 # (cache_model.ad) are models of their own; a test may plug in one more
 # (m_ext_*: the USB controller's).  An access anywhere else is counted as
@@ -15,7 +17,8 @@
 from tests.imxrt.models.lpuart_model import mu_rd, mu_wr
 from tests.imxrt.models.lpi2c_model import mi_rd, mi_wr
 from tests.imxrt.models.lpspi_model import ms_rd, ms_wr
-from tests.imxrt.models.gpio_model import mg_rd, mg_wr
+from tests.imxrt.models.gpio_model import mg_rd, mg_wr, mg1_rd, mg1_wr
+from tests.imxrt.models.st7796_model import sm_cs_mux
 from tests.imxrt.models.flexspi_model import mf_rd, mf_wr
 from tests.imxrt.models.ccm_model import cm_live, cm_read, cm_write, cm_in_extra, cm_extra_rd, cm_extra_wr
 from tests.imxrt.models.gpt_model import gm_rd, gm_wr, gm_nvic_pend
@@ -31,6 +34,8 @@ M_LPSPI4: uint64 = 0x403A0000
 M_LPSPI3: uint64 = 0x4039C000         # the same model as LPSPI4 (one bus at a time)
 M_FLEXSPI2: uint64 = 0x402A4000
 M_GPIO2: uint64 = 0x401BC000
+M_GPIO1: uint64 = 0x401B8000
+M_MUX_PIN38: uint64 = 0x401F812C       # SW_MUX_CTL_PAD_GPIO_AD_B1_12: the panel's chip select pin (2 = LPSPI3_PCS0, 5 = GPIO1_IO28)
 M_IOMUXC: uint64 = 0x401F8000
 M_CCM: uint64 = 0x400FC000
 M_ANALOG: uint64 = 0x400D8000
@@ -132,6 +137,8 @@ def reg_rd(addr: uint64) -> uint32:
         return mf_rd(addr - M_FLEXSPI2)
     if addr >= M_GPIO2 and addr < M_GPIO2 + 0x90:
         return mg_rd(addr - M_GPIO2)
+    if addr >= M_GPIO1 and addr < M_GPIO1 + 0x90:
+        return mg1_rd(addr - M_GPIO1)
     if addr >= M_GPT1 and addr < M_GPT1 + 0x28:
         return gm_rd(addr - M_GPT1)
     if cm_in_extra(addr) != 0:
@@ -185,6 +192,11 @@ def reg_wr(addr: uint64, v: uint32):
     if addr >= M_GPIO2 and addr < M_GPIO2 + 0x90:
         mg_wr(addr - M_GPIO2, v)
         return
+    if addr >= M_GPIO1 and addr < M_GPIO1 + 0x90:
+        mg1_wr(addr - M_GPIO1, v)
+        return
+    if addr == M_MUX_PIN38:
+        sm_cs_mux = v & 7               # the panel model's chip select follows the pin's function
     if addr >= M_GPT1 and addr < M_GPT1 + 0x28:
         gm_wr(addr - M_GPT1, v)
         return

@@ -2,17 +2,66 @@
 # Copyright (C) 2026 David Hamner
 # Hamnix Micro -- LPSPI master (i.MX RT1060 and RT1170 families).
 #
-# UNTESTED ON HARDWARE.  Registers and masks are checked against the device
-# header; transfers are tested against a model written from the reference
-# manual (tests/imxrt/models/lpspi_model.ad) -- my reading of the manual,
-# not an independent oracle.  Not covered without a board: SCK timing and
-# phase on the wire, chip-select timing, the real FIFO depth's effect on
-# throughput.
+# Two ways to send, polled:
 #
-# Byte frames, polled.  A transfer holds its chip select for all n bytes
-# (TCR.CONT) and releases it with a final command word that clears CONT.
-# Full duplex: every byte sent clocks one in; `tx` may be null (0xFF is
-# sent), `rx` may be null (what comes in is dropped).
+#   plain frames   lpspi_frames sets the frame size once (a command word
+#                  without CONT), then every word written is one frame:
+#                  lpspi_put (8-bit frames, full duplex: each byte's
+#                  receive word is awaited) and lpspi_put32 (32-bit frames,
+#                  transmit only: RXMSK, nothing waits for receive words).
+#                  The hardware chip select rises after every frame, so a
+#                  device that needs its select held across bytes gets it
+#                  from a GPIO of the caller.  This is what PJRC's
+#                  SPI.transfer does, and it is the path PROVEN ON HARDWARE
+#                  (Teensy 4.1, LPSPI3, the ST7796 panel, 2026-12-11: 8-bit
+#                  frames at 1, 15 and 30 MHz).  The 32-bit transmit-only
+#                  frames and the command-word changes between the two are
+#                  NOT YET SEEN ON HARDWARE.
+#   lpspi_transfer one continuous transfer (TCR.CONT) holding the hardware
+#                  chip select for all n bytes.  FAILED ON HARDWARE as it
+#                  was on 2026-12-11 (see below); changed since, the change
+#                  UNTESTED ON HARDWARE.  Nothing in the system uses it now.
+#
+# What went wrong with lpspi_transfer on the Teensy 4.1 (measured through
+# the ST7796's read-back, docs/boards/teensy41-first-boot.md): a command
+# sent as one transfer and its parameter as the next did not reach the
+# panel as command + parameter, and not only because the hardware chip
+# select rose in between -- with the select held low on a GPIO across the
+# two transfers the parameter was still not taken, while two bytes in ONE
+# transfer both arrived.  So the controller put something on SCK or SOUT
+# around the end of a transfer or the start of the next.  It was not looked
+# at with a logic analyser.  HYPOTHESES, UNVERIFIED, from the reference
+# manual's LPSPI chapter as I read it:
+#   1. CFGR1.NOSTALL was set.  The manual: in master mode a transfer stalls
+#      while the transmit FIFO is empty, "ensuring that no transmit FIFO
+#      underrun can occur"; NOSTALL turns that off.  A master can only
+#      underrun inside a continuous transfer (otherwise it simply starts no
+#      frame), so with CONT + NOSTALL and the FIFO empty at a frame's end
+#      (the old code had sent its last byte and was still waiting for the
+#      receive word before it wrote the closing command) the controller may
+#      clock a frame nobody wrote.  With D/C low that frame is a command to
+#      the panel, and the parameter that follows belongs to it.
+#   2. The closing command word was written when the transmit FIFO was
+#      already empty.  A command written to an empty FIFO takes effect at
+#      once; the manual allows a command to change inside a continuous
+#      transfer only at a frame boundary.  If the last frame's trailing
+#      half bit was still on the wire the frame may have been cut or SCK
+#      disturbed.
+#   3. A continuous transfer left open (never closed) made every read-back
+#      0xFF: not understood, consistent with 1 (frames clocked on and on).
+# What is changed for it: NOSTALL is no longer set (lpspi_init; PJRC's SPI
+# and NXP's fsl_lpspi leave it clear too), and the closing command word is
+# queued right behind the last data word, as fsl_lpspi's blocking transfer
+# does, so it takes effect at the frame boundary; the last receive words
+# are collected after it.
+#
+# Registers and masks are checked against the device header; transfers are
+# tested against a model written from the reference manual
+# (tests/imxrt/models/lpspi_model.ad) -- my reading of the manual, not an
+# independent oracle.
+#
+# Full duplex calls: every byte sent clocks one in; `tx` may be null (0xFF
+# is sent), `rx` may be null (what comes in is dropped).
 
 from soc.imxrt.reg import reg_rd, reg_wr
 from soc.imxrt.delay import delay_us
@@ -53,6 +102,7 @@ LPSPI_CCR_SCKPCS_SHIFT: uint32 = 24
 LPSPI_FSR_TXCOUNT: uint32 = 0x1F
 LPSPI_FSR_RXCOUNT: uint32 = 0x1F0000
 LPSPI_TCR_FRAMESZ: uint32 = 0xFFF
+LPSPI_TCR_RXMSK: uint32 = 0x80000
 LPSPI_TCR_CONTC: uint32 = 0x100000
 LPSPI_TCR_CONT: uint32 = 0x200000
 LPSPI_TCR_PCS_SHIFT: uint32 = 24
@@ -98,7 +148,7 @@ def lpspi_init(base: uint64, clk_hz: uint32, hz: uint32, mode: uint32) -> int32:
     reg_wr(base + LPSPI_IER, 0)
     reg_wr(base + LPSPI_DER, 0)
     reg_wr(base + LPSPI_CFGR0, 0)
-    reg_wr(base + LPSPI_CFGR1, LPSPI_CFGR1_MASTER | LPSPI_CFGR1_NOSTALL)
+    reg_wr(base + LPSPI_CFGR1, LPSPI_CFGR1_MASTER)      # not NOSTALL: see the top of this file
     # delays (PCS to SCK, SCK to PCS, between transfers) of half an SCK period
     half: uint32 = sckdiv / 2
     reg_wr(base + LPSPI_CCR, sckdiv | (sckdiv << LPSPI_CCR_DBT_SHIFT) | (half << LPSPI_CCR_PCSSCK_SHIFT) | (half << LPSPI_CCR_SCKPCS_SHIFT))
@@ -122,15 +172,39 @@ def _lpspi_wait_tx_room(base: uint64) -> int32:
     return 0
 
 
-# n bytes, full duplex, chip select `pcs` (0..3) held throughout.
-# Returns 0, or -1 on a timeout (the FIFOs are then flushed).
-def lpspi_transfer(base: uint64, pcs: uint32, tx: Ptr[uint8], rx: Ptr[uint8], n: uint32) -> int32:
-    tcr: uint32 = lpspi_tcr_base | ((pcs & 3) << LPSPI_TCR_PCS_SHIFT) | 7      # FRAMESZ = 8 bits
+# The transmit FIFO empty and nothing on the wire.  0, or -1 after 20 ms.
+def _lpspi_wait_idle(base: uint64) -> int32:
+    waited: uint32 = 0
+    while (reg_rd(base + LPSPI_FSR) & LPSPI_FSR_TXCOUNT) != 0 or (reg_rd(base + LPSPI_SR) & LPSPI_SR_MBF) != 0:
+        if waited >= LPSPI_TIMEOUT_US:
+            return -1
+        delay_us(1)
+        waited = waited + 1
+    return 0
+
+
+# Plain frames of `bits` bits (8 for lpspi_put, 32 for lpspi_put32) from
+# now on: one frame per word written, no continuous transfer.  tx_only:
+# the frames' receive words are not stored (RXMSK).  The command word is
+# written only when the bus is idle (as PJRC's drivers change TCR), with
+# the FIFOs flushed and the flags cleared.  0, or -1 if the bus did not
+# go idle.
+def lpspi_frames(base: uint64, pcs: uint32, bits: uint32, tx_only: uint32) -> int32:
+    tcr: uint32 = lpspi_tcr_base | ((pcs & 3) << LPSPI_TCR_PCS_SHIFT) | ((bits - 1) & LPSPI_TCR_FRAMESZ)
+    if tx_only != 0:
+        tcr = tcr | LPSPI_TCR_RXMSK
+    if _lpspi_wait_idle(base) != 0:
+        return -1
     reg_wr(base + LPSPI_CR, LPSPI_CR_MEN | LPSPI_CR_RTF | LPSPI_CR_RRF)
     reg_wr(base + LPSPI_SR, LPSPI_SR_WCF | LPSPI_SR_FCF | LPSPI_SR_TCF | LPSPI_SR_TEF | LPSPI_SR_REF | LPSPI_SR_DMF)
-    if _lpspi_wait_tx_room(base) != 0:
-        return -1
-    reg_wr(base + LPSPI_TCR, tcr | LPSPI_TCR_CONT)
+    reg_wr(base + LPSPI_TCR, tcr)
+    return 0
+
+
+# n bytes as 8-bit plain frames (after lpspi_frames(.., 8, 0)), full
+# duplex; returns when the last byte's receive word has come, so its last
+# bit has been sampled.  0, or -1 on a timeout (the FIFOs are then flushed).
+def lpspi_put(base: uint64, tx: Ptr[uint8], rx: Ptr[uint8], n: uint32) -> int32:
     sent: uint32 = 0
     got: uint32 = 0
     waited: uint32 = 0
@@ -158,16 +232,84 @@ def lpspi_transfer(base: uint64, pcs: uint32, tx: Ptr[uint8], rx: Ptr[uint8], n:
             waited = waited + 1
         else:
             waited = 0
-    # end the continuous transfer: the chip select is released once this
-    # command leaves the FIFO; wait for that, so the caller may touch the
-    # bus (or another select) as soon as this returns
-    if _lpspi_wait_tx_room(base) != 0:
-        return -1
-    reg_wr(base + LPSPI_TCR, tcr)
-    waited: uint32 = 0
-    while (reg_rd(base + LPSPI_FSR) & LPSPI_FSR_TXCOUNT) != 0 or (reg_rd(base + LPSPI_SR) & LPSPI_SR_MBF) != 0:
-        if waited >= LPSPI_TIMEOUT_US:
-            return -1
-        delay_us(1)
-        waited = waited + 1
     return 0
+
+
+# 4 * nwords bytes as 32-bit plain frames (after lpspi_frames(.., 32, 1)),
+# transmit only, the bytes on the wire in the buffer's order (a frame goes
+# out most significant bit first).  Returns when the last word is in the
+# FIFO, not when it has left: lpspi_frames waits for that.  0, or -1 on a
+# timeout (the FIFOs are then flushed).
+def lpspi_put32(base: uint64, tx: Ptr[uint8], nwords: uint32) -> int32:
+    i: uint32 = 0
+    waited: uint32 = 0
+    while i < nwords:
+        if (reg_rd(base + LPSPI_FSR) & LPSPI_FSR_TXCOUNT) < lpspi_fifo_words:
+            p: Ptr[uint8] = &tx[4 * i]
+            reg_wr(base + LPSPI_TDR, (cast[uint32](p[0]) << 24) | (cast[uint32](p[1]) << 16) | (cast[uint32](p[2]) << 8) | cast[uint32](p[3]))
+            i = i + 1
+            waited = 0
+        else:
+            if waited >= LPSPI_TIMEOUT_US:
+                reg_wr(base + LPSPI_CR, LPSPI_CR_MEN | LPSPI_CR_RTF | LPSPI_CR_RRF)
+                return -1
+            delay_us(1)
+            waited = waited + 1
+    return 0
+
+
+# n bytes, full duplex, in one continuous transfer: the hardware chip
+# select `pcs` (0..3) held throughout.  Returns 0, or -1 on a timeout (the
+# FIFOs are then flushed).  See the top of this file: this failed on
+# hardware as it was, and is untested there as it is now.
+def lpspi_transfer(base: uint64, pcs: uint32, tx: Ptr[uint8], rx: Ptr[uint8], n: uint32) -> int32:
+    if n == 0:
+        return 0
+    tcr: uint32 = lpspi_tcr_base | ((pcs & 3) << LPSPI_TCR_PCS_SHIFT) | 7      # FRAMESZ = 8 bits
+    if _lpspi_wait_idle(base) != 0:
+        return -1
+    reg_wr(base + LPSPI_CR, LPSPI_CR_MEN | LPSPI_CR_RTF | LPSPI_CR_RRF)
+    reg_wr(base + LPSPI_SR, LPSPI_SR_WCF | LPSPI_SR_FCF | LPSPI_SR_TCF | LPSPI_SR_TEF | LPSPI_SR_REF | LPSPI_SR_DMF)
+    reg_wr(base + LPSPI_TCR, tcr | LPSPI_TCR_CONT)
+    sent: uint32 = 0
+    got: uint32 = 0
+    closed: uint32 = 0
+    waited: uint32 = 0
+    while got < n:
+        progress: uint32 = 0
+        room: uint32 = cast[uint32]((reg_rd(base + LPSPI_FSR) & LPSPI_FSR_TXCOUNT) < lpspi_fifo_words)
+        # keep at most fifo-1 bytes in flight so the receive FIFO cannot overflow
+        if sent < n and sent - got < lpspi_fifo_words - 1 and room != 0:
+            b: uint32 = 0xFF
+            if cast[uint64](tx) != 0:
+                b = cast[uint32](tx[sent])
+            reg_wr(base + LPSPI_TDR, b)
+            sent = sent + 1
+            progress = 1
+        elif sent == n and closed == 0 and room != 0:
+            # the closing command word, queued behind the last data word:
+            # the chip select is released at that frame's end
+            reg_wr(base + LPSPI_TCR, tcr)
+            closed = 1
+            progress = 1
+        if (reg_rd(base + LPSPI_RSR) & LPSPI_RSR_RXEMPTY) == 0:
+            v: uint32 = reg_rd(base + LPSPI_RDR)
+            if cast[uint64](rx) != 0:
+                rx[got] = cast[uint8](v & 0xFF)
+            got = got + 1
+            progress = 1
+        if progress == 0:
+            if waited >= LPSPI_TIMEOUT_US:
+                reg_wr(base + LPSPI_CR, LPSPI_CR_MEN | LPSPI_CR_RTF | LPSPI_CR_RRF)
+                return -1
+            delay_us(1)
+            waited = waited + 1
+        else:
+            waited = 0
+    if closed == 0:
+        if _lpspi_wait_tx_room(base) != 0:
+            return -1
+        reg_wr(base + LPSPI_TCR, tcr)
+    # the select is released once the closing command leaves the FIFO;
+    # wait for that, so the caller may touch the bus as soon as this returns
+    return _lpspi_wait_idle(base)

@@ -23,16 +23,40 @@
 # colour order (RGB or BGR filter), inversion (IPS glass usually needs
 # INVON to show black as black), and which corner is the origin.
 #
-# The bus is given as three functions (board files supply them):
-#     send(buf, n)  write n bytes with the chip selected (D/CX as last set)
-#     dc(level)     D/CX line
-#     rst(level)    reset line (active low)
+# The bus is given as functions (board files supply them):
+#     send(buf, n)    write n bytes (D/CX and CSX as last set)
+#     pixels(buf, n)  the same for pixel data, which a board may send
+#                     faster (wider SPI frames); may be `send` itself
+#     cs(level)       CSX, the chip select (active low)
+#     dc(level)       D/CX line
+#     rst(level)      reset line (active low)
 # and a delay in milliseconds (a thread sleeps; before the scheduler runs, a
 # busy wait).
+#
+# The chip select belongs to this driver, not to the SPI controller: it is
+# raised and lowered again at the start of every command and stays low
+# through that command's parameters or pixel data, until the next command
+# starts.  A select that rises between a command and its parameters makes
+# the controller drop the command -- that is how the panel stayed dark on
+# its first power-up (Teensy 4.1, 2026-12-11: every command without
+# parameters arrived, no parameter and no pixel did, because the SPI
+# controller's own select rose after each transfer;
+# docs/boards/teensy41-first-boot.md).  The select is left low after the
+# last command: the panel has the bus to itself.  If something else is ever
+# put on it (the module's SD socket), raise it before using that.
+#
+# Read-back (st7796_check): RDDCOLMOD 0Ch and RDDMADCTL 0Bh return one byte
+# each on SDO right after the command byte (no dummy bit on the serial
+# interface for 8-bit reads); the read cycle is at least 150 ns, so the
+# board lowers the clock for it.  It tells a working write path from a
+# broken one from the console, without eyes on the panel.
 
+from kernel.print import kputs, kput_hex
 from kernel.sync import Mutex
 
 ST_SWRESET: uint32 = 0x01
+ST_RDDMADCTL: uint32 = 0x0B
+ST_RDDCOLMOD: uint32 = 0x0C
 ST_SLPIN: uint32 = 0x10
 ST_SLPOUT: uint32 = 0x11
 ST_INVOFF: uint32 = 0x20
@@ -50,7 +74,14 @@ ST_MX: uint32 = 0x40
 ST_MV: uint32 = 0x20
 ST_BGR: uint32 = 0x08
 
+ST_RB_NONE: uint32 = 0              # st_readback: not run
+ST_RB_OK: uint32 = 1                # both values as written
+ST_RB_MISMATCH: uint32 = 2          # the panel answers, with other values
+ST_RB_NOLINE: uint32 = 3            # all 00 or FF: SDO not wired (not an error)
+
 st_send_fn: Fn[int32, Ptr[uint8], uint32]
+st_px_fn: Fn[int32, Ptr[uint8], uint32]
+st_cs_fn: Fn[int32, uint32]
 st_dc_fn: Fn[int32, uint32]
 st_rst_fn: Fn[int32, uint32]
 st_delay_fn: Fn[int32, uint32]
@@ -63,6 +94,10 @@ st_errors: uint32 = 0               # bus writes that failed
 st_windows: uint64 = 0              # windows drawn (statistics)
 st_bytes: uint64 = 0                # pixel bytes sent
 st_cmd: Array[4, uint8]
+st_wide: uint32 = 1                 # pixel data through the board's `pixels` (1) or as plain bytes through `send` (0)
+st_readback: uint32 = 0             # ST_RB_*: the last st7796_check
+st_rb_colmod: uint32 = 0
+st_rb_madctl: uint32 = 0
 st_lock: Mutex                      # one drawer at a time (the console thread, /dev/draw)
 st_asleep: uint32 = 0               # 1 after st7796_sleep, until st7796_wake
 st_sleeps: uint32 = 0
@@ -82,9 +117,13 @@ def _ms(ms: uint32):
     st_delay_fn(ms)
 
 
+# A command byte: the select up (the command before is over), D/CX low,
+# the select down, the byte, D/CX high for what follows.
 def _cmd(c: uint32):
     st_cmd[0] = cast[uint8](c)
+    st_cs_fn(1)
     _dc(0)
+    st_cs_fn(0)
     _send(&st_cmd[0], 1)
     _dc(1)
 
@@ -120,12 +159,16 @@ def st7796_apply():
         st_h = 480
 
 
-def st7796_init(send: Fn[int32, Ptr[uint8], uint32], dc: Fn[int32, uint32], rst: Fn[int32, uint32], delay: Fn[int32, uint32]) -> int32:
+def st7796_init(send: Fn[int32, Ptr[uint8], uint32], pixels: Fn[int32, Ptr[uint8], uint32], cs: Fn[int32, uint32], dc: Fn[int32, uint32], rst: Fn[int32, uint32], delay: Fn[int32, uint32]) -> int32:
     st_send_fn = send
+    st_px_fn = pixels
+    st_cs_fn = cs
     st_dc_fn = dc
     st_rst_fn = rst
     st_delay_fn = delay
     st_errors = 0
+    st_readback = ST_RB_NONE
+    st_cs_fn(1)
     r: Fn[int32, uint32] = st_rst_fn
     r(1)
     _ms(5)
@@ -157,8 +200,53 @@ def st7796_window(x: uint32, y: uint32, w: uint32, h: uint32):
 
 
 def st7796_pixels(buf: Ptr[uint8], n: uint32):
-    _send(buf, n)
+    if st_wide == 0:
+        _send(buf, n)
+    elif st_px_fn(buf, n) != 0:
+        st_errors = st_errors + 1
     st_bytes = st_bytes + cast[uint64](n)
+
+
+def _rd8(c: uint32, recv: Fn[int32, Ptr[uint8], uint32]) -> uint32:
+    _cmd(c)
+    st_cmd[0] = 0
+    if recv(&st_cmd[0], 1) != 0:
+        st_errors = st_errors + 1
+    st_cs_fn(1)
+    return cast[uint32](st_cmd[0])
+
+
+# The self-test after st7796_init (the caller holds st_lock): read the
+# pixel format and MADCTL back and compare them with what was written.
+# recv(buf, n) reads n bytes with the chip selected; slow(1) lowers the
+# SPI clock to what the read cycle allows, slow(0) restores it.  One line
+# in the kernel log, the result in st_readback (/dev/screen/ctl shows it).
+# A mismatch is reported, not acted on: the picture is the better witness.
+# RDDMADCTL returns MADCTL's bits 7..2.
+def st7796_check(recv: Fn[int32, Ptr[uint8], uint32], slow: Fn[int32, uint32]) -> uint32:
+    slow(1)
+    c: uint32 = _rd8(ST_RDDCOLMOD, recv)
+    m: uint32 = _rd8(ST_RDDMADCTL, recv)
+    slow(0)
+    st_rb_colmod = c
+    st_rb_madctl = m
+    if (c == 0x00 or c == 0xFF) and (m == 0x00 or m == 0xFF):
+        st_readback = ST_RB_NOLINE
+    elif c == 0x55 and (m & 0xFC) == (st_madctl & 0xFC):
+        st_readback = ST_RB_OK
+    else:
+        st_readback = ST_RB_MISMATCH
+    kputs("panel: read back colmod ")
+    kput_hex(cast[uint64](c), 2)
+    kputs(" madctl ")
+    kput_hex(cast[uint64](m), 2)
+    if st_readback == ST_RB_OK:
+        kputs(" (ok)\n")
+    elif st_readback == ST_RB_MISMATCH:
+        kputs(" (MISMATCH)\n")
+    else:
+        kputs(" (no read line)\n")
+    return st_readback
 
 
 # The whole screen in one colour (RGB565), `line` a scratch buffer of at

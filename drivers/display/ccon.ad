@@ -36,7 +36,7 @@ from fs.procfs import proc_screen_fn, proc_screen_set
 from fs.devtree import devtree_add, devtree_text, DtOut, dt_c, dt_s, dt_u, dt_x2, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
 from drivers.devfiles import wctl_set_default
-from drivers.display.st7796 import st_lock, st7796_window, st7796_pixels, st7796_fill, st7796_apply, st_w, st_h, st_madctl, st_invert, st_windows, st_bytes, st_errors
+from drivers.display.st7796 import st_lock, st7796_window, st7796_pixels, st7796_fill, st7796_apply, st_w, st_h, st_madctl, st_invert, st_windows, st_bytes, st_errors, st_wide, st_readback, st_rb_colmod, st_rb_madctl
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 
@@ -47,11 +47,13 @@ CC_ROWS_MAX: uint32 = 24
 CC_SETTLE_MS: uint64 = 15
 # The display thread's priority: below the processes (4), beside the
 # keyboard's and the touch panel's threads (5).  A scroll redraws the whole
-# 480 x 320 screen, 307,200 bytes at the ST7796's 15 MHz, 177 ms of the
-# processor (the LPSPI is fed by the processor; no DMA yet), and above the
+# 480 x 320 screen, 307,200 bytes at the ST7796's 15 MHz: 211 ms of the
+# processor measured on the board in 8-bit SPI frames (2026-12-11), about
+# 178 ms expected in 32-bit frames (the LPSPI is fed by the processor; no
+# DMA yet), and above the
 # processes (priority 3, until 2026-12-07) that came out of whatever
 # program was running: on the Teensy a Python benchmark that printed now
-# and then took 177 ms longer, and with a stream of output the display
+# and then took that much longer, and with a stream of output the display
 # thread had 80 % of the processor.  Now the screen follows when the
 # processes leave it time (a program that computes without pause holds the
 # panel until it stops; the USB and UART lines are not held).
@@ -477,19 +479,30 @@ def ccon_text(out: Ptr[uint8], cap: uint64) -> uint64:
 
 # ---- /dev/screen ------------------------------------------------------------
 #   /dev/screen/ctl   read:  "size 480 320 depth 16 text 80 24 madctl 0x28
-#                            invert 1 updates N windows N errors N\n"
+#                            invert 1 updates N windows N errors N wide 1
+#                            readback ok|mismatch|none|off colmod 0x55
+#                            madctl 0x28\n" (errors: SPI writes that
+#                            failed; readback: what the controller gave
+#                            back for its pixel format and MADCTL when the
+#                            panel started, drivers/display/st7796.ad: `none`
+#                            = no read line (SDO not wired), `off` = not
+#                            read; wide: pixel data in the board's
+#                            wider SPI frames)
 #                     write: "refresh", "clear", "invert on|off",
 #                            "madctl N" (the controller's orientation and
 #                            colour order byte, e.g. 0x28 or 0xe8 landscape,
-#                            0x20/0xe0 the same with RGB order), "rgb", "bgr"
+#                            0x20/0xe0 the same with RGB order), "rgb", "bgr",
+#                            "wide on|off" (off: pixel data as plain bytes,
+#                            slower; for telling a fault of the wide frames
+#                            from one of the panel)
 #   /dev/screen/text  read:  the cells as text; write: text shown as if
 #                     printed (it does not go to the UART)
 def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    text: Array[160, uint8]
+    text: Array[224, uint8]
     o: DtOut
     o.p = &text[0]
     o.n = 0
-    o.cap = 160
+    o.cap = 224
     dt_s(&o, "size ")
     dt_u(&o, cast[uint64](st_w))
     dt_c(&o, 32)
@@ -508,8 +521,31 @@ def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     dt_u(&o, st_windows)
     dt_s(&o, " errors ")
     dt_u(&o, cast[uint64](st_errors))
+    dt_s(&o, " wide ")
+    dt_u(&o, cast[uint64](st_wide))
+    if st_readback == 1:
+        dt_s(&o, " readback ok")
+    elif st_readback == 2:
+        dt_s(&o, " readback mismatch")
+    elif st_readback == 3:
+        dt_s(&o, " readback none")
+    else:
+        dt_s(&o, " readback off")
+    dt_s(&o, " colmod 0x")
+    dt_x2(&o, st_rb_colmod)
+    dt_s(&o, " madctl 0x")
+    dt_x2(&o, st_rb_madctl)
     dt_c(&o, 10)
     return devtree_text(&text[0], o.n, buf, n, pos)
+
+
+# The orientation and colour settings sent again from a writer's thread:
+# with the panel's lock, so the commands do not land inside something the
+# display thread is drawing.
+def _apply():
+    mutex_lock(&st_lock)
+    st7796_apply()
+    mutex_unlock(&st_lock)
 
 
 def ccon_refresh():
@@ -551,22 +587,32 @@ def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
             st_invert = 0
         else:
             return -22
-        st7796_apply()
+        _apply()
         ccon_refresh()
     elif dt_word(&s, "madctl") != 0:
         v: uint64 = dt_num(&s, 0, &ok[0])
         if ok[0] == 0 or v > 255 or (cast[uint32](v) & 0x20) == 0:
             return -22                  # landscape only: the console is 80 x 24
         st_madctl = cast[uint32](v)
-        st7796_apply()
+        _apply()
+        ccon_refresh()
+    elif dt_word(&s, "wide") != 0:
+        w: uint32 = 0
+        if dt_word(&s, "on") != 0:
+            w = 1
+        elif dt_word(&s, "off") == 0:
+            return -22
+        mutex_lock(&st_lock)            # not in the middle of a pixel run
+        st_wide = w
+        mutex_unlock(&st_lock)
         ccon_refresh()
     elif dt_word(&s, "rgb") != 0:
         st_madctl = st_madctl & 0xF7
-        st7796_apply()
+        _apply()
         ccon_refresh()
     elif dt_word(&s, "bgr") != 0:
         st_madctl = st_madctl | 0x08
-        st7796_apply()
+        _apply()
         ccon_refresh()
     else:
         return -22

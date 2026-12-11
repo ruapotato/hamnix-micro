@@ -26,6 +26,10 @@ tapsh() { local x=$1 y=$2; shift 2; sh "echo tap $x $y > /dev/model/touch; $*"; 
 # one: the guest's clock runs behind the host's while it waits, and once the
 # panel's mark was not there yet).
 sh "sleep 1; echo panel-shell-lines \$(grep -c 'Type .help' /dev/screen/text); grep boot /dev/kmesg"
+# the panel's read-back self-test (drivers/display/st7796.ad), through the
+# Teensy's own bus code and the models: its line in the kernel log, and the
+# same in /dev/screen/ctl
+sh "echo panel-rb; grep 'panel: read back' /dev/kmesg; cat /dev/screen/ctl"
 
 # ---- sound (docs/audio.md; tests/imxrt/audio_check.py checks the capture) ----
 # Each part: capture on, play, wait for the ring to drain, capture off, then
@@ -114,7 +118,11 @@ touch_ move 180 240
 # one step measured inside one command line: the counters just before and
 # just after (the move is 30 ms; a commit of the once-a-second refresh may
 # fall into it: the gens say how many commits there were)
-sh 'echo measure step-a; cat /dev/draw/ctl; echo move 140 240 > /dev/model/touch; echo measure step-b; cat /dev/draw/ctl'
+# (and 0.3 s of guest time before the second reading, so the step's commit
+# is over: since 2026-12-11 the panel's bytes go through the LPSPI model,
+# and the reading once fell into the middle of the drawing: 56320 pixels
+# in 0 commits)
+sh 'echo measure step-a; cat /dev/draw/ctl; echo move 140 240 > /dev/model/touch; sleep 0.3; echo measure step-b; cat /dev/draw/ctl'
 frame apps-scroll
 touch_ up                               # they come to rest: System in the middle
 pix scroll-snap
@@ -425,6 +433,8 @@ touch_ wait 200
 touch_ up
 sh 'sleep 1'
 sh 'echo pw-woken; cat /dev/draw/ctl; cat /dev/model/panel; cat /dev/touchctl'
+# pixel data as plain bytes ("wide off"): the same picture, by the slower way
+sh 'echo wide off > /dev/screen/ctl; sleep 1; echo wide-off; cat /dev/screen/ctl; echo wide on > /dev/screen/ctl'
 frame wake-home
 touch_ tap 54 68                        # now it opens
 sh 'sleep 2'

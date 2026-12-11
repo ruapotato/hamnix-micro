@@ -4,15 +4,38 @@
 # lpspi_model.ad hands it every byte it shifts out while the hook is on)
 # with D/CX read from the GPIO2 model (bit 11, Teensy pin 9).  My reading
 # of the ST7796S data sheet: commands SWRESET 01, SLPIN 10, SLPOUT 11,
-# INVOFF/ON 20/21, DISPOFF 28, DISPON 29, CASET 2A, RASET 2B, RAMWR 2C, MADCTL 36, COLMOD 3A.
+# INVOFF/ON 20/21, DISPOFF 28, DISPON 29, CASET 2A, RASET 2B, RAMWR 2C, MADCTL 36, COLMOD 3A,
+# and the reads RDDPM 0A, RDDMADCTL 0B, RDDCOLMOD 0C.
+#
+# The chip select, as the real panel showed on 2026-12-11 (docs/boards/
+# teensy41-first-boot.md): a byte counts only while CSX is low, and a
+# rising CSX ends the command in progress -- data bytes after it are not
+# that command's parameters or pixels, whatever D/CX says, until a new
+# command byte comes.  (Before that day this model took every byte the SPI
+# sent and so accepted a driver that could not work.)  CSX is Teensy pin
+# 38, and comes from whatever that pin is muxed to (reg.ad tells sm_cs_mux
+# on the write of its mux register):
+#     2  LPSPI3_PCS0: low while the LPSPI model shifts a frame on PCS0; the
+#        LPSPI model reports every rise (sm_pcs0_rise)
+#     5  GPIO1_IO28: the GPIO1 model's level, its rising edges counted there
+#     anything else: not connected, the panel never selected
+#
+# Reads: after RDDPM, RDDMADCTL or RDDCOLMOD the bytes clocked with CSX
+# still low return the value on SDO (sm_byte's result; 0xFF while the
+# panel does not drive the line).  sm_sdo = 0 models a module whose SDO is
+# not wired: every read gives sm_float.  Reset values: MADCTL 00, COLMOD
+# 66 (18 bits a pixel), asleep, display off -- also after SWRESET.
+#
 # The frame memory is the panel's native 320 columns x 480 rows; with
 # MADCTL's MV set it is addressed as 480 columns x 320 rows (column address
 # = native row, row address = native column), without MV natively (portrait).
 # MX and MY (mirroring) are not modelled: pixels sent with either set are
-# counted as errors.  The picture is kept as RGB565, one word per pixel.
+# counted as errors.  The picture is kept as RGB565, one word per pixel;
+# pixels sent while COLMOD is not 55 are counted as errors (the bytes would
+# be taken as 18-bit pixels).
 # sm_px(x, y), SM_W and SM_H are in the orientation set now.
 
-from tests.imxrt.models.gpio_model import mg_dr
+from tests.imxrt.models.gpio_model import mg_dr, mg1_dr, mg1_gdir, mg1_cs_rises
 
 SM_NW: uint32 = 320                 # native
 SM_NH: uint32 = 480
@@ -45,6 +68,15 @@ sm_overrun: uint32 = 0              # pixels sent past the window's end
 sm_errors: uint32 = 0
 sm_order: Array[16, uint8]          # the first 16 commands, in order
 sm_ncmd: uint32 = 0
+sm_cs_mux: uint32 = 0               # pin 38's mux mode (reg.ad): 2 PCS0, 5 GPIO1_IO28
+sm_cs_seen: uint32 = 0              # mg1_cs_rises at the last byte taken
+sm_cs_rises: uint32 = 0             # rising chip selects that ended a command
+sm_unselected: uint32 = 0           # bytes clocked while the panel was not selected
+sm_orphans: uint32 = 0              # data bytes after a chip select rise, belonging to no command
+sm_open: uint32 = 0                 # 1: a command is in progress (data bytes are its)
+sm_sdo: uint32 = 1                  # 0: SDO not wired
+sm_float: uint32 = 0xFF             # what an undriven read line gives
+sm_reads: uint32 = 0                # bytes read back
 
 
 def sm_reset():
@@ -61,11 +93,19 @@ def sm_reset():
     sm_dispoff = 0
     sm_asleep = 1                   # a controller out of reset is asleep, display off
     sm_shown = 0
-    sm_colmod = 0
+    sm_colmod = 0x66
     sm_madctl = 0x20
     sm_orient()
     sm_madctl = 0
     sm_inv = 0
+    sm_open = 0
+    sm_cs_seen = mg1_cs_rises
+    sm_cs_rises = 0
+    sm_unselected = 0
+    sm_orphans = 0
+    sm_sdo = 1
+    sm_float = 0xFF
+    sm_reads = 0
     sm_pixels = 0
     sm_overrun = 0
     sm_errors = 0
@@ -94,6 +134,9 @@ def sm_px(x: uint32, y: uint32) -> uint32:
 
 def _pixel(v: uint32):
     sm_pixels = sm_pixels + 1
+    if sm_colmod != 0x55:
+        sm_errors = sm_errors + 1
+        return
     if sm_y > sm_ye:
         sm_overrun = sm_overrun + 1
         return
@@ -107,10 +150,49 @@ def _pixel(v: uint32):
         sm_y = sm_y + 1
 
 
-def sm_byte(b: uint32):
+# The chip select rose: the command in progress is over.
+def _cs_rise():
+    if sm_open != 0:
+        sm_cs_rises = sm_cs_rises + 1
+    sm_open = 0
+    sm_np = 0
+    sm_half = 0
+
+
+# The LPSPI model: PCS0 went high (the end of a frame without CONT, or of
+# a continuous transfer).
+def sm_pcs0_rise():
+    if sm_cs_mux == 2:
+        _cs_rise()
+
+
+def _selected(pcs0: uint32) -> uint32:
+    if sm_cs_mux == 2:
+        return pcs0
+    if sm_cs_mux == 5:
+        if mg1_cs_rises != sm_cs_seen:
+            sm_cs_seen = mg1_cs_rises
+            _cs_rise()
+        return cast[uint32]((mg1_gdir & 0x10000000) != 0 and (mg1_dr & 0x10000000) == 0)
+    return 0
+
+
+def _undriven() -> uint32:
+    if sm_sdo == 0:
+        return sm_float
+    return 0xFF
+
+
+# One byte shifted out by the SPI controller, `pcs0` = 1 if its PCS0 is
+# low for it.  Returns what the panel puts on SDO meanwhile.
+def sm_byte(b: uint32, pcs0: uint32) -> uint32:
+    if _selected(pcs0) == 0:
+        sm_unselected = sm_unselected + 1
+        return _undriven()
     dc: uint32 = (mg_dr >> 11) & 1
     if dc == 0:
         sm_cmd = b
+        sm_open = 1
         sm_np = 0
         sm_half = 0
         if sm_ncmd < 16:
@@ -120,6 +202,10 @@ def sm_byte(b: uint32):
             sm_swreset = sm_swreset + 1
             sm_asleep = 1
             sm_shown = 0
+            sm_colmod = 0x66
+            sm_madctl = 0
+            sm_inv = 0
+            sm_orient()
         elif b == 0x11:
             sm_slpout = sm_slpout + 1
             sm_asleep = 0
@@ -139,7 +225,24 @@ def sm_byte(b: uint32):
         elif b == 0x2C:
             sm_x = sm_xs
             sm_y = sm_ys
-        return
+        return _undriven()
+    if sm_open == 0:
+        sm_orphans = sm_orphans + 1
+        return _undriven()
+    if sm_cmd == 0x0A or sm_cmd == 0x0B or sm_cmd == 0x0C:
+        sm_reads = sm_reads + 1
+        if sm_sdo == 0:
+            return sm_float
+        if sm_cmd == 0x0C:
+            return sm_colmod
+        if sm_cmd == 0x0B:
+            return sm_madctl & 0xFC
+        v: uint32 = 0x08
+        if sm_asleep == 0:
+            v = v | 0x90
+        if sm_shown != 0:
+            v = v | 0x04
+        return v
     if sm_cmd == 0x2C:
         if sm_half == 0:
             sm_hi = b
@@ -147,7 +250,7 @@ def sm_byte(b: uint32):
         else:
             _pixel((sm_hi << 8) | b)
             sm_half = 0
-        return
+        return _undriven()
     if sm_np < 4:
         sm_par[sm_np] = b
     sm_np = sm_np + 1
@@ -162,3 +265,4 @@ def sm_byte(b: uint32):
     elif sm_cmd == 0x2B and sm_np == 4:
         sm_ys = (sm_par[0] << 8) | sm_par[1]
         sm_ye = (sm_par[2] << 8) | sm_par[3]
+    return _undriven()

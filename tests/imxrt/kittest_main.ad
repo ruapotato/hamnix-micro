@@ -17,18 +17,20 @@ from kernel.fault import hmicro_fault
 from kernel.print import kputs, kputc, kput_u64, kput_hex32
 from soc.imxrt.reg import m_unmodelled, m_unmodelled_addr, m_ccm, reg_rd
 from soc.imxrt.delay import model_time_us
-from soc.imxrt.lpspi import lpspi_init, lpspi_transfer
+from soc.imxrt.lpspi import lpspi_transfer, lpspi_frames, lpspi_put
+from soc.imxrt.iomuxc import iomuxc_pin
+from boards.teensy41.panel import t41_panel_pins, t41_panel_bus, t41_panel_init, t41_panel_check
 from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear
 from soc.imxrt1062.soc import clk_lpspi_root_pll2, CCM_CBCMR, CCM_CBCMR_LPSPI_CLK_SEL, CCM_CBCMR_LPSPI_CLK_SEL_SHIFT, CCM_CBCMR_LPSPI_PODF, CCM_CBCMR_LPSPI_PODF_SHIFT
 from soc.imxrt1062.psram import psram_init, psram_test, psram_chips, psram_mb, psram_bytes, psram_size_of_id
 from soc.imxrt1062.soc import dcache_enable, dcache_disable, dcache_clean_range, dcache_on, dcache_line
 from tests.imxrt.models.cache_model import mc_reset, mc_ccr, mc_n_inv, mc_n_clinv, mc_bad, mc_dc_early, mc_dc_on_writes, mc_dccmvau, mc_dccmvau_first, mc_dccmvau_last, mc_iciallu
 from tests.imxrt.models.flexspi_model import mf_reset, mf_regs, mf_qpi, mf_resets, mf_locked_writes, mf_bad_cmds, mf_lut
-from tests.imxrt.models.lpspi_model import ms_reset_all, ms_hook, ms_ccr, ms_tcr, ms_bad_frames
-from tests.imxrt.models.gpio_model import mg_reset
-from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H, sm_slpin, sm_dispoff, sm_asleep, sm_shown
-from drivers.display.st7796 import st7796_init, st_w, st_h, st_asleep, st_sleeps, st_wakes
-from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, cc_pal, CC_RUN
+from tests.imxrt.models.lpspi_model import ms_reset_all, ms_hook, ms_ccr, ms_tcr, ms_bad_frames, ms_frames, ms_cfgr1, ms_underruns
+from tests.imxrt.models.gpio_model import mg_reset, mg1_reset
+from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H, sm_slpin, sm_dispoff, sm_asleep, sm_shown, sm_orphans, sm_unselected, sm_cs_rises, sm_sdo, sm_float, sm_reads
+from drivers.display.st7796 import st_w, st_h, st_asleep, st_sleeps, st_wakes, st_readback, st_rb_colmod, st_rb_madctl, st_wide, st_errors
+from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, ccon_refresh, cc_pal, CC_RUN
 from drivers.display.draw import draw_power_hooks, dr_screen, dr_bl, draw_setup, draw_commit, draw_scene_write, draw_console, draw_ctl, draw_ctl_text, draw_scene_text, draw_mem_size, dr_nops, draw_event_text, draw_event_inject, dr_last_px, dr_last_rects, draw_keyin
 from drivers.input.ft6336 import ft_swap
 from drivers.input.cardkb import cardkb_key, cardkb_set_output, cardkb_poll, ck_errors
@@ -43,6 +45,7 @@ extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 LPSPI3_T: uint64 = 0x4039C000
 LPI2C1_T: uint64 = 0x403F0000
 GPIO2_T: uint64 = 0x401BC000
+GPIO1_T: uint64 = 0x401B8000
 
 failures: uint32 = 0
 ram: Array[16384, uint32]           # a stand-in for the PSRAM window (64 KB)
@@ -137,22 +140,8 @@ def test_cache():
 
 
 # ---- the panel ---------------------------------------------------------------
-def _send(buf: Ptr[uint8], n: uint32) -> int32:
-    return lpspi_transfer(LPSPI3_T, 0, buf, cast[Ptr[uint8]](0), n)
-
-
-def _dc(level: uint32) -> int32:
-    if level != 0:
-        gpio_set(GPIO2_T, 11)
-    else:
-        gpio_clear(GPIO2_T, 11)
-    return 0
-
-
-def _rst(level: uint32) -> int32:
-    return 0
-
-
+# The bus is the Teensy's own (boards/teensy41/panel.ad: pins, chip select,
+# LPSPI frames), against the models.
 # The model needs no time; the delays the driver asks for are logged with
 # how many commands the panel had seen when it asked (the order checks of
 # test_screen).
@@ -205,26 +194,113 @@ def say(s: Ptr[uint8]):
         i = i + 1
 
 
+ob: Array[8, uint8]
+
+
+def _old_send(dc: uint32, b0: uint32, b1: uint32, n: uint32):
+    ob[0] = cast[uint8](b0)
+    ob[1] = cast[uint8](b1)
+    if dc != 0:
+        gpio_set(GPIO2_T, 11)
+    else:
+        gpio_clear(GPIO2_T, 11)
+    lpspi_transfer(LPSPI3_T, 0, &ob[0], cast[Ptr[uint8]](0), n)
+
+
+def _put1(dc: uint32, b: uint32):
+    ob[0] = cast[uint8](b)
+    if dc != 0:
+        gpio_set(GPIO2_T, 11)
+    else:
+        gpio_clear(GPIO2_T, 11)
+    lpspi_put(LPSPI3_T, &ob[0], cast[Ptr[uint8]](0), 1)
+
+
+# The fault of the first power-up (2026-12-11), played to the models: the
+# panel's chip select from the LPSPI's PCS0, a command and its parameter
+# as two transfers.  The panel model must refuse it as the panel did --
+# these checks fail if the models go back to taking any byte the SPI sends.
+def test_select(clk: uint32):
+    iomuxc_pin(0x401F812C, 0x2, 0x401F850C, 0x1, 0x401F831C, 0x010B0, 0)     # pin 38 as LPSPI3_PCS0, as it was
+    sm_reset()
+    ms_hook = 1
+    _old_send(0, 0x11, 0, 1)
+    check(cast[uint32](sm_slpout == 1 and sm_asleep == 0), "select: PCS0 as chip select: a command without parameters arrives (SLPOUT)")
+    _old_send(0, 0x36, 0, 1)
+    _old_send(1, 0x28, 0, 1)
+    _old_send(0, 0x3A, 0, 1)
+    _old_send(1, 0x55, 0, 1)
+    check(cast[uint32](sm_madctl == 0x00 and sm_colmod == 0x66 and sm_orphans == 2 and sm_cs_rises >= 2), "select: PCS0 as chip select: MADCTL and COLMOD sent as command, then parameter in a second transfer: the parameters are dropped (the reset values 0x00 and 0x66 stay), as on the real panel")
+    _old_send(0, 0x2C, 0, 1)
+    _old_send(1, 0xF8, 0x00, 2)
+    check(cast[uint32](sm_pixels == 0 and sm_orphans == 4), "select: PCS0 as chip select: pixel data in a transfer of its own after RAMWR: no pixel lands")
+    n0: uint32 = sm_ncmd
+    _old_send(0, 0x21, 0x29, 2)
+    check(cast[uint32](sm_ncmd == n0 + 2 and sm_inv == 1 and sm_shown == 1), "select: two bytes in one transfer with D/C low: both run as commands (INVON, DISPON), as measured")
+    check(cast[uint32]((ms_cfgr1 & 8) == 0 and ms_underruns == 0), "select: the LPSPI is not set to NOSTALL: no frame without data inside a continuous transfer")
+    # the chip select as a GPIO, plain frames: held low it joins command and
+    # parameter; raised in between, it parts them
+    t41_panel_pins()
+    check(cast[uint32](t41_panel_bus(clk) == 0), "select: pin 38 a GPIO again, LPSPI3 in plain 8-bit frames")
+    sm_reset()
+    gpio_set(GPIO1_T, 28)
+    _put1(0, 0x36)
+    check(cast[uint32](sm_unselected == 1 and sm_ncmd == 0), "select: GPIO chip select high: the byte is not the panel's")
+    gpio_clear(GPIO1_T, 28)
+    _put1(0, 0x36)
+    _put1(1, 0x28)
+    check(cast[uint32](sm_madctl == 0x28 and sm_orphans == 0), "select: GPIO chip select low from the command through its parameter: MADCTL taken")
+    gpio_set(GPIO1_T, 28)
+    gpio_clear(GPIO1_T, 28)
+    _put1(0, 0x3A)
+    gpio_set(GPIO1_T, 28)
+    gpio_clear(GPIO1_T, 28)
+    _put1(1, 0x55)
+    check(cast[uint32](sm_colmod == 0x66 and sm_orphans == 1), "select: GPIO chip select raised between command and parameter: the parameter is dropped")
+    gpio_set(GPIO1_T, 28)
+    ms_hook = 0
+
+
 def test_panel():
     ms_reset_all()
     mg_reset()
+    mg1_reset()
     sm_reset()
-    gpio_output(GPIO2_T, 11, 1)
     clk: uint32 = clk_lpspi_root_pll2()
     cb: uint32 = m_ccm[CCM_CBCMR >> 2]
     check(cast[uint32](((cb & CCM_CBCMR_LPSPI_CLK_SEL) >> CCM_CBCMR_LPSPI_CLK_SEL_SHIFT) == 2 and ((cb & CCM_CBCMR_LPSPI_PODF) >> CCM_CBCMR_LPSPI_PODF_SHIFT) == 3), "panel: LPSPI root = PLL2 / 4 (132 MHz at 528 MHz: the root's limit)")
     clk = 132000000                     # (the CCM model's PLL2 is not set up in this image)
-    check(cast[uint32](lpspi_init(LPSPI3_T, clk, 15000000, 0) == 0), "panel: LPSPI3 at <= 15 MHz")
+    t41_panel_pins()
+    check(cast[uint32](t41_panel_bus(clk) == 0), "panel: LPSPI3 at <= 15 MHz")
     sck: uint32 = clk / ((ms_ccr & 0xFF) + 2) / (cast[uint32](1) << ((ms_tcr >> 27) & 7))
     info("panel SCK Hz", cast[uint64](sck))
     check(cast[uint32](sck <= 15000000 and sck > 7500000), "panel: SCK within the ST7796S's 15 MHz write limit, and more than half of it")
+    test_select(clk)
+    sm_reset()
     ms_hook = 1
-    check(cast[uint32](st7796_init(_send, _dc, _rst, _ms) == 0), "panel: st7796_init returns 0")
+    check(cast[uint32](t41_panel_init(_ms) == 0), "panel: the Teensy's panel start (boards/teensy41/panel.ad) returns 0")
     ord: uint32 = cast[uint32](sm_order[0] == 0x01 and sm_order[1] == 0x11 and sm_order[2] == 0x3A and sm_order[3] == 0x36 and sm_order[4] == 0x21 and sm_order[5] == 0x29)
     check(ord, "panel: SWRESET, SLPOUT, COLMOD, MADCTL, INVON, DISPON in that order")
     check(cast[uint32](sm_colmod == 0x55 and sm_madctl == 0x28 and sm_inv == 1 and st_w == 480 and st_h == 320), "panel: 16 bits a pixel, landscape (MADCTL 0x28: MV, BGR), inverted (IPS), 480 x 320")
+    check(cast[uint32](sm_order[6] == 0x0C and sm_order[7] == 0x0B and sm_reads == 2 and st_readback == 1 and st_rb_colmod == 0x55 and st_rb_madctl == 0x28), "panel: read-back self-test: RDDCOLMOD and RDDMADCTL give 0x55 and 0x28: ok")
+    sck = clk / ((ms_ccr & 0xFF) + 2) / (cast[uint32](1) << ((ms_tcr >> 27) & 7))
+    check(cast[uint32](sck <= 15000000 and sck > 7500000 and (ms_tcr & 0xFFF) == 7), "panel: after the read-back (at 1 MHz) the write clock and 8-bit frames are back")
+    sm_sdo = 0
+    r1: uint32 = t41_panel_check()
+    sm_float = 0x00
+    r2: uint32 = t41_panel_check()
+    check(cast[uint32](r1 == 3 and r2 == 3 and st_rb_colmod == 0), "panel: read-back with SDO not wired (all FF, or all 00): 'no read line', not an error")
+    sm_sdo = 1
+    sm_colmod = 0x66
+    r1 = t41_panel_check()
+    sm_colmod = 0x55
+    r2 = t41_panel_check()
+    check(cast[uint32](r1 == 2 and r2 == 1 and st_errors == 0), "panel: read-back of a pixel format that is not the one written: MISMATCH; and ok again")
+    f0: uint32 = ms_frames
     ccon_setup(cast[uint64](&cells[0]), cast[uint64](&pix[0]))
     check(cast[uint32](sm_pixels == 480 * 320 and sm_px(0, 0) == 0 and sm_px(479, 319) == 0 and sm_overrun == 0), "console: the whole screen cleared to black first")
+    info("SPI frames for the clear", cast[uint64](ms_frames - f0))
+    check(cast[uint32](ms_frames - f0 >= 76800 and ms_frames - f0 < 76800 + 4000), "panel: pixel data goes as 32-bit frames: 76800 for the 307200 bytes of a full screen, and a few for the windows")
     ccon_update()
     say("hamsh$ cat /proc/version\r\nHamnix Micro 0.8 (Teensy 4.1 (NXP i.MX RT1062))\r\n")
     say("\x1b[32mgreen\x1b[0m \x1b[7minverse\x1b[0m \x1b[1;31mbright red\x1b[0m\r\nhamsh$ ")
@@ -234,6 +310,12 @@ def test_panel():
     check(_cell_ok(6, 2, 105, cc_pal[0], cc_pal[7]), "console: ESC [ 7 m: 'i' inverse (black on grey)")
     check(_cell_ok(14, 2, 98, cc_pal[9], cc_pal[0]), "console: ESC [ 1 ; 31 m: 'b' in bright red")
     check(_cell_ok(7, 3, 32, cc_pal[0], cc_pal[7]), "console: the cursor is the inverse cell after 'hamsh$ '")
+    st_wide = 0
+    f0 = ms_frames
+    ccon_refresh()
+    ccon_update()
+    st_wide = 1
+    check(cast[uint32](ms_frames - f0 >= 80 * 24 * 78 * 2) & _cell_ok(0, 2, 103, cc_pal[2], cc_pal[0]) & _cell_ok(7, 3, 32, cc_pal[0], cc_pal[7]), "panel: 'wide off': the same picture drawn again with every pixel byte an 8-bit frame")
     l: uint64 = ccon_text(&txt[0], 2048)
     want: Ptr[uint8] = "hamsh$ cat /proc/version\nHamnix Micro 0.8 (Teensy 4.1 (NXP i.MX RT1062))\ngreen inverse bright red\nhamsh$\n"
     same: uint32 = 1
@@ -256,6 +338,7 @@ def test_panel():
     check(_cell_ok(5, 0, 48 + 0, cc_pal[7], cc_pal[0]) & _cell_ok(6, 0, 56, cc_pal[7], cc_pal[0]), "console: after scrolling, the top row is 'line 08'")
     check(_cell_ok(0, 23, 32, cc_pal[0], cc_pal[7]), "console: after scrolling, the cursor is on the empty bottom row")
     check(cast[uint32](sm_errors == 0 and sm_overrun == 0 and ms_bad_frames == 0), "panel: every pixel inside its window, no bad SPI frame")
+    check(cast[uint32](sm_orphans == 0 and sm_unselected == 0), "panel: every byte sent while the panel was selected, every data byte inside its command")
     info("panel pixels sent", cast[uint64](sm_pixels))
     ms_hook = 0
 
@@ -757,6 +840,7 @@ def main() -> int32:
     test_bus()
     test_draw2()
     test_screen()
+    check(cast[uint32](sm_orphans == 0 and sm_unselected == 0 and st_errors == 0), "panel: through /dev/draw, portrait, sleep and wake too: no byte outside a selected command, no SPI error")
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:
         kputs("unmodelled access at ")

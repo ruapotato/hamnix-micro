@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro, Teensy 4.1: the ST7796 panel's bus (drivers/display/
+# st7796.ad's send, pixels, cs, dc and rst), in a file of its own so the
+# test images drive the very same code against the register models
+# (tests/imxrt/kittest_main.ad, tests/imxrt/kitsys/devices.ad).  It imports
+# nothing of the board's (board.board), only soc/.
+#
+#   LPSPI3 (the Teensy's SPI1)   pin 27 SCK, pin 26 MOSI (the module's SDI),
+#                                pin 39 MISO (the module's SDO: read-back)
+#   pin 38  LCD_CS   a GPIO (GPIO1_IO28), not the LPSPI's own chip select
+#   pin 9   LCD_RS   D/C (GPIO2_IO11)
+#   pin 8   LCD_RST  reset (GPIO2_IO16)
+#
+# PROVEN ON HARDWARE (2026-12-11, docs/boards/teensy41-first-boot.md): the
+# chip select as a GPIO, raised and lowered at every command's start and
+# low through its parameters and pixel data, with the LPSPI sending plain
+# 8-bit frames: the console on the panel at 1, 15 and 30 MHz, MADCTL 0x28
+# and COLMOD 0x55 read back at 1 MHz.  With the LPSPI's own chip select
+# (PCS0 on the same pin, one continuous transfer per call) no parameter and
+# no pixel reached the panel: soc/imxrt/lpspi.ad has what is known of why.
+# NOT YET SEEN ON HARDWARE: pixel runs as 32-bit transmit-only frames
+# (_pixels; `echo wide off > /dev/screen/ctl` sends them as bytes again),
+# the read-back self-test as it is here, CFGR1.NOSTALL clear.
+#
+# Speed.  LPSPI_CLK_ROOT is 132 MHz; 15 MHz asked gives 132 / 9 = 14.67 MHz.
+# Between two plain frames the controller waits its three delays (SCK to
+# PCS, between transfers, PCS to SCK: 4 + 9 + 4 = 17 root clocks here, set
+# by lpspi_init), so a byte in 8-bit frames takes 8 * 9 + 17 = 89 clocks
+# (674 ns: a full 480 x 320 redraw, 307200 bytes, 207 ms -- 211 ms were
+# measured) and in 32-bit frames (32 * 9 + 17) / 4 = 76.25 clocks (578 ns:
+# 178 ms expected for a full redraw, to be measured).  The data sheet's
+# serial write cycle is 66 ns, so 15 MHz is the limit it gives; this board
+# also drew a full screen of text correctly at 30 MHz (seen by camera, one
+# board, room temperature, short wires: not a margin to rely on).
+
+from soc.imxrt.iomuxc import iomuxc_pin
+from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear
+from soc.imxrt.lpspi import lpspi_init, lpspi_frames, lpspi_put, lpspi_put32
+from soc.imxrt1062.soc import LPSPI3_BASE, GPIO1_BASE, GPIO2_BASE, CCM_GATE_LPSPI3, CCM_GATE_GPIO1, ccm_gate_on
+from drivers.display.st7796 import st7796_init, st7796_check
+
+T41_PANEL_SPI_HZ: uint32 = 15000000 # unchecked: ST7796S serial write cycle >= 66 ns (data sheet); LPSPI <= 30 MHz (IMXRT1060CEC)
+T41_PANEL_READ_HZ: uint32 = 1000000 # unchecked: ST7796S serial read cycle >= 150 ns (data sheet); 1 MHz is what read back correctly on the board
+T41_PANEL_WIDE_MIN: uint32 = 32     # unchecked: driver policy: pixel runs shorter than this many bytes go as bytes
+
+PANEL_DC_BIT: uint32 = 11           # unchecked: GPIO2_IO11, Teensy pin 9 (check_pins.py)
+PANEL_RST_BIT: uint32 = 16          # unchecked: GPIO2_IO16, Teensy pin 8 (check_pins.py)
+PANEL_CS_BIT: uint32 = 28           # unchecked: GPIO1_IO28, Teensy pin 38 (check_pins.py)
+PAD_PANEL_GPIO: uint32 = 0x00038    # pad: DSE=7 (PJRC pinMode OUTPUT)
+PAD_PANEL_SPI: uint32 = 0x010B0     # pad: DSE=6 SPEED=2 PKE
+
+panel_clk: uint32 = 0               # LPSPI_CLK_ROOT, Hz
+
+
+def _send(buf: Ptr[uint8], n: uint32) -> int32:
+    return lpspi_put(LPSPI3_BASE, buf, cast[Ptr[uint8]](0), n)
+
+
+def _recv(buf: Ptr[uint8], n: uint32) -> int32:
+    return lpspi_put(LPSPI3_BASE, cast[Ptr[uint8]](0), buf, n)
+
+
+# Pixel data: whole groups of 4 bytes as 32-bit transmit-only frames (one
+# inter-frame gap for 4 bytes instead of 4, and no receive words to wait
+# for), what is left over as bytes.  The panel sees one stream of bytes
+# either way: its chip select stays low.  The LPSPI is back in 8-bit
+# frames when this returns.
+def _pixels(buf: Ptr[uint8], n: uint32) -> int32:
+    if n < T41_PANEL_WIDE_MIN:
+        return _send(buf, n)
+    words: uint32 = n / 4
+    r: int32 = lpspi_frames(LPSPI3_BASE, 0, 32, 1)
+    if r == 0:
+        r = lpspi_put32(LPSPI3_BASE, buf, words)
+    if lpspi_frames(LPSPI3_BASE, 0, 8, 0) != 0:
+        r = -1
+    if r == 0 and n > words * 4:
+        r = _send(&buf[words * 4], n - words * 4)
+    return r
+
+
+def _cs(level: uint32) -> int32:
+    if level != 0:
+        gpio_set(GPIO1_BASE, PANEL_CS_BIT)
+    else:
+        gpio_clear(GPIO1_BASE, PANEL_CS_BIT)
+    return 0
+
+
+def _dc(level: uint32) -> int32:
+    if level != 0:
+        gpio_set(GPIO2_BASE, PANEL_DC_BIT)
+    else:
+        gpio_clear(GPIO2_BASE, PANEL_DC_BIT)
+    return 0
+
+
+def _rst(level: uint32) -> int32:
+    if level != 0:
+        gpio_set(GPIO2_BASE, PANEL_RST_BIT)
+    else:
+        gpio_clear(GPIO2_BASE, PANEL_RST_BIT)
+    return 0
+
+
+# The SPI clock for reading (1) or writing (0).  Only from the display
+# thread with the panel's lock held (st7796_check): changing it under a
+# drawing thread left that thread spinning on the board.
+def _slow(on: uint32) -> int32:
+    hz: uint32 = T41_PANEL_SPI_HZ
+    if on != 0:
+        hz = T41_PANEL_READ_HZ
+    if lpspi_init(LPSPI3_BASE, panel_clk, hz, 0) != 0:
+        return -1
+    return lpspi_frames(LPSPI3_BASE, 0, 8, 0)
+
+
+# The pins: SCK, MOSI, MISO to LPSPI3; chip select, D/C and reset as GPIO
+# outputs, all high (not selected, data, not in reset).
+def t41_panel_pins():
+    ccm_gate_on(CCM_GATE_GPIO1)
+    iomuxc_pin(0x401F8138, 0x2, 0x401F8510, 0x1, 0x401F8328, PAD_PANEL_SPI, 0)   # IOMUXC_GPIO_AD_B1_15_LPSPI3_SCK, Teensy pin 27
+    iomuxc_pin(0x401F8134, 0x2, 0x401F8518, 0x1, 0x401F8324, PAD_PANEL_SPI, 0)   # IOMUXC_GPIO_AD_B1_14_LPSPI3_SDO, Teensy pin 26
+    iomuxc_pin(0x401F8130, 0x2, 0x401F8514, 0x1, 0x401F8320, PAD_PANEL_SPI, 0)   # IOMUXC_GPIO_AD_B1_13_LPSPI3_SDI, Teensy pin 39
+    iomuxc_pin(0x401F812C, 0x5, 0, 0, 0x401F831C, PAD_PANEL_GPIO, 0)             # IOMUXC_GPIO_AD_B1_12_GPIO1_IO28, Teensy pin 38
+    iomuxc_pin(0x401F8168, 0x5, 0, 0, 0x401F8358, PAD_PANEL_GPIO, 0)             # IOMUXC_GPIO_B0_11_GPIO2_IO11, Teensy pin 9
+    iomuxc_pin(0x401F817C, 0x5, 0, 0, 0x401F836C, PAD_PANEL_GPIO, 0)             # IOMUXC_GPIO_B1_00_GPIO2_IO16, Teensy pin 8
+    gpio_output(GPIO1_BASE, PANEL_CS_BIT, 1)
+    gpio_output(GPIO2_BASE, PANEL_DC_BIT, 1)
+    gpio_output(GPIO2_BASE, PANEL_RST_BIT, 1)
+
+
+# LPSPI3 at the panel's write clock from a root clock of `clk` Hz, in plain
+# 8-bit frames.  0 or -1.
+def t41_panel_bus(clk: uint32) -> int32:
+    panel_clk = clk
+    ccm_gate_on(CCM_GATE_LPSPI3)
+    return _slow(0)
+
+
+# The read-back again (the display thread, the panel's lock held): ST_RB_*.
+def t41_panel_check() -> uint32:
+    return st7796_check(_recv, _slow)
+
+
+# Reset and wake the ST7796, then read its settings back (one line in the
+# kernel log).  In the display thread, with the panel's lock held.  0, or
+# -1 on SPI errors.
+def t41_panel_init(ms: Fn[int32, uint32]) -> int32:
+    if st7796_init(_send, _pixels, _cs, _dc, _rst, ms) != 0:
+        return -1
+    t41_panel_check()
+    return 0
+

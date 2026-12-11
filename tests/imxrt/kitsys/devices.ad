@@ -4,9 +4,12 @@
 # (tests/imxrt/kitsys.sh puts this file in the place of
 # boards/mps2_an500/devices.ad).  The drivers are the kit's, unchanged:
 #
-#   panel   drivers/display/st7796.ad -> tests/imxrt/models/st7796_model.ad
-#           (every byte the driver sends, D/CX from the GPIO model's bit
-#           11 as on the kit); the console (ccon.ad) and /dev/draw on it
+#   panel   drivers/display/st7796.ad -> the Teensy's own bus code
+#           (boards/teensy41/panel.ad: LPSPI3 frames, chip select on
+#           GPIO1 bit 28, D/CX on GPIO2 bit 11) -> the LPSPI and GPIO
+#           models -> tests/imxrt/models/st7796_model.ad, which takes a
+#           byte only as the real panel does (selected, inside a command);
+#           the console (ccon.ad) and /dev/draw on it
 #   touch   drivers/input/ft6336.ad -> the software I2C bus -> the FT6336U
 #           model (tests/imxrt/models/ft6336_model.ad) at 0x38
 #   keys    drivers/input/cardkb.ad -> the software I2C bus -> a CardKB
@@ -54,10 +57,13 @@
 #                      second UART: "FRAME NAME W H\n" and W x H RGB565
 #                      words, big-endian (tests/display/kitframes.py).  Read:
 #                      "pixels N bytes N windows N errors N overrun N
-#                      madctl N asleep 0|1 shown 0|1 backlight PERMILLE
+#                      orphans N unselected N madctl N asleep 0|1 shown 0|1 backlight PERMILLE
 #                      keyboard_idle 0|1" (the controller's sleep and
 #                      display state as the model saw the commands; the
-#                      backlight and keyboard as /dev/draw set them)
+#                      backlight and keyboard as /dev/draw set them;
+#                      orphans: data bytes that belonged to no command, the
+#                      chip select having risen; unselected: bytes clocked
+#                      with the select high)
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
 from kernel.sched.core import thread_sleep, sched_now, sched_running
@@ -66,14 +72,15 @@ from kernel.boottime import boot_mark
 from board.board import board_tee_fn, board_tee_set
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from drivers.i2c.bus import i2c_attach
-from drivers.display.st7796 import st7796_init, st_lock, st_bytes, st_windows
+from drivers.display.st7796 import st_lock, st_bytes, st_windows
+from boards.teensy41.panel import t41_panel_pins, t41_panel_bus, t41_panel_init
+from tests.imxrt.models.lpspi_model import ms_hook, ms_frame_ticks
 from drivers.display.ccon import ccon_start_later, ccon_putc
 from drivers.display.draw import draw_start, draw_keyin, draw_power_hooks
 from drivers.input.cardkb import cardkb_start, cardkb_set_output, cardkb_idle, ck_idle
 from drivers.tty.console import console_input
 from drivers.input.ft6336 import ft6336_start
-from tests.imxrt.models.gpio_model import mg_dr
-from tests.imxrt.models.st7796_model import sm_reset, sm_byte, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H, sm_asleep, sm_shown
+from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H, sm_asleep, sm_shown, sm_orphans, sm_unselected
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
 from soc.imxrt.reg import reg_rd
 from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
@@ -85,26 +92,6 @@ panel_up: uint32 = 0
 
 
 # ---- the panel ---------------------------------------------------------------
-def _spi_send(buf: Ptr[uint8], n: uint32) -> int32:
-    i: uint32 = 0
-    while i < n:
-        sm_byte(cast[uint32](buf[i]))
-        i = i + 1
-    return 0
-
-
-def _dc(level: uint32) -> int32:
-    if level != 0:
-        mg_dr = mg_dr | 0x800
-    else:
-        mg_dr = mg_dr & 0xFFFFF7FF
-    return 0
-
-
-def _rst(level: uint32) -> int32:
-    return 0
-
-
 def _ms(ms: uint32) -> int32:
     if sched_running != 0:
         thread_sleep(cast[uint64](ms))  # as on the board: the panel comes up while the boot goes on
@@ -132,13 +119,18 @@ def _tee(c: uint32) -> int32:
 # As the Teensy's (boards/teensy41/devices.ad): the panel's reset and
 # wake-up in the display thread, the text cells from the start.
 def _panel_hw(arg: uint32) -> int32:
-    r: int32 = st7796_init(_spi_send, _dc, _rst, _ms)
+    r: int32 = t41_panel_init(_ms)
     boot_mark("panel: set up")
     return r
 
 
 def board_display_start() -> int32:
     sm_reset()
+    t41_panel_pins()
+    if t41_panel_bus(132000000) != 0:   # LPSPI_CLK_ROOT as on the Teensy
+        return -1
+    ms_hook = 1
+    ms_frame_ticks = 0                  # the SPI costs no model time here: the session's waits were set so
     if ccon_start_later(_panel_hw) != 0:
         return -1
     draw_start()
@@ -236,6 +228,10 @@ def _panel_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     dt_u(&o, cast[uint64](sm_errors))
     dt_s(&o, " overrun ")
     dt_u(&o, cast[uint64](sm_overrun))
+    dt_s(&o, " orphans ")
+    dt_u(&o, cast[uint64](sm_orphans))
+    dt_s(&o, " unselected ")
+    dt_u(&o, cast[uint64](sm_unselected))
     dt_s(&o, " madctl ")
     dt_u(&o, cast[uint64](sm_madctl))
     dt_s(&o, " asleep ")

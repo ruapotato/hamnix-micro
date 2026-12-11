@@ -5,7 +5,8 @@
 
     python3 -I tests/imxrt/check_pins.py NXP_DIR [PJRC_CORE_PINS_H]
 
-  * every iomuxc_pin(...) call in boards/teensy41/board.ad names an
+  * every iomuxc_pin(...) call in boards/teensy41/board.ad, devices.ad and
+    panel.ad names an
     fsl_iomuxc.h macro in its comment, and its five numbers are that macro's;
   * the pad of that macro is the pad PJRC's Teensy 4.1 pin table gives for
     the Teensy pin named in the comment (tests/imxrt/teensy41_pins.txt; with
@@ -55,7 +56,7 @@ def main(argv):
     else:
         print('[pins] note: PJRC core_pins.h not given; the committed pin table is used as it is')
     # every file of the port that muxes pins: the board, its devices, PSRAM
-    board = ''.join(open(os.path.join(ROOT, f)).read() for f in ('boards/teensy41/board.ad', 'boards/teensy41/devices.ad', 'soc/imxrt1062/psram.ad'))
+    board = ''.join(open(os.path.join(ROOT, f)).read() for f in ('boards/teensy41/board.ad', 'boards/teensy41/devices.ad', 'boards/teensy41/panel.ad', 'soc/imxrt1062/psram.ad'))
     # pad constants
     masks = dict((k[len('IOMUXC_SW_PAD_CTL_PAD_'):-len('_MASK')], v) for k, v in h.macros.items()
                  if k.startswith('IOMUXC_SW_PAD_CTL_PAD_') and k.endswith('_MASK'))
@@ -133,14 +134,18 @@ def main(argv):
         'LED: pin 13 is %s, bit %d of %s (fast alias of GPIO2), and the board drives GPIO2 bit %s' % (pad13, bit13, port13, m.group(1) if m else '?'))
     m = re.search(r'movs\s+r1, #(0x[0-9A-Fa-f]+)\s+/\* DSE = 7', vs)
     (ok if m and int(m.group(1), 16) == padval.get('PAD_LED') else bad)('vectors.S: LED pad control 0x%s = PAD_LED' % (m.group(1)[2:] if m else '?'))
-    # the panel's control lines (boards/teensy41/devices.ad): GPIO2 bits
-    # that must be the Teensy pins named in their comments
+    # the panel's control lines (boards/teensy41/panel.ad): GPIO bits that
+    # must be the Teensy pins named in their comments -- D/C and reset on
+    # GPIO2, the chip select on GPIO1 (pin 38: a GPIO since 2026-12-11, not
+    # LPSPI3_PCS0)
     # (the backlight, pin 7, is FlexPWM1's: its iomuxc_pin call in board.ad
     # is checked with the other calls above)
-    for name, tpin in (('PANEL_DC_BIT', 9), ('PANEL_RST_BIT', 8)):
+    for name, tpin, port, alias in (('PANEL_DC_BIT', 9, 'GPIO2', 'GPIO7'), ('PANEL_RST_BIT', 8, 'GPIO2', 'GPIO7'), ('PANEL_CS_BIT', 38, 'GPIO1', 'GPIO6')):
         m = re.search(r'^' + name + r': uint32 = (\d+)', board, re.M)
         pad_, port_, bit_ = pins[tpin]
-        (ok if m and int(m.group(1)) == bit_ and port_ == 'GPIO7' else bad)('%s %s = GPIO2 bit %d: Teensy pin %d is %s, %s bit %d (fast alias of GPIO2)' % ('devices.ad', name, int(m.group(1)) if m else -1, tpin, pad_, port_, bit_))
+        (ok if m and int(m.group(1)) == bit_ and port_ == alias else bad)('%s %s = %s bit %d: Teensy pin %d is %s, %s bit %d (fast alias of %s)' % ('panel.ad', name, port, int(m.group(1)) if m else -1, tpin, pad_, port_, bit_, port))
+    cs = [c for c in calls if c[2] == '38']
+    (ok if len(cs) == 1 and cs[0][1] == 'IOMUXC_GPIO_AD_B1_12_GPIO1_IO28' else bad)('pin 38 (the panel\'s chip select) is muxed once, as a GPIO (%s)' % ', '.join(c[1] for c in cs))
     print('[pins] %d failures' % fails)
     return fails
 

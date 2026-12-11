@@ -7,23 +7,38 @@
 #   SR      WCF FCF TCF TEF REF DMF write one to clear; TDF (TX count <=
 #           TXWATER), RDF (RX count > RXWATER), MBF computed
 #   TCR     written into the TX FIFO as a command word, as the manual
-#           describes; reads back the command in effect.  A command that
-#           arrives while a continuous transfer (CONT) holds a chip select
-#           ends it unless it continues the same select with CONT set.
+#           describes; reads back the last command written.  A command
+#           that arrives while a continuous transfer (CONT) holds a chip
+#           select ends it (the select rises) unless it continues the same
+#           select with CONT set.
 #   TDR     data into the 16-word TX FIFO; RDR pops the 16-word RX FIFO
 #           (RSR.RXEMPTY when empty); a received frame with the RX FIFO full
 #           sets REF and is lost
-#   frames  8 bits (FRAMESZ = 7 is all this model accepts; others set TEF)
-#           every 4 model microseconds; the chip select is asserted from the
-#           first frame and released after a frame without CONT, or by a
-#           command that ends the continuous transfer
-#   devices on PCS0 the reply to byte b is b ^ 0x5A; on PCS1 0x3C
+#   frames  FRAMESZ 7, 15 or 31 (8, 16, 32 bits; others set TEF), shifted
+#           most significant bit first, one every ms_frame_ticks + 1 model
+#           microseconds (5; the time is not the wire's).
+#           Without CONT every frame is a transfer of its own: the chip
+#           select falls before it and RISES AFTER IT.  With CONT the
+#           select stays low after the frame, until a command ends the
+#           transfer.  RXMSK: the frame's receive word is not stored.
+#   empty   a continuous transfer whose TX FIFO is empty at a frame's end:
+#           the master stalls, select low, SCK still (the manual).  With
+#           CFGR1.NOSTALL the manual says only that underruns can then
+#           occur; this model takes that to mean a frame is clocked anyway
+#           (data 0, TEF set, counted in ms_underruns) -- AN ASSUMPTION,
+#           not seen on hardware (soc/imxrt/lpspi.ad, hypothesis 1).
+#   SR.MBF  a command or data in the FIFO, a select held, or a frame's
+#           time not yet over
+#   devices on PCS0 the reply to byte b is b ^ 0x5A; on PCS1 0x3C; with
+#           ms_hook the ST7796 model is on the bus instead (its chip select
+#           on PCS0 or a GPIO: st7796_model.ad) and gives the reply
 # Recorded: every chip-select window (which select, how many frames, the
-# first 8 bytes sent) and the SCK the clock settings give from 66 MHz.
+# first 8 bytes sent, low byte of each frame) and the SCK the clock
+# settings give from 66 MHz.
 
 MS_CLK: uint32 = 66000000
 
-from tests.imxrt.models.st7796_model import sm_byte
+from tests.imxrt.models.st7796_model import sm_byte, sm_pcs0_rise
 
 ms_hook: uint32 = 0                      # 1: every byte shifted out also goes to the ST7796 model
 ms_cr: uint32 = 0
@@ -43,6 +58,7 @@ ms_rx: Array[16, uint32]
 ms_rxn: uint32 = 0
 ms_pcs: int32 = -1                       # select held, -1 none
 ms_wait: uint32 = 0
+ms_frame_ticks: uint32 = 4               # model microseconds a frame takes; 0: everything queued is shifted at the next tick (the whole-system test, whose session was timed with a panel that cost no time)
 ms_win_n: uint32 = 0
 ms_win_pcs: Array[8, uint32]
 ms_win_len: Array[8, uint32]
@@ -50,6 +66,9 @@ ms_win_bytes: Array[64, uint8]           # first 8 bytes of each window
 ms_rx_lost: uint32 = 0
 ms_tx_lost: uint32 = 0
 ms_bad_frames: uint32 = 0
+ms_underruns: uint32 = 0
+ms_frames: uint32 = 0                    # frames shifted (statistics)
+ms_tcr_writes: uint32 = 0
 
 
 def ms_reset_regs():
@@ -74,6 +93,9 @@ def ms_reset_all():
     ms_rx_lost = 0
     ms_tx_lost = 0
     ms_bad_frames = 0
+    ms_underruns = 0
+    ms_frames = 0
+    ms_tcr_writes = 0
 
 
 # SCK the current settings give (Hz).
@@ -105,7 +127,7 @@ def ms_rd(off: uint64) -> uint32:
             s = s | 1
         if ms_rxn > ((ms_fcr >> 16) & 0xF):
             s = s | 2
-        if ms_qn != 0 or ms_pcs >= 0:
+        if ms_qn != 0 or ms_pcs >= 0 or ms_wait > 0:
             s = s | 0x1000000
         return s
     if off == 0x18:
@@ -167,12 +189,82 @@ def ms_wr(off: uint64, v: uint32):
     elif off == 0x60:
         _ms_push(v, 1)
         ms_tcr = v
+        ms_tcr_writes = ms_tcr_writes + 1
     elif off == 0x64:
-        _ms_push(v & 0xFF, 0)
+        _ms_push(v, 0)
 
 
 def _ms_end_window():
+    if ms_pcs == 0 and ms_hook != 0:
+        sm_pcs0_rise()
     ms_pcs = -1
+
+
+# One frame of the command in effect, data word w.
+def _ms_frame(w: uint32):
+    fs: uint32 = ms_tcr_eff & 0xFFF
+    if fs != 7 and fs != 15 and fs != 31:
+        ms_bad_frames = ms_bad_frames + 1
+        ms_flags = ms_flags | 0x800
+        return
+    ms_frames = ms_frames + 1
+    p: uint32 = (ms_tcr_eff >> 24) & 3
+    if ms_pcs < 0:
+        ms_pcs = cast[int32](p)
+        if ms_win_n < 8:
+            ms_win_pcs[ms_win_n] = p
+            ms_win_len[ms_win_n] = 0
+        ms_win_n = ms_win_n + 1
+    r: uint32 = 0
+    nb: uint32 = (fs + 1) / 8
+    k: uint32 = 0
+    while k < nb:
+        b: uint32 = (w >> (8 * (nb - 1 - k))) & 0xFF
+        rb: uint32 = 0x3C
+        if ms_hook != 0:
+            rb = sm_byte(b, cast[uint32](p == 0))
+        elif p == 0:
+            rb = b ^ 0x5A
+        r = (r << 8) | rb
+        k = k + 1
+    wi: uint32 = ms_win_n - 1
+    if wi < 8:
+        if ms_win_len[wi] < 8:
+            ms_win_bytes[wi * 8 + ms_win_len[wi]] = cast[uint8](w)
+        ms_win_len[wi] = ms_win_len[wi] + 1
+    if (ms_tcr_eff & 0x80000) == 0:          # not RXMSK
+        if ms_rxn >= 16:
+            ms_rx_lost = ms_rx_lost + 1
+            ms_flags = ms_flags | 0x1000     # REF
+        else:
+            ms_rx[ms_rxn] = r
+            ms_rxn = ms_rxn + 1
+    if (ms_tcr_eff & 0x200000) == 0:
+        _ms_end_window()
+
+
+# One FIFO entry: a command word (kind 1) takes effect, a data word is a frame.
+def _ms_one(w: uint32, k: uint32):
+    if k != 0:
+        if ms_pcs >= 0:
+            same: uint32 = cast[uint32](cast[int32]((w >> 24) & 3) == ms_pcs)
+            if (w & 0x200000) == 0 or same == 0:
+                _ms_end_window()
+        ms_tcr_eff = w
+        return
+    _ms_frame(w)
+
+
+def _ms_step():
+    w: uint32 = ms_q[0]
+    k: uint32 = ms_qk[0]
+    i: uint32 = 1
+    while i < ms_qn:
+        ms_q[i - 1] = ms_q[i]
+        ms_qk[i - 1] = ms_qk[i]
+        i = i + 1
+    ms_qn = ms_qn - 1
+    _ms_one(w, k)
 
 
 def ms_tick():
@@ -182,50 +274,21 @@ def ms_tick():
         ms_wait = ms_wait - 1
         return
     if ms_qn == 0:
+        # a continuous transfer with nothing to send: stall, or (NOSTALL,
+        # an assumption: see the top) an underrun frame
+        if ms_pcs >= 0 and (ms_tcr_eff & 0x200000) != 0 and (ms_cfgr1 & 8) != 0:
+            ms_underruns = ms_underruns + 1
+            ms_flags = ms_flags | 0x800      # TEF
+            ms_wait = ms_frame_ticks
+            _ms_frame(0)
         return
-    ms_wait = 4
-    w: uint32 = ms_q[0]
-    k: uint32 = ms_qk[0]
-    i: uint32 = 1
-    while i < ms_qn:
-        ms_q[i - 1] = ms_q[i]
-        ms_qk[i - 1] = ms_qk[i]
-        i = i + 1
-    ms_qn = ms_qn - 1
-    if k != 0:
-        c: uint32 = w
-        if ms_pcs >= 0:
-            same: uint32 = cast[uint32](cast[int32]((c >> 24) & 3) == ms_pcs)
-            if (c & 0x200000) == 0 or same == 0:
-                _ms_end_window()
-        ms_tcr_eff = c
+    ms_wait = ms_frame_ticks
+    if ms_frame_ticks != 0:
+        _ms_step()
         return
-    if (ms_tcr_eff & 0xFFF) != 7:
-        ms_bad_frames = ms_bad_frames + 1
-        ms_flags = ms_flags | 0x800
-        return
-    p: uint32 = (ms_tcr_eff >> 24) & 3
-    if ms_pcs < 0:
-        ms_pcs = cast[int32](p)
-        if ms_win_n < 8:
-            ms_win_pcs[ms_win_n] = p
-            ms_win_len[ms_win_n] = 0
-        ms_win_n = ms_win_n + 1
-    if ms_hook != 0:
-        sm_byte(w & 0xFF)
-    wi: uint32 = ms_win_n - 1
-    if wi < 8:
-        if ms_win_len[wi] < 8:
-            ms_win_bytes[wi * 8 + ms_win_len[wi]] = cast[uint8](w)
-        ms_win_len[wi] = ms_win_len[wi] + 1
-    r: uint32 = 0x3C
-    if p == 0:
-        r = (w ^ 0x5A) & 0xFF
-    if ms_rxn >= 16:
-        ms_rx_lost = ms_rx_lost + 1
-        ms_flags = ms_flags | 0x1000         # REF
-    else:
-        ms_rx[ms_rxn] = r
-        ms_rxn = ms_rxn + 1
-    if (ms_tcr_eff & 0x200000) == 0:
-        _ms_end_window()
+    j: uint32 = 0
+    n: uint32 = ms_qn
+    while j < n:
+        _ms_one(ms_q[j], ms_qk[j])
+        j = j + 1
+    ms_qn = 0

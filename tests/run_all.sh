@@ -1398,7 +1398,7 @@ echo "[test] === 9c. 9P across machines over TCP: network mounts and cpu (tests/
 python3 -I tests/9p/net9p_test.py --qemu "$QEMU $QFLAGS -kernel $B/hmicro.elf" $B $B/net9p > $B/net9p.txt 2>&1; nrc=$?
 cat $B/net9p.txt
 nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
-[ $nrc -eq 0 ] && [ "$nn" = 28 ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of 28 checks ok"
+[ $nrc -eq 0 ] && [ "$nn" = 29 ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of 29 checks ok"
 fi
 if want 10; then
 echo "[test] === 10. out of memory: / filled until the kernel refuses, a burst of background jobs; the session goes on"

@@ -12230,10 +12230,10 @@ def ed_readline() -> int64:
             ed_len = 0
             ed_cur = 0
             return -2
-        if c == 4 and ed_len == 0 and sub_shell != 0:
-            # Ctrl-D on an empty line ends a nested shell, with the last
-            # command's status (the first shell of a session ignores the
-            # key, as before)
+        if c == 4 and ed_len == 0 and (sub_shell != 0 or login_shell != 0):
+            # Ctrl-D on an empty line ends a nested shell and a login shell
+            # (ssh, cpu), with the last command's status (the console's
+            # shell and flick's terminal's ignore the key, as before)
             return -1
         if c == 8 or c == 127:                # Backspace — delete left
             if ed_cur > 0:
@@ -13077,6 +13077,14 @@ stage_quiet: int32 = 0              # started to run a command or a script and e
 # variable, and the programs that start a session's first shell (init,
 # flick's terminal, ssh, cpu) start it without.
 sub_shell: int32 = 0
+# A login shell: the first shell of an ssh or a cpu session, started under
+# the name "-hamsh" as Unix starts a login shell (David, 2026-12-11).
+# Ctrl-D on an empty line ends it with the last command's status, as it
+# ends sh there, and the session with it; it prints no banner and no
+# "shell ready" line (a login over the network shows the prompt).  The
+# console's shell and flick's terminal's are not login shells: nothing is
+# behind them to go back to, so they ignore the key as before.
+login_shell: int32 = 0
 
 
 def _env_inherit(argc: int32, argv: Ptr[uint64]):
@@ -14122,6 +14130,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if _env_has_shlvl(argc, argv) != 0:
         sub_shell = 1
         stage_quiet = 1
+    if argc >= 1 and argv != cast[Ptr[uint64]](0) and argv[0] != 0:
+        a0l: Ptr[uint8] = cast[Ptr[uint8]](argv[0])
+        if a0l[0] == 45:                # "-hamsh": a login shell
+            login_shell = 1
+            stage_quiet = 1
     if _diag_fd2_is_bridged() == 0 and py_quiet == 0 and stage_quiet == 0:
         sys_write(2,
                   cast[Ptr[uint8]]("[hamsh:_start hit]\n"),
@@ -14186,8 +14199,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if py_quiet != 0:
         # `hamsh FILE [ARGS]`: the script, then the shell ends with its status
         return hamsh_run_script(argc - 1, cast[Ptr[uint64]](cast[uint64](argv) + 8))
-    if sub_shell != 0:
-        quiet_c = 1                     # a nested shell: only its prompt
+    if sub_shell != 0 or login_shell != 0:
+        quiet_c = 1                     # a nested shell, a login over ssh or cpu: only its prompt
     if quiet_c == 0:
         write_cstr1("hamsh — Hamnix shell. Type 'help'.\n")
     # Stable readiness marker — the shared scripts/_qemu_drive.sh test

@@ -125,7 +125,9 @@ variable.
 * `hamsh` alone starts a nested shell: a prompt and nothing else, the
   parent's environment (`SHLVL` one higher), a copy of its namespace;
   `exit N` or Ctrl-D on an empty line ends it with the status (handbook,
-  section 8.6a).
+  section 8.6a). The first shell of an ssh or cpu session ends the same
+  way, and shows no banner; the console's and flick's terminal's ignore
+  Ctrl-D.
 * An uncaught exception prints a traceback (file, line, function) and the
   status is 1.
 * **Ctrl-C** interrupts what runs: a program, or the language itself (a

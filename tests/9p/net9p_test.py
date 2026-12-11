@@ -264,17 +264,26 @@ def ssh_session(kd, port, slow):
     quiet = shown().count("Hamnix shell") == nb and "[hamsh:" not in shown()
     typ(b"exit 6\recho \"sshback-$status-$SHLVL-\"\r")
     ok3 = until(r"^sshback-6-1-$", 120 * slow)
-    typ(b"exit 4\r")
+    # the session's shell is a login shell (handbook 8.6a, 2026-12-11): no
+    # banner, and Ctrl-D on an empty line ends it, and the session, with
+    # the last command's status
+    nobanner = "Hamnix shell" not in shown() and "shell ready" not in shown() and "[hamsh" not in shown()
+    typ(b"hamsh -c \"echo ssh-last ; exit 4\"\r")
+    ok4 = until(r"^ssh-last$[\s\S]*hamsh\$ $", 120 * slow)
+    typ(b"\x04")
     try:
         rc = p.wait(timeout=120 * slow)
     except subprocess.TimeoutExpired:
         p.kill()
         rc = None
+    if not (nobanner and ok4 and rc == 4):
+        info("ssh, Ctrl-D: %r %r %r: %r" % (nobanner, ok4, rc, shown()[-600:]))
     if not (ok1 and ok2 and ok3):
         info("ssh: %r %r" % (shown()[-400:], p.stderr.read()[-1500:] if rc is not None else b""))
     check(ok1, "ssh: a login from the PC's ssh: the session's shell (SHLVL 1)")
     check(ok2 and quiet and ok3, "ssh: `hamsh` in the session starts a nested shell (SHLVL 2) that prints only its prompt; exit 6 gives the session's shell the status")
-    check(rc == 4, "ssh: exit 4 ends the session with status 4 (%s)" % rc)
+    check(nobanner, "ssh: the login shows the prompt: no banner, no 'shell ready' line, no bring-up marks")
+    check(ok4 and rc == 4, "ssh: Ctrl-D on an empty line ends the session's shell and the session, with the last command's status, 4 (%s)" % rc)
 
 
 def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
@@ -397,12 +406,19 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
         if not (ok4 and quiet and ok5):
             info("cpu, nested shell: %r %r %r: %r" % (ok4, quiet, ok5, clean(got.decode("latin-1"))[-500:]))
         check(ok4 and quiet and ok5, "cpu: `hamsh` in the session starts a nested shell (SHLVL 2) that prints only its prompt; exit 6 gives the session's shell the status")
-        typ(b"exit 5\n")
+        # a login shell (handbook 8.6a, 2026-12-11): no banner; Ctrl-D on an
+        # empty line ends it and the session with the last command's status
+        nobanner = "Hamnix shell" not in clean(got.decode("latin-1")) and "shell ready" not in clean(got.decode("latin-1"))
+        typ(b"hamsh -c \"echo cpu-last ; exit 5\"\n")
+        ok6 = until(r"^cpu-last$[\s\S]*hamsh\$ $", 120 * slow)
+        typ(b"\x04")
         try:
             rc = p.wait(timeout=60 * slow)
         except subprocess.TimeoutExpired:
             p.kill()
             rc = None
+        if not (nobanner and ok6 and rc == 5):
+            info("cpu, Ctrl-D: %r %r %r: %r" % (nobanner, ok6, rc, clean(got.decode("latin-1"))[-600:]))
         check(ok1 and ok2, "cpu: an interactive session: the prompt, a typed command answered")
         check(early and ok3, "cpu: Ctrl-C ends the running sleep 30 (/mnt/term/dev/cpunote): the next prompt %.1f s after it, before the sleep's end; the shell goes on (Enter as CR)" % dt)
         if not (early and ok3):             # for a post-mortem: the network's own account
@@ -413,7 +429,8 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             for l in t.splitlines():
                 if "frames" in l or "retrans" in l or "rto" in l:
                     info("network: " + l.strip())
-        check(rc == 5, "cpu: exit 5 ends the session with status 5 (%s)" % rc)
+        check(nobanner, "cpu: the session shows the prompt: no banner, no 'shell ready' line")
+        check(ok6 and rc == 5, "cpu: Ctrl-D on an empty line ends the session's shell and the session, with the last command's status, 5 (%s)" % rc)
         if ssh_port is not None:
             ssh_session(kd, ssh_port, slow)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))

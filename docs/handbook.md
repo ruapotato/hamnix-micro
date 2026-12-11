@@ -1359,7 +1359,11 @@ Looked at and left out, with the reason:
 * **A prompt and nothing else.** The bring-up marks (`[hamsh:_start hit]`,
   `[hamsh:stage-NN] ...`), the banner and `[hamsh] M16.35 shell ready`
   are the first shell's of a session: the one init starts (its marks say
-  how far a boot came) and the one flick's terminal, ssh or cpu starts. A
+  how far a boot came) and the one flick's terminal starts. The first
+  shell of an ssh login or a cpu session is a *login shell* (since
+  2026-12-11; ssh and cpu start it under the name `-hamsh`, as Unix
+  starts one): it prints the prompt and nothing before it, no banner, no
+  `shell ready` line, no marks; there is no greeting. A
   shell knows it is nested by `SHLVL` in its environment: every shell
   gives its children the variable, one higher than its own (1 in the first).
   A nested shell does not throw away what is typed before its first read
@@ -1388,8 +1392,14 @@ Looked at and left out, with the reason:
   group of its own and names no foreground group while it reads a line.)
   Background jobs belong to the shell that started them.
 * **`exit N`, or Ctrl-D on an empty line**, ends it; the parent's `$status`
-  is N, or the last command's. (The first shell of a session ignores
-  Ctrl-D, as before.)
+  is N, or the last command's. The same ends the login shell of an ssh or
+  a cpu session, and the session with it (David, 2026-12-11): `ssh` and
+  `hmcpu.py` on the PC end with that status, as they do after `exit N`.
+  The boot console's shell and the shell of flick's terminal ignore
+  Ctrl-D, as before: nothing is behind them (init starts no second shell
+  on the console, and a terminal whose shell has ended shows "hamsh has
+  ended, swipe down to close"), so a key hit by accident would take
+  the only prompt away.
 * **History**: the parent writes its history file before it starts the
   shell, so Up recalls the parent's lines there; the nested shell writes
   the file when it ends, and the parent when it ends: whole files, one

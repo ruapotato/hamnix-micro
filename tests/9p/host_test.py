@@ -122,12 +122,23 @@ def main(argv):
         c = s.start("/")
         t0 = time.monotonic()
         n, good, held = 0, True, 0
-        while time.monotonic() - t0 < 20.0 and held <= 60:
+        # The fault report is printed by the kernel's reaper thread, whose
+        # priority (6) is below every process's: it runs when no process is
+        # ready.  A stream of requests without a gap keeps exportfs ready,
+        # and the report waits as long as the stream lasts (seen 2026-12-11:
+        # the job ended, 32 bytes held, the reaper `ready` for 12 s of the
+        # device's clock; with three test suites side by side one run of
+        # test-m4 had no gap in 20 s and failed here).  So once the job's
+        # line is held, the stream pauses for a fifth of a second after
+        # every eighth request: the gap the reaper needs.
+        while time.monotonic() - t0 < 60.0 and held <= 60:
             good = good and c.read("/proc/version").decode().startswith("Hamnix Micro ")
             n += 1
             if n % 8 == 0:
                 st = dict(l.split(":") for l in c.read("/proc/console").decode().splitlines())
                 held = int(st["held_bytes"])
+                if held > 0:
+                    time.sleep(0.2)
         for i in range(8):
             good = good and c.read("/proc/version").decode().startswith("Hamnix Micro ")
         st = dict(l.split(":") for l in c.read("/proc/console").decode().splitlines())

@@ -1929,6 +1929,26 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
         if c == 45 and p + 1 < n and \
                 (_is_ident_start(buf[p + 1]) != 0 or buf[p + 1] == 45):
             opt_start = 1
+        # Hamnix Micro: a '-' that abuts a `$name`, `${...}` or `$( )`
+        # before it goes on with that word, whatever follows: `$a-$b`,
+        # `a-$x-$y`, `$a-1`, `$a-`.  It was the operator unless a letter
+        # followed, and the argument came apart into three words (`echo
+        # a-$status-$SHLVL` printed `a-0 - 1`; the same in quotes was
+        # right).  `-=` is left alone.
+        if c == 45 and _lex_saw_sep == 0 and tok_count > 0 and (p + 1 >= n or buf[p + 1] != 61):
+            pdk: int32 = tok_kind[tok_count - 1]
+            if pdk == TK_DOLLAR or pdk == TK_DOLEXPR or pdk == TK_BACKEXP:
+                opt_start = 1
+        # ... and so do `+`, `,`, `@`, `%` and a `:` that something follows
+        # (`$a:$b`, `$user@$host`, `$a+$b`): each was a parse error there,
+        # and `@` was dropped.  Not `+=`, `%=`, nor a `,` inside brackets.
+        glue_c: uint8 = 0
+        if (c == 43 or c == 44 or c == 64 or c == 37 or c == 58) and _lex_saw_sep == 0 and tok_count > 0 \
+                and (p + 1 >= n or buf[p + 1] != 61) and (c != 44 or _paren_depth == 0) \
+                and (c != 58 or (p + 1 < n and _is_space(buf[p + 1]) == 0)):
+            pdk2: int32 = tok_kind[tok_count - 1]
+            if pdk2 == TK_DOLLAR or pdk2 == TK_DOLEXPR or pdk2 == TK_BACKEXP:
+                glue_c = c
         # A word BEGINNING with '+' glued to word content (`+6c`, `+foo`,
         # `+1.5`) is an ordinary literal ARGUMENT word, not the '+'
         # operator — `find -size +6c`, `git rebase +2`, etc. GNU shells
@@ -1987,9 +2007,13 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                                 or go == 40 or go == 91 or go == 96:
                             glob_start = 0         # `x * y`, `x * 2`, `x * (…)`
         if _is_ident_start(c) != 0 or c == 47 or c == 46 \
-                or opt_start != 0 or plus_start != 0 \
+                or opt_start != 0 or plus_start != 0 or glue_c != 0 \
                 or glob_start != 0:  # ident / '/' '.' / '-opt' / '+arg' / glob
             wl: uint64 = 0
+            if glue_c != 0 and plus_start == 0:
+                lex_word[wl] = glue_c
+                wl = wl + 1
+                p = p + 1
             # A '+' lead is not itself in the word-char class, so seed it
             # explicitly; the '-' / '/' / '.' leads ARE word chars and are
             # consumed by the scan loop below.
@@ -2821,6 +2845,9 @@ def parse_simple_command() -> int32:
         # as a command name.
         if got != 0 and _cmd_dash_arg_ahead() != 0:
             w: int32 = _cmd_dash_arg_to_node()
+            # Hamnix Micro: what abuts it is the same word (`-$n`, `-"x y"`;
+            # `echo -$b` printed `- B`)
+            w = _glue_adjacent(w)
             nd_kid_push(n, w)
             continue
         if pk_is_op(OP_GT) != 0:

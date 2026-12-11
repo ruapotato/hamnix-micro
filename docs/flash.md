@@ -84,11 +84,13 @@ it does not mount, and `mkflashfs -f` finishes the job.
 
 * if `/n/flash/home` is a directory it is bound over `/home`;
 * if `/n/flash/etc` is a directory it is searched *before* `/etc` (a union:
-  `bind /etc /etc ; bind -b /n/flash/etc /etc`). The shell runs
+  `bind /etc /etc ; bind -bc /n/flash/etc /etc`; the `c` since 2026-12-11,
+  when a union without a `-c` member stopped taking new files). The shell runs
   `/etc/hamsh.rc` when it starts, so **`/n/flash/etc/hamsh.rc` is the
   device's start-up script**; `/etc/passwd` still comes from RAM unless the
   flash has one. A file created under `/etc` afterwards lands on the flash
-  (the first member of the union).
+  (the `-c` member of the union); a file that only RAM has is rewritten
+  in RAM, as before.
 
 `cat /proc/self/ns` shows the binds; nothing is bound if the directories
 do not exist, so a fresh file system changes nothing until you `mkdir`

@@ -111,7 +111,11 @@ entry of its own in the table, which `/proc/<pid>/ns` does not print: the
 `bind -a` line makes it again). It goes with the last member bound there
 (`unmount /tmp/b /tmp/x`) or with all of them (`unmount /tmp/x`), and a
 plain `bind` at the name replaces it with the rest. It is never the `-c`
-member: `bind -ac /tmp/b /tmp/x` sends creates to `/tmp/b`. A name that is
+member, as in Plan 9 (whose `cmount` adds the old directory with no
+flags): `bind -ac /tmp/b /tmp/x` sends creates to `/tmp/b`, and after
+`bind -a /tmp/b /tmp/x` a new file in `/tmp/x` is refused. To keep
+creating in the directory itself, bind it onto itself with `-c` first
+(Plan 9's idiom): `bind -c /tmp/x /tmp/x ; bind -a /tmp/b /tmp/x`. A name that is
 no directory (the mount point need not exist) has only what is bound at it.
 `mount -a /srv/name /tmp/x` adds a 9P server as a member the same way
 ([`9p.md`](9p.md)).
@@ -121,10 +125,30 @@ no directory (the mount point need not exist) has only what is bound at it.
   `-a` members in the order bound. The
   first member that has the name wins.
 * **Listing** is every member's names, in that order, each name once.
-* **Creating** a file goes to the first member, unless a member was bound
-  with `c` in its flag (`-bc`, `-ac`, `-c`): then every create goes to the
-  highest-priority such member, even for a name another member has. That is
-  how a writable directory is laid over a read-only one:
+* **Creating** follows Plan 9 (David, 2026-12-11). A name that a member
+  has is opened where it is (`>` truncates it there, `>>` appends there).
+  A new name goes to the first member, in search order, that was bound
+  with `c` in its flag (`-bc`, `-ac`, `-c`); if that member refuses, no
+  other is tried. A union with no such member takes no new names:
+
+  ```
+  hamsh$ bind -a /tmp/b /tmp/x
+  hamsh$ echo hi > /tmp/x/new
+  echo: redirect: cannot open output file: mounted directory forbids creation (union has no -c member)
+  ```
+
+  The error is EACCES (-13) with the error string `mounted directory
+  forbids creation (union has no -c member)`; `touch`, `mkdir`, `cp`, `mv`
+  and `tee` print it, Python's `open` raises `OSError` 13. This holds for
+  the names of the union directory itself: a file made in a directory
+  below it (`/tmp/x/sub/new`) is made where the lookup leads. A name with
+  one thing bound at it (a plain `bind`, a `mount`, every name of the boot
+  namespace) is no union and takes creates with or without `-c` (Plan 9
+  wants `-c` there too; see the differences). Renaming creates nothing and
+  is as before. Until 2026-12-11 a create in a union without a `-c` member
+  went to the first member, and a `-c` member took the create of a name
+  another member had (so `>>` to such a name began a new file).
+  A writable directory laid over a read-only one:
 
 ```
 hamsh$ mkdir /tmp/mybin
@@ -223,8 +247,10 @@ canonical, and then:
 2. The bindings at that name are the union. Each member turns the path into
    a server name by replacing the covered part: `#t/tmp/a/greeting`.
 3. The members are asked in search order whether the name exists; the first
-   that has it is used. If none has it the first member's name is used (so
-   that a create has somewhere to go, or the open fails there).
+   that has it is used. If none has it: for a create, the first `-c`
+   member's name, or the refusal above when the name would be new in a
+   union without one; otherwise the first member's name (the open fails
+   there).
 4. The server name becomes a key in Hamnix's backend table
    (`fs/vfs_mount.ad`), which routes it to the file system's code.
 
@@ -282,9 +308,15 @@ Hamnix Micro: `bind failed: source does not resolve in this namespace` (-2),
   and limits it by bytes, not entries. `fs/ns.ad` is therefore new code, not
   a copy of `chan.ad`; `fs/vfs_mount.ad` (the backend table underneath) is
   Hamnix's file, unmodified.
-* **A create in a union without a `-c` member** goes to the first member.
-  Plan 9 refuses it ("mounted directory forbids creation"); so after `bind
-  -a B DIR` a new file lands in DIR itself here, and is an error there.
+* **Creates in a union** are Plan 9's since 2026-12-11 (above), with its
+  error text. What is left of the difference: Plan 9 asks for `-c` at
+  every mount point, also one with a single thing bound at it (`bind A B`
+  alone forbids creation in B there); here such a name takes creates, or
+  the boot namespace and every plain `bind` and `mount` in use would need
+  the flag. And a new name in a directory *below* a union with a `-c`
+  member is made under that member (Plan 9: in the member that has the
+  directory). Hamnix sends every create to the `-c` member, also for a
+  name another member has, and to the first member when there is none.
 * **Order of a union** is the order of the binds. Hamnix orders by table
   slot, which is the same until a slot freed by `unmount` is reused.
 * **Directory reads merge** all members of a union (Plan 9). Hamnix lists

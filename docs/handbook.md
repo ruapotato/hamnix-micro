@@ -1372,7 +1372,8 @@ Looked at and left out, with the reason:
   shell's own and are not handed on.
 * **A copy of the namespace**, as every command gets (section 9): a `bind`
   or `mount` in the nested shell is gone with it and was never the
-  parent's. Plan 9's `rc` started from `rc` shares its parent's namespace
+  parent's. This is the rule, decided (David, 2026-12-11): a nested
+  shell's namespace stays a copy. Plan 9's `rc` started from `rc` shares its parent's namespace
   unless told `rfork n`; here every command is started with a copy, and a
   shell is no exception. To change the first shell's namespace, do it
   there (or `source` a file).
@@ -1450,11 +1451,15 @@ bind '#d' /fd
 * **A union** is several entries at one name. `bind -b` puts the new
   member before what is there, `-a` after, plain `bind` replaces. A
   lookup asks the members in order and the first that has the name wins;
-  a listing is every member's names, each once; a create goes to the
-  first member, or to the member bound with `-c` if there is one. The
+  a listing is every member's names, each once. Creates are Plan 9's
+  (since 2026-12-11): a name a member has is opened where it is; a new
+  name goes to the first member bound with `-c`, and a union without one
+  refuses it (`mounted directory forbids creation (union has no -c
+  member)`, EACCES). The
   first union bind at a directory that nothing is bound at keeps the
   directory as a member (an entry made for it, between the `-b` and the
-  `-a` members; never the `-c` one).
+  `-a` members; never the `-c` one: `bind -c DIR DIR` first keeps DIR
+  writable in its union).
 * **Lookup** (`ns_walk`): find the deepest bound name that covers the
   path, and for the n-th member at that name rewrite the path by
   replacing the covered part. `fs/hvfs.ad` asks for members in turn and

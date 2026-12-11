@@ -805,6 +805,8 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'bind -a /tmp/pv /tmp/pu ; echo p9rule-a ; ls /tmp/pu ; cat /tmp/pu/own ; cat /proc/self/ns | grep /tmp/pu'
     sh 'unmount /tmp/pu ; bind -b /tmp/pv /tmp/pu ; echo p9rule-b ; ls /tmp/pu ; cat /tmp/pu/own ; unmount /tmp/pu ; ls /tmp/pu'
     sh 'bind -ac /tmp/pv /tmp/pu ; echo viac > /tmp/pu/created ; unmount /tmp/pu ; echo p9rule-c ; ls /tmp/pu ; cat /tmp/pv/created'
+    sh 'bind -a /tmp/pv /tmp/pu ; touch /tmp/pu/new ; echo p9rule-n ; echo $status ; echo more >> /tmp/pu/other ; cat /tmp/pv/other ; mkdir /tmp/pu/d ; ls /tmp/pu | wc ; unmount /tmp/pu'
+    sh 'bind -c /tmp/pu /tmp/pu ; bind -a /tmp/pv /tmp/pu ; echo p9rule-s ; echo here > /tmp/pu/self ; unmount /tmp/pu ; cat /tmp/pu/self ; rm /tmp/pu/self ; ls /tmp/pv | wc ; echo theirs > /tmp/pv/other'
     sh 'mount -a /srv/ex /tmp/pu ; echo p9rule-m ; ls /tmp/pu | wc ; cat /tmp/pu/own /tmp/pu/sub/d ; unmount /tmp/pu ; ls /tmp/pu'
     sh 'rm /tmp/pv/created ; rm /tmp/pv/other ; rm /tmp/pv/own ; rm /tmp/pu/own ; rm /tmp/pv ; rm /tmp/pu'
     # milestone 6: one mount, several processes at the same moment: three
@@ -1217,7 +1219,8 @@ expect "ns: ... and is invisible to the parent" $S '^cat: cannot open /tmp/un/af
 expect "union: a name both directories have comes from the first" $S '^from-a$'
 expect "union: a name only the second has is found there" $S '^only-b$'
 expect "union: the listing is both directories' names, each once (shared, afile, bfile)" $S '^3 3 19$'
-expect "union: a new file goes to the first member when none has MCREATE" $S '^3 3 21$'
+expect "union: a new name is refused when no member was bound with -c (Plan 9), and the shell says why" $S '^echo: redirect: cannot open output file: mounted directory forbids creation \(union has no -c member\)$'
+expect "union: ... and no member got the file" $S '^2 2 13$'
 expect "union: with a -bc member a new file goes to that one" $S '^cfile$'
 expect "ns: /proc/self/ns lists the union in bind order with its flags" $S "^bind -bc '#t/tmp/uc' /tmp/un\$"
 expect "ns: replay: the script ran" $S '^replay-status 0$'
@@ -1278,6 +1281,8 @@ expect "9p: ... /proc/self/ns shows the flag" $S '^mount -a /srv/ex /tmp/u9$'
 seq_is p9rule-a 4 "own other mine bind -a '#t/tmp/pv' /tmp/pu " "union: bind -a at a directory nothing is bound at: its own files first, then the bound directory's; /proc/self/ns shows the one bind"
 seq_is p9rule-b 4 "other own theirs own " "union: bind -b there: the bound directory first; unmount restores the directory"
 seq_is p9rule-c 2 "own viac " "union: bind -ac there: a create goes to the member bound with -c"
+seq_is p9rule-n 5 "1 theirs more mkdir: cannot create directory /tmp/pu/d: mounted directory forbids creation (union has no -c member) 2 2 10 " "union: bind -a at a directory: the directory is no -c member (Plan 9): touch and mkdir of a new name are refused with the reason, >> to a member's file is written there"
+seq_is p9rule-s 2 "here 2 2 10 " "union: bind -c DIR DIR, then bind -a B DIR: a create goes to DIR itself"
 seq_is p9rule-m 4 "7 7 37 mine exported-deep own " "9p: mount -a at a directory nothing is bound at: the directory first, then the server; unmount restores the directory"
 expect "9p: a mount made inside ns { } works there" $S '^EXPORTED-DEEP$'
 expect "9p: ... and is not in the shell's namespace" $S '^cat: cannot open /n/inner/sub/d: .*file does not exist'

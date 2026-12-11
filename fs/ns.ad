@@ -704,9 +704,18 @@ def ns_walk(g: uint32, input: Ptr[uint8], out: Ptr[uint8], cap: uint32, nth: uin
 # Where a create or another change of `input` goes (Hamnix's
 # mnttab_create_target and mnttab_path_is_readonly):
 #    1   out = the name under the highest-priority MCREATE member
-#    0   no member of the union has MCREATE (the caller uses the ordinary
-#        lookup: the first member that has the name, else the first member),
-#        or the path is unbound
+#    0   no member has MCREATE and a new name may still be made (the caller
+#        uses the ordinary lookup: the first member that has the name, else
+#        the first member): the name has one member only, or `input` is
+#        below a directory of the union and not a name of the union
+#        directory itself; or the path is unbound
+#    2   as 0, but a NEW name may not be made: `input` is a name directly
+#        in a union (two members or more, the directory kept by the first
+#        -a/-b among them) of which none was bound with -c.  Plan 9's rule
+#        (createdir in port/chan.c: "mounted directory forbids creation";
+#        the directory that was there has no MCREATE either, cmount gives
+#        it flag 0), since 2026-12-11.  A name that a member has is opened
+#        there as before.
 #   -1   does not fit
 #  -30   (EROFS) the member a change would land on is bound read-only
 def ns_create_target(g: uint32, input: Ptr[uint8], out: Ptr[uint8], cap: uint32) -> int32:
@@ -725,6 +734,17 @@ def ns_create_target(g: uint32, input: Ptr[uint8], out: Ptr[uint8], cap: uint32)
             h: Ptr[uint8] = _pick(t, input, blen, 0, 0)
             if h != cast[Ptr[uint8]](0) and (cast[uint32](h[2]) & MRDONLY) != 0:
                 rc = -30
+            elif _pick(t, input, blen, 1, 0) != cast[Ptr[uint8]](0):
+                # a name of the union directory itself: one element after the point
+                si: uint32 = blen
+                if input[si] == 47:
+                    si = si + 1
+                if input[si] != 0:
+                    rc = 2
+                    while input[si] != 0:
+                        if input[si] == 47:
+                            rc = 0
+                        si = si + 1
     mutex_unlock(&ns_lock)
     return rc
 

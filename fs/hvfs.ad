@@ -99,6 +99,7 @@ ENAMETOOLONG: int32 = -36
 ENOSYS: int32 = -38
 ENOTEMPTY: int32 = -39
 EPERM: int32 = -1
+ENOCREATE: int32 = -13                  # EACCES: a new name in a union without a -c member
 
 # open modes (Plan 9 values, as documented for Hamnix)
 OREAD: uint32 = 0
@@ -926,15 +927,21 @@ def _ns_synth(canon: Ptr[uint8]) -> uint32:
 #             `path` named a server directly ("#c/console")
 #   intent    RES_LOOKUP  the first union member that has the name, else the
 #                         first member (Hamnix's resolve_path)
-#             RES_CREATE  the highest-priority MCREATE member if the union
-#                         has one, else as RES_LOOKUP (resolve_path_create)
+#             RES_CREATE  the member that has the name; for a new name the
+#                         highest-priority MCREATE member; a new name
+#                         directly in a union without an MCREATE member
+#                         is refused (Plan 9, since 2026-12-11)
 #             RES_CHANGE  as RES_LOOKUP, for removing or renaming
-#             (the last two fail with EROFS through a read-only binding)
+#             RES_NEWNAME as RES_CREATE without the refusal: the new name
+#                         of a rename, which creates nothing (Plan 9's
+#                         rename is a wstat in the file's own directory)
+#             (the last three fail with EROFS through a read-only binding)
 # 0 or a negative errno with the error string set.  A name that no binding
 # covers does not exist: there is nothing behind the namespace.
 RES_LOOKUP: uint32 = 0
 RES_CREATE: uint32 = 1
 RES_CHANGE: uint32 = 2
+RES_NEWNAME: uint32 = 3
 
 
 def _resolve(path: Ptr[uint8], key: Ptr[uint8], canon: Ptr[uint8], intent: uint32) -> int32:
@@ -949,15 +956,21 @@ def _resolve(path: Ptr[uint8], key: Ptr[uint8], canon: Ptr[uint8], intent: uint3
         canon[0] = 0
         return _err(rc, "path too long")
     g: uint32 = _nsg()
+    ct: int32 = 0
     if intent != RES_LOOKUP:
-        ct: int32 = ns_create_target(g, canon, key, VFS_PATH_MAX - 4)
+        ct = ns_create_target(g, canon, key, VFS_PATH_MAX - 4)
         if ct == EROFS:
             return _err(EROFS, "read-only binding")
         if ct < 0:
             return _err(ENAMETOOLONG, "path too long")
-        if ct == 1 and intent == RES_CREATE:
-            return _spec_inplace(key)
-    # the first member that has the name; if none has it, the first member
+        if intent == RES_CHANGE:
+            ct = 0
+    # the first member that has the name (a create of a name that exists
+    # opens it where it is, as Plan 9's create does: with or without a -c
+    # member, since 2026-12-11; before, a -c member took the create of a
+    # name another member had, and `>>` to such a name began a new file).
+    # If none has it: the -c member; without one the first member, but not
+    # for a new name of a union directory (ct 2).
     nth: uint32 = 0
     while True:
         wr: int32 = ns_walk(g, canon, key, VFS_PATH_MAX - 4, nth, cast[Ptr[uint32]](0))
@@ -966,7 +979,12 @@ def _resolve(path: Ptr[uint8], key: Ptr[uint8], canon: Ptr[uint8], intent: uint3
         if wr == -1:
             return _err(ENAMETOOLONG, "path too long")
         if wr == -2:
-            ns_walk(g, canon, key, VFS_PATH_MAX - 4, 0, cast[Ptr[uint32]](0))
+            if ct == 1:
+                ns_create_target(g, canon, key, VFS_PATH_MAX - 4)
+            elif ct == 2 and intent == RES_CREATE:
+                return _err(ENOCREATE, "mounted directory forbids creation (union has no -c member)")
+            else:
+                ns_walk(g, canon, key, VFS_PATH_MAX - 4, 0, cast[Ptr[uint32]](0))
             _spec_inplace(key)
             return 0
         _spec_inplace(key)
@@ -2550,7 +2568,7 @@ def vfs_rename(oldpath: Ptr[uint8], newpath: Ptr[uint8]) -> int32:
     nsname: Array[256, uint8]
     rc: int32 = _resolve(oldpath, &co[0], &nsname[0], RES_CHANGE)
     if rc == 0:
-        rc = _resolve(newpath, &cn[0], &nsname[0], RES_CREATE)
+        rc = _resolve(newpath, &cn[0], &nsname[0], RES_NEWNAME)
     if rc < 0:
         return rc
     if _kind(&co[0]) == FS_KIND_FLASH and _kind(&cn[0]) == FS_KIND_FLASH:

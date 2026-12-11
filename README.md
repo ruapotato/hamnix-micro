@@ -368,12 +368,13 @@ linked. A C file works the same way (`user/progs/crel.c`).
   of `tools/hm9pd.py` has never been run.
 - Services: the supervisor is the interactive shell; a service's record in
   `/proc/svc` cuts its command line at 63 characters; no runlevel scripts.
-- A create in a union without a `-c` member goes to the first member
-  (Plan 9 refuses it).
+- A new file in a union directory goes to the first member bound with
+  `-c`, and is refused when there is none, as in Plan 9 (since
+  2026-12-11). A name with a single thing bound at it takes creates
+  without `-c` (Plan 9 asks for it there too).
 - A process is one thread. 32 threads and processes in all, 16 descriptors
   and 16 `/fd` names each, 16 pipes. hamsh quirks seen: a word ending in `:` starts a
-  block, so `cut -d:` must be written `cut -d ":"`; `kill %1` does not
-  parse, `kill PID` does; a number such as `01` is printed as `1`.
+  block, so `cut -d:` must be written `cut -d ":"`; a number such as `01` is printed as `1`.
 - The shell is the largest program (its arenas and scratch buffers are a
   heap that grows while a command needs more and shrinks when it is
   done); on the retired Feather its old version was a 28 KB block at the

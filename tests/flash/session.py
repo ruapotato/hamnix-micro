@@ -212,9 +212,12 @@ def main():
     o = r.sh("cat /home/notes")
     check("written with vi" in o, "/home is /n/flash/home: the note written with vi")
     o = r.sh("cat /proc/self/ns")
-    check("bind '#n' /n/flash" in o and "bind '#n/home' /home" in o and "bind -b '#n/etc' /etc" in o, "/proc/self/ns shows the three binds")
+    check("bind '#n' /n/flash" in o and "bind '#n/home' /home" in o and "bind -bc '#n/etc' /etc" in o, "/proc/self/ns shows the three binds")
     o = r.sh("cat /etc/passwd")
     check("live:x:1:1" in o, "/etc is a union: passwd still comes from RAM")
+    o = r.sh("echo made-in-etc > /etc/w9new ; cat /n/flash/etc/w9new ; rm /etc/w9new ; ls /n/flash/etc")
+    check("\nmade-in-etc\n" in o and "w9new" not in o.split("ls /n/flash/etc")[-1],
+          "a new file under /etc lands on the flash (the union's -c member)")
     s = hm9p.Session(r.tr)
     c = s.start("/")
     check(c.read("/n/flash/put.bin") == blob, "9P get: the 20000 bytes put before the reset")

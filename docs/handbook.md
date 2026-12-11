@@ -1763,7 +1763,14 @@ works here because the shell is the same source. The kernel's part is
 small: a record per published service for `/proc/svc/NAME`, and a
 mailbox that `/proc/svc/ctl` writes into and the shell polls at its
 prompt (`fs/svcfs.ad`; system calls 291 and 296). The supervisor is the
-interactive shell; there is no init system. [`services.md`](services.md).
+boot shell, and since 2026-12-11 it is a small init as well: after
+`/etc/hamsh.rc` it enters a **runlevel** (the number in `/etc/runlevel`,
+else 3). Level 3 is the console; level 5 adds flick, the touch shell, as a
+service (`init 5` and `init 3` to change while running, `runlevel` to ask;
+`echo 5 > /etc/runlevel` for the next boot, where `/etc` is kept on flash:
+not on the Teensy yet). Services are
+looked after only while the boot shell waits at its prompt.
+[`services.md`](services.md).
 
 Both are emulator-tested on all three emulated boards. Notes and `ctl`
 have also run on the real Feather (`notetest`, 10 of 10 checks); starting

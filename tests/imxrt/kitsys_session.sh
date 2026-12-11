@@ -495,3 +495,41 @@ sh 'cat /proc/stacks'
 
 # the kernel heap over the whole session (kitsys.sh: its headroom as numbers)
 sh 'echo heap-at-the-end ; cat /proc/meminfo'
+
+# ---- runlevels: flick as the service of level 5 (docs/services.md, 2026-12-11) ----
+# Last, after every count above was taken.  The boot shell entered level 3
+# (no /etc/runlevel); init 5 starts flick (the shell's built-in definition),
+# init 3 stops it and the panel is the console's again, a killed flick comes
+# back by itself, and with `echo 5 > /etc/runlevel` the next boot shell
+# starts it without being asked.  The supervisor looks at its services when
+# the shell is at its prompt: the waits are lines of their own.
+sh 'echo rl5-start ; runlevel ; svc status flick'
+sh 'init 5'
+sh 'sleep 2'
+sh 'echo rl5-on ; runlevel ; svc status flick ; cat /dev/draw/ctl'
+frame rl5-home
+sh 'init 3'
+sh 'sleep 1'
+sh 'echo rl5-off ; svc status flick ; cat /dev/draw/ctl ; grep -c hamsh /dev/screen/text'
+frame rl5-console
+sh 'init 5'
+sh 'sleep 2'
+sh 's = open("/proc/svc/flick").read() ; fp = s.split("pid=")[1].split(" ")[0] ; echo rl5-kill ; kill $fp'
+sh 'sleep 1'
+sh 'echo rl5-killed ; svc status flick ; cat /dev/draw/ctl'
+sh 'sleep 3'
+sh 'sleep 2'
+sh 'echo rl5-back ; svc status flick ; cat /dev/draw/ctl'
+frame rl5-again
+sh 'init 3'
+sh 'sleep 1'
+sh 'echo 5 > /etc/runlevel ; echo rl5-file ; cat /etc/runlevel'
+say 'exit'; say $'\r'
+wait_for "starting another" || bad "init did not start another shell after exit"
+wait_for "ed-readline-first" 2 || bad "no second boot shell"
+sh 'sleep 2'
+sh 'echo rl5-boot ; runlevel ; svc status flick ; cat /dev/draw/ctl'
+frame rl5-boot
+sh 'rm /etc/runlevel ; init 3'
+sh 'sleep 1'
+sh 'echo rl5-end ; runlevel ; svc status flick ; cat /dev/draw/ctl'

@@ -572,6 +572,35 @@ def main(fdir, font, shell):
     if f:
         check(title(f, 'Terminal'), 'screen power: the next tap opens the terminal')
     check(after('pw-end', r'console 1 .*screen on backlight 100$') is not None, 'screen power: flick ended, the console back, the screen on')
+    # runlevels: flick as the service of level 5
+    check(after('rl5-start', r'^runlevel 3$') is not None and after('rl5-start', r'^flick  state=stopped .* exec=/bin/flick') is not None,
+          'runlevels: the boot shell is in level 3 (no /etc/runlevel); flick is a service it knows (built in), stopped')
+    check(after('rl5-on', r'^runlevel 5$') is not None and after('rl5-on', r'^flick  state=running .* restart=on-failure  restarts=0 ') is not None
+          and after('rl5-on', r'^size 320 480 .* console 0 ') is not None, 'runlevels: init 5: flick runs as a service and has the panel (portrait, console 0)')
+    f = need('rl5-home')
+    if f:
+        check(title(f, 'Home'), 'runlevels: init 5: flick\'s home screen on the panel model')
+    check(after('rl5-off', r'^flick  state=stopped ') is not None and after('rl5-off', r'^size 480 320 .* console 1 .*screen on') is not None
+          and after('rl5-off', r'^[1-9][0-9]*$') is not None, 'runlevels: init 3: flick stopped, the panel the console\'s again (landscape, console 1, the screen on), its text there')
+    f = F('rl5-console')
+    rows = []
+    if f is not None and (f.w, f.h) == (480, 320):
+        rows = [read_cells(f, 0, r * 13, 6, 0x0000) for r in range(24)]
+    check(any(r == 'hamsh$' for r in rows), f'runlevels: init 3: the frame is the console, 480 x 320, a prompt read from its pixels ({[r for r in rows if r.strip()][:3]})')
+    check(after('rl5-killed', r'^flick  state=restarting .* restarts=1 ') is not None and after('rl5-killed', r' console 1 ') is not None,
+          'runlevels: flick killed: the supervisor sees it (restarting, 1), the console has the panel meanwhile')
+    check(after('rl5-back', r'^flick  state=running .* restarts=1 ') is not None and after('rl5-back', r'^size 320 480 .* console 0 ') is not None,
+          'runlevels: ... and it is started again after the pause (on-failure)')
+    f = need('rl5-again')
+    if f:
+        check(title(f, 'Home'), 'runlevels: the restarted flick shows home')
+    check(after('rl5-boot', r'^runlevel 5$') is not None and after('rl5-boot', r'^flick  state=running ') is not None,
+          'runlevels: echo 5 > /etc/runlevel: the next boot shell enters level 5 and starts flick by itself')
+    f = need('rl5-boot')
+    if f:
+        check(title(f, 'Home'), 'runlevels: boot at level 5: flick\'s home screen on the panel model')
+    check(after('rl5-end', r'^runlevel 3$') is not None and after('rl5-end', r'^flick  state=stopped ') is not None and after('rl5-end', r' console 1 ') is not None,
+          'runlevels: init 3 again: the console')
 
     print('pixels sent between steps (and the SPI time at 15 MHz, 16 bits a pixel):')
     for a, b in zip(have, have[1:]):

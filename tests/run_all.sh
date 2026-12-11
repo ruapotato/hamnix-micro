@@ -940,6 +940,35 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'svc stop again'
     sh 'grep -c said < /var/log/svc/again.log'
     sh 'echo svc-end ; svc status'
+    # runlevels (docs/services.md, 2026-12-11): the boot shell entered the
+    # default one (3: no /etc/runlevel) without a word; init 4 runs
+    # /etc/rc.d/rc.4 (whose own `init 5` is refused by the guard), starts
+    # the enabled services of level 4 -- one that fails at once is tried
+    # again with a growing pause, not in a loop -- and init 3 stops them;
+    # enable and disable rewrite the definition; a level out of range
+    sh 'echo rl-start ; runlevel ; init'
+    sh 'echo "name: lv4" > /etc/services.d/lv4.svc ; echo "ns: init" >> /etc/services.d/lv4.svc ; echo "exec: /bin/sleep 300" >> /etc/services.d/lv4.svc'
+    sh 'echo "runlevel: 4" >> /etc/services.d/lv4.svc ; echo "enabled: yes" >> /etc/services.d/lv4.svc'
+    sh 'echo "name: bad" > /etc/services.d/bad.svc ; echo "ns: init" >> /etc/services.d/bad.svc ; echo "exec: /bin/cat /nonexistent" >> /etc/services.d/bad.svc'
+    sh 'echo "runlevel: 4" >> /etc/services.d/bad.svc ; echo "enabled: yes" >> /etc/services.d/bad.svc'
+    sh 'echo "backoff_ms: 200" >> /etc/services.d/bad.svc ; echo "backoff_max_ms: 800" >> /etc/services.d/bad.svc'
+    sh 'mkdir /etc/rc.d ; echo "echo rc4-ran ; init 5" > /etc/rc.d/rc.4'
+    sh 'echo rl-4 ; init 4'
+    sleep 3
+    sh 'echo rl-4-status ; runlevel ; svc status lv4 ; svc status bad'
+    sh 'echo rl-3 ; init 3'
+    sleep 1
+    sh 'echo rl-3-status ; svc status lv4 ; svc status bad ; svc status tick'
+    sh 'echo rl-enable ; svc enable tick ; cat /etc/services.d/tick.svc'
+    sh 'echo rl-disable ; svc disable tick ; grep enabled /etc/services.d/tick.svc'
+    sh 'echo rl-range ; init 7 ; telinit x ; runlevel'
+    # more definitions than the supervisor has room for (SVC_MAX, 32)
+    sh 'for i in range(34) { f = "/etc/services.d/m" + str(i) + ".svc" ; echo "name: m$i" > $f ; echo "ns: init" >> $f ; echo "exec: /bin/sleep 1" >> $f }'
+    sh 'echo rl-max ; init 3 ; svc status | wc -l ; svc start m33 ; svc start m0 ; svc start m1'
+    sh 'rm /etc/services.d/m*.svc /etc/services.d/bad.svc ; ls /etc/services.d | wc -l'
+    # the default runlevel is /etc/runlevel: the next boot shell (after the
+    # exit below) enters 4 and starts lv4 without being asked
+    sh 'echo 4 > /etc/runlevel'
     # power: how often the processor wakes while the system idles at the
     # prompt of a sleeping command, tickless and with the periodic tick;
     # then suspend, ended by a key and by its timer
@@ -955,6 +984,10 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     wait_for "hamsh\$ " 2 || bad "no prompt from the second shell"
     sleep 0.5
     say '\x1b[A\x1b[A\x1b[A\r'; sh 'echo after-reload'
+    sh 'echo rl-boot ; runlevel ; svc status lv4'
+    sh 'rm /etc/runlevel /etc/rc.d/rc.4 ; init 3'
+    sleep 1
+    sh 'echo rl-boot-3 ; runlevel ; svc status lv4'
     # history: twelve commands, then the tenth-previous one recalled with
     # the crypto's known-answer tests, on a board that has them (qemu-m4:
     # the Feather's Cortex-M4F; lib/crypto/kat.ad, docs/net.md)
@@ -1328,6 +1361,20 @@ expect "svc: restart: always: a service that ends is started again" $S '^again  
 nsaid="$(grep -A1 -m1 'grep -c said' $S >/dev/null; sed -n '/^svc-end$/q;p' $S | grep -E '^[0-9]+$' | tail -1)"
 [ "${nsaid:-0}" -ge 2 ] && ok "svc: its output is in /var/log/svc/again.log, once per start ($nsaid lines)" || bad "svc: /var/log/svc/again.log has '${nsaid}' lines of the service's output"
 [ "$(after svc-end 2 | grep -o 'state=stopped' | wc -l)" = 2 ] && ok "svc: svc stop: both services stopped, as svc status shows" || bad "svc: after svc stop: $(after svc-end 2)"
+# runlevels
+seq_is rl-start 2 "runlevel 3 runlevel 3 " "runlevels: the boot shell entered the default runlevel 3 (no /etc/runlevel): runlevel and init say so"
+[ "$(grep -c '^\[init\] entering runlevel' $S)" = 4 ] && ok "runlevels: '[init] entering runlevel N' is printed by init N only (4 times in the session), not by the entry at boot" || bad "runlevels: $(grep -c '^\[init\] entering runlevel' $S) '[init] entering runlevel' lines, 4 expected"
+seq_is rl-4 2 "[init] entering runlevel 4 rc4-ran " "runlevels: init 4: /etc/rc.d/rc.4 is run; its own 'init 5' does nothing (the guard)"
+after rl-4-status 3 | grep -Eq '^runlevel 4 lv4  state=running  ns=init  pid=[0-9]+  restart=on-failure  restarts=0  uptime=[0-9]+s  exec=/bin/sleep 300 bad  state=(restarting|running)  ns=init  pid=[0-9]+  restart=on-failure  restarts=[2-9]  ' \
+    && ok "runlevels: level 4: its enabled service runs; one that fails at once was tried again 2 to 9 times in 3 s (200 ms, doubling to 800 ms), not in a loop" || bad "runlevels: level 4: $(after rl-4-status 3)"
+after rl-3-status 3 | grep -Eq '^lv4  state=stopped .* bad  state=stopped .* tick  state=stopped ' && ok "runlevels: init 3: the services of level 4 are stopped (the failing one too: no more tries)" || bad "runlevels: after init 3: $(after rl-3-status 3)"
+seq_is rl-enable 5 "name: tick ns: init exec: /bin/sleep 100 restart: on-failure enabled: yes " "runlevels: svc enable NAME writes 'enabled: yes' into its definition, the other lines kept"
+seq_is rl-disable 1 "enabled: no " "runlevels: svc disable NAME: one 'enabled:' line, 'no'"
+after rl-range 3 | grep -q '^init: the runlevel is 0..6 .*telinit: the runlevel is 0..6 .*runlevel 3 $' && ok "runlevels: init 7 and telinit x are refused, the level stays" || bad "runlevels: init 7: $(after rl-range 3)"
+[ "$(after rl-max 2 | awk '{print $NF}')" = 32 ] && grep -q 'svc: table full$' $S \
+    && ok "runlevels: 34 more definitions: the supervisor keeps 32 services (SVC_MAX) and says 'table full' for one more" || bad "runlevels: SVC_MAX: $(after rl-max 5)"
+after rl-boot 2 | grep -Eq '^runlevel 4 lv4  state=running ' && ok "runlevels: echo 4 > /etc/runlevel: the next boot shell entered runlevel 4 by itself and started its service" || bad "runlevels: after the new shell: $(after rl-boot 2)"
+after rl-boot-3 2 | grep -Eq '^runlevel 3 lv4  state=stopped ' && ok "runlevels: ... and init 3 from there stops it" || bad "runlevels: $(after rl-boot-3 2)"
 seq_is p9-replayed 1 "exported-one " "ns: a namespace text with a mount line, replayed in ns clean { } by a second shell: the file behind the mount is read there"
 nsm="$(sed -n '/^p9-ns-saved$/,/^p9-ns-saved-end$/p' $S | grep -v '^p9-ns')"; nsr="$(sed -n '/^p9-ns-replayed$/,/^p9-ns-replayed-end$/p' $S | grep -v '^p9-ns')"
 [ -n "$nsm" ] && [ "$nsm" = "$nsr" ] && echo "$nsm" | grep -q '^mount /srv/ex /n/ex$' && ok "ns: ... and its /proc/self/ns is the same $(echo "$nsm" | grep -c .) lines, the mount among them" || bad "ns: replayed namespace differs: saved '$nsm' replayed '$nsr'"

@@ -9,13 +9,13 @@
 # something asks for it (the `halt` program, system call 518).
 
 from kernel.init import kernel_init
-from kernel.sched.core import thread_create, sched_start, thread_sleep
+from kernel.sched.core import thread_create, sched_start, thread_sleep, sched_now
 from kernel.print import kputs
 from kernel.boottime import boot_mark
 from board.board import board_name, board_cpu_name, board_late_init
 from board.config import INIT_STACK
 from board.devices import board_display_start, board_input_start, board_devices_start
-from kernel.printk.printk import printk0, printk1, printk2
+from kernel.printk.printk import printk0, printk1, printk2, printk3
 from kernel.proc import proc_spawn, proc_waitpid
 from drivers.tty.console import console_rx_enable
 from drivers.flash.flashfs import flashfs_start, flashfs_profile
@@ -52,6 +52,10 @@ def _usb_conf():
         proc_waitpid(pid, 0)
 
 
+SHELL_QUICK_MS: uint64 = 3000       # a boot shell that lived less than this ended "at once"
+SHELL_PAUSE_MS: uint64 = 1000       # ... and the next one is started after this pause
+
+
 def init_main(arg: uint64) -> int64:
     vfs_open_stdio()
     # What the shell looks for at start-up: the user table (one user: the
@@ -81,13 +85,26 @@ def init_main(arg: uint64) -> int64:
         init_argv[0] = cast[uint64]("/bin/hamsh")
         init_argv[1] = cast[uint64]("--boot")
         init_argv[2] = 0
+        t0: uint64 = sched_now()
         pid: int32 = proc_spawn("/bin/hamsh", 2, &init_argv[0], 4)
         if pid < 0:
             printk1("init: cannot start /bin/hamsh (error %d); trying again in 5 s\n", cast[uint64](cast[int64](pid)))
             thread_sleep(5000)
             continue
         code: int64 = proc_waitpid(pid, 0)
-        printk2("init: the shell (process %d) ended with status %d; starting another\n", cast[uint64](pid), cast[uint64](code))
+        lived: uint64 = sched_now() - t0
+        if lived >= SHELL_QUICK_MS:
+            printk2("init: the shell (process %d) ended with status %d; starting another\n", cast[uint64](pid), cast[uint64](code))
+        else:
+            # A shell that ends at once, again and again (2026-12-11, on the
+            # board: 20 a second for three minutes), is a process that is
+            # always ready or being loaded: the threads below the processes
+            # (the display thread, the reaper) never ran, and the panel's
+            # set-up, which would have ended the loop, never finished.  So
+            # a pause before the next one: the system is idle for a second
+            # and everything below gets its turn.
+            printk3("init: the shell (process %d) ended with status %d after %d ms; starting another in 1 s\n", cast[uint64](pid), cast[uint64](code), lived)
+            thread_sleep(SHELL_PAUSE_MS)
     return 0
 
 

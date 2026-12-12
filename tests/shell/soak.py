@@ -71,7 +71,11 @@ POOL = {
  "procs": ["!nout", "for i in range(12) { hello > /dev/null & ; ps > /dev/null ; cat /proc/tasks > /dev/null }",
            "!nout", "wait", "!nout", "echo jobs reported",
            "for i in range(25) { hello > /dev/null }", "echo procs done $status",
-           "!nout", "sleep 5 &",
+           # (the process to kill sleeps a minute, not 5 s: 5 s of the PC's
+           # time is little for the three commands before the kill on a
+           # loaded PC, and a sleep that has ended by itself prints its
+           # "Done" at the kill's line)
+           "!nout", "sleep 60 &",
            "p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)",
            "cat /proc/$p/ns | wc -l", "echo kill > /proc/$p/ctl", "!gsleep 0.3",
            "!nout", "cat /proc/$p/ns", "!nout", "cat /proc/$p/status", "!nout", "echo x > /proc/$p/note",

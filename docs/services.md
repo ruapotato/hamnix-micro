@@ -60,25 +60,59 @@ hamsh$ init 5                     # or telinit 5, svc runlevel 5: "[init] enteri
 hamsh$ svc status flick
 flick  state=running  ns=init  pid=8  restart=on-failure  restarts=0  uptime=2s  exec=/bin/flick  desc=Flick, the touch shell
 hamsh$ init 3                     # flick stopped, the panel shows the console again
-hamsh$ echo 5 > /etc/runlevel     # the default from the next boot on
+hamsh$ init default 5            # this board boots to 5 from now on (below)
 ```
 
-* **The default** is the first character of `/etc/runlevel`, if it is 1 to
-  5; else 3 (no file, an empty one, anything else). The entry at boot
-  prints nothing. No image carries the file: every board boots to 3 until
-  its user says otherwise.
-* **Where the file lasts.** Where `/etc` is the flash's union (a board with
-  the flash file system and an `etc` directory on it: [`flash.md`](flash.md))
-  a new file in `/etc` is made on the flash, and `echo 5 > /etc/runlevel`
-  lasts over a restart. **The Teensy 4.1 has no flash file system** (its
-  only flash chip holds the image, and the Teensy loader erases that chip
-  when it writes a new one: `tests/imxrt/check_boot.py`), so there `/etc`
-  is memory: the file is gone at the next restart and the board boots to 3
-  again. The QEMU boards' chip model is blank at every start unless the
-  emulator is given an image. So today a default of 5 cannot be kept on
-  the one board that has a panel; where the Teensy should keep such a
-  setting (and a command that sets it, `init default N`) is an open
-  decision, 2026-12-11.
+* **The default** is taken at boot from the first of these that names a
+  level 1 to 5 (the file's first character; no file, an empty one or
+  anything else is passed over): **`/etc/runlevel`**, then
+  **`/sd/etc/runlevel`** on the card, else 3. The entry at boot prints
+  nothing. No image carries either file: every board boots to 3 until its
+  user says otherwise.
+* **`init default N`** (N 1 to 5; 2026-12-11) sets **this board's**
+  default; the repository's stays 3. It writes the number where it lasts
+  on the board and says where:
+
+  ```
+  hamsh$ init default 5
+  init: default runlevel 5 written to /sd/etc/runlevel on the card; it takes effect at the next boot
+  hamsh$ init default
+  default runlevel 5 (/sd/etc/runlevel, on the card)
+  ```
+
+  | The board has | `init default N` writes | |
+  |--|--|--|
+  | a flash file system with an `etc` directory (`/n/flash/etc`: `/etc` is its union, [`flash.md`](flash.md)) | `/n/flash/etc/runlevel`, which is `/etc/runlevel` from the next boot on | "written to /etc/runlevel on the flash (/n/flash/etc/runlevel)" |
+  | no such directory, a card at `/sd` | `/sd/etc/runlevel` (`/sd/etc` is made) | **the Teensy 4.1 today** |
+  | neither | nothing: "init: default: nowhere to keep it: /etc has no flash member (no /n/flash/etc) and there is no card at /sd", status 1 | |
+
+  The level the board is in does not change (`init N` does that). `init
+  default` alone prints the default and its source: `(/etc/runlevel, on
+  the flash)`, `(/sd/etc/runlevel, on the card)`, `(built in: ...)`, or,
+  for an `/etc/runlevel` that is only in memory, `(/etc/runlevel, in
+  memory: until the next restart; then 5 from /sd/etc/runlevel)`.
+  `telinit default` is the same.
+* **Why the card, on the Teensy.** The Teensy 4.1 has no flash file
+  system (its only flash chip holds the image, and the Teensy loader
+  erases that chip when it writes a new one: `tests/imxrt/check_boot.py`),
+  so its `/etc` is memory and `echo 5 > /etc/runlevel` is gone at the next
+  restart. The card is not touched by an upload: **a re-imaged board with
+  the same card keeps its default**; a board without a card boots to 3. A
+  card moved to another board takes the default with it. The kernel looks
+  at the card before any process starts (`kernel/init.ad`: `vfs_fat_mount`
+  comes before the first process), so the boot shell finds `/sd` mounted
+  or absent and waits for nothing; without a card the cost is one failed
+  open. (How long the kernel's own look at an empty socket takes on the
+  real board, two commands that time out, was not measured.) A flash file
+  system for the Teensy's `/etc` is on the roadmap ([`roadmap.md`](roadmap.md));
+  when it exists, `init default N` uses it without a change.
+* **Directories on the card.** `mkdir` works on `/sd` since 2026-12-11
+  (`fs/fat.ad`, `fat_mkdir`; it was "read-only file system"): the new
+  directory's name must be 8.3 (`etc`, `music`, `LOGS.OLD`); files in it
+  may have long names. Removing a directory from the card is still not
+  supported. The driver does not keep FAT32's free-cluster hint up to date
+  (it never did, for files either): `fsck.fat` reports "Free cluster
+  summary wrong" and nothing else on a card it has written.
 * **Entering a level** (not 0 or 6): `/etc/rc.d/rc.N` is run in the boot
   shell if it exists (it must not call `init`: that is ignored while a
   level is being entered); every definition in `/etc/services.d` is read
@@ -149,7 +183,17 @@ once; `init 3`; enable and disable; a level out of range; 34 definitions;
 `/etc/runlevel` read by the next boot shell) and in the kit's session of
 `make test-teensy` (`init 5`: flick's home screen on the panel model;
 `init 3`: the console's text back; a killed flick restarted; `/etc/runlevel`
-= 5 at the next boot shell). Not yet on a board.
+= 5 at the next boot shell). On the Teensy 2026-12-11: `init 5`, `init 3`,
+flick restarted.
+
+`init default N`, emulators only (not yet on a board): on the card
+(`tests/sd/runlevel_card.py`, both QEMU boards: written by the device, the
+card's sectors saved from the emulator and read with mtools, a new
+emulator with that card boots to the level, `/etc/runlevel` first, a card
+written on the PC, no card); on the flash member of `/etc`
+(`tests/flash/session.py`: written, read back from the saved chip with
+`tools/norfs.py`, the next run boots to it); in the kit's session
+(`init default 5`, the next boot shell starts flick from the card's file).
 
 Tested in the shell sessions (`make test`, `make test-m4`: start, status,
 `/proc/svc`, a stop through `/proc/svc/ctl`, `restart: always` restarting a

@@ -1561,7 +1561,15 @@ grep -E '^(INFO|FAIL|--)' $B/fstest.txt | sed 's/^/[test] flash: /'
 python3 -I tests/flash/session.py $B $MACHINE > $B/flash-session.txt 2>&1; frc=$?
 cat $B/flash-session.txt
 nf="$(grep -c '^\[flash\] ok: ' $B/flash-session.txt)"
-[ $frc -eq 0 ] && [ "$nf" = 62 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 62 checks ok"
+[ $frc -eq 0 ] && [ "$nf" = 66 ] && ok "flash: sessions across resets, 9P, the PC tool: $nf checks" || bad "flash: sessions: status $frc, $nf of 66 checks ok"
+# The board's default runlevel on the card, for a board whose /etc is memory
+# (tests/sd/runlevel_card.py): init default N, the card carried to a new
+# emulator, a card written on the PC, no card.
+echo "[test] --- 11b. the default runlevel kept on the card: init default N (tests/sd/runlevel_card.py)"
+python3 -I tests/sd/runlevel_card.py $B $MACHINE > $B/runlevel-card.txt 2>&1; crc=$?
+cat $B/runlevel-card.txt
+nc="$(grep -c '^\[card\] ok: ' $B/runlevel-card.txt)"
+[ $crc -eq 0 ] && [ "$nc" = 18 ] && ok "default runlevel on the card: $nc checks" || bad "default runlevel on the card: status $crc, $nc of 18 checks ok"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

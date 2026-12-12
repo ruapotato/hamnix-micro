@@ -533,3 +533,18 @@ frame rl5-boot
 sh 'rm /etc/runlevel ; init 3'
 sh 'sleep 1'
 sh 'echo rl5-end ; runlevel ; svc status flick ; cat /dev/draw/ctl'
+
+# ---- the default runlevel kept on the card (docs/services.md, 2026-12-11) ----
+# The Teensy has no flash file system: `init default 5` writes
+# /sd/etc/runlevel (making /sd/etc), the level now stays, and the next boot
+# shell, with no /etc/runlevel, takes 5 from the card and starts flick.
+sh 'echo rld-set ; init default ; init default 5 ; init default ; runlevel ; cat /sd/etc/runlevel'
+say 'exit'; say $'\r'
+wait_for "starting another" 2 || bad "init did not start another shell after the second exit"
+wait_for "ed-readline-first" 3 || bad "no third boot shell"
+sh 'sleep 2'
+sh 'echo rld-boot ; runlevel ; svc status flick ; cat /dev/draw/ctl'
+frame rld-boot
+sh 'init default 3 ; init 3'
+sh 'sleep 1'
+sh 'echo rld-end ; init default ; runlevel ; svc status flick'

@@ -141,9 +141,9 @@ section 1.2) carries through:
 - **Starting it.** `flick &` at the console, as before; or as the service
   of **runlevel 5** (2026-12-11, [`services.md`](services.md)): `init 5`
   starts it, `init 3` stops it and the panel shows the console again, and
-  `echo 5 > /etc/runlevel` makes the next boot shell start it -- on a
-  board whose `/etc` is kept on a flash file system; the Teensy has none,
-  so there the file is lost at a restart (an open decision). As a service it is started again if it
+  **`init default 5`** makes every later boot start it (on the Teensy the
+  number is kept on the card, `/sd/etc/runlevel`: it has no flash file
+  system yet; `init default 3` for the console again). As a service it is started again if it
   dies or is killed (after 1 s, more if it keeps dying), and the console
   has the panel meanwhile. The default stays 3: the console.
 - **`flick`** (a program, `user/progs/flick.ad`) is the window server, in

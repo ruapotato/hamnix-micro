@@ -601,6 +601,19 @@ def main(fdir, font, shell):
         check(title(f, 'Home'), 'runlevels: boot at level 5: flick\'s home screen on the panel model')
     check(after('rl5-end', r'^runlevel 3$') is not None and after('rl5-end', r'^flick  state=stopped ') is not None and after('rl5-end', r' console 1 ') is not None,
           'runlevels: init 3 again: the console')
+    # the default runlevel kept on the card
+    check(after('rld-set', r'^default runlevel 3 \(built in: no /etc/runlevel, no /sd/etc/runlevel\)$') is not None
+          and after('rld-set', r'^init: default runlevel 5 written to /sd/etc/runlevel on the card; it takes effect at the next boot$') is not None
+          and after('rld-set', r'^default runlevel 5 \(/sd/etc/runlevel, on the card\)$') is not None
+          and after('rld-set', r'^runlevel 3$') is not None and after('rld-set', r'^5$') is not None,
+          'init default 5: written to /sd/etc/runlevel (the card; /sd/etc made), init default names it, the level now is still 3')
+    check(after('rld-boot', r'^runlevel 5$') is not None and after('rld-boot', r'^flick  state=running ') is not None,
+          'init default 5: the next boot shell (no /etc/runlevel) takes level 5 from the card and starts flick by itself')
+    f = need('rld-boot')
+    if f:
+        check(title(f, 'Home'), 'init default 5: boot at level 5 from the card: flick\'s home screen on the panel model')
+    check(after('rld-end', r'^default runlevel 3 \(/sd/etc/runlevel, on the card\)$') is not None and after('rld-end', r'^runlevel 3$') is not None
+          and after('rld-end', r'^flick  state=stopped ') is not None, 'init default 3 and init 3: the card says 3, the console')
 
     print('pixels sent between steps (and the SPI time at 15 MHz, 16 bits a pixel):')
     for a, b in zip(have, have[1:]):

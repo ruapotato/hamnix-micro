@@ -230,8 +230,18 @@ def main():
     r.sh("cp /n/flash/put.bin /n/flash/home/copy")
     o = r.sh("cat /dev/flashctl")
     check("fs norfs, mounted at /n/flash" in o and "sectors 256" in o, "/dev/flashctl: mounted, sector counts")
+    # the board's default runlevel (docs/services.md): where /etc has a flash member it is kept there
+    o = r.sh("init default 2 ; init default ; runlevel")
+    check("init: default runlevel 2 written to /etc/runlevel on the flash (/n/flash/etc/runlevel); it takes effect at the next boot" in o
+          and "default runlevel 2 (/etc/runlevel, on the flash)" in o and "\nrunlevel 3\n" in o,
+          "init default 2: written to the flash member of /etc; init default says so; the level now is still 3")
     check(r.halt_and_save(img2), "halt; saved")
     f, problems, im = pc(img2)
+    check(f.get("etc/runlevel") == b"2\n", "tools/norfs.py: etc/runlevel on the chip is \"2\"")
+    r = Run(img2)
+    o = r.sh("runlevel ; init default")
+    check("\nrunlevel 2\n" in o and "default runlevel 2 (/etc/runlevel, on the flash)" in o, "the same chip after a reset: the boot shell entered runlevel 2")
+    check(r.halt_and_save(os.path.join(W, "chip2b.img")), "halt")
     check(not problems and f.get("hello") == b"hello flash\nsecond line\nthird line\n" and "vi.bin" not in f and f.get("home/copy") == blob,
           "tools/norfs.py: the append, the rm and the copy of run 2 are on the chip, checksums good")
 

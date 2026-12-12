@@ -1767,8 +1767,10 @@ boot shell, and since 2026-12-11 it is a small init as well: after
 `/etc/hamsh.rc` it enters a **runlevel** (the number in `/etc/runlevel`,
 else 3). Level 3 is the console; level 5 adds flick, the touch shell, as a
 service (`init 5` and `init 3` to change while running, `runlevel` to ask;
-`echo 5 > /etc/runlevel` for the next boot, where `/etc` is kept on flash:
-not on the Teensy yet). Services are
+**`init default 5`** for every later boot of this board: the number is
+written to `/etc/runlevel` where `/etc` has a flash member, else to the
+card, `/sd/etc/runlevel`, which is where the Teensy keeps it; `init
+default` says what the default is and where it comes from). Services are
 looked after only while the boot shell waits at its prompt.
 [`services.md`](services.md).
 

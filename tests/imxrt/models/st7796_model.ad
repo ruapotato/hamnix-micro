@@ -121,7 +121,10 @@ def sm_orient():
         SM_H = SM_NH
 
 
-# The native index of (x, y) as addressed now.
+# The index of (x, y) as addressed now.  MX and MY mirror the glass, not
+# the addresses: the model keeps what the program addressed (which way
+# round the real glass shows it is the board's fact: landscape 0x28 and
+# portrait 0x48 read correctly on the kit's panel).
 def _at(x: uint32, y: uint32) -> uint32:
     if (sm_madctl & 0x20) != 0:
         return x * SM_NW + y
@@ -140,7 +143,7 @@ def _pixel(v: uint32):
     if sm_y > sm_ye:
         sm_overrun = sm_overrun + 1
         return
-    if (sm_madctl & 0xC0) != 0 or sm_x >= SM_W or sm_y >= SM_H:
+    if sm_x >= SM_W or sm_y >= SM_H:
         sm_errors = sm_errors + 1
     else:
         sm_fb[_at(sm_x, sm_y)] = cast[uint16](v)

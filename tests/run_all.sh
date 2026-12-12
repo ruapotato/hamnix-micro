@@ -1595,6 +1595,16 @@ python3 -I tests/sd/home_card.py $B $MACHINE > $B/home-card.txt 2>&1; hrc=$?
 cat $B/home-card.txt
 nh="$(grep -c '^\[home\] ok: ' $B/home-card.txt)"
 [ $hrc -eq 0 ] && [ "$nh" -ge 21 ] && ok "home directory on the card: $nh checks" || bad "home directory on the card: status $hrc, $nh checks ok (21, or 22 where the PC has fsck.fat)"
+# The shell's history file, written as each line is entered
+# (tests/sd/history_card.py): the emulator stopped without exit or halt and
+# the history there at the next boot, from the card; shells that read no
+# prompt write none; several writers, whole lines; the file cut to its
+# newest lines; the same in a memory home.
+echo "[test] --- 11e. the history file written at every command (tests/sd/history_card.py)"
+python3 -I tests/sd/history_card.py $B $MACHINE > $B/history-card.txt 2>&1; hirc=$?
+cat $B/history-card.txt
+nhi="$(grep -c '^\[hist\] ok: ' $B/history-card.txt)"
+[ $hirc -eq 0 ] && [ "$nhi" -ge 25 ] && ok "history written at every command: $nhi checks" || bad "history written at every command: status $hirc, $nhi checks ok (25, or 26 where the PC has fsck.fat)"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

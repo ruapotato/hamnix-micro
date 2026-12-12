@@ -4822,9 +4822,7 @@ def spawn_resolved(cmd: Ptr[uint8], argv: Ptr[uint64]) -> int32:
     ms_cmd(cmd)
     if argv[1] == 0 and (cstr_eq(cmd, cast[Ptr[uint8]]("hamsh")) != 0 or cstr_eq(cmd, cast[Ptr[uint8]]("/bin/hamsh")) != 0):
         # a nested shell starts with this one's history (it reads the
-        # file), and writes the file whole when it ends; so does this one,
-        # later: one after the other, never two writers at once
-        hist_save_file()
+        # file, which has every line typed here) and adds its lines to it
         hist_reload_due = 1             # ... and its lines are ours when it has ended
     hmicro_rfork_refused()              # Hamnix Micro: forget an earlier refusal
     # Background jobs that have ended hold their process slots until the
@@ -12059,12 +12057,12 @@ def _ed_esc(s: Ptr[uint8]):
     write_cstr1(s)
 
 
-def hist_append(buf: Ptr[uint8], n: uint64):
+def hist_append(buf: Ptr[uint8], n: uint64) -> int32:
     # Append a completed line to the history ring. Empty lines and an
     # exact repeat of the most recent entry are not stored — the usual
-    # interactive convenience.
+    # interactive convenience.  Returns 1 when the line was stored.
     if n == 0:
-        return
+        return 0
     if hist_live > 0:
         prev: uint64 = (hist_count - 1) % HIST_MAX
         if hist_len[prev] == n:
@@ -12076,9 +12074,9 @@ def hist_append(buf: Ptr[uint8], n: uint64):
                     break
                 k = k + 1
             if same != 0:
-                return
+                return 0
     if n > HIST_BYTES or n > HIST_WID:
-        return                          # longer than the ring: not kept (never kept shortened)
+        return 0                        # longer than the ring: not kept (never kept shortened)
     while hist_live > 0 and (hist_live == HIST_MAX or hist_used + n > HIST_BYTES):
         oldest: uint64 = (hist_count - hist_live) % HIST_MAX
         hist_used = hist_used - hist_len[oldest]
@@ -12095,6 +12093,7 @@ def hist_append(buf: Ptr[uint8], n: uint64):
     hist_live = hist_live + 1
     hist_len[slot] = copy_n
     hist_count = hist_count + 1
+    return 1
 
 
 def _hist_depth() -> uint64:
@@ -12118,13 +12117,31 @@ def _hist_load(back: uint64):
 # --- history persistence across sessions ----------------------------
 # The interactive history ring is mirrored to a per-user file so that
 # Up-arrow / Ctrl-R recall survives a restart. On startup we reload it
-# into the ring; on a clean exit we write the live ring back out. Both
-# use the shell's own native file ops (sys_open / sys_open_write /
-# sys_read / sys_write / sys_close) — NOT a reimplemented Linux path —
-# in keeping with the native-Plan9-files invariant. The file lives at
-# $HOME/.hamsh_history (falling back to /.hamsh_history when HOME is
-# unset or the bare root placeholder), one command per line, capped at
-# the ring depth (O_TRUNC on save keeps it bounded).
+# into the ring. Both use the shell's own native file ops (sys_open /
+# sys_open_mode / sys_read / sys_write / sys_close) — NOT a reimplemented
+# Linux path — in keeping with the native-Plan9-files invariant. The file
+# lives at $HOME/.hamsh_history (falling back to /.hamsh_history when HOME
+# is unset or the bare root placeholder), one command per line.
+#
+# Hamnix Micro, 2026-12-12 (David: "when interactive, save after every
+# command"): each line typed at the prompt is added to the file when it is
+# entered (hist_file_append), so a board that is switched off keeps its
+# history; until then the file was written whole when a shell ended, and
+# only then.  One line is one write to a descriptor opened for appending
+# (open_mode | 128: the kernel puts each such write at the end the file has
+# at that moment), so two shells with one home (the console's and flick's
+# terminal) add whole lines one after the other.  Nothing is written when
+# a shell ends, and nothing by a shell that reads no prompt (a script,
+# `hamsh -c`, an ssh exec request: they never come here).
+#
+# The file is kept short by cutting it (hist_file_trim): when a shell
+# starts and finds more than HIST_KEEP_MAX lines or 2 * HIST_BYTES bytes
+# in it, and when its own lines have taken the file past that.  A cut
+# keeps what the ring would load (the last HIST_MAX lines, at most
+# HIST_BYTES bytes) and writes it with one write, so a card sees one
+# rewrite in about HIST_MAX commands, not one a command.  A line another
+# shell adds between a cut's read and its write is lost (it stays in that
+# shell's ring); no line is ever cut in two.
 # hist_path_buf: a line buffer (SB_HIST_PATH_BUF, sb_*), 256 of uint8
 # p9stat_buf: a line buffer (SB_P9STAT_BUF, sb_*), 560 of uint8; Hamnix Micro: the record p9_is_dir_buf reads (it was a static buffer of lib/p9.ad)
 
@@ -12176,6 +12193,7 @@ def hist_load_file():
     hist_file_buf: Ptr[uint8] = str_ptr(hoff)
     # Split on '\n' and append each non-empty line.
     p: uint64 = 0
+    lines: uint64 = 0
     while p < total:
         s: uint64 = p
         while p < total and hist_file_buf[p] != 10:
@@ -12185,18 +12203,26 @@ def hist_load_file():
             p = p + 1
         if llen > 0:
             hist_append(&hist_file_buf[s], llen)
+            lines = lines + 1
     str_read_done(hoff, total)
+    hist_file_lines = lines
+    hist_file_bytes = total
+    if _hist_file_long() != 0:
+        hist_file_trim()
 
 
 # A nested shell was started (`hamsh`): it began with this shell's history
-# (written to the file just before) and writes the file whole when it ends,
-# its own lines after ours.  At the next prompt this shell takes the file
-# for its history, so the nested shell's lines are recalled here with Up
-# and are in the file this shell writes later.  (Until 2026-12-11 they
-# were lost from the file when this shell wrote its own.)  One shell reads
-# or writes at a time: the parent waits while the nested one runs.  A file
-# that cannot be opened leaves the ring as it is.
+# (the file has every line typed here) and adds its own lines to the file.
+# At the next prompt this shell takes the file for its history, so the
+# nested shell's lines are recalled here with Up.  A file that cannot be
+# opened leaves the ring as it is.
 hist_reload_due: int32 = 0
+# What this shell knows of the file's length: what it read at its start (or
+# at its last cut) and what it has added since.  Past HIST_KEEP_MAX lines
+# (twice the ring) or 2 * HIST_BYTES bytes the file is cut.
+HIST_KEEP_MAX: uint64 = 96
+hist_file_lines: uint64 = 0
+hist_file_bytes: uint64 = 0
 
 
 def hist_reload_file():
@@ -12213,35 +12239,82 @@ def hist_reload_file():
     hist_load_file()
 
 
-def hist_save_file():
-    # Persist the live ring on a clean exit, oldest entry first so a
-    # reload preserves chronological order. O_TRUNC (via sys_open_write)
-    # keeps the file bounded to the ring depth. A failed open (e.g. a
-    # read-only or absent home dir) is a silent no-op — never fatal.
-    if hist_count == 0:
-        return
-    path: Ptr[char] = _hist_path()
-    fd: int32 = sys_open_write(path)
+def _hist_file_long() -> int32:
+    if hist_file_lines > HIST_KEEP_MAX or hist_file_bytes > 2 * HIST_BYTES + HIST_KEEP_MAX:
+        return 1
+    return 0
+
+
+def hist_file_append(line: Ptr[uint8], n: uint64):
+    # `line` is a typed line and its line feed, n bytes: one write, at the
+    # file's end.  A home that cannot be written (read-only, full, gone)
+    # is no error: the ring has the line.
+    fd: int32 = sys_open_mode(cast[Ptr[uint8]](_hist_path()), 1 | 128)
     if fd < 0:
         return
-    nl: Array[1, uint8]
-    nl[0] = 10
-    depth: uint64 = _hist_depth()
-    b: uint64 = depth
-    while b > 0:
-        b = b - 1
-        slot: uint64 = (hist_count - 1 - b) % HIST_MAX
-        n: uint64 = hist_len[slot]
-        if n > 0:
-            h0: uint64 = hist_off[slot]
-            h1: uint64 = n
-            if h0 + h1 > HIST_BYTES:
-                h1 = HIST_BYTES - h0
-            sys_write(fd, &hist_buf[h0], h1)
-            if h1 < n:
-                sys_write(fd, &hist_buf[0], n - h1)
-            sys_write(fd, &nl[0], 1)
+    sys_write(fd, line, n)
     sys_close(fd)
+    hist_file_lines = hist_file_lines + 1
+    hist_file_bytes = hist_file_bytes + n
+    if _hist_file_long() != 0:
+        hist_file_trim()
+
+
+def hist_file_trim():
+    # Cut the file to its newest lines: as many as the ring holds (HIST_MAX,
+    # HIST_BYTES).  The file is read whole and its tail written back with
+    # one write.  What this shell knows of the file's length is set from
+    # what it read, so a file that could not be cut is not tried again at
+    # every line.
+    path: Ptr[char] = _hist_path()
+    fd: int32 = sys_open(path)
+    if fd < 0:
+        hist_file_lines = 0
+        hist_file_bytes = 0
+        return
+    got: int64 = 0
+    hoff: uint64 = str_read_fd(fd, &got)
+    sys_close(fd)
+    if got < 0:
+        hist_file_lines = 0
+        hist_file_bytes = 0
+        return
+    total: uint64 = cast[uint64](got)
+    b: Ptr[uint8] = str_ptr(hoff)
+    # walk back from the end over whole lines
+    end: uint64 = total
+    if end > 0 and b[end - 1] == 10:
+        end = end - 1
+    else:
+        end = total                     # a last line with no line feed (not ours): kept as it is
+    start: uint64 = end
+    lines: uint64 = 0
+    p: uint64 = end
+    while p > 0 and lines < HIST_MAX:
+        q: uint64 = p
+        while q > 0 and b[q - 1] != 10:
+            q = q - 1
+        if lines > 0 and (end - q) > HIST_BYTES:
+            break
+        start = q
+        lines = lines + 1
+        if q == 0:
+            break
+        p = q - 1
+    keep: uint64 = total - start
+    if start == 0:
+        # nothing to cut (few long lines)
+        hist_file_lines = lines
+        hist_file_bytes = total
+        str_read_done(hoff, total)
+        return
+    wfd: int32 = sys_open_mode(cast[Ptr[uint8]](path), 1 | 16 | 128)
+    if wfd >= 0:
+        sys_write(wfd, &b[start], keep)
+        sys_close(wfd)
+    hist_file_lines = lines
+    hist_file_bytes = keep
+    str_read_done(hoff, total)
 
 
 # The prompt in effect for the current ed_readline call. The editor
@@ -14966,7 +15039,6 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             if el == -1:
                 # EOF on stdin — exit cleanly.
                 write_cstr1("\n")
-                hist_save_file()
                 ms_end()
                 return cast[int32](eval_status)
             if el == -2:
@@ -14987,11 +15059,17 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 total = total + 1
                 j = j + 1
             # Record the physical line in history (skips blanks/repeats).
-            hist_append(&ed_buf[0], cast[uint64](el))
+            kept: int32 = hist_append(&ed_buf[0], cast[uint64](el))
             hist_view = -1
             if total + 1 < LINE_MAX:
                 line_buf[total] = 10              # '\n'
                 total = total + 1
+                # ... and in the history file, now (a board is switched
+                # off, not shut down): the line and its line feed lie in
+                # line_buf, one write.  (A line that did not fit there
+                # whole, past LINE_MAX bytes of one input, is not saved.)
+                if kept != 0 and j == cast[uint64](el):
+                    hist_file_append(&line_buf[total - cast[uint64](el) - 1], cast[uint64](el) + 1)
             # A physical line that opens a Python-style suite (ends with
             # ':') switches this logical input into indentation mode.
             if hd_open == 0 and _phys_ends_with_colon(&ed_buf[0], cast[uint64](el)) != 0:
@@ -15026,8 +15104,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             if total + 2 >= LINE_MAX:
                 done = 1
         if hamsh_run_text(&line_buf[0], total, 1, cast[Ptr[uint8]]("<stdin>")) != 0:
-            # `exit` (or another unwind) — persist history before leaving.
-            hist_save_file()
+            # `exit` (or another unwind).  (The history file has every line
+            # already: hist_file_append.)
             ms_end()
             return cast[int32](eval_status)
     return 0

@@ -59,8 +59,8 @@ A server can be used without a name in the namespace: `ls '#c'`,
 ### The home directory
 
 `/home` is where `cd` and `~` go (`$HOME`), where the shell keeps its
-history file when it ends, and where a program saves "in the home
-directory". What is behind it is decided once, by the kernel, before the
+history file (written as each line is entered: handbook 8.6c), and where
+a program saves "in the home directory". What is behind it is decided once, by the kernel, before the
 first process starts (`init/main.ad`), and said in one line on the
 console before the shell's first:
 

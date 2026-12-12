@@ -1425,15 +1425,12 @@ Looked at and left out, with the reason:
   on the console, and a terminal whose shell has ended shows "hamsh has
   ended, swipe down to close"), so a key hit by accident would take
   the only prompt away.
-* **History**: the parent writes its history file before it starts the
-  shell, so Up recalls the parent's lines there; the nested shell writes
-  the file when it ends, and the parent then takes the file for its own
-  history (since 2026-12-11): Up at the parent recalls what was typed in
-  the nested shell, and those lines are in the file the parent writes when
-  it ends. (Before, they were lost from the file at that moment.) Whole
-  files, one shell after the other: the parent waits while the nested
-  shell runs, so two never write at once. The file holds the last 48
-  lines.
+* **History**: the history file has every line typed at the parent
+  (section 8.6c), so Up recalls the parent's lines in the nested shell;
+  the nested shell adds its lines to the file as they are entered, and
+  when it has ended the parent takes the file for its own history (since
+  2026-12-11): Up at the parent recalls what was typed in the nested
+  shell.
 * **Memory** sets the depth: a shell is a process with its own block.
   On the QEMU boards (1280 KB a shell) five shells in all; one too many
   is refused with `exec: OUT OF MEMORY (ENOMEM) loading /bin/hamsh - the
@@ -1482,6 +1479,55 @@ The reverse history search (Ctrl-R) paints one row still.
 `tests/shell/linewrap_check.py` types long lines at a 40-column terminal of
 its own and looks at its screen after every key; the kit sessions check
 flick's terminal and the panel's console.
+
+### 8.6c The history file
+
+Up, Down and Ctrl-R recall the last 48 lines (fewer when they are long:
+the ring is `HIST_BYTES` of `boards/<board>/shell.ad`, 4 KB on the
+Teensy), and `history` lists them. They are kept in `~/.hamsh_history`,
+one line a command, which a shell reads when it starts.
+
+**Each line is added to the file when it is entered** (since 2026-12-12;
+David: "when interactive, save after every command"), before the command
+runs: a board is switched off, not shut down, and until then the file was
+written only when a shell ended, so the Teensy kit kept no history at
+all. With a card in the socket `~` is `/sd/home` (section 8.3), and what
+was typed is there at the next boot.
+
+* **One line, one write, at the file's end.** The file is opened for
+  appending (`open_mode` with 128, [`syscalls.md`](syscalls.md)): the
+  kernel puts each such write at the end the file has at that moment, so
+  two shells with one home (the console's and flick's terminal's, an ssh
+  session's) add whole lines one after the other. On the card that costs
+  one sector of data and the directory entry for a command, not the whole
+  file. (FAT took the end from the moment of the open until 2026-12-12:
+  two programs appending to one file on the card with `>>` wrote over each
+  other's lines.)
+* **Only a shell that reads a prompt writes history**: not a script
+  (`hamsh FILE`, `source`), not `hamsh -c`, not an ssh command (`ssh
+  host 'ls'`). A shell whose commands come through a pipe (`cat cmds |
+  hamsh`) does read them at a prompt, and keeps them.
+* **A repeat of the line just before is kept once**, an empty line not at
+  all, as in the ring.
+* **The file is cut, not rewritten at every line.** A shell that finds
+  more than 96 lines in it (or twice the ring's bytes) when it starts, or
+  whose own lines take it past that, reads it and writes back the newest
+  48 lines (at most the ring's bytes) with one write. So the card sees one
+  rewrite of at most 4 KB in about 48 commands. A line another shell adds
+  in the moment between a cut's read and its write is lost from the file
+  (that shell still has it); no line is ever cut in two.
+* **Nothing is written when a shell ends.** A home that cannot be written
+  (a full card, a card pulled out) is no error: the lines stay in the
+  ring.
+* On a flash file system ([`flash.md`](flash.md)) a file has one writer at
+  a time: a line entered in one shell at the very moment another shell
+  writes its own is not added to the file.
+
+`ls ~` shows the file (`ls` hides no names). `tests/sd/history_card.py`
+(`make test`, 11e) types lines, stops the emulator where it stands and
+reads the card on the PC and in a new emulator; it also runs four shells
+on one file, two programs appending to one file on the card, and the cut,
+on the card and in a memory home.
 
 ### 8.7 The shell's language
 

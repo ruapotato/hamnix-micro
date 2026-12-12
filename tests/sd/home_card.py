@@ -73,12 +73,14 @@ def main():
     check("home: /home is /sd/home, on the card" in r.boot and "in memory" not in r.boot,
           "boot: the kernel says once, before the shell's first line, that /home is /sd/home, on the card")
     o = out(r.sh("cd ; pwd ; echo $HOME ; ls /sd/home ; echo listed-$status"))
-    check(o == ["/home", "/home", "listed-0"], "cd goes to /home ($HOME); /sd/home was made on the card and is empty (%r)" % o)
+    # (.hamsh_history: the shell's history file, written as each line is entered since 2026-12-12)
+    check(o == ["/home", "/home", ".hamsh_history", "listed-0"],
+          "cd goes to /home ($HOME); /sd/home was made on the card and holds the shell's history file, nothing else (%r)" % o)
     o = out(r.sh("echo kept > ~/note.txt ; echo 'two words' > '/home/A long name, with a comma.text' ; cat /sd/home/note.txt ; ls ~"))
-    check(o == ["kept", "note.txt", "A long name, with a comma.text"],
+    check(o == ["kept", ".hamsh_history", "note.txt", "A long name, with a comma.text"],
           "a file written in ~ and one with a long name in /home are the card's: read back through /sd/home, listed in ~ (%r)" % o)
     o = out(r.sh("mkdir ~/src ~/src/deep '/home/My Projects' ~/notes.2026 ; echo in > '/home/My Projects/plan.txt' ; echo mk-$status ; ls ~ ; ls '/sd/home/My Projects' /home/src"))
-    check(o == ["mk-0", "note.txt", "A long name, with a comma.text", "src", "My Projects", "notes.2026",
+    check(o == ["mk-0", ".hamsh_history", "note.txt", "A long name, with a comma.text", "src", "My Projects", "notes.2026",
                 "/sd/home/My Projects:", "plan.txt", "/home/src:", "deep"],
           "mkdir in ~: an 8.3 name, a nested one, a long name with a space and a capital, a name with a long extension; "
           "none of the directories the device made lists \".\" or \"..\" (%r)" % o)
@@ -86,7 +88,7 @@ def main():
     check(o == ["/sd/DOCS:", "HELLO", "/sd/home/src/deep:", "ls-0"], "nor does a directory the PC made (mtools), nor an empty one (%r)" % o)
     o = out(r.sh("mkdir '/home/a:b' ; echo s1-$status ; mkdir /home/dot. ; echo s2-$status ; mkdir /home/src ; echo s3-$status ; mkdir /home/none/x ; echo s4-$status ; ls ~ | wc -l"))
     st = [l for l in o if l.startswith("s")]
-    check(all(l[3:] != "0" for l in st) and len(st) == 4 and o[-1].split()[0] == "5",
+    check(all(l[3:] != "0" for l in st) and len(st) == 4 and o[-1].split()[0] == "6",
           "a name FAT cannot hold (a colon, a dot at the end), one that exists, one without its parent: refused, nothing made (%r)" % st)
     o = out(r.sh("cd ~/src/deep ; pwd ; echo here > f ; cd ; cat src/deep/f ; rm ~/src/deep/f ; ls src/deep ; echo rm-$status"))
     check(o == ["/home/src/deep", "here", "rm-0"], "cd into a directory of the card's home, a file made and removed there by a relative name (%r)" % o)
@@ -99,7 +101,7 @@ def main():
     check(c == 0 and o == "in\n" and c2 == 0 and o2 == "two words\n", "... the file in the long-named directory and the long-named file, by their long names (%r, %r)" % (o, o2))
     c, o = mt("mdir", "-b", "-i", card1, "::home")
     names = sorted(l.strip() for l in o.split("\n") if l.strip())
-    check(c == 0 and names == sorted(["::/home/note.txt", "::/home/A long name, with a comma.text", "::/home/src/", "::/home/My Projects/", "::/home/notes.2026/"]),
+    check(c == 0 and names == sorted(["::/home/.hamsh_history", "::/home/note.txt", "::/home/A long name, with a comma.text", "::/home/src/", "::/home/My Projects/", "::/home/notes.2026/"]),
           "... home holds what the device listed, the directories as directories (%r)" % names)
     fsck = shutil.which("fsck.fat") or "/usr/sbin/fsck.fat"
     if os.path.exists(fsck):
@@ -115,7 +117,7 @@ def main():
     r = rc.Run(card1)
     check("home: /home is /sd/home, on the card" in r.boot, "boot: /home is the card's again")
     o = out(r.sh("cat ~/note.txt ; cat '/home/My Projects/plan.txt' ; ls ~ ; ls /sd | grep -c home"))
-    check(o == ["kept", "in", "note.txt", "A long name, with a comma.text", "src", "My Projects", "notes.2026", "1"],
+    check(o == ["kept", "in", ".hamsh_history", "note.txt", "A long name, with a comma.text", "src", "My Projects", "notes.2026", "1"],
           "after a new boot the files written in ~ are there; the card has one home, not two (%r)" % o)
     o = out(r.sh("echo more >> ~/note.txt ; echo second > ~/second.txt ; cat ~/note.txt"))
     check(o == ["kept", "more"], "a line appended to the file of the first run, a second file written")
@@ -129,7 +131,7 @@ def main():
     check("home: /home is in memory (no card): what is saved there is lost at a restart" in r.boot and "on the card" not in r.boot,
           "boot: the kernel says once that /home is in memory and what that means")
     o = out(r.sh("cd ; pwd ; echo ram > ~/note.txt ; cat /home/note.txt ; ls ~ ; ls /sd ; echo sd-$status"))
-    check(o[:4] == ["/home", "ram", "note.txt"] + o[3:4] and o[-1] != "sd-0" and "kept" not in o,
+    check(o[:5] == ["/home", "ram", ".hamsh_history", "note.txt"] + o[4:5] and o[-1] != "sd-0" and "kept" not in o,
           "without a card ~ is /home in memory, as before: a file written there is read back; there is no /sd (%r)" % o)
     r.end()
 

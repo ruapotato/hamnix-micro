@@ -2877,6 +2877,23 @@ def _parse_arg_assign_word(lhs: int32) -> int32:
     return cat
 
 
+def _redir_target() -> int32:
+    # Hamnix Micro: a redirection's target is a word like any argument:
+    # what abuts its first token is the same word (`> /tmp/m$i.svc`,
+    # `> ${d}/f`, `> /tmp/"a b"`, `> /tmp/a,b`).  It was the first token
+    # only, and the rest became arguments of the command (`/tmp/m`).
+    tgt: int32 = 0
+    if _cmd_word_ahead() != 0:
+        tgt = _word_token_to_node()
+    elif _cmd_dash_arg_ahead() != 0:
+        tgt = _cmd_dash_arg_to_node()
+    elif _cmd_punct_ahead() != 0:
+        tgt = _cmd_punct_to_node()
+    else:
+        return 0
+    return _glue_arg(tgt)
+
+
 def parse_simple_command() -> int32:
     # One pipeline stage: cmd word*, plus redirect annotations. The
     # redirect targets are stored on the ND_CMD: nd_a = stdout target
@@ -2907,8 +2924,8 @@ def parse_simple_command() -> int32:
             got = 1
             continue
         # Hamnix Micro: plain punctuation starting an argument
-        # (_cmd_punct_ahead); glued to the command word itself or to a
-        # redirection's target it stays the error it was
+        # (_cmd_punct_ahead); glued to the command word itself it stays
+        # the error it was
         if got != 0 and _cmd_punct_ahead() != 0 and pk_glued() == 0:
             w: int32 = _cmd_punct_to_node()
             w = _glue_arg(w)
@@ -2932,18 +2949,18 @@ def parse_simple_command() -> int32:
             continue
         if pk_is_op(OP_GT) != 0:
             pk_advance()
-            tgt: int32 = _word_token_to_node()
+            tgt: int32 = _redir_target()
             nd_a[cast[uint64](n)] = tgt
             continue
         if pk_is_op(OP_DGT) != 0:
             pk_advance()
-            tgt: int32 = _word_token_to_node()
+            tgt: int32 = _redir_target()
             nd_a[cast[uint64](n)] = tgt
             nd_c[cast[uint64](n)] = nd_c[cast[uint64](n)] | 1
             continue
         if pk_is_op(OP_LT) != 0:
             pk_advance()
-            tgt: int32 = _word_token_to_node()
+            tgt: int32 = _redir_target()
             nd_b[cast[uint64](n)] = tgt
             continue
         if pk_is_op(OP_HEREDOC) != 0:       # Hamnix Micro: `<< WORD`, the body is the next token
@@ -2960,7 +2977,7 @@ def parse_simple_command() -> int32:
         if pk_is_op(OP_REDIR2) != 0:
             pk_advance()
             # 2> file — store stderr target in nd_i (a node ref)
-            tgt: int32 = _word_token_to_node()
+            tgt: int32 = _redir_target()
             nd_i[cast[uint64](n)] = cast[int64](tgt)
             continue
         if pk_is_op(OP_AMP) != 0:
@@ -4088,7 +4105,17 @@ def eval_word(node: int32) -> int32:
         out: uint64 = 0
         i: uint64 = 0
         while i < nd_kn[nu]:
+            # a "..." part with $ in it (and a ${ } or $( ) part) is built in
+            # this same buffer: what the word has so far is kept over it
+            # (`x"a"` was `aa`, `/tmp/"q r".txt` was `q r`)
+            pk: int32 = nd_kind[cast[uint64](nd_kid_at(node, i))]
+            keep: uint64 = 0
+            if out != 0 and pk != ND_STR and pk != ND_WORD and pk != ND_INT and pk != ND_VAR:
+                sb_render_buf = cast[Ptr[uint8]](sb_need(SB_RENDER_BUF))
+                keep = str_intern_n(&sb_render_buf[0], out)
             part: int32 = eval_word(nd_kid_at(node, i))
+            if out != 0 and pk != ND_STR and pk != ND_WORD and pk != ND_INT and pk != ND_VAR:
+                _render_append(0, str_ptr(keep))
             out = _render_append(out, v_render_str_only(part))
             i = i + 1
         sb_render_buf = cast[Ptr[uint8]](sb_need(SB_RENDER_BUF))

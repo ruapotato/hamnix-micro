@@ -49,10 +49,16 @@ or inside a word: `echo Hello David, the panel works`, `cut -f 1,3`, `cut
 -d :`, `date +%s`, `echo [x]`, `echo $a=$b`, `echo $a: done`, `echo a + b`.
 Each was "parse error: unexpected token after command" before. Which lines
 are commands is unchanged, and so are the cases left as they were: such a
-character glued to the command word itself (`ls,x`) or to a redirection's
-target (`> /tmp/a,b`) is still that error, and **a line that ends in `:`**
-(`echo Note:`) is still read as the start of an indented block: quote it
-(`echo "Note:"`).
+character glued to the command word itself (`ls,x`) is still that error,
+and **a line that ends in `:`** (`echo Note:`) is still read as the start
+of an indented block: quote it (`echo "Note:"`).
+
+**A redirection's target is a word like any argument** (since 2026-12-11):
+`> /tmp/m$i.svc`, `>> ${dir}/log`, `< /tmp/"my file".txt`, `2> /tmp/a,b`.
+Before, the target was cut at the first `$`, quote or punctuation mark:
+`echo x > /tmp/m$i.svc` wrote `x 7.svc` to `/tmp/m`. Fixed with it: a
+`"..."` part inside a word no longer overwrites what the word has before
+it (`echo x"a"` printed `aa`; it prints `xa`).
 
 `V=x cmd ARGS` (no blanks around the `=`) gives `cmd` the environment
 variable `V` for that one command, as in sh. `x=5` alone, or `x=a + b`, is

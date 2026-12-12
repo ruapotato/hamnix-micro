@@ -218,6 +218,37 @@ bind '#c/net' /net
 bind '#d' /fd
 bind '#t/tmp/mybin' /tmp/mybin
 --- status 0
+@ 110 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The twelve files exist, so the export lists 18 names
+=== ls /n/ex | wc
+hamsh$ ls /n/ex | wc
+18 18 62
+--- status 0
+@ 111 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The twelve files are read over the mount
+=== cat /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11
+hamsh$ cat /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11
+f 0
+f 1
+f 2
+f 3
+f 4
+f 5
+f 6
+f 7
+f 8
+f 9
+f 10
+f 11
+--- status 0
+@ 112 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The twelve files are read over the mount
+=== grep f /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11 | wc
+hamsh$ grep f /n/ex/f0 /n/ex/f1 /n/ex/f2 /n/ex/f3 /n/ex/f4 /n/ex/f5 /n/ex/f6 /n/ex/f7 /n/ex/f8 /n/ex/f9 /n/ex/f10 /n/ex/f11 | wc
+12 24 160
+--- status 0
+@ 116 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The second mount lists 18 names
+=== ls /n/ex2 | wc
+hamsh$ ls /n/ex2 | wc
+18 18 62
+--- status 0
 @ 118 | the root has net and the boot namespace binds #c/net at /net since the QEMU boards' LAN9118 (2026-12-04). Since 2026-12-08 the boot namespace binds the plumber, #c/plumb, at /mnt/plumb (Plan 9's name for it): the root has mnt, and the namespace one more line.
 === cat /proc/self/ns
 hamsh$ cat /proc/self/ns
@@ -256,24 +287,169 @@ mount: mount: usage: mount [-b|-a] src path [spec] [as label]
 hamsh$ ls /n/ex
 ls: /n/ex: no such file or directory
 --- status 1
+@ 127 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The twelve files exist and are removed
+=== for i in range(12) { rm /tmp/ex/f$i }
+hamsh$ for i in range(12) { rm /tmp/ex/f$i }
+--- status 0
 @ 128 | cp -r /n/ex/sub /n/ex/sub2 copies the directory (2026-12-04: cp tells a directory by its stat record), so /tmp/ex/sub2/f exists and is removed
 === rm /tmp/ex/new /tmp/ex/a /tmp/ex/big /tmp/ex/big3 /tmp/ex/sub/f /tmp/ex/sub2/f /tmp/copy-of-a
 hamsh$ rm /tmp/ex/new /tmp/ex/a /tmp/ex/big /tmp/ex/big3 /tmp/ex/sub/f /tmp/ex/sub2/f /tmp/copy-of-a
+--- status 0
+@ 130 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. /tmp/ex is empty by now and is removed
+=== rm /tmp/ex
+hamsh$ rm /tmp/ex
+--- status 0
+@ 131 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. /tmp/ex was removed
+=== ls /tmp
+hamsh$ ls /tmp
+mybin
 --- status 0
 @ 154 | a service stopped and started again is restarted as its definition says (2026-12-11: runlevels stop and start services); 0.8 left it at `never`, the policy `svc stop` sets for that run, until a reload
 === service nap status
 hamsh$ service nap status
 nap state=running ns=init pid=N restart=on-failure restarts=N uptime=Ns exec=/bin/sleep N
 --- status 0
+@ 171 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The stop reaches ptest: its state is stop
+=== !nowait echo stop > /proc/$(ps | grep ptest | head -1 | tr -s ' ' | cut -d ' ' -f 2)/ctl
+=== ps | grep ptest
+hamsh$ echo stop > /proc/$(ps | grep ptest | head N | tr -s ' ' | cut -d ' ' -f N)/ctl
+hamsh$ ps | grep ptest
+N N stop N proc N N N N ptest
+--- status 0
 @ 172 | since 2026-12-04 the language's command lines run on the shell's command-line runner: the job-control built-ins (kill, wait, fg, bg) take a job spec %N and say on the standard error why they failed (status 1); 0.8 read %N as an operator and gave a parse error, or failed without a word
 === kill %1
 hamsh$ kill %1
 kill: no such job
 --- status 1
-@ 196 | 0.8's ls read every path as if it were a directory, so a file's TEXT was printed; ls now lists a file as its name, or with -l its one long line (2026-12-04): /tmp/many (a file) is listed as its name
+@ 176 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The stop is written
+=== echo stop > /proc/$p/ctl
+hamsh$ echo stop > /proc/$p/ctl
+--- status 0
+@ 178 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The start is written
+=== echo start > /proc/$p/ctl
+hamsh$ echo start > /proc/$p/ctl
+--- status 0
+@ 180 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The note is written
+=== echo hello-note > /proc/$p/note
+hamsh$ echo hello-note > /proc/$p/note
+--- status 0
+@ 181 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The note ended the sleep it was posted to: the shell reports the job done
+=== ps | grep sleep | wc
+[N]+ Done sleep N
+hamsh$ ps | grep sleep | wc
+N N N
+--- status 0
+@ 184 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The kill is written
+=== echo kill > /proc/$p/ctl
+hamsh$ echo kill > /proc/$p/ctl
+--- status 0
+@ 185 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The kill ended the other sleep: its job is reported done and no sleep is left
+=== ps | grep sleep | wc
+[4]+ Done sleep 50
+hamsh$ ps | grep sleep | wc
+0 0 0
+--- status 0
+@ 186 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The write reaches the ctl file, which refuses the text
+=== echo bogus > /proc/$p/ctl
+hamsh$ echo bogus > /proc/$p/ctl
+echo: write: not understood (ctl: kill, stop, start; a note: any text
+--- status 1
+@ 188 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. Both sleeps were ended (a note, a kill): no jobs
+=== jobs
+hamsh$ jobs
+[2]  Running ptest loop
+--- status 0
+@ 190 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The forty files exist
+=== ls /tmp | wc
+hamsh$ ls /tmp | wc
+41 41 276
+--- status 0
+@ 191 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The forty files exist
+=== grep file /tmp/many0 /tmp/many1 /tmp/many2 /tmp/many3 /tmp/many4 /tmp/many5 /tmp/many6 /tmp/many7 /tmp/many8 /tmp/many9 /tmp/many10 /tmp/many11 /tmp/many12 /tmp/many13 /tmp/many14 /tmp/many15 /tmp/many16 /tmp/many17 /tmp/many18 /tmp/many19 | wc
+hamsh$ grep file /tmp/many0 /tmp/many1 /tmp/many2 /tmp/many3 /tmp/many4 /tmp/many5 /tmp/many6 /tmp/many7 /tmp/many8 /tmp/many9 /tmp/many10 /tmp/many11 /tmp/many12 /tmp/many13 /tmp/many14 /tmp/many15 /tmp/many16 /tmp/many17 /tmp/many18 /tmp/many19 | wc
+20 40 380
+--- status 0
+@ 192 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The forty files exist: grep -c names each
+=== grep -c 3 /tmp/many*
+hamsh$ grep -c 3 /tmp/many*
+/tmp/many0:0
+/tmp/many1:0
+/tmp/many2:0
+/tmp/many3:1
+/tmp/many4:0
+/tmp/many5:0
+/tmp/many6:0
+/tmp/many7:0
+/tmp/many8:0
+/tmp/many9:0
+/tmp/many10:0
+/tmp/many11:0
+/tmp/many12:0
+/tmp/many13:1
+/tmp/many14:0
+/tmp/many15:0
+/tmp/many16:0
+/tmp/many17:0
+/tmp/many18:0
+/tmp/many19:0
+/tmp/many20:0
+/tmp/many21:0
+/tmp/many22:0
+/tmp/many23:1
+/tmp/many24:0
+/tmp/many25:0
+/tmp/many26:0
+/tmp/many27:0
+/tmp/many28:0
+/tmp/many29:0
+/tmp/many30:1
+/tmp/many31:1
+/tmp/many32:1
+/tmp/many33:1
+/tmp/many34:1
+/tmp/many35:1
+/tmp/many36:1
+/tmp/many37:1
+/tmp/many38:1
+/tmp/many39:1
+--- status 0
+@ 193 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The forty files exist
+=== grep -n 'file 1[0-9]' /tmp/many*
+hamsh$ grep -n 'file 1[0-9]' /tmp/many*
+/tmp/many10:1:file 10
+/tmp/many11:1:file 11
+/tmp/many12:1:file 12
+/tmp/many13:1:file 13
+/tmp/many14:1:file 14
+/tmp/many15:1:file 15
+/tmp/many16:1:file 16
+/tmp/many17:1:file 17
+/tmp/many18:1:file 18
+/tmp/many19:1:file 19
+--- status 0
+@ 194 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The forty files exist
+=== cat /tmp/many* | wc
+hamsh$ cat /tmp/many* | wc
+40 80 310
+--- status 0
+@ 195 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The forty files exist
+=== echo /tmp/many* | wc
+hamsh$ echo /tmp/many* | wc
+1 40 470
+--- status 0
+@ 196 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The forty files exist; and ls lists a file as its name (2026-12-04), not its text as 0.8 did
 === ls /tmp/many* | wc
 hamsh$ ls /tmp/many* | wc
-1 1 10
+40 40 470
+--- status 0
+@ 197 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. The forty files exist and are removed
+=== for i in range(40) { rm /tmp/many$i }
+hamsh$ for i in range(40) { rm /tmp/many$i }
+--- status 0
+@ 198 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. /tmp/ex and the forty files were removed; no /tmp/many was made
+=== ls /tmp
+hamsh$ ls /tmp
+mybin
 --- status 0
 @ 205 | hamsh is one language since 2026-12-04, Python with commands in it (docs/hamsh-python.md): a command's arguments are words, as typed (`0-9`, `2-5`, `295-305`); 0.8 read them as numbers and the program got pieces
 === cut -c 295-305 < /tmp/longline
@@ -290,4 +466,14 @@ hamsh$ sort < /tmp/longline | uniq -c | wc
 === tr 0-9 a-j < /tmp/longline | wc
 hamsh$ tr 0-9 a-j < /tmp/longline | wc
 2 2 602
+--- status 0
+@ 212 | a redirection's target is a whole word since 2026-12-11: `> /proc/$p/ctl` is the process's file; 0.8 cut the target at the `$` and tried to open the directory /proc/. The sleeps were ended earlier: none to count
+=== ps | grep -c sleep
+hamsh$ ps | grep -c sleep
+0
+--- status 1
+@ 218 | a redirection's target is a whole word since 2026-12-11 (`> /n/ex/f$i`): 0.8 cut it at the `$`, wrote one file (`/n/ex/f`, `/tmp/many`) and passed the rest to the command as an argument. /tmp/ex was removed and no /tmp/many was made
+=== ls /tmp
+hamsh$ ls /tmp
+mybin
 --- status 0

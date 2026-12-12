@@ -34,7 +34,7 @@ def sb_reset():
 # (text seen from afar).  Small text and blocks wholly outside the clip
 # rectangle are left out (a preview shows the top part of an app's screen:
 # the rest would only fill the list).  Larger text keeps the whole scale at
-# or below its own; an icon of 32 pixels becomes its 16-pixel version.
+# or below its own; an icon becomes its 16-pixel version (op_icon).
 sb_sc: int32 = 0
 sb_tx: int32 = 0
 sb_ty: int32 = 0
@@ -373,23 +373,38 @@ def op_clip(x: int32, y: int32, w: int32, h: int32):
     _end()
 
 
+# An icon by its name: NAME is 32 pixels, NAME24 24, NAME16 16 (the Makefile's
+# ICONS).  Under a transform below 0.85 the 16-pixel version is drawn,
+# centred where the scaled icon would be: NAME -> NAME16, NAME24 -> NAME16,
+# NAME16 as it is.  (Until 2026-12-11 "16" was put after every name: an app
+# that draws 16-pixel icons, Files, Music, Audiobooks, made a list with an
+# unknown icon, which /dev/draw refuses whole: the open apps did not appear.)
 def op_icon(x: int32, y: int32, name: Ptr[uint8], rgb: uint32):
-    small: uint32 = 0
+    n: uint32 = slen(name)
+    add16: uint32 = 0
     if sb_sc != 0:
         x = _X(x)
         y = _Y(y)
         if sb_sc < 870:
-            # the 16-pixel version (scripts/lucide2mask.py: NAME16), centred
-            # where the 32 would be
-            small = 1
-            x = x + (32 * sb_sc / 1024 - 16) / 2
-            y = y + (32 * sb_sc / 1024 - 16) / 2
+            size: int32 = 32
+            add16 = 1
+            if n > 2 and name[n - 2] == 49 and name[n - 1] == 54:
+                size = 16
+                add16 = 0
+            elif n > 2 and name[n - 2] == 50 and name[n - 1] == 52:
+                size = 24
+                n = n - 2
+            x = x + (size * sb_sc / 1024 - 16) / 2
+            y = y + (size * sb_sc / 1024 - 16) / 2
     _begin("icon")
     _sp(x)
     _sp(y)
     sb_c(32)
-    sb_s(name)
-    if small != 0:
+    i: uint32 = 0
+    while i < n:
+        sb_c(cast[uint32](name[i]))
+        i = i + 1
+    if add16 != 0:
         sb_s("16")
     sb_c(32)
     sb_col(rgb, 255)

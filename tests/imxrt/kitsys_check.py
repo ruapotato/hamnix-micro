@@ -457,6 +457,21 @@ def main(fdir, font, shell):
         check(rows == ['A long tone', 'Ab tone', 'adpcm', 'bad-24bit', 'high-96k'], f'music: the .wav files of /sd/music (long names, lower case), sorted, without ".wav" (rows: {rows})')
         check(text_at(f, 100, 82, 'Stopped', DIM) and text_at(f, 24, 158, '8 files', DIM), 'music: "Stopped", "8 files" (the seven WAVs and an MP3)')
         check(f.at(30, 60) == VIOLET and f.at(160, 228) == PRI, 'music: the violet tile, the play button')
+    f = need('apps-music')
+    if f:
+        # (until 2026-12-11 a card of Music, Files or Audiobooks made a list
+        # /dev/draw refused, for an icon name: the open apps did not appear)
+        box = (32, 108, 256, 264, 1024)
+        pv = Preview(box)
+        check(title(f, 'Open apps') and text_at(f, 42, 113, 'Music', TXT), 'music in the open apps: the switcher is drawn, the middle card is Music\'s')
+        check(small_at(f, pv, 100, 62, 'Stopped', DIM) and small_at(f, pv, 24, 138, '8 files', DIM) and text_at(f, pv.px + 100 * pv.s // 1024, pv.py + 30 * pv.s // 1024, 'Music', TXT),
+              'music\'s card: "Stopped" and "8 files" in the small font, the name (twice the font in the app) at the font\'s size')
+        vx, vy = pv.px + 72 * pv.s // 1024 + (16 * pv.s // 1024 - 16) // 2, pv.py + 262 * pv.s // 1024 + (16 * pv.s // 1024 - 16) // 2
+        ink = sum(f.at(vx + i, vy + j) != SURF and f.at(vx + i, vy + j) != BG for i in range(16) for j in range(16))
+        mx, my = pv.px + 26 * pv.s // 1024 + (32 * pv.s // 1024 - 16) // 2, pv.py + 254 * pv.s // 1024 + (32 * pv.s // 1024 - 16) // 2
+        bar = [j for j in range(16) if sum(f.at(mx + i, my + j) != SURF for i in range(16)) >= 10]
+        check(ink > 15 and bar == [7, 8] and all(f.at(mx + i, my + j) == SURF for i in range(16) for j in (0, 1, 2, 13, 14, 15)),
+              f'music\'s card: the 16-pixel volume icon as it is ({ink} pixels of it), the 32-pixel minus as its 16-pixel version, each centred where the scaled icon is')
     f = need('music-playing')
     c = ctl('music-1')
     if f:

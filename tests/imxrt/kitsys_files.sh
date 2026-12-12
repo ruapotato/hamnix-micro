@@ -29,6 +29,10 @@ touch_ tap 54 276                       # Files: /
 sh 'sleep 1'
 frame files
 sh 'echo fx-ps; ps'                     # flick's block with Files' tables
+touch_ swipe 316 240 100 240            # open apps: Files' card in the middle
+frame apps-files
+touch_ tap 160 240                      # the card: Files again, as it was
+frame files-back
 touch_ tap 160 "$(frow 9)"              # /tmp
 touch_ tap 298 42                       # the menu button: the folder's menu
 frame files-menu-dir

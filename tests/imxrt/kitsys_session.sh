@@ -263,6 +263,9 @@ sh 'echo vol 60 > /dev/audioctl'
 touch_ tap 160 172                      # Music
 sh 'sleep 1'
 frame music
+touch_ swipe 316 240 100 240            # open apps: Music's card (its 32-, 16-pixel icons and text, scaled)
+frame apps-music
+touch_ tap 160 240                      # back to it
 touch_ tap 160 334                      # the first file: "A long tone"
 sh 'sleep 2'
 frame music-playing

@@ -107,6 +107,20 @@ def main(fdir, font, shell):
         n = fnames(f, 10)
         check(n == ['bin', 'dev', 'etc', 'fd', 'home', 'mnt', 'proc', 'sd', 'srv', 'tmp'], f'files: the boot namespace listed, folders sorted ({n})')
         check(fmeta(f, 0) == 'folder' and f.at(14, 84) == c565(0x1e3a5f), 'files: an entry: a folder icon on its tile, "folder" below the name')
+    f = need('apps-files')
+    if f:
+        pv = K.Preview((32, 108, 256, 264, 1024))
+        names = [K.read_small(f, pv, 48, 50 + 40 * k, 6, BG).rstrip() for k in range(6)]
+        check(K.title(f, 'Open apps') and K.text_at(f, 42, 113, 'Files', TXT) and names == ['bin', 'dev', 'etc', 'fd', 'home', 'mnt'],
+              f'files in the open apps: the switcher is drawn (its 16-pixel icons are known ones), the card lists the folder in the small font ({names})')
+        check(K.small_at(f, pv, 48, 66, 'folder', DIM) and K.small_at(f, pv, 46, 8, '/', TXT) and K.small_at(f, pv, 46, 25, '10 items', DIM),
+              'files\' card: the path "/", "10 items", "folder" under a name, pixel for pixel')
+        ix, iy = pv.px + 16 * pv.s // 1024 + (16 * pv.s // 1024 - 16) // 2, pv.py + 52 * pv.s // 1024 + (16 * pv.s // 1024 - 16) // 2
+        ink = sum(f.at(ix + i, iy + j) == c565(0x4a9eff) for i in range(16) for j in range(16))
+        check(ink >= 12, f'files\' card: the folder icon of the first entry ({ink} pixels of its colour in its 16 x 16 box)')
+    f = need('files-back')
+    if f:
+        check(K.title(f, 'Files') and fpath(f) == '/' and fnames(f, 3) == ['bin', 'dev', 'etc'], 'files: a tap on its card: Files again, as it was')
     f = need('files-menu-dir')
     if f:
         check(f.at(60, 90) == BOX and K.text_at(f, 82, 131, 'New folder', TXT) and K.text_at(f, 82, 167, 'New file', TXT),

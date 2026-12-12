@@ -74,10 +74,13 @@ POOL = {
            # (the process to kill sleeps a minute, not 5 s: 5 s of the PC's
            # time is little for the three commands before the kill on a
            # loaded PC, and a sleep that has ended by itself prints its
-           # "Done" at the kill's line)
+           # "Done" at the kill's line.  And the kill's own output is not
+           # compared, only its status: the shell reports the job's end at
+           # that line or at a later one, by how the PC's load cut the
+           # processor's time between the shell and the dying process)
            "!nout", "sleep 60 &",
            "p = $(ps | grep sleep | head -1 | tr -s ' ' | cut -d ' ' -f 2)",
-           "cat /proc/$p/ns | wc -l", "echo kill > /proc/$p/ctl", "!gsleep 0.3",
+           "cat /proc/$p/ns | wc -l", "!nout", "echo kill > /proc/$p/ctl", "!gsleep 0.3",
            "!nout", "cat /proc/$p/ns", "!nout", "cat /proc/$p/status", "!nout", "echo x > /proc/$p/note",
            "wait", "!nout", "echo jobs reported"],
  "service": [ "echo \"name: nap\" > /etc/services.d/nap.svc",

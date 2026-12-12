@@ -14,7 +14,8 @@ Not run directly: `tools/hm9p.py [TRANSPORT] mount DIR` (docs/9p.md).
 
 What it is: one request at a time over the one 9P connection, so a read
 that waits on the device (a console, a pipe) holds every other user of the
-mount until it is answered or the client's time-out ends it.  Files are
+mount until it is answered or, after 10 seconds (HMFUSE_TIMEOUT), given up:
+the request is flushed and fails with ETIMEDOUT, and the mount goes on.  Files are
 opened "direct": nothing is cached on the PC, and a file whose length the
 device reports as 0 (/proc, /dev) is read to its end all the same.
 Renames within a directory only; no links, no modes or times (the device
@@ -97,6 +98,55 @@ def errno_of(e):
         if any(w in m for w in words):
             return no
     return errno.EIO
+
+
+def patient(client, limit):
+    """Give `client` a request function fit for a mount that lives long:
+    every request has a tag of its own; one that is not answered within
+    `limit` seconds (a read that waits on the device: a console, a pipe) is
+    flushed (Tflush, so the device stops waiting too) and fails with
+    ETIMEDOUT; an answer that comes late is dropped when it comes.  The
+    client's own function has one tag and no flush: after a time-out the
+    next reply it read would be the old request's."""
+    state = {"tag": 1}
+
+    def answer(tag, t, timeout):
+        tr = client.tr
+        while True:
+            size, rt, rtag = struct.unpack("<IBH", tr.read_exact(7, timeout))
+            if size < 7 or size > 65536:
+                raise hm9p.P9Error("a reply of %d bytes: not 9P" % size)
+            r = tr.read_exact(size - 7, 30.0)
+            if rtag != tag:
+                continue                            # the late answer to a request given up on
+            if rt == hm9p.RERROR:
+                n, = struct.unpack_from("<H", r, 0)
+                raise hm9p.P9Error(r[2:2 + n].decode("utf-8", "replace"))
+            if rt != t + 1:
+                raise hm9p.P9Error("reply type %d to request type %d" % (rt, t))
+            return r
+
+    def newtag():
+        state["tag"] = state["tag"] % 0xFFF0 + 1
+        return state["tag"]
+
+    def rpc(t, body, tag=1, timeout=None):
+        tag = newtag()
+        client.tr.write(struct.pack("<IBH", 7 + len(body), t, tag) + body)
+        client.calls += 1
+        try:
+            return answer(tag, t, limit)
+        except hm9p.P9Error as e:
+            if not str(e).startswith("timeout"):
+                raise
+        ftag = newtag()
+        client.tr.write(struct.pack("<IBHH", 9, hm9p.TFLUSH, ftag, tag))
+        try:
+            answer(ftag, hm9p.TFLUSH, 10.0)
+        except hm9p.P9Error:
+            pass
+        raise OSError(errno.ETIMEDOUT, "the device did not answer")
+    client._rpc = rpc
 
 
 class Fs:
@@ -329,6 +379,7 @@ def serve(client, mountpoint, ready=None, p9=None):
         raise hm9p.P9Error("mount: " + why)
     if not os.path.isdir(mountpoint):
         raise hm9p.P9Error("mount: %s is not a directory" % mountpoint)
+    patient(client, float(os.environ.get("HMFUSE_TIMEOUT", "10")))
     fd = mount(mountpoint)
 
     def stop(*_):

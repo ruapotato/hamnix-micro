@@ -1432,7 +1432,7 @@ np="$(grep -c '^\[pcmount\] ok: ' $B/pcmount.txt)"
 if grep -q '^\[pcmount\] skipped: ' $B/pcmount.txt; then
     [ $prc -eq 0 ] && [ "$np" = 5 ] && ok "9p: the PC's side: $np checks; $(grep '^\[pcmount\] skipped: ' $B/pcmount.txt | sed 's/^\[pcmount\] //')" || bad "9p: the PC's side: status $prc, $np of 5 checks ok (no FUSE on this PC)"
 else
-    [ $prc -eq 0 ] && [ "$np" = 17 ] && ok "9p: the PC's side: $np checks (the device's tree mounted with FUSE and used with the PC's programs among them)" || bad "9p: the PC's side: status $prc, $np of 17 checks ok"
+    [ $prc -eq 0 ] && [ "$np" = 18 ] && ok "9p: the PC's side: $np checks (the device's tree mounted with FUSE and used with the PC's programs among them)" || bad "9p: the PC's side: status $prc, $np of 18 checks ok"
 fi
 
 echo "[test] === 9b. the console line shared: a terminal, 9P served by the device and 9P served by the host at once (tests/9p/mux_test.py, tools/hmterm.py)"

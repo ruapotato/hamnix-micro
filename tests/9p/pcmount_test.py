@@ -13,7 +13,8 @@
     through FUSE (tools/hmfuse.py, fusermount3, no root), used with the
     PC's own programs and system calls: ls, cat, a file written, appended
     to, read back, a binary copied both ways and compared, mkdir, rename,
-    truncate, rm, /proc files (length 0 in stat) read whole, errors; then
+    truncate, rm, /proc files (length 0 in stat) read whole, errors, a read
+    the device never answers; then
     `fusermount3 -u`, after which the tool ends and nothing is mounted;
   * the namespace served is the exporting shell's: `ns { bind ... ;
     exportfs /dev/console / }` shows the PC the changed tree and the shell
@@ -98,7 +99,7 @@ def main(argv):
     else:
         log = open(os.path.join(work, "mount.log"), "w")
         p = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "hm9p.py"), "--cmd", emu, "mount", mnt],
-                             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ, HMFUSE_TIMEOUT="3"))
         try:
             t0 = time.time()
             while time.time() - t0 < 120 and not mounted(mnt) and p.poll() is None:
@@ -147,6 +148,20 @@ def main(argv):
                     errs.append(e.strerror)
             check(errs[0] == "No such file or directory" and "no error" not in errs,
                   "errors arrive as errors: a missing file, mkdir in /proc, a rename to another directory (%s)" % "; ".join(errs))
+            if os.path.exists(j("dev", "eia1")):
+                # a read that waits for ever (the second UART: nothing is sent to it)
+                t1 = time.time()
+                try:
+                    open(j("dev", "eia1"), "rb").read(1)
+                    err = "no error"
+                except OSError as e:
+                    err = e.strerror
+                dt = time.time() - t1
+                after = open(j("proc", "version")).read()
+                check(err == "Connection timed out" and 2.5 <= dt <= 12 and after.startswith("Hamnix Micro "),
+                      "a read that the device never answers (/dev/eia1) is given up after %.1f s (%s), flushed, and the mount goes on" % (dt, err))
+            else:
+                check(False, "no /dev/eia1 on this board to wait on")
             subprocess.run([hmfuse.fusermount(), "-u", mnt])
             try:
                 rc = p.wait(timeout=40)

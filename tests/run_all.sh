@@ -1425,6 +1425,15 @@ python3 -I tests/9p/host_test.py --cmd "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
 [ $hrc -eq 0 ] && [ "$nh" = 29 ] && ok "9p: host client against exportfs on the console: $nh checks (authentication with an ed25519 key among them)" || bad "9p: host client: status $hrc, $nh of 29 checks ok"
+echo "[test] --- 9a. the device's files on the PC in one line: hm9p.py finds the port; hm9p.py mount DIR (FUSE, no root); whose namespace (tests/9p/pcmount_test.py)"
+python3 -I tests/9p/pcmount_test.py "$QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello $B/pcmount > $B/pcmount.txt 2>&1; prc=$?
+cat $B/pcmount.txt
+np="$(grep -c '^\[pcmount\] ok: ' $B/pcmount.txt)"
+if grep -q '^\[pcmount\] skipped: ' $B/pcmount.txt; then
+    [ $prc -eq 0 ] && [ "$np" = 5 ] && ok "9p: the PC's side: $np checks; $(grep '^\[pcmount\] skipped: ' $B/pcmount.txt | sed 's/^\[pcmount\] //')" || bad "9p: the PC's side: status $prc, $np of 5 checks ok (no FUSE on this PC)"
+else
+    [ $prc -eq 0 ] && [ "$np" = 17 ] && ok "9p: the PC's side: $np checks (the device's tree mounted with FUSE and used with the PC's programs among them)" || bad "9p: the PC's side: status $prc, $np of 17 checks ok"
+fi
 
 echo "[test] === 9b. the console line shared: a terminal, 9P served by the device and 9P served by the host at once (tests/9p/mux_test.py, tools/hmterm.py)"
 # The console UART on a Unix socket this time, so that one host program

@@ -628,6 +628,38 @@ try:
         check(False, "9p: a 9P session over the second ACM line: %s" % e)
     t = uart.sh("ps")
     check(t is not None and "exportfs" in t and "mtpd" not in t and "usbdisk" not in t and "netd" not in t, "the programs of functions no longer offered have ended (ps)")
+    # ---- `exportfs DIR`: the 9P line as the default transport (docs/9p.md, "in one line") ----
+    t = uart.sh("exportfs /")
+    check(t is not None and "the USB port's 9P line is being served already" in t and "kill it" in t,
+          "exportfs /: the line is served already (usb set's exportfs): it says so and how to take over")
+    n0 = opens()
+    uart.sh("usb set -n serial", 90)
+    enumerated_again(n0)
+    t = uart.sh("exportfs /tmp ; echo st=$status")
+    check(t is not None and "the USB port does not offer its 9P line" in t and "usb set -n serial 9p" in t and "st=1" in t,
+          "exportfs /tmp without the 9p function: status 1, and it says how to get the line (and the other ways)" + ("" if t and "st=1" in t else " %r" % t))
+    n0 = opens()
+    t = uart.sh("usb set -n serial 9p", 90)
+    ok = enumerated_again(n0)
+    uart.sh("mkdir /tmp/only ; echo mine > /tmp/only/f")
+    t = uart.sh("ns { bind /tmp/only /etc ; exportfs / & }")
+    t = (t or "") + (uart.sh("sleep 1") or "")          # (the server's line comes from the background)
+    cfg = bytes.fromhex(cmd("sysbus.usbd ConfigDesc").split()[-1].strip('"'))
+    ifs, iads = interfaces(cfg)
+    datas = [f for f in ifs if f[2] == 10]
+    pin = [e & 7 for e, t_ in datas[1][5] if e & 0x80][0]
+    pout = [e for e, t_ in datas[1][5] if not e & 0x80][0]
+    try:
+        time.sleep(1.0)
+        c = hm9p.Client(P9Tr(), msize=8192)
+        etc = sorted(e["name"] for e in c.ls("/etc"))
+        root = [e["name"] for e in c.ls("/")]
+        t2 = uart.sh("ls /etc")
+        check(ok and t is not None and "of this shell's namespace on the USB port's 9P line" in t and "tools/hm9p.py ls /" in t
+              and etc == ["f"] and c.read("/etc/f") == b"mine\n" and "bin" in root and t2 is not None and "passwd" in t2,
+              "usb set -n serial 9p ; ns { bind /tmp/only /etc ; exportfs / & }: the PC has that shell's namespace (/etc holds only f; the console's /etc is its own)")
+    except Exception as e:
+        check(False, "exportfs / on the 9P line: %s" % e)
     # ---- /etc/usb.conf and `usb boot` (what init runs at start-up when the file is there) ----
     uart.sh("echo 'functions serial net' > /etc/usb.conf ; echo 'net none' >> /etc/usb.conf")
     n0 = opens()

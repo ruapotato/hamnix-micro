@@ -36,7 +36,7 @@ from fs.procfs import proc_screen_fn, proc_screen_set
 from fs.devtree import devtree_add, devtree_text, DtOut, dt_c, dt_s, dt_u, dt_x2, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
 from drivers.devfiles import wctl_set_default
-from drivers.display.st7796 import st_lock, st7796_window, st7796_pixels, st7796_fill, st7796_apply, st_w, st_h, st_madctl, st_invert, st_windows, st_bytes, st_errors, st_wide, st_readback, st_rb_colmod, st_rb_madctl
+from drivers.display.st7796 import st_lock, st7796_window, st7796_pixels, st7796_fill, st7796_apply, st_w, st_h, st_madctl, st_invert, st_windows, st_bytes, st_errors, st_wide, st_readback, st_rb_colmod, st_rb_madctl, st_ready
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 
@@ -565,7 +565,26 @@ def ccon_hold(on: uint32):
         ccon_refresh()
 
 
+# The panel's reset and wake-up run in the display thread after the boot
+# (ccon_start_later: about 400 ms), and a program started by the boot shell
+# can be there first (flick at runlevel 5, seen on the Teensy 2026-12-11: it
+# sent the orientation through a driver without its bus yet, died with the
+# panel's lock held, and the console stopped).  A write that reaches the
+# controller waits here for the panel: 0 when it is ready, -1 if it failed
+# or is not there after 3 s.
+def ccon_panel_wait() -> int32:
+    t: uint32 = 0
+    while st_ready == 0:
+        if ccon_failed != 0 or t >= 3000 or sched_running == 0:
+            return -1
+        thread_sleep(5)
+        t = t + 5
+    return 0
+
+
 def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if ccon_panel_wait() != 0:
+        return dt_fail(-19, "screen: the panel is not ready")
     s: DtIn
     dt_in(&s, buf, n)
     if dt_end(&s) != 0:

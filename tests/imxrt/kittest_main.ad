@@ -30,7 +30,7 @@ from tests.imxrt.models.lpspi_model import ms_reset_all, ms_hook, ms_ccr, ms_tcr
 from tests.imxrt.models.gpio_model import mg_reset, mg1_reset
 from tests.imxrt.models.st7796_model import sm_reset, sm_px, sm_swreset, sm_slpout, sm_dispon, sm_colmod, sm_madctl, sm_inv, sm_pixels, sm_overrun, sm_errors, sm_order, sm_ncmd, SM_W, SM_H, sm_slpin, sm_dispoff, sm_asleep, sm_shown, sm_orphans, sm_unselected, sm_cs_rises, sm_sdo, sm_float, sm_reads
 from drivers.display.st7796 import st_w, st_h, st_asleep, st_sleeps, st_wakes, st_readback, st_rb_colmod, st_rb_madctl, st_wide, st_errors
-from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, ccon_refresh, cc_pal, CC_RUN
+from drivers.display.ccon import ccon_setup, ccon_putc, ccon_update, ccon_text, ccon_refresh, cc_pal, CC_RUN, ccon_panel_wait
 from drivers.display.draw import draw_power_hooks, dr_screen, dr_bl, draw_setup, draw_commit, draw_scene_write, draw_console, draw_ctl, draw_ctl_text, draw_scene_text, draw_mem_size, dr_nops, draw_event_text, draw_event_inject, dr_last_px, dr_last_rects, draw_keyin
 from drivers.input.ft6336 import ft_swap
 from drivers.input.cardkb import cardkb_key, cardkb_set_output, cardkb_poll, ck_errors
@@ -279,7 +279,8 @@ def test_panel():
     test_select(clk)
     sm_reset()
     ms_hook = 1
-    check(cast[uint32](t41_panel_init(_ms) == 0), "panel: the Teensy's panel start (boards/teensy41/panel.ad) returns 0")
+    check(cast[uint32](ccon_panel_wait() == -1), "panel: before its start a write to the screen's or the scene's ctl is refused (here: no scheduler to wait in), not sent to a driver without its bus")
+    check(cast[uint32](t41_panel_init(_ms) == 0 and ccon_panel_wait() == 0), "panel: the Teensy's panel start (boards/teensy41/panel.ad) returns 0, and writes go through from then on")
     ord: uint32 = cast[uint32](sm_order[0] == 0x01 and sm_order[1] == 0x11 and sm_order[2] == 0x3A and sm_order[3] == 0x36 and sm_order[4] == 0x21 and sm_order[5] == 0x29)
     check(ord, "panel: SWRESET, SLPOUT, COLMOD, MADCTL, INVON, DISPON in that order")
     check(cast[uint32](sm_colmod == 0x55 and sm_madctl == 0x28 and sm_inv == 1 and st_w == 480 and st_h == 320), "panel: 16 bits a pixel, landscape (MADCTL 0x28: MV, BGR), inverted (IPS), 480 x 320")

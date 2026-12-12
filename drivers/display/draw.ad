@@ -92,7 +92,7 @@ from mm.slab import kmalloc_big
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from kernel.sync import mutex_lock, mutex_unlock
 from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_apply, st7796_sleep, st7796_wake, st_w, st_h, st_lock, st_madctl, st_asleep
-from drivers.display.ccon import ccon_hold
+from drivers.display.ccon import ccon_hold, ccon_panel_wait
 from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft6336_idle, ft_wq, ft_swap
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
@@ -1433,6 +1433,8 @@ def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 
 def _ctl_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    if ccon_panel_wait() != 0:          # the panel's start-up is not over yet (ccon.ad)
+        return dt_fail(-19, "draw: the panel is not ready")
     return draw_ctl(buf, n)
 
 

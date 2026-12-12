@@ -17,19 +17,23 @@
 #   KITSYS_SESSION=FILE  source FILE instead of tests/imxrt/kitsys_session.sh
 #                        (a part of the session, with its helpers); frames are
 #                        converted, nothing is checked
+#   KITSYS_TAG=NAME      work in build/imxrt/NAME (default kitsys): a second
+#                        run beside the session's (tests/imxrt/kitboot5.sh)
+#   KITSYS_CARD_RUNLEVEL=N   put etc/runlevel with N on the card before the
+#                        boot: the boot shell enters level N by itself
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ADDER="${ADDER:-../adder}"
 AC="$(cd "$ADDER" && pwd)/build/cutover/host_ac.elf"
 T=build/teensy41
-B=build/imxrt/kitsys; mkdir -p $B
+B=build/imxrt/${KITSYS_TAG:-kitsys}; mkdir -p $B
 QEMU="${QEMU:-qemu-system-arm}"
 fails=0
 ok()  { echo "[kitsys] ok: $1"; }
 bad() { echo "[kitsys] FAIL: $1"; fails=$((fails+1)); }
 for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/user/play $T/user/edit $T/c/font6x13.o $T/c/font4x6.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
 CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
-T41_TAG=kitsys
+T41_TAG=${KITSYS_TAG:-kitsys}
 # with PSRAM (7 MB of tests/imxrt/t41image.sh's stand-in: the program arena
 # 8 MB give): flick, play and edit run there (boards/teensy41/board.mk), the
 # shell on-chip
@@ -59,6 +63,9 @@ mcopy -i $B/card.img "$B/gen/music/Tone mp3.mp3" "::music/Tone mp3.mp3" || exit 
 # the card's top folder, they would move the rows the session taps)
 mmd -i $B/card.img ::mp3/tbin || exit 1
 for p in thrtest p9test exportfs hello ptest; do mcopy -i $B/card.img $T/user/$p ::mp3/tbin/$p || exit 1; done
+if [ -n "${KITSYS_CARD_RUNLEVEL:-}" ]; then
+    mmd -i $B/card.img ::etc && printf '%s\n' "$KITSYS_CARD_RUNLEVEL" > $B/runlevel.txt && mcopy -i $B/card.img $B/runlevel.txt ::etc/runlevel || exit 1
+fi
 mkdir -p $B/mp3ref && ${HOSTCC:-cc} -O2 -Ithird_party/minimp3 -o $B/mp3ref/mp3ref tests/imxrt/mp3ref.c || exit 1
 for f in $B/gen/mp3/*.mp3; do $B/mp3ref/mp3ref "$f" $B/mp3ref/$(basename "$f" .mp3).raw > /dev/null || exit 1; done
 

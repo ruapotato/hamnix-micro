@@ -30,6 +30,8 @@
 #      keyboard as models, the gesture shell flick driven and photographed;
 #      sound through the real driver into SAI3/eDMA models, captured and
 #      checked bit for bit; the Music app                        (kitsys.sh)
+#  9b. the kit booted straight into runlevel 5 from the card: flick started
+#      while the panel is still being set up                  (kitboot5.sh)
 #  10. what playback costs, in instructions under -icount     (audioload.sh)
 #  11. the USB device controller driver against the register model of the
 #      RT1062's controller: register level, the test playing core and
@@ -117,6 +119,7 @@ step t41bench python3 -I tests/pycompat/bench.py --elf build/imxrt/t41mem-psram/
 step t41mods python3 -I tests/pycompat/bench.py --dir tests/pycompat/ondev --elf build/imxrt/t41mem-psram/hmicro.elf --out build/imxrt/t41mods --check
 step t41subshell python3 -I tests/shell/subshell_test.py --elf build/imxrt/t41mem-psram/hmicro.elf --img build/imxrt/t41bench/card.img --out build/imxrt/t41subshell
 step kitsys bash tests/imxrt/kitsys.sh
+step kitboot5 bash tests/imxrt/kitboot5.sh
 step audioload bash tests/imxrt/audioload.sh
 step usbdc bash tests/imxrt/usbdctest.sh
 step usbsys bash tests/imxrt/usbsys.sh

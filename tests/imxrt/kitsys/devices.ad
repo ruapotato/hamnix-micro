@@ -66,7 +66,7 @@
 #                      with the select high)
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import thread_sleep, sched_now, sched_running
+from kernel.sched.core import thread_sleep, sched_now, sched_running, threads, Thread, THREAD_MAX, T_UNUSED, T_ZOMBIE
 from kernel.sync import mutex_lock, mutex_unlock
 from kernel.boottime import boot_mark
 from board.board import board_tee_fn, board_tee_set
@@ -121,6 +121,16 @@ def _tee(c: uint32) -> int32:
 def _panel_hw(arg: uint32) -> int32:
     r: int32 = t41_panel_init(_ms)
     boot_mark("panel: set up")
+    # for tests/imxrt/kitboot5.sh: was flick started before the panel was
+    # up?  (A boot straight to runlevel 5 starts it within the panel's
+    # 386 ms of waits: 2026-12-11, on the board, it then used the driver
+    # before its bus functions were set and died with the panel's lock.)
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].state != T_UNUSED and t[0].state != T_ZOMBIE and t[0].name[0] == 102 and t[0].name[1] == 108 and t[0].name[2] == 105 and t[0].name[3] == 99 and t[0].name[4] == 107 and t[0].name[5] == 0:
+            boot_mark("panel: set up while flick was already running")
+        i = i + 1
     return r
 
 

@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-"""hm9p.py -- reach a Hamnix Micro device's files from a PC over its console
-serial line, with 9P2000.  Python standard library only.
+"""hm9p.py -- reach a Hamnix Micro device's files from a PC with 9P2000:
+over the USB port's 9P line, or its console serial line.  Python standard
+library only.
+
+    hm9p.py ls /                        the device's files, in one line
+    hm9p.py mount ~/hm                  ... as a directory of this PC (FUSE, no root)
+
+With no --tty, --cmd, --tcp or --bridge the device is looked for: the
+serial port of a plugged-in Hamnix Micro whose USB interface is named
+"Hamnix Micro 9P", which is there when the device's USB port offers its 9P
+line (on the device: `usb set serial 9p`, which serves /; or `exportfs
+DIR &` in a shell, which serves that shell's namespace: docs/9p.md).  It
+is used as `--tty PORT --raw`.
 
     hm9p.py --tty /dev/ttyUSB0 ls /dev
     hm9p.py --tty /dev/ttyUSB0 cat /proc/version
@@ -54,6 +65,14 @@ Several commands can be given in one session, separated by a lone `--`.
                `exportfs -a`, which takes keys listed in its
                /etc/ssh/authorized_keys.  The signature is made by
                `ssh-keygen -Y sign -n hamnix-9p` (docs/9p.md, "Authentication")
+
+mount DIR      (a command, alone) the device's tree at the directory DIR of
+               this PC until Ctrl-C or `fusermount3 -u DIR`: a FUSE file
+               system (tools/hmfuse.py; fusermount3 or fusermount, no
+               root).  ls, cat, cp, an editor, a file manager work there;
+               one request at a time; nothing is cached.  On the console
+               line (--tty without --raw) the console is the mount's for
+               as long as it lasts.
 
 cpu [DIR] [-c CMD]
                with --tcp ADDR[:17013] --key KEY: a shell on the device with
@@ -392,8 +411,48 @@ class Session:
                 pass
 
 
+def find_9p_port(sysdir=None):
+    """The serial ports whose USB interface is named "Hamnix Micro 9P" (the
+    9p function's first interface, drivers/usb/usb.ad), as /dev names."""
+    sysdir = sysdir or os.environ.get("HM9P_SYS_TTY", "/sys/class/tty")
+    found = []
+    try:
+        names = sorted(os.listdir(sysdir))
+    except OSError:
+        return found
+    for n in names:
+        if not n.startswith("ttyACM"):
+            continue
+        try:
+            with open(os.path.join(sysdir, n, "device", "interface")) as f:
+                if f.read().strip() == "Hamnix Micro 9P":
+                    found.append("/dev/" + n)
+        except OSError:
+            pass
+    return found
+
+
+NO_PORT = """hm9p: no Hamnix Micro 9P port on this PC.
+  On the device, once:   usb set serial 9p        (its USB port then has a second serial line, with / served on it)
+  or in a shell there:   exportfs / &             (serves that shell's namespace; says what is missing)
+  Without the 9P line:   hm9p.py --tty /dev/ttyACM0 ls /     (borrows the console line; the device must be at its prompt)
+"""
+
+
+def mount_command(c, words):
+    """`mount DIR`: serve the client's tree there until unmounted."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import hmfuse
+    if len(words) != 2:
+        raise P9Error("mount takes one directory, and is the only command")
+    hmfuse.serve(c, words[1], p9=sys.modules[__name__], ready=lambda: sys.stderr.write(
+        "hm9p: the device's files are at %s until Ctrl-C (or: fusermount3 -u %s)\n" % (words[1], words[1])))
+
+
 def run_commands(c, words, out=sys.stdout):
     """The command-line commands, `--` between them."""
+    if words and words[0] == "mount":
+        return mount_command(c, words)
     cmds, cur = [], []
     for w in words:
         if w == "--":
@@ -532,8 +591,17 @@ def main(argv):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import hmcpu
         return hmcpu.main(argv[i + 1:], where=tcp, key=key)
+    if [tty, cmd, tcp, unix].count(None) == 4 and (i < len(argv) or where):
+        # no transport named: the plugged-in device's USB 9P line
+        ports = find_9p_port()
+        if len(ports) != 1:
+            sys.stderr.write(NO_PORT if not ports else "hm9p: several Hamnix Micro 9P ports (%s): name one with --tty PORT --raw\n" % " ".join(ports))
+            return 2
+        tty, raw = ports[0], True
     if [tty, cmd, tcp, unix].count(None) != 3 or (i >= len(argv) and not where) or (where and not raw):
         raise SystemExit(__doc__)
+    if i < len(argv) and argv[i] == "mount" and idle is None:
+        idle = 0                        # on the console line: no silence limit while the mount lasts
     if raw:
         # nothing but 9P on the line (the USB port's 9P line): no session to start or end
         try:

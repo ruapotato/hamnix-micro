@@ -513,6 +513,20 @@ def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
     return fdw
 
 
+# A file on the card opened for appending (`>>`, open_mode | 128): each
+# write goes to the end the file has at that moment, not the one it had at
+# the open.  Another descriptor may have written since: two programs
+# appending to one file, two shells and one history file (2026-12-12; until
+# then the second writer wrote over the first one's lines).  fs_lock held.
+def _fat_append_pos(f: Ptr[OpenFile]):
+    if (f[0].mode & OAPPEND) == 0:
+        return
+    cl: uint64 = 0
+    sz: uint64 = 0
+    if fat_lookup(_pc(cast[Ptr[uint8]](f[0].dirbuf)), &cl, &sz) != 0:
+        f[0].pos = sz
+
+
 # Mount the FAT32 volume on block device "ram0" at /sd, if there is one.
 # Returns 1 when mounted.  The block device itself is /dev/sd/data (and
 # /dev/sd/ctl) whether or not it holds a FAT volume.
@@ -1827,6 +1841,7 @@ def _fdn_write(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int6
         if of[0].kind == OF_FATW:
             # a file on the card (dirbuf is its path there)
             mutex_lock(&fs_lock)
+            _fat_append_pos(of)
             cfw: int64 = fat_write(_pc(cast[Ptr[uint8]](of[0].dirbuf)), buf, of[0].pos, n)
             if cfw > 0:
                 of[0].pos = of[0].pos + cast[uint64](cfw)
@@ -2400,6 +2415,7 @@ def vfs_write_nb(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int
             return cast[int64](_err(EINVAL, "write: not understood (ctl: kill, stop, start; a note: any text; realtime: seconds since 1970)"))
         return cast[int64](n)
     if f[0].kind == OF_FATW:
+        _fat_append_pos(f)
         fw: int64 = fat_write(_pc(cast[Ptr[uint8]](f[0].dirbuf)), buf, f[0].pos, n)
         if fw > 0:
             f[0].pos = f[0].pos + cast[uint64](fw)

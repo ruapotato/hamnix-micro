@@ -26,7 +26,7 @@ from kernel.thr import thr_create, thr_join, sys_semacquire, sys_semrelease, sys
 from kernel.proc import proc_sys_spawn, proc_exec, proc_rfork, proc_waitpid, proc_waitpid_jc, proc_release_held
 from kernel.rt import rt_memcpy
 from mm.slab import user_arena_start, user_arena_end, umalloc_aligned, ufree
-from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_fd_is_flash, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_fauth, vfs_write_nb, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
+from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek, vfs_dup, vfs_dup2, vfs_mkdir, vfs_unlink, vfs_rename, vfs_stat, vfs_fstat, vfs_chdir, vfs_getcwd, vfs_fdbind, vfs_fdslot_kind, vfs_fdslot_arg, vfs_pipechan, vfs_openchan, vfs_fd_is_pipe, vfs_fd_is_flash, vfs_bind, vfs_unmount, vfs_nslabel, vfs_nsid, vfs_mount_9p, vfs_fauth, vfs_write_nb, vfs_socketpair, vfs_srv_post, vfs_srv_open, OREAD, OWRITE, ORDWR, OTRUNC, OCREATE, OAPPEND, DMDIR, EFAULT, EINVAL, ENOSYS, ENOMEM
 from drivers.tty.console import console_write
 from fs.svcfs import svc_ctl, svc_publish
 from kernel.exit import hmicro_exit
@@ -97,7 +97,7 @@ SYS_RENAME: uint32 = 514
 SYS_GETTID: uint32 = 515
 SYS_SLEEP_MS: uint32 = 516
 SYS_SPAWN: uint32 = 517             # (path, argv) -> pid: a new process, no fork involved
-SYS_OPEN_MODE: uint32 = 519         # (path, mode): open an existing file; mode 0 read, 1 write, 2 both, | 16 truncate
+SYS_OPEN_MODE: uint32 = 519         # (path, mode): open an existing file; mode 0 read, 1 write, 2 both, | 16 truncate, | 128 append (made if missing)
 SYS_HALT: uint32 = 518              # (status): report the status and reset the machine
 SYS_SUSPEND: uint32 = 520           # (ms, sources): suspend the system until a wake source fires
 SYS_BRK: uint32 = 521               # (end): move the end of the caller's block; 0 asks where it is
@@ -553,7 +553,12 @@ def _sys_own(nr: uint32, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int6
     if nr == SYS_OPEN_MODE:
         if ustr(a0) == 0:
             return _bad()
-        return cast[int64](vfs_open(cast[Ptr[uint8]](a0), cast[uint32](a1) & (3 | OTRUNC)))
+        om: uint32 = cast[uint32](a1) & (3 | OTRUNC | OAPPEND)
+        if (om & OAPPEND) != 0:
+            # as the shell's `>>`: every write goes to the end the file has
+            # at that moment, and a file that is not there is made
+            om = om | OCREATE
+        return cast[int64](vfs_open(cast[Ptr[uint8]](a0), om))
     if nr == SYS_BRK:
         return proc_brk(a0)
     if nr == SYS_SEG:

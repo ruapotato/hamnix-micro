@@ -86,7 +86,7 @@ Hamnix's `sys_*` stubs keeps its meaning. Hamnix Micro-only calls start at 512.
 | 263 | `sys_remove(path)` | as `unlink` | same |
 | 265 | `sys_errstr(buf, n)` | copies the caller's last error string | read only; Hamnix can also install a string |
 | 514 | `sys_rename(old, new)` | tmpfs only | Hamnix renames through `wstat` (266), which Hamnix Micro does not implement |
-| 519 | `sys_open_mode(path, mode)` | open an existing file: mode 0 read, 1 write, 2 both, or-ed with 16 to truncate. Does not create (`exportfs` uses it) | Hamnix Micro only |
+| 519 | `sys_open_mode(path, mode)` | open an existing file: mode 0 read, 1 write, 2 both, or-ed with 16 to truncate. Does not create (`exportfs` uses it). Or-ed with 128: append, as the shell's `>>`: every write goes to the end the file has at that moment, and a file that is not there is made (the shell's history file, since 2026-12-12) | Hamnix Micro only |
 
 ### Processes
 
@@ -268,7 +268,7 @@ syscall` (Hamnix returns -1).
 * **Open modes.** As in Hamnix, `open` is read-only and `open_write` creates or
   truncates. The kernel-internal `vfs_open(path, mode)` also has read-write
   and append; `create` (260) and Hamnix Micro's `open_mode` (519) expose
-  read-write to programs, append is not exposed.
+  read-write to programs, and `open_mode` with 128 append (since 2026-12-12).
 * **No signals; notes instead** ([`notes.md`](notes.md)). Ctrl-C at the
   console posts the note `interrupt` to the foreground group. A process
   without a note handler is ended by it (one running its own code at the

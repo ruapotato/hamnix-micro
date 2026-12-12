@@ -31,6 +31,7 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | swipe up, from the bottom edge, a full swipe (200 px or more) | an app, an area | **home**; the app keeps running (not in David's description; Flick has a bottom-edge gesture, and without it an app could only be left by closing it or through an area) | F1 |
 | swipe up, from the bottom edge, a short swipe (60 to 199 px) | an app that takes text (the terminal, the editor, Files while a name is typed) | **the on-screen keyboard** comes up (as in Flick; David, 2026-12-02); the pill turns blue at 60 px and green at 200 px, so the finger can tell which it will get | |
 | the opposite swipe | notifications, open apps | back where it came from | Esc (in an area) |
+| swipe right, from the left edge, far (160 px or more: half the screen) | open apps | **home**, the grid of apps, wherever the open apps were entered from (David, 2026-12-11); a shorter one (60 to 159 px) is the opposite swipe above: back to the app it came from. The pill turns blue at 60 px and green at 160 px | F1 |
 | drag sideways | open apps | scroll the row of cards; on lifting they come to rest with the nearest in the middle | left, right |
 | tap a card | open apps | switch to that app (its ✕: close it) | Enter |
 | flick a card up | open apps | close that app | Del |
@@ -78,11 +79,16 @@ keyboard is up). Notifications are a list
 of cards 300 x 54, 8 pixels apart (six visible).
 
 **Open apps** is Flick's switcher (`AppSwitcherPanel` in Flick's
-`shell.slint`), small: a row of cards, the middle one 256 x 264 (80 % of
-the width, 55 % of the height) at (32, 108), the others 90 pixels apart (35
-% of a card) and smaller the further out they are (1 - 0.1 x distance, at
+`shell.slint`), small: a row of cards **in the shape of an app's screen**
+(David, 2026-12-11: until then a card was 256 x 264 and showed the top of
+the screen), the middle one 256 x 385 (80 % of the width; a 24-pixel title
+strip, then the app's whole 320 x 460 at 248 x 357, a 4-pixel frame) at
+(32, 46), the others 90 pixels apart (35
+% of a card's width) and smaller the further out they are (1 - 0.1 x distance, at
 least 0.75), drawn furthest first so the middle one is on top and its
-neighbours peek out at the sides. A card is a title strip (the app's name,
+neighbours peek out at the sides. The hint "tap to switch, flick up to
+close" is on the line above the cards (y 26), the three dots below them
+where they are on every screen. A card is a title strip (the app's name,
 ✕) over a **preview of the app's screen**: the app's own display list drawn
 again at the card's scale (0.78 in the middle) through a transform in the
 scene builder, `clip`ped to the card. Text that would come out smaller than
@@ -669,15 +675,16 @@ What a step sends to the panel (`/dev/draw/ctl`'s pixel counter; SPI time at
 | ... lifted, and its character echoed by the terminal | about 5,000 | 5 ms |
 | shift (the 26 letter labels) | about 16,600 | 18 ms |
 | a terminal line scrolled (computed: the whole terminal is redrawn) | 320 x 455 = 145,600 | 155 ms |
-| open apps: one scroll step (only the band of the cards, rows 106..374) | 91,769 | 98 ms |
+| open apps: one scroll step (only the band of the cards, rows 44..432) | 122,880 | 131 ms |
 | open apps: the entry animation, one step of the four corners (a separate run) | about 13,600 | 15 ms |
-| an app to open apps: the animation and the switcher | about 155,000 | 166 ms |
+| an app to open apps: the animation and the switcher | about 163,000 | 174 ms |
 
 So the shell is idle-cheap and every gesture's feedback is a few
 milliseconds; switching screens costs most of a full frame, about 0.13 s at
-the panel's rated clock. Scrolling the switcher runs at about 10 steps a
-second at 15 MHz (20 at 30 MHz): each step redraws the whole card band,
-because every card moves. Scrolling the terminal is the case hardware
+the panel's rated clock. Scrolling the switcher runs at about 7 steps a
+second at 15 MHz (15 at 30 MHz): each step redraws the whole card band,
+because every card moves (the band is 384 rows since the cards have the
+shape of an app's screen, 2026-12-11; it was 268 rows, 98 ms). Scrolling the terminal is the case hardware
 scrolling would fix (section 3).
 
 ## 8a. The screen's power

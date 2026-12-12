@@ -265,7 +265,18 @@ sh 'sleep 1'
 frame music
 touch_ swipe 316 240 100 240            # open apps: Music's card (its 32-, 16-pixel icons and text, scaled)
 frame apps-music
-touch_ tap 160 240                      # back to it
+# from the left edge, in the open apps: a short swipe goes back where it came
+# from (Music), a far one (160 pixels or more) home (David, 2026-12-11)
+touch_ swipe 4 240 100 240
+frame apps-left-short
+touch_ swipe 316 240 100 240            # open apps again
+touch_ down 4 240
+touch_ move 100 240
+touch_ move 180 240
+frame apps-left-pill
+touch_ up
+frame apps-left-far
+touch_ tap 160 172                      # Music's tile: back to it
 touch_ tap 160 334                      # the first file: "A long tone"
 sh 'sleep 2'
 frame music-playing

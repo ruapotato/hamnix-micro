@@ -4,7 +4,9 @@
 # Flick, David's Linux phone shell (ideas and look; no code).  The design is
 # docs/flick-micro.md: a grid of apps; swipe right from the left edge for the
 # notifications, left from the right edge for the open apps (cards: tap to
-# switch, flick up to close; a row like Flick's switcher); swipe down from the top to close the app
+# switch, flick up to close; a row like Flick's switcher; from there a swipe
+# right from the left edge goes back where it came from, a far one, FAR_SWIPE
+# pixels, goes home); swipe down from the top to close the app
 # in front, up from the bottom: a short swipe brings up the keyboard, a full one goes home.  F1..F4 (Fn + 1..4 on the CardKB)
 # do the same from the keyboard: home, notifications, open apps, close; F10
 # gives the screen back to the console and ends flick.
@@ -66,6 +68,7 @@ BAR_H: int32 = 20
 EDGE: int32 = 24                    # an edge swipe starts this close to the edge
 SWIPE: int32 = 60                   # ... and counts after this far
 HOME_SWIPE: int32 = 200             # up from the bottom: short (SWIPE..) the keyboard, this far home
+FAR_SWIPE: int32 = 160              # in the open apps, from the left edge: short back, this far (half the screen) home
 TAP: int32 = 14                     # a tap moves less than this
 
 SCR_HOME: uint32 = 0
@@ -98,11 +101,16 @@ kbd: uint32 = 0                     # the keyboard was used last (the selection 
 
 # the open-apps switcher (after Flick's AppSwitcherPanel): a row of cards
 # SW_SP pixels apart, card i in the middle when sw_pos == i * SW_SP
-SW_W: int32 = 256                   # a card in the middle: 80 % of the width ...
-SW_H: int32 = 264                   # ... and 55 % of the height
+# A card is its title strip and, under it, the app's whole screen (W x (H -
+# BAR_H), the app's own shape) scaled to the card's width less a 4-pixel
+# frame; the frame again below it.  In the middle that is 248 x 357 of 320 x
+# 460 (a scale of 793/1024) in a card 256 x 385; the row has the hint above
+# it and the dots below.
+SW_W: int32 = 256                   # a card in the middle: 80 % of the width
 SW_SP: int32 = 90                   # 35 % of its width apart: the neighbours peek out
-SW_CY: int32 = 240                  # the middle of the card row
+SW_CY: int32 = 238                  # the middle of the card row
 SW_TITLE: int32 = 24                # a card's title strip
+SW_HINT: int32 = 26                 # the hint's line, above the cards
 sw_pos: int32 = 0
 sw_pos0: int32 = 0                  # sw_pos when the finger went down
 sw_drag: uint32 = 0                 # the finger is scrolling the cards
@@ -615,6 +623,12 @@ def app_sub(a: uint32, out: Ptr[uint8]):
         calc_sub(out)
 
 
+# The height of a card w wide at scale sc: the title strip, the app's whole
+# screen at the preview's width (rounded up: no row of it cut) and the frame.
+def card_h(w: int32, sc: int32) -> int32:
+    return SW_TITLE * sc / 1024 + ((w - 8) * (H - BAR_H) + W - 1) / W + 4
+
+
 # Card i of the switcher: its box and its scale (of 1024): the further from
 # the middle, the smaller (1 - 0.1 x distance, at least 0.75).
 def card_box(i: uint32, bx: Ptr[int32]):
@@ -626,7 +640,7 @@ def card_box(i: uint32, bx: Ptr[int32]):
     if sc < 768:
         sc = 768
     w: int32 = SW_W * sc / 1024
-    h: int32 = SW_H * sc / 1024
+    h: int32 = card_h(w, sc)
     bx[0] = W / 2 + d - w / 2
     bx[1] = SW_CY - h / 2
     bx[2] = w
@@ -700,7 +714,7 @@ def draw_card(i: uint32):
     op_clip(x, y, w, th)
     op_text(x + 10, y + (th - 13) / 2, ap_name[a], C_TXT)
     op_icon(x + w - 22, y + (th - 16) / 2, "x16", C_DIM)
-    # the app's screen, scaled to the card's width, its top part
+    # the app's whole screen, scaled to the card's width (card_h)
     px: int32 = x + 4
     py: int32 = y + th
     pw: int32 = w - 8
@@ -721,13 +735,13 @@ def draw_apps():
         op_textc(0, W, 224, "No open apps", C_DIM)
         op_textc(0, W, 242, "tap an app on the home screen", C_DIM)
         return
+    op_textc(0, W, SW_HINT, "tap to switch, flick up to close", C_DIM)
     order: Array[8, uint32]
     n: uint32 = card_order(&order[0])
     k: uint32 = 0
     while k < n:
         draw_card(order[k])
         k = k + 1
-    op_textc(0, W, 396, "tap to switch, flick up to close", C_DIM)
 
 
 def draw_app():
@@ -757,7 +771,7 @@ def enter_anim():
     while k <= 3:
         an_on = 1
         cw: int32 = SW_W
-        ch: int32 = SW_H
+        ch: int32 = card_h(SW_W, 1024)
         an_w = W + (cw - W) * k / 4
         an_h = (H - BAR_H) + (ch - (H - BAR_H)) * k / 4
         an_x = (W - an_w) / 2
@@ -786,6 +800,8 @@ def draw_pill():
     lim: int32 = SWIPE + 20
     if g_edge == 4:
         lim = HOME_SWIPE + 20
+    if g_edge == 1 and scr == SCR_APPS:
+        lim = FAR_SWIPE + 20
     if d > lim:
         d = lim
     c: uint32 = C_DIM
@@ -793,6 +809,8 @@ def draw_pill():
         c = C_PRI                       # far enough: lifting does it
     if g_edge == 4 and d >= HOME_SWIPE:
         c = C_OK                        # up from the bottom, far enough to go home
+    if g_edge == 1 and scr == SCR_APPS and d >= FAR_SWIPE:
+        c = C_OK                        # the open apps, from the left, far enough to go home
     yy: int32 = g_y - 32
     if yy < BAR_H:
         yy = BAR_H
@@ -1120,6 +1138,9 @@ def touch(x: int32, y: int32, b: uint32):
                 edge_done(e)
             else:
                 edge_short_up()
+            return
+        if e == 1 and scr == SCR_APPS and dx >= FAR_SWIPE and adx > ady:
+            go(SCR_HOME)                # the open apps, a far swipe from the left: home
             return
         if (e == 1 and dx >= SWIPE and adx > ady) or (e == 2 and 0 - dx >= SWIPE and adx > ady) or (e == 3 and dy >= SWIPE and ady > adx):
             edge_done(e)

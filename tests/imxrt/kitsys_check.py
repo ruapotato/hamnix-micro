@@ -75,6 +75,20 @@ FONT = None
 SMALL = None                # the 4 x 6 font of the cards' previews
 
 
+SW_SP = 90
+
+
+def card_box(i, pos):
+    """Card i of the switcher with the row scrolled to pos (user/progs/flick.ad card_box,
+    card_h): (x, y, w, h, scale of 1024).  A card is its title strip over the app's whole
+    screen, 320 x 460 scaled to the card's width less the frame: 256 x 385 in the middle."""
+    d = i * SW_SP - pos
+    sc = max(768, 1024 - abs(d) * 1024 // SW_SP // 10)
+    w = 256 * sc // 1024
+    h = 24 * sc // 1024 + ((w - 8) * 460 + 319) // 320 + 4
+    return 160 + d - w // 2, 238 - h // 2, w, h, sc
+
+
 class Preview:
     """The transform of card (x, y, w, h, sc)'s preview (user/progs/flick.ad draw_card,
     lib/flick/sb.ad): app pixel (X, Y) is at (px + X * s / 1024, py + Y * s / 1024)."""
@@ -289,13 +303,7 @@ def main(fdir, font, shell):
               'system: the rows "Uptime" ... "Panel  ST7796U 320 x 480"')
         up = read_cells(f, 136, 146, 8, BG)
         check(re.fullmatch(r'\d:\d\d:\d\d', up) is not None, f'system: the uptime reads "{up}"')
-    CARD, SW_SP = c565(0x2a2a3c), 90
-
-    def card_box(i, pos):
-        d = i * SW_SP - pos
-        sc = max(768, 1024 - abs(d) * 1024 // SW_SP // 10)
-        w, h = 256 * sc // 1024, 264 * sc // 1024
-        return 160 + d - w // 2, 240 - h // 2, w, h, sc
+    CARD = c565(0x2a2a3c)
 
     def card_title(f, i, pos, name):
         x, y, w, h, sc = card_box(i, pos)
@@ -310,8 +318,17 @@ def main(fdir, font, shell):
     f = need('apps-3')
     if f:
         check(title(f, 'Open apps') and dots(f, 2), 'switcher: from an app, the open apps; the right dot lit')
-        check(card_title(f, 0, 0, 'Clock') and f.at(32, 240) != BG and f.at(160, 107) == BG, 'switcher, three apps: the most recent (Clock) in the middle, a card 256 x 264 at (32, 108), its name in its title strip')
-        check(f.at(300, 130) == CARD and f.at(10, 130) == BG, 'switcher: the next card (System) peeks out on the right, nothing on the left')
+        check(card_box(0, 0) == (32, 46, 256, 385, 1024) and card_title(f, 0, 0, 'Clock') and f.at(33, 240) == CARD and f.at(160, 43) == BG
+              and f.at(160, 429) == CARD and f.at(160, 434) == BG,
+              'switcher, three apps: the most recent (Clock) in the middle, a card 256 x 385 at (32, 46), its name in its title strip')
+        pv = Preview(card_box(0, 0))
+        check((pv.pw, pv.ph) == (248, 357) and pv.ph * 320 >= pv.pw * 460 > (pv.ph - 1) * 320
+              and small_at(f, pv, 43, 250, 'time since start (the clock is not set)', DIM) and small_at(f, pv, 115, 268, 'setdate sets it', DIM),
+              'switcher: a card has the shape of an app (David, 2026-12-11): its preview is the app\'s whole 320 x 460 at 248 x 357, no row cut; '
+              'the clock\'s two lines under the time in the small font')
+        check(text_at(f, 64, 26, 'tap to switch, flick up to close', DIM) and all(f.at(x, y) == BG for x in range(40, 280, 3) for y in range(436, 450)) and dots(f, 2),
+              'switcher: the hint is above the cards (y 26), nothing between the cards and the dots, the dots where they were')
+        check(f.at(300, 68) == CARD and f.at(10, 68) == BG, 'switcher: the next card (System) peeks out on the right, nothing on the left')
         check(preview_ink(f, 0, 0) > 200, f'switcher: the middle card shows a preview of the clock\'s screen ({preview_ink(f, 0, 0)} pixels of it sampled)')
     f = need('apps-scroll')
     if f:
@@ -321,7 +338,7 @@ def main(fdir, font, shell):
               f'switcher, half way: the preview\'s text follows the card\'s scale ({pv.s}/1024: a pitch of {pv.pitch}/256 pixels)')
     f = need('apps-snap')
     if f:
-        check(card_title(f, 1, 90, 'System') and f.at(10, 130) == CARD and f.at(300, 130) == CARD,
+        check(card_title(f, 1, 90, 'System') and f.at(10, 68) == CARD and f.at(300, 68) == CARD,
               'switcher, the finger lifted: System at rest in the middle, Clock and Terminal peek out on both sides')
         check(preview_ink(f, 1, 90) > 200, 'switcher: System\'s card shows its screen (the title at its own size)')
         pv = Preview(card_box(1, 90))
@@ -332,7 +349,7 @@ def main(fdir, font, shell):
         check(re.fullmatch(r'\d:\d\d:\d\d', up) is not None, f'switcher: the uptime in the card reads "{up}" (the preview is live)')
     f = need('apps-2')
     if f:
-        check(card_title(f, 1, 90, 'Terminal') and f.at(10, 130) == CARD and f.at(300, 130) == BG,
+        check(card_title(f, 1, 90, 'Terminal') and f.at(10, 68) == CARD and f.at(300, 68) == BG,
               'switcher: System flicked up is closed; two cards, Terminal in the middle, Clock peeking left')
         check(preview_ink(f, 1, 90) > 50, 'switcher: the terminal\'s card shows its lines')
     fc = f
@@ -348,8 +365,8 @@ def main(fdir, font, shell):
         pv = Preview(card_box(1, 90))
         got = card_term_lines(fc, pv, full)
         shown = [l for l in got if l.strip()]
-        check(len(got) >= 20 and got == full[:len(got)] and 'flick-ok' in got and any(l.endswith('echo flick-ok') for l in got),
-              f'switcher: the terminal\'s card is readable: its first {len(got)} rows, read glyph by glyph from the small font, '
+        check(len(got) == 35 and got == full and 'flick-ok' in got and any(l.endswith('echo flick-ok') for l in got),
+              f'switcher: the terminal\'s card is readable and whole: all its {len(got)} rows (35: down to the last), read glyph by glyph from the small font, '
               f'are the terminal\'s own ({len(shown)} with text: {shown[:3]} ...)')
         ink = [sum(fc.at(pv.cell(1, 2 + r * 13, 0)[0] + i, pv.cell(1, 2 + r * 13, 0)[1] + j) != BG for j in range(6))
                for r in range(len(got)) if got[r].strip() for i in range(len(got[r].rstrip()) * pv.pitch // 256)]
@@ -415,7 +432,7 @@ def main(fdir, font, shell):
         check(title(f, 'Home') and f.at(x + 32, y + 69) == BG, 'swipe down from the top: the terminal closed, home, no dot under it')
     f = need('apps-1')
     if f:
-        check(title(f, 'Open apps') and card_title(f, 0, 0, 'Clock') and f.at(300, 130) == BG and f.at(10, 130) == BG,
+        check(title(f, 'Open apps') and card_title(f, 0, 0, 'Clock') and f.at(300, 68) == BG and f.at(10, 68) == BG,
               'F3: the switcher with one card (Clock), alone')
     f = need('keys-system')
     if f:
@@ -461,9 +478,8 @@ def main(fdir, font, shell):
     if f:
         # (until 2026-12-11 a card of Music, Files or Audiobooks made a list
         # /dev/draw refused, for an icon name: the open apps did not appear)
-        box = (32, 108, 256, 264, 1024)
-        pv = Preview(box)
-        check(title(f, 'Open apps') and text_at(f, 42, 113, 'Music', TXT), 'music in the open apps: the switcher is drawn, the middle card is Music\'s')
+        pv = Preview(card_box(0, 0))
+        check(title(f, 'Open apps') and text_at(f, 42, 51, 'Music', TXT), 'music in the open apps: the switcher is drawn, the middle card is Music\'s')
         check(small_at(f, pv, 100, 62, 'Stopped', DIM) and small_at(f, pv, 24, 138, '8 files', DIM) and text_at(f, pv.px + 100 * pv.s // 1024, pv.py + 30 * pv.s // 1024, 'Music', TXT),
               'music\'s card: "Stopped" and "8 files" in the small font, the name (twice the font in the app) at the font\'s size')
         vx, vy = pv.px + 72 * pv.s // 1024 + (16 * pv.s // 1024 - 16) // 2, pv.py + 262 * pv.s // 1024 + (16 * pv.s // 1024 - 16) // 2
@@ -472,6 +488,18 @@ def main(fdir, font, shell):
         bar = [j for j in range(16) if sum(f.at(mx + i, my + j) != SURF for i in range(16)) >= 10]
         check(ink > 15 and bar == [7, 8] and all(f.at(mx + i, my + j) == SURF for i in range(16) for j in (0, 1, 2, 13, 14, 15)),
               f'music\'s card: the 16-pixel volume icon as it is ({ink} pixels of it), the 32-pixel minus as its 16-pixel version, each centred where the scaled icon is')
+    f = need('apps-left-short')
+    if f:
+        check(title(f, 'Music'), 'open apps, a short swipe from the left edge (96 pixels): back where it came from, the app (Music)')
+    fm = f
+    f = need('apps-left-pill')
+    if f and fm:
+        g = c565(0x4ade80)
+        check(title(f, 'Open apps') and all(f.at(x, y) == blend(g, fm.at(x, y), 200) for x in (168, 170, 173) for y in (215, 240, 265)) and f.at(180, 240) == fm.at(180, 240),
+              'open apps, the finger 176 pixels in from the left edge: the pill (x 166..175) is green over the cards (lifting goes home)')
+    f = need('apps-left-far')
+    if f:
+        check(title(f, 'Home') and dots(f, 1), 'open apps, a far swipe from the left edge (160 pixels or more): the home screen with all the apps (David, 2026-12-11), not the app it came from')
     f = need('music-playing')
     c = ctl('music-1')
     if f:
@@ -743,7 +771,7 @@ def main(fdir, font, shell):
     step('osk-0', 'osk-down', 'a key of the on-screen keyboard pressed (the key and its balloon)', 6000)
     step('osk-down', 'osk-up', 'the key lifted (the key, the balloon gone) and its character echoed', 8000)
     step('osk-preshift', 'osk-shift', 'shift tapped (the letter labels change, the keys do not)', 24000)
-    step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 268)', 320 * 300)
+    step('step-a', 'step-b', 'one scroll step of the switcher (the card band, 320 x 389)', 320 * 400)
     print(f'{checks - fails} of {checks} checks passed')
     return fails
 

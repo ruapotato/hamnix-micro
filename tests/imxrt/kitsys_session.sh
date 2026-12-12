@@ -233,6 +233,14 @@ touch_ swipe 160 476 160 400            # a short swipe up from the bottom (as i
 frame keyboard-swipe-up
 touch_ swipe 160 300 160 420            # swiped down on the keyboard: hidden again
 frame keyboard-swipe-down
+# a line longer than the terminal's 53 columns (David, 2026-12-11: it was
+# painted again on a new row for every key after the wrap): the shell's line
+# editor wraps it itself, at $COLUMNS, which the terminal gives it
+typ 'echo long-abcdefghijABCDEFGHIJabcdefghijABCDEFGHIJabcdefghijABCDEFGHIJ'
+frame terminal-long
+typ '\r'
+sh 'sleep 1'
+frame terminal-long-run
 touch_ swipe 160 2 160 200              # down from the top: the terminal is closed
 frame closed
 pix closed

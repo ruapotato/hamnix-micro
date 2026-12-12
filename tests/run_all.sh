@@ -1598,6 +1598,13 @@ nh="$(grep -c '^\[home\] ok: ' $B/home-card.txt)"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"
+# The line editor and a line longer than the terminal is wide: typed at a
+# 40-column terminal of the test's own, its screen looked at after every key
+# (tests/shell/linewrap_check.py; docs/handbook.md 8.6b).
+python3 -I tests/shell/linewrap_check.py $B $MACHINE > $B/linewrap.txt 2>&1; lrc=$?
+cat $B/linewrap.txt
+nl="$(grep -c '^\[wrap\] ok: ' $B/linewrap.txt)"
+[ $lrc -eq 0 ] && [ "$nl" = 9 ] && ok "line editor, a line longer than the terminal: $nl checks" || bad "line editor, long lines: status $lrc, $nl of 9 checks ok"
 if [ "$MACHINE" = mps2-an500 ]; then
 # Four sessions (the language, the shell, every program, the system from the
 # prompt) typed at this image and compared, command by command, with what

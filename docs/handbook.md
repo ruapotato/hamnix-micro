@@ -1450,6 +1450,39 @@ kit system's session does it in flick's terminal, the network tests in a
 cpu session and, on the Teensy's image, in an ssh session from the PC's
 OpenSSH.
 
+### 8.6b A long line at the prompt
+
+The shell's line editor repaints the line being typed after every key:
+CR, the prompt, the text, "clear to the end of the row". That is right
+while the line fits in one row of the terminal; beyond it the text wraps,
+CR goes to the start of the last row, and the line is painted again from
+there: a new row for every key. So where the terminal's width is known the
+editor wraps a long line itself, in rows of one character less than the
+width (the last column is never written, so it does not matter how the
+terminal wraps), and repaints all the rows in place; the cursor keys,
+Home, End, the history and Ctrl-C work across the rows (2026-12-11). The
+width is:
+
+* `$COLUMNS` (20 to 255) when it is set: flick's terminal starts its shell
+  with `COLUMNS=53`; at a PC terminal, `export COLUMNS=100`.
+* else, for the console's shell on a board whose console is its panel
+  (the Teensy kit: `SH_PANEL_COLUMNS` in `boards/teensy41/shell.ad`, and
+  `/dev/screen/ctl` is there): the panel's width, which `/dev/wctl`
+  answers (80 on the kit). A PC terminal on the same console gets the same
+  rows of 79.
+* else not known (the QEMU boards, whose console is a PC terminal of any
+  width, though they emulate a panel; a shell over ssh or cpu): the
+  one-row editor as it always was, byte for byte, and a line that reaches
+  the terminal's right edge is painted on a new row for every key until
+  `export COLUMNS=...` says the width. (Not guessed as 80 there: the
+  recorded sessions of the tests type lines longer than that at the QEMU
+  boards and compare what comes back.)
+
+The reverse history search (Ctrl-R) paints one row still.
+`tests/shell/linewrap_check.py` types long lines at a 40-column terminal of
+its own and looks at its screen after every key; the kit sessions check
+flick's terminal and the panel's console.
+
 ### 8.7 The shell's language
 
 Since 2026-12-04 hamsh is one language, Python with commands in it, on

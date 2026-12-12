@@ -426,6 +426,21 @@ def main(fdir, font, shell):
     f = need('keyboard-swipe-down')
     if f:
         check(title(f, 'Terminal') and not kb_shown(f), 'a swipe down on the keyboard: hidden, still the terminal')
+    f = need('terminal-long')
+    cmd = 'echo long-' + 'abcdefghijABCDEFGHIJ' * 3
+    full = 'hamsh$ ' + cmd
+    if f:
+        L = [l for l in term_lines(f) if l]
+        n = sum(1 for l in L if l.startswith('hamsh$ echo long-'))
+        check(n == 1 and len(L) >= 2 and L[-2] == full[:52] and L[-1].rstrip('?').rstrip() == full[52:],
+              f'terminal: a line of {len(full)} characters typed (53 columns): on the screen once, in two rows of the editor\'s own wrapping '
+              f'(52 and {len(full) - 52} characters), not once more for every key after the wrap ({n} row(s) begin with the prompt and the command)')
+    f = need('terminal-long-run')
+    if f:
+        L = [l for l in term_lines(f) if l]
+        out = cmd[5:]
+        check(len(L) >= 5 and L[-5:-1] == [full[:52], full[52:], out[:53], out[53:]] and L[-1].startswith('hamsh$'),
+              f'terminal: Enter: the output below the two rows, then the prompt ({L[-3:]})')
     f = need('closed')
     if f:
         x, y = tile_xy(0)

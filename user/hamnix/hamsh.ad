@@ -41,7 +41,7 @@ from board.shell import (
     HIST_BYTES, SH_STR_INIT, SH_STR_LIMIT, SH_NODE_INIT, SH_NODE_LIMIT, SH_KID_INIT, SH_KID_LIMIT,
     SH_VAL_INIT, SH_VAL_LIMIT, SH_ELEM_INIT, SH_ELEM_LIMIT, SH_SCOPE_INIT, SH_SCOPE_LIMIT,
     SH_COMP_INIT, SH_COMP_LIMIT, SH_TOK_INIT, SH_TOK_LIMIT, SH_STACK_RESERVE,
-    SH_PY_STACK, SH_PY_HEAP, SH_PY_LIMIT, SH_PY_SEG, SH_GUI,
+    SH_PY_STACK, SH_PY_HEAP, SH_PY_LIMIT, SH_PY_SEG, SH_GUI, SH_PANEL_COLUMNS,
 )
 # The Python core (lib/py, docs/hamsh-python.md): `hamsh FILE.py`, `py`.
 from lib.py.shell import (
@@ -12273,6 +12273,132 @@ def _ed_emit_prompt():
         write_cstr1("> ")
 
 
+# Hamnix Micro (2026-12-11): a line longer than the terminal is wide.  The
+# repaint below is that of a one-row line: CR, the prompt, the text, clear
+# to the end of the row.  Once the text had wrapped, CR went to the start
+# of the LAST row and the whole line was painted again from there: a new
+# row for every key (seen in flick's terminal, 53 columns).  When the
+# terminal's width is known ($COLUMNS: flick's terminal says it; `export
+# COLUMNS=N` at a PC terminal; without it, the console's shell on the kit,
+# whose console is its panel, takes the panel's width) the editor wraps the line itself: rows of COLUMNS - 1
+# characters (the last column is never written, so no terminal wraps by
+# itself, whichever way it does that), remembers which row the cursor is in
+# (ed_row) and how many rows are painted (ed_rows), and a repaint starts
+# with "up ed_row rows".  Where the width is not known (a console with no
+# panel: the PC terminal can be any width; a shell over the network) it is
+# the one-row editor as before, byte for byte.
+ed_cols: uint64 = 0             # the terminal's columns; 0: not known, one row
+ed_row:  uint64 = 0             # the cursor's row below the line's first
+ed_rows: uint64 = 0             # the lowest row painted
+
+
+def _ed_csi_n(n: uint64, final: uint8):
+    # ESC [ n FINAL (cursor up A, down B, forward C)
+    _ed_esc(cast[Ptr[uint8]]("\x1b["))
+    write_cstr1(render_int(cast[int64](n)))
+    _ed_putc(final)
+
+
+def _ed_width():
+    # at the start of a line: the width, and no rows painted yet
+    ed_cols = 0
+    ed_row = 0
+    ed_rows = 0
+    c: Ptr[uint8] = env_get(cast[Ptr[uint8]]("COLUMNS"))
+    wb: Array[16, uint8]
+    if cast[uint64](c) == 0:
+        # no $COLUMNS: the console's shell on a board whose console is its
+        # panel (boards/<board>/shell.ad says so: the kit; /dev/screen/ctl
+        # is there) takes the panel's width, which /dev/wctl answers; a PC
+        # terminal on the same console gets the same rows
+        if SH_PANEL_COLUMNS == 0 or sys_fdslot_kind(0, 0) != DEVFD_CONS:
+            return
+        sf: int32 = sys_open(cast[Ptr[char]]("/dev/screen/ctl"))
+        if sf < 0:
+            return
+        sys_close(sf)
+        wf: int32 = sys_open(cast[Ptr[char]]("/dev/wctl"))
+        if wf < 0:
+            return
+        wn: int64 = sys_read(wf, &wb[0], 15)
+        sys_close(wf)
+        if wn <= 0:
+            return
+        wb[wn] = 0
+        k: uint64 = 0
+        while wb[k] >= 48 and wb[k] <= 57:
+            k = k + 1
+        wb[k] = 0                         # "COLS ROWS": the first number
+        c = &wb[0]
+    v: uint64 = 0
+    i: uint64 = 0
+    while c[i] >= 48 and c[i] <= 57 and v < 1000:
+        v = v * 10 + cast[uint64](c[i] - 48)
+        i = i + 1
+    if c[i] == 0 and v >= 20 and v <= 255:
+        ed_cols = v
+
+
+def _ed_redraw_rows():
+    wd: uint64 = ed_cols - 1
+    if ed_row > 0:
+        _ed_csi_n(ed_row, 65)             # up to the line's first row
+    _ed_putc(13)
+    _ed_emit_prompt()
+    col: uint64 = ed_prompt_len
+    row: uint64 = 0
+    i: uint64 = 0
+    while i < ed_len:
+        if col >= wd:
+            _ed_esc(cast[Ptr[uint8]]("\x1b[K\r\n"))
+            col = 0
+            row = row + 1
+        n: uint64 = wd - col
+        if n > ed_len - i:
+            n = ed_len - i
+        sys_write(1, &ed_buf[i], n)
+        i = i + n
+        col = col + n
+    if ed_rows > row:
+        _ed_esc(cast[Ptr[uint8]]("\x1b[J"))   # the line got shorter: its old rows below go too
+    else:
+        _ed_esc(cast[Ptr[uint8]]("\x1b[K"))
+    t: uint64 = ed_prompt_len + ed_cur
+    trow: uint64 = t / wd
+    if trow > row:
+        # the cursor after a text that fills its last row: on a fresh row
+        _ed_esc(cast[Ptr[uint8]]("\r\n\x1b[K"))
+        row = trow
+    elif row > trow:
+        _ed_csi_n(row - trow, 65)
+    ed_rows = row
+    ed_row = trow
+    _ed_putc(13)
+    if t % wd > 0:
+        _ed_csi_n(t % wd, 67)
+
+
+def _ed_to_end():
+    # before the line is left (Enter, Ctrl-C, a list of completions): in a
+    # line of several rows the cursor goes to the text's end, so that what
+    # is printed next comes below the line, not into it
+    if ed_cols != 0 and ed_local_echo != 0 and ed_rows > ed_row:
+        ed_cur = ed_len
+        _ed_redraw_rows()
+
+
+def _ed_newline():
+    # the echo of Enter: CR LF; in a line of several rows from its end, and
+    # no LF when the cursor is on a fresh row already (the text filled its
+    # last row)
+    _ed_to_end()
+    _ed_putc(13)
+    if ed_cols == 0 or ed_len == 0 or ed_cur != ed_len or (ed_prompt_len + ed_len) % (ed_cols - 1) != 0:
+        _ed_putc(10)
+    ed_row = 0
+    ed_rows = 0
+
+
 def _ed_redraw():
     # Repaint the editable line in place: carriage-return to column 0,
     # re-emit the prompt verbatim, re-emit the edit buffer, clear any
@@ -12281,6 +12407,9 @@ def _ed_redraw():
     # BUG 3 FIX: when a local-echo front-end owns line painting, suppress
     # the shell's repaint entirely (no per-keystroke echo over stdout).
     if ed_local_echo == 0:
+        return
+    if ed_cols != 0:
+        _ed_redraw_rows()
         return
     _ed_putc(13)                          # CR — column 0
     _ed_emit_prompt()                     # re-emit the prompt
@@ -12503,6 +12632,7 @@ def ed_readline() -> int64:
     ed_truncated = 0
     ed_esc_state = 0
     ed_esc_param = 0
+    _ed_width()
     # Hamnix Micro: the supervisor's turn at every prompt, not only while
     # the keyboard is idle (below).  With the next line already typed (a
     # paste, a script fed to the console, a test) the idle branch was never
@@ -12607,8 +12737,7 @@ def ed_readline() -> int64:
             # BUG 3 FIX: skip the echoed CRLF under a local-echo front-end
             # (hamterm already moved to a fresh row locally on Enter).
             if ed_local_echo != 0:
-                _ed_putc(13)
-                _ed_putc(10)
+                _ed_newline()
             if ed_truncated != 0:
                 # The line overflowed ED_LINE_MAX while it was being
                 # assembled. Running the SHORTENED line would execute a
@@ -12622,6 +12751,7 @@ def ed_readline() -> int64:
                 return 0
             return cast[int64](ed_len)
         if c == 3:                            # Ctrl-C — abandon line
+            _ed_to_end()
             _ed_esc(cast[Ptr[uint8]]("^C\r\n"))
             ed_len = 0
             ed_cur = 0
@@ -12661,6 +12791,14 @@ def ed_readline() -> int64:
             _ed_clear_screen()
             continue
         if c == 18:                           # Ctrl-R — reverse history search
+            if ed_cols != 0 and ed_local_echo != 0 and ed_rows > 0:
+                # a line of several rows: the search's own line (one row,
+                # _rs_paint) starts on the line's first row, the rest cleared
+                if ed_row > 0:
+                    _ed_csi_n(ed_row, 65)
+                _ed_esc(cast[Ptr[uint8]]("\r\x1b[J"))
+            ed_row = 0
+            ed_rows = 0
             r: int32 = _ed_reverse_search()
             if r == 1:
                 # A match was accepted with Enter — submit it now.
@@ -12765,6 +12903,8 @@ def _ed_clear_screen():
     if ed_local_echo == 0:
         return
     _ed_esc(cast[Ptr[uint8]]("\x1b[2J\x1b[H"))
+    ed_row = 0
+    ed_rows = 0
     _ed_redraw()
 
 
@@ -13180,6 +13320,11 @@ def _ed_complete_list():
     sb_cmp_list: Ptr[uint8] = cast[Ptr[uint8]](&sb_emerg[0])
     # Print the gathered candidate list on its own lines, then repaint
     # the prompt and the edit buffer.
+    cur0: uint64 = ed_cur
+    _ed_to_end()
+    ed_cur = cur0
+    ed_row = 0
+    ed_rows = 0
     _ed_putc(13)
     _ed_putc(10)
     if cmp_list_len > 0:

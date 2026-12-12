@@ -190,7 +190,11 @@ second and is fed through a VT subset (CR, LF, BS, TAB, cursor movement
 `ESC [ A B C D H`, erase `J K`, colours `m`) into a 53 x 35 cell grid, which
 becomes `fill` (background runs) and `glyphs` (text runs) ops. Closing the
 terminal (swipe down) closes the pipes and posts `kill` to the hamsh
-process. The second shell costs its data and stack only: programs run in
+process. The shell is started with `COLUMNS=53` in its environment: its
+line editor then wraps a line that is longer than the terminal is wide
+itself, in rows of 52 characters, and repaints all its rows in place
+(2026-12-11; until then a line that had reached the right edge was painted
+again on a new row for every key). The second shell costs its data and stack only: programs run in
 place from flash on the Teensy (the serial shell's block is 160 KB at the
 prompt, `tests/imxrt/t41mem.sh`).
 
@@ -709,7 +713,8 @@ next one opening the terminal ([`power.md`](power.md)).
 - Ctrl-C (Fn+C) reaches hamsh in the terminal as a byte: it clears the line
   being typed, but a program the terminal's shell runs is not interrupted
   (notes go to the console's process group only). The terminal does not
-  scroll back, and hamsh is not told the terminal is 53 columns wide.
+  scroll back. The reverse history search (Ctrl-R) still paints one row: a
+  match longer than the terminal runs over the edge.
 - The gestures and the key map were tried only in the emulator: edge widths,
   distances and the touch panel's orientation on the kit (`touchctl`
   swap/flip, `portrait MADCTL`) are to be set on the real panel.

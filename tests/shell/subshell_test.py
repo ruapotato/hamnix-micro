@@ -206,7 +206,9 @@ try:
     # ---- back in the first shell ----
     t = typed(b"exit 7\recho \"back-$status-$SHLVL-\"\r", r"^back-\d*-\d+-$") or ""
     check("back-7-1-" in t, "`exit 7` in the nested shell: the first shell goes on, with status 7")
-    t = typed("cat /dev/wctl ; cat /proc/self/ns | grep -c /mnt/sub ; cat /proc/console | grep mode ; echo p-done-", r"^p-done-$") or ""
+    # (the end mark is not the tail of the command as typed: on the Teensy's image the line editor wraps this line at the
+    # window's 100 columns, and a row of the echo that read "p-done-" was taken for the answer)
+    t = typed("cat /dev/wctl ; cat /proc/self/ns | grep -c /mnt/sub ; cat /proc/console | grep mode ; echo \"p-done-$SHLVL-\"", r"^p-done-1-$") or ""
     m = re.search(r"^mode:\s+(\S+)$", t, re.M)
     check("100 30\n0\n" in t, "the first shell's window size is as it was (100 30), and the nested shell's bind is not in its namespace")
     check(m is not None and m.group(1) == mode0, "the console's mode is as it was (%s)" % mode0)

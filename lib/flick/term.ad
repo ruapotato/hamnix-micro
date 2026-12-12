@@ -568,6 +568,7 @@ RFNAMEG: int32 = 0x008
 
 tm_argv: Array[2, uint64]
 tm_envp: Array[2, uint64]
+tm_cols_env: Array[12, uint8]       # "COLUMNS=53": the shell's line editor wraps a long line itself at this width
 
 
 def _route(fdnum: int32, name: Ptr[uint8]):
@@ -595,7 +596,15 @@ def term_start() -> int32:
         return -1
     tm_argv[0] = cast[uint64]("hamsh")
     tm_argv[1] = 0
-    tm_envp[0] = 0
+    ce: Ptr[uint8] = "COLUMNS="
+    ci: uint32 = 0
+    while ce[ci] != 0:
+        tm_cols_env[ci] = ce[ci]
+        ci = ci + 1
+    tm_cols_env[ci] = cast[uint8](48 + TERM_COLS / 10)
+    tm_cols_env[ci + 1] = cast[uint8](48 + TERM_COLS % 10)
+    tm_cols_env[ci + 2] = 0
+    tm_envp[0] = cast[uint64](&tm_cols_env[0])
     tm_envp[1] = 0
     pid: int32 = sys_rfork(RFPROC | RFFDG | RFNAMEG)
     if pid < 0:

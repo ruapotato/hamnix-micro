@@ -15,11 +15,11 @@ from kernel.boottime import boot_mark
 from board.board import board_name, board_cpu_name, board_late_init
 from board.config import INIT_STACK
 from board.devices import board_display_start, board_input_start, board_devices_start
-from kernel.printk.printk import printk1, printk2
+from kernel.printk.printk import printk0, printk1, printk2
 from kernel.proc import proc_spawn, proc_waitpid
 from drivers.tty.console import console_rx_enable
 from drivers.flash.flashfs import flashfs_start, flashfs_profile
-from fs.hvfs import vfs_open_stdio, vfs_open, vfs_write, vfs_close, vfs_mkdir, OWRITE, OTRUNC, OCREATE
+from fs.hvfs import vfs_card_home, vfs_open_stdio, vfs_open, vfs_write, vfs_close, vfs_mkdir, OWRITE, OTRUNC, OCREATE
 
 init_argv: Array[3, uint64]
 
@@ -58,7 +58,18 @@ def init_main(arg: uint64) -> int64:
     # owner, uid 1, as on Hamnix) and a place to keep its history.
     _put_file("/etc/passwd", "live:x:1:1:owner:/home:/bin/hamsh\n")
     vfs_mkdir("/home")
-    flashfs_profile()                   # /n/flash/home and /n/flash/etc, if the flash has them (docs/flash.md)
+    # /home: the flash's (/n/flash/home, if the flash has one; and
+    # /n/flash/etc: docs/flash.md), else the card's (/sd/home, made if the
+    # card has none: docs/namespaces.md), else memory; then said once, here,
+    # before the shell's first line
+    if flashfs_profile() == 0:
+        ch: int32 = vfs_card_home()
+        if ch > 0:
+            printk0("home: /home is /sd/home, on the card\n")
+        elif ch == 0:
+            printk0("home: /home is in memory (no card): what is saved there is lost at a restart\n")
+        else:
+            printk0("home: /home is in memory (/sd/home could not be made on the card: is it full, is home a file?): what is saved there is lost at a restart\n")
     _usb_conf()                         # the USB port's functions, if /etc/usb.conf names them (docs/usb.md)
     # (the console stays cooked: the shell asks for raw mode itself, through
     # /dev/consctl, as any program that wants it does)

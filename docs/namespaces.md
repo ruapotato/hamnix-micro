@@ -33,11 +33,13 @@ bind '#r' /bin
 bind '#p' /proc
 bind '#s' /srv
 bind '#f' /sd
+bind '#f/home' /home
 bind '#d' /fd
 ```
 
-That is the boot namespace: seven servers bound to seven names (six on a
-board without a card: no `/sd`). A server is
+That is the boot namespace: seven servers bound to seven names, and the
+card's `home` over `/home` (below; on a board without a card neither `/sd`
+nor that line). A server is
 named with `#` and a letter (quote it: `#` starts a comment in the shell):
 
 | Name | Server |
@@ -53,6 +55,34 @@ named with `#` and a letter (quote it: `#` starts a comment in the shell):
 
 A server can be used without a name in the namespace: `ls '#c'`,
 `cat '#p/version'`.
+
+### The home directory
+
+`/home` is where `cd` and `~` go (`$HOME`), where the shell keeps its
+history file when it ends, and where a program saves "in the home
+directory". What is behind it is decided once, by the kernel, before the
+first process starts (`init/main.ad`), and said in one line on the
+console before the shell's first:
+
+| The board has | `/home` is | The boot line |
+|--|--|--|
+| a flash file system with a directory `home` ([`flash.md`](flash.md)) | `bind '#n/home' /home`: the flash | (none) |
+| else a card with a FAT volume, mounted at boot | `bind '#f/home' /home`: the card's `/sd/home`, made on the card if it has none (2026-12-11) | `home: /home is /sd/home, on the card` |
+| neither | the RAM file system | `home: /home is in memory (no card): what is saved there is lost at a restart` |
+| a card whose `home` could not be made (a full volume, a *file* named `home`) | the RAM file system | `home: /home is in memory (/sd/home could not be made on the card: is it full, is home a file?): what is saved there is lost at a restart` |
+
+So on the Teensy 4.1 (no flash file system) a file written in `~` with a
+card in the socket is a file in `home/` on the card: there after a
+restart, and readable on a PC. It is a plain bind, not a union: the ROM
+ships nothing in `/home`, so there is nothing of the RAM file system's to
+keep visible. Names on the card may be long and directories can be made
+there (`mkdir ~/My Projects`; `fs/fat.ad`). A card put in after the boot
+is not looked at; while the card is exported to a PC as a USB drive
+([`usb.md`](usb.md)) `/home` answers "no FAT volume" as `/sd` does, and
+is the card's again when the PC lets go. `/etc` stays memory on such a
+board (the default runlevel is read from `/sd/etc/runlevel`:
+[`services.md`](services.md)). To have a memory `/home` for a session
+although a card is in: `bind '#t/home' /home`.
 
 ### bind
 
@@ -275,6 +305,7 @@ duplicated only when one of its users binds or unmounts.
 | per thread: its group number | 4 (in the thread table; a thread's entry is 864 bytes in all) |
 | namespace groups | 8 each, 32 of them: 256 bytes of static data |
 | the boot namespace, 9 binds (the six of every board, the card, the network, the plumber; 7 before them) | 184 bytes of table (122) |
+| ... and the card's `home` over `/home`, where there is a card and no flash home (2026-12-11) | 24 bytes more (by the rule two rows down; not measured) |
 | a process that inherits its namespace (`RFNAMEG` or not) | 0 bytes of heap |
 | the first bind in an inherited namespace (a private copy) | one heap block: 16 bytes of header plus the table, rounded up to 64; 224 bytes of heap for 8 binds |
 | one more bind | 9 bytes + the two names + 3 (30 bytes for `/tmp/nsu` -> `#t/tmp/nsb`); the block grows by 64 bytes when it is full |

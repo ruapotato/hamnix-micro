@@ -43,11 +43,11 @@ otype 'docs'
 okey enter
 frame files-newdir
 touch_ tap 22 42                        # /
-touch_ tap 160 "$(frow 7)"              # /sd (the card, FAT)
+touch_ tap 160 "$(frow 7)"              # /sd (the card, FAT; its rows: books home mp3 music: home is the home directory, made at boot, 2026-12-11)
 touch_ tap 298 42
-touch_ tap 160 "$(fmenu 0)"             # New folder: on FAT its name must be 8.3 (fat_mkdir, 2026-12-11); this one is not
+touch_ tap 160 "$(fmenu 0)"             # New folder, with the name of one that is there: refused (a new one would move the rows tapped below; long names: tests/sd/home_card.py)
 olayer=0
-otype 'oldfolders'
+otype 'music'
 okey enter
 frame files-sd-nodir
 touch_ tap 298 42
@@ -78,12 +78,12 @@ touch_ swipe 160 2 160 200              # closed (nothing unsaved): home
 touch_ tap 54 276                       # Files again: /sd, read again
 sh 'sleep 1'
 frame files-saved
-touch_ tap 160 "$(frow 3)"              # note.txt: the editor, the text as saved
+touch_ tap 160 "$(frow 4)"              # note.txt: the editor, the text as saved
 sh 'sleep 1'
 frame editor-reopen
 touch_ swipe 160 2 160 200
 touch_ tap 54 276
-fpress 160 "$(frow 3)"                  # a long press on note.txt: its menu
+fpress 160 "$(frow 4)"                  # a long press on note.txt: its menu
 frame files-menu
 touch_ tap 160 "$(fmenu 1)"             # Rename: the name in the dialog
 for i in 1 2 3; do okey bksp; done
@@ -91,15 +91,15 @@ olayer=0
 otype 'md'
 okey enter                              # (FAT has no rename: copied, the old one removed)
 frame files-renamed
-fpress 160 "$(frow 3)"
+fpress 160 "$(frow 4)"
 touch_ tap 160 "$(fmenu 3)"             # Copy
-touch_ tap 160 "$(frow 2)"              # music
+touch_ tap 160 "$(frow 3)"              # music
 touch_ tap 298 42
 touch_ tap 160 "$(fmenu 2)"             # Paste here
 frame files-pasted
 sh 'cat /sd/music/note.md; echo; echo copy-end'
 touch_ tap 22 42                        # back: /sd, music chosen
-fpress 160 "$(frow 3)"
+fpress 160 "$(frow 4)"
 touch_ tap 160 "$(fmenu 2)"             # Delete: asked first
 frame files-confirm
 touch_ tap 226 177                      # Delete
@@ -125,7 +125,7 @@ touch_ tap 54 276
 touch_ tap 22 42                        # /dev
 touch_ tap 22 42                        # /
 touch_ tap 160 "$(frow 7)"              # /sd
-touch_ tap 160 "$(frow 2)"              # /sd/music
+touch_ tap 160 "$(frow 3)"              # /sd/music
 frame files-music-dir
 touch_ tap 160 "$(frow 0)"              # A long tone.wav: Music plays it
 sh 'sleep 1'

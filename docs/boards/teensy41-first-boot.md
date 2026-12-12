@@ -189,6 +189,7 @@ Open the console first: `picocom -b 115200 /dev/ttyUSB0`.
 | `panel: ST7796 480 x 320 on LPSPI3 ... the console, 80 x 24` | the panel's console was started; the panel itself is reset and woken in the background (it says this even with no panel attached: the bus is write-only) |
 | `panel: read back colmod 0x55 madctl 0x28 (ok)` (about 0.4 s later; `grep 'panel: read' /dev/kmesg`) | the panel took its settings: the write path works. `(MISMATCH)`: it answers with other values (the driver or the wiring of LCD_CS, LCD_RS, SDI, SCK); `(no read line)`: all 00 or FF, SDO is not wired or no panel is there |
 | `keys: CardKB polled at 0x5F on I2C (pins 18/19)` | the keyboard is polled |
+| `home: /home is /sd/home, on the card` | a card is in: the home directory (`cd`, `~`) is the folder `home` on the card, made if the card had none; what is saved there is there after a restart and on a PC. Without a card: `home: /home is in memory (no card): what is saved there is lost at a restart` ([`../namespaces.md`](../namespaces.md), "The home directory") |
 | the LED blinks once a second | the scheduler runs |
 | `hamsh$` on the UART **and** on the panel | the shell |
 

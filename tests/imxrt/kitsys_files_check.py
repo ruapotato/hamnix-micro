@@ -136,8 +136,8 @@ def main(fdir, font, shell):
     f = need('files-sd-nodir')
     if f:
         m = K.read_cells(f, 46, 45, 38, BG)
-        check(fpath(f) == '/sd' and m.startswith('cannot make the folder: FAT: a new di') and K.text_at(f, 46, 45, m, ACC),
-              f'files: a new folder on the card whose name is not 8.3 ("oldfolders") is refused with the kernel\'s reason ("{m}")')
+        check(fpath(f) == '/sd' and m == 'music exists' and K.text_at(f, 46, 45, m, ACC),
+              f'files: a new folder on the card with the name of one that is there ("music") is refused ("{m}")')
     f = need('editor-new')
     if f:
         check(K.title(f, 'Editor') and etitle(f, 'note.txt') and K.kb_shown(f) and ebtn(f, BTN_N),
@@ -153,7 +153,7 @@ def main(fdir, font, shell):
     check(before('note-end', 2) == ['hello flick', 'second line'], f'editor: the file on the card holds the text ({before("note-end", 2)})')
     f = need('files-saved')
     if f:
-        check(fnames(f, 4) == ['books', 'mp3', 'music', 'note.txt'] and fmeta(f, 3) == '23 B', f'files: back in Files, /sd read again: note.txt, 23 B ({fnames(f, 4)}, {fmeta(f, 3)})')
+        check(fnames(f, 5) == ['books', 'home', 'mp3', 'music', 'note.txt'] and fmeta(f, 4) == '23 B', f'files: back in Files, /sd read again: note.txt, 23 B; home, the home directory the kernel made on the card at boot ({fnames(f, 5)}, {fmeta(f, 4)})')
     f = need('editor-reopen')
     if f:
         check(erows(f, 2) == ['hello flick', 'second line'] and etitle(f, 'note.txt'), 'editor: note.txt tapped in Files: reopened, the text as saved, no marker')
@@ -164,7 +164,7 @@ def main(fdir, font, shell):
         check(ok and K.text_at(f, 56, 94, 'note.txt', DIM), 'files: a long press on note.txt: its menu (Open Rename Delete Copy Cut New folder New file; Delete in red)')
     f = need('files-renamed')
     if f:
-        check(fnames(f, 4)[3] == 'note.md' and fmsg_is(f, 'renamed to note.md', DIM), f'files: Rename, three backspaces and "md": note.md (FAT: by a copy) ({fnames(f, 4)})')
+        check(fnames(f, 5)[4] == 'note.md' and fmsg_is(f, 'renamed to note.md', DIM), f'files: Rename, three backspaces and "md": note.md (FAT: by a copy) ({fnames(f, 5)})')
     f = need('files-pasted')
     if f:
         check(fpath(f) == '/sd/music' and 'note.md' in fnames(f) and fmsg_is(f, 'copied note.md', DIM), 'files: Copy, into music, Paste here: note.md in /sd/music')
@@ -175,7 +175,7 @@ def main(fdir, font, shell):
               'files: Delete asks first: "Delete note.md", a red Delete button')
     f = need('files-deleted')
     if f:
-        check(fnames(f, 4) == ['books', 'mp3', 'music', ''] and fmsg_is(f, 'deleted note.md', DIM), 'files: Delete: note.md gone')
+        check(fnames(f, 5) == ['books', 'home', 'mp3', 'music', ''] and fmsg_is(f, 'deleted note.md', DIM), 'files: Delete: note.md gone')
     ls = before('ls-end', 4)
     check('music' in ls and 'note.md' not in ls and 'note.txt' not in ls, f'files: ls /sd agrees ({ls})')
     f = need('files-bin')

@@ -1245,10 +1245,10 @@ grep -q '^60 180 900$' $S || { echo "[test]   /proc/console after the paste:"; t
     && ok "shell: history: twelve commands typed, ten Up keys recall the tenth-previous (echo hist-03), Enter runs it again" \
     || bad "shell: history: ten Up keys did not recall the tenth-previous command (hist-03 printed $(grep -c '^hist-03$' $S) times)"
 # milestone 5: namespaces
-expect "ns: the shell's namespace is the boot namespace (nine binds: /net since the LAN9118, 2026-12-04, /mnt/plumb since 2026-12-08)" $S '^9 27 147$'
-expect "ns: a bind made inside \`ns { }\` (a child after rfork RFNAMEG) works there: file read, ten binds" $S '^10 30 172$'
+expect "ns: the shell's namespace is the boot namespace (ten binds: /net since the LAN9118, 2026-12-04, /mnt/plumb since 2026-12-08, the card's /home since 2026-12-11)" $S '^10 30 168$'
+expect "ns: a bind made inside \`ns { }\` (a child after rfork RFNAMEG) works there: file read, eleven binds" $S '^11 33 193$'
 expect "ns: ... and is invisible to the parent" $S '^cat: cannot open /tmp/un/afile: .*file does not exist'
-[ "$(grep -c '^9 27 147$' $S)" = 2 ] && ok "ns: the parent's namespace is unchanged after the block" || bad "ns: '9 27 147' seen $(grep -c '^9 27 147$' $S) times, expected 2"
+[ "$(grep -c '^10 30 168$' $S)" = 2 ] && ok "ns: the parent's namespace is unchanged after the block" || bad "ns: '10 30 168' seen $(grep -c '^10 30 168$' $S) times, expected 2"
 expect "union: a name both directories have comes from the first" $S '^from-a$'
 expect "union: a name only the second has is found there" $S '^only-b$'
 expect "union: the listing is both directories' names, each once (shared, afile, bfile)" $S '^3 3 19$'
@@ -1259,7 +1259,7 @@ expect "ns: /proc/self/ns lists the union in bind order with its flags" $S "^bin
 expect "ns: replay: the script ran" $S '^replay-status 0$'
 sed -n '/^saved-ns-follows$/,/^replayed-ns-follows$/p' $S | grep '^bind\|^mount' > $B/ns.saved
 sed -n '/^replayed-ns-follows$/,/^ns-texts-end$/p' $S | grep '^bind\|^mount' > $B/ns.replayed
-[ "$(grep -c . $B/ns.saved)" = 12 ] && cmp -s $B/ns.saved $B/ns.replayed && ok "ns: the 12 lines of /proc/self/ns, run in an empty namespace (\`ns clean\`), build a namespace that prints the same 12 lines" \
+[ "$(grep -c . $B/ns.saved)" = 13 ] && cmp -s $B/ns.saved $B/ns.replayed && ok "ns: the 13 lines of /proc/self/ns, run in an empty namespace (\`ns clean\`), build a namespace that prints the same 13 lines" \
     || bad "ns: replay differs: $(grep -c . $B/ns.saved) lines saved, $(grep -c . $B/ns.replayed) replayed"
 grep -q '^3 11 82$' $S && grep -q '^4 14 109$' $S && ok "ns: /proc/PID/ns of a job started before a bind has 3 lines naming /tmp, the shell's own has 4" || bad "ns: the job's and the shell's /proc/<pid>/ns do not differ as expected"
 expect "ns: unmount removes the union" $S '^cat: cannot open /tmp/un/shared: .*file does not exist'
@@ -1586,6 +1586,15 @@ python3 -I tests/sd/partition_card.py $B $MACHINE > $B/partition-card.txt 2>&1; 
 cat $B/partition-card.txt
 np="$(grep -c '^\[part\] ok: ' $B/partition-card.txt)"
 [ $prc -eq 0 ] && [ "$np" = 12 ] && ok "a card with a partition table: $np checks" || bad "a card with a partition table: status $prc, $np of 12 checks ok"
+# The home directory on the card, for a board whose /home is memory
+# (tests/sd/home_card.py): /sd/home made and bound over /home at boot, files
+# and directories with long names written in ~, the card read on the PC and
+# carried to a new emulator; no card.
+echo "[test] --- 11d. the home directory on the card (tests/sd/home_card.py)"
+python3 -I tests/sd/home_card.py $B $MACHINE > $B/home-card.txt 2>&1; hrc=$?
+cat $B/home-card.txt
+nh="$(grep -c '^\[home\] ok: ' $B/home-card.txt)"
+[ $hrc -eq 0 ] && [ "$nh" -ge 21 ] && ok "home directory on the card: $nh checks" || bad "home directory on the card: status $hrc, $nh checks ok (21, or 22 where the PC has fsck.fat)"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

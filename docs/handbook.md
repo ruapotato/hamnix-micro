@@ -270,7 +270,8 @@ Step by step:
    (`arch/armv7m/switch.S`) enters the first thread. The boot stack
    becomes the handler stack from here on.
 7. **`init_main`** opens the console as descriptors 0, 1 and 2, writes
-   `/etc/passwd` (one user), makes `/home`, switches the console to raw
+   `/etc/passwd` (one user), makes `/home` (and binds the flash's or the
+   card's `home` over it when there is one: section 8.3), switches the console to raw
    mode (the shell does its own echo and line editing), and then loops:
    `proc_spawn("/bin/hamsh")`, wait for it, start another. The shell is an
    ordinary unprivileged process loaded from `/bin`.
@@ -1161,8 +1162,19 @@ whose data lives in chunks from the kernel heap (4 KiB; 1 KiB on the
 Feather), allocated as a file grows. This is the only writable file
 system on a board without a card or a flash chip, and it is RAM:
 everything in `/tmp`, `/etc` and `/home` is gone at reset (unless
-`/n/flash/home` is bound over `/home`, below), and competes with process starts for
+`/n/flash/home` or the card's `/sd/home` is bound over `/home`, below), and competes with process starts for
 the kernel heap (section 5.7).
+
+**`/sd`.** The FAT32 volume of the card (`fs/fat.ad`), mounted by the
+kernel before any process starts. Files and directories may have long
+names, also new ones (`mkdir` took 8.3 names only until 2026-12-11); a
+listing does not show a directory's `.` and `..` entries. There is no
+rename and no removing of a directory. **The home directory lives here**
+on a board without a flash file system (the Teensy 4.1): at boot the
+kernel makes `/sd/home` if the card has none and binds it over `/home`, so
+what is saved in `~` survives a restart; without a card `/home` is memory
+and the kernel says so in one line at boot
+([`namespaces.md`](namespaces.md), "The home directory").
 
 **`/bin`.** Read-only, no RAM: a read copies from the ROM table in the
 image. On the Feather a program started from `/bin` executes straight

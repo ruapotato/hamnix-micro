@@ -541,6 +541,33 @@ def _fat_attach() -> uint32:
     return 1
 
 
+# The home directory on the card (David, 2026-12-11: "a file written in the
+# home directory doesn't seem to save"): on a board whose /home is memory
+# (the Teensy 4.1: no flash file system) a card mounted at boot carries it.
+# /sd/home is made if the card has none, and bound over /home in the boot
+# namespace, before the first process starts: `cd`, `~`, the shell's history
+# file and whatever a program saves in the home directory are then on the
+# card (long names, directories: fs/fat.ad).  Returns 1 when /home is the
+# card's; 0: no card; -1: a card, but its home could not be made (a full or
+# damaged volume, a FILE named home): /home is left as it was.  While the card is
+# exported to a PC (/dev/sd/data open) /home answers "no FAT volume", as
+# /sd does.
+def vfs_card_home() -> int32:
+    if fat_mounted == 0:
+        return 0
+    mutex_lock(&fs_lock)
+    ok: uint32 = _fat_is_dir("home")
+    if ok == 0:
+        if fat_mkdir(_pc("home")) == 0:
+            ok = 1
+    mutex_unlock(&fs_lock)
+    if ok == 0:
+        return -1
+    if ns_add(0, "/home", "#f/home", 0, NS_BIND) < 0:
+        return -1
+    return 1
+
+
 # ---- the card as a block device: /dev/sd/data, /dev/sd/ctl -------------------
 # Opening /dev/sd/data EXPORTS the card (the USB drive function's usbdisk
 # does, docs/usb.md): its file system is taken away from the device first
@@ -2503,14 +2530,14 @@ def vfs_mkdir(path: Ptr[uint8]) -> int32:
     if _kind(&canon[0]) == FS_KIND_FLASH:
         return nv_mkdir(cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0]))))
     if _kind(&canon[0]) == FS_KIND_FAT and fat_mounted != 0:
-        # the card (2026-12-11): a directory with an 8.3 name
+        # the card (2026-12-11): a directory, with a long name if it needs one
         mutex_lock(&fs_lock)
         mk: int32 = fat_mkdir(_pc(vfs_fs_rel(_pc(&canon[0]))))
         mutex_unlock(&fs_lock)
         if mk == -2:
             return _err(EEXIST, "file exists")
         if mk == -3:
-            return _err(EINVAL, "FAT: a new directory's name must be 8.3")
+            return _err(EINVAL, "FAT: not a name a directory on the card can have")
         if mk != 0:
             return _err(ENOENT, "FAT: cannot make the directory (is its parent there, is the volume full?)")
         return 0

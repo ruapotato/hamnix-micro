@@ -255,10 +255,12 @@ def flashfs_start():
 #   /n/flash/etc   if it is a directory, is searched before /etc: the shell
 #                  runs /etc/hamsh.rc at its start, so /n/flash/etc/hamsh.rc
 #                  is the device's start-up script
-def flashfs_profile():
+# Returns 1 when /home is the flash's (the card's home is then not taken:
+# fs/hvfs.ad vfs_card_home).
+def flashfs_profile() -> uint32:
     r: NfRec
     if nf_mounted == 0:
-        return
+        return 0
     nv_enter()
     home: int32 = nf_stat("home", &r)
     if home == 1 and r.typ != T_DIR:
@@ -272,3 +274,4 @@ def flashfs_profile():
     if etc == 1:
         ns_add(0, "/etc", "#t/etc", 0, NS_BIND)
         ns_add(0, "/etc", "#n/etc", MBEFORE | MCREATE, NS_BIND)    # -bc: a new file in /etc is the flash's (a union needs a -c member for creates, 2026-12-11)
+    return cast[uint32](home == 1)

@@ -784,6 +784,8 @@ def fat_listdir(path: Ptr[char], buf: Ptr[uint8],
                         collected = collected + 1
                     else:
                         collected = 0
+                elif first_byte == 46 and (entry[1] == 32 or (entry[1] == 46 and entry[2] == 32)):
+                    collected = 0               # "." and "..", the first two entries of a directory FAT32 keeps: not listed, as on every other file system here
                 else:
                     done: uint32 = 0
                     if collected > 0 and _fat_lfn_checksum(entry) == seen_cksum:
@@ -1380,9 +1382,10 @@ def fat_mkdir(path: Ptr[char]) -> int32:
     # Hamnix Micro (2026-12-11): make the directory `path` (the parent must
     # be there).  One cluster, zeroed, with the "." and ".." entries FAT32
     # asks for (".." of a directory in the root names cluster 0), then the
-    # entry in the parent.  The name must be 8.3 (no long-name slots are
-    # made for a directory).  0; -1 an I/O error, no parent or a full
-    # volume; -2 the name exists; -3 the name is not 8.3.
+    # entry in the parent, with long-name slots when the name needs them
+    # (not 8.3, or in mixed case: as fat_create; until 2026-12-11 such a
+    # name was refused).  0; -1 an I/O error, no parent or a full volume;
+    # -2 the name exists; -3 the name cannot be a VFAT name.
     if fat_blockdev_slot < 0:
         return -1
     leaf: Array[256, uint8]
@@ -1397,7 +1400,11 @@ def fat_mkdir(path: Ptr[char]) -> int32:
     if _fat_find_leaf(parent_cluster, &leaf[0], &ex_lba, &ex_off, &ex_clu, &ex_size, &ex_dir) != 0:
         return -2
     target83: Array[11, uint8]
-    if _fat_leaf_needs_lfn(&leaf[0]) != 0 or fat_name_to_83(cast[Ptr[char]](&leaf[0]), &target83[0]) == 0:
+    long: int32 = _fat_leaf_needs_lfn(&leaf[0])
+    if long != 0:
+        if _fat_long_name_ok(&leaf[0]) == 0:
+            return -3
+    elif fat_name_to_83(cast[Ptr[char]](&leaf[0]), &target83[0]) == 0:
         return -3
     nc: uint64 = _fat_alloc_cluster()
     if nc == 0:
@@ -1419,6 +1426,11 @@ def fat_mkdir(path: Ptr[char]) -> int32:
     if _fat_write_dir_entry(lba0, 32, &dots[0], 0x10, up, 0) != 0:
         _fat_set_cluster(nc, 0)
         return -1
+    if long != 0:
+        if _fat_put_long_entry(parent_cluster, &leaf[0], 0x10, nc) != 0:
+            _fat_set_cluster(nc, 0)
+            return -1
+        return 0
     slot_lba: uint64 = 0
     slot_off: uint64 = 0
     if _fat_dir_find_free_slot(parent_cluster, &slot_lba, &slot_off) == 0:
@@ -1901,12 +1913,25 @@ def _fat_chunk_for_slot(name: Ptr[char], namelen: uint64,
         k = k + 1
 
 
+# May `leaf` be a VFAT long name?  Not empty, not "." or "..", no control
+# character and none of the characters VFAT reserves (" * / : < > ? \ |),
+# and it does not end in a space or a dot (Windows drops those).
+def _fat_long_name_ok(leaf: Ptr[uint8]) -> int32:
+    n: uint64 = 0
+    while leaf[n] != 0:
+        c: uint8 = leaf[n]
+        if c < 32 or c == 34 or c == 42 or c == 47 or c == 58 or c == 60 or c == 62 or c == 63 or c == 92 or c == 124 or c == 127:
+            return 0
+        n = n + 1
+    if n == 0 or leaf[n - 1] == 32 or leaf[n - 1] == 46:
+        return 0
+    return 1
+
+
 def _fat_create_long(path: Ptr[char]) -> int32:
-    # Create an empty file at `path` whose leaf needs an LFN. Generates
-    # a unique 8.3 alias, writes the reverse-order LFN slot chain plus
-    # the real 8.3 entry into a contiguous run of directory slots, and
-    # allocates a first data cluster. Returns 0 on success, -1 on
-    # failure.
+    # Create an empty file at `path` whose leaf needs an LFN: a first
+    # data cluster, then the entry (_fat_put_long_entry). Returns 0 on
+    # success, -1 on failure.
     if fat_blockdev_slot < 0:
         return -1
     leaf: Array[256, uint8]
@@ -1914,6 +1939,27 @@ def _fat_create_long(path: Ptr[char]) -> int32:
         path, &leaf[0])
     if parent_cluster == 0:
         return -1
+    if leaf[0] == 0:
+        return -1
+    new_cluster: uint64 = _fat_alloc_cluster()
+    if new_cluster == 0:
+        return -1
+    if _fat_zero_cluster(new_cluster) != 0:
+        _fat_set_cluster(new_cluster, 0)
+        return -1
+    if _fat_put_long_entry(parent_cluster, &leaf[0], 0x20, new_cluster) != 0:
+        _fat_set_cluster(new_cluster, 0)
+        return -1
+    return 0
+
+
+def _fat_put_long_entry(parent_cluster: uint64, leaf: Ptr[uint8], attr: uint8, first_cluster: uint64) -> int32:
+    # The directory entry of a file or a directory (attr 0x20, 0x10) whose
+    # name needs an LFN, in the directory parent_cluster: generates a
+    # unique 8.3 alias, writes the reverse-order LFN slot chain plus the
+    # real 8.3 entry, naming first_cluster, into a contiguous run of
+    # directory slots.  0 on success, -1 on failure (the caller frees
+    # the cluster).
     namelen: uint64 = 0
     while leaf[namelen] != 0:
         namelen = namelen + 1
@@ -1921,7 +1967,7 @@ def _fat_create_long(path: Ptr[char]) -> int32:
         return -1
     # Generate a unique short alias for this directory.
     if _fat_unique_short_alias(parent_cluster,
-                               cast[Ptr[char]](&leaf[0]),
+                               cast[Ptr[char]](leaf),
                                &_lfn_name83[0]) == 0:
         printk0("fat: lfn: no unique short alias\n")
         return -1
@@ -1929,24 +1975,15 @@ def _fat_create_long(path: Ptr[char]) -> int32:
     # Number of LFN slots = ceil(namelen / 13).
     nslots: uint64 = (namelen + 12) / 13
     total_slots: uint64 = nslots + 1             # + the real 8.3 entry
-    # Allocate the file's first data cluster up front.
-    new_cluster: uint64 = _fat_alloc_cluster()
-    if new_cluster == 0:
-        return -1
-    if _fat_zero_cluster(new_cluster) != 0:
-        _fat_set_cluster(new_cluster, 0)
-        return -1
     # Find a contiguous run of `total_slots` free 32-byte slots in
     # directory-entry order, crossing cluster boundaries via the FAT
     # chain (growing the directory on exhaustion). _lfn_run_* receive
     # each slot's location.
     if total_slots > 64:
-        _fat_set_cluster(new_cluster, 0)
         return -1
     if _fat_find_slot_run(parent_cluster, total_slots,
                           &_lfn_run_lba[0], &_lfn_run_off[0]) == 0:
         printk0("fat: lfn: no contiguous dir slots\n")
-        _fat_set_cluster(new_cluster, 0)
         return -1
     # Write the LFN slots in REVERSE order: the highest ordinal is the
     # FIRST physical slot and carries the 0x40 last-logical marker.
@@ -1954,20 +1991,18 @@ def _fat_create_long(path: Ptr[char]) -> int32:
     s: uint64 = 0
     while s < nslots:
         ordinal: uint64 = nslots - s             # nslots..1
-        _fat_chunk_for_slot(cast[Ptr[char]](&leaf[0]), namelen,
+        _fat_chunk_for_slot(cast[Ptr[char]](leaf), namelen,
                             ordinal, &_lfn_chunk[0])
         seq: uint8 = cast[uint8](ordinal & 0xFF)
         if s == 0:
             seq = cast[uint8](seq | LFN_LAST_MASK)
         if _fat_write_lfn_slot(_lfn_run_lba[s], _lfn_run_off[s], seq,
                                checksum, &_lfn_chunk[0]) != 0:
-            _fat_set_cluster(new_cluster, 0)
             return -1
         s = s + 1
     # Finally the real 8.3 entry in the last slot of the run.
     if _fat_write_dir_entry(_lfn_run_lba[nslots], _lfn_run_off[nslots],
-                            &_lfn_name83[0], 0x20, new_cluster, 0) != 0:
-        _fat_set_cluster(new_cluster, 0)
+                            &_lfn_name83[0], attr, first_cluster, 0) != 0:
         return -1
     return 0
 

@@ -380,8 +380,7 @@ linked. A C file works the same way (`user/progs/crel.c`).
   heap that grows while a command needs more and shrinks when it is
   done); on the retired Feather its old version was a 28 KB block at the
   prompt ([`docs/shell-memory.md`](docs/shell-memory.md)).
-- FAT: FAT32 only, new names 8.3 only, no `mkdir`, no rename, no redirection
-  to a file on it, one volume.
+- FAT: FAT32 only, no rename, no removing of a directory, one volume.
 - A thread that faults while it holds a kernel lock no longer blocks the
   system, but what the lock protected may be half-updated.
 - A kernel-stack frame larger than the 1 KB guard can step over it.

@@ -42,7 +42,7 @@ from any other related project.
 | `lib/regex.ad` | `lib/regex.ad` | table sizes come from the board (board.progs) |
 | `lib/hamcomplete.ad` | `lib/hamcomplete.ad` | as taken |
 | `lib/passwd/passwd.ad` | `lib/passwd/passwd.ad` | table size comes from the board (board.progs) |
-| `fs/fat.ad` | `fs/fat.ad` | 8.3 conversion refuses a name that is not 8.3 (it cut it); create, write and remove find an entry by its long or short name, create makes long-name slots, remove removes them; names up to 255 (2026-12-04); `fat_mkdir`: a directory with an 8.3 name (2026-12-11) |
+| `fs/fat.ad` | `fs/fat.ad` | 8.3 conversion refuses a name that is not 8.3 (it cut it); create, write and remove find an entry by its long or short name, create makes long-name slots, remove removes them; names up to 255 (2026-12-04); `fat_mkdir`: a directory, with long-name slots when its name needs them (`_fat_put_long_entry`, split from `_fat_create_long`); `fat_listdir` leaves out a directory's `.` and `..` entries (2026-12-11) |
 | `user/hamnix/mv.ad` | `user/mv.ad` | as taken |
 | `user/hamnix/touch.ad` | `user/touch.ad` | as taken |
 | `user/hamnix/tail.ad` | `user/tail.ad` | as taken |

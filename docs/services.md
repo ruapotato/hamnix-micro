@@ -108,8 +108,8 @@ hamsh$ init default 5            # this board boots to 5 from now on (below)
   when it exists, `init default N` uses it without a change.
 * **Directories on the card.** `mkdir` works on `/sd` since 2026-12-11
   (`fs/fat.ad`, `fat_mkdir`; it was "read-only file system"): the new
-  directory's name must be 8.3 (`etc`, `music`, `LOGS.OLD`); files in it
-  may have long names. Removing a directory from the card is still not
+  directory's name may be long, as a file's (`My Projects`; 8.3 only
+  until the home directory moved to the card the same day). Removing a directory from the card is still not
   supported. The driver does not keep FAT32's free-cluster hint up to date
   (it never did, for files either): `fsck.fat` reports "Free cluster
   summary wrong" and nothing else on a card it has written.

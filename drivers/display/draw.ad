@@ -47,13 +47,25 @@
 #   glyphs x y "string" #RRGGBB      6 x 13 text, y the top of the cells
 #   big    x y s "string" #RRGGBB    the 6 x 13 font s times (2..8) as large,
 #                                    y the top
+#   small  x y p f "string" #RRGGBB  4 x 6 text (the letters 3 x 5 and a
+#                                    descender row), y the top of the cells;
+#                                    the cell of character i begins at
+#                                    x + (f + i * p) / 256, rounded down: p
+#                                    is the pitch (256..4096: 1 to 16
+#                                    pixels) and f the first cell's fraction
+#                                    (0..255), both in 1/256 pixel.  For a
+#                                    scaled-down picture of 6 x 13 text:
+#                                    p = 6 * 256 * scale keeps the columns
+#                                    where the scaled layout has them (flick's
+#                                    cards: lib/flick/sb.ad)
 #   icon   x y NAME #RRGGBB[AA]      an icon of drivers/display/icons.c in
 #                                    that colour (its mask is the coverage)
 #   clip   x y w h                   the ops after it draw inside this
 #                                    rectangle only (`clip 0 0 W H`: all)
 #   # ...                            a comment; empty lines are skipped
 # Text is ink only (no background); the font is the public-domain misc-fixed
-# 6x13 the console uses.  Whatever no op covers is black.  Ops are drawn in
+# 6x13 the console uses, `small`'s the misc-fixed 4x6 (drivers/display/
+# font4x6.c).  Whatever no op covers is black.  Ops are drawn in
 # order, later ones over earlier ones; everything is clipped to the screen.
 #
 # At `commit` the new list is parsed (a line that is not an op: EINVAL,
@@ -84,6 +96,7 @@ from drivers.display.ccon import ccon_hold
 from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft6336_idle, ft_wq, ft_swap
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
+extern "C" def hmicro_font4x6(c: uint32) -> Ptr[uint8]
 extern "C" def hmicro_icon_find(s: Ptr[uint8], n: uint32) -> int32
 extern "C" def hmicro_icon_w(i: uint32) -> uint32
 extern "C" def hmicro_icon_h(i: uint32) -> uint32
@@ -102,11 +115,12 @@ DRAW_LINE: uint32 = 6
 DRAW_BIG: uint32 = 7
 DRAW_ICON: uint32 = 8
 DRAW_CLIP: uint32 = 9
+DRAW_SMALL: uint32 = 10
 
 
 # One op.  Lines keep their second end in w, h.  t: stroke or line
 # thickness, rfill radius, big scale.  s, n: text offset and length in the
-# list's text; icon number in s.
+# list's text; icon number in s.  small: its pitch in pad, its fraction in e.
 class DrawOp:
     kind: uint8
     t: uint8
@@ -370,6 +384,8 @@ def _line(txt: Ptr[uint8], a: uint32, b: uint32, o: Ptr[DrawOp]) -> int32:
         k = DRAW_GLYPHS
     elif _word(&s, "big") != 0:
         k = DRAW_BIG
+    elif _word(&s, "small") != 0:
+        k = DRAW_SMALL
     elif _word(&s, "icon") != 0:
         k = DRAW_ICON
     elif _word(&s, "clip") != 0:
@@ -401,6 +417,8 @@ def _line(txt: Ptr[uint8], a: uint32, b: uint32, o: Ptr[DrawOp]) -> int32:
     w: int32 = 0
     h: int32 = 13
     t: int32 = 0
+    pitch: int32 = 0
+    frac: int32 = 0
     if k == DRAW_FILL or k == DRAW_STROKE or k == DRAW_RFILL or k == DRAW_LINE:
         w = _int(&s, &ok[0])
         h = _int(&s, &ok[0])
@@ -421,6 +439,16 @@ def _line(txt: Ptr[uint8], a: uint32, b: uint32, o: Ptr[DrawOp]) -> int32:
                 sn[0] = 0
                 w = cast[int32](hmicro_icon_w(so[0]))
                 h = cast[int32](hmicro_icon_h(so[0]))
+    elif k == DRAW_SMALL:
+        pitch = _int(&s, &ok[0])
+        frac = _int(&s, &ok[0])
+        if pitch < 256 or pitch > 4096 or frac < 0 or frac > 255:
+            ok[0] = 0
+        _string(&s, &so[0], &sn[0], &ok[0])
+        w = 0
+        if sn[0] != 0:
+            w = ((frac + cast[int32](sn[0] - 1) * pitch) >> 8) + 4
+        h = 6
     else:
         if k == DRAW_BIG:
             t = _int(&s, &ok[0])
@@ -441,14 +469,14 @@ def _line(txt: Ptr[uint8], a: uint32, b: uint32, o: Ptr[DrawOp]) -> int32:
     o[0].kind = cast[uint8](k)
     o[0].t = cast[uint8](t)
     o[0].a = cast[uint8](al[0])
-    o[0].e = 0
+    o[0].e = cast[uint8](frac)
     o[0].x = cast[int16](x)
     o[0].y = cast[int16](y)
     o[0].w = cast[int16](w)
     o[0].h = cast[int16](h)
     o[0].s = cast[uint16](so[0])
     o[0].n = cast[uint16](sn[0])
-    o[0].pad = 0
+    o[0].pad = cast[uint16](pitch)
     return 1
 
 
@@ -485,7 +513,9 @@ def _same(a: Ptr[DrawOp], at: Ptr[uint8], b: Ptr[DrawOp], bt: Ptr[uint8]) -> uin
         return 0
     if a[0].t != b[0].t or a[0].rgb != b[0].rgb or a[0].a != b[0].a or a[0].n != b[0].n:
         return 0
-    if a[0].kind != cast[uint8](DRAW_BIG):
+    if a[0].e != b[0].e or a[0].pad != b[0].pad:
+        return 0
+    if a[0].kind != cast[uint8](DRAW_BIG) and a[0].kind != cast[uint8](DRAW_SMALL):
         return cast[uint32](a[0].s == b[0].s)
     i: uint32 = 0
     while i < cast[uint32](a[0].n):
@@ -800,6 +830,47 @@ def _text(o: Ptr[DrawOp], txt: Ptr[uint8]):
         i = i + 1
 
 
+# Small text (4 x 6), ink only, the cells at a pitch in 1/256 pixel.
+def _small(o: Ptr[DrawOp], txt: Ptr[uint8]):
+    oy: int32 = cast[int32](o[0].y)
+    r0: int32 = _max(0, bw_y0 - oy)
+    r1: int32 = _min(6, bw_y1 - oy)
+    if r0 >= r1:
+        return
+    pb: Ptr[uint8] = cast[Ptr[uint8]](dr_band)
+    stride: int32 = b_stride
+    hi: uint8 = cast[uint8](o[0].rgb >> 8)
+    lo: uint8 = cast[uint8](o[0].rgb)
+    at: int32 = cast[int32](o[0].e)
+    pitch: int32 = cast[int32](o[0].pad)
+    i: uint32 = 0
+    while i < cast[uint32](o[0].n):
+        cx: int32 = cast[int32](o[0].x) + (at >> 8)
+        at = at + pitch
+        if cx >= bw_x1:
+            break
+        if cx + 4 > bw_x0:
+            ch: uint32 = cast[uint32](txt[cast[uint32](o[0].s) + i])
+            if ch < 32 or ch > 126:
+                ch = 63
+            g: Ptr[uint8] = hmicro_font4x6(ch)
+            r: int32 = r0
+            while r < r1:
+                bits: uint32 = cast[uint32](g[r])
+                b: int32 = 0
+                while bits != 0 and b < 4:
+                    if (bits & 0x80) != 0:
+                        xx: int32 = cx + b
+                        if xx >= bw_x0 and xx < bw_x1:
+                            k: uint32 = cast[uint32](((oy + r - bo_y0) * stride + (xx - bo_x0)) * 2)
+                            pb[k] = hi
+                            pb[k + 1] = lo
+                    bits = (bits << 1) & 0xFF
+                    b = b + 1
+                r = r + 1
+        i = i + 1
+
+
 def _icon(o: Ptr[DrawOp]):
     ox: int32 = cast[int32](o[0].x)
     oy: int32 = cast[int32](o[0].y)
@@ -869,6 +940,8 @@ def _band(wx0: int32, wx1: int32, by0: int32, by1: int32):
                 _line_draw(o)
             elif k == DRAW_ICON:
                 _icon(o)
+            elif k == DRAW_SMALL:
+                _small(o, _cur())
             else:
                 _text(o, _cur())
         i = i + 1

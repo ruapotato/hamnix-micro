@@ -41,6 +41,7 @@ from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_touch2, ft
 from drivers.input.ft6336 import ft_idle, ft6336_probe, ft6336_poll, ft6336_event_text, ft6336_ctl, ft6336_ctl_text, ft6336_pending, ft_chip, ft_vendor, ft_present, ft_dropped, ft_errors, ft_down
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
+extern "C" def hmicro_font4x6(c: uint32) -> Ptr[uint8]
 
 LPSPI3_T: uint64 = 0x4039C000
 LPI2C1_T: uint64 = 0x403F0000
@@ -692,6 +693,42 @@ def _big_at(x: uint32, y: uint32, ch: uint32, s: uint32, fg: uint32, bg: uint32)
     return 1
 
 
+# A string of the small font (4 x 6) with its top left at (x, y), the cell of
+# character i at x + (f + i * p) / 256: every pixel of every cell, ink or not.
+def _small_at(x: uint32, y: uint32, p: uint32, f: uint32, s: Ptr[uint8], fg: uint32, bg: uint32) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0:
+        g: Ptr[uint8] = hmicro_font4x6(cast[uint32](s[i]))
+        cx: uint32 = x + ((f + i * p) >> 8)
+        r: uint32 = 0
+        while r < 6:
+            b: uint32 = 0
+            while b < 4:
+                want: uint32 = bg
+                if (cast[uint32](g[r]) & (0x80 >> b)) != 0:
+                    want = fg
+                if sm_px(cx + b, y + r) != want:
+                    return 0
+                b = b + 1
+            r = r + 1
+        i = i + 1
+    return 1
+
+
+# Pixels of colour c in the rectangle.
+def _count(x: uint32, y: uint32, w: uint32, h: uint32, c: uint32) -> uint32:
+    n: uint32 = 0
+    yy: uint32 = y
+    while yy < y + h:
+        xx: uint32 = x
+        while xx < x + w:
+            if sm_px(xx, yy) == c:
+                n = n + 1
+            xx = xx + 1
+        yy = yy + 1
+    return n
+
+
 def evtext(want: Ptr[uint8]) -> uint32:
     l: uint64 = draw_event_text(&evbuf[0], 64)
     r: uint32 = same_str(&evbuf[0], l, want)
@@ -753,6 +790,29 @@ def test_draw2():
     check(cast[uint32](draw_commit() == -22), "draw: an unknown icon: EINVAL")
     scene("big 0 0 9 \"x\" #ffffff\n")
     check(cast[uint32](draw_commit() == -22), "draw: big at scale 9: EINVAL")
+    # the small font (a card's preview in flick: lib/flick/sb.ad)
+    scene("fill 0 0 320 480 #000000\nsmall 10 20 1024 0 \"hamsh$ ls /bin | Agjy\" #ffffff\nsmall 10 40 1189 128 \"The quick brown fox jumps over the lazy dog 0123456789\" #00ff00\nfill 0 100 320 20 #0000ff\nsmall 300 107 1536 255 \"edge|\" #ffff00\n")
+    check(cast[uint32](draw_commit() == 0) & _small_at(10, 20, 1024, 0, "hamsh$ ls /bin | Agjy", 0xFFFF, 0), "draw: small: the 4 x 6 font at a pitch of 4 pixels, top left (10,20), pixel for pixel, ink only")
+    check(_small_at(10, 40, 1189, 128, "The quick brown fox jumps over the lazy dog 0123456789", 0x07E0, 0), "draw: small: a pitch of 1189/256 pixels (6 x 13 text scaled by 0.775) from a fraction of 128: character i at 10 + (128 + 1189 i) / 256, all 54")
+    check(cast[uint32](_count(0, 14, 320, 6, 0) == 320 * 6 and _count(0, 26, 320, 14, 0) == 320 * 14 and _count(0, 46, 320, 54, 0) == 320 * 54), "draw: small: nothing outside the two lines' rows")
+    check(cast[uint32](_count(300, 107, 20, 6, 0xFFE0) == 30 and _count(0, 100, 320, 20, 0xFFE0) == 30 and _count(0, 100, 320, 20, 0x001F) == 320 * 20 - 30 and sm_errors == 0), "draw: small: over a fill, off the right edge (cells at 300, 306, 312, 318): the pixels on the screen drawn, the rest clipped")
+    p0 = sm_pixels
+    scene("fill 0 0 320 480 #000000\nsmall 10 20 1024 0 \"hamsh$ ls /dev | Agjy\" #ffffff\nsmall 10 40 1189 128 \"The quick brown fox jumps over the lazy dog 0123456789\" #00ff00\nfill 0 100 320 20 #0000ff\nsmall 300 107 1536 255 \"edge|\" #ffff00\n")
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 84 * 6) & _small_at(10, 20, 1024, 0, "hamsh$ ls /dev | Agjy", 0xFFFF, 0), "draw: small: its text changed: only its 84 x 6 pixels are sent again")
+    p0 = sm_pixels
+    scene("fill 0 0 320 480 #000000\nsmall 10 20 1024 0 \"hamsh$ ls /dev | Agjy\" #ffffff\nsmall 10 40 1189 129 \"The quick brown fox jumps over the lazy dog 0123456789\" #00ff00\nfill 0 100 320 20 #0000ff\nsmall 300 107 1536 255 \"edge|\" #ffff00\n")
+    draw_commit()
+    check(cast[uint32](sm_pixels - p0 == 250 * 6) & _small_at(10, 40, 1189, 129, "The quick brown fox jumps over the lazy dog 0123456789", 0x07E0, 0), "draw: small: its fraction changed: the line (250 x 6 pixels) drawn again")
+    scene("small 0 0 255 0 \"x\" #ffffff\n")
+    r1: int64 = draw_commit()
+    scene("small 0 0 4097 0 \"x\" #ffffff\n")
+    r2: int64 = draw_commit()
+    scene("small 0 0 1024 256 \"x\" #ffffff\n")
+    r3: int64 = draw_commit()
+    scene("small 0 0 1024 \"x\" #ffffff\n")
+    check(cast[uint32](r1 == -22 and r2 == -22 and r3 == -22 and draw_commit() == -22), "draw: small: a pitch below 256 or over 4096, a fraction over 255, no fraction: EINVAL")
+    dump_panel("small")
     # the event file
     while draw_event_text(&evbuf[0], 64) != 0:
         p0 = p0

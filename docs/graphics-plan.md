@@ -381,6 +381,14 @@ are not for it.
 
 ### 4.4 Stage b: the draw device and touch
 
+**Status (2026-12-11):** a second font for scaled-down text, the
+public-domain misc-fixed 4x6 (`third_party/misc-fixed-4x6`, 570 bytes of
+flash), and its op: `small x y p f "string" #RRGGBB`, y the top of the
+cells, the cell of character i at x + (f + i x p) / 256 (p the pitch,
+256..4096, and f the first cell's fraction, 0..255, in 1/256 pixel): a
+fractional pitch keeps the columns of 6 x 13 text where a scaled layout
+has them (p = 6 x 256 x scale). flick's cards use it
+([`flick-micro.md`](flick-micro.md), section 2). `clip` is done too.
 **Status (2026-12-01, later):** the shell of [`flick-micro.md`](flick-micro.md)
 runs on `/dev/draw` in the emulator: portrait, `rfill`, `line`, `big`,
 `icon`, alpha, up to four damage rectangles and the event file

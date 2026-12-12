@@ -1579,6 +1579,13 @@ python3 -I tests/sd/runlevel_card.py $B $MACHINE > $B/runlevel-card.txt 2>&1; cr
 cat $B/runlevel-card.txt
 nc="$(grep -c '^\[card\] ok: ' $B/runlevel-card.txt)"
 [ $crc -eq 0 ] && [ "$nc" = 18 ] && ok "default runlevel on the card: $nc checks" || bad "default runlevel on the card: status $crc, $nc of 18 checks ok"
+# A card as sold: a partition table and the FAT32 volume in a partition
+# (tests/sd/partition_card.py).
+echo "[test] --- 11c. a card with a partition table (tests/sd/partition_card.py)"
+python3 -I tests/sd/partition_card.py $B $MACHINE > $B/partition-card.txt 2>&1; prc=$?
+cat $B/partition-card.txt
+np="$(grep -c '^\[part\] ok: ' $B/partition-card.txt)"
+[ $prc -eq 0 ] && [ "$np" = 12 ] && ok "a card with a partition table: $np checks" || bad "a card with a partition table: status $prc, $np of 12 checks ok"
 fi
 if want 12; then
 echo "[test] === 12. the shell and the programs answer as version 0.8 did; no limit is lower; memory refused (tests/shell/diff, tests/shell/oom_inject.sh)"

@@ -1201,8 +1201,12 @@ a pin's GPIO file refuses writes while it does.  [`devices.md`](devices.md),
 
 **`/sd`.** Hamnix's FAT32 code over a block device
 (`kernel/block/blk.ad`). On the QEMU boards the device is a RAM disk the
-emulator preloads; on the Teensy it is the SD card driver (untested on a
-card); the Feather has none. Names are VFAT's: a long name (up to 255
+emulator preloads; on the Teensy it is the SD card driver (on the board
+2026-12-11: a 32 GB card as sold, read and written); the Feather has none.
+The volume is the whole device, or the first FAT32 partition (type 0Bh or
+0Ch) of an MBR partition table, which is how cards are sold; a GPT table,
+exFAT (cards of 64 GB and more as sold) and FAT16 are not read, and the
+kernel's log says which it found (`grep fat: /dev/kmesg`). Names are VFAT's: a long name (up to 255
 characters) has long-name slots before its 8.3 entry, a name is found by
 its long or its short name, ignoring case, and a name in mixed case is
 kept with long-name slots. (Until 2026-12-04 a name longer than 8.3 was cut

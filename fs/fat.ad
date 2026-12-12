@@ -76,6 +76,8 @@ fat_sectors_per_fat:  uint64 = 0
 fat_root_cluster:     uint64 = 0
 fat_data_start_lba:   uint64 = 0
 fat_fat_start_lba:    uint64 = 0
+fat_part_lba:         uint64 = 0        # where the volume starts on the device (0: no partition table)
+fat_volume_sectors:   uint64 = 0        # the volume's size from its boot sector (0: not said)
 
 
 # Buffers used during read. Allocated once (.bss) — no per-call
@@ -139,12 +141,48 @@ def fat_init(slot: int32) -> int32:
         printk0("fat: bad boot signature\n")
         _fat_bufs_free()
         return -1
+    # A card as sold has a partition table in sector 0 (an MBR) and the
+    # volume in a partition; one made with mformat or by this system's
+    # tools may be a bare volume from sector 0.  A boot sector says 512
+    # bytes a sector at offset 11; an MBR has code or zeros there.  The
+    # first FAT32 partition of the four is the volume (types 0Bh, 0Ch).
+    fat_part_lba = 0
     bytes_per_sector: uint64 = cast[uint64](_read_u16_le(
         cast[Ptr[uint8]](cast[uint64](p) + 11)))
     if bytes_per_sector != SECTOR_SIZE:
-        printk1("fat: unsupported sector size %d\n", bytes_per_sector)
-        _fat_bufs_free()
-        return -1
+        base: uint64 = 0
+        other: uint64 = 0
+        k: uint64 = 0
+        while k < 4 and base == 0:
+            e: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](p) + 446 + k * 16)
+            start: uint64 = cast[uint64](_read_u32_le(cast[Ptr[uint8]](cast[uint64](e) + 8)))
+            if (e[4] == 0x0B or e[4] == 0x0C) and start != 0:
+                base = start
+            elif e[4] != 0:
+                other = cast[uint64](e[4])
+            k = k + 1
+        if base == 0:
+            if other == 0xEE:
+                printk0("fat: a GPT partition table: not supported (use an MBR table or a bare FAT32 volume)\n")
+            elif other == 0x07:
+                printk0("fat: the partition is exFAT or NTFS (type 07h): not supported; format it FAT32\n")
+            elif other != 0:
+                printk1("fat: no FAT32 partition in the partition table (found type %d)\n", other)
+            else:
+                printk0("fat: no FAT32 volume and no partition table\n")
+            _fat_bufs_free()
+            return -1
+        if blk_read_sectors(slot, base, 1, &fat_sector_buf[0]) != 0:
+            printk0("fat: failed to read the partition's boot sector\n")
+            _fat_bufs_free()
+            return -1
+        bytes_per_sector = cast[uint64](_read_u16_le(
+            cast[Ptr[uint8]](cast[uint64](p) + 11)))
+        if p[510] != 0x55 or p[511] != 0xAA or bytes_per_sector != SECTOR_SIZE:
+            printk1("fat: the partition at sector %d holds no FAT32 volume\n", base)
+            _fat_bufs_free()
+            return -1
+        fat_part_lba = base
 
     fat_blockdev_slot    = slot
     fat_sectors_per_clu  = cast[uint64](p[13])
@@ -156,8 +194,13 @@ def fat_init(slot: int32) -> int32:
     fat_root_cluster     = cast[uint64](_read_u32_le(
         cast[Ptr[uint8]](cast[uint64](p) + 44)))
 
-    fat_fat_start_lba    = fat_reserved_sectors
-    fat_data_start_lba   = fat_reserved_sectors \
+    fat_volume_sectors   = cast[uint64](_read_u32_le(
+        cast[Ptr[uint8]](cast[uint64](p) + 32)))
+
+    # Every sector number the driver uses is the device's: the partition's
+    # start is in both.
+    fat_fat_start_lba    = fat_part_lba + fat_reserved_sectors
+    fat_data_start_lba   = fat_fat_start_lba \
                          + fat_num_fats * fat_sectors_per_fat
 
     # Bind this volume at /mnt in the VFS mount table so vfs_open/listdir/
@@ -876,10 +919,13 @@ def _fat_total_clusters() -> uint64:
     # Number of data clusters the volume holds — used to bound the
     # allocator's scan so it never indexes a FAT entry past the
     # on-disk FAT.
-    data_sectors: uint64 = blk_capacity_sectors(fat_blockdev_slot)
-    if data_sectors <= fat_data_start_lba:
+    # The volume ends where its boot sector says, and never past the device.
+    end: uint64 = blk_capacity_sectors(fat_blockdev_slot)
+    if fat_volume_sectors != 0 and fat_part_lba + fat_volume_sectors < end:
+        end = fat_part_lba + fat_volume_sectors
+    if end <= fat_data_start_lba:
         return 0
-    data_sectors = data_sectors - fat_data_start_lba
+    data_sectors: uint64 = end - fat_data_start_lba
     return data_sectors / fat_sectors_per_clu
 
 

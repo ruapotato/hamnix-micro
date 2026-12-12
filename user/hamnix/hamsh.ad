@@ -9920,19 +9920,91 @@ def svc_enter_runlevel(level: int32):
     svc_enter_runlevel_q(level, 0)
 
 
+def _runlevel_file(path: Ptr[uint8]) -> int32:
+    # the default runlevel a file names: its first character if that is
+    # 1..5, else 0 (no file, an empty one, anything else)
+    fd: int32 = sys_open(cast[Ptr[char]](path))
+    if fd < 0:
+        return 0
+    b: Array[4, uint8]
+    b[0] = 0
+    n: int64 = sys_read(fd, &b[0], 1)
+    sys_close(fd)
+    if n == 1 and b[0] >= 49 and b[0] <= 53:
+        return cast[int32](b[0]) - 48
+    return 0
+
+
 def svc_boot_runlevel():
-    # The boot shell, after /etc/hamsh.rc: the default runlevel, the first
-    # character of /etc/runlevel if it is 1..5, else 3.
-    level: int32 = SVC_DEFAULT_RUNLEVEL
-    fd: int32 = sys_open(cast[Ptr[char]]("/etc/runlevel"))
-    if fd >= 0:
-        b: Array[4, uint8]
-        b[0] = 0
-        n: int64 = sys_read(fd, &b[0], 1)
-        sys_close(fd)
-        if n == 1 and b[0] >= 49 and b[0] <= 53:
-            level = cast[int32](b[0]) - 48
+    # The boot shell, after /etc/hamsh.rc: the default runlevel, from the
+    # first of /etc/runlevel (the board's own where /etc has a flash member)
+    # and /sd/etc/runlevel (the card: the board's store where it has no
+    # flash file system) that names a level 1..5; else 3.  The card was
+    # mounted, or found missing, by the kernel before any process started.
+    level: int32 = _runlevel_file("/etc/runlevel")
+    if level == 0:
+        level = _runlevel_file("/sd/etc/runlevel")
+    if level == 0:
+        level = SVC_DEFAULT_RUNLEVEL
     svc_enter_runlevel_q(level, 1)
+
+
+def svc_default_show() -> int32:
+    # `init default`: the default runlevel and where it comes from
+    lv: int32 = _runlevel_file("/etc/runlevel")
+    write_cstr1("default runlevel ")
+    if lv != 0:
+        write_cstr1(render_int(cast[int64](lv)))
+        if _runlevel_file("/n/flash/etc/runlevel") == lv:
+            write_cstr1(" (/etc/runlevel, on the flash)\n")
+            return 0
+        write_cstr1(" (/etc/runlevel, in memory: until the next restart; then ")
+        lv = _runlevel_file("/sd/etc/runlevel")
+        if lv != 0:
+            write_cstr1(render_int(cast[int64](lv)))
+            write_cstr1(" from /sd/etc/runlevel)\n")
+        else:
+            write_cstr1("3, built in)\n")
+        return 0
+    lv = _runlevel_file("/sd/etc/runlevel")
+    if lv != 0:
+        write_cstr1(render_int(cast[int64](lv)))
+        write_cstr1(" (/sd/etc/runlevel, on the card)\n")
+        return 0
+    write_cstr1("3 (built in: no /etc/runlevel, no /sd/etc/runlevel)\n")
+    return 0
+
+
+def svc_default_set(arg: Ptr[uint8]) -> int32:
+    # `init default N`: N kept where it lasts on this board: the flash
+    # member of /etc if there is one (/n/flash/etc, which the next boot
+    # puts before /etc), else the card (/sd/etc, made if it is not there).
+    if arg[0] < 49 or arg[0] > 53 or arg[1] != 0:
+        errstr_set("the default runlevel is 1..5 (init default N)")
+        return 1
+    where: Ptr[uint8] = cast[Ptr[uint8]]("/etc/runlevel on the flash (/n/flash/etc/runlevel)")
+    fd: int32 = sys_open_write(cast[Ptr[char]]("/n/flash/etc/runlevel"))
+    if fd < 0:
+        sys_mkdir(cast[Ptr[uint8]]("/sd/etc"))
+        fd = sys_open_write(cast[Ptr[char]]("/sd/etc/runlevel"))
+        where = cast[Ptr[uint8]]("/sd/etc/runlevel on the card")
+    if fd < 0:
+        errstr_set("default: nowhere to keep it: /etc has no flash member (no /n/flash/etc) and there is no card at /sd")
+        return 1
+    b: Array[4, uint8]
+    b[0] = arg[0]
+    b[1] = 10
+    n: int64 = sys_write(fd, &b[0], 2)
+    sys_close(fd)
+    if n != 2:
+        errstr_set("default: could not write the file")
+        return 1
+    write_cstr1("init: default runlevel ")
+    write_cstr1(arg)
+    write_cstr1(" written to ")
+    write_cstr1(where)
+    write_cstr1("; it takes effect at the next boot\n")
+    return 0
 
 
 def _svc_halt_machine():
@@ -10768,6 +10840,11 @@ def builtin_init(argc: int32) -> int32:
     # init N / telinit N: enter runlevel N; with no argument, as `runlevel`
     if argc < 2:
         return builtin_runlevel()
+    if cstr_eq(cast[Ptr[uint8]](argv_ptr[1]), "default") != 0:
+        # init default [N]: this board's default runlevel (docs/services.md)
+        if argc < 3:
+            return svc_default_show()
+        return svc_default_set(cast[Ptr[uint8]](argv_ptr[2]))
     return svc_init_level(cast[Ptr[uint8]](argv_ptr[1]))
 
 

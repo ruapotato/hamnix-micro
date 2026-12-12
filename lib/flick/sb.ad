@@ -18,16 +18,31 @@ def sb_reset():
     sb_n = 0
     sb_full = 0
     sb_sc = 0
+    sb_cx0 = -32768
+    sb_cy0 = -32768
+    sb_cx1 = 32767
+    sb_cy1 = 32767
 
 
 # A transform for the ops that follow (an app's preview in a card): every
 # coordinate x becomes tx + x * sc / 1024 (y likewise); sc 0: none.  Text of
-# the 6 x 13 font that would come out smaller than the font is drawn as a
-# block of its colour (a line of text seen from afar); larger text keeps the
-# whole scale at or below its own; an icon of 32 pixels becomes its 16-pixel version.
+# the 6 x 13 font that would come out smaller than the font is drawn in the
+# small font (4 x 6, /dev/draw's op `small`), each character where the
+# scaled-down 6 x 13 cell is, its baseline on the scaled baseline: real,
+# readable letters while the scaled cell is at least 4 x 6 pixels (a scale
+# of 2/3: SB_SMALL_MIN); below that a line of text is a block of its colour
+# (text seen from afar).  Small text and blocks wholly outside the clip
+# rectangle are left out (a preview shows the top part of an app's screen:
+# the rest would only fill the list).  Larger text keeps the whole scale at
+# or below its own; an icon of 32 pixels becomes its 16-pixel version.
 sb_sc: int32 = 0
 sb_tx: int32 = 0
 sb_ty: int32 = 0
+SB_SMALL_MIN: int32 = 683           # 6 * 683 / 1024 >= 4 pixels a character
+sb_cx0: int32 = -32768              # the clip rectangle (op_clip), screen pixels
+sb_cy0: int32 = -32768
+sb_cx1: int32 = 32767
+sb_cy1: int32 = 32767
 
 
 def sb_xform(tx: int32, ty: int32, sc: int32):
@@ -227,15 +242,21 @@ def op_textn(x: int32, y: int32, s: Ptr[uint8], n: uint32, rgb: uint32):
         return
     if sb_sc != 0:
         if sb_sc < 1024:
-            # smaller than the font: a block where the letters' bodies are
-            # (rows 3..10 of the cell), leading and trailing blanks left out
+            # smaller than the font; leading and trailing blanks left out
             a: uint32 = 0
             while a < n and s[a] == 32:
                 a = a + 1
             e: uint32 = n
             while e > a and s[e - 1] == 32:
                 e = e - 1
-            if e > a:
+            if e <= a or _Y(y) >= sb_cy1 or _Y(y + 13) < sb_cy0:
+                return
+            if _X(x + cast[int32](a * 6)) >= sb_cx1 or _X(x + cast[int32](e * 6)) < sb_cx0:
+                return
+            if sb_sc >= SB_SMALL_MIN:
+                _small(x + cast[int32](a * 6), y, &s[a], e - a, rgb)
+            else:
+                # a block where the letters' bodies are (rows 3..10 of the cell)
                 op_filla(x + cast[int32](a * 6), y + 3, cast[int32]((e - a) * 6), 7, rgb, 150)
             return
         x = _X(x)
@@ -243,6 +264,34 @@ def op_textn(x: int32, y: int32, s: Ptr[uint8], n: uint32, rgb: uint32):
     _begin("glyphs")
     _sp(x)
     _sp(y)
+    sb_c(32)
+    _str(s, n)
+    sb_c(32)
+    sb_col(rgb, 255)
+    _end()
+
+
+# Under a transform that makes 6 x 13 text smaller: n characters in the
+# small font, character i at the scaled place of the cell at x + 6 * i (the
+# pitch and the first cell's fraction in 1/256 pixel), the baseline (row 5
+# of the small cell) where the scaled baseline (row 11) is.  Characters that
+# begin right of the clip rectangle are left out.
+def _small(x: int32, y: int32, s: Ptr[uint8], n: uint32, rgb: uint32):
+    p: int32 = sb_sc * 3 / 2             # 6 * 256 * sc / 1024
+    x256: int32 = (sb_tx + 4096) * 256 + x * sb_sc / 4
+    if x256 < 0:
+        return
+    xs: int32 = x256 / 256 - 4096
+    f: int32 = x256 % 256
+    if xs < sb_cx1:
+        fit: uint32 = cast[uint32](((sb_cx1 - xs) * 256 - f + p - 1) / p)
+        if fit < n:
+            n = fit
+    _begin("small")
+    _sp(xs)
+    _sp(sb_ty + (y + 11) * sb_sc / 1024 - 5)
+    _sp(p)
+    _sp(f)
     sb_c(32)
     _str(s, n)
     sb_c(32)
@@ -265,6 +314,9 @@ def op_big(x: int32, y: int32, sc: int32, s: Ptr[uint8], rgb: uint32):
     if n == 0:
         return
     if sb_sc != 0:
+        if sc == 1:
+            op_textn(x, y, s, n, rgb)
+            return
         k: int32 = sc * sb_sc / 1024     # rounded down: it stays inside
         x = _X(x)
         y = _Y(y)
@@ -309,6 +361,10 @@ def op_fill_scaled_text(x: int32, y: int32, w: int32, h: int32, rgb: uint32):
 
 # The ops after it draw inside (x, y, w, h) only (not transformed).
 def op_clip(x: int32, y: int32, w: int32, h: int32):
+    sb_cx0 = x
+    sb_cy0 = y
+    sb_cx1 = x + w
+    sb_cy1 = y + h
     _begin("clip")
     _sp(x)
     _sp(y)

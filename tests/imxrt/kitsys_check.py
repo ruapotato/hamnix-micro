@@ -9,12 +9,15 @@ FRAMEDIR/NAME.rgb565 (tests/display/kitframes.py).  Pixels and regions are
 compared with the colours flick draws (user/progs/flick.ad, Flick's palette),
 and text is read back from the pixels through the font table FONT_H
 (scripts/bdf2c.py's misc-fixed 6x13): every character cell at the place the
-shell puts it must be that glyph in that colour, pixel for pixel.  The
+shell puts it must be that glyph in that colour, pixel for pixel.  The text
+in a card's preview is read the same way through font4x6.h beside FONT_H
+(the small font: lib/flick/sb.ad, /dev/draw's op `small`).  The
 positions are flick's layout (docs/flick-micro.md, section 2).  SHELL_TXT,
 the session's transcript, gives /dev/draw's counters at each `pix NAME`:
 the pixels each step sent, printed as a table and bounded.
 Standard library only.  Exit status: the number of failed checks.
 """
+import os
 import re
 import struct
 import sys
@@ -69,6 +72,67 @@ def load_font(path):
 
 
 FONT = None
+SMALL = None                # the 4 x 6 font of the cards' previews
+
+
+class Preview:
+    """The transform of card (x, y, w, h, sc)'s preview (user/progs/flick.ad draw_card,
+    lib/flick/sb.ad): app pixel (X, Y) is at (px + X * s / 1024, py + Y * s / 1024)."""
+    def __init__(self, box):
+        x, y, w, h, sc = box
+        th = 24 * sc // 1024
+        self.px, self.py, self.pw, self.ph = x + 4, y + th, w - 8, h - th - 4
+        self.s = self.pw * 1024 // 320
+        self.pitch = self.s * 3 // 2            # of a character, in 1/256 pixel
+
+    def cell(self, X, Y, i):
+        """Top left of the small cell of character i of 6 x 13 text at app (X, Y)."""
+        x256 = self.px * 256 + X * self.s // 4
+        return (x256 // 256) + ((x256 % 256 + i * self.pitch) >> 8), self.py + (Y + 11) * self.s // 1024 - 5
+
+    def inside(self, X, Y, n):
+        x, y = self.cell(X, Y, n - 1)
+        return x + 4 <= min(320, self.px + self.pw) and y + 6 <= self.py + self.ph and self.cell(X, Y, 0)[0] >= 0
+
+
+def small_at(f, pv, X, Y, s, fg):
+    """1 when 6 x 13 text s at app (X, Y) is in the preview in the small font, colour fg:
+    in every 4 x 6 cell the glyph's ink fg and the other pixels not."""
+    for i, c in enumerate(s):
+        x, y = pv.cell(X, Y, i)
+        g = SMALL[c]
+        for r in range(6):
+            for b in range(4):
+                if (f.at(x + b, y + r) == fg) != bool(g[r] & (0x80 >> b)):
+                    return False
+    return True
+
+
+def read_small(f, pv, X, Y, n, bg):
+    """n small cells of text at app (X, Y): each the glyph its non-bg pixels make, or '?'."""
+    inv = {v: k for k, v in SMALL.items()}
+    s = ''
+    for i in range(n):
+        x, y = pv.cell(X, Y, i)
+        bits = tuple(sum(0x80 >> b for b in range(4) if f.at(x + b, y + r) != bg) for r in range(6))
+        s += ' ' if not any(bits) else inv.get(bits, '?')
+    return s
+
+
+def card_term_lines(f, pv, lines):
+    """The terminal's rows in a card, read from the small glyphs: row r's text
+    is looked for where the scene builder puts it (one op from the row's
+    first character, lib/flick/term.ad); the rows that are wholly inside the
+    card."""
+    out = []
+    for r, want in enumerate(lines):
+        c0 = len(want) - len(want.lstrip())
+        n = max(len(want) - c0, 1)
+        X, Y = 1 + c0 * 6, 2 + r * 13
+        if not pv.inside(X, Y, n):
+            break
+        out.append(' ' * c0 + read_small(f, pv, X, Y, n, BG).rstrip())
+    return out
 
 
 def glyph_at(f, x, y, ch, fg, sc=1):
@@ -140,8 +204,9 @@ def dots(f, which):
 
 
 def main(fdir, font, shell):
-    global FONT
+    global FONT, SMALL
     FONT = load_font(font)
+    SMALL = load_font(os.path.join(os.path.dirname(font), 'font4x6.h'))
     fr = {}
 
     def F(name):
@@ -251,19 +316,46 @@ def main(fdir, font, shell):
     f = need('apps-scroll')
     if f:
         check(card_title(f, 1, 80, 'System'), 'switcher, half way through a scroll: the cards followed the finger (80 pixels: System nearly in the middle, on top, scaled 0.99)')
+        pv = Preview(card_box(1, 80))
+        check(pv.s != Preview(card_box(1, 90)).s and small_at(f, pv, 16, 126, 'Uptime', DIM) and small_at(f, pv, 136, 250, 'ST7796U 320 x 480', TXT),
+              f'switcher, half way: the preview\'s text follows the card\'s scale ({pv.s}/1024: a pitch of {pv.pitch}/256 pixels)')
     f = need('apps-snap')
     if f:
         check(card_title(f, 1, 90, 'System') and f.at(10, 130) == CARD and f.at(300, 130) == CARD,
               'switcher, the finger lifted: System at rest in the middle, Clock and Terminal peek out on both sides')
-        check(preview_ink(f, 1, 90) > 200, 'switcher: System\'s card shows its screen (text as blocks, the title at its own size)')
+        check(preview_ink(f, 1, 90) > 200, 'switcher: System\'s card shows its screen (the title at its own size)')
+        pv = Preview(card_box(1, 90))
+        check(pv.s == 793 and small_at(f, pv, 16, 126, 'Uptime', DIM) and small_at(f, pv, 16, 250, 'Panel', DIM) and small_at(f, pv, 136, 250, 'ST7796U 320 x 480', TXT),
+              'switcher: the preview\'s text is letters, not blocks: "Uptime", "Panel", "ST7796U 320 x 480" in the small font (4 x 6), '
+              'each character where the 6 x 13 cell scaled by 793/1024 is, pixel for pixel, in the row\'s colours')
+        up = read_small(f, pv, 136, 126, 8, BG).rstrip()
+        check(re.fullmatch(r'\d:\d\d:\d\d', up) is not None, f'switcher: the uptime in the card reads "{up}" (the preview is live)')
     f = need('apps-2')
     if f:
         check(card_title(f, 1, 90, 'Terminal') and f.at(10, 130) == CARD and f.at(300, 130) == BG,
               'switcher: System flicked up is closed; two cards, Terminal in the middle, Clock peeking left')
         check(preview_ink(f, 1, 90) > 50, 'switcher: the terminal\'s card shows its lines')
+    fc = f
     f = need('terminal-again')
     if f:
         check(title(f, 'Terminal') and 'flick-ok' in term_lines(f), 'tap on the card: the terminal again, as it was')
+    if f and fc:
+        # the card's rows against the terminal's own, both read from pixels
+        full = term_lines(f)
+        last = max(r for r in range(len(full)) if full[r])
+        if full[last].endswith('?'):
+            full[last] = full[last][:-1].rstrip()      # the cursor's cell (a card has no cursor)
+        pv = Preview(card_box(1, 90))
+        got = card_term_lines(fc, pv, full)
+        shown = [l for l in got if l.strip()]
+        check(len(got) >= 20 and got == full[:len(got)] and 'flick-ok' in got and any(l.endswith('echo flick-ok') for l in got),
+              f'switcher: the terminal\'s card is readable: its first {len(got)} rows, read glyph by glyph from the small font, '
+              f'are the terminal\'s own ({len(shown)} with text: {shown[:3]} ...)')
+        ink = [sum(fc.at(pv.cell(1, 2 + r * 13, 0)[0] + i, pv.cell(1, 2 + r * 13, 0)[1] + j) != BG for j in range(6))
+               for r in range(len(got)) if got[r].strip() for i in range(len(got[r].rstrip()) * pv.pitch // 256)]
+        check(len(ink) > 0 and max(ink) <= 5 and sum(1 for v in ink if v == 0) * 5 > len(ink),
+              f'switcher: no solid bar in the terminal\'s card: of the {len(ink)} pixel columns under its text none is ink from top to bottom, '
+              f'{sum(1 for v in ink if v == 0)} are empty (the gaps between letters)')
     f = need('keyboard')
     if f:
         check(kb_shown(f) and kb_icon(f, PRI), 'keyboard: the bar\'s keyboard key shows it again')

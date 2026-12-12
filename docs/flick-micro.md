@@ -86,9 +86,18 @@ neighbours peek out at the sides. A card is a title strip (the app's name,
 ✕) over a **preview of the app's screen**: the app's own display list drawn
 again at the card's scale (0.78 in the middle) through a transform in the
 scene builder, `clip`ped to the card. Text that would come out smaller than
-the font is drawn as a block of its colour; larger text (the clock, the
-calculator's display, titles) keeps a whole scale; icons use their 16-pixel
-versions. The previews are live (the clock ticks in its card). Coming from
+the 6 x 13 font is drawn in a **small font** (2026-12-11: the public-domain
+misc-fixed 4x6, `/dev/draw`'s op `small`): every character where the
+scaled-down cell is (a pitch of 6 x the scale, in 1/256 pixel: 4.65 pixels
+in the middle card, 4.16 in its neighbours), its baseline on the scaled
+baseline, so the terminal's rows in a card are lines of what is on the
+terminal, in their colours. The letters are 3 x 5 pixels: short words, a
+prompt, a file list can be read, small punctuation only guessed. Below a
+scale of 2/3 (a cell under 4 pixels wide: the outermost cards of four or
+more, which the nearer ones mostly cover) a line of text is still a block
+of its colour. Text outside the card's clip is left out of the list.
+Larger text (the clock, the calculator's display, titles) keeps a whole
+scale; icons use their 16-pixel versions. The previews are live (the clock ticks in its card). Coming from
 an app, its window's four corners close in on the middle card in three
 steps (only the corners are sent).
 
@@ -137,7 +146,10 @@ section 1.2) carries through:
   scene is shown the board sends the keyboard's bytes there instead of to
   the console (`draw_keyin`, `boards/teensy41/devices.ad`). New for the shell:
   `ctl` takes `portrait` / `landscape`; ops `rfill` (rounded), `line`,
-  `big` (scaled text), `icon` (alpha masks in flash) and alpha on `fill`.
+  `big` (scaled text), `icon` (alpha masks in flash) and alpha on `fill`;
+  `small x y p f "string" #RRGGBB` (2026-12-11), text in the 4 x 6 font
+  with a pitch `p` and a first-cell fraction `f` in 1/256 pixel (the
+  previews in the cards of the open apps).
 - **Starting it.** `flick &` at the console, as before; or as the service
   of **runlevel 5** (2026-12-11, [`services.md`](services.md)): `init 5`
   starts it, `init 3` stops it and the panel shows the console again, and

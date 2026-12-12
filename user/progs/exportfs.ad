@@ -22,6 +22,13 @@
 #                                 server ends (the default is the console's:
 #                                 30 s; 0 = no limit).  A client that died is
 #                                 thus forgotten without a reset.
+#     exportfs DIR                (a directory, no device) DIR on the default
+#                                 transport, the USB port's 9P line, as
+#                                 `exportfs /dev/usb/9p DIR`; where the port
+#                                 does not offer that line it says how to
+#                                 get it.  `exportfs / &` in a shell and
+#                                 `tools/hm9p.py ls /` on the PC: that
+#                                 shell's files on the PC (docs/9p.md)
 #     exportfs /dev/usb/9p [DIR]
 #                                 serve DIR on the USB port's 9P line (the
 #                                 "9p" function: usb set serial 9p); a
@@ -191,6 +198,37 @@ def str_eq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
     while a[i] != 0 and a[i] == b[i]:
         i = i + 1
     return cast[uint32](a[i] == b[i])
+
+
+# Does s contain w?
+def has_word(s: Ptr[uint8], w: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while s[i] != 0:
+        k: uint32 = 0
+        while w[k] != 0 and s[i + k] == w[k]:
+            k = k + 1
+        if w[k] == 0:
+            return 1
+        i = i + 1
+    return 0
+
+
+# Is "9p" in the USB port's function list (the first line of /dev/usb/ctl:
+# "functions serial 9p ...")?  The 9P line's file opens without it.
+def usb_has_9p() -> uint32:
+    b: Array[96, uint8]
+    fd: int32 = sys_open("/dev/usb/ctl")
+    if fd < 0:
+        return 0
+    n: int64 = sys_read(fd, &b[0], 95)
+    sys_close(fd)
+    if n <= 0:
+        return 0
+    i: uint32 = 0
+    while i < cast[uint32](n) and b[i] != 10:
+        i = i + 1
+    b[i] = 0
+    return has_word(&b[0], " 9p")
 
 
 def say(s: Ptr[uint8]):
@@ -1195,7 +1233,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         bfree[bi0] = 1
         bi0 = bi0 + 1
     if argc < 2:
-        say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
+        say("usage: exportfs DIR | exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     a1: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
     if a1[0] == 45 and a1[1] == 97 and a1[2] == 0:
@@ -1244,13 +1282,38 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         rfd = 0                         # a raw call from netd's listener: the bytes alone
         wfd = 1
     elif a1[0] == 45:
-        say("usage: exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
+        say("usage: exportfs DIR | exportfs -s NAME [DIR] | exportfs -n [DIR] | exportfs -r [DIR] | exportfs [-t SECONDS] DEVICE [DIR]\n")
         return 2
     else:
-        fd: int32 = sys_open_mode(a1, 2)
+        usbdefault: uint32 = 0
+        if a1[0] == 47 and stat_of(&wk[0], a1) >= 0 and is_dir(&wk[0]) != 0:
+            # exportfs DIR: a directory and no transport named.  The default
+            # is the USB port's 9P line (the PC end: tools/hm9p.py with no
+            # option finds it); if the port does not offer it, say how to
+            # get it instead of guessing.
+            usbdefault = 1
+            dirarg = 1
+            a1 = "/dev/usb/9p"
+        fd: int32 = -1
+        er: Array[64, uint8]
+        er[0] = 0
+        if usbdefault == 0 or usb_has_9p() != 0:
+            fd = sys_open_mode(a1, 2)
+            if fd < 0:
+                sys_errstr(&er[0], 64)
+        if fd < 0 and usbdefault != 0:
+            if has_word(&er[0], "another program") != 0:
+                say("exportfs: the USB port's 9P line is being served already (the exportfs that `usb set` started, or one of yours): the PC has that one's tree.\n  To serve this shell's instead: find it with ps, kill it, and run this again\n")
+            else:
+                say("exportfs: the USB port does not offer its 9P line, the default for `exportfs DIR`.\n  usb set -n serial 9p      adds it (the PC sees one more serial port); then this again\n  or on the PC:             tools/hm9p.py --tty /dev/ttyACM0 ls /      (the console line: it types `exportfs /dev/console /` here)\n  or over the network:      listen tcp 564 raw /bin/exportfs -r /      in /etc/net.conf (docs/9p.md)\n")
+            return 1
         if fd < 0:
             say("exportfs: cannot open the device\n")
             return 1
+        if usbdefault != 0:
+            say("exportfs: ")
+            say(cast[Ptr[uint8]](argv[1]))
+            say(" of this shell's namespace on the USB port's 9P line; on the PC: tools/hm9p.py ls /   or   tools/hm9p.py mount DIR\n")
         rfd = fd
         wfd = fd
         if str_eq(a1, "/dev/mux/export") != 0:

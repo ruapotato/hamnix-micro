@@ -62,7 +62,7 @@ from kernel.prof import prof_ctl, PROF_OUT
 from mm.slab import kmalloc, kfree
 from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
-from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete
+from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_create, fat_write, fat_delete, fat_mkdir
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
 from fs.ns import ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_line_in, MORDER, NS_BIND
 from fs.p9c import p9c_init, p9c_connect, p9c_auth, p9c_same, p9c_discard, p9c_get, p9c_put, p9c_name, p9c_find_name, p9c_walk, p9c_open, p9c_create, p9c_read, p9c_write, p9c_clunk, p9c_forget, p9c_remove, p9c_stat, P9C_PIPES, P9C_DEVICE
@@ -2502,6 +2502,18 @@ def vfs_mkdir(path: Ptr[uint8]) -> int32:
         return _p9_mkdir(&canon[0])
     if _kind(&canon[0]) == FS_KIND_FLASH:
         return nv_mkdir(cast[Ptr[uint8]](vfs_fs_rel(_pc(&canon[0]))))
+    if _kind(&canon[0]) == FS_KIND_FAT and fat_mounted != 0:
+        # the card (2026-12-11): a directory with an 8.3 name
+        mutex_lock(&fs_lock)
+        mk: int32 = fat_mkdir(_pc(vfs_fs_rel(_pc(&canon[0]))))
+        mutex_unlock(&fs_lock)
+        if mk == -2:
+            return _err(EEXIST, "file exists")
+        if mk == -3:
+            return _err(EINVAL, "FAT: a new directory's name must be 8.3")
+        if mk != 0:
+            return _err(ENOENT, "FAT: cannot make the directory (is its parent there, is the volume full?)")
+        return 0
     if _kind(&canon[0]) != FS_KIND_TMPFS:
         return _err(EROFS, "read-only file system")
     mutex_lock(&fs_lock)

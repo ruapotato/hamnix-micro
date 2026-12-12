@@ -1330,6 +1330,61 @@ def fat_create(path: Ptr[char]) -> int32:
     return _fat_set_case(slot_lba, slot_off, &leaf[0])
 
 
+def fat_mkdir(path: Ptr[char]) -> int32:
+    # Hamnix Micro (2026-12-11): make the directory `path` (the parent must
+    # be there).  One cluster, zeroed, with the "." and ".." entries FAT32
+    # asks for (".." of a directory in the root names cluster 0), then the
+    # entry in the parent.  The name must be 8.3 (no long-name slots are
+    # made for a directory).  0; -1 an I/O error, no parent or a full
+    # volume; -2 the name exists; -3 the name is not 8.3.
+    if fat_blockdev_slot < 0:
+        return -1
+    leaf: Array[256, uint8]
+    parent_cluster: uint64 = _fat_resolve_parent_dir(path, &leaf[0])
+    if parent_cluster == 0 or leaf[0] == 0:
+        return -1
+    ex_lba:  uint64 = 0
+    ex_off:  uint64 = 0
+    ex_clu:  uint64 = 0
+    ex_size: uint64 = 0
+    ex_dir:  uint32 = 0
+    if _fat_find_leaf(parent_cluster, &leaf[0], &ex_lba, &ex_off, &ex_clu, &ex_size, &ex_dir) != 0:
+        return -2
+    target83: Array[11, uint8]
+    if _fat_leaf_needs_lfn(&leaf[0]) != 0 or fat_name_to_83(cast[Ptr[char]](&leaf[0]), &target83[0]) == 0:
+        return -3
+    nc: uint64 = _fat_alloc_cluster()
+    if nc == 0:
+        return -1
+    if _fat_zero_cluster(nc) != 0:
+        _fat_set_cluster(nc, 0)
+        return -1
+    dots: Array[11, uint8]
+    _fat_blank83(&dots[0])
+    dots[0] = 46
+    up: uint64 = parent_cluster
+    if up == fat_root_cluster:
+        up = 0
+    lba0: uint64 = _cluster_to_lba(nc)
+    if _fat_write_dir_entry(lba0, 0, &dots[0], 0x10, nc, 0) != 0:
+        _fat_set_cluster(nc, 0)
+        return -1
+    dots[1] = 46
+    if _fat_write_dir_entry(lba0, 32, &dots[0], 0x10, up, 0) != 0:
+        _fat_set_cluster(nc, 0)
+        return -1
+    slot_lba: uint64 = 0
+    slot_off: uint64 = 0
+    if _fat_dir_find_free_slot(parent_cluster, &slot_lba, &slot_off) == 0:
+        printk0("fat: directory full (no free slot)\n")
+        _fat_set_cluster(nc, 0)
+        return -1
+    if _fat_write_dir_entry(slot_lba, slot_off, &target83[0], 0x10, nc, 0) != 0:
+        _fat_set_cluster(nc, 0)
+        return -1
+    return _fat_set_case(slot_lba, slot_off, &leaf[0])
+
+
 # A name typed in small letters keeps them: Windows NT's case flags in byte
 # 12 of the entry at (lba, off) (0x08: the stem is in small letters, 0x10:
 # the extension; _emit_name reads them), set when that part of `name` has a

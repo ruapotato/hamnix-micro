@@ -71,6 +71,7 @@ def ebtn(f, labels):
 
 def main(fdir, font, shell):
     K.FONT = K.load_font(font)
+    K.SMALL = K.load_font(os.path.join(os.path.dirname(font), 'font4x6.h'))
     txt = open(shell, errors='replace').read()
     lines = txt.splitlines()
     fr = {}

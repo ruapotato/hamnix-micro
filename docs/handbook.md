@@ -1585,6 +1585,8 @@ and sends the four zero bytes on its way out:
 
 ```
 $ tools/hm9p.py --tty /dev/ttyUSB0 ls /dev -- write /dev/gpio/blue 1 -- get /tmp/note note.txt
+$ tools/hm9p.py mount ~/hm          # the device's tree as a directory of the PC (FUSE, no root); with
+                                    # no --tty it finds the USB port's 9P line: `exportfs / &` on the device
 ```
 
 ```

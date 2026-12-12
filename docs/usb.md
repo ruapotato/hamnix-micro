@@ -316,12 +316,16 @@ the second ttyACM, or the one whose `/dev/serial/by-id/` name ends in
 `-if02` (or whichever interface number `usb` shows):
 
 ```sh
+tools/hm9p.py ls /dev                        # finds the 9P port itself (2026-12-11: docs/9p.md, "in one line")
+tools/hm9p.py mount ~/hm                     # the device's tree as a directory of the PC (FUSE, no root)
 tools/hm9p.py --tty /dev/ttyACM1 --raw ls /dev -- get /bin/hamsh hamsh -- put note.txt /tmp/note
 tools/hm9p.py --tty /dev/ttyACM1 --raw --listen tcp:5640 &          # for Linux's own client:
 sudo mount -t 9p -o trans=tcp,port=5640,version=9p2000,msize=8192,cache=none,access=any 127.0.0.1 /mnt/hm
 ```
 
-`--raw`: the line carries nothing but 9P (no `exportfs` command typed, no
+`exportfs DIR` in a shell (no device named) serves that shell's namespace
+on this line, when no other exportfs has it (`usb set -n serial 9p` offers
+the line without starting one). `--raw`: the line carries nothing but 9P (no `exportfs` command typed, no
 end marker). `--listen` relays whole messages and shows the Feather's
 message size (1048) as 4096, which Linux insists on; the I/O unit in
 `Ropen` keeps Linux's reads and writes short enough ([`9p.md`](9p.md) has

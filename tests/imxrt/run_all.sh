@@ -67,6 +67,11 @@ hashes() {
         [ ${#sum} = 64 ] || continue
         if [ "$(sha256sum < third_party/misc-fixed-6x13/$fname | cut -d' ' -f1)" = "$sum" ]; then echo "ok: misc-fixed-6x13/$fname"; else echo "FAIL: misc-fixed-6x13/$fname differs from upstream"; bad=1; fi
     done < third_party/misc-fixed-6x13/UPSTREAM
+    # the small font of /dev/draw (third_party/misc-fixed-4x6), unmodified
+    while read -r sum fname; do
+        [ ${#sum} = 64 ] || continue
+        if [ "$(sha256sum < third_party/misc-fixed-4x6/$fname | cut -d' ' -f1)" = "$sum" ]; then echo "ok: misc-fixed-4x6/$fname"; else echo "FAIL: misc-fixed-4x6/$fname differs from upstream"; bad=1; fi
+    done < third_party/misc-fixed-4x6/UPSTREAM
     # the icons of /dev/draw (third_party/lucide), unmodified
     while read -r sum fname; do
         [ ${#sum} = 64 ] || continue

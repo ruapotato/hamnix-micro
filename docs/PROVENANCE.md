@@ -75,6 +75,11 @@ place.
   font.  Share and enjoy."), kept unmodified in third_party/misc-fixed-6x13
   (hashes in its UPSTREAM); scripts/bdf2c.py turns its printable ASCII into
   the glyph table of drivers/display/font6x13.c at build time.
+* The small font of /dev/draw (op `small`, 2026-12-11): 4x6.bdf of the same
+  repository at the same commit, public domain (the same statement in the
+  file), kept unmodified in third_party/misc-fixed-4x6 (hashes and how the
+  file was checked in its UPSTREAM); scripts/bdf2c.py makes the glyph table
+  of drivers/display/font4x6.c at build time.
 * The PSRAM pad, clock and timing values of soc/imxrt1062/psram.ad: PJRC's
   Teensy 4.1 start-up, teensy4/startup.c (configure_external_ram) in
   PaulStoffregen/cores: register values, facts about what runs on every

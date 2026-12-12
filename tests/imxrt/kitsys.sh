@@ -27,7 +27,7 @@ QEMU="${QEMU:-qemu-system-arm}"
 fails=0
 ok()  { echo "[kitsys] ok: $1"; }
 bad() { echo "[kitsys] FAIL: $1"; fails=$((fails+1)); }
-for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/user/play $T/user/edit $T/c/font6x13.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
+for f in $T/hmicro.elf $T/user/hamsh $T/user/flick $T/user/play $T/user/edit $T/c/font6x13.o $T/c/font4x6.o $T/c/icons.o build/startup.o; do [ -f $f ] || { echo "FAIL: $f missing (make; make BOARD=teensy41)"; exit 1; }; done
 CPU="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb"
 T41_TAG=kitsys
 # with PSRAM (7 MB of tests/imxrt/t41image.sh's stand-in: the program arena
@@ -35,7 +35,7 @@ T41_TAG=kitsys
 # shell on-chip
 T41_PSRAM_MB=7
 T41_SWAPS="boards/mps2_an500/devices.ad=tests/imxrt/kitsys/devices.ad soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
-T41_OBJS="$T/c/font6x13.o $T/c/icons.o"
+T41_OBJS="$T/c/font6x13.o $T/c/font4x6.o $T/c/icons.o"
 PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh uptime uname free sleep flick play edit plumb"
 . tests/imxrt/t41image.sh
 t41_image || exit 1

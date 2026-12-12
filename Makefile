@@ -380,6 +380,15 @@ $(B)/c/font6x13.o: drivers/display/font6x13.c $(B)/c/font6x13.h | $(B)
 	@mkdir -p $(B)/c
 	$(CLANG) $(CFLAGS) -I$(B)/c -c $< -o $@
 
+# The small glyphs of /dev/draw (drivers/display/font4x6.c), likewise.
+$(B)/c/font4x6.h: third_party/misc-fixed-4x6/4x6.bdf scripts/bdf2c.py | $(B)
+	@mkdir -p $(B)/c
+	python3 -I scripts/bdf2c.py $< font4x6 $@
+
+$(B)/c/font4x6.o: drivers/display/font4x6.c $(B)/c/font4x6.h | $(B)
+	@mkdir -p $(B)/c
+	$(CLANG) $(CFLAGS) -I$(B)/c -c $< -o $@
+
 # The icons of /dev/draw's `icon` op (drivers/display/icons.c): Lucide
 # (third_party/lucide, ISC), drawn into 4-bit alpha masks at build time.
 # NAME is 32 x 32 pixels, NAME:16 makes NAME16 at 16 x 16.

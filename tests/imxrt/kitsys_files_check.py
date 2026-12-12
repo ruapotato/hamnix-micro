@@ -121,8 +121,8 @@ def main(fdir, font, shell):
     f = need('files-sd-nodir')
     if f:
         m = K.read_cells(f, 46, 45, 38, BG)
-        check(fpath(f) == '/sd' and m.startswith('cannot make the folder:') and K.text_at(f, 46, 45, m, ACC),
-              f'files: a new folder on the card (FAT) is refused with the kernel\'s reason ("{m}")')
+        check(fpath(f) == '/sd' and m.startswith('cannot make the folder: FAT: a new di') and K.text_at(f, 46, 45, m, ACC),
+              f'files: a new folder on the card whose name is not 8.3 ("oldfolders") is refused with the kernel\'s reason ("{m}")')
     f = need('editor-new')
     if f:
         check(K.title(f, 'Editor') and etitle(f, 'note.txt') and K.kb_shown(f) and ebtn(f, BTN_N),

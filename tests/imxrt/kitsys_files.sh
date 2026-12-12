@@ -41,9 +41,9 @@ frame files-newdir
 touch_ tap 22 42                        # /
 touch_ tap 160 "$(frow 7)"              # /sd (the card, FAT)
 touch_ tap 298 42
-touch_ tap 160 "$(fmenu 0)"             # New folder: FAT makes none
+touch_ tap 160 "$(fmenu 0)"             # New folder: on FAT its name must be 8.3 (fat_mkdir, 2026-12-11); this one is not
 olayer=0
-otype 'old'
+otype 'oldfolders'
 okey enter
 frame files-sd-nodir
 touch_ tap 298 42

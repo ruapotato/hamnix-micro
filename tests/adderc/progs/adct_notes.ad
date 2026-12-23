@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# tests/adc: functions called from outside the program's own code, which
+# take their arguments as the AAPCS says (r0:r1, r2:r3, then the stack;
+# floats in s0-s15 / d0-d7): a note handler, which the kernel calls with
+# (ureg, msg) in r0-r3 (kernel/sched/core.ad), and a thread's function,
+# started by the kernel at lib/thread.ad's _thr_tramp with its argument in
+# r0:r1; and calls through pointers with many arguments of each kind.
+from lib.thread import thr_new, thr_join
+
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_close(fd: int32) -> int32
+extern def sys_getpid() -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_notify(handler: uint64) -> int32
+extern def sys_noted(action: int32) -> int32
+
+digs: Array[24, uint8]
+got: volatile uint32 = 0
+gap: uint32 = 0
+text: Array[32, uint8]
+
+
+def pu(v: uint64):
+    i: int32 = 22
+    digs[23] = 10
+    n: uint64 = v
+    while True:
+        digs[i] = cast[uint8](48 + n % 10)
+        n = n / 10
+        if n == 0:
+            break
+        i = i - 1
+    sys_write(1, &digs[i], cast[uint64](24 - i))
+
+
+def pi(v: int64):
+    if v < 0:
+        sys_write(1, "-", 1)
+        pu(cast[uint64](0 - v))
+    else:
+        pu(cast[uint64](v))
+
+
+def puts(s: Ptr[uint8]):
+    n: uint64 = 0
+    while s[n] != 0:
+        n = n + 1
+    sys_write(1, s, n)
+
+
+# The kernel puts the text just below the saved context (ureg), at most 32
+# bytes and word-aligned: msg is 32 to 35 bytes below ureg.
+def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
+    gap = cast[uint32](cast[uint64](ureg) - cast[uint64](msg))
+    i: uint32 = 0
+    while i < 31 and msg[i] != 0:
+        text[i] = msg[i]
+        i = i + 1
+    text[i] = 0
+    got = 1
+    sys_noted(0)
+
+
+def post_note(msg: Ptr[uint8]):
+    path: Array[32, uint8]
+    pre: Ptr[uint8] = "/proc/"
+    k: uint32 = 0
+    while pre[k] != 0:
+        path[k] = pre[k]
+        k = k + 1
+    dg: Array[8, uint8]
+    v: uint32 = cast[uint32](sys_getpid())
+    nd: uint32 = 0
+    while v != 0 or nd == 0:
+        dg[nd] = cast[uint8](48 + v % 10)
+        v = v / 10
+        nd = nd + 1
+    while nd > 0:
+        nd = nd - 1
+        path[k] = dg[nd]
+        k = k + 1
+    suf: Ptr[uint8] = "/note"
+    m: uint32 = 0
+    while suf[m] != 0:
+        path[k] = suf[m]
+        k = k + 1
+        m = m + 1
+    path[k] = 0
+    fd: int32 = sys_open_write(&path[0])
+    n: uint64 = 0
+    while msg[n] != 0:
+        n = n + 1
+    sys_write(fd, msg, n)
+    sys_close(fd)
+
+
+class Job:
+    a: int64
+    b: int64
+    out: int64
+
+
+# a thread's function: its argument a pointer
+def mul_job(arg: uint64) -> int64:
+    j: Ptr[Job] = cast[Ptr[Job]](arg)
+    j[0].out = j[0].a * j[0].b
+    return j[0].out % 1000
+
+
+# ... and a 64-bit number
+def split(arg: uint64) -> int64:
+    return cast[int64]((arg >> 32) - (arg & 0xFFFFFFFF))
+
+
+# called through pointers: six 64-bit words, floats among them
+def mix(a: int64, x: float32, b: int32, y: float32, c: uint64, d: int64, z: float32, e: int64) -> int64:
+    return a * 1000000 + cast[int64](x * 10.0) * 100000 + cast[int64](b) * 10000 + cast[int64](y * 10.0) * 1000 + cast[int64](c) * 100 + d * 10 + e + cast[int64](z)
+
+
+def fret(a: int64, x: float32) -> float32:
+    return cast[float32](a) + x
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    # a note
+    sys_notify(cast[uint64](&on_note))
+    post_note("hello there")
+    t: uint32 = 0
+    while got == 0 and t < 100:
+        sys_sleep_ms(10)
+        t = t + 1
+    puts(&text[0])
+    puts("\n")
+    if got != 0 and gap >= 32 and gap <= 35:
+        puts("note: ureg and msg as the kernel passed them\n")
+    else:
+        puts("note: wrong arguments\n")
+    # threads
+    j: Job
+    j.a = 123456
+    j.b = 789
+    j.out = 0
+    tid: int32 = thr_new(mul_job, cast[uint64](&j), 1024)
+    code: int64 = -1
+    thr_join(tid, &code)
+    pi(code)
+    pi(j.out)
+    tid = thr_new(split, 0x0000000500000002, 1024)
+    code = -1
+    thr_join(tid, &code)
+    pi(code)
+    # calls through pointers
+    f: Fn[int64, int64, float32, int32, float32, uint64, int64, float32, int64] = mix
+    pi(f(3, 1.5, 7, 2.5, 4, 6, 9.0, 8))
+    g: Fn[float32, int64, float32] = fret
+    pi(cast[int64](g(40, 2.5) * 2.0))
+    pi(cast[int64](fret(1, 0.5) * 2.0))
+    return 0

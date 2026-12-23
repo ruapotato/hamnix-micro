@@ -159,6 +159,7 @@ HEAP_ptest   := 8192
 HEAP_thrtest := 8192
 HEAP_p9test  := 8192
 HEAP_adct_files := 8192
+HEAP_adct_notes := 8192
 # phoned (docs/phone.md): its deepest path uses 1.1 KB of stack
 STACK_phoned := 4096
 PROGS_HAMNIX := echo cat ls cp rm mkdir wc head grep hamsh mv touch tail sort uniq tr date df free ps kill od tee cut seq vi p9srv_demo

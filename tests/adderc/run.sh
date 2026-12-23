@@ -51,7 +51,8 @@ for f in tests/adderc/progs/*.ad; do
 done
 # arguments and adderc options of a program (the Makefile's HEAP_<name> is adderc's -H)
 args() { case "$1" in adct_files) echo "one two";; esac; }
-aopt() { case "$1" in adct_files) echo "-H 8192";; esac; }
+# (adct_notes imports lib/thread.ad: the card's copy of the tree, below, on the device)
+aopt() { case "$1" in adct_files) echo "-H 8192";; adct_notes) echo "-H 8192 -I /sd/adderc/src";; esac; }
 # a tool's adderc options: what its Makefile variables say (sort grows: the
 # Teensy's GROW_sort)
 topt() { case "$1" in sort) echo "-g 262144";; ls) echo "-g 65536";; esac; }
@@ -90,9 +91,13 @@ TOOLS="wc seq tr sort cat grep ls"
 # the sources of the tools and of everything they import (the board's
 # progs.ad as board/progs.ad, where the build's source root has it), in the
 # same tree on the card
+# (and what the programs of tests/adderc/progs import)
 python3 -I - $LB/root $TOOLS > $O/closure.txt <<'PY' || bad "the tools' import closure"
-import os, re, sys
+import glob, os, re, sys
 root, seen, todo = sys.argv[1], [], ["user/hamnix/%s.ad" % t for t in sys.argv[2:]]
+for p in glob.glob("tests/adderc/progs/*.ad"):
+    for m in re.finditer(r"^(?:from|import)\s+([A-Za-z0-9_.]+)", open(p).read(), re.M):
+        todo.append(m.group(1).replace(".", "/") + ".ad")
 while todo:
     f = todo.pop()
     if f in seen:

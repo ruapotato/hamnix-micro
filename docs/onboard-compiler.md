@@ -92,13 +92,24 @@ costs size: a program that uses float64 is about 45 KB.
 
 ## 3. How it works
 
-**Calling convention.** Only code adderc wrote calls code adderc wrote, so it
-has its own: the result in r0:r1 (a float's bits too); a function only ever
-called by its name takes its first four parameters in r0-r3 when it reads
-only their low word (since 2026-12-23), every other argument, and every
-argument of a call through a pointer, is an 8-byte slot on the caller's
-stack; every function saves the registers it uses of r4-r11 and lr and
-keeps sp fixed after its prologue. The routines that cannot be Adder are
+**Calling convention.** A function whose address is taken may be called by
+code adderc did not write: the kernel calls a note handler with (ureg, msg)
+in r0-r3 and starts a thread at `lib/thread.ad`'s `_thr_tramp` with its
+argument in r0:r1. Such a function follows the AAPCS as the normal
+toolchain's code does (hard-float, every integer or pointer a 64-bit word):
+words in r0:r1, r2:r3, then on the stack at 8-byte boundaries; a float32 in
+s0-s15 and a float64 in d0-d7 (a float32 may fill the half a float64
+skipped), then the stack; the result in r0:r1, s0 or d0. Every call to such
+a function, by its name or through a pointer, passes its arguments that way
+(since 2026-12-23; before, such a program read its note's and its thread's
+arguments from the wrong place). Every other function is called only by
+code adderc wrote, so it has its own convention: the result in r0:r1 (a
+float's bits too); a function only ever called by its name takes its first
+four parameters in r0-r3 when it reads only their low word, every other
+argument is an 8-byte slot on the caller's stack. Taking the address of one
+of the machine-code routines below, or of the prelude's, is an error.
+Every function saves the registers it uses of r4-r11 and lr and keeps sp
+fixed after its prologue. The routines that cannot be Adder are
 machine code inside the back end: `hmicro_syscall` (the `svc`, with the
 arguments where `kernel/syscall.ad` reads them), the heap bounds, the stack
 size, the atomics of `lib/thread.ad`, and the entry point, which turns the
@@ -197,6 +208,10 @@ toolchain): sieve 0.21 / 0.19 / 0.27, sort 0.37 / 0.37 / 0.26, CRC-32 0.37
 1.35 times as fast in QEMU's count (was 1.5). Every answer of
 `tests/adderc/run.sh t41` is the same as before, and the programs compiled
 on the device are byte for byte what adderc on the PC writes.
+Later the same day, the AAPCS for a function whose address is taken (section
+3) changed none of these programs: `bench.ad` and the 26 tools are byte for
+byte what they were (none of them takes a function's address); adderc's own
+text grew 288 -> 292 KB.
 
 The 2026-12-22 parts (millions of instructions, before / after /
 normal toolchain): sieve 0.32 / 0.21 / 0.27, sort 0.61 / 0.37 / 0.26,
@@ -302,8 +317,10 @@ program does.
 1. adderc built for the PC from the same source (`$(ADDER)/scripts/adderc_host.sh`)
    compiles each program of `tests/adderc/progs` (arithmetic in every width,
    control flow and function pointers, pointers, arrays and structures, files
-   and arguments and the heap through `user/rt`, float32, float64); the
-   Makefile builds the same sources the normal way;
+   and arguments and the heap through `user/rt`, float32, float64, a note
+   handler and threads with `lib/thread.ad`, which the device compiles from
+   the card's copy of the tree with `-I`); the Makefile builds the same
+   sources the normal way;
 2. at the shell of the board's image: each normal-toolchain program and each
    PC-adderc program runs; adderc in `/bin` compiles every source on the device
    to `/tmp`; that program runs and is byte for byte the PC-adderc one; every
@@ -370,10 +387,6 @@ hamsh$ cat /dev/time ; /sd/bench100.l ; cat /dev/time
   29)`, to free two), loads that repeat (`a[j]` read twice), induction
   variables for array indexing, a loop-invariant load hoisted (the string
   search), an argument computed straight into its register;
-* a note handler and a thread's function (both called through their
-  address by the kernel, which passes the arguments in r0-r3) take their
-  arguments from the stack in adderc's code: such a program compiled on
-  the device would read the wrong ones (not tried);
 * the front end's fixed tables (functions, globals, one function's names)
   could grow like the others; a program of `flick`'s size needs more memory
   than the board has;

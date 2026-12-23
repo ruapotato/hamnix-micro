@@ -34,7 +34,9 @@ hamsh$ svc stop blink ; svc restart blink ; service blink status
   gives back something it held).
 * The supervisor is the interactive shell: services are its children, and
   it looks after them (restarts, the mailbox) whenever it waits at its
-  prompt. A service started from a shell that then exits is nobody's.
+  prompt. A service started from a shell that then exits is nobody's,
+  until the next boot shell takes it over (below, "When the boot shell
+  ends").
 * If `/var/log/svc` exists, a service's output goes to
   `/var/log/svc/NAME.log` (`mkdir /var ; mkdir /var/log ; mkdir
   /var/log/svc`); otherwise to the console.
@@ -171,17 +173,67 @@ hamsh$ init default 5            # this board boots to 5 from now on (below)
 * **Known limits.** `svc stop X ; svc start X` on one line leaves X
   stopped (the stop is only seen at the prompt; `svc restart X` waits).
   The supervisor holds 32 services (`SVC_MAX`); a 33rd definition is
-  refused with "table full" (nothing forgets a definition once read). On
-  the Teensy the boot shell is the console's (UART, USB and the panel's
-  text); if it is ended, init starts another, which enters the default
-  level again, and the services of the old one are nobody's.
+  refused with "table full" (nothing forgets a definition once read).
+
+## When the boot shell ends (2026-12-23, emulators only)
+
+On the Teensy the boot shell is the console's (UART, USB and the panel's
+text). However it ends (`exit`, killed, a fault), init starts another,
+which enters the default level again. The services the old one started go
+on running; until 2026-12-23 they were nobody's and the new shell started
+its own beside them: at level 5 **two flicks** shared the panel, the touch
+and the keys (found by w46 in every kitboot5 run). Now **the next boot
+shell takes them over**:
+
+* When it reads a service's definition for the first time (entering its
+  level, or `svc start NAME`), it asks the kernel for that service's
+  process (`svc_ctl` verb 10, `fs/svcfs.ad`): if the kernel's record of
+  the service (`/proc/svc/NAME`, which the old shell kept) says it runs,
+  and its process is still alive and nobody's (its parent ended), the
+  process becomes the new shell's child (`proc_adopt`,
+  `kernel/sched/core.ad`). The slot is running with that pid, the old
+  start time and restart count; the shell does not start it again.
+* So **flick is not restarted**: its apps stay as they were (an open app,
+  a book's place, the terminal's text); `svc status flick` shows the same
+  pid; killed afterwards, it is started again by the new shell as any
+  service it started itself.
+* A service whose process ended in the meantime is started again as
+  before; so is one whose record says it was stopped or waiting to be
+  restarted.
+* The new shell then enters its level as always: a service taken over
+  that does not belong to the default level is stopped (a flick of an
+  `init 5` typed by hand, on a board whose default is 3).
+* Only the boot shell takes over, and only a process that is nobody's: a
+  login's shell (ssh, cpu) that defines a service never takes the
+  console's, and a running boot shell's services are never anyone else's.
+  Processes are never numbered twice, so a record's pid cannot name
+  another program.
+* Taken over: flick, phoned, and every service of `/etc/services.d`,
+  whatever its namespace (for a service in a namespace of its own or of
+  another user, the process taken over is the wrapper that waits for it,
+  as the old shell had it). The kernel keeps a record for 32 services, as
+  many as the shell's table.
+* A taken-over service keeps the namespace and the open files it had: the
+  old shell's namespace (`ns: init`), which was made the same way as the
+  new one's.
+
+Tested: `make test` and `make test-m4` (`tests/run_all.sh`): two services
+of levels 3 and 4 running when the boot shell exits, one of them killed on
+the exit's own line; the next boot shell has the first as its child, the
+same process, `restarts=0`, and started the second again; three `sleep`s
+run (the second's level-4 service among them), none twice.
+`make test-teensy` (`tests/imxrt/kitboot5.sh`): flick at level 5 with
+System open; the boot shell exits, the next one is killed at once (24 ms),
+the third: one flick, the same process, the third shell's child, System
+still on the panel; a swipe closes it (flick still takes touch); flick
+killed: started again, one flick, `restarts=1`.
 
 ## What the kernel does (`fs/svcfs.ad`)
 
 | | |
 |--|--|
-| `svc_publish(name, payload)` (291) | keeps the supervisor's record of a service (Hamnix's 400-byte block) for `/proc/svc/NAME`; payload 0 removes it. 136 bytes of kernel heap per published service, eight at most |
-| `svc_ctl(verb, name, cap)` (296) | a mailbox of four requests: verbs 1..6 (start, stop, restart, enable, disable, runlevel) leave one, verb 0 takes the next (the shell polls at its prompt), verb 7 fetches its name |
+| `svc_publish(name, payload)` (291) | keeps the supervisor's record of a service (Hamnix's 400-byte block) for `/proc/svc/NAME`; payload 0 removes it. 136 bytes of kernel heap per published service, 32 at most (eight until 2026-12-23) |
+| `svc_ctl(verb, name, cap)` (296) | a mailbox of four requests: verbs 1..6 (start, stop, restart, enable, disable, runlevel) leave one, verb 0 takes the next (the shell polls at its prompt), verb 7 fetches its name; verbs 8 and 9 the runlevel; verb 10 takes over the service NAME (a 48-byte buffer: the name in, the record's start time and restarts out; the pid, or 0) |
 | `/proc/svc` | lists `ctl` and the published names |
 | `/proc/svc/ctl` | write `start NAME`, `stop NAME`, `restart NAME` (one write: quote it for the shell's `echo`): the same mailbox. Being a file, it should also be reachable over 9P from a PC; that was not tried |
 

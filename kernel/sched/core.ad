@@ -1926,6 +1926,28 @@ def thread_detach_wake(t: Ptr[Thread]):
     cpu_irq_restore(irq)
 
 
+# The calling process takes process `pid` as its child: one whose parent has
+# ended (nobody's: ppid 0, detached by _proc_release) and that has not ended
+# itself.  From then on the caller may wait for it, as for one it started.
+# The next boot shell takes over the services the last one left running
+# (fs/svcfs.ad, svc_ctl verb 10).  0, or -3 (no such process: it has ended
+# or never was), -22 (it has a parent, is a thread or the kernel's).
+def proc_adopt(pid: uint32) -> int32:
+    me: Ptr[Thread] = thr(sched_current)
+    irq: uint32 = cpu_irq_save()
+    t: Ptr[Thread] = thread_by_tid(pid)
+    rc: int32 = 0
+    if t == cast[Ptr[Thread]](0) or t[0].pid != pid or (t[0].state == T_ZOMBIE and (t[0].pflags & PF_PALIVE) == 0):
+        rc = -3
+    elif (t[0].flags & (TF_USER | TF_PROC | TF_THREAD | TF_DETACHED)) != (TF_USER | TF_PROC | TF_DETACHED) or t[0].ppid != 0 or t == me or (t[0].pflags & PF_REAPING) != 0:
+        rc = -22
+    else:
+        t[0].ppid = me[0].pid
+        t[0].flags = t[0].flags & (0xFFFFFFFF ^ TF_DETACHED)
+    cpu_irq_restore(irq)
+    return rc
+
+
 # Bytes of a stack that were never written (the fill pattern is intact),
 # counted from the guard upwards.
 def _stack_unused(base: uint64, size: uint64) -> uint64:

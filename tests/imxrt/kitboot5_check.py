@@ -145,9 +145,37 @@ def main(fdir, font, shell, logo):
           f'init: the boot shell ended twice, each time another was started: the first after seconds, the second at once ({ended})')
     ms = int(re.search(r'after (\d+) ms', quick[0]).group(1)) if quick else None
     check(ms is not None and ms < 3000, f'init: the second shell ended {ms} ms after its start: at once, so init waited a second before the third (a crash loop leaves the lower threads the processor)')
-    th = part('b5-third')
-    check('runlevel 5' in th and any(re.match(r'flick  state=running ', l) for l in th), 'the third boot shell entered level 5 and started flick again')
+    def flicks(ls):
+        return [l.split() for l in ls if len(l.split()) == 10 and l.split()[9] == 'flick']
+
+    def svcpid(ls):
+        m = [re.match(r'flick  state=running  ns=init  pid=(\d+) .* restarts=(\d+) ', l) for l in ls]
+        m = [x for x in m if x]
+        return (int(m[0].group(1)), int(m[0].group(2))) if m else (None, None)
+    fp, _ = svcpid(part('b5-first', 'b5-exit'))
+    f = frame('b5-system')
+    if f:
+        check(K.title(f, 'System') and fp is not None, f'level 5 again, System opened in flick (process {fp}), before the boot shell ends')
+    th = part('b5-third', 'b5-third-end')
+    tp, tr = svcpid(th)
+    fl = flicks(th)
+    hs = {w[0]: w for w in (l.split() for l in th) if len(w) == 10 and w[9] == 'hamsh'}
+    check('runlevel 5' in th and tp is not None and tp == fp and tr == 0 and len(fl) == 1 and fl[0][0] == str(fp),
+          f'the third boot shell entered level 5 and took flick over: one flick, the same process ({fp} -> {tp}, restarts {tr}; ps: {[w[0] + " " + w[1] for w in fl]})')
+    check(len(fl) == 1 and fl[0][1] in hs and hs[fl[0][1]][1] != '0',
+          f'... and it is the new boot shell\'s child (parent {fl[0][1] if fl else None}, a hamsh started by init)')
     f = frame('b5-again')
+    if f:
+        check(K.title(f, 'System'), 'flick as it was: System still open (the app\'s state survived the shells\' ends)')
+    f = frame('b5-touch')
+    if f:
+        check(K.title(f, 'Home'), 'flick still takes touch: a swipe down from the top closed System, home')
+    kl = part('b5-killed', 'b5-killed-end')
+    kp, kr = svcpid(kl)
+    fl = flicks(kl)
+    check(kp is not None and kp != fp and kr == 1 and len(fl) == 1 and fl[0][0] == str(kp),
+          f'flick killed: the boot shell started it again, one flick ({fp} -> {kp}, restarts {kr})')
+    f = frame('b5-restarted')
     if f:
         check(K.title(f, 'Home'), 'flick\'s home screen again')
     print(f'{checks - fails} of {checks} checks passed')

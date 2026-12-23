@@ -9766,6 +9766,8 @@ def svc_register(name: Ptr[uint8], ns: Ptr[uint8], cmdline: Ptr[uint8],
         svc_next_start_j[u] = 0
         if u >= svc_count:
             svc_count = u + 1
+        if boot_shell != 0:
+            _svc_take_over(u, name)
     u: uint64 = cast[uint64](idx)
     _svc_copy_in(_svc_name_at(u), name, SVC_NAME_MAX)
     _svc_copy_in(_svc_ns_at(u), ns, SVC_NS_MAX)
@@ -9791,6 +9793,42 @@ def svc_register(name: Ptr[uint8], ns: Ptr[uint8], cmdline: Ptr[uint8],
     # is registered (even before its first start).
     _svc_publish_to_kernel(idx)
     return idx
+
+# Hamnix Micro (2026-12-23): a boot shell takes over what the last one left
+# running.  When a boot shell ends (exit, Ctrl-D, killed, a fault), init
+# starts another; the services the old one started run on, nobody's
+# children.  The new one, on reading a definition for the first time, asks
+# the kernel for that service's process (svc_ctl verb 10: the kernel's
+# record of it says it runs, and its process is nobody's): it becomes this
+# shell's child, the slot RUNNING with its pid, start time and restarts,
+# and svc_start leaves it alone.  A service that has ended meanwhile is
+# started again as before.  Only the boot shell does this: a shell of a
+# login that defines a service must not take the console's flick.
+def _svc_take_over(u: uint64, name: Ptr[uint8]):
+    b: Array[48, uint8]
+    k: uint64 = 0
+    while k < 48:
+        b[k] = 0
+        k = k + 1
+    k = 0
+    while name[k] != 0 and k < 31:
+        b[k] = name[k]
+        k = k + 1
+    pid: int64 = sys_svc_ctl(10, &b[0], 48)
+    if pid <= 0:
+        return
+    sj: uint64 = 0
+    k = 8
+    while k > 0:
+        k = k - 1
+        sj = (sj << 8) | cast[uint64](b[32 + k])
+    rs: uint32 = cast[uint32](b[40]) | (cast[uint32](b[41]) << 8) | (cast[uint32](b[42]) << 16) | (cast[uint32](b[43]) << 24)
+    svc_pid[u] = cast[int32](pid)
+    svc_state[u] = SVC_STATE_RUNNING
+    svc_last_start_j[u] = sj
+    svc_restarts[u] = cast[int32](rs)
+    svc_stop_req[u] = 0
+
 
 # /proc/svc Phase 6: 400-byte staging buffer used to ship one service
 # slot into the kernel mirror (fs/procfs.ad::svc_proc_publish). Layout

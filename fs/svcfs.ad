@@ -31,14 +31,15 @@
 #
 # This file is new (Hamnix keeps 13 KB of static tables for it in its
 # fs/procfs.ad).  Here a record is 136 bytes of kernel heap while it is
-# published, eight at most, and the mailbox is four requests.
+# published, 32 at most (the shell's SVC_MAX), and the mailbox is four
+# requests.
 
 from fs.dirsink import DirSink, ds_lines, ds_count, ds_len
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import sched_now, set_current_errstr
+from kernel.sched.core import sched_now, set_current_errstr, proc_adopt
 from mm.slab import kfree, kmalloc_c, KC_SMALL
 
-SVCP_MAX: uint32 = 8
+SVCP_MAX: uint32 = 32
 SVCP_EXEC: uint32 = 64
 SVCQ_MAX: uint32 = 4
 
@@ -54,7 +55,7 @@ class SvcRec:
     start_j: uint64
 
 
-svcp: Array[8, uint64]              # Ptr[SvcRec], 0 = free
+svcp: Array[32, uint64]             # Ptr[SvcRec], 0 = free (as many as the shell has services: SVC_MAX)
 svcq_verb: Array[4, int32]
 svcq_name: Array[128, uint8]        # 4 x 32
 svcq_head: uint32 = 0
@@ -316,7 +317,8 @@ def svc_ctl_text(msg: Ptr[uint8], n: uint64) -> int32:
 # 0 when there is none.  verb 7: the name of the request last polled, into
 # `name` (`cap` bytes, checked by the caller).  verbs 1..6: leave a request.
 # verb 8: the boot shell tells its runlevel ("3"); verb 9: any process asks
-# for it (-1 before a shell has entered one).
+# for it (-1 before a shell has entered one).  verb 10: the boot shell takes
+# over a service the last one left running (below).
 def svc_ctl(verb: int32, name: Ptr[uint8], cap: uint64) -> int64:
     if verb == 0:
         irq: uint32 = cpu_irq_save()
@@ -353,4 +355,29 @@ def svc_ctl(verb: int32, name: Ptr[uint8], cap: uint64) -> int64:
         return 0
     if verb == 9:
         return cast[int64](svc_level)   # -1: no shell has entered one
+    if verb == 10:
+        # take over: `name` (48 bytes, checked by the caller) holds a
+        # service's name.  If its record says it runs and its process is
+        # nobody's (the supervisor that started it has ended), the caller
+        # takes that process as its child (proc_adopt) and gets its pid,
+        # with the record's start time at name[32..40] and restarts at
+        # name[40..44].  0: nothing to take over (no record, not running,
+        # its process gone or somebody's)
+        i: int32 = _find(name)
+        if i < 0:
+            return 0
+        r: Ptr[SvcRec] = _rec(cast[uint32](i))
+        if r[0].state != 1 or r[0].pid <= 0:
+            return 0
+        if proc_adopt(cast[uint32](r[0].pid)) != 0:
+            return 0
+        k: uint32 = 0
+        while k < 8:
+            name[32 + k] = cast[uint8]((r[0].start_j >> cast[uint64](k * 8)) & 0xFF)
+            k = k + 1
+        k = 0
+        while k < 4:
+            name[40 + k] = cast[uint8]((cast[uint32](r[0].restarts) >> (k * 8)) & 0xFF)
+            k = k + 1
+        return cast[int64](r[0].pid)
     return -22

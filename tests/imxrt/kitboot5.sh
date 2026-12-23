@@ -13,7 +13,9 @@
 # Checked here: flick was started before the panel was up (the test's
 # devices say so in the boot time line); it runs, was never restarted and
 # shows its home screen; the console lives (level 3: the shell's lines on
-# the panel); a boot shell that ends at once is followed by a pause.
+# the panel); a boot shell that ends at once is followed by a pause; the
+# next boot shell takes flick over (one flick, the same process, its app
+# still open, still taking touch) and starts it again when it is killed.
 # The boot splash (drivers/display/ccon.ad): the panel showed the Hamnix logo
 # and its name, pixel for pixel as scripts/logo2c.py made them, until flick's
 # first frame (the frame `boot-splash`, taken as flick turned the panel to

@@ -1024,6 +1024,13 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'echo rl-enable ; svc enable tick ; cat /etc/services.d/tick.svc'
     sh 'echo rl-disable ; svc disable tick ; grep enabled /etc/services.d/tick.svc'
     sh 'echo rl-range ; init 7 ; telinit x ; runlevel'
+    # services the next boot shell takes over (2026-12-23): keep and gone
+    # run at levels 3 and 4; at the exit below gone's process is killed on
+    # the exit's own line (the shell does not look between the commands of
+    # a line), so the next boot shell finds keep running (its child now,
+    # the same process) and gone ended (started again)
+    sh 'for n in ["keep", "gone"] { f = "/etc/services.d/" + n + ".svc" ; echo "name: $n" > $f ; echo "ns: init" >> $f ; echo "exec: /bin/sleep 600" >> $f ; echo "restart: on-failure" >> $f ; echo "backoff_ms: 200" >> $f ; echo "runlevel: 3 4" >> $f ; echo "enabled: yes" >> $f }'
+    sh 'svc start keep ; svc start gone ; echo to-before ; svc status keep ; svc status gone'
     # more definitions than the supervisor has room for (SVC_MAX, 32)
     sh 'for i in range(34) { f = "/etc/services.d/m" + str(i) + ".svc" ; echo "name: m$i" > $f ; echo "ns: init" >> $f ; echo "exec: /bin/sleep 1" >> $f }'
     sh 'echo rl-max ; init 3 ; svc status | wc -l ; svc start m33 ; svc start m0 ; svc start m1'
@@ -1041,7 +1048,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     sh 'suspend 2 -n'
     # history survives the shell: exit, init starts another, up-arrow recalls
     sh 'echo persistent-history-probe'
-    say 'exit\r'
+    say 'g = open("/proc/svc/gone").read().split()[3].split("=")[1] ; echo kill > /proc/$g/ctl ; exit\r'
     wait_for "starting another" || bad "init did not start another shell after exit"
     wait_for "hamsh\$ " 2 || bad "no prompt from the second shell"
     # (its first read, not half a second after its prompt: the shell throws
@@ -1051,6 +1058,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     wait_for "ed-readline-first" 2 || bad "the second shell never read its input"
     say '\x1b[A\x1b[A\x1b[A\r'; sh 'echo after-reload'
     sh 'echo rl-boot ; runlevel ; svc status lv4'
+    sh 'sleep 1 ; echo to-after ; svc status keep ; svc status gone ; ps ; echo to-ps-end'
     sh 'rm /etc/runlevel /etc/rc.d/rc.4 ; init 3'
     sleep 1
     sh 'echo rl-boot-3 ; runlevel ; svc status lv4'
@@ -1463,6 +1471,20 @@ after rl-range 3 | grep -q '^init: the runlevel is 0..6 .*telinit: the runlevel 
 [ "$(after rl-max 2 | awk '{print $NF}')" = 32 ] && grep -q 'svc: table full$' $S \
     && ok "runlevels: 34 more definitions: the supervisor keeps 32 services (SVC_MAX) and says 'table full' for one more" || bad "runlevels: SVC_MAX: $(after rl-max 5)"
 after rl-boot 2 | grep -Eq '^runlevel 4 lv4  state=running ' && ok "runlevels: echo 4 > /etc/runlevel: the next boot shell entered runlevel 4 by itself and started its service" || bad "runlevels: after the new shell: $(after rl-boot 2)"
+# the next boot shell takes over the services the last one left running
+tob="$(after to-before 2)"; toa="$(after to-after 2)"
+kp=$(echo "$tob" | sed -n 's/^keep  state=running  ns=init  pid=\([0-9]*\) .*/\1/p'); gp=$(echo "$tob" | sed -n 's/.* gone  state=running  ns=init  pid=\([0-9]*\) .*/\1/p')
+kp2=$(echo "$toa" | sed -n 's/^keep  state=running  ns=init  pid=\([0-9]*\) .*/\1/p'); gp2=$(echo "$toa" | sed -n 's/.* gone  state=running  ns=init  pid=\([0-9]*\) .*/\1/p')
+tops="$(sed -n '/^to-after$/,/^to-ps-end$/p' $S)"
+kpp=$(echo "$tops" | awk -v p="$kp" '$1==p && $NF=="sleep" {print $2}')
+kpn=$(echo "$tops" | awk -v p="$kpp" '$1==p {print $NF}')
+nsl=$(echo "$tops" | awk '$NF=="sleep"' | wc -l)
+[ -n "$kp" ] && [ "$kp" = "$kp2" ] && [ "$kpn" = hamsh ] && echo "$toa" | grep -q '^keep  state=running .* restarts=0 ' \
+    && ok "services: the next boot shell took over a service the last one left running: the same process ($kp), now its child (parent $kpp, a hamsh), restarts 0" \
+    || bad "services: take-over: before '$tob' after '$toa' parent '$kpp' ($kpn)"
+[ -n "$gp" ] && [ -n "$gp2" ] && [ "$gp" != "$gp2" ] && [ "$nsl" = 3 ] \
+    && ok "services: one that ended meanwhile was started again ($gp -> $gp2); three sleeps run (lv4, keep, gone): none twice" \
+    || bad "services: the ended one: before '$gp' after '$gp2', $nsl sleep processes (3 expected): $tops"
 after rl-boot-3 2 | grep -Eq '^runlevel 3 lv4  state=stopped ' && ok "runlevels: ... and init 3 from there stops it" || bad "runlevels: $(after rl-boot-3 2)"
 seq_is p9-replayed 1 "exported-one " "ns: a namespace text with a mount line, replayed in ns clean { } by a second shell: the file behind the mount is read there"
 nsm="$(sed -n '/^p9-ns-saved$/,/^p9-ns-saved-end$/p' $S | grep -v '^p9-ns')"; nsr="$(sed -n '/^p9-ns-replayed$/,/^p9-ns-replayed-end$/p' $S | grep -v '^p9-ns')"

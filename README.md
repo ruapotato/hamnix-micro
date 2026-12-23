@@ -94,6 +94,10 @@ of it run on that board; its page in the tag `feather-legacy` has the
 list.)
 The full table is in the handbook, "State of things".
 
+WebAssembly programs (WASI, compiled on the PC) run as ordinary processes
+with `wasm prog.wasm` on the QEMU Cortex-M7 board
+([`docs/wasm.md`](docs/wasm.md); emulator only, not yet on the Teensy).
+
 Does not exist: threads inside a process, shared libraries, a way to
 compile on the device, radio, USB host. The Teensy kit's ST7796 panel
 shows the console and its touch controller answers on the real board

@@ -14,4 +14,4 @@ BOARD_SHT4X := 1
 # ssh since 2026-12-12: this image is Hamnix Micro on a PC (tools/hamnix,
 # docs/hosted.md), which forwards its ssh port, and the test of 9P through
 # ssh runs here (the Cortex-M4 board's image stays without).
-PROGS_BOARD := netd ping nc ssh sntp hget httpd sftpd
+PROGS_BOARD := netd ping nc ssh sntp hget httpd sftpd wasm

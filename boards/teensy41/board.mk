@@ -20,12 +20,18 @@ BOARD_COBJS := $(B)/c/font6x13.o $(B)/c/font4x6.o $(B)/c/icons.o $(B)/c/flexnor.
 PROG_AFLAGS := --llvm-optsize
 # crel is a test of PIE relocations (an RWPI program cannot have them).
 PROGS_SKIP := crel
+# wasm (docs/wasm.md) is a PIE: wasm3's operation tables are pointers to
+# functions, which RWPI cannot initialise.  The loader copies it into a block
+# (its 177 KB image, 157 KB of it code, and its stack: a 256 KiB block) and
+# relocates it; it does not run in place.
+PROGS_PIE := wasm
 # The gesture shell on the kit's panel (docs/flick-micro.md); the WAV player
 # for /dev/audio (docs/audio.md); the TCP/IP stack, its tools and ssh
 # (docs/net.md: on /net/ether0 of the USB port's net function), the
 # crypto's known-answer tests, edit, which opens flick's editor from its
-# terminal, and the USB port's programs usb, usbdisk and mtpd (docs/usb.md).
-PROGS_BOARD := flick play netd ping nc ssh csquery dnsquery cryptotest edit usb usbdisk mtpd sntp hget httpd sftpd
+# terminal, the USB port's programs usb, usbdisk and mtpd (docs/usb.md), and
+# the WebAssembly runner.
+PROGS_BOARD := flick play netd ping nc ssh csquery dnsquery cryptotest edit usb usbdisk mtpd sntp hget httpd sftpd wasm
 # The shell's stack: 32 KiB instead of 64 (with the sizes in shell.ad the shell is
 # then a 448 KiB block, 7/8 of a 512 KiB MPU region).
 STACK_hamsh := 32768
@@ -65,6 +71,9 @@ EXTMEM_flick := 1
 EXTMEM_play := 1
 EXTMEM_edit := 1
 EXTMEM_adderc := 1
+# wasm: its code is in its block, and its heap (the module's memory, wasm3's
+# code pages) is large.
+EXTMEM_wasm := 1
 # The USB device controller (drivers/usb/dc.ad, the interface the portable
 # USB core is compiled against) is the RT1062's USB1 (ChipIdea) driver.
 BOARD_SWAPS += drivers/usb/dc.ad=soc/imxrt1062/usbdc.ad

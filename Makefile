@@ -73,6 +73,8 @@ endif
 #                 rwpi: code and constants PC-relative (ROPI), data
 #                 r9-relative (RWPI), so the kernel can run a program's code
 #                 in place from flash and copy only its data (docs/porting.md).
+#   PROGS_PIE     on an rwpi board, programs built as PIEs all the same
+#                 (copied whole into RAM): those that cannot be RWPI.
 #   PROGS_SKIP    programs not built for this board.
 #   PROGS_BOARD   programs of user/progs/ built for this board only (they need
 #                 its device files).
@@ -87,6 +89,7 @@ CPU           := cortex-m7
 FPU           := fpv5-d16
 SOFT_DOUBLE   := 0
 PROG_ABI      := pie
+PROGS_PIE     :=
 PROGS_SKIP    :=
 PROGS_BOARD   :=
 BOARD_COBJS   :=
@@ -193,6 +196,11 @@ PROGS        := $(filter-out $(PROGS_SKIP),$(PROGS_OWN) $(PROGS_BOARD) $(PROGS_H
 PROG_BINS    := $(PROGS:%=$(B)/user/%)
 ROMFS_BINS   := $(PROG_BINS)
 SRC_USER     := $(wildcard user/progs/*.ad user/hamnix/*.ad user/rt/*.ad lib/*.ad lib/*/*.ad kernel/rt.ad)
+# A PIE's flags: every program's on a pie board, PROGS_PIE's on an rwpi one.
+PIE_AFLAGS   := $(PROG_AFLAGS)
+PIE_UAFLAGS  := $(CPUFLAGS) -ffreestanding -fPIE
+PIE_ULDFLAGS := -pie --no-dynamic-linker --omagic -T user/rt/prog.ld --gc-sections -nostdlib -z norelro
+PIE_UFLAGS   := $(CPUFLAGS) $(OPT) -ffreestanding -fPIE -ffunction-sections -fdata-sections -Wno-override-module
 ifeq ($(PROG_ABI),rwpi)
 # Adder refuses what can't be right in a program run in place from flash
 # (a global pointer set to a string literal holds an absolute address)
@@ -202,10 +210,12 @@ UAFLAGS := $(CPUFLAGS) -ffreestanding -DHMICRO_RWPI
 ULDFLAGS := -static -T user/rt/prog_rwpi.ld --gc-sections -nostdlib -z max-page-size=16 --no-rosegment
 else
 UPIC    := -fPIE
-UAFLAGS := $(CPUFLAGS) -ffreestanding -fPIE
-ULDFLAGS := -pie --no-dynamic-linker --omagic -T user/rt/prog.ld --gc-sections -nostdlib -z norelro
+UAFLAGS := $(PIE_UAFLAGS)
+ULDFLAGS := $(PIE_ULDFLAGS)
 endif
 UFLAGS  := $(CPUFLAGS) $(OPT) -ffreestanding $(UPIC) -ffunction-sections -fdata-sections -Wno-override-module
+# $(call upic,NAME): the C flag for program NAME's code (-fPIE for PROGS_PIE)
+upic = $(if $(filter $(1),$(PROGS_PIE)),-fPIE,$(UPIC))
 URT     := $(B)/user/crt.o $(B)/user/aeabi.o $(B)/user/rt.o
 
 # Soft double precision (SOFT_DOUBLE=1): compiler-rt's builtins, unmodified,
@@ -371,7 +381,39 @@ $(B)/user/%.o: $(B)/user/%.ll $(B)/user/prog.api
 
 # A C program: natural C code, position-independent, no C library.
 $(B)/user/%.o: user/progs/%.c | $(B)/user
-	$(CLANG) $(CPUFLAGS) $(OPT) -std=c11 -ffreestanding -nostdlibinc $(UPIC) -ffunction-sections -fdata-sections -Wall -Wextra -c $< -o $@
+	$(CLANG) $(CPUFLAGS) $(OPT) -std=c11 -ffreestanding -nostdlibinc $(call upic,$*) -ffunction-sections -fdata-sections -Wall -Wextra -c $< -o $@
+
+# wasm, the WebAssembly runner (docs/wasm.md): wasm3 (third_party/wasm3,
+# unmodified), its C library (lib/wasmrt) and the runner, linked into one
+# object (ld -r) that the rule for every program's .elf takes as NAME.o.
+WASM3_OBJS  := $(patsubst third_party/wasm3/source/%.c,$(B)/wasm/%.o,$(wildcard third_party/wasm3/source/*.c))
+WASM_OBJS   := $(WASM3_OBJS) $(B)/wasm/libc.o $(B)/wasm/main.o
+# d_m3MaxNativeStack: how much of the program's stack (STACK_wasm) a wasm
+# call chain may use before it traps, instead of running off the block.
+WASM_CFLAGS := $(CPUFLAGS) $(OPT) -std=c11 -ffreestanding -nostdlibinc $(call upic,wasm) -ffunction-sections -fdata-sections \
+               -fno-math-errno -isystem lib/wasmrt/include -Ilib/wasmrt -Ithird_party/wasm3/source \
+               -Dd_m3MaxNativeStack=49152 -DNDEBUG
+STACK_wasm  := 65536
+# $(B)/wasm/.flags holds WASM_CFLAGS; it is rewritten (and the objects made
+# again) when they change, so that an object compiled -fropi -frwpi is never
+# linked into a PIE (PROGS_PIE) or the other way round.
+WASM_STAMP  := $(B)/wasm/.flags
+.PHONY: wasm-flags-check
+wasm-flags-check:
+	@mkdir -p $(B)/wasm
+	@echo '$(WASM_CFLAGS)' | cmp -s - $(WASM_STAMP) || echo '$(WASM_CFLAGS)' > $(WASM_STAMP)
+$(WASM_STAMP): wasm-flags-check ;
+$(B)/wasm/%.o: third_party/wasm3/source/%.c $(wildcard third_party/wasm3/source/*.h) lib/wasmrt/include/math.h $(WASM_STAMP)
+	@mkdir -p $(B)/wasm
+	$(CLANG) $(WASM_CFLAGS) -w -c $< -o $@
+$(B)/wasm/libc.o: lib/wasmrt/libc.c lib/wasmrt/wasmrt.h $(wildcard lib/wasmrt/include/*.h) $(WASM_STAMP)
+	@mkdir -p $(B)/wasm
+	$(CLANG) $(WASM_CFLAGS) -Wall -Wextra -c $< -o $@
+$(B)/wasm/main.o: user/progs/wasm.c lib/wasmrt/wasmrt.h $(wildcard lib/wasmrt/include/*.h) $(wildcard third_party/wasm3/source/*.h) $(WASM_STAMP)
+	@mkdir -p $(B)/wasm
+	$(CLANG) $(WASM_CFLAGS) -Wall -Wextra -Wno-unused-parameter -c $< -o $@
+$(B)/user/wasm.o: $(WASM_OBJS) | $(B)/user
+	$(LLD) -r -o $@ $(WASM_OBJS)
 
 # An assembly program that is its own entry point (no run-time linked in).
 $(B)/user/regprobe.o: user/progs/regprobe.S | $(B)/user
@@ -417,6 +459,41 @@ $(B)/user/note.o: user/rt/note.S | $(B)/user
 
 $(B)/user/%.elf: $(B)/user/%.o $(URT) $(B)/user/grow.o $(B)/user/note.o user/rt/prog.ld user/rt/prog_rwpi.ld $(wildcard user/hamnix/*.order)
 	$(LLD) $(ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__hmicro_stack=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(URT) $< $(B)/user/note.o --defsym=__hmicro_flags=$(PROG_MEMFLAGS) $(if $(GROW_$*),$(B)/user/grow.o --defsym=__hmicro_grow=$(GROW_$*)) $(if $(ORDER_$*),--symbol-ordering-file=$(ORDER_$*) --no-warn-symbol-ordering)
+
+# PROGS_PIE on an rwpi board: the loader goes by the file's ELF type
+# (kernel/proc.ad proc_load: ET_DYN is copied into RAM and relocated, ET_EXEC
+# runs in place), so a program that cannot be RWPI (wasm: wasm3's tables of
+# function pointers) is linked as a PIE with a run-time of its own,
+# $(B)/upie, compiled as for a pie board.  The note is the same.
+ifeq ($(PROG_ABI),rwpi)
+ifneq ($(PROGS_PIE),)
+ifeq ($(SOFT_DOUBLE),1)
+$(error PROGS_PIE: no PIE build of the soft-double helpers yet (SOFT_DOUBLE=1))
+endif
+PIE_URT := $(B)/upie/crt.o $(B)/upie/aeabi.o $(B)/upie/rt.o
+$(PROGS_PIE:%=$(B)/user/%.ll): private PROG_AFLAGS := $(PIE_AFLAGS)
+$(PROGS_PIE:%=$(B)/user/%.o): private UFLAGS := $(PIE_UFLAGS)
+
+$(B)/upie:
+	mkdir -p $(B)/upie
+
+$(B)/upie/rt.ll: user/rt/rt.ad kernel/rt.ad $(HOST_AC) $(SRCROOT) | $(B)/upie
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PIE_AFLAGS) $< $(abspath $@)
+
+$(B)/upie/rt.o: $(B)/upie/rt.ll
+	$(CLANG) $(PIE_UFLAGS) -c $< -o $@
+
+$(B)/upie/%.o: user/rt/%.S | $(B)/upie
+	$(CLANG) $(PIE_UAFLAGS) -c $< -o $@
+
+$(B)/upie/aeabi.o: arch/armv7m/aeabi.S | $(B)/upie
+	$(CLANG) $(PIE_UAFLAGS) -c $< -o $@
+
+# (an explicit rule: it comes before the pattern rule above)
+$(PROGS_PIE:%=$(B)/user/%.elf): $(B)/user/%.elf: $(B)/user/%.o $(PIE_URT) $(B)/upie/grow.o $(B)/user/note.o user/rt/prog.ld
+	$(LLD) $(PIE_ULDFLAGS) -z stack-size=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__hmicro_stack=$(or $(STACK_$*),$(STACK_DEFAULT_BOARD),8192) --defsym=__heap_size=$(or $(HEAP_$*),0) -Map=$(B)/user/$*.map -o $@ $(PIE_URT) $< $(B)/user/note.o --defsym=__hmicro_flags=$(PROG_MEMFLAGS) $(if $(GROW_$*),$(B)/upie/grow.o --defsym=__hmicro_grow=$(GROW_$*))
+endif
+endif
 
 $(B)/user/%: $(B)/user/%.elf
 	$(STRIP) --strip-all -o $@ $<

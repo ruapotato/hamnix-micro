@@ -890,6 +890,10 @@ contains an absolute pointer would need one, so the build refuses such a
 program (Adder's RWPI checks in the build; until 2026-12-05 also the
 Feather's image check).
 
+The loader goes by the file's type (`ET_DYN` or `ET_EXEC`), not by the
+board, so a board whose programs are RWPI can still run a PIE: the Teensy
+builds `wasm` as one (`PROGS_PIE` in its `board.mk`; docs/wasm.md).
+
 **Which files are programs.** A FAT card keeps no permission bits, so the
 executable bit is inside the file: every program the build links carries
 a note (`user/rt/note.S`, section `.note.hmicro`) with its memory flags and
@@ -3070,8 +3074,8 @@ is Cortex-M4F code and then runs parts 5, 8, 9 and 10 again.
 
 **`make test-teensy`** (`tests/imxrt/run_all.sh`): the boot header
 against NXP's structures; every program of `/bin` an RWPI executable with
-nothing to relocate (`check_rwpi.sh`, which the Feather's suite checked
-before); register constants and pin-mux settings against
+nothing to relocate, but `wasm` a PIE with only `R_ARM_RELATIVE`
+(`check_rwpi.sh`, which the Feather's suite checked before); register constants and pin-mux settings against
 NXP's device files and PJRC's pin table; the SD driver against QEMU's own
 uSDHC and SD card models; the LPUART, LPI2C, LPSPI and GPIO drivers
 against register models; and the Teensy's exact programs in QEMU in a

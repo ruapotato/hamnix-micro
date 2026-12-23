@@ -29,6 +29,9 @@
 #  16. the phone (docs/phone.md): phoned's AT state machine and SMS codec on
 #      the PC against the emulated modem (scenarios, fuzz), then phoned in
 #      the system with the modem on a UART
+#  17. wasm, the WebAssembly runner (tests/wasm/wasm_test.py)
+#  18. PLC: inputs latched per cycle (tests/plc/plc_test.py: latch_test.c on
+#      plcrt, and the RuSTy demo on the emulated pins when plc-cc is built)
 # Exit status is non-zero if anything fails.  Every check is counted: a check
 # that does not run makes the count wrong, which is a failure.
 set -uo pipefail
@@ -163,6 +166,15 @@ while read -r sum name; do
     [ "$have" = "$sum" ] && ntn=$((ntn+1)) || bad "third_party/tweetnacl/$name differs from the recorded upstream file"
 done < <(sed -n '/^Files taken/,/^$/p' third_party/tweetnacl/UPSTREAM | grep -E '^[0-9a-f]{64}  ')
 [ "$ntn" = 2 ] && ok "third_party/tweetnacl: both files as recorded in its UPSTREAM"
+# wasm3, the interpreter of the wasm runner, kept as it came; and nothing in
+# its directory that UPSTREAM does not list
+nw3=0
+while read -r sum name; do
+    have="$(sha256sum < "third_party/wasm3/$name" | cut -d' ' -f1)"
+    [ "$have" = "$sum" ] && nw3=$((nw3+1)) || bad "third_party/wasm3/$name differs from the recorded upstream file"
+done < <(sed -n '/^Files taken/,/^$/p' third_party/wasm3/UPSTREAM | grep -E '^[0-9a-f]{64}  ')
+nw3f="$(find third_party/wasm3 -type f ! -name UPSTREAM | wc -l)"
+[ "$nw3" = "$nw3f" ] && ok "third_party/wasm3: its $nw3 files as recorded in its UPSTREAM" || bad "third_party/wasm3: $nw3 files match UPSTREAM, $nw3f are there"
 # The crypto's known-answer tests on this PC (lib/crypto compiled by the
 # Adder LLVM lane for x86-64; the device runs them as `ssh -T`, qemu-m4 as
 # `cryptotest` in section 8)
@@ -1972,6 +1984,29 @@ python3 -I tests/phone/biglog_test.py $B $MACHINE > $B/phone-biglog.txt 2>&1; pb
 cat $B/phone-biglog.txt
 npb="$(grep -c '^\[biglog\] ok: ' $B/phone-biglog.txt)"
 [ $pbrc -eq 0 ] && [ "$npb" = 10 ] && ok "phone: a log of 1000 messages, and the power cut while messages arrive: $npb checks" || bad "phone: the big log and the power cuts: status $pbrc, $npb of 10 checks ok"
+fi
+# wasm, the WebAssembly runner (docs/wasm.md): WASI programs compiled on the
+# PC (tools/wasm-sdk.sh) run from the card (tests/wasm/wasm_test.py).
+python3 -I tests/wasm/wasm_test.py $B $MACHINE > $B/wasm-test.txt 2>&1; wrc=$?
+cat $B/wasm-test.txt
+nw="$(grep -c '^\[wasm\] ok: ' $B/wasm-test.txt)"
+if grep -q '^\[wasm\] skipped: ' $B/wasm-test.txt; then
+    ok "wasm: $(grep '^\[wasm\] skipped: ' $B/wasm-test.txt | sed 's/^\[wasm\] //')"
+else
+    [ $wrc -eq 0 ] && [ "$nw" = 17 ] && ok "wasm: WebAssembly programs: $nw checks" || bad "wasm: WebAssembly programs: status $wrc, $nw of 17 checks ok"
+fi
+# PLC: inputs latched per cycle (docs/plc.md): lib/plcrt's scan never sees an
+# input change under it (tests/plc/latch_test.c, 48 checks of its own), and
+# the RuSTy demo on /dev/gpio/0-1 when build/plc-sdk/plc-cc is there.
+python3 -I tests/plc/plc_test.py $B $MACHINE > $B/plc-test.txt 2>&1; plrc=$?
+cat $B/plc-test.txt
+npl="$(grep -c '^\[plc\] ok: ' $B/plc-test.txt)"
+npw=53
+grep -q '^\[plc\] demo skipped: ' $B/plc-test.txt && npw=51
+if grep -q '^\[plc\] skipped: ' $B/plc-test.txt; then
+    ok "plc: $(grep '^\[plc\] skipped: ' $B/plc-test.txt | sed 's/^\[plc\] //')"
+else
+    [ $plrc -eq 0 ] && [ "$npl" = $npw ] && ok "plc: inputs latched per cycle: $npl checks" || bad "plc: inputs latched per cycle: status $plrc, $npl of $npw checks ok"
 fi
 echo
 if [ $fails -eq 0 ]; then echo "[test] ALL TESTS PASSED"; exit 0; fi

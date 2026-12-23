@@ -10,7 +10,9 @@
 #                (tests/phone/modem.py --lines) says its PCM clock runs (the
 #                bytes 0xFF A / 0xFF a on its wire: a call is connected and
 #                AT+QDAI makes the module the master), each tick the frames
-#                8 kHz x (1 + PPM / 10^6) makes in 0.5 ms; each frame one
+#                8 kHz x (1 + PPM / 10^6) makes in 0.5 ms (while the output
+#                runs, at the sound's tick instead: One clock, below);
+#                each frame one
 #                16-bit word each way (msp_frame).  What the modem sends:
 #                silence, a tone, or a marker (40 frames of +20000); what it
 #                gets is measured (sign changes, peak, the marker's time).
@@ -20,21 +22,33 @@
 #                silence, a tone or a marker
 #   the output   every frame the SAI3 model sends is measured too (left)
 #
+#   One clock.  The modem's clock and the output's are two on the board, PPM
+#   apart.  Two QEMU timers are not: a periodic timer whose periods ran out
+#   while the PC did not run QEMU interrupts once for all of them
+#   (tests/imxrt/kitsys.sh), each timer loses its own share, and on a busy
+#   PC the two went apart by up to 1300 ppm, which came and went (the gate
+#   of 2026-12-23: 3 of tests/imxrt/kitcall.sh's checks failed, a ring dry).
+#   So while the output runs, its tick (TIMER0) is the modem's too: what is
+#   lost is lost to both, and they are PPM apart whatever the PC does.  And
+#   what is measured is counted in ticks (kpc_t), not by the system's clock,
+#   which loses none: `measure S`, the markers' times.
+#
 #   /dev/model/pcm  write: ppm fast|slow N (0..2000) | down silence|tone HZ|mark |
-#                   mic silence|tone HZ|mark | measure (counts from zero) |
+#                   mic silence|tone HZ|mark | measure S (counts from zero,
+#                   for S seconds, 1..60, of the output's ticks) |
 #                   bench S (S seconds of a call's work for call.ad, timed
 #                   by TIMER1 with interrupts held off: 40 instructions a
 #                   count under -icount shift=0).  Read: "clock 0|1 ppm P
 #                   frames N tx N rx N empty N full N badcfg N unserved N
 #                   up_x N up_n N up_peak N dn_x N dn_n N dn_peak N
-#                   dlat_us N ulat_us N mic R bench N"
+#                   dlat_us N ulat_us N mic R bench N left N"
 #                   (up: what the modem got; dn: what the output sent,
 #                   from the measure on; *_x: sign changes; dlat: the
 #                   modem's marker to the output's pin, ulat: the
-#                   microphone's marker to the modem, -1 until seen)
+#                   microphone's marker to the modem, -1 until seen; left:
+#                   ticks the measure still has to go)
 
 from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
-from kernel.sched.core import sched_now_us
 from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 from tests.imxrt.models.sai_pcm_model import msp_frame, msp_frames, msp_tx_frames, msp_rx_frames, msp_tx_empty, msp_rx_full, msp_badcfg, msp_unserved
 from soc.imxrt1062.pcm import pcm_init, pcm_start, pcm_stop
@@ -67,7 +81,9 @@ kpc_dmark_seen: uint64 = 0
 kpc_umark_t: uint64 = 0
 kpc_umark_seen: uint64 = 0
 kpc_bench: uint64 = 0
-kpc_meas: uint32 = 0
+kpc_meas: uint32 = 0                  # ticks still to measure
+kpc_sound: uint32 = 0                 # the output runs: its tick is the modem's
+kpc_t: uint64 = 0                     # ticks of the output since the start
 kpc_bbuf: Array[512, int32]
 kpc_b16: Array[256, int16]
 kpc_bu: Array[32, uint16]
@@ -77,6 +93,11 @@ def _abs(v: int32) -> int32:
     if v < 0:
         return 0 - v
     return v
+
+
+# The time by the output's ticks (never 0).
+def _now_us() -> uint64:
+    return (kpc_t + 1) * cast[uint64](1000000 / KPC_TICK_HZ)
 
 
 def _sgn(v: int32) -> int32:
@@ -98,16 +119,39 @@ def kpc_clock_set(on: uint32):
         mmio_write32(0x40002008, 0)
 
 
-# The dual timer, IRQ 10: the frames the modem's clock made in this tick.
+# The dual timer, IRQ 10: the modem's tick while the output does not run.
 def model_pcm_timer_handler():
     irq: uint32 = cpu_irq_save()
     mmio_write32(0x4000200C, 1)
+    if kpc_sound == 0:
+        _modem_tick()
+    cpu_irq_restore(irq)
+
+
+# The output runs or stands (devices.ad _k_start, _k_stop).
+def kpc_sound_set(on: uint32):
+    kpc_sound = on
+
+
+# The output's tick (TIMER0, interrupts held off), before its frames go out:
+# the modem's too; and after them, the measure's end.
+def kpc_tick():
+    kpc_t = kpc_t + 1
+    _modem_tick()
+
+
+def kpc_tick_end():
+    if kpc_meas != 0:
+        kpc_meas = kpc_meas - 1
+
+
+# The frames the modem's clock made in this tick.
+def _modem_tick():
     if kpc_clock == 0:
-        cpu_irq_restore(irq)
         return
     kpc_acc = kpc_acc + 8000 * (1000000 + kpc_ppm)
     unit: int64 = 1000000 * cast[int64](KPC_TICK_HZ)
-    now: uint64 = sched_now_us()
+    now: uint64 = _now_us()
     while kpc_acc >= unit:
         kpc_acc = kpc_acc - unit
         d: int32 = 0
@@ -130,13 +174,12 @@ def model_pcm_timer_handler():
             kpc_up_n = kpc_up_n + 1
             if _abs(up) > kpc_up_peak:
                 kpc_up_peak = _abs(up)
-    cpu_irq_restore(irq)
 
 
 # Every frame the output sends (the SAI3 model's, devices.ad _au_out): its left sample.
 def kpc_out(l: int32):
     if kpc_dmode == 2 and kpc_dmark_t != 0 and kpc_dmark_seen == 0 and l > 10000:
-        kpc_dmark_seen = sched_now_us()
+        kpc_dmark_seen = _now_us()
     if kpc_meas != 0:
         if _sgn(l) != _sgn(kpc_dn_last):
             kpc_dn_x = kpc_dn_x + 1
@@ -164,7 +207,7 @@ def kpc_mic_tick(n: uint32):
             elif kpc_mmode == 2:
                 v = 20000
                 if kpc_umark_t == 0:
-                    kpc_umark_t = sched_now_us()
+                    kpc_umark_t = _now_us()
             kpc_mbuf[j] = cast[int16](v)
             j = j + 1
         call_up_in(&kpc_mbuf[0], m)
@@ -236,6 +279,8 @@ def _rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     dt_u(&o, cast[uint64](kpc_mrate))
     dt_s(&o, " bench ")
     dt_u(&o, kpc_bench)
+    dt_s(&o, " left ")
+    dt_u(&o, cast[uint64](kpc_meas))
     dt_c(&o, 10)
     return devtree_text(&t[0], o.n, buf, n, pos)
 
@@ -335,6 +380,9 @@ def _wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         kpc_umark_seen = 0
         cpu_irq_restore(irq2)
     elif dt_word(&s, "measure") != 0:
+        ms: uint64 = dt_num(&s, 0, &ok)
+        if ok == 0 or ms == 0 or ms > 60:
+            return dt_fail(-22, "pcm model: measure SECONDS (1..60)")
         irq3: uint32 = cpu_irq_save()
         kpc_up_x = 0
         kpc_up_n = 0
@@ -342,7 +390,7 @@ def _wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         kpc_dn_x = 0
         kpc_dn_n = 0
         kpc_dn_peak = 0
-        kpc_meas = 1
+        kpc_meas = cast[uint32](ms) * KPC_TICK_HZ
         cpu_irq_restore(irq3)
     elif dt_word(&s, "bench") != 0:
         sec: uint64 = dt_num(&s, 0, &ok)

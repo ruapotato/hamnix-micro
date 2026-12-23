@@ -9,6 +9,11 @@ kc_q=0
 # /phone/status (or /phone/call) has the line $2 (asked until it does, 60 s)
 fileis() { local i=0; while :; do kc_q=$((kc_q+1)); sh "echo fq-$kc_q; cat /phone/$1"; sed 's/\r//g' $B/shell.out | awk -v m="fq-$kc_q" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^$2\$" && return 0; i=$((i+1)); [ $i -gt 120 ] && { bad "/phone/$1 never said $2"; return 1; }; sleep 0.3; done; }
 
+# What sounds is waited for by the sound's own clock, which a busy PC makes
+# late against the system's (kitsys/pcmkit.ad, One clock): measured(S), S
+# seconds measured to their end; quiet(), until no file plays.
+sh 'def measured(s): { f = open("/dev/model/pcm", "w") ; f.write("measure " + str(s)) ; f.close() ; for i in range(3000): { if " left 0\n" in open("/dev/model/pcm").read(): { break } ; sleep 0.02 } }'
+sh 'def quiet(): { for i in range(1500): { if "streams 0\n" in open("/dev/audioctl").read(): { break } ; sleep 0.02 } }'
 sh 'mkdir /phone; mount /srv/phone /phone'
 fileis status 'volte yes'
 # phoned has written AT+QDAI (in force at the module's next start); restarted, it is
@@ -20,20 +25,20 @@ mlog 'restart'
 fileis status 'pcm 1,0,0,4,0,0,1,1'
 sh 'echo kc-status-2; cat /phone/status; echo kc-ctl-0; cat /dev/audioctl'
 # music alone first: its level, for the ducking below (8 s of 330 Hz)
-sh 'play -q "/sd/music/A long tone.wav" &; sleep 1; echo measure > /dev/model/pcm; sleep 1; echo kc-music; cat /dev/model/pcm'
-sh 'sleep 6.5'
+sh 'play -q "/sd/music/A long tone.wav" &; sleep 1; measured(1); echo kc-music; cat /dev/model/pcm'
+sh 'quiet()'
 # the modem's clock 150 ppm fast; it sends 500 Hz, the microphone hears 1000 Hz
 sh 'echo ppm fast 150 > /dev/model/pcm; echo down tone 500 > /dev/model/pcm; echo mic tone 1000 > /dev/model/pcm'
 sh 'phone dial +15551234567'
 modem remote answer
 fileis call 'state active'
 mlog 'pcm clock 1'
-sh 'sleep 10; echo kc-call0; grep "^call " /dev/audioctl; echo measure > /dev/model/pcm; sleep 5; echo kc-call; cat /dev/model/pcm; cat /dev/audioctl'
+sh 'measured(10); echo kc-call0; grep "^call " /dev/audioctl; measured(5); echo kc-call; cat /dev/model/pcm; cat /dev/audioctl'
 # `phone mute on`: silence to the modem (the audio driver's, and AT+CMUT)
-sh 'phone mute on; sleep 0.3; echo measure > /dev/model/pcm; sleep 1; echo kc-mute; cat /dev/model/pcm; grep "^call " /dev/audioctl; phone mute off'
+sh 'phone mute on; sleep 0.3; measured(1); echo kc-mute; cat /dev/model/pcm; grep "^call " /dev/audioctl; phone mute off'
 # music under the call: turned down (the call silent meanwhile)
-sh 'echo down silence > /dev/model/pcm; play -q "/sd/music/A long tone.wav" &; sleep 1; echo measure > /dev/model/pcm; sleep 1; echo kc-duck; cat /dev/model/pcm; cat /dev/audioctl'
-sh 'sleep 6.5'
+sh 'echo down silence > /dev/model/pcm; play -q "/sd/music/A long tone.wav" &; sleep 1; measured(1); echo kc-duck; cat /dev/model/pcm; cat /dev/audioctl'
+sh 'quiet()'
 # the latency each way: a marker after silence
 sh 'echo down silence > /dev/model/pcm; echo mic silence > /dev/model/pcm; sleep 0.5; echo down mark > /dev/model/pcm; echo mic mark > /dev/model/pcm; sleep 1; echo kc-lat; cat /dev/model/pcm'
 # phoned killed in the call: its definition's release turns the sound off;

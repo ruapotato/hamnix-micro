@@ -89,10 +89,10 @@ def main(shell, mlog):
     info(f'down: {fdn:.2f} Hz peak {m.get("dn_peak")}; up: {fup:.2f} Hz peak {m.get("up_peak")}')
     check(cl.get('state') == 'on' and cl.get('mic') == ['44100'] and 'rate 44100' in part('kc-call'),
           f'phoned turned the call\'s sound on (`call on`); the output runs at 44.1 kHz (it ran at 22.05 kHz for the music just before) and the microphone at its rate ({cl.get("state")}, mic {cl.get("mic")})')
-    check(abs(fdn - 500) < 2.5 and 9700 <= int(m.get('dn_peak', 0)) <= 10300 and dn_n > 5 * 44100 * 0.95,
+    check(abs(fdn - 500) < 2.5 and 9700 <= int(m.get('dn_peak', 0)) <= 10300 and dn_n == 5 * 44100,
           f'down: the 500 Hz the modem sends comes out of the output at 500 Hz ({fdn:.2f}) and its level (peak {m.get("dn_peak")} of 10000), 5 s of it')
-    check(abs(fup - 1000) < 5 and 9000 <= int(m.get('up_peak', 0)) <= 10800 and up_n > 5 * 8000 * 0.95,
-          f'up: the microphone\'s 1000 Hz at 44.1 kHz reaches the modem at 1000 Hz ({fup:.2f}) and its level (peak {m.get("up_peak")}), 8000 frames a second')
+    check(abs(fup - 1000) < 5 and 9000 <= int(m.get('up_peak', 0)) <= 10800 and 40004 <= up_n <= 40008,
+          f'up: the microphone\'s 1000 Hz at 44.1 kHz reaches the modem at 1000 Hz ({fup:.2f}) and its level (peak {m.get("up_peak")}), {up_n} frames in 5 s of a clock 150 ppm fast')
     check(m.get('empty') == '0' and m.get('full') == '0' and m.get('badcfg') == '0' and m.get('unserved') == '0' and int(m.get('tx', 0)) > 0 and m.get('tx') == m.get('rx'),
           'the SAI2 model: set up as the modem\'s primary mode wants at every frame, the transmit FIFO never empty, the receive FIFO never full, every DMA request served, as many frames each way')
     dry = cl.get('dry', ['?', '?'])
@@ -103,14 +103,14 @@ def main(shell, mlog):
           f'/dev/audioctl\'s meter: the loudest sample each way since the last read, {pk[0]} down and {pk[1]} up; the bit timing sync early, edge rise')
     c0 = callline('kc-call0')
     info(f'call line before the measure: {c0}')
-    check(dry == c0.get('dry') == ['0', '0'] and over == c0.get('over') and over[1] == '0' and cl.get("errors") == ["0"] and ppm[0] > 0 and abs(ppm[0] + ppm[1]) <= 150,
-          f'with the modem\'s clock 150 ppm fast (and the kit\'s two emulated clocks as they go): neither ring ran dry, nor over while measured '
+    check(dry == c0.get('dry') == ['0', '0'] and over == c0.get('over') and over[1] == '0' and cl.get("errors") == ["0"] and 50 <= ppm[0] <= 250 and -250 <= ppm[1] <= -50,
+          f'with the modem\'s clock 150 ppm fast: neither ring ran dry, nor over while measured '
           f'({over[0]} frames dropped at the start, while the output restarted at 44.1 kHz), no error; '
-          f'each side\'s steering found the same drift (down {ppm[0]:+d} ppm, up {ppm[1]:+d} ppm: the same clocks, seen from both ends)')
+          f'each side\'s steering found the drift, within 100 ppm (down {ppm[0]:+d} ppm, up {ppm[1]:+d} ppm: the same clocks, seen from both ends)')
 
     mm = model('kc-mute')
     cm = callline('kc-mute')
-    check(mm.get('up_peak') == '0' and int(mm.get('up_n', 0)) > 7000 and int(mm.get('dn_peak', 0)) >= 9700 and cm.get('mute') == ['on'] and 'cmd AT+CMUT=1' in log,
+    check(mm.get('up_peak') == '0' and int(mm.get('up_n', 0)) >= 8000 and int(mm.get('dn_peak', 0)) >= 9700 and cm.get('mute') == ['on'] and 'cmd AT+CMUT=1' in log,
           f'`phone mute on`: silence goes to the modem (up peak {mm.get("up_peak")} over {mm.get("up_n")} frames; `call mute on`, and AT+CMUT=1 asked of the modem), the other side still heard')
 
     d = model('kc-duck')

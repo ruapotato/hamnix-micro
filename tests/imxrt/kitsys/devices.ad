@@ -118,7 +118,7 @@ from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_f
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
 from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
 from drivers.battery import battery_start, BAT_UNKNOWN, BAT_NONE, BAT_CHARGING, BAT_DISCHARGING, BAT_FULL
-from tests.imxrt.kitsys.pcmkit import kpc_start, kpc_out, kpc_mic_tick, kpc_clock_set
+from tests.imxrt.kitsys.pcmkit import kpc_start, kpc_out, kpc_mic_tick, kpc_clock_set, kpc_sound_set, kpc_tick, kpc_tick_end
 from tests.imxrt.models.lpuart_model import mu_rx_inject, mu_irq, mu_tx_take, mu_kick_fn, mu_kick_set, mu_rx_lost
 
 panel_up: uint32 = 0
@@ -750,8 +750,10 @@ def model_timer_handler():
     n: uint32 = cast[uint32](kau_acc / cast[uint64](KAU_TICK_HZ))
     kau_acc = kau_acc % cast[uint64](KAU_TICK_HZ)
     e0: uint64 = msa_empty
+    kpc_tick()                          # the modem's PCM clock: this tick too (pcmkit.ad, One clock)
     msa_tick(n)
     kpc_mic_tick(n)                     # a call's microphone (pcmkit.ad) runs on the same clock
+    kpc_tick_end()
     if msa_empty != e0 and kau_e_at == 0:
         ph: uint64 = 0
         if mqs_on != 0:
@@ -770,6 +772,7 @@ def _k_start(rate: uint32) -> int32:
         mmio_write32(0x40000008, KAU_TIMER_HZ / KAU_TICK_HZ - 1)
         mmio_write32(0x40000004, KAU_TIMER_HZ / KAU_TICK_HZ - 1)
         mmio_write32(0x40000000, 9)     # ENABLE, IRQ enable
+        kpc_sound_set(1)
     return r
 
 
@@ -779,6 +782,7 @@ def _k_start(rate: uint32) -> int32:
 def _k_stop() -> int32:
     r: int32 = mqs_stop()
     mmio_write32(0x40000000, 0)
+    kpc_sound_set(0)
     return r
 
 

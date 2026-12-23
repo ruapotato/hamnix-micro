@@ -646,8 +646,9 @@ clock's master (its default); the Teensy's SAI2 is the slave both ways.
   only while `AT+QDAI` makes it the master) on the SAI2 model
   (`tests/imxrt/kitsys/pcmkit.ad`): phoned sets `AT+QDAI`, a call dialled
   and answered turns the sound on, 500 Hz down and 1000 Hz up at their
-  rates and levels, the clocks 150 ppm apart (and the kit's own emulated
-  clocks as they go: both sides find the same drift), mute, music under
+  rates and levels, the clocks 150 ppm apart (both from one emulated
+  timer, so that a busy PC cannot move them apart: `pcmkit.ad`, One clock;
+  both sides find the drift), mute, music under
   the call turned down to 0.09, the latency, phoned killed in the call
   (released, then on again), the cost, hung up. The PC tests: phoned's
   `AT+QDAI` taken once and refused once (`qdai lock`, the manual's note 7).

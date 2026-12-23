@@ -1,5 +1,5 @@
 (* SPDX-License-Identifier: AGPL-3.0-or-later *)
-(* Copyright (C) 2026 David Hamner *)
+(* Copyright (C) 2026 Yevhenii Ponomar *)
 (* Hamnix Micro -- the PLC demo: a tank filled by a pump, emptied by a drain
  * valve.  Start and stop buttons, an automatic mode that keeps the level
  * between 20 and 80 %, and two alarms by TON timers: the level above 95 %

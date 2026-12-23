@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- hmi: an immediate-mode operator panel on /dev/draw
  * (hmi.h).  The list is built into one of two buffers; the other holds the
  * list last sent, so an unchanged frame costs a memcmp and no system call.

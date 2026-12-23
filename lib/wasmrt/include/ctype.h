@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 #ifndef WASMRT_CTYPE_H
 #define WASMRT_CTYPE_H
 static inline int isdigit(int c) { return c >= '0' && c <= '9'; }

@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
-<!-- Copyright (C) 2026 David Hamner -->
+<!-- Copyright (C) 2026 Yevhenii Ponomar -->
 # wasm: WebAssembly programs
 
 ```
@@ -16,9 +16,11 @@ wasm: /sd/WASM/FIB.WSM: [trap] stack overflow
 `wasm FILE [ARG ...]` runs a WebAssembly module that was compiled for WASI
 (wasm32-wasi, "preview 1"): a C program built on the PC with the ordinary
 clang and wasi-libc, copied to the card, a flash file system or a 9P mount,
-and run there like any other program. **Emulator only** (QEMU's Cortex-M7
-board, 2026-12-21); built for the Teensy 4.1 too, but not run there yet
-(section 5).
+and run there like any other program: on QEMU's Cortex-M7 board
+(2026-12-21) and on a real Teensy 4.1 (2026-12-23, section 5).
+
+`wasm`, its library and this page are Yevhenii Ponomar's
+([@gcoda](https://github.com/gcoda)).
 
 ## 1. What it is
 
@@ -52,13 +54,14 @@ mcopy -i build/sd.img hello.wasm ::HELLO.WSM       # or cp over 9P, MTP, ...
 ```
 
 `tools/wasm-sdk.sh` needs clang with `wasm-ld` (lld) and a WASI sysroot
-(Fedora: `wasi-libc-devel wasi-libc-static`, at `/usr/wasm32-wasi`; any
-other: `WASI_SYSROOT=`). It makes `build/wasm-sdk/`:
+(Fedora: `wasi-libc-devel wasi-libc-static`, at `/usr/wasm32-wasi`; Debian:
+`wasi-libc libclang-rt-19-dev-wasm32`; any other: `WASI_SYSROOT=`). It makes `build/wasm-sdk/`:
 
 * `libclang_rt.builtins-wasm32.a`: compiler-rt's builtins for wasm32, which
   wasi-libc calls (`__muloti4`, the long-double helpers of `printf`) and
-  which distributions seldom ship; compiled from a sparse clone of LLVM's
-  source at the tag of the clang in use (so the first run needs the network);
+  which distributions seldom ship; clang's own where it has them (Debian),
+  else compiled from a sparse clone of LLVM's source at the tag of the clang
+  in use (so that first run needs the network);
 * `wasm-cc`: clang for wasm32-wasi with that library, a 16 KB wasm stack and
   128 KB of memory to start with (wasm-ld's own defaults, 64 KB of stack and
   2 pages, are a PC's). A program that needs more says so:
@@ -93,7 +96,7 @@ paths: `wasm /bin/x.wasm /tmp/in.txt`, not `in.txt` from `/tmp`.
 
 ## 4. Memory
 
-The runner is a 180 KB file, 159 KB of it code (wasm3 is most of it), and
+The runner is a 160 KB file, most of it code (wasm3 is most of it), and
 runs with a 64 KB stack. A small program (the tests' `hello`: 128 KB of linear memory) is a
 704 KB block on the QEMU board: the code of the runner, its stack, the
 module's bytes, the linear memory, wasm3's operation pages (32 KB each) and
@@ -110,9 +113,20 @@ yet.
 
 | board | |
 |--|--|
-| QEMU Cortex-M7 (`qemu-mps2`) | in `/bin`; `make test` runs `tests/wasm/wasm_test.py` (17 checks) |
+| QEMU Cortex-M7 (`qemu-mps2`) | in `/bin`; `make test` runs `tests/wasm/wasm_test.py` (23 checks) |
 | QEMU Cortex-M4F (`qemu-m4`) | not built: wasm3's double-precision operations would need the soft-double library's `floor`, `sqrt` ... (`SOFT_DOUBLE`), which `lib/wasmrt/include/math.h` leaves to the FPU's instructions |
-| Teensy 4.1 | in `/bin`, **not run yet** (no test on the board or in its emulated images). Its programs are RWPI, run in place from flash with no relocation at load time (handbook 5.4), and wasm3's operation tables are C tables of function pointers, which RWPI cannot initialise; so `wasm` alone is a PIE there (`PROGS_PIE` in `boards/teensy41/board.mk`, its run-time built again as PIE in `build/teensy41/upie`): the loader goes by the file's type, copies it into a block and relocates it (979 `R_ARM_RELATIVE`). The copy is its whole image, 177 KB: 157 KB of code, its constants and data, and also the tables only the loader reads (`.rel.dyn`, `.dynamic`, `.dynsym`: some 8 KB), which a PIE carries in its one segment. With the 64 KB stack that is a 256 KiB block, in PSRAM first (`EXTMEM_wasm`, as its size alone would choose); `tests/imxrt/check_rwpi.sh` checks it is a PIE with nothing but `R_ARM_RELATIVE` to relocate |
+| Teensy 4.1 | in `/bin`; run by hand on the real board 2026-12-23 (not in `make test-teensy`): `hello`, `fib` (fib 27 in 437 ms), the trapped recursion, `files` (what does not depend on the test card), `bounds`, and `clock` (200,000 readings, none back). Its programs are RWPI, run in place from flash with no relocation at load time (handbook 5.4), and wasm3's operation tables are C tables of function pointers, which RWPI cannot initialise; so `wasm` alone is a PIE there (`PROGS_PIE` in `boards/teensy41/board.mk`, its run-time built again as PIE in `build/teensy41/upie`): the loader goes by the file's type, copies it into a block and relocates it. The copy is its whole image, 158 KB: code, constants, data, and also the tables only the loader reads (`.rel.dyn`, `.dynamic`, `.dynsym`: some 8 KB), which a PIE carries in its one segment. With the 64 KB stack that is a 256 KiB block, in PSRAM first (`EXTMEM_wasm`, as its size alone would choose); `tests/imxrt/check_rwpi.sh` checks it is a PIE with nothing but `R_ARM_RELATIVE` to relocate |
+
+**The compiler.** wasm3 chains its operations with guaranteed tail calls
+(`musttail`), which clang 19 cannot compile for ARM. The rest of the system
+is still built with `clang`; for `wasm` alone the Makefile takes the first of
+`clang`, `clang-22`, `clang-21`, `clang-20` that compiles
+`scripts/musttail.c` (`WASM_CLANG=` chooses another).
+
+**Left out of wasm3** (`WASM3_OFF` in the Makefile, 25 KB of code): 64-bit
+memories, several memories, typed references with stack switching and
+snapshots, gas metering, atomics, wide arithmetic. clang's wasm32-wasi
+programs do not use them unless told to; a module that does is refused.
 
 ## 6. Tests
 
@@ -126,14 +140,16 @@ process left; `readdir`, `stat` of a file, a directory and nothing,
 mkdir/rename/unlink/rmdir, random bytes, a `/proc` file; the monotonic clock
 read 200,000 times and never going back (it did, by up to a millisecond,
 until the QEMU boards' `board_tick_frac_us` read the counter before the
-pending tick, 2026-12-21); `--help`; a file that
+pending tick, 2026-12-21); counts and lengths that wrap in 32 bits refused
+(`bounds`: a trap or `EINVAL`, never work outside the module's memory);
+`--help`; a file that
 is not there and one that is not wasm. `make test` also checks that the
 files of `third_party/wasm3` are the ones its UPSTREAM lists.
 
 ## 7. Next
 
-* The Teensy: run it there (the kit's emulated images first:
-  `tests/imxrt/t41image.sh` with `wasm` in its PROGS and a card with the
+* The Teensy: these tests in the kit's emulated images
+  (`tests/imxrt/t41image.sh` with `wasm` in its PROGS and a card with the
   tests' modules), and see what PSRAM costs an interpreter whose code is
   in it; the code could run in place from flash if wasm3's
   function-pointer tables were fixed up at start instead (their addresses

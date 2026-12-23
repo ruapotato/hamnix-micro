@@ -95,8 +95,9 @@ list.)
 The full table is in the handbook, "State of things".
 
 WebAssembly programs (WASI, compiled on the PC) run as ordinary processes
-with `wasm prog.wasm` on the QEMU Cortex-M7 board
-([`docs/wasm.md`](docs/wasm.md); emulator only, not yet on the Teensy).
+with `wasm prog.wasm` on the QEMU Cortex-M7 board and the Teensy
+([`docs/wasm.md`](docs/wasm.md)); PLC programs in Structured Text, with an
+operator panel, run on top of it ([`docs/plc.md`](docs/plc.md), emulator only).
 
 Does not exist: threads inside a process, shared libraries, a way to
 compile on the device, radio, USB host. The Teensy kit's ST7796 panel
@@ -110,7 +111,9 @@ Needs `clang` and `ld.lld` (19 was used), LLVM's `opt` of the same
 version, `llvm-objdump`, `llvm-objcopy`, `llvm-nm`, `llvm-size`, `llvm-strip`, `qemu-system-arm` (10.0 was used),
 Python 3.10+, GNU make, mtools (`mformat`, `mcopy`, `mmd`)
 for the FAT image, and, for the Teensy's image, `rsvg-convert` (librsvg),
-which draws the logo into the panel's boot splash. No ARM GCC, no newlib,
+which draws the logo into the panel's boot splash. The WebAssembly runner
+alone needs a clang newer than 19 beside it (`clang-22`;
+[`docs/wasm.md`](docs/wasm.md) section 5). No ARM GCC, no newlib,
 no system compiler-rt.
 
 It also needs the Adder compiler with the `thumbv7em-none-eabihf` target:
@@ -431,7 +434,9 @@ Hamnix Micro is written by David Hamner, with contributions from:
 
 - Yevhenii Ponomar ([@gcoda](https://github.com/gcoda)): the QEMU boards'
   microsecond clock never goes back across a tick, and the kernel test for
-  it ([#1](https://github.com/ruapotato/hamnix-micro/pull/1)).
+  it ([#1](https://github.com/ruapotato/hamnix-micro/pull/1));
+  WebAssembly programs ([`docs/wasm.md`](docs/wasm.md)); PLC programs and
+  their operator panel ([`docs/plc.md`](docs/plc.md)).
 
 Yours are welcome too: fork, branch, pull request. See
 [`CONTRIBUTING.md`](CONTRIBUTING.md). AI-written code is fine.
@@ -442,7 +447,7 @@ AGPL-3.0-or-later. See `LICENSE`.
 
 Files that came from Hamnix (`docs/PROVENANCE.md`: the file systems, the shell, the
 programs and their libraries) are GPL-3.0-or-later by the same author. `third_party/` holds code under its own licences (currently
-BSD-3-Clause: Sensirion's driver, NXP's RT1062 device files; Apache-2.0 WITH LLVM-exception: LLVM compiler-rt's
+BSD-3-Clause: Sensirion's driver, NXP's RT1062 device files; MIT: the WebAssembly interpreter wasm3; Apache-2.0 WITH LLVM-exception: LLVM compiler-rt's
 software double precision; public domain: Daniel Hepper's font8x8), each
 with its licence file and an `UPSTREAM` record. Nothing of PJRC's Teensy core is
 copied (its licence adds a condition to MIT's); its pin table and boot block

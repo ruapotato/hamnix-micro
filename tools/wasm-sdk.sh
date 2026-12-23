@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 David Hamner
+# Copyright (C) 2026 Yevhenii Ponomar
 # Hamnix Micro -- what building a WebAssembly program for `wasm` needs
 # (docs/wasm.md), made once in build/wasm-sdk:
 #
@@ -9,12 +9,15 @@
 #                                   double helpers of printf) and which
 #                                   distributions seldom ship.  Compiled
 #                                   from LLVM's source of the clang in use
-#                                   (a sparse clone of its tag).
+#                                   (a sparse clone of its tag), unless
+#                                   clang has them already (Debian:
+#                                   libclang-rt-NN-dev-wasm32).
 #   wasm-cc                         clang for wasm32-wasi with that library
 #                                   and the sizes of a small machine.
 #
 # Needs clang, wasm-ld (lld), llvm-ar, git, and a WASI sysroot (Fedora:
-# wasi-libc-devel wasi-libc-static, at /usr/wasm32-wasi; else WASI_SYSROOT).
+# wasi-libc-devel wasi-libc-static, at /usr/wasm32-wasi; Debian: wasi-libc,
+# in /usr; else WASI_SYSROOT).
 #
 # usage: tools/wasm-sdk.sh            make it (again only if missing)
 #        build/wasm-sdk/wasm-cc -O2 -o prog.wasm prog.c
@@ -22,6 +25,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$HERE/build/wasm-sdk"
 SYSROOT="${WASI_SYSROOT:-/usr/wasm32-wasi}"
+[ -n "${WASI_SYSROOT:-}" ] || [ -d "$SYSROOT" ] || [ ! -f /usr/lib/wasm32-wasi/libc.a ] || SYSROOT=/usr
 CLANG="${CLANG:-clang}"
 AR="${AR:-llvm-ar}"
 LIB="$OUT/libclang_rt.builtins-wasm32.a"
@@ -29,6 +33,11 @@ LIB="$OUT/libclang_rt.builtins-wasm32.a"
 [ -d "$SYSROOT" ] || { echo "wasm-sdk: no WASI sysroot at $SYSROOT (set WASI_SYSROOT)" >&2; exit 1; }
 mkdir -p "$OUT"
 
+if [ ! -f "$LIB" ]; then
+    # clang's own, where the distribution ships them
+    own="$("$CLANG" --target=wasm32-wasi -print-libgcc-file-name 2>/dev/null || true)"
+    [ ! -f "$own" ] || cp "$own" "$LIB"
+fi
 if [ ! -f "$LIB" ]; then
     ver="$("$CLANG" -dumpversion)"
     src="$OUT/llvm-$ver"

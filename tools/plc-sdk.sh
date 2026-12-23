@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 David Hamner
+# Copyright (C) 2026 Yevhenii Ponomar
 # Hamnix Micro -- what building a PLC program (IEC 61131-3 Structured Text)
 # for `wasm` needs (docs/plc.md), made once in build/plc-sdk:
 #

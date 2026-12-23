@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* A WASI program for wasm's test: the monotonic clock never goes back.
  * clock_gettime(CLOCK_MONOTONIC) read N times in a row (default 200000),
  * which crosses hundreds of kernel ticks; a reading below the one before is

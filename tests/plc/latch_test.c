@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- the proof that a PLC scan never sees its inputs change
  * (lib/plcrt/plcrt.h, "The cycle, and the process image"): a WASI program
  * on plcrt alone, no RuSTy, no HMI.  The variables are plain C globals, the

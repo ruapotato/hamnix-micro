@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- tests/plc/demo.st by hand: what RuSTy's object for it
  * holds (lib/plcrt/plcrt.h has the conventions), so the runtime and the HMI
  * can be tried without RuSTy.  The same symbols, layout and order of

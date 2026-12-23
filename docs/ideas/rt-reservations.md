@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
-<!-- Copyright (C) 2026 David Hamner -->
+<!-- Copyright (C) 2026 Yevhenii Ponomar -->
 # Periodic reservations: cyclic tasks (OBs) for any program
 
 Out of scope for the wasm/PLC work of 2026-12-21; noted for later. Not
@@ -127,7 +127,7 @@ unreserved.
 share the process image through a pipe, a file or `/srv`: the same
 question as plc-task-groups' reader processes; one answer serves both.
 
-**Order across the out-of-scope notes** (review of 2026-12-21):
+**Order across these notes** (review of 2026-12-21):
 
 1. [wasm-realtime-clock.md](wasm-realtime-clock.md): small, independent.
 2. [teensy-gpio.md](teensy-gpio.md): real I/O, independent.

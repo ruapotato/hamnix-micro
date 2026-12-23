@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- hmi: an immediate-mode operator panel on /dev/draw
  * (drivers/display/draw.ad), in flick's look (user/progs/flick.ad,
  * lib/flick/apps.ad): the screen portrait, 320 x 480, a status bar of 20

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- the PLC demo's main: tests/plc/demo.st (or its stand-in,
  * demo_prog.c) in plcrt's scan cycle, with an operator panel on /dev/draw.
  * The panel, in the frame, stages what it changes (plcrt_stage): the

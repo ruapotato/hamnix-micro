@@ -22,7 +22,7 @@ PROG_AFLAGS := --llvm-optsize
 PROGS_SKIP := crel
 # wasm (docs/wasm.md) is a PIE: wasm3's operation tables are pointers to
 # functions, which RWPI cannot initialise.  The loader copies it into a block
-# (its 177 KB image, 157 KB of it code, and its stack: a 256 KiB block) and
+# (its 158 KB image, most of it code, and its stack: a 256 KiB block) and
 # relocates it; it does not run in place.
 PROGS_PIE := wasm
 # The gesture shell on the kit's panel (docs/flick-micro.md); the WAV player

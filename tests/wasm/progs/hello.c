@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* A WASI program for wasm's test (tests/wasm/run.sh): arguments, output, a
  * file written and read back, the clock, and the exit status. */
 #include <stdio.h>

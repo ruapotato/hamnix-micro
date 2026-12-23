@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 David Hamner
+# Copyright (C) 2026 Yevhenii Ponomar
 """plc_test.py BUILD_DIR MACHINE
 
 PLC programs on `wasm` (docs/plc.md), on the QEMU board's emulated pins:

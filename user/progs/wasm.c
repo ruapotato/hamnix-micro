@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- wasm FILE.wasm [ARG ...]: run a WebAssembly program.
  *
  * The module is interpreted by wasm3 (third_party/wasm3) inside this
@@ -135,8 +135,10 @@ static char *host_path(void *mem, uint32_t dirfd, const char *p, uint32_t len)
 {
     if (dirfd != FD_ROOT) return NULL;
     size_t memsize = m3_GetMemorySizeAt(mem);
-    if ((const uint8_t *)p < (const uint8_t *)mem || (size_t)((const uint8_t *)p - (const uint8_t *)mem) + len > memsize)
-        return NULL;
+    /* two comparisons, not a sum: the program's numbers may wrap one */
+    if ((const uint8_t *)p < (const uint8_t *)mem) return NULL;
+    size_t at = (size_t)((const uint8_t *)p - (const uint8_t *)mem);
+    if (at > memsize || len > memsize - at) return NULL;
     char *s = malloc(len + 2);
     if (!s) return NULL;
     s[0] = '/';
@@ -146,6 +148,9 @@ static char *host_path(void *mem, uint32_t dirfd, const char *p, uint32_t len)
 }
 
 #define CHECK(p, n) m3ApiCheckMem(p, n)
+/* n records of size bytes, n the program's: the product in 64 bits (in 32
+ * it wraps, and a table far outside the memory would pass)               */
+#define CHECKN(p, n, size) CHECK(p, (uint64_t)(n) * (size))
 
 /* ---- the process --------------------------------------------------------- */
 m3ApiRawFunction(w_args_sizes_get)
@@ -284,7 +289,7 @@ m3ApiRawFunction(w_poll_oneoff)
     m3ApiGetArgMem(uint8_t *, out)
     m3ApiGetArg(uint32_t, n)
     m3ApiGetArgMem(uint32_t *, nevents)
-    CHECK(in, n * 48u); CHECK(out, 32); CHECK(nevents, 4);
+    CHECKN(in, n, 48); CHECK(out, 32); CHECK(nevents, 4);
     if (n == 0) m3ApiReturn(E_INVAL);
     int best = -1;
     uint64_t wait = 0;
@@ -310,7 +315,7 @@ static uint32_t rw_iov(int write, int host, void *mem, const uint8_t *iov, uint3
     uint32_t total = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t off = le32(iov + i * 8), len = le32(iov + i * 8 + 4);
-        if ((size_t)off + len > m3_GetMemorySizeAt(mem)) return E_INVAL;
+        if ((uint64_t)off + len > m3_GetMemorySizeAt(mem)) return E_INVAL;
         if (!len) continue;
         uint64_t p = P((uint8_t *)mem + off);
         int64_t r = write ? sys_write(host, p, len) : sys_read(host, p, len);
@@ -332,7 +337,7 @@ m3ApiRawFunction(w_fd_write)
     m3ApiGetArgMem(const uint8_t *, iov)
     m3ApiGetArg(uint32_t, n)
     m3ApiGetArgMem(uint32_t *, written)
-    CHECK(iov, n * 8u); CHECK(written, 4);
+    CHECKN(iov, n, 8); CHECK(written, 4);
     int h = host_of(fd);
     if (h < 0) m3ApiReturn(E_BADF);
     m3ApiReturn(rw_iov(1, h, _mem, iov, n, written));
@@ -345,7 +350,7 @@ m3ApiRawFunction(w_fd_read)
     m3ApiGetArgMem(const uint8_t *, iov)
     m3ApiGetArg(uint32_t, n)
     m3ApiGetArgMem(uint32_t *, nread)
-    CHECK(iov, n * 8u); CHECK(nread, 4);
+    CHECKN(iov, n, 8); CHECK(nread, 4);
     int h = host_of(fd);
     if (h < 0) m3ApiReturn(fd < NFD && fds[fd].dir ? E_ISDIR : E_BADF);
     m3ApiReturn(rw_iov(0, h, _mem, iov, n, nread));

@@ -386,32 +386,50 @@ $(B)/user/%.o: user/progs/%.c | $(B)/user
 # wasm, the WebAssembly runner (docs/wasm.md): wasm3 (third_party/wasm3,
 # unmodified), its C library (lib/wasmrt) and the runner, linked into one
 # object (ld -r) that the rule for every program's .elf takes as NAME.o.
+# Proposals that clang's wasm32-wasi programs do not use, left out of wasm3
+# (25 KB of its code): 64-bit and several memories, typed references with
+# stack switching and snapshots, gas metering, atomics, wide arithmetic.
+WASM3_OFF   := $(patsubst %,-Dd_m3Has%=0,Memory64 MultiMemory TypedRefs StackSwitching Snapshots GasMetering Atomics WideArithmetic)
 WASM3_OBJS  := $(patsubst third_party/wasm3/source/%.c,$(B)/wasm/%.o,$(wildcard third_party/wasm3/source/*.c))
 WASM_OBJS   := $(WASM3_OBJS) $(B)/wasm/libc.o $(B)/wasm/main.o
 # d_m3MaxNativeStack: how much of the program's stack (STACK_wasm) a wasm
 # call chain may use before it traps, instead of running off the block.
 WASM_CFLAGS := $(CPUFLAGS) $(OPT) -std=c11 -ffreestanding -nostdlibinc $(call upic,wasm) -ffunction-sections -fdata-sections \
                -fno-math-errno -isystem lib/wasmrt/include -Ilib/wasmrt -Ithird_party/wasm3/source \
-               -Dd_m3MaxNativeStack=49152 -DNDEBUG
+               -Dd_m3MaxNativeStack=49152 -DNDEBUG $(WASM3_OFF)
+# wasm3's operations are chained by musttail calls with an argument on the
+# stack, which LLVM's ARM code generator could not do in version 19 ("failed
+# to perform tail call elimination").  So this one program has a compiler of
+# its own: the first of these that can.  WASM_CLANG=... chooses another.
+ifeq ($(origin WASM_CLANG),undefined)
+ifneq ($(filter wasm,$(PROGS)),)
+WASM_CLANG  := $(shell for c in $(CLANG) clang-22 clang-21 clang-20; do \
+                 command -v $$c >/dev/null 2>&1 && $$c $(CPUFLAGS) -O2 -ffreestanding -c scripts/musttail.c -o /dev/null >/dev/null 2>&1 && echo $$c && break; done)
+endif
+endif
+WASM_CLANG  ?=
+.PHONY: wasm-clang-check
+wasm-clang-check:
+	@[ -n "$(WASM_CLANG)" ] || { echo "wasm (third_party/wasm3) needs a clang newer than 19 beside $(CLANG): install clang-22, or set WASM_CLANG= (docs/wasm.md section 5)"; exit 1; }
 STACK_wasm  := 65536
-# $(B)/wasm/.flags holds WASM_CFLAGS; it is rewritten (and the objects made
+# $(B)/wasm/.flags holds the compiler and WASM_CFLAGS; it is rewritten (and the objects made
 # again) when they change, so that an object compiled -fropi -frwpi is never
 # linked into a PIE (PROGS_PIE) or the other way round.
 WASM_STAMP  := $(B)/wasm/.flags
 .PHONY: wasm-flags-check
-wasm-flags-check:
+wasm-flags-check: wasm-clang-check
 	@mkdir -p $(B)/wasm
-	@echo '$(WASM_CFLAGS)' | cmp -s - $(WASM_STAMP) || echo '$(WASM_CFLAGS)' > $(WASM_STAMP)
+	@echo '$(WASM_CLANG) $(WASM_CFLAGS)' | cmp -s - $(WASM_STAMP) || echo '$(WASM_CLANG) $(WASM_CFLAGS)' > $(WASM_STAMP)
 $(WASM_STAMP): wasm-flags-check ;
 $(B)/wasm/%.o: third_party/wasm3/source/%.c $(wildcard third_party/wasm3/source/*.h) lib/wasmrt/include/math.h $(WASM_STAMP)
 	@mkdir -p $(B)/wasm
-	$(CLANG) $(WASM_CFLAGS) -w -c $< -o $@
+	$(WASM_CLANG) $(WASM_CFLAGS) -w -c $< -o $@
 $(B)/wasm/libc.o: lib/wasmrt/libc.c lib/wasmrt/wasmrt.h $(wildcard lib/wasmrt/include/*.h) $(WASM_STAMP)
 	@mkdir -p $(B)/wasm
-	$(CLANG) $(WASM_CFLAGS) -Wall -Wextra -c $< -o $@
+	$(WASM_CLANG) $(WASM_CFLAGS) -Wall -Wextra -c $< -o $@
 $(B)/wasm/main.o: user/progs/wasm.c lib/wasmrt/wasmrt.h $(wildcard lib/wasmrt/include/*.h) $(wildcard third_party/wasm3/source/*.h) $(WASM_STAMP)
 	@mkdir -p $(B)/wasm
-	$(CLANG) $(WASM_CFLAGS) -Wall -Wextra -Wno-unused-parameter -c $< -o $@
+	$(WASM_CLANG) $(WASM_CFLAGS) -Wall -Wextra -Wno-unused-parameter -c $< -o $@
 $(B)/user/wasm.o: $(WASM_OBJS) | $(B)/user
 	$(LLD) -r -o $@ $(WASM_OBJS)
 

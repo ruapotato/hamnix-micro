@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 David Hamner
+# Copyright (C) 2026 Yevhenii Ponomar
 """wasm_test.py BUILD_DIR MACHINE
 
 `wasm`, the WebAssembly runner (docs/wasm.md): the programs of
@@ -15,6 +15,7 @@ put on a copy of the card and run at the shell:
           mkdir/rename/unlink/rmdir, random bytes, a /proc file
   clock   CLOCK_MONOTONIC read 200000 times never goes back (the board's
           fraction of a tick read across the tick's wrap did)
+  bounds  counts and lengths that wrap in 32 bits are refused
 
 and `wasm --help`, a file that is not there and a file that is not wasm.
 
@@ -59,7 +60,7 @@ if r.returncode != 0:
     skip("no wasm32 toolchain (tools/wasm-sdk.sh: %s)" % (r.stderr.strip().splitlines() or ["?"])[-1])
 os.makedirs(W, exist_ok=True)
 progs = {}
-for name in ("hello", "fib", "files", "clock"):
+for name in ("hello", "fib", "files", "clock", "bounds"):
     out = os.path.join(W, name + ".wasm")
     r = subprocess.run([os.path.join(SDK, "wasm-cc"), "-O2", "-o", out,
                         os.path.join(HERE, "progs", name + ".c")], capture_output=True, text=True)
@@ -170,6 +171,14 @@ try:
     o = run("wasm /sd/WASM/CLOCK.WSM; echo status $?", 300)
     check(len(o) == 2 and o[0].endswith(": monotonic") and o[1] == "status 0",
           "clock: the monotonic clock never goes back over 200000 readings (%r)" % o)
+
+    trap = "wasm: /sd/WASM/BOUNDS.WSM: [trap] out of bounds memory access"
+    for t in ("write", "read", "poll"):
+        o = run("wasm /sd/WASM/BOUNDS.WSM %s; echo status $?" % t)
+        check(o == [trap, "status 1"], "bounds %s: a table whose size wraps is a trap (%r)" % (t, o))
+    for t in ("path", "iov"):
+        o = run("wasm /sd/WASM/BOUNDS.WSM %s; echo status $?" % t)
+        check(o == ["%s: 28" % t, "status 0"], "bounds %s: a length that wraps is EINVAL (%r)" % (t, o))
 
     o = run("wasm /sd/WASM/NOPE.WSM; echo status $?")
     check(o == ["wasm: /sd/WASM/NOPE.WSM: cannot read", "status 1"], "a file that is not there (%r)" % o)

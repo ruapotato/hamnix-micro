@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* A WASI program for wasm's test: a directory listed (fd_readdir), a file's
  * size (stat), a directory made, a file renamed and removed, and a device
  * file read (/dev/random through random_get, /proc through fopen). */

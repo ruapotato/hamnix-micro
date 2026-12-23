@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- the C view of tests/plc/demo.st, in the form of RuSTy's
  * header generator (`plc --generate-headers`, book/technical/outputs/
  * 00-header-generator.md), with two corrections: BOOL as uint8_t (the

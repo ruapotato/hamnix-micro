@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- the C library of the WebAssembly runner (user/progs/wasm.c).
  *
  * Just what wasm3 (third_party/wasm3) and the runner call, on the program
@@ -203,9 +203,10 @@ long long strtoll(const char *s, char **end, int base)
 {
     const char *p = s;
     while (*p == ' ' || (*p >= '\t' && *p <= '\r')) p++;
-    int neg = *p == '-';
+    int neg = *p == '-', was = errno;
+    errno = 0;                          /* an ERANGE from before is not this call's */
     unsigned long long v = strtoull(s, end, base);
-    if (errno == 34) return neg ? INT64_MIN : INT64_MAX;
+    if (errno == 0) errno = was; else return neg ? INT64_MIN : INT64_MAX;
     if (!neg && v > (unsigned long long)INT64_MAX) { errno = 34; return INT64_MAX; }
     if (neg && v != 0 && -v > (unsigned long long)INT64_MAX + 1) { errno = 34; return INT64_MIN; }
     return (long long)v;

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* A WASI program for wasm's test: recursion and integer work (fib N, and
  * the time it took); `fib deep` recurses without end, which must end the
  * program with a trap, not the system; `fib spin` loops for ever (Ctrl-C). */

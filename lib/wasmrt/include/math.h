@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* The functions are the compiler's own: on the Cortex-M7's FPv5 each is one
  * instruction (vsqrt, vrintm/p/z/r, vabs ...); elsewhere they would be calls
  * to lib/wasmrt/libc.c.                                                   */

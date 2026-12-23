@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
-<!-- Copyright (C) 2026 David Hamner -->
+<!-- Copyright (C) 2026 Yevhenii Ponomar -->
 # A dial helper for wasm programs, and Modbus TCP for the PLC
 
 Out of scope for the PLC work of 2026-12-21; noted for later.

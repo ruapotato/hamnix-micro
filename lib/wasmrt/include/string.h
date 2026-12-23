@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 #ifndef WASMRT_STRING_H
 #define WASMRT_STRING_H
 #include <stddef.h>

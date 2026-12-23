@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- the program run-time's functions (user/rt/rt.ad,
  * kernel/rt.ad) as C sees them.  They are Adder functions: every argument is
  * a 64-bit slot, so every parameter here is int64_t or uint64_t; what they

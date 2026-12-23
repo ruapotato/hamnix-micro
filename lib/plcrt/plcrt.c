@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- plcrt: the PLC scan cycle (plcrt.h says what is assumed
  * of RuSTy's code).  The cycle is fixed: each one is due cycle_ms after the
  * one before; one whose work ends after the next is due counts as an

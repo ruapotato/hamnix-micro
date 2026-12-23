@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 David Hamner */
+/* Copyright (C) 2026 Yevhenii Ponomar */
 /* Hamnix Micro -- plcrt: the scan cycle of an IEC 61131-3 program compiled
  * by RuSTy (https://github.com/PLC-lang/rusty) to wasm32-wasi and run by
  * `wasm` (docs/wasm.md).  Each cycle: latch the inputs, call the PROGRAM,

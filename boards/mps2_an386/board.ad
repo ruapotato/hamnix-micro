@@ -67,10 +67,15 @@ def board_boot_us() -> uint64:
 # cycles.  A tick that has come but not yet been counted (its interrupt
 # pending: ICSR.PENDSTSET) is the end of this one: 999.
 def board_tick_frac_us() -> uint32:
-    if (mmio_read32(0xE000ED04) & 0x04000000) != 0:
-        return 999
+    # The counter first, then the pending tick: a wrap between the two then
+    # shows as pending (999), never as a counter just reloaded (0) before
+    # the tick is counted, which put the clock back by up to a millisecond
+    # (2026-12-21: tests/ktest_main.ad section 3, the clock read across 300
+    # ticks: 29 times back, at worst 998 us).
     r: uint32 = mmio_read32(0xE000E014)
     v: uint32 = mmio_read32(0xE000E018)
+    if (mmio_read32(0xE000ED04) & 0x04000000) != 0:
+        return 999
     if v > r:
         return 0
     us: uint32 = (r - v) / (board_cpu_hz() / 1000000)

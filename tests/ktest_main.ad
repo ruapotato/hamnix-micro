@@ -16,7 +16,7 @@ from kernel.exit import hmicro_exit
 from kernel.print import kputs
 from kernel.printk.printk import printk0, printk1, printk2, printk3, printk4
 from kernel.mpu import mpu_regions, MPU_ANY_SIZE
-from kernel.sched.core import sched_kill_group, T_ZOMBIE, Thread, thr, threads, thread_create, thread_join, thread_sleep, thread_yield, thread_exit, thread_by_tid, sched_start, sched_now, sched_current, sched_switches, reap_switches, reap_cpu_ticks, reap_stack_used, TF_USER, T_UNUSED, THREAD_MAX, WAIT_FOREVER
+from kernel.sched.core import sched_kill_group, T_ZOMBIE, Thread, thr, threads, thread_create, thread_join, thread_sleep, thread_yield, thread_exit, thread_by_tid, sched_start, sched_now, sched_now_us, sched_current, sched_switches, reap_switches, reap_cpu_ticks, reap_stack_used, TF_USER, T_UNUSED, THREAD_MAX, WAIT_FOREVER
 from kernel.sync import Mutex, mutex_init, mutex_lock, mutex_unlock, mutex_trylock, mutex_lock_timeout, Semaphore, sem_init, sem_wait, sem_wait_timeout, sem_post, Cond, cond_init, cond_wait, cond_wait_timeout, cond_signal, cond_broadcast, MsgQueue, mq_init, mq_destroy, mq_send, mq_recv, SYNC_OK, SYNC_TIMEOUT, SYNC_EPERM, SYNC_EDEADLK
 from kernel.trap import trap_count, trap_last_tid, trap_last_kind, trap_last_addr, FAULT_STACK_OVERFLOW, FAULT_ACCESS, FAULT_USAGE
 from kernel.syscall import sys_count, sys_bad_ptr
@@ -671,6 +671,26 @@ def test_threads():
         k = k + 1
     printk1("   %d more threads fitted in the table\n", cast[uint64](n))
     check(cast[uint32](n == 29 and kheap.n_live == live0), "thread table: full at 32 threads (29 + idle, reaper, runner); joins release every stack")
+    # The clock in microseconds (sched_now_us: ticks * 1000 and the board's
+    # fraction of the tick, what system call 531 gives a program) read in a
+    # tight loop across 300 ticks: never smaller than the reading before.
+    # A fraction read across the tick's wrap, before the tick was counted,
+    # put it back by up to a millisecond.
+    back: uint32 = 0
+    worst: uint64 = 0
+    reads: uint32 = 0
+    prev: uint64 = sched_now_us()
+    end: uint64 = prev + 300000
+    while prev < end:
+        now: uint64 = sched_now_us()
+        if now < prev:
+            back = back + 1
+            if prev - now > worst:
+                worst = prev - now
+        prev = now
+        reads = reads + 1
+    printk3("   the clock read %d times over 300 ms: %d times back, at worst %d us\n", cast[uint64](reads), cast[uint64](back), worst)
+    check(cast[uint32](back == 0), "clock: sched_now_us never goes back (read across 300 ticks)")
 
 
 # ============================================================ 4. FP context

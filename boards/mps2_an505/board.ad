@@ -75,10 +75,14 @@ def board_boot_us() -> uint64:
 # cycles.  A tick that has come but not yet been counted (its interrupt
 # pending: ICSR.PENDSTSET) is the end of this one: 999.
 def board_tick_frac_us() -> uint32:
-    if (mmio_read32(0xE000ED04) & 0x04000000) != 0:
-        return 999
+    # The counter first, then the pending tick: a wrap between the two then
+    # shows as pending (999), never as a counter just reloaded (0) before
+    # the tick is counted (as on the other QEMU boards; 2026-12-23:
+    # tests/ktest_main.ad section 3: 62 times back, at worst 998 us).
     r: uint32 = mmio_read32(0xE000E014)
     v: uint32 = mmio_read32(0xE000E018)
+    if (mmio_read32(0xE000ED04) & 0x04000000) != 0:
+        return 999
     if v > r:
         return 0
     us: uint32 = (r - v) / (board_cpu_hz() / 1000000)

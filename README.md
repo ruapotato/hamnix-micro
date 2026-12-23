@@ -421,6 +421,14 @@ linked. A C file works the same way (`user/progs/crel.c`).
 - Removing an open file is refused; directory reads are a snapshot.
 - 64-bit division is a bit-at-a-time loop: correct, slow.
 
+## Contributors
+
+Hamnix Micro is written by David Hamner, with contributions from:
+
+- Yevhenii Ponomar ([@gcoda](https://github.com/gcoda)): the QEMU boards'
+  microsecond clock never goes back across a tick, and the kernel test for
+  it ([#1](https://github.com/ruapotato/hamnix-micro/pull/1)).
+
 ## Licence
 
 AGPL-3.0-or-later. See `LICENSE`.

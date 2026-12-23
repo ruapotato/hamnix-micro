@@ -93,9 +93,12 @@ costs size: a program that uses float64 is about 45 KB.
 ## 3. How it works
 
 **Calling convention.** Only code adderc wrote calls code adderc wrote, so it
-has its own: every argument in an 8-byte slot on the caller's stack, the
-result in r0:r1 (a float's bits too), every function saving {r4, lr} and
-keeping sp fixed after its prologue. The routines that cannot be Adder are
+has its own: the result in r0:r1 (a float's bits too); a function only ever
+called by its name takes its first four parameters in r0-r3 when it reads
+only their low word (since 2026-12-23), every other argument, and every
+argument of a call through a pointer, is an 8-byte slot on the caller's
+stack; every function saves the registers it uses of r4-r11 and lr and
+keeps sp fixed after its prologue. The routines that cannot be Adder are
 machine code inside the back end: `hmicro_syscall` (the `svc`, with the
 arguments where `kernel/syscall.ad` reads them), the heap bounds, the stack
 size, the atomics of `lib/thread.ad`, and the entry point, which turns the
@@ -136,6 +139,18 @@ start; and the caller of a function with a narrow integer result knows its
 high word from the type, so the function sets only r0 (unless it is called
 through a pointer). Adder's `docs/adderc.md` has the details.
 
+Since 2026-12-23 (emulators only; again by measuring, part by part): where
+an `if`/`else` inside a loop sets the loop's variable, both arms compute it
+in the variable's own registers, so the branch back to the test has no
+moves; a function called by its name takes its first four 32-bit
+arguments in r0-r3 (which high words a function reads now comes from its
+own analysis when it is compiled before its callers, so a pointer used as
+an address goes in a register too), and a function whose calls take all
+their arguments in registers has no outgoing area on the stack; a
+constant named in a loop that would take `MOVW` and `MOVT` at each use is
+kept in a register the function does not otherwise use (CRC-32's
+polynomial).
+
 Size and speed (2026-12-14; the first version kept every value in a stack
 slot and was 2 to 8 times the normal toolchain's size):
 
@@ -163,7 +178,27 @@ for speed; it stayed about twice as fast, most of all in 64-bit arithmetic.)
 | adderc itself on the Teensy (text) | 275 KB | 284 KB | |
 | compiling `ls` / `grep` in the t41 emulator (instructions) | 131 / 78 million | 132 / 78 million | |
 
-Per part of the benchmark (millions of instructions, before / after /
+2026-12-23:
+
+| | adderc 2026-12-22 | adderc 2026-12-23 | normal toolchain |
+|--|--|--|--|
+| `bench.ad`, instructions (qemu-arm) | 3.68 million | 3.32 million | 2.46 million |
+| `bench.ad`, code | 2,232 bytes | 2,128 bytes | |
+| the 26 tools for the Teensy | 184 KB | 173 KB | 153 KB |
+| `ls` / `grep` for the Teensy | 16.6 / 13.8 KB | 15.7 / 12.9 KB | 13.4 / 12.3 KB |
+| adderc itself on the Teensy (text) | 284 KB | 288 KB | |
+| compiling `ls` / `grep` in the t41 emulator (instructions; this tree) | 133 / 79 million | 133 / 79 million | |
+
+Per part, millions of instructions (2026-12-22 / 2026-12-23 / normal
+toolchain): sieve 0.21 / 0.19 / 0.27, sort 0.37 / 0.37 / 0.26, CRC-32 0.37
+/ 0.30 / 0.25, recursion 0.44 / 0.37 / 0.37, string search 0.38 / 0.38 /
+0.17, 64-bit LCG 0.45 / 0.45 / 0.20, Collatz 1.31 / 1.12 / 0.88, matrix
+0.06 / 0.06 / 0.02, structs 0.08 / 0.07 / 0.04: the normal toolchain about
+1.35 times as fast in QEMU's count (was 1.5). Every answer of
+`tests/adderc/run.sh t41` is the same as before, and the programs compiled
+on the device are byte for byte what adderc on the PC writes.
+
+The 2026-12-22 parts (millions of instructions, before / after /
 normal toolchain): sieve 0.32 / 0.21 / 0.27, sort 0.61 / 0.37 / 0.26,
 CRC-32 0.44 / 0.37 / 0.25, recursion 0.48 / 0.44 / 0.37, string search
 0.60 / 0.38 / 0.17, 64-bit LCG 0.69 / 0.45 / 0.20, Collatz 2.54 / 1.31 /
@@ -328,11 +363,17 @@ hamsh$ cat /dev/time ; /sd/bench100.l ; cat /dev/time
 ## 8. Left
 
 * floats in the FPU's registers between operations; the rest of the
-  normal toolchain's speed (about 1.5 times adderc's in QEMU's count): the
-  arguments of a call in registers rather than on the stack, constants of
-  64-bit arithmetic kept in registers through a loop, a phi in the
-  registers of the phi it flows into across an `if`/`else`, loads that
-  repeat (`a[j]` read twice), induction variables for array indexing;
+  normal toolchain's speed (about 1.35 times adderc's in QEMU's count):
+  constants of 64-bit arithmetic in registers through a loop when every
+  register is taken (the LCG: r0-r3, r12 or lr inside a loop without
+  calls, or a shift folded into the operation that reads it, `x ^ (x >>
+  29)`, to free two), loads that repeat (`a[j]` read twice), induction
+  variables for array indexing, a loop-invariant load hoisted (the string
+  search), an argument computed straight into its register;
+* a note handler and a thread's function (both called through their
+  address by the kernel, which passes the arguments in r0-r3) take their
+  arguments from the stack in adderc's code: such a program compiled on
+  the device would read the wrong ones (not tried);
 * the front end's fixed tables (functions, globals, one function's names)
   could grow like the others; a program of `flick`'s size needs more memory
   than the board has;

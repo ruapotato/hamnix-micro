@@ -2,9 +2,11 @@
 <!-- Copyright (C) 2026 David Hamner -->
 # Porting Hamnix Micro to a new board
 
-Hamnix Micro runs on three boards: QEMU `mps2-an500` (Cortex-M7, the test
-machine) and `mps2-an386` (Cortex-M4F, `BOARD=qemu-m4`) and the Teensy 4.1
-(i.MX RT1062, Cortex-M7; on the real board since 2026-12-04). A fourth, the
+Hamnix Micro runs on four boards: QEMU `mps2-an500` (Cortex-M7, the test
+machine), `mps2-an386` (Cortex-M4F, `BOARD=qemu-m4`) and `mps2-an505`
+(Cortex-M33, Armv8-M, `BOARD=qemu-m33`, emulator only: the groundwork for an
+RP2350, [`boards/qemu-m33.md`](boards/qemu-m33.md)), and the Teensy 4.1
+(i.MX RT1062, Cortex-M7; on the real board since 2026-12-04). A fifth, the
 Adafruit Feather nRF52840 (Cortex-M4F, 256 KB of RAM), is retired since
 2026-12-05: the tag `feather-legacy` has its port, which is still the
 example of a small board, a second chip family and a bootloader's file
@@ -27,7 +29,7 @@ A board directory holds six files (`devices.ad`, below, is the sixth):
 
 | File | What |
 |--|--|
-| `board.mk` | `CPU`, `FPU`, `SOFT_DOUBLE`, `PROG_ABI`, `PROGS_SKIP` (the board's program set), `OPT` (`OPT ?= -Oz` where flash is short), `IMAGES`, `BOARD_ALL` (extra outputs: .hex, .uf2), `PROG_AFLAGS`, `STACK_<prog>` / `STACK_DEFAULT_BOARD`, `LDFLAGS_BOARD` |
+| `board.mk` | `CPU`, `FPU`, `TRIPLE` (clang's, for another architecture: `thumbv8m.main-none-eabihf`), `SOFT_DOUBLE`, `PROG_ABI`, `PROGS_SKIP` (the board's program set), `OPT` (`OPT ?= -Oz` where flash is short), `IMAGES`, `BOARD_ALL` (extra outputs: .hex, .uf2), `PROG_AFLAGS`, `STACK_<prog>` / `STACK_DEFAULT_BOARD`, `LDFLAGS_BOARD` |
 | `vectors.S` | `hmicro_vectors` (16 + the chip's interrupt count, aligned to the power of two above its size) and whatever the boot path needs before it: Teensy the FlexSPI boot header, QEMU the reset-only table at 0. Included by `arch/armv7m/startup.S`. Optional `board_reset_early` (define `BOARD_RESET_EARLY`) for work before a stack exists |
 | `link.ld` | The memory map, with the section and symbol names of `boards/mps2_an500/link.ld` (`__vectors_start`, `__text_end`, `__data_load/start/end`, `__xbss_*`, `__bss_*`, `__stack_top`, `__fault_stack_top`, `__heap_start/end`, `__prog_start/end`, `__user_start/end`, `__ramdisk_*`) |
 | `board.ad` | The board functions below |
@@ -42,9 +44,9 @@ A board directory holds six files (`devices.ad`, below, is the sixth):
 | `board_console_init`, `_putc`, `_rx_irq_enable`, `_rx_ready`, `_getc`, `_rx_irq_ack` | the UART. Transmit polled with a time limit; receive by interrupt into the line discipline (`drivers/tty/console.ad`, whose handler is `uart0_rx_handler`: put it at the UART's vector) |
 | `board_tick_start(hz)` | start a periodic interrupt that calls `systick_handler()` `hz` times a second (SysTick on the QEMU boards, GPT1 on the Teensy; the retired Feather used its RTC1, because SysTick stops in WFI there) |
 | `board_systick_csr`, `board_systick_reload` | SysTick settings (`kernel/systick.ad`, `board_tick_start` on SysTick boards) |
-| `board_mpu_code_*`, `_kram_*`, `_xram_*` | MPU regions 0, 2 and 3: code (read-only), kernel RAM, large RAM; each a power of two aligned to itself |
+| `board_mpu_code_*`, `_kram_*`, `_xram_*` | MPU regions 0, 2 and 3: code (read-only), kernel RAM, large RAM; each a power of two aligned to itself (PMSAv7). On a PMSAv8 MPU any multiple of 32 bytes, but disjoint from everything a process is given: the code region ends where `/bin` begins, the kernel's RAM where the program arena begins; xram size 0 leaves region 3 to a piece |
 | `board_mpu_extra()` | regions 8.. (only where the MPU has 16 regions) |
-| `board_mpu_xip_rbar/rasr`, `board_xip_lo/hi` | the flash window programs run from in place, region 4 while a process runs; all 0 when programs are copied into RAM |
+| `board_mpu_xip_rbar/rasr`, `board_xip_lo/hi` | the flash window programs run from in place, region 4 while a process runs; all 0 when programs are copied into RAM. On PMSAv8 the two words are RBAR and RLAR |
 | `board_storage_init()` | register the block device `/sd` is mounted from, or -1 |
 | `board_code_loaded(base, size)` | after code was written to RAM (I-cache invalidate on the M7) |
 | `board_late_init()` | after `kernel_init`: the boot report (clocks, chip id), the heartbeat thread |
@@ -212,26 +214,39 @@ The arch layer is `arch/armv7m/` (five assembly files: start-up, context
 switch and system-call entry, special registers, EABI shims, the user's
 `svc` stub) and the compiler target `thumbv7em-none-eabihf`.
 
-**Cortex-M33 (RP2350, ARMv8-M Mainline).** Closest to what exists:
-- Compiler: an Adder target `thumbv8m.main-none-eabihf` (clang
-  `-mcpu=cortex-m33 -mfpu=fpv5-sp-d16`). The instruction set is a superset
-  of ARMv7E-M's, so the LLVM lane should need only the triple. The RP2350's
-  FPU is single precision: `SOFT_DOUBLE := 1` (the RP2350 also has a
-  double-precision coprocessor, DCP, that a later port could use).
-- **MPU: PMSAv8**, different from PMSAv7. Regions are base/limit pairs
-  (RBAR/RLAR) with 32-byte granularity: no power-of-two sizes, no
-  sub-regions, no overlap allowed. Attributes go through MAIR. `kernel/mpu.ad`
-  needs a second implementation: the plan is simpler, as a process block
-  can be any 32-byte-aligned size, so `_region_for` and `parena`'s
-  power-of-two alignment go away. Overlapping regions are not allowed, so
-  the "region 1 null guard over region 0" layering must become disjoint
-  regions.
-- TrustZone: run everything Secure, or set up SAU/IDAU. The simplest port
-  stays Secure and ignores it.
-- Stack limit registers (PSPLIM/MSPLIM) can replace the stack-guard regions 6 and 7.
+**Cortex-M33 (RP2350, ARMv8-M Mainline): done in QEMU** (`BOARD=qemu-m33`,
+2026-12-22, emulator only; [`boards/qemu-m33.md`](boards/qemu-m33.md) has the
+details). What it took, for the next Armv8-M board:
+- Compiler: no Adder change. The IR names no CPU; a board.mk sets
+  `TRIPLE := thumbv8m.main-none-eabihf` for clang alone (`ADDER_TRIPLE` stays
+  `thumbv7em-none-eabihf`), with `-mcpu=cortex-m33 -mfpu=fpv5-sp-d16`. The
+  RP2350's FPU is single precision: `SOFT_DOUBLE := 1` (it also has a
+  double-precision coprocessor, DCP, that a later port could use). The `.S`
+  files pick `.cpu cortex-m33` by `HMICRO_CPU_M33`. The arch layer
+  (`arch/armv7m/`) is otherwise unchanged: PendSV, SVC, the FP context and
+  the EXC_RETURN values it uses (0xFFFFFFFD, bits 2 to 4) mean the same in
+  the Secure state of an Armv8-M core.
+- **MPU: PMSAv8** in `kernel/mpu_v8.ad`, built under the name
+  `kernel/mpu.ad` (`BOARD_SWAPS += kernel/mpu.ad=kernel/mpu_v8.ad`), with
+  the same names. Base/limit regions in 32-byte steps: a block is as large
+  as it needs, 256-byte aligned (`mpu_region_for`, `MPU_ANY_SIZE`: the only
+  places the kernel assumed power-of-two regions were the block sizing and
+  the placement of growing blocks in kernel/proc.ad; `mm/parena.ad` takes
+  any alignment). Overlaps fault, so the regions that grant access are
+  disjoint and a guard is a region laid over one that grants access. No
+  sub-regions; attributes through MAIR0. A region is switched off before it
+  is moved. `MPU_REGIONS_MAX` (config.ad) holds a 16-region core to the
+  target's count.
+- TrustZone: everything Secure, the SAU off. The vector table has a
+  SecureFault entry (7).
+- Not used yet: the stack limit registers (PSPLIM/MSPLIM) could replace the
+  stack-guard regions 6 and 7 and give a process two more pieces on an
+  8-region MPU (the context switch and the system-call entry would set
+  PSPLIM with the stack they switch to).
 - RP2350 boot: an IMAGE_DEF block in the first 4 KB of flash for the boot
   ROM, XIP flash at 0x10000000, 520 KB SRAM. UF2 family 0xE48BFF59
-  (ARM-S). Programs as RWPI running from XIP flash, as on the Teensy.
+  (ARM-S). Programs as RWPI running from XIP flash, as on the Teensy and
+  the QEMU board.
 
 **Cortex-M0+ (RP2040, ARMv6-M).** The biggest change:
 - Compiler: target `thumbv6m-none-eabi` (`-mcpu=cortex-m0plus`), **no

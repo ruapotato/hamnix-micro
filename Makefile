@@ -12,6 +12,9 @@
 #                           (docs/boards/teensy41.md)
 #   make test-m4            the kernel tests and the shell session once more,
 #                           on QEMU's Cortex-M4F machine (BOARD=qemu-m4)
+#   make test-m33           the kernel tests and the shell session on QEMU's
+#                           Cortex-M33 machine (BOARD=qemu-m33: Armv8-M, the
+#                           PMSAv8 MPU, an RP2350-sized 512 KB of RAM)
 #   make test-teensy        the checks that can be made without the board:
 #                           boot header, register constants, pin table, the
 #                           drivers against register models (tests/imxrt/)
@@ -30,9 +33,10 @@ BOARD   ?= qemu-mps2
 BOARD_DIR_qemu-mps2 := mps2_an500
 BOARD_DIR_teensy41  := teensy41
 BOARD_DIR_qemu-m4   := mps2_an386
+BOARD_DIR_qemu-m33  := mps2_an505
 BOARD_DIR := $(BOARD_DIR_$(BOARD))
 ifeq ($(BOARD_DIR),)
-$(error unknown BOARD=$(BOARD); known: qemu-mps2 qemu-m4 teensy41 (the Feather nRF52840: tag feather-legacy))
+$(error unknown BOARD=$(BOARD); known: qemu-mps2 qemu-m4 qemu-m33 teensy41 (the Feather nRF52840: tag feather-legacy))
 endif
 ADDER   ?= ../adder
 CLANG   ?= clang
@@ -46,6 +50,11 @@ QEMU    ?= qemu-system-arm
 
 HOST_AC := $(ADDER)/build/cutover/host_ac.elf
 HOST_AC_ABS = $(abspath $(HOST_AC))
+# ADDER_TRIPLE is the Adder compiler's target: one for every Cortex-M board
+# (its IR names no CPU).  TRIPLE is clang's, which compiles that IR (overriding
+# the module's triple: -Wno-override-module) and the assembly; a board.mk sets
+# it for another architecture (qemu-m33: thumbv8m.main-none-eabihf).
+ADDER_TRIPLE := thumbv7em-none-eabihf
 TRIPLE  := thumbv7em-none-eabihf
 
 ifeq ($(BOARD),qemu-mps2)
@@ -67,6 +76,8 @@ endif
 #   PROGS_SKIP    programs not built for this board.
 #   PROGS_BOARD   programs of user/progs/ built for this board only (they need
 #                 its device files).
+#   LDFLAGS_<img> more linker flags for one image (qemu-m33: the kernel test
+#                 image's larger RAM).
 #   GROW_<prog>   bytes the program's block may grow to while it runs (it moves
 #                 its end with hmicro_brk; user/rt/grow.S).  Only the shell.
 LINK_LD       := boards/$(BOARD_DIR)/link.ld
@@ -102,6 +113,9 @@ endif
 CPUFLAGS := --target=$(TRIPLE) -mcpu=$(CPU) -mfpu=$(FPU) -mfloat-abi=hard -mthumb
 ifeq ($(CPU),cortex-m4)
 CPUFLAGS += -DHMICRO_CPU_M4
+endif
+ifeq ($(CPU),cortex-m33)
+CPUFLAGS += -DHMICRO_CPU_M33
 endif
 OPT     ?= -O2
 # The compiler is given the same -O as clang.  At -Os/-Oz it writes the size
@@ -207,13 +221,13 @@ endif
 STRIP   ?= llvm-strip
 
 .SECONDARY:
-.PHONY: all test run size measure irqoff clean compiler test-teensy test-m4 flash
+.PHONY: all test run size measure irqoff clean compiler test-teensy test-m4 test-m33 flash
 all: $(IMAGES:%=$(B)/%.elf) $(BOARD_ALL)
 # The QEMU boards' card: `make` builds it with the image, as docs/hosted.md
 # and tools/hamnix say it does (until 2026-12-15 only `make test` and `make
 # run` did, and tools/hamnix after a plain `make` stopped with "no card
 # image ... run make").
-ifneq ($(filter qemu-mps2 qemu-m4,$(BOARD)),)
+ifneq ($(filter qemu-mps2 qemu-m4 qemu-m33,$(BOARD)),)
 all: $(B)/sd.img
 endif
 
@@ -247,7 +261,7 @@ $(SRCROOT): $(SRC_AD) $(SRC_USER) scripts/mkroot.sh boards/$(BOARD_DIR)/board.mk
 # from the firmware root.  A function outside the LLVM-lane subset is a hard
 # compile error on this target.
 $(B)/%.ll: $(SRC_AD) $(HOST_AC) $(SRCROOT) | $(B)
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(ROOT_$*) $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(ADDER_TRIPLE) $(AOPT) $(ROOT_$*) $(abspath $@)
 	@grep '^; ADDER_STAT' $@
 
 ROOT_hmicro := init/main.ad
@@ -293,13 +307,13 @@ $(B)/user:
 	mkdir -p $(B)/user
 
 $(B)/user/rt.ll: user/rt/rt.ad kernel/rt.ad $(HOST_AC) $(SRCROOT) | $(B)/user
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(ADDER_TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
 
 $(B)/user/%.ll: user/progs/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT) | $(B)/user
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(ADDER_TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
 
 $(B)/user/%.ll: user/hamnix/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT) | $(B)/user
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(ADDER_TRIPLE) $(AOPT) $(PROG_AFLAGS) $< $(abspath $@)
 
 # adderc, the compiler that runs on the device (docs/onboard-compiler.md).  Its
 # source is the Adder tree's: the self-hosted compiler's front end and its
@@ -314,7 +328,7 @@ $(B)/adderc/adderc.ad: $(ADDERC_SRC) user/rt/rt.ad kernel/rt.ad
 	python3 -I $(ADDER)/scripts/adderc_concat.py -o $@ $(ADDERC_OPTS)
 
 $(B)/user/adderc.ll: $(B)/adderc/adderc.ad $(HOST_AC) | $(B)/user
-	cd $(B)/adderc && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) adderc.ad $(abspath $@)
+	cd $(B)/adderc && $(HOST_AC_ABS) --backend=llvm --target=$(ADDER_TRIPLE) $(AOPT) $(PROG_AFLAGS) adderc.ad $(abspath $@)
 
 # The programs of adderc's tests (tests/adderc/run.sh), built here the normal way
 # to compare with what adderc makes of them: not in /bin, and not in
@@ -322,12 +336,12 @@ $(B)/user/adderc.ll: $(B)/adderc/adderc.ad $(HOST_AC) | $(B)/user
 ADCT_BINS := $(patsubst tests/adderc/progs/%.ad,$(B)/adct/%,$(wildcard tests/adderc/progs/*.ad)) $(B)/adct/bench $(B)/adct/bench100
 $(B)/adct/%.ll: tests/adderc/progs/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT)
 	@mkdir -p $(B)/adct
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(ADDER_TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
 # (the benchmark of tests/adderc/run.sh, and bench100: the same 100 times, to
 # time on the board)
 $(B)/adct/%.ll: tests/adderc/%.ad $(SRC_USER) $(HOST_AC) $(SRCROOT)
 	@mkdir -p $(B)/adct
-	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
+	cd $(B)/root && $(HOST_AC_ABS) --backend=llvm --target=$(ADDER_TRIPLE) $(AOPT) $(PROG_AFLAGS) $(abspath $<) $(abspath $@)
 
 $(B)/adct/%.o: $(B)/adct/%.ll $(B)/user/prog.api
 	{ cat $(B)/user/prog.api; sed -n 's/^define [^@]*@\([A-Za-z0-9_.$$]*\)(.*/\1/p' $<; } > $(B)/adct/$*.keep
@@ -486,7 +500,7 @@ $(B)/%.o: tests/arch/%.S | $(B)
 	$(CLANG) $(ASFLAGS) -c $< -o $@
 
 $(B)/%.elf: $(B)/%.o $(B)/startup.o $(B)/aeabi.o $(B)/cpu.o $(B)/switch.o $(B)/romfs.o $(KRT_OBJS) $(foreach i,$(IMAGES),$(KOBJS_$(i)) $(COBJS_$(i))) $(BOARD_COBJS) $(LINK_LD)
-	$(LLD) $(LDFLAGS) -Map=$(B)/$*.map -o $@ $(B)/startup.o $(B)/aeabi.o $(B)/cpu.o $(KOBJS_$*) $(COBJS_$*) $(BOARD_COBJS) $(B)/romfs.o $(KRT_OBJS) $<
+	$(LLD) $(LDFLAGS) $(LDFLAGS_$*) -Map=$(B)/$*.map -o $@ $(B)/startup.o $(B)/aeabi.o $(B)/cpu.o $(KOBJS_$*) $(COBJS_$*) $(BOARD_COBJS) $(B)/romfs.o $(KRT_OBJS) $<
 	$(OBJDUMP) -d --mcpu=$(CPU) --no-show-raw-insn $@ > $(B)/$*.lst
 
 # The "card": a 2 MiB FAT32 image made with mtools, loaded by QEMU into the
@@ -521,6 +535,12 @@ $(B)/hmicro.bin: $(B)/hmicro.elf
 test-m4:
 	$(MAKE) BOARD=qemu-m4 ADDER=$(ADDER) build/qemu-m4/hmicro.elf build/qemu-m4/ktest.elf build/qemu-m4/sd.img build/qemu-m4/fstest.elf build/qemu-m4/hmtest.elf adct
 	ADDER=$(ADDER) bash tests/m4/run_all.sh
+
+# The kernel tests and the shell session on QEMU's Cortex-M33 machine
+# (tests/m33/run_all.sh): Armv8-M, the PMSAv8 MPU, 512 KB of RAM.
+test-m33:
+	$(MAKE) BOARD=qemu-m33 ADDER=$(ADDER) build/qemu-m33/hmicro.elf build/qemu-m33/ktest.elf build/qemu-m33/sd.img
+	ADDER=$(ADDER) bash tests/m33/run_all.sh
 
 # The checks of the i.MX RT code that need no board (tests/imxrt/README).
 test-teensy:

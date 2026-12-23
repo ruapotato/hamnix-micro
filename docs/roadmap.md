@@ -66,6 +66,12 @@ keyboard matrix driver, fuel gauge as `/dev/battery` (the file, and flick's batt
 there since 2026-12-16: `drivers/battery.ad`, [`devices.md`](devices.md); the gauge's own driver waits for the
 part), power keys, suspend to RAM.
 
+## Other chips
+
+| Item | Why | Notes |
+|--|--|--|
+| **Armv8-M: the Raspberry Pi RP2350's core (Cortex-M33)** — **first board 2026-12-22, emulator only** | a cheap, common dual-core board with 520 KB of SRAM and no MMU: Hamnix Micro should fit it, and Armv8-M's MPU is not ARMv7-M's | `BOARD=qemu-m33`: QEMU's `mps2-an505`, everything Secure; `kernel/mpu_v8.ad` (PMSAv8: base/limit regions, disjoint, guards by overlap, blocks exactly as large as needed); held to 8 MPU regions (one piece a process) and 512 KB of RAM: kernel 72 KB of static data and a 143 KB heap, a 288 KB program arena, at the prompt about 212 KB in use (the shell's block 95 KB); programs RWPI from the flash stand-in. `make test-m33`: all 358 kernel tests, a shell session in the 512 KB ([`boards/qemu-m33.md`](boards/qemu-m33.md)). No compiler change (clang's target only). Left: the RP2350 itself (boot ROM's IMAGE_DEF and UF2, XIP flash, clocks, its UART, its USB controller, the second core; [`boards/qemu-m33.md`](boards/qemu-m33.md) has estimates), PSPLIM for the stack guards (two more pieces), run_all.sh's full shell session in 512 KB (its files in / alone fill the kernel heap) |
+
 ## The phone (David, 2026-12-14)
 
 The hack tablet is to become a working phone prototype: an LTE modem breakout with VoLTE on a serial line, a

@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro: sizes of kernel tables, stacks and buffers on QEMU `mps2-an505`
+# (BOARD=qemu-m33, Cortex-M33), held to a Raspberry Pi RP2350's budget.
+#
+# The kernel sources import these from `board.config` (the build tree's
+# `board` is this directory: scripts/mkroot.sh).  One file per board; the
+# same names in every board's file.  Programs' sizes are in progs.ad, the
+# shell's in shell.ad.
+#
+# The machine has megabytes, but this board uses 512 KiB of RAM for the
+# kernel and every program (link.ld), as an RP2350 (520 KiB, no PSRAM) would:
+# the Teensy's sizes (boards/teensy41/config.ad), with less for what it puts
+# in PSRAM.  Emulator only.
+
+# ---- scheduler (kernel/sched/core.ad, init/main.ad) -------------------------
+THREAD_MAX: uint32 = 32             # threads and processes at once
+KSTACK_DEFAULT: uint32 = 6144       # kernel stack of a process (bytes, 1 KiB guard included): the Teensy's
+KSTACK_THREAD: uint32 = 6144        # ... of a process's further threads (thr_create; kernel/thr.ad)
+REAPER_STACK: uint32 = 2048         # the reaper thread's stack (112 bytes used at the shell prompt, /proc/stacks)
+SCHED_EV: uint32 = 64            # the scheduler's event ring (kernel/kdump.ad): 64 entries of 16 bytes
+INIT_STACK: uint32 = 6144           # the init thread's stack (2,516 bytes used at the shell prompt)
+
+# ---- processes and pipes (kernel/proc.ad, kernel/pipe.ad) -------------------
+PROC_ARG_MAX: uint32 = 4096         # argv and envp strings plus their pointer arrays (kernel heap, during spawn/exec)
+PIPE_CAP: uint32 = 4096             # pipe buffer, a power of two (kernel heap, per open pipe)
+
+# ---- memory (mm/page_alloc.ad) ----------------------------------------------
+PAGE_SIZE: uint64 = 4096            # a "page": only tmpfs's storage chunks are allocated in pages
+
+# ---- files in / (fs/tmpfs.ad) -----------------------------------------------
+TMPFS_MAX_FILES: uint64 = 64        # entries: files and directories (the table is static data: 344 bytes each)
+TMPFS_CHUNK_SIZE: uint64 = 4096     # one storage chunk = one page (TMPFS_CHUNK_ORDER 0)
+TMPFS_MAX_CHUNKS: uint64 = 64     # chunks a file may have (a cap: the table grows with the file; fs/tmpfs.ad)
+TMPFS_NAME_LEN: uint64 = 256        # one path component, NUL included
+
+# ---- open files, directories, namespaces, 9P (fs/hvfs.ad, ns.ad, p9c.ad) ----
+VFS_NR_OPEN: uint32 = 64            # open files, system-wide (static table)
+VFS_DIRBUF: uint64 = 4096           # snapshot of a directory listing (kernel heap, while it is open; a longer listing is read in windows of this size)
+NS_TAB_MAX: uint32 = 4096           # bytes of entries in one namespace's mount table (kernel heap)
+P9C_MSIZE: uint32 = 4120            # one 9P message: 4096 bytes of data and the largest header (no PSRAM)
+P9C_MSIZE_FAST: uint32 = 4120       # ... the same when its buffer is in the kernel heap
+P9C_MAX: uint32 = 8                 # 9P connections (mounted servers) at once; 8 bytes of static data each; 528 of heap from the first use of a slot, the tags and one message buffer more while mounted
+P9C_TAGS: uint32 = 16               # requests in flight on one connection (none takes memory: fs/p9c.ad); 48 bytes of heap each while mounted
+
+# Whether the board can have external RAM (PSRAM) for programs and file
+# data (mm/slab.ad kmem_add_ext); without, that code is left out.  An RP2350
+# board may have PSRAM (8 MB on some); this one has none, but keeps the
+# code, as the other QEMU boards do: the kernel tests exercise the second
+# range of the program arena and the kernel heap's second pool.
+EXT_RAM: uint32 = 1
+# The kernel heap's low-water mark (mm/slab.ad): only used with an external pool.
+KHEAP_WATER: uint32 = 24576
+# Programs (kernel/proc.ad): from what size a program's block goes to the
+# external RAM first (0: there is no external RAM).
+PROC_EXT_MIN: uint32 = 0
+# MPU attributes of RAM regions on a PMSAv7 MPU (RASR TEX/S/C/B).  Not used
+# here: this board's MPU is PMSAv8 (kernel/mpu_v8.ad), whose attributes are
+# MAIR entries.
+MPU_RAM_ATTR: uint32 = 0x00020000
+# The most MPU regions the kernel uses (kernel/mpu_v8.ad): the RP2350's
+# Cortex-M33 has 8 per security state; QEMU's has 16.
+MPU_REGIONS_MAX: uint32 = 8
+# The kernel's message ring, /dev/kmesg (kernel/print.ad): the last bytes the
+# kernel printed (the boot report, drivers, faults), static data.
+KMESG_SIZE: uint32 = 4096
+# The boot's time line in /dev/kmesg (kernel/boottime.ad): 1 puts a
+# "boot: N us WHAT" line there at each stage, about 400 bytes in all.
+BOOT_MARKS: uint32 = 1

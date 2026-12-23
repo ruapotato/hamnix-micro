@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro board support: QEMU `mps2-an505` (ARM MPS2 FPGA board, AN505 image:
+# an IoTKit/SSE-200 with one Cortex-M33).  BOARD=qemu-m33; emulator only.
+#
+# Facts checked against QEMU 10.0 (hw/arm/mps2-tz.c, hw/arm/armsse.c,
+# hw/char/cmsdk-apb-uart.c) and the running machine's `info mtree`:
+#   SYSCLK (CPU clock, SysTick CLKSOURCE=1) = 20 MHz; the UARTs' clock too
+#   Everything runs Secure: the Secure aliases (0x1..., 0x3..., 0x5...)
+#   UART0 = CMSDK APB UART at 0x50200000 (RX irq 32, TX irq 33; the FPGA's
+#   interrupts start at 32, after the SSE-200's own)
+#     +0x00 DATA      rx/tx byte
+#     +0x04 STATE     bit0 TXFULL, bit1 RXFULL, bit2 TXOVERRUN, bit3 RXOVERRUN
+#     +0x08 CTRL      bit0 TX_EN, bit1 RX_EN, bit2 TX_INTEN, bit3 RX_INTEN
+#     +0x0C INTSTATUS
+#     +0x10 BAUDDIV   must be >= 16; baud = pclk / BAUDDIV
+#   A byte written to DATA is only transmitted while CTRL.TX_EN is set.
+
+# The functions every board provides (the kernel imports them as board.board;
+# Makefile: BOARD, scripts/mkroot.sh):
+#   board_name, board_cpu_hz, board_init_early, board_late_init
+#   board_console_{init,putc,rx_irq_enable,rx_ready,getc,rx_irq_ack}
+#   board_tick_start (board_systick_csr, board_systick_reload)   scheduler tick
+#   board_mpu_xip_{rbar,rasr}, board_xip_{lo,hi}   flash window of /bin (XIP)
+#   board_mpu_{code,kram,xram}_{base,size}, board_mpu_extra   MPU plan
+#   board_storage_init     registers the block device FAT is mounted from
+#   board_code_loaded      after a program image was written to RAM
+#   board_halt             last call before the system reset of hmicro_exit
+
+from kernel.cpu import mmio_read32, mmio_write32, cpu_bkpt_loader, cpu_irq_save, cpu_irq_restore
+from kernel.print import kputs
+from kernel.block.blk import blk_init, blk_ram_ok, blk_ram_probe, blk_ram_socket
+from kernel.tickless import systick_stop_for, systick_resume, systick_suspend
+
+extern def __romfs_start()
+extern def __romfs_end()
+extern def __prog_start()
+extern def __data_start()
+
+
+# The board a program file must have been built for (kernel/proc.ad): the
+# Makefile's BOARD, which user/rt/note.S puts in every program (at most 16
+# characters).
+BOARD_TAG: Ptr[uint8] = "qemu-m33"
+
+
+def board_name() -> Ptr[uint8]:
+    return "QEMU mps2-an505"
+
+
+def board_cpu_name() -> Ptr[uint8]:
+    return "ARM Cortex-M33"
+
+
+def board_cpu_hz() -> uint32:
+    return 20000000
+
+
+# Before the console exists (after .data/.bss are set up).  Nothing to do in
+# the emulator.
+def board_init_early():
+    return
+
+
+# Microseconds of the boot (kernel/boottime.ad): the FPGA's free-running
+# counter (FPGAIO COUNTER, 0x50302018), which counts the 20 MHz board clock
+# (in QEMU, the virtual clock: with -icount, instructions).  It wraps after
+# 214 s; the boot is long over by then.
+def board_boot_us() -> uint64:
+    return cast[uint64](mmio_read32(0x50302018)) / 20
+
+
+# How far into the current tick SysTick has counted, in microseconds
+# (kernel/sched/core.ad sched_now_us): its reload less its value, in 20 MHz
+# cycles.  A tick that has come but not yet been counted (its interrupt
+# pending: ICSR.PENDSTSET) is the end of this one: 999.
+def board_tick_frac_us() -> uint32:
+    if (mmio_read32(0xE000ED04) & 0x04000000) != 0:
+        return 999
+    r: uint32 = mmio_read32(0xE000E014)
+    v: uint32 = mmio_read32(0xE000E018)
+    if v > r:
+        return 0
+    us: uint32 = (r - v) / (board_cpu_hz() / 1000000)
+    if us > 999:
+        return 999
+    return us
+
+
+# After kernel_init, before the scheduler starts.
+def board_late_init():
+    return
+
+
+# SysTick (the Secure one): CLKSOURCE=1 (the 20 MHz CPU clock), TICKINT, ENABLE.
+def board_systick_csr() -> uint32:
+    return 7
+
+
+def board_systick_reload(hz: uint32) -> uint32:
+    return board_cpu_hz() / hz - 1
+
+
+# The scheduler's tick: SysTick, `hz` times a second, calling the kernel's
+# systick_handler (exception 15) directly.
+def board_tick_start(hz: uint32):
+    mmio_write32(0xE000E010, 0)
+    mmio_write32(0xE000E014, board_systick_reload(hz))
+    mmio_write32(0xE000E018, 0)
+    mmio_write32(0xE000E010, board_systick_csr())
+
+
+# Tickless idle (kernel/sched/core.ad): stop the periodic tick for up to
+# `ticks` periods / say how many passed.  SysTick on the CPU clock:
+# kernel/tickless.ad.
+def board_tick_stop_for(ticks: uint32) -> uint32:
+    return systick_stop_for(ticks)
+
+
+def board_tick_resume() -> uint32:
+    return systick_resume()
+
+
+# Suspend (kernel/power.ad): sources bit 0 = a byte at the console (the
+# UART receive interrupt, IRQ 32), bit 1 = after `ms` milliseconds.  This
+# machine has no low-power timer: kernel/tickless.ad, systick_suspend.
+def board_suspend(ms: uint64, sources: uint32, res: Ptr[uint64]) -> int32:
+    irqs: uint32 = 0
+    if (sources & 1) != 0:
+        irqs = 1
+    return systick_suspend(ms, irqs, res)
+
+
+# The CPU clock (kernel/power.ad): QEMU's is fixed, one level.
+def board_cpu_levels() -> uint32:
+    return 1
+
+
+def board_cpu_level_hz(level: uint32) -> uint32:
+    return board_cpu_hz()
+
+
+def board_cpu_set_level(level: uint32) -> uint32:
+    if level == 0:
+        return board_cpu_hz()
+    return 0
+
+
+# Lines of the board's own in /dev/power/ctl, and its words there: none.
+def board_power_text(buf: Ptr[uint8], cap: uint64, util: uint64) -> uint64:
+    return 0
+
+
+# `loader` (written to /dev/power/ctl): on the Teensy, the restart into
+# PJRC's bootloader (boards/teensy41/board.ad).  An emulator has no
+# bootloader: the same breakpoint (BKPT #251) is executed, and with no
+# debugger watching it ends in the fault report (HFSR.DEBUGEVT): the check
+# in make test that the command reaches the instruction.
+def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
+    w: Ptr[uint8] = "loader"
+    k: uint64 = 0
+    while w[k] != 0 and k < n and msg[k] == w[k]:
+        k = k + 1
+    if w[k] != 0 or (k < n and msg[k] != 10 and msg[k] != 32):
+        return -2
+    kputs("loader: BKPT #251 (no bootloader in an emulator: a fault report follows)\n")
+    cpu_bkpt_loader()
+    return -5
+
+
+# /bin's window (PROG_ABI=rwpi): programs in the ROM file table run their
+# code in place there (kernel/proc.ad _load_rwpi, kernel/uaccess.ad).  The
+# link puts it after the kernel's code, 256-byte aligned, its end 32-byte
+# aligned (link.ld .romfs).
+def board_xip_lo() -> uint64:
+    return cast[uint64](&__romfs_start)
+
+
+def board_xip_hi() -> uint64:
+    return cast[uint64](&__romfs_end)
+
+
+# MPU region 4 while a process runs (kernel/mpu_v8.ad): the window, read-only
+# for everyone, executable.  PMSAv8 words: RBAR = base | AP 0b11 (read-only,
+# any privilege) | XN 0; RLAR = the last 32-byte block | AttrIndx 0 | EN.
+def board_mpu_xip_rbar() -> uint32:
+    return cast[uint32](board_xip_lo()) | 0x6
+
+
+def board_mpu_xip_rasr() -> uint32:
+    return (cast[uint32](board_xip_hi()) - 32) | 1
+
+
+# Regions 0 and 2 of the MPU plan (kernel/mpu_v8.ad): the kernel's code (up to
+# /bin, which region 4 covers while a process runs: PMSAv8 regions must not
+# overlap where they grant access) and the kernel's RAM (up to the program
+# arena, whose blocks are the processes' regions; the shared user arena
+# behind it is region 4 for the in-image threads).  Any multiple of 32 bytes.  No third region:
+# xram size 0 leaves region 3 to a process's piece.
+def board_mpu_code_base() -> uint32:
+    return 0x10000000
+
+
+def board_mpu_code_size() -> uint32:
+    return cast[uint32](cast[uint64](&__romfs_start)) - 0x10000000
+
+
+def board_mpu_kram_base() -> uint32:
+    return cast[uint32](cast[uint64](&__data_start))
+
+
+def board_mpu_kram_size() -> uint32:
+    return cast[uint32](cast[uint64](&__prog_start)) - board_mpu_kram_base()
+
+
+def board_mpu_xram_base() -> uint32:
+    return 0
+
+
+def board_mpu_xram_size() -> uint32:
+    return 0
+
+
+# Regions 8.. if the board needs any (MPU still off when this runs).
+def board_mpu_extra():
+    return
+
+
+# The FAT volume at /sd: the RAM disk the harness preloads (kernel/block/blk.ad).
+def board_storage_init() -> int32:
+    return blk_init()
+
+
+# The card socket, as fs/hvfs.ad asks about it (_fat_check): is the card
+# identified last still there (now_ms: the kernel's clock, for a driver that
+# asks its card no more often than it must); identify what is in the socket
+# (0, or -1: nothing); and does this board have a socket whose card may be
+# put in after the boot (then /sd is a name from the boot on).  Here the
+# test harness changes the RAM disk (kernel/block/blk.ad).
+def board_storage_ok(now_ms: uint64) -> uint32:
+    return blk_ram_ok()
+
+
+def board_storage_probe() -> int32:
+    return blk_ram_probe()
+
+
+def board_storage_socket() -> uint32:
+    return blk_ram_socket()
+
+
+# A program image has just been written to [base, base+size).  QEMU has no
+# caches.
+def board_code_loaded(base: uint64, size: uint64):
+    return
+
+
+# hmicro_exit(code) calls this, then requests a system reset (which ends
+# QEMU under -no-reboot).
+def board_halt(code: uint32):
+    if board_halt_set != 0:
+        h: Fn[int32] = board_halt_fn
+        h()
+    return
+
+
+# Every byte the console prints (drivers/tty/console.ad) and the last call
+# before a reset go to the board's devices, where there are any
+# (boards/*/devices.ad sets these when the system image starts a display).
+# Function pointers, so that this file, which every image imports, does not
+# pull the display and keyboard code into images that have no scheduler.
+board_tee_fn: Fn[int32, uint32]
+board_tee_set: uint32 = 0
+board_halt_fn: Fn[int32]
+board_halt_set: uint32 = 0
+
+
+def board_console_tee(c: uint32):
+    if board_tee_set != 0:
+        f: Fn[int32, uint32] = board_tee_fn
+        f(c)
+
+
+# The console has one line on this board (drivers/tty/console.ad asks for
+# one of two where there is a second, USB).
+def board_console_line(which: uint32):
+    return
+
+
+# One line, with no signal that it was opened afresh (drivers/tty/console.ad).
+def board_console_epoch(l: uint32) -> uint32:
+    return 0
+
+
+# The console's clock for line l (drivers/tty/console.ad): its own
+# milliseconds (all ones).
+def board_console_clock(l: uint32) -> uint64:
+    return 0xFFFFFFFFFFFFFFFF
+
+
+def board_console_init():
+    # 20 MHz / 115200 = 173
+    mmio_write32(0x50200010, 173)
+    mmio_write32(0x50200008, 1)          # TX_EN
+
+
+def board_console_putc(c: uint32):
+    # Wait while the transmit holding register is full, then write it: the
+    # last look and the write with interrupts masked, or an interrupt that
+    # prints in between (the console's "^C" for Ctrl-C) fills the register
+    # and the byte written after it is lost.
+    while True:
+        while (mmio_read32(0x50200004) & 1) != 0:
+            c = c
+        irq: uint32 = cpu_irq_save()
+        if (mmio_read32(0x50200004) & 1) == 0:
+            mmio_write32(0x50200000, c & 255)
+            cpu_irq_restore(irq)
+            return
+        cpu_irq_restore(irq)
+
+
+# ---- receive side (interrupt driven; IRQ 32 = UART0 RX) ---------------------
+def board_console_rx_irq_enable():
+    mmio_write32(0x50200008, 0xB)        # TX_EN | RX_EN | RX_INTEN
+    # NVIC: priority of IRQ 32 = 0x80 (kernel aware), then enable it (ISER1 bit 0).
+    cast[Ptr[volatile uint8]](0xE000E420)[0] = 0x80
+    mmio_write32(0xE000E104, 1)
+
+
+def board_console_rx_ready() -> uint32:
+    if con_rx_held != 0:
+        return 0
+    return (mmio_read32(0x50200004) >> 1) & 1
+
+
+def board_console_getc() -> uint32:
+    return mmio_read32(0x50200000) & 255
+
+
+# Hold the sender off / let it go (drivers/tty/console.ad).  With the receive
+# interrupt off nobody reads DATA, STATE.RXFULL stays set, and QEMU's UART
+# model stops taking bytes from its input until it is read again: the
+# emulator's own back-pressure.  (A real CMSDK UART has no flow control and
+# would overrun; this board exists only in QEMU.)
+# While the console holds the sender off, nothing is taken from the UART:
+# the receive interrupt is off, and rx_ready says "nothing" so that a
+# handler already draining stops too (QEMU refills the receive register as
+# fast as it is read: a pasted block once overran the console's ring that
+# way, tests/shell/fuzz_console.py case paste-big).  QEMU keeps the rest.
+con_rx_held: uint32 = 0
+
+
+def board_console_rx_throttle(on: uint32):
+    if on != 0:
+        con_rx_held = 1
+        mmio_write32(0x50200008, 0x3)    # TX_EN | RX_EN
+    else:
+        con_rx_held = 0
+        mmio_write32(0x50200008, 0xB)    # ... | RX_INTEN
+
+
+def board_console_rx_irq_ack():
+    mmio_write32(0x5020000C, 2)          # INTCLEAR: RX

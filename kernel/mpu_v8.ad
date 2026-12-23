@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- memory protection unit, Armv8-M (PMSAv8: Cortex-M33, the
+# RP2350's core).  A board whose MPU is PMSAv8 builds this file under the name
+# kernel/mpu.ad (BOARD_SWAPS in its board.mk); the PMSAv7 boards keep
+# kernel/mpu.ad, and this file offers the same names, so that nothing else in
+# the kernel knows which MPU it has.
+#
+# How PMSAv8 differs from PMSAv7 (kernel/mpu.ad), and what that changes:
+#   * A region is a base and a limit (RBAR, RLAR), any multiple of 32 bytes:
+#     no power-of-two sizes, no alignment to the size, no sub-regions.  A
+#     process's block is exactly as large as it needs, in steps of 32 bytes
+#     (mpu_region_for), and needs no alignment beyond 256 bytes.
+#   * Where enabled regions overlap, an access to the overlap FAULTS (PMSAv7:
+#     the higher-numbered region wins).  So the regions that grant access are
+#     disjoint: the kernel's RAM region ends where the shared user arena
+#     begins, the code region where /bin begins (the board's link.ld and
+#     board_mpu_*), and the program arena is in no kernel region at all: the
+#     kernel reaches it through the privileged default map (PRIVDEFENA).
+#   * There is no "no access" permission (AP: read/write or read-only, for
+#     the kernel only or for everyone).  A guard is a region laid over one
+#     that grants access, so that every access to it hits two regions and
+#     faults: the guard at the bottom of a kernel stack lies in the kernel's
+#     RAM region, that of an in-image thread's stack in the shared arena,
+#     that of a process thread's stack in its block.  The null-pointer guard
+#     over 0x00000000 overlaps nothing, so it is read-only for the kernel and
+#     closed to unprivileged code; while a kernel thread runs, region 6 (the
+#     user-stack guard, which a kernel thread has none of) is laid over it a
+#     second time, so that a privileged read there faults too.  During the
+#     system call of a process or an in-image thread a kernel read of the
+#     first 4 KB is not caught (their region 6 is their stack guard).
+#   * Attributes are an index into MAIR0: every region here uses entry 0,
+#     normal memory, write-through, as the PMSAv7 plan does.
+#   * RBAR holds no region number: every write selects it through RNR first.
+#
+# Plan (8 regions, the RP2350's; a core with 16 gets pieces 10..14 as
+# kernel/mpu.ad does):
+#
+#   #  range                          kernel     user          exec  purpose
+#   0  the kernel's code and constants read-only  (*)          yes
+#      (up to /bin)
+#   1  0x00000000 + 4 KB              read-only  none           no    null-pointer guard
+#   2  the kernel's RAM               read/write none           no    data, stacks, heap
+#   3  the large RAM (board_mpu_xram_*), or, with none (size 0), a piece
+#   4  shared user arena              read/write (*)            no    in-image threads
+#      or, while a process runs on a board whose programs run in place,
+#      /bin's window (board_mpu_xip_*), read-only for all, executable; on a
+#      board without, a piece
+#   5  the current process's block    read/write read/write     yes
+#   6  the guard at the bottom of the current thread's user stack (an
+#      in-image thread: 1 KB; a process thread: kernel/thr.ad); for a kernel
+#      thread the null-pointer guard's twin
+#   7  the guard at the bottom of the current thread's kernel stack (1 KB)
+#
+# (*) as kernel/mpu.ad: a process sees region 0 as kernel-only and region 4
+# as /bin; an in-image unprivileged thread sees region 0 read-only and
+# region 4 read/write.
+#
+# Pieces with 8 regions: region 3 when the board has no large RAM region,
+# and region 4 when programs are copied into RAM (no /bin window): the
+# QEMU Cortex-M33 board (and an RP2350 board, whose programs run from flash)
+# has ONE piece a process, as an 8-region PMSAv7 core.
+
+from kernel.cpu import mmio_read32, mmio_write32, cpu_isb
+from board.config import MPU_REGIONS_MAX
+from board.board import board_mpu_code_base, board_mpu_code_size, board_mpu_kram_base, board_mpu_kram_size, board_mpu_xram_base, board_mpu_xram_size, board_mpu_extra, board_mpu_xip_rbar, board_mpu_xip_rasr
+
+extern def __user_start()
+extern def __user_end()
+
+MPU_TYPE: uint64 = 0xE000ED90
+MPU_CTRL: uint64 = 0xE000ED94
+MPU_RNR: uint64 = 0xE000ED98
+MPU_RBAR: uint64 = 0xE000ED9C
+MPU_RLAR: uint64 = 0xE000EDA0
+MPU_MAIR0: uint64 = 0xE000EDC0
+
+# RBAR bits 2:1 (AP) and 0 (XN); SH (4:3) stays 0, non-shareable.
+MPU_AP_PRIV_RW: uint32 = 0x0        # read/write, privileged only
+MPU_AP_FULL: uint32 = 0x2           # read/write, any privilege
+MPU_AP_PRIV_RO: uint32 = 0x4        # read-only, privileged only
+MPU_AP_RO: uint32 = 0x6             # read-only, any privilege
+MPU_XN: uint32 = 0x1
+# MAIR0 entry 0: normal memory, outer and inner write-through non-transient,
+# read-allocate (0xAA), as PMSAv7's TEX 0 C 1 B 0.  QEMU models no cache.
+MPU_MAIR_ATTR0: uint32 = 0xAA
+
+MPU_MODE_SHARED: uint32 = 0        # regions 0 and 4 open to unprivileged code
+MPU_MODE_PROC: uint32 = 1          # only region 5 is
+
+mpu_enabled: uint32 = 0
+mpu_mode: uint32 = 0
+mpu_user_base: uint32 = 0
+mpu_user_size: uint32 = 0
+mpu_nreg: uint32 = 0                # regions used: MPU_TYPE.DREGION, at most the board's MPU_REGIONS_MAX
+MPU_PIECES: uint32 = 5              # the most pieces a process can have on any core (PieceSet)
+mpu_pc_rn: uint32 = 0               # the first region of a process's pieces (mpu_init)
+mpu_pc_n: uint32 = 0                # how many there are
+mpu_pc_on: uint32 = 0               # bit i: region mpu_pc_rn + i is programmed
+mpu_g_rn: uint32 = 6                # the region of a user-stack guard
+
+
+# A process block for `need` bytes: the block is k 32-byte steps (returned
+# through k_out) of a "region" of 256 bytes, which is only its alignment;
+# kernel/proc.ad takes (size / 8) * k as the block's size, as on PMSAv7.
+def mpu_region_for(need: uint32, k_out: Ptr[uint32]) -> uint32:
+    k: uint32 = (need + 31) / 32
+    if k < 8:
+        k = 8
+    k_out[0] = k
+    return 256
+
+
+# 1: a block may grow as far as the room behind it, whatever its alignment
+# (kernel/proc.ad _block_alloc and proc_piece_place place it accordingly).
+MPU_ANY_SIZE: uint32 = 1
+
+
+# Region n made [rbar, rlar].  It is switched off first: between the two
+# writes it would otherwise be the new base with the old limit, enabled,
+# and such a region over the code being run (a guard at 0x00000000 after
+# one in RAM) faults the very next instruction fetch.
+def _set(n: uint32, rbar: uint32, rlar: uint32):
+    mmio_write32(MPU_RNR, n)
+    mmio_write32(MPU_RLAR, 0)
+    mmio_write32(MPU_RBAR, rbar)
+    mmio_write32(MPU_RLAR, rlar)
+
+
+# Region n over [base, base + size) (32-byte multiples, size > 0).
+def _region(n: uint32, base: uint32, size: uint32, ap: uint32, xn: uint32):
+    _set(n, (base & 0xFFFFFFE0) | ap | xn, ((base + size - 32) & 0xFFFFFFE0) | 1)
+
+
+def mpu_region_off(n: uint32):
+    mmio_write32(MPU_RNR, n)
+    mmio_write32(MPU_RLAR, 0)
+
+
+def mpu_regions() -> uint32:
+    return (mmio_read32(MPU_TYPE) >> 8) & 0xFF
+
+
+def mpu_init():
+    mmio_write32(MPU_CTRL, 0)
+    mpu_nreg = mpu_regions()
+    if mpu_nreg > MPU_REGIONS_MAX:
+        mpu_nreg = MPU_REGIONS_MAX
+    n: uint32 = 0
+    while n < mpu_regions():
+        mpu_region_off(n)
+        n = n + 1
+    mmio_write32(MPU_MAIR0, MPU_MAIR_ATTR0)
+    ustart: uint32 = cast[uint32](cast[uint64](&__user_start))
+    usize: uint32 = cast[uint32](cast[uint64](&__user_end)) - ustart
+    _region(0, board_mpu_code_base(), board_mpu_code_size(), MPU_AP_RO, 0)
+    _region(1, 0x00000000, 0x1000, MPU_AP_PRIV_RO, MPU_XN)
+    _region(2, board_mpu_kram_base(), board_mpu_kram_size(), MPU_AP_PRIV_RW, MPU_XN)
+    if board_mpu_xram_size() != 0:
+        _region(3, board_mpu_xram_base(), board_mpu_xram_size(), MPU_AP_PRIV_RW, MPU_XN)
+    if usize != 0:
+        _region(4, ustart, usize, MPU_AP_FULL, MPU_XN)
+    _region(6, 0x00000000, 0x1000, MPU_AP_PRIV_RO, MPU_XN)      # the null guard's twin (boot, kernel threads)
+    mpu_r6_on = 0
+    board_mpu_extra()
+    mpu_user_base = ustart
+    mpu_user_size = usize
+    mpu_g_rn = 6
+    mpu_pc_rn = 0
+    mpu_pc_n = 0
+    if mpu_nreg >= 16:
+        mpu_pc_rn = 10
+        mpu_pc_n = MPU_PIECES
+    elif board_mpu_xram_size() == 0:
+        mpu_pc_rn = 3
+        mpu_pc_n = 1
+        if board_mpu_xip_rasr() == 0:
+            mpu_pc_n = 2            # regions 3 and 4
+    elif board_mpu_xip_rasr() == 0:
+        mpu_pc_rn = 4
+        mpu_pc_n = 1
+    mpu_pc_on = 0
+    mpu_mode = MPU_MODE_SHARED
+    # ENABLE | PRIVDEFENA; HFNMIENA stays 0: the MPU is off inside HardFault
+    # and NMI, so the fatal-fault report can always run.
+    mmio_write32(MPU_CTRL, 5)
+    cpu_isb()
+    mpu_enabled = 1
+
+
+# Region 5 for a process block (kernel/proc.ad): RBAR from its base; the
+# "rasr" word is the block's size less 32 with RLAR's low bits (AttrIndx 0,
+# EN), so that RLAR = (RBAR & ~31) + rasr; never 0 for a block.
+def mpu_proc_rasr(size: uint32, k: uint32) -> uint32:
+    return ((size / 8) * k - 32) | 1
+
+
+def mpu_proc_rbar(base: uint32) -> uint32:
+    return (base & 0xFFFFFFE0) | MPU_AP_FULL
+
+
+# The same for one of a process's pieces: read/write, never executed (XN is
+# in RBAR on PMSAv8: mpu_switch adds it to the piece's address).
+def mpu_piece_rasr(size: uint32, k: uint32) -> uint32:
+    return mpu_proc_rasr(size, k)
+
+
+# The pieces of one process (kernel/proc.ad makes it with the first piece;
+# every thread that runs on the process's memory points at the same one).
+# Slot i is region mpu_pc_rn + i; rasr 0 = the slot is empty.
+class PieceSet:
+    lo: Array[5, uint32]            # [lo, hi): what the piece is; lo is its block of the program arena
+    hi: Array[5, uint32]
+    rasr: Array[5, uint32]
+
+
+# What the MPU needs to know about a thread, precomputed when the thread is
+# made, as in kernel/mpu.ad (the same fields; other values).
+class MpuCtx:
+    r6: uint32                      # RBAR of the user-stack guard; 0 = none
+    r7: uint32                      # RBAR of the kernel-stack guard
+    kind: uint32                    # 0 kernel thread, 1 in-image unprivileged thread, 2 process
+    rbar: uint32                    # region 5 of a process (mpu_proc_rbar/_rasr)
+    rasr: uint32
+    r6rasr: uint32                  # RLAR of the user-stack guard when r6 != 0
+    pcs: uint64                     # the process's PieceSet, or 0: it has no pieces
+
+
+mpu_r6_on: uint32 = 0               # the guard region holds a stack guard (0: the null guard's twin)
+
+GUARD_AP: uint32 = 0x5              # a guard's RBAR bits: read-only for the kernel, XN (it faults by overlap)
+
+
+def mpu_ctx_set(c: Ptr[MpuCtx], ustack_base: uint64, kstack_base: uint64, kind: uint32):
+    c[0].r6 = 0
+    c[0].r6rasr = 0
+    if ustack_base != 0:
+        b: uint32 = cast[uint32](ustack_base) & 0xFFFFFFE0
+        c[0].r6 = b | GUARD_AP
+        c[0].r6rasr = (b + 1024 - 32) | 1
+    c[0].r7 = (cast[uint32](kstack_base) & 0xFFFFFFE0) | GUARD_AP
+    c[0].kind = kind
+    c[0].pcs = 0
+
+
+# A guard of `size` bytes (a multiple of 32) at `base`: the bottom of a
+# process thread's stack, inside its block.
+def mpu_ctx_guard(c: Ptr[MpuCtx], base: uint32, size: uint32):
+    c[0].r6 = (base & 0xFFFFFFE0) | GUARD_AP
+    c[0].r6rasr = ((base + size - 32) & 0xFFFFFFE0) | 1
+
+
+def _pieces_off(m: uint32):
+    i: uint32 = 0
+    while m != 0:
+        if (m & 1) != 0:
+            mpu_region_off(mpu_pc_rn + i)
+        m = m >> 1
+        i = i + 1
+
+
+# Set up the MPU for the thread about to run.  Called at every context
+# switch (and by exec for the running thread) with kernel interrupts masked.
+def mpu_switch(c: Ptr[MpuCtx]):
+    if mpu_enabled == 0:
+        return
+    if c[0].r6 != 0:
+        _set(mpu_g_rn, c[0].r6, c[0].r6rasr)
+        mpu_r6_on = 1
+    elif mpu_r6_on != 0:
+        _region(mpu_g_rn, 0x00000000, 0x1000, MPU_AP_PRIV_RO, MPU_XN)
+        mpu_r6_on = 0
+    _set(7, c[0].r7, ((c[0].r7 & 0xFFFFFFE0) + 1024 - 32) | 1)
+    kind: uint32 = c[0].kind
+    i: uint32 = 0
+    if kind == 2:
+        # the last process's pieces off first: one may lie where this
+        # process's block is, and two regions over one address fault
+        _pieces_off(mpu_pc_on)
+        mpu_pc_on = 0
+        if mpu_mode != MPU_MODE_PROC:
+            mpu_region_off(4)
+        _set(5, c[0].rbar, (c[0].rbar & 0xFFFFFFE0) + c[0].rasr)
+        if mpu_mode != MPU_MODE_PROC:
+            if board_mpu_xip_rasr() != 0:
+                _set(4, board_mpu_xip_rbar(), board_mpu_xip_rasr())
+            _region(0, board_mpu_code_base(), board_mpu_code_size(), MPU_AP_PRIV_RO, 0)
+            mpu_mode = MPU_MODE_PROC
+        if c[0].pcs != 0:
+            ps: Ptr[PieceSet] = cast[Ptr[PieceSet]](c[0].pcs)
+            while i < mpu_pc_n:
+                if ps[0].rasr[i] != 0:
+                    lo: uint32 = ps[0].lo[i]
+                    _set(mpu_pc_rn + i, lo | MPU_AP_FULL | MPU_XN, lo + ps[0].rasr[i])
+                    mpu_pc_on = mpu_pc_on | (cast[uint32](1) << i)
+                i = i + 1
+    elif kind == 1:
+        if mpu_mode != MPU_MODE_SHARED:
+            mpu_region_off(5)
+            _pieces_off(mpu_pc_on)
+            mpu_pc_on = 0
+            _region(0, board_mpu_code_base(), board_mpu_code_size(), MPU_AP_RO, 0)
+            if mpu_user_size != 0:
+                _region(4, mpu_user_base, mpu_user_size, MPU_AP_FULL, MPU_XN)
+            mpu_mode = MPU_MODE_SHARED

@@ -80,10 +80,15 @@ session to type.
 | 9P across machines over TCP: `mount ADDRESS`, `cpu` with the PC's files at `/mnt/term` ([`docs/9p.md`](docs/9p.md), 2026-12-04) | emulator-tested (the MPS2's LAN9118 on QEMU's user network) | emulator-tested | emulator-tested (QEMU, its USB driver against the controller model) only |
 
 "Emulator-tested" means a test suite here exercises it in QEMU
-(`make test`, `make test-m4` and `make test-teensy` all pass at this
-version). "Run on the real board" means it was typed and seen on a
-Teensy 4.1; the list is in
+(`make test`, `make test-m4`, `make test-m33` and `make test-teensy` all
+pass at this version). "Run on the real board" means it was typed and seen
+on a Teensy 4.1; the list is in
 [`docs/boards/teensy41-first-boot.md`](docs/boards/teensy41-first-boot.md).
+A fourth machine, QEMU's Cortex-M33 (`qemu-m33`, since 2026-12-22, emulator
+only; the groundwork for a Raspberry Pi RP2350): the kernel tests, and the
+shell, programs, pipes, the card and MPU isolation (the Armv8-M MPU) in an
+RP2350's 512 KB of RAM; the rest of the table was not tried there
+([`docs/boards/qemu-m33.md`](docs/boards/qemu-m33.md)).
 (Until 2026-12-05 the table had a column for the Feather nRF52840, most
 of it run on that board; its page in the tag `feather-legacy` has the
 list.)
@@ -164,6 +169,8 @@ documented in the compiler tree, `docs/cortex_m7.md`.
 
 `BOARD` selects `boards/<dir>/board.mk`: `qemu-mps2` (the default; QEMU's
 `mps2-an500`, Cortex-M7), `qemu-m4` (`mps2-an386`, Cortex-M4F),
+`qemu-m33` (`mps2-an505`, Cortex-M33: Armv8-M in an RP2350's 512 KB,
+emulator only, [`docs/boards/qemu-m33.md`](docs/boards/qemu-m33.md)),
 `teensy41` (the retired `feather-nrf52840`: tag `feather-legacy`). Output goes to `build/` for the default
 board and to `build/<BOARD>/` for the others. How an image is put
 together is in the handbook, section 3.
@@ -174,6 +181,7 @@ together is in the handbook, section 3.
 | `make run` | the shell in QEMU on your terminal |
 | `make test` | everything below, on QEMU's Cortex-M7 machine |
 | `make test-m4` | the kernel tests, the shell session, 9P from the host and the out-of-memory session again on QEMU's Cortex-M4F machine |
+| `make test-m33` | the kernel tests and a shell session in 512 KB on QEMU's Cortex-M33 machine (Armv8-M, the PMSAv8 MPU) |
 | `make test-teensy` | the Teensy checks: boot header, register constants, pins, drivers against models, the Teensy's programs in QEMU in the Teensy's memory map |
 | `make size`, `make measure` | sizes; code size of small functions against the same functions in C |
 | `make irqoff` | how long interrupts stay masked, per call site, in instructions |
@@ -291,12 +299,14 @@ what emulators cannot show: the handbook, section 15.
 | `tests/` | kernel test image, harness, link-rule check, measurement fixtures, the FAT image's contents |
 | `tests/imxrt/` | the Teensy checks: boot header, register and pin checkers, register models, the driver test image, the uSDHC test on QEMU's i.MX6UL, the Teensy memory test |
 | `boards/mps2_an386/` | QEMU's Cortex-M4F machine (`BOARD=qemu-m4`, `make test-m4`) |
+| `boards/mps2_an505/`, `kernel/mpu_v8.ad` | QEMU's Cortex-M33 machine (`BOARD=qemu-m33`, `make test-m33`) and the Armv8-M MPU (PMSAv8) |
 | `kernel/power.ad`, `kernel/tickless.ad` | suspend and the power counters; stopping and resuming a SysTick tick |
 | `fs/procfs.ad` | `/proc` |
 | `drivers/display/` | frame buffer, panel driver model, fake panel, text screen, the console's display thread, the font wrapper |
 | `drivers/input/` | TCA8418 scanner driver, its register model, the key map |
 | `tests/display/panel2png.py` | the fake panel's records to PNG frames, and text read back from them |
 | `tests/m4/` | `make test-m4` |
+| `tests/m33/` | `make test-m33` |
 
 Assembly is five files (about 740 lines): what the processor requires at
 exception entry and exit, register access, the calling-convention shims, and

@@ -406,6 +406,17 @@ audio buffer is in ITCM, the SD driver uses programmed I/O; a future USB
 driver will need its buffers in DTCM or uncached). `T41_DCACHE := 0` in
 `boards/teensy41/board.ad` keeps the cache off.
 
+**Armv8-M (PMSAv8, the Cortex-M33 of `BOARD=qemu-m33`).** Regions are a
+base and a limit in 32-byte steps, overlapping regions fault where they
+overlap instead of the higher winning, and there is no "no access"
+permission. `kernel/mpu_v8.ad` takes `kernel/mpu.ad`'s place there with the
+same names and the same plan, made disjoint: the kernel's RAM region ends
+at the program arena, the code region at `/bin`; a guard is a region laid
+over one that grants access (so every access to it hits two and faults); a
+process's block is exactly as large as it needs, 256-byte aligned, and grows
+as far as the room behind it. With 8 regions (the RP2350's count) a process
+has one piece, region 3. [`boards/qemu-m33.md`](boards/qemu-m33.md).
+
 ### 5.3 Two allocators: the kernel heap and the program arena
 
 **The kernel heap** (`mm/heap.ad`, under Hamnix's names `kmalloc` /
@@ -2973,6 +2984,7 @@ keyboard) and its sizes: `config.ad`, `progs.ad`, `shell.ad` (section 2).
 |--|--|--|--|--|--|
 | QEMU `mps2-an500` | `qemu-mps2` | Cortex-M7, 16 MB | PIE in RAM | SysTick | RAM disk as `/sd`, emulated pins, sensor, e-paper panel, key matrix, second UART |
 | QEMU `mps2-an386` | `qemu-m4` | Cortex-M4F, 16 MB | PIE in RAM | SysTick | the same; software float64, 8-region MPU |
+| QEMU `mps2-an505` | `qemu-m33` | Cortex-M33 (Armv8-M), held to 512 KB of RAM (an RP2350's) | RWPI, code in the flash stand-in | SysTick | the same devices; Secure state only, the PMSAv8 MPU with 8 regions, software float64; emulator only ([`boards/qemu-m33.md`](boards/qemu-m33.md)) |
 | Teensy 4.1 | `teensy41` | i.MX RT1062, Cortex-M7, 1 MB RAM (+ PSRAM) | RWPI, code in flash | GPT1 | SD card, USB device, the kit's panel and keyboard; on the real board since 2026-12-04, the panel (console) and touch since 2026-12-11 |
 
 The Feather nRF52840 (Cortex-M4F, 256 KB RAM, RWPI, RTC1 tick; run on a
@@ -2987,7 +2999,7 @@ retired one).
 
 ## 15. The test suites
 
-Three `make` targets (the Feather's `make test-nrf52` went with it on 2026-12-05). Each prints `ok` or `FAIL` per check, and a check
+Four `make` targets (the Feather's `make test-nrf52` went with it on 2026-12-05). Each prints `ok` or `FAIL` per check, and a check
 that does not run is a failure (the number of `PASS` lines must equal the
 number of checks in the source).
 
@@ -2995,6 +3007,7 @@ number of checks in the source).
 |--|--|--|
 | `make test` | QEMU `mps2-an500` (Cortex-M7) | the reference: everything board-independent |
 | `make test-m4` | QEMU `mps2-an386` (Cortex-M4F) | the same kernel tests and sessions on the M4: single-precision FPU, software float64, 8 MPU regions |
+| `make test-m33` | QEMU `mps2-an505` (Cortex-M33) | Armv8-M: the same kernel tests (with 16 MB), then a shell session of the system image in an RP2350's 512 KB; the PMSAv8 MPU with 8 regions, RWPI programs run in place ([`boards/qemu-m33.md`](boards/qemu-m33.md)) |
 | `make test-teensy` | QEMU, static checkers | what can be said about the Teensy port without a Teensy |
 
 **`make test`** (`tests/run_all.sh`), ten parts:

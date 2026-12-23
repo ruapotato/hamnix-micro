@@ -44,6 +44,7 @@ extern def hmicro_alloc(bytes: uint64) -> uint64
 extern def hmicro_free(p: uint64)
 extern def hmicro_alloc_stat(what: uint32) -> uint64
 extern def hmicro_piece(op: uint64, a: uint64, b: uint64, c: uint64) -> int64
+extern def hmicro_test_sp_spin(sp: uint64)
 
 counter: uint64 = 1000              # initialised data
 zeroed: Array[64, uint32]           # bss
@@ -335,6 +336,40 @@ def _blocks_pieces() -> int32:
             c = c + 1
         k = k + 1
     return c
+
+
+# The address of this process's block (its line in /proc/blocks:
+# "  PID     BASE     SIZE WHERE NAME"), or 0.
+def _my_block() -> uint64:
+    bl: Array[2048, uint8]
+    bf: int32 = sys_open("/proc/blocks")
+    n: int64 = sys_read(bf, &bl[0], 2047)
+    sys_close(bf)
+    me: uint64 = cast[uint64](sys_getpid())
+    k: int64 = 0
+    while k < n:
+        while k < n and bl[k] == 32:
+            k = k + 1
+        pid: uint64 = 0
+        while k < n and bl[k] >= 48 and bl[k] <= 57:
+            pid = pid * 10 + cast[uint64](bl[k]) - 48
+            k = k + 1
+        while k < n and bl[k] == 32:
+            k = k + 1
+        base: uint64 = 0
+        while k < n and ((bl[k] >= 48 and bl[k] <= 57) or (bl[k] >= 97 and bl[k] <= 102)):
+            c: uint64 = cast[uint64](bl[k])
+            if c <= 57:
+                base = base * 16 + c - 48
+            else:
+                base = base * 16 + c - 87
+            k = k + 1
+        if pid == me and base != 0:
+            return base
+        while k < n and bl[k] != 10:
+            k = k + 1
+        k = k + 1
+    return 0
 
 
 def _arena_failed() -> uint64:
@@ -987,11 +1022,18 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return 9
     if seq(cmd, "lowsp") != 0:
         # run with the stack pointer 40 bytes above the bottom of this
-        # process's memory (its 8 KB stack is the bottom of its block, and
-        # the block is aligned to more than that) and never enter the
-        # kernel: the next context switch has no room below it for the
-        # registers, and must not write them into what lies below
-        asm_volatile("mov r0, sp\n bic r0, r0, #0x1F00\n bic r0, r0, #0xFF\n adds r0, #40\n mov sp, r0\n1: b 1b")
+        # process's memory (its stack is the bottom of its block, whose
+        # address /proc/blocks gives) and never enter the kernel: the next
+        # context switch has no room below it for the registers, and must
+        # not write them into what lies below.  (Until 2026-12-22 the
+        # bottom was the stack pointer rounded down to 8 KB, which holds
+        # only where a block is aligned to its power-of-two MPU region:
+        # PMSAv7, not PMSAv8's 256 bytes.)
+        lo: uint64 = _my_block()
+        if lo == 0:
+            puts("lowsp: no block in /proc/blocks\n")
+            return 1
+        hmicro_test_sp_spin(lo + 40)
         return 9
     if seq(cmd, "bkpt") != 0:
         # the instruction a debugger would use; nobody is listening
@@ -1110,8 +1152,13 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return 0
     if seq(cmd, "guard") != 0:
         # a piece of this process is not another's: a child (its own
-        # program, its own block) reads the piece's first word and is ended
-        ga: uint64 = hmicro_alloc(2000000)
+        # program, its own block) reads the piece's first word and is ended.
+        # ARG: the piece's size hex (2,000,000 without; a board with little
+        # RAM, tests/m33/session.sh, asks for less)
+        gsz: uint64 = 2000000
+        if arg[0] != 0:
+            gsz = parse_hex(arg)
+        ga: uint64 = hmicro_alloc(gsz)
         if ga == 0 or _blocks_pieces() == 0:
             puts("guard: no piece\n")
             return 1

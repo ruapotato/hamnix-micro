@@ -53,7 +53,7 @@ from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from kernel.rt import rt_memcpy, rt_memset
 from board.board import board_code_loaded, board_xip_lo, board_xip_hi, BOARD_TAG
 from board.config import PROC_ARG_MAX, PROC_EXT_MIN
-from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar, mpu_piece_rasr, mpu_pc_n, PieceSet, MPU_PIECES
+from kernel.mpu import mpu_proc_rasr, mpu_proc_rbar, mpu_piece_rasr, mpu_pc_n, mpu_region_for, MPU_ANY_SIZE, PieceSet, MPU_PIECES
 from kernel.sched.core import Thread, thr, threads, current_thread, sched_current, sched_mpu_apply, thread_create_proc, thread_start, thread_set_name, thread_by_tid, thread_wait, thread_exit, set_current_errstr, wq_wait, wq_wake_all, thread_killed, thread_dying, note_reset, T_UNUSED, T_ZOMBIE, THREAD_MAX, TF_PROC, TF_THREAD, TF_DETACHED, PF_VFORK, PF_HELD, PF_VFDONE, PF_WAITING, PF_HANG, PF_STOPPED, WAIT_FOREVER
 from mm.slab import kfree, palloc_in, palloc_reach, pfree, presize, preserve, kmalloc_c, KC_ARGS, KC_RFORK, KC_PROC
 from mm.parena import PA_FAST, PA_EXT, PA_FAST_ONLY, parena_is_ext, parena_alloc_try, parena_resize_try
@@ -141,20 +141,6 @@ def _read_at(fd: int32, off: uint32, dst: uint64, n: uint32) -> int32:
             return -1
         got = got + cast[uint64](r)
     return 0
-
-
-# Choose the MPU region for `need` bytes: the smallest power of two S >= 256
-# of which k eighths (k = 5..8, or fewer at the minimum size) hold them.
-# Returns S; k through k_out.
-def _region_for(need: uint32, k_out: Ptr[uint32]) -> uint32:
-    s: uint32 = 256
-    while s < need and s < 0x40000000:
-        s = s << 1
-    k: uint32 = (need + s / 8 - 1) / (s / 8)
-    if k == 0:
-        k = 1
-    k_out[0] = k
-    return s
 
 
 # The notes of a program file (section .note.hmicro: user/rt/grow.S and
@@ -280,9 +266,21 @@ proc_ext_loads: uint64 = 0          # loads that went to the external RAM's rang
 def _block_alloc(bsize: uint32, rsize: uint32, grow: uint32, flags: uint32) -> uint64:
     where: uint32 = _place(bsize, grow, flags)
     base: uint64 = 0
+    if MPU_ANY_SIZE != 0:
+        # PMSAv8 (kernel/mpu_v8.ad): a block may grow as far as the room
+        # behind it, whatever its address
+        if grow > bsize:
+            base = palloc_reach(cast[uint64](bsize), cast[uint64](rsize), cast[uint64](grow), where)
+            if base == 0:
+                base = parena_alloc_try(cast[uint64](bsize), cast[uint64](rsize), where)
+            if base != 0:
+                preserve(base, cast[uint64](grow))
+        if base == 0:
+            base = palloc_in(cast[uint64](bsize), cast[uint64](rsize), where)
+        return base
     if grow > bsize:
         k: uint32 = 0
-        al: uint32 = _region_for(grow, &k)
+        al: uint32 = mpu_region_for(grow, &k)
         while al > rsize and base == 0:
             reach: uint32 = grow
             if reach > al:
@@ -291,7 +289,7 @@ def _block_alloc(bsize: uint32, rsize: uint32, grow: uint32, flags: uint32) -> u
             if base != 0:
                 preserve(base, cast[uint64](reach))
             al = al >> 1
-        al = _region_for(grow, &k)
+        al = mpu_region_for(grow, &k)
         while al > rsize and base == 0:
             # (a try: only the last one below, at the block's own
             # alignment, counts as a refusal when it finds nothing)
@@ -353,7 +351,7 @@ def proc_brk(want: uint64, flags: uint64) -> int64:
     if want <= cast[uint64](o[0].stack_top) or want > cast[uint64](lo) + 0x4000000:
         return cast[int64](_fail(EINVAL, "brk: address outside what a block can be"))
     k: uint32 = 0
-    rsize: uint32 = _region_for(cast[uint32](want) - lo, &k)
+    rsize: uint32 = mpu_region_for(cast[uint32](want) - lo, &k)
     bsize: uint32 = (rsize / 8) * k
     if bsize == hi - lo:
         return cast[int64](hi)
@@ -515,9 +513,14 @@ def proc_piece_place(bsize: uint32, rsize: uint32, reach: uint32, quiet: uint32)
         flags = PROG_FASTMEM
     where: uint32 = _place(bsize, reach, flags)
     base: uint64 = 0
-    if reach > bsize:
+    if MPU_ANY_SIZE != 0 and reach > bsize:
+        # PMSAv8: as in _block_alloc
+        base = palloc_reach(cast[uint64](bsize), cast[uint64](rsize), cast[uint64](reach), where)
+        if base != 0:
+            preserve(base, cast[uint64](reach))
+    elif reach > bsize:
         k: uint32 = 0
-        al: uint32 = _region_for(reach, &k)
+        al: uint32 = mpu_region_for(reach, &k)
         while al > rsize and base == 0:
             part: uint32 = reach
             if part > al:
@@ -536,7 +539,7 @@ def proc_piece_place(bsize: uint32, rsize: uint32, reach: uint32, quiet: uint32)
 # Resize the piece in slot i where it lies.  0, or -1 with nothing changed.
 def _pc_resize(ps: Ptr[PieceSet], i: uint32, bytes: uint32) -> int32:
     k: uint32 = 0
-    rsize: uint32 = _region_for(bytes, &k)
+    rsize: uint32 = mpu_region_for(bytes, &k)
     bsize: uint32 = (rsize / 8) * k
     lo: uint32 = ps[0].lo[i]
     osize: uint32 = ps[0].hi[i] - lo
@@ -569,7 +572,7 @@ def _pc_move(o: Ptr[Thread], t: Ptr[Thread], addr: uint64, bytes: uint64, reach:
         if _pc_resize(ps, i, cast[uint32](bytes)) == 0:
             return cast[int64](addr)
     k: uint32 = 0
-    rsize: uint32 = _region_for(cast[uint32](bytes), &k)
+    rsize: uint32 = mpu_region_for(cast[uint32](bytes), &k)
     bsize: uint32 = (rsize / 8) * k
     j: uint32 = i
     if j == MPU_PIECES:
@@ -765,7 +768,7 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
     stack = (stack + 15) & 0xFFFFFFF0
     need: uint32 = stack + ((hi + 15) & 0xFFFFFFF0)
     k: uint32 = 0
-    rsize: uint32 = _region_for(need, &k)
+    rsize: uint32 = mpu_region_for(need, &k)
     bsize: uint32 = (rsize / 8) * k
     base: uint64 = _block_alloc(bsize, rsize, nt.grow, nt.flags)
     if base != 0 and parena_is_ext(base) != 0:
@@ -935,7 +938,7 @@ def _load_rwpi(fd: int32, ph: Ptr[uint8], img: Ptr[Image], entry: uint32, phoff:
         csize = (tsize + 15) & 0xFFFFFFF0
         need = need + csize
     k: uint32 = 0
-    rsize: uint32 = _region_for(need, &k)
+    rsize: uint32 = mpu_region_for(need, &k)
     bsize: uint32 = (rsize / 8) * k
     base: uint64 = _block_alloc(bsize, rsize, nt.grow, nt.flags)
     if base != 0 and parena_is_ext(base) != 0:

@@ -39,12 +39,16 @@ NM="${NM:-llvm-nm}"
 OBJDUMP="${OBJDUMP:-llvm-objdump}"
 SIZE="${SIZE:-llvm-size}"
 OBJCOPY="${OBJCOPY:-llvm-objcopy}"
-# The same runner serves a second QEMU board (tests/m4/run_all.sh sets
-# these): the build directory, the machine, the first two hex digits of the
-# 16 MB RAM (where the arenas are), and which sections to run.
+# The same runner serves the other QEMU boards (tests/m4/run_all.sh and
+# tests/m33/run_all.sh set these): the build directory, the machine, the
+# first two hex digits of the 16 MB RAM (where the arenas are) and of the
+# kernel's own data, where the card image is loaded, and which sections to
+# run.
 B="${HMICRO_B:-build}"
 MACHINE="${HMICRO_MACHINE:-mps2-an500}"
 XP="${HMICRO_XP:-60}"
+KP="${HMICRO_KP:-20}"
+SDADDR="${HMICRO_SD:-0x20200000}"
 ONLY="${HMICRO_ONLY:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16}"
 want() { case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # An image ends its run by printing "[hmicro] exit status N" and requesting a
@@ -57,7 +61,7 @@ QFLAGS="-M $MACHINE -nographic -monitor none -serial stdio -no-reboot"
 ICOUNT="-icount shift=5,sleep=off"
 # The "card": a FAT32 image placed in the RAM disk before the kernel starts
 # (the Makefile builds it with mtools).
-SDCARD="-device loader,file=$B/sd.img,addr=0x20200000"
+SDCARD="-device loader,file=$B/sd.img,addr=$SDADDR"
 fails=0
 ok()  { echo "[test] ok: $1"; }
 bad() { echo "[test] FAIL: $1"; fails=$((fails+1)); }
@@ -294,7 +298,7 @@ expect "RESULT: PASS" $B/ktest.txt '^RESULT: PASS'
 # the fault reports must name the thread
 expect "stack overflow reported with the thread's name (user)" $B/ktest.txt "thread [0-9]+ 'deep-user' ended: stack overflow at 0x${XP}f"
 expect "stack overflow reported with the thread's name (kernel thread)" $B/ktest.txt "thread [0-9]+ 'deep-kern' ended: stack overflow at 0x${XP}[0-3]"
-expect "kernel-memory access reported with the thread's name" $B/ktest.txt "thread [0-9]+ 'peek' ended: unprivileged access violation at 0x20"
+expect "kernel-memory access reported with the thread's name" $B/ktest.txt "thread [0-9]+ 'peek' ended: unprivileged access violation at 0x$KP"
 expect "null pointer reported at address 0" $B/ktest.txt "'null-user' ended: unprivileged access violation at 0x00000000"
 expect "console echo: the typed line came back" $B/ktest.txt '^status report$'
 expect "console echo: Ctrl-U rubbed the line out" $B/ktest.txt 'first try.*second try'
@@ -333,7 +337,11 @@ fi
 expect "tmpfs per-file cost reported" $B/ktest.txt '^BENCH tmpfs: an empty file takes 0 bytes of kernel heap, its first byte [0-9]+ more'
 expect "a faulting process is reported as a process, by name" $B/ktest.txt "process [0-9]+ 'ptest' ended: stack overflow at 0x$XP"
 expect "a breakpoint instruction in a process is reported, the system carries on" $B/ktest.txt "process [0-9]+ 'ptest' ended: breakpoint instruction or escalated fault"
-expect "the loaded C program printed through its relocated pointers" $B/ktest.txt '^crel: relocated pointers ok$'
+if [ -e $B/user/crel ]; then
+    expect "the loaded C program printed through its relocated pointers" $B/ktest.txt '^crel: relocated pointers ok$'
+else
+    ok "no /bin/crel on this board: its programs are RWPI, which cannot have absolute pointers in their data"
+fi
 
 # What the fake panel received, as images (tests/display/panel2png.py), and
 # the text on the last one read back from its pixels with the font.

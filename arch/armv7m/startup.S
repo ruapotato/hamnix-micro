@@ -27,6 +27,9 @@
 #ifdef HMICRO_CPU_M4                    /* Cortex-M4F: single-precision FPU */
         .cpu cortex-m4
         .fpu fpv4-sp-d16
+#elif defined(HMICRO_CPU_M33)           /* Cortex-M33 (Armv8-M Mainline): single precision */
+        .cpu cortex-m33
+        .fpu fpv5-sp-d16
 #else
         .cpu cortex-m7
         .fpu fpv5-d16

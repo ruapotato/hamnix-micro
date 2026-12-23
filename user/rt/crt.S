@@ -13,6 +13,9 @@
 #ifdef HMICRO_CPU_M4                    /* Cortex-M4F: single-precision FPU */
         .cpu cortex-m4
         .fpu fpv4-sp-d16
+#elif defined(HMICRO_CPU_M33)           /* Cortex-M33: single precision */
+        .cpu cortex-m33
+        .fpu fpv5-sp-d16
 #else
         .cpu cortex-m7
         .fpu fpv5-d16
@@ -90,6 +93,17 @@ hmicro_data_lo:
         heap_bound hmicro_heap_hi, __heap_end
 
 /* ---- test helpers (linked only into a program that calls them) ---------- */
+/* hmicro_test_sp_spin(sp): run on with the stack pointer at `sp` and never
+ * enter the kernel (user/progs/ptest.ad, lowsp).                          */
+        .section .text.hmicro_test_sp_spin, "ax", %progbits
+        .global hmicro_test_sp_spin
+        .thumb_func
+        .type   hmicro_test_sp_spin, %function
+hmicro_test_sp_spin:
+        mov     sp, r0
+1:      b       1b
+        .size   hmicro_test_sp_spin, . - hmicro_test_sp_spin
+
 /* hmicro_test_dirty_fp(): leave a recognisable value in every FP register
  * and set the FPSCR flags, as a program that computes would.  For the tests
  * of "a new program starts with clean registers" (user/progs/regprobe.S). */

@@ -118,6 +118,26 @@ def _log2(size: uint32) -> uint32:
     return n
 
 
+# Choose the MPU region for a process block of `need` bytes (kernel/proc.ad):
+# the smallest power of two S >= 256 of which k eighths (k = 5..8, or fewer
+# at the minimum size) hold them.  Returns S, the block's alignment; k
+# through k_out; the block is (S / 8) * k bytes.
+def mpu_region_for(need: uint32, k_out: Ptr[uint32]) -> uint32:
+    s: uint32 = 256
+    while s < need and s < 0x40000000:
+        s = s << 1
+    k: uint32 = (need + s / 8 - 1) / (s / 8)
+    if k == 0:
+        k = 1
+    k_out[0] = k
+    return s
+
+
+# 0: a block can grow in place only up to the region its alignment allows
+# (kernel/proc.ad); the PMSAv8 file (kernel/mpu_v8.ad) has 1.
+MPU_ANY_SIZE: uint32 = 0
+
+
 # Memory attributes (RASR TEX/S/C/B).  Code: normal memory, write-through
 # (TEX=0 C=1 B=0), not shareable; it is never written while it runs, and C
 # lets the instruction cache keep it.  RAM: the board's MPU_RAM_ATTR

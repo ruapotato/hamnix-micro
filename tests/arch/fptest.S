@@ -14,6 +14,9 @@
 #ifdef HMICRO_CPU_M4                    /* d0-d15 exist as register pairs */
         .cpu cortex-m4
         .fpu fpv4-sp-d16
+#elif defined(HMICRO_CPU_M33)           /* Cortex-M33: single precision */
+        .cpu cortex-m33
+        .fpu fpv5-sp-d16
 #else
         .cpu cortex-m7
         .fpu fpv5-d16

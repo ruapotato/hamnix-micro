@@ -34,7 +34,7 @@ from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt
 from fs.ns import ns_add, NS_BIND
 
 e_base: uint64 = 0x40200000          # lan9118_init's argument
-E_IRQ: uint32 = 13
+e_irq: uint32 = 13                   # its interrupt: 13 on the MPS2 boards, 48 on mps2-an505 (lan9118_set_irq)
 E_FRAME_MAX: uint32 = 1514
 
 e_ok: uint32 = 0
@@ -196,6 +196,11 @@ def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 # Find and start the controller; its files under /dev/net/ether0, bound at
 # /net.  0, or -1 when there is none.
+# The controller's interrupt line, where it is not 13 (before lan9118_init).
+def lan9118_set_irq(n: uint32):
+    e_irq = n
+
+
 def lan9118_init(base: uint64) -> int32:
     e_base = base
     if _rd(0x64) != 0x87654321:         # BYTE_TEST
@@ -221,8 +226,8 @@ def lan9118_init(base: uint64) -> int32:
     _wr(0x58, 0xFFFFFFFF)
     _wr(0x5C, 8)                        # INT_EN: RSFL
     _wr(0x54, 0x111)                    # IRQ_CFG: IRQ_EN, active high, push-pull
-    cast[Ptr[volatile uint8]](0xE000E400 + cast[uint64](E_IRQ))[0] = 0x80     # kernel-aware priority
-    mmio_write32(0xE000E100, cast[uint32](1) << E_IRQ)
+    cast[Ptr[volatile uint8]](0xE000E400 + cast[uint64](e_irq))[0] = 0x80     # kernel-aware priority
+    mmio_write32(0xE000E100 + 4 * (e_irq / 32), cast[uint32](1) << (e_irq % 32))     # ISERn
     e_ok = 1
     devtree_add("net/ether0/data", cast[uint64](&_data_rd), cast[uint64](&_data_wr), 0)
     devtree_add("net/ether0/addr", cast[uint64](&_addr_rd), 0, 0)

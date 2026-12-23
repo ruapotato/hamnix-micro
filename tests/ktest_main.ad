@@ -15,7 +15,7 @@ from kernel.cpu import cpu_control, cpu_ipsr, cpu_irq_save, cpu_irq_restore, mmi
 from kernel.exit import hmicro_exit
 from kernel.print import kputs
 from kernel.printk.printk import printk0, printk1, printk2, printk3, printk4
-from kernel.mpu import mpu_regions
+from kernel.mpu import mpu_regions, MPU_ANY_SIZE
 from kernel.sched.core import sched_kill_group, T_ZOMBIE, Thread, thr, threads, thread_create, thread_join, thread_sleep, thread_yield, thread_exit, thread_by_tid, sched_start, sched_now, sched_current, sched_switches, reap_switches, reap_cpu_ticks, reap_stack_used, TF_USER, T_UNUSED, THREAD_MAX, WAIT_FOREVER
 from kernel.sync import Mutex, mutex_init, mutex_lock, mutex_unlock, mutex_trylock, mutex_lock_timeout, Semaphore, sem_init, sem_wait, sem_wait_timeout, sem_post, Cond, cond_init, cond_wait, cond_wait_timeout, cond_signal, cond_broadcast, MsgQueue, mq_init, mq_destroy, mq_send, mq_recv, SYNC_OK, SYNC_TIMEOUT, SYNC_EPERM, SYNC_EDEADLK
 from kernel.trap import trap_count, trap_last_tid, trap_last_kind, trap_last_addr, FAULT_STACK_OVERFLOW, FAULT_ACCESS, FAULT_USAGE
@@ -32,10 +32,10 @@ from drivers.i2c.sensirion_hal import hal_calls
 from kernel.proc import proc_piece_place, proc_spawn, proc_waitpid, proc_waitpid_jc, proc_spawned, proc_execs, proc_last_block, proc_last_image, proc_last_stack, proc_last_relocs
 from mm.parena import parena_live, parena_check, parena_init, parena_add_range, parena_alloc_in, parena_alloc_reach, pa_n_fail, parena_free, parena_resize, parena_reserve, parena_is_ext, parena_used_ext, parena_largest_free, parena_largest_free_ext, pa_start, pa_end, pa_n, pa_used, PA_FAST, PA_EXT
 from kernel.pipe import pipe_alloc_chan, pipe_inc_reader, pipe_inc_writer, pipe_close_reader, pipe_close_writer, pipe_read, pipe_write, pipe_live
-from fs.tmpfs import TmpfsEntry
+from fs.tmpfs import TmpfsEntry, tmpfs_table
 from fs.p9c import p9c_connect, p9c_get, p9c_put, p9c_walk, p9c_open, p9c_read, p9c_clunk, p9c_conn, P9Conn, P9C_PIPES, P9C_NOFID
 from mm.heap import heap_free_bytes
-from board.config import P9C_MSIZE
+from board.config import P9C_MSIZE, TMPFS_MAX_FILES, VFS_DIRBUF
 from fs.hvfs import fat_mounted
 from kernel.block.blk import blkdevs, register_blockdev, blk_write_sectors, blk_quiesce, blk_unlock_fn, blk_set_capacity
 from fs.hvfs import card_quiesced
@@ -53,7 +53,7 @@ from kernel.sched.core import sched_bad_stacks, pw_tick_irqs, pw_ticks_skipped, 
 from kernel.power import power_suspend, pw_suspend_wakes, WAKE_TIMER, WAKE_CONSOLE
 from kernel.power import power_gov_pick, power_cpu_pin, power_cpu_auto, power_cpu_floor, power_ctl, pw_hz, pw_nlev, pw_level, pw_set_fn, pw_changes, pw_idle_drops, pw_pinned, pw_floor_hz, pw_util, pw_lev_ms
 
-from board.board import board_mpu_xram_base
+from board.board import board_mpu_xram_base, board_cpu_hz, board_xip_hi
 from board.devices import board_panel_out, board_panel_port_init
 from drivers.input.keymap import keymap_init, keymap_find, kmap_unmapped
 from drivers.input.tca8418 import tca8418_init, tca8418_drain, tca_irqs, tca_events, tca_overflows, tca_errors
@@ -67,6 +67,7 @@ from drivers.display.textcon import textcon_init, textcon_putc, textcon_text, te
 extern def fp_hold(seed: uint64, loops: uint64) -> uint64
 extern def __prog_start()
 extern def __user_start()
+extern def hmicro_vectors()
 
 failures: uint32 = 0
 
@@ -109,7 +110,9 @@ def test_boot():
     printk1("   MPU regions: %d\n", cast[uint64](mpu_regions()))
     check(cast[uint32]((mpu_regions() == 16 or mpu_regions() == 8) and (mmio_read32(0xE000ED94) & 5) == 5), "mpu: 8 or 16 regions (the plan needs 8), enabled, privileged default map")
     check(cast[uint32]((mmio_read32(0xE000EF34) >> 30) == 3), "fpu: automatic + lazy state saving (FPCCR.ASPEN|LSPEN)")
-    check(cast[uint32](mmio_read32(0xE000ED08) == 0x1000), "vector table behind the null guard (VTOR = 0x1000)")
+    # (0x1000 on the MPS2 boards, behind the guard; mps2-an505 starts from
+    # its table at 0x10000000, the guard is over the code's other alias)
+    check(cast[uint32](mmio_read32(0xE000ED08) == cast[uint32](cast[uint64](&hmicro_vectors)) and mmio_read32(0xE000ED08) >= 0x1000), "vector table behind the null guard (VTOR = the table, at 0x1000 or above)")
     printk3("   kernel heap %d bytes, user arena %d bytes, %d threads at start\n", heap_total(&kheap), heap_total(&uheap), 3)
 
 
@@ -394,8 +397,8 @@ def _pa_chain_case(fast: uint64, ext: uint64) -> uint32:
         r = r | 1                   # the dead end of 2026-12-12
     f0: uint64 = pa_n_fail
     p1: uint64 = proc_piece_place(0x4000, 0x4000, 0x10000, 1)
-    if p1 >= fast and p1 < fast + 0xB0000 and (p1 & 0xFFFF) == 0 and parena_resize(p1, 0x10000) == 0:
-        r = r | 2                   # 16 KB on-chip, where it grows to 64 KB in place
+    if p1 >= fast and p1 < fast + 0xB0000 and ((p1 & 0xFFFF) == 0 or MPU_ANY_SIZE != 0) and parena_resize(p1, 0x10000) == 0:
+        r = r | 2                   # 16 KB on-chip, where it grows to 64 KB in place (aligned to it: PMSAv7)
     p2: uint64 = proc_piece_place(0x100000, 0x100000, 0x200000, 1)
     if p2 >= ext and p2 < ext + 0x400000 and parena_resize(p2, 0x200000) == 0:
         r = r | 4                   # 1 MB in the PSRAM, grown to 2 MB in place
@@ -1509,7 +1512,9 @@ def test_proc():
     printk1("   ptest image -> %d\n", cast[uint64](code))
     check(cast[uint32](code == 127), "proc: data, zeroed bss, constants, function pointers, 64-bit divide, FP in a loaded program")
     code = run_prog("/bin/crel", nul, nul, nul)
-    check(cast[uint32](code == 7 and proc_last_relocs == 7), "proc: a C program; 7 R_ARM_RELATIVE relocations applied by the loader")
+    # (an RWPI board leaves it out: such a program cannot have absolute
+    # pointers in its data; its /bin runs in place, board_xip_hi != 0)
+    check(cast[uint32]((code == 7 and proc_last_relocs == 7) or (code == -2 and board_xip_hi() != 0)), "proc: a C program; 7 R_ARM_RELATIVE relocations applied by the loader (not on an RWPI board)")
     code = run_prog("/bin/ptest", "heap", nul, nul)
     printk1("   ptest heap -> %d\n", cast[uint64](code))
     check(cast[uint32](code == 31), "proc: a heap in the program's own block (mmap, munmap, reuse), 1 MB more from a piece, more than any memory refused")
@@ -2492,10 +2497,11 @@ def test_power():
     cnt: uint64 = witness_counts(c0)
     t1: uint64 = sched_now()
     irqs: uint64 = pw_tick_irqs - i0
-    printk4("   2000-tick sleep, tickless: %d tick interrupts, %d ticks skipped, %d wake-ups, witness timer %d counts (50000000 = 2 s)\n", irqs, pw_ticks_skipped - k0, pw_idle_sleeps - s0, cnt)
+    printk4("   2000-tick sleep, tickless: %d tick interrupts, %d ticks skipped, %d wake-ups, witness timer %d counts (2 s: 2 x the board clock, 50000000 at 25 MHz)\n", irqs, pw_ticks_skipped - k0, pw_idle_sleeps - s0, cnt)
     check(cast[uint32](t1 - t0 == 2000), "power: a 2000-tick sleep is 2000 ticks of the kernel's clock with the tick stopped")
     check(cast[uint32](irqs <= 8 and pw_ticks_skipped - k0 >= 1990 and pw_idle_sleeps - s0 <= 8), "power: ... during which the processor woke a handful of times, not 2000")
-    check(t_near(cnt, 50000000, 25000), "power: ... and an independent timer measures the same 2 s (within 1 ms)")
+    hz: uint64 = cast[uint64](board_cpu_hz())          # the witness timer counts the board clock (25 MHz on the MPS2 boards, 20 on mps2-an505)
+    check(t_near(cnt, 2 * hz, hz / 1000), "power: ... and an independent timer measures the same 2 s (within 1 ms)")
     # the same with the periodic tick, for the comparison
     SCHED_TICKLESS = 0
     thread_sleep(3)
@@ -2507,7 +2513,7 @@ def test_power():
     irqs = pw_tick_irqs - i0
     SCHED_TICKLESS = 1
     printk3("   2000-tick sleep, periodic tick: %d tick interrupts, %d wake-ups, witness timer %d counts\n", irqs, pw_idle_sleeps - s0, cnt)
-    check(cast[uint32](irqs >= 1999 and irqs <= 2001 and t_near(cnt, 50000000, 25000) != 0), "power: with tickless idle switched off every tick is an interrupt, same time")
+    check(cast[uint32](irqs >= 1999 and irqs <= 2001 and t_near(cnt, 2 * hz, hz / 1000) != 0), "power: with tickless idle switched off every tick is an interrupt, same time")
     # timers still fire on their tick when the tick is stopped in between
     thread_sleep(1)
     ta: uint64 = sched_now()
@@ -2524,7 +2530,7 @@ def test_power():
     cnt = witness_counts(c0)
     t1 = sched_now()
     printk4("   suspend 1500 ms (timer): reason %d, clock moved %d ticks, witness %d counts, processor woken %d times\n", cast[uint64](r), t1 - t0, cnt, pw_suspend_wakes - w0)
-    check(cast[uint32](r == 2 and t_near(t1 - t0, 1500, 1) != 0 and t_near(cnt, 37500000, 50000) != 0), "power: suspend with a timer wake lasts its time; the clock is moved by it")
+    check(cast[uint32](r == 2 and t_near(t1 - t0, 1500, 1) != 0 and t_near(cnt, hz * 3 / 2, hz / 500) != 0), "power: suspend with a timer wake lasts its time; the clock is moved by it")
     check(cast[uint32](pw_suspend_wakes - w0 <= 4), "power: ... with the processor woken only as often as a 24-bit SysTick needs to keep the time")
     check(cast[uint32](power_suspend(0, 0) == -22 and power_suspend(0, WAKE_TIMER) == -22 and power_suspend(10, 64) == -22), "power: a suspend that nothing could end is refused")
     ta = sched_now()
@@ -3056,7 +3062,14 @@ def nsu_thread(arg: uint64) -> int64:
 # A directory with more names than the kernel holds at once (a window of
 # VFS_DIRBUF bytes, fs/hvfs.ad; 2026-12-16: the listing ended there before).
 # bd_name(i): "a-name-long-enough-for-the-window-NNN".
-bd_nm: Array[64, uint8]
+bd_nm: Array[300, uint8]
+# How many names the directory test makes, and how long each is: 300 of 37
+# bytes, 11400 bytes of listing, VFS_DIRBUF is 8192; on a board with fewer
+# file slots than that needs (qemu-m33: 64), as many as the free slots
+# allow with room for the union's 20 and two directories, each name long
+# enough that the listing is still more than one window (bd_setup).
+bd_n: uint32 = 300
+bd_len: uint32 = 37
 
 
 def bd_name(dir: Ptr[uint8], i: uint32) -> Ptr[uint8]:
@@ -3070,6 +3083,10 @@ def bd_name(dir: Ptr[uint8], i: uint32) -> Ptr[uint8]:
         bd_nm[o + k] = t[k]
         k = k + 1
     o = o + k
+    while k < bd_len - 2:               # longer names where there are fewer (bd_setup)
+        bd_nm[o] = 120
+        o = o + 1
+        k = k + 1
     bd_nm[o] = cast[uint8](48 + i / 100)
     bd_nm[o + 1] = cast[uint8](48 + (i / 10) % 10)
     bd_nm[o + 2] = cast[uint8](48 + i % 10)
@@ -3096,7 +3113,7 @@ def bd_drain(fd: int32, piece: uint64, limit: uint64, cnt: Ptr[uint32], sum: Ptr
         while i < n:
             c: uint8 = ns_io[i]
             if c == 10:
-                if bd_carry != 37:
+                if bd_carry != bd_len:
                     bad = bad + 1
                 cnt[0] = cnt[0] + 1
                 sum[0] = sum[0] + (bd_last3[0] - 48) * 100 + (bd_last3[1] - 48) * 10 + (bd_last3[2] - 48)
@@ -3110,14 +3127,37 @@ def bd_drain(fd: int32, piece: uint64, limit: uint64, cnt: Ptr[uint32], sum: Ptr
     return bad
 
 
+def bd_setup():
+    free: uint32 = 0
+    i: uint64 = 2
+    while i < TMPFS_MAX_FILES:
+        if tmpfs_table[i].used == 0:
+            free = free + 1
+        i = i + 1
+    if free >= 330:
+        bd_n = 300
+        bd_len = 37
+    else:
+        bd_n = free - 26
+        bd_len = cast[uint32]((VFS_DIRBUF * 9 / 8) / cast[uint64](bd_n)) + 1
+        if bd_len > 200:                # a path stays well inside VFS_PATH_MAX (fs/hvfs.ad)
+            bd_len = 200
+        if bd_len < 37:
+            bd_len = 37
+
+
 def bd_thread(arg: uint64) -> int64:
     me: Ptr[Thread] = current_thread()
+    bd_setup()
+    n: uint32 = bd_n
+    printk3("   directory test: %d names of %d bytes (%d bytes of listing)\n", cast[uint64](n), cast[uint64](bd_len), cast[uint64](n * (bd_len + 1)))
+    tot: uint32 = n * (n - 1) / 2
     vfs_ns_split(me, 0)
     vfs_mkdir("/tmp/bd")
     vfs_mkdir("/tmp/bd2")
     i: uint32 = 0
     made: uint32 = 0
-    while i < 300:
+    while i < n:
         if ns_put(bd_name("/tmp/bd", i), "") == 0:
             made = made + 1
         i = i + 1
@@ -3127,14 +3167,14 @@ def bd_thread(arg: uint64) -> int64:
     fd: int32 = vfs_open("/tmp/bd", OREAD)
     bd_carry = 0
     bad: uint32 = bd_drain(fd, 100, 0, &cnt, &sum)
-    check(cast[uint32](made == 300 and fd >= 0 and bad == 0 and cnt == 300 and sum == 44850), "directory: 300 names (11400 bytes, more than one window of 8192): all of them read, each once, 100 bytes at a time")
+    check(cast[uint32](made == n and fd >= 0 and bad == 0 and cnt == n and sum == tot and n * (bd_len + 1) > cast[uint32](VFS_DIRBUF)), "directory: 300 names (11400 bytes, more than one window of 8192): all of them read, each once, 100 bytes at a time")
     c2: uint32 = 0
     s2: uint32 = 0
     end: int64 = vfs_lseek(fd, 0, 2)
     back: int64 = vfs_lseek(fd, 0, 0)
     bd_carry = 0
     bad = bd_drain(fd, 511, 0, &c2, &s2)
-    check(cast[uint32](end == -29 and back == 0 and bad == 0 and c2 == 300 and s2 == 44850), "directory: lseek to its start reads it again, whole; its end cannot be sought (no length is known)")
+    check(cast[uint32](end == -29 and back == 0 and bad == 0 and c2 == n and s2 == tot), "directory: lseek to its start reads it again, whole; its end cannot be sought (no length is known)")
     vfs_close(fd)
     # an entry that goes while the directory is read: the others each once
     fd = vfs_open("/tmp/bd", OREAD)
@@ -3143,13 +3183,13 @@ def bd_thread(arg: uint64) -> int64:
     bd_carry = 0
     bad = bd_drain(fd, 380, 3800, &c2, &s2)
     vfs_unlink(bd_name("/tmp/bd", 0))
-    vfs_unlink(bd_name("/tmp/bd", 299))
+    vfs_unlink(bd_name("/tmp/bd", n - 1))
     bad = bad + bd_drain(fd, 380, 0, &c2, &s2)
     vfs_close(fd)
-    check(cast[uint32](bad == 0 and c2 == 299 and s2 == 44850 - 299), "directory: a name removed behind the reader and one before it: every other name is still read once")
+    check(cast[uint32](bad == 0 and c2 == n - 1 and s2 == tot - (n - 1)), "directory: a name removed behind the reader and one before it: every other name is still read once")
     # a union: the names of the second member that the first has are left out, across windows
-    i = 290
-    while i < 310:
+    i = n - 10
+    while i < n + 10:
         ns_put(bd_name("/tmp/bd2", i), "")
         i = i + 1
     ok: uint32 = cast[uint32](vfs_bind("/tmp/bd", "/tmp/bd2", MAFTER) == 0)
@@ -3160,13 +3200,14 @@ def bd_thread(arg: uint64) -> int64:
     bad = bd_drain(fd, 200, 0, &c2, &s2)
     vfs_close(fd)
     # 1..298 of the first, then 299 and 300..309 of the second (0 and 299 are gone from the first)
-    check(cast[uint32](ok != 0 and bad == 0 and c2 == 309 and s2 == 44850 + 3045), "directory: a union of two directories, read in windows: a name both have is listed once")
+    check(cast[uint32](ok != 0 and bad == 0 and c2 == n + 9 and s2 == tot + 10 * n + 45), "directory: a union of two directories, read in windows: a name both have is listed once")
     vfs_unmount(cast[Ptr[uint8]](0), "/tmp/bd")
     i = 0
-    while i < 310:
+    while i < n + 10:
         vfs_unlink(bd_name("/tmp/bd", i))
         vfs_unlink(bd_name("/tmp/bd2", i))
         i = i + 1
+    bd_len = 37                         # (the record's lengths below are for a name of 37)
     # stat with a buffer too short for the record: its beginning, and the
     # first two bytes say how long all of it is (Plan 9's rule, and more)
     ns_put(bd_name("/tmp/bd", 7), "twelve bytes")

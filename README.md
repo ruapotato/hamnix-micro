@@ -429,6 +429,9 @@ Hamnix Micro is written by David Hamner, with contributions from:
   microsecond clock never goes back across a tick, and the kernel test for
   it ([#1](https://github.com/ruapotato/hamnix-micro/pull/1)).
 
+Yours are welcome too: fork, branch, pull request. See
+[`CONTRIBUTING.md`](CONTRIBUTING.md). AI-written code is fine.
+
 ## Licence
 
 AGPL-3.0-or-later. See `LICENSE`.

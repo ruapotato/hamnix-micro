@@ -634,11 +634,25 @@ one is read that far and not written by the apps) by whoever needs a
 name: flick, and phoned for its notifications (`lib/phone/contacts.ad`).
 `/phone/log` and `/phone/sms/log` hold numbers only.
 
-## 7. Call audio: the design (not built)
+## 7. Call audio (built 2026-12-23, emulator only)
 
-Calls connect, and nothing is heard: the modem's sound goes nowhere yet,
-because that depends on the module and on the board around it. Two ways,
-both for [`audio.md`](audio.md) A.13:
+**Path A is built** ([`audio.md`](audio.md) A.13 has all of it): the
+EG25-G's PCM pins on the Teensy's SAI2, the module the clock's master and
+the Teensy the slave, 16-bit mono at 8 kHz both ways by eDMA; what the
+other side says is mixed into the output with Music and the chime (which
+are turned down while the call lasts), and a microphone, when a board has
+one, goes to the modem through a low-pass and a steered resampler. phoned
+writes `call on` / `call off` to `/dev/audioctl` as a call connects and
+ends, `call mute on|off` with `mute`, and sets the module's digital audio
+interface at set-up (`AT+QDAI=1,0,0,4,0,0,1,1`, in force at its next
+start; `/phone/status`: `pcm 3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1`, or
+`refused`). Tested against register models and the emulated modem
+(`tests/imxrt/drvtest.sh`, `tests/imxrt/kitcall.sh`); nothing of it on a
+chip. The wiring: [`boards/teensy41.md`](boards/teensy41.md); the first
+day with the card: section 13 C.
+
+What follows is the design as it was written on 2026-12-14 (where the
+build differs, audio.md A.13 says so):
 
 **A. Digital: the modem's PCM pins on a second SAI.** Both candidate
 modules have a PCM interface, 16-bit linear, mono, 8 kHz frames (whether
@@ -740,7 +754,7 @@ named so that anyone's copy will do). Every one is in `vq_*` of
 | DTMF | `AT+VTS="5"`: "the string should be enclosed in quotation marks" | [AT] 12.4 | `dtmf` |
 | mute, loudness | `AT+CMUT=1\|0` ("must be set during the call", not kept), `AT+CLVL=0..5` (kept, default 3) | [AT] 12.2, 12.1 | `mute`, `volume` |
 | speaker or earpiece | `AT+QAUDMOD=2` (the speaker's echo canceller and gains), `=0` (the handset's); 3 turns all processing off | [AT] 12.6 | `speaker`, with `audio on` only |
-| the digital audio interface | `AT+QDAI?` -> `+QDAI: 3,0,0,4,0,0,1,1` (the default: Quectel's codec, master); `AT+QDAI=1,1,0,1,0,0,1,1` for PCM as a slave at 256 kHz, in force after a restart | [AT] 12.7 | set-up (`pcm` in the status); the setting by hand, section 13 |
+| the digital audio interface | `AT+QDAI?` -> `+QDAI: 3,0,0,4,0,0,1,1` (the default: Quectel's codec, master); `AT+QDAI=1,0,0,4,0,0,1,1`: PCM on the pins ("customer defined"), the module master, short sync, 2048 kHz, 16-bit linear, 8 kHz; "takes effect after module is rebooted", kept; note 7: R07 firmware "support automatically matching codec drivers, thus you cannot configure the digital audio interface with this command" | [AT] 12.7 | set-up: read, and written once when it is another (2026-12-23; `pcm ... next ...` or `... refused` in the status) |
 | side tone | `AT+QSIDET=<gain>` (0 to 65535, default 0, not kept) | [AT] 12.9 | never (by hand) |
 | low power | `AT+QSCLK=1`: sleeps while DTR (and WAKEUP_IN) are high | [AT] 13.5 | set-up, `=1` with `sleep on`, else `=0` |
 | power down | `AT+QPOWD=1` -> `OK`, then `POWERED DOWN`; the supply may go a second later, or after 65 s without it | [AT] 13.1, 1.8 | `power off` |
@@ -781,6 +795,14 @@ were, for a module that is not the one chosen: `VOICE CALL: BEGIN` / `END`,
     the current asleep (section 4, "Sleep").
 11. Whether the card's SIM socket has the switch `AT+QSIMDET` needs.
 12. Whether `"ME"` is the store that fills, and how many it holds.
+13. The call's sound (section 7, audio.md A.13), none of it in the
+    manuals: whether `AT+QDAI=` is refused on this firmware (note 7 says
+    R07 may); whether the default `3,...` (its own codec, on I2C) clocks
+    the PCM pins at all with no codec there; whether the clock and sync
+    run only during a call (the emulated modem: only then) or always;
+    whether PCM_DOUT carries the call with `AT+CLVL` and `AT+CMUT` acting
+    on it; the bit timing (the hardware design's figure 7 read as: sync
+    high for one clock, MSB on the next: the SAI's FSE, BCP 0).
 
 ## 9. The emulated modem and the tests
 
@@ -813,6 +835,8 @@ from the device's, from the same specifications.
 | `tests/phone/phone_test.py` | `make test` (the generic modem), `make test-m4` (**the EG25-G**) | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, the clock set from the network's time, `phone at`, calls, the missed count and `seen`, a second call declined, airplane mode, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept (48 checks) |
 | `tests/phone/biglog_test.py` | `make test`, `make test-m4` | section 5a: phoned on a log of 1000 messages (the conversations, a conversation's places, how long each takes against reading the whole log), and the emulator stopped dead three times while 40 messages are being taken from the modem (10 checks) |
 | `tests/imxrt/drvtest.sh` (`test_eia`) | `make test-teensy` | the Teensy's line driver against the LPUART's register model: start, receive, an overrun of the FIFO, a full ring, RTS at three quarters and a half, the transmit ring and its interrupt, CTS away and back, another baud rate (15 checks) |
+| `tests/imxrt/drvtest.sh` (`test_pcm`) | `make test-teensy` | the call's sound on SAI2 against its register model and the eDMA model: set-up, whole calls with the clocks 200 ppm apart, the latency, the low-pass, mute, the bit-timing knobs (13 checks; [`audio.md`](audio.md) A.13) |
+| `tests/imxrt/kitcall.sh` | `make test-teensy` | the kit's system with phoned and the emulated EG25-G on `/dev/eia2` and on the SAI2 model of its PCM pins: `AT+QDAI` set and in force after `phone restart`, a call's sound each way at its rate and level, the clocks apart, mute, music turned down under it, the latency, phoned killed in a call, the meter, the cost (18 checks) |
 | `tests/imxrt/kitphone.sh` | `make test-teensy` | **on the Teensy's line driver, phoned started by the boot shell** (the card has `etc/phone.conf`: `poll 20`, `sleep on`): `/dev/eia2` is `drivers/tty/lpuart_eia.ad` over the LPUART model, whose wire is an emulated UART with the emulated modem (as an EG25-G) behind it; the reset line, the supply and DTR reach the modem (`modem.py --lines`). The Teensy's image with flick, by touch (126 checks): dial from the Phone app, the screen of a call that comes in, answer, hang up, a message that arrives shown in Messages with its notification, a message written on the on-screen keyboard received by the modem, the ring's sound; a name given to a number and shown everywhere; a text of two rows and its count; accents and a box for an emoji; a conversation and a list longer than the screen, flicked; the tiles' counts; the green bar of a call behind the home screen and the tap that returns; a second call declined; airplane mode; the modem hung (its reset line pulsed), powered off and on (its supply switched), asleep between questions (DTR; no byte lost); phoned killed and started again by the boot shell, flick finding it |
 
 The fuzzed runs found what the scenarios did not: an answer that comes
@@ -827,7 +851,9 @@ the message store reused before its clearing was confirmed.
 - **RI as a wake-up source** for the tablet's own sleep
   ([`power.md`](power.md)): the line is read (`ri` in `/dev/eia2ctl`), no
   interrupt is taken from it yet.
-- **Call audio**: section 7.
+- **Call audio** on the card: section 13 C. Built for path A in the
+  emulators (section 7); a microphone (v2), echo cancellation, the
+  headset's route are not.
 - **Mobile data** (the plan, not built). The network stack is netd's
   ([`net.md`](net.md)), on `/net/ether0`. Two ways to give it the modem:
   1. **USB.** Both modules are USB devices with a network function (RNDIS,
@@ -979,9 +1005,9 @@ return window).
 | 18 | `AT+QURCCFG="urcport","all"` | `OK`: unsolicited lines now come out of the UART **and** this USB port, so the PC can watch what the Teensy gets | |
 | 19 | leave it registered two hours; step 10 at 30, 60 and 120 minutes | no `+CEREG: 3` (denied); the calls connect | `VOICE.md`'s stop rule |
 
-Not on the first day: `AT+QDAI=1,1,0,1,0,0,1,1` (PCM as a slave for the
-Teensy's SAI2, in force after a restart: when section 7 is built),
-`AT+QSCLK=1`, GNSS.
+Not on the first day: `AT+QSCLK=1`, GNSS. The call's sound is part C
+(phoned sets `AT+QDAI` by itself; on the PC it can be tried first, C 1).
+
 
 ### B. On the Teensy
 
@@ -1013,3 +1039,42 @@ this card).
 
 Then, to keep it: `mkdir /sd/etc ; cp /etc/phone.conf /sd/etc/phone.conf`
 (the card is where a Teensy's settings last), and phoned as a service.
+
+### C. The call's sound (section 7; audio.md A.13)
+
+Built and tested only against models: this is where the real card
+answers what the manuals do not (section 8, guess 13). **First, the
+hardware question only the card and its adapter answer: are its pins 45,
+47, 49 and 51 reachable?** A Mini PCIe to USB adapter usually wires USB,
+the SIM and power only; the PCM pins then need a Mini PCIe breakout that
+brings out every pin (or wires on the adapter's socket). The card gives
+no 1.8 V: the translator's 1.8 V side needs its own regulator (from the
+Teensy's 3.3 V). Two numbers on the bench are worth more than anything
+below: the PCM clock's frequency and when it runs.
+
+| # | Do | Want | If not |
+|--|--|--|--|
+| 1 | on the PC: `AT+QDAI?`, then `AT+QDAI=1,0,0,4,0,0,1,1`, `AT+CFUN=1,1`, `AT+QDAI?` | `OK`, and `+QDAI: 1,0,0,4,0,0,1,1` after the restart | `ERROR`: the manual's note 7 (R07 matches codecs by itself): note it; the default `3,0,0,4,0,0,1,1` is also master, 2048 kHz, short sync, so go on and see whether the pins carry the call anyway (2) |
+| 2 | a scope or logic analyser (1.8 V logic) on pins 45 (PCM_CLK) and 51 (PCM_SYNC): idle, then during a call | 2.048 MHz and 8.000 kHz; note whether they run between calls (the emulated modem clocks only during a call); the sync high for one clock period | no clock at all: not the Telematics (voice) version, or `3,...` without its codec does not clock: try 1 again; another frequency: note it (the SAI follows any clock, only the 8 kHz frame rate matters) |
+| 3 | the analyser on pin 47 (PCM_DOUT) beside the clock and sync, during a call with someone talking or a DTMF key pressed at the other end | data changes on the clock's **rising** edge; the MSB in the clock period **after** the sync pulse (the hardware design's figure 7) | changes on the falling edge: `echo call edge fall > /dev/audioctl`; the MSB in the same period as the sync: `echo call sync late > /dev/audioctl` (both take effect at the next call) |
+| 4 | the translator wired (below), the Teensy running with phoned (part B); `phone` | `pcm 1,0,0,4,0,0,1,1` (or `... next ...` until the card restarts) | |
+| 5 | `cat /dev/audioctl` with no call | `call off ... mic none ... errors 0` | `mic none` is right for v1 (no microphone) |
+| 6 | `phone dial <number>`; when answered, `cat /dev/audioctl` twice, 1 s apart | `call on`; `down` and `up` grow by about 8000 a second; `fill` near 112 each way; `dry 0 0`, `errors 0` | `down` not growing: no clock at the Teensy (the translator's direction, pins 3 and 4); `errors` growing: sync errors (another frame rate than 8 kHz?), note the number |
+| 7 | during the call, with a key pressed on the other phone (a DTMF tone into the call): `grep ^call /dev/audioctl` | `peak` (the loudest sample from the modem since the last read) jumps from near 0 to thousands while the key is held | always large and noisy, speech or not: the bit timing (3); always 0: PCM_DOUT not reaching pin 5 |
+| 8 | let the call run 10 minutes; `grep ^call /dev/audioctl` now and then | `ppm` settles at a few tens to a hundred or two (the network's clock against the Teensy's crystal); `dry` and `over` stay at what they were 10 s into the call | `ppm` at +-20000 or growing: the frame rate is not 8 kHz: note `down` per second |
+| 9 | `phone mute on`, `phone mute off` during the call | `mute on` in the call line, then `off` | |
+| 10 | hang up | `call off`; the clock on pin 45 stops (or not: note it, 2) | |
+
+**Wiring** (Teensy pin, the card's pin, direction; [`boards/teensy41.md`](boards/teensy41.md)):
+pin 4 <- 45 PCM_CLK, pin 3 <- 51 PCM_SYNC, pin 5 <- 47 PCM_DOUT, pin 2 ->
+49 PCM_DIN, through a level translator (1.8 V on the card's side, 3.3 V
+on the Teensy's), its grounds common with the card's.
+
+**What only the card can answer** (none of it changes the design; each
+has a knob or a note): whether `AT+QDAI=` is taken on its firmware;
+whether the default interface clocks the pins; whether the clock runs
+between calls; the exact edge and sync timing; whether `AT+CLVL` and
+`AT+CMUT` act on PCM_DOUT; the clocks' real drift (`ppm`); how loud the
+network's speech is at PCM_DOUT (`call vol` and the master volume to
+taste); whether the card's own echo canceller (`AT+QEEC`, `AT+QAUDMOD`)
+acts on the PCM path once a microphone exists (v2).

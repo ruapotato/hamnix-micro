@@ -20,6 +20,7 @@ order in which the first power-up was to find out what works.
 | Console | LPUART6 = the Teensy's `Serial1`: pin 1 TX, pin 0 RX, 115200 8N1, 3.3 V |
 | LED | pin 13 (the orange LED) |
 | Modem line | LPUART5 = `Serial8`: pin 35 TX, pin 34 RX, 115200 8N1, 3.3 V, as `/dev/eia2`; RTS 36, CTS 37, DTR 41, RI 31, reset 40, supply switch 30 (GPIOs, words of `/dev/eia2ctl`). No pin is touched until the line is used. Model-tested only: [`../phone.md`](../phone.md) 3a |
+| Call sound | SAI2 as the slave of the modem's PCM clock: pin 4 BCLK, pin 3 frame sync, pin 5 data in, pin 2 data out, through a 1.8 V / 3.3 V translator (section 1a). Untouched until the first `call on`. Model-tested only: [`../audio.md`](../audio.md) A.13 |
 | Storage | the built-in microSD socket at `/sd` (FAT32) |
 | USB | the micro-USB socket as a USB device (since 2026-12-04, model-tested only): the console's second line as `/dev/ttyACM0` on a PC, and the functions of `/dev/usb/ctl` (9p, drive, mtp, net with ssh, ecm); full speed; [`../usb.md`](../usb.md), section 8a |
 
@@ -33,6 +34,44 @@ order in which the first power-up was to find out what works.
 - PJRC's Teensy Loader (part of Teensyduino) or `teensy_loader_cli`.
 - Optional: a microSD card formatted FAT32 (SDHC; FAT12/16 are not
   supported by the FAT code).
+
+## 1a. The modem's PCM pins (a call's sound; 2026-12-23, not wired yet)
+
+The EG25-G Mini PCIe card's PCM pins on the Teensy's SAI2
+(`soc/imxrt1062/pcm.ad`, the pins in `boards/teensy41/modem.ad`; checked
+against NXP's `fsl_iomuxc.h` and PJRC's pin table by
+`tests/imxrt/check_pins.py`). The card's PCM side is **1.8 V**, the
+Teensy's pins 3.3 V (a 1.8 V high is below the RT1062's 3.3 V input
+threshold, and 3.3 V into the card's 1.8 V pins is too much): a level
+translator, three lines towards the Teensy and one away.
+
+| Teensy pin | Pad | SAI2 | Direction | Card pin (Mini PCIe) | |
+|--|--|--|--|--|--|
+| 4 | GPIO_EMC_06 | TX_BCLK | in | 45 PCM_CLK | 2048 kHz, the card's |
+| 3 | GPIO_EMC_05 | TX_SYNC | in | 51 PCM_SYNC | 8 kHz, a pulse one clock long |
+| 5 | GPIO_EMC_08 | RX_DATA0 | in | 47 PCM_DOUT | what the other side says |
+| 2 | GPIO_EMC_04 | TX_DATA0 | out | 49 PCM_DIN | the microphone (silence on v1) |
+| GND | | | | any GND | common with the translator and the card |
+
+- **Free on the kit**: not the panel's (8, 9, 26, 27, 38, 39, backlight 7),
+  the touch's and CardKB's I2C (18, 19), the card's socket, MQS (10, 12),
+  the console (0, 1), LPUART5 and the modem's lines (30, 31, 34-37, 40,
+  41) or the LED (13). Pin 33 (SAI2's MCLK) is not used: the card makes
+  the clock.
+- **The translator**: one with a direction per line (three A-to-B, one
+  B-to-A), 1.8 V on one side, 3.3 V on the other, good for 2 MHz: for
+  example TI's SN74AXC4T774 (4 bits, a direction pin each). An
+  auto-direction one (TXB0104) or a MOSFET board (BSS138) may also do at
+  2 MHz but is less certain on a clock line. **Stock and price not
+  checked**: David's to choose and order.
+- **1.8 V**: the card has no 1.8 V pin; the translator's 1.8 V side needs
+  a small regulator from 3.3 V (for example a 1.8 V LDO such as the
+  AP2112K-1.8; stock not checked).
+- **The card's pins 45-51** may not be reachable on a Mini PCIe to USB
+  adapter (most wire only USB, the SIM and power): a breakout that brings
+  out every pin, or wires on the socket ([`../phone.md`](../phone.md) 13 C).
+- The first day with the card, step by step: [`../phone.md`](../phone.md)
+  section 13 C.
 
 ## 2. Console wiring
 

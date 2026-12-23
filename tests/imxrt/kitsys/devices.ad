@@ -71,6 +71,8 @@
 #                      test that waits by the sound's clock; firstempty:
 #                      when (system ms) a tick of the bit clock first found
 #                      the FIFO empty and where the sink was ("-": never)
+#   /dev/model/pcm     the call's sound: the modem's PCM side, a microphone
+#                      and the output's meter (tests/imxrt/kitsys/pcmkit.ad)
 #   /dev/model/battery PERCENT MILLIVOLTS charging|discharging|full ("-"
 #                      for one the gauge does not know): a fuel gauge with
 #                      that reading is on the board, and /dev/battery
@@ -116,6 +118,7 @@ from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_f
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
 from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
 from drivers.battery import battery_start, BAT_UNKNOWN, BAT_NONE, BAT_CHARGING, BAT_DISCHARGING, BAT_FULL
+from tests.imxrt.kitsys.pcmkit import kpc_start, kpc_out, kpc_mic_tick, kpc_clock_set
 from tests.imxrt.models.lpuart_model import mu_rx_inject, mu_irq, mu_tx_take, mu_kick_fn, mu_kick_set, mu_rx_lost
 
 panel_up: uint32 = 0
@@ -707,13 +710,21 @@ def _nvic_on(irq: uint32):
     mmio_write32(0xE000E100, cast[uint32](1) << irq)
 
 
-# The eDMA model's channel interrupt: pend IRQ 14 (dma0_irq_handler).
+# The eDMA model's channel interrupt: pend IRQ 14 (dma0_irq_handler) for
+# channel 0, 22 and 23 for channels 1 and 2 (the call's sound:
+# tests/imxrt/kitsys/pcmkit.ad).
 def _dma_irq(ch: uint32) -> int32:
-    mmio_write32(0xE000E200, cast[uint32](1) << 14)
+    if ch == 1:
+        mmio_write32(0xE000E200, cast[uint32](1) << 22)
+    elif ch == 2:
+        mmio_write32(0xE000E200, cast[uint32](1) << 23)
+    else:
+        mmio_write32(0xE000E200, cast[uint32](1) << 14)
     return 0
 
 
 def _au_out(v: uint32) -> int32:
+    kpc_out(cast[int32](cast[int16](cast[uint16](v & 0xFFFF))))
     if kau_cap == 0:
         return 0
     k: uint32 = 0
@@ -740,6 +751,7 @@ def model_timer_handler():
     kau_acc = kau_acc % cast[uint64](KAU_TICK_HZ)
     e0: uint64 = msa_empty
     msa_tick(n)
+    kpc_mic_tick(n)                     # a call's microphone (pcmkit.ad) runs on the same clock
     if msa_empty != e0 and kau_e_at == 0:
         ph: uint64 = 0
         if mqs_on != 0:
@@ -975,11 +987,26 @@ def model_uart3_tx_handler():           # IRQ 19: the byte has gone
     cpu_irq_restore(irq)
 
 
+# (0xFF and A or a from the modem: its PCM clock starts or stops,
+# tests/phone/modem.py --lines; the PCM model's, not the line's)
+ke_esc: uint32 = 0
+
+
 def model_uart3_rx_handler():           # IRQ 18: a byte has come
     irq: uint32 = cpu_irq_save()
     mmio_write32(KE_UART3 + 0xC, 2)
     while (ke_out & 1) != 0 and (mmio_read32(KE_UART3 + 4) & 2) != 0:
-        mu_rx_inject(mmio_read32(KE_UART3) & 255, 0)
+        b: uint32 = mmio_read32(KE_UART3) & 255
+        if ke_esc != 0:
+            ke_esc = 0
+            if b == 65 or b == 97:
+                kpc_clock_set(cast[uint32](b == 65))
+                continue
+            mu_rx_inject(0xFF, 0)
+        elif b == 0xFF:
+            ke_esc = 1
+            continue
+        mu_rx_inject(b, 0)
         if mu_irq() != 0:
             lpuart_eia_irq()
     cpu_irq_restore(irq)
@@ -1094,6 +1121,7 @@ def _eia_model_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64
 def _eia_start():
     lpuart_eia_add("eia2", "eia2ctl", 0x40194000, 24000000, 0x3F, _ke_start, _ke_set, _ke_get)
     devtree_add("model/eia", cast[uint64](&_eia_model_rd), cast[uint64](&_eia_model_wr), 0)
+    kpc_start()                         # the call's sound: SAI2 to the modem's PCM pins (pcmkit.ad)
 
 
 # The on-chip clock (soc/imxrt1062/snvs.ad) over its model, whose battery

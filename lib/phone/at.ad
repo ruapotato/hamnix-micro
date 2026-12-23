@@ -172,6 +172,8 @@ m_cereg: uint32 = 99                # +CEREG's stat (LTE: the one that counts wh
 m_air: uint32 = 0                   # airplane mode (AT+CFUN=4)
 m_profile: Array[40, uint8]         # Quectel: the carrier profile (MBN file) that is selected
 m_pcm: Array[32, uint8]             # Quectel: the digital audio interface as AT+QDAI? gives it
+q_pcm: uint32 = 0                   # Quectel: AT+QDAI= sent by this run: 1 taken (in force at the module's next start), 2 refused
+
 m_full: uint32 = 0                  # the modem's message store is full
 urc_status: uint32 = 0              # the modem reports the signal by itself
 urc_call: uint32 = 0                # ... and a call's changes
@@ -546,9 +548,20 @@ def vq_init(k: uint32) -> Ptr[uint8]:
             m_pcm[0] = 0
             return "AT+QDAI?"
         if k == 6:
+            # the call's sound on the PCM pins (12.7): written once when it
+            # is something else (in force at the next start; R07 firmware
+            # may refuse it: its note 7)
+            if m_pcm[0] == 0 or _pre(&m_pcm[0], q_pcm_want()) != 0 or q_pcm != 0:
+                return ""
+            o2: Array[1, uint32]
+            o2[0] = 0
+            _put(&vq_buf[0], &o2[0], 48, "AT+QDAI=")
+            _put(&vq_buf[0], &o2[0], 48, q_pcm_want())
+            return &vq_buf[0]
+        if k == 7:
             m_profile[0] = 0
             return "AT+QMBNCFG=\"List\""
-        if k == 7:
+        if k == 8:
             if at_sleep != 0:
                 return "AT+QSCLK=1"
             return "AT+QSCLK=0"
@@ -560,6 +573,11 @@ def vq_init(k: uint32) -> Ptr[uint8]:
 
 # ... command k got the result r.
 def vq_init_done(k: uint32, r: uint32):
+    if m_vendor == 2 and k == 6:
+        q_pcm = 2
+        if r == R_OK:
+            q_pcm = 1
+        return
     if r != R_OK:
         return
     if m_vendor == 2:
@@ -636,6 +654,13 @@ def vq_line(s: Ptr[uint8]) -> uint32:
             _fld(s, 4, &m_profile[0], 40)
         return 1
     return 0
+
+
+# The digital audio interface the call's sound needs (12.7): PCM out on the
+# pins, the module the clock's master, short sync, 2048 kHz, 16-bit linear,
+# 8 kHz (docs/audio.md A.13).
+def q_pcm_want() -> Ptr[uint8]:
+    return "1,0,0,4,0,0,1,1"
 
 
 # ---- sending ---------------------------------------------------------------------
@@ -2574,6 +2599,11 @@ def at_status(b: Ptr[uint8], cap: uint32) -> uint32:
             _put(b, &o[0], cap, &m_pcm[0])
         else:
             _put(b, &o[0], cap, "-")
+        if q_pcm == 1 and _pre(&m_pcm[0], q_pcm_want()) == 0:
+            _put(b, &o[0], cap, " next ")
+            _put(b, &o[0], cap, q_pcm_want())
+        elif q_pcm == 2:
+            _put(b, &o[0], cap, " refused")
     _put(b, &o[0], cap, "\n")
     return o[0]
 

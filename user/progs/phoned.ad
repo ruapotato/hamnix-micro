@@ -103,6 +103,7 @@ down_at: uint64 = 0                 # the supply is switched off then (the modem
 reset_at: uint64 = 0                # no reset pulse before then
 reset_gap: uint64 = 30000
 was_waiting: uint32 = 0
+voice_on: uint32 = 0                # `call on` written to /dev/audioctl (docs/audio.md A.13)
 conf: Array[512, uint8]
 missed: uint32 = 0                  # calls missed since the user last looked (ctl: seen)
 # the conversations, made from sms.log when they are asked for (docs/phone.md 5a)
@@ -299,6 +300,41 @@ def line_cmd(c: Ptr[uint8]) -> int32:
     if r < 0:
         return -1
     return 0
+
+
+# ---- the call's sound ------------------------------------------------------------
+# While a call is connected (or held) the audio driver moves its sound
+# between the modem's PCM pins and the speaker (`call on` / `call off` to
+# /dev/audioctl; a board without the PCM interface refuses it, and nothing
+# more happens).  The service's definition gives it back if phoned ends in
+# a call (`release: /dev/audioctl call off`).
+@noinline
+def voice(on: uint32):
+    if on == voice_on:
+        return
+    voice_on = on
+    voice_ctl(on, "call on\n", "call off\n")
+
+
+def voice_ctl(on: uint32, yes: Ptr[uint8], no: Ptr[uint8]):
+    fd: int32 = sys_open_mode("/dev/audioctl", 1)
+    if fd < 0:
+        return
+    if on != 0:
+        sys_write(fd, yes, cast[uint64](slen(yes)))
+    else:
+        sys_write(fd, no, cast[uint64](slen(no)))
+    sys_close(fd)
+
+
+def voice_follow():
+    st: Ptr[uint8] = at_call_state()
+    on: uint32 = 0
+    if slen(st) == 6 and st[0] == 97:   # "active"
+        on = 1
+    elif slen(st) == 4 and st[0] == 104:    # "held"
+        on = 1
+    voice(on)
 
 
 # ---- events ----------------------------------------------------------------------
@@ -1049,6 +1085,7 @@ def engine():
                 event("call", "waiting", wn)
             was_waiting = cast[uint32](wn[0] != 0)
             event("call", at_call_state(), at_call_number())
+            voice_follow()
         elif e == AT_EV_TIME:
             clock_set()
         elif e == AT_EV_RAW:
@@ -1057,6 +1094,7 @@ def engine():
             down_at = now + 1000            # (Quectel's manual 1.8: a second after POWERED DOWN)
         elif e == AT_EV_CALLEND:
             call_log()
+            voice_follow()
         elif e == AT_EV_SMS_PART:
             sms_part()
         elif e == AT_EV_SMS_END:
@@ -1341,6 +1379,10 @@ def ctl_write(s: Ptr[uint8]) -> int32:
     if word(s, "profile") != 0:
         return at_profile(a)
     if word(s, "mute") != 0:
+        # silence to the modem from the audio driver (the PCM path, A.13),
+        # and the modem asked as before (AT+CMUT: whether it acts on the
+        # PCM pins is not in its manual)
+        voice_ctl(on, "call mute on\n", "call mute off\n")
         return at_mute(on)
     if word(s, "speaker") != 0:
         return at_speaker(on)

@@ -99,6 +99,7 @@ from kernel.rt import rt_memcpy
 from kernel.power import power_cpu_floor, pw_floor_hz
 from mm.slab import palloc_in, pfree
 from mm.parena import PA_EXT
+from drivers.audio.call import call_opt_early, call_opt_rise, call_on, call_tick, call_mix, call_duck_gain, call_set, call_set_vol, call_set_duck, call_mute, call_text, call_output_rate
 from fs.devtree import devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 
 AU_UNITY: int32 = 32768              # gain 1.0 (Q15)
@@ -129,6 +130,7 @@ AS_BUSY: uint32 = 64                 # a write is in it
 AS_WWAIT: uint32 = 128               # its writer waits for room
 AS_DRY: uint32 = 256                 # its ring ran dry while it played
 AS_MIX: uint32 = 512                 # `rate N mix`: mixed into what the output does; its writer never waits for the output to stop
+AU_CALL_RATE: uint32 = 44100          # the least rate the output runs at in a call (drivers/audio/call.ad's low-pass)
 AU_DOWN_MS: uint64 = 200             # for so long after it stopped itself for the idle time the sink may still ramp down (MQS: 100 ms and two blocks)
 
 
@@ -345,6 +347,8 @@ def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
             if (fl & AS_WWAIT) != 0 and (fl & AS_PAUSED) == 0:
                 waiting = 1
             tg: int32 = cast[int32]((cast[int64](au_s[i].gain) * cast[int64](au_gain)) >> 15)
+            if call_on != 0:
+                tg = cast[int32]((cast[int64](tg) * cast[int64](call_duck_gain)) >> 15)   # a call: what plays is turned down (A.13)
             if (fl & (AS_PAUSED | AS_FLUSH)) != 0:
                 tg = 0
             g0: int32 = au_s[i].gcur
@@ -381,7 +385,8 @@ def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
             want[i] = _q(i)
         i = i + 1
     got: uint32 = 0                     # the most frames any stream gave
-    if nact == 1 and au_s[one].step == AU_ONE:
+    call_tick(n, au_hw_rate)            # a call's sound (drivers/audio/call.ad): its step for this block
+    if nact == 1 and au_s[one].step == AU_ONE and call_on == 0:
         got = _copy(one, dst, n)
         gave[one] = got
         i = got
@@ -409,6 +414,8 @@ def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
                     if gave[i] > got:
                         got = gave[i]
                 i = i + 1
+            if call_on != 0:
+                call_mix(&acc[0], m)
             # clip the sums to 16 bits
             k = 0
             while k < m:
@@ -454,10 +461,10 @@ def audio_fill(dst: Ptr[uint32], n: uint32) -> int32:
                 wake = 1
             au_s[i].flags = fl2
         i = i + 1
-    if got == 0:
+    if got == 0 and call_on == 0:
         au_quiet = au_quiet + 1
     else:
-        au_quiet = 0
+        au_quiet = 0                    # (a call keeps the output running)
     if wake != 0:
         wq_wake_all(&au_wq)
     stop: int32 = 0
@@ -503,6 +510,8 @@ def _start_rate() -> uint32:
         best = held
     if best == 0:
         best = au_rate
+    if call_on != 0 and best < AU_CALL_RATE:
+        best = AU_CALL_RATE             # a call's microphone runs at the output's rate, its low-pass made for 44.1 kHz
     return best
 
 
@@ -547,6 +556,7 @@ def _start(mix: uint32) -> int32:
     au_hw_rate = cast[uint32](r)
     _restep()
     cpu_irq_restore(irq)
+    call_output_rate(au_hw_rate)        # a call's microphone runs at the output's rate
     au_starts = au_starts + 1
     power_cpu_floor(AU_CPU_FLOOR_HZ)
     return 0
@@ -591,8 +601,10 @@ def _busy(lasting: uint32) -> uint32:
     return 0
 
 
-# Something to play that is not held back.
+# Something to play that is not held back (a call is).
 def _playable() -> uint32:
+    if call_on != 0:
+        return 1
     i: uint32 = 0
     while i < AU_NS:
         if _live(i) != 0 and _q(i) > 0 and (au_s[i].flags & AS_PAUSED) == 0:
@@ -850,7 +862,7 @@ def _retune(i: uint32) -> int32:
         au_s[i].phase = 0
         au_s[i].prev = 0
         cpu_irq_restore(irq)
-    if au_on != 0 and au_s[i].rate != au_hw_rate and _q(i) == 0 and (au_s[i].flags & AS_MIX) == 0:
+    if au_on != 0 and au_s[i].rate != au_hw_rate and _q(i) == 0 and (au_s[i].flags & AS_MIX) == 0 and call_on == 0:
         k: uint32 = 0
         while k < AU_NS:
             if k != i and _live(k) != 0 and _q(k) > 0 and _ending(k) == 0:
@@ -1030,7 +1042,9 @@ def audio_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
         dt_s(&o, &au_s[cast[uint32](first)].title[0])
     else:
         dt_s(&o, &au_title[0])
-    dt_s(&o, "\nstreams ")
+    dt_c(&o, 10)
+    call_text(&o)
+    dt_s(&o, "streams ")
     dt_u(&o, cast[uint64](ns))
     dt_c(&o, 10)
     # a line per stream, oldest first
@@ -1068,12 +1082,19 @@ def audio_ctl_text(out: Ptr[uint8], cap: uint64) -> uint64:
     return o.n
 
 
+au_text: Array[1024, uint8]
+
+
 def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     _reap()
     _kick(0)
-    text: Array[768, uint8]
-    l: uint64 = audio_ctl_text(&text[0], 768)
-    return devtree_text(&text[0], l, buf, n, pos)
+    # (in .bss, not on the reader's kernel stack: with the call's line it
+    # is 1 KB; one reader at a time)
+    mutex_lock(&au_tlock)
+    l: uint64 = audio_ctl_text(&au_text[0], 1024)
+    r: int64 = devtree_text(&au_text[0], l, buf, n, pos)
+    mutex_unlock(&au_tlock)
+    return r
 
 
 def audio_set_vol(v: uint32):
@@ -1269,13 +1290,63 @@ def audio_ctl(buf: Ptr[uint8], n: uint64) -> int64:
             wq_wake_all(&au_wq)
         else:
             return dt_fail(-22, "audio: stream ID vol N|pause|resume|flush")
+    elif dt_word(&s, "call") != 0:
+        # a call's sound (A.13): phoned writes `call on` when a call
+        # connects and `call off` when it has ended
+        if dt_word(&s, "on") != 0 and dt_end(&s) != 0:
+            if call_set(1) < 0:
+                return dt_fail(-5, "audio: call: no PCM interface to a modem on this board")
+            if au_on != 0 and au_hw_rate < AU_CALL_RATE:
+                mutex_lock(&au_slock)
+                _stop()                 # (at 44.1 kHz from here: what plays is resampled)
+                mutex_unlock(&au_slock)
+            _kick(0)                    # the output runs while the call lasts
+            if au_on != 0:
+                call_output_rate(au_hw_rate)    # (it ran already: the microphone starts at its rate)
+        elif dt_word(&s, "off") != 0 and dt_end(&s) != 0:
+            call_set(0)
+        elif dt_word(&s, "vol") != 0:
+            v5: uint64 = dt_num(&s, 0, &ok)
+            if ok == 0 or dt_end(&s) == 0 or v5 > 100:
+                return dt_fail(-22, "audio: call vol 0..100")
+            call_set_vol(cast[uint32](v5))
+        elif dt_word(&s, "duck") != 0:
+            v6: uint64 = dt_num(&s, 0, &ok)
+            if ok == 0 or dt_end(&s) == 0 or v6 > 100:
+                return dt_fail(-22, "audio: call duck 0..100")
+            call_set_duck(cast[uint32](v6))
+        elif dt_word(&s, "mute") != 0:
+            if dt_word(&s, "on") != 0 and dt_end(&s) != 0:
+                call_mute = 1
+            elif dt_word(&s, "off") != 0 and dt_end(&s) != 0:
+                call_mute = 0
+            else:
+                return dt_fail(-22, "audio: call mute on|off")
+        elif dt_word(&s, "sync") != 0:
+            # the PCM bit timing, for the first day with a module (in force
+            # at the next `call on`)
+            if dt_word(&s, "early") != 0 and dt_end(&s) != 0:
+                call_opt_early = 1
+            elif dt_word(&s, "late") != 0 and dt_end(&s) != 0:
+                call_opt_early = 0
+            else:
+                return dt_fail(-22, "audio: call sync early|late")
+        elif dt_word(&s, "edge") != 0:
+            if dt_word(&s, "rise") != 0 and dt_end(&s) != 0:
+                call_opt_rise = 1
+            elif dt_word(&s, "fall") != 0 and dt_end(&s) != 0:
+                call_opt_rise = 0
+            else:
+                return dt_fail(-22, "audio: call edge rise|fall")
+        else:
+            return dt_fail(-22, "audio: call on|off|vol N|duck N|mute on|off|sync early|late|edge rise|fall")
     elif dt_word(&s, "idle") != 0:
         v3: uint64 = dt_num(&s, 0, &ok)
         if ok == 0 or dt_end(&s) == 0 or v3 < 100 or v3 > 600000:
             return dt_fail(-22, "audio: idle 100..600000 (ms)")
         au_idle_ms = cast[uint32](v3)
     else:
-        return dt_fail(-22, "audio: rate, vol, pause, resume, flush, stream, idle or title")
+        return dt_fail(-22, "audio: rate, vol, pause, resume, flush, stream, idle, call or title")
     return cast[int64](n)
 
 

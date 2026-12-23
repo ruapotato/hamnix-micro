@@ -30,12 +30,28 @@
 # Nothing here touches a pin until the line is first used (t41_modem_start,
 # called by the driver): a Teensy without a modem has pins 30, 31, 34-37, 40
 # and 41 as it always had them.
+#
+# The call's sound (docs/audio.md A.13; 2026-12-23): the card's PCM pins on
+# SAI2 (soc/imxrt1062/pcm.ad), the Teensy the slave of the card's clock.
+# 1.8 V on the card's side, 3.3 V on the Teensy's: through a level
+# translator, three lines towards the Teensy and one away (docs/phone.md 7).
+#
+#   pin 4  BCLK2   SAI2_TX_BCLK  <- the card's PCM_CLK   (pin 45), 2048 kHz
+#   pin 3  LRCLK2  SAI2_TX_SYNC  <- the card's PCM_SYNC  (pin 51), 8 kHz
+#   pin 5  IN2     SAI2_RX_DATA  <- the card's PCM_DOUT  (pin 47)
+#   pin 2  OUT2    SAI2_TX_DATA  -> the card's PCM_DIN   (pin 49)
+#
+# Pins 2-5 (GPIO_EMC_04..08 minus 07, which is pin 33, SAI2's MCLK: not
+# used) are free on the kit: not the panel's, the touch's, the card's,
+# MQS's (10, 12) or LPUART5's.  Untouched until the first call.
 
 from soc.imxrt.iomuxc import iomuxc_pin
 from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_read
 from soc.imxrt1062.soc import LPUART5_BASE, LPUART5_IRQ, GPIO1_BASE, GPIO2_BASE, GPIO3_BASE, CCM_GATE_LPUART5, CCM_GATE_GPIO1, CCM_GATE_GPIO2, CCM_GATE_GPIO3, ccm_gate_on, nvic_enable, clk_uart_root_osc
 from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
 from kernel.print import kputs
+from soc.imxrt1062.pcm import pcm_init, pcm_start, pcm_stop, DMA1_DMA17_IRQ, DMA2_DMA18_IRQ
+from drivers.audio.call import call_init
 
 T41_MODEM: uint32 = 1               # 0: no /dev/eia2
 # which of the six lines are wired (bits LE_*): all of them
@@ -52,6 +68,9 @@ PAD_MODEM_TX: uint32 = 0x000D9      # pad: SRE DSE=3 SPEED=3 (PJRC HardwareSeria
 PAD_MODEM_OUT: uint32 = 0x00038     # pad: DSE=7 (PJRC pinMode OUTPUT)
 PAD_MODEM_OD: uint32 = 0x00838      # pad: ODE DSE=7 (PJRC pinMode OUTPUT_OPENDRAIN)
 PAD_MODEM_IN: uint32 = 0x1B000      # pad: PKE PUE PUS=2 HYS; 100k up: a line that is not wired reads "off"
+PAD_PCM_IN: uint32 = 0x110B0        # pad: HYS PKE DSE=6 SPEED=2; the keeper on (PUE 0): the clock, sync and data from the card
+PAD_PCM_OUT: uint32 = 0x000B0       # pad: DSE=6 SPEED=2 (as the MQS pins)
+T41_CALL: uint32 = 1                # 0: no call sound (`call on` says so)
 
 
 def eia2_irq_handler():             # IRQ 24: LPUART5
@@ -112,8 +131,24 @@ def t41_modem_get(line: uint32) -> uint32:
     return 0
 
 
+# SAI2's four pins (the first `call on`; the inputs' daisy chains to these
+# pads, IOMUXC SAI2_*_SELECT_INPUT 0).
+def _pcm_pins() -> int32:
+    iomuxc_pin(0x401F802C, 0x2, 0x401F85C0, 0x0, 0x401F821C, PAD_PCM_IN, 0)    # IOMUXC_GPIO_EMC_06_SAI2_TX_BCLK, Teensy pin 4
+    iomuxc_pin(0x401F8028, 0x2, 0x401F85C4, 0x0, 0x401F8218, PAD_PCM_IN, 0)    # IOMUXC_GPIO_EMC_05_SAI2_TX_SYNC, Teensy pin 3
+    iomuxc_pin(0x401F8034, 0x2, 0x401F85B8, 0x0, 0x401F8224, PAD_PCM_IN, 0)    # IOMUXC_GPIO_EMC_08_SAI2_RX_DATA, Teensy pin 5
+    iomuxc_pin(0x401F8024, 0x2, 0, 0, 0x401F8214, PAD_PCM_OUT, 0)              # IOMUXC_GPIO_EMC_04_SAI2_TX_DATA, Teensy pin 2
+    return 0
+
+
 def t41_modem_add():
     if T41_MODEM == 0:
         return
     if lpuart_eia_add("eia2", "eia2ctl", LPUART5_BASE, clk_uart_root_osc(), T41_MODEM_LINES, t41_modem_start, t41_modem_set, t41_modem_get) < 0:
         kputs("eia2: no room for the modem's line in the device tree\n")
+    if T41_CALL != 0:
+        # the call's sound: `call on` in /dev/audioctl (phoned writes it)
+        pcm_init(_pcm_pins)
+        call_init(pcm_start, pcm_stop)
+        nvic_enable(DMA1_DMA17_IRQ, 0x80)
+        nvic_enable(DMA2_DMA18_IRQ, 0x80)

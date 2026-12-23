@@ -1,0 +1,366 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The kit's call sound (docs/audio.md A.13) as models, for the kit system
+# (tests/imxrt/kitsys/devices.ad): the Teensy's SAI2 PCM driver
+# (soc/imxrt1062/pcm.ad) and drivers/audio/call.ad over the SAI2 model
+# (tests/imxrt/models/sai_pcm_model.ad) and the eDMA model, with
+#
+#   the modem's PCM side   the EG25-G as the clock's master: QEMU's dual timer
+#                (0x40002000, IRQ 10) at 2 kHz while the emulated modem
+#                (tests/phone/modem.py --lines) says its PCM clock runs (the
+#                bytes 0xFF A / 0xFF a on its wire: a call is connected and
+#                AT+QDAI makes the module the master), each tick the frames
+#                8 kHz x (1 + PPM / 10^6) makes in 0.5 ms; each frame one
+#                16-bit word each way (msp_frame).  What the modem sends:
+#                silence, a tone, or a marker (40 frames of +20000); what it
+#                gets is measured (sign changes, peak, the marker's time).
+#   a microphone  call_mic: started at the output's rate, it gives the call
+#                that rate's samples at every tick of the sound's clock
+#                (TIMER0: the frames the SAI3 model sent in that tick):
+#                silence, a tone or a marker
+#   the output   every frame the SAI3 model sends is measured too (left)
+#
+#   /dev/model/pcm  write: ppm fast|slow N (0..2000) | down silence|tone HZ|mark |
+#                   mic silence|tone HZ|mark | measure (counts from zero) |
+#                   bench S (S seconds of a call's work for call.ad, timed
+#                   by TIMER1 with interrupts held off: 40 instructions a
+#                   count under -icount shift=0).  Read: "clock 0|1 ppm P
+#                   frames N tx N rx N empty N full N badcfg N unserved N
+#                   up_x N up_n N up_peak N dn_x N dn_n N dn_peak N
+#                   dlat_us N ulat_us N mic R bench N"
+#                   (up: what the modem got; dn: what the output sent,
+#                   from the measure on; *_x: sign changes; dlat: the
+#                   modem's marker to the output's pin, ulat: the
+#                   microphone's marker to the modem, -1 until seen)
+
+from kernel.cpu import mmio_read32, mmio_write32, cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import sched_now_us
+from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
+from tests.imxrt.models.sai_pcm_model import msp_frame, msp_frames, msp_tx_frames, msp_rx_frames, msp_tx_empty, msp_rx_full, msp_badcfg, msp_unserved
+from soc.imxrt1062.pcm import pcm_init, pcm_start, pcm_stop
+from drivers.audio.call import call_init, call_mic, call_up_in, call_down, call_tick, call_mix, call_up_take, call_on, call_mic_rate, call_dh, call_dt, call_uh, call_ut
+
+KPC_TICK_HZ: uint32 = 2000
+kpc_sin: Array[256, int32] = [0, 245, 491, 736, 980, 1224, 1467, 1710, 1951, 2191, 2430, 2667, 2903, 3137, 3369, 3599, 3827, 4052, 4276, 4496, 4714, 4929, 5141, 5350, 5556, 5758, 5957, 6152, 6344, 6532, 6716, 6895, 7071, 7242, 7410, 7572, 7730, 7883, 8032, 8176, 8315, 8449, 8577, 8701, 8819, 8932, 9040, 9142, 9239, 9330, 9415, 9495, 9569, 9638, 9700, 9757, 9808, 9853, 9892, 9925, 9952, 9973, 9988, 9997, 10000, 9997, 9988, 9973, 9952, 9925, 9892, 9853, 9808, 9757, 9700, 9638, 9569, 9495, 9415, 9330, 9239, 9142, 9040, 8932, 8819, 8701, 8577, 8449, 8315, 8176, 8032, 7883, 7730, 7572, 7410, 7242, 7071, 6895, 6716, 6532, 6344, 6152, 5957, 5758, 5556, 5350, 5141, 4929, 4714, 4496, 4276, 4052, 3827, 3599, 3369, 3137, 2903, 2667, 2430, 2191, 1951, 1710, 1467, 1224, 980, 736, 491, 245, 0, -245, -491, -736, -980, -1224, -1467, -1710, -1951, -2191, -2430, -2667, -2903, -3137, -3369, -3599, -3827, -4052, -4276, -4496, -4714, -4929, -5141, -5350, -5556, -5758, -5957, -6152, -6344, -6532, -6716, -6895, -7071, -7242, -7410, -7572, -7730, -7883, -8032, -8176, -8315, -8449, -8577, -8701, -8819, -8932, -9040, -9142, -9239, -9330, -9415, -9495, -9569, -9638, -9700, -9757, -9808, -9853, -9892, -9925, -9952, -9973, -9988, -9997, -10000, -9997, -9988, -9973, -9952, -9925, -9892, -9853, -9808, -9757, -9700, -9638, -9569, -9495, -9415, -9330, -9239, -9142, -9040, -8932, -8819, -8701, -8577, -8449, -8315, -8176, -8032, -7883, -7730, -7572, -7410, -7242, -7071, -6895, -6716, -6532, -6344, -6152, -5957, -5758, -5556, -5350, -5141, -4929, -4714, -4496, -4276, -4052, -3827, -3599, -3369, -3137, -2903, -2667, -2430, -2191, -1951, -1710, -1467, -1224, -980, -736, -491, -245]
+kpc_clock: uint32 = 0
+kpc_ppm: int64 = 0
+kpc_acc: int64 = 0                   # frames owed x 10^6 x KPC_TICK_HZ
+kpc_dmode: uint32 = 0                # 0 silence, 1 tone, 2 marker
+kpc_dph: uint32 = 0
+kpc_dstep: uint32 = 0
+kpc_dsent: uint32 = 0
+kpc_mmode: uint32 = 0
+kpc_mph: uint32 = 0
+kpc_mhz: uint32 = 0
+kpc_mrate: uint32 = 0
+kpc_mbuf: Array[64, int16]
+kpc_up_x: uint64 = 0
+kpc_up_n: uint64 = 0
+kpc_up_peak: int32 = 0
+kpc_up_last: int32 = 0
+kpc_dn_x: uint64 = 0
+kpc_dn_n: uint64 = 0
+kpc_dn_peak: int32 = 0
+kpc_dn_last: int32 = 0
+kpc_dmark_t: uint64 = 0
+kpc_dmark_seen: uint64 = 0
+kpc_umark_t: uint64 = 0
+kpc_umark_seen: uint64 = 0
+kpc_bench: uint64 = 0
+kpc_meas: uint32 = 0
+kpc_bbuf: Array[512, int32]
+kpc_b16: Array[256, int16]
+kpc_bu: Array[32, uint16]
+
+
+def _abs(v: int32) -> int32:
+    if v < 0:
+        return 0 - v
+    return v
+
+
+def _sgn(v: int32) -> int32:
+    if v < 0:
+        return -1
+    return 1
+
+
+# The modem's PCM clock starts or stops (its wire's 0xFF A / a).
+def kpc_clock_set(on: uint32):
+    kpc_clock = on
+    kpc_acc = 0
+    if on != 0:
+        mmio_write32(0x40002008, 0)
+        mmio_write32(0x40002000, 25000000 / KPC_TICK_HZ - 1)
+        mmio_write32(0x40002018, 25000000 / KPC_TICK_HZ - 1)
+        mmio_write32(0x40002008, 0xE2)          # enabled, periodic, interrupt, 32-bit
+    else:
+        mmio_write32(0x40002008, 0)
+
+
+# The dual timer, IRQ 10: the frames the modem's clock made in this tick.
+def model_pcm_timer_handler():
+    irq: uint32 = cpu_irq_save()
+    mmio_write32(0x4000200C, 1)
+    if kpc_clock == 0:
+        cpu_irq_restore(irq)
+        return
+    kpc_acc = kpc_acc + 8000 * (1000000 + kpc_ppm)
+    unit: int64 = 1000000 * cast[int64](KPC_TICK_HZ)
+    now: uint64 = sched_now_us()
+    while kpc_acc >= unit:
+        kpc_acc = kpc_acc - unit
+        d: int32 = 0
+        if kpc_dmode == 1:
+            d = kpc_sin[kpc_dph >> 24]
+            kpc_dph = kpc_dph + kpc_dstep
+        elif kpc_dmode == 2:
+            if kpc_dsent < 40:
+                d = 20000
+                if kpc_dsent == 0:
+                    kpc_dmark_t = now
+                kpc_dsent = kpc_dsent + 1
+        up: int32 = cast[int32](cast[int16](cast[uint16](msp_frame(cast[uint32](d) & 0xFFFF))))
+        if kpc_mmode == 2 and kpc_umark_t != 0 and kpc_umark_seen == 0 and up > 10000:
+            kpc_umark_seen = now
+        if kpc_meas != 0:
+            if _sgn(up) != _sgn(kpc_up_last):
+                kpc_up_x = kpc_up_x + 1
+            kpc_up_last = up
+            kpc_up_n = kpc_up_n + 1
+            if _abs(up) > kpc_up_peak:
+                kpc_up_peak = _abs(up)
+    cpu_irq_restore(irq)
+
+
+# Every frame the output sends (the SAI3 model's, devices.ad _au_out): its left sample.
+def kpc_out(l: int32):
+    if kpc_dmode == 2 and kpc_dmark_t != 0 and kpc_dmark_seen == 0 and l > 10000:
+        kpc_dmark_seen = sched_now_us()
+    if kpc_meas != 0:
+        if _sgn(l) != _sgn(kpc_dn_last):
+            kpc_dn_x = kpc_dn_x + 1
+        kpc_dn_last = l
+        kpc_dn_n = kpc_dn_n + 1
+        if _abs(l) > kpc_dn_peak:
+            kpc_dn_peak = _abs(l)
+
+
+# The sound's clock ticked and n frames went out: the microphone took n.
+def kpc_mic_tick(n: uint32):
+    if kpc_mrate == 0 or call_on == 0:
+        return
+    k: uint32 = 0
+    while k < n:
+        m: uint32 = n - k
+        if m > 64:
+            m = 64
+        j: uint32 = 0
+        while j < m:
+            v: int32 = 0
+            if kpc_mmode == 1:
+                v = kpc_sin[kpc_mph >> 24]
+                kpc_mph = kpc_mph + cast[uint32](cast[uint64](kpc_mhz) * 4294967296 / cast[uint64](kpc_mrate))
+            elif kpc_mmode == 2:
+                v = 20000
+                if kpc_umark_t == 0:
+                    kpc_umark_t = sched_now_us()
+            kpc_mbuf[j] = cast[int16](v)
+            j = j + 1
+        call_up_in(&kpc_mbuf[0], m)
+        k = k + m
+
+
+def _kmic_start(rate: uint32) -> int32:
+    kpc_mrate = rate
+    return 0
+
+
+def _kmic_stop() -> int32:
+    kpc_mrate = 0
+    return 0
+
+
+def _pins() -> int32:
+    return 0
+
+
+def _rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[400, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 400
+    dt_s(&o, "clock ")
+    dt_u(&o, cast[uint64](kpc_clock))
+    dt_s(&o, " ppm ")
+    if kpc_ppm < 0:
+        dt_c(&o, 45)
+        dt_u(&o, cast[uint64](0 - kpc_ppm))
+    else:
+        dt_u(&o, cast[uint64](kpc_ppm))
+    v: Array[16, uint64]
+    v[0] = msp_frames
+    v[1] = msp_tx_frames
+    v[2] = msp_rx_frames
+    v[3] = msp_tx_empty
+    v[4] = msp_rx_full
+    v[5] = msp_badcfg
+    v[6] = msp_unserved
+    v[7] = kpc_up_x
+    v[8] = kpc_up_n
+    v[9] = cast[uint64](kpc_up_peak)
+    v[10] = kpc_dn_x
+    v[11] = kpc_dn_n
+    v[12] = cast[uint64](kpc_dn_peak)
+    names: Ptr[uint8] = " frames  tx  rx  empty  full  badcfg  unserved  up_x  up_n  up_peak  dn_x  dn_n  dn_peak "
+    i: uint32 = 0
+    k: uint32 = 0
+    while names[i] != 0:
+        dt_c(&o, cast[uint32](names[i]))
+        if names[i] == 32 and (names[i + 1] == 32 or names[i + 1] == 0):
+            dt_u(&o, v[k])
+            k = k + 1
+        i = i + 1
+    dt_s(&o, " dlat_us ")
+    if kpc_dmark_seen != 0 and kpc_dmark_t != 0:
+        dt_u(&o, kpc_dmark_seen - kpc_dmark_t)
+    else:
+        dt_s(&o, "-1")
+    dt_s(&o, " ulat_us ")
+    if kpc_umark_seen != 0 and kpc_umark_t != 0:
+        dt_u(&o, kpc_umark_seen - kpc_umark_t)
+    else:
+        dt_s(&o, "-1")
+    dt_s(&o, " mic ")
+    dt_u(&o, cast[uint64](kpc_mrate))
+    dt_s(&o, " bench ")
+    dt_u(&o, kpc_bench)
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
+# S seconds of a call's work for drivers/audio/call.ad alone, as the
+# interrupts would ask it: 250 blocks of 32 frames from the modem and 250
+# to it, 172 blocks of 256 output frames (44.1 kHz) mixed and 172 blocks of
+# 256 microphone samples taken down to 8 kHz.  After a call (call.ad's state
+# as the call left it; the PCM interface is not touched).
+def _bench(sec: uint64):
+    irq: uint32 = cpu_irq_save()
+    was: uint32 = call_on
+    wr: uint32 = call_mic_rate
+    call_on = 1                         # (after a call: its rings as it left them)
+    call_mic_rate = 44100
+    mmio_write32(0x40001000, 0)
+    mmio_write32(0x40001008, 0xFFFFFFFF)
+    mmio_write32(0x40001004, 0xFFFFFFFF)
+    mmio_write32(0x40001000, 1)
+    c0: uint32 = mmio_read32(0x40001004)
+    s: uint64 = 0
+    while s < sec:
+        b: uint32 = 0
+        while b < 1000:
+            # 1000 steps of 1 ms: 8 frames each way, a block out / in every 5.8 ms
+            if (b & 3) == 0:
+                call_down(cast[Ptr[uint16]](&kpc_bu[0]), 32)
+                call_up_take(&kpc_bu[0], 32)
+            if (b * 172) / 1000 != ((b + 1) * 172) / 1000:
+                call_up_in(&kpc_b16[0], 256)
+                call_tick(256, 44100)
+                call_mix(&kpc_bbuf[0], 256)
+            b = b + 1
+        s = s + 1
+    c1: uint32 = mmio_read32(0x40001004)
+    mmio_write32(0x40001000, 0)
+    call_on = was
+    call_mic_rate = wr
+    cpu_irq_restore(irq)
+    kpc_bench = cast[uint64](c0 - c1) * 40 / sec
+
+
+def _mode(s: Ptr[DtIn], hz: Ptr[uint32]) -> int32:
+    ok: uint32 = 0
+    if dt_word(s, "silence") != 0:
+        return 0
+    if dt_word(s, "mark") != 0:
+        return 2
+    if dt_word(s, "tone") != 0:
+        v: uint64 = dt_num(s, 0, &ok)
+        if ok == 0 or v == 0 or v > 3900:
+            return -1
+        hz[0] = cast[uint32](v)
+        return 1
+    return -1
+
+
+def _wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    ok: uint32 = 0
+    hz: Array[1, uint32]
+    hz[0] = 0
+    if dt_word(&s, "ppm") != 0:
+        neg: uint32 = 0
+        if dt_word(&s, "slow") != 0:
+            neg = 1
+        elif dt_word(&s, "fast") == 0:
+            return dt_fail(-22, "pcm model: ppm fast|slow 0..2000")
+        v: uint64 = dt_num(&s, 0, &ok)
+        if ok == 0 or v > 2000:
+            return dt_fail(-22, "pcm model: ppm fast|slow 0..2000")
+        kpc_ppm = cast[int64](v)
+        if neg != 0:
+            kpc_ppm = 0 - kpc_ppm
+    elif dt_word(&s, "down") != 0:
+        m: int32 = _mode(&s, &hz[0])
+        if m < 0:
+            return dt_fail(-22, "pcm model: down silence|tone HZ|mark")
+        irq: uint32 = cpu_irq_save()
+        kpc_dmode = cast[uint32](m)
+        kpc_dstep = cast[uint32](cast[uint64](hz[0]) * 4294967296 / 8000)
+        kpc_dsent = 0
+        kpc_dmark_t = 0
+        kpc_dmark_seen = 0
+        cpu_irq_restore(irq)
+    elif dt_word(&s, "mic") != 0:
+        m2: int32 = _mode(&s, &hz[0])
+        if m2 < 0:
+            return dt_fail(-22, "pcm model: mic silence|tone HZ|mark")
+        irq2: uint32 = cpu_irq_save()
+        kpc_mmode = cast[uint32](m2)
+        kpc_mhz = hz[0]
+        kpc_umark_t = 0
+        kpc_umark_seen = 0
+        cpu_irq_restore(irq2)
+    elif dt_word(&s, "measure") != 0:
+        irq3: uint32 = cpu_irq_save()
+        kpc_up_x = 0
+        kpc_up_n = 0
+        kpc_up_peak = 0
+        kpc_dn_x = 0
+        kpc_dn_n = 0
+        kpc_dn_peak = 0
+        kpc_meas = 1
+        cpu_irq_restore(irq3)
+    elif dt_word(&s, "bench") != 0:
+        sec: uint64 = dt_num(&s, 0, &ok)
+        if ok == 0 or sec == 0 or sec > 60 or call_on != 0:
+            return dt_fail(-22, "pcm model: bench SECONDS (1..60), after a call")
+        _bench(sec)
+    else:
+        return dt_fail(-22, "pcm model: ppm, down, mic, measure or bench")
+    return cast[int64](n)
+
+
+def kpc_start():
+    pcm_init(_pins)
+    call_init(pcm_start, pcm_stop)
+    call_mic(_kmic_start, _kmic_stop)
+    cast[Ptr[volatile uint8]](cast[uint64](0xE000E400 + 10))[0] = cast[uint8](0x80)
+    mmio_write32(0xE000E100, cast[uint32](1) << 10)
+    cast[Ptr[volatile uint8]](cast[uint64](0xE000E400 + 22))[0] = cast[uint8](0x80)
+    cast[Ptr[volatile uint8]](cast[uint64](0xE000E400 + 23))[0] = cast[uint8](0x80)
+    mmio_write32(0xE000E100, (cast[uint32](1) << 22) | (cast[uint32](1) << 23))
+    devtree_add("model/pcm", cast[uint64](&_rd), cast[uint64](&_wr), 0)

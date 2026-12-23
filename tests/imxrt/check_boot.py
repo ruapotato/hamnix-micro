@@ -239,7 +239,10 @@ def main(argv):
     check(vec[16 + uirq] == syms['board_usb1_handler'] | 1, 'IRQ %d (USB_OTG1_IRQn) is the USB device controller\'s handler (board_usb1_handler)' % uirq)
     mirq = hdr.irqs['LPUART5_IRQn']
     check(vec[16 + mirq] == syms['eia2_irq_handler'] | 1 and syms['eia2_irq_handler'] != syms['irq_default_handler'], 'IRQ %d (LPUART5_IRQn) is the modem line\'s handler (eia2_irq_handler, boards/teensy41/modem.ad)' % mirq)
-    others = set(vec[16 + i] for i in range(nvec - 16) if i != irq and i != girq and i != dma and i != uirq and i != mirq)
+    d1, d2 = hdr.irqs['DMA1_DMA17_IRQn'], hdr.irqs['DMA2_DMA18_IRQn']
+    check(vec[16 + d1] == syms['dma1_irq_handler'] | 1 and vec[16 + d2] == syms['dma2_irq_handler'] | 1 and syms['dma1_irq_handler'] != syms['irq_default_handler'],
+          'IRQ %d and %d (DMA1_DMA17_IRQn, DMA2_DMA18_IRQn) are the call\'s PCM DMA handlers (soc/imxrt1062/pcm.ad)' % (d1, d2))
+    others = set(vec[16 + i] for i in range(nvec - 16) if i not in (irq, girq, dma, uirq, mirq, d1, d2))
     check(others == {syms['irq_default_handler'] | 1}, 'every other interrupt goes to irq_default_handler (reported as unexpected)')
 
     # ---- HEX file

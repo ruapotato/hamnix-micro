@@ -6,9 +6,10 @@
 # offsets), DMAMUX's CHCFG.  A hardware request of a source (mdm_request,
 # from a peripheral model) is served by the channel whose CHCFG routes that
 # source with ENBL and whose ERQ bit is set: one minor loop of NBYTES, read
-# from SADDR in SSIZE units (memory, read directly) and written to DADDR in
-# DSIZE units (through mdm_wr_fn: the address map of
-# tests/imxrt/models/reg.ad), the addresses moved by SOFF / DOFF, CITER
+# from SADDR in SSIZE units (memory read directly; a peripheral's register,
+# 0x40000000 to 0x5FFFFFFF, through mdm_rd_fn when it is set: the address
+# map of tests/imxrt/models/reg.ad) and written to DADDR in DSIZE units
+# (through mdm_wr_fn: the same map), the addresses moved by SOFF / DOFF, CITER
 # counted down.  At CITER = BITER / 2 with INTHALF, and at 0 with INTMAJOR,
 # the channel's INT bit is set and mdm_irq_fn(channel) raised; at 0 the
 # addresses take SLAST / DLAST_SGA, CITER = BITER again, CSR.DONE.
@@ -27,6 +28,8 @@ mdm_irqs: uint64 = 0                 # interrupts raised
 mdm_unrouted: uint64 = 0             # requests no enabled channel took
 mdm_unsupported: uint64 = 0
 mdm_wr_fn: Fn[int32, uint64, uint32, uint32]   # (address, value, bytes)
+mdm_rd_fn: Fn[uint32, uint64, uint32]          # (address, bytes)
+mdm_rd_set: uint32 = 0
 mdm_irq_fn: Fn[int32, uint32]
 mdm_irq_set: uint32 = 0
 
@@ -181,11 +184,17 @@ def mdm_request(src: uint32) -> int32:
     tmp: Array[64, uint8]
     k: uint32 = 0
     while k < nb:
-        p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](sa))
         j: uint32 = 0
-        while j < ss:
-            tmp[k + j] = p[j]
-            j = j + 1
+        if mdm_rd_set != 0 and sa >= 0x40000000 and sa < 0x60000000:
+            rv: uint32 = mdm_rd_fn(cast[uint64](sa), ss)
+            while j < ss:
+                tmp[k + j] = cast[uint8]((rv >> (8 * j)) & 255)
+                j = j + 1
+        else:
+            p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](sa))
+            while j < ss:
+                tmp[k + j] = p[j]
+                j = j + 1
         sa = cast[uint32](cast[int64](sa) + soff)
         k = k + ss
     k = 0

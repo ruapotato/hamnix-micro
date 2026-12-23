@@ -11,8 +11,8 @@ headphone jack. Part A is what was built and how it is tested; A.10 is
 MP3 (added 2026-12-02: minimp3 ported to Adder, bit for bit against the C
 in the emulator). A.11 is the mixer (added 2026-12-13: several players at
 once, each open of `/dev/audio` a stream; emulator only), A.12 the design
-of recording for v2's microphone (not built), A.13 the design of a
-call's sound for the phone (not built; [`phone.md`](phone.md)). Part B, sections 1 to 6, is
+of recording for v2's microphone (not built), A.13 a call's sound for
+the phone (path A built 2026-12-23, emulator only; [`phone.md`](phone.md)). Part B, sections 1 to 6, is
 the design note of 2026-11-27, kept as written (where the build went
 another way, A.9 says so). The nRF52840 has no audio.
 
@@ -522,7 +522,185 @@ to slot in without a new file:
   its DMA channel, echo (the speaker into the microphone) and a `rec`
   program (`rec -o x.wav -t SECONDS`).
 
-### A.13 Call audio: the design for the phone (not built)
+### A.13 Call audio: path A built (2026-12-23, emulator only)
+
+The tablet is to become a phone ([`phone.md`](phone.md)). What the other
+side says comes out of the same speaker or headphones as Music, a book and
+the chime, and the microphone goes to the modem. **Path A below is built
+and tested in the emulators** (`drivers/audio/call.ad`,
+`soc/imxrt1062/pcm.ad`, `soc/imxrt/sai.ad`'s receiver and slave mode, the
+Teensy's pins in `boards/teensy41/modem.ad`); no modem is here yet (the
+EG25-G Mini PCIe card, about a month away), the v1 tablet has no
+microphone, and nothing of it has run on a chip. Path B (analogue, through
+a codec) stays a design, after it. The design as it was written before the
+build is kept at the end of this section, with where the build went
+another way and why.
+
+**A. The modem's PCM pins on SAI2.** The EG25-G gives the call as 16-bit
+linear mono PCM at 8000 frames a second on its PCM pins (its hardware
+design V1.0, 3.7, "primary mode": short frame sync, data driven on the
+clock's rising edge and sampled on its falling edge, the MSB in the bit
+after the sync pulse, 2048 kHz, master or slave). The module is the
+clock's master (its default); the Teensy's SAI2 is the slave both ways.
+
+```
+ modem PCM_OUT --SAI2 RX (slave, synchronous to TX)--eDMA ch 1--> pcm_rx 2 x 32
+     --interrupt each 4 ms--> call_down --> the down ring (512 frames) --audio_fill: call_tick + call_mix,
+     interpolated 8 kHz -> the output's rate, at `call vol`, summed with what plays (turned down to `call duck`)--> SAI3/MQS
+ microphone (a board's, call_mic; none on v1) --call_up_in, blocks at the output's rate--> 47-tap low-pass,
+     linear interpolation to 8 kHz --> the up ring (512) --call_up_take--> pcm_tx 2 x 32 --eDMA ch 2--> SAI2 TX --> modem PCM_IN
+```
+
+| Piece | File | |
+|--|--|--|
+| the call's sound: rings, steering, the low-pass, `call ...` | `drivers/audio/call.ad` | board-independent; no kernel heap |
+| the mixer's part | `drivers/audio/audio.ad` | `audio_fill` asks `call_tick` / `call_mix` each block; `call` lines of `/dev/audioctl` |
+| SAI2 + two eDMA channels + their interrupts | `soc/imxrt1062/pcm.ad` | IRQ 1 (receive), IRQ 2 (transmit) |
+| SAI receiver, both sides as slave | `soc/imxrt/sai.ad` (`sai_pcm_*`) | `edma_ring16_in` in `soc/imxrt/edma.ad` |
+| the pins, the registration | `boards/teensy41/modem.ad` | pins 2-5, untouched until the first call |
+| phoned | `user/progs/phoned.ad`, `lib/phone/at.ad` | `call on` / `call off` with the call; `AT+QDAI` at set-up |
+
+- **phoned drives it.** When a call is connected (or held) phoned writes
+  `call on` to `/dev/audioctl`; when it has ended, `call off`. The
+  service's definition gives it back if phoned ends in a call (`release:
+  /dev/audioctl call off`); started again, phoned finds the call and turns
+  the sound on again. `phone mute on` writes `call mute on` (silence to
+  the modem, from the driver) as well as asking the modem (`AT+CMUT=1`).
+  At set-up phoned reads `AT+QDAI?` and, if it is not `1,0,0,4,0,0,1,1`
+  (PCM out on the pins, "customer defined"; the module master; short
+  sync; 2048 kHz; 16-bit linear; 8 kHz), writes that once; the module
+  takes it at its next start ([AT] 12.7). `/phone/status` shows `pcm
+  3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1` until then, or `... refused`.
+- **`/dev/audioctl`** has a line for the call, and takes `call on|off`,
+  `call vol N` (the call's own volume, a square law as `vol`; the master
+  volume does not apply to it), `call duck N` (what plays meanwhile is
+  turned down to that, 30 = -21 dB, ramped as a stream's volume is), `call
+  mute on|off` (it ends with the call):
+
+  ```
+  call on rate 8000 vol 100 duck 30 mute off mic 44100 down 57216 played 55522 up 57216 fill 96 112 ms 13 14 ppm 217 -173 dry 0 0 over 1344 0 errors 0
+  ```
+
+  `mic`: the microphone's rate, `off`, or `none` on a board without one;
+  `down`/`up`: frames from and to the modem; `fill`: frames in each ring;
+  `ms`: their smoothed fill as time; `ppm`: the drift each side has found
+  between the modem's clock and PLL4; `dry`, `over`: times a ring ran dry,
+  frames it had no room for (each side); `errors`: the SAI's and DMA's.
+  A board without the PCM interface refuses `call on` (EIO).
+- **The output runs while a call lasts**, at 44.1 kHz at least (the
+  microphone runs at the output's rate, one PLL4, and the low-pass is made
+  for 44.1 to 48 kHz): an output at a lower rate (a 22.05 kHz file just
+  played) is restarted at 44.1 kHz when the call begins, and a stream at
+  another rate is resampled meanwhile instead of restarting the output.
+- **Two clocks, steered.** The modem's frames come at the network's time,
+  the output and the microphone run on PLL4. Each ring is kept at 112
+  frames (14 ms) by its resampling step: a proportional and integral
+  control of the ring's smoothed fill (0.19 s), so the integral part finds
+  the drift and the fill comes back to the target whatever it is (up to
+  2 %). What comes while the output does not take it (its restart) is
+  dropped down to the target, not played late. In the driver test the
+  modem's clock 200 ppm fast and 200 ppm slow, 18 s each: the 500 Hz the
+  modem sends comes out at 500.06 Hz and 499.87 Hz at its level, the
+  steering finds the drift within 40 ppm on each side (fast: +201 ppm
+  down, -195 ppm up), neither ring ran dry or over.
+- **The low-pass** before 8 kHz: 47 taps (Q15, symmetric: 24 multiplies),
+  a Hamming-windowed sinc, cut-off 3300 Hz at 44.1 kHz (-3.5 dB at 3 kHz,
+  -16 dB at 4 kHz, -60 dB from 5 kHz; worked out with numpy-free Python,
+  the taps in `call.ad`); a 6 kHz tone of 10000 reaches the modem at 18
+  (-55 dB). Then linear interpolation between two filtered samples at the
+  fractional position. Up-sampling 8 kHz to the output is the mixer's
+  linear interpolation (its images above 4 kHz not filtered).
+- **No microphone yet.** v1 has none; without one (or muted) silence goes
+  up, and nothing is counted dry. A board with one gives `call_mic(start,
+  stop)`: started at the output's rate, its interrupt hands `call_up_in`
+  blocks of mono samples of any size (A.12's capture side, when it is
+  built, is that interrupt). Tested with a model microphone (a tone and a
+  marker) in the driver test and the kit's emulator.
+- **Latency** (a marker after silence, the modem's frame to the output's
+  pin, and the microphone's sample to the modem): 21.6 / 22.2 ms in the
+  driver test, 21.1 / 21.4 ms in the kit's emulator (its clocks tick every
+  0.5 ms). The rings' 14 ms are most of it; the rest are the DMA halves
+  (4 ms), the output's other half buffer (5.8 ms) and the SAI's FIFO
+  (transmit watermark 8 words, receive 0: every frame is moved at once).
+- **CPU** (`/dev/model/pcm bench`, instructions under `-icount`, the
+  interrupts' work for one second of a call: 8000 frames each way, 44.1 kHz
+  out, the microphone at 44.1 kHz): 6.5 M instructions, **1.1 % of 600
+  MHz**; most of it the low-pass (4.2 M; it was 8.7 M before the taps'
+  symmetry and a history kept twice over, so a window is never split), the
+  mix 2.1 M, the rest 0.2 M. The DMA interrupts' own work (500 a second)
+  is not in it.
+- **Memory** (Teensy): 3.9 KB more kernel .bss (the two rings 2 KB, the
+  DMA halves 256 bytes, the history 256 bytes, `/dev/audioctl`'s text 1 KB
+  now in .bss instead of the reader's stack, state), no heap; 8.3 KB more
+  kernel code (call.ad, pcm.ad, the SAI receiver, the mixer's and
+  audioctl's part); phoned +0.8 KB.
+- **Tests.** `tests/imxrt/drvtest.sh` (`test_pcm`, 13 checks): SAI2 and the
+  eDMA set up and torn down against the SAI2 model
+  (`tests/imxrt/models/sai_pcm_model.ad`: both sides, their FIFOs and DMA
+  requests, frames made by the modem's clock, the configuration the
+  module's primary mode needs checked at every frame); whole calls with
+  the clocks 200 ppm apart both ways; the latency; a 6 kHz tone; mute.
+  `tests/imxrt/kitcall.sh` (`make test-teensy`, 18 checks): the kit's
+  system with phoned and the emulated EG25-G (`tests/phone/modem.py`
+  starts and stops its PCM clock with the call: 0xFF A / a on its wire,
+  only while `AT+QDAI` makes it the master) on the SAI2 model
+  (`tests/imxrt/kitsys/pcmkit.ad`): phoned sets `AT+QDAI`, a call dialled
+  and answered turns the sound on, 500 Hz down and 1000 Hz up at their
+  rates and levels, the clocks 150 ppm apart (and the kit's own emulated
+  clocks as they go: both sides find the same drift), mute, music under
+  the call turned down to 0.09, the latency, phoned killed in the call
+  (released, then on again), the cost, hung up. The PC tests: phoned's
+  `AT+QDAI` taken once and refused once (`qdai lock`, the manual's note 7).
+- **Levels**: the card's PCM pins are 1.8 V, the Teensy's 3.3 V: a level
+  translator on the four lines (the wiring:
+  [`boards/teensy41.md`](boards/teensy41.md)).
+- **For the first day with a module**: `call sync early|late` and `call
+  edge rise|fall` set the SAI's bit timing at the next `call on` (its
+  figure read as sync early, data on the rising edge); `peak` in the call
+  line is the loudest sample each way since the line was last read, a
+  meter that needs no ears. [`phone.md`](phone.md) 13 C.
+- **Not done**: echo cancellation (the loudspeaker into the microphone),
+  noise suppression, sidetone (the module's `AT+QSIDET` may do it on its
+  side), 16 kHz (wideband: only for Quectel's ALC5616 codec, the manual's
+  note 6), a better up-sampler than linear, the FIR in the M7's DSP
+  instructions (SMLAD: about half its time), the headset and speaker route
+  (below).
+
+**Where the build went another way than the design written before it**
+(the design follows, as it was):
+
+1. *"The call is a stream (`stream ID vol N`)."* It is an input of the
+   mixer of its own (`call.ad`), not one of the four player slots: a call
+   must never be refused because four players hold the slots, its writer
+   is an interrupt with no process or open file (what a stream is keyed
+   by), and it needs the steering, which a stream does not have. Its
+   volume is `call vol`.
+2. *"The microphone is A.12's capture side."* A.12 is not built (no
+   microphone on v1): `call.ad` has a small interface of its own
+   (`call_mic`, `call_up_in`), which A.12's capture interrupt will feed.
+3. *"The two clocks ... steered by the ring's fill."* A proportional
+   control alone settles off the target by about 3 frames per 200 ppm and
+   was too slow or too jumpy for the kit's emulated clocks: built as a
+   proportional and integral control, its fill measured once a block
+   whatever the microphone's block size (measured at every 22-sample block
+   of the kit's microphone model the integral wandered by 800 ppm).
+4. *The rate*: not in the design; found in the kit test: after a 22.05
+   kHz file the output kept that rate for the call, which halves the
+   low-pass's cut-off. The output now runs at 44.1 kHz at least in a call.
+5. *phone.md section 8 and 13 suggested `AT+QDAI=1,1,0,1,0,0,1,1`* (the
+   module as slave at 256 kHz, the Teensy the master). Not taken: the
+   module as master is its default, so the pins carry the call even if
+   the firmware refuses the command, which the manual says R07 firmware
+   (`EG25GGBR07...`, what the card is expected to have) may do (12.7, note
+   7: "support automatically matching codec drivers, thus you cannot
+   configure the digital audio interface with this command"). With the
+   module as master the Teensy's side follows the network's clock and does
+   the steering; a slave module would have to do it on its side, which
+   its manual does not describe. Whether the default (`3,...`: its own
+   codec on I2C) clocks the pins with no codec there is for the real card
+   (phone.md 13).
+
+*The design as written on 2026-12-14:*
 
 The tablet is to become a phone ([`phone.md`](phone.md)): calls connect
 today and nothing is heard. What the other side says has to come out of

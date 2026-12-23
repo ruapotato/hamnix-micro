@@ -48,7 +48,10 @@ hmicro_vectors:
         .endr
         .word   model_timer_handler     /* IRQ 8: TIMER0 (weak): the kit
                                            test's sound clock             */
-        .rept   4                       /* external interrupts 9..12      */
+        .word   irq_default_handler     /* IRQ 9                          */
+        .word   model_pcm_timer_handler /* IRQ 10: the dual timer (weak):
+                                           the kit test's modem PCM clock  */
+        .rept   2                       /* external interrupts 11, 12     */
         .word   irq_default_handler
         .endr
         .word   lan9118_irq_handler     /* IRQ 13 (weak): the LAN9118
@@ -65,7 +68,15 @@ hmicro_vectors:
         .word   model_uart3_rx_handler  /* IRQ 18: UART3 receive (weak): the
                                            kit test's wire to the modem    */
         .word   model_uart3_tx_handler  /* IRQ 19: UART3 transmit (weak)  */
-        .rept   12                      /* external interrupts 20..31     */
+        .rept   2                       /* external interrupts 20, 21     */
+        .word   irq_default_handler
+        .endr
+        .word   dma1_irq_handler        /* IRQ 22 (weak): the kit test's
+                                           eDMA model raises the Teensy's
+                                           DMA channel 1 interrupt here (a
+                                           call's sound from the modem)    */
+        .word   dma2_irq_handler        /* IRQ 23 (weak): channel 2 (to it) */
+        .rept   8                       /* external interrupts 24..31     */
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors

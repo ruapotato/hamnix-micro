@@ -93,3 +93,29 @@ def edma_ack(dma: uint64, ch: uint32) -> uint32:
         reg_wr(dma + DMA_ERR, b)
         return 1
     return 0
+
+
+# Channel `ch` moves 16-bit samples from the register at `reg` round and
+# round into `bytes` (a multiple of 4) at `buf`, one a request of source
+# `src`, with an interrupt at each half.  Not started (edma_start).
+def edma_ring16_in(dma: uint64, mux: uint64, ch: uint32, src: uint32, reg: uint64, buf: uint64, bytes: uint32):
+    edma_stop(dma, mux, ch)
+    t: uint64 = _tcd(dma, ch)
+    n: uint32 = bytes / 2
+    reg_wr(t + DMA_TCD_SADDR, cast[uint32](reg))
+    reg_wr16(t + DMA_TCD_SOFF, 0)
+    reg_wr16(t + DMA_TCD_ATTR, (1 << DMA_ATTR_SSIZE_SHIFT) | 1)
+    reg_wr(t + DMA_TCD_NBYTES_MLNO, 2)
+    reg_wr(t + DMA_TCD_SLAST, 0)
+    reg_wr(t + DMA_TCD_DADDR, cast[uint32](buf))
+    reg_wr16(t + DMA_TCD_DOFF, 2)
+    reg_wr16(t + DMA_TCD_CITER_ELINKNO, n)
+    reg_wr(t + DMA_TCD_DLAST_SGA, cast[uint32](0 - cast[int32](bytes)))
+    reg_wr16(t + DMA_TCD_CSR, DMA_CSR_INTHALF | DMA_CSR_INTMAJOR)
+    reg_wr16(t + DMA_TCD_BITER_ELINKNO, n)
+    reg_wr(mux + DMAMUX_CHCFG + cast[uint64](ch) * 4, (src & DMAMUX_CHCFG_SOURCE) | DMAMUX_CHCFG_ENBL)
+
+
+# The address the channel writes next.
+def edma_daddr(dma: uint64, ch: uint32) -> uint32:
+    return reg_rd(_tcd(dma, ch) + DMA_TCD_DADDR)

@@ -293,7 +293,7 @@ def main(fdir, font, shell, mlog, audio):
     check(len(sv) > 0 and re.match(r'^phoned  state=running  ns=init  pid=\d+  restart=on-failure  restarts=0 .* exec=/bin/phoned', sv[0]),
           'phoned was started by the boot shell, as a service: the card has etc/phone.conf (%r)' % sv[:1])
     st0 = part('kp-status', 14)
-    check(st0[:8] == ['modem ready', 'model Quectel, EG25', 'sim ready', 'reg home', 'operator T-Mobile', 'signal 4 -73 dBm', 'volte yes', 'battery 87 3950 mV'] and 'profile Commercial-TMO_VoLTE' in st0 and 'pcm 3,0,0,4,0,0,1,1' in st0,
+    check(st0[:8] == ['modem ready', 'model Quectel, EG25', 'sim ready', 'reg home', 'operator T-Mobile', 'signal 4 -73 dBm', 'volte yes', 'battery 87 3950 mV'] and 'profile Commercial-TMO_VoLTE' in st0 and 'pcm 3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1' in st0,
           '/phone/status of the emulated EG25-G: ready, home, volte yes, its carrier profile and digital audio interface')
     check('qsclk 1' in modem and 'line dtr 0' in modem and 'line dtr 1' in modem and not any(l.startswith('asleep') for l in modem),
           'sleep on (phone.conf): AT+QSCLK=1 in the set-up; DTR was taken away %d times and given back before every word to the modem: it never lost a byte asleep' % modem.count('line dtr 0'))

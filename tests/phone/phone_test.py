@@ -43,7 +43,7 @@ PROFILE = os.environ.get("PHONE_TEST_PROFILE") or ("generic" if len(sys.argv) < 
 Q = PROFILE == "quectel"
 # /phone/status with nothing going on
 STATUS = ["modem ready", "model Quectel, EG25" if Q else "model Emulated Modem, HM-AT1", "sim ready", "reg home", "operator T-Mobile", "signal 4 -73 dBm", "volte yes" if Q else "volte unknown",
-          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1"] if Q else []) + ["unread 0", "missed 0"]
+          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1"] if Q else []) + ["unread 0", "missed 0"]
 fails = 0
 
 

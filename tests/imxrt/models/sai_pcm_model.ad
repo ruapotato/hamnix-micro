@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# SAI model for a modem's PCM interface (RT1060 RM, SAI chapter; NXP's
+# I2S_Type), as SAI2 in soc/imxrt1062/pcm.ad: the transmitter and the
+# receiver with their registers as written, a 32-word FIFO each, and frames
+# made by the other side's clock (msp_frame, called by the modem's model at
+# each frame sync): the transmitter sends one word off its FIFO (an empty
+# FIFO sends 0 and sets FEF, counted), the receiver puts the modem's word
+# into its FIFO (a full one loses it and sets FEF, counted).  After each
+# frame the FIFOs' requests are served: while a side, its DMA request (FRDE)
+# and the source in the eDMA model are enabled, the transmitter asks while
+# its FIFO holds TFW words or fewer, the receiver while its holds more
+# than RFW (msp_req_fn, wired by tests/imxrt/models/reg.ad to the eDMA
+# model, with the DMAMUX source: 21 receive, 22 transmit).
+#
+# msp_cfg_ok() says whether both sides are set up as the modem's primary
+# mode needs (the EG25-G's hardware design 3.7): the clock's slave (BCD 0,
+# FSD 0), the transmitter asynchronous and the receiver synchronous to it,
+# BCP 0 (drive on the rising edge, sample on the falling), a one-bit sync
+# (SYWD 0), active high (FSP 0) and early (FSE 1), one word a frame (FRSZ
+# 0) of 16 bits (W0W 15, FBT 15), MSB first, data channel 0.  Frames made
+# while it is not are counted (msp_badcfg); in synchronous mode the
+# receiver takes nothing while the transmitter is off (as the manual says).
+
+msp_tcsr: uint32 = 0
+msp_rcsr: uint32 = 0
+msp_tcr: Array[6, uint32]            # TCR1..TCR5 at [1]..[5]
+msp_rcr: Array[6, uint32]
+msp_tmr: uint32 = 0
+msp_rmr: uint32 = 0
+msp_tf: Array[32, uint32]
+msp_th: uint32 = 0
+msp_tn: uint32 = 0
+msp_rf: Array[32, uint32]
+msp_rh: uint32 = 0
+msp_rn: uint32 = 0
+msp_frames: uint64 = 0               # frames the modem's clock made
+msp_tx_frames: uint64 = 0            # ... while the transmitter was on
+msp_rx_frames: uint64 = 0            # ... while the receiver was on (and the transmitter: synchronous)
+msp_tx_empty: uint64 = 0
+msp_rx_full: uint64 = 0
+msp_tx_overflow: uint64 = 0          # words written to a full transmit FIFO
+msp_rx_underflow: uint64 = 0         # reads of an empty receive FIFO
+msp_requests: uint64 = 0
+msp_unserved: uint64 = 0
+msp_badcfg: uint64 = 0
+msp_req_fn: Fn[int32, uint32]        # (DMAMUX source): 1 served, 0 not
+msp_req_set: uint32 = 0
+
+
+def msp_reset():
+    msp_tcsr = 0
+    msp_rcsr = 0
+    i: uint32 = 0
+    while i < 6:
+        msp_tcr[i] = 0
+        msp_rcr[i] = 0
+        i = i + 1
+    msp_tmr = 0
+    msp_rmr = 0
+    msp_th = 0
+    msp_tn = 0
+    msp_rh = 0
+    msp_rn = 0
+    msp_frames = 0
+    msp_tx_frames = 0
+    msp_rx_frames = 0
+    msp_tx_empty = 0
+    msp_rx_full = 0
+    msp_tx_overflow = 0
+    msp_rx_underflow = 0
+    msp_requests = 0
+    msp_unserved = 0
+    msp_badcfg = 0
+
+
+def _tflags() -> uint32:
+    f: uint32 = 0
+    if msp_tn <= (msp_tcr[1] & 0x1F):
+        f = f | 0x10000                 # FRF
+    if msp_tn == 0:
+        f = f | 0x20000                 # FWF
+    return f
+
+
+def _rflags() -> uint32:
+    f: uint32 = 0
+    if msp_rn > (msp_rcr[1] & 0x1F):
+        f = f | 0x10000                 # FRF
+    if msp_rn == 32:
+        f = f | 0x20000                 # FWF (full)
+    return f
+
+
+def msp_rd(off: uint64) -> uint32:
+    if off == 0x8:
+        return msp_tcsr | _tflags()
+    if off >= 0xC and off <= 0x1C:
+        return msp_tcr[(off - 0x8) >> 2]
+    if off == 0x40:
+        return msp_tn << 16
+    if off == 0x60:
+        return msp_tmr
+    if off == 0x88:
+        return msp_rcsr | _rflags()
+    if off >= 0x8C and off <= 0x9C:
+        return msp_rcr[(off - 0x88) >> 2]
+    if off == 0xA0:                     # RDR0
+        if msp_rn == 0:
+            msp_rx_underflow = msp_rx_underflow + 1
+            return 0
+        v: uint32 = msp_rf[msp_rh]
+        msp_rh = (msp_rh + 1) % 32
+        msp_rn = msp_rn - 1
+        return v
+    if off == 0xC0:
+        return msp_rn
+    if off == 0xE0:
+        return msp_rmr
+    return 0
+
+
+def _csr(old: uint32, v: uint32) -> uint32:
+    keep: uint32 = old & 0xC0000         # FEF, SEF: write one to clear
+    keep = keep & (0xFFFFFFFF ^ (v & 0xC0000))
+    return (v & 0xF0000F03) | keep
+
+
+def msp_wr(off: uint64, v: uint32):
+    if off == 0x8:
+        if (v & 0x3000000) != 0:        # SR or FR: the FIFO empty
+            msp_th = 0
+            msp_tn = 0
+        msp_tcsr = _csr(msp_tcsr, v)
+        msp_serve()
+    elif off >= 0xC and off <= 0x1C:
+        msp_tcr[(off - 0x8) >> 2] = v
+    elif off == 0x20:
+        if msp_tn >= 32:
+            msp_tx_overflow = msp_tx_overflow + 1
+        else:
+            msp_tf[(msp_th + msp_tn) % 32] = v
+            msp_tn = msp_tn + 1
+    elif off == 0x60:
+        msp_tmr = v
+    elif off == 0x88:
+        if (v & 0x3000000) != 0:
+            msp_rh = 0
+            msp_rn = 0
+        msp_rcsr = _csr(msp_rcsr, v)
+        msp_serve()
+    elif off >= 0x8C and off <= 0x9C:
+        msp_rcr[(off - 0x88) >> 2] = v
+    elif off == 0xE0:
+        msp_rmr = v
+
+
+# Serve the FIFOs' DMA requests while they stand.
+def msp_serve():
+    k: uint32 = 0
+    while (msp_tcsr & 0x80000001) == 0x80000001 and msp_tn <= (msp_tcr[1] & 0x1F) and k < 40:
+        if msp_req_set == 0 or msp_req_fn(22) == 0:
+            msp_unserved = msp_unserved + 1
+            break
+        msp_requests = msp_requests + 1
+        k = k + 1
+    k = 0
+    while (msp_rcsr & 0x80000001) == 0x80000001 and msp_rn > (msp_rcr[1] & 0x1F) and k < 40:
+        if msp_req_set == 0 or msp_req_fn(21) == 0:
+            msp_unserved = msp_unserved + 1
+            break
+        msp_requests = msp_requests + 1
+        k = k + 1
+
+
+def _side_ok(c: Ptr[uint32], sync: uint32) -> uint32:
+    if (c[2] & 0x43000000) != sync:     # SYNC as asked, BCP 0, BCD 0
+        return 0
+    if (c[3] & 0x10000) == 0:           # data channel 0
+        return 0
+    if (c[4] & 0x1F1F1B) != 0x18:       # FRSZ 0, SYWD 0, MF, FSE, FSP 0, FSD 0
+        return 0
+    if ((c[5] >> 24) & 0x1F) != 15 or ((c[5] >> 16) & 0x1F) != 15 or ((c[5] >> 8) & 0x1F) != 15:
+        return 0
+    return 1
+
+
+def msp_cfg_ok() -> uint32:
+    return _side_ok(&msp_tcr[0], 0) & _side_ok(&msp_rcr[0], 0x40000000)
+
+
+# One frame of the modem's clock: `down` is the word the modem sends; the
+# word the transmitter sent comes back.
+def msp_frame(down: uint32) -> uint32:
+    msp_frames = msp_frames + 1
+    up: uint32 = 0
+    te: uint32 = msp_tcsr & 0x80000000
+    if te != 0:
+        msp_tx_frames = msp_tx_frames + 1
+        if msp_cfg_ok() == 0:
+            msp_badcfg = msp_badcfg + 1
+        if msp_tn == 0:
+            msp_tx_empty = msp_tx_empty + 1
+            msp_tcsr = msp_tcsr | 0x40000
+        else:
+            up = msp_tf[msp_th] & 0xFFFF
+            msp_th = (msp_th + 1) % 32
+            msp_tn = msp_tn - 1
+    if te != 0 and (msp_rcsr & 0x80000000) != 0:
+        msp_rx_frames = msp_rx_frames + 1
+        if msp_rn >= 32:
+            msp_rx_full = msp_rx_full + 1
+            msp_rcsr = msp_rcsr | 0x40000
+        else:
+            msp_rf[(msp_rh + msp_rn) % 32] = down & 0xFFFF
+            msp_rn = msp_rn + 1
+    msp_serve()
+    return up

@@ -22,7 +22,11 @@ given); --log gets a line for everything the phone side did ("dial N",
 the byte 0xFF and a letter (R: the reset line was pulsed; P, p: the supply
 on, off; D, d: DTR on, off): what the kit's emulator sends when the
 Teensy's driver moves those lines (tests/imxrt/kitsys/devices.ad).  The log
-gets "line reset", "line power 0|1", "line dtr 0|1".
+gets "line reset", "line power 0|1", "line dtr 0|1".  The other way, 0xFF
+and A or a: the modem's PCM clock starts or stops (a call is connected,
+or no longer, and AT+QDAI makes the module the master of the PCM clock:
+its second field 0); the kit's model of the PCM pins then sends and takes
+frames (docs/audio.md A.13).  Log: "pcm clock 1|0".
 
 Scenario commands (Modem.command):
     ring NUMBER             an incoming call (no number: withheld)
@@ -51,6 +55,7 @@ Scenario commands (Modem.command):
     fuzz SEED PER_MILLE     unsolicited lines and noise between the lines of answers
     smsfail N               the next N +CMGS fail (+CMS ERROR: 500)
     ims 0|1                 VoLTE registered or not (vendor commands)
+    qdai lock|unlock        AT+QDAI= refused with ERROR (the AT manual's note 7 on R07 firmware), or taken
     profile NAME            generic, simcom, quectel
     quit
 
@@ -177,6 +182,7 @@ class Modem:
         self.booting = False
         # what the module keeps over a restart (Quectel: "saved automatically")
         self.nvm = {"urcport": "usbat", "ims": 0, "mbn": 1, "autosel": 1, "qdai": "3,0,0,4,0,0,1,1", "qsimstat": 0, "ctzu": 0, "qcfg": {}}
+        self.qdai_locked = False
         self.live_ims = 0               # +QCFG "ims" and the profile as they were at the last start
         self.live_mbn = 1
         self.clock_off = 0.0            # +CCLK = host clock + this (seconds), or fixed below
@@ -949,8 +955,10 @@ class Modem:
         elif name == "+QDAI":                       # 12.7: in force after a restart
             if op == "?":
                 lines.append("+QDAI: %s" % self.nvm["qdai"])
+            elif self.qdai_locked:                  # its note 7: "Project software versions with R07 ... you cannot configure"
+                return self.err(cme=3)
             else:
-                self.nvm["qdai"] = arg
+                self.nvm["qdai_next"] = arg
                 self.log("qdai " + arg)
         elif name == "+QSCLK":                      # 13.5
             if op == "=":
@@ -990,8 +998,17 @@ class Modem:
             return self.err(cme=3)
         return None
 
+    # The module drives the PCM clock and sync (master: AT+QDAI's second
+    # field 0) while a call is connected.  (Whether the real one clocks
+    # between calls too is not in the manuals: docs/phone.md 13.)
+    def pcm_clock(self):
+        f = self.nvm["qdai"].split(",")
+        return self.powered and len(f) > 1 and f[1] == "0" and any(c.stat == 0 for c in self.calls)
+
     def restart(self):
         self.log("restart")
+        if "qdai_next" in self.nvm:
+            self.nvm["qdai"] = self.nvm.pop("qdai_next")
         self.gen += 1
         g = self.gen
         self.answer_due = 0.0
@@ -1217,6 +1234,8 @@ class Modem:
             self.smsfail = int(rest)
         elif c == "ims":
             self.ims = int(rest)
+        elif c == "qdai":
+            self.qdai_locked = rest.strip() == "lock"
         elif c == "profile":
             self.profile_name = rest.strip()
             self.p = PROFILES[self.profile_name]
@@ -1231,6 +1250,7 @@ class Link:
         self.path = path
         self.lines = lines
         self.esc = False                # the last byte was 0xFF (--lines)
+        self.pcm = False                # the PCM clock as last said (--lines)
         self.lock = threading.RLock()
         self.conn = None
         self.srv = None
@@ -1292,6 +1312,10 @@ class Link:
             with self.lock:
                 self.modem.advance(time.monotonic() - self.t0)
                 due = self.modem.next_due()
+                if self.lines and self.conn is not None and self.modem.pcm_clock() != self.pcm:
+                    self.pcm = not self.pcm
+                    self._send(b"\xffA" if self.pcm else b"\xffa")
+                    self.modem.log("pcm clock %d" % self.pcm)
             to = 0.2 if due is None else max(0.0, min(0.2, due - (time.monotonic() - self.t0)))
             rl = [self.wake_r] + ([self.conn] if self.conn is not None else [self.srv])
             r, _, _ = select.select(rl, [], [], to)

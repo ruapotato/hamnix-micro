@@ -31,7 +31,8 @@ from tests.imxrt.models.snvs_model import msn_rd, msn_wr
 from tests.imxrt.models.flexnor_model import mfn_rd, mfn_wr
 from tests.imxrt.models.cache_model import mc_in, mc_rd, mc_wr
 from tests.imxrt.models.usdhc_model import muh_rd, muh_wr
-from tests.imxrt.models.edma_model import mdm_rd, mdm_wr, mdm_rd16, mdm_wr16, mmx_rd, mmx_wr, mdm_request, mdm_wr_fn
+from tests.imxrt.models.edma_model import mdm_rd, mdm_wr, mdm_rd16, mdm_wr16, mmx_rd, mmx_wr, mdm_request, mdm_wr_fn, mdm_rd_fn, mdm_rd_set
+from tests.imxrt.models.sai_pcm_model import msp_rd, msp_wr, msp_req_fn, msp_req_set
 
 M_LPUART6: uint64 = 0x40198000
 M_LPUART5: uint64 = 0x40194000        # the same model as LPUART6 (one line at a time): the modem's line
@@ -50,6 +51,7 @@ M_GPT1: uint64 = 0x401EC000
 M_PWM1: uint64 = 0x403DC000
 M_ISPR: uint64 = 0xE000E200           # NVIC set-pending (the GPT driver pends its own interrupt)
 M_SAI3: uint64 = 0x4038C000
+M_SAI2: uint64 = 0x40388000           # the modem's PCM (sai_pcm_model.ad)
 M_DMA0: uint64 = 0x400E8000
 M_DMAMUX: uint64 = 0x400EC000
 M_TRNG: uint64 = 0x400CC000
@@ -83,7 +85,27 @@ def _sai_req() -> int32:
     return mdm_request(M_SRC_SAI3_TX)
 
 
+# a DMA request of SAI2's model (DMAMUX source 21 receive, 22 transmit)
+def _pcm_req(src: uint32) -> int32:
+    return mdm_request(src)
+
+
+def _dma_rd(addr: uint64, bytes: uint32) -> uint32:
+    if bytes == 2:
+        return reg_rd16(addr)
+    return reg_rd(addr)
+
+
 def _dma_wr(addr: uint64, v: uint32, bytes: uint32) -> int32:
+    if addr < 0x40000000 or addr >= 0x60000000:
+        # memory (a receive ring)
+        if bytes == 2:
+            cast[Ptr[uint16]](addr)[0] = cast[uint16](v)
+        elif bytes == 4:
+            cast[Ptr[uint32]](addr)[0] = v
+        else:
+            cast[Ptr[uint8]](addr)[0] = cast[uint8](v)
+        return 0
     if bytes == 2:
         reg_wr16(addr, v)
     elif bytes == 4:
@@ -99,7 +121,11 @@ def _audio_wire():
     m_audio_wired = 1
     msa_req_fn = _sai_req
     msa_req_set = 1
+    msp_req_fn = _pcm_req
+    msp_req_set = 1
     mdm_wr_fn = _dma_wr
+    mdm_rd_fn = _dma_rd
+    mdm_rd_set = 1
 
 
 # CCM_ANALOG registers have SET, CLR and TOG aliases at +4, +8, +0xC.
@@ -157,6 +183,9 @@ def reg_rd(addr: uint64) -> uint32:
     if addr >= M_SAI3 and addr < M_SAI3 + 0x100:
         _audio_wire()
         return msa_rd(addr - M_SAI3)
+    if addr >= M_SAI2 and addr < M_SAI2 + 0x100:
+        _audio_wire()
+        return msp_rd(addr - M_SAI2)
     if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
         _audio_wire()
         return mdm_rd(addr - M_DMA0)
@@ -229,6 +258,10 @@ def reg_wr(addr: uint64, v: uint32):
     if addr >= M_SAI3 and addr < M_SAI3 + 0x100:
         _audio_wire()
         msa_wr(addr - M_SAI3, v)
+        return
+    if addr >= M_SAI2 and addr < M_SAI2 + 0x100:
+        _audio_wire()
+        msp_wr(addr - M_SAI2, v)
         return
     if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
         _audio_wire()

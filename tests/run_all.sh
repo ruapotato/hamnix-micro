@@ -1953,7 +1953,7 @@ if [ "$MACHINE" = mps2-an500 ]; then
         python3 -I tests/phone/host_test.py $B/phonehost/phonehost --fuzz 1000 > $B/phone-host.txt 2>&1; phrc=$?
         cat $B/phone-host.txt
         nph="$(grep -c '^\[phone-host\] ok: ' $B/phone-host.txt)"
-        [ $phrc -eq 0 ] && [ "$nph" = 245 ] && ok "phone: the AT state machine and the SMS codec on the PC: $nph checks (the generic modem, SIMCom's, Quectel's EG25-G)" || bad "phone: the AT state machine and the SMS codec on the PC: status $phrc, $nph of 245 checks ok"
+        [ $phrc -eq 0 ] && [ "$nph" = 246 ] && ok "phone: the AT state machine and the SMS codec on the PC: $nph checks (the generic modem, SIMCom's, Quectel's EG25-G)" || bad "phone: the AT state machine and the SMS codec on the PC: status $phrc, $nph of 246 checks ok"
     else
         bad "phone: the PC build of lib/phone failed ($B/phonehost.log)"; cat $B/phonehost.log
     fi

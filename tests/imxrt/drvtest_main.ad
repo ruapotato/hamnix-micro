@@ -40,6 +40,9 @@ from soc.imxrt1062.trng import trng_init, trng_rd, trng_k, trng_errors
 from tests.imxrt.models.trng_model import tm_reset, tm_mctl, tm_gens, tm_words, tm_rstdef, tm_bad, tm_ungated, tm_fail, tm_dead
 from soc.imxrt1062.soc import clk_compute, clk_pfd, clk_regs, clk_freq, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, ccm_gate_on, ccm_gate_off, CCM_GATE_LPUART6, CCM_GATE_USDHC1, CLK_CACRR, CLK_CBCDR, CLK_CBCMR, CLK_CSCMR1, CLK_CSCDR1, CLK_CSCDR2, CLK_PLL_ARM, CLK_PLL_SYS, CLK_PLL_SYS_NUM, CLK_PLL_SYS_DENOM, CLK_PLL_USB1, CLK_PFD_480, CLK_PFD_528, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI
 
+from soc.imxrt1062.pcm import pcm_init, pcm_start, pcm_stop, dma1_irq_handler, dma2_irq_handler, pcm_rx_irqs, pcm_tx_irqs, pcm_dma_errors
+from drivers.audio.call import call_opt_early, call_opt_rise, call_init, call_mic, call_set, call_tick, call_mix, call_up_in, call_set_vol, call_on, call_mute, call_dt, call_dh, call_ut, call_uh, call_dppm, call_uppm, call_dint, call_uint, call_dry_dn, call_dry_up, call_over_dn, call_over_up, call_frames_dn, call_frames_up, call_errors, call_output_rate, call_mic_rate
+from tests.imxrt.models.sai_pcm_model import msp_reset, msp_frame, msp_cfg_ok, msp_tcsr, msp_rcsr, msp_tx_empty, msp_rx_full, msp_badcfg, msp_unserved, msp_tx_frames, msp_rx_frames, msp_rx_underflow, msp_tx_overflow
 from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_mem, lpuart_eia_up, lpuart_eia_irq, lpuart_eia_take, lpuart_eia_put, lpuart_eia_flow, lpuart_eia_baud, le_overruns, le_dropped, le_errors, le_peak, le_throttled, le_rx_n, le_tx_n, le_rx_bytes, le_tx_bytes, le_irqs, LE_RXRING, LE_RTS, LE_CTS, LE_DTR, LE_RESET, LE_POWER
 
 LPUART6_T: uint64 = 0x40198000
@@ -861,6 +864,309 @@ def test_snvs():
     msn_lag = 3
 
 
+# ---- a call's sound: SAI2 as the modem's PCM slave, the eDMA, drivers/audio/call.ad -----
+# The modem's clock makes frames (msp_frame) at 8 kHz times 1 + PPM / 10^6;
+# the output (44.1 kHz on PLL4) takes 256-frame blocks through call_tick and
+# call_mix, and the microphone gives 256-sample blocks at the same moments
+# (call_up_in); the eDMA model's interrupts are taken at once.  Time is
+# simulated in picoseconds.
+PC_OUT_PS: uint64 = 5804988662       # 256 frames at 44.1 kHz
+pc_acc: Array[512, int32]
+pc_mic: Array[256, int16]
+pc_sin16: Array[16, int32]           # 500 Hz at 8 kHz, amplitude 10000
+pc_mic_on: uint32 = 0
+pc_mic_rate: uint32 = 0
+pc_y1: float64 = 0.0                 # the microphone's oscillator
+pc_y2: float64 = 0.0
+pc_c: float64 = 0.0
+pc_s: float64 = 0.0                  # sin(w): the oscillator's start
+# what is measured
+pc_dn_x: uint64 = 0                  # sign changes of the output (after the warm-up)
+pc_dn_n: uint64 = 0                  # output frames counted
+pc_dn_peak: int32 = 0
+pc_up_x: uint64 = 0
+pc_up_n: uint64 = 0
+pc_up_peak: int32 = 0
+pc_up_wrong: uint64 = 0              # up frames the modem got that were not the microphone's tone's (silence while it plays)
+pc_dn_last: int32 = 0
+pc_up_last: int32 = 0
+pc_fill_lo: uint32 = 999
+pc_fill_hi: uint32 = 0
+pc_ufill_lo: uint32 = 999
+pc_ufill_hi: uint32 = 0
+pc_dmark_t: uint64 = 0               # ps: when the modem sent the marker
+pc_dmark_seen: uint64 = 0            # ps: when it is heard (0: not yet)
+pc_umark_t: uint64 = 0
+pc_umark_seen: uint64 = 0
+
+
+def _pc_irq(ch: uint32) -> int32:
+    if ch == 1:
+        dma1_irq_handler()
+    elif ch == 2:
+        dma2_irq_handler()
+    else:
+        dma0_irq_handler()
+    return 0
+
+
+def _pc_mic_start(rate: uint32) -> int32:
+    pc_mic_on = 1
+    pc_mic_rate = rate
+    return 0
+
+
+def _pc_mic_stop() -> int32:
+    pc_mic_on = 0
+    return 0
+
+
+def _pc_tone(f_c: float64, f_s: float64):
+    # y[n] = c y[n-1] - y[n-2], c = 2 cos(w): a sine of amplitude 10000
+    pc_c = f_c
+    pc_s = f_s
+    pc_y2 = 0.0
+    pc_y1 = 10000.0 * f_s
+
+
+# mode: 0 silence, 1 the tone (c given to _pc_tone), 2 a marker (+20000)
+def _pc_mic_block(mode: uint32, first: uint32):
+    k: uint32 = 0
+    while k < 256:
+        v: int32 = 0
+        if mode == 1:
+            y: float64 = pc_c * pc_y1 - pc_y2
+            pc_y2 = pc_y1
+            pc_y1 = y
+            v = cast[int32](y)
+        elif mode == 2:
+            v = 20000
+        pc_mic[k] = cast[int16](v)
+        k = k + 1
+    call_up_in(&pc_mic[0], 256)
+
+
+def _pc_sgn(v: int32) -> int32:
+    if v < 0:
+        return -1
+    return 1
+
+
+# Run `ps_total` picoseconds of the call from `t0`: the modem at `ppm`,
+# sending dmode (0 silence, 1 the 500 Hz tone, 2 the marker from the first
+# frame); the microphone in umode.  measure: count crossings and peaks.
+pc_t_m: uint64 = 0
+pc_t_o: uint64 = 0
+pc_mf: uint64 = 0
+
+
+def _pc_run(ps_total: uint64, ppm: int64, dmode: uint32, umode: uint32, measure: uint32):
+    pm: uint64 = cast[uint64](125000000 * 1000000 / (1000000 + ppm))
+    end: uint64 = pc_t_m + ps_total
+    if pc_t_o + ps_total > end:
+        end = pc_t_o + ps_total
+    first: uint32 = 1
+    dsent: uint32 = 0
+    while pc_t_m < end or pc_t_o < end:
+        if pc_t_m <= pc_t_o:
+            d: int32 = 0
+            if dmode == 1:
+                d = pc_sin16[cast[uint32](pc_mf & 15)]
+            elif dmode == 2:
+                if dsent < 40:
+                    d = 20000
+                    if dsent == 0:
+                        pc_dmark_t = pc_t_m
+                dsent = dsent + 1
+            up: int32 = cast[int32](cast[int16](cast[uint16](msp_frame(cast[uint32](d) & 0xFFFF))))
+            if umode == 2 and pc_umark_seen == 0 and up > 10000:
+                pc_umark_seen = pc_t_m
+            if measure != 0:
+                if _pc_sgn(up) != _pc_sgn(pc_up_last):
+                    pc_up_x = pc_up_x + 1
+                pc_up_last = up
+                pc_up_n = pc_up_n + 1
+                a: int32 = up
+                if a < 0:
+                    a = 0 - a
+                if a > pc_up_peak:
+                    pc_up_peak = a
+                f2: uint32 = call_ut - call_uh
+                if f2 < pc_ufill_lo:
+                    pc_ufill_lo = f2
+                if f2 > pc_ufill_hi:
+                    pc_ufill_hi = f2
+            pc_mf = pc_mf + 1
+            pc_t_m = pc_t_m + pm
+        else:
+            if pc_mic_on != 0:
+                if umode == 2 and pc_umark_t == 0:
+                    pc_umark_t = pc_t_o - PC_OUT_PS      # (the block's first sample was taken a block ago)
+                _pc_mic_block(umode, first)
+                first = 0
+            f: uint32 = call_dt - call_dh
+            if measure != 0:
+                if f < pc_fill_lo:
+                    pc_fill_lo = f
+                if f > pc_fill_hi:
+                    pc_fill_hi = f
+            call_tick(256, 44100)
+            k: uint32 = 0
+            while k < 512:
+                pc_acc[k] = 0
+                k = k + 1
+            call_mix(&pc_acc[0], 256)
+            k = 0
+            while k < 256:
+                v: int32 = pc_acc[2 * k]
+                if dmode == 2 and pc_dmark_seen == 0 and v > 10000:
+                    # it plays once the DMA reaches this half (a block from
+                    # now), k frames into it
+                    pc_dmark_seen = pc_t_o + PC_OUT_PS + cast[uint64](k) * 22675737
+                if measure != 0:
+                    if _pc_sgn(v) != _pc_sgn(pc_dn_last):
+                        pc_dn_x = pc_dn_x + 1
+                    pc_dn_last = v
+                    pc_dn_n = pc_dn_n + 1
+                    a2: int32 = v
+                    if a2 < 0:
+                        a2 = 0 - a2
+                    if a2 > pc_dn_peak:
+                        pc_dn_peak = a2
+                k = k + 1
+            pc_t_o = pc_t_o + PC_OUT_PS
+
+
+def _pc_clear():
+    pc_dn_x = 0
+    pc_dn_n = 0
+    pc_dn_peak = 0
+    pc_up_x = 0
+    pc_up_n = 0
+    pc_up_peak = 0
+    pc_fill_lo = 999
+    pc_fill_hi = 0
+    pc_ufill_lo = 999
+    pc_ufill_hi = 0
+
+
+def _pc_pins() -> int32:
+    return 0
+
+
+def _pc_call(ppm: int64) -> uint32:
+    pc_t_m = 0
+    pc_t_o = 1000000                    # (the output a microsecond behind)
+    pc_mf = 0
+    call_set(1)
+    call_output_rate(44100)
+    _pc_tone(1.9797349455598832, 0.14199431795762676)       # 2 cos(w), sin(w): 1000 Hz at 44.1 kHz
+    _pc_run(10000000000000, ppm, 1, 1, 0)       # 10 s to settle
+    _pc_clear()
+    d0: uint64 = call_dry_dn + call_dry_up + call_over_dn + call_over_up
+    _pc_run(8000000000000, ppm, 1, 1, 1)        # 8 s measured
+    d1: uint64 = call_dry_dn + call_dry_up + call_over_dn + call_over_up
+    # 500 Hz down: two sign changes a period, over pc_dn_n frames at 44.1 kHz
+    fdn: uint64 = pc_dn_x * 44100 / 2 * 1000 / pc_dn_n          # mHz
+    fup: uint64 = pc_up_x * 8000 / 2 * 1000 / pc_up_n
+    info("pcm: the output's 500 Hz tone, mHz", fdn)
+    info("pcm: the modem's 1000 Hz tone, mHz", fup)
+    info("pcm: down ring fill lowest", cast[uint64](pc_fill_lo))
+    info("pcm: down ring fill highest", cast[uint64](pc_fill_hi))
+    info("pcm: up ring fill lowest", cast[uint64](pc_ufill_lo))
+    info("pcm: up ring fill highest", cast[uint64](pc_ufill_hi))
+    r: uint32 = cast[uint32](d1 == d0 and fdn >= 498000 and fdn <= 502000 and pc_dn_peak >= 9800 and pc_dn_peak <= 10200 and pc_fill_lo >= 40 and pc_fill_hi <= 200)
+    r = r | (cast[uint32](fup >= 995000 and fup <= 1005000 and pc_up_peak >= 9000 and pc_up_peak <= 10800 and pc_ufill_hi <= 220) << 1)
+    call_set(0)
+    return r
+
+
+def test_pcm():
+    msp_reset()
+    mdm_reset()
+    mdm_irq_fn = _pc_irq
+    mdm_irq_set = 1
+    k: uint32 = 0
+    # 500 Hz at 8 kHz: 16 samples a period (10000 sin(2 pi k / 16))
+    pc_sin16[0] = 0
+    pc_sin16[1] = 3827
+    pc_sin16[2] = 7071
+    pc_sin16[3] = 9239
+    pc_sin16[4] = 10000
+    pc_sin16[5] = 9239
+    pc_sin16[6] = 7071
+    pc_sin16[7] = 3827
+    while k < 8:
+        pc_sin16[8 + k] = 0 - pc_sin16[k]
+        k = k + 1
+    check(cast[uint32](call_set(1) == -5 and call_on == 0), "pcm: `call on` without a PCM interface on the board: refused (-5)")
+    pcm_init(_pc_pins)
+    call_init(pcm_start, pcm_stop)
+    call_mic(_pc_mic_start, _pc_mic_stop)
+    call_set(1)
+    check(cast[uint32](msp_cfg_ok() == 1 and (msp_tcsr & 0x80000001) == 0x80000001 and (msp_rcsr & 0x80000001) == 0x80000001), "pcm: SAI2 set up as the modem's primary mode wants: both sides its clock's slave, the receiver synchronous, BCP 0, a one-bit early sync, one 16-bit word a frame MSB first; TE RE and their DMA requests on")
+    check(cast[uint32]((mdm_erq & 6) == 6 and mdm_chcfg[1] == (0x80000000 | 21) and mdm_chcfg[2] == (0x80000000 | 22) and (m_ccm[0x7C / 4] & 0x300000) == 0x300000), "pcm: eDMA channels 1 (DMAMUX source 21, SAI2 RX) and 2 (22, SAI2 TX) on; SAI2's clock gate on")
+    call_set(0)
+    check(cast[uint32]((msp_tcsr & 0x80000000) == 0 and (msp_rcsr & 0x80000000) == 0 and (mdm_erq & 6) == 0 and (m_ccm[0x7C / 4] & 0x300000) == 0), "pcm: `call off`: both sides off, the channels off, the gate off")
+    # the first day's knobs: `call sync late`, `call edge fall`
+    call_opt_early = 0
+    call_opt_rise = 0
+    call_set(1)
+    check(cast[uint32](msp_cfg_ok() == 0 and (reg_rd(0x40388000 + 0x18) & 0x8) == 0 and (reg_rd(0x40388000 + 0x98) & 0x8) == 0 and (reg_rd(0x40388000 + 0x10) & 0x2000000) != 0 and (reg_rd(0x40388000 + 0x90) & 0x2000000) != 0), "pcm: `call sync late` and `call edge fall`: FSE off and BCP on, both sides (the model, made to the module's figure, then finds them wrong)")
+    call_set(0)
+    call_opt_early = 1
+    call_opt_rise = 1
+    # a whole call, the modem's clock 200 ppm fast, then 200 ppm slow
+    r: uint32 = _pc_call(200)
+    check(r & 1, "pcm: a call, the modem's clock 200 ppm fast against PLL4: 8 s after 10 s: the 500 Hz tone the modem sends comes out at 500 Hz +-0.4 % at its level, the down ring steered (40..200 frames), never dry, never over")
+    check(r >> 1, "pcm: ... and up: the microphone's 1000 Hz at 44.1 kHz low-passed and taken to 8 kHz reaches the modem as 1000 Hz at its level, the up ring steered as well")
+    info("pcm: down drift found, ppm + 100000", cast[uint64](call_dint / 256 + 100000))
+    info("pcm: up drift found, ppm + 100000", cast[uint64](call_uint / 256 + 100000))
+    check(cast[uint32](call_dint / 256 >= 160 and call_dint / 256 <= 240 and call_uint / 256 <= -160 and call_uint / 256 >= -240 and pc_fill_lo >= 70 and pc_fill_hi <= 160), "pcm: ... the corrections found the drift: down +200 ppm, up -200 ppm (within 40); the down ring around its 112 frames")
+    r = _pc_call(-200)
+    check(cast[uint32](r == 3), "pcm: the same both ways with the modem's clock 200 ppm slow")
+    check(cast[uint32](call_dint / 256 <= -160 and call_dint / 256 >= -240 and call_uint / 256 >= 160 and call_uint / 256 <= 240), "pcm: ... down -200 ppm, up +200 ppm (within 40)")
+    check(cast[uint32](msp_tx_empty == 0 and msp_rx_full == 0 and msp_badcfg == 0 and msp_unserved == 0 and msp_rx_underflow == 0 and msp_tx_overflow == 0 and pcm_dma_errors == 0 and call_errors == 0), "pcm: the FIFOs never ran empty or over, every DMA request served, no error")
+    # latency: a marker each way after silence
+    pc_t_m = 0
+    pc_t_o = 1000000
+    call_set(1)
+    call_output_rate(44100)
+    _pc_run(1000000000000, 0, 0, 0, 0)
+    pc_dmark_t = 0
+    pc_dmark_seen = 0
+    pc_umark_t = 0
+    pc_umark_seen = 0
+    _pc_run(300000000000, 0, 2, 2, 0)
+    ld: uint64 = (pc_dmark_seen - pc_dmark_t) / 1000000
+    lu: uint64 = (pc_umark_seen - pc_umark_t) / 1000000
+    info("pcm: latency down, us (modem frame to the output's pin)", ld)
+    info("pcm: latency up, us (microphone sample to the modem)", lu)
+    check(cast[uint32](pc_dmark_seen != 0 and pc_umark_seen != 0 and ld >= 10000 and ld <= 40000 and lu >= 10000 and lu <= 40000), "pcm: latency each way 10..40 ms (the rings at 14 ms, the DMA halves, the output's other half)")
+    call_set(0)
+    # mute; a 6 kHz tone into the microphone is not passed (it would fold to 2 kHz)
+    call_set(1)
+    call_output_rate(44100)
+    pc_t_m = 0
+    pc_t_o = 1000000
+    _pc_tone(1.3126556142070365, 0.7544758509208144)        # 6000 Hz
+    _pc_run(1000000000000, 0, 0, 1, 0)
+    _pc_clear()
+    _pc_run(1000000000000, 0, 0, 1, 1)
+    p6: int32 = pc_up_peak
+    call_mute = 1
+    _pc_tone(1.9797349455598832, 0.14199431795762676)
+    _pc_run(200000000000, 0, 0, 1, 0)
+    _pc_clear()
+    _pc_run(500000000000, 0, 0, 1, 1)
+    info("pcm: a 6 kHz tone of amplitude 10000 into the microphone: the modem's peak", cast[uint64](p6))
+    check(cast[uint32](p6 <= 100 and pc_up_peak == 0), "pcm: a 6 kHz tone into the microphone reaches the modem 40 dB down or more (the low-pass before 8 kHz); muted, silence goes up")
+    call_mute = 0
+    call_set(0)
+    info("pcm: DMA interrupts, receive", pcm_rx_irqs)
+    info("pcm: DMA interrupts, transmit", pcm_tx_irqs)
+
+
 def main() -> int32:
     kputs("\nHamnix Micro i.MX RT driver test (register models, QEMU mps2-an500)\n")
     test_lpuart()
@@ -870,6 +1176,7 @@ def main() -> int32:
     test_lpi2c()
     test_lpspi()
     test_mqs()
+    test_pcm()
     test_trng()
     test_snvs()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")

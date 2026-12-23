@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the RT1062's PCM interface to a modem: SAI2 as the slave
+# of the modem's bit clock and frame sync, 16-bit mono at 8 kHz, both
+# directions by eDMA (docs/audio.md A.13, docs/phone.md section 7).
+#
+#   receive    SAI2 RDR0 --eDMA channel 1 (DMAMUX source SAI2 RX), 16 bits a
+#              request--> pcm_rx, 2 x PCM_BLOCK frames --interrupt at each
+#              half--> call_down (drivers/audio/call.ad)
+#   transmit   call_up_take --> pcm_tx, 2 x PCM_BLOCK --eDMA channel 2 (SAI2
+#              TX)--> SAI2 TDR0
+#
+# The modem's clock decides when frames come; nothing here makes a clock (no
+# PLL, no MCLK).  The board gives the pins (pcm_init).  The rings are in
+# DTCM (never cached, reachable by the eDMA).  UNTESTED ON HARDWARE: it runs
+# against tests/imxrt/models/sai_pcm_model.ad and edma_model.ad.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from soc.imxrt.sai import sai_pcm_setup, sai_pcm_enable, sai_pcm_stop, sai_pcm_errors, I2S_TDR, I2S_RDR
+from soc.imxrt.edma import edma_ring16, edma_ring16_in, edma_start, edma_stop, edma_saddr, edma_daddr, edma_ack
+from soc.imxrt1062.soc import ccm_gate_on, ccm_gate_off
+from drivers.audio.call import call_down, call_up_take, call_hw_error, call_opt_early, call_opt_rise
+
+SAI2_BASE: uint64 = 0x40388000
+PCM_DMA_BASE: uint64 = 0x400E8000    # unchecked: DMA0_BASE (the name is mqs.ad's)
+PCM_DMAMUX_BASE: uint64 = 0x400EC000 # unchecked: DMAMUX_BASE (the name is mqs.ad's)
+DMA1_DMA17_IRQ: uint32 = 1
+DMA2_DMA18_IRQ: uint32 = 2
+DMA_SRC_SAI2_RX: uint32 = 21         # kDmaRequestMuxSai2Rx
+DMA_SRC_SAI2_TX: uint32 = 22         # kDmaRequestMuxSai2Tx
+CCM_GATE_SAI2: uint32 = 0x0514       # kCLOCK_Sai2
+PCM_GATE_DMA: uint32 = 0x0506        # unchecked: CCM_GATE_DMA (kCLOCK_Dma; the name is mqs.ad's)
+PCM_CH_RX: uint32 = 1                # unchecked: policy, eDMA channel 1 (IRQ 1); channel 0 is the MQS output's
+PCM_CH_TX: uint32 = 2                # unchecked: policy, eDMA channel 2 (IRQ 2)
+PCM_BLOCK: uint32 = 32               # unchecked: policy, frames a DMA half (4 ms at 8 kHz)
+PCM_TX_WM: uint32 = 8                # unchecked: policy, a transmit request at 8 words or fewer (1 ms of the 32 the FIFO holds)
+PCM_RX_WM: uint32 = 0                # unchecked: policy, a receive request for every word (a frame waits in the FIFO for nothing)
+
+pcm_rx: Array[64, uint16]            # 2 x PCM_BLOCK
+pcm_tx: Array[64, uint16]
+pcm_on: uint32 = 0
+pcm_rx_irqs: uint64 = 0
+pcm_tx_irqs: uint64 = 0
+pcm_dma_errors: uint32 = 0
+pcm_pins_fn: Fn[int32]
+pcm_pins_set: uint32 = 0
+
+
+# The board's pins for SAI2 (put in their functions at the first start).
+def pcm_init(pins: Fn[int32]):
+    pcm_pins_fn = pins
+    pcm_pins_set = 1
+
+
+def pcm_start() -> int32:
+    if pcm_on != 0:
+        return 0
+    if pcm_pins_set != 0:
+        pcm_pins_fn()
+    ccm_gate_on(PCM_GATE_DMA)
+    ccm_gate_on(CCM_GATE_SAI2)
+    k: uint32 = 0
+    while k < 2 * PCM_BLOCK:
+        pcm_rx[k] = 0
+        pcm_tx[k] = 0
+        k = k + 1
+    sai_pcm_setup(SAI2_BASE, PCM_TX_WM, PCM_RX_WM, call_opt_early, call_opt_rise)
+    edma_ring16_in(PCM_DMA_BASE, PCM_DMAMUX_BASE, PCM_CH_RX, DMA_SRC_SAI2_RX, SAI2_BASE + I2S_RDR, cast[uint64](&pcm_rx[0]), 2 * PCM_BLOCK * 2)
+    edma_ring16(PCM_DMA_BASE, PCM_DMAMUX_BASE, PCM_CH_TX, DMA_SRC_SAI2_TX, cast[uint64](&pcm_tx[0]), 2 * PCM_BLOCK * 2, SAI2_BASE + I2S_TDR)
+    edma_start(PCM_DMA_BASE, PCM_CH_RX)
+    edma_start(PCM_DMA_BASE, PCM_CH_TX)
+    pcm_on = 1
+    sai_pcm_enable(SAI2_BASE)
+    return 0
+
+
+def pcm_stop() -> int32:
+    if pcm_on == 0:
+        return 0
+    irq: uint32 = cpu_irq_save()
+    pcm_on = 0
+    cpu_irq_restore(irq)
+    sai_pcm_stop(SAI2_BASE)
+    edma_stop(PCM_DMA_BASE, PCM_DMAMUX_BASE, PCM_CH_RX)
+    edma_stop(PCM_DMA_BASE, PCM_DMAMUX_BASE, PCM_CH_TX)
+    ccm_gate_off(CCM_GATE_SAI2)
+    return 0
+
+
+def _errs():
+    if sai_pcm_errors(SAI2_BASE) != 0:
+        call_hw_error()
+
+
+# eDMA channel 1 (IRQ 1): a half of pcm_rx has been filled.
+def dma1_irq_handler():
+    irq: uint32 = cpu_irq_save()
+    pcm_rx_irqs = pcm_rx_irqs + 1
+    d: uint32 = edma_daddr(PCM_DMA_BASE, PCM_CH_RX)
+    if edma_ack(PCM_DMA_BASE, PCM_CH_RX) != 0:
+        pcm_dma_errors = pcm_dma_errors + 1
+        call_hw_error()
+    if pcm_on != 0:
+        # the channel writes the other half now
+        half: Ptr[uint16] = &pcm_rx[0]
+        if cast[uint64](d) < cast[uint64](&pcm_rx[0]) + cast[uint64](PCM_BLOCK) * 2:
+            half = &pcm_rx[PCM_BLOCK]
+        call_down(half, PCM_BLOCK)
+        _errs()
+    cpu_irq_restore(irq)
+
+
+# eDMA channel 2 (IRQ 2): a half of pcm_tx has gone to the FIFO; it is
+# filled again.
+def dma2_irq_handler():
+    irq: uint32 = cpu_irq_save()
+    pcm_tx_irqs = pcm_tx_irqs + 1
+    s: uint32 = edma_saddr(PCM_DMA_BASE, PCM_CH_TX)
+    if edma_ack(PCM_DMA_BASE, PCM_CH_TX) != 0:
+        pcm_dma_errors = pcm_dma_errors + 1
+        call_hw_error()
+    if pcm_on != 0:
+        half: Ptr[uint16] = &pcm_tx[0]
+        if cast[uint64](s) < cast[uint64](&pcm_tx[0]) + cast[uint64](PCM_BLOCK) * 2:
+            half = &pcm_tx[PCM_BLOCK]
+        call_up_take(half, PCM_BLOCK)
+        _errs()
+    cpu_irq_restore(irq)

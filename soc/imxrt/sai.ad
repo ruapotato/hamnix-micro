@@ -38,6 +38,7 @@ I2S_TCSR_TE: uint32 = 0x80000000     # transmitter enable
 I2S_TCR1_TFW: uint32 = 0x1F
 I2S_TCR2_DIV: uint32 = 0xFF
 I2S_TCR2_BCD: uint32 = 0x1000000     # bit clock generated (master)
+I2S_TCR2_BCP: uint32 = 0x2000000     # bit clock polarity: drive on the falling edge, sample on the rising
 I2S_TCR2_MSEL: uint32 = 0xC000000
 I2S_TCR2_MSEL_SHIFT: uint32 = 26
 I2S_TCR2_SYNC: uint32 = 0x40000000
@@ -97,3 +98,119 @@ def sai_tx_underflowed(base: uint64) -> uint32:
         return 0
     reg_wr(base + I2S_TCSR, (v & (I2S_TCSR_TE | I2S_TCSR_BCE | I2S_TCSR_FRDE)) | I2S_TCSR_FEF)
     return 1
+
+
+# ---- the receiver, and both sides as the clock's slave (a modem's PCM) -----------
+# docs/audio.md A.13: the modem (the EG25-G in its default "primary mode",
+# its hardware design 3.7: master, short frame sync, 16-bit linear, data
+# sampled on PCM_CLK's falling edge and driven on its rising edge, the MSB
+# in the bit after the sync pulse) gives the bit clock and the frame sync
+# on the transmitter's pins; the receiver is synchronous to the
+# transmitter.  One word of 16 bits a frame, MSB first, on data channel 0;
+# the rest of each frame's bit clocks (2048 kHz / 8 kHz = 256) is idle
+# until the next sync.  UNTESTED ON HARDWARE: against
+# tests/imxrt/models/sai_pcm_model.ad.
+I2S_RCSR: uint64 = 0x88
+I2S_RCR1: uint64 = 0x8C
+I2S_RCR2: uint64 = 0x90
+I2S_RCR3: uint64 = 0x94
+I2S_RCR4: uint64 = 0x98
+I2S_RCR5: uint64 = 0x9C
+I2S_RDR: uint64 = 0xA0               # RDR[0]
+I2S_RMR: uint64 = 0xE0
+I2S_TCR4_FSE: uint32 = 0x8           # frame sync one bit before the frame's first bit
+I2S_TCSR_SEF: uint32 = 0x80000       # sync error flag (a frame sync came early), write 1 to clear
+I2S_RCSR_RE: uint32 = 0x80000000     # receiver enable
+I2S_RCR2_SYNC: uint32 = 0x40000000   # synchronous with the transmitter
+SAI_RCR3_RCE0: uint32 = 0x10000      # unchecked: bit 0 of RCR3.RCE (as TCE above): data channel 0
+
+sai_pcm_txerr: uint32 = 0            # the transmit FIFO ran empty (sai_pcm_errors)
+sai_pcm_rxerr: uint32 = 0            # the receive FIFO ran over
+sai_pcm_syncerr: uint32 = 0          # frame syncs that came early
+
+
+# Stop the receiver as sai_tx_stop stops the transmitter.
+def sai_rx_stop(base: uint64):
+    reg_wr(base + I2S_RCSR, 0)
+    n: uint32 = 0
+    while (reg_rd(base + I2S_RCSR) & I2S_RCSR_RE) != 0:
+        n = n + 1
+        if n > SAI_SPIN_MAX:
+            sai_stuck = sai_stuck + 1
+            break
+    reg_wr(base + I2S_RCSR, I2S_TCSR_SR)
+    reg_wr(base + I2S_RCSR, 0)
+    reg_wr(base + I2S_RCSR, I2S_TCSR_FR)
+
+
+# Both sides as the clock's slave: bit clock and frame sync from the pins
+# (BCD = 0, FSD = 0), the transmitter asynchronous (it takes them from its
+# own pins), the receiver synchronous to it; bit clock polarity 0 (drive on
+# the rising edge, sample on the falling edge: RT1060 RM, TCR2.BCP), frame
+# sync active high (FSP = 0) and early (FSE: one bit before the MSB), a
+# one-bit sync (SYWD 0), one word a frame (FRSZ 0) of 16 bits (W0W, WNW
+# 15), MSB first (MF, FBT 15).  A DMA request while the transmit FIFO holds
+# twm words or fewer, and while the receive FIFO holds more than rwm.  early
+# 0: the sync with the MSB instead (FSE 0); rise 0: BCP 1 (for a module
+# that drives on the falling edge): the first day's knobs.  Not enabled
+# (sai_pcm_enable).
+def sai_pcm_setup(base: uint64, twm: uint32, rwm: uint32, early: uint32, rise: uint32):
+    sai_tx_stop(base)
+    sai_rx_stop(base)
+    w4: uint32 = I2S_TCR4_MF                              # SYWD 0 (the sync one bit clock long), FRSZ 0, FSP 0, FSD 0
+    if early != 0:
+        w4 = w4 | I2S_TCR4_FSE
+    w2: uint32 = 0
+    if rise == 0:
+        w2 = I2S_TCR2_BCP
+    w5: uint32 = (15 << I2S_TCR5_WNW_SHIFT) | (15 << I2S_TCR5_W0W_SHIFT) | (15 << I2S_TCR5_FBT_SHIFT)
+    reg_wr(base + I2S_TMR, 0)
+    reg_wr(base + I2S_TCR1, twm & I2S_TCR1_TFW)
+    reg_wr(base + I2S_TCR2, w2)                           # slave, asynchronous, BCP as asked
+    reg_wr(base + I2S_TCR3, SAI_TCR3_TCE0)
+    reg_wr(base + I2S_TCR4, w4)
+    reg_wr(base + I2S_TCR5, w5)
+    reg_wr(base + I2S_RMR, 0)
+    reg_wr(base + I2S_RCR1, rwm & I2S_TCR1_TFW)
+    reg_wr(base + I2S_RCR2, I2S_RCR2_SYNC | w2)           # slave, synchronous with the transmitter
+    reg_wr(base + I2S_RCR3, SAI_RCR3_RCE0)
+    reg_wr(base + I2S_RCR4, w4)
+    reg_wr(base + I2S_RCR5, w5)
+
+
+# Receiver first, then the transmitter whose clocks it uses (RT1060 RM: in
+# synchronous mode the receiver runs only while the transmitter is enabled),
+# each with its DMA requests.
+def sai_pcm_enable(base: uint64):
+    reg_wr(base + I2S_RCSR, I2S_RCSR_RE | I2S_TCSR_FRDE)
+    reg_wr(base + I2S_TCSR, I2S_TCSR_TE | I2S_TCSR_FRDE)
+
+
+def sai_pcm_stop(base: uint64):
+    sai_tx_stop(base)
+    sai_rx_stop(base)
+
+
+# The error flags of both sides, counted and cleared (sai_pcm_*err).  The
+# number of new errors.
+def sai_pcm_errors(base: uint64) -> uint32:
+    e: uint32 = 0
+    t: uint32 = reg_rd(base + I2S_TCSR)
+    keep: uint32 = t & (I2S_TCSR_TE | I2S_TCSR_BCE | I2S_TCSR_FRDE)
+    if (t & (I2S_TCSR_FEF | I2S_TCSR_SEF)) != 0:
+        if (t & I2S_TCSR_FEF) != 0:
+            sai_pcm_txerr = sai_pcm_txerr + 1
+        if (t & I2S_TCSR_SEF) != 0:
+            sai_pcm_syncerr = sai_pcm_syncerr + 1
+        reg_wr(base + I2S_TCSR, keep | (t & (I2S_TCSR_FEF | I2S_TCSR_SEF)))
+        e = e + 1
+    r: uint32 = reg_rd(base + I2S_RCSR)
+    keep = r & (I2S_RCSR_RE | I2S_TCSR_BCE | I2S_TCSR_FRDE)
+    if (r & (I2S_TCSR_FEF | I2S_TCSR_SEF)) != 0:
+        if (r & I2S_TCSR_FEF) != 0:
+            sai_pcm_rxerr = sai_pcm_rxerr + 1
+        if (r & I2S_TCSR_SEF) != 0:
+            sai_pcm_syncerr = sai_pcm_syncerr + 1
+        reg_wr(base + I2S_RCSR, keep | (r & (I2S_TCSR_FEF | I2S_TCSR_SEF)))
+        e = e + 1
+    return e

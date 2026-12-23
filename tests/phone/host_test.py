@@ -682,8 +682,16 @@ def quectel(path):
     check('AT+QURCCFG="urcport"' in c and 'AT+QURCCFG="urcport","uart1"' in c and s.modem.nvm["urcport"] == "uart1", P + "set-up: the port of unsolicited lines is asked and, being another, set to the UART (AT+QURCCFG, 2.25)")
     check('AT+QINDCFG="csq",1' in c and 'AT+QINDCFG="smsfull",1' in c and "AT^DSCI=1" in c and "AT+CEREG=1" in c and "AT+CCWA=1" in c and "AT+QSCLK=0" in c,
           P + "set-up: the signal, a full store and a call's changes are to be reported (AT+QINDCFG 4.3, AT^DSCI 7.23), +CEREG and +CCWA on, low power off")
-    check(st.get("profile") == "Commercial-TMO_VoLTE" and st.get("pcm") == "3,0,0,4,0,0,1,1" and st.get("volte") == "yes" and st.get("airplane") == "off" and st.get("store") == "ok",
-          P + "/phone/status: the carrier profile (AT+QMBNCFG=\"List\", 4.4.1), the digital audio interface (AT+QDAI?, 12.7), volte yes (AT+QCFG=\"ims\")")
+    check(st.get("profile") == "Commercial-TMO_VoLTE" and st.get("pcm") == "3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1" and st.get("volte") == "yes" and st.get("airplane") == "off" and st.get("store") == "ok"
+          and c.count("AT+QDAI=1,0,0,4,0,0,1,1") == 1 and s.modem.nvm.get("qdai_next") == "1,0,0,4,0,0,1,1",
+          P + "/phone/status: the carrier profile (AT+QMBNCFG=\"List\", 4.4.1), the digital audio interface (AT+QDAI?, 12.7: found at its default, set once for the call's sound on the PCM pins, in force at the next start), volte yes (AT+QCFG=\"ims\")")
+    s2 = Sim(path, profile="quectel")
+    s2.modem.command("qdai lock")
+    s2.ready()
+    s2.settle()
+    check(s2.status().get("pcm") == "3,0,0,4,0,0,1,1 refused" and s2.cmds().count("AT+QDAI=1,0,0,4,0,0,1,1") == 1 and s2.status().get("modem") == "ready",
+          P + "a module that refuses AT+QDAI= (the manual's note 7 on R07 firmware): said once, /phone/status says so, the set-up goes on")
+    s2.close()
     n0 = len(s.cmds())
     s.run(280)
     check(len(s.cmds()) == n0, P + "idle: nothing is asked of the modem for 280 s")

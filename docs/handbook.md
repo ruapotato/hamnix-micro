@@ -2820,7 +2820,14 @@ mode ends and input is dropped until the line has been quiet for half a
 second, both in one step, so no byte of the broken frame or of the tool's
 next one reaches the shell.  (`echo muxleavedelay N > /dev/consctl` makes
 the thread that ends the mode wait N ms afterwards; it is for
-`tests/shell/fuzz_console.py`, which streams bytes through that window.)
+`tests/shell/fuzz_console.py`, which streams bytes through that window;
+`echo ecslow N > /dev/consctl` makes the clocks of the echo rule run N
+times slower, for the same tests: the program that plays the echoing PC
+there is not as quick as a terminal line.)  A command typed with its Enter
+is told from the echo behind it in either order (since 2026-12-24: an
+Enter that came in after the line editor had begun to answer, and before
+the echo, made the whole echo typed text; `fuzz_console.py`,
+`echo-late-enter`).
 
 **No rule may eat a pasted block.**  Every place the console throws input
 away is counted in `/proc/console` (`dropped` for a full ring,

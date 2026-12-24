@@ -18,6 +18,12 @@ be quiet, types Ctrl-C and `echo`, and wants: the answer, and exactly one
   mm         what ModemManager sends to a port it does not know: "AT\\r"
              (mm-port-probe.c, twenty times, three seconds apart there) and
              its QCDM probe 7E 00 78 F0 7E, twice.
+  echo-late-enter  the same with a command whose Enter is typed after the
+             line editor has begun to answer and before the echo comes back:
+             the Enter is typed, the CR LF of the echo behind it is not.
+             (The clocks of the echo rule run 50 times slower in the echo
+             cases, `ecslow 50`: this program is not a terminal line, and
+             on a busy PC it answers late.)
   echo-redraw  the same, started by one typed letter: the line editor redraws
              the line with a leading CR, and its echo comes back on the same
              line.  On one line a CR there counts as the Enter of what was
@@ -113,9 +119,53 @@ def tty_echo(b):
 
 
 def run_echo(e, first):
+    # This program is the echoing PC, and on a busy PC it is given the
+    # processor when it is given it: its echo came back 300 ms after the
+    # output, or with a pause of a second in the middle, and then it was no
+    # echo by the console's rules (200 ms after the output, no gap of 30 ms,
+    # a muted line silent for 500 ms) but typed text: `ls /bin` ran again
+    # and again (echo-command: 1 run in 6 with six of them on one
+    # processor, the base of 2026-12-24 too).  A terminal line answers in
+    # microseconds; what is tested here is the rule, not this program's
+    # speed.  So the console's clocks for the rule run 50 times slower
+    # (`ecslow 50` to /dev/consctl: 1.5 s for a gap, and 5 s, the console's
+    # own cap, for the rest), and the line is left quiet for longer than
+    # that first, so that nothing printed before is still remembered.
+    p0 = len(e.buf)
+    e.send(b"echo ecslow 50 > /dev/consctl\r")
+    e.wait(rb"consctl\r?\n[^\n]*hamsh\$ ", 20, p0)
+    e.pump(5.5)
     e.send(first)
     end = time.time() + 6
     n = 0
+    while time.time() < end:
+        d = e.pump(0.02)
+        if d:
+            back = tty_echo(d); n += len(back)
+            e.send(back)
+    return "%d bytes echoed back" % n
+
+
+def run_echo_late_enter(e):
+    # The order that was the emulator's luck in echo-command, made on
+    # purpose: the command is typed without its Enter; when the line editor
+    # has answered (its redraw begins with a CR, the first byte the console
+    # remembers), the Enter is typed, and only then does the echo of
+    # everything printed since come back.  The typed Enter runs the command;
+    # the echo behind it is an echo.
+    p0 = len(e.buf)
+    e.send(b"echo ecslow 50 > /dev/consctl\r")
+    e.wait(rb"consctl\r?\n[^\n]*hamsh\$ ", 20, p0)
+    e.pump(5.5)
+    p1 = len(e.buf)
+    e.send(b"ls /bin")
+    if not e.wait(rb"ls /bin", 4, p1):
+        return "LATE-SETUP"
+    e.send(b"\r")
+    e.pump(0.3)
+    back = tty_echo(bytes(e.buf[p1:])); n = len(back)
+    e.send(back)
+    end = time.time() + 6
     while time.time() < end:
         d = e.pump(0.02)
         if d:
@@ -236,6 +286,7 @@ CASES = [
     ("echo-enter", lambda e: run_echo(e, b"\r")),
     ("echo-ctrl-c", lambda e: run_echo(e, b"\x03")),
     ("echo-command", lambda e: run_echo(e, b"ls /bin\r")),
+    ("echo-late-enter", run_echo_late_enter),
     ("echo-redraw", run_redraw),
     ("unmute", run_unmute),
     ("mm", run_mm),
@@ -265,6 +316,9 @@ for name, fn in CASES:
         what = fn(e)
         if what == "SWITCH-BAD":
             print("[fuzz] FAIL: %s: echofilter off/on through /dev/consctl not taken or not shown in /proc/console" % name); bad += 1
+            continue
+        if what == "LATE-SETUP":
+            print("[fuzz] FAIL: %s: the typed command was not shown" % name); bad += 1
             continue
         if what == "REDRAW-RAN":
             print("[fuzz] FAIL: %s: the echo of the line editor's redraw ran something the device printed" % name); bad += 1
@@ -314,7 +368,7 @@ for name, fn in CASES:
         base = [int(l.split()[0]) for l in shells][0] if shells else 0
         # the echo cases: nothing may have been started but what was typed
         # (`ls` in one of them) and this `ps`
-        limit = {"echo-enter": 1, "echo-ctrl-c": 1, "echo-command": 2, "echo-redraw": 2}.get(name)
+        limit = {"echo-enter": 1, "echo-ctrl-c": 1, "echo-command": 2, "echo-late-enter": 2, "echo-redraw": 2}.get(name)
         if limit is not None and len(shells) == 1 and pspid - base > limit:
             print("[fuzz] FAIL: %s (%s): %d processes were started (%d expected): the echo was taken as commands"
                   % (name, what, pspid - base, limit)); bad += 1

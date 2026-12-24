@@ -226,6 +226,7 @@ con_line_drops: uint64 = 0          # ... typed into a full cooked line
 con_ec_overflow: uint64 = 0         # ... held as an echo, then given back, but more than the give-back buffer holds
 con_test_rx_spin: uint32 = 0        # tests: register reads after each byte in the receive interrupt (`rxirqspin N`)
 con_test_leave_ms: uint64 = 0       # tests: ms the thread waits just after the shared mode has ended (`muxleavedelay N`)
+con_test_ec_slow: uint64 = 0        # tests: the echo canceller's clocks run this many times slower (`ecslow N`)
 
 
 def _ec_two(e: uint32) -> uint32:
@@ -282,7 +283,16 @@ def _ec_is_echo(l: uint32, enough: uint32) -> uint32:
 def _ec_clock(l: uint32) -> uint64:
     c: uint64 = board_console_clock(l)
     if c == 0xFFFFFFFFFFFFFFFF:     # the board's word for "your milliseconds"
-        return sched_now()
+        c = sched_now()
+    # tests (`ecslow N` > /dev/consctl): the lines' clocks N times slower,
+    # so that the window, the hold and a muted line's silence are N times
+    # longer (EC_CAP of our milliseconds at the most).  A test that plays
+    # the echoing host from a program on a busy PC answers in its own time:
+    # with the real 30 ms and 200 ms, whether its echo was an echo depended
+    # on how soon that program was given the processor
+    # (tests/shell/fuzz_console.py, echo-command: 1 run in 6 under load).
+    if con_test_ec_slow > 1:
+        return c / con_test_ec_slow
     return c
 
 
@@ -430,6 +440,20 @@ def _ec_filter(l: uint32, c: uint32) -> uint32:
         return 1
     if ec_n[l] == 0:
         if ec_skip[l] != 0:
+            if c == 13 and l == ec_typed:
+                # A second CR where the LF of the first one's echo would
+                # be: the first was a typed Enter, and this one is another,
+                # or the CR of the echo that now begins.  Given like the
+                # first, and the matching still goes on from the LF.
+                # (Until 2026-12-24 the state was dropped here.  A command
+                # typed with its Enter, when the Enter came in after the
+                # line editor had begun to answer the command's first
+                # letter with its CR, took that place; the echo's own CR
+                # LF then matched nothing, and the whole echo was typed
+                # text: "command not found: hamsh$", `ls` run again.
+                # Which came first was the emulator's timing: make test's
+                # echo-command failed 1 run in 6 on a busy PC.)
+                return 0
             ec_skip[l] = 0              # the Enter was an Enter
             ec_sub[l] = 0
         return 0
@@ -668,6 +692,18 @@ def console_ctl(msg: Ptr[uint8], n: uint64) -> int32:
             v = v * 10 + cast[uint64](msg[j] - 48)
             j = j + 1
         con_test_leave_ms = v
+    elif _ctl_is(msg, n, "ecslow") != 0:
+        v3: uint64 = 0
+        j3: uint64 = 6
+        while j3 < n and msg[j3] == 32:
+            j3 = j3 + 1
+        while j3 < n and msg[j3] >= 48 and msg[j3] <= 57 and v3 < 1000:
+            v3 = v3 * 10 + cast[uint64](msg[j3] - 48)
+            j3 = j3 + 1
+        irq3: uint32 = cpu_irq_save()
+        con_test_ec_slow = v3
+        ec_len = 0                      # (what was remembered was timed with the other clock)
+        cpu_irq_restore(irq3)
     elif _ctl_is(msg, n, "echofilter on") != 0:
         ec_on = 1
     elif _ctl_is(msg, n, "echofilter off") != 0:

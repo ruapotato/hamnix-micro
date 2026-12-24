@@ -1847,7 +1847,7 @@ if command -v openssl >/dev/null && python3 -c 'import cryptography' 2>/dev/null
     python3 -I tests/net/tls_test.py $B $MACHINE > $B/tls-test.txt 2>&1; tlrc=$?
     cat $B/tls-test.txt
     ntl="$(grep -c '^\[tls\] ok: ' $B/tls-test.txt)"
-    [ $tlrc -eq 0 ] && [ "$ntl" = 26 ] && ok "TLS, hget https: $ntl checks" || bad "TLS, hget https: status $tlrc, $ntl of 26 checks ok"
+    [ $tlrc -eq 0 ] && [ "$ntl" = 27 ] && ok "TLS, hget https: $ntl checks" || bad "TLS, hget https: status $tlrc, $ntl of 27 checks ok"
 else
     bad "TLS: this PC needs openssl and Python's cryptography for tests/net/tls_test.py"
 fi

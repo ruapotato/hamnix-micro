@@ -408,7 +408,11 @@ P-384, RSA-PSS (RSA keys of 1024 to 4096 bits) or Ed25519. The name is
 sent (SNI) unless it is an address. No session resumption, no 0-RTT, no
 ALPN (HTTP/1.1 is what the server assumes), no client certificate (a server
 that asks for one gets an empty Certificate, which most accept).
-NewSessionTicket is passed over; KeyUpdate is followed. The end of a call
+NewSessionTicket is passed over; KeyUpdate is followed. Handshake bytes
+left over where the keys change (behind the ServerHello in its record,
+behind the Finished, behind a KeyUpdate) end the call with the alert
+`unexpected_message`, as RFC 8446 5.1 asks (since 2026-12-24; the only
+alert this client sends beside `close_notify`). The end of a call
 without TLS's close_notify is reported (`t.unclean`): hget then fails a
 body that runs to the end of the call, since it may have been cut.
 

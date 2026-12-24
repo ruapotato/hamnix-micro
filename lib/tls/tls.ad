@@ -740,6 +740,13 @@ def _certificate(t: Ptr[Tls], len: uint32, name: Ptr[uint8], now: int64, roots: 
     return 0
 
 
+# Handshake bytes are left over where the keys change: the alert
+# unexpected_message (fatal), and the end.
+def _left_over(t: Ptr[Tls]) -> int32:
+    _send(t, 21, "\x02\x0a", 2)
+    return _fail(t, "the server sent handshake bytes that are left over where the keys change (unexpected_message)", "")
+
+
 def tls_handshake(t: Ptr[Tls], name: Ptr[uint8], now: int64, roots: Ptr[uint8]) -> int32:
     tls_err[0] = 0
     if now <= 0:
@@ -767,6 +774,12 @@ def tls_handshake(t: Ptr[Tls], name: Ptr[uint8], now: int64, roots: Ptr[uint8]) 
     if _server_hello(t, len, &sid[0], &peer[0]) < 0:
         return -1
     _hs_done(t, len)
+    # the keys change here: no handshake byte may be left over from the
+    # ServerHello's unprotected record (RFC 8446 5.1: a message must not
+    # span a key change; until 2026-12-24 such bytes were read as the
+    # start of EncryptedExtensions)
+    if t[0].hn != 0:
+        return _left_over(t)
     # the handshake secret
     x25519(&shared[0], &priv[0], &peer[0])
     _wipe(&priv[0], 32)
@@ -843,6 +856,8 @@ def tls_handshake(t: Ptr[Tls], name: Ptr[uint8], now: int64, roots: Ptr[uint8]) 
     if _tsame(&vd[0], &t[0].hs[4], 32) == 0:
         return _fail(t, "the server's Finished does not match", "")
     _hs_done(t, len)
+    if t[0].hn != 0:
+        return _left_over(t)            # (behind the Finished: the keys change again)
     # the application secrets, from the transcript up to the server's Finished
     _thash(t, &h[0])
     msec: Array[32, uint8]
@@ -916,6 +931,8 @@ def _post_hs(t: Ptr[Tls]) -> int32:
             if l != 1:
                 return _fail(t, "a broken KeyUpdate", "")
             req: uint32 = cast[uint32](t[0].hs[4])
+            if t[0].hn != 5:
+                return _left_over(t)    # a KeyUpdate ends its record: the next one has the new key
             _key_update(t, 0)
             if req == 1:
                 if _send(t, 22, "\x18\x00\x00\x01\x00", 5) < 0:

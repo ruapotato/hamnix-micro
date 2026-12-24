@@ -132,6 +132,74 @@ class Plain(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+class Splice:
+    """A relay in front of one of the servers that adds handshake bytes
+    behind the ServerHello, in the ServerHello's own unprotected record: the
+    first bytes of a message that would go on under the handshake keys.
+    RFC 8446 5.1: a handshake message must not span a key change, and what
+    is left over at one is answered with the alert unexpected_message.
+    seen: every byte the client sent."""
+
+    def __init__(self, port):
+        self.port, self.seen, self.done = port, bytearray(), False
+        self.ls = socket.socket()
+        self.ls.bind(("127.0.0.1", 0))
+        self.ls.listen(4)
+        self.lport = self.ls.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._one, args=(c,), daemon=True).start()
+
+    def _one(self, c):
+        s = socket.create_connection(("127.0.0.1", self.port))
+
+        def up():
+            try:
+                while True:
+                    d = c.recv(65536)
+                    if not d:
+                        break
+                    self.seen += d
+                    s.sendall(d)
+            except OSError:
+                pass
+            try:
+                s.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        threading.Thread(target=up, daemon=True).start()
+        buf, first = b"", True
+        try:
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                buf += d
+                if first:
+                    if len(buf) < 5 or len(buf) < 5 + int.from_bytes(buf[3:5], "big"):
+                        continue
+                    n = int.from_bytes(buf[3:5], "big")
+                    if buf[0] == 22 and buf[5] == 2:
+                        # the ServerHello's record, 4 bytes longer: the head of an EncryptedExtensions
+                        buf = buf[:3] + (n + 4).to_bytes(2, "big") + buf[5:5 + n] + b"\x08\x00\x00\x02" + buf[5 + n:]
+                    first = False
+                c.sendall(buf)
+                buf = b""
+        except OSError:
+            pass
+        self.done = True
+        try:
+            c.close()
+        except OSError:
+            pass
+
+
 def main():
     shutil.rmtree(W, ignore_errors=True)
     os.makedirs(W)
@@ -216,6 +284,20 @@ def main():
         o = sh("hget https://%s:%d/ > /tmp/x ; echo f-$status ; wc -c /tmp/x" % (host, ports[n]))
         t = "\n".join(o)
         check("f-1" in o and want in t and o[-1].split()[0] == "0", "refused: %s (%r)" % (what, [l for l in o if l.startswith("hget:")]))
+
+    # handshake bytes left over at a key change (RFC 8446 5.1): refused,
+    # and the server is told with the alert unexpected_message, sent in the
+    # clear (the client has no key yet): record 21, fatal (2), 10
+    sp = Splice(ports["ec"])
+    o = sh("hget https://192.168.7.1:%d/ > /tmp/x ; echo f-$status ; wc -c /tmp/x" % sp.lport)
+    t = "\n".join(o)
+    t0 = time.time()
+    while not sp.done and time.time() - t0 < 20:
+        time.sleep(0.1)
+    check("f-1" in o and "left over" in t and o[-1].split()[0] == "0" and bytes(sp.seen).endswith(b"\x15\x03\x03\x00\x02\x02\x0a"),
+          "refused: handshake bytes behind the ServerHello in its record, before the keys change: the alert unexpected_message is sent (%r, the client's last bytes %s)"
+          % ([l for l in o if l.startswith("hget:")], bytes(sp.seen)[-7:].hex()))
+    sp.ls.close()
 
     o = sh("ps | grep -c hget")
     check(o == ["0"], "no hget left running (%r)" % o)

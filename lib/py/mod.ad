@@ -1020,7 +1020,13 @@ def _math_call(f: uint32, base: uint64, np: uint64) -> uint32:
             return py_raise_c(E_VALUE, "math domain error")
         l: float64 = py_log(x0)
         if f == 10:
-            l = l / 2.302585092994046
+            # 1 / ln 10 in two parts (the division alone lost the last
+            # bit: log10(1000) was 2.9999999999999996, and int() of it 2);
+            # a power of ten (1e-22 to 1e22) gives the whole number
+            l = l * 0.4342944819032518 + l * 1.098319650216765e-17
+            w: float64 = _round_f(l)
+            if w >= -22.0 and w <= 22.0 and l - w < 1.0e-9 and w - l < 1.0e-9 and py_pow_f(10.0, w) == x0:
+                l = w
         elif f == 11:
             l = l / 0.6931471805599453
         elif np > 1:
@@ -1276,9 +1282,27 @@ def _mpy_call(f: uint32, base: uint64, np: uint64) -> uint32:
 
 
 # --- math -------------------------------------------------------------------------
+def _sq_err(c: float64, x: float64) -> float64:
+    # c * c - x, exactly enough to tell which of two neighbouring floats
+    # is the root: the product's rounding error is put back (Dekker's
+    # split of c into two halves of 26 bits, whose products are exact)
+    p: float64 = c * c
+    t: float64 = c * 134217729.0
+    hi: float64 = t - (t - c)
+    lo: float64 = c - hi
+    e: float64 = ((hi * hi - p) + 2.0 * hi * lo) + lo * lo
+    return (p - x) + e
+
+
 def py_sqrt(x: float64) -> float64:
     if x <= 0.0 or py_isnan(x) != 0 or py_isinf(x) != 0:
         return x
+    # the ends of the range, where the squares below would overflow or
+    # lose bits: sqrt(x * 4^k) / 2^k is exact
+    if x < 1.0e-280:
+        return py_sqrt(x * 1.3407807929942597e154) * 8.636168555094445e-78       # 2^512, 2^-256
+    if x > 1.0e290:
+        return py_sqrt(x * 7.458340731200207e-155) * 1.157920892373162e77        # 2^-512, 2^256
     # a first guess from the exponent, then Newton
     bits: uint64 = cast[Ptr[uint64]](&x)[0]
     gb: uint64 = (bits >> 1) + 0x1FF8000000000000
@@ -1287,15 +1311,17 @@ def py_sqrt(x: float64) -> float64:
     while i < 6:
         y = 0.5 * (y + x / y)
         i = i + 1
-    # the closest double: try the neighbours
+    # the closest float: of y and its neighbours, the one whose square is
+    # nearest to x (the squares compared exactly: compared as rounded
+    # products, sqrt(2) came out a float low, 1.414213562373095)
     yb: uint64 = cast[Ptr[uint64]](&y)[0]
     best: float64 = y
-    be: float64 = _abs(y * y - x)
+    be: float64 = _abs(_sq_err(y, x))
     k: int32 = -1
     while k <= 1:
         cb: uint64 = cast[uint64](cast[int64](yb) + cast[int64](k))
         c: float64 = cast[Ptr[float64]](&cb)[0]
-        e: float64 = _abs(c * c - x)
+        e: float64 = _abs(_sq_err(c, x))
         if e < be:
             be = e
             best = c
@@ -1415,6 +1441,12 @@ def py_pow_f(a: float64, b: float64) -> float64:
         if b > 0.0:
             return 0.0
         return 1.0e308 * 10.0
+    # a square root is exact (through exp and log, 100 ** 0.5 was
+    # 9.999999999999996)
+    if b == 0.5:
+        return py_sqrt(a)
+    if b == -0.5:
+        return 1.0 / py_sqrt(a)
     return py_exp(b * py_log(a))
 
 

@@ -567,8 +567,10 @@ does; [`9p.md`](9p.md), "cpu").
 * **UDP.** Datagrams of up to 1400 bytes (1021 to a program's stream);
   checksums made and checked. Nothing answers a closed port.
 * **TCP.** The handshake both ways (SYN with an MSS option of 1460; the
-  peer's MSS taken), sequence numbers from a hash of the clock and a
-  counter; the peer's window respected (no window scaling: the device
+  peer's MSS taken); a conversation's first sequence number, the port
+  a call leaves from (49152 to 65535) and a DNS question's id and port are
+  drawn from the random generator (section 7; since 2026-12-24: until then
+  they could be worked out from the clock and the IP id of any packet); the peer's window respected (no window scaling: the device
   offers at most its 2 KB receive buffer); segments of at most half the
   send buffer, so that two are in flight and the PC's delayed ACK does not
   stall the stream; retransmission on a timer computed as RFC 6298 says

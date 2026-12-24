@@ -64,6 +64,7 @@ from lib.clihelp import help_if
 from board.progs import NET_NCONN, NET_TXBUF, NET_RXBUF, NET_NQ, NET_DNSC
 from lib.thread import thr_start, semacquire, semrelease
 from lib.crypto.chacha import ccp_seal, ccp_open, ccp_length
+from lib.crypto.rand import rand_init, rand_bytes
 
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -198,7 +199,6 @@ rx_len: uint32 = 0
 rx_gone: uint32 = 0             # the network function left the USB port
 rx_stack: Array[1024, uint8]    # rx_thread's stack: 512 bytes above its 256-byte guard (aligned in main)
 ipid: uint32 = 1
-eport: uint32 = 49152
 now: uint64 = 0
 n_in: uint32 = 0
 n_out: uint32 = 0
@@ -691,16 +691,39 @@ def cnew(proto: uint32) -> Ptr[Conn]:
     return cast[Ptr[Conn]](0)
 
 
+# Numbers somebody who cannot see the traffic must not be able to guess: a
+# TCP conversation's first sequence number, the port a call or a question
+# leaves from, a DNS question's id (RFC 6528, RFC 6056, RFC 5452).  From
+# the system's random generator (lib/crypto/rand.ad: /dev/random where the
+# chip has one, seeded in main).  Until 2026-12-24 the sequence number was
+# the millisecond clock times a constant plus the IP id (both to be read
+# off any packet), the id that and a counter, the ports 49152, 49153, ...
+def rnd32() -> uint32:
+    b: Array[4, uint8]
+    rand_bytes(&b[0], 4)
+    return g32(&b[0])
+
+
+# A port of 49152..65535 that no conversation of this machine uses.
 def newport() -> uint32:
-    p: uint32 = eport
-    eport = eport + 1
-    if eport > 65000:
-        eport = 49152
+    t: uint32 = 0
+    p: uint32 = 0
+    while t < 32:
+        p = 49152 + (rnd32() & 16383)
+        used: uint32 = cast[uint32](p == dns_lport)
+        i: uint32 = 0
+        while i < NET_NCONN:
+            if conns[i].used != 0 and conns[i].lport == p:
+                used = 1
+            i = i + 1
+        if used == 0:
+            return p
+        t = t + 1
     return p
 
 
 def isn() -> uint32:
-    return cast[uint32]((now * 2654435761 + cast[uint64](ipid) * 40503 + 0x9E3779B9) & 0xFFFFFFFF)
+    return rnd32()
 
 
 def stream_close(c: Ptr[Conn]):
@@ -2862,7 +2885,6 @@ dc_name: Array[NET_DNSC * 64, uint8]
 dc_ip: Array[NET_DNSC, uint32]  # 0: the name does not exist
 dc_exp: Array[NET_DNSC, uint64] # when the entry ends (ms); 0: free
 dns_lport: uint32 = 0           # the resolver's UDP port
-dns_seq: uint32 = 0
 n_dnsq: uint32 = 0              # queries sent (statistics, /net/ipifc)
 nv: Array[64, uint8]            # the value ndb_get found
 nd_fd: int32 = -1               # a configuration file being read by lines (/etc/ndb, /etc/net.conf),
@@ -3137,10 +3159,19 @@ def qs_resolve(s: uint32, tag: uint32, cnt: uint32) -> uint32:
     if dns_okname(nm) == 0:
         qs_fail(s, "dns: not a name")
         return 1
-    if dns_lport == 0:
+    # the port the questions leave from: another one whenever no question
+    # is out (an answer is taken on that port only, from the server asked,
+    # with the question's id)
+    out: uint32 = 0
+    q: uint32 = 0
+    while q < NET_NQ:
+        if qs_wait[q] != 0:
+            out = 1
+        q = q + 1
+    if dns_lport == 0 or out == 0:
+        dns_lport = 0
         dns_lport = newport()
-    dns_seq = dns_seq + 1
-    qs_id[s] = (isn() ^ dns_seq) & 0xFFFF
+    qs_id[s] = rnd32() & 0xFFFF
     qs_srv[s] = dns_server()
     qs_try[s] = 1
     qs_at[s] = now + 1000
@@ -3413,6 +3444,7 @@ def main(argc: int32, argv0: Ptr[uint64]) -> int32:
         qs_fi[qi] = -1
         qi = qi + 1
     readconf()
+    rand_init("/etc/ssh/seed")
     if argc > 1:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv0[1])
         i: uint32 = 0

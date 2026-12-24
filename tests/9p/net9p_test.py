@@ -1314,6 +1314,9 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             got = open(back, "rb").read() if os.path.exists(back) else b""
             con.sh("rm /tmp/rec.bin ; echo 'listen tcp 7007 raw /bin/exportfs -r -P /' > /net/ipifc", 60 * slow)
             check(rcq == 0 and got == blob, "tools/hm9p.py --net: 9000 bytes written to the device in records of 2048 and read back (status %r, %d bytes back)" % (rcq, len(got)))
+        # three names asked of a DNS server that is not there (the
+        # questions are what qemu_main looks at, on the wire)
+        con.sh("hget http://wire-a.test/ ; hget http://wire-b.test/ ; hget http://wire-c.test/", 180 * slow)
         idle9 = idle_9p_start(con, kd, echo_where, slow) if echo_where else None
         flood_checks(con, kd, ssh_port, echo_where, p_open, slow)
         if idle9 is not None:
@@ -1370,6 +1373,78 @@ def qemu_main(argv):
     check(len(cap) > 100000 and b"read-in-the-clear-41d7" in cap and b"plainname-55aa" in cap and b"hamnix-9ps v1" in cap,
           "the wire (%d bytes of frames, QEMU's filter-dump): the capture is real: the exchange's label and what `mount -P` read in the clear are in it" % len(cap))
     check(not secret, "the wire: a file's name and content read over the encrypted mount, and what was typed and printed in the cpu sessions, are not in it (%r)" % secret)
+    wire_checks(cap)
+
+
+def wire_numbers(cap):
+    """From a capture (pcap): the device's TCP SYNs as (seconds, IP id,
+    sequence number) and its DNS questions as (seconds, IP id, source port,
+    id, name)."""
+    syns, dns = [], []
+    if len(cap) < 24:
+        return syns, dns
+    e = "<" if cap[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    o = 24
+    while o + 16 <= len(cap):
+        sec, usec, incl, orig = struct.unpack_from(e + "IIII", cap, o)
+        f = cap[o + 16:o + 16 + incl]
+        o += 16 + incl
+        if len(f) < 54 or f[12:14] != b"\x08\x00" or f[26:30] != bytes([192, 168, 7, 2]):
+            continue
+        ihl = (f[14] & 15) * 4
+        ipid, = struct.unpack_from(">H", f, 18)
+        t = 14 + ihl
+        if f[23] == 6 and len(f) >= t + 20 and (f[t + 13] & 2):
+            syns.append((sec + usec / 1e6, ipid, struct.unpack_from(">I", f, t + 4)[0]))
+        elif f[23] == 17 and len(f) >= t + 20 and struct.unpack_from(">H", f, t + 2)[0] == 53:
+            sp, = struct.unpack_from(">H", f, t)
+            qid, = struct.unpack_from(">H", f, t + 8)
+            nm, q = [], t + 20
+            while q < len(f) and f[q] != 0:
+                nm.append(f[q + 1:q + 1 + f[q]].decode("latin-1"))
+                q += 1 + f[q]
+            dns.append((sec + usec / 1e6, ipid, sp, qid, ".".join(nm)))
+    return syns, dns
+
+
+def wire_checks(cap):
+    """Numbers an outsider must not be able to guess (RFC 6528, 6056, 5452):
+    a TCP conversation's first sequence number, a DNS question's id and the
+    port it leaves from.  Until 2026-12-24 netd made the sequence number of
+    the millisecond clock and the IP id (isn = ms * 2654435761 + id * 40503
+    + 0x9E3779B9), so that each could be worked out from any other one and
+    the time between them; the DNS id was that and a counter, the port the
+    next of 49152, 49153, ...  The check does that working out."""
+    syns, dns = wire_numbers(cap)
+    inv = pow(2654435761, -1, 1 << 32)
+    ms = [((q - 40503 * i - 0x9E3779B9) * inv) % (1 << 32) for (_, i, q) in syns]
+    hit = 0
+    for a in range(len(syns) - 1):
+        want = (syns[a + 1][0] - syns[a][0]) * 1000.0
+        d = (ms[a + 1] - ms[a]) % (1 << 32)
+        if abs(d - want) < 1500:
+            hit += 1
+    check(len(syns) >= 12 and hit == 0,
+          "the wire: of %d first sequence numbers of the device's (its calls and its answers to calls), %d can be worked out from the one before, the IP ids and the time between" % (len(syns), hit))
+    # the first question of each name
+    first = {}
+    for d in dns:
+        first.setdefault(d[4], d)
+    qs = [first[n] for n in ("wire-a.test", "wire-b.test", "wire-c.test") if n in first]
+    pred = False
+    inv16 = pow(0x79B1, -1, 1 << 16)
+    for k in range(1, 64):
+        m16 = [(((q[3] ^ (k + j)) - 40503 * q[1] - 0x79B9) * inv16) % 65536 for j, q in enumerate(qs)]
+        ok = len(qs) == 3
+        for j in range(len(qs) - 1):
+            want = ((qs[j + 1][0] - qs[j][0]) * 1000.0) % 65536
+            d = (m16[j + 1] - m16[j]) % 65536
+            if min(abs(d - want), 65536 - abs(d - want)) > 150:
+                ok = False
+        pred = pred or ok
+    ports = sorted(set(q[2] for q in qs))
+    check(len(qs) == 3 and not pred and len(ports) > 1,
+          "the wire: three DNS questions: their ids cannot be worked out from one another, and they leave from different ports (%s)" % " ".join(str(x) for x in ports))
 
 
 if __name__ == "__main__":

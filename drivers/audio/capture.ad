@@ -40,6 +40,9 @@ from fs.devtree import dt_fail, DtOut, dt_c, dt_s
 CAP_NS: uint32 = 2                   # readers at once (= the dimension of cap_s)
 CAP_RING: uint32 = 32768             # samples in a reader's ring (a power of two; less when memory is short)
 CAP_RING_MIN: uint32 = 4096
+CAP_RING_MAX: uint32 = 524288        # the most a reader may ask for (`ring N`): 1 MB, 11.9 s at 44,100 Hz
+cap_ring_ask: uint32 = 0             # `ring N` (/dev/audioctl): the ring of the asking process's next reader, once
+cap_ring_pid: uint32 = 0
 CAP_BLOCK: uint32 = 128              # samples taken at a time (= the dimension of cap_pcm)
 CAP_READ: uint32 = 1024              # a read of this many frames or fewer comes back full
 CAP_SETTLE_MS: uint32 = 50           # dropped after a start: a microphone's wake-up (20 to 50 ms)
@@ -389,6 +392,10 @@ def cap_close(key: uint64):
 # A reader for `key` at `rate`: its slot, or a negative errno.  With
 # audio.ad's au_tlock held.  Nothing is taken until the source runs.
 def cap_open(key: uint64, pid: uint32, rate: uint32) -> int32:
+    ask: uint32 = 0
+    if cap_ring_ask != 0 and cap_ring_pid == pid:
+        ask = cap_ring_ask                  # (once, also when the open is refused)
+        cap_ring_ask = 0
     if cap_set == 0:
         return cast[int32](dt_fail(-19, "audio: no microphone on this board"))
     cap_reap()
@@ -398,6 +405,10 @@ def cap_open(key: uint64, pid: uint32, rate: uint32) -> int32:
     if i == CAP_NS:
         return cast[int32](dt_fail(-16, "audio: two programs record already"))
     n: uint32 = CAP_RING
+    if ask != 0:
+        # (a recorder that writes to a card: a card keeps its writer
+        # waiting for hundreds of milliseconds now and then)
+        n = ask
     ring: uint64 = 0
     while ring == 0 and n >= CAP_RING_MIN:
         ring = palloc_in(cast[uint64](n) * 2, 32, PA_EXT)

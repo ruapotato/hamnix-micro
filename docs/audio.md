@@ -146,6 +146,7 @@ and takes one command a line:
 | `pause`, `resume`, `flush` | every stream (a stream opened after a pause plays: a notification while Music is paused is heard) |
 | `stream ID vol N`, `stream ID pause`, `resume`, `flush` | one stream, ID from the read |
 | `gain 0..100` | the microphone's gain (A.12; a square law: 100 is x 64) |
+| `ring N` | the ring of the writing process's next reader of `/dev/audio`, in samples: a power of two, 4096..524288 (the default is 32768, 0.74 s at 44100 Hz; less is given when memory is short). `rec` asks for 262144 (2026-12-24, emulator only) |
 | `idle MS` | how long the output runs on silence before it is switched off (default 2000) |
 
 Read, `/dev/audio` is the microphone, and audioctl's last lines are its
@@ -542,7 +543,12 @@ signal wires: [`boards/teensy41.md`](boards/teensy41.md) 1b.
   recording begins after it: what waited in the ring is dropped and the
   frames lost until then are not the recording's (2026-12-24, emulator
   only; until then such a recording said "frames lost" and had a jump
-  0.7 s in).
+  0.7 s in). rec asks the driver for a ring of 262144 samples (`ring N`:
+  5.9 s at 44100 Hz, 512 KB of the reader's memory) and writes the card
+  32 KB at a time, each piece on sector boundaries of the file: a card
+  that keeps its writer waiting for some hundred milliseconds now and
+  then costs no frames (on the Teensy's card a 2 minute recording lost
+  134,528 of 5,292,000 with the ring of 0.74 s and 8 KB pieces).
 - **An open that reads is a capture stream**, as one that writes is a
   playing one: `cat /dev/audio > x.raw` records, signed 16-bit
   little-endian stereo (the one microphone in both channels), at the
@@ -611,7 +617,7 @@ signal wires: [`boards/teensy41.md`](boards/teensy41.md) 1b.
   rates from 32 to 48 kHz, started and stopped in either order; a tone on a
   large offset at four reader's rates, to the frame; a fold; clipping;
   nothing wired; a full ring. `tests/imxrt/kitrec.sh` (`make test-teensy`,
-  28 checks): the kit's system with `rec`, `cat` and the shell, the files
+  29 checks): the kit's system with `rec`, `cat` and the shell, the files
   read back out of the emulator and opened with Python's `wave`: length to
   the frame, 1000 Hz, its level, no step a sine has not; Ctrl-C; a killed
   recorder; a full card; two recorders and a third; a reader that stops;

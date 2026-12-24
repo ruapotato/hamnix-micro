@@ -67,7 +67,7 @@ def main(shell, outbin, where):
         if m:
             raw[m.group(1)] = data[at:at + int(m.group(2))]
             at += int(m.group(2))
-    check(at == len(data) and len(raw) == 11, f'{len(raw)} recordings read back from the card, {at} bytes, all of them out of the emulator ({len(data)})')
+    check(at == len(data) and len(raw) == 12, f'{len(raw)} recordings read back from the card, {at} bytes, all of them out of the emulator ({len(data)})')
     for name, d in raw.items():
         path = os.path.join(where, name + '.wav')
         open(path, 'wb').write(d)
@@ -228,8 +228,15 @@ def main(shell, outbin, where):
     i0 = lines.index('kr-slow0') if 'kr-slow0' in lines else 0
     i1 = lines.index('kr-slow 0') if 'kr-slow 0' in lines else 0
     said = [l for l in lines[i0:i1] if 'frames lost' in l]
-    check(i1 > i0 and cm.get('left') == '0' and int(cm.get('waited', 0)) == 1600 and int(s1.get('overruns', 0)) == int(s0.get('overruns', -9)) + 1 and w.n == 44100 and ok and not said and s1.get('state') == 'off',
-          f'the card busy for {cm.get("waited")} ms while rec makes its file (the microphone\'s ring overran once meanwhile): the recording begins after it, whole ({w.n} frames: {how}), and rec says nothing of frames lost ({said})')
+    check(i1 > i0 and cm.get('left') == '0' and int(cm.get('waited', 0)) == 1600 and int(s1.get('overruns', 0)) == int(s0.get('overruns', -9)) and w.n == 44100 and ok and not said and s1.get('state') == 'off',
+          f'the card busy for {cm.get("waited")} ms while rec makes its file, twice what the driver\'s own ring holds: the ring rec asked for holds it, no overrun, the recording whole ({w.n} frames: {how})')
+    w = wavs['r16']
+    ok, how = w.tone(1000, 10000)
+    s2, cm = dev('kr-slower 0'), words('kr-slower 0', 'slow')
+    i2 = lines.index('kr-slower 0') if 'kr-slower 0' in lines else 0
+    said = [l for l in lines[i1:i2] if 'frames lost' in l]
+    check(i2 > i1 and cm.get('left') == '0' and int(cm.get('waited', 0)) == 1600 + 8000 and int(s2.get('overruns', 0)) == int(s1.get('overruns', -9)) + 1 and w.n == 44100 and ok and not said and s2.get('state') == 'off',
+          f'the card busy for 8 s while rec makes its file (the ring overran once meanwhile): the recording begins after it, whole ({w.n} frames: {how}), and rec says nothing of frames lost ({said})')
 
     for r, top in (('44100', 7), ('16000', 7)):
         ins = int(model('kr-bench-' + r).get('bench', 0))

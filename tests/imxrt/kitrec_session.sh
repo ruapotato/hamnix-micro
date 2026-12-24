@@ -47,11 +47,14 @@ sh 'head -c 4002 < /dev/audio | wc -c; until("readers 0", 1); echo kr-redir; cat
 # nothing wired; and an interface whose clock stands still
 sh 'mic("none"); rec -t 1 -o /sd/r9.wav; echo kr-none $status; take("r9", "/sd/r9.wav"); rm /sd/r9.wav; mic("silence"); rec -t 1 -o /sd/r10.wav; echo kr-quiet $status; rm /sd/r10.wav'
 sh 'mic("stall"); rec -t 1 -o /sd/r11.wav; echo kr-stall $status; mic("go"); ls /sd; cat /dev/audioctl; mic("tone 1000"); rec -t 0.5 -o /sd/r12.wav; echo kr-after $status; rm /sd/r12.wav'
-# the card slow while the file is made (four write commands of 400 ms: the
-# old recording of that name freed, the entry, the FAT): longer than the
-# microphone's ring holds; the recording must be whole all the same
+# the card slow while the file is made (four write commands: the old
+# recording of that name freed, the entry, the FAT).  1.6 s: more than the
+# driver's own ring holds, less than the one rec asks for: nothing is
+# lost.  Then 8 s, more than rec's ring: the ring overruns, and the
+# recording must be whole all the same, from after the hole
 sh 'def card(what): { f = open("/dev/model/card", "w") ; f.write(what) ; f.close() }'
-sh 'mic("tone 1000"); rec -q -t 0.5 -o /sd/r15.wav; echo kr-slow0; cat /dev/audioctl; card("slow 4 400"); rec -t 1 -o /sd/r15.wav; echo kr-slow $status; cat /dev/audioctl; cat /dev/model/card; take("r15", "/sd/r15.wav"); rm /sd/r15.wav'
+sh 'mic("tone 1000"); rec -q -t 0.5 -o /sd/r15.wav; echo kr-slow0; cat /dev/audioctl; card("slow 4 400"); rec -t 1 -o /sd/r15.wav; echo kr-slow $status; cat /dev/audioctl; cat /dev/model/card; take("r15", "/sd/r15.wav")'
+sh 'card("slow 4 2000"); rec -t 1 -o /sd/r15.wav; echo kr-slower $status; cat /dev/audioctl; cat /dev/model/card; take("r16", "/sd/r15.wav"); rm /sd/r15.wav'
 # the cost of the interrupt's work: one reader at 44100, then at 16000
 for r in 44100 16000; do sh "echo rate $r > /dev/audioctl; cat /dev/audio > /dev/null &; until(\"readers 1\", 1); echo benchin 2 > /dev/model/pcm; echo kr-bench-$r; cat /dev/model/pcm; for l in ps.lines { w = l.split() ; if len(w) == 10 and w[9] == \"cat\" { p = w[0] ; echo kill > /proc/\$p/ctl } } ; until(\"readers 0\", 1)"; done
 sh 'echo kr-end; cat /dev/audioctl; cat /dev/model/pcm; grep Ext /proc/meminfo'

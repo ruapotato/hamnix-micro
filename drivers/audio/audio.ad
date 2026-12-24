@@ -110,7 +110,7 @@ from kernel.power import power_cpu_floor, pw_floor_hz
 from mm.slab import palloc_in, pfree
 from mm.parena import PA_EXT
 from drivers.audio.call import call_opt_early, call_opt_rise, call_on, call_tick, call_mix, call_duck_gain, call_set, call_set_vol, call_set_duck, call_mute, call_text, call_output_rate
-from drivers.audio.capture import cap_on, cap_rate, cap_open, cap_find, cap_read, cap_close, cap_reap, cap_retune, cap_release, cap_source_start, cap_set_gain, cap_text
+from drivers.audio.capture import cap_ring_ask, cap_ring_pid, CAP_RING_MIN, CAP_RING_MAX, cap_on, cap_rate, cap_open, cap_find, cap_read, cap_close, cap_reap, cap_retune, cap_release, cap_source_start, cap_set_gain, cap_text
 from fs.devtree import devtree_add, devtree_set_oc, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt_u, DtIn, dt_in, dt_end, dt_word, dt_num
 
 AU_UNITY: int32 = 32768              # gain 1.0 (Q15)
@@ -1312,6 +1312,14 @@ def audio_ctl(buf: Ptr[uint8], n: uint64) -> int64:
             if au_on != 0 and au_hw_rate != cast[uint32](v) and _busy(1) == 0 and cap_on == 0 and call_on == 0:
                 _stop()
             mutex_unlock(&au_slock)
+    elif dt_word(&s, "ring") != 0:
+        # the ring of the writing process's next reader of /dev/audio, in
+        # samples: a power of two (drivers/audio/capture.ad; `rec` asks)
+        rg: uint64 = dt_num(&s, 0, &ok)
+        if ok == 0 or dt_end(&s) == 0 or rg < cast[uint64](CAP_RING_MIN) or rg > cast[uint64](CAP_RING_MAX) or (rg & (rg - 1)) != 0:
+            return dt_fail(-22, "audio: ring N: a power of two, 4096..524288 samples")
+        cap_ring_ask = cast[uint32](rg)
+        cap_ring_pid = current_thread()[0].pid
     elif dt_word(&s, "title") != 0:
         a: uint64 = 0
         while a < n and (buf[a] == 32 or buf[a] == 9):

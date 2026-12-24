@@ -30,10 +30,16 @@ extern def sys_notify(handler: uint64) -> int32
 extern def sys_noted(action: int32) -> int32
 
 DATA_MAX: uint64 = 0x7FFFFFC0        # a WAV's sizes are 32 bits
-OB: uint32 = 8192                    # bytes written at a time
+# Written 32 KB at a time (2026-12-24; 8 KB until then): a card takes its
+# time for every write command, however small, and on the Teensy's card
+# small writes came to little more than a recording's 88 KB a second.  The
+# first piece is 44 bytes short, so that with the header before it every
+# later one begins and ends on a sector boundary of the file.
+OB: uint32 = 32768                   # bytes written at a time
+RING: uint32 = 262144                # the ring rec asks the driver for: 5.9 s at 44,100 Hz (it gets less when memory is short)
 
 inb: Array[4096, uint8]              # 1024 frames of /dev/audio
-outb: Array[8192, uint8]
+outb: Array[32768, uint8]
 hdr: Array[44, uint8]
 text: Array[1600, uint8]
 line: Array[200, uint8]
@@ -237,6 +243,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if ctl < 0 or fd < 0:
         perror("rec: /dev/audio")
         return 1
+    # a ring of seconds, not the driver's 0.74 s: a card that is busy for
+    # some hundred milliseconds now and then is what cards are (a kernel
+    # that does not know the word says so, and the ring is the driver's)
+    ls("ring ")
+    lu(cast[uint64](RING))
+    lflush(ctl)
     ls("rate ")
     lu(cast[uint64](rate))
     lflush(ctl)
@@ -289,6 +301,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     frames: uint64 = 0
     written: uint64 = 0                 # bytes of samples in the file
     on: uint32 = 0
+    ob: uint32 = OB - 44 - (OB - 44) % (ch * 2)     # the piece being filled: the first ends at 32 KB of the file
     peak: int32 = 0
     while n > 0 and bad == 0:
         i2: uint32 = 0
@@ -306,18 +319,19 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             i2 = i2 + 4
         frames = frames + cast[uint64](i2 / 4)
         left = left - cast[uint64](i2 / 4)
-        if on == OB:
+        if on == ob:
             if sys_write(of, &outb[0], cast[uint64](on)) != cast[int64](on):
                 bad = 1
                 break
             written = written + cast[uint64](on)
             on = 0
+            ob = OB
         if left == 0 or stop != 0:
             break
         want = 4096
         # (up to the end of outb: it is written full)
-        if cast[uint64]((OB - on) / (ch * 2)) * 4 < want:
-            want = cast[uint64]((OB - on) / (ch * 2)) * 4
+        if cast[uint64]((ob - on) / (ch * 2)) * 4 < want:
+            want = cast[uint64]((ob - on) / (ch * 2)) * 4
         if left * 4 < want:
             want = left * 4
         n = sys_read(fd, &inb[0], want)

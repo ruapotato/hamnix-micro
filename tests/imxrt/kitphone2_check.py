@@ -212,6 +212,22 @@ def main(fdir, font, shell, mlog, audio):
     f = frame('p2-silenced-key')
     if f:
         check(cen(f, 118, 84, 296, 'Silenced', TXT), 'a key that is neither Enter nor Esc (Tab) silences the next call\'s ring; Esc then declines it')
+    # ---- a ring tone from a file
+    f = frame('p2-tone')
+    off = K.c565(0x333344)
+    if f:
+        check(K.text_at(f, 56, 28, 'Ring tone', TXT, 2) and K.text_at(f, 48, 85, 'The built-in notes', TXT) and f.at(30, 91) == PRI and K.text_at(f, 48, 129, 'Beep 500.wav', TXT) and f.at(30, 135) == off and K.text_at(f, 48, 173, 'Marker.wav', TXT),
+              'Phone: the settings (the key beside the tabs): the ring tone, the built-in notes chosen, and the two sound files of /sd/ringtones')
+    p = part('p2-tonefile')
+    f = frame('p2-tone2')
+    check(p == ['/sd/ringtones/Beep 500.wav'], f'a tap on "Beep 500.wav": /home/phone/ringtone names it ({p})')
+    if f:
+        check(f.at(30, 135) == PRI and f.at(30, 91) == off, '... and it has the mark')
+    fs, x = segs.get('ring-file', (0, []))
+    b5 = amps('ring-file', 500)
+    runs = len(re.findall('1+', ''.join('1' if a > 2000 else '0' for a in b5)))
+    check(fs == 22050 and runs >= 2 and max(amps('ring-file', 1175) + [0]) < ring_amp / 8,
+          'a call rings with the file: the output at the file\'s %d Hz, its 500 Hz tone %d times in 4 s (played again after a second of silence; amplitude up to %.0f), none of the built-in notes' % (fs, runs, max(b5 + [0])))
     # ---- sixteen cards
     f = frame('p2-cards')
     g = frame('p2-card-app')

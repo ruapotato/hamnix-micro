@@ -72,7 +72,10 @@ phone-number kitphone/kp-number
 phone-recent kitphone/kp-recent
 phone-recent-names kitphone/kp-recent2
 phone-ring kitphone/kp-ring
+phone-ring-hint kitphone2/p2-ring
 phone-ring-name kitphone/kp-ring-name
+phone-silenced kitphone2/p2-silenced
+phone-tone kitphone2/p2-tone2
 phone-waiting kitphone/kp-waiting
 system kitsys/system
 terminal-echo kitsys/terminal-echo

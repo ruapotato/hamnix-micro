@@ -203,6 +203,24 @@ frame p2-silenced-key
 callis ringing
 key esc                                 # Esc declines, as before
 callis idle
+# ---- a ring tone from a file: the Phone app's settings list the sound
+# files of /sd/ringtones; one chosen (and played once), a call rings with it
+touch_ tap 266 266                      # Phone
+touch_ tap 292 65                       # its settings
+sh 'sleep 1'
+frame p2-tone
+touch_ tap 160 135                      # "Beep 500.wav"
+sh 'sleep 1.5; echo p2-tonefile; cat /home/phone/ringtone; echo p2-tonefile-end'
+frame p2-tone2
+touch_ tap 26 41                        # back: the keypad
+home
+sh 'echo capture on > /dev/model/audio'
+modem ring +15550007003
+callis ringing
+sh 'sleep 4'
+seg ring-file
+touch_ tap 88 402                       # Decline
+callis idle
 # ---- every app open and six terminals: sixteen cards; the middle one tapped
 # at its left, over the neighbour it covers (a tap in its middle found it
 # on the base too: which card is on top is what the overrun spoilt)

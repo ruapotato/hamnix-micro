@@ -7,13 +7,38 @@
 #
 #   rg_tick(ms, kind)   the sound of the call's screen that is up: the
 #                       ring, a burst of notes every two seconds
-#                       (lib/flick/media.ad, md_ring: mixed over what plays)
+#                       (lib/flick/media.ad, md_ring: mixed over what
+#                       plays), or the ring tone's file played again and
+#                       again, a second between
 #   rg_hush()           this call's sound stops and stays off, the call
 #                       rings on: a key, or a touch beside the buttons, on
 #                       the call's screen.  rg_quiet says so (the screen
 #                       shows it); the next call rings again.
+#
+# The ring tone is a setting, the file /home/phone/ringtone: one line, the
+# path of a sound file (WAV or MP3, what /bin/play plays); no file, or an
+# empty one: the built-in notes.  It is read when a call comes in.  A
+# file that is not there or that play gives up on at once: the notes, for
+# that call.  The Phone app's settings (lib/flick/phone.ad) choose among
+# the sound files of /sd/ringtones:
+#
+#   rg_load()           the setting read: rg_tone ("" the notes)
+#   rg_scan()           the folder read: rg_nn names, rg_name(i)
+#   rg_is(i)            1 when file i of the folder is the ring tone
+#   rg_choose(i)        file i (-1: the notes) is the ring tone from now on,
+#                       and is played once, to hear it
 
-from lib.flick.media import md_ring
+from lib.flick.media import md_ring, md_play, md_kill
+
+extern def sys_open(path: Ptr[char]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
+extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
 
 RG_NONE: uint32 = 0
 RG_RING: uint32 = 1
@@ -21,16 +46,59 @@ RG_RING: uint32 = 1
 rg_kind: uint32 = 0                 # what rg_tick was last told
 rg_quiet: uint32 = 0                # this call's sound was silenced
 rg_at: uint64 = 0                   # the next burst of sound (ms)
+rg_tone: Array[96, uint8]           # the ring tone's file ("" the notes)
+rg_pid: int32 = -1                  # the play process of it, while it plays
+rg_t0: uint64 = 0                   # ... when it was started (ms)
+RG_FILES: uint32 = 8                # sound files of /sd/ringtones shown
+rg_names: Array[384, uint8]         # 8 x 48
+rg_nn: uint32 = 0
+rg_buf: Array[256, uint8]
+
+
+def _stop():
+    if rg_pid > 0:
+        md_kill(rg_pid)                 # (reaped by md_reap, once a second)
+    rg_pid = -1
 
 
 def rg_tick(ms: uint64, kind: uint32):
     if kind != rg_kind:
         # a call's screen came or went: a new call is not silenced
+        _stop()
         rg_kind = kind
         rg_quiet = 0
         rg_at = 0
-    if kind == RG_NONE or rg_quiet != 0:
+        if kind == RG_RING:
+            rg_load()
+            if rg_tone[0] != 0:
+                fd: int32 = sys_open(cast[Ptr[char]](&rg_tone[0]))
+                if fd < 0:
+                    rg_tone[0] = 0      # the file is not there: the notes
+                else:
+                    sys_close(fd)
+    if kind == RG_NONE:
+        if rg_pid > 0 and sys_waitpid_nb_raw(rg_pid, 1) != -11:
+            rg_pid = -1                 # (the settings' one play of a tone has ended)
         return
+    if rg_quiet != 0:
+        return
+    if rg_tone[0] != 0:
+        if rg_pid > 0:
+            if sys_waitpid_nb_raw(rg_pid, 1) == -11:
+                return                  # it plays
+            rg_pid = -1
+            if ms - rg_t0 < 300:
+                rg_tone[0] = 0          # play gave up on it at once: the notes
+            else:
+                rg_at = ms + 1000       # the file has ended: again after a second
+        if rg_tone[0] != 0:
+            if ms < rg_at:
+                return
+            rg_t0 = ms
+            rg_pid = md_play(&rg_tone[0], 0, 100)
+            if rg_pid > 0:
+                return
+            rg_tone[0] = 0              # it could not be started: the notes
     if ms >= rg_at:
         rg_at = ms + 2000
         md_ring()
@@ -38,3 +106,124 @@ def rg_tick(ms: uint64, kind: uint32):
 
 def rg_hush():
     rg_quiet = 1
+    _stop()
+
+
+# ---- the setting ----------------------------------------------------------------
+def rg_load():
+    rg_tone[0] = 0
+    fd: int32 = sys_open_mode("/home/phone/ringtone", 0)
+    if fd < 0:
+        return
+    n: int64 = sys_read(fd, &rg_tone[0], 95)
+    sys_close(fd)
+    if n < 0:
+        n = 0
+    k: uint32 = 0
+    while k < cast[uint32](n) and rg_tone[k] != 10 and rg_tone[k] != 13:
+        k = k + 1
+    rg_tone[k] = 0
+
+
+def _set(path: Ptr[uint8]):
+    k: uint32 = 0
+    while path[k] != 0 and k < 94:
+        rg_tone[k] = path[k]
+        k = k + 1
+    rg_tone[k] = 0
+    sys_mkdir("/home/phone")
+    sys_remove("/home/phone/ringtone")
+    if k == 0:
+        return
+    fd: int32 = sys_open_write("/home/phone/ringtone")
+    if fd < 0:
+        return
+    rg_tone[k] = 10
+    sys_write(fd, &rg_tone[0], cast[uint64](k + 1))
+    rg_tone[k] = 0
+    sys_close(fd)
+
+
+# A name of n bytes ends in .wav or .mp3 (letters of either case).
+def _sound(s: Ptr[uint8], n: uint32) -> uint32:
+    if n < 5 or n > 47 or s[n - 4] != 46:
+        return 0
+    a: uint32 = cast[uint32](s[n - 3]) | 32
+    b: uint32 = cast[uint32](s[n - 2]) | 32
+    c: uint32 = cast[uint32](s[n - 1]) | 32
+    return cast[uint32]((a == 119 and b == 97 and c == 118) or (a == 109 and b == 112 and c == 51))
+
+
+# The sound files of /sd/ringtones: the first RG_FILES, as the folder gives them.
+def rg_scan():
+    rg_nn = 0
+    fd: int32 = sys_open(cast[Ptr[char]]("/sd/ringtones"))
+    if fd < 0:
+        return
+    have: uint32 = 0
+    while rg_nn < RG_FILES:
+        n: int64 = sys_read(fd, &rg_buf[have], cast[uint64](255 - have))
+        if n <= 0:
+            break
+        have = have + cast[uint32](n)
+        a: uint32 = 0
+        while rg_nn < RG_FILES:
+            b: uint32 = a
+            while b < have and rg_buf[b] != 10:
+                b = b + 1
+            if b == have:
+                break                   # the beginning of a line: with the next read
+            if _sound(&rg_buf[a], b - a) != 0:
+                k: uint32 = 0
+                while k < b - a:
+                    rg_names[rg_nn * 48 + k] = rg_buf[a + k]
+                    k = k + 1
+                rg_names[rg_nn * 48 + k] = 0
+                rg_nn = rg_nn + 1
+            a = b + 1
+        if a == 0 and have >= 255:
+            a = have                    # (a line longer than the buffer: no name is)
+        j: uint32 = 0
+        while a + j < have:
+            rg_buf[j] = rg_buf[a + j]
+            j = j + 1
+        have = j
+    sys_close(fd)
+
+
+def rg_name(i: uint32) -> Ptr[uint8]:
+    return &rg_names[i * 48]
+
+
+# File i's path into rg_buf.
+def _path(i: uint32):
+    p: Ptr[uint8] = "/sd/ringtones/"
+    o: uint32 = 0
+    while p[o] != 0:
+        rg_buf[o] = p[o]
+        o = o + 1
+    k: uint32 = 0
+    while rg_names[i * 48 + k] != 0:
+        rg_buf[o] = rg_names[i * 48 + k]
+        o = o + 1
+        k = k + 1
+    rg_buf[o] = 0
+
+
+def rg_is(i: uint32) -> uint32:
+    _path(i)
+    k: uint32 = 0
+    while rg_buf[k] != 0 and rg_buf[k] == rg_tone[k]:
+        k = k + 1
+    return cast[uint32](rg_buf[k] == rg_tone[k])
+
+
+def rg_choose(i: int32):
+    _stop()
+    if i < 0 or cast[uint32](i) >= rg_nn:
+        _set("")
+        md_ring()
+        return
+    _path(cast[uint32](i))
+    _set(&rg_buf[0])
+    rg_pid = md_play(&rg_tone[0], 0, 100)

@@ -51,7 +51,7 @@ One page for what must not differ from app to app (checked app by app,
 | **close** the app | a swipe down from the top edge; or its card's ✕, or its card flicked up, in the open apps | F4; Del on its card | yes. The editor with unsaved changes asks Save / Discard / Cancel first, whichever way it is closed. Music and Audiobooks stop their sound; a call is not ended by closing Phone |
 | see the **notifications** / the **open apps** | a swipe from the left / right edge | F2 / F3 | yes, and from home |
 | leave an area again | the opposite swipe | Esc | notifications and open apps |
-| go **back** inside an app (a folder up, the book's page to the library, the chapter list to the book, a conversation to the list, a contact's page to the list) | the round button with the chevron at the top left of the window | Esc (Audiobooks, Messages, Contacts), Backspace or left (Files) | where there is a "back": Files, Audiobooks, Messages, Contacts. There is no back gesture: the left edge is the notifications' everywhere |
+| go **back** inside an app (a folder up, the book's page to the library, the chapter list to the book, a conversation to the list, a contact's page to the list) | the round button with the chevron at the top left of the window | Esc (Audiobooks, Messages, Contacts), Backspace or left (Files) | where there is a "back": Files, Audiobooks, Messages, Contacts, Phone's settings. There is no back gesture: the left edge is the notifications' everywhere |
 | scroll a list | drag; let go while moving and it runs on | up / down choose a row, the list follows | Music, Audiobooks (library, chapters), notifications, Files, the editor (by rows of text), Phone's Recent, Messages (the conversations, a conversation's bubbles) and Contacts: every list (since 2026-12-24; Phone's and Messages' moved by a flick, when the finger lifted, until then) |
 | the keyboard | its key in the status bar; a short swipe up from the bottom edge brings it, a swipe down on it hides it | typing on the CardKB hides it | the apps that take text: the terminal, the editor, Files, Messages and Contacts while something is typed |
 
@@ -1194,6 +1194,26 @@ screen.)
   rings; a tap at the middle of the screen, then 4.5 s without one (two
   bursts would have come) while `/phone/call` still says ringing; Tab on
   the CardKB silences the next call, Esc then declines it.
+- **A ring tone from a file** (2026-12-24; emulator only). The Phone
+  app has **settings**, the key with the cog beside its two tabs (which
+  are 124 pixels wide for it, 144 before): the ring tone, "The built-in
+  notes" or one of the sound files of `/sd/ringtones` (WAV or MP3, the
+  first eight); a tap chooses it, the blue mark moves to it and it is
+  played once. The choice is one line in `/home/phone/ringtone`, the
+  file's path, which any editor can write too (a file anywhere). A call
+  then rings with the file: `/bin/play` plays it, again and again with a
+  second between, mixed over Music or a book as the notes are, ended when
+  the call is answered, declined, silenced or gone. No such file, or one
+  `play` gives up on at once: the notes, for that call.
+
+  ![the Phone app's settings](img/flick-phone-tone.png) ![the ring, and how it is silenced](img/flick-phone-ring-hint.png) ![silenced](img/flick-phone-silenced.png)
+
+  Cost: 3.0 KB of flick's code, 0.7 KB of its data (eight names, the
+  path), a `play` process while it rings (10 KB of the kernel heap for
+  its stacks, its block in the PSRAM). Tested in `kitphone2`: the
+  settings list the notes and the card's two files; "Beep 500.wav"
+  chosen: the file names it; a call: the output runs at the file's 22050
+  Hz and its 500 Hz tone comes twice in 4 s, none of the notes.
 - **Limits.** One waiting
   call. A character outside the font is a box (it is whole in
   `/phone/sms/log` and at the other end).

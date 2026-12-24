@@ -590,7 +590,15 @@ section 6e has the layout and the pictures. Both are files' users: they read
   touch beside the two buttons, or any key but Enter and Esc, **silences**
   that call's ring: the call rings on without its sound ("Silenced" on
   its screen) and can still be answered or declined; the next call rings
-  again (`lib/flick/ring.ad`).
+  again (`lib/flick/ring.ad`). The **ring tone** is a setting:
+  `/home/phone/ringtone`, flick's own file, one line, the path of a sound
+  file (WAV or MP3, what `play` plays), which a call then rings with:
+  played by `/bin/play`, again and again with a second between, mixed over
+  what plays as the notes are. No file or an empty one: the built-in
+  notes; a file that is not there, or that `play` gives up on at once:
+  the notes, for that call. The Phone app's settings (the key beside its
+  two tabs) list the built-in notes and the sound files of
+  `/sd/ringtones` (the first eight); a tap chooses one and plays it once.
 - **A second call while one is up** takes the screen the same way: "Call
   waiting", the caller, whom the call is with, **Decline** and **End +
   answer** (the call that is up is ended and the other taken: this side
@@ -929,7 +937,7 @@ the message store reused before its clearing was confirmed.
   the application note at hand does not have; assisted start (the note's
   `AT+QGPS=2` and its SUPL and XTRA commands), the speed and course the
   line also carries, the system's clock from the satellites, a map.
-- **flick**: conference calls and holding a call, a ring tone from a file, a softer sound for a
+- **flick**: conference calls and holding a call, a softer sound for a
   call that waits (it rings as a call does).
 - **phoned ends on a 9P message whose size field is impossible** (under 7 or over 1056 bytes: the stream cannot be found again after it), as netd does: whoever may open `/srv/phone` (its poster's user, [`users.md`](users.md)) can end it that way, and the boot shell starts it again. Messages that are only wrong inside (too short for their type, a walk of more than 16 names) are answered with an error since 2026-12-24; until then 200 names walked ended phoned with a fault.
 - **A modem that restarts is set up twice** where its SMS commands were

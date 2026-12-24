@@ -77,8 +77,8 @@ def main(fdir, font, shell, mlog, audio):
     f = frame('kp-phone')
     if f:
         check(K.text_at(f, 16, 28, 'T-Mobile', DIM) and all(f.at(277 + 7 * b, 39) == OK for b in range(4)), 'Phone: the operator and four bars of signal (from /phone/status)')
-        check(cen(f, 12, 144, 59, 'Keypad', TXT) and f.at(20, 56) == PRI and cen(f, 164, 144, 59, 'Recent', TXT) and f.at(172, 56) == SURF and cen(f, 0, 320, 102, 'Enter a number', DIM),
-              'Phone: the keypad view: Keypad lit, Recent, "Enter a number"')
+        check(cen(f, 12, 124, 59, 'Keypad', TXT) and f.at(20, 56) == PRI and cen(f, 144, 124, 59, 'Recent', TXT) and f.at(172, 56) == SURF and f.at(280, 56) == SURF and cen(f, 0, 320, 102, 'Enter a number', DIM),
+              'Phone: the keypad view: Keypad lit, Recent, the settings\' key, "Enter a number"')
         keys = '123456789*0#'
         check(all(K.text_at(f, K.textc_x(20 + (k % 3) * 96, 88, keys[k], 2), 160 + (k // 3) * 58, keys[k], TXT, 2) for k in range(12)) and f.at(160, 400) == OK,
               'Phone: twelve keys, the green button')

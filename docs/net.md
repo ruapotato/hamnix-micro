@@ -642,7 +642,14 @@ USER] [USER@]ADDRESS [COMMAND]`.
   and prints the public line for the server's `authorized_keys`); a
   server's host key is taken into `/etc/ssh/known_hosts` the first time
   (`[host]:port` for a port other than 22, as OpenSSH writes it) and must
-  match after (`THE HOST KEY HAS CHANGED`: no connection). With no command
+  match after (`THE HOST KEY HAS CHANGED`: no connection). The file is
+  also where `mount` keeps its 9P servers' keys ([`9p.md`](9p.md)) and
+  holds 2400 bytes, some 24 hosts, for both: in a full one a new server's
+  key is not kept and ssh says so at every call (`could NOT be kept`;
+  remove lines you no longer need). (Until 2026-12-24 ssh read the first
+  1200 bytes only and added nothing past 1000, and said `host key taken`
+  when it had not: with a dozen lines in the file a new host was never
+  pinned.) With no command
   it asks for a pty and a shell; what is typed goes out as it is typed,
   Ctrl-C at the console is sent along (a note handler), `~.` after a line
   end leaves. The exit status is the remote command's.

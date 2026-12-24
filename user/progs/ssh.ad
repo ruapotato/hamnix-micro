@@ -1295,12 +1295,22 @@ def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
     sys_noted(1)
 
 
-# Is host's key hpk2 known?  1 known and equal, 0 unknown (taken now), -1 different.
+# Is host's key hpk2 known?  1 known and equal, 0 unknown (taken now), -1
+# different, 2 unknown and not taken (the file is full: KH bytes, or cannot
+# be written).  KH is lib/p9s.ad's P9S_KH: `mount` keeps its servers' keys
+# in the same file and fills it to there.  Until 2026-12-24 this read 1200
+# bytes and added nothing past 1000: a host whose line lay further on (a
+# dozen mounts' keys before it) was not looked at, taken for new at every
+# call, key changed or not, with "host key taken into" printed each time.
+KH: uint32 = 2400
+kht: Array[2600, uint8]
+
+
 def known(host: Ptr[uint8], kpk: Ptr[uint8]) -> int32:
-    t: Array[1200, uint8]
+    t: Ptr[uint8] = &kht[0]
     k: Array[64, uint8]
     hl: uint32 = slen(host)
-    l: int32 = readfile("/etc/ssh/known_hosts", &t[0], 1200)
+    l: int32 = readfile("/etc/ssh/known_hosts", t, KH)
     i: int32 = 0
     while i < l:
         if l - i > cast[int32](hl + 13) and eqn(&t[i], host, hl) != 0 and t[i + cast[int32](hl)] == 32:
@@ -1315,8 +1325,9 @@ def known(host: Ptr[uint8], kpk: Ptr[uint8]) -> int32:
         i = i + 1
     if l < 0:
         l = 0
-    if l > 1000:
-        return 0                            # full: not remembered
+    cpy(&hpk[0], kpk, 32)                   # (for the caller's fingerprint())
+    if cast[uint32](l) + hl + 82 > KH:
+        return 2                            # full: not remembered
     keydir()
     o: uint32 = cast[uint32](l)
     cpy(&t[o], host, hl)
@@ -1324,16 +1335,18 @@ def known(host: Ptr[uint8], kpk: Ptr[uint8]) -> int32:
     t[o] = 32
     o = o + 1
     b: Array[52, uint8]
-    cpy(&hpk[0], kpk, 32)
     keyblob(&b[0], kpk)
     cpy(&t[o], "ssh-ed25519 ", 12)
     o = o + 12
     o = o + b64enc(&t[o], &b[0], 51, 1)
     t[o] = 10
     fd: int32 = sys_open_write("/etc/ssh/known_hosts")
-    if fd >= 0:
-        sys_write(fd, &t[0], cast[uint64](o + 1))
-        sys_close(fd)
+    if fd < 0:
+        return 2
+    w: int64 = sys_write(fd, &t[0], cast[uint64](o + 1))
+    sys_close(fd)
+    if w != cast[int64](o + 1):
+        return 2
     return 0
 
 
@@ -1420,6 +1433,11 @@ def client_main(host: Ptr[uint8], port: Ptr[uint8], usr: Ptr[uint8], keyf: Ptr[u
         say("ssh: ")
         say(host)
         say(": host key taken into /etc/ssh/known_hosts: ")
+        fingerprint()
+    if kn == 2:
+        say("ssh: ")
+        say(host)
+        say(": new here, and its host key could NOT be kept (/etc/ssh/known_hosts is full or cannot be written): ")
         fingerprint()
     cpy(&hpk[0], &mine[0], 32)
     newkeys()

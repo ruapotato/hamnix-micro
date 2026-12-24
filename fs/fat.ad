@@ -1328,17 +1328,42 @@ def _fat_zero_cluster(cluster: uint64) -> int32:
 def _fat_free_chain(first_cluster: uint64) -> int32:
     # Walk a cluster chain from `first_cluster` and mark every link
     # free (FAT entry = 0). Used by delete. Returns 0 on success.
-    # A bounded loop guards a corrupt self-referential chain.
+    # A FAT sector at a time (2026-12-24): the sector of the first FAT is
+    # read, the chain followed and freed in it as far as it stays in that
+    # sector, and the sector written to every FAT: for a file that lies in
+    # one piece three commands for 128 clusters.  (Until then five commands
+    # a cluster: 10,074 for a 62 MB file, and `rec` lost its first 0.7 s of
+    # sound while the file it was to write over was freed.)  The walk ends
+    # at the end of the chain, at a cluster that is none of the volume's,
+    # and at one that is free already (a chain that comes back on itself).
     cluster: uint64 = first_cluster
-    hops: uint64 = _fat_chain_cap()
     _fat_pc_forget()                    # (no place in a chain outlives a chain freed)
     while cluster >= 2 and _is_end_of_chain(cast[uint32](cluster)) == 0:
-        nxt: uint32 = _fat_next_checked(cluster, &hops)
-        if _fat_set_cluster(cluster, 0) != 0:
-            return -1
-        if _is_end_of_chain(nxt) != 0:
+        rel: uint64 = (cluster * 4) / SECTOR_SIZE
+        if rel >= fat_sectors_per_fat:
             return 0
-        cluster = cast[uint64](nxt)
+        _fat_fb_lba = 0                 # (fat_fat_buf is read anew, changed and written)
+        if blk_read_sectors(fat_blockdev_slot, fat_fat_start_lba + rel, 1, &fat_fat_buf[0]) != 0:
+            return -1
+        more: uint32 = 1
+        while more != 0 and cluster >= 2 and _is_end_of_chain(cast[uint32](cluster)) == 0 and (cluster * 4) / SECTOR_SIZE == rel:
+            p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (cluster * 4) % SECTOR_SIZE)
+            old: uint32 = _read_u32_le(p)
+            if (old & 0x0FFFFFFF) == 0:
+                more = 0
+            else:
+                _write_u32_le(p, old & 0xF0000000)
+                if fat_free_count != 0xFFFFFFFF:
+                    fat_free_count = fat_free_count + 1
+                _fat_fsinfo_dirty = 1
+                cluster = cast[uint64](old & 0x0FFFFFFF)
+        fat_idx: uint64 = 0
+        while fat_idx < fat_num_fats:
+            if _fat_wsec(fat_blockdev_slot, fat_fat_start_lba + fat_idx * fat_sectors_per_fat + rel, 1, &fat_fat_buf[0]) != 0:
+                return -1
+            fat_idx = fat_idx + 1
+        if more == 0:
+            return 0
     return 0
 
 

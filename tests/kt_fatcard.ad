@@ -436,3 +436,18 @@ def fc_m_df() -> uint64:
     if fat_df(&t, &f) == 0 or f != (FC_CLUSTERS - 3501) * 32768:
         return 0
     return fc_cmds() - c0
+
+
+# ---- a file cut off or removed ----------------------------------------------
+
+# BIG.BIN opened for writing anew (its 2,000 clusters freed): the commands
+# (0: failed, or a cluster of it is not free in both FATs afterwards).
+def fc_m_trunc2() -> uint64:
+    n: uint64 = fc_m_trunc()
+    if n == 0 or fc_sane() == 0:
+        return 0
+    if fc_fat(3, 0) != 0 or fc_fat(3, 1) != 0 or fc_fat(1000, 0) != 0 or fc_fat(2002, 0) != 0 or fc_fat(2002, 1) != 0:
+        return 0
+    if fc_big_size() != 0 or fc_fat(fc_big_first(), 0) != FC_EOC:
+        return 0
+    return n

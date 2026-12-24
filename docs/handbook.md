@@ -1555,7 +1555,13 @@ the end of that file 32,234, now 186. What is kept is only read from, and
 only while nothing has been written to the card since (by anyone: the
 block layer counts); a sector that is changed is read from the card first,
 as before. 512 bytes more of kernel heap while a volume is mounted (2,448
-in all). **The home directory lives here**
+in all).
+A file cut off or removed is freed a FAT sector at a time (three commands
+for 128 clusters that lie together; five a cluster until then: 10,074
+commands for a 62 MB file on the model, now 122, and on the Teensy `rec`
+lost the first 0.7 s of a recording while the file it wrote over was
+freed).
+**The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so
 what is saved in `~` survives a restart; without a card `/home` is memory

@@ -28,6 +28,7 @@
 #                        turns the panel to portrait (what the boot showed)
 #   KITSYS_FLASH=1       the image also has the Teensy's flash region driver
 #                        over its model (tests/imxrt/etc_test.py)
+#   KITSYS_NOMIC=1       the kit has no microphone (tests/imxrt/kitnomic.sh)
 #   KITSYS_PHONE=1       the emulated modem (tests/phone/modem.py) is at the
 #                        other end of /dev/eia2 (the Teensy's LPUART driver
 #                        on the LPUART model, whose wire is QEMU's fourth
@@ -87,6 +88,14 @@ if [ -n "${KITSYS_SPLASH_FRAME:-}" ]; then
     sed 's/^KIT_SPLASH_FRAME: uint32 = 0$/KIT_SPLASH_FRAME: uint32 = 1/' "$dev" > $B/devices_splash.ad || exit 1
     grep -q '^KIT_SPLASH_FRAME: uint32 = 1$' $B/devices_splash.ad || { echo "FAIL: KIT_SPLASH_FRAME not found in $dev"; exit 1; }
     T41_SWAPS="${T41_SWAPS/boards\/mps2_an500\/devices.ad=$dev/boards/mps2_an500/devices.ad=$B/devices_splash.ad}"
+fi
+# KITSYS_NOMIC=1 (tests/imxrt/kitnomic.sh): the kit without a microphone
+# (KIT_MIC in tests/imxrt/kitsys/devices.ad)
+if [ -n "${KITSYS_NOMIC:-}" ]; then
+    dev=$(printf '%s\n' $T41_SWAPS | sed -n 's#^boards/mps2_an500/devices.ad=##p')
+    sed 's/^KIT_MIC: uint32 = 1$/KIT_MIC: uint32 = 0/' "$dev" > $B/devices_nomic.ad || exit 1
+    grep -q '^KIT_MIC: uint32 = 0$' $B/devices_nomic.ad || { echo "FAIL: KIT_MIC not found in $dev"; exit 1; }
+    T41_SWAPS="${T41_SWAPS/boards\/mps2_an500\/devices.ad=$dev/boards/mps2_an500/devices.ad=$B/devices_nomic.ad}"
 fi
 # KITSYS_PHONE=1 (tests/imxrt/kitphone.sh): the emulated modem on the wire
 # of /dev/eia2 (the fourth -serial is QEMU's UART3, which the kit's devices

@@ -1306,7 +1306,10 @@ def audio_ctl(buf: Ptr[uint8], n: uint64) -> int64:
             # `mix` sound's writer is not to wait, and its sound is
             # resampled to the output's rate instead
             mutex_lock(&au_slock)
-            if au_on != 0 and au_hw_rate != cast[uint32](v) and _busy(1) == 0 and cap_on == 0:
+            # (not in a call: the output is the call's, and stays as it is,
+            # as _retune leaves it; until 2026-12-24 a call without a
+            # microphone was cut here for the sink's ramp at every `rate`)
+            if au_on != 0 and au_hw_rate != cast[uint32](v) and _busy(1) == 0 and cap_on == 0 and call_on == 0:
                 _stop()
             mutex_unlock(&au_slock)
     elif dt_word(&s, "title") != 0:

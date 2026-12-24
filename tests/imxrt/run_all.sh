@@ -48,6 +48,8 @@
 #  9k. recording: that system with `rec`, the Teensy's capture driver on a
 #      model of SAI1 and a microphone, the files opened as a PC does
 #                                                             (kitrec.sh)
+#      a call's sound on a kit without a microphone: `rate N` written in
+#      the call does not stop the output                     (kitnomic.sh)
 #  9g. flick's polish: that system driven by touch through lists that
 #      scroll and are flung, pressed buttons, long names, the calculator's
 #      display, the Clock's zone, a terminal full of colours  (kitpolish.sh)
@@ -175,6 +177,7 @@ step kitboot5 bash tests/imxrt/kitboot5.sh
 step kitphone bash tests/imxrt/kitphone.sh
 step kitcall bash tests/imxrt/kitcall.sh
 step kitrec bash tests/imxrt/kitrec.sh
+step kitnomic bash tests/imxrt/kitnomic.sh
 step kitpolish bash tests/imxrt/kitpolish.sh
 step kitlists bash tests/imxrt/kitlists.sh
 step kitutf8 bash tests/imxrt/kitutf8.sh

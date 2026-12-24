@@ -741,6 +741,12 @@ clock's master (its default); the Teensy's SAI2 is the slave both ways.
   the microphone's 2^32nd sample of one call (27 hours at 44.1 kHz: until
   2026-12-24 the up side's two 32-bit counts wrapped one before the
   other there, and the interrupt then made 780 million frames at once).
+  `tests/imxrt/kitnomic.sh` (`make test-teensy`, 4 checks): the kit built
+  without a microphone (`T41_MIC = 0` on the Teensy), `call on`, then
+  `rate 22050`, `rate 48000` and a 22050 Hz file played: the output is
+  started once and stays at 44.1 kHz (until 2026-12-24 `rate N`, which
+  `play` writes before every file, stopped and started it in the call
+  when no microphone held the clock: 4 starts in that session).
   `tests/imxrt/kitcall.sh` (`make test-teensy`, 18 checks): the kit's
   system with phoned and the emulated EG25-G (`tests/phone/modem.py`
   starts and stops its PCM clock with the call: 0xFF A / a on its wire,

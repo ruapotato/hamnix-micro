@@ -251,6 +251,10 @@ def _frame_out(name: Ptr[uint8]):
 # just before its first frame), while the screen still shows what the
 # boot left there.
 KIT_SPLASH_FRAME: uint32 = 0
+# KIT_MIC = 0 (tests/imxrt/kitsys.sh with KITSYS_NOMIC=1): a kit without a
+# microphone, as a Teensy built with T41_MIC = 0 (boards/teensy41/mic.ad):
+# /dev/audio cannot be read, a call sends silence (tests/imxrt/kitnomic.sh)
+KIT_MIC: uint32 = 1
 kit_splash_taken: uint32 = 0
 
 
@@ -983,9 +987,10 @@ def _audio_start():
     audio_init(cast[uint64](&kau_ring[0]), KAU_FRAMES, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX, _k_start, _k_stop)
     # the microphone: the Teensy's driver and pins (boards/teensy41/mic.ad)
     # on the SAI1 model
-    mic_init(t41_mic_pins)
-    cap_init(_k_mic_start, _k_mic_stop)
-    call_mic(cap_call_start, cap_call_stop)
+    if KIT_MIC != 0:
+        mic_init(t41_mic_pins)
+        cap_init(_k_mic_start, _k_mic_stop)
+        call_mic(cap_call_start, cap_call_stop)
     _nvic_on(24)
     devtree_add("model/out", 0, cast[uint64](&_out_wr), 0)
     _nvic_on(14)

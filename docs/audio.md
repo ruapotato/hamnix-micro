@@ -382,7 +382,12 @@ used (RPSL/RCSL, section 3.1).
   and first frame to check it by. A seek reads one entry and walks at most
   63 headers. The first seek into a file writes the index (a one-off read
   of the file); where it cannot be written, every seek walks from the
-  start. Free-format streams are not indexed.
+  start. Free-format streams are not indexed. An entry is used only when
+  a frame of the stream is at its offset, inside the file: the index is a
+  file on the card like any other, and one whose header is right and whose
+  offsets are not made `play -t` play nothing until 2026-12-24, after a
+  read a few hundred bytes before its buffer where an offset near 2^32
+  wrapped (`tests/imxrt/kitidx.sh`, 3 checks).
 - **Not done**: Layer I and II, gapless playback (the encoder's delay and
   padding, about 50 ms, are played), free-format seeking, ID3v2.2 tags
   (skipped, not read), the LAME tag's ReplayGain.

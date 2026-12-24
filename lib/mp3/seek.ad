@@ -52,7 +52,7 @@ def _put32(p: Ptr[uint8], v: uint32):
 
 # The 4 header bytes at off (through the window), or 0 past the end.
 def _hdr_at(fd: int32, off: uint32) -> Ptr[uint8]:
-    if off < sk_base or off + 4 > sk_base + sk_len:
+    if off < sk_base or off - sk_base + 4 > sk_len:      # (not off + 4: an offset from an index file may be anything, and the sum wrapped)
         if sys_lseek(fd, cast[int64](off), 0) < 0:
             return cast[Ptr[uint8]](0)
         got: uint32 = 0
@@ -221,6 +221,7 @@ def mp3_seek(fd: int32, p: Ptr[Mp3Probe], ipath: Ptr[uint8], frame: uint32) -> i
             ifd = _idx_open(p, ipath, &h[0])
     off: uint32 = p[0].data
     f: uint32 = 0
+    ioff: uint32 = 0
     if ifd >= 0:
         if frame >= _le32(&h[24]):
             sys_close(ifd)
@@ -229,8 +230,7 @@ def mp3_seek(fd: int32, p: Ptr[Mp3Probe], ipath: Ptr[uint8], frame: uint32) -> i
         b: Array[4, uint8]
         sys_lseek(ifd, cast[int64](IDX_HDR + e * 4), 0)
         if sys_read(ifd, &b[0], 4) == 4:
-            off = _le32(&b[0])
-            f = e * IDX_K
+            ioff = _le32(&b[0])
         sys_close(ifd)
     sk_len = 0
     first: Array[4, uint8]
@@ -241,6 +241,13 @@ def mp3_seek(fd: int32, p: Ptr[Mp3Probe], ipath: Ptr[uint8], frame: uint32) -> i
     first[1] = h0[1]
     first[2] = h0[2]
     first[3] = h0[3]
+    # the index's entry is taken when a frame of this stream is there, inside
+    # the file (the index is a file on the card like any other: its header
+    # can be right and its offsets anything); else the walk is from the
+    # start, as without an index
+    if ioff > p[0].data and ioff < p[0].size and _frame_len(fd, ioff, &first[0], p[0].size) != 0:
+        off = ioff
+        f = (frame / IDX_K) * IDX_K
     while f < frame:
         n: uint32 = _frame_len(fd, off, &first[0], p[0].size)
         if n == 0:

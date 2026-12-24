@@ -593,6 +593,80 @@ def liar_checks(con, share, slow):
                 pass
 
 
+def cpu_session_end(con, kd, cpu_where, share, slow):
+    """cpu -R as the ssh server (lib/proctree.ad, one copy for both): the
+    PC's tool killed while its command runs hangs up everything the
+    session's shell started; Ctrl-C finds the shell's children wherever
+    they are in /proc/tasks.  Until 2026-12-24 cpu told the shell alone,
+    and looked at the first 1023 bytes of /proc/tasks."""
+    def sleep_pids():
+        t = con.sh("ps", 120 * slow) or ""
+        return [l.split()[0] for l in t.split("\n") if l.endswith(" sleep")]
+    argv = [sys.executable, "-I", os.path.join(ROOT, "tools/hmcpu.py"), "--tcp", cpu_where, "--key", os.path.join(kd, "pc"),
+            "--known-hosts", known_file(kd), share]
+    k = subprocess.Popen(argv + ["-c", "sleep 600 ; hamsh -c 'sleep 601 ; true' ; true"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.monotonic() + 240 * slow
+    n1 = 0
+    while n1 < 1 and time.monotonic() < end and k.poll() is None:
+        n1 = len(sleep_pids())
+    k.kill()
+    k.wait()
+    end = time.monotonic() + 120 * slow
+    n2 = n1
+    while n2 != 0 and time.monotonic() < end:
+        n2 = len(sleep_pids())
+    for pid in sleep_pids():
+        con.sh("kill " + pid, 60 * slow)
+    check(n1 == 1 and n2 == 0, "cpu: the PC's tool killed while its command runs: the command ends with the connection (running before: %d, after: %d)" % (n1, n2))
+    # Ctrl-C behind nine jobs of the console's shell
+    for i in range(9):
+        con.sh("sleep 700 &", 60 * slow)
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    got = bytearray()
+    threading.Thread(target=lambda: [got.extend(d) for d in iter(lambda: os.read(p.stdout.fileno(), 4096), b"")], daemon=True).start()
+
+    def until(pat, tmo):
+        end = time.monotonic() + tmo
+        while time.monotonic() < end:
+            if re.search(pat, clean(got.decode("latin-1")), re.M):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def typ(b):
+        try:
+            p.stdin.write(b)
+            p.stdin.flush()
+        except OSError:
+            pass
+    ok0 = until(r"hamsh\$ $", 240 * slow)
+    typ(b"sleep 650\n")
+    end = time.monotonic() + 120 * slow
+    running = []
+    while len(running) < 10 and time.monotonic() < end:
+        running = sleep_pids()
+    typ(b"\x03")
+    time.sleep(0.5)
+    typ(b"echo \"cpu-int-$SHLVL-\"\n")
+    okint = until(r"^cpu-int-1-$", 60 * slow)
+    left = []
+    for i in range(3):
+        left = sleep_pids()
+        if not left:
+            break
+        for pid in left:
+            con.sh("kill " + pid, 60 * slow)
+    until(r"^cpu-int-1-$", 120 * slow)
+    typ(b"exit\n")
+    try:
+        p.wait(timeout=120 * slow)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    check(ok0 and len(running) == 10 and okint and not left,
+          "cpu: Ctrl-C interrupts the session's command although %d processes are listed before it in /proc/tasks" % (len(running) - 1))
+
+
 def ssh_9p(con, kd, port, out, slow):
     """9P through the device's ssh server (docs/9p.md, "9P through ssh"):
     tools/hm9p.py --ssh runs `exportfs -r` on the device through this PC's
@@ -1111,6 +1185,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             sealed_checks(con, kd, out, share, echo_where, cpu_where, slow)
             users_checks(con, kd, out, share, echo_where, cpu_where, ssh_port, slow)
         liar_checks(con, share, slow)
+        cpu_session_end(con, kd, cpu_where, share, slow)
         time.sleep(2 * slow)
         t = con.sh("ps", 30)
         check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,

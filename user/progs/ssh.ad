@@ -45,6 +45,7 @@ extern def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32
 from lib.user import ak_line, user_become_none, AK_OWNER, AK_NONE
 from lib.knownhosts import kh_known
 from lib.auth9p import a9_authorized
+from lib.proctree import pt_hangup, pt_interrupt
 extern def sys_close(fd: int32) -> int32
 extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 extern def sys_mkdir(path: Ptr[uint8]) -> int32
@@ -168,7 +169,7 @@ def die(s: Ptr[uint8]):
     say(s)
     say("\n")
     if shpid > 0:
-        hangup_session(shpid)
+        pt_hangup(shpid)
     sys_exit(255)
 
 
@@ -764,131 +765,6 @@ def rinit():
 
 # ---------------------------------------------------------------- the server
 
-# The note `msg` (n bytes) to process pid.
-def noteproc(pid: int32, msg: Ptr[uint8], n: uint32):
-    p: Array[24, uint8]
-    o: uint32 = 0
-    cpy(&p[0], "/proc/", 6)
-    o = 6 + dec(&p[6], cast[uint32](pid))
-    cpy(&p[o], "/note", 6)
-    fd: int32 = sys_open_mode(&p[0], 1)
-    if fd >= 0:
-        sys_write(fd, msg, cast[uint64](n))
-        sys_close(fd)
-
-
-# The processes there are now, from /proc/tasks ("PID PPID STATE PRI KIND
-# ..."; lines of kind proc), read to its end: their ids into hup_pid, their
-# parents' into hup_pp; how many.  (Until 2026-12-24 Ctrl-C looked at the
-# file's first 1023 bytes, 15 lines of 32: with more running than that, a
-# session's command further down was not interrupted.)
-HUP_MAX: uint32 = 64
-hup_pid: Array[64, uint32]
-hup_pp: Array[64, uint32]
-hup_in: Array[64, uint32]
-
-
-def hup_num(l: Ptr[uint8], pi: Ptr[uint32]) -> uint32:
-    i: uint32 = pi[0]
-    v: uint32 = 0
-    while l[i] == 32:
-        i = i + 1
-    while l[i] >= 48 and l[i] <= 57:
-        v = v * 10 + cast[uint32](l[i] - 48)
-        i = i + 1
-    pi[0] = i
-    return v
-
-
-def tasks_load() -> uint32:
-    n: uint32 = 0
-    fd: int32 = sys_open("/proc/tasks")
-    if fd < 0:
-        return 0
-    piece: Array[128, uint8]
-    l: Array[100, uint8]
-    ll: uint32 = 0
-    while 1 == 1:
-        r: int64 = sys_read(fd, &piece[0], 128)
-        if r <= 0:
-            break
-        k: uint32 = 0
-        while k < cast[uint32](r):
-            ch: uint8 = piece[k]
-            k = k + 1
-            if ch != 10:
-                if ll < 98:
-                    l[ll] = ch
-                    ll = ll + 1
-                continue
-            l[ll] = 0
-            ll = 0
-            i: Array[1, uint32]
-            i[0] = 0
-            a: uint32 = hup_num(&l[0], &i[0])
-            b: uint32 = hup_num(&l[0], &i[0])
-            j: uint32 = i[0]
-            while l[j] == 32:
-                j = j + 1
-            while l[j] > 32:
-                j = j + 1                   # the state
-            i[0] = j
-            hup_num(&l[0], &i[0])           # the priority
-            j = i[0]
-            while l[j] == 32:
-                j = j + 1
-            if a != 0 and n < HUP_MAX and l[j] == 112 and l[j + 1] == 114 and l[j + 2] == 111 and l[j + 3] == 99:
-                hup_pid[n] = a
-                hup_pp[n] = b
-                hup_in[n] = 0
-                n = n + 1
-    sys_close(fd)
-    return n
-
-
-# The session is over while its shell still runs (the connection ended, or
-# the peer closed the channel): the note "hangup" to everything the shell
-# started, its children and theirs, and then to the shell, as a terminal
-# that closes gives its session.  (Until 2026-12-24 the shell alone was
-# told: `ssh host 'cmp A B'` with the PC's ssh killed left cmp running, with
-# no parent, its files open.)
-def hangup_session(pid: int32):
-    n: uint32 = tasks_load()
-    # the shell's descendants: whose parent is the shell or one of them
-    more: uint32 = 1
-    while more != 0:
-        more = 0
-        x: uint32 = 0
-        while x < n:
-            if hup_in[x] == 0:
-                hit: uint32 = cast[uint32](hup_pp[x] == cast[uint32](pid))
-                y: uint32 = 0
-                while y < n and hit == 0:
-                    if hup_in[y] != 0 and hup_pid[y] == hup_pp[x]:
-                        hit = 1
-                    y = y + 1
-                if hit != 0 and hup_pid[x] != cast[uint32](pid):
-                    hup_in[x] = 1
-                    more = 1
-            x = x + 1
-    z: uint32 = 0
-    while z < n:
-        if hup_in[z] != 0:
-            noteproc(cast[int32](hup_pid[z]), "hangup", 6)
-        z = z + 1
-    noteproc(pid, "hangup", 6)
-
-
-# Ctrl-C: interrupt what the session's shell runs (its children).
-def interrupt_children():
-    n: uint32 = tasks_load()
-    x: uint32 = 0
-    while x < n:
-        if hup_pp[x] == cast[uint32](shpid):
-            noteproc(cast[int32](hup_pid[x]), "interrupt", 9)
-        x = x + 1
-
-
 def route(fdnum: int32, name: Ptr[uint8]):
     fd: int32 = sys_open(name)
     if fd >= 0 and fd != fdnum:
@@ -1145,7 +1021,7 @@ def server_main() -> int32:
         if busy == 0:
             sys_yield()
     if shpid > 0:
-        hangup_session(shpid)
+        pt_hangup(shpid)
     return 0
 
 
@@ -1221,7 +1097,7 @@ def conn_msg() -> uint32:
                 if shell(cast[Ptr[uint8]](0)) == 0:
                     ok = 1
         elif streq(rq, l3, "signal") != 0 and shpid > 0:
-            interrupt_children()
+            pt_interrupt(shpid)
             ok = 1
         if wr != 0:
             if ok != 0:
@@ -1236,7 +1112,7 @@ def conn_msg() -> uint32:
             i: uint32 = 0
             while i < l4:
                 if d[i] == 3 and pty != 0:
-                    interrupt_children()
+                    pt_interrupt(shpid)
                 i = i + 1
             sys_write(shin, d, cast[uint64](l4))
         lused = lused + l4

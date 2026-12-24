@@ -45,6 +45,7 @@
 from lib.clihelp import help_if
 from lib.auth9p import a9_nonce, a9_challenge_of, a9_message_of, a9_verify, a9_mount, a9_bind, a9_user, a9_mount_as_none
 from lib.user import AK_OWNER, AK_NONE
+from lib.proctree import pt_hangup, pt_interrupt
 from lib.p9s import p9s_server, p9s_listener_ctl, p9s_err
 from lib.crypto.p9skdf import p9s_hexH
 
@@ -71,7 +72,6 @@ sealed: uint32 = 0                  # the call is encrypted: the words are v2
 cmd: Array[204, uint8]
 argv2: Array[4, uint64]
 envp2: Array[2, uint64]
-tasks: Array[1024, uint8]           # /proc/tasks, read when Ctrl-C comes
 
 
 def slen(s: Ptr[uint8]) -> uint32:
@@ -123,77 +123,6 @@ def refuse(why: Ptr[uint8]) -> int32:
     put(why)
     put("\n")
     return 1
-
-
-# Ctrl-C on the PC: interrupt what the shell runs (its children), as ssh -D
-# does.  The children are found in /proc/tasks (id, parent, ...).
-def interrupt_children():
-    t: Ptr[uint8] = &tasks[0]
-    fd: int32 = sys_open("/proc/tasks")
-    if fd < 0:
-        return
-    n: int32 = 0
-    while n < 1023:
-        r: int64 = sys_read(fd, &t[n], cast[uint64](1023 - n))
-        if r <= 0:
-            break
-        n = n + cast[int32](r)
-    sys_close(fd)
-    i: int32 = 0
-    while i < n:
-        a: uint32 = 0
-        while i < n and t[i] == 32:
-            i = i + 1
-        while i < n and t[i] >= 48 and t[i] <= 57:
-            a = a * 10 + cast[uint32](t[i] - 48)
-            i = i + 1
-        while i < n and t[i] == 32:
-            i = i + 1
-        b: uint32 = 0
-        while i < n and t[i] >= 48 and t[i] <= 57:
-            b = b * 10 + cast[uint32](t[i] - 48)
-            i = i + 1
-        if b == cast[uint32](shpid) and a != 0:
-            p: Array[24, uint8]
-            p[0] = 0
-            o: uint32 = 0
-            pre: Ptr[uint8] = "/proc/"
-            while pre[o] != 0:
-                p[o] = pre[o]
-                o = o + 1
-            o = o + dec(&p[o], a)
-            nt: Ptr[uint8] = "/note"
-            k: uint32 = 0
-            while k < 6:
-                p[o + k] = nt[k]
-                k = k + 1
-            nf: int32 = sys_open_mode(&p[0], 1)
-            if nf >= 0:
-                sys_write(nf, "interrupt", 9)
-                sys_close(nf)
-        while i < n and t[i] != 10:
-            i = i + 1
-        i = i + 1
-
-
-# The note "hangup" to process pid.
-def hangup(pid: int32):
-    p: Array[24, uint8]
-    o: uint32 = 0
-    pre: Ptr[uint8] = "/proc/"
-    while pre[o] != 0:
-        p[o] = pre[o]
-        o = o + 1
-    o = o + dec(&p[o], cast[uint32](pid))
-    nt: Ptr[uint8] = "/note"
-    k: uint32 = 0
-    while k < 6:
-        p[o + k] = nt[k]
-        k = k + 1
-    nf: int32 = sys_open_mode(&p[0], 1)
-    if nf >= 0:
-        sys_write(nf, "hangup", 6)
-        sys_close(nf)
 
 
 # Step 1: the PC proves it holds a listed key.  The command's length, or
@@ -326,11 +255,11 @@ def serve(plain: uint32) -> int32:
     while done == 0:
         r: int64 = sys_read(nf, &b[0], 63)
         if r <= 0:
-            hangup(pid)                     # the PC has gone: the shell too
+            pt_hangup(pid)                  # the PC has gone: the shell and all it started (lib/proctree.ad)
             sys_waitpid(pid)
             return 1
         if r >= 9 and b[0] == 105 and b[1] == 110 and b[2] == 116:     # "int"(errupt)
-            interrupt_children()
+            pt_interrupt(shpid)
         done = sys_waitpid_jc(pid, &st)
     code: int64 = (st >> 8) & 0xFF
     if nf >= 0:

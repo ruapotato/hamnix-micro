@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- a session's processes, for the programs that run a shell
+# for a caller (the ssh server, cpu -R): Ctrl-C at the caller's end
+# interrupts what the session's shell runs, and a session whose connection
+# ends is hung up, all of it.
+#
+#   pt_interrupt(shell)   the note "interrupt" to the shell's children
+#   pt_hangup(shell)      the note "hangup" to everything the shell started,
+#                         its children and theirs, then to the shell, as a
+#                         terminal that closes gives its session
+#
+# The processes are found in /proc/tasks ("PID PPID STATE PRI KIND ...";
+# lines of kind proc), read by lines to its end.  (Until 2026-12-24 ssh and
+# cpu each read its first 1023 bytes, 15 lines of 32, and told the shell
+# alone of a hangup: a command further down the list was not interrupted,
+# and `ssh host 'cmp A B'` with the PC's ssh killed left cmp running.)
+#
+# Names here start with pt_: an Adder program is one name space.
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+
+PT_MAX: uint32 = 64
+pt_pid: Array[64, uint32]
+pt_pp: Array[64, uint32]
+pt_in: Array[64, uint32]
+
+
+# The note `msg` (n bytes) to process pid.
+def pt_note(pid: uint32, msg: Ptr[uint8], n: uint32):
+    p: Array[24, uint8]
+    t: Array[12, uint8]
+    pre: Ptr[uint8] = "/proc/"
+    o: uint32 = 0
+    while pre[o] != 0:
+        p[o] = pre[o]
+        o = o + 1
+    k: uint32 = 0
+    if pid == 0:
+        t[0] = 48
+        k = 1
+    while pid > 0:
+        t[k] = cast[uint8](48 + pid % 10)
+        pid = pid / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        p[o] = t[k]
+        o = o + 1
+    suf: Ptr[uint8] = "/note"
+    k = 0
+    while k < 6:
+        p[o + k] = suf[k]
+        k = k + 1
+    fd: int32 = sys_open_mode(&p[0], 1)
+    if fd >= 0:
+        sys_write(fd, msg, cast[uint64](n))
+        sys_close(fd)
+
+
+def pt_num(l: Ptr[uint8], pi: Ptr[uint32]) -> uint32:
+    i: uint32 = pi[0]
+    v: uint32 = 0
+    while l[i] == 32:
+        i = i + 1
+    while l[i] >= 48 and l[i] <= 57:
+        v = v * 10 + cast[uint32](l[i] - 48)
+        i = i + 1
+    pi[0] = i
+    return v
+
+
+# The processes there are now: their ids into pt_pid, their parents' into
+# pt_pp; how many.
+def pt_load() -> uint32:
+    n: uint32 = 0
+    fd: int32 = sys_open("/proc/tasks")
+    if fd < 0:
+        return 0
+    piece: Array[128, uint8]
+    l: Array[100, uint8]
+    ll: uint32 = 0
+    while 1 == 1:
+        r: int64 = sys_read(fd, &piece[0], 128)
+        if r <= 0:
+            break
+        k: uint32 = 0
+        while k < cast[uint32](r):
+            ch: uint8 = piece[k]
+            k = k + 1
+            if ch != 10:
+                if ll < 98:
+                    l[ll] = ch
+                    ll = ll + 1
+                continue
+            l[ll] = 0
+            ll = 0
+            i: Array[1, uint32]
+            i[0] = 0
+            a: uint32 = pt_num(&l[0], &i[0])
+            b: uint32 = pt_num(&l[0], &i[0])
+            j: uint32 = i[0]
+            while l[j] == 32:
+                j = j + 1
+            while l[j] > 32:
+                j = j + 1                   # the state
+            i[0] = j
+            pt_num(&l[0], &i[0])            # the priority
+            j = i[0]
+            while l[j] == 32:
+                j = j + 1
+            if a != 0 and n < PT_MAX and l[j] == 112 and l[j + 1] == 114 and l[j + 2] == 111 and l[j + 3] == 99:
+                pt_pid[n] = a
+                pt_pp[n] = b
+                pt_in[n] = 0
+                n = n + 1
+    sys_close(fd)
+    return n
+
+
+def pt_hangup(shell: int32):
+    n: uint32 = pt_load()
+    # the shell's descendants: whose parent is the shell or one of them
+    more: uint32 = 1
+    while more != 0:
+        more = 0
+        x: uint32 = 0
+        while x < n:
+            if pt_in[x] == 0:
+                hit: uint32 = cast[uint32](pt_pp[x] == cast[uint32](shell))
+                y: uint32 = 0
+                while y < n and hit == 0:
+                    if pt_in[y] != 0 and pt_pid[y] == pt_pp[x]:
+                        hit = 1
+                    y = y + 1
+                if hit != 0 and pt_pid[x] != cast[uint32](shell):
+                    pt_in[x] = 1
+                    more = 1
+            x = x + 1
+    z: uint32 = 0
+    while z < n:
+        if pt_in[z] != 0:
+            pt_note(pt_pid[z], "hangup", 6)
+        z = z + 1
+    pt_note(cast[uint32](shell), "hangup", 6)
+
+
+def pt_interrupt(shell: int32):
+    n: uint32 = pt_load()
+    x: uint32 = 0
+    while x < n:
+        if pt_pp[x] == cast[uint32](shell):
+            pt_note(pt_pid[x], "interrupt", 9)
+        x = x + 1

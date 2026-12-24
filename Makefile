@@ -188,6 +188,9 @@ GROW_tail    ?= 524288
 GROW_cut     ?= 131072
 GROW_uniq    ?= 196608
 GROW_exportfs ?= 65536
+# thrtest vfbrk moves the end of its block up a step and back (a brk under a
+# child of rfork): placed where that step is free
+GROW_thrtest ?= 131072
 # Where a program's memory comes from on a board with external RAM (PSRAM):
 # EXTMEM_<prog> := 1 there first, FASTMEM_<prog> := 1 on-chip RAM first;
 # otherwise by size (kernel/proc.ad _place).  A flag in the program's note.

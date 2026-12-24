@@ -381,6 +381,16 @@ def proc_brk(want: uint64, flags: uint64) -> int64:
         if threads[j].state != T_UNUSED and (threads[j].flags & TF_THREAD) != 0 and threads[j].pid == o[0].pid:
             threads[j].mem_hi = o[0].mem_hi
             threads[j].mpu.rasr = o[0].mpu.rasr
+        elif threads[j].state != T_UNUSED and (threads[j].pflags & PF_VFORK) != 0 and threads[j].mem_base == 0 and threads[j].mem_lo == lo:
+            # a child of rfork that has not exec'ed runs on this block,
+            # whichever thread forked it: it has its own copy of the limits.
+            # (Until 2026-12-24 only the calling child's were changed: after
+            # a brk by another thread of its parent the child's MPU region
+            # and its system calls still reached the memory given back.)
+            threads[j].mem_hi = o[0].mem_hi
+            threads[j].mpu.rasr = o[0].mpu.rasr
+            if threads[j].uhi == hi:
+                threads[j].uhi = o[0].uhi
         j = j + 1
     sched_mpu_apply(cast[uint64](t))
     cpu_irq_restore(irq)

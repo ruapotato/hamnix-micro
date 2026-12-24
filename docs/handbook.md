@@ -1593,6 +1593,12 @@ its size is whatever the card held, no read goes past the size, and a
 write that begins past it puts zeros between. The 8 writes of 4 KB above
 take 66 commands (106 for the 641st file of a folder), the file opened
 anew 58.
+A file opened for writing anew (`> file`) while a program has it open for
+reading: the write goes through, and the reader is at the end of an empty
+file from then on (2026-12-24: it read on in the clusters the file gave
+back, the next file's bytes). A write the card has no room for takes
+nothing and leaves the file as it was (clusters it had taken before it
+found the card full stayed in the file's chain until then).
 **The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so

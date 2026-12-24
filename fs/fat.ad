@@ -2142,15 +2142,28 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
         printk0("fat: the file's cluster chain is broken: not written (a PC's fsck repairs it)\n")
         return -1
     _fat_pc_set(first, have - 1, tail)
-    # Extend the chain to needed_clusters.
+    # Extend the chain to needed_clusters.  All of them or none: when the
+    # card is full after some (or a FAT sector cannot be written) the ones
+    # this write added are given back and the file ends where it did
+    # (2026-12-24: they stayed in its chain, past its size, until the file
+    # was removed, and the card was fuller than its files said).
+    tail0: uint64 = tail
+    added: uint64 = 0
     while have < needed_clusters:
         nc: uint64 = _fat_alloc_cluster()
-        if nc == 0:
-            return -1
+        ok: uint32 = cast[uint32](nc != 0)
         # Link the old tail to the new cluster; nc was stamped EOC by
         # _fat_alloc_cluster, so the chain stays terminated.
-        if _fat_set_cluster(tail, cast[uint32](nc)) != 0:
+        if ok != 0 and _fat_set_cluster(tail, cast[uint32](nc)) != 0:
+            _fat_set_cluster(nc, 0)
+            ok = 0
+        if ok == 0:
+            if added != 0:
+                _fat_set_cluster(tail0, FAT_EOC_WRITE)
+                _fat_free_chain(added)
             return -1
+        if added == 0:
+            added = nc
         tail = nc
         have = have + 1
     # A write that begins past the file's end: zeros between the two.

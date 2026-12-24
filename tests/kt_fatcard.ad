@@ -681,3 +681,32 @@ def fc_gap() -> uint32:
             i = i + 1
         got = got + 4000
     return cast[uint32](bad == 0 and fc_sane() != 0)
+
+
+# A card with one cluster free, and a write at the end of BIG.BIN that
+# needs two: it must fail and leave the card as it was (the one cluster
+# free again, the file's chain ending where it did).  A bit for each thing
+# wrong: 1 the write was taken, 2 the cluster is not free, 4 the file's
+# last cluster is no longer its last, 8 the size moved, 16 the card is no
+# FAT volume any more; then a write that needs the one cluster: 32 not
+# taken.
+def fc_full() -> uint32:
+    last: uint64 = FC_CLUSTERS + 1              # the volume's last cluster
+    if fc_card(last, cast[uint32](last), 0xFFFFFFFF, 3, 2000) != 0:
+        return 0x100
+    bad: uint32 = 0
+    size: uint64 = 2000 * 32768
+    fc_fill(8)
+    if fat_write("BIG.BIN", &fc_io[0], size + 32768 - 100, 4096) > 0:
+        bad = bad | 1
+    if fc_fat(last, 0) != 0 or fc_fat(last, 1) != 0:
+        bad = bad | 2
+    if fc_fat(2002, 0) != FC_EOC or fc_fat(2002, 1) != FC_EOC:
+        bad = bad | 4
+    if fc_big_size() != size:
+        bad = bad | 8
+    if fc_sane() == 0:
+        bad = bad | 16
+    if fat_write("BIG.BIN", &fc_io[0], size, 4096) != 4096 or fc_fat(last, 0) != FC_EOC or fc_fat(2002, 0) != cast[uint32](last):
+        bad = bad | 32
+    return bad

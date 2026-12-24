@@ -590,6 +590,10 @@ does; [`9p.md`](9p.md), "cpu").
 Several conversations at once: 4 on the Feather (TCP, UDP and ICMP
 together; 8 on the boards with more RAM), each with a 2 KB send buffer and
 a 2 KB receive buffer (4 KB on the others): `NET_*` in `boards/*/progs.ad`.
+Callers of the listeners' ports hold at most three quarters of them
+between them (6 of 8); a further call is refused until one ends. The rest
+is the machine's own programs': callers that say nothing cannot keep the
+owner from dialing out or asking a name (since 2026-12-24).
 
 ## 5. The tools
 
@@ -626,7 +630,12 @@ USER] [USER@]ADDRESS [COMMAND]`.
   [`users.md`](users.md); other types and options are ignored); any
   user name; no passwords, no keyboard-interactive. A query for a key is
   answered (PK_OK), so OpenSSH tries the right one first; 10 tries per
-  connection; 300 s to open a session. One session channel: `pty-req`
+  connection; 120 s from the call to a completed login (OpenSSH's
+  LoginGraceTime; since 2026-12-24: until then a caller that said nothing
+  kept its call, and one of netd's conversations, for ever), then 300 s to
+  open a session. `authorized_keys` is read by lines to its end (the same
+  reader as 9P's and cpu's, `lib/auth9p.ad`; the first 1599 bytes only
+  until 2026-12-24). One session channel: `pty-req`
   (output line ends become CR LF), `shell` (hamsh on two pipes, as Flick's
   terminal runs it; without a `pty-req` before it, `ssh -T`, the shell is
   not on a terminal and runs what it is sent as a script's lines, without

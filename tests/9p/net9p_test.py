@@ -667,6 +667,74 @@ def cpu_session_end(con, kd, cpu_where, share, slow):
           "cpu: Ctrl-C interrupts the session's command although %d processes are listed before it in /proc/tasks" % (len(running) - 1))
 
 
+def flood_checks(con, kd, ssh_port, echo_where, p_open, slow):
+    """Callers that say nothing (docs/net.md 6): eight calls to the ssh port,
+    held open.  netd keeps a quarter of its conversations back from
+    listeners' callers, so the device's own programs still reach the
+    network; the ssh server closes a call that has not logged in within
+    120 s (OpenSSH's LoginGraceTime); then others get in again.  Until 2026-12-24 the eight took
+    every conversation, for as long as they liked: no mount, no ssh."""
+    if ssh_port is None or shutil.which("ssh") is None:
+        return
+    t0 = time.monotonic()
+    socks = []
+    for i in range(8):
+        try:
+            socks.append(socket.create_connection(("127.0.0.1", ssh_port), timeout=30))
+        except OSError:
+            pass
+    time.sleep(3 * slow)
+    t = con.sh("ps", 60 * slow) or ""
+    held = len(re.findall(r" ssh$", t, re.M))
+    # the device's own call while they are held
+    t = con.sh("mount '192.168.7.1:%d' /n/f ; cat /n/f/readme ; unmount /n/f" % p_open, 120 * slow) or ""
+    own = "from the pc" in t
+    if not own:
+        info("flood: the device's own mount: %r" % t[-300:])
+    check(len(socks) == 8 and held >= 4 and own,
+          "eight silent calls to the ssh port (%d reached an ssh server): the device's own mount of a PC still works, conversations are kept back for it" % held)
+    # the grace time is the device's clock: every call must be closed by the
+    # device 120 s after it was made (waited for: twice that, and more on a
+    # slow machine)
+    def closed(sk):
+        try:
+            sk.settimeout(0.05)
+            return sk.recv(4096) == b"" and True
+        except socket.timeout:
+            return False
+        except OSError:
+            return True
+    opened = list(socks)
+    end = time.monotonic() + 150 + 100 * slow
+    while opened and time.monotonic() < end:
+        nxt = []
+        for sk in opened:
+            try:
+                sk.settimeout(0.05)
+                d = sk.recv(4096)
+                if d:
+                    nxt.append(sk)          # (its version line)
+            except socket.timeout:
+                nxt.append(sk)
+            except OSError:
+                pass
+        opened = nxt
+        time.sleep(0.5)
+    dt = time.monotonic() - t0
+    check(not opened, "... and each is closed by the ssh server when it has not logged in within its grace time (all eight gone after %.0f s; 120 s of the device's clock)" % dt)
+    for sk in socks:
+        sk.close()
+    argv = ["ssh", "-T", "-p", str(ssh_port), "-i", os.path.join(kd, "pc"), "-F", "/dev/null",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=120", "hamnix@127.0.0.1", "echo ninth-is-in"]
+    try:
+        q = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=300 * slow)
+        o, rc = q.stdout.decode("latin-1"), q.returncode
+    except subprocess.TimeoutExpired:
+        o, rc = "", None
+    check(rc == 0 and "ninth-is-in" in o, "... afterwards a ninth caller logs in over ssh (status %r)" % rc)
+
+
 def ssh_9p(con, kd, port, out, slow):
     """9P through the device's ssh server (docs/9p.md, "9P through ssh"):
     tools/hm9p.py --ssh runs `exportfs -r` on the device through this PC's
@@ -1207,6 +1275,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             got = open(back, "rb").read() if os.path.exists(back) else b""
             con.sh("rm /tmp/rec.bin ; echo 'listen tcp 7007 raw /bin/exportfs -r -P /' > /net/ipifc", 60 * slow)
             check(rcq == 0 and got == blob, "tools/hm9p.py --net: 9000 bytes written to the device in records of 2048 and read back (status %r, %d bytes back)" % (rcq, len(got)))
+        flood_checks(con, kd, ssh_port, echo_where, p_open, slow)
         time.sleep(2 * slow)
         t = con.sh("ps", 30)
         check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,

@@ -632,6 +632,29 @@ def _c_reuse() -> uint32:
     return cast[uint32](conns[best].used == 0)
 
 
+# Conversations that listeners' callers hold now (not those that only
+# wait out Time_wait: a new call takes such a place, _c_reuse).
+def lis_n() -> uint32:
+    n: uint32 = 0
+    i: uint32 = 0
+    while i < NET_NCONN:
+        c: Ptr[Conn] = &conns[i]
+        if c[0].used != 0 and c[0].lis >= 0 and not (c[0].state == S_TIMEW and c[0].sfd < 0 and c[0].refs == 0):
+            n = n + 1
+        i = i + 1
+    return n
+
+
+# Calls to listeners' ports (ssh, cpu, 9P, httpd: anybody on the network
+# may make one, and hold it) take no more than NET_NCONN - LIS_KEEP
+# conversations between them; a further one is refused.  The rest (a
+# quarter) is for this machine's own programs (a dial, a DNS question, a
+# ping), so that callers cannot take the network away from its owner.
+# Until 2026-12-24 eight silent calls to port 22 left nothing: no dial out,
+# no name looked up, for as long as they stayed.
+LIS_KEEP: uint32 = NET_NCONN / 4      # 2 of 8 (1 of the M33 board's 4)
+
+
 def cnew(proto: uint32) -> Ptr[Conn]:
     i: uint32 = 0
     full: uint32 = 1
@@ -945,6 +968,8 @@ def tcp_in(ihl: uint32, tl: uint32):
             li: uint32 = 0
             while li < NL:
                 if lused[li] != 0 and lport[li] == dp:
+                    if lis_n() + LIS_KEEP >= NET_NCONN:
+                        break               # callers hold their share already
                     c = cnew(P_TCP)
                     if c != cast[Ptr[Conn]](0):
                         c[0].lis = cast[int32](li)

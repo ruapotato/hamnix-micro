@@ -50,6 +50,7 @@ extern def sys_close(fd: int32) -> int32
 extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 extern def sys_mkdir(path: Ptr[uint8]) -> int32
 extern def sys_yield() -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
 extern def sys_get_jiffies() -> uint64
 extern def sys_getpid() -> int32
 extern def sys_pipechan() -> int32
@@ -322,6 +323,30 @@ def p_cs(s: Ptr[uint8]):
     p_str(s, slen(s))
 
 
+# The server, before a login: a caller has GRACE ticks of 10 ms (120 s,
+# OpenSSH's LoginGraceTime) from its call to a completed login; then the
+# call is closed.  Until 2026-12-24 a caller that said nothing, or stopped
+# anywhere before its login, kept its call, a process and a conversation
+# of netd's for as long as it liked.
+GRACE: uint64 = 12000
+grace_until: uint64 = 0             # 0: no limit (the client; the server after the login)
+
+
+# net_read for the handshake: a waiting read (nb 0) waits no longer than
+# the grace time.
+def h_read(buf: Ptr[uint8], n: uint32, nb: uint32) -> int64:
+    if nb != 0 or grace_until == 0:
+        return net_read(&nc, buf, n, nb)
+    while 1 == 1:
+        r: int64 = net_read(&nc, buf, n, 1)
+        if r != -2:
+            return r
+        if sys_get_jiffies() > grace_until:
+            die("no login within 120 s of the call: closed")
+        sys_sleep_ms(10)
+    return -1
+
+
 def p_send():
     n: uint32 = on_
     pad: uint32 = 0
@@ -365,7 +390,7 @@ def p_poll(nb: uint32) -> int32:
         want: uint32 = 4 - rbn
         if rneed != 0:
             want = rneed - rbn
-        r: int64 = net_read(&nc, &rb[rbn], want, nb)
+        r: int64 = h_read(&rb[rbn], want, nb)
         if r == -2:
             return 0
         if r <= 0:
@@ -640,7 +665,7 @@ def version(peer: Ptr[uint8]):
     while 1 == 1:
         n: uint32 = 0
         while 1 == 1:
-            r: int64 = net_read(&nc, &line[n], 1, 0)
+            r: int64 = h_read(&line[n], 1, 0)
             if r <= 0:
                 die("the connection ended before the version line")
             if line[n] == 10:
@@ -961,6 +986,7 @@ def userauth():
 
 def server_main() -> int32:
     server = 1
+    grace_until = sys_get_jiffies() + GRACE
     net_listen_fd(&nc, 0)
     net_mount()
     rinit()
@@ -1004,6 +1030,7 @@ def server_main() -> int32:
     p_cs("ssh-userauth")
     p_send()
     userauth()
+    grace_until = 0
     # the connection: one session channel
     while 1 == 1:
         busy: uint32 = 0

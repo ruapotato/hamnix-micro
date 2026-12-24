@@ -393,7 +393,7 @@ def ssh_session(con, kd, port, slow):
           "ssh: the PC's ssh killed while its command runs: the command, and one started by a shell the command started, end with the connection (running before: %d %d, after: %d %d)" % (n1, n3, n2, n4))
 
 
-def known_hosts_checks(con, kd, out, share, slow):
+def known_hosts_checks(con, kd, out, share, slow, has_ssh=True):
     """/etc/ssh/known_hosts, where the device's ssh client keeps host keys
     and `mount` its 9P servers' (docs/net.md 6, docs/9p.md; one reader for
     both, lib/knownhosts.ad): read by lines to its end, a new line added
@@ -417,7 +417,9 @@ def known_hosts_checks(con, kd, out, share, slow):
     con.sh("cat /etc/ssh/known_hosts > /tmp/kh.save", 60 * slow)
     try:
         sshd = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
-        if sshd is None or shutil.which("ssh-keygen") is None:
+        if not has_ssh:
+            info("no /bin/ssh in this image: its ssh client's known_hosts is not tried")
+        elif sshd is None or shutil.which("ssh-keygen") is None:
             info("no sshd on this PC: the device's ssh client is not tried against one")
         else:
             d = os.path.join(out, "sshd")
@@ -1343,7 +1345,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             ssh_9p(con, kd, ssh_port, out, slow)
             authorized_keys_big(con, kd, ssh_port, slow)
             ssh_bulk(con, kd, ssh_port, build, slow)
-        known_hosts_checks(con, kd, out, share, slow)
+        known_hosts_checks(con, kd, out, share, slow, has_ssh=ssh_port is not None)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
         check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")
         open(os.path.join(out, "devices2"), "w").write(pub(kd, "dev2") + "\n")

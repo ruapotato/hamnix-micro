@@ -1417,20 +1417,23 @@ def _round(base: uint64, np: uint64, kwn: uint32, n: uint64) -> uint32:
     dig: Array[808, uint8]
     dp: int32 = 0
     cnt: int32 = py_float_digits(f, 3, cast[int32](dd), &dig[0], &dp)
-    # rebuild the value from the digits
+    # the value of the digits: read as the text DIGITSeEXP, which is exact
+    # (digits * 10.0 ... or / 10.0 ... rounded at every step:
+    # round(1000000000000000.5, 1) was 1000000000000000.4)
     y: float64 = 0.0
     if cnt > 0:
-        y = lx_parse_float(&dig[0], cast[uint64](cnt))
         e: int32 = dp - cnt
-        while e > 0:
-            y = y * 10.0
-            e = e - 1
+        k2: uint64 = cast[uint64](cnt)
+        dig[k2] = 101
+        k2 = k2 + 1
         if e < 0:
-            pw: float64 = 1.0
-            while e < 0:
-                pw = pw * 10.0
-                e = e + 1
-            y = y / pw
+            dig[k2] = 45
+            k2 = k2 + 1
+            e = 0 - e
+        dig[k2] = cast[uint8](48 + (e / 100) % 10)
+        dig[k2 + 1] = cast[uint8](48 + (e / 10) % 10)
+        dig[k2 + 2] = cast[uint8](48 + e % 10)
+        y = lx_parse_float(&dig[0], k2 + 3)
     if neg != 0:
         y = y * -1.0                    # (0.0 - y would make -0.0 a 0.0)
     return py_mkfloat(y)

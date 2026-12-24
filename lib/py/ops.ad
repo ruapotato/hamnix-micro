@@ -877,6 +877,99 @@ def _bn_divdigit(r: Ptr[uint32], s: Ptr[uint32]) -> uint32:
     return q
 
 
+def _bn_pow10(a: Ptr[uint32], n: int32):
+    while n >= 9:
+        _bn_mul(a, 1000000000)
+        n = n - 9
+    while n > 0:
+        _bn_mul(a, 10)
+        n = n - 1
+
+
+_fl_m2: uint64 = 0             # the text's digits 20 to 38, and how many
+_fl_n2: int32 = 0
+
+
+def _fl_cmp_half(m: uint64, e10: int32, h: uint64, e2: int64) -> int32:
+    # (m * 10^n2 + m2) * 10^(e10 - n2) against h * 2^e2, exactly: -1, 0, 1
+    a: Array[40, uint32]
+    b: Array[40, uint32]
+    _bn_set(&a[0], m)
+    _bn_set(&b[0], h)
+    if _fl_n2 > 0:
+        _bn_pow10(&a[0], _fl_n2)
+        _bn_set(&b[0], _fl_m2)
+        _bn_add(&a[0], &a[0], &b[0])
+        _bn_set(&b[0], h)
+        e10 = e10 - _fl_n2
+    if e10 >= 0:
+        _bn_pow10(&a[0], e10)
+    else:
+        _bn_pow10(&b[0], 0 - e10)
+    if e2 >= 0:
+        _bn_shl(&b[0], cast[uint64](e2))
+    else:
+        _bn_shl(&a[0], cast[uint64](0 - e2))
+    return _bn_cmp(&a[0], &b[0])
+
+
+def py_float_exact(x: float64, m: uint64, e10: int32, m2: uint64, n2: int32, sticky: int32) -> float64:
+    # The float64 nearest to m * 10^e10 (m > 0: the text's first 19 digits;
+    # m2: its next n2, up to 19; sticky: it had still more, so the number is
+    # a little above), a tie to the even one.  x
+    # is an estimate a few floats away at most (it was computed with more
+    # than one rounding); it is moved a float at a time until the number
+    # lies between the halfway points to x's two neighbours, compared in
+    # whole numbers (the big integers of the float printer: 1280 bits hold
+    # every case below).
+    _fl_m2 = m2
+    _fl_n2 = n2
+    nd: int32 = 0
+    t: uint64 = m
+    while t != 0:
+        nd = nd + 1
+        t = t / 10
+    if e10 + nd > 310:
+        return 1.0e308 * 10.0
+    if e10 + nd < -326:
+        return 0.0
+    b: uint64 = cast[Ptr[uint64]](&x)[0]
+    if b >= 0x7FF0000000000000:
+        b = 0x7FEFFFFFFFFFFFFF          # an estimate that overflowed: the largest float
+    turns: int32 = 0
+    while turns < 64:
+        turns = turns + 1
+        be: int64 = cast[int64]((b >> 52) & 0x7FF)
+        mf: uint64 = b & 0xFFFFFFFFFFFFF
+        if be == 0:
+            be = 1
+        else:
+            mf = mf | 0x10000000000000
+        ef: int64 = be - 1075
+        c: int32 = _fl_cmp_half(m, e10, 2 * mf + 1, ef - 1)
+        if c == 0 and sticky != 0:
+            c = 1
+        if c > 0 or (c == 0 and (mf & 1) != 0):
+            b = b + 1
+            if b >= 0x7FF0000000000000:
+                break
+            continue
+        if b == 0:
+            break
+        # the float below is half as far away under a power of two
+        if mf == 0x10000000000000 and be > 1:
+            c = _fl_cmp_half(m, e10, 4 * mf - 1, ef - 2)
+        else:
+            c = _fl_cmp_half(m, e10, 2 * mf - 1, ef - 1)
+        if c == 0 and sticky != 0:
+            c = 1
+        if c < 0 or (c == 0 and (mf & 1) != 0):
+            b = b - 1
+            continue
+        break
+    return cast[Ptr[float64]](&b)[0]
+
+
 def py_float_digits(x: float64, mode: int32, nd: int32, out: Ptr[uint8], decpt: Ptr[int32]) -> int32:
     # The decimal digits of x > 0 (finite): x = 0.DIGITS * 10^decpt.
     # mode 0: the shortest that reads back as x; mode 2: nd significant

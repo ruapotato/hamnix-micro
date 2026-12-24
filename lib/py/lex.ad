@@ -1046,6 +1046,9 @@ def lx_parse_float(p: Ptr[uint8], n: uint64) -> float64:
     m: uint64 = 0
     nd: int32 = 0
     exp: int32 = 0
+    m2: uint64 = 0              # the 19 digits after the 19 kept in m, n2 of them
+    n2: int32 = 0
+    sticky: int32 = 0           # digits beyond those, not all 0
     while i < n and ((p[i] >= 48 and p[i] <= 57) or p[i] == 95):
         if p[i] != 95:
             if nd < 19:
@@ -1054,6 +1057,11 @@ def lx_parse_float(p: Ptr[uint8], n: uint64) -> float64:
                     nd = nd + 1
             else:
                 exp = exp + 1
+                if n2 < 19:
+                    m2 = m2 * 10 + cast[uint64](p[i] - 48)
+                    n2 = n2 + 1
+                elif p[i] != 48:
+                    sticky = 1
         i = i + 1
     if i < n and p[i] == 46:
         i = i + 1
@@ -1064,6 +1072,11 @@ def lx_parse_float(p: Ptr[uint8], n: uint64) -> float64:
                     if m != 0:
                         nd = nd + 1
                     exp = exp - 1
+                elif n2 < 19:
+                    m2 = m2 * 10 + cast[uint64](p[i] - 48)
+                    n2 = n2 + 1
+                elif p[i] != 48:
+                    sticky = 1
             i = i + 1
     if i < n and (p[i] | 32) == 101:
         i = i + 1
@@ -1093,8 +1106,13 @@ def lx_parse_float(p: Ptr[uint8], n: uint64) -> float64:
             x = x / 1.0e22
             e2 = e2 - 22
         x = x / _F10[e2]
-    if m != 0 and (exp0 > 22 or exp0 < -22 or m > 9007199254740992):
-        x = _fl_nearest(x, m, exp0)
+    # x is exact when m is a float64 (up to 2^53) and one multiplication or
+    # division by an exact power of ten made it; any other was rounded more
+    # than once and may be a neighbour of the right float (1e100 was
+    # 1.0000000000000002e+100, 3.14159265358979323846 was one float below
+    # pi, 1.7976931348623157e308 three below): corrected exactly
+    if m != 0 and (exp0 > 22 or exp0 < -22 or m > 9007199254740992 or m2 != 0 or sticky != 0):
+        x = py_float_exact(x, m, exp0, m2, n2, sticky)
     if neg != 0:
         return py_fneg(x)
     return x
@@ -1104,25 +1122,6 @@ def py_fneg(x: float64) -> float64:
     # -x, the sign of a zero too (0.0 - 0.0 is +0.0)
     b: uint64 = cast[Ptr[uint64]](&x)[0] ^ 0x8000000000000000
     return cast[Ptr[float64]](&b)[0]
-
-
-# x was computed from the digits m and the exponent e10 with more than one
-# rounding (a power of ten above 10^22, or more digits than a float64
-# holds), so it may be a neighbour of the float the text names.  The float
-# whose shortest form IS the text is taken, of x and its four neighbours:
-# 1e100, 1.7976931348623157e308 and every repr() read back are then exact.
-def _fl_nearest(x: float64, m: uint64, e10: int32) -> float64:
-    md: Array[24, uint8]
-    while m % 10 == 0:
-        m = m / 10
-        e10 = e10 + 1
-    nd: int32 = 0
-    t: uint64 = m
-    while t != 0:
-        nd = nd + 1
-        t = t / 10
-    if nd > 17:
-        return x
     t = m
     k: int32 = nd
     while k > 0:

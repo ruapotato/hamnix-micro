@@ -27,7 +27,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import smspdu  # noqa: E402
-from modem import Modem  # noqa: E402
+from modem import Modem, Call  # noqa: E402
 
 fails = 0
 nok = 0
@@ -472,6 +472,18 @@ def scenarios(path):
     check(s.run(until=lambda: s.status().get("modem") == "ready", limit=20), "... it appears later: found and set up")
     s.modem.command("off")
     check(s.run(until=lambda: s.status().get("modem") == "absent", limit=60), "... it disappears: absent again")
+    s.close()
+
+    # a call that is up when the engine starts, in a list whose direction field is no direction (0 and 1
+    # are: TS 27.007 7.18): it is a call that came in, and its line for the log says so
+    s = Sim(path, pre=lambda m: m.calls.append(Call(1, 7, 0, "+15550007777")))
+    s.t = 5.0                           # (the engine's clock at 0 is its "never answered")
+    s.ready()
+    s.run(until=lambda: "state active" in s.eng.cmd("call"), limit=10)
+    s.modem.command("remote hangup")
+    s.run(until=lambda: any(e.startswith("callend ") for e in s.ev), limit=10)
+    check([e for e in s.ev if e.startswith("callend ")] == [e for e in s.ev if e.startswith("callend 1 +15550007777 ")] != [],
+          "a +CLCC line with the direction 7: the call is logged as one that came in (%r)" % [e for e in s.ev if e.startswith("callend ")])
     s.close()
 
     s = Sim(path, pre=lambda m: setattr(m, "sim", "absent") or setattr(m, "stat", 0))

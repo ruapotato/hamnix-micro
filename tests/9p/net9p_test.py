@@ -667,6 +667,45 @@ def cpu_session_end(con, kd, cpu_where, share, slow):
           "cpu: Ctrl-C interrupts the session's command although %d processes are listed before it in /proc/tasks" % (len(running) - 1))
 
 
+def idle_9p_start(con, kd, echo_where, slow):
+    """A caller of `exportfs -a -r` that does the encryption's exchange,
+    which needs no key, and then says nothing: closed when it has not
+    attached within 120 s (as the ssh server's callers).  Until 2026-12-24
+    it kept its call, a process and a conversation of netd's for ever.
+    Started here, looked at in idle_9p_end (other checks run meanwhile)."""
+    con.sh("echo 'listen tcp 7007 raw /bin/exportfs -a -r /' > /net/ipifc", 30 * slow)
+    t1 = time.monotonic()
+    try:
+        tr = hm9p.Transport.tcp(echo_where)
+        sk9 = getattr(tr, "sock", None)
+        idle9 = hm9psec.wrap_client(tr, b"9", echo_where, known=known_file(kd), timeout=120 * slow)
+        return (idle9, sk9, t1)
+    except (OSError, hm9p.P9Error) as ex:
+        info("the 9P exchange of a caller that will say nothing: %s" % ex)
+    return (None, None, t1)
+
+
+def idle_9p_end(con, st, slow):
+    idle9, sk9, t1 = st
+    gone9 = False
+    if idle9 is not None and sk9 is not None:
+        end = t1 + 150 + 100 * slow
+        while time.monotonic() < end and not gone9:
+            try:
+                sk9.settimeout(0.5)
+                gone9 = sk9.recv(4096) == b""
+            except socket.timeout:
+                pass
+            except OSError:
+                gone9 = True
+        try:
+            idle9.close()
+        except Exception:
+            pass
+    check(gone9, "exportfs -a -r: a caller that did the exchange and never attached is closed after its grace time (%.0f s after its call)" % (time.monotonic() - t1))
+    con.sh("echo 'listen tcp 7007 raw /bin/exportfs -r -P /' > /net/ipifc", 60 * slow)
+
+
 def flood_checks(con, kd, ssh_port, echo_where, p_open, slow):
     """Callers that say nothing (docs/net.md 6): eight calls to the ssh port,
     held open.  netd keeps a quarter of its conversations back from
@@ -1275,7 +1314,10 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             got = open(back, "rb").read() if os.path.exists(back) else b""
             con.sh("rm /tmp/rec.bin ; echo 'listen tcp 7007 raw /bin/exportfs -r -P /' > /net/ipifc", 60 * slow)
             check(rcq == 0 and got == blob, "tools/hm9p.py --net: 9000 bytes written to the device in records of 2048 and read back (status %r, %d bytes back)" % (rcq, len(got)))
+        idle9 = idle_9p_start(con, kd, echo_where, slow) if echo_where else None
         flood_checks(con, kd, ssh_port, echo_where, p_open, slow)
+        if idle9 is not None:
+            idle_9p_end(con, idle9, slow)
         time.sleep(2 * slow)
         t = con.sh("ps", 30)
         check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,

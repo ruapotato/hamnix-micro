@@ -94,6 +94,9 @@ from lib.crypto.p9skdf import p9s_hexH
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def hmicro_heap(bytes: uint64) -> uint64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_get_jiffies() -> uint64
+extern def sys_sleep_ms(ms: uint64) -> int32
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_create(path: Ptr[uint8], flags: uint32, mode: uint32) -> int32
@@ -273,14 +276,41 @@ netc: NetConn
 netmode: uint32 = 0
 
 
+# A network caller of a server that wants a key (-a with -n or -r) has
+# GRACE ticks of 10 ms (120 s, as the ssh server's callers) from its call to
+# its first attach; then the call is closed.  Until 2026-12-24 a caller that
+# did the encryption's exchange (which needs no key) and then said nothing
+# kept its call, this process and a conversation of netd's for ever.
+GRACE: uint64 = 12000
+grace_until: uint64 = 0             # 0: no limit
+
+
 def read_exact(buf: Ptr[uint8], n: uint32) -> int32:
     got: uint32 = 0
     while got < n:
         r: int64 = 0
-        if netmode != 0:
-            r = net_read(&netc, cast[Ptr[uint8]](cast[uint64](buf) + cast[uint64](got)), n - got, 0)
+        at: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](buf) + cast[uint64](got))
+        if grace_until != 0:
+            # no attach yet: wait for the caller's bytes no longer than the grace time
+            if netmode != 0:
+                r = net_read(&netc, at, n - got, 1)
+                if r == -2:
+                    r = 0
+                elif r == 0:
+                    r = -1
+            else:
+                r = sys_read_nb(rfd, at, cast[uint64](n - got))
+            if r == 0:
+                if sys_get_jiffies() > grace_until:
+                    say("exportfs: a caller did not attach within 120 s: closed\n")
+                    last_read = -1
+                    return -1
+                sys_sleep_ms(10)
+                continue
+        elif netmode != 0:
+            r = net_read(&netc, at, n - got, 0)
         else:
-            r = sys_read(rfd, cast[Ptr[uint8]](cast[uint64](buf) + cast[uint64](got)), cast[uint64](n - got))
+            r = sys_read(rfd, at, cast[uint64](n - got))
         last_read = r
         if r <= 0:
             return -1
@@ -579,6 +609,7 @@ def t_attach(w: Ptr[Work]) -> int32:
         if o == 0 or getstr(w, o, sz, &an[0], 64) == 0 or str_eq(&un[0], &a_user[a * 32]) == 0 or str_eq(&an[0], &a_aname[a * 64]) == 0:
             return rerror(w, "auth: attach as another uname or aname than authenticated")
         a_ok[a] = 2                     # used: good for this one attach
+        grace_until = 0                 # the caller is somebody: it may stay
     # the tree: the exported directory, or the path aname names below it
     # (mount host /n/x /some/dir)
     copy(&w[0].tmp[0], &root[0])
@@ -1429,6 +1460,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             say("exportfs: the directory must be an absolute path\n")
             return 2
         copy(&root[0], d)
+    if need_auth != 0 and (netmode != 0 or (a1[0] == 45 and a1[1] == 114 and a1[2] == 0)):
+        grace_until = sys_get_jiffies() + GRACE
     if netmode == 0 and EXPORTFS_NWORK > 0:
         threaded = 1
     if stat_of(&wk[0], &root[0]) < 0 or is_dir(&wk[0]) == 0:

@@ -288,7 +288,7 @@ section 7):
 | 36 | RTS, a GPIO, low = "send" | 23 UART_CTS | | for `flow on` |
 | 37 | CTS, a GPIO, low = "send" | 25 UART_RTS | | for `flow on` |
 | 41 | DTR, low = "stay awake" | 31 DTR | | for the modem's sleep (`AT+QSCLK=1`) |
-| 31 | RI, low = a call or a message | 17 RI | | to wake the tablet (not used yet) |
+| 31 | RI, low = a call or a message | 17 RI | | to wake the tablet: its falling edge interrupts ([`power.md`](power.md), "The modem wakes it") |
 | 40 | reset, open drain, low = reset | 22 PERST# | | to restart a modem that stopped answering |
 | 30 | high = on | the enable of a switch in the card's 3.3 V supply | | to really turn it off; a Mini PCIe card has no power key |
 
@@ -301,7 +301,7 @@ has them as before.
 hamsh$ cat /dev/eia2ctl
 baud 115200 flow off up 1
 rts on cts on dtr on ri off reset off power on
-rx 4017 tx 1370 overruns 0 dropped 0 errors 0 peak 58 throttled 0 stalled 0 irqs 4017
+rx 4017 tx 1370 overruns 0 dropped 0 errors 0 peak 58 throttled 0 stalled 0 irqs 4017 rings 0
 hamsh$ echo reset > /dev/eia2ctl        # the reset line held 300 ms (reset MS: another time)
 ```
 
@@ -314,7 +314,10 @@ hamsh$ echo reset > /dev/eia2ctl        # the reset line held 300 ms (reset MS: 
 | `power on\|off` | the supply switch |
 
 `on` and `off` are what a line means; which level that is, is the board's
-business. A line a board has not got reads `-`.
+business. A line a board has not got reads `-`. `rings` counts the times
+the ring line came on: its falling edge is an interrupt of its own
+(2026-12-24), which ends the processor's sleep; the driver does nothing
+else with it (what the modem then says comes as bytes).
 
 **Receiving** is by interrupt into a ring of 2048 bytes (178 ms at 115200
 baud); a read of `/dev/eia2` waits for the first byte and returns what is
@@ -465,8 +468,10 @@ module wakes by itself for what the network sends and says it as always:
 its lines are read, and answered with DTR back. Not measured: how long
 after DTR the module's UART listens (`wake`, 100 ms, is a guess), what it
 draws asleep, and whether its first line after waking is whole. The
-tablet's own sleep, with RI as the line that wakes it, is not built
-(section 10).
+tablet's own sleep is ended by the modem since 2026-12-24
+([`power.md`](power.md), "The modem wakes it": a suspended system by the
+modem's first byte on the QEMU boards; on the Teensy the ring line has
+its interrupt, and the suspend it is for is not built, section 10).
 
 ## 5. Text messages
 
@@ -835,12 +840,12 @@ from the device's, from the same specifications.
 |--|--|--|
 | `tests/phone/smspdu.py` | `make test` | the PC's codec: known PDUs, packing, round trips of every kind of text (36 checks) |
 | `tests/phone/host_test.py` | `make test` | `lib/phone` compiled for the PC (`tests/phone/host.sh`), the modem at its other end, in a time of the test's own. The codec: known PDUs, and 317 texts encoded and decoded by both sides, byte for byte. 88 checks of scenarios on the generic modem: calls both ways and every way they end, messages (alphabets, parts in any order, a part that never comes, `+CMT`, a full store at the start, a message that cannot be kept), garbage, a lost command, a slow modem, answers a byte at a time, a restart in a call and a silent one, no modem, no SIM, a PIN, no service, roaming, power off and on, both vendors. **On each of the three personalities** (31 checks each): a call out with the list asked for at the modem's reports and every 10 s (Quectel: 4 to 10 times in 35 s) or every second (the others), calls in answered, missed and declined, messages of every kind, the network's time, a restart in a call, the SIM out and in, service lost and found within 5 s, airplane mode, a raw command. **A second call** on two of them (11 each): declined, taken, the first hung up, the caller giving up. **The EG25-G's own** (31): the port of unsolicited lines, nothing asked for 280 s and one round at 300, a signal change with no command, `+CREG: 0` with `+CEREG: 1`, the data connection in the list, a restart's lines and the set-up made once more after `SMS DONE`, VoLTE and the carrier profile across restarts, the SIM's own report, the store full and emptied, power down with and without `POWERED DOWN`, no time from the network yet. **1000 fuzzed runs** on a personality drawn each time: noise and unsolicited lines between the lines of every answer, lost commands and restarts at random, calls and messages both ways; afterwards every message that came is there once and whole, every message sent went out once or was said to have failed, no call is left and the status is the modem's |
-| `tests/phone/phone_test.py` | `make test` (the generic modem), `make test-m4` (**the EG25-G**) | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, the clock set from the network's time, `phone at`, calls, the missed count and `seen`, a second call declined, airplane mode, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept (48 checks) |
+| `tests/phone/phone_test.py` | `make test` (the generic modem), `make test-m4` (**the EG25-G**) | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, the clock set from the network's time, `phone at`, calls, the missed count and `seen`, a second call declined, airplane mode, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept; the system suspended: a call and a message end the sleep and are there, also when the suspend begins in the middle of one of the modem's lines (51 checks) |
 | `tests/phone/biglog_test.py` | `make test`, `make test-m4` | section 5a: phoned on a log of 1000 messages (the conversations, a conversation's places, how long each takes against reading the whole log), and the emulator stopped dead three times while 40 messages are being taken from the modem (10 checks) |
-| `tests/imxrt/drvtest.sh` (`test_eia`) | `make test-teensy` | the Teensy's line driver against the LPUART's register model: start, receive, an overrun of the FIFO, a full ring, RTS at three quarters and a half, the transmit ring and its interrupt, CTS away and back, another baud rate (15 checks) |
+| `tests/imxrt/drvtest.sh` (`test_eia`) | `make test-teensy` | the Teensy's line driver against the LPUART's register model: start, receive, an overrun of the FIFO, a full ring, RTS at three quarters and a half, the transmit ring and its interrupt, CTS away and back, another baud rate, the ring line's count (16 checks; the pin's falling-edge interrupt against the GPIO model: `test_gpio`) |
 | `tests/imxrt/drvtest.sh` (`test_pcm`) | `make test-teensy` | the call's sound on SAI2 against its register model and the eDMA model: set-up, whole calls with the clocks 200 ppm apart, the latency, the low-pass, mute, the bit-timing knobs, a call's 2^32nd microphone sample (14 checks; [`audio.md`](audio.md) A.13) |
 | `tests/imxrt/kitcall.sh` | `make test-teensy` | the kit's system with phoned and the emulated EG25-G on `/dev/eia2` and on the SAI2 model of its PCM pins: `AT+QDAI` set and in force after `phone restart`, a call's sound each way at its rate and level, the clocks apart, mute, music turned down under it, the latency, phoned killed in a call, the meter, the cost (18 checks) |
-| `tests/imxrt/kitphone.sh` | `make test-teensy` | **on the Teensy's line driver, phoned started by the boot shell** (the card has `etc/phone.conf`: `poll 20`, `sleep on`): `/dev/eia2` is `drivers/tty/lpuart_eia.ad` over the LPUART model, whose wire is an emulated UART with the emulated modem (as an EG25-G) behind it; the reset line, the supply and DTR reach the modem (`modem.py --lines`). The Teensy's image with flick, by touch (126 checks): dial from the Phone app, the screen of a call that comes in, answer, hang up, a message that arrives shown in Messages with its notification, a message written on the on-screen keyboard received by the modem, the ring's sound; a name given to a number and shown everywhere; a text of two rows and its count; accents and a box for an emoji; a conversation and a list longer than the screen, flicked; the tiles' counts; the green bar of a call behind the home screen and the tap that returns; a second call declined; airplane mode; the modem hung (its reset line pulsed), powered off and on (its supply switched), asleep between questions (DTR; no byte lost); phoned killed and started again by the boot shell, flick finding it |
+| `tests/imxrt/kitphone.sh` | `make test-teensy` | **on the Teensy's line driver, phoned started by the boot shell** (the card has `etc/phone.conf`: `poll 20`, `sleep on`): `/dev/eia2` is `drivers/tty/lpuart_eia.ad` over the LPUART model, whose wire is an emulated UART with the emulated modem (as an EG25-G) behind it; the reset line, the supply and DTR reach the modem (`modem.py --lines`). The Teensy's image with flick, by touch (126 checks): dial from the Phone app, the screen of a call that comes in, answer, hang up, a message that arrives shown in Messages with its notification, a message written on the on-screen keyboard received by the modem, the ring's sound; a name given to a number and shown everywhere; a text of two rows and its count; accents and a box for an emoji; a conversation and a list longer than the screen, flicked; the tiles' counts; the green bar of a call behind the home screen and the tap that returns; a second call declined; airplane mode; the modem hung (its reset line pulsed), powered off and on (its supply switched), asleep between questions (DTR; no byte lost); the ring line's interrupt (`rings`: none while nobody rings, one each time the line comes on); phoned killed and started again by the boot shell, flick finding it |
 
 The fuzzed runs found what the scenarios did not: an answer that comes
 after its command was given up was taken for the next command's (a whole
@@ -851,9 +856,16 @@ the message store reused before its clearing was confirmed.
 ## 10. What is left
 
 - **Everything on the board with the modem**: section 13.
-- **RI as a wake-up source** for the tablet's own sleep
-  ([`power.md`](power.md)): the line is read (`ri` in `/dev/eia2ctl`), no
-  interrupt is taken from it yet.
+- **A suspend on the Teensy** (STOP mode: [`power.md`](power.md)). The
+  modem ends a sleep since 2026-12-24: a suspended QEMU system wakes at
+  its first byte, and the Teensy's ring line (pin 31) has an interrupt of
+  its own (`rings` in `/dev/eia2ctl`), which ends the idle thread's WAIT.
+  The Teensy has no suspend yet; when it has, that interrupt is its wake
+  source, a ring line that is already low when the suspend begins must
+  end it at once, and phoned should then ask for the call list and list
+  the message store once (the UART may have lost the line that said so
+  while the chip woke; today phoned lists the store at its start and when
+  the modem says it is full).
 - **Call audio** on the card: section 13 C. Built for path A in the
   emulators (section 7), the microphone's driver too (audio.md A.12: one
   to buy and wire, [`boards/teensy41.md`](boards/teensy41.md) 1b); echo
@@ -1040,6 +1052,7 @@ this card).
 | 12 | `phone restart` and watch `phone` | `modem starting`, then `ready` in about 20 s | |
 | 13 | with pin 40 wired: `echo reset > /dev/eia2ctl` | the same | |
 | 14 | an hour idle, then `cat /dev/eia2ctl` and `phone at AT+CSQ` | `rx` a few hundred bytes (a round every 5 minutes), nothing lost | |
+| 15 | with pin 31 wired to the card's pin 17 (RI): `cat /dev/eia2ctl`, call the tablet, send it a message, `cat /dev/eia2ctl` after each | `ri off` at rest and `rings` unchanged over a quiet minute; `rings` one more (or one a ring: `AT+QCFG="urc/ri/ring"` says which) for the call, one more for the message | `rings` climbing by itself: the pin floats (is it wired? its pull-up is 100 kOhm) or the card's RI idles low: say so, the edge is then the wrong one (`boards/teensy41/modem.ad`) |
 
 Then, to keep it: `mkdir /sd/etc ; cp /etc/phone.conf /sd/etc/phone.conf`
 (the card is where a Teensy's settings last), and phoned as a service.

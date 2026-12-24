@@ -26,11 +26,11 @@ from soc.imxrt.delay import model_time_us, delay_us
 from tests.imxrt.models.lpuart_model import mu_reset_all, mu_rx_inject, mu_irq, mu_baud_hz, mu_wire, mu_wire_n, mu_tx_lost, mu_stuck, mu_cfg, mu_ctrl, mu_fifo, mu_baud, mu_flags, mu_tick
 from tests.imxrt.models.lpi2c_model import mi_reset_all, mi_mem, mi_busy, mi_log, mi_log_n, mi_nack_autostop, mi_arb_lose, mi_stall, mi_mcr, mi_mccr0, mi_cfg, mi_starts, mi_stops, mi_txn, mi_tx_lost
 from tests.imxrt.models.lpspi_model import ms_reset_all, ms_sck_hz, ms_win_n, ms_win_pcs, ms_win_len, ms_win_bytes, ms_pcs, ms_rx_lost, ms_tx_lost, ms_bad_frames, ms_cfgr1, ms_tcr, ms_frames, ms_underruns, ms_rxn, ms_wr, ms_tick
-from tests.imxrt.models.gpio_model import mg_reset, mg_dr, mg_gdir, mg_ext, mg_dr_writes
+from tests.imxrt.models.gpio_model import mg_reset, mg_dr, mg_gdir, mg_ext, mg_dr_writes, mg_icr2, mg_imr, mg_isr, mg_edge, mg_ext_set, mg_irq
 from soc.imxrt.lpuart import lpuart_putq, lpuart_tx_service, lpuart_tx_drain, lpuart_txq_n, lpuart_txq_waits, LPUART_TXQ, lpuart_baud_value, lpuart_init, lpuart_putc, lpuart_flush, lpuart_rx_ready, lpuart_getc, lpuart_clear_errors, lpuart_rx_irq_enable, lpuart_tx_timeouts, LPUART_TX_TIMEOUT_US, lpuart_rx_hold, lpuart_rx_overruns
 from soc.imxrt.lpi2c import lpi2c_timing, lpi2c_init, lpi2c_write, lpi2c_read, I2C_OK, I2C_NACK, I2C_ARB_LOST, I2C_TIMEOUT, I2C_BAD_ARG, LPI2C_TIMEOUT_US
 from soc.imxrt.lpspi import lpspi_divider, lpspi_init, lpspi_transfer, lpspi_frames, lpspi_put, lpspi_put32
-from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, gpio_read
+from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_toggle, gpio_read, gpio_irq_falling, gpio_irq_take
 from soc.imxrt.iomuxc import iomuxc_pin
 from soc.imxrt.usdhc import usdhc_clock_fields, usdhc_sdclk_hz
 from soc.imxrt1062.mqs import mqs_clock_plan, mqs_init, mqs_start, mqs_stop, mqs_ramp_down, mqs_rate_now, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_on, mqs_rn, dma0_irq_handler, mp_n1, mp_n2, mp_pll, mp_div, mp_num, mp_denom, MQS_BLOCK
@@ -48,7 +48,7 @@ from soc.imxrt1062.mqs import pll4_users, pll4_fs
 from boards.teensy41.mic import t41_mic_pins
 from drivers.audio.capture import cap_init, cap_s, cap_call_start, cap_call_stop, cap_source_start, cap_release, cap_retune, cap_on, cap_rate, cap_set_gain, cap_dead, cap_errors, cap_taken, cap_peak, CS_USED
 from tests.imxrt.models.sai_mic_model import mmi_reset, mmi_tick, mmi_cfg_ok, mmi_fs, mmi_csr, mmi_cr, mmi_mr, mmi_word_fn, mmi_word_set, mmi_full, mmi_underflow, mmi_unserved, mmi_badcfg, mmi_frames
-from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_mem, lpuart_eia_up, lpuart_eia_irq, lpuart_eia_take, lpuart_eia_put, lpuart_eia_flow, lpuart_eia_baud, le_overruns, le_dropped, le_errors, le_peak, le_throttled, le_rx_n, le_tx_n, le_rx_bytes, le_tx_bytes, le_irqs, LE_RXRING, LE_RTS, LE_CTS, LE_DTR, LE_RESET, LE_POWER
+from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_mem, lpuart_eia_up, lpuart_eia_irq, lpuart_eia_take, lpuart_eia_put, lpuart_eia_flow, lpuart_eia_baud, lpuart_eia_ring, le_rings, le_overruns, le_dropped, le_errors, le_peak, le_throttled, le_rx_n, le_tx_n, le_rx_bytes, le_tx_bytes, le_irqs, LE_RXRING, LE_RTS, LE_CTS, LE_DTR, LE_RESET, LE_POWER
 
 LPUART6_T: uint64 = 0x40198000
 LPUART5_T: uint64 = 0x40194000
@@ -337,6 +337,12 @@ def test_eia():
     check(held & cast[uint32](n == 10 and mu_wire_n == w0 + 10 and le_tx_n == 0), "eia: with CTS away 10 bytes wait in the ring, the transmit interrupt off; with CTS back they go")
     check(cast[uint32](lpuart_eia_flow(0) == 0 and lpuart_eia_baud(230400) == 0) & near(mu_baud_hz(), 230400, 20) & cast[uint32]((mu_ctrl & 0x82C0000) == 0x82C0000 and lpuart_eia_baud(100) == -22), "eia: baud 230400 taken (the interrupts on again), 100 refused")
     lpuart_eia_baud(115200)
+    # the ring line's interrupt (the board calls lpuart_eia_ring at the pin's edge)
+    g0: uint64 = le_rings
+    q0: uint64 = le_irqs
+    lpuart_eia_ring()
+    lpuart_eia_ring()
+    check(cast[uint32](g0 == 0 and le_rings == 2 and le_irqs == q0 and le_rx_n == 0), "eia: the ring line coming on twice is counted twice (`rings`), and nothing else moves: no byte, no UART interrupt")
 
 
 # The console's transmit ring (lpuart_putq): the writer does not wait for the
@@ -410,6 +416,27 @@ def test_gpio():
     gpio_input(GPIO2_T, 8)
     mg_ext = 0x100
     check(cast[uint32](mg_gdir == 0x8 and gpio_read(GPIO2_T, 8) == 1), "gpio: an input reads the level from outside")
+    # an input's interrupt at its falling edge (the modem's ring line: bit 22
+    # of its instance, boards/teensy41/modem.ad)
+    gpio_input(GPIO2_T, 22)
+    mg_icr2 = 0x00000C03                # other pins' settings: kept
+    mg_imr = 0x00010000
+    mg_edge = 0x00410000
+    mg_ext_set(0x00400100)              # the line high: at rest
+    gpio_irq_falling(GPIO2_T, 22)
+    check(cast[uint32](mg_icr2 == 0x00003C03 and mg_imr == 0x00410000 and mg_edge == 0x00010000 and mg_isr == 0 and mg_irq() == 0), "gpio_irq_falling: bit 22's two bits of ICR2 say falling edge, EDGE_SEL off for it, its IMR bit on; no request; the other pins' bits untouched")
+    mg_ext_set(0x00000100)              # it comes on (low)
+    r1: uint32 = mg_irq()
+    t1: uint32 = gpio_irq_take(GPIO2_T, 22)
+    t2: uint32 = gpio_irq_take(GPIO2_T, 22)
+    mg_ext_set(0x00400100)              # and goes off: no request
+    r3: uint32 = mg_irq()
+    t3: uint32 = gpio_irq_take(GPIO2_T, 22)
+    mg_ext_set(0x00400000)              # another input's falling edge (bit 8: ICR1 says low level, nothing asked)
+    check(cast[uint32](r1 == 1 and t1 == 1 and t2 == 0 and r3 == 0 and t3 == 0 and mg_irq() == 0 and gpio_irq_take(GPIO2_T, 22) == 0), "gpio: the line's falling edge asks once (taken, the request cleared); its rising edge and another pin's edge do not")
+    mg_reset()
+    mg_gdir = 0x8
+    mg_ext = 0x100
     m_iomuxc[(0x80C8) >> 2] = 0xFF
     iomuxc_pin(0x401F80C8, 2, 0x401F8550, 1, 0x401F82B8, 0x1F038, 0)
     iomuxc_pin(0x401F80FC, 3, 0, 0, 0x401F82EC, 0x1F861, 1)

@@ -244,7 +244,9 @@ def main(argv):
           'IRQ %d and %d (DMA1_DMA17_IRQn, DMA2_DMA18_IRQn) are the call\'s PCM DMA handlers (soc/imxrt1062/pcm.ad)' % (d1, d2))
     d3 = hdr.irqs['DMA3_DMA19_IRQn']
     check(vec[16 + d3] == syms['dma3_irq_handler'] | 1 and syms['dma3_irq_handler'] != syms['irq_default_handler'], 'IRQ %d (DMA3_DMA19_IRQn) is the microphone\'s DMA handler (soc/imxrt1062/mic.ad)' % d3)
-    others = set(vec[16 + i] for i in range(nvec - 16) if i not in (irq, girq, dma, uirq, mirq, d1, d2, d3))
+    rirq = hdr.irqs['GPIO3_Combined_16_31_IRQn']
+    check(vec[16 + rirq] == syms['eia2_ri_irq_handler'] | 1 and syms['eia2_ri_irq_handler'] != syms['irq_default_handler'], 'IRQ %d (GPIO3_Combined_16_31_IRQn) is the modem\'s ring line\'s handler (eia2_ri_irq_handler, boards/teensy41/modem.ad)' % rirq)
+    others = set(vec[16 + i] for i in range(nvec - 16) if i not in (irq, girq, dma, uirq, mirq, d1, d2, d3, rirq))
     check(others == {syms['irq_default_handler'] | 1}, 'every other interrupt goes to irq_default_handler (reported as unexpected)')
 
     # ---- HEX file

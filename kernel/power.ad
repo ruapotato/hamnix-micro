@@ -14,6 +14,10 @@
 #             included, until one of the named wake sources fires:
 #                 WAKE_CONSOLE  a byte arrives at the console
 #                 WAKE_TIMER    `ms` milliseconds have passed
+#                 WAKE_RING     the modem rings or has a message (its ring
+#                               line, or a byte on its serial line: the
+#                               board's), in addition to one of the two
+#                               above; a board without one ignores it
 #             The board decides what it can switch off meanwhile
 #             (board_suspend): the Feather releases the 32 MHz crystal
 #             when the console is not a wake source and sleeps in System ON
@@ -51,6 +55,7 @@ from board.board import board_suspend, board_cpu_levels, board_cpu_level_hz, boa
 
 WAKE_CONSOLE: uint32 = 1
 WAKE_TIMER: uint32 = 2
+WAKE_RING: uint32 = 4
 
 pw_suspends: uint64 = 0             # completed suspends
 pw_suspend_ms: uint64 = 0           # time spent suspended
@@ -217,8 +222,8 @@ def power_cpu_hz() -> uint32:
 # value), or -22 when nothing could wake the system (no source, or TIMER
 # without a time) or the board cannot use one of the sources.
 def power_suspend(ms: uint64, sources: uint32) -> int32:
-    if (sources & (WAKE_CONSOLE | WAKE_TIMER)) == 0 or (sources & 0xFFFFFFFC) != 0:
-        set_current_errstr("suspend: no usable wake source (1 = console, 2 = timer)")
+    if (sources & (WAKE_CONSOLE | WAKE_TIMER)) == 0 or (sources & 0xFFFFFFF8) != 0:
+        set_current_errstr("suspend: no usable wake source (1 = console, 2 = timer; 4 = the modem, with one of them)")
         return -22
     if (sources & WAKE_TIMER) != 0 and ms == 0:
         set_current_errstr("suspend: a timer wake needs a time")

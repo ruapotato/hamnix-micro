@@ -24,6 +24,7 @@ import re
 import shutil
 import socket
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -303,6 +304,35 @@ def main():
     link.command("sms +15551112222 run two")
     o = until("cat /phone/sms/log | tail -1", lambda o: "run two" in "".join(o))
     check(o and o[-1].startswith("000012 u "), "... and the next message is 12")
+
+    # the system asleep (suspend, docs/power.md): a call ends the sleep, and so does a message; neither is
+    # lost.  (The modem acts 2 s after the command is typed: by then the system sleeps.  A line the modem
+    # says by itself meanwhile ends the sleep too, with the same words: what is checked is that the sleep
+    # ended for the modem and that the call, the message, is there.)
+    threading.Timer(2.0, lambda: link.command("ring +15554443333")).start()
+    o = sh("suspend 30 -n ; cat /phone/call")
+    o2 = until("cat /phone/call", lambda o: "number +15554443333" in o)
+    check(any(re.match(r"^woke: ring after \d+ ms, ", l) for l in o) and o2[:3] == ["state ringing", "number +15554443333", "dir in"],
+          "suspend 30 -n, and a call comes in 2 s later: the sleep ends (woke: ring), the call rings with its number (%r)" % [l for l in o if l.startswith("woke")])
+    link.command("remote hangup")
+    until("cat /phone/call", lambda o: "state idle" in o)
+    threading.Timer(2.0, lambda: link.command("sms +15551112222 while it slept")).start()
+    o = sh("suspend 30 -n")
+    o2 = until("cat /phone/sms/log | tail -1", lambda o: "while it slept" in "".join(o))
+    check(any(re.match(r"^woke: ring after \d+ ms, ", l) for l in o) and o2 and o2[-1].endswith(" +15551112222 while it slept"),
+          "... and a message: the sleep ends, the message is in the log (%r)" % [l for l in o if l.startswith("woke")])
+    # ... and when the sleep begins while the modem is in the middle of a line (700 characters: most of a
+    # second on this board's line): the byte that is in the UART already has had its interrupt's moment, and
+    # the sleep ends at once for it; it is not slept through, nor what the modem says 2 s later
+    kinds = []
+    for k in range(6):
+        link.command("urc +CGEV: " + "X" * 700)
+        time.sleep(0.02 * k)
+        threading.Timer(2.0, lambda: link.command("urc +CGEV: LATER")).start()
+        o = sh("suspend 6 -n")
+        kinds += re.findall(r"^woke: (\w+) after \d+ ms, ", "\n".join(o), re.M) or ["nothing"]
+        time.sleep(2.2)
+    check(kinds == ["ring"] * 6, "suspend begun six times while the modem is in the middle of a long line: every one ended by the modem, none slept its 6 s through (%r)" % kinds)
     r.tr.write(b"halt\r")
     r.tr.read_until(b"[hmicro] exit status 0", 30)
     r.tr.proc.kill()

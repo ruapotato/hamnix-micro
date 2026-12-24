@@ -23,7 +23,7 @@ sections 6.3 and 13. What needs the kit and a meter is the last section.
 | Level | What stops | What wakes it | Who decides |
 |--|--|--|--|
 | **Idle** | the processor, and the periodic tick with it | any interrupt; the next timer that is due | the kernel, by itself, whenever nothing is runnable |
-| **Suspend** | the whole system, scheduler included | a byte at the console, or a time; chosen by the caller | a program: `suspend`, system call 520 |
+| **Suspend** | the whole system, scheduler included | a byte at the console, or a time; chosen by the caller. And the modem, when it rings or has a message (below) | a program: `suspend`, system call 520 |
 | Off | everything, RAM included | reset or a pin | not implemented: it is a reboot |
 
 ## Idle: no tick while nothing runs
@@ -67,7 +67,8 @@ Two other things had to change, or the processor would not have slept:
 ## Suspend
 
 `suspend [SECONDS] [-n]`, or `sys_suspend(ms, sources)`: `sources` bit 0 = a
-byte at the console wakes it, bit 1 = `ms` milliseconds. The calling thread
+byte at the console wakes it, bit 1 = `ms` milliseconds, bit 2 = the modem
+(with one of the other two; "The modem wakes it" below). The calling thread
 stops the system with interrupts masked and hands over to the board
 (`board_suspend`), which disables every interrupt except the wake sources at
 the NVIC, sleeps, and reports why it woke and how long it was. The kernel
@@ -76,12 +77,50 @@ that woke the system is not lost: its interrupt is taken on the way out.
 
 | Board | Suspend |
 |--|--|
-| QEMU | SysTick is the only timer and has no low-power mode: it runs in the longest stretches it can count, only to keep the time (the processor wakes every 0.67 s) |
+| QEMU | SysTick is the only timer and has no low-power mode: it runs in the longest stretches it can count, only to keep the time (the processor wakes every 0.67 s). The modem (bit 2) is a byte on its line, UART3, on the M7 and M4 machines; the M33 machine ignores the bit |
 | Feather nRF52840 | console is a wake source: UARTE0 keeps receiving, so the 32 MHz clock stays on. Console is not (`-n`): the receiver is stopped and the crystal released; only LFCLK and RTC1 run, and bytes sent meanwhile are lost. RTC1 wakes the processor every 128 s at most to be read before its 24 bits wrap. UNTESTED ON HARDWARE (`suspend` has not been run on the board) |
-| Teensy 4.1 | not implemented (`-EINVAL`): it would be STOP mode, with the SNVS clock or the GPT to wake it and the erratum work that ARM power gating brings (ERR006223) |
+| Teensy 4.1 | not implemented (`-EINVAL`): it would be STOP mode, with the SNVS clock or the GPT to wake it and the erratum work that ARM power gating brings (ERR006223). Its sleep is the idle thread's WAIT mode (below), which any interrupt ends: the modem's ring line has one of its own since 2026-12-24 |
+
+### The modem wakes it (2026-12-24, emulator only)
+
+A phone that sleeps must not sleep through a call or a message. Until
+this was built a suspended system did: `suspend 30 -n` with a call coming
+in 2 s later ended by its timer 28 s after the phone began to ring
+(`tests/phone/phone_test.py`, the run before the change).
+
+Source bit 2 (value 4, `WAKE_RING`): the modem has something to say.
+`suspend` asks for it always, with `-n` too, and says `woke: ring after N
+ms`; a board that cannot do it ignores the bit, and the bit alone is no
+wake source (the kernel wants the console or a time beside it, so that a
+board without a modem cannot be put to sleep for ever).
+
+| Board | What "the modem" is |
+|--|--|
+| QEMU M7, M4 | a byte on the modem's line (UART3, `/dev/eia2`). That line is polled, so its receive interrupt is nobody's: the board turns it on for the suspend alone and off again before interrupts are let in; the byte stays in the UART for the line's reader, and what the modem said is read as always (the call rings, the message is in the log). Any line the modem says by itself ends the sleep, not only a call's |
+| Teensy 4.1 | the modem's **ring line** (RI: the card's pin 17 to Teensy pin 31, [`phone.md`](phone.md) 3a), which the module pulls low when a call or a message comes, before it says anything and also when it sleeps itself. Its falling edge is an interrupt (GPIO3's, IRQ 85; `rings` in `/dev/eia2ctl` counts them). Today that ends the idle thread's WAIT as every interrupt does, and so does the modem's first byte (LPUART5 keeps its clock in WAIT): nothing was missed there before either. The edge is for the day this board has a suspend: in STOP mode the UART's clock is off and a pin is what wakes the chip (GPIO3's interrupt left unmasked in the GPC) |
+
+One thing the polled line taught: a byte that is **already in the UART**
+when the suspend begins (the modem was in the middle of a line, the
+reader had not looked yet) gets no interrupt any more, and the UART takes
+no further byte until that one is read: the system slept through whatever
+followed (in the test: 4 of 14 suspends begun under a 700-character line).
+The board looks for it after turning the interrupt on, and such a suspend
+ends at once, as woken by the modem. The same has to hold for any wake
+source that is a level somebody else may already have taken note of: on
+the Teensy a ring line that is already low when a suspend begins must end
+it (written here for whoever builds that suspend; the edge alone would
+not).
+
+**The cost while nobody calls.** Nothing that can be shown: the Teensy's
+ring pin had its pull-up before (100 kOhm to 3.3 V, the line's idle level:
+no current through it), the interrupt is edge-triggered and asks for
+nothing while the line rests (`rings 0` in the kit's phone session after
+all its calls and messages, until the test moves the model's line: then
+one for each time it comes on), and nothing polls. On the QEMU boards the UART's interrupt is on
+only inside a suspend. What a meter would show on the board is not known.
 
 What suspend does not do yet: switch off anything outside the chip (a
-display's power, a radio), wake from a key matrix or a GPIO pin, or tell
+display's power, a radio), wake from a key matrix, or tell
 drivers that it is happening. The hook has one place for each (`board_suspend`),
 and no driver that would need it exists yet.
 
@@ -241,7 +280,8 @@ nothing has to be restored. The GPC wakes it on any interrupt it does not
 mask: IRQ 0 to 31 always (the console's LPUART6 is 25), and every other
 one is unmasked but the erratum's IRQ 41, so whatever would end a plain
 WFI ends WAIT (an audio driver waiting for its SAI or DMA interrupt needs
-nothing of its own).
+nothing of its own). The modem's ring line is IRQ 85 (GPIO3, pins 16 to
+31): unmasked like the rest ("The modem wakes it" above).
 `/dev/power/ctl` counts `wait_entries`; `wait 0` turns it off for
 comparison.
 

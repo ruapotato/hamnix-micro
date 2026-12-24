@@ -275,13 +275,20 @@ def main(fdir, font, shell, mlog, audio):
     check(modem.count('cmd AT+CFUN=1') >= 1, '... and tapped again: AT+CFUN=1')
     # the line: the Teensy's LPUART driver, the LPUART model, the emulated modem behind it
     ln = part('kp-line', 5)
-    m = re.match(r'^rx (\d+) tx (\d+) overruns (\d+) dropped (\d+) errors (\d+) peak (\d+) throttled (\d+) stalled (\d+) irqs (\d+)$', ln[2] if len(ln) > 2 else '')
+    m = re.match(r'^rx (\d+) tx (\d+) overruns (\d+) dropped (\d+) errors (\d+) peak (\d+) throttled (\d+) stalled (\d+) irqs (\d+) rings (\d+)$', ln[2] if len(ln) > 2 else '')
     check(len(ln) > 3 and ln[0] == 'baud 115200 flow off up 1' and re.match(r'^rts on cts on dtr (on|off) ri off reset off power on$', ln[1]), '/dev/eia2ctl: 115200 baud, up, the lines (%r)' % ln[:2])
     check(bool(m) and int(m.group(1)) > 1000 and int(m.group(2)) > 300 and m.group(3, 4, 5) == ('0', '0', '0') and int(m.group(9)) > 500,
           'the whole session went over the interrupt-driven line: %s' % (ln[2] if len(ln) > 2 else '?'))
     if m:
         print('info: /dev/eia2: the fullest the 2048-byte receive ring has been: %s bytes' % m.group(6))
     check(len(ln) > 3 and re.match(r'^rts on dtr (on|off) reset off power on cts on ri off resets 0 ', ln[3]), 'the model\'s lines before the reset (%r)' % (ln[3] if len(ln) > 3 else '?'))
+    # the ring line's interrupt: nothing while nobody rang (the whole session so far), then one for each
+    # time the line comes on
+    rg = part('kp-ring', 8)
+    r1 = re.search(r' rings (\d+)$', rg[2] if len(rg) > 2 else '')
+    r2 = re.search(r' rings (\d+)$', rg[5] if len(rg) > 5 else '')
+    check(bool(m) and m.group(10) == '0' and bool(r1) and r1.group(1) == '1' and ' ri on ' in rg[1] and bool(r2) and r2.group(1) == '2' and ' ri off ' in rg[4],
+          'the ring line: `rings 0` after the session so far (its interrupt asks for nothing while nobody rings); the line on: `ri on`, `rings 1`; off and on and off again: `ri off`, `rings 2` (%r)' % [x for x in (rg[2:3] + rg[5:6])])
     rs = part('kp-reset', 18)
     check('line reset' in modem and modem.count('restart') >= 1 and 'modem ready' in rs and any(re.match(r'^rts on dtr (on|off) reset off power on cts on ri off resets 1 ', l) for l in rs),
           '"reset" written to /dev/eia2ctl: the reset line pulsed once, the modem restarted, phoned set it up again (modem ready)')

@@ -119,7 +119,7 @@ from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_
 from drivers.audio.audio import audio_init, audio_fill, au_s, au_cap, au_on, au_ring0, au_hw_rate, au_gain, AS_USED, AS_RING, AS_BOARD, AU_NS
 from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_fn, msa_out_set, msa_tcsr, msa_frames, msa_empty, msa_unserved, msa_overflow, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
-from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
+from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, lpuart_eia_ring, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
 from drivers.battery import battery_start, BAT_UNKNOWN, BAT_NONE, BAT_CHARGING, BAT_DISCHARGING, BAT_FULL
 from tests.imxrt.kitsys.pcmkit import kpc_start, kpc_out, kpc_mic_tick, kpc_clock_set, kpc_sound_set, kpc_sound, kpc_tick, kpc_tick_end, kpc_mic_clock
 from soc.imxrt1062.mic import mic_init, mic_start, mic_stop, mic_on
@@ -1169,6 +1169,10 @@ def _eia_model_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64
     if which == 1:
         ke_cts = v
     else:
+        # the line coming on is its falling edge: the board's interrupt
+        # (boards/teensy41/modem.ad's eia2_ri_irq_handler) calls the driver
+        if v != 0 and ke_ri == 0:
+            lpuart_eia_ring()
         ke_ri = v
     return cast[int64](n)
 

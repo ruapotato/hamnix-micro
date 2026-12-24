@@ -1978,7 +1978,7 @@ fi
 python3 -I tests/phone/phone_test.py $B $MACHINE > $B/phone-test.txt 2>&1; ptrc=$?
 cat $B/phone-test.txt
 npt="$(grep -c '^\[phone\] ok: ' $B/phone-test.txt)"
-[ $ptrc -eq 0 ] && [ "$npt" = 48 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 48 checks ok"
+[ $ptrc -eq 0 ] && [ "$npt" = 51 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 51 checks ok"
 # ... with a log of 1000 messages (the conversations and one conversation
 # from phoned's index, timed against the whole log), and with the emulator
 # stopped dead three times while messages are taken from the modem

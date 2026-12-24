@@ -243,6 +243,8 @@ touch_ tap 218 34
 settled
 # ---- the line: the Teensy's LPUART driver on the model (drivers/tty/lpuart_eia.ad)
 sh 'echo kp-line; cat /dev/eia2ctl; cat /dev/model/eia'
+# the ring line (the model's `ri on` is the pin's falling edge: the board's interrupt)
+sh 'echo ri on > /dev/model/eia; echo kp-ring; cat /dev/eia2ctl; echo ri off > /dev/model/eia; echo ri on > /dev/model/eia; echo ri off > /dev/model/eia; cat /dev/eia2ctl'
 sh 'echo reset > /dev/eia2ctl'          # the modem's reset line, pulsed: it restarts, phoned sets it up again
 mlog '^line reset$'
 settled

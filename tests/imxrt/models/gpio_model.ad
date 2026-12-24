@@ -8,6 +8,15 @@ mg_dr: uint32 = 0
 mg_gdir: uint32 = 0
 mg_ext: uint32 = 0          # levels driven from outside, for inputs
 mg_dr_writes: uint32 = 0    # direct writes of DR (the driver should not need them)
+# interrupts (RM: ICR1/ICR2 two bits a pin: 0 low level, 1 high level, 2
+# rising edge, 3 falling edge; EDGE_SEL: any edge, whatever ICR says; ISR is
+# set by the event whether or not IMR lets it through, and cleared by
+# writing one; the instance's interrupt is ISR & IMR)
+mg_icr1: uint32 = 0
+mg_icr2: uint32 = 0
+mg_imr: uint32 = 0
+mg_isr: uint32 = 0
+mg_edge: uint32 = 0
 
 
 def mg_reset():
@@ -15,6 +24,33 @@ def mg_reset():
     mg_gdir = 0
     mg_ext = 0
     mg_dr_writes = 0
+    mg_icr1 = 0
+    mg_icr2 = 0
+    mg_imr = 0
+    mg_isr = 0
+    mg_edge = 0
+
+
+# The levels from outside become v: the edges of the inputs are seen.
+def mg_ext_set(v: uint32):
+    bit: uint32 = 0
+    while bit < 32:
+        b: uint32 = cast[uint32](1) << bit
+        was: uint32 = mg_ext & b
+        now: uint32 = v & b
+        if was != now and (mg_gdir & b) == 0:
+            code: uint32 = (mg_icr1 >> (bit * 2)) & 3
+            if bit >= 16:
+                code = (mg_icr2 >> ((bit - 16) * 2)) & 3
+            if (mg_edge & b) != 0 or (code == 2 and now != 0) or (code == 3 and now == 0):
+                mg_isr = mg_isr | b
+        bit = bit + 1
+    mg_ext = v
+
+
+# The instance's interrupt request.
+def mg_irq() -> uint32:
+    return cast[uint32]((mg_isr & mg_imr) != 0)
 
 
 def mg_rd(off: uint64) -> uint32:
@@ -24,7 +60,17 @@ def mg_rd(off: uint64) -> uint32:
         return mg_gdir
     if off == 0x08:
         return (mg_dr & mg_gdir) | (mg_ext & (0xFFFFFFFF ^ mg_gdir))
-    return 0                # ICR, IMR, ISR, EDGE_SEL: 0; DR_SET/CLEAR/TOGGLE read as 0
+    if off == 0x0C:
+        return mg_icr1
+    if off == 0x10:
+        return mg_icr2
+    if off == 0x14:
+        return mg_imr
+    if off == 0x18:
+        return mg_isr
+    if off == 0x1C:
+        return mg_edge
+    return 0                # DR_SET/CLEAR/TOGGLE read as 0
 
 
 def mg_wr(off: uint64, v: uint32):
@@ -33,6 +79,16 @@ def mg_wr(off: uint64, v: uint32):
         mg_dr_writes = mg_dr_writes + 1
     elif off == 0x04:
         mg_gdir = v
+    elif off == 0x0C:
+        mg_icr1 = v
+    elif off == 0x10:
+        mg_icr2 = v
+    elif off == 0x14:
+        mg_imr = v
+    elif off == 0x18:
+        mg_isr = mg_isr & (0xFFFFFFFF ^ v)
+    elif off == 0x1C:
+        mg_edge = v
     elif off == 0x84:
         mg_dr = mg_dr | v
     elif off == 0x88:

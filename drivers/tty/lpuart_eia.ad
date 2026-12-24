@@ -23,7 +23,7 @@
 #                  read:
 #                      baud 115200 flow off up 1
 #                      rts on cts on dtr on ri off reset off power on
-#                      rx 5120 tx 310 overruns 0 dropped 0 errors 0 peak 212 throttled 0 stalled 0 irqs 5301
+#                      rx 5120 tx 310 overruns 0 dropped 0 errors 0 peak 212 throttled 0 stalled 0 irqs 5301 rings 2
 #                  (a line the board has not got reads "-"; on is the
 #                  line's meaning, not its level: the board knows which
 #                  level that is; rx and tx are
@@ -32,7 +32,8 @@
 #                  that found the ring full; errors: noise, framing or
 #                  parity; peak: the fullest the ring has been; throttled:
 #                  times RTS was taken away; stalled: times the transmitter
-#                  found CTS away)
+#                  found CTS away; rings: times the ring line came on,
+#                  counted by its own interrupt, below)
 #
 # The line is started by the first read or write of /dev/eia2 or the first
 # command written to /dev/eia2ctl (the pins are muxed, the rings taken from
@@ -55,6 +56,14 @@
 # gives up after LE_CTS_WAIT ticks without a byte moving.  With `flow off`
 # RTS stays on (a modem that waits for it sends all the same) and CTS is
 # not looked at.
+
+# The ring line (RI) has an interrupt of its own where the board gives it
+# one (the Teensy: the pin's falling edge, boards/teensy41/modem.ad): the
+# modem pulls the line when a call or a message comes, also when it sleeps
+# and before it says anything, so the edge ends the processor's sleep
+# whatever the UART does then (docs/power.md).  The handler counts it
+# (`rings`); the bytes that follow are the UART's as always.  It costs
+# nothing while nobody calls: an edge-triggered input, no polling.
 
 from fs.devtree import devtree_add, devtree_text, DtIn, dt_in, dt_end, dt_word, dt_num, dt_fail, DtOut, dt_c, dt_s, dt_u
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
@@ -106,6 +115,7 @@ le_peak: uint32 = 0
 le_throttled: uint64 = 0
 le_stalled: uint64 = 0
 le_irqs: uint64 = 0
+le_rings: uint64 = 0                # times the ring line came on (lpuart_eia_ring)
 le_rx_wq: WaitQueue
 le_tx_wq: WaitQueue
 le_lock: Mutex                      # writers and ctl commands
@@ -207,6 +217,13 @@ def lpuart_eia_irq():
     if le_up != 0:
         le_irqs = le_irqs + 1
         _service()
+    cpu_irq_restore(irq)
+
+
+# The ring line came on (the board's interrupt for that pin calls this).
+def lpuart_eia_ring():
+    irq: uint32 = cpu_irq_save()
+    le_rings = le_rings + 1
     cpu_irq_restore(irq)
 
 
@@ -389,6 +406,7 @@ def _ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     _num(&o, " throttled ", le_throttled)
     _num(&o, " stalled ", le_stalled)
     _num(&o, " irqs ", le_irqs)
+    _num(&o, " rings ", le_rings)
     dt_c(&o, 10)
     return devtree_text(&text[0], o.n, buf, n, pos)
 

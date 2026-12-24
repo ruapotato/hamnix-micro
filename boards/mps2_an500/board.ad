@@ -119,13 +119,58 @@ def board_tick_resume() -> uint32:
 
 
 # Suspend (kernel/power.ad): sources bit 0 = a byte at the console (the
-# UART receive interrupt, IRQ 0), bit 1 = after `ms` milliseconds.  This
-# machine has no low-power timer: kernel/tickless.ad, systick_suspend.
+# UART receive interrupt, IRQ 0), bit 1 = after `ms` milliseconds, bit 2 = a
+# byte from the modem (UART3, /dev/eia2: this board's modem has no ring
+# line, and what it says when it rings or has a message is its first byte).
+# This machine has no low-power timer: kernel/tickless.ad, systick_suspend.
+#
+# /dev/eia2 is polled (drivers/tty/cmsdk_eia.ad), so UART3's receive
+# interrupt (IRQ 18) is nobody's: it is turned on for the suspend alone and
+# off again, its pending bit cleared, before interrupts are let in.  The
+# byte stays in the UART's receive register for the line's reader.
+#
+# A byte that is in that register already when the suspend begins (the
+# modem was in the middle of a line, and the reader has not looked yet) has
+# had its moment: no interrupt will come for it, and none for what follows
+# it either, since the UART takes no further byte until that one is read.
+# The system would sleep through a call.  So such a suspend ends at once,
+# as woken by the modem (shown by tests/phone/phone_test.py's line sent
+# under the suspend: 4 of 14 slept their whole time before this).
+BOARD_MODEM_UART: uint64 = 0x40007000
+BOARD_MODEM_IRQ: uint32 = 18
+
+
 def board_suspend(ms: uint64, sources: uint32, res: Ptr[uint64]) -> int32:
     irqs: uint32 = 0
     if (sources & 1) != 0:
         irqs = 1
-    return systick_suspend(ms, irqs, res)
+    ctrl: uint32 = 0
+    mbit: uint32 = cast[uint32](1) << BOARD_MODEM_IRQ
+    if (sources & 4) != 0:
+        ctrl = mmio_read32(BOARD_MODEM_UART + 8)
+        mmio_write32(BOARD_MODEM_UART + 0xC, 2)             # INTCLEAR: an old receive interrupt
+        mmio_write32(0xE000E280, mbit)                      # ICPR0
+        mmio_write32(BOARD_MODEM_UART + 8, ctrl | 8)        # CTRL: the receive interrupt on
+        mmio_write32(0xE000E100, mbit)                      # ISER0
+        irqs = irqs | mbit
+        if (mmio_read32(BOARD_MODEM_UART + 4) & 2) != 0:    # STATE: a byte waits unread
+            mmio_write32(0xE000E180, mbit)                  # ICER0
+            mmio_write32(BOARD_MODEM_UART + 8, ctrl)
+            mmio_write32(BOARD_MODEM_UART + 0xC, 2)
+            mmio_write32(0xE000E280, mbit)
+            res[0] = 0
+            res[1] = 0
+            return 4
+    r: int32 = systick_suspend(ms, irqs, res)
+    if (sources & 4) != 0:
+        rang: uint32 = mmio_read32(0xE000E200) & mbit       # ISPR0
+        mmio_write32(0xE000E180, mbit)                      # ICER0
+        mmio_write32(BOARD_MODEM_UART + 8, ctrl)
+        mmio_write32(BOARD_MODEM_UART + 0xC, 2)
+        mmio_write32(0xE000E280, mbit)
+        if r == 1 and rang != 0 and (mmio_read32(0xE000E200) & 1) == 0:
+            return 4
+    return r
 
 
 # The CPU clock (kernel/power.ad): QEMU's is fixed, one level.

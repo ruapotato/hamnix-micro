@@ -219,7 +219,11 @@ hmicro_vectors:
         .endr
         .word   eia2_irq_handler        /* IRQ 24: LPUART5 = the modem's line, /dev/eia2 (boards/teensy41/modem.ad) */
         .word   uart0_rx_handler        /* IRQ 25: LPUART6 = the console  */
-        .rept   74                      /* IRQ 26..99                     */
+        .rept   59                      /* IRQ 26..84                     */
+        .word   irq_default_handler
+        .endr
+        .word   eia2_ri_irq_handler     /* IRQ 85: GPIO3 pins 16..31 = the modem's ring line, pin 31 (boards/teensy41/modem.ad) */
+        .rept   14                      /* IRQ 86..99                     */
         .word   irq_default_handler
         .endr
         .word   board_gpt1_handler      /* IRQ 100: GPT1 = scheduler tick */

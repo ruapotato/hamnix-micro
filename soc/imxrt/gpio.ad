@@ -12,7 +12,11 @@ from soc.imxrt.reg import reg_rd, reg_wr
 GPIO_DR: uint64 = 0x00
 GPIO_GDIR: uint64 = 0x04
 GPIO_PSR: uint64 = 0x08
+GPIO_ICR1: uint64 = 0x0C
+GPIO_ICR2: uint64 = 0x10
 GPIO_IMR: uint64 = 0x14
+GPIO_ISR: uint64 = 0x18
+GPIO_EDGE_SEL: uint64 = 0x1C
 GPIO_DR_SET: uint64 = 0x84
 GPIO_DR_CLEAR: uint64 = 0x88
 GPIO_DR_TOGGLE: uint64 = 0x8C
@@ -45,3 +49,30 @@ def gpio_toggle(base: uint64, bit: uint32):
 # The level at the pad (PSR), whatever the direction.
 def gpio_read(base: uint64, bit: uint32) -> uint32:
     return (reg_rd(base + GPIO_PSR) >> bit) & 1
+
+
+# An interrupt at the pin's falling edge (ICR's code 3; EDGE_SEL, which
+# would make it both edges, off): an old request cleared, then let through
+# (IMR).  The instance's interrupt must be enabled at the NVIC by the board.
+def gpio_irq_falling(base: uint64, bit: uint32):
+    b: uint32 = cast[uint32](1) << bit
+    reg_wr(base + GPIO_IMR, reg_rd(base + GPIO_IMR) & (0xFFFFFFFF ^ b))
+    reg_wr(base + GPIO_EDGE_SEL, reg_rd(base + GPIO_EDGE_SEL) & (0xFFFFFFFF ^ b))
+    icr: uint64 = base + GPIO_ICR1
+    sh: uint32 = bit * 2
+    if bit >= 16:
+        icr = base + GPIO_ICR2
+        sh = (bit - 16) * 2
+    reg_wr(icr, reg_rd(icr) | (cast[uint32](3) << sh))
+    reg_wr(base + GPIO_ISR, b)          # write one to clear
+    reg_wr(base + GPIO_IMR, reg_rd(base + GPIO_IMR) | b)
+
+
+# In the instance's interrupt handler: 1 when the pin asked (and its request
+# is cleared), 0 when it was another pin's.
+def gpio_irq_take(base: uint64, bit: uint32) -> uint32:
+    b: uint32 = cast[uint32](1) << bit
+    if (reg_rd(base + GPIO_ISR) & reg_rd(base + GPIO_IMR) & b) == 0:
+        return 0
+    reg_wr(base + GPIO_ISR, b)
+    return 1

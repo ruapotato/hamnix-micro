@@ -2931,7 +2931,7 @@ Three levels ([`power.md`](power.md)):
 | Level | What stops | Who decides |
 |--|--|--|
 | idle | the processor, and the periodic tick with it, until the next timer or any interrupt | the kernel, whenever nothing is runnable (section 6.3) |
-| suspend | the whole system, scheduler included, until a console byte or a time | a program: `suspend [SECONDS] [-n]`, system call 520 |
+| suspend | the whole system, scheduler included, until a console byte or a time, or until the modem rings or has a message ([`power.md`](power.md)) | a program: `suspend [SECONDS] [-n]`, system call 520 |
 | off | not implemented; it would be a reboot | |
 
 A board supplies three functions: `board_tick_stop_for`,

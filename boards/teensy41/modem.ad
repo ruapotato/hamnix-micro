@@ -11,7 +11,9 @@
 #   pin 36  RTS    GPIO2 bit 18 -> the modem's UART_CTS  (pin 23), low = "send"
 #   pin 37  CTS    GPIO2 bit 19 <- the modem's UART_RTS  (pin 25), low = "send"
 #   pin 41  DTR    GPIO1 bit 21 -> the modem's DTR       (pin 31), low = "stay awake"
-#   pin 31  RI     GPIO3 bit 22 <- the modem's RI        (pin 17), low = a ring or a message
+#   pin 31  RI     GPIO3 bit 22 <- the modem's RI        (pin 17), low = a ring or a message;
+#                                  its falling edge interrupts (IRQ 85, GPIO3's pins 16..31),
+#                                  which ends the processor's sleep (docs/power.md)
 #   pin 40  RESET  GPIO1 bit 20 -> the modem's PERST#    (pin 22), low = reset; open drain,
 #                                  never driven high (the card pulls it up)
 #   pin 30  POWER  GPIO3 bit 23 -> the enable input of a switch in the modem's
@@ -46,9 +48,9 @@
 # MQS's (10, 12) or LPUART5's.  Untouched until the first call.
 
 from soc.imxrt.iomuxc import iomuxc_pin
-from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_read
+from soc.imxrt.gpio import gpio_output, gpio_input, gpio_set, gpio_clear, gpio_read, gpio_irq_falling, gpio_irq_take
 from soc.imxrt1062.soc import LPUART5_BASE, LPUART5_IRQ, GPIO1_BASE, GPIO2_BASE, GPIO3_BASE, CCM_GATE_LPUART5, CCM_GATE_GPIO1, CCM_GATE_GPIO2, CCM_GATE_GPIO3, ccm_gate_on, nvic_enable, clk_uart_root_osc
-from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
+from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, lpuart_eia_ring, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
 from kernel.print import kputs
 from soc.imxrt1062.pcm import pcm_init, pcm_start, pcm_stop, DMA1_DMA17_IRQ, DMA2_DMA18_IRQ
 from drivers.audio.call import call_init
@@ -62,6 +64,7 @@ MODEM_DTR_BIT: uint32 = 21          # unchecked: GPIO1_IO21, pin 41
 MODEM_RESET_BIT: uint32 = 20        # unchecked: GPIO1_IO20, pin 40
 MODEM_RI_BIT: uint32 = 22           # unchecked: GPIO3_IO22, pin 31
 MODEM_POWER_BIT: uint32 = 23        # unchecked: GPIO3_IO23, pin 30
+MODEM_RI_IRQ: uint32 = 85           # unchecked: GPIO3_Combined_16_31_IRQn (tests/imxrt/check_boot.py compares the vector)
 
 PAD_MODEM_RX: uint32 = 0x1F038      # pad: DSE=7 PKE PUE PUS=3 HYS; 22k up (PJRC HardwareSerial)
 PAD_MODEM_TX: uint32 = 0x000D9      # pad: SRE DSE=3 SPEED=3 (PJRC HardwareSerial)
@@ -75,6 +78,11 @@ T41_CALL: uint32 = 1                # 0: no call sound (`call on` says so)
 
 def eia2_irq_handler():             # IRQ 24: LPUART5
     lpuart_eia_irq()
+
+
+def eia2_ri_irq_handler():          # IRQ 85: GPIO3's pins 16..31, of which the ring line alone asks
+    if gpio_irq_take(GPIO3_BASE, MODEM_RI_BIT) != 0:
+        lpuart_eia_ring()
 
 
 # The driver's first use of the line: clocks, pins, the interrupt.
@@ -100,6 +108,9 @@ def t41_modem_start(on: uint32) -> int32:
     iomuxc_pin(0x401F80A4, 0x5, 0, 0, 0x401F8294, PAD_MODEM_IN, 0)              # IOMUXC_GPIO_EMC_36_GPIO3_IO22, Teensy pin 31
     iomuxc_pin(0x401F80A8, 0x5, 0, 0, 0x401F8298, PAD_MODEM_OUT, 0)             # IOMUXC_GPIO_EMC_37_GPIO3_IO23, Teensy pin 30
     nvic_enable(LPUART5_IRQ, 0x80)
+    # the ring line's falling edge (it comes on): an interrupt of its own
+    gpio_irq_falling(GPIO3_BASE, MODEM_RI_BIT)
+    nvic_enable(MODEM_RI_IRQ, 0x80)
     return 0
 
 

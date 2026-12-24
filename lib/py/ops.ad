@@ -2056,6 +2056,11 @@ def py_eq_v(a: uint32, b: uint32) -> int32:
         return 0
     if ta == PT_STR or ta == PT_BYTES:
         return py_str_eq(a, b)
+    # containers compare their items by calling this again: lists nested
+    # 3000 deep ran off the native stack (the shell ended with a fault)
+    if pyport_stack_low() != 0:
+        py_raise_c(E_RECURSION, "maximum recursion depth exceeded in comparison")
+        return -1
     if ta == PT_TUPLE or ta == PT_LIST:
         return _seq_eq(a, b, ta)
     if ta == PT_DICT:
@@ -2301,6 +2306,9 @@ def py_order(op: int32, a: uint32, b: uint32) -> int32:
             bi = bi + 1
         return _ord_res(op, cast[int64](na), cast[int64](nb))
     if ta == tb and (ta == PT_TUPLE or ta == PT_LIST):
+        if pyport_stack_low() != 0:
+            py_raise_c(E_RECURSION, "maximum recursion depth exceeded in comparison")
+            return -1
         return _seq_order(op, a, b, ta)
     if ta == tb and (ta == PT_SET or ta == PT_FSET) or (ta == PT_SET and tb == PT_FSET) or (ta == PT_FSET and tb == PT_SET):
         return _set_order(op, a, b)
@@ -2504,6 +2512,8 @@ def py_hash_v(v: uint32) -> uint32:
     # the hash of an object that is not a str/int/float/None (lib/py/obj.ad)
     t: uint32 = py_tag(v)
     if t == PT_TUPLE:
+        if pyport_stack_low() != 0:
+            return py_raise_c(E_RECURSION, "maximum recursion depth exceeded while hashing")
         h: uint32 = 0x345678
         n: uint64 = py_tlen(v)
         i: uint64 = 0

@@ -15302,6 +15302,16 @@ def pyport_mem_free() -> uint64:
     return 0
 
 
+def pyport_stack_low() -> int32:
+    # The engine's parser, compiler and comparisons call themselves for
+    # nested input; they ask here before going deeper.  SH_STACK_RESERVE is
+    # what one more level and the calls under it may take.
+    here: uint64 = 0
+    if stack_floor == 0:
+        return 0
+    return cast[int32](cast[uint64](&here) < stack_floor + SH_STACK_RESERVE)
+
+
 def pyport_write(fd: int32, buf: Ptr[uint8], n: uint64):
     sh_out(fd, buf, n)
 

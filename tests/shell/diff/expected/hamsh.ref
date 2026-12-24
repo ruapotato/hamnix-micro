@@ -346,3 +346,51 @@ after an interrupted script 1
 === rm /tmp/loop.hsh
 hamsh$ rm /tmp/loop.hsh
 --- status 0
+=== mark = "the same shell"
+hamsh$ mark = "the same shell"
+--- status 0
+=== def deep(text) { try { exec(text) ; print("ran") } except SyntaxError as e { print("SyntaxError:", e) } }
+hamsh$ def deep(text) { try { exec(text) ; print("ran") } except SyntaxError as e { print("SyntaxError:", e) } }
+--- status 0
+=== deep("x = " + "[" * 300 + "]" * 300)
+hamsh$ deep("x = " + "[" * 300 + "]" * 300)
+SyntaxError: nested too deeply
+--- status 0
+=== deep("x = 1" + "+1" * 5000)
+hamsh$ deep("x = 1" + "+1" * 5000)
+SyntaxError: nested too deeply
+--- status 0
+=== deep("x = " + "-" * 5000 + "1")
+hamsh$ deep("x = " + "-" * 5000 + "1")
+SyntaxError: nested too deeply
+--- status 0
+=== deep("if 0:\n pass\n" + "elif 0:\n pass\n" * 5000)
+hamsh$ deep("if 0:\n pass\n" + "elif 0:\n pass\n" * 5000)
+SyntaxError: nested too deeply
+--- status 0
+=== def nest(n) { a = [] ; for i in range(n) { a = [a] } ; return a }
+hamsh$ def nest(n) { a = [] ; for i in range(n) { a = [a] } ; return a }
+--- status 0
+=== print(nest(3000) == nest(3000))
+hamsh$ print(nest(3000) == nest(3000))
+Traceback (most recent call last):
+  File "<stdin>", line 1, in <module>
+RecursionError: maximum recursion depth exceeded in comparison
+--- status 1
+=== def tnest(n) { a = () ; for i in range(n) { a = (a,) } ; return a }
+hamsh$ def tnest(n) { a = () ; for i in range(n) { a = (a,) } ; return a }
+--- status 0
+=== d = {tnest(3000): 1}
+hamsh$ d = {tnest(3000): 1}
+Traceback (most recent call last):
+  File "<stdin>", line 1, in <module>
+RecursionError: maximum recursion depth exceeded while hashing
+--- status 1
+=== print(eval("[" * 20 + "]" * 20), nest(40) == nest(40), eval("1" + "+1" * 300))
+hamsh$ print(eval("[" * 20 + "]" * 20), nest(40) == nest(40), eval("1" + "+1" * 300))
+[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]] True 301
+--- status 0
+=== echo after input and data nested too deeply: $mark
+hamsh$ echo after input and data nested too deeply: $mark
+after input and data nested too deeply: the same shell
+--- status 0

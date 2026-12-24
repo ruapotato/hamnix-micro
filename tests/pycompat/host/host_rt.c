@@ -25,6 +25,14 @@ long pyport_mem(unsigned long need) {
     return (long)region;
 }
 long pyport_mem_free(void) { return 1 << 20; }
+/* the PC's stack is 8 MB by default: "low" from 512 KB of use on, so that
+ * the tests meet the limit as a board does (its stack is 32 to 64 KB) */
+static char *stack_top;
+long pyport_stack_low(void) {
+    char here;
+    if (!stack_top || &here > stack_top) stack_top = &here;
+    return (unsigned long)(stack_top - &here) > (512u << 10);
+}
 void pyport_write(long fd, const char *buf, unsigned long n) {
     while (n > 0) { long w = write((int)fd, buf, n); if (w <= 0) return; buf += w; n -= w; }
 }

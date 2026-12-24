@@ -209,8 +209,20 @@ def _scan_args_defaults(a: uint32):
         a = pn_next(a)
 
 
+def _c_deep() -> int32:
+    # the tree is walked by functions that call themselves: no deeper when
+    # the native stack is nearly used (a sum of 3000 terms is a tree 3000
+    # deep, and ended the shell with a stack overflow)
+    if lx_failed != 0:
+        return 1
+    if pyport_stack_low() != 0:
+        lx_fail("nested too deeply")
+        return 1
+    return 0
+
+
 def _scan_expr(n: uint32):
-    if n == 0:
+    if n == 0 or _c_deep() != 0:
         return
     k: uint32 = pn_kind(n)
     if k == PN_NAME:
@@ -292,6 +304,8 @@ def _scan_expr(n: uint32):
 
 
 def _scan_stmt(n: uint32):
+    if _c_deep() != 0:
+        return
     k: uint32 = pn_kind(n)
     if k == PN_EXPR or k == PN_RETURN:
         _scan_expr(pn_a(n))
@@ -1078,7 +1092,7 @@ def _store_name(name: uint32):
 
 # --- expressions -----------------------------------------------------------------
 def _c_expr(n: uint32):
-    if lx_failed != 0 or n == 0:
+    if n == 0 or _c_deep() != 0:
         return
     k: uint32 = pn_kind(n)
     if k == PN_NAME:
@@ -1578,7 +1592,7 @@ def _c_body(n: uint32):
 
 
 def _c_stmt(n: uint32):
-    if lx_failed != 0:
+    if _c_deep() != 0:
         return
     _line(n)
     k: uint32 = pn_kind(n)

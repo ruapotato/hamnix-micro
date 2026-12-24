@@ -30,6 +30,7 @@ from lib.py.ops import (
     py_iter, py_next, py_float_digits, py_float_int,
     N_NAME, N_FILE, N_MAIN, N_DICT,
 )
+from lib.py.fdlibm import fd_exp, fd_log, fd_pow, fd_sin, fd_cos, fd_tan, fd_atan, fd_atan2
 from lib.py.vm import (
     py_call0, py_call1, py_call2, py_call_n, py_exc_now, py_exc_clear, py_exc_args,
     py_exc_new, py_print_exc, py_exec_source, py_run_code, py_handled, py_fp, F_GLOBALS, py_vm_idle,
@@ -1001,7 +1002,7 @@ def _math_call(f: uint32, base: uint64, np: uint64) -> uint32:
     if f == 2:
         return py_mkfloat(py_cos(x0))
     if f == 3:
-        return py_mkfloat(py_sin(x0) / py_cos(x0))
+        return py_mkfloat(fd_tan(x0))
     if f == 4 or f == 5:
         if x0 < -1.0 or x0 > 1.0:
             return py_raise_c(E_VALUE, "math domain error")
@@ -1362,24 +1363,7 @@ def _scale2(x: float64, k: int64) -> float64:
 
 
 def py_exp(x: float64) -> float64:
-    if py_isnan(x) != 0:
-        return x
-    if x > 709.8:
-        return 1.0e308 * 10.0
-    if x < -745.2:
-        return 0.0
-    # x = k ln2 + r
-    k: float64 = _round_f(x / 0.6931471805599453)
-    r: float64 = x - k * 0.6931471803691238 - k * 1.9082149292705877e-10
-    # exp(r) by its series
-    s: float64 = 1.0
-    t: float64 = 1.0
-    i: int32 = 1
-    while i < 24:
-        t = t * r / cast[float64](i)
-        s = s + t
-        i = i + 1
-    return _scale2(s, cast[int64](k))
+    return fd_exp(x)
 
 
 def _round_f(x: float64) -> float64:
@@ -1389,175 +1373,33 @@ def _round_f(x: float64) -> float64:
 
 
 def py_log(x: float64) -> float64:
-    if x < 0.0 or py_isnan(x) != 0:
-        z: float64 = 0.0
-        return z / z
-    if x == 0.0:
-        return -1.0e308 * 10.0
-    if py_isinf(x) != 0:
-        return x
-    bits: uint64 = cast[Ptr[uint64]](&x)[0]
-    e: int64 = cast[int64]((bits >> 52) & 0x7FF) - 1023
-    if e == -1023:
-        # subnormal
-        x = x * 18014398509481984.0
-        bits = cast[Ptr[uint64]](&x)[0]
-        e = cast[int64]((bits >> 52) & 0x7FF) - 1023 - 54
-    mb: uint64 = (bits & 0xFFFFFFFFFFFFF) | 0x3FF0000000000000
-    m: float64 = cast[Ptr[float64]](&mb)[0]
-    if m > 1.4142135623730951:
-        m = m / 2.0
-        e = e + 1
-    # log(m) = 2 atanh((m - 1) / (m + 1))
-    u: float64 = (m - 1.0) / (m + 1.0)
-    u2: float64 = u * u
-    s: float64 = 0.0
-    t: float64 = u
-    i: int32 = 1
-    while i < 60:
-        s = s + t / cast[float64](i)
-        t = t * u2
-        i = i + 2
-    return 2.0 * s + cast[float64](e) * 0.6931471805599453
+    return fd_log(x)
 
 
 def py_pow_f(a: float64, b: float64) -> float64:
-    if b == 0.0:
-        return 1.0
-    if py_isnan(a) != 0 or py_isnan(b) != 0:
-        return a + b
-    bi: int64 = 0
-    if b >= -1.0e9 and b <= 1.0e9:
-        bi = cast[int64](b)
-        if cast[float64](bi) == b:
-            # an integer power: repeated squaring
-            neg: int32 = 0
-            if bi < 0:
-                neg = 1
-                bi = 0 - bi
-            r: float64 = 1.0
-            x: float64 = a
-            while bi > 0:
-                if (bi & 1) != 0:
-                    r = r * x
-                x = x * x
-                bi = bi >> 1
-            if neg != 0:
-                return 1.0 / r
-            return r
-    if a < 0.0:
-        z: float64 = 0.0
-        return z / z
-    if a == 0.0:
-        if b > 0.0:
-            return 0.0
-        return 1.0e308 * 10.0
-    # a square root is exact (through exp and log, 100 ** 0.5 was
-    # 9.999999999999996)
-    if b == 0.5:
-        return py_sqrt(a)
-    if b == -0.5:
-        return 1.0 / py_sqrt(a)
-    return py_exp(b * py_log(a))
+    # msun's pow (lib/py/fdlibm.ad): an error below one unit in the last
+    # place for every pair, whole powers and square roots included.  (It
+    # was exp(b * log(a)), several units off, with repeated squaring for a
+    # whole b.)
+    return fd_pow(a, b)
 
 
 def py_sin(x: float64) -> float64:
-    if py_isnan(x) != 0 or py_isinf(x) != 0:
-        z: float64 = 0.0
-        return z / z
-    return _sincos(x, 0)
+    return fd_sin(x)
 
 
 def py_cos(x: float64) -> float64:
-    if py_isnan(x) != 0 or py_isinf(x) != 0:
-        z: float64 = 0.0
-        return z / z
-    return _sincos(x, 1)
-
-
-def _sincos(x: float64, cosine: int32) -> float64:
-    # x = q pi/2 + r, |r| <= pi/4
-    q: float64 = _round_f(x / 1.5707963267948966)
-    r: float64 = x - q * 1.5707963267341256 - q * 6.077100506506192e-11 - q * 2.0222662487959506e-21
-    qi: int64 = cast[int64](q)
-    if cosine != 0:
-        qi = qi + 1
-    qm: int64 = qi & 3
-    if qm < 0:
-        qm = qm + 4
-    r2: float64 = r * r
-    v: float64 = 0.0
-    if (qm & 1) == 0:
-        # sin r
-        s: float64 = r
-        t: float64 = r
-        i: int32 = 1
-        while i < 12:
-            t = 0.0 - t * r2 / cast[float64]((2 * i) * (2 * i + 1))
-            s = s + t
-            i = i + 1
-        v = s
-    else:
-        c: float64 = 1.0
-        t2: float64 = 1.0
-        j: int32 = 1
-        while j < 12:
-            t2 = 0.0 - t2 * r2 / cast[float64]((2 * j - 1) * (2 * j))
-            c = c + t2
-            j = j + 1
-        v = c
-    if qm >= 2:
-        return 0.0 - v
-    return v
+    return fd_cos(x)
 
 
 def py_atan(x: float64) -> float64:
-    if py_isnan(x) != 0:
-        return x
-    neg: int32 = 0
-    if x < 0.0:
-        neg = 1
-        x = 0.0 - x
-    inv: int32 = 0
-    if x > 1.0:
-        inv = 1
-        x = 1.0 / x
-    # reduce further: atan(x) = pi/6 + atan((x sqrt3 - 1) / (sqrt3 + x))
-    off: float64 = 0.0
-    if x > 0.2679491924311228:
-        off = 0.5235987755982989
-        x = (x * 1.7320508075688772 - 1.0) / (1.7320508075688772 + x)
-    x2: float64 = x * x
-    s: float64 = 0.0
-    t: float64 = x
-    i: int32 = 1
-    while i < 60:
-        s = s + t / cast[float64](i)
-        t = 0.0 - t * x2
-        i = i + 2
-    r: float64 = s + off
-    if inv != 0:
-        r = 1.5707963267948966 - r
-    if neg != 0:
-        return 0.0 - r
-    return r
+    return fd_atan(x)
 
 
 def py_atan2(y: float64, x: float64) -> float64:
-    if x > 0.0:
-        return py_atan(y / x)
-    if x < 0.0:
-        if y >= 0.0:
-            return py_atan(y / x) + 3.141592653589793
-        return py_atan(y / x) - 3.141592653589793
-    if y > 0.0:
-        return 1.5707963267948966
-    if y < 0.0:
-        return -1.5707963267948966
-    return 0.0
+    return fd_atan2(y, x)
 
 
-# --- what the shell calls ------------------------------------------------------------------
 py_started: int32 = 0
 
 

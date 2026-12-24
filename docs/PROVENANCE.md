@@ -296,6 +296,22 @@ place.
   is tests/pycompat/basics/LICENSE).  Their .exp files are what CPython 3.13
   printed for them (tests/pycompat/basics/PROVENANCE); the 67 that come
   with an .exp of MicroPython's own were taken from it as it is.
+* lib/py/fdlibm.ad (exp, log, pow, sin, cos, tan, atan, atan2 of the `math`
+  module and of `**`; 2026-12-24) is a port to Adder of FreeBSD's msun,
+  which is Sun's fdlibm: `lib/msun/src` of freebsd-src at the tag
+  `release/14.1.0`, the files e_exp.c, e_log.c, e_pow.c, s_sin.c, s_cos.c,
+  s_tan.c, k_sin.c, k_cos.c, k_tan.c, s_atan.c, e_atan2.c, e_rem_pio2.c and
+  k_rem_pio2.c, each written again statement for statement with its
+  constants.  Their licence is Sun's notice ("Copyright (C) 1993 [2004] by
+  Sun Microsystems, Inc. All rights reserved. Developed at SunPro [SunSoft],
+  a Sun Microsystems, Inc. business. Permission to use, copy, modify, and
+  distribute this software is freely granted, provided that this notice is
+  preserved."), which is kept in the file's header.  Not taken: msun's
+  scalbn (it is musl's, MIT): `_fd_scale` there is this tree's own.  How
+  the port was checked: the 13 C files built on the PC with a small header
+  in place of math_private.h, and 40,123 arguments (41,600 pairs for pow
+  and atan2: the special values, the ends of every range, random bits)
+  given to both: every result the same bit for bit.
 * tests/pycompat/scripts, tests/pycompat/bench: this tree's own.
 
 ## The logo

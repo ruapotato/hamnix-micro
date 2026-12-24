@@ -1,0 +1,978 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# lib/py/fdlibm.ad -- exp, log, pow, sin, cos, tan, atan, atan2 for the
+# engine's math module: FreeBSD's msun (Sun's fdlibm), written again in
+# Adder.  Each function below is the C function of the same name,
+# statement for statement (the same constants, the same order of
+# operations), so its answers are that library's, bit for bit: an error
+# below one unit in the last place (fdlibm is the library most small C
+# libraries are made from).
+#
+# From FreeBSD lib/msun/src at release/14.1.0 (docs/PROVENANCE.md):
+#   e_exp.c e_log.c e_pow.c s_sin.c s_cos.c s_tan.c k_sin.c k_cos.c
+#   k_tan.c s_atan.c e_atan2.c e_rem_pio2.c k_rem_pio2.c
+# whose notice is:
+#
+#   ====================================================
+#   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#   Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+#
+#   Developed at SunPro, a Sun Microsystems, Inc. business.
+#   Developed at SunSoft, a Sun Microsystems, Inc. business.
+#   Permission to use, copy, modify, and distribute this
+#   software is freely granted, provided that this notice
+#   is preserved.
+#   ====================================================
+#
+# (k_tan.c: "Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.",
+# the same permission.  e_rem_pio2.c and k_tan.c carry FreeBSD's
+# optimisations by Bruce D. Evans under that notice.)
+#
+# Not from msun: _fd_scale (x * 2^n; msun's scalbn is musl's) and the
+# helpers that take a float64 apart.  What "raises inexact" in the C code
+# has no meaning here and is left out; where the C code overflows on
+# purpose (huge*huge) the result is written as the infinity it gives.
+from lib.py.mod import py_sqrt
+
+
+# --- a float64 as two 32-bit words --------------------------------------------
+def _fd_hi(x: float64) -> int32:
+    return cast[int32](cast[Ptr[uint64]](&x)[0] >> 32)
+
+
+def _fd_lo(x: float64) -> uint32:
+    return cast[uint32](cast[Ptr[uint64]](&x)[0] & 0xFFFFFFFF)
+
+
+def _fd_make(hi: uint32, lo: uint32) -> float64:
+    b: uint64 = (cast[uint64](hi) << 32) | cast[uint64](lo)
+    return cast[Ptr[float64]](&b)[0]
+
+
+def _fd_sethi(x: float64, hi: uint32) -> float64:
+    return _fd_make(hi, _fd_lo(x))
+
+
+def _fd_setlo(x: float64, lo: uint32) -> float64:
+    return _fd_make(cast[uint32](_fd_hi(x)), lo)
+
+
+def _fd_abs(x: float64) -> float64:
+    return _fd_make(cast[uint32](_fd_hi(x)) & 0x7FFFFFFF, _fd_lo(x))
+
+
+def _fd_neg(x: float64) -> float64:
+    # -x, the sign of a zero too (0.0 - x gives +0.0 for a zero)
+    return _fd_make(cast[uint32](_fd_hi(x)) ^ 0x80000000, _fd_lo(x))
+
+
+def _fd_nan() -> float64:
+    return _fd_make(0x7FF80000, 0)
+
+
+def _fd_inf() -> float64:
+    return _fd_make(0x7FF00000, 0)
+
+
+def _fd_scale(x: float64, n: int32) -> float64:
+    # x * 2^n, rounded once.  A factor 2^n is exact; when n is outside what
+    # one factor can be, a first exact step brings it inside (for a result
+    # below the normal range the first step leaves 53 bits of room, so the
+    # only rounding is the last multiplication's).
+    y: float64 = x
+    if n > 1023:
+        y = y * _fd_make(0x7FE00000, 0)             # 2^1023
+        n = n - 1023
+        if n > 1023:
+            y = y * _fd_make(0x7FE00000, 0)
+            n = n - 1023
+            if n > 1023:
+                n = 1023
+    elif n < -1022:
+        y = y * _fd_make(0x03600000, 0)             # 2^-969 = 2^-1022 * 2^53
+        n = n + 969
+        if n < -1022:
+            y = y * _fd_make(0x03600000, 0)
+            n = n + 969
+            if n < -1022:
+                n = -1022
+    return y * _fd_make(cast[uint32](0x3FF + n) << 20, 0)
+
+
+def _fd_floor(x: float64) -> float64:
+    # for 0 <= x < 2^52 (k_rem_pio2's use)
+    t: float64 = cast[float64](cast[int64](x))
+    if t > x:
+        return t - 1.0
+    return t
+
+
+# --- e_exp.c ---------------------------------------------------------------------
+def fd_exp(x: float64) -> float64:
+    hi: float64 = 0.0
+    lo: float64 = 0.0
+    k: int32 = 0
+    hx: uint32 = cast[uint32](_fd_hi(x))
+    xsb: uint32 = (hx >> 31) & 1                    # sign bit of x
+    hx = hx & 0x7FFFFFFF                            # high word of |x|
+    # filter out non-finite argument
+    if hx >= 0x40862E42:                            # if |x| >= 709.78...
+        if hx >= 0x7FF00000:
+            if ((hx & 0xFFFFF) | _fd_lo(x)) != 0:
+                return x + x                        # NaN
+            if xsb == 0:
+                return x                            # exp(+inf) = inf
+            return 0.0                              # exp(-inf) = 0
+        if x > 7.09782712893383973096e+02:
+            return _fd_inf()                        # overflow
+        if x < -7.45133219101941108420e+02:
+            return 0.0                              # underflow
+    # argument reduction
+    if hx > 0x3FD62E42:                             # if |x| > 0.5 ln2
+        if hx < 0x3FF0A2B2:                         # and |x| < 1.5 ln2
+            if xsb == 0:
+                hi = x - 6.93147180369123816490e-01
+                lo = 1.90821492927058770002e-10
+                k = 1
+            else:
+                hi = x + 6.93147180369123816490e-01
+                lo = -1.90821492927058770002e-10
+                k = -1
+        else:
+            if xsb == 0:
+                k = cast[int32](1.44269504088896338700e+00 * x + 0.5)
+            else:
+                k = cast[int32](1.44269504088896338700e+00 * x - 0.5)
+            t0: float64 = cast[float64](k)
+            hi = x - t0 * 6.93147180369123816490e-01   # t*ln2HI is exact here
+            lo = t0 * 1.90821492927058770002e-10
+        x = hi - lo
+    elif hx < 0x3E300000:                           # when |x| < 2**-28
+        return 1.0 + x
+    else:
+        k = 0
+    # x is now in primary range
+    t: float64 = x * x
+    twopk: float64 = 0.0
+    if k >= -1021:
+        twopk = _fd_make(cast[uint32](0x3FF + k) << 20, 0)
+    else:
+        twopk = _fd_make(cast[uint32](0x3FF + (k + 1000)) << 20, 0)
+    c: float64 = x - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05 + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))))
+    if k == 0:
+        return 1.0 - ((x * c) / (c - 2.0) - x)
+    y: float64 = 1.0 - ((lo - (x * c) / (2.0 - c)) - hi)
+    if k >= -1021:
+        if k == 1024:
+            return y * 2.0 * _fd_make(0x7FE00000, 0)
+        return y * twopk
+    return y * twopk * 9.33263618503218878990e-302  # 2**-1000
+
+
+# --- e_log.c ---------------------------------------------------------------------
+def fd_log(x: float64) -> float64:
+    ln2_hi: float64 = 6.93147180369123816490e-01
+    ln2_lo: float64 = 1.90821492927058770002e-10
+    hx: int32 = _fd_hi(x)
+    lx: uint32 = _fd_lo(x)
+    k: int32 = 0
+    if hx < 0x00100000:                             # x < 2**-1022
+        if ((cast[uint32](hx) & 0x7FFFFFFF) | lx) == 0:
+            return _fd_neg(_fd_inf())               # log(+-0) = -inf
+        if hx < 0:
+            return _fd_nan()                        # log(-#) = NaN
+        k = k - 54
+        x = x * 1.80143985094819840000e+16          # subnormal number, scale up x
+        hx = _fd_hi(x)
+    if hx >= 0x7FF00000:
+        return x + x
+    k = k + (hx >> 20) - 1023
+    hx = hx & 0x000FFFFF
+    i: int32 = (hx + 0x95F64) & 0x100000
+    x = _fd_sethi(x, cast[uint32](hx | (i ^ 0x3FF00000)))   # normalize x or x/2
+    k = k + (i >> 20)
+    f: float64 = x - 1.0
+    dk: float64 = 0.0
+    R: float64 = 0.0
+    if (0x000FFFFF & (2 + hx)) < 3:                 # -2**-20 <= f < 2**-20
+        if f == 0.0:
+            if k == 0:
+                return 0.0
+            dk = cast[float64](k)
+            return dk * ln2_hi + dk * ln2_lo
+        R = f * f * (0.5 - 0.33333333333333333 * f)
+        if k == 0:
+            return f - R
+        dk = cast[float64](k)
+        return dk * ln2_hi - ((R - dk * ln2_lo) - f)
+    s: float64 = f / (2.0 + f)
+    dk = cast[float64](k)
+    z: float64 = s * s
+    i = hx - 0x6147A
+    w: float64 = z * z
+    j: int32 = 0x6B851 - hx
+    t1: float64 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+    t2: float64 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)))
+    i = i | j
+    R = t2 + t1
+    if i > 0:
+        hfsq: float64 = 0.5 * f * f
+        if k == 0:
+            return f - (hfsq - s * (hfsq + R))
+        return dk * ln2_hi - ((hfsq - (s * (hfsq + R) + dk * ln2_lo)) - f)
+    if k == 0:
+        return f - s * (f - R)
+    return dk * ln2_hi - ((s * (f - R) - dk * ln2_lo) - f)
+
+
+# --- k_sin.c, k_cos.c, k_tan.c ---------------------------------------------------
+def _fd_ksin(x: float64, y: float64, iy: int32) -> float64:
+    z: float64 = x * x
+    w: float64 = z * z
+    r: float64 = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * 2.75573137070700676789e-06) + z * w * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)
+    v: float64 = z * x
+    if iy == 0:
+        return x + v * (-1.66666666666666324348e-01 + z * r)
+    return x - ((z * (5.00000000000000000000e-01 * y - v * r) - y) - v * -1.66666666666666324348e-01)
+
+
+def _fd_kcos(x: float64, y: float64) -> float64:
+    z: float64 = x * x
+    w: float64 = z * z
+    r: float64 = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * 2.48015872894767294178e-05)) + w * w * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11))
+    hz: float64 = 0.5 * z
+    w = 1.0 - hz
+    return w + (((1.0 - w) - hz) + (z * r - x * y))
+
+
+_FD_T: Array[13, float64] = [3.33333333333334091986e-01, 1.33333333333201242699e-01, 5.39682539762260521377e-02, 2.18694882948595424599e-02, 8.86323982359930005737e-03, 3.59207910759131235356e-03, 1.45620945432529025516e-03, 5.88041240820264096874e-04, 2.46463134818469906812e-04, 7.81794442939557092300e-05, 7.14072491382608190305e-05, -1.85586374855275456654e-05, 2.59073051863633712884e-05]
+
+
+def _fd_ktan(x: float64, y: float64, iy: int32) -> float64:
+    pio4: float64 = 7.85398163397448278999e-01
+    pio4lo: float64 = 3.06161699786838301793e-17
+    hx: int32 = _fd_hi(x)
+    ix: int32 = hx & 0x7FFFFFFF                     # high word of |x|
+    z: float64 = 0.0
+    w: float64 = 0.0
+    if ix >= 0x3FE59428:                            # |x| >= 0.6744
+        if hx < 0:
+            x = _fd_neg(x)
+            y = _fd_neg(y)
+        z = pio4 - x
+        w = pio4lo - y
+        x = z + w
+        y = 0.0
+    z = x * x
+    w = z * z
+    # x^5*(T[1]+x^2*T[2]+...) in two halves
+    r: float64 = _FD_T[1] + w * (_FD_T[3] + w * (_FD_T[5] + w * (_FD_T[7] + w * (_FD_T[9] + w * _FD_T[11]))))
+    v: float64 = z * (_FD_T[2] + w * (_FD_T[4] + w * (_FD_T[6] + w * (_FD_T[8] + w * (_FD_T[10] + w * _FD_T[12])))))
+    s: float64 = z * x
+    r = y + z * (s * (r + v) + y)
+    r = r + _FD_T[0] * s
+    w = x + r
+    if ix >= 0x3FE59428:
+        v = cast[float64](iy)
+        return cast[float64](1 - ((hx >> 30) & 2)) * (v - 2.0 * (x - (w * w / (w + v) - r)))
+    if iy == 1:
+        return w
+    # compute -1.0 / (x+r) accurately
+    z = _fd_setlo(w, 0)
+    v = r - (z - x)                                 # z+v = r+x
+    a: float64 = -1.0 / w                           # a = -1.0/w
+    t: float64 = _fd_setlo(a, 0)
+    s = 1.0 + t * z
+    return t + a * (s + t * v)
+
+
+# --- k_rem_pio2.c ----------------------------------------------------------------
+# 2/pi: the (24*i)-th to (24*i+23)-th bit after the binary point
+_FD_IPIO2: Array[66, int32] = [0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62, 0x95993C, 0x439041, 0xFE5163, 0xABDEBB, 0xC561B7, 0x246E3A, 0x424DD2, 0xE00649, 0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129, 0xA73EE8, 0x8235F5, 0x2EBB44, 0x84E99C, 0x7026B4, 0x5F7E41, 0x3991D6, 0x398353, 0x39F49C, 0x845F8B, 0xBDF928, 0x3B1FF8, 0x97FFDE, 0x05980F, 0xEF2F11, 0x8B5A0A, 0x6D1F6D, 0x367ECF, 0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D, 0x7527BA, 0xC7EBE5, 0xF17B3D, 0x0739F7, 0x8A5292, 0xEA6BFB, 0x5FB11F, 0x8D5D08, 0x560330, 0x46FC7B, 0x6BABF0, 0xCFBC20, 0x9AF436, 0x1DA9E3, 0x91615E, 0xE61B08, 0x659985, 0x5F14A0, 0x68408D, 0xFFD880, 0x4D7327, 0x310606, 0x1556CA, 0x73A8C9, 0x60E27B, 0xC08C6B]
+
+_FD_PIO2: Array[8, float64] = [1.57079625129699707031e+00, 7.54978941586159635335e-08, 5.39030252995776476554e-15, 3.28200341580791294123e-22, 1.27065575308067607349e-29, 1.22933308981111328932e-36, 2.73370053816464559624e-44, 2.16741683877804819444e-51]
+
+
+def _fd_krem_pio2(x: Ptr[float64], y: Ptr[float64], e0: int32, nx: int32) -> int32:
+    # __kernel_rem_pio2 with prec = 1 (53 bits: jk = 4, y[0] + y[1])
+    two24: float64 = 1.67772160000000000000e+07
+    twon24: float64 = 5.96046447753906250000e-08
+    iq: Array[20, int32]
+    f: Array[20, float64]
+    fq: Array[20, float64]
+    q: Array[20, float64]
+    jk: int32 = 4
+    jp: int32 = jk
+    # determine jx, jv, q0; note that 3 > q0
+    jx: int32 = nx - 1
+    jv: int32 = (e0 - 3) / 24
+    if jv < 0:
+        jv = 0
+    q0: int32 = e0 - 24 * (jv + 1)
+    # set up f[0] to f[jx+jk] where f[jx+jk] = ipio2[jv+jk]
+    j: int32 = jv - jx
+    m: int32 = jx + jk
+    i: int32 = 0
+    fw: float64 = 0.0
+    while i <= m:
+        if j < 0:
+            f[i] = 0.0
+        else:
+            f[i] = cast[float64](_FD_IPIO2[j])
+        i = i + 1
+        j = j + 1
+    # compute q[0], q[1], ... q[jk]
+    i = 0
+    while i <= jk:
+        j = 0
+        fw = 0.0
+        while j <= jx:
+            fw = fw + x[j] * f[jx + i - j]
+            j = j + 1
+        q[i] = fw
+        i = i + 1
+    jz: int32 = jk
+    z: float64 = 0.0
+    n: int32 = 0
+    ih: int32 = 0
+    carry: int32 = 0
+    k: int32 = 0
+    while True:
+        # distill q[] into iq[] reversingly
+        i = 0
+        j = jz
+        z = q[jz]
+        while j > 0:
+            fw = cast[float64](cast[int32](twon24 * z))
+            iq[i] = cast[int32](z - two24 * fw)
+            z = q[j - 1] + fw
+            i = i + 1
+            j = j - 1
+        # compute n
+        z = _fd_scale(z, q0)                        # actual value of z
+        z = z - 8.0 * _fd_floor(z * 0.125)          # trim off integer >= 8
+        n = cast[int32](z)
+        z = z - cast[float64](n)
+        ih = 0
+        if q0 > 0:                                  # need iq[jz-1] to determine n
+            i = iq[jz - 1] >> (24 - q0)
+            n = n + i
+            iq[jz - 1] = iq[jz - 1] - (i << (24 - q0))
+            ih = iq[jz - 1] >> (23 - q0)
+        elif q0 == 0:
+            ih = iq[jz - 1] >> 23
+        elif z >= 0.5:
+            ih = 2
+        if ih > 0:                                  # q > 0.5
+            n = n + 1
+            carry = 0
+            i = 0
+            while i < jz:                           # compute 1-q
+                j = iq[i]
+                if carry == 0:
+                    if j != 0:
+                        carry = 1
+                        iq[i] = 0x1000000 - j
+                else:
+                    iq[i] = 0xFFFFFF - j
+                i = i + 1
+            if q0 > 0:                              # rare case: chance is 1 in 12
+                if q0 == 1:
+                    iq[jz - 1] = iq[jz - 1] & 0x7FFFFF
+                elif q0 == 2:
+                    iq[jz - 1] = iq[jz - 1] & 0x3FFFFF
+            if ih == 2:
+                z = 1.0 - z
+                if carry != 0:
+                    z = z - _fd_scale(1.0, q0)
+        # check if recomputation is needed
+        if z != 0.0:
+            break
+        j = 0
+        i = jz - 1
+        while i >= jk:
+            j = j | iq[i]
+            i = i - 1
+        if j != 0:
+            break
+        # need recomputation
+        k = 1
+        while iq[jk - k] == 0:                      # k = no. of terms needed
+            k = k + 1
+        i = jz + 1
+        while i <= jz + k:                          # add q[jz+1] to q[jz+k]
+            f[jx + i] = cast[float64](_FD_IPIO2[jv + i])
+            j = 0
+            fw = 0.0
+            while j <= jx:
+                fw = fw + x[j] * f[jx + i - j]
+                j = j + 1
+            q[i] = fw
+            i = i + 1
+        jz = jz + k
+    # chop off zero terms
+    if z == 0.0:
+        jz = jz - 1
+        q0 = q0 - 24
+        while iq[jz] == 0:
+            jz = jz - 1
+            q0 = q0 - 24
+    else:                                           # break z into 24-bit if necessary
+        z = _fd_scale(z, 0 - q0)
+        if z >= two24:
+            fw = cast[float64](cast[int32](twon24 * z))
+            iq[jz] = cast[int32](z - two24 * fw)
+            jz = jz + 1
+            q0 = q0 + 24
+            iq[jz] = cast[int32](fw)
+        else:
+            iq[jz] = cast[int32](z)
+    # convert integer "bit" chunk to floating-point value
+    fw = _fd_scale(1.0, q0)
+    i = jz
+    while i >= 0:
+        q[i] = fw * cast[float64](iq[i])
+        fw = fw * twon24
+        i = i - 1
+    # compute PIo2[0,...,jp]*q[jz,...,0]
+    i = jz
+    while i >= 0:
+        fw = 0.0
+        k = 0
+        while k <= jp and k <= jz - i:
+            fw = fw + _FD_PIO2[k] * q[i + k]
+            k = k + 1
+        fq[jz - i] = fw
+        i = i - 1
+    # compress fq[] into y[] (prec 1)
+    fw = 0.0
+    i = jz
+    while i >= 0:
+        fw = fw + fq[i]
+        i = i - 1
+    if ih == 0:
+        y[0] = fw
+    else:
+        y[0] = _fd_neg(fw)
+    fw = fq[0] - fw
+    i = 1
+    while i <= jz:
+        fw = fw + fq[i]
+        i = i + 1
+    if ih == 0:
+        y[1] = fw
+    else:
+        y[1] = _fd_neg(fw)
+    return n & 7
+
+
+# --- e_rem_pio2.c ----------------------------------------------------------------
+def _fd_rem_pio2(x: float64, y: Ptr[float64]) -> int32:
+    pio2_1: float64 = 1.57079632673412561417e+00    # first  33 bit of pi/2
+    pio2_1t: float64 = 6.07710050650619224932e-11   # pi/2 - pio2_1
+    hx: int32 = _fd_hi(x)
+    ix: int32 = hx & 0x7FFFFFFF
+    z: float64 = 0.0
+    medium: int32 = 0
+    if ix <= 0x400F6A7A:                            # |x| ~<= 5pi/4
+        if (ix & 0xFFFFF) == 0x921FB:               # |x| ~= pi/2 or 2pi/2
+            medium = 1                              # cancellation -- use medium case
+        elif ix <= 0x4002D97C:                      # |x| ~<= 3pi/4
+            if hx > 0:
+                z = x - pio2_1                      # one round good to 85 bits
+                y[0] = z - pio2_1t
+                y[1] = (z - y[0]) - pio2_1t
+                return 1
+            z = x + pio2_1
+            y[0] = z + pio2_1t
+            y[1] = (z - y[0]) + pio2_1t
+            return -1
+        else:
+            if hx > 0:
+                z = x - 2.0 * pio2_1
+                y[0] = z - 2.0 * pio2_1t
+                y[1] = (z - y[0]) - 2.0 * pio2_1t
+                return 2
+            z = x + 2.0 * pio2_1
+            y[0] = z + 2.0 * pio2_1t
+            y[1] = (z - y[0]) + 2.0 * pio2_1t
+            return -2
+    if medium == 0 and ix <= 0x401C463B:            # |x| ~<= 9pi/4
+        if ix <= 0x4015FDBC:                        # |x| ~<= 7pi/4
+            if ix == 0x4012D97C:                    # |x| ~= 3pi/2
+                medium = 1
+            elif hx > 0:
+                z = x - 3.0 * pio2_1
+                y[0] = z - 3.0 * pio2_1t
+                y[1] = (z - y[0]) - 3.0 * pio2_1t
+                return 3
+            else:
+                z = x + 3.0 * pio2_1
+                y[0] = z + 3.0 * pio2_1t
+                y[1] = (z - y[0]) + 3.0 * pio2_1t
+                return -3
+        else:
+            if ix == 0x401921FB:                    # |x| ~= 4pi/2
+                medium = 1
+            elif hx > 0:
+                z = x - 4.0 * pio2_1
+                y[0] = z - 4.0 * pio2_1t
+                y[1] = (z - y[0]) - 4.0 * pio2_1t
+                return 4
+            else:
+                z = x + 4.0 * pio2_1
+                y[0] = z + 4.0 * pio2_1t
+                y[1] = (z - y[0]) + 4.0 * pio2_1t
+                return -4
+    if medium != 0 or ix < 0x413921FB:              # |x| ~< 2^20*(pi/2), medium size
+        # rnint(x * invpio2): to the nearest whole number, by adding and
+        # taking away 1.5 * 2^52
+        fn: float64 = x * 6.36619772367581382433e-01
+        fn = (fn + 6755399441055744.0) - 6755399441055744.0
+        n: int32 = cast[int32](fn)
+        r: float64 = x - fn * pio2_1
+        w: float64 = fn * pio2_1t                   # 1st round good to 85 bit
+        j: int32 = ix >> 20
+        y[0] = r - w
+        high: uint32 = cast[uint32](_fd_hi(y[0]))
+        i: int32 = j - cast[int32]((high >> 20) & 0x7FF)
+        if i > 16:                                  # 2nd iteration needed, good to 118
+            t: float64 = r
+            w = fn * 6.07710050630396597660e-11                         # pio2_2
+            r = t - w
+            w = fn * 2.02226624879595063154e-21 - ((t - r) - w)         # pio2_2t
+            y[0] = r - w
+            high = cast[uint32](_fd_hi(y[0]))
+            i = j - cast[int32]((high >> 20) & 0x7FF)
+            if i > 49:                              # 3rd iteration need, 151 bits acc
+                t = r                               # will cover all possible cases
+                w = fn * 2.02226624871116645580e-21                     # pio2_3
+                r = t - w
+                w = fn * 8.47842766036889956997e-32 - ((t - r) - w)     # pio2_3t
+                y[0] = r - w
+        y[1] = (r - y[0]) - w
+        return n
+    # all other (large) arguments
+    if ix >= 0x7FF00000:                            # x is inf or NaN
+        y[0] = x - x
+        y[1] = y[0]
+        return 0
+    # set z = scalbn(|x|, ilogb(x)-23)
+    tx: Array[3, float64]
+    ty: Array[2, float64]
+    e0: int32 = (ix >> 20) - 1046                   # e0 = ilogb(z)-23
+    z = _fd_make(cast[uint32](ix - (e0 << 20)), _fd_lo(x))
+    k: int32 = 0
+    while k < 2:
+        tx[k] = cast[float64](cast[int32](z))
+        z = (z - tx[k]) * 1.67772160000000000000e+07
+        k = k + 1
+    tx[2] = z
+    nx: int32 = 3
+    while tx[nx - 1] == 0.0:                        # skip zero term
+        nx = nx - 1
+    n2: int32 = _fd_krem_pio2(&tx[0], &ty[0], e0, nx)
+    if hx < 0:
+        y[0] = _fd_neg(ty[0])
+        y[1] = _fd_neg(ty[1])
+        return 0 - n2
+    y[0] = ty[0]
+    y[1] = ty[1]
+    return n2
+
+
+# --- s_sin.c, s_cos.c, s_tan.c -----------------------------------------------------
+def fd_sin(x: float64) -> float64:
+    y: Array[2, float64]
+    ix: int32 = _fd_hi(x) & 0x7FFFFFFF
+    if ix <= 0x3FE921FB:                            # |x| ~< pi/4
+        if ix < 0x3E500000:                         # |x| < 2**-26
+            return x
+        return _fd_ksin(x, 0.0, 0)
+    if ix >= 0x7FF00000:                            # sin(Inf or NaN) is NaN
+        return x - x
+    n: int32 = _fd_rem_pio2(x, &y[0]) & 3
+    if n == 0:
+        return _fd_ksin(y[0], y[1], 1)
+    if n == 1:
+        return _fd_kcos(y[0], y[1])
+    if n == 2:
+        return _fd_neg(_fd_ksin(y[0], y[1], 1))
+    return _fd_neg(_fd_kcos(y[0], y[1]))
+
+
+def fd_cos(x: float64) -> float64:
+    y: Array[2, float64]
+    ix: int32 = _fd_hi(x) & 0x7FFFFFFF
+    if ix <= 0x3FE921FB:
+        if ix < 0x3E46A09E:                         # if x < 2**-27 * sqrt(2)
+            return 1.0
+        return _fd_kcos(x, 0.0)
+    if ix >= 0x7FF00000:
+        return x - x
+    n: int32 = _fd_rem_pio2(x, &y[0]) & 3
+    if n == 0:
+        return _fd_kcos(y[0], y[1])
+    if n == 1:
+        return _fd_neg(_fd_ksin(y[0], y[1], 1))
+    if n == 2:
+        return _fd_neg(_fd_kcos(y[0], y[1]))
+    return _fd_ksin(y[0], y[1], 1)
+
+
+def fd_tan(x: float64) -> float64:
+    y: Array[2, float64]
+    ix: int32 = _fd_hi(x) & 0x7FFFFFFF
+    if ix <= 0x3FE921FB:
+        if ix < 0x3E400000:                         # x < 2**-27
+            return x
+        return _fd_ktan(x, 0.0, 1)
+    if ix >= 0x7FF00000:
+        return x - x
+    n: int32 = _fd_rem_pio2(x, &y[0])
+    return _fd_ktan(y[0], y[1], 1 - ((n & 1) << 1))    # 1: n even, -1: n odd
+
+
+# --- s_atan.c, e_atan2.c ---------------------------------------------------------
+_FD_ATANHI: Array[4, float64] = [4.63647609000806093515e-01, 7.85398163397448278999e-01, 9.82793723247329054082e-01, 1.57079632679489655800e+00]
+_FD_ATANLO: Array[4, float64] = [2.26987774529616870924e-17, 3.06161699786838301793e-17, 1.39033110312309984516e-17, 6.12323399573676603587e-17]
+_FD_AT: Array[11, float64] = [3.33333333333329318027e-01, -1.99999999998764832476e-01, 1.42857142725034663711e-01, -1.11111104054623557880e-01, 9.09088713343650656196e-02, -7.69187620504482999495e-02, 6.66107313738753120669e-02, -5.83357013379057348645e-02, 4.97687799461593236017e-02, -3.65315727442169155270e-02, 1.62858201153657823623e-02]
+
+
+def fd_atan(x: float64) -> float64:
+    hx: int32 = _fd_hi(x)
+    ix: int32 = hx & 0x7FFFFFFF
+    id: int32 = 0
+    if ix >= 0x44100000:                            # if |x| >= 2^66
+        if ix > 0x7FF00000 or (ix == 0x7FF00000 and _fd_lo(x) != 0):
+            return x + x                            # NaN
+        if hx > 0:
+            return _FD_ATANHI[3] + _FD_ATANLO[3]
+        return _fd_neg(_FD_ATANHI[3]) - _FD_ATANLO[3]
+    if ix < 0x3FDC0000:                             # |x| < 0.4375
+        if ix < 0x3E400000:                         # |x| < 2^-27
+            return x
+        id = -1
+    else:
+        x = _fd_abs(x)
+        if ix < 0x3FF30000:                         # |x| < 1.1875
+            if ix < 0x3FE60000:                     # 7/16 <= |x| < 11/16
+                id = 0
+                x = (2.0 * x - 1.0) / (2.0 + x)
+            else:                                   # 11/16 <= |x| < 19/16
+                id = 1
+                x = (x - 1.0) / (x + 1.0)
+        else:
+            if ix < 0x40038000:                     # |x| < 2.4375
+                id = 2
+                x = (x - 1.5) / (1.0 + 1.5 * x)
+            else:                                   # 2.4375 <= |x| < 2^66
+                id = 3
+                x = -1.0 / x
+    # end of argument reduction
+    z: float64 = x * x
+    w: float64 = z * z
+    # break sum from i=0 to 10 aT[i]z**(i+1) into odd and even poly
+    s1: float64 = z * (_FD_AT[0] + w * (_FD_AT[2] + w * (_FD_AT[4] + w * (_FD_AT[6] + w * (_FD_AT[8] + w * _FD_AT[10])))))
+    s2: float64 = w * (_FD_AT[1] + w * (_FD_AT[3] + w * (_FD_AT[5] + w * (_FD_AT[7] + w * _FD_AT[9]))))
+    if id < 0:
+        return x - x * (s1 + s2)
+    z = _FD_ATANHI[id] - ((x * (s1 + s2) - _FD_ATANLO[id]) - x)
+    if hx < 0:
+        return _fd_neg(z)
+    return z
+
+
+def fd_atan2(y: float64, x: float64) -> float64:
+    pi_o_4: float64 = 7.8539816339744827900E-01
+    pi_o_2: float64 = 1.5707963267948965580E+00
+    pi: float64 = 3.1415926535897931160E+00
+    pi_lo: float64 = 1.2246467991473531772E-16
+    hx: int32 = _fd_hi(x)
+    lx: uint32 = _fd_lo(x)
+    ix: int32 = hx & 0x7FFFFFFF
+    hy: int32 = _fd_hi(y)
+    ly: uint32 = _fd_lo(y)
+    iy: int32 = hy & 0x7FFFFFFF
+    if ix > 0x7FF00000 or (ix == 0x7FF00000 and lx != 0) or iy > 0x7FF00000 or (iy == 0x7FF00000 and ly != 0):
+        return x + y                                # x or y is NaN
+    if hx == 0x3FF00000 and lx == 0:
+        return fd_atan(y)                           # x = 1.0
+    m: int32 = ((hy >> 31) & 1) | ((hx >> 30) & 2)  # 2*sign(x)+sign(y)
+    # when y = 0
+    if (cast[uint32](iy) | ly) == 0:
+        if m == 0 or m == 1:
+            return y                                # atan(+-0, +anything) = +-0
+        if m == 2:
+            return pi                               # atan(+0, -anything) = pi
+        return _fd_neg(pi)                             # atan(-0, -anything) = -pi
+    # when x = 0
+    if (cast[uint32](ix) | lx) == 0:
+        if hy < 0:
+            return _fd_neg(pi_o_2)
+        return pi_o_2
+    # when x is INF
+    if ix == 0x7FF00000:
+        if iy == 0x7FF00000:
+            if m == 0:
+                return pi_o_4                       # atan(+INF, +INF)
+            if m == 1:
+                return _fd_neg(pi_o_4)                 # atan(-INF, +INF)
+            if m == 2:
+                return 3.0 * pi_o_4                 # atan(+INF, -INF)
+            return -3.0 * pi_o_4                    # atan(-INF, -INF)
+        if m == 0:
+            return 0.0                              # atan(+..., +INF)
+        if m == 1:
+            return _fd_make(0x80000000, 0)          # atan(-..., +INF)
+        if m == 2:
+            return pi                               # atan(+..., -INF)
+        return _fd_neg(pi)                             # atan(-..., -INF)
+    # when y is INF
+    if iy == 0x7FF00000:
+        if hy < 0:
+            return _fd_neg(pi_o_2)
+        return pi_o_2
+    # compute y/x
+    z: float64 = 0.0
+    k: int32 = (iy - ix) >> 20
+    if k > 60:                                      # |y/x| > 2**60
+        z = pi_o_2 + 0.5 * pi_lo
+        m = m & 1
+    elif hx < 0 and k < -60:
+        z = 0.0                                     # 0 > |y|/x > -2**-60
+    else:
+        z = fd_atan(_fd_abs(y / x))                 # safe to do y/x
+    if m == 0:
+        return z                                    # atan(+, +)
+    if m == 1:
+        return _fd_neg(z)                              # atan(-, +)
+    if m == 2:
+        return pi - (z - pi_lo)                     # atan(+, -)
+    return (z - pi_lo) - pi                         # atan(-, -)
+
+
+# --- e_pow.c ---------------------------------------------------------------------
+def fd_pow(x: float64, y: float64) -> float64:
+    huge: float64 = _fd_inf()                       # (huge*huge in the C code)
+    lg2: float64 = 6.93147180559945286227e-01
+    lg2_h: float64 = 6.93147182464599609375e-01
+    lg2_l: float64 = -1.90465429995776804525e-09
+    ovt: float64 = 8.0085662595372944372e-0017      # -(1024-log2(ovfl+.5ulp))
+    cp: float64 = 9.61796693925975554329e-01        # 2/(3ln2)
+    cp_h: float64 = 9.61796700954437255859e-01      # (float)cp
+    cp_l: float64 = -7.02846165095275826516e-09     # tail of cp_h
+    ivln2: float64 = 1.44269504088896338700e+00     # 1/ln2
+    ivln2_h: float64 = 1.44269502162933349609e+00   # 24b 1/ln2
+    ivln2_l: float64 = 1.92596299112661746887e-08   # 1/ln2 tail
+    hx: int32 = _fd_hi(x)
+    lx: uint32 = _fd_lo(x)
+    hy: int32 = _fd_hi(y)
+    ly: uint32 = _fd_lo(y)
+    ix: int32 = hx & 0x7FFFFFFF
+    iy: int32 = hy & 0x7FFFFFFF
+    # y == zero: x**0 = 1
+    if (cast[uint32](iy) | ly) == 0:
+        return 1.0
+    # x == 1: 1**y = 1, even if y is NaN
+    if hx == 0x3FF00000 and lx == 0:
+        return 1.0
+    # y != zero: result is NaN if either arg is NaN
+    if ix > 0x7FF00000 or (ix == 0x7FF00000 and lx != 0) or iy > 0x7FF00000 or (iy == 0x7FF00000 and ly != 0):
+        return x + y
+    # determine if y is an odd int when x < 0
+    # yisint = 0 ... y is not an integer; 1 ... odd int; 2 ... even int
+    yisint: int32 = 0
+    j: int32 = 0
+    k: int32 = 0
+    if hx < 0:
+        if iy >= 0x43400000:
+            yisint = 2                              # even integer y
+        elif iy >= 0x3FF00000:
+            k = (iy >> 20) - 0x3FF                  # exponent
+            if k > 20:
+                ju: uint32 = ly >> cast[uint32](52 - k)
+                if (ju << cast[uint32](52 - k)) == ly:
+                    yisint = 2 - cast[int32](ju & 1)
+            elif ly == 0:
+                j = iy >> (20 - k)
+                if (j << (20 - k)) == iy:
+                    yisint = 2 - (j & 1)
+    # special value of y
+    if ly == 0:
+        if iy == 0x7FF00000:                        # y is +-inf
+            if (cast[uint32](ix - 0x3FF00000) | lx) == 0:
+                return 1.0                          # (-1)**+-inf is 1
+            if ix >= 0x3FF00000:                    # (|x|>1)**+-inf = inf, 0
+                if hy >= 0:
+                    return y
+                return 0.0
+            if hy < 0:                              # (|x|<1)**-,+inf = inf, 0
+                return _fd_neg(y)
+            return 0.0
+        if iy == 0x3FF00000:                        # y is +-1
+            if hy < 0:
+                return 1.0 / x
+            return x
+        if hy == 0x40000000:
+            return x * x                            # y is 2
+        if hy == 0x3FE00000:                        # y is 0.5
+            if hx >= 0:                             # x >= +0
+                return py_sqrt(x)
+    ax: float64 = _fd_abs(x)
+    z: float64 = 0.0
+    # special value of x
+    if lx == 0:
+        if ix == 0x7FF00000 or ix == 0 or ix == 0x3FF00000:
+            z = ax                                  # x is +-0, +-inf, +-1
+            if hy < 0:
+                z = 1.0 / z                         # z = (1/|x|)
+            if hx < 0:
+                if ((ix - 0x3FF00000) | yisint) == 0:
+                    z = _fd_nan()                   # (-1)**non-int is NaN
+                elif yisint == 1:
+                    z = _fd_neg(z)                     # (x<0)**odd = -(|x|**odd)
+            return z
+    n: int32 = cast[int32](cast[uint32](hx) >> 31) - 1
+    # (x<0)**(non-int) is NaN
+    if (n | yisint) == 0:
+        return _fd_nan()
+    s: float64 = 1.0                                # s (sign of result -ve**odd) = -1 else = 1
+    if (n | (yisint - 1)) == 0:
+        s = -1.0                                    # (-ve)**(odd int)
+    t: float64 = 0.0
+    t1: float64 = 0.0
+    t2: float64 = 0.0
+    u: float64 = 0.0
+    v: float64 = 0.0
+    w: float64 = 0.0
+    r: float64 = 0.0
+    p_h: float64 = 0.0
+    p_l: float64 = 0.0
+    # |y| is huge
+    if iy > 0x41E00000:                             # if |y| > 2**31
+        if iy > 0x43F00000:                         # if |y| > 2**64, must o/uflow
+            if ix <= 0x3FEFFFFF:
+                if hy < 0:
+                    return huge
+                return 0.0
+            if ix >= 0x3FF00000:
+                if hy > 0:
+                    return huge
+                return 0.0
+        # over/underflow if x is not close to one
+        if ix < 0x3FEFFFFF:
+            if hy < 0:
+                return s * huge
+            return s * 0.0
+        if ix > 0x3FF00000:
+            if hy > 0:
+                return s * huge
+            return s * 0.0
+        # now |1-x| is tiny <= 2**-20, suffice to compute
+        # log(x) by x-x^2/2+x^3/3-x^4/4
+        t = ax - 1.0                                # t has 20 trailing zeros
+        w = (t * t) * (0.5 - t * (3.3333333333333331e-01 - t * 0.25))
+        u = ivln2_h * t                             # ivln2_h has 21 sig. bits
+        v = t * ivln2_l - w * ivln2
+        t1 = _fd_setlo(u + v, 0)
+        t2 = v - (t1 - u)
+    else:
+        n = 0
+        # take care subnormal number
+        if ix < 0x00100000:
+            ax = ax * 9007199254740992.0
+            n = n - 53
+            ix = _fd_hi(ax)
+        n = n + (ix >> 20) - 0x3FF
+        j = ix & 0x000FFFFF
+        # determine interval
+        ix = j | 0x3FF00000                         # normalize ix
+        bpk: float64 = 1.0                          # bp[k]
+        dp_h: float64 = 0.0
+        dp_l: float64 = 0.0
+        if j <= 0x3988E:
+            k = 0                                   # |x| < sqrt(3/2)
+        elif j < 0xBB67A:
+            k = 1                                   # |x| < sqrt(3)
+            bpk = 1.5
+            dp_h = 5.84962487220764160156e-01
+            dp_l = 1.35003920212974897128e-08
+        else:
+            k = 0
+            n = n + 1
+            ix = ix - 0x00100000
+        ax = _fd_sethi(ax, cast[uint32](ix))
+        # compute ss = s_h+s_l = (x-1)/(x+1) or (x-1.5)/(x+1.5)
+        u = ax - bpk
+        v = 1.0 / (ax + bpk)
+        ss: float64 = u * v
+        s_h: float64 = _fd_setlo(ss, 0)
+        # t_h = ax+bp[k] High
+        t_h: float64 = _fd_make(cast[uint32](((ix >> 1) | 0x20000000) + 0x00080000 + (k << 18)), 0)
+        t_l: float64 = ax - (t_h - bpk)
+        s_l: float64 = v * ((u - s_h * t_h) - s_h * t_l)
+        # compute log(ax)
+        s2: float64 = ss * ss
+        r = s2 * s2 * (5.99999999999994648725e-01 + s2 * (4.28571428578550184252e-01 + s2 * (3.33333329818377432918e-01 + s2 * (2.72728123808534006489e-01 + s2 * (2.30660745775561754067e-01 + s2 * 2.06975017800338417784e-01)))))
+        r = r + s_l * (s_h + ss)
+        s2 = s_h * s_h
+        t_h = _fd_setlo(3.0 + s2 + r, 0)
+        t_l = r - ((t_h - 3.0) - s2)
+        # u+v = ss*(1+...)
+        u = s_h * t_h
+        v = s_l * t_h + t_l * ss
+        # 2/(3log2)*(ss+...)
+        p_h = _fd_setlo(u + v, 0)
+        p_l = v - (p_h - u)
+        z_h: float64 = cp_h * p_h                   # cp_h+cp_l = 2/(3*log2)
+        z_l: float64 = cp_l * p_h + p_l * cp + dp_l
+        # log2(ax) = (ss+..)*2/(3*log2) = n + dp_h + z_h + z_l
+        t = cast[float64](n)
+        t1 = _fd_setlo(((z_h + z_l) + dp_h) + t, 0)
+        t2 = z_l - (((t1 - t) - dp_h) - z_h)
+    # split up y into y1+y2 and compute (y1+y2)*(t1+t2)
+    y1: float64 = _fd_setlo(y, 0)
+    p_l = (y - y1) * t1 + y * t2
+    p_h = y1 * t1
+    z = p_l + p_h
+    j = _fd_hi(z)
+    il: uint32 = _fd_lo(z)
+    if j >= 0x40900000:                             # z >= 1024
+        if (cast[uint32](j - 0x40900000) | il) != 0:    # if z > 1024
+            return s * huge                         # overflow
+        if p_l + ovt > z - p_h:
+            return s * huge                         # overflow
+    elif (j & 0x7FFFFFFF) >= 0x4090CC00:            # z <= -1075
+        if ((cast[uint32](j) - 0xC090CC00) | il) != 0:  # z < -1075
+            return s * 0.0                          # underflow
+        if p_l <= z - p_h:
+            return s * 0.0                          # underflow
+    # compute 2**(p_h+p_l)
+    i: int32 = j & 0x7FFFFFFF
+    k = (i >> 20) - 0x3FF
+    n = 0
+    if i > 0x3FE00000:                              # if |z| > 0.5, set n = [z+0.5]
+        n = j + (0x00100000 >> (k + 1))
+        k = ((n & 0x7FFFFFFF) >> 20) - 0x3FF        # new k for n
+        t = _fd_make(cast[uint32](n) & ~(cast[uint32](0x000FFFFF) >> cast[uint32](k)), 0)
+        n = ((n & 0x000FFFFF) | 0x00100000) >> (20 - k)
+        if j < 0:
+            n = 0 - n
+        p_h = p_h - t
+    t = _fd_setlo(p_l + p_h, 0)
+    u = t * lg2_h
+    v = (p_l - (t - p_h)) * lg2 + t * lg2_l
+    z = u + v
+    w = v - (z - u)
+    t = z * z
+    t1 = z - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05 + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))))
+    r = (z * t1) / (t1 - 2.0) - (w + z * w)
+    z = 1.0 - (r - z)
+    j = _fd_hi(z)
+    j = j + (n << 20)
+    if j < 0x00100000:                              # (j>>20) <= 0: subnormal output
+        z = _fd_scale(z, n)
+    else:
+        z = _fd_sethi(z, cast[uint32](j))
+    return s * z

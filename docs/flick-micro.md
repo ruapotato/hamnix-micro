@@ -384,7 +384,9 @@ second and is fed through a VT subset (CR, LF, BS, TAB, cursor movement
 `ESC [ A B C D H`, erase `J K`, colours `m`) into a 53 x 35 cell grid, which
 becomes `fill` (background runs) and `glyphs` (text runs) ops. Closing the
 terminal (swipe down) closes the pipes and posts `kill` to the hamsh
-process.
+process; what that shell was running, its child processes, get the note
+`hangup` first and end with it (since 2026-12-24: until then a program that
+ran when its terminal was closed ran on with no parent and no window).
 **Ctrl-C** (Fn+C on the CardKB, ctrl and c on the on-screen keyboard) posts
 the note `interrupt` to the programs the terminal's shell runs (its
 children in `/proc/tasks`), as the console does for its own foreground job

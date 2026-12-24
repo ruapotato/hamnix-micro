@@ -52,9 +52,14 @@ def main(fdir, font, shell, mlog, audio):
     def procs(p, name):
         return [ln for ln in p if ln.split()[-1:] == [name] and ' proc ' in ln]
 
-    # ---- the terminal: Ctrl-C
+    # ---- the terminal: Ctrl-C, and a terminal closed over a program
     p = part('p2-intr')
     check(p[:1] == ['t-130'], f'terminal: Ctrl-C (Fn+C) interrupts `sleep 300`, the program the terminal\'s shell runs: the shell goes on with status 130 ({p[:1]}; until 2026-12-24 the sleep ran on and the next line was not run)')
+    p = part('p2-running')
+    q = part('p2-closed')
+    check(len(procs(p, 'sleep')) == 1 and len(procs(q, 'sleep')) == 0 and len(procs(q, 'hamsh')) == 1,
+          f'terminal: closed (a swipe down) while its shell ran `sleep 301`: the program ends with the shell ({len(procs(p, "sleep"))} sleep before, {len(procs(q, "sleep"))} after; it ran on without a parent until 2026-12-24)')
+
     # ---- a call under a finger
     p = part('p2-held')
     f = frame('p2-held')

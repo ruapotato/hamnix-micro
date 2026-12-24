@@ -1149,9 +1149,13 @@ def term_reap() -> uint32:
     return 1
 
 
-# Close the pipes and end the shell.
+# Close the pipes and end the shell, and what it runs: its children get the
+# note "hangup" first (until 2026-12-24 a program that ran when its
+# terminal was closed ran on with no parent and no window, a `play` to its
+# file's end, a server for good).
 def term_stop():
     if tm_pid > 0:
+        _note_children("hangup", 6)
         p: Array[32, uint8]
         o: uint32 = 0
         s: Ptr[uint8] = "/proc/"

@@ -37,6 +37,10 @@ hamsh$ svc stop blink ; svc restart blink ; service blink status
   prompt. A service started from a shell that then exits is nobody's,
   until the next boot shell takes it over (below, "When the boot shell
   ends").
+* `svc status` shows `restart=` as the definition has it (since
+  2026-12-24). `svc stop NAME` keeps a service down by putting "never" in
+  force until its next start, and until then the status showed that:
+  `restart=never` for a service defined `restart: always`.
 * If `/var/log/svc` exists, a service's output goes to
   `/var/log/svc/NAME.log` (`mkdir /var ; mkdir /var/log ; mkdir
   /var/log/svc`); otherwise to the console.

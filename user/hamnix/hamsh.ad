@@ -10138,7 +10138,7 @@ def _svc_publish_to_kernel(idx: int32):
         return
     _svc_pub_put_i32(0,  svc_state[u])
     _svc_pub_put_i32(4,  svc_pid[u])
-    _svc_pub_put_i32(8,  svc_restart_pol[u])
+    _svc_pub_put_i32(8,  svc_pol_cfg[u])          # the policy as defined (2026-12-24: after a stop this said "never")
     _svc_pub_put_i32(12, svc_restarts[u])
     _svc_pub_put_u32(16, svc_uid[u])
     _svc_pub_put_u32(20, 0)                          # _pad
@@ -10181,7 +10181,11 @@ def svc_render_one(idx: int32):
     write_cstr1("  pid=")
     write_cstr1(render_int(cast[int64](svc_pid[u])))
     write_cstr1("  restart=")
-    write_cstr1(_svc_restart_label(svc_restart_pol[u]))
+    # the policy as the definition has it.  `svc stop` keeps the service
+    # down by making the policy in force "never" until the next start, and
+    # until 2026-12-24 that is what was shown: restart=never for a service
+    # defined with restart: always, as if the definition had changed
+    write_cstr1(_svc_restart_label(svc_pol_cfg[u]))
     write_cstr1("  restarts=")
     write_cstr1(render_int(cast[int64](svc_restarts[u])))
     # Uptime in seconds (only meaningful when running).

@@ -1465,7 +1465,7 @@ expect "ctl: /proc/PID lists note, ctl and ns" $S '^ctl$'
 # milestone 6: services
 expect "svc: svc start NAME (Hamnix's supervisor in the shell, /etc/services.d/NAME.svc): svc status shows it running" $S '^tick  state=running  ns=init  pid=[0-9]+  restart=on-failure  restarts=0  uptime=[0-9]+s  exec=/bin/sleep 100$'
 seq_is svc-list 3 "ctl tick tick  state=running  ns=init  pid=$(sed -n 's/^tick  state=running  ns=init  pid=\([0-9]*\) .*/\1/p' $S | head -1)  restart=on-failure  restarts=0  uptime=0s  exec=/bin/sleep 100 " "svc: the kernel's copy (svc_publish): ls /proc/svc lists ctl and the service, cat /proc/svc/tick is the same line"
-seq_is svc-stopped 1 "tick  state=stopped  ns=init  pid=0  restart=never  restarts=0  exec=/bin/sleep 100 " "svc: echo \"stop tick\" > /proc/svc/ctl: the supervisor takes the request from its mailbox (svc_ctl) and stops the service"
+seq_is svc-stopped 1 "tick  state=stopped  ns=init  pid=0  restart=on-failure  restarts=0  exec=/bin/sleep 100 " "svc: echo \"stop tick\" > /proc/svc/ctl: the supervisor takes the request from its mailbox (svc_ctl) and stops the service"
 expect "svc: restart: always: a service that ends is started again" $S '^again  state=(running|restarting)  ns=init  pid=[0-9]+  restart=always  restarts=[1-9]'
 nsaid="$(grep -A1 -m1 'grep -c said' $S >/dev/null; sed -n '/^svc-end$/q;p' $S | grep -E '^[0-9]+$' | tail -1)"
 [ "${nsaid:-0}" -ge 2 ] && ok "svc: its output is in /var/log/svc/again.log, once per start ($nsaid lines)" || bad "svc: /var/log/svc/again.log has '${nsaid}' lines of the service's output"

@@ -483,8 +483,11 @@ def _sd_write(lba: uint64, count: uint64, buf: uint64) -> int32:
             if _sd_cmd_r1(25, _sd_addr(lba + done), USDHC_RSP_R1 | USDHC_DATA_WRITE | USDHC_DATA_MULTI, cast[uint32](n)) != 0:
                 return -1
             rc: int32 = usdhc_write_data(sd_base, p, cast[uint32](n))
-            stop: int32 = _sd_cmd_r1(12, 0, USDHC_RSP_R1B, 0)
-            if rc != 0 or (stop != 0 and stop != USDHC_E_BUSY):
+            # the stop: whatever comes of it, the card is asked next
+            # (_sd_wait_ready: one still in the receive state is sent the
+            # stop again, one that programs is waited for)
+            _sd_cmd_r1(12, 0, USDHC_RSP_R1B, 0)
+            if rc != 0:
                 sd_last_cmd = 25
                 return -1
         if _sd_wait_ready() != 0:

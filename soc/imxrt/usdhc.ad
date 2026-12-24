@@ -43,6 +43,7 @@ USDHC_CMD_XFR_TYP_CCCEN: uint32 = 0x80000
 USDHC_CMD_XFR_TYP_CICEN: uint32 = 0x100000
 USDHC_CMD_XFR_TYP_DPSEL: uint32 = 0x200000
 USDHC_CMD_XFR_TYP_CMDINX_SHIFT: uint32 = 24
+USDHC_CMD_XFR_TYP_CMDTYP_SHIFT: uint32 = 22
 USDHC_PRES_STATE_CIHB: uint32 = 0x1
 USDHC_PRES_STATE_CDIHB: uint32 = 0x2
 USDHC_PRES_STATE_SDSTB: uint32 = 0x8
@@ -220,12 +221,22 @@ def usdhc_cmd(base: uint64, idx: uint32, arg: uint32, flags: uint32, blocks: uin
     rsp: uint32 = flags & 0xF
     data: uint32 = flags & (USDHC_DATA_READ | USDHC_DATA_WRITE)
     inhibit: uint32 = USDHC_PRES_STATE_CIHB
-    if data != 0 or rsp == USDHC_RSP_R1B:
+    if (data != 0 or rsp == USDHC_RSP_R1B) and idx != 12:
         inhibit = inhibit | USDHC_PRES_STATE_CDIHB
     if _usdhc_wait_clear(base, USDHC_PRES_STATE, inhibit, USDHC_CMD_TIMEOUT_US) != 0:
         return USDHC_E_BUSY
     reg_wr(base + USDHC_INT_STATUS, 0xFFFFFFFF)
     xfr: uint32 = idx << USDHC_CMD_XFR_TYP_CMDINX_SHIFT
+    if idx == 12:
+        # STOP_TRANSMISSION is an abort command (CMDTYP 11b): the one
+        # command that goes out while the data line is in use.  It ends a
+        # transfer, so it must not wait for the transfer to be over
+        # (2026-12-24: it was sent as a normal command with a busy
+        # response and waited 100 ms for the data line; after the last
+        # block of a write to a card that took longer than that to
+        # program it, the stop was never sent, and the card was left in
+        # the receive state).
+        xfr = xfr | (3 << USDHC_CMD_XFR_TYP_CMDTYP_SHIFT)
     if rsp == USDHC_RSP_R1:
         xfr = xfr | (2 << USDHC_CMD_XFR_TYP_RSPTYP_SHIFT) | USDHC_CMD_XFR_TYP_CCCEN | USDHC_CMD_XFR_TYP_CICEN
     elif rsp == USDHC_RSP_R1B:

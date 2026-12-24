@@ -293,7 +293,10 @@ def _muc_cmd(idx: uint32, arg: uint32, data: Ptr[uint32]) -> uint32:
         muc_cmd_busy = muc_cmd_busy + 1
     _muc_clocks(136)
     if busy != 0 and (muc_quirks & MUC_Q_BUSY_DEAF) != 0:
-        return 0
+        # (a card that receives hears the stop and the status question
+        # between two blocks, busy or not: that is how a write ends)
+        if muc_state != MUC_RCV or muc_holds != 0 or (idx != 12 and idx != 13):
+            return 0
     st: uint32 = muc_state
     app: uint32 = muc_app
     if idx != 55:
@@ -476,6 +479,8 @@ def _muh_port_wr(v: uint32):
                 muh_tc_wait = 1
             else:
                 muh_int = muh_int | MUH_INT_TC      # more may follow: rcv until CMD12
+                if muc_rand_us != 0:
+                    muc_blk_until = muh_us + _muc_extra()   # (busy with the last block too, still in rcv)
             muh_dir = 0
         elif muc_rand_us != 0:
             muc_blk_until = muh_us + _muc_extra()   # busy with this block before the next
@@ -548,8 +553,8 @@ def muh_rd(off: uint64) -> uint32:
             v = v | 0x01000000
         if muh_cto != 0 or muh_stale != 0:
             v = v | 1
-        if muh_dir != 0 or muh_tc_wait != 0 or muh_r1b != 0 or muh_stale != 0:
-            v = v | 2
+        if muh_dir != 0 or muh_tc_wait != 0 or muh_r1b != 0 or muh_stale != 0 or muh_us < muc_blk_until:
+            v = v | 2                           # (the data line is in use while the card is busy between blocks)
         if muh_dir == 1:
             v = v | 0x800
         if muh_dir == 2 and muh_us >= muc_blk_until:

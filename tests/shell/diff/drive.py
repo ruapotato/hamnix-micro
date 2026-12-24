@@ -255,20 +255,40 @@ for line in open(session):
             # running (a gate of 2026-12-15, three gates at once: "^C"
             # after the sixth line, the search of the fifteenth never
             # cancelled).
-            t = time.time() + 5
-            while time.time() < t and not (len(buf) > keys_mark and re.search(rb"\$ $", bytes(buf[-8:]))):
+            #
+            # 2026-12-24: "a prompt at the end of the transcript, later than
+            # the keys" was still not "the line has ended".  The line editor
+            # paints the prompt again in the middle of a line (Ctrl-L, the
+            # end of a reverse search, a completion), and for a moment the
+            # transcript ends with it: 2 of 24 sessions sharing one
+            # processor typed the next three lines ahead after `echo clear
+            # screen^L`, the last one's Ctrl-C into a command that was
+            # running, and the `ec` of `ec<Tab>ho` into a search that was
+            # then cancelled.  A line that was entered, or cancelled with
+            # Ctrl-C, has ended when a NEWLINE came after its keys and the
+            # transcript ends with a prompt: the editor's repainting has no
+            # newline.  And the wait for it is not 5 s of the PC's time but
+            # the session's limit for a command (a line typed into a program
+            # that goes on reading, `cat`, vi's `:q` refused, waits that
+            # long once; the bytes after it are that program's anyway).
+            t = time.time() + (limit if keys_mark else 5)
+            while time.time() < t:
+                tail = bytes(buf[keys_mark:]) if keys_mark else bytes(buf[-8:])
+                if re.search(rb"\$ (\x1b\[K)?$", tail) and (not keys_mark or b"\n" in tail):
+                    break
                 pump(0.05)
         send(keys); pending.append(line)
-        keys_entered = keys[-1:] == b"\r"
+        keys_entered = keys[-1:] in (b"\r", b"\x03")
         keys_mark = len(buf) if keys_entered else 0
         pump(0.15)
         keys_fresh = keys[-1:] in (b"\r", b"\x15", b"\x03")
         continue
     if line.startswith("!nowait "):
-        send(line[8:].encode() + b"\r"); pending.append(line); pump(0.15); keys_fresh = True; keys_entered = False; continue
+        send(line[8:].encode() + b"\r"); pending.append(line); pump(0.15); keys_fresh = True; keys_entered = False; keys_mark = 0; continue
     k += 1
     keys_fresh = True
     keys_entered = False
+    keys_mark = 0
     send(line.encode() + b"\r")
     # the mark goes only when the line's own echo has come back: a program
     # that reads the console must not get the mark as its input

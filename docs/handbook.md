@@ -593,8 +593,10 @@ What else sees a piece (the segment and the others alike):
   any of them changes it for all (the process's pieces are one table in
   kernel memory, `PieceSet` in `kernel/mpu.ad`, 60 bytes, made with the
   first piece; every thread of the process points at it). A call that
-  moves it must not race another thread using it; the program decides who
-  may call. A thread's stack may lie in a piece: its guard is a
+  frees, shortens or moves it answers `-EBUSY` while another thread has its
+  stack in it or waits in a system call with a buffer in it (the same for
+  the end of the block: `docs/syscalls.md`, 521); a thread that only
+  computes on it is the program's to keep out. A thread's stack may lie in a piece: its guard is a
   higher-numbered region than the pieces on a core with 16 regions.
 * **rfork** (vfork): the child runs on the parent's memory, the segment
   included, until it execs or ends; a call by the child changes the

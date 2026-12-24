@@ -740,6 +740,14 @@ def syscall_dispatch(frame: uint64):
         while i < n:
             a[i] = sp[i]
             i = i + 1
+        # what the call was handed, kept where another thread's brk or
+        # piece call finds it (kernel/proc.ad _mem_busy): before any check
+        # of an address, so that memory is either refused here or still held
+        t[0].sys_a[0] = cast[uint32](a0)
+        i = 0
+        while i < 5:
+            t[0].sys_a[1 + i] = cast[uint32](a[i])
+            i = i + 1
         r = sys_call(nr, a0, a[0], a[1], a[2], a[3], a[4])
         if trace_n != 0 and (t[0].flags & TF_PROC) != 0:
             trace_sys(t, nr, a0, &a[0], n, r)       # /proc/<pid>/syscall

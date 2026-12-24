@@ -322,6 +322,86 @@ def _mem_owner(t: Ptr[Thread]) -> Ptr[Thread]:
     return o
 
 
+# ---------------------------------------------------------------- memory in use
+# Memory that a process gives back (the end of its block, a piece) goes to
+# the arena at once and may be another process's a moment later.  The
+# kernel checks an address once, when a system call begins (kernel/
+# uaccess.ad), and uses it after any wait; a thread's stack is where the
+# kernel writes the call's result, a note's frame and the thread's saved
+# registers.  So memory is not given back while a thread that runs on it
+# still has such a use of it: the call answers -EBUSY, and nothing changes.
+# (Until 2026-12-24 it was given back: a thread waiting in read() with its
+# buffer in a piece that another thread freed had the data copied into
+# whatever the arena had made of it.)
+#
+# _mem_busy(o, plo, lo, hi): is [lo, hi) of the memory whose owner is `o`
+# in use by a thread that runs on that memory (the process's threads, a
+# child of rfork that has not exec'ed)?  In use is:
+#   * its stack lies there (as given to thr_create), or the saved registers
+#     of a thread that is not running, or a note handler's saved context;
+#   * it is inside a system call and its frame lies there, or (another
+#     thread than the caller) one of the call's arguments is an address
+#     there, or is an address from `plo` on that reaches there: with a
+#     length that is another argument of the call, or the 512 bytes of the
+#     longest thing a call takes without a length.  `plo` is where the
+#     memory that [lo, hi) is the end of begins (a block being shortened);
+#     lo for a piece given back whole.
+# An integer argument that happens to be such an address counts too: the
+# refusal is then for nothing, and passes.  Critical section.
+PROC_EBUSY: int32 = -16
+mem_busy_refused: uint64 = 0        # times memory was not given back for this
+
+
+def _reaches(p: uint32, n: uint32, plo: uint32, lo: uint32, hi: uint32) -> uint32:
+    if p < plo or p >= hi:
+        return 0
+    if p >= lo:
+        return 1
+    return cast[uint32](n > lo - p)
+
+
+def _mem_busy(o: Ptr[Thread], plo: uint32, lo: uint32, hi: uint32) -> uint32:
+    me: Ptr[Thread] = current_thread()
+    j: uint32 = 0
+    while j < THREAD_MAX:
+        c: Ptr[Thread] = &threads[j]
+        j = j + 1
+        if c[0].state == T_UNUSED or c[0].state == T_ZOMBIE or (c[0].flags & TF_PROC) == 0:
+            continue
+        if c[0].pid != o[0].pid and ((c[0].pflags & PF_VFORK) == 0 or c[0].mem_base != 0 or c[0].mem_lo != o[0].mem_lo):
+            continue
+        if c[0].ulo - c[0].gsz < hi and c[0].stack_top > lo:
+            return 1
+        if c[0].note_ureg != 0 and _reaches(c[0].note_ureg, 200, plo, lo, hi) != 0:
+            return 1
+        if c[0].usp == 0:
+            if c != me and _reaches(c[0].sp, 200, plo, lo, hi) != 0:
+                return 1
+            continue
+        if _reaches(c[0].usp, 160, plo, lo, hi) != 0:
+            return 1
+        if c == me:
+            continue
+        i: uint32 = 0
+        while i < 6:
+            p: uint32 = c[0].sys_a[i]
+            if _reaches(p, 512, plo, lo, hi) != 0:
+                return 1
+            if p >= plo and p < lo:
+                k: uint32 = 0
+                while k < 6:
+                    if k != i and c[0].sys_a[k] <= hi - p and c[0].sys_a[k] > lo - p:
+                        return 1
+                    k = k + 1
+            i = i + 1
+    return 0
+
+
+def _busy() -> int64:
+    mem_busy_refused = mem_busy_refused + 1
+    return cast[int64](_fail(PROC_EBUSY, "memory in use by a thread of the process (its stack, or a system call it is in)"))
+
+
 # brk: the calling process moves the end of its block to `want` (an address;
 # 0 asks where it is).  The block grows or shrinks where it lies, in the
 # steps its MPU region allows (an eighth of the region).  Returns the new
@@ -360,14 +440,18 @@ def proc_brk(want: uint64, flags: uint64) -> int64:
         return cast[int64](_fail(ENOMEM, "brk: the block cannot grow further where it lies"))
     if bsize > hi - lo and ustat_brk(want, 1) != 0:
         return cast[int64](_fail(ENOMEM, "brk: out of program memory"))
-    if (flags & 1) != 0:
-        if parena_resize_try(o[0].mem_base, cast[uint64](bsize)) != 0:
+    shrink: uint32 = cast[uint32](bsize < hi - lo)
+    if shrink == 0:
+        if (flags & 1) != 0:
+            if parena_resize_try(o[0].mem_base, cast[uint64](bsize)) != 0:
+                return cast[int64](_fail(ENOMEM, "brk: out of program memory"))
+        elif presize(o[0].mem_base, cast[uint64](bsize)) != 0:
             return cast[int64](_fail(ENOMEM, "brk: out of program memory"))
-    elif presize(o[0].mem_base, cast[uint64](bsize)) != 0:
-        return cast[int64](_fail(ENOMEM, "brk: out of program memory"))
-    if bsize > hi - lo:
         rt_memset(cast[uint64](hi), 0, cast[uint64](lo + bsize - hi))
     irq: uint32 = cpu_irq_save()
+    if shrink != 0 and _mem_busy(o, lo, lo + bsize, hi) != 0:
+        cpu_irq_restore(irq)
+        return _busy()
     o[0].mem_hi = lo + bsize
     o[0].uhi = lo + bsize
     o[0].mpu.rasr = mpu_proc_rasr(rsize, k)
@@ -394,6 +478,10 @@ def proc_brk(want: uint64, flags: uint64) -> int64:
         j = j + 1
     sched_mpu_apply(cast[uint64](t))
     cpu_irq_restore(irq)
+    if shrink != 0:
+        # given back only now: nobody reaches it any more, by the MPU or
+        # by a system call (it went to the arena first until 2026-12-24)
+        parena_resize_try(o[0].mem_base, cast[uint64](bsize))
     proc_brks = proc_brks + 1
     return cast[int64](lo + bsize)
 
@@ -434,8 +522,10 @@ def proc_brk(want: uint64, flags: uint64) -> int64:
 #
 # The threads of a process and a vfork child (until it execs) run on the
 # process's pieces as on its block: a call by any of them changes them for
-# all (they point at one PieceSet).  A call that moves a piece must not
-# race another thread using it.  exec frees the caller's own pieces (the
+# all (they point at one PieceSet).  A call that frees, shortens or moves
+# a piece is refused (-EBUSY) while another thread's stack or system call
+# uses it (_mem_busy above); a thread that only computes on a piece another
+# moves is the program's to prevent.  exec frees the caller's own pieces (the
 # new program starts with none); so does the end of the process.  System
 # calls take addresses in them (kernel/uaccess.ad), /proc/<pid>/mem reads
 # them, /proc/blocks lists each on a line of its own.
@@ -547,8 +637,9 @@ def proc_piece_place(bsize: uint32, rsize: uint32, reach: uint32, quiet: uint32)
     return base
 
 
-# Resize the piece in slot i where it lies.  0, or -1 with nothing changed.
-def _pc_resize(ps: Ptr[PieceSet], i: uint32, bytes: uint32) -> int32:
+# Resize the piece in slot i where it lies.  0; -1 with nothing changed; -2
+# the same, because the part to give back is in use (_mem_busy).
+def _pc_resize(o: Ptr[Thread], ps: Ptr[PieceSet], i: uint32, bytes: uint32) -> int32:
     k: uint32 = 0
     rsize: uint32 = mpu_region_for(bytes, &k)
     bsize: uint32 = (rsize / 8) * k
@@ -556,10 +647,21 @@ def _pc_resize(ps: Ptr[PieceSet], i: uint32, bytes: uint32) -> int32:
     osize: uint32 = ps[0].hi[i] - lo
     if bsize == osize:
         return 0
-    if (lo & (rsize - 1)) != 0 or parena_resize_try(cast[uint64](lo), cast[uint64](bsize)) != 0:
+    if (lo & (rsize - 1)) != 0:
+        return -1
+    if bsize < osize:
+        # shorter: its end out of reach first, then back to the arena
+        irq: uint32 = cpu_irq_save()
+        if _mem_busy(o, lo, lo + bsize, lo + osize) != 0:
+            cpu_irq_restore(irq)
+            return -2
+        _pc_set(ps, i, lo, bsize, rsize, k)
+        cpu_irq_restore(irq)
+        parena_resize_try(cast[uint64](lo), cast[uint64](bsize))
+        return 0
+    if parena_resize_try(cast[uint64](lo), cast[uint64](bsize)) != 0:
         return -1                   # (not counted as a refusal: the caller moves it or takes another)
-    if bsize > osize:
-        rt_memset(cast[uint64](lo + osize), 0, cast[uint64](bsize - osize))
+    rt_memset(cast[uint64](lo + osize), 0, cast[uint64](bsize - osize))
     _pc_set(ps, i, lo, bsize, rsize, k)
     return 0
 
@@ -580,8 +682,14 @@ def _pc_move(o: Ptr[Thread], t: Ptr[Thread], addr: uint64, bytes: uint64, reach:
         i = _pc_find(ps, addr)
         if i == MPU_PIECES:
             return cast[int64](_fail(EINVAL, "piece: no piece at that address"))
-        if _pc_resize(ps, i, cast[uint32](bytes)) == 0:
+        rs: int32 = _pc_resize(o, ps, i, cast[uint32](bytes))
+        if rs == 0:
             return cast[int64](addr)
+        irq0: uint32 = cpu_irq_save()
+        used: uint32 = cast[uint32](rs == -2) | _mem_busy(o, ps[0].lo[i], ps[0].lo[i], ps[0].hi[i])
+        cpu_irq_restore(irq0)
+        if used != 0:
+            return _busy()              # (it would have to move, or lose its end)
     k: uint32 = 0
     rsize: uint32 = mpu_region_for(cast[uint32](bytes), &k)
     bsize: uint32 = (rsize / 8) * k
@@ -610,7 +718,13 @@ def _pc_move(o: Ptr[Thread], t: Ptr[Thread], addr: uint64, bytes: uint64, reach:
             keep = bsize
         rt_memcpy(nb, addr, cast[uint64](keep))
     rt_memset(nb + cast[uint64](keep), 0, cast[uint64](bsize - keep))
+    irq: uint32 = cpu_irq_save()
+    if i != MPU_PIECES and _mem_busy(o, ps[0].lo[i], ps[0].lo[i], ps[0].hi[i]) != 0:
+        cpu_irq_restore(irq)            # (a thread began to use it during the copy)
+        pfree(nb)
+        return _busy()
     _pc_set(ps, j, cast[uint32](nb), bsize, rsize, k)
+    cpu_irq_restore(irq)
     if i != MPU_PIECES:
         pfree(addr)
         proc_seg_moves = proc_seg_moves + 1
@@ -664,13 +778,21 @@ def proc_piece(op: uint64, a: uint64, b: uint64, c: uint64) -> int64:
     if op == 3:
         return _pc_move(o, t, a, b, c, 0)
     if b == 0:
+        irq: uint32 = cpu_irq_save()
+        if _mem_busy(o, ps[0].lo[i], ps[0].lo[i], ps[0].hi[i]) != 0:
+            cpu_irq_restore(irq)
+            return _busy()
         _pc_set(ps, i, 0, 0, 0, 0)
+        cpu_irq_restore(irq)
         pfree(a)
         proc_piece_frees = proc_piece_frees + 1
         return 0
     if b > PROC_PIECE_MAX:
         return cast[int64](_fail(EINVAL, "piece: a size over 64 MB"))
-    if _pc_resize(ps, i, cast[uint32](b)) != 0:
+    rr: int32 = _pc_resize(o, ps, i, cast[uint32](b))
+    if rr == -2:
+        return _busy()
+    if rr != 0:
         return cast[int64](_fail(ENOMEM, "piece: it cannot grow where it lies"))
     return cast[int64](ps[0].hi[i] - ps[0].lo[i])
 
@@ -688,7 +810,13 @@ def proc_seg(bytes: uint64, reach: uint64) -> int64:
     if bytes == 0:
         if old != 0:
             ps: Ptr[PieceSet] = cast[Ptr[PieceSet]](o[0].mpu.pcs)
-            _pc_set(ps, _pc_find(ps, old), 0, 0, 0, 0)
+            si: uint32 = _pc_find(ps, old)
+            irq: uint32 = cpu_irq_save()
+            if _mem_busy(o, ps[0].lo[si], ps[0].lo[si], ps[0].hi[si]) != 0:
+                cpu_irq_restore(irq)
+                return _busy()
+            _pc_set(ps, si, 0, 0, 0, 0)
+            cpu_irq_restore(irq)
             o[0].seg_base = 0
             pfree(old)
             proc_segs = proc_segs + 1

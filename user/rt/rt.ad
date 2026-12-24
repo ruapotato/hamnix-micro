@@ -574,8 +574,13 @@ def sys_munmap(addr: uint64, length: uint64) -> int64:
         if i == 0:
             _hset(hp_lo[0], hp_hi[0] - hp_lo[0], 0)
         else:
-            # the piece's last allocation: back to the kernel
-            hmicro_piece(1, hp_lo[i], 0, 0)
+            # the piece's last allocation: back to the kernel.  Refused
+            # (-EBUSY: another thread is inside a system call with an
+            # address in it, kernel/proc.ad _mem_busy): it stays, empty,
+            # for the next allocation.
+            if hmicro_piece(1, hp_lo[i], 0, 0) != 0:
+                _hset(hp_lo[i], hp_hi[i] - hp_lo[i], 0)
+                return 0
             hp_given = hp_given + 1
             while i + 1 < hp_n:
                 hp_lo[i] = hp_lo[i + 1]

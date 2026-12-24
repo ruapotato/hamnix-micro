@@ -495,6 +495,33 @@ def known_hosts_checks(con, kd, out, share, slow):
         con.sh("cat /tmp/kh.save > /etc/ssh/known_hosts ; rm /tmp/kh.save", 60 * slow)
 
 
+def authorized_keys_big(con, kd, port, slow):
+    """A key far down /etc/ssh/authorized_keys logs in over ssh: the file is
+    read by lines to its end (lib/auth9p.ad's reader, for ssh, 9P and cpu).
+    Until 2026-12-24 the ssh server read its first 1599 bytes."""
+    if shutil.which("ssh") is None:
+        return
+    filler = "AAAAC3NzaC1lZDI1NTE5AAAAI" + "C" * 43
+    con.sh("cat /etc/ssh/authorized_keys > /tmp/ak.save ; echo 'ssh-ed25519 %s f0' > /etc/ssh/authorized_keys" % filler, 60 * slow)
+    try:
+        for i in range(1, 22):
+            con.sh("echo 'ssh-ed25519 %s f%d' >> /etc/ssh/authorized_keys" % (filler, i), 60 * slow)
+        t = con.sh("cat /tmp/ak.save >> /etc/ssh/authorized_keys ; wc -c /etc/ssh/authorized_keys", 60 * slow) or ""
+        n = int((re.findall(r"^(\d+) /etc/ssh/authorized_keys", t, re.M) or ["0"])[-1])
+        argv = ["ssh", "-T", "-p", str(port), "-i", os.path.join(kd, "pc"), "-F", "/dev/null",
+                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
+                "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=120", "hamnix@127.0.0.1", "echo far-key-in"]
+        try:
+            q = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=300 * slow)
+            o, rc = q.stdout.decode("latin-1"), q.returncode
+        except subprocess.TimeoutExpired:
+            o, rc = "", None
+        check(n > 1700 and rc == 0 and "far-key-in" in o,
+              "ssh: a key behind 22 others in authorized_keys (%d bytes) logs in (status %r)" % (n, rc))
+    finally:
+        con.sh("cat /tmp/ak.save > /etc/ssh/authorized_keys ; rm /tmp/ak.save", 60 * slow)
+
+
 def ssh_9p(con, kd, port, out, slow):
     """9P through the device's ssh server (docs/9p.md, "9P through ssh"):
     tools/hm9p.py --ssh runs `exportfs -r` on the device through this PC's
@@ -962,6 +989,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
         if ssh_port is not None:
             ssh_session(con, kd, ssh_port, slow)
             ssh_9p(con, kd, ssh_port, out, slow)
+            authorized_keys_big(con, kd, ssh_port, slow)
         known_hosts_checks(con, kd, out, share, slow)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
         check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")

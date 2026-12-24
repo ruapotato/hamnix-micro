@@ -44,6 +44,7 @@ extern def sys_open_write(path: Ptr[uint8]) -> int32
 extern def sys_chmod(path: Ptr[uint8], mode: uint32) -> int32
 from lib.user import ak_line, user_become_none, AK_OWNER, AK_NONE
 from lib.knownhosts import kh_known
+from lib.auth9p import a9_authorized
 extern def sys_close(fd: int32) -> int32
 extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 extern def sys_mkdir(path: Ptr[uint8]) -> int32
@@ -1014,24 +1015,11 @@ def pump_shell() -> uint32:
 # Is the key blob p[0..n) in authorized_keys?  0, or the user its line
 # names: AK_OWNER (a line that starts with the key's type), AK_NONE
 # ("user=none " before it); lib/user.ad.  Lines with other words in front
-# let nobody in.
+# let nobody in.  lib/auth9p.ad's reader, the one 9P and cpu use: the file
+# by lines to its end.  (Until 2026-12-24 ssh read its first 1599 bytes: a
+# seventeenth key logged in over 9P and not over ssh.)
 def authorized(p: Ptr[uint8], n: uint32) -> uint32:
-    t: Array[1600, uint8]
-    k: Array[64, uint8]
-    l: int32 = readfile("/etc/ssh/authorized_keys", &t[0], 1600)
-    i: int32 = 0
-    while i < l:
-        e: int32 = i
-        while e < l and t[e] != 10:
-            e = e + 1
-        ko: Array[1, uint32]
-        u: uint32 = ak_line(&t[i], cast[uint32](e - i), &ko[0])
-        if u != 0:
-            got: uint32 = b64dec(&k[0], &t[i + cast[int32](ko[0])], 64)
-            if got == n and eqn(&k[0], p, n) != 0:
-                return u
-        i = e + 1
-    return 0
+    return a9_authorized(p, n)
 
 
 def userauth():

@@ -83,7 +83,7 @@ call_uh: uint32 = 0
 call_ut: uint32 = 0
 call_uprime: uint32 = 1
 call_hist: Array[128, int16]         # the last CALL_HIST samples twice over (a window is never split)
-call_hn: uint32 = 0                  # free-running: microphone samples taken
+call_hn: uint32 = 0                  # microphone samples taken (kept below 2^31 with call_upos: call_up_in)
 call_upos: uint64 = 0                # 32.32, in microphone samples: where the next frame up is taken
 call_ustep: uint64 = 0               # 32.32: the microphone's rate / 8000, steered
 call_uavg: int64 = 0
@@ -348,6 +348,15 @@ def call_up_in(src: Ptr[int16], n: uint32):
             ring[call_ut & 511] = cast[int16](v)
             call_ut = call_ut + 1
             pos = pos + st
+    # both count on in 32 bits, and the place of the next frame is ahead of
+    # the count: it wrapped first, after 2^32 samples (27 hours at 44.1 kHz),
+    # and the loop above then made frames, 780 million of them, in this
+    # interrupt, until it had caught up with the count.  Taken down
+    # together long before, by a multiple of CALL_HIST (the history's
+    # places stay): pos >> 32 is hn - 1 or more here
+    while hn >= 0x80000000:
+        hn = hn - 0x40000000
+        pos = pos - 0x4000000000000000
     call_hn = hn
     call_upos = pos
     call_mic_in = call_mic_in + cast[uint64](n)

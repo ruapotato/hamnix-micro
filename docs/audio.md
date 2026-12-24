@@ -732,12 +732,15 @@ clock's master (its default); the Teensy's SAI2 is the slave both ways.
   now in .bss instead of the reader's stack, state), no heap; 8.3 KB more
   kernel code (call.ad, pcm.ad, the SAI receiver, the mixer's and
   audioctl's part); phoned +0.8 KB.
-- **Tests.** `tests/imxrt/drvtest.sh` (`test_pcm`, 13 checks): SAI2 and the
+- **Tests.** `tests/imxrt/drvtest.sh` (`test_pcm`, 14 checks): SAI2 and the
   eDMA set up and torn down against the SAI2 model
   (`tests/imxrt/models/sai_pcm_model.ad`: both sides, their FIFOs and DMA
   requests, frames made by the modem's clock, the configuration the
   module's primary mode needs checked at every frame); whole calls with
-  the clocks 200 ppm apart both ways; the latency; a 6 kHz tone; mute.
+  the clocks 200 ppm apart both ways; the latency; a 6 kHz tone; mute;
+  the microphone's 2^32nd sample of one call (27 hours at 44.1 kHz: until
+  2026-12-24 the up side's two 32-bit counts wrapped one before the
+  other there, and the interrupt then made 780 million frames at once).
   `tests/imxrt/kitcall.sh` (`make test-teensy`, 18 checks): the kit's
   system with phoned and the emulated EG25-G (`tests/phone/modem.py`
   starts and stops its PCM clock with the call: 0xFF A / a on its wire,

@@ -41,7 +41,7 @@ from tests.imxrt.models.trng_model import tm_reset, tm_mctl, tm_gens, tm_words, 
 from soc.imxrt1062.soc import clk_compute, clk_pfd, clk_regs, clk_freq, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, ccm_gate_on, ccm_gate_off, CCM_GATE_LPUART6, CCM_GATE_USDHC1, CLK_CACRR, CLK_CBCDR, CLK_CBCMR, CLK_CSCMR1, CLK_CSCDR1, CLK_CSCDR2, CLK_PLL_ARM, CLK_PLL_SYS, CLK_PLL_SYS_NUM, CLK_PLL_SYS_DENOM, CLK_PLL_USB1, CLK_PFD_480, CLK_PFD_528, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI
 
 from soc.imxrt1062.pcm import pcm_init, pcm_start, pcm_stop, dma1_irq_handler, dma2_irq_handler, pcm_rx_irqs, pcm_tx_irqs, pcm_dma_errors
-from drivers.audio.call import call_opt_early, call_opt_rise, call_init, call_mic, call_set, call_tick, call_mix, call_up_in, call_set_vol, call_on, call_mute, call_dt, call_dh, call_ut, call_uh, call_dppm, call_uppm, call_dint, call_uint, call_dry_dn, call_dry_up, call_over_dn, call_over_up, call_frames_dn, call_frames_up, call_errors, call_output_rate, call_mic_rate
+from drivers.audio.call import call_opt_early, call_opt_rise, call_init, call_mic, call_set, call_tick, call_mix, call_up_in, call_set_vol, call_on, call_mute, call_dt, call_dh, call_ut, call_uh, call_dppm, call_uppm, call_dint, call_uint, call_dry_dn, call_dry_up, call_over_dn, call_over_up, call_frames_dn, call_frames_up, call_errors, call_output_rate, call_mic_rate, call_hn, call_upos
 from tests.imxrt.models.sai_pcm_model import msp_reset, msp_frame, msp_cfg_ok, msp_tcsr, msp_rcsr, msp_tx_empty, msp_rx_full, msp_badcfg, msp_unserved, msp_tx_frames, msp_rx_frames, msp_rx_underflow, msp_tx_overflow
 from soc.imxrt1062.mic import mic_init, mic_start, mic_stop, mic_on, mic_irqs, dma3_irq_handler, MIC_BLOCK
 from soc.imxrt1062.mqs import pll4_users, pll4_fs
@@ -1169,6 +1169,25 @@ def test_pcm():
     info("pcm: a 6 kHz tone of amplitude 10000 into the microphone: the modem's peak", cast[uint64](p6))
     check(cast[uint32](p6 <= 100 and pc_up_peak == 0), "pcm: a 6 kHz tone into the microphone reaches the modem 40 dB down or more (the low-pass before 8 kHz); muted, silence goes up")
     call_mute = 0
+    call_set(0)
+    # a call 27 hours long: the microphone's 2^32nd sample (the count of them
+    # and the place of the next frame up are 32 bits each; the place wraps
+    # first)
+    call_set(1)
+    call_output_rate(44100)
+    pc_t_m = 0
+    pc_t_o = 1000000
+    _pc_tone(1.9797349455598832, 0.14199431795762676)
+    _pc_run(1000000000000, 0, 0, 1, 0)
+    far: uint32 = (0xFFFFF000 - call_hn) & 0xFFFFFFC0      # 0.09 s short of it; the history's place kept
+    call_hn = call_hn + far
+    call_upos = call_upos + (cast[uint64](far) << 32)
+    w0: uint64 = call_dry_up + call_over_up
+    _pc_clear()
+    _pc_run(1000000000000, 0, 0, 1, 1)
+    fw: uint64 = pc_up_x * 8000 / 2 * 1000 / pc_up_n
+    info("pcm: across the microphone's 2^32nd sample: the modem's 1000 Hz tone, mHz", fw)
+    check(cast[uint32](fw >= 995000 and fw <= 1005000 and pc_up_peak >= 9000 and pc_up_peak <= 10800 and call_dry_up + call_over_up == w0), "pcm: a call that has taken 2^32 samples from the microphone (27 hours at 44.1 kHz): the tone goes up as before, the up ring neither dry nor over")
     call_set(0)
     info("pcm: DMA interrupts, receive", pcm_rx_irqs)
     info("pcm: DMA interrupts, transmit", pcm_tx_irqs)

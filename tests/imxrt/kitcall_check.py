@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-"""kitcall_check.py SHELL_TXT MODEM_LOG
+"""kitcall_check.py SHELL_TXT MODEM_LOG OUT_BIN DIR
 
 The checks of tests/imxrt/kitcall.sh: a call's sound on the kit (docs/audio.md
 A.13), emulator only."""
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kitrec_check import Wav  # noqa: E402
 
 fails = 0
 checks = 0
@@ -24,7 +28,7 @@ def info(msg):
     print('info: ' + msg)
 
 
-def main(shell, mlog):
+def main(shell, mlog, outbin, where):
     lines = [l.rstrip() for l in open(shell, errors='replace').read().split('\n')]
     log = open(mlog, errors='replace').read()
 
@@ -72,7 +76,7 @@ def main(shell, mlog):
     check('pcm 1,0,0,4,0,0,1,1' in s2 and log.count('qdai ') == 1,
           '... after `phone restart` it is (and phoned does not write it again)')
     c0 = callline('kc-ctl-0')
-    check(c0.get('state') == 'off' and c0.get('mic') == ['off'], f'/dev/audioctl before a call: call off, the microphone model there but off ({c0})')
+    check(c0.get('state') == 'off' and c0.get('mic') == ['off'], f'/dev/audioctl before a call: call off, the microphone there but off ({c0})')
 
     mu = model('kc-music')
     p0 = int(mu.get('dn_peak', 0))
@@ -80,6 +84,7 @@ def main(shell, mlog):
 
     check(bool(re.search(r'^pcm clock 1$', log, re.M)), 'the modem\'s PCM clock ran once the call was answered (modem.py: 0xFF A on its wire)')
     m = model('kc-call')
+    check(m.get('mic') == '44100' and m.get('mfull') == '0' and m.get('munserved') == '0' and m.get('mbadcfg') == '0', 'the microphone is SAI1\'s, run by the capture driver for the call: set up as an I2S microphone needs, its FIFO never full, every request served')
     cl = callline('kc-call')
     info(f'call: {m}')
     info(f'call line: {cl}')
@@ -113,6 +118,29 @@ def main(shell, mlog):
     check(mm.get('up_peak') == '0' and int(mm.get('up_n', 0)) >= 8000 and int(mm.get('dn_peak', 0)) >= 9700 and cm.get('mute') == ['on'] and 'cmd AT+CMUT=1' in log,
           f'`phone mute on`: silence goes to the modem (up peak {mm.get("up_peak")} over {mm.get("up_n")} frames; `call mute on`, and AT+CMUT=1 asked of the modem), the other side still heard')
 
+    data = open(outbin, 'rb').read()
+    at, wavs = 0, {}
+    for l in lines:
+        f = re.fullmatch(r'kc-file (\w+) (\d+)', l)
+        if f:
+            path = os.path.join(where, f.group(1) + '.wav')
+            open(path, 'wb').write(data[at:at + int(f.group(2))])
+            at += int(f.group(2))
+            wavs[f.group(1)] = Wav(path)
+    mr, cr = model('kc-rec'), callline('kc-rec')
+    fr = int(mr.get('up_x', 0)) / 2 / (int(mr.get('up_n', 1)) / (8000 * 1.00015))
+    inl = next((l for l in part('kc-rec') if l.startswith('in ')), '')
+    ine = next((l for l in part('kc-recend') if l.startswith('in ')), '')
+    if check(sorted(wavs) == ['c1', 'c2'], f'two recordings made in the call read back ({sorted(wavs)})') is None and len(wavs) == 2:
+        o1, h1 = wavs['c1'].tone(1000, 10000)
+        o2, h2 = wavs['c2'].tone(1000, 10000)
+        check(o2 and wavs['c2'].n == 66150 and abs(fr - 1000) < 5 and 9000 <= int(mr.get('up_peak', 0)) <= 10800 and int(mr.get('dn_peak', 0)) >= 9700 and cr.get('dry') == ['0', '0'] and ' readers 1 ' in inl and inl.split()[-1] == ine.split()[-1] == '1' and ine.startswith('in recording'),
+              f'rec in the call: its own 1.5 s of the microphone ({h2}), while the call goes on both ways (up {fr:.1f} Hz at {mr.get("up_peak")}, down at {mr.get("dn_peak")}, never dry); one microphone started once for both, still running for the call after it')
+        check(o1 and wavs['c1'].n == 66150, f'... and with the call muted the recording still hears the microphone ({h1})')
+    nm, cn = model('kc-nomic'), callline('kc-nomic')
+    check(nm.get('up_peak') == '0' and int(nm.get('up_n', 0)) >= 8000 and cn.get('dry') == ['0', '0'] and cn.get('state') == 'on' and any(' signal none ' in l for l in part('kc-nomic')),
+          'nothing wired as the microphone: the call goes on, silence goes up in time, /dev/audioctl says `signal none`')
+
     d = model('kc-duck')
     p1 = int(d.get('dn_peak', 0))
     r = p1 / p0 if p0 else 0
@@ -144,6 +172,6 @@ def main(shell, mlog):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 5:
         sys.exit(__doc__)
     sys.exit(main(*sys.argv[1:]))

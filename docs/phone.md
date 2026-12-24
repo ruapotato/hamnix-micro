@@ -640,8 +640,9 @@ name: flick, and phoned for its notifications (`lib/phone/contacts.ad`).
 EG25-G's PCM pins on the Teensy's SAI2, the module the clock's master and
 the Teensy the slave, 16-bit mono at 8 kHz both ways by eDMA; what the
 other side says is mixed into the output with Music and the chime (which
-are turned down while the call lasts), and a microphone, when a board has
-one, goes to the modem through a low-pass and a steered resampler. phoned
+are turned down while the call lasts), and the microphone (its driver
+built the same day, audio.md A.12; none is wired yet) goes to the modem
+through a low-pass and a steered resampler. phoned
 writes `call on` / `call off` to `/dev/audioctl` as a call connects and
 ends, `call mute on|off` with `mute`, and sets the module's digital audio
 interface at set-up (`AT+QDAI=1,0,0,4,0,0,1,1`, in force at its next
@@ -649,7 +650,9 @@ start; `/phone/status`: `pcm 3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1`, or
 `refused`). Tested against register models and the emulated modem
 (`tests/imxrt/drvtest.sh`, `tests/imxrt/kitcall.sh`); nothing of it on a
 chip. The wiring: [`boards/teensy41.md`](boards/teensy41.md); the first
-day with the card: section 13 C.
+day with the card: section 13 C. With a loudspeaker the microphone hears
+the other side and sends it back: no echo is cancelled here (a known
+risk: headphones, or the module's own canceller, 13 C).
 
 What follows is the design as it was written on 2026-12-14 (where the
 build differs, audio.md A.13 says so):
@@ -852,8 +855,9 @@ the message store reused before its clearing was confirmed.
   ([`power.md`](power.md)): the line is read (`ri` in `/dev/eia2ctl`), no
   interrupt is taken from it yet.
 - **Call audio** on the card: section 13 C. Built for path A in the
-  emulators (section 7); a microphone (v2), echo cancellation, the
-  headset's route are not.
+  emulators (section 7), the microphone's driver too (audio.md A.12: one
+  to buy and wire, [`boards/teensy41.md`](boards/teensy41.md) 1b); echo
+  cancellation and the headset's route are not.
 - **Mobile data** (the plan, not built). The network stack is netd's
   ([`net.md`](net.md)), on `/net/ether0`. Two ways to give it the modem:
   1. **USB.** Both modules are USB devices with a network function (RNDIS,
@@ -1058,12 +1062,27 @@ below: the PCM clock's frequency and when it runs.
 | 2 | a scope or logic analyser (1.8 V logic) on pins 45 (PCM_CLK) and 51 (PCM_SYNC): idle, then during a call | 2.048 MHz and 8.000 kHz; note whether they run between calls (the emulated modem clocks only during a call); the sync high for one clock period | no clock at all: not the Telematics (voice) version, or `3,...` without its codec does not clock: try 1 again; another frequency: note it (the SAI follows any clock, only the 8 kHz frame rate matters) |
 | 3 | the analyser on pin 47 (PCM_DOUT) beside the clock and sync, during a call with someone talking or a DTMF key pressed at the other end | data changes on the clock's **rising** edge; the MSB in the clock period **after** the sync pulse (the hardware design's figure 7) | changes on the falling edge: `echo call edge fall > /dev/audioctl`; the MSB in the same period as the sync: `echo call sync late > /dev/audioctl` (both take effect at the next call) |
 | 4 | the translator wired (below), the Teensy running with phoned (part B); `phone` | `pcm 1,0,0,4,0,0,1,1` (or `... next ...` until the card restarts) | |
-| 5 | `cat /dev/audioctl` with no call | `call off ... mic none ... errors 0` | `mic none` is right for v1 (no microphone) |
+| 5 | `cat /dev/audioctl` with no call | `call off ... mic off ... errors 0`, and `in off ...` | `mic none`: an image built without the microphone (`T41_MIC` 0) |
 | 6 | `phone dial <number>`; when answered, `cat /dev/audioctl` twice, 1 s apart | `call on`; `down` and `up` grow by about 8000 a second; `fill` near 112 each way; `dry 0 0`, `errors 0` | `down` not growing: no clock at the Teensy (the translator's direction, pins 3 and 4); `errors` growing: sync errors (another frame rate than 8 kHz?), note the number |
 | 7 | during the call, with a key pressed on the other phone (a DTMF tone into the call): `grep ^call /dev/audioctl` | `peak` (the loudest sample from the modem since the last read) jumps from near 0 to thousands while the key is held | always large and noisy, speech or not: the bit timing (3); always 0: PCM_DOUT not reaching pin 5 |
 | 8 | let the call run 10 minutes; `grep ^call /dev/audioctl` now and then | `ppm` settles at a few tens to a hundred or two (the network's clock against the Teensy's crystal); `dry` and `over` stay at what they were 10 s into the call | `ppm` at +-20000 or growing: the frame rate is not 8 kHz: note `down` per second |
 | 9 | `phone mute on`, `phone mute off` during the call | `mute on` in the call line, then `off` | |
 | 10 | hang up | `call off`; the clock on pin 45 stops (or not: note it, 2) | |
+
+**The microphone** needs no modem: do M1 to M3 the day it comes (wiring:
+[`boards/teensy41.md`](boards/teensy41.md) 1b, SCK 21, WS 20, DATA 6, 3.3 V,
+GND, its L/R and CONFIG to GND). M4 on want steps 1 to 8 done.
+
+| # | Do | Want | If not |
+|--|--|--|--|
+| M1 | `rec -t 3 -o /sd/x.wav`, speaking at arm's length | `rec: /sd/x.wav: 3.000 s, 44100 Hz mono, peak N of 32767`, N some thousands | `the microphone gives no signal`: L/R not at GND, DATA not on pin 6, no 3.3 V; `gives no samples`: the driver, not the wiring: note `grep ^in /dev/audioctl` |
+| M2 | `play /sd/x.wav`, or the file on the PC | the voice, at its pitch | loud noise that follows the voice: the bit timing (1b, what only the hardware can tell); a scope on 21, 20 and 6 |
+| M3 | `cat /dev/audio > /dev/null &`, then `grep ^in /dev/audioctl` while speaking, and silent | `peak` below about 20000 with a loud voice near it, tens to a few hundred in a quiet room | `echo gain N > /dev/audioctl` (default 40; 57 is twice as loud, 28 half); note the N that suits, for the default |
+| M4 | a call; `grep ^call /dev/audioctl` while speaking | `mic 44100`; the second `peak` jumps with the voice; `dry 0 0` | `mic off`: note `grep ^in` and `errors` |
+| M5 | the other side listens | your voice, not cut or crackling | crackling: `dry`, `over`, `errors` in the notes; faint or harsh: `gain` |
+| M6 | the same with the loudspeaker instead of headphones | **the other side will hear itself**: nothing here cancels it | how bad, at which `call vol`; then `phone at AT+QEEC?`, whether the module's own canceller changes it |
+| M7 | `rec -t 5 -o /sd/c.wav &` in the call | your side only, whole; the call goes on | |
+| M8 | `phone mute on` | the other side hears nothing (a recording still does) | |
 
 **Wiring** (Teensy pin, the card's pin, direction; [`boards/teensy41.md`](boards/teensy41.md)):
 pin 4 <- 45 PCM_CLK, pin 3 <- 51 PCM_SYNC, pin 5 <- 47 PCM_DOUT, pin 2 ->
@@ -1077,4 +1096,4 @@ between calls; the exact edge and sync timing; whether `AT+CLVL` and
 `AT+CMUT` act on PCM_DOUT; the clocks' real drift (`ppm`); how loud the
 network's speech is at PCM_DOUT (`call vol` and the master volume to
 taste); whether the card's own echo canceller (`AT+QEEC`, `AT+QAUDMOD`)
-acts on the PCM path once a microphone exists (v2).
+acts on the PCM path (M6).

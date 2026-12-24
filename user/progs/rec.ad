@@ -1,0 +1,337 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- rec [-q] [-2] [-r RATE] [-t SECONDS] -o FILE: record the
+# microphone (/dev/audio, docs/audio.md A.12) into a WAV file.
+#
+# 16-bit PCM at RATE (8000..48000, default 44100), mono: the tablet has one
+# microphone, and /dev/audio gives it in both channels (-2 keeps both).
+# SECONDS may have a fraction (2.5); without -t it records until Ctrl-C.
+# Either way, and when the disk is full, the file is whole: its header says
+# how much is in it.  While it records the header says "to the end of the
+# file" (sizes of 0x7FFFFFFF, as programs that cannot go back do), so a
+# recording cut short by a kill or the power still plays as far as it got.
+#
+# At the end a line says how long it is and how loud it got, and a warning
+# comes when frames were lost (the disk too slow) or when the microphone
+# gave nothing at all.  Exit status: 0, or 1 when nothing could be recorded
+# or the file is not all there.
+
+from lib.clihelp import help_if
+from lib.perror import perror
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
+extern def sys_getpid() -> int32
+extern def sys_notify(handler: uint64) -> int32
+extern def sys_noted(action: int32) -> int32
+
+DATA_MAX: uint64 = 0x7FFFFFC0        # a WAV's sizes are 32 bits
+OB: uint32 = 8192                    # bytes written at a time
+
+inb: Array[4096, uint8]              # 1024 frames of /dev/audio
+outb: Array[8192, uint8]
+hdr: Array[44, uint8]
+text: Array[1600, uint8]
+line: Array[200, uint8]
+ln: uint32 = 0
+stop: uint32 = 0
+
+
+def ls(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0 and ln < 199:
+        line[ln] = s[i]
+        ln = ln + 1
+        i = i + 1
+
+
+def lu(v: uint64):
+    d: Array[24, uint8]
+    k: uint32 = 0
+    while k == 0 or v != 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0 and ln < 199:
+        k = k - 1
+        line[ln] = d[k]
+        ln = ln + 1
+
+
+def lflush(fd: int32):
+    sys_write(fd, &line[0], cast[uint64](ln))
+    ln = 0
+
+
+def say(a: Ptr[uint8], b: Ptr[uint8]):
+    ls("rec: ")
+    ls(a)
+    ls(b)
+    ls("\n")
+    lflush(2)
+
+
+# Ctrl-C ends the recording, not the program; any other note does what it
+# does without a handler.
+def on_note(ureg: Ptr[uint32], msg: Ptr[uint8]):
+    if msg[0] == 105 and msg[1] == 110 and msg[2] == 116:       # "interrupt"
+        stop = 1
+        sys_noted(0)
+    sys_noted(1)
+
+
+def le(p: Ptr[uint8], v: uint32, n: uint32):
+    i: uint32 = 0
+    while i < n:
+        p[i] = cast[uint8]((v >> (8 * i)) & 255)
+        i = i + 1
+
+
+def tag(p: Ptr[uint8], t: Ptr[uint8]):
+    i: uint32 = 0
+    while i < 4:
+        p[i] = t[i]
+        i = i + 1
+
+
+# The 44-byte header for `bytes` of samples.
+def header(rate: uint32, ch: uint32, bytes: uint32):
+    tag(&hdr[0], "RIFF")
+    le(&hdr[4], bytes + 36, 4)
+    tag(&hdr[8], "WAVE")
+    tag(&hdr[12], "fmt ")
+    le(&hdr[16], 16, 4)
+    le(&hdr[20], 1, 2)                  # PCM
+    le(&hdr[22], ch, 2)
+    le(&hdr[24], rate, 4)
+    le(&hdr[28], rate * ch * 2, 4)
+    le(&hdr[32], ch * 2, 2)
+    le(&hdr[34], 16, 2)
+    tag(&hdr[36], "data")
+    le(&hdr[40], bytes, 4)
+
+
+# n bytes of `text` start with the word(s) w at i.
+def at(i: uint32, n: uint32, w: Ptr[uint8]) -> uint32:
+    k: uint32 = 0
+    while w[k] != 0:
+        if i + k >= n or text[i + k] != w[k]:
+            return 0
+        k = k + 1
+    return i + k
+
+
+def num(i: uint32, n: uint32) -> uint64:
+    v: uint64 = 0
+    while i < n and text[i] >= 48 and text[i] <= 57:
+        v = v * 10 + cast[uint64](text[i] - 48)
+        i = i + 1
+    return v
+
+
+# What /dev/audioctl says of this recording: the frames lost, and (in
+# bit 63) that the microphone gives no signal.
+def look() -> uint64:
+    fd: int32 = sys_open("/dev/audioctl")
+    if fd < 0:
+        return 0
+    n: uint32 = 0
+    while n < 1600:
+        r: int64 = sys_read(fd, &text[n], cast[uint64](1600 - n))
+        if r <= 0:
+            break
+        n = n + cast[uint32](r)
+    sys_close(fd)
+    v: uint64 = 0
+    mine: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        a: uint32 = at(i, n, "signal none")
+        if a != 0:
+            v = v | 0x8000000000000000
+        a = at(i, n, "\nreader ")
+        if a != 0:
+            mine = 0
+        a = at(i, n, " pid ")
+        if a != 0:
+            mine = cast[uint32](num(a, n) == cast[uint64](sys_getpid()))
+        a = at(i, n, " lost ")
+        if a != 0 and mine != 0:
+            v = v | num(a, n)
+        i = i + 1
+    return v
+
+
+def usage() -> int32:
+    ls("usage: rec [-q] [-2] [-r RATE] [-t SECONDS] -o FILE.wav   (without -t: until Ctrl-C)\n")
+    lflush(2)
+    return 1
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: rec [-q] [-2] [-r RATE] [-t SECONDS] -o FILE.wav   (without -t: until Ctrl-C)\n", 1)
+    out: Ptr[uint8] = cast[Ptr[uint8]](0)
+    rate: uint32 = 44100
+    ch: uint32 = 1
+    quiet: uint32 = 0
+    ms: uint64 = 0
+    timed: uint32 = 0
+    a: int32 = 1
+    while a < argc:
+        s: Ptr[uint8] = cast[Ptr[uint8]](argv[a])
+        if s[0] != 45 or s[1] == 0 or s[2] != 0:
+            return usage()
+        if s[1] == 113:
+            quiet = 1
+        elif s[1] == 50:
+            ch = 2
+        elif a + 1 < argc and (s[1] == 111 or s[1] == 114 or s[1] == 116):
+            a = a + 1
+            v: Ptr[uint8] = cast[Ptr[uint8]](argv[a])
+            if s[1] == 111:
+                out = v
+            else:
+                # a number, for -t with up to three decimals, in thousandths
+                x: uint64 = 0
+                i: uint32 = 0
+                while v[i] >= 48 and v[i] <= 57 and x < 1000000000:
+                    x = x * 10 + cast[uint64](v[i] - 48)
+                    i = i + 1
+                x = x * 1000
+                if i != 0 and v[i] == 46 and s[1] == 116:
+                    i = i + 1
+                    f: uint64 = 100
+                    while v[i] >= 48 and v[i] <= 57:
+                        x = x + cast[uint64](v[i] - 48) * f
+                        f = f / 10
+                        i = i + 1
+                if i == 0 or v[i] != 0:
+                    return usage()
+                if s[1] == 116:
+                    ms = x
+                    timed = 1
+                else:
+                    rate = cast[uint32](x / 1000)
+        else:
+            return usage()
+        a = a + 1
+    if out == cast[Ptr[uint8]](0) or (timed != 0 and ms == 0):
+        return usage()
+    if rate < 8000 or rate > 48000:
+        say("-r 8000..48000", "")
+        return 1
+    ctl: int32 = sys_open_mode("/dev/audioctl", 1)
+    fd: int32 = sys_open("/dev/audio")
+    if ctl < 0 or fd < 0:
+        perror("rec: /dev/audio")
+        return 1
+    ls("rate ")
+    lu(cast[uint64](rate))
+    lflush(ctl)
+    sys_close(ctl)
+    left: uint64 = DATA_MAX / cast[uint64](ch * 2)
+    if timed != 0 and ms * cast[uint64](rate) / 1000 < left:
+        left = ms * cast[uint64](rate) / 1000
+    # the first samples before the file is made: no microphone, no file
+    sys_notify(cast[uint64](&on_note))
+    want: uint64 = 4096
+    if left * 4 < want:
+        want = left * 4
+    n: int64 = sys_read(fd, &inb[0], want)
+    if n <= 0 and stop == 0:
+        perror("rec")                   # "audio: no microphone on this board", "audio: two programs record already"
+        return 1
+    of: int32 = sys_open_write(out)
+    if of < 0:
+        ls("rec: ")
+        ls(out)
+        line[ln] = 0
+        perror(&line[0])
+        return 1
+    header(rate, ch, 0x7FFFFFFF - 36)
+    bad: uint32 = cast[uint32](sys_write(of, &hdr[0], 44) != 44)
+    frames: uint64 = 0
+    written: uint64 = 0                 # bytes of samples in the file
+    on: uint32 = 0
+    peak: int32 = 0
+    while n > 0 and bad == 0:
+        i2: uint32 = 0
+        while i2 + 4 <= cast[uint32](n):
+            w: int32 = cast[int32](cast[int16](cast[uint16](inb[i2]) | (cast[uint16](inb[i2 + 1]) << 8)))
+            if w < 0:
+                w = 0 - w
+            if w > peak:
+                peak = w
+            c: uint32 = 0
+            while c < ch * 2:
+                outb[on + c] = inb[i2 + c]
+                c = c + 1
+            on = on + ch * 2
+            i2 = i2 + 4
+        frames = frames + cast[uint64](i2 / 4)
+        left = left - cast[uint64](i2 / 4)
+        if on == OB:
+            if sys_write(of, &outb[0], cast[uint64](on)) != cast[int64](on):
+                bad = 1
+                break
+            written = written + cast[uint64](on)
+            on = 0
+        if left == 0 or stop != 0:
+            break
+        want = 4096
+        # (up to the end of outb: it is written full)
+        if cast[uint64]((OB - on) / (ch * 2)) * 4 < want:
+            want = cast[uint64]((OB - on) / (ch * 2)) * 4
+        if left * 4 < want:
+            want = left * 4
+        n = sys_read(fd, &inb[0], want)
+    st: uint64 = look()
+    sys_close(fd)                       # the microphone off; the disk may take its time
+    if on != 0 and bad == 0:
+        if sys_write(of, &outb[0], cast[uint64](on)) != cast[int64](on):
+            bad = 1
+        else:
+            written = written + cast[uint64](on)
+    header(rate, ch, cast[uint32](written))
+    if sys_lseek(of, 0, 0) != 0 or sys_write(of, &hdr[0], 44) != 44:
+        bad = 1
+    if sys_close(of) != 0:
+        bad = 1
+    if bad != 0:
+        say(out, ": cannot write it all (is the disk full?)")
+    if n < 0 and stop == 0:
+        perror("rec")
+        bad = 1
+    lost: uint64 = st & 0x7FFFFFFFFFFFFFFF
+    if lost != 0:
+        ls("rec: ")
+        lu(lost)
+        ls(" frames lost: the disk did not keep up\n")
+        lflush(2)
+    if (st >> 63) != 0 and frames != 0:
+        say("the microphone gives no signal (is one wired? docs/boards/teensy41.md 1b)", "")
+    if quiet == 0:
+        fr: uint64 = written / cast[uint64](ch * 2)
+        t: uint64 = fr * 1000 / cast[uint64](rate)
+        ls("rec: ")
+        ls(out)
+        ls(": ")
+        lu(t / 1000)
+        ls(".")
+        lu(t / 100 % 10)
+        lu(t / 10 % 10)
+        lu(t % 10)
+        ls(" s, ")
+        lu(cast[uint64](rate))
+        if ch == 2:
+            ls(" Hz stereo, peak ")
+        else:
+            ls(" Hz mono, peak ")
+        lu(cast[uint64](cast[uint32](peak)))
+        ls(" of 32767\n")
+        lflush(1)
+    return cast[int32](bad)

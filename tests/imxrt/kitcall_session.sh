@@ -14,6 +14,9 @@ fileis() { local i=0; while :; do kc_q=$((kc_q+1)); sh "echo fq-$kc_q; cat /phon
 # seconds measured to their end; quiet(), until no file plays.
 sh 'def measured(s): { f = open("/dev/model/pcm", "w") ; f.write("measure " + str(s)) ; f.close() ; for i in range(3000): { if " left 0\n" in open("/dev/model/pcm").read(): { break } ; sleep 0.02 } }'
 sh 'def quiet(): { for i in range(1500): { if "streams 0\n" in open("/dev/audioctl").read(): { break } ; sleep 0.02 } }'
+# take(name, path): a recording out to the PC (/dev/model/out), its size on
+# the console first, and off the card (which holds one at a time)
+sh 'def take(name, path): { sz = len(open(path, "rb").read()) ; echo "kc-file $name $sz" ; cat $path > /dev/model/out ; rm $path }'
 sh 'mkdir /phone; mount /srv/phone /phone'
 fileis status 'volte yes'
 # phoned has written AT+QDAI (in force at the module's next start); restarted, it is
@@ -35,7 +38,11 @@ fileis call 'state active'
 mlog 'pcm clock 1'
 sh 'measured(10); echo kc-call0; grep "^call " /dev/audioctl; measured(5); echo kc-call; cat /dev/model/pcm; cat /dev/audioctl'
 # `phone mute on`: silence to the modem (the audio driver's, and AT+CMUT)
-sh 'phone mute on; sleep 0.3; measured(1); echo kc-mute; cat /dev/model/pcm; grep "^call " /dev/audioctl; phone mute off'
+# ... while a recorder on the same microphone hears it on (rec, 1.5 s)
+sh 'phone mute on; sleep 0.3; rec -q -t 1.5 -o /sd/c1.wav &; measured(1); echo kc-mute; cat /dev/model/pcm; cat /dev/audioctl; phone mute off; wait; take("c1", "/sd/c1.wav")'
+# a recording in the call, the call measured under it; then no microphone wired
+sh 'rec -t 1.5 -o /sd/c2.wav &; measured(1); echo kc-rec; cat /dev/model/pcm; cat /dev/audioctl; wait; echo kc-recend; cat /dev/audioctl; take("c2", "/sd/c2.wav")'
+sh 'echo mic none > /dev/model/pcm; sleep 0.5; measured(1); echo kc-nomic; cat /dev/model/pcm; cat /dev/audioctl; echo mic tone 1000 > /dev/model/pcm'
 # music under the call: turned down (the call silent meanwhile)
 sh 'echo down silence > /dev/model/pcm; play -q "/sd/music/A long tone.wav" &; sleep 1; measured(1); echo kc-duck; cat /dev/model/pcm; cat /dev/audioctl'
 sh 'quiet()'

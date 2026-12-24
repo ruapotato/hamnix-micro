@@ -73,7 +73,9 @@ integer rate from 8000 to 48000 Hz is exact** (44100: PLL4 677.376 MHz,
 n1 4, n2 15, PJRC's dividers; 48000: 688.128 MHz, 4, 14; 8000: 655.36 MHz,
 8, 40). PJRC uses DENOM 10000 and a rounded NUM. The SAI3, MQS and DMA
 clock gates are set to 11 (on in run and wait modes), so a WFI idle does
-not stop playback; a STOP-mode suspend would. `audio_busy()` says when the
+not stop playback; a STOP-mode suspend would. The microphone's SAI1 divides
+the same PLL4 by the same n1 and n2 (A.12): the rate is then the first
+one's, and PLL4 is powered down by the last of the two. `audio_busy()` says when the
 output runs; power code that wants STOP mode should not enter it then.
 The eDMA and the SAI's registers run on the bus clocks (IPG), which follow
 the core clock; at the slowest level (24 MHz) the DMA's 176 KB/s at
@@ -143,7 +145,11 @@ and takes one command a line:
 | `vol 0..100` | the master volume (a square law: 50 is -12 dB) |
 | `pause`, `resume`, `flush` | every stream (a stream opened after a pause plays: a notification while Music is paused is heard) |
 | `stream ID vol N`, `stream ID pause`, `resume`, `flush` | one stream, ID from the read |
+| `gain 0..100` | the microphone's gain (A.12; a square law: 100 is x 64) |
 | `idle MS` | how long the output runs on silence before it is switched off (default 2000) |
+
+Read, `/dev/audio` is the microphone, and audioctl's last lines are its
+(A.12).
 
 In the Plan 9 way it needs no program: `echo vol 40 > /dev/audioctl`,
 `cat x.raw > /dev/audio`, and two `cat`s at once mix.
@@ -228,6 +234,7 @@ decode.
 | `kitsys` play -s | `play -s 150` on the 44.1 kHz stereo MP3: two thirds of the frames (within 2 %), the left tone still 1000 Hz and the right 441 Hz (WSOLA keeps the pitch) |
 | `kitsys` Audiobooks | 37 checks: [`flick-micro.md`](flick-micro.md), 6c |
 | `kitsys` mixer (A.11) | three streams (`play`s of 44.1 kHz noise) started one after another: every captured frame their exact sum, through one, two, three, two and one streams; two loud ones: the sum clipped to 16 bits; master `vol 50` and `stream ID vol 50` on a resampled 22.05 kHz stream while it plays, then `stream ID pause`: each at its gain exactly, then silence; a 22.05 kHz `play` over a 44.1 kHz one: the frames equal to the interpolation computed in Python; no underrun added; `/dev/audioctl`'s stream lines; flick's notification chime over Music (part `notify`: its two notes over the music's tone) |
+| `drvtest`, `kitrec` and `kitcall` | the microphone (A.12) and a call's sound (A.13) |
 | `tests/imxrt/audioload.sh` | the costs below, under `-icount` |
 
 The data paths that matter (DMA half buffers, the ring's wrap, the
@@ -495,32 +502,124 @@ has ended and its ring has played out.
   stream classes (a notification that pause does not hold); a mixer page
   in flick.
 
-### A.12 Recording: the design for v2's microphone (not built)
+### A.12 Recording (built 2026-12-23, emulator only)
 
-The v1 tablet has no microphone, so nothing of this is built. Plan 9's
-`/dev/audio` records when it is read; this is how v2's microphone (an I2S
-MEMS microphone such as the ICS-43434 on SAI1's receiver, or a PDM one on
-SAI1 with the decimation in software, as PJRC's `AudioInputPDM` does) is
-to slot in without a new file:
+**No microphone is wired yet**: everything here has run only against
+register models and in the kit's emulator. The part to buy and its three
+signal wires: [`boards/teensy41.md`](boards/teensy41.md) 1b.
 
-- **An open for reading is a capture stream**, as an open for writing is a
-  playing one: its own ring (from the arena, like a further stream's),
-  filled by the receiver's eDMA interrupt (its own channel) through
-  `audio_capture(src, frames)`, the mirror of `audio_fill`; the board
-  gives a source as it gives the sink (`start(rate)`, `stop()`).
-- **Format and rate** as for writing: signed 16-bit little-endian stereo
-  (a mono microphone in both channels), at the reading process's `rate`;
-  the microphone runs at the output's rate when both run (one PLL4, A.2)
-  and a reader at another rate is resampled, as a player is.
-- **A reader that falls behind loses frames**, counted (`overruns`); the
-  interrupt never waits. A read waits for frames as a write waits for
-  room.
-- **audioctl** gains `in recording|off rate R gain G overruns N` on the
-  device and `gain 0..100` (the microphone's, a square law as `vol`);
-  stream lines say `in` or `out`.
-- **Left**: the microphone itself (v2 hardware), the SAI receiver and
-  its DMA channel, echo (the speaker into the microphone) and a `rec`
-  program (`rec -o x.wav -t SECONDS`).
+```
+ microphone --I2S, 24 bits in the left one of two 32-bit slots--> SAI1 receiver, data channel 1 (the clocks' master, 64 fs)
+     --eDMA ch 3, 32 bits a request--> mic_buf 2 x 128 --interrupt each 2.9 ms--> cap_in: offset off, `gain`, cut to 16 bits
+        --> a call, while one is on (call_up_in, A.13)
+        --> each reader's ring (32768 samples, 0.74 s at 44.1 kHz), at the reader's rate --> read(/dev/audio)
+```
+
+| Piece | File | |
+|--|--|--|
+| readers, gain, resampling, overruns, `gain`, audioctl's `in` and `reader` lines | `drivers/audio/capture.ad` | board-independent; the board gives a source (`cap_init`: start(rate), stop()) that calls `cap_in` |
+| `/dev/audio`'s read, one clock with the output | `drivers/audio/audio.ad` (`_au_rd`, `_mic_up`) | |
+| SAI1, eDMA channel 3 (IRQ 3), PLL4 shared (`pll4_get`, `pll4_put` in `mqs.ad`) | `soc/imxrt1062/mic.ad`, `soc/imxrt/sai.ad` (`sai_mic_*`) | values as PJRC's I2S input |
+| pins 21, 20, 6 | `boards/teensy41/mic.ad` | untouched until the first recording or call; `T41_MIC` 0 leaves it out |
+| `rec` | `user/progs/rec.ad` | |
+
+- **`rec [-q] [-2] [-r RATE] [-t SECONDS] -o FILE.wav`** records 16-bit
+  PCM, mono (the tablet has one microphone; `-2`: both channels, the same)
+  at 44100 Hz or RATE, for SECONDS (`2.5`) or until Ctrl-C. `play` and a
+  PC read it. The file is whole after the time, after Ctrl-C and when the
+  card is full; a `rec` that was killed leaves a header that says "to the
+  end of the file", and `play` plays what is there. At the end it says how
+  long and how loud (`peak N of 32767`), how many frames were lost if any,
+  and `the microphone gives no signal` if it heard nothing at all.
+- **An open that reads is a capture stream**, as one that writes is a
+  playing one: `cat /dev/audio > x.raw` records, signed 16-bit
+  little-endian stereo (the one microphone in both channels), at the
+  reading process's `rate`. Two at once, each with its own ring and rate;
+  a third is refused (EBUSY, "two programs record already"), as is a board
+  without a microphone (ENODEV). A read of up to 1024 frames comes back
+  full; it waits for them.
+- **The microphone runs from the first read to the last close**, and the
+  close comes with the end of a process, killed or not. A reader through
+  the shell's redirection (`head -c 4000 < /dev/audio`), which has no open
+  file of its own, is found ended by the interrupt within 0.2 s. The first
+  50 ms after a start are dropped (the microphones take 20 to 50 ms to
+  wake).
+- **A reader that falls behind loses frames**, counted; the interrupt
+  never waits, and what is in the ring stays whole (the newest are lost,
+  not the oldest, so there is one gap where the reader fell behind).
+- **`gain 0..100`** to `/dev/audioctl`, a square law as `vol`: 100 is x 64
+  (+36 dB), 50 x 16, 40 (the default) x 10.2, 12 or 13 about x 1. The
+  microphones' full scale is 120 dB of sound, so speech at arm's length
+  (about 60 dB) is 60 dB below it; the gain is put on the 24-bit sample,
+  before it is cut to 16. The default is a guess until one is heard.
+- **`/dev/audioctl`** ends with a line for the microphone and one per
+  reader:
+
+  ```
+  in recording rate 44100 gain 40 peak 10005 signal yes readers 1 overruns 0 errors 0 starts 1
+  reader 2 pid 31 rate 16000 queued 128 overruns 0 lost 0 read 44032
+  ```
+
+  `in`: `recording`, `off`, or `none` on a board without one; `peak`: the
+  loudest sample since the last read (a meter that needs no ears);
+  `signal none`: the last quarter of a second was one unchanging value.
+- **Nothing wired**, or wired wrong, gives one value for ever: silence at
+  the right rate (the Teensy makes the clocks), so nothing waits; `rec`
+  and `signal none` say so. If the interface itself gives no samples for a
+  second a read fails (EIO) instead of waiting.
+- **One clock.** SAI1 and SAI3 divide the one PLL4 by the same two
+  dividers, so microphone and output run at one rate, whichever started
+  first, and never drift apart. PLL4 can give SAI1 every rate the output
+  has, but the microphones want a bit clock of 2.048 MHz or more, 32 kHz x
+  64: so while the microphone runs the rate is 44.1 to 48 kHz, as in a
+  call. An output at a lower rate (a 22.05 kHz book) is started again at
+  that rate when a recording begins, a gap of about 0.2 s in the music and
+  no underrun, and streams are resampled meanwhile; the output's own rate
+  comes back with the next file after it. With the output off the
+  microphone runs at the reader's rate, or at 48 kHz for a reader at a
+  whole fraction of it (8, 12, 16, 24 kHz), or at 44.1 kHz.
+- **Resampling**: up by linear interpolation as the mixer's; down each
+  frame is the mean of the samples over its time, which is only a mild
+  low-pass (a 6 kHz tone read at 8 kHz comes out folded, 11 dB down). For
+  speech to be kept, record at 44100.
+- **In a call** the microphone goes to the modem by itself, and a
+  recording works at the same time, from the same samples, whichever began
+  first. It has the microphone only, not the other side; `call mute` does
+  not silence it.
+- **CPU** (`/dev/model/pcm benchin`, `-icount`): 4.4 M instructions a
+  second with one reader at 44.1 kHz, 4.6 M with one at 16 kHz: **0.8 % of
+  600 MHz**. The interrupts' entry (344 a second) is not in it.
+- **Memory** (Teensy): 2.2 KB of kernel data, 64 KB of program memory
+  (PSRAM first; less when memory is short, 8 KB at least) for each reader
+  while it reads, no kernel heap; 11 KB more kernel code; `rec` 5.6 KB of
+  flash, 14 KB of data and its stack while it runs.
+- **Tests.** `tests/imxrt/drvtest.sh` (`test_mic`, 18 checks): SAI1, the
+  pins, the eDMA against a model of the receiver and the microphone
+  (`tests/imxrt/models/sai_mic_model.ad`); one PLL4 with the output at 641
+  rates from 32 to 48 kHz, started and stopped in either order; a tone on a
+  large offset at four reader's rates, to the frame; a fold; clipping;
+  nothing wired; a full ring. `tests/imxrt/kitrec.sh` (`make test-teensy`,
+  27 checks): the kit's system with `rec`, `cat` and the shell, the files
+  read back out of the emulator and opened with Python's `wave`: length to
+  the frame, 1000 Hz, its level, no step a sine has not; Ctrl-C; a killed
+  recorder; a full card; two recorders and a third; a reader that stops;
+  music and a call's sound under a recording; nothing wired; a clock that
+  stands. `tests/imxrt/kitcall.sh`: the call's uplink through this driver,
+  a recording in the call. Output, microphone and modem run on one
+  emulated timer, and time is counted in its frames.
+
+**Where the build went another way than the design** (of 2026-12-13):
+a reader's line in audioctl is `reader ...`, not a `stream ...` line with
+`in` or `out` in it, so that what reads the players' lines (Music) is not
+told of recorders; these lines come last, after the players'. The down
+resampling is a mean, not interpolation. The rest is as designed.
+
+**Known risk, not solved: echo.** With the loudspeaker on, the microphone
+hears it, and in a call the other side hears itself. Nothing here cancels
+it; headphones avoid it, `call vol` lower helps, and the module's own echo
+canceller may act on its PCM path ([`phone.md`](phone.md) 13 C). **Left**:
+the hardware; noise suppression; a level that follows the voice; a
+recorder app in flick.
 
 ### A.13 Call audio: path A built (2026-12-23, emulator only)
 
@@ -530,8 +629,8 @@ the chime, and the microphone goes to the modem. **Path A below is built
 and tested in the emulators** (`drivers/audio/call.ad`,
 `soc/imxrt1062/pcm.ad`, `soc/imxrt/sai.ad`'s receiver and slave mode, the
 Teensy's pins in `boards/teensy41/modem.ad`); no modem is here yet (the
-EG25-G Mini PCIe card, about a month away), the v1 tablet has no
-microphone, and nothing of it has run on a chip. Path B (analogue, through
+EG25-G Mini PCIe card, about a month away), nor a microphone (its driver
+is A.12), and nothing of it has run on a chip. Path B (analogue, through
 a codec) stays a design, after it. The design as it was written before the
 build is kept at the end of this section, with where the build went
 another way and why.
@@ -547,7 +646,7 @@ clock's master (its default); the Teensy's SAI2 is the slave both ways.
  modem PCM_OUT --SAI2 RX (slave, synchronous to TX)--eDMA ch 1--> pcm_rx 2 x 32
      --interrupt each 4 ms--> call_down --> the down ring (512 frames) --audio_fill: call_tick + call_mix,
      interpolated 8 kHz -> the output's rate, at `call vol`, summed with what plays (turned down to `call duck`)--> SAI3/MQS
- microphone (a board's, call_mic; none on v1) --call_up_in, blocks at the output's rate--> 47-tap low-pass,
+ microphone (A.12: cap_in, SAI1) --call_up_in, blocks at the output's rate--> 47-tap low-pass,
      linear interpolation to 8 kHz --> the up ring (512) --call_up_take--> pcm_tx 2 x 32 --eDMA ch 2--> SAI2 TX --> modem PCM_IN
 ```
 
@@ -610,12 +709,11 @@ clock's master (its default); the Teensy's SAI2 is the slave both ways.
   (-55 dB). Then linear interpolation between two filtered samples at the
   fractional position. Up-sampling 8 kHz to the output is the mixer's
   linear interpolation (its images above 4 kHz not filtered).
-- **No microphone yet.** v1 has none; without one (or muted) silence goes
-  up, and nothing is counted dry. A board with one gives `call_mic(start,
-  stop)`: started at the output's rate, its interrupt hands `call_up_in`
-  blocks of mono samples of any size (A.12's capture side, when it is
-  built, is that interrupt). Tested with a model microphone (a tone and a
-  marker) in the driver test and the kit's emulator.
+- **The microphone** is A.12's (since 2026-12-23, later the same day): on
+  by itself in a call, at the output's rate, its interrupt handing
+  `call_up_in` blocks of 128 samples (`call_mic(start, stop)`). Muted, or
+  on a board without one (`mic none`), or with nothing wired, silence goes
+  up and nothing is counted dry.
 - **Latency** (a marker after silence, the modem's frame to the output's
   pin, and the microphone's sample to the modem): 21.6 / 22.2 ms in the
   driver test, 21.1 / 21.4 ms in the kit's emulator (its clocks tick every
@@ -660,7 +758,8 @@ clock's master (its default); the Teensy's SAI2 is the slave both ways.
   figure read as sync early, data on the rising edge); `peak` in the call
   line is the loudest sample each way since the line was last read, a
   meter that needs no ears. [`phone.md`](phone.md) 13 C.
-- **Not done**: echo cancellation (the loudspeaker into the microphone),
+- **Not done**: echo cancellation (the loudspeaker into the microphone:
+  the other side hears itself; A.12),
   noise suppression, sidetone (the module's `AT+QSIDET` may do it on its
   side), 16 kHz (wideband: only for Quectel's ALC5616 codec, the manual's
   note 6), a better up-sampler than linear, the FIR in the M7's DSP
@@ -676,9 +775,9 @@ clock's master (its default); the Teensy's SAI2 is the slave both ways.
    is an interrupt with no process or open file (what a stream is keyed
    by), and it needs the steering, which a stream does not have. Its
    volume is `call vol`.
-2. *"The microphone is A.12's capture side."* A.12 is not built (no
-   microphone on v1): `call.ad` has a small interface of its own
-   (`call_mic`, `call_up_in`), which A.12's capture interrupt will feed.
+2. *"The microphone is A.12's capture side."* A.12 was not built yet:
+   `call.ad` has a small interface of its own (`call_mic`, `call_up_in`),
+   which A.12's capture interrupt now feeds.
 3. *"The two clocks ... steered by the ring's fill."* A proportional
    control alone settles off the target by about 3 frames per 200 ppm and
    was too slow or too jumpy for the kit's emulated clocks: built as a

@@ -585,6 +585,22 @@ def _fat_is_cardfs(rel: Ptr[uint8]) -> uint32:
     return cast[uint32](rel[i] == 0)
 
 
+# Is the file on the card whose first cluster is `cluster` open for reading?
+# Such a descriptor reads by the file's clusters (OF_FAT: aux0), not by its
+# name: were the file removed under it, its clusters would be free, the
+# next file made would be given them, and the descriptor would read that
+# file's bytes (2026-12-24: so it was).  fs_lock held.
+def _fat_read_open(cluster: uint64) -> uint32:
+    if cluster < 2:
+        return 0
+    i: uint32 = 0
+    while i < VFS_NR_OPEN:
+        if ofiles[i].refs != 0 and ofiles[i].kind == OF_FAT and ofiles[i].slot == fat_gen and ofiles[i].aux0 == cluster:
+            return 1
+        i = i + 1
+    return 0
+
+
 def _fat_cardfs_busy() -> int32:
     return _err(EBUSY, "hamnix.fs is mounted at /n/card (echo hmfs unmount > /dev/sd/ctl)")
 
@@ -3470,8 +3486,13 @@ def vfs_unlink(path: Ptr[uint8]) -> int32:
                 rc = _err(ENOTEMPTY, "directory not empty")
             elif rd != 0:
                 rc = _err(ENOENT, "FAT: cannot remove the directory")
-        elif fat_delete(_pc(frel)) != 0:
-            rc = _err(ENOENT, "file does not exist")
+        else:
+            ucl: uint64 = 0
+            usz: uint64 = 0
+            if fat_lookup(_pc(frel), &ucl, &usz) != 0 and _fat_read_open(ucl) != 0:
+                rc = _err(EBUSY, "file is open")
+            elif fat_delete(_pc(frel)) != 0:
+                rc = _err(ENOENT, "file does not exist")
         mutex_unlock(&fs_lock)
         return rc
     if _kind(&canon[0]) == FS_KIND_9P:

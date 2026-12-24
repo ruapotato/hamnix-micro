@@ -1531,7 +1531,9 @@ names, also new ones (`mkdir` took 8.3 names only until 2026-12-11); a
 listing does not show a directory's `.` and `..` entries. An empty
 directory is removed with `rmdir` (or `rm`), a directory and what it holds
 with `rm -r` (2026-12-12; `rm -f` says nothing about a name that is not
-there). There is no rename. **The card may be pulled out, put in and
+there). There is no rename. A file that a program has open for reading is
+not removed ("file is open", as in `/` and on the flash; 2026-12-24: it
+was, and the reader then read the bytes of the next file made). **The card may be pulled out, put in and
 changed while the system runs** (2026-12-12; it was read once, at boot):
 `/sd` is a name from the boot on where the board has a socket, it answers
 "no card in the socket" while the socket is empty, and a card put in is

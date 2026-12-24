@@ -381,7 +381,9 @@ INVALID COMMAND OPERATION CODE (how a PC learns what a disk cannot do; the
 ATA pass-through probes of udisks get this). An IN data stage the command
 does not fill is padded with zeros and its residue reported in the CSW
 (BOT 6.7.2), instead of stalling: the endpoint interface has no stall for
-programs. GET_MAX_LUN (one unit) and the bulk-only reset are answered by
+programs. An OUT data stage longer than a WRITE's blocks is read to its
+end and dropped, its residue reported (2026-12-24; until then the rest
+stayed unread and was taken for the next command block). GET_MAX_LUN (one unit) and the bulk-only reset are answered by
 the kernel; the reset ends a transfer under way with EPIPE and usbdisk
 waits for the next command.
 

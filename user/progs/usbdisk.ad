@@ -305,6 +305,11 @@ def command(fd: int32, dlen: uint32, din: uint32, done: Ptr[uint32]) -> uint32:
             return fail(7, 0x27)            # DATA PROTECT, WRITE PROTECTED
         e: uint32 = wr_blocks(fd, lba, cnt)
         done[0] = cnt * 512
+        if dlen > cnt * 512:
+            # the host sends more than the command's blocks: the rest is
+            # read and dropped (the residue says so), or it would be taken
+            # for the next command block
+            drain(fd, dlen - cnt * 512)
         if e != 0:
             return fail(3, 0x0C)            # MEDIUM ERROR, WRITE ERROR
         return 0

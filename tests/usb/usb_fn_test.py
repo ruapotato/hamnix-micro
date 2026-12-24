@@ -477,6 +477,18 @@ try:
     _, st, _ = bot(D, bytes([0x2A, 0, 0, 0, 0, 20, 0, 0, 2, 0]), 1024, False, pat)
     back, st2, _ = bot(D, bytes([0x28, 0, 0, 0, 0, 20, 0, 0, 2, 0]), 1024, True)
     check(st == 0 and st2 == 0 and back == pat, "drive: WRITE (10) of two blocks, READ (10) gives them back")
+    # a WRITE (10) of one block whose data stage is longer than the block
+    # (a host may say more than the command takes), and what follows the
+    # block looks like a command block: a WRITE (10) of block 21.  The
+    # block is written, the rest is read and dropped as the data it is
+    # (the residue says 31), block 21 is as it was, and the next command
+    # block is answered.  (Until 2026-12-24 the rest stayed unread and was
+    # taken for the next command.)
+    pat2 = bytes((i * 5 + 1) & 0xFF for i in range(512))
+    fake = struct.pack("<IIIBBB", 0x43425355, 0x7777, 512, 0, 0, 10) + bytes([0x2A, 0, 0, 0, 0, 21, 0, 0, 1, 0]).ljust(16, b"\0")
+    _, st, res = bot(D, bytes([0x2A, 0, 0, 0, 0, 20, 0, 0, 1, 0]), 512 + 31, False, pat2 + fake)
+    back, st2, _ = bot(D, bytes([0x28, 0, 0, 0, 0, 20, 0, 0, 2, 0]), 1024, True)
+    check(st == 0 and res == 31 and st2 == 0 and back == pat2 + pat[512:], "drive: a WRITE (10) whose data goes on past its block with what looks like a command: the block written, the rest dropped (residue 31), block 21 untouched, the next command answered (%r %r %r)" % (st, res, st2))
     _, st, _ = bot(D, bytes([0x00] + [0] * 5), 0, False)
     check(st == 0, "drive: TEST UNIT READY passes")
     _, st, _ = bot(D, bytes([0xA1] + [0] * 11), 0, False)

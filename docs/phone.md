@@ -76,6 +76,7 @@ files mounts it (`mount /srv/phone /phone`, after `mkdir /phone`); `phone`,
 | `/phone/ctl` | the list of commands | one command a write (below); a command that cannot be done fails with the reason as the write's error (`echo dial 1 > /phone/ctl` prints it) |
 | `/phone/status` | the modem and the network, a `key value` line each (below) | |
 | `/phone/call` | the call now (below) | |
+| `/phone/gps` | where the tablet is, by the modem's satellite receiver (`gps on` in `ctl`; section 8): one line, `fix LAT LON ALT HDOP TIME` (degrees with five decimals, south and west negative; metres above the sea; the horizontal dilution of precision; seconds since 1970 UTC, 0 unknown), `nofix`, or `off`. The modem is asked when the file is read from its start, and the read waits for its answer; a read within 5 s of an answer gets that answer; nothing is asked while the receiver is off | |
 | `/phone/event` | **waits** until something happens, then gives one line (below); a reader gets what happened since it opened the file, eight events back at most | |
 | `/phone/log` | the calls made, taken and missed, a line each, oldest first: `TIME KIND NUMBER SECONDS` | |
 | `/phone/sms/log` | every message, a line each, oldest first: `ID FLAG TIME NUMBER TEXT` | |
@@ -104,6 +105,7 @@ files mounts it (`mount /srv/phone /phone`, after `mkdir /phone`); `phone`,
 | `restart` | the modem restarts | `AT+CFUN=1,1` |
 | `volte on\|off\|auto` | VoLTE forced on, forced off, or as the carrier profile says; kept by the modem, in force after `restart` (Quectel only) | `AT+QCFG="ims",1\|2\|0` |
 | `profile NAME\|auto` | the carrier profile (an "MBN file", `Commercial-TMO_VoLTE`), or the modem's own choice by the SIM; in force after `restart` (Quectel only) | `AT+QMBNCFG="AutoSel",0`, `"Deactivate"`, `"Select","NAME"`; `"AutoSel",1` |
+| `gps on\|off` | the modem's satellite receiver; it stays as asked across a restart of the modem; `/phone/gps` says where it is (Quectel only) | `AT+QGPS=1`, `AT+QGPSEND` |
 | `ussd CODE` | a code for the network (`*100#`); its answer is an event and a notification | `AT+CUSD=1,"<code>",15` |
 | `pin CODE` | the SIM's PIN | `AT+CPIN="<code>"` |
 
@@ -122,6 +124,7 @@ airplane off           on | off
 store ok               ok | full: the modem's own message store (a message that cannot be kept here stays there)
 profile Commercial-TMO_VoLTE   Quectel only: the carrier profile that is selected (- when none is)
 pcm 3,0,0,4,0,0,1,1    Quectel only: the digital audio interface, AT+QDAI?'s answer (section 7); - when the card has none
+gps off               Quectel only: the satellite receiver, on or off (gps on in ctl; /phone/gps)
 unread 2               messages in the log that were not read
 missed 1               calls missed since `seen` was last written to ctl
 ```
@@ -737,7 +740,8 @@ list `AT+CMUT`.
 
 From Quectel's **"EC2x&EG9x&EG2x-G&EM05 Series AT Commands Manual" V2.0**
 (2021-02-24; **[AT]**) and **"... QCFG AT Commands Manual" V1.0**
-(2022-05-30; **[QCFG]**), read from copies in the agents' scratch folders
+(2022-05-30; **[QCFG]**), and for the satellite receiver its **"EC2x&EG9x&EG2x-G&EM05 Series
+GNSS Application Note" V1.3** (2020-09-04; **[GNSS]**), read from copies in the agents' scratch folders
 (not in this repository: Quectel's documents are theirs; the sections are
 named so that anyone's copy will do). Every one is in `vq_*` of
 `lib/phone/at.ad`, and answered by the personality `quectel` of
@@ -769,7 +773,7 @@ named so that anyone's copy will do). Every one is in `vq_*` of
 | restart | `AT+CFUN=1,1`; airplane mode `AT+CFUN=4`, `=1` | [AT] 2.22 | `restart`, `airplane` |
 | what it says when it starts | `RDY`, `+CFUN: 1`, `+CPIN: READY`, `+QIND: SMS DONE`, `+QIND: PB DONE` (and `+QUSIM: 1`) | [AT] 15.6, table 24 | read at any time |
 | the message store | `AT+CPMS="ME","ME","ME"`; `+CPMS: "ME",0,255,...` in its example | [AT] 9.4 | set-up |
-| GNSS | not used: `AT+QGPS=1`, `AT+QGPSLOC=0`, `AT+QGPSEND`; NMEA goes to the USB port unless `AT+QGPSCFG="outport","uartdebug"` | Quectel's GNSS Application Note V1.3, 2.4 to 2.6, 2.2.1 | never (section 10) |
+| the satellite receiver | `AT+QGPS=1` (stand-alone, fixing until turned off; "the configurations will not be saved": on again after a restart of the module); `AT+QGPSEND`; `AT+QGPSLOC=2` -> `+QGPSLOC: <UTC>,<latitude>,<longitude>,<HDOP>,<altitude>,<fix>,<COG>,<spkm>,<spkn>,<date>,<nsat>`, UTC `hhmmss.sss`, the date `ddmmyy`, mode 2's latitude and longitude `(-)dd.ddddd`, `(-)ddd.ddddd`; errors `+CME ERROR:` 504 session is ongoing (on already), 505 session not active (off), 516 not fixed now. Every field that goes into `/phone/gps` must be a number (digits, a point, a minus) or the line is `nofix`. NMEA sentences go to the USB port unless `AT+QGPSCFG="outport","uartdebug"`: not used | Quectel's **"EC2x&EG9x&EG2x-G&EM05 Series GNSS Application Note" V1.3** (2020-09-04; **[GNSS]**) 2.4, 2.5, 2.6, chapter 4, 2.2.1 | `gps on\|off`; a read of `/phone/gps` |
 
 SIMCom's (SIM7500 and SIM7600 series AT command manual V2.00) stay as they
 were, for a module that is not the one chosen: `VOICE CALL: BEGIN` / `END`,
@@ -839,8 +843,8 @@ from the device's, from the same specifications.
 | Test | Where | What |
 |--|--|--|
 | `tests/phone/smspdu.py` | `make test` | the PC's codec: known PDUs, packing, round trips of every kind of text (36 checks) |
-| `tests/phone/host_test.py` | `make test` | `lib/phone` compiled for the PC (`tests/phone/host.sh`), the modem at its other end, in a time of the test's own. The codec: known PDUs, and 317 texts encoded and decoded by both sides, byte for byte. 89 checks of scenarios on the generic modem: calls both ways and every way they end, messages (alphabets, parts in any order, a part that never comes, `+CMT`, a full store at the start, a message that cannot be kept), garbage, a lost command, a slow modem, answers a byte at a time, a restart in a call and a silent one, no modem, no SIM, a PIN, no service, roaming, power off and on, both vendors. **On each of the three personalities** (31 checks each): a call out with the list asked for at the modem's reports and every 10 s (Quectel: 4 to 10 times in 35 s) or every second (the others), calls in answered, missed and declined, messages of every kind, the network's time, a restart in a call, the SIM out and in, service lost and found within 5 s, airplane mode, a raw command. **A second call** on two of them (11 each): declined, taken, the first hung up, the caller giving up. **The EG25-G's own** (31): the port of unsolicited lines, nothing asked for 280 s and one round at 300, a signal change with no command, `+CREG: 0` with `+CEREG: 1`, the data connection in the list, a restart's lines and the set-up made once more after `SMS DONE`, VoLTE and the carrier profile across restarts, the SIM's own report, the store full and emptied, power down with and without `POWERED DOWN`, no time from the network yet. **1000 fuzzed runs** on a personality drawn each time: noise and unsolicited lines between the lines of every answer, lost commands and restarts at random, calls and messages both ways; afterwards every message that came is there once and whole, every message sent went out once or was said to have failed, no call is left and the status is the modem's |
-| `tests/phone/phone_test.py` | `make test` (the generic modem), `make test-m4` (**the EG25-G**) | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, the clock set from the network's time, `phone at`, calls, the missed count and `seen`, a second call declined, airplane mode, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept; the system suspended: a call and a message end the sleep and are there, also when the suspend begins in the middle of one of the modem's lines; 9P written by hand to `/srv/phone` (`p9test -x phone ctl`: a walk of 200 names, a write cut off before its count) refused, phoned serving on (52 checks) |
+| `tests/phone/host_test.py` | `make test` | `lib/phone` compiled for the PC (`tests/phone/host.sh`), the modem at its other end, in a time of the test's own. The codec: known PDUs, and 317 texts encoded and decoded by both sides, byte for byte. 89 checks of scenarios on the generic modem: calls both ways and every way they end, messages (alphabets, parts in any order, a part that never comes, `+CMT`, a full store at the start, a message that cannot be kept), garbage, a lost command, a slow modem, answers a byte at a time, a restart in a call and a silent one, no modem, no SIM, a PIN, no service, roaming, power off and on, both vendors. **On each of the three personalities** (31 checks each): a call out with the list asked for at the modem's reports and every 10 s (Quectel: 4 to 10 times in 35 s) or every second (the others), calls in answered, missed and declined, messages of every kind, the network's time, a restart in a call, the SIM out and in, service lost and found within 5 s, airplane mode, a raw command. **The satellite receiver** (11): on, no fix, a fix north and south, lines that are no `+QGPSLOC`, on when it is on, the module restarting, the receiver off behind phoned's back, off; refused on a modem that is not Quectel's. **A second call** on two of them (11 each): declined, taken, the first hung up, the caller giving up. **The EG25-G's own** (31): the port of unsolicited lines, nothing asked for 280 s and one round at 300, a signal change with no command, `+CREG: 0` with `+CEREG: 1`, the data connection in the list, a restart's lines and the set-up made once more after `SMS DONE`, VoLTE and the carrier profile across restarts, the SIM's own report, the store full and emptied, power down with and without `POWERED DOWN`, no time from the network yet. **1000 fuzzed runs** on a personality drawn each time: noise and unsolicited lines between the lines of every answer, lost commands and restarts at random, calls and messages both ways; afterwards every message that came is there once and whole, every message sent went out once or was said to have failed, no call is left and the status is the modem's |
+| `tests/phone/phone_test.py` | `make test` (the generic modem), `make test-m4` (**the EG25-G**) | phoned in the system, the modem on `/dev/eia2`: the files, `phone` and `sms`, the clock set from the network's time, `phone at`, calls, the missed count and `seen`, a second call declined, airplane mode, messages, events, marking and deleting, phoned killed and started again (a queued message is sent), the modem restarting, a restart of the whole system with the card kept; the system suspended: a call and a message end the sleep and are there, also when the suspend begins in the middle of one of the modem's lines; 9P written by hand to `/srv/phone` (`p9test -x phone ctl`: a walk of 200 names, a write cut off before its count) refused, phoned serving on; `/phone/gps` (the EG25-G: on, no fix, a fix, three reads one question, 5 s later another, off; the generic modem: refused with the reason) (54 checks) |
 | `tests/phone/biglog_test.py` | `make test`, `make test-m4` | section 5a: phoned on a log of 1000 messages (the conversations, a conversation's places, how long each takes against reading the whole log), and the emulator stopped dead three times while 40 messages are being taken from the modem (10 checks) |
 | `tests/imxrt/drvtest.sh` (`test_eia`) | `make test-teensy` | the Teensy's line driver against the LPUART's register model: start, receive, an overrun of the FIFO, a full ring, RTS at three quarters and a half, the transmit ring and its interrupt, CTS away and back, another baud rate, the ring line's count (16 checks; the pin's falling-edge interrupt against the GPIO model: `test_gpio`) |
 | `tests/imxrt/drvtest.sh` (`test_pcm`) | `make test-teensy` | the call's sound on SAI2 against its register model and the eDMA model: set-up, whole calls with the clocks 200 ppm apart, the latency, the low-pass, mute, the bit-timing knobs, a call's 2^32nd microphone sample (14 checks; [`audio.md`](audio.md) A.13) |
@@ -890,15 +894,14 @@ the message store reused before its clearing was confirmed.
   USB is the better end (speed, and the modem's audio over USB becomes
   possible); PPP needs no host stack. phoned's part either way is small:
   `data on|off` in `/phone/ctl`, the APN, and the state in `/phone/status`.
-- **GNSS.** The EG25-G has a receiver (Quectel's GNSS application note
-  V1.3: `AT+QGPS=1` turns it on, `AT+QGPSLOC=0` gives a fix or an error,
-  `AT+QGPSEND` turns it off; its NMEA sentences go to a USB port unless
-  `AT+QGPSCFG="outport","uartdebug"`). The design, not built: `gps on|off`
-  in `/phone/ctl`, and `/phone/gps` read as one line (`fix LAT LON ALT
-  HDOP TIME` or `nofix`) from `AT+QGPSLOC` asked when the file is read, no
-  more often than every 5 s; nothing asked while it is off. The antenna
-  connector is the card's third (GNSS); an active antenna needs the
-  module's bias, another setting to find.
+- **GNSS: built 2026-12-24, emulator only** (`gps on|off` in `/phone/ctl`,
+  `/phone/gps`, `phone gps`: sections 2 and 8; `AT+QGPSLOC=2`, whose
+  degrees need no arithmetic here, where the design said `=0`). Left: the
+  card on the bench (section 13 D): the antenna connector is the card's
+  third (GNSS), and an active antenna needs the module's bias, a setting
+  the application note at hand does not have; assisted start (the note's
+  `AT+QGPS=2` and its SUPL and XTRA commands), the speed and course the
+  line also carries, the system's clock from the satellites, a map.
 - **flick**: lists that follow the finger while it moves (they move when
   it lifts: a flick, not a drag), conference calls and holding a call, the
   ring silenced by a key, a ring tone from a file, a softer sound for a
@@ -940,7 +943,13 @@ driver 8.6, phoned 16.5, flick 9.5, the glyphs 1.6, `phone` 0.4); a board
 without a modem pays that and nothing else. The 15 KB of kernel heap
 are a tenth of what the Teensy has (160 KB): 6 KB of it is the reader
 thread, which a read of the serial line that does not wait would save. On
-the QEMU boards, which copy programs into RAM, phoned's block is 64 KB.
+the QEMU boards, which copy programs into RAM, phoned's block is 96 KB on
+the M7 machine and 112 KB on the M4 (2026-12-24, `make test` prints it: the
+satellite receiver took the M4 build over one of the arena's 16 KB steps;
+it was 64 KB on 2026-12-15). The satellite receiver costs 3.3 KB of
+phoned's flash and 280 bytes of its memory on the Teensy (text 60,782 ->
+64,036 bytes, data and bss 23,980 -> 24,268), and nothing of the modem
+while it is off.
 The QEMU boards' serial driver is polled: an idle system with phoned
 waiting on the line wakes 230 times a second there (1000 before the
 driver learnt to look less often at a silent line); the Teensy's is
@@ -1022,7 +1031,7 @@ return window).
 | 18 | `AT+QURCCFG="urcport","all"` | `OK`: unsolicited lines now come out of the UART **and** this USB port, so the PC can watch what the Teensy gets | |
 | 19 | leave it registered two hours; step 10 at 30, 60 and 120 minutes | no `+CEREG: 3` (denied); the calls connect | `VOICE.md`'s stop rule |
 
-Not on the first day: `AT+QSCLK=1`, GNSS. The call's sound is part C
+Not on the first day: `AT+QSCLK=1`, the satellite receiver (part D). The call's sound is part C
 (phoned sets `AT+QDAI` by itself; on the PC it can be tried first, C 1).
 
 
@@ -1111,3 +1120,19 @@ between calls; the exact edge and sync timing; whether `AT+CLVL` and
 network's speech is at PCM_DOUT (`call vol` and the master volume to
 taste); whether the card's own echo canceller (`AT+QEEC`, `AT+QAUDMOD`)
 acts on the PCM path (M6).
+
+### D. Where it is: the satellite receiver (section 8, [GNSS])
+
+An antenna on the card's third connector (GNSS), near a window. On the PC
+first (part A's terminal), then at the Teensy's shell.
+
+| # | Do | Want | If not |
+|--|--|--|--|
+| G1 | PC: `AT+QGPS?` | `+QGPS: 0` | 1: something turned it on (`AT+QGPSCFG="autogps"`): `AT+QGPSEND` |
+| G2 | PC: `AT+QGPS=1`, then `AT+QGPSLOC=2` every 10 s | `OK`; `+CME ERROR: 516` (not fixed now) for the first minute or so of a cold start, then `+QGPSLOC: hhmmss.sss,dd.ddddd,ddd.ddddd,HDOP,altitude,fix,...,ddmmyy,nn` | 516 for more than five minutes outdoors: the antenna (passive, or active without its supply: the module's bias is a setting to find in its hardware manual), the connector; `+CME ERROR: 505`: it is not on; another code: the note's chapter 4 |
+| G3 | PC: write the line down; `AT+QGPSEND` | `OK` | |
+| G4 | Teensy: `phone gps` | `off` | |
+| G5 | `phone gps on`, `phone status` | `gps on` | `phone: this modem has no satellite receiver that phoned knows`: `ATI` did not say Quectel (`vendor quectel` in `phone.conf`) |
+| G6 | `phone gps`, again after a minute | `nofix`, then `fix LAT LON ALT HDOP TIME` with G2's place (south and west negative) and a TIME that `date` agrees with | `nofix` for ever while G2 worked: read `phone at AT+QGPSLOC=2` and compare the line's shape with section 8: a field phoned does not take for a number makes it `nofix` |
+| G7 | `phone restart`, then `phone status` and `phone gps` | `gps on` again once the modem is ready (the module forgets it; phoned turns it on again) | |
+| G8 | `phone gps off`, `phone gps` | `off`; with an ammeter in the card's supply: what the receiver drew | |

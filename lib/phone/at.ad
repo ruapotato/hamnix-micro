@@ -32,6 +32,11 @@
 #                                 (ok: it is removed from the modem's store) or
 #                                 could not keep it (it stays there and is given
 #                                 again later)
+#   at_gps(on) at_gps_ask()       the module's satellite receiver on or off;
+#                                 where it is: AT_EV_GPS follows, at_gps_line
+#                                 has "fix LAT LON ALT HDOP TIME" (degrees,
+#                                 south and west negative; metres; seconds
+#                                 since 1970 UTC, 0 unknown), "nofix" or "off"
 #   at_status(buf, cap)           the text of /phone/status
 #   at_call(buf, cap, now)        the text of /phone/call
 #
@@ -80,6 +85,7 @@ AT_EV_USSD: uint32 = 8              # the network's answer to at_ussd: at_ussd_t
 AT_EV_TIME: uint32 = 9              # the network's time: at_time (seconds since 1970, UTC), at_time_tz (quarter hours)
 AT_EV_RAW: uint32 = 10              # the answer to at_raw: at_raw_out
 AT_EV_DOWN: uint32 = 11             # the modem has powered down (at_power(0)): its supply may be cut
+AT_EV_GPS: uint32 = 12              # the answer to at_gps_ask: at_gps_line
 
 # ---- the modem
 AT_M_ABSENT: uint32 = 0             # no answer
@@ -140,6 +146,8 @@ C_CHLD: uint32 = 23
 C_DOWN: uint32 = 24
 C_AIR: uint32 = 25
 C_QUEUED: uint32 = 26               # a command of the queue mq (volume, VoLTE, the carrier profile, restart)
+C_GPS: uint32 = 27                  # the receiver on or off
+C_GPSLOC: uint32 = 28               # where it is
 
 # ---- final results
 R_OK: uint32 = 0
@@ -242,6 +250,13 @@ want_pcm: int32 = -1
 want_air: int32 = -1
 want_down: uint32 = 0
 want_chld: int32 = -1               # AT+CHLD=<n> to send
+# the satellite receiver (Quectel: vq_gps_*)
+g_on: uint32 = 0                    # it runs (the modem said OK to the command, or that it ran already)
+g_keep: uint32 = 0                  # the caller wants it on: turned on again when the modem has restarted
+want_gps: int32 = -1                # the command to send: 1 on, 0 off
+want_gpsloc: uint32 = 0             # the position is to be asked for
+g_got: uint32 = 0                   # ... and its line came with this answer
+at_gps_line: Array[96, uint8]
 c_hung: uint32 = 0                  # the call was ended from here with AT+CHLD=1<n> (another waits)
 c_id: uint32 = 0                    # the call's number in the modem's list (0: not seen there yet)
 c_urc: uint32 = 0                   # the modem has reported this call by itself
@@ -634,8 +649,109 @@ def vq_speaker_cmd(on: uint32) -> Ptr[uint8]:
     return cast[Ptr[uint8]](0)
 
 
+# Seconds since 1970 of y-mo-d h:mi:sec (the civil calendar's arithmetic);
+# 0 when it is no date or time of day.
+@noinline
+def _epoch(y: uint32, mo: uint32, d: uint32, h: uint32, mi: uint32, sec: uint32) -> uint64:
+    if y < 1970 or y > 2099 or mo < 1 or mo > 12 or d < 1 or d > 31 or h > 23 or mi > 59 or sec > 60:
+        return 0
+    if mo <= 2:
+        y = y - 1
+        mo = mo + 9
+    else:
+        mo = mo - 3
+    era: uint32 = y / 400
+    yoe: uint32 = y - era * 400
+    doe: uint32 = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mo + 2) / 5 + d - 1
+    return (cast[uint64](era) * 146097 + cast[uint64](doe) - 719468) * 86400 + cast[uint64](h * 3600 + mi * 60 + sec)
+
+
+# The satellite receiver (Quectel's "EC2x&EG9x&EG2x-G&EM05 Series GNSS
+# Application Note" V1.3, 2020-09-04: 2.4 AT+QGPS=1 turns it on, stand-alone,
+# fixing until it is turned off, not kept over a restart; 2.5 AT+QGPSEND
+# turns it off; 2.6 AT+QGPSLOC=2 gives "+QGPSLOC: <UTC>,<latitude>,
+# <longitude>,<HDOP>,<altitude>,<fix>,<COG>,<spkm>,<spkn>,<date>,<nsat>" with
+# the latitude and longitude as (-)dd.ddddd and (-)ddd.ddddd, or an error:
+# chapter 4, 504 "session is ongoing" (on already), 505 "session not
+# active" (off), 516 "not fixed now").  0: this modem has none.
+def vq_gps_cmd(on: uint32) -> Ptr[uint8]:
+    if m_vendor != 2:
+        return cast[Ptr[uint8]](0)
+    if on != 0:
+        return "AT+QGPS=1"
+    return "AT+QGPSEND"
+
+
+def vq_gpsloc_cmd() -> Ptr[uint8]:
+    return "AT+QGPSLOC=2"
+
+
+# A number as the modem wrote it (digits, one point, a minus first), 12
+# characters at most: 1 when t is one.  What goes into a line of a file is
+# never just what the modem said.
+def _gnum(t: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    pts: uint32 = 0
+    dig: uint32 = 0
+    if t[0] == 45:
+        i = 1
+    while t[i] != 0:
+        if t[i] == 46:
+            pts = pts + 1
+        elif t[i] >= 48 and t[i] <= 57:
+            dig = dig + 1
+        else:
+            return 0
+        i = i + 1
+    return cast[uint32](dig >= 1 and pts <= 1 and i <= 12)
+
+
+def _two(t: Ptr[uint8], i: uint32) -> uint32:
+    if t[i] < 48 or t[i] > 57 or t[i + 1] < 48 or t[i + 1] > 57:
+        return 100
+    return cast[uint32](t[i] - 48) * 10 + cast[uint32](t[i + 1] - 48)
+
+
+# "+QGPSLOC: 063416.400,31.71825,117.21776,0.6,224.9,2,162.57,17.6,9.5,110620,07"
+# into at_gps_line: "fix", then the latitude, the longitude, the altitude
+# and the HDOP (fields 1, 2, 4, 3) and the time.  A line that is not that is
+# no fix.
+def vq_gpsloc_line(s: Ptr[uint8]):
+    f: Array[16, uint8]
+    dt: Array[16, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    g_got = 1
+    _put(&at_gps_line[0], &o[0], 96, "fix ")
+    k: uint32 = 0
+    while k < 4:
+        n: uint32 = k + 1
+        if k >= 2:
+            n = 6 - k                       # 4, then 3
+        if _fld(s, n, &f[0], 16) == 0 or _gnum(&f[0]) == 0:
+            _cpy(&at_gps_line[0], "nofix", 96)
+            return
+        _put(&at_gps_line[0], &o[0], 96, &f[0])
+        _put(&at_gps_line[0], &o[0], 96, " ")
+        k = k + 1
+    # the time: hhmmss(.sss) of the day ddmmyy (field 9), UTC; 0 when either is not that
+    t: uint64 = 0
+    _fld(s, 0, &f[0], 16)
+    dt[0] = 0
+    _fld(s, 9, &dt[0], 16)
+    if _len(&f[0]) >= 6 and _len(&dt[0]) == 6:
+        t = _epoch(2000 + _two(&dt[0], 4), _two(&dt[0], 2), _two(&dt[0], 0), _two(&f[0], 0), _two(&f[0], 2), _two(&f[0], 4))
+    _putu(&at_gps_line[0], &o[0], 96, t)
+
+
 # A lines of the vendor's own that says something: 1 when s was one.
 def vq_line(s: Ptr[uint8]) -> uint32:
+    if _pre(s, "+QGPSLOC:") != 0:
+        if cmd == C_GPSLOC:
+            vq_gpsloc_line(s)
+        return 1
+    if _pre(s, "+QGPS:") != 0 or _pre(s, "+QGPSCFG:") != 0:
+        return 1
     if _pre(s, "+QURCCFG:") != 0:
         t: Array[12, uint8]
         _fld(s, 1, &t[0], 12)
@@ -1210,19 +1326,7 @@ def _time_line(s: Ptr[uint8]):
         y = y + 2000
     if y < 2024 or y > 2099 or v[1] < 1 or v[1] > 12 or v[2] < 1 or v[2] > 31 or v[3] > 23 or v[4] > 59 or v[5] > 60:
         return
-    # days since 1970-01-01 (the civil calendar's arithmetic)
-    mo: uint32 = v[1]
-    if mo <= 2:
-        y = y - 1
-        mo = mo + 9
-    else:
-        mo = mo - 3
-    era: uint32 = y / 400
-    yoe: uint32 = y - era * 400
-    doy: uint32 = (153 * mo + 2) / 5 + v[2] - 1
-    doe: uint32 = yoe * 365 + yoe / 4 - yoe / 100 + doy
-    days: uint64 = cast[uint64](era) * 146097 + cast[uint64](doe) - 719468
-    t: int64 = cast[int64](days * 86400 + cast[uint64](v[3] * 3600 + v[4] * 60 + v[5]))
+    t: int64 = cast[int64](_epoch(y, v[1], v[2], v[3], v[4], v[5]))
     if s[1] == 67:
         t = t - cast[int64](tz) * 900       # +CCLK: local time
     at_time = cast[uint64](t)
@@ -1313,6 +1417,21 @@ def _final(r: uint32):
             _ev(AT_EV_STATUS)
     elif c == C_RAW:
         _ev(AT_EV_RAW)
+    elif c == C_GPS:
+        # (504: it ran already; 505: it was off already)
+        if r == R_OK or (want_gps == 1 and cmd_err == 504) or (want_gps == 0 and cmd_err == 505):
+            g_on = cast[uint32](want_gps)
+        want_gps = -1
+        _ev(AT_EV_STATUS)
+    elif c == C_GPSLOC:
+        if r != R_OK or g_got == 0:
+            if cmd_err == 505:
+                g_on = 0                    # the receiver is off (the modem turned it off, or restarted unseen)
+                _cpy(&at_gps_line[0], "off", 96)
+                _ev(AT_EV_STATUS)
+            else:
+                _cpy(&at_gps_line[0], "nofix", 96)
+        _ev(AT_EV_GPS)
     elif c == C_CLCC:
         # (the next one this long after the answer, not after the question:
         # with a slow modem the list would otherwise be all that is asked)
@@ -1691,6 +1810,9 @@ def _line():
         if m_state != AT_M_OFF or s[0] == 82:
             _call_end("modem restarted")
             m_air = 0
+            g_on = 0                        # (the receiver's state is not kept: its note 2.4)
+            if g_keep != 0:
+                want_gps = 1
             if m_state == AT_M_OFF or m_state == AT_M_ABSENT or m_state == AT_M_DOWN:
                 m_state = AT_M_SYNC
                 sync_tries = 0
@@ -1880,6 +2002,20 @@ def _next():
         else:
             _send(C_AIR, "AT+CFUN=1", 15000)
         return
+    if want_gps >= 0:
+        gc: Ptr[uint8] = vq_gps_cmd(cast[uint32](want_gps))
+        if gc != cast[Ptr[uint8]](0):
+            _send(C_GPS, gc, at_timeout_ms)
+            return
+        want_gps = -1
+    if want_gpsloc != 0:
+        want_gpsloc = 0
+        g_got = 0
+        if g_on != 0:
+            _send(C_GPSLOC, vq_gpsloc_cmd(), at_timeout_ms)
+            return
+        _cpy(&at_gps_line[0], "off", 96)
+        _ev(AT_EV_GPS)
     if want_pcm >= 0:
         p: Ptr[uint8] = cast[Ptr[uint8]](0)
         if at_vendor_audio != 0:
@@ -2066,6 +2202,11 @@ def _timeout():
     elif c == C_RAW:
         _raw_add("(no answer)")
         _ev(AT_EV_RAW)
+    elif c == C_GPS:
+        want_gps = -1
+    elif c == C_GPSLOC:
+        _cpy(&at_gps_line[0], "nofix", 96)
+        _ev(AT_EV_GPS)
     elif c == C_HANGUP or c == C_HANGUP2:
         want_hangup = 1                     # asked again when the line is back
     _resync(0)
@@ -2178,7 +2319,7 @@ def at_wait(now: uint64) -> uint32:
     elif m_state == AT_M_DOWN:
         if down_t != 0:
             t = down_t + 65000
-    elif m_state == AT_M_INIT or need_init != 0 or want_hangup != 0 or want_answer != 0 or want_dial != 0 or want_power >= 0 or want_chld >= 0 or want_air >= 0 or want_down != 0 or mq_n != 0 or raw_q[0] != 0 or del_n != 0 or in_n != 0 or asm_on != 0 or out_on != 0 or want_mute >= 0 or want_spk >= 0 or want_pcm >= 0 or dtmf_n != 0 or ussd_q[0] != 0 or pin_q[0] != 0 or need_list != 0:
+    elif m_state == AT_M_INIT or need_init != 0 or want_hangup != 0 or want_answer != 0 or want_dial != 0 or want_power >= 0 or want_chld >= 0 or want_air >= 0 or want_down != 0 or want_gps >= 0 or want_gpsloc != 0 or mq_n != 0 or raw_q[0] != 0 or del_n != 0 or in_n != 0 or asm_on != 0 or out_on != 0 or want_mute >= 0 or want_spk >= 0 or want_pcm >= 0 or dtmf_n != 0 or ussd_q[0] != 0 or pin_q[0] != 0 or need_list != 0:
         t = now
     elif m_state == AT_M_READY:
         t = poll_at
@@ -2413,6 +2554,31 @@ def at_raw(c: Ptr[uint8]) -> int32:
     return 0
 
 
+# The satellite receiver on or off.  It stays as asked across a restart of
+# the modem.
+def at_gps(on: uint32) -> int32:
+    if _usable() < 0:
+        return -1
+    if vq_gps_cmd(on) == cast[Ptr[uint8]](0):
+        return _fail("this modem has no satellite receiver that phoned knows")
+    g_keep = on
+    want_gps = cast[int32](on)
+    return 0
+
+
+def at_gps_on() -> uint32:
+    return g_on
+
+
+# Ask where it is: AT_EV_GPS follows (with "off" when the receiver is off:
+# nothing is asked of the modem then).
+def at_gps_ask() -> int32:
+    if _usable() < 0:
+        return -1
+    want_gpsloc = 1
+    return 0
+
+
 def at_mute(on: uint32) -> int32:
     if c_state == AT_C_IDLE:
         return _fail("no call")
@@ -2604,6 +2770,11 @@ def at_status(b: Ptr[uint8], cap: uint32) -> uint32:
             _put(b, &o[0], cap, q_pcm_want())
         elif q_pcm == 2:
             _put(b, &o[0], cap, " refused")
+        _put(b, &o[0], cap, "\ngps ")
+        if g_on != 0:
+            _put(b, &o[0], cap, "on")
+        else:
+            _put(b, &o[0], cap, "off")
     _put(b, &o[0], cap, "\n")
     return o[0]
 

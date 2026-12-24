@@ -46,6 +46,8 @@ Scenario commands (Modem.command):
     hang                    it takes nothing and says nothing until it is reset (the scenario's, or the line's)
     off / on                power lost / back (silent, then the banner)
     sim absent|ready|pin    the SIM
+    gps fix LAT LON ALT     where Quectel's satellite receiver is (degrees, metres), once it is on;
+    gps nofix               ... or that it has no fix (+CME ERROR: 516); gps raw TEXT: +QGPSLOC's line as given
     reg STAT [OPERATOR]     registration (0 none, 1 home, 2 searching, 3 denied, 5 roaming)
     signal N                +CSQ's value (0..31, 99)
     battery PCT MV
@@ -189,6 +191,10 @@ class Modem:
         self.fixed_clock = datetime.datetime(2026, 12, 14, 9, 30, 0)
         self.tz = -28
         self.store = {}                 # index -> [stat, pdu bytes]
+        self.gnss = 0                   # the satellite receiver runs (AT+QGPS)
+        self.gnss_fix = None            # (latitude, longitude, altitude) or None: not fixed
+        self.gnss_raw = None            # what +QGPSLOC says after its colon, as it is (a test's)
+        self.gnss_utc = ("063416.400", "110620")    # +QGPSLOC's <UTC> and <date>
         self.sent = []                  # (number, text) of every message sent, whole
         self.parts = {}                 # (number, ref) -> {seq: text}
         self.mr = 0
@@ -902,6 +908,53 @@ class Modem:
                 lines.append('+QINDCFG: "%s",%d' % (k, self.qind[k]))
             else:
                 self.qind[k] = num(1)
+        elif name == "+QGPS":                       # its GNSS application note V1.3, 2.4: not kept over a restart
+            if op == "?":
+                lines.append("+QGPS: %d" % self.gnss)
+            elif op == "=?":
+                lines.append("+QGPS: (1-4),(1-255),(0-1000),(0-1000),(1-65535)")
+            elif not (1 <= num(0, 0) <= 4):
+                return self.err(cme=501)
+            elif self.gnss:
+                return self.err(cme=504)    # chapter 4: session is ongoing
+            else:
+                self.gnss = 1
+                self.log("gnss 1")
+        elif name == "+QGPSEND":                    # 2.5
+            if not self.gnss:
+                return self.err(cme=505)    # session not active
+            self.gnss = 0
+            self.log("gnss 0")
+        elif name == "+QGPSLOC":                    # 2.6
+            if op == "=?":
+                lines.append("+QGPSLOC: <UTC>,<latitude>,<longitude>,<HDOP>,<altitude>,<fix>,<COG>,<spkm>,<spkn>,<date>,<nsat>")
+            elif not self.gnss:
+                return self.err(cme=505)
+            elif self.gnss_raw is not None:
+                lines.append("+QGPSLOC: " + self.gnss_raw)
+            elif self.gnss_fix is None:
+                return self.err(cme=516)    # not fixed now
+            else:
+                lat, lon, alt = self.gnss_fix
+                mode = num(0, 0)
+                if mode == 2:
+                    la, lo = "%.5f" % lat, "%.5f" % lon
+                else:
+                    def dm(v, w, pos, neg, digits):
+                        d = int(abs(v))
+                        m = (abs(v) - d) * 60
+                        return ("%0*d" % (w, d)) + ("%0*.*f" % (digits + 3, digits, m)) + ("," if mode == 1 else "") + (pos if v >= 0 else neg)
+                    la, lo = dm(lat, 2, "N", "S", 4 if mode == 0 else 6), dm(lon, 3, "E", "W", 4 if mode == 0 else 6)
+                lines.append("+QGPSLOC: %s,%s,%s,0.6,%.1f,3,162.57,17.6,9.5,%s,07" % (self.gnss_utc[0], la, lo, alt, self.gnss_utc[1]))
+        elif name == "+QGPSCFG":                    # 2.2.1 (the one item phone.md names)
+            if s(0).lower() != "outport":
+                return self.err(cme=501)
+            if len(a) == 1:
+                lines.append('+QGPSCFG: "outport","%s"' % self.nvm.get("gpsoutport", "usbnmea"))
+            elif s(1) in ("none", "usbnmea", "uartdebug"):
+                self.nvm["gpsoutport"] = s(1)
+            else:
+                return self.err(cme=501)
         elif name == "^DSCI":                       # 7.23
             if op == "=":
                 self.dsci = num(0)
@@ -985,7 +1038,7 @@ class Modem:
             lines.append('+QSPN: "%s","%s","",0,"310260"' % (self.operator, self.operator))
         elif name == "+QINISTAT":
             lines.append("+QINISTAT: %d" % (7 if self.sms_ready else 1))
-        elif name in ("+QGPS", "+QGPSEND", "+QGPSCFG", "+QPCMV"):
+        elif name == "+QPCMV":
             if op == "?":
                 lines.append("%s: 0" % name)
         elif name in self.vend:
@@ -1018,6 +1071,7 @@ class Modem:
         self.reset_settings()
         self.powered = True
         self.full_said = False
+        self.gnss = 0
         boot = self.p.get("boot", 0.0)
 
         def say(b):
@@ -1183,6 +1237,16 @@ class Modem:
             self.urc(rest)
         elif c == "garbage":
             self.raw(bytes.fromhex(rest.strip()))
+        elif c == "gps":
+            # gps fix LAT LON ALT | gps nofix | gps raw LINE (what +QGPSLOC then says, as it is)
+            w2 = rest.split()
+            self.gnss_raw = None
+            if w2 and w2[0] == "raw":
+                self.gnss_raw = rest.split(" ", 1)[1] if " " in rest else ""
+            elif w2 and w2[0] == "fix":
+                self.gnss_fix = (float(w2[1]), float(w2[2]), float(w2[3]))
+            else:
+                self.gnss_fix = None
         elif c == "reset":
             self.hung = False
             self.restart()

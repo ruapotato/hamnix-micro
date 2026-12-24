@@ -1967,7 +1967,7 @@ if [ "$MACHINE" = mps2-an500 ]; then
         python3 -I tests/phone/host_test.py $B/phonehost/phonehost --fuzz 1000 > $B/phone-host.txt 2>&1; phrc=$?
         cat $B/phone-host.txt
         nph="$(grep -c '^\[phone-host\] ok: ' $B/phone-host.txt)"
-        [ $phrc -eq 0 ] && [ "$nph" = 247 ] && ok "phone: the AT state machine and the SMS codec on the PC: $nph checks (the generic modem, SIMCom's, Quectel's EG25-G)" || bad "phone: the AT state machine and the SMS codec on the PC: status $phrc, $nph of 247 checks ok"
+        [ $phrc -eq 0 ] && [ "$nph" = 258 ] && ok "phone: the AT state machine and the SMS codec on the PC: $nph checks (the generic modem, SIMCom's, Quectel's EG25-G)" || bad "phone: the AT state machine and the SMS codec on the PC: status $phrc, $nph of 258 checks ok"
     else
         bad "phone: the PC build of lib/phone failed ($B/phonehost.log)"; cat $B/phonehost.log
     fi
@@ -1978,7 +1978,7 @@ fi
 python3 -I tests/phone/phone_test.py $B $MACHINE > $B/phone-test.txt 2>&1; ptrc=$?
 cat $B/phone-test.txt
 npt="$(grep -c '^\[phone\] ok: ' $B/phone-test.txt)"
-[ $ptrc -eq 0 ] && [ "$npt" = 52 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 52 checks ok"
+[ $ptrc -eq 0 ] && [ "$npt" = 54 ] && ok "phone: phoned in the system: $npt checks" || bad "phone: phoned in the system: status $ptrc, $npt of 54 checks ok"
 # ... with a log of 1000 messages (the conversations and one conversation
 # from phoned's index, timed against the whole log), and with the emulator
 # stopped dead three times while messages are taken from the modem

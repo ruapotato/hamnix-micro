@@ -782,6 +782,54 @@ def quectel(path):
     s.settle()
     check("qsclk 1" in s.modem.events and s.modem.nvm["urcport"] == "all", P + "with sleep wanted: AT+QSCLK=1 (13.5) in the set-up; with the port given as all: \"all\" written")
     s.close()
+    # the satellite receiver (its GNSS application note V1.3: AT+QGPS=1, AT+QGPSLOC=2, AT+QGPSEND)
+    s = Sim(path, profile="quectel")
+    s.t = 5.0
+    s.ready()
+    s.settle()
+
+    def gps(n=1):
+        k = len([e for e in s.ev if e.startswith("gps ")])
+        r = s.req("gpsask")
+        s.run(until=lambda: len([e for e in s.ev if e.startswith("gps ")]) >= k + n, limit=20)
+        return r, [e for e in s.ev if e.startswith("gps ")][k:]
+    c0 = len(s.cmds()) if callable(getattr(s, "cmds", None)) else 0
+    check(s.status().get("gps") == "off" and gps() == ("ok", ["gps off"]) and not any("QGPS" in e for e in s.modem.events),
+          P + "gps: off at the start (status); asked where it is: off, and nothing asked of the modem")
+    check(s.req("gps 1") == "ok" and s.run(until=lambda: s.status().get("gps") == "on", limit=10) and "gnss 1" in s.modem.events and "cmd AT+QGPS=1" in s.modem.events,
+          P + "gps on -> AT+QGPS=1 (2.4): on in the status")
+    check(gps() == ("ok", ["gps nofix"]) and "cmd AT+QGPSLOC=2" in s.modem.events, P + "no fix yet: AT+QGPSLOC=2 (2.6) -> +CME ERROR: 516 -> nofix")
+    s.modem.command("gps fix 47.60621 -122.33207 56.4")
+    check(gps() == ("ok", ["gps fix 47.60621 -122.33207 56.4 0.6 1591857256"]),
+          P + "a fix: +QGPSLOC: 063416.400,47.60621,-122.33207,0.6,56.4,3,...,110620,07 -> fix 47.60621 -122.33207 56.4 0.6 1591857256 (2020-06-11 06:34:16 UTC)")
+    s.modem.command("gps fix -33.86882 151.20930 -3.0")
+    check(gps()[1] == ["gps fix -33.86882 151.20930 -3.0 0.6 1591857256"], P + "... south, east, below the sea: the signs as the modem wrote them")
+    bad = []
+    for raw in ("063416.400,47.6 0621,-122.33207,0.6,56.4,3,1.0,1.0,1.0,110620,07", "x", "063416.400,47.60621", "1,2;rm -rf,3,4,5,6,7,8,9,10,11",
+                "063416.400,47.60621,-122.33207,0.6,56.4x,3,1,1,1,110620,07", ",,,,,,,,,,", "063416.400," + "9" * 40 + ",1,1,1,3,1,1,1,110620,07"):
+        s.modem.command("gps raw " + raw)
+        g = gps()[1]
+        if g != ["gps nofix"]:
+            bad.append((raw, g))
+    s.modem.command("gps raw 996416.400,47.60621,-122.33207,0.6,56.4,3,1.0,1.0,1.0,119920,07")
+    g = gps()[1]
+    check(not bad and g == ["gps fix 47.60621 -122.33207 56.4 0.6 0"], P + "a +QGPSLOC line that is not one (a blank in a number, fields missing, letters, 40 digits) is no fix; a time that is none is 0 (%r, %r)" % (bad[:2], g))
+    s.modem.command("gps fix 47.60621 -122.33207 56.4")
+    n1 = s.modem.events.count("gnss 1")
+    check(s.req("gps 1") == "ok" and s.run(3) and s.status().get("gps") == "on" and s.modem.events.count("gnss 1") == n1, P + "gps on when it is on: +CME ERROR: 504 (session is ongoing): on")
+    s.modem.command("reset")
+    check(s.run(until=lambda: s.modem.events.count("gnss 1") == n1 + 1 and s.status().get("gps") == "on", limit=60) and gps()[1] == ["gps fix 47.60621 -122.33207 56.4 0.6 1591857256"],
+          P + "the modem restarts (the receiver's state is not kept): turned on again, and the fix is given")
+    s.modem.gnss = 0            # the module turned it off by itself
+    check(gps()[1] == ["gps off"] and s.status().get("gps") == "off", P + "the receiver off behind phoned's back: +CME ERROR: 505 -> off")
+    e0 = len(s.modem.events)
+    check(s.req("gps 1") == "ok" and s.run(until=lambda: s.status().get("gps") == "on", limit=10) and s.req("gps 0") == "ok" and s.run(until=lambda: s.status().get("gps") == "off", limit=10)
+          and "gnss 0" in s.modem.events[e0:] and "cmd AT+QGPSEND" in s.modem.events[e0:], P + "gps off -> AT+QGPSEND (2.5)")
+    s.close()
+    s = Sim(path)
+    s.ready()
+    check(s.req("gps 1").startswith("err this modem has no satellite receiver") and "gps" not in s.status(), "a modem that is not Quectel's: gps on is refused with the reason, no gps line in the status")
+    s.close()
     # a power-down that is never confirmed
     s = Sim(path, profile="quectel")
     s.ready()

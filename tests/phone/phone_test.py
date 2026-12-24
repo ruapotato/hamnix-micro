@@ -44,7 +44,7 @@ PROFILE = os.environ.get("PHONE_TEST_PROFILE") or ("generic" if len(sys.argv) < 
 Q = PROFILE == "quectel"
 # /phone/status with nothing going on
 STATUS = ["modem ready", "model Quectel, EG25" if Q else "model Emulated Modem, HM-AT1", "sim ready", "reg home", "operator T-Mobile", "signal 4 -73 dBm", "volte yes" if Q else "volte unknown",
-          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1"] if Q else []) + ["unread 0", "missed 0"]
+          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1", "gps off"] if Q else []) + ["unread 0", "missed 0"]
 fails = 0
 
 
@@ -127,9 +127,9 @@ def main():
     check(o[-len(STATUS):] == STATUS, "phoned started, /srv/phone mounted at /phone: /phone/status is %r" % o[-len(STATUS):])
     o = sh("ls -l /phone /phone/sms")
     # (ls sorts the names since 2026-12-15)
-    want = ["/phone:", "-rw-rw-rw- phone 0\tat", "-r--r--r-- phone 0\tcall", "-rw-rw-rw- phone 0\tctl", "-r--r--r-- phone 0\tevent", "-r--r--r-- phone 0\tlog",
+    want = ["/phone:", "-rw-rw-rw- phone 0\tat", "-r--r--r-- phone 0\tcall", "-rw-rw-rw- phone 0\tctl", "-r--r--r-- phone 0\tevent", "-r--r--r-- phone 0\tgps", "-r--r--r-- phone 0\tlog",
             "dr-xr-xr-x phone 0\tsms", "-r--r--r-- phone 0\tstatus", "/phone/sms:", "--w--w--w- phone 0\tctl", "-r--r--r-- phone 0\tlog", "--w--w--w- phone 0\tsend", "-rw-rw-rw- phone 0\tthread", "-r--r--r-- phone 0\tthreads"]
-    check(o == want, "ls -l /phone /phone/sms: ctl, status, call, event, log, at, sms/ctl, sms/log, sms/send, sms/threads, sms/thread (%r)" % o)
+    check(o == want, "ls -l /phone /phone/sms: ctl, status, call, event, gps, log, at, sms/ctl, sms/log, sms/send, sms/threads, sms/thread (%r)" % o)
     o = sh("phone ; cat /phone/call ; cat /phone/ctl")
     n = len(STATUS)
     check(o[:n] == STATUS and o[n] == "state idle" and o[n + 1] == "state idle" and o[n + 2].startswith("dial N | answer | hangup | decline") and "airplane on|off" in o[n + 2],
@@ -252,10 +252,32 @@ def main():
     check(o[0] == "unread 1" and o[1] == "sms: no message has that number" and o[2] == "st-1" and o[3] == "1  < +15551112222 Hello from the network"
           and not any(l.startswith("2 ") or " 5550100 " in l for l in o[3:]) and len(o[3:]) == 6, "sms -r ID, seen NUMBER, sms -d ID, forget NUMBER: the flags change in place; deleted ones are not listed (%r)" % o[:3])
 
+    # where the tablet is (docs/phone.md 2 and 8): the EG25-G's satellite receiver; the generic modem has none
+    if Q:
+        o = sh("cat /phone/gps ; phone gps on ; sleep 1 ; grep gps /phone/status ; phone gps")
+        check(o == ["off", "gps on", "nofix"] and "gnss 1" in link.events() and "cmd AT+QGPSLOC=2" in link.events(),
+              "/phone/gps: off; `phone gps on` -> AT+QGPS=1, gps on in the status; read: the modem is asked (AT+QGPSLOC=2) and has no fix: nofix (%r)" % o)
+        link.command("gps fix 47.60621 -122.33207 56.4")
+        n0 = link.events().count("cmd AT+QGPSLOC=2")
+        o = sh("sleep 5 ; cat /phone/gps ; cat /phone/gps ; phone gps")
+        n1 = link.events().count("cmd AT+QGPSLOC=2")
+        o2 = sh("sleep 5 ; cat /phone/gps ; phone gps off ; sleep 1 ; cat /phone/gps ; grep gps /phone/status")
+        n2 = link.events().count("cmd AT+QGPSLOC=2")
+        check(o == ["fix 47.60621 -122.33207 56.4 0.6 1591857256"] * 3 and n1 == n0 + 1 and o2 == ["fix 47.60621 -122.33207 56.4 0.6 1591857256", "off", "gps off"] and n2 == n1 + 1 and "gnss 0" in link.events(),
+              "a fix: three reads in a row give the line and ask the modem once; 5 s later a read asks again; `phone gps off` -> AT+QGPSEND: off, and nothing more is asked (%r, %r; asked %d, %d)" % (o, o2, n1 - n0, n2 - n1))
+    else:
+        o = sh("cat /phone/gps ; phone gps on ; echo st-$status ; phone gps ; grep -c gps /phone/status")
+        check(o == ["off", "phone: this modem has no satellite receiver that phoned knows", "st-1", "off", "0"], "/phone/gps with a modem that has no satellite receiver phoned knows: off; `phone gps on` is refused with the reason (%r)" % o)
+        o = sh("ls /phone ; grep -c 'gps on|off' /phone/ctl")
+        check("gps" in o and o[-1] == "1" and not any(e.startswith("cmd AT+QGPS") for e in link.events()), "... the file is listed, the word is in /phone/ctl's list, and the modem was asked nothing")
+
     # what it costs
     o = sh("cat /proc/blocks ; ps")
     blk = [l for l in o if l.endswith(" phoned") and "ram" in l]
-    check(len(blk) == 1 and int(blk[0].split()[2]) <= 96 * 1024, "phoned's memory here (a board that copies programs to RAM: code, data, stack): %s bytes" % (blk[0].split()[2] if blk else "?"))
+    # (112 KB since 2026-12-24: the satellite receiver's 3.2 KB of code took the M4 build, 95.8 KB with its
+    # 4 KB stack, over a 16 KB step of the arena; the M7 build is still 96 KB.  On the Teensy the code stays
+    # in flash: docs/phone.md 11)
+    check(len(blk) == 1 and int(blk[0].split()[2]) <= 112 * 1024, "phoned's memory here (a board that copies programs to RAM: code, data, stack): %s bytes" % (blk[0].split()[2] if blk else "?"))
     o = sh("sleep 7 ; idlestat")
     wk = re.search(r"wake-ups from sleep:\s+([\d.]+) per second", "\n".join(o))
     check(wk is not None and float(wk.group(1)) < 400, "an idle system with phoned waiting on the modem's line: %s processor wake-ups a second (the QEMU boards' UART is polled: 5 ms a look at a silent line, 1 ms before)"

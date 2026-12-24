@@ -8,14 +8,14 @@
 #   t MS            the time now; then the engine runs until it has nothing to do
 #   rx HEX          bytes from the modem; then it runs
 #   dial N / answer / hangup / power 0|1 / mute 0|1 / speaker 0|1 / dtmf C /
-#   ussd CODE / pin CODE / send NUMBER HEX     requests ("ok" or "err REASON")
+#   ussd CODE / pin CODE / gps 0|1 / gpsask / send NUMBER HEX     requests ("ok" or "err REASON")
 #   status / call / counters
 #   set poll|clcc|concat|timeout MS; set keep 0|1 (what at_sms_done is told);
 #   set audio 0|1 (the vendor's audio commands)
 #   dec HEX         pdu_decode
 #   plan HEX        pdu_plan of a text
 #   enc NUMBER HEX K PARTS REF     pdu_submit
-from lib.phone.at import at_init, at_rx, at_step, at_wait, at_tx, at_txn, at_err, at_dial, at_answer, at_hangup, at_power, at_mute, at_speaker, at_dtmf, at_ussd, at_pin, at_sms_send, at_sms_busy, at_sms_done, at_status, at_call, at_call_state, at_call_number, at_poll_ms, at_clcc_ms, at_vendor_audio, at_concat_ms, at_timeout_ms, at_unknown, at_resyncs, at_timeouts, at_sms_bad, at_sms_first, at_sms_incomplete, at_send_err, at_ussd_text, ce_kind, ce_number, ce_secs, AT_EV_STATUS, AT_EV_CALL, AT_EV_CALLEND, AT_EV_SMS_PART, AT_EV_SMS_END, AT_EV_SENT, AT_EV_SENDFAIL, AT_EV_USSD, at_decline, at_call_waiting, at_airplane, at_volume, at_restart, at_ims, at_profile, at_raw, at_raw_out, at_time, at_time_tz, at_want_time, at_sleep, at_urcport, at_poll_fast_ms, at_poll_slow_ms, at_clcc_slow_ms, AT_EV_TIME, AT_EV_RAW, AT_EV_DOWN
+from lib.phone.at import at_init, at_rx, at_step, at_wait, at_tx, at_txn, at_err, at_dial, at_answer, at_hangup, at_power, at_mute, at_speaker, at_dtmf, at_ussd, at_pin, at_sms_send, at_sms_busy, at_sms_done, at_status, at_call, at_call_state, at_call_number, at_poll_ms, at_clcc_ms, at_vendor_audio, at_concat_ms, at_timeout_ms, at_unknown, at_resyncs, at_timeouts, at_sms_bad, at_sms_first, at_sms_incomplete, at_send_err, at_ussd_text, ce_kind, ce_number, ce_secs, AT_EV_STATUS, AT_EV_CALL, AT_EV_CALLEND, AT_EV_SMS_PART, AT_EV_SMS_END, AT_EV_SENT, AT_EV_SENDFAIL, AT_EV_USSD, at_decline, at_call_waiting, at_airplane, at_volume, at_restart, at_ims, at_profile, at_raw, at_raw_out, at_time, at_time_tz, at_want_time, at_sleep, at_urcport, at_poll_fast_ms, at_poll_slow_ms, at_clcc_slow_ms, AT_EV_TIME, AT_EV_RAW, AT_EV_DOWN, AT_EV_GPS, at_gps, at_gps_ask, at_gps_line
 from lib.phone.pdu import pdu_decode, pdu_plan, pdu_submit, pdu_hex2bin, pdu_tpdu_len, pl_ucs2, pd_number, pd_text, pd_textn, pd_time, pd_ref, pd_total, pd_seq
 
 extern def ph_readline(buf: Ptr[uint8], cap: uint64) -> int64
@@ -178,6 +178,9 @@ def run():
         elif e == AT_EV_RAW:
             o_s("ev raw ")
             o_hex(&at_raw_out[0], slen(&at_raw_out[0]))
+        elif e == AT_EV_GPS:
+            o_s("ev gps ")
+            o_s(&at_gps_line[0])
         elif e == AT_EV_DOWN:
             o_s("ev down")
         o_nl()
@@ -243,6 +246,12 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             run()
         elif eq(&w[0], "volume") != 0:
             res(at_volume(cast[uint32](num(rest))))
+            run()
+        elif eq(&w[0], "gps") != 0:
+            res(at_gps(cast[uint32](num(rest))))
+            run()
+        elif eq(&w[0], "gpsask") != 0:
+            res(at_gps_ask())
             run()
         elif eq(&w[0], "restart") != 0:
             res(at_restart())

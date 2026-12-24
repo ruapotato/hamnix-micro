@@ -12,13 +12,19 @@
 #   /phone/ctl        write: dial N, answer, hangup, decline, mute on|off,
 #                     speaker on|off, volume N, dtmf KEYS, ussd CODE, pin CODE,
 #                     airplane on|off, power on|off, restart, volte on|off|auto,
-#                     profile NAME|auto; a write that cannot be done fails
+#                     profile NAME|auto, gps on|off; a write that cannot be done fails
 #                     with the reason.  read: that list
 #   /phone/at         write: any AT command; read: its answer (when the
 #                     event "at" has come)
 #   /phone/status     the modem, the SIM, registration, operator, signal,
 #                     VoLTE, battery: a "key value" line each
 #   /phone/call       the call now: state, number, dir, secs, mute, speaker
+#   /phone/gps        where the tablet is, by the modem's satellite receiver
+#                     (gps on): one line, "fix LAT LON ALT HDOP TIME" (degrees,
+#                     south and west negative; metres; seconds since 1970
+#                     UTC), "nofix", or "off".  The modem is asked when the
+#                     file is read, no more often than every 5 s (a read
+#                     in between gets the last answer), never while it is off
 #   /phone/event      a read waits until something happens and gives its line:
 #                     "call ringing +1555...", "sms in 12 +1555...", "status" ...
 #   /phone/log        the calls made, taken and missed: "TIME KIND NUMBER SECONDS"
@@ -45,7 +51,7 @@
 
 from lib.clihelp import help_if
 from lib.thread import thr_start, semacquire, semrelease
-from lib.phone.at import at_init, at_rx, at_step, at_tx, at_txn, at_err, at_dial, at_answer, at_hangup, at_power, at_mute, at_speaker, at_dtmf, at_ussd, at_pin, at_sms_send, at_sms_busy, at_sms_done, at_status, at_call, at_call_state, at_call_number, at_poll_ms, at_concat_ms, at_vendor_audio, at_sms_first, at_sms_incomplete, at_send_err, at_ussd_text, at_unknown, at_resyncs, at_timeouts, ce_kind, ce_number, ce_secs, ce_began, AT_EV_STATUS, AT_EV_CALL, AT_EV_CALLEND, AT_EV_SMS_PART, AT_EV_SMS_END, AT_EV_SENT, AT_EV_SENDFAIL, AT_EV_USSD, at_decline, at_call_waiting, at_airplane, at_volume, at_restart, at_ims, at_profile, at_raw, at_raw_out, at_raw_n, at_time, at_want_time, at_sleep, at_urcport, at_vendor, at_idle, at_modem, AT_M_ABSENT, AT_M_READY, AT_EV_TIME, AT_EV_RAW, AT_EV_DOWN
+from lib.phone.at import at_init, at_rx, at_step, at_tx, at_txn, at_err, at_dial, at_answer, at_hangup, at_power, at_mute, at_speaker, at_dtmf, at_ussd, at_pin, at_sms_send, at_sms_busy, at_sms_done, at_status, at_call, at_call_state, at_call_number, at_poll_ms, at_concat_ms, at_vendor_audio, at_sms_first, at_sms_incomplete, at_send_err, at_ussd_text, at_unknown, at_resyncs, at_timeouts, ce_kind, ce_number, ce_secs, ce_began, AT_EV_STATUS, AT_EV_CALL, AT_EV_CALLEND, AT_EV_SMS_PART, AT_EV_SMS_END, AT_EV_SENT, AT_EV_SENDFAIL, AT_EV_USSD, at_decline, at_call_waiting, at_airplane, at_volume, at_restart, at_ims, at_profile, at_raw, at_raw_out, at_raw_n, at_time, at_want_time, at_sleep, at_urcport, at_vendor, at_idle, at_modem, AT_M_ABSENT, AT_M_READY, AT_EV_TIME, AT_EV_RAW, AT_EV_DOWN, AT_EV_GPS, at_gps, at_gps_on, at_gps_ask, at_gps_line
 from lib.phone.pdu import pd_number, pd_text, pd_textn, pd_time, pdu_plan
 from lib.phone.contacts import ct_load, ct_find
 
@@ -82,6 +88,8 @@ Q_SEND: uint32 = 10
 Q_AT: uint32 = 11                   # (in the root, after sms)
 Q_THREADS: uint32 = 12              # (in sms, after send)
 Q_THREAD: uint32 = 13
+Q_GPS: uint32 = 14                  # (in the root, after at)
+GPS_FRESH: uint64 = 5000            # ms an answer of the modem's serves the reads
 
 SMS_MAX: uint32 = 700               # a message written to send: its text, bytes of UTF-8
 OUTQ: uint32 = 8                    # messages that wait to be sent
@@ -157,6 +165,16 @@ snap: Array[800, uint8]             # ... as it was at this fid's read at offset
 snapn: uint32 = 0
 snapfid: int32 = -1
 fb: Array[600, uint8]               # a piece of a file
+
+# /phone/gps: the last answer, and the reads that wait for the next
+gps_txt: Array[100, uint8]
+gps_n: uint32 = 0
+gps_at: uint64 = 0                  # when it came (0: none yet)
+gps_asked: uint32 = 0               # the modem has been asked and has not answered
+gp_use: Array[4, uint8]
+gp_tag: Array[4, uint32]
+gp_fi: Array[4, uint32]
+gp_cnt: Array[4, uint32]
 
 ev_txt: Array[768, uint8]           # EV_N lines of EV_LEN
 ev_seq: uint32 = 0                  # events posted so far
@@ -1090,6 +1108,8 @@ def engine():
             clock_set()
         elif e == AT_EV_RAW:
             event("at", "", "")
+        elif e == AT_EV_GPS:
+            gps_set(&at_gps_line[0])
         elif e == AT_EV_DOWN:
             down_at = now + 1000            # (Quectel's manual 1.8: a second after POWERED DOWN)
         elif e == AT_EV_CALLEND:
@@ -1106,6 +1126,74 @@ def engine():
         elif e == AT_EV_USSD:
             event("ussd", &at_ussd_text[0], "")
             notify("Network: ", &at_ussd_text[0], "")
+
+
+# ---- /phone/gps ---------------------------------------------------------------------
+@noinline
+def gps_answer(tag: uint32, off: uint32, cnt: uint32):
+    n: uint32 = 0
+    if off < gps_n:
+        n = gps_n - off
+        if n > cnt:
+            n = cnt
+        cpy(&p9out[11], &gps_txt[off], n)
+    s32(&p9out[7], n)
+    r_send(117, tag, n + 4)
+
+
+# The line is `line` now: the reads that waited for it get it.
+def gps_set(line: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    put(&gps_txt[0], &o[0], 98, line)
+    put(&gps_txt[0], &o[0], 100, "\n")
+    gps_n = o[0]
+    gps_at = now
+    if gps_at == 0:
+        gps_at = 1
+    gps_asked = 0
+    k: uint32 = 0
+    while k < NPEND:
+        if gp_use[k] != 0:
+            gp_use[k] = 0
+            gps_answer(gp_tag[k], 0, gp_cnt[k])
+        k = k + 1
+
+
+# A read of /phone/gps.  From the file's start: the line, of the modem's
+# answer if that is younger than GPS_FRESH, else the modem is asked and the
+# read waits for its answer (as a read of event waits); further on: the
+# rest of the line as it is.
+def gps_read(fi: uint32, tag: uint32, off: uint32, cnt: uint32):
+    if off != 0:
+        gps_answer(tag, off, cnt)
+        return
+    if at_gps_on() == 0:
+        gps_at = 0
+        gps_set("off")
+        gps_at = 0
+        gps_answer(tag, 0, cnt)
+        return
+    if gps_at != 0 and now - gps_at < GPS_FRESH:
+        gps_answer(tag, 0, cnt)
+        return
+    k: uint32 = 0
+    while k < NPEND and gp_use[k] != 0:
+        k = k + 1
+    if k >= NPEND:
+        r_err(tag, "too many reads of gps wait")
+        return
+    if gps_asked == 0:
+        if at_gps_ask() < 0:
+            gps_set("nofix")                # (the modem is not ready)
+            gps_at = 0
+            gps_answer(tag, 0, cnt)
+            return
+        gps_asked = 1
+    gp_use[k] = 1
+    gp_tag[k] = tag
+    gp_fi[k] = fi
+    gp_cnt[k] = cnt
 
 
 def modem_poll() -> uint32:
@@ -1144,6 +1232,8 @@ def fname(q: uint32) -> Ptr[uint8]:
         return "send"
     if q == Q_AT:
         return "at"
+    if q == Q_GPS:
+        return "gps"
     if q == Q_THREADS:
         return "threads"
     if q == Q_THREAD:
@@ -1181,6 +1271,8 @@ def ffree(i: int32):
     while k < NPEND:
         if pend_use[k] != 0 and pend_fi[k] == cast[uint32](i):
             pend_use[k] = 0
+        if gp_use[k] != 0 and gp_fi[k] == cast[uint32](i):
+            gp_use[k] = 0
         k = k + 1
 
 
@@ -1260,6 +1352,8 @@ def walk1(w: uint32, nm: Ptr[uint8]) -> uint32:
             q = q + 1
         if same(nm, "at") != 0:
             return Q_AT
+        if same(nm, "gps") != 0:
+            return Q_GPS
     elif w == Q_SMS:
         q2: uint32 = Q_SCTL
         while q2 <= Q_SEND:
@@ -1291,7 +1385,7 @@ def ftext(q: uint32):
     elif q == Q_CTL:
         o2: Array[1, uint32]
         o2[0] = 0
-        put(&tb[0], &o2[0], 600, "dial N | answer | hangup | decline | seen | mute on|off | speaker on|off | volume 0..5 | dtmf KEYS | ussd CODE | pin CODE | airplane on|off | power on|off | restart | volte on|off|auto | profile NAME|auto\n")
+        put(&tb[0], &o2[0], 600, "dial N | answer | hangup | decline | seen | mute on|off | speaker on|off | volume 0..5 | dtmf KEYS | ussd CODE | pin CODE | airplane on|off | power on|off | restart | volte on|off|auto | profile NAME|auto | gps on|off\n")
         tbn = o2[0]
     elif q == Q_AT:
         tbn = at_raw_n
@@ -1362,6 +1456,10 @@ def ctl_write(s: Ptr[uint8]) -> int32:
         return at_airplane(on)
     if word(s, "restart") != 0:
         return at_restart()
+    if word(s, "gps") != 0:
+        if word(a, "on") == 0 and word(a, "off") == 0:
+            return fail("gps on|off")
+        return at_gps(on)
     if word(s, "volume") != 0:
         vi: Array[1, uint32]
         vi[0] = 0
@@ -1557,6 +1655,8 @@ def p9_req(m: Ptr[uint8], sz: uint32):
         while k < NPEND:
             if pend_use[k] != 0 and pend_tag[k] == l16(&m[7]):
                 pend_use[k] = 0             # never answered: flushed
+            if gp_use[k] != 0 and gp_tag[k] == l16(&m[7]):
+                gp_use[k] = 0
             k = k + 1
         r_send(109, tag, 0)
         return
@@ -1651,6 +1751,9 @@ def p9_req(m: Ptr[uint8], sz: uint32):
                 pend_fi[pj] = cast[uint32](fi)
                 pend_cnt[pj] = cnt
             return
+        if q == Q_GPS:
+            gps_read(cast[uint32](fi), tag, off, cnt)
+            return
         if q == Q_LOG or q == Q_SLOG:
             if cnt > 512:
                 cnt = 512
@@ -1693,6 +1796,7 @@ def p9_req(m: Ptr[uint8], sz: uint32):
                         tbn = tbn + putstat(&tb[tbn], dq)
                         dq = dq + 1
                     tbn = tbn + putstat(&tb[tbn], Q_AT)
+                    tbn = tbn + putstat(&tb[tbn], Q_GPS)
                 else:
                     dq2: uint32 = Q_SCTL
                     while dq2 <= Q_SEND:
@@ -1991,6 +2095,10 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 pend_use[k] = 0
                 busy = 1
             k = k + 1
+        # a read of /phone/gps waits for an answer the modem will not give now
+        if gps_asked != 0 and at_modem() != AT_M_READY:
+            gps_set("nofix")
+            gps_at = 0
         # the modem's lines: its supply off a second after it powered down;
         # its reset line pulsed when it has stopped answering (every 30 s at
         # first, then more and more rarely); DTR away when nothing has been

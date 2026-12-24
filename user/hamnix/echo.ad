@@ -3,29 +3,150 @@
 # this is ordinary source here and is changed where needed (docs/PROVENANCE.md).
 # user/echo.ad
 #
-# echo [-n] [WORD...]: the words with a blank between them and a line feed
-# (-n: without it).  The shell has echo built in; this program is what a
-# program starts that asks for /bin/echo.  One write for a line of up to
-# 255 bytes (lib/cli.ad).
+# echo [-neE] [WORD...]: the words with a blank between them and a line
+# feed.  The options are bash's and coreutils': -n no line feed, -e the
+# backslash escapes (\a \b \c \e \f \n \r \t \v \\ \0NNN \xHH \uHHHH
+# \UHHHHHHHH), -E not (the default), also together (-ne); the first word
+# that is not made of those letters ends them and is printed.  The shell
+# has echo built in (the same rules: hamsh.ad builtin_echo); this program
+# is what a program starts that asks for /bin/echo.  One write for a line
+# of up to 255 bytes (lib/cli.ad).
 
 from lib.cli import out_s, out_c, out_nl, out_flush
 
 
+def _opt(w: Ptr[uint8], nflag: Ptr[int32], eflag: Ptr[int32]) -> int32:
+    if w[0] != 45 or w[1] == 0:
+        return 0
+    k: uint64 = 1
+    while w[k] != 0:
+        if w[k] != 110 and w[k] != 101 and w[k] != 69:
+            return 0
+        k = k + 1
+    k = 1
+    while w[k] != 0:
+        if w[k] == 110:
+            nflag[0] = 1
+        elif w[k] == 101:
+            eflag[0] = 1
+        else:
+            eflag[0] = 0
+        k = k + 1
+    return 1
+
+
+def _hex(c: uint8) -> int32:
+    if c >= 48 and c <= 57:
+        return cast[int32](c) - 48
+    if c >= 97 and c <= 102:
+        return cast[int32](c) - 87
+    if c >= 65 and c <= 70:
+        return cast[int32](c) - 55
+    return -1
+
+
+def _utf8(cp: uint32):
+    if cp < 0x80:
+        out_c(cast[uint8](cp))
+    elif cp < 0x800:
+        out_c(cast[uint8](0xC0 | (cp >> 6)))
+        out_c(cast[uint8](0x80 | (cp & 0x3F)))
+    elif cp < 0x10000:
+        out_c(cast[uint8](0xE0 | (cp >> 12)))
+        out_c(cast[uint8](0x80 | ((cp >> 6) & 0x3F)))
+        out_c(cast[uint8](0x80 | (cp & 0x3F)))
+    else:
+        out_c(cast[uint8](0xF0 | ((cp >> 18) & 7)))
+        out_c(cast[uint8](0x80 | ((cp >> 12) & 0x3F)))
+        out_c(cast[uint8](0x80 | ((cp >> 6) & 0x3F)))
+        out_c(cast[uint8](0x80 | (cp & 0x3F)))
+
+
+def _esc(w: Ptr[uint8]) -> int32:
+    # the word with its escapes; 1: \c, the output ends here
+    k: uint64 = 0
+    while w[k] != 0:
+        c: uint8 = w[k]
+        if c != 92 or w[k + 1] == 0:
+            out_c(c)
+            k = k + 1
+            continue
+        e: uint8 = w[k + 1]
+        k = k + 2
+        v: int32 = -1
+        if e == 97:
+            v = 7
+        elif e == 98:
+            v = 8
+        elif e == 101 or e == 69:
+            v = 27
+        elif e == 102:
+            v = 12
+        elif e == 110:
+            v = 10
+        elif e == 114:
+            v = 13
+        elif e == 116:
+            v = 9
+        elif e == 118:
+            v = 11
+        elif e == 92:
+            v = 92
+        elif e == 99:
+            return 1
+        elif e == 48:
+            v = 0
+            d: int32 = 0
+            while d < 3 and w[k] >= 48 and w[k] <= 55:
+                v = v * 8 + cast[int32](w[k]) - 48
+                k = k + 1
+                d = d + 1
+            v = v & 255
+        elif e == 120:
+            if _hex(w[k]) >= 0:
+                v = _hex(w[k])
+                k = k + 1
+                if _hex(w[k]) >= 0:
+                    v = v * 16 + _hex(w[k])
+                    k = k + 1
+        elif e == 117 or e == 85:
+            most: int32 = 4
+            if e == 85:
+                most = 8
+            cp: uint32 = 0
+            d2: int32 = 0
+            while d2 < most and _hex(w[k]) >= 0:
+                cp = cp * 16 + cast[uint32](_hex(w[k]))
+                k = k + 1
+                d2 = d2 + 1
+            if d2 > 0:
+                _utf8(cp)
+                continue
+        if v < 0:
+            out_c(92)
+            out_c(e)
+            continue
+        out_c(cast[uint8](v))
+    return 0
+
+
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
     i: int32 = 1
-    nl: int32 = 1
-    if argc > 1:
-        a: Ptr[uint8] = cast[Ptr[uint8]](argv[1])
-        if a[0] == 45 and a[1] == 110 and a[2] == 0:
-            nl = 0
-            i = 2
+    nflag: int32 = 0
+    eflag: int32 = 0
+    while i < argc and _opt(cast[Ptr[uint8]](argv[cast[uint64](i)]), &nflag, &eflag) != 0:
+        i = i + 1
     first: int32 = i
-    while i < argc:
+    stop: int32 = 0
+    while i < argc and stop == 0:
         if i > first:
             out_c(32)
-        out_s(cast[Ptr[uint8]](argv[cast[uint64](i)]))
+        if eflag != 0:
+            stop = _esc(cast[Ptr[uint8]](argv[cast[uint64](i)]))
+        else:
+            out_s(cast[Ptr[uint8]](argv[cast[uint64](i)]))
         i = i + 1
-    if nl != 0:
+    if nflag == 0 and stop == 0:
         out_nl()
     out_flush()
     return 0

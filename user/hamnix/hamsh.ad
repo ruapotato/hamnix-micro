@@ -5794,6 +5794,134 @@ def _echo_failed() -> int32:
     return 1
 
 
+def _echo_opt(w: Ptr[uint8], nflag: Ptr[int32], eflag: Ptr[int32]) -> int32:
+    # bash's builtin: a word of `-` and only the letters n, e, E is an
+    # option (`-n`, `-e`, `-ne`, `-E`); the first word that is not ends
+    # the options and is printed, `-x` and a lone `-` too.  1: an option.
+    if w[0] != 45 or w[1] == 0:
+        return 0
+    k: uint64 = 1
+    while w[k] != 0:
+        if w[k] != 110 and w[k] != 101 and w[k] != 69:
+            return 0
+        k = k + 1
+    k = 1
+    while w[k] != 0:
+        if w[k] == 110:
+            nflag[0] = 1
+        elif w[k] == 101:
+            eflag[0] = 1
+        else:
+            eflag[0] = 0
+        k = k + 1
+    return 1
+
+
+def _echo_hex(c: uint8) -> int32:
+    if c >= 48 and c <= 57:
+        return cast[int32](c) - 48
+    if c >= 97 and c <= 102:
+        return cast[int32](c) - 87
+    if c >= 65 and c <= 70:
+        return cast[int32](c) - 55
+    return -1
+
+
+def _echo_esc(w: Ptr[uint8], out: Ptr[uint8], stop: Ptr[int32]) -> uint64:
+    # `echo -e`: bash's escapes in w, written to out (never longer than w);
+    # \c ends the output (stop[0] = 1).  Returns the bytes written.
+    o: uint64 = 0
+    k: uint64 = 0
+    while w[k] != 0:
+        c: uint8 = w[k]
+        if c != 92 or w[k + 1] == 0:
+            out[o] = c
+            o = o + 1
+            k = k + 1
+            continue
+        e: uint8 = w[k + 1]
+        k = k + 2
+        v: int32 = -1
+        if e == 97:
+            v = 7
+        elif e == 98:
+            v = 8
+        elif e == 101 or e == 69:
+            v = 27
+        elif e == 102:
+            v = 12
+        elif e == 110:
+            v = 10
+        elif e == 114:
+            v = 13
+        elif e == 116:
+            v = 9
+        elif e == 118:
+            v = 11
+        elif e == 92:
+            v = 92
+        elif e == 99:
+            stop[0] = 1
+            return o
+        elif e == 48:
+            # \0nnn: up to three octal digits
+            v = 0
+            d: int32 = 0
+            while d < 3 and w[k] >= 48 and w[k] <= 55:
+                v = v * 8 + cast[int32](w[k]) - 48
+                k = k + 1
+                d = d + 1
+            v = v & 255
+        elif e == 120:
+            # \xHH: one or two hex digits (none: the two characters as typed)
+            if _echo_hex(w[k]) >= 0:
+                v = _echo_hex(w[k])
+                k = k + 1
+                if _echo_hex(w[k]) >= 0:
+                    v = v * 16 + _echo_hex(w[k])
+                    k = k + 1
+        elif e == 117 or e == 85:
+            # \uHHHH, \UHHHHHHHH: the character, in UTF-8
+            most: int32 = 4
+            if e == 85:
+                most = 8
+            cp: uint32 = 0
+            d2: int32 = 0
+            while d2 < most and _echo_hex(w[k]) >= 0:
+                cp = cp * 16 + cast[uint32](_echo_hex(w[k]))
+                k = k + 1
+                d2 = d2 + 1
+            if d2 > 0:
+                if cp < 0x80:
+                    out[o] = cast[uint8](cp)
+                    o = o + 1
+                elif cp < 0x800:
+                    out[o] = cast[uint8](0xC0 | (cp >> 6))
+                    out[o + 1] = cast[uint8](0x80 | (cp & 0x3F))
+                    o = o + 2
+                elif cp < 0x10000:
+                    out[o] = cast[uint8](0xE0 | (cp >> 12))
+                    out[o + 1] = cast[uint8](0x80 | ((cp >> 6) & 0x3F))
+                    out[o + 2] = cast[uint8](0x80 | (cp & 0x3F))
+                    o = o + 3
+                else:
+                    out[o] = cast[uint8](0xF0 | ((cp >> 18) & 7))
+                    out[o + 1] = cast[uint8](0x80 | ((cp >> 12) & 0x3F))
+                    out[o + 2] = cast[uint8](0x80 | ((cp >> 6) & 0x3F))
+                    out[o + 3] = cast[uint8](0x80 | (cp & 0x3F))
+                    o = o + 4
+                continue
+        if v < 0:
+            # not an escape: the backslash and the character, as bash
+            out[o] = 92
+            out[o + 1] = e
+            o = o + 2
+            continue
+        out[o] = cast[uint8](v)
+        o = o + 1
+    return o
+
+
 def builtin_echo(argc: int32) -> int32:
     # Hamnix Micro: the whole line in ONE write (it was a write for every
     # word, the blanks between them and the newline: a device file's
@@ -5804,10 +5932,15 @@ def builtin_echo(argc: int32) -> int32:
     # the arena does not move.
     need: uint64 = 2
     i: int32 = 1
-    # echo -n WORDS: without the line feed (2026-12-15; it printed "-n")
+    # The options of bash's builtin (2026-12-24; -n alone since
+    # 2026-12-15, and `echo -e 'a\tb'` printed `-e a\tb`): -n no line
+    # feed, -e the backslash escapes, -E not (the default), also together
+    # (`-ne`).
+    nflag: int32 = 0
+    eflag: int32 = 0
     first: int32 = 1
-    if argc >= 2 and cstr_eq(cast[Ptr[uint8]](argv_ptr[1]), "-n") != 0:
-        first = 2
+    while first < argc and _echo_opt(cast[Ptr[uint8]](argv_ptr[cast[uint64](first)]), &nflag, &eflag) != 0:
+        first = first + 1
     i = first
     while i < argc:
         need = need + cstr_len(cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])) + 1
@@ -5824,24 +5957,28 @@ def builtin_echo(argc: int32) -> int32:
                 write_cstr1(" ")
             write_cstr1(cast[Ptr[uint8]](argv_ptr[cast[uint64](i)]))
             i = i + 1
-        if first == 1:
+        if nflag == 0:
             write_cstr1("\n")
         return 0
     base: uint64 = str_cursor
     o: uint64 = 0
+    stop: int32 = 0
     i = first
-    while i < argc:
+    while i < argc and stop == 0:
         if i > first:
             str_arena[base + o] = 32
             o = o + 1
         w: Ptr[uint8] = cast[Ptr[uint8]](argv_ptr[cast[uint64](i)])
-        k: uint64 = 0
-        while w[k] != 0:
-            str_arena[base + o] = w[k]
-            o = o + 1
-            k = k + 1
+        if eflag != 0:
+            o = o + _echo_esc(w, &str_arena[base + o], &stop)
+        else:
+            k: uint64 = 0
+            while w[k] != 0:
+                str_arena[base + o] = w[k]
+                o = o + 1
+                k = k + 1
         i = i + 1
-    if first == 1:
+    if nflag == 0 and stop == 0:
         str_arena[base + o] = 10
         o = o + 1
     # (a part written counts as a failure too: as a stage of a pipeline

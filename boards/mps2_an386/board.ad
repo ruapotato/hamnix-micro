@@ -168,7 +168,9 @@ def board_suspend(ms: uint64, sources: uint32, res: Ptr[uint64]) -> int32:
         mmio_write32(BOARD_MODEM_UART + 8, ctrl)
         mmio_write32(BOARD_MODEM_UART + 0xC, 2)
         mmio_write32(0xE000E280, mbit)
-        if r == 1 and rang != 0 and (mmio_read32(0xE000E200) & 1) == 0:
+        # (the console's interrupt may be pending too without being a wake
+        # source: bytes typed meanwhile)
+        if r == 1 and rang != 0 and ((sources & 1) == 0 or (mmio_read32(0xE000E200) & 1) == 0):
             return 4
     return r
 

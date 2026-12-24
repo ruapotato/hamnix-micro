@@ -2297,6 +2297,8 @@ def seal_ctl(c: Ptr[Conn], d: Ptr[uint8], n: uint32) -> Ptr[uint8]:
         c[0].sealed = 1
         return cast[Ptr[uint8]](0)
     if n >= 266 and word(d, 5, "keys") != 0:
+        if NET_RXBUF < SEAL_MAX + 20:
+            return "seal: this board's receive buffer (NET_RXBUF) is smaller than a record"
         if c[0].sealed != 1:
             return "seal keys: no `seal hold` before, or keys given already"
         k: Ptr[uint8] = &skeys[cidx(c) * 128]

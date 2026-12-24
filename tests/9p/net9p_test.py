@@ -1186,6 +1186,27 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             users_checks(con, kd, out, share, echo_where, cpu_where, ssh_port, slow)
         liar_checks(con, share, slow)
         cpu_session_end(con, kd, cpu_where, share, slow)
+        if echo_where:
+            # a file larger than one sealed record (2048 bytes) written to
+            # the device and read back: the M33 board's netd had a receive
+            # buffer of 2048 bytes, 20 less than a whole record needs, and
+            # the conversation stood still for ever (2026-12-24)
+            src, back = os.path.join(out, "rec.src"), os.path.join(out, "rec.back")
+            blob = bytes((i * 29 + 11) & 255 for i in range(9000))
+            open(src, "wb").write(blob)
+            if os.path.exists(back):
+                os.unlink(back)
+            hmn = [sys.executable, "-I", os.path.join(ROOT, "tools/hm9p.py"), "--net", echo_where, "--known-hosts", known_file(kd)]
+            try:
+                q = subprocess.run(hmn + ["--plaintext", "cat", "/proc/version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=120 * slow)
+                con.sh("echo 'listen tcp 7007 raw /bin/exportfs -r /' > /net/ipifc", 30 * slow)
+                q = subprocess.run(hmn + ["put", src, "/tmp/rec.bin", "--", "get", "/tmp/rec.bin", back], stdin=subprocess.DEVNULL, capture_output=True, timeout=120 * slow)
+                rcq = q.returncode
+            except subprocess.TimeoutExpired:
+                rcq = None
+            got = open(back, "rb").read() if os.path.exists(back) else b""
+            con.sh("rm /tmp/rec.bin ; echo 'listen tcp 7007 raw /bin/exportfs -r -P /' > /net/ipifc", 60 * slow)
+            check(rcq == 0 and got == blob, "tools/hm9p.py --net: 9000 bytes written to the device in records of 2048 and read back (status %r, %d bytes back)" % (rcq, len(got)))
         time.sleep(2 * slow)
         t = con.sh("ps", 30)
         check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,

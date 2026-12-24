@@ -92,6 +92,27 @@ def main():
     check(bool(ls) and ls[-1].startswith("board-check: FAILED") and "st-1" in o and any("WRONG" in l and "s09.bin" in l for l in ls),
           "a file that is not what was written (one byte more) is found, named, and the script ends FAILED, status 1 (%r)" % [l for l in ls if "WRONG" in l][:2])
     r.end()
+
+    print("[board] --- run 3: a file whose cluster chain ends before its size", flush=True)
+    # 1,000 bytes on the card (two clusters of 512), 100,000 by its entry:
+    # what David's card has in LOST.DIR.  wc and cat say so and fail.
+    card3 = os.path.join(W, "card3.img")
+    shutil.copy(os.path.join(B, "sd.img"), card3)
+    f = os.path.join(W, "short.bin")
+    open(f, "wb").write(b"0123456789" * 100)
+    subprocess.run(["mcopy", "-i", card3, f, "::SHORT.BIN"], check=True)
+    img = bytearray(open(card3, "rb").read())
+    at = img.find(b"SHORT   BIN")
+    assert at > 0 and int.from_bytes(img[at + 28:at + 32], "little") == 1000
+    img[at + 28:at + 32] = (100000).to_bytes(4, "little")
+    open(card3, "wb").write(img)
+    r = rc.Run(card3)
+    o = r.sh("wc -c /sd/SHORT.BIN ; echo wc-$status ; cat /sd/SHORT.BIN > /tmp/s ; echo cat-$status ; wc -c /tmp/s ; grep -c 'fat: the file at cluster' /dev/kmesg")
+    ol = [l for l in o.split("\n") if l and not l.startswith("hamsh$") and l != "0 0 0"]
+    check("wc-1" in o and "cat-1" in o and any("wc: cannot read /sd/SHORT.BIN" in l and "damaged" in l for l in ol) and any(l.startswith("1024 ") and "SHORT.BIN" in l for l in ol)
+          and "1024 /tmp/s" in o and ol[-1:] == ["1"],
+          "wc and cat of it: the 1,024 bytes that are there, then \"the file is damaged\", status 1; one line in /dev/kmesg (%r)" % ol[-7:])
+    r.end()
     for p in rc.runs:
         if p.poll() is None:
             p.kill()

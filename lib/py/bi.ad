@@ -1719,6 +1719,13 @@ def py_line_in(strip: int32) -> uint32:
                 got = got + k
         if nl != 0:
             break
+    if py_intr != 0:
+        # Ctrl-C ended the read: KeyboardInterrupt, not the end of the
+        # input (it was EOFError, which `except KeyboardInterrupt:` does
+        # not catch and a loop over input() takes for the last line)
+        py_intr = 0
+        py_sb_drop(sb)
+        return py_raise_v(E_KBINT, 0)
     if over != 0:
         py_sb_drop(sb)
         return py_raise_c(E_VALUE, "line longer than 65536 bytes (read and dropped)")

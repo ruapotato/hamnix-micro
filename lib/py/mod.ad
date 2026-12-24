@@ -1151,6 +1151,17 @@ def _trunc(x: float64) -> float64:
     return cast[float64](cast[int64](x))
 
 
+def _slept() -> uint32:
+    # Ctrl-C ends the sleep in the kernel; here it must be the exception
+    # too.  Without this, time.sleep(50) came back early as if it had
+    # slept, `except KeyboardInterrupt:` around it never ran, and a script
+    # went on with its next statement.
+    if py_intr != 0:
+        py_intr = 0
+        return py_raise_v(E_KBINT, 0)
+    return V_NONE
+
+
 def _time_call(f: uint32, base: uint64, np: uint64) -> uint32:
     if f == 0 or f == 10:
         return py_mkfloat(cast[float64](pyport_ticks_ms()) / 1000.0)
@@ -1160,11 +1171,11 @@ def _time_call(f: uint32, base: uint64, np: uint64) -> uint32:
         s: float64 = py_tofloat(py_stk[base])
         py_flush()
         pyport_sleep_ms(cast[uint64](s * 1000.0))
-        return V_NONE
+        return _slept()
     if f == 2:
         py_flush()
         pyport_sleep_ms(cast[uint64](py_intval(py_stk[base])))
-        return V_NONE
+        return _slept()
     if f == 3:
         us: int64 = py_intval(py_stk[base])
         t0: uint64 = pyport_ticks_us()

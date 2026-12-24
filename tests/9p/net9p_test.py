@@ -393,81 +393,106 @@ def ssh_session(con, kd, port, slow):
           "ssh: the PC's ssh killed while its command runs: the command, and one started by a shell the command started, end with the connection (running before: %d %d, after: %d %d)" % (n1, n3, n2, n4))
 
 
-def ssh_client_pins(con, out, slow):
-    """The device's ssh client and the host keys it keeps (docs/net.md 2,
-    "Client"): /etc/ssh/known_hosts is also where `mount` keeps its 9P
-    servers' keys, up to 2400 bytes.  Until 2026-12-24 ssh read 1200 bytes
-    of it and added nothing past 1000, so with a dozen lines in the file a
-    new host was "taken" at every call and a changed key was not seen.
-    The server is this PC's sshd, run by the test without root; no login
-    is needed (the host key is checked before the user's)."""
-    sshd = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
-    if sshd is None or shutil.which("ssh-keygen") is None:
-        info("no sshd on this PC: the device's ssh client is not tried against one")
-        return
-    d = os.path.join(out, "sshd")
-    shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d)
-    for nm in ("hk1", "hk2"):
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", os.path.join(d, nm)], check=True)
-    p1, p2 = _free_ports(2)
-
-    def serve(port, key):
-        cfg = os.path.join(d, "cfg-%d-%s" % (port, key))
-        with open(cfg, "w") as f:
-            f.write("Port %d\nListenAddress 127.0.0.1\nHostKey %s\nPidFile %s\nAuthorizedKeysFile none\nPasswordAuthentication no\n"
-                    "KbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n" % (port, os.path.join(d, key), os.path.join(d, "pid-%d" % port)))
-        q = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", sshd, "-D", "-e", "-f", cfg], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        end = time.monotonic() + 20
-        while time.monotonic() < end:
-            try:
-                socket.create_connection(("127.0.0.1", port), 1).close()
-                break
-            except OSError:
-                time.sleep(0.1)
-        return q
-
-    def call(port):
-        return con.sh("ssh -p %d nobody@192.168.7.1 true ; grep -c '^.192.168.7.1.:%d ' /etc/ssh/known_hosts ; wc -c /etc/ssh/known_hosts" % (port, port), 300 * slow) or ""
+def known_hosts_checks(con, kd, out, share, slow):
+    """/etc/ssh/known_hosts, where the device's ssh client keeps host keys
+    and `mount` its 9P servers' (docs/net.md 6, docs/9p.md; one reader for
+    both, lib/knownhosts.ad): read by lines to its end, a new line added
+    behind the last, whatever the file's size.  Until 2026-12-24 ssh read
+    1200 bytes of it and added nothing past 1000 (then, for a day, 2400 as
+    `mount`), so with a dozen lines in the file a new host was "taken" at
+    every call and a changed key was not seen; `mount` kept nothing past
+    2400 bytes.  The ssh server is this PC's sshd, run by the test without
+    root; no login is needed (the host key is checked before the user's)."""
     filler = "AAAAC3NzaC1lZDI1NTE5AAAAI" + "B" * 43
 
     def fill(upto):
         # lines of other hosts until the file is longer than `upto` bytes
         n = 0
-        for i in range(40):
+        for i in range(60):
             n = int((re.findall(r"^(\d+) /etc/ssh/known_hosts", con.sh("wc -c /etc/ssh/known_hosts", 60 * slow) or "", re.M) or ["0"])[-1])
             if n > upto:
                 break
             con.sh("echo 'filler%d-%d ssh-ed25519 %s' >> /etc/ssh/known_hosts" % (upto, i, filler), 60 * slow)
         return n
     con.sh("cat /etc/ssh/known_hosts > /tmp/kh.save", 60 * slow)
-    n1 = fill(1300)
-    q = serve(p1, "hk1")
     try:
-        t1 = call(p1)
-        q.terminate()
-        q.wait()
-        q = serve(p1, "hk2")
-        t2 = call(p1)
-        n2 = fill(2300)
-        q2 = serve(p2, "hk2")
+        sshd = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
+        if sshd is None or shutil.which("ssh-keygen") is None:
+            info("no sshd on this PC: the device's ssh client is not tried against one")
+        else:
+            d = os.path.join(out, "sshd")
+            shutil.rmtree(d, ignore_errors=True)
+            os.makedirs(d)
+            for nm in ("hk1", "hk2"):
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", os.path.join(d, nm)], check=True)
+            p1, p2 = _free_ports(2)
+
+            def serve(port, key):
+                cfg = os.path.join(d, "cfg-%d-%s" % (port, key))
+                with open(cfg, "w") as f:
+                    f.write("Port %d\nListenAddress 127.0.0.1\nHostKey %s\nPidFile %s\nAuthorizedKeysFile none\nPasswordAuthentication no\n"
+                            "KbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n" % (port, os.path.join(d, key), os.path.join(d, "pid-%d" % port)))
+                q = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", sshd, "-D", "-e", "-f", cfg], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                end = time.monotonic() + 20
+                while time.monotonic() < end:
+                    try:
+                        socket.create_connection(("127.0.0.1", port), 1).close()
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                return q
+
+            def call(port):
+                return con.sh("ssh -p %d nobody@192.168.7.1 true ; grep -c '^.192.168.7.1.:%d ' /etc/ssh/known_hosts ; wc -c /etc/ssh/known_hosts" % (port, port), 300 * slow) or ""
+            n1 = fill(1300)
+            q = serve(p1, "hk1")
+            try:
+                t1 = call(p1)
+                q.terminate()
+                q.wait()
+                q = serve(p1, "hk2")
+                t2 = call(p1)
+                n2 = fill(2600)
+                q.terminate()
+                q.wait()
+                q = serve(p2, "hk2")
+                t3 = call(p2)
+                q.terminate()
+                q.wait()
+                q = serve(p2, "hk1")
+                t4 = call(p2)
+            finally:
+                q.terminate()
+                q.wait()
+            if not ("host key taken into /etc/ssh/known_hosts" in t1 and re.search(r"^1$", t1, re.M)):
+                info("ssh client, first call: %r" % t1[-500:])
+            check("host key taken into /etc/ssh/known_hosts" in t1 and re.search(r"^1$", t1, re.M) is not None,
+                  "ssh client: a new server's key is kept in /etc/ssh/known_hosts although %d bytes of other hosts' lines are in the file already" % n1)
+            check("THE HOST KEY HAS CHANGED" in t2 and "host key taken" not in t2,
+                  "ssh client: ... and the same address answering with another host key is refused (%r)" % t2.strip()[-120:])
+            check("host key taken into /etc/ssh/known_hosts" in t3 and re.search(r"^1$", t3, re.M) is not None and "THE HOST KEY HAS CHANGED" in t4 and "host key taken" not in t4,
+                  "ssh client: the same with %d bytes in the file: a new server's key is kept behind them, and another key at its address refused (%r)" % (n2, t4.strip()[-90:]))
+        # ... and `mount`: a new 9P server's key kept behind 2.6 KB of
+        # lines, a changed one refused
+        n3 = fill(2600)
+        pm, = _free_ports(1)
+        sv = hm9pd(pm, share, out, "hm9pd-big")
+        t = con.sh("mount '192.168.7.1:%d' /n/c ; cat /n/c/readme ; unmount /n/c ; grep -c '^tcp.192.168.7.1.%d ' /etc/ssh/known_hosts" % (pm, pm), 120 * slow) or ""
+        sv.kill()
+        sv.wait()
+        sv = hm9pd(pm, share, out, "hm9pd-big2", key="srv9p2")
         try:
-            t3 = call(p2)
+            t2 = con.sh("mount '192.168.7.1:%d' /n/c ; echo mount-$status ; cat /n/c/readme" % pm, 120 * slow) or ""
         finally:
-            q2.terminate()
-            q2.wait()
+            sv.kill()
+            sv.wait()
+        if not ("its key is kept in /etc/ssh/known_hosts" in t and re.search(r"^1$", t, re.M)):
+            info("mount, big known_hosts: %r" % t[-400:])
+        check("from the pc" in t and "its key is kept in /etc/ssh/known_hosts" in t and re.search(r"^1$", t, re.M) is not None
+              and "the 9P server's key has changed" in t2 and "mount-1" in t2,
+              "mount: with %d bytes in /etc/ssh/known_hosts a new 9P server's key is kept behind them, and another key at its address is refused" % n3)
     finally:
-        q.terminate()
-        q.wait()
-    if not ("host key taken into /etc/ssh/known_hosts" in t1 and re.search(r"^1$", t1, re.M)):
-        info("ssh client, first call: %r" % t1[-500:])
-    check("host key taken into /etc/ssh/known_hosts" in t1 and re.search(r"^1$", t1, re.M) is not None,
-          "ssh client: a new server's key is kept in /etc/ssh/known_hosts although %d bytes of other hosts' lines are in the file already" % n1)
-    check("THE HOST KEY HAS CHANGED" in t2 and "host key taken" not in t2,
-          "ssh client: ... and the same address answering with another host key is refused (%r)" % t2.strip()[-120:])
-    check("could NOT be kept" in t3 and "host key taken" not in t3 and re.search(r"^0$", t3, re.M) is not None,
-          "ssh client: with the file full (%d of 2400 bytes, `mount`'s limit too) a new server's key is not kept, and ssh says so instead of 'taken'" % n2)
-    con.sh("cat /tmp/kh.save > /etc/ssh/known_hosts ; rm /tmp/kh.save", 60 * slow)
+        con.sh("cat /tmp/kh.save > /etc/ssh/known_hosts ; rm /tmp/kh.save", 60 * slow)
 
 
 def ssh_9p(con, kd, port, out, slow):
@@ -937,7 +962,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
         if ssh_port is not None:
             ssh_session(con, kd, ssh_port, slow)
             ssh_9p(con, kd, ssh_port, out, slow)
-            ssh_client_pins(con, out, slow)
+        known_hosts_checks(con, kd, out, share, slow)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
         check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")
         open(os.path.join(out, "devices2"), "w").write(pub(kd, "dev2") + "\n")

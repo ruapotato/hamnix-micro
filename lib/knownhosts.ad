@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- /etc/ssh/known_hosts: the keys of the servers this device
+# has called, for ssh (a host's key) and for `mount`, srv and cpu (a 9P
+# server's: lib/p9s.ad).  One line a server, OpenSSH's format:
+#
+#     NAME ssh-ed25519 AAAA...
+#
+# NAME is what was called: a host as ssh writes it ("pc", "[pc]:2222"), a
+# dial string for 9P ("tcp!192.168.7.1!564").  The file is read a line at a
+# time, to its end, and a new line is added behind the last: it may be of
+# any size.  (Until 2026-12-24 ssh took the first 2400 bytes, lib/p9s.ad
+# too, each with a buffer of its own: a server whose line lay further on
+# was new at every call, and past that size no key was kept.)
+#
+# Names here start with kh_: an Adder program is one name space.
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+
+KH_LINE: uint32 = 200               # the longest line looked at: a name of 118 bytes, a space, the key's 80
+
+
+def kh_len(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def kh_eq(a: Ptr[uint8], b: Ptr[uint8], n: uint32) -> uint32:
+    i: uint32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def kh_cpy(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def kh_b64c(v: uint32) -> uint8:
+    if v < 26:
+        return cast[uint8](65 + v)
+    if v < 52:
+        return cast[uint8](97 + v - 26)
+    if v < 62:
+        return cast[uint8](48 + v - 52)
+    if v == 62:
+        return 43
+    return 47
+
+
+def kh_b64v(c: uint8) -> uint32:
+    if c >= 65 and c <= 90:
+        return cast[uint32](c - 65)
+    if c >= 97 and c <= 122:
+        return cast[uint32](c - 71)
+    if c >= 48 and c <= 57:
+        return cast[uint32](c + 4)
+    if c == 43:
+        return 62
+    if c == 47:
+        return 63
+    return 99
+
+
+# "ssh-ed25519 AAAA..." of the key pk into d (no line end); its length (80).
+def kh_keyline(d: Ptr[uint8], pk: Ptr[uint8]) -> uint32:
+    b: Array[51, uint8]
+    b[0] = 0
+    b[1] = 0
+    b[2] = 0
+    b[3] = 11
+    kh_cpy(&b[4], "ssh-ed25519", 11)
+    b[15] = 0
+    b[16] = 0
+    b[17] = 0
+    b[18] = 32
+    kh_cpy(&b[19], pk, 32)
+    kh_cpy(d, "ssh-ed25519 ", 12)
+    o: uint32 = 12
+    i: uint32 = 0
+    while i < 51:
+        v: uint32 = (cast[uint32](b[i]) << 16) | (cast[uint32](b[i + 1]) << 8) | cast[uint32](b[i + 2])
+        d[o] = kh_b64c((v >> 18) & 63)
+        d[o + 1] = kh_b64c((v >> 12) & 63)
+        d[o + 2] = kh_b64c((v >> 6) & 63)
+        d[o + 3] = kh_b64c(v & 63)
+        o = o + 4
+        i = i + 3
+    return o
+
+
+# The 32 key bytes of "ssh-ed25519 AAAA..." at s (80 bytes at least, or a
+# NUL before) into pk.  0, or -1.
+def kh_linekey(pk: Ptr[uint8], s: Ptr[uint8]) -> int32:
+    if kh_eq(s, "ssh-ed25519 ", 12) == 0:
+        return -1
+    b: Array[51, uint8]
+    i: uint32 = 0
+    while i < 17:
+        v: uint32 = 0
+        j: uint32 = 0
+        while j < 4:
+            x: uint32 = kh_b64v(s[12 + 4 * i + j])
+            if x > 63:
+                return -1
+            v = (v << 6) | x
+            j = j + 1
+        b[3 * i] = cast[uint8](v >> 16)
+        b[3 * i + 1] = cast[uint8](v >> 8)
+        b[3 * i + 2] = cast[uint8](v)
+        i = i + 1
+    if b[3] != 11 or kh_eq(&b[4], "ssh-ed25519", 11) == 0 or b[18] != 32:
+        return -1
+    kh_cpy(pk, &b[19], 32)
+    return 0
+
+
+# The server's key pk for `name` in /etc/ssh/known_hosts: 1 known and the
+# same, -1 known and another (or its line cannot be read as a key), 0 not
+# known and added to the file, 2 not known and not added (the file cannot
+# be written, or the name is too long for a line).
+def kh_known(name: Ptr[uint8], pk: Ptr[uint8]) -> int32:
+    nl: uint32 = kh_len(name)
+    l: Array[204, uint8]
+    k: Array[32, uint8]
+    piece: Array[128, uint8]
+    ll: uint32 = 0
+    last: uint8 = 10
+    fd: int32 = sys_open("/etc/ssh/known_hosts")
+    if fd >= 0:
+        more: uint32 = 1
+        while more != 0:
+            r: int64 = sys_read(fd, &piece[0], 128)
+            n: uint32 = 0
+            if r > 0:
+                n = cast[uint32](r)
+            else:
+                more = 0
+                piece[0] = 10               # the last line may end without a line feed
+                n = 1
+            i: uint32 = 0
+            while i < n:
+                ch: uint8 = piece[i]
+                i = i + 1
+                if more != 0:
+                    last = ch
+                if ch != 10:
+                    if ll < KH_LINE:
+                        l[ll] = ch
+                    ll = ll + 1
+                    continue
+                if ll <= KH_LINE and ll > nl and kh_eq(&l[0], name, nl) != 0 and l[nl] == 32:
+                    sys_close(fd)
+                    l[ll] = 0
+                    if ll >= nl + 1 + 80 and kh_linekey(&k[0], &l[nl + 1]) == 0 and kh_eq(&k[0], pk, 32) != 0:
+                        return 1
+                    return -1
+                ll = 0
+        sys_close(fd)
+    if nl + 82 > KH_LINE:
+        return 2
+    sys_mkdir("/etc/ssh")
+    o: uint32 = 0
+    if last != 10:
+        l[0] = 10                           # the file's last line had no end
+        o = 1
+    kh_cpy(&l[o], name, nl)
+    o = o + nl
+    l[o] = 32
+    o = o + 1
+    o = o + kh_keyline(&l[o], pk)
+    l[o] = 10
+    w: int32 = sys_open_mode("/etc/ssh/known_hosts", 1 | 128)       # write, at its end
+    if w < 0:
+        w = sys_open_write("/etc/ssh/known_hosts")
+    if w < 0:
+        return 2
+    wn: int64 = sys_write(w, &l[0], cast[uint64](o + 1))
+    sys_close(w)
+    if wn != cast[int64](o + 1):
+        return 2
+    return 0

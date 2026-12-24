@@ -42,6 +42,7 @@ from lib.crypto.p9skdf import p9s_H, p9s_hexH, p9s_kcs, p9s_ksc, p9s_cpy, p9s_he
 from lib.crypto.c25519 import x25519, x25519_base, ed25519_pubkey, ed25519_sign, ed25519_verify
 from lib.crypto.rand import rand_init, rand_bytes
 from lib.net.dial import net_mount
+from lib.knownhosts import kh_known, kh_keyline, kh_linekey
 
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -186,77 +187,13 @@ def p9s_keys(ctl: Ptr[uint8], kout: Ptr[uint8], kin: Ptr[uint8]) -> int32:
     return r
 
 
-# ---- base64, for known_hosts lines ----
-def p9s_b64c(v: uint32) -> uint8:
-    if v < 26:
-        return cast[uint8](65 + v)
-    if v < 52:
-        return cast[uint8](97 + v - 26)
-    if v < 62:
-        return cast[uint8](48 + v - 52)
-    if v == 62:
-        return 43
-    return 47
-
-
-def p9s_b64v(c: uint8) -> uint32:
-    if c >= 65 and c <= 90:
-        return cast[uint32](c - 65)
-    if c >= 97 and c <= 122:
-        return cast[uint32](c - 71)
-    if c >= 48 and c <= 57:
-        return cast[uint32](c + 4)
-    if c == 43:
-        return 62
-    if c == 47:
-        return 63
-    return 99
-
-
-# "ssh-ed25519 AAAA..." of the key pk into d (no line end); its length (80).
+# ---- known_hosts lines (lib/knownhosts.ad) ----
 def p9s_keyline(d: Ptr[uint8], pk: Ptr[uint8]) -> uint32:
-    b: Array[51, uint8]
-    p9s_be32(&b[0], 11)
-    p9s_cpy(&b[4], "ssh-ed25519", 11)
-    p9s_be32(&b[15], 32)
-    p9s_cpy(&b[19], pk, 32)
-    p9s_cpy(d, "ssh-ed25519 ", 12)
-    o: uint32 = 12
-    i: uint32 = 0
-    while i < 51:
-        v: uint32 = (cast[uint32](b[i]) << 16) | (cast[uint32](b[i + 1]) << 8) | cast[uint32](b[i + 2])
-        d[o] = p9s_b64c((v >> 18) & 63)
-        d[o + 1] = p9s_b64c((v >> 12) & 63)
-        d[o + 2] = p9s_b64c((v >> 6) & 63)
-        d[o + 3] = p9s_b64c(v & 63)
-        o = o + 4
-        i = i + 3
-    return o
+    return kh_keyline(d, pk)
 
 
-# The 32 key bytes of "ssh-ed25519 AAAA..." at s into pk.  0, or -1.
 def p9s_linekey(pk: Ptr[uint8], s: Ptr[uint8]) -> int32:
-    if p9s_eq(s, "ssh-ed25519 ", 12) == 0:
-        return -1
-    b: Array[51, uint8]
-    i: uint32 = 0
-    while i < 17:
-        v: uint32 = 0
-        j: uint32 = 0
-        while j < 4:
-            x: uint32 = p9s_b64v(s[12 + 4 * i + j])
-            if x > 63:
-                return -1
-            v = (v << 6) | x
-            j = j + 1
-        b[3 * i] = cast[uint8](v >> 16)
-        b[3 * i + 1] = cast[uint8](v >> 8)
-        b[3 * i + 2] = cast[uint8](v)
-        i = i + 1
-    if b[3] != 11 or p9s_eq(&b[4], "ssh-ed25519", 11) == 0 or b[18] != 32:
-        return -1
-    p9s_cpy(pk, &b[19], 32)
-    return 0
+    return kh_linekey(pk, s)
 
 
 def p9s_readfile(path: Ptr[uint8], b: Ptr[uint8], cap: uint32) -> int32:
@@ -276,44 +213,10 @@ def p9s_readfile(path: Ptr[uint8], b: Ptr[uint8], cap: uint32) -> int32:
 
 # The server's key pk for `name` in /etc/ssh/known_hosts: 1 known and the
 # same, -1 known and another, 0 not known and added to the file, 2 not
-# known and not added (the file is full: 2400 bytes; or cannot be written).
-P9S_KH: uint32 = 2400
-p9s_kh: Array[2600, uint8]
-
-
+# known and not added (the file cannot be written).  lib/knownhosts.ad:
+# the file is read by lines to its end, whatever its size.
 def p9s_known(name: Ptr[uint8], pk: Ptr[uint8]) -> int32:
-    nl: uint32 = p9s_len(name)
-    l: int32 = p9s_readfile("/etc/ssh/known_hosts", &p9s_kh[0], P9S_KH)
-    i: int32 = 0
-    k: Array[32, uint8]
-    while i < l:
-        if l - i > cast[int32](nl + 80) and p9s_eq(&p9s_kh[i], name, nl) != 0 and p9s_kh[i + cast[int32](nl)] == 32:
-            if p9s_linekey(&k[0], &p9s_kh[i + cast[int32](nl) + 1]) == 0 and p9s_eq(&k[0], pk, 32) != 0:
-                return 1
-            return -1
-        while i < l and p9s_kh[i] != 10:
-            i = i + 1
-        i = i + 1
-    if l < 0:
-        l = 0
-    if cast[uint32](l) + nl + 82 > P9S_KH:
-        return 2                            # full: not remembered
-    sys_mkdir("/etc/ssh")
-    o: uint32 = cast[uint32](l)
-    p9s_cpy(&p9s_kh[o], name, nl)
-    o = o + nl
-    p9s_kh[o] = 32
-    o = o + 1
-    o = o + p9s_keyline(&p9s_kh[o], pk)
-    p9s_kh[o] = 10
-    fd: int32 = sys_open_write("/etc/ssh/known_hosts")
-    if fd < 0:
-        return 2
-    w: int64 = sys_write(fd, &p9s_kh[0], cast[uint64](o + 1))
-    sys_close(fd)
-    if w != cast[int64](o + 1):
-        return 2
-    return 0
+    return kh_known(name, pk)
 
 
 def p9s_rand():

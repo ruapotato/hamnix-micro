@@ -45,7 +45,7 @@ from board.shell import (
 )
 # The Python core (lib/py, docs/hamsh-python.md): `hamsh FILE.py`, `py`.
 from lib.py.shell import (
-    hpy_have, hpy_start, hpy_started, hpy_run_file, hpy_set_argv, hpy_path_add, hpy_run_string,
+    hpy_have, hpy_start, hpy_heap_max, hpy_started, hpy_run_file, hpy_set_argv, hpy_path_add, hpy_run_string,
     hpy_rebase, hpy_rsize, hpy_run_text, hpy_exit_asked, hpy_set_status, hpy_interrupt, hpy_intr_take, hpy_trim, hpy_run_text_rel, hpy_ns_query, hpy_idle,
     hpy_is_func, hpy_call_func, hpy_stage_broken,
 )
@@ -15208,6 +15208,10 @@ def _py_up() -> int32:
     if hpy_start(SH_PY_STACK, SH_PY_HEAP) == 0:
         write_str(2, "hamsh: python: out of memory\n")
         return 0
+    if SH_PY_SEG > SH_PY_LIMIT:
+        hpy_heap_max(SH_PY_SEG)
+    else:
+        hpy_heap_max(SH_PY_LIMIT)
     hpy_path_add("")                   # the current directory (a script puts its own first)
     hpy_path_add("/lib/hamsh")
     hpy_path_add("/lib")

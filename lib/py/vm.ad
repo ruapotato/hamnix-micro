@@ -15,7 +15,7 @@ from lib.py.obj import (
     py_list_new, py_llen, py_lget, py_lset, py_list_append, py_list_setlen, py_dict_new,
     py_dlen, py_dfill, py_dkey, py_dval, py_dict_set, py_dict_get, py_dict_find, py_dict_del,
     py_set_add, py_raise_c, py_raise_v, py_raise_obj, py_gc_point, py_gc, py_flush, py_out,
-    py_outc, py_err_out, py_memcpy, py_uid_next, py_hp, py_gc_at, py_ns_floor, py_fd_disown, SMALL_MIN, SMALL_MAX,
+    py_outc, py_err_out, py_memcpy, py_uid_next, py_hp, py_gc_at, py_gc_next, py_nomem, PY_GC_NEVER, py_ns_floor, py_fd_disown, SMALL_MIN, SMALL_MAX,
     PT_NONE, PT_BOOL, PT_INT, PT_FLOAT, PT_STR, PT_BYTES, PT_RAW, PT_TUPLE, PT_ARR, PT_LIST,
     PT_DICT, PT_SET, PT_FSET, PT_BARR, PT_FUNC, PT_CODE, PT_CELL, PT_CLASS, PT_INST,
     PT_BOUND, PT_NATIVE, PT_MODULE, PT_GEN, PT_RANGE, PT_ITER, PT_SLICE, PT_PROP, PT_SMETH,
@@ -1615,6 +1615,12 @@ def _run_exc() -> int32:
         py_handled = exc
         py_root[R_TB] = 0
         py_stk[fb + F_IP] = _si(hip)
+        if py_nomem != 0 and py_gc_at < PY_GC_NEVER:
+            # the handler of a MemoryError starts with what is garbage by
+            # now given back (the frames left behind held it): before, an
+            # `except MemoryError:` that printed a line could fail again
+            py_gc()
+            py_gc_at = py_gc_next()
         return 0
     # leave the frame
     flags: int64 = _is(py_stk[fb + F_FLAGS])

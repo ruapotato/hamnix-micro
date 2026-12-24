@@ -255,17 +255,50 @@ def _py_grow_heap(need: uint64) -> int32:
     if a == 0:
         a = pyport_mem(py_stkcap * 4 + need)
         if a == 0:
+            # No more to be had.  The region's size is remembered as the
+            # most there is (py_gc_next), and the next safe point collects:
+            # what is garbage by then is free for whoever caught the
+            # MemoryError.
             py_nomem = 1
+            py_hrefused = py_rsize
+            if py_gc_at < PY_GC_NEVER:
+                py_gc_at = 0
             return 0
         n = need
     py_region = a
     py_hcap = n
     py_rsize = py_stkcap * 4 + n
+    if py_rsize > py_hrefused:
+        py_hrefused = 0
     _py_bind()
     return 1
 
 
 py_hcap0: uint64 = 0       # the heap's size at the start (it is not trimmed below)
+py_hmax: uint64 = 0        # the port's: the most the region (stack and heap) can ever be, 0 unknown
+py_hrefused: uint64 = 0    # the region's size when the port last refused more, 0 if it has grown since
+
+
+def py_gc_next() -> uint64:
+    # After a collection: how far the heap may fill before the next one.
+    # Twice what is live (at least 16 KB more), so a collection's work is
+    # paid for by as much allocation.  But where the heap cannot get that
+    # far (more than half of all it can have is live), halfway to its end:
+    # with "twice" alone the next collection never came, and a loop that
+    # only made garbage ended in MemoryError with the heap full of it.
+    n: uint64 = py_live * 2
+    if n < py_live + 16384:
+        n = py_live + 16384
+    r: uint64 = py_hrefused
+    if r == 0:
+        r = py_hmax
+    if r > py_stkcap * 4:
+        c: uint64 = r - py_stkcap * 4
+        if n > c:
+            n = py_live + 4096
+            if c > py_live and py_live + (c - py_live) / 2 > n:
+                n = py_live + (c - py_live) / 2
+    return n
 
 
 def py_trim():
@@ -279,10 +312,7 @@ def py_trim():
     if want < py_hcap - py_hcap / 4:
         py_hcap = want
         py_rsize = py_stkcap * 4 + py_hcap
-    n: uint64 = py_live * 2
-    if n < py_live + 16384:
-        n = py_live + 16384
-    py_gc_at = n
+    py_gc_at = py_gc_next()
 
 
 def py_alloc(tag: uint32, body: uint64) -> uint32:
@@ -1364,11 +1394,7 @@ def py_gc_point() -> int32:
     if py_hp < py_gc_at:
         return 0
     py_gc()
-    # next time at twice what is live (at least 16 KB more)
-    n: uint64 = py_live * 2
-    if n < py_live + 16384:
-        n = py_live + 16384
-    py_gc_at = n
+    py_gc_at = py_gc_next()
     return 1
 
 

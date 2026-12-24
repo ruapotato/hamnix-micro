@@ -16,7 +16,7 @@ from lib.py.obj import (
     py_tset, py_list_new, py_llen, py_lget, py_lset, py_list_append, py_list_setlen,
     py_dict_new, py_dlen, py_dfill, py_dkey, py_dval, py_dict_set, py_dict_get,
     py_dict_find, py_dict_del, py_raise_c, py_raise_v, py_raise_obj, py_memcpy, py_flush,
-    py_init_heap, py_gc, py_gc_point, py_intr, py_hp, py_hcap, py_live, py_gcs, py_stkcap, py_ofd, py_out, py_outc,
+    py_init_heap, py_gc, py_gc_point, py_gc_next, py_gc_at, py_nomem, PY_GC_NEVER, py_intr, py_hp, py_hcap, py_live, py_gcs, py_stkcap, py_ofd, py_out, py_outc,
     py_err_out, E_OS,
     PT_STR, PT_BYTES, PT_TUPLE, PT_LIST, PT_DICT, PT_SET, PT_MODULE, PT_INST, PT_CLASS,
     PT_NATIVE, PT_FUNC, PT_FLOAT, V_NONE, V_TRUE, V_FALSE, R_MODULES, R_BUILTINS, R_EXC,
@@ -1697,6 +1697,12 @@ def _finish(r: uint32) -> int32:
         return 0
     if py_exc_pending == 0:
         return 0
+    if py_nomem != 0 and py_gc_at < PY_GC_NEVER:
+        # a MemoryError nobody caught: its traceback needs a little memory
+        # (the frames are gone; what they held is garbage now).  Without
+        # this the run ended with status 1 and not a word
+        py_gc()
+        py_gc_at = py_gc_next()
     e: uint32 = py_exc_now()
     if py_exc_is(e, E_SYSEXIT) != 0:
         py_exit_asked = 1

@@ -259,9 +259,45 @@ def _rd(addr: uint32, buf: Ptr[uint8], n: uint32):
         rt_memset(cast[uint64](buf), 0, cast[uint64](n))
 
 
+#
+# What was programmed is read back (2026-12-24).  A chip says "done" for a
+# program whether or not every cell took it, and a worn cell does not;
+# until then nothing looked, and a record or a block that had not arrived
+# retired the one it replaced: the file was gone at the next mount, old
+# and new.  Everything this file programs goes either onto erased bytes or
+# is zeros, so what the chip holds afterwards must be what was given.  If
+# it is not, that is the failure (nf_io 2: the chip answered, its cells did
+# not take it), and as after any other nothing more is programmed: the old
+# state stays, the operation fails with EIO, and the next mount goes on
+# behind the place (it zeroes what it can of the torn record, and when
+# even that does not take it leaves the rest of that sector unused).
+# An erase is checked the same way: the sector must be blank after it.
+nf_n_worn: uint32 = 0               # programs and erases the chip did not do though it said so
+
+
 def _pg(addr: uint32, buf: Ptr[uint8], n: uint32):
-    if nf_io == 0 and flash_prog(addr, buf, n) < 0:
+    if nf_io != 0:
+        return
+    if flash_prog(addr, buf, n) < 0:
         nf_io = 1
+        return
+    back: Array[64, uint8]
+    done: uint32 = 0
+    while done < n:
+        c: uint32 = n - done
+        if c > 64:
+            c = 64
+        if flash_read(addr + done, &back[0], c) < 0:
+            nf_io = 1
+            return
+        i: uint32 = 0
+        while i < c:
+            if back[i] != buf[done + i]:
+                nf_io = 2
+                nf_n_worn = nf_n_worn + 1
+                return
+            i = i + 1
+        done = done + c
 
 
 def _er(addr: uint32):
@@ -366,6 +402,9 @@ def _clean(s: uint32):
     if h.kind != K_DEAD:
         _kill(s * nf_S + 12)
     _er(s * nf_S)
+    if nf_io == 0 and _is_blank(s * nf_S, nf_S) == 0 and nf_io == 0:
+        nf_io = 2                       # (the erase left it not blank: a worn sector)
+        nf_n_worn = nf_n_worn + 1
     e = e + 1
     _put_a(s, e)
     if e > nf_erase_max:
@@ -377,28 +416,43 @@ def _clean(s: uint32):
 # its kind.  The caller sets its state in the map.  The sector, or an errno.
 def _alloc(kind: uint32, seq: uint32, gcsrc: uint32, gcseq: uint32, want: uint32) -> int32:
     s: uint32 = want
-    if s == NF_NONE:
-        k: uint32 = 0
-        while k < nf_nsect:
-            c: uint32 = (nf_cursor + k) % nf_nsect
-            if _st(c) == ST_FREE:
-                s = c
-                break
-            k = k + 1
-        if s == NF_NONE:
-            return NF_ENOSPC
-        nf_cursor = (s + 1) % nf_nsect
-    _clean(s)
     b: Array[20, uint8]
-    b[0] = cast[uint8](kind)
-    b[1] = 0
-    b[2] = 0
-    b[3] = 0
-    _p32(&b[0], 4, seq)
-    _p32(&b[0], 8, gcsrc)
-    _p32(&b[0], 12, gcseq)
-    _p32(&b[0], 16, nf_crc32(&b[0], 16))
-    _pg(s * nf_S + 12, &b[0], 20)
+    tries: uint32 = 0
+    while True:
+        if want == NF_NONE:
+            s = NF_NONE
+            k: uint32 = 0
+            while k < nf_nsect:
+                c: uint32 = (nf_cursor + k) % nf_nsect
+                if _st(c) == ST_FREE:
+                    s = c
+                    break
+                k = k + 1
+            if s == NF_NONE:
+                return NF_ENOSPC
+            nf_cursor = (s + 1) % nf_nsect
+        if nf_io != 0:
+            return NF_EIO
+        _clean(s)
+        b[0] = cast[uint8](kind)
+        b[1] = 0
+        b[2] = 0
+        b[3] = 0
+        _p32(&b[0], 4, seq)
+        _p32(&b[0], 8, gcsrc)
+        _p32(&b[0], 12, gcseq)
+        _p32(&b[0], 16, nf_crc32(&b[0], 16))
+        _pg(s * nf_S + 12, &b[0], 20)
+        tries = tries + 1
+        if nf_io != 2 or want != NF_NONE or tries >= nf_nsect:
+            break
+        # A sector that does not erase blank or does not take its header:
+        # nothing refers to it and nothing was done yet that needs it, so
+        # it is left out until the next mount (taken, in the map) and the
+        # next free one is tried.
+        _st_set(s, ST_SESS)
+        nf_free = nf_free - 1
+        nf_io = 0
     if nf_io != 0:
         return NF_EIO
     _st_set(s, ST_SESS)
@@ -1054,11 +1108,13 @@ def nf_mount() -> int32:
         return rc
     # finish what the power interrupted
     s = 0
+    lastd: uint32 = NF_NONE
     while s < nf_nsect:
         if _st(s) == ST_SESS:
             _kill(s * nf_S + 12)
             _st_set(s, ST_FREE)
             nf_n_discard = nf_n_discard + 1
+            lastd = s
         s = s + 1
     if gend > hend:
         rt_memset(cast[uint64](&nf_cb[0]), 0, cast[uint64](NF_CB))
@@ -1071,6 +1127,12 @@ def nf_mount() -> int32:
             o2 = o2 + c3
         nf_n_zeroed = nf_n_zeroed + (gend - hend)
         nf_head_off = gend
+        if nf_io == 2:
+            # a cell of the torn record does not take a zero either: what
+            # is behind it in this sector could not be found again, so
+            # nothing more is put there (the next record takes a new one)
+            nf_io = 0
+            nf_head_off = nf_S
     while nk > 0:
         nk = nk - 1
         _kill(kills[nk])
@@ -1083,6 +1145,11 @@ def nf_mount() -> int32:
         s = s + 1
     if hs != NF_NONE:
         nf_cursor = (hs + 1) % nf_nsect
+    if lastd != NF_NONE:
+        # the sectors a writer had taken when the power went (or a cell
+        # did not take its program) are passed by: the next writer begins
+        # behind them, not in the same sectors again
+        nf_cursor = (lastd + 1) % nf_nsect
     if nf_io != 0:
         nf_why = "the device does not answer"
         kfree(cast[uint64](nf_map))

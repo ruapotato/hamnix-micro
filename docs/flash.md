@@ -188,7 +188,24 @@ And without a power cut:
 
 8. **A full device can always be emptied**: removing a file programs one
    byte and needs no free space.
-9. **Damage is detected, not repaired**: every sector header, record and
+9. **What is programmed is read back** (2026-12-24, emulator only). A
+   chip reports a program or an erase done whether or not every cell took
+   it, and a worn cell does not. Until then nothing looked: a record or a
+   block that had not arrived retired the one it replaced, and the file
+   was gone at the next mount, old and new (in the test, at 24 of 24 and
+   31 of 32 places a weak cell was put). Now a program whose bytes do not
+   read back is a failed operation: the write returns an I/O error, the
+   file keeps the state it had, nothing more is written until the next
+   mount, and that mount goes on behind the place (when the torn record
+   cannot even be zeroed, the rest of its sector is left unused). A free
+   sector that an erase does not leave blank, or that does not take its
+   header, is left out until the next mount and the next free one is
+   taken; after a mount that found sectors a writer had taken and not
+   committed, the next writer begins behind them. What this does not do: a
+   worn sector is found again at every mount (one erase each time), and a
+   file whose bytes meet a weak cell again is refused again; nothing is
+   lost by either.
+10. **Damage is detected, not repaired**: every sector header, record and
    data block has a CRC-32. A file whose record or block list fails its
    checksum cannot be opened, a damaged data block cannot be read (`EIO`),
    and the files beside it are not affected.
@@ -203,8 +220,10 @@ Limits, all checked for where they can be:
   replaced (`EBUSY`), as on `/`;
 * no hard links, no permissions, no sparse-file economy beyond whole
   blocks, no `ftruncate` (the kernel has no such call; `> file` truncates);
-* a sector that wears out (an erase or program that fails) is an I/O error
-  for the operation; it is not mapped out;
+* a sector that wears out: an erase or program the chip reports as failed
+  is an I/O error for the operation; one the chip reports as done but
+  that does not read back is found (guarantee 9); neither is recorded on
+  the chip as bad;
 * looking a name up reads the log, so it costs time in proportion to the
   number of records in it (files, plus what compaction has not yet
   collected), not to the size of the device. Section 6.
@@ -439,7 +458,7 @@ bootloader's limit (0xAD000); the kernel's part ends 62,560 bytes before
 
 `make test` and `make test-m4`, part 11:
 
-* **`tests/flash/fstest_main.ad`** (104 checks): norfs over the chip model
+* **`tests/flash/fstest_main.ad`** (106 checks; the last two: worn cells, a weak one at 56 places of two rewrites and a sector that does not erase blank): norfs over the chip model
   with no other part of the kernel. Basics and refusals; **power cuts**: a
   workload of 150 steps (small and large files, appends, overwrites,
   renames, a rename that replaces, removes, directories, churn that forces

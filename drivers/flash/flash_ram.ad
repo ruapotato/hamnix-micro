@@ -24,6 +24,11 @@
 #                  the sector's bytes into 0xFF and leaves the rest
 #     (Real cells can also be left marginal, reading differently from one
 #     time to the next.  That is outside this model: docs/flash.md.)
+#   * a cell can be worn (2026-12-24).  fr_weak(addr, mask): programming
+#     the byte at addr does not clear the bits of mask (they stay as they
+#     were), and the chip reports success, as a real one does.
+#     fr_stuck(addr, mask): an erase of the byte's sector leaves the bits
+#     of mask at 0 there.  Either with addr 0xFFFFFFFF: none.
 #   * every sector's erases are counted (fr_erases[]), independently of
 #     what the file system records in the sector, for the wear tests.
 #
@@ -48,6 +53,20 @@ fr_off: uint32 = 0                  # 1: the power has failed
 fr_lost: uint64 = 0                 # bytes programmed that did not become what was asked (a 1 over a 0)
 fr_erases: Array[1024, uint16]
 fr_rand: uint32 = 0x1234567
+fr_weak_at: uint32 = 0xFFFFFFFF
+fr_weak_mask: uint32 = 0
+fr_stuck_at: uint32 = 0xFFFFFFFF
+fr_stuck_mask: uint32 = 0
+
+
+def fr_weak(addr: uint32, mask: uint32):
+    fr_weak_at = addr
+    fr_weak_mask = mask
+
+
+def fr_stuck(addr: uint32, mask: uint32):
+    fr_stuck_at = addr
+    fr_stuck_mask = mask
 
 
 def _rnd() -> uint32:
@@ -113,6 +132,8 @@ def _prog_page(addr: uint32, buf: Ptr[uint8], n: uint32) -> int32:
             break
         if (old & new) != new and fr_off == 0:
             fr_lost = fr_lost + 1
+        if addr + i == fr_weak_at:
+            new = new | (old & fr_weak_mask)
         m[addr + i] = cast[uint8](old & new)
         i = i + 1
     if fr_off != 0:
@@ -155,6 +176,8 @@ def _fr_erase(addr: uint32) -> int32:
         if rnd == 0 or (_rnd() & 1) != 0:
             m[addr + i] = 0xFF
         i = i + 1
+    if fr_stuck_at >= addr and fr_stuck_at - addr < fr_sector:
+        m[fr_stuck_at] = cast[uint8](cast[uint32](m[fr_stuck_at]) & (0xFF ^ fr_stuck_mask))
     s: uint32 = addr / fr_sector
     if s < FR_MAX_SECTORS and fr_erases[s] < 0xFFFF:
         fr_erases[s] = fr_erases[s] + 1

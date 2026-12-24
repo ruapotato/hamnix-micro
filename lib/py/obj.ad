@@ -743,6 +743,18 @@ def py_list_append(l: uint32, v: uint32) -> int32:
 
 
 def py_list_setlen(l: uint32, n: uint64):
+    # A list made shorter lets go of the items behind its new end.  The
+    # collector marks a list's whole storage, so until 2026-12-24 `del
+    # l[100:]`, l.pop(), l.clear() and a slice made shorter kept every item
+    # they had dropped alive, until an append happened to write over its
+    # place (255 MB "live" after del l[100:] of 255 one-megabyte items).
+    old: uint64 = cast[uint64](_r(cast[uint64](l) + 12))
+    if n < old and py_tag(l) == PT_LIST:
+        a: uint32 = _r(cast[uint64](l) + 8)
+        i: uint64 = n
+        while i < old:
+            py_tset(a, i, 0)
+            i = i + 1
     _w(cast[uint64](l) + 12, cast[uint32](n))
 
 

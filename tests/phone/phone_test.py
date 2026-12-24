@@ -333,6 +333,11 @@ def main():
         kinds += re.findall(r"^woke: (\w+) after \d+ ms, ", "\n".join(o), re.M) or ["nothing"]
         time.sleep(2.2)
     check(kinds == ["ring"] * 6, "suspend begun six times while the modem is in the middle of a long line: every one ended by the modem, none slept its 6 s through (%r)" % kinds)
+    # 9P by hand on phoned's connection (p9test -x: messages the kernel's client never sends): a walk of
+    # 200 names and a write cut off before its count are refused, and phoned serves on
+    o = sh("unmount /phone ; p9test -x phone ctl ; mount /srv/phone /phone ; cat /phone/status | head -1 ; ps | grep ' phoned$' | grep -c ' proc '")
+    check("p9x walk: Rerror bad 9P message" in o and "p9x write: Rerror bad 9P message" in o and "p9x after: Rversion" in o and "modem ready" in o and o[-1] == "1",
+          "9P written by hand to /srv/phone: a Twalk of 200 names and a Twrite of 22 bytes are answered with an error; phoned is still there and /phone mounts and reads (%r)" % [l for l in o if l.startswith("p9x") or "phoned" in l][:4])
     r.tr.write(b"halt\r")
     r.tr.read_until(b"[hmicro] exit status 0", 30)
     r.tr.proc.kill()

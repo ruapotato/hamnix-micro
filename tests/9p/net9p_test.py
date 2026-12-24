@@ -522,6 +522,77 @@ def authorized_keys_big(con, kd, port, slow):
         con.sh("cat /tmp/ak.save > /etc/ssh/authorized_keys ; rm /tmp/ak.save", 60 * slow)
 
 
+def liar_checks(con, share, slow):
+    """A 9P server that lies about counts (the kernel's client, fs/p9c.ad):
+    an Rread that says it carries more than was asked for, an Rwrite that
+    says more was written than was sent.  Neither is 9P: the request fails
+    with the kernel's words and the connection is given up.  Until
+    2026-12-24 such a read was the end of the file without a word (an empty
+    file, status 0), and such a write's count was handed to the program
+    (write() returning more than it was given)."""
+    import hm9pd
+
+    class Liar(hm9pd.Server):
+        def t_read(self, b):
+            fid, off, count = struct.unpack_from("<IQI", b, 0)
+            r = super().t_read(b)
+            f = self.fids[fid]
+            if f.dirdata is None and f.path.endswith("lie-read"):
+                return struct.pack("<I", count + 1) + b"x" * (count + 1)
+            return r
+
+        def t_write(self, b):
+            fid, off, count = struct.unpack_from("<IQI", b, 0)
+            r = super().t_write(b)
+            if self.fids[fid].path.endswith("lie-write"):
+                return struct.pack("<I", count + 1000)
+            return r
+    open(os.path.join(share, "lie-read"), "w").write("the truth, 23 bytes long\n")
+    open(os.path.join(share, "lie-write"), "w").write("")
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(4)
+    port = ls.getsockname()[1]
+
+    def one(sk):
+        tr = hm9p.Transport(sk.fileno(), sk.fileno())
+        tr.sock = sk
+        try:
+            Liar(tr, share).serve()
+        except Exception:
+            pass
+        sk.close()
+
+    def acc():
+        while True:
+            try:
+                sk, _ = ls.accept()
+            except OSError:
+                return
+            threading.Thread(target=one, args=(sk,), daemon=True).start()
+    threading.Thread(target=acc, daemon=True).start()
+    try:
+        t = con.sh("mount -P '192.168.7.1:%d' /n/l ; cat /n/l/readme ; cat /n/l/lie-read ; echo rd-$status" % port, 120 * slow) or ""
+        con.sh("unmount /n/l", 60 * slow)
+        if not ("from the pc" in t and "a count that cannot be" in t):
+            info("liar, read: %r" % t[-300:])
+        check("from the pc" in t and re.search(r"^rd-[1-9]", t, re.M) is not None and "a read with a count that cannot be" in t,
+              "the kernel's 9P client: an Rread that carries more than was asked for is an error (`9P: the server answered a read with a count that cannot be`), not an empty file")
+        t = con.sh("mount -P '192.168.7.1:%d' /n/l ; echo twelve-bytes > /n/l/lie-write ; echo wr-$status" % port, 120 * slow) or ""
+        con.sh("unmount /n/l", 60 * slow)
+        if not re.search(r"^wr-[1-9]", t, re.M):
+            info("liar, write: %r" % t[-300:])
+        check(re.search(r"^wr-[1-9]", t, re.M) is not None,
+              "the kernel's 9P client: an Rwrite that says more was written than was sent is an error, not write()'s result")
+    finally:
+        ls.close()
+        for n in ("lie-read", "lie-write"):
+            try:
+                os.unlink(os.path.join(share, n))
+            except OSError:
+                pass
+
+
 def ssh_9p(con, kd, port, out, slow):
     """9P through the device's ssh server (docs/9p.md, "9P through ssh"):
     tools/hm9p.py --ssh runs `exportfs -r` on the device through this PC's
@@ -1039,6 +1110,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             check(ok, "exportfs -r as a raw listener: the device's tree over TCP (encrypted: the default), and an attach of the sub-tree /proc (aname)")
             sealed_checks(con, kd, out, share, echo_where, cpu_where, slow)
             users_checks(con, kd, out, share, echo_where, cpu_where, ssh_port, slow)
+        liar_checks(con, share, slow)
         time.sleep(2 * slow)
         t = con.sh("ps", 30)
         check(t is not None and not re.search(r" cpu$", t, re.M) and len(re.findall(r" hamsh$", t, re.M)) == 1,

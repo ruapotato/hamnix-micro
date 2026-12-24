@@ -1187,9 +1187,15 @@ def p9c_read(n: uint32, fid: uint32, off: uint64, buf: Ptr[uint8], cnt: uint64) 
     got: int64 = cast[int64](r)
     if r >= 0:
         k: uint32 = _g32(&rs[0], 7)
-        if r < 11 or cast[uint64](k) > cnt or k + 11 > cast[uint32](r):
-            k = 0
-        got = cast[int64](k)
+        if r < 11 or cast[uint64](k) > cnt or k > cast[uint32](r) - 11:
+            # more than was asked for, or than the message holds: not 9P.
+            # (Until 2026-12-24 this was read as the end of the file,
+            # without a word.)
+            _die(c)
+            set_current_errstr("9P: the server answered a read with a count that cannot be")
+            got = cast[int64](P9C_EIO)
+        else:
+            got = cast[int64](k)
     _op_end(c, ti, r, sent)
     return got
 
@@ -1220,6 +1226,12 @@ def p9c_write(n: uint32, fid: uint32, off: uint64, buf: Ptr[uint8], cnt: uint64)
         w: uint32 = 0
         if r >= 11:
             w = _g32(&rs[0], 7)
+        if r >= 0 and (r < 11 or cast[uint64](w) > k):
+            # more written than was sent (until 2026-12-24 the caller was
+            # told so: write() returned more than it was given), or no count
+            _die(c)
+            set_current_errstr("9P: the server answered a write with a count that cannot be")
+            r = P9C_EIO
         _op_end(c, ti, r, sent)
         if r < 0:
             if done > 0:

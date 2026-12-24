@@ -40,7 +40,7 @@ from fs.hvfs import fat_mounted
 from fs.fat import fat_free_count
 from kernel.block.blk import blkdevs, register_blockdev, blk_write_sectors, blk_quiesce, blk_unlock_fn, blk_set_capacity
 from fs.hvfs import card_quiesced
-from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts, fc_wild_chains, fc_boots, fc_m_appends_deep, fc_gap, fc_full, fc_df_pieces, fc_short
+from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts, fc_wild_chains, fc_boots, fc_m_appends_deep, fc_gap, fc_full, fc_df_pieces, fc_m_small, fc_small_content, fc_pending, fc_short
 from kernel.sched.core import sched_set_prio
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
@@ -2624,6 +2624,15 @@ def test_fat_card():
     dpm: uint64 = fc_df_pieces(&dpn[0])
     printk2("   fat card: the free count of a card whose FSInfo has none, in %d pieces: at most %d commands a piece\n", cast[uint64](dpn[0]), dpm)
     check(cast[uint32](dpm != 0 and dpm <= 16), "fat card: the free clusters are counted in pieces of 16 FAT sectors (the lock is let go between them), and files made and removed between the pieces are counted right")
+    smw: Array[2, uint64]
+    sm4: uint64 = fc_m_small(500, 4096, &smw[0])
+    sm3: uint64 = fc_m_small(500, 3000, &smw[1])
+    printk4("   fat card: 500 writes of 4 KB to a new file: %d commands, %d of them writes; of 3,000 bytes: %d, %d writes\n", sm4, smw[0], sm3, smw[1])
+    check(cast[uint32](sm4 != 0 and smw[0] <= 800 and sm3 != 0 and smw[1] <= 800), "fat card: a file written in small pieces costs one write command a piece, and the FAT and the entry when a cluster is taken (500 pieces: at most 800 write commands, whether or not they end on sector boundaries)")
+    check(fc_small_content(), "fat card: 40 pieces of 777 bytes read back as written")
+    pe: uint32 = fc_pending()
+    printk1("   fat card: when a written file's size reaches the card: went wrong %d (bits)\n", cast[uint64](pe))
+    check(cast[uint32](pe == 0), "fat card: the entry's size is written when a cluster is taken and before anyone looks the file up; a power cut loses only what was written since")
     sh1: uint64 = fc_short(300, 0x0FFFFFFF)
     sh2: uint64 = fc_short(512, 0x0FFFFFFF)
     sh3: uint64 = fc_short(4096, 0x0FFFFFFF)

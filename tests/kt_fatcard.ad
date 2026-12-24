@@ -23,7 +23,7 @@ from kernel.block.blk import register_blockdev, blk_write_sectors
 from kernel.printk.printk import printk0, printk1, printk2, printk3
 from kernel.rt import rt_memcpy, rt_memset
 from fs.vfs_mount import vfs_mount, vfs_umount, FS_KIND_FAT
-from fs.fat import fat_df_count, fat_init, fat_lookup, fat_read, fat_write, fat_create, fat_delete, fat_df, fat_mkdir, fat_rmdir, fat_is_dir, fat_blockdev_slot
+from fs.fat import fat_sync, fat_df_count, fat_init, fat_lookup, fat_read, fat_write, fat_create, fat_delete, fat_df, fat_mkdir, fat_rmdir, fat_is_dir, fat_blockdev_slot
 
 FC_SPC: uint64 = 64
 FC_RES: uint64 = 32
@@ -637,9 +637,10 @@ def fc_m_appends_deep(n: uint32) -> uint64:
         if fat_write("BIG.BIN", &fc_io[0], 2000 * 32768 + cast[uint64](i) * 4096, 4096) != 4096:
             return 0
         i = i + 1
-    if fc_big_size() != 2000 * 32768 + cast[uint64](n) * 4096:
+    c1: uint64 = fc_cmds()
+    if fat_sync() != 0 or fc_big_size() != 2000 * 32768 + cast[uint64](n) * 4096:
         return 0
-    return fc_cmds() - c0
+    return c1 - c0
 
 
 # A write that begins past the file's end, twice (5,000 bytes past it, then
@@ -660,7 +661,7 @@ def fc_gap() -> uint32:
     fc_fill(9)
     if fat_write("BIG.BIN", &fc_io[0], size + 5000, 3000) != 3000:
         return 0
-    if fat_write("BIG.BIN", &fc_io[100], size + 15000, 1000) != 1000 or fc_big_size() != size + 16000:
+    if fat_write("BIG.BIN", &fc_io[100], size + 15000, 1000) != 1000 or fat_sync() != 0 or fc_big_size() != size + 16000:
         return 0
     got: uint64 = 0
     bad: uint32 = 0
@@ -746,6 +747,106 @@ def fc_df_pieces(pieces: Ptr[uint32]) -> uint64:
     if f != (FC_CLUSTERS - 3501 - 1) * 32768 or pieces[0] < 400:
         return 0
     return most
+
+
+# ---- a file written in small pieces -----------------------------------------
+
+# `n` writes of `len` bytes (of zeros: the model keeps no sector that is
+# as it was made) one after the other to a new file: the commands they
+# took; wr[0]: the write commands among them.  0: a write failed, or the
+# file's size is not n * len afterwards.
+def fc_m_small(n: uint32, len: uint64, wr: Ptr[uint64]) -> uint64:
+    if fc_card(3503, 3503, 0xFFFFFFFF, 0, 0) != 0:
+        return 0
+    rt_memset(cast[uint64](&fc_io[0]), 0, 4096)
+    if fat_create("S.BIN") != 0:
+        return 0
+    c0: uint64 = fc_cmds()
+    w0: uint64 = fc_wr
+    i: uint32 = 0
+    while i < n:
+        if fat_write("S.BIN", &fc_io[0], cast[uint64](i) * len, len) != cast[int64](len):
+            return 0
+        i = i + 1
+    c1: uint64 = fc_cmds()
+    wr[0] = fc_wr - w0
+    cl: uint64 = 0
+    sz: uint64 = 0
+    if fat_lookup("S.BIN", &cl, &sz) == 0 or sz != cast[uint64](n) * len or fc_peek32(FC_DATA, 28) != cast[uint32](sz) or fc_sane() == 0:
+        return 0
+    return c1 - c0
+
+
+# 40 writes of 777 bytes of a pattern, then the file read back: 1 when
+# every byte is the one written and the size is right.
+def fc_small_content() -> uint32:
+    if fc_card(3503, 3503, 0xFFFFFFFF, 0, 0) != 0 or fat_create("P.BIN") != 0:
+        return 0
+    i: uint64 = 0
+    while i < 40:
+        k: uint64 = 0
+        while k < 777:
+            fc_io[k] = cast[uint8](((i * 777 + k) * 11 + 5) & 255)
+            k = k + 1
+        if fat_write("P.BIN", &fc_io[0], i * 777, 777) != 777:
+            return 0
+        i = i + 1
+    cl: uint64 = 0
+    sz: uint64 = 0
+    if fat_lookup("P.BIN", &cl, &sz) == 0 or sz != 40 * 777:
+        return 0
+    got: uint64 = 0
+    while got < sz:
+        n: int64 = fat_read(cl, sz, got, 1000, &fc_tmp4[0])
+        if n <= 0:
+            return 0
+        j: uint64 = 0
+        while j < cast[uint64](n):
+            if fc_tmp4[j] != cast[uint8](((got + j) * 11 + 5) & 255):
+                return 0
+            j = j + 1
+        got = got + cast[uint64](n)
+    return cast[uint32](got == sz and fc_sane() != 0)
+
+
+# When the size of a file that is written reaches its directory entry: a
+# bit for each thing wrong.
+#   1  after 5 writes of 4 KB into the file's first cluster nothing looked
+#      the file up, and its entry on the card has a size other than 0 (the
+#      entry is written at every write: the cost this is about)
+#   2  a lookup then does not find 20,480, or the card has not got it then
+#   4  the write that takes the file's second cluster does not leave the
+#      size on the card (36,864)
+#   8  the power cut after three more writes: the card does not mount, or
+#      the file is not 36,864 bytes (what was written since the cluster
+#      was taken is lost; nothing else is), or the card is no FAT volume
+def fc_pending() -> uint32:
+    bad: uint32 = 0
+    if fc_card(3503, 3503, 0xFFFFFFFF, 0, 0) != 0 or fat_create("S.BIN") != 0:
+        return 0x100
+    rt_memset(cast[uint64](&fc_io[0]), 0, 4096)
+    i: uint64 = 0
+    while i < 5:
+        fat_write("S.BIN", &fc_io[0], i * 4096, 4096)
+        i = i + 1
+    if fc_peek32(FC_DATA, 28) != 0:
+        bad = bad | 1
+    cl: uint64 = 0
+    sz: uint64 = 0
+    if fat_lookup("S.BIN", &cl, &sz) == 0 or sz != 20480 or fc_peek32(FC_DATA, 28) != 20480:
+        bad = bad | 2
+    while i < 9:
+        fat_write("S.BIN", &fc_io[0], i * 4096, 4096)
+        i = i + 1
+    if fc_peek32(FC_DATA, 28) != 36864:
+        bad = bad | 4
+    while i < 12:
+        fat_write("S.BIN", &fc_io[0], i * 4096, 4096)
+        i = i + 1
+    fc_off = 1                                  # the power goes
+    if fc_mount() != 0 or fat_lookup("S.BIN", &cl, &sz) == 0 or sz != 36864 or fc_sane() == 0 or fc_fat(cl, 0) == 0:
+        bad = bad | 8
+    return bad
 
 
 # ---- a file whose chain ends before its size ----------------------------------

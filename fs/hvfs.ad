@@ -67,7 +67,7 @@ from kernel.prof import prof_ctl, PROF_OUT
 from mm.slab import kfree, kmalloc_c, KC_SMALL, KC_TEXT, KC_TRACE, KC_DIR
 from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
-from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_is_dir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir, fat_stat, fat_df_count, FAT_DF_PIECE
+from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_is_dir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir, fat_stat, fat_df_count, FAT_DF_PIECE, fat_sync
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
 from fs.dirsink import DirSink, ds_count, ds_num, ds_len, ds_lines
 from fs.ns import ns_refs, ns_init, ns_ref, ns_unref, ns_split, ns_add, ns_add_union, ns_remove, ns_set_label, ns_remove_label, ns_walk, ns_create_target, ns_children, ns_render, ns_stat, ns_line_in, MORDER, NS_BIND
@@ -862,6 +862,10 @@ def _blk_quiesce() -> int32:
 # then the card is left alone.
 def vfs_card_quiesce():
     _quiesce_prio()
+    # a file's size that waits to be written (fs/fat.ad fat_sync)
+    if fat_mounted != 0 and fat_exported == 0 and mutex_lock_timeout(&fs_lock, CARD_QUIESCE_MS) == 0:
+        fat_sync()
+        mutex_unlock(&fs_lock)
     if nv_card_mounted() != 0:
         nv_card_sync()
     _blk_quiesce()
@@ -2491,6 +2495,11 @@ def _close_index(idx: int32) -> uint64:
             tok = _p9_token(ofiles[idx].slot, ofiles[idx].aux0)
         elif ofiles[idx].kind == OF_FLASH:
             tok = (cast[uint64](1) << 63) | cast[uint64](ofiles[idx].slot)
+        elif ofiles[idx].kind == OF_FATW:
+            # the file's size and time go to its directory entry now, if
+            # the writes left that for later (fs/fat.ad fat_sync)
+            if fat_mounted != 0 and fat_exported == 0 and ofiles[idx].slot == fat_gen:
+                fat_sync()
         elif ofiles[idx].kind == OF_TRACE:
             trace_close(ofiles[idx].slot)
         elif ofiles[idx].kind == OF_DEV and ofiles[idx].slot >= DEV_TREE:

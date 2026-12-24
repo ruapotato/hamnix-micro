@@ -111,7 +111,7 @@ _fat_fsinfo_dirty:    uint32 = 0
 # a global scratch is safe. SECTOR_SIZE-sized; if a future image
 # bumps cluster size we'll resize.
 # Hamnix Micro: the two sector buffers and the long-name buffers below
-# (2,448 bytes together) come from the kernel heap when a volume is looked
+# (7,056 bytes together) come from the kernel heap when a volume is looked
 # at (fat_init) and go back if it is not a FAT volume.  A board without a
 # card, or with none in the socket, does not hold them.
 fat_sector_buf: Ptr[uint8]
@@ -160,7 +160,54 @@ def _fat_pc_forget():
 def _fat_forget():
     _fat_fb_lba = 0
     _fat_rd_lba = 0
+    _fat_bn_lba = 0
+    _fat_pe_on = 0
     _fat_pc_forget()
+
+
+# ---- a file written in small pieces (2026-12-24) ------------------------------
+# On the Teensy 2 MB written to the card 4 KB at a time took 17 s where one
+# large write takes 1.2: every call wrote the sector its piece began in,
+# the whole sectors, the sector it ended in and the directory entry, four
+# write commands, and a card takes milliseconds for each.  Now:
+#  - A piece that does not begin and end on sector boundaries goes through
+#    fat_bn_buf (FAT_BN sectors): the part of its first sector that is
+#    there already, the piece, and zeros to the end of its last sector are
+#    put together and written with ONE command.  The last sector written
+#    that way stays in the buffer (_fat_bn_lba; believed while nothing
+#    else was written to the device), so the next piece, which begins in
+#    it, does not read it from the card.
+#  - The directory entry (the file's size and time) is not written at
+#    every call.  It is kept here (_fat_pe_*: one file's) and written when
+#    the write takes a new cluster (the FAT is written then anyway), when
+#    a descriptor that writes the file is closed (fs/hvfs.ad calls
+#    fat_sync), before the driver looks anything up in any directory or
+#    lists one (so every reader of the entry finds it right: stat, another
+#    open, an append, rm), when another file is written, and at `halt`.
+# What a power cut loses by that: of the one file being written, the bytes
+# written since its last cluster was taken or since anything else was
+# done on the card, less than a cluster: they are on the card, but the
+# entry's size ends before them.  Nothing else: no entry names a cluster
+# that is not the file's, and a file that was closed is whole.
+FAT_BN: uint64 = 9
+fat_bn_buf: Ptr[uint8]
+_fat_bn_lba: uint64 = 0                 # the sector whose bytes are at fat_bn_buf + _fat_bn_off (0: none)
+_fat_bn_off: uint64 = 0
+_fat_bn_wr: uint64 = 0
+_fat_pe_on: uint32 = 0
+_fat_pe_lba: uint64 = 0
+_fat_pe_off: uint64 = 0
+_fat_pe_first: uint64 = 0
+_fat_pe_size: uint64 = 0
+_fat_pe_name: Array[11, uint8]
+
+
+# The entry that waits is written.  0, or -1.
+def fat_sync() -> int32:
+    if _fat_pe_on == 0 or fat_blockdev_slot < 0:
+        return 0
+    _fat_pe_on = 0
+    return _fat_write_dir_entry(_fat_pe_lba, _fat_pe_off, &_fat_pe_name[0], 0x20, _fat_pe_first, _fat_pe_size)
 
 
 # The places are of the device as it is now: forgotten if another wrote.
@@ -215,7 +262,7 @@ def _fat_pc_set(first: uint64, idx: uint64, clu: uint64):
 def _fat_bufs() -> int32:
     if _fat_mem != 0:
         return 0
-    m: uint64 = kmalloc_c(2448, KC_FS)
+    m: uint64 = kmalloc_c(7056, KC_FS)
     if m == 0:
         return -1
     _fat_mem = m
@@ -224,6 +271,7 @@ def _fat_bufs() -> int32:
     _lk_lfn_collect = cast[Ptr[uint8]](m + 1024)
     _lk_lfn_decoded = cast[Ptr[uint8]](m + 1664)
     fat_rd_buf = cast[Ptr[uint8]](m + 1936)
+    fat_bn_buf = cast[Ptr[uint8]](m + 2448)
     return 0
 
 
@@ -1093,6 +1141,7 @@ def fat_listdir(path: Ptr[char], s: Ptr[DirSink]) -> int64:
     # entry given, so the long-name slots of the next are read again); the
     # clusters before it are passed over by the chain alone.
     # 0, or -1 on path-not-found / not-a-dir.
+    fat_sync()
     cluster: uint64 = _fat_resolve_dir(path)
     if cluster == 0:
         return -1
@@ -1275,6 +1324,15 @@ def _write_u32_le(p: Ptr[uint8], v: uint32):
 
 
 def _fat_set_cluster(cluster: uint64, value: uint32) -> int32:
+    return _fat_set2(cluster, value, 0)
+
+
+# ... and, when `tail` is not 0, entry `tail` = `cluster` with the same
+# write: a file's last cluster linked to the new one that is marked its
+# end, when both entries lie in one sector of the FAT (the caller looked).
+# One write of the sector to each FAT then does what took two (2026-12-24),
+# and no moment has the one without the other.
+def _fat_set2(cluster: uint64, value: uint32, tail: uint64) -> int32:
     # Write FAT entry `cluster` = `value` in every FAT copy. The 28-bit
     # value is masked into the low bits; the high 4 bits of the on-disk
     # u32 are reserved and preserved as-is (Linux does the same). The
@@ -1315,6 +1373,9 @@ def _fat_set_cluster(cluster: uint64, value: uint32) -> int32:
         # Keep the reserved top nibble, replace the 28-bit cluster val.
         merged: uint32 = (old & 0xF0000000) | (value & 0x0FFFFFFF)
         _write_u32_le(p, merged)
+        if tail != 0:
+            tp: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (tail * 4) % SECTOR_SIZE)
+            _write_u32_le(tp, (_read_u32_le(tp) & 0xF0000000) | (cast[uint32](cluster) & 0x0FFFFFFF))
         if _fat_wsec(fat_blockdev_slot, fat_lba, 1,
                              &fat_fat_buf[0]) != 0:
             return -1
@@ -1413,6 +1474,16 @@ def _fat_total_clusters() -> uint64:
 
 
 def _fat_alloc_cluster() -> uint64:
+    return _fat_alloc_after(0)
+
+
+# ... for the file whose last cluster is `tail` (0: for no file yet): when
+# the new cluster's entry and tail's lie in one sector of the FAT, tail is
+# linked to it with the same write (_fat_linked 1), else the caller links.
+_fat_linked: uint32 = 0
+
+
+def _fat_alloc_after(tail: uint64) -> uint64:
     # Search for a free FAT entry (value 0), from where the last one was
     # found (fat_next_free: FSInfo's hint when the volume was mounted; until
     # 2026-12-12 every search began at cluster 2 and read the FAT's sector
@@ -1444,7 +1515,12 @@ def _fat_alloc_cluster() -> uint64:
             have = sec
         v: uint32 = _read_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (c * 4) % SECTOR_SIZE)) & 0x0FFFFFFF
         if v == 0:
-            if _fat_set_cluster(c, FAT_EOC_WRITE) != 0:
+            _fat_linked = 0
+            if _fat_clu_ok(tail) != 0 and (tail * 4) / SECTOR_SIZE == sec:
+                if _fat_set2(c, FAT_EOC_WRITE, tail) != 0:
+                    return 0
+                _fat_linked = 1
+            elif _fat_set_cluster(c, FAT_EOC_WRITE) != 0:
                 return 0
             fat_next_free = c + 1
             return c
@@ -1733,6 +1809,8 @@ def _lk_find(dir_cluster: uint64, target83: Ptr[uint8], leaf: Ptr[uint8],
              out_lba: Ptr[uint64], out_off: Ptr[uint64],
              out_cluster: Ptr[uint64], out_size: Ptr[uint64],
              out_is_dir: Ptr[uint32]) -> int32:
+    if _fat_pe_on != 0 and _fat_lk_hold == 0:
+        fat_sync()                      # (whoever reads a directory finds every entry as it is)
     h: uint32 = 0
     while h < LK_N and lk_dir[h] != dir_cluster:
         h = h + 1
@@ -2191,6 +2269,13 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
     while k83 < 11:
         target83[k83] = _fd_name83[k83]         # the entry's own short name
         k83 = k83 + 1
+    # the entry that waits to be written: this file's (its size is the
+    # one kept here), or another's (written now)
+    if _fat_pe_on != 0:
+        if _fat_pe_lba == d_lba and _fat_pe_off == d_off:
+            size = _fat_pe_size
+        elif fat_sync() != 0:
+            return -1
     cluster_bytes: uint64 = fat_sectors_per_clu * SECTOR_SIZE
     end_off: uint64 = pos + count
     # Ensure the chain is long enough to cover end_off bytes.
@@ -2226,11 +2311,11 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
     tail0: uint64 = tail
     added: uint64 = 0
     while have < needed_clusters:
-        nc: uint64 = _fat_alloc_cluster()
+        nc: uint64 = _fat_alloc_after(tail)
         ok: uint32 = cast[uint32](nc != 0)
-        # Link the old tail to the new cluster; nc was stamped EOC by
-        # _fat_alloc_cluster, so the chain stays terminated.
-        if ok != 0 and _fat_set_cluster(tail, cast[uint32](nc)) != 0:
+        # Link the old tail to the new cluster (if the same write did not);
+        # nc was stamped EOC, so the chain stays terminated.
+        if ok != 0 and _fat_linked == 0 and _fat_set_cluster(tail, cast[uint32](nc)) != 0:
             _fat_set_cluster(nc, 0)
             ok = 0
         if ok == 0:
@@ -2259,30 +2344,55 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
         sec_in_cluster: uint64 = off_in_cluster / SECTOR_SIZE
         off_in_sector:  uint64 = off_in_cluster % SECTOR_SIZE
         lba: uint64 = _cluster_to_lba(cluster) + sec_in_cluster
-        chunk: uint64 = SECTOR_SIZE - off_in_sector
-        if chunk > count - written:
-            chunk = count - written
-        if chunk == SECTOR_SIZE:
+        # what of the piece lies in this cluster, and the sectors it touches
+        chunk: uint64 = count - written
+        if chunk > cluster_bytes - off_in_cluster:
+            chunk = cluster_bytes - off_in_cluster
+        nsec: uint64 = (off_in_sector + chunk + SECTOR_SIZE - 1) / SECTOR_SIZE
+        if off_in_sector != 0 and nsec > FAT_BN:
+            chunk = SECTOR_SIZE - off_in_sector     # its first sector alone; the rest follows
+            nsec = 1
+        if off_in_sector == 0 and chunk >= SECTOR_SIZE and ((chunk % SECTOR_SIZE) == 0 or nsec > FAT_BN):
             # Whole sectors, as many as the cluster still has: one command
             # to the card, straight from the caller's memory.
-            ns: uint64 = (count - written) / SECTOR_SIZE
-            if ns > fat_sectors_per_clu - sec_in_cluster:
-                ns = fat_sectors_per_clu - sec_in_cluster
+            ns: uint64 = chunk / SECTOR_SIZE
             if _fat_wsec(fat_blockdev_slot, lba, ns, cast[Ptr[uint8]](cast[uint64](src) + written)) != 0:
                 return -1
             chunk = ns * SECTOR_SIZE
         else:
-            # RMW the sector so a partial write keeps neighbouring bytes.
-            if blk_read_sectors(fat_blockdev_slot, lba, 1,
-                                &fat_sector_buf[0]) != 0:
+            # A piece with a part of a sector at its start or its end:
+            # put together in fat_bn_buf, one command.
+            bn: uint64 = cast[uint64](&fat_bn_buf[0])
+            blast: uint64 = lba + nsec - 1
+            btail: uint64 = (off_in_sector + chunk) % SECTOR_SIZE
+            bhave: uint32 = 0                # the first sector's old bytes are in the buffer
+            if _fat_bn_lba == lba and _fat_bn_wr == blk_written(fat_blockdev_slot):
+                if _fat_bn_off != 0:
+                    memcpy(cast[Ptr[uint8]](bn), cast[Ptr[uint8]](bn + _fat_bn_off), SECTOR_SIZE)
+                bhave = 1
+            _fat_bn_lba = 0
+            if bhave == 0 and (off_in_sector != 0 or (nsec == 1 and btail != 0 and pos + written + chunk < size)):
+                if blk_read_sectors(fat_blockdev_slot, lba, 1, cast[Ptr[uint8]](bn)) != 0:
+                    return -1
+                bhave = 1
+            if btail != 0 and (nsec > 1 or bhave == 0):
+                lp: uint64 = bn + (nsec - 1) * SECTOR_SIZE
+                if pos + written + chunk < size:
+                    # (the file goes on behind the piece: its bytes stay)
+                    if blk_read_sectors(fat_blockdev_slot, blast, 1, cast[Ptr[uint8]](lp)) != 0:
+                        return -1
+                else:
+                    z: uint64 = btail
+                    while z < SECTOR_SIZE:
+                        cast[Ptr[uint8]](lp)[z] = 0
+                        z = z + 1
+            memcpy(cast[Ptr[uint8]](bn + off_in_sector), cast[Ptr[uint8]](cast[uint64](src) + written), chunk)
+            if _fat_wsec(fat_blockdev_slot, lba, nsec, cast[Ptr[uint8]](bn)) != 0:
                 return -1
-            memcpy(cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0])
-                                    + off_in_sector),
-                   cast[Ptr[uint8]](cast[uint64](src) + written),
-                   chunk)
-            if _fat_wsec(fat_blockdev_slot, lba, 1,
-                                 &fat_sector_buf[0]) != 0:
-                return -1
+            if btail != 0:
+                _fat_bn_lba = blast
+                _fat_bn_off = (nsec - 1) * SECTOR_SIZE
+                _fat_bn_wr = blk_written(fat_blockdev_slot)
         written = written + chunk
         off_in_cluster = off_in_cluster + chunk
         if off_in_cluster >= cluster_bytes and written < count:
@@ -2292,18 +2402,22 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
                 break
             cluster = cast[uint64](nxt)
             off_in_cluster = 0
-    # Update the directory entry: its size if the write grew the file, and
-    # its write time (which only a set clock gives: a write that neither
-    # grows the file nor has a time to record leaves the entry alone).
-    wd: uint16 = 0
-    wt: uint16 = 0
-    w10: uint8 = 0
-    if end_off > size or rtc_fat_now(&wd, &wt, &w10) != 0:
-        if end_off < size:
-            end_off = size
-        if _fat_write_dir_entry(d_lba, d_off, &target83[0],
-                                0x20, first, end_off) != 0:
-            return cast[int64](written)
+    # The directory entry: its size if the write grew the file, and its
+    # write time.  Written now when the write took a cluster; else it
+    # waits (fat_sync).
+    if end_off < size:
+        end_off = size
+    _fat_pe_on = 1
+    _fat_pe_lba = d_lba
+    _fat_pe_off = d_off
+    _fat_pe_first = first
+    _fat_pe_size = end_off
+    k83 = 0
+    while k83 < 11:
+        _fat_pe_name[k83] = target83[k83]
+        k83 = k83 + 1
+    if added != 0:
+        fat_sync()
     return cast[int64](written)
 
 

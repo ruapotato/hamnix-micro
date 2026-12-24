@@ -1601,13 +1601,29 @@ nothing and leaves the file as it was (clusters it had taken before it
 found the card full stayed in the file's chain until then). `df` on a card
 whose FSInfo sector has no free count counts the FAT in pieces of 16
 sectors and lets go of the file system's lock between them (one count of
-7,600 commands with the lock held until then). **A file whose cluster chain ends before its size** (a fragment a PC's
+7,600 commands with the lock held until then). **A file written in small pieces** (2026-12-24, emulator only; on the
+Teensy 2 MB written 4 KB at a time took 17 s where one large write takes
+1.2): a piece that does not begin and end on sector boundaries is put
+together with what its first sector holds and written with one command;
+a new cluster is linked to the file with the same write that marks it
+taken when both entries lie in one FAT sector; and the directory entry
+(the size, the time) is not written at every write but when the file
+takes a cluster, when a descriptor writing it is closed, before anything
+is looked up or listed in any directory, when another file is written,
+and at `halt`. 500 writes of 4 KB to a new file took 1,310 write commands
+on the model, now 748; of 3,000 bytes 2,239, now 725. **What a power cut
+loses by that:** of the one file being written, what was written since
+its last cluster was taken (less than a cluster: 32 KB on a large card)
+if nothing else was done on the card since: those bytes are on the card,
+the entry's size ends before them. A file that was closed is whole.
+**A file whose cluster chain ends before its size** (a fragment a PC's
 fsck left in `LOST.DIR`, a write cut on another system): what is there
 reads, to the same byte whatever the size of the reads, and the read after
 it fails with an I/O error ("the file is damaged: it ends before its
 size"); `/dev/kmesg` has a line with the file's first cluster, once. Until
 then such a file ended early with nothing said, at a place that depended
-on how it was read.
+on how it was read. The kernel heap while a volume is mounted is 7,056
+bytes with the buffer the small pieces go through (4,608).
 **Trying it on a board:**
 `tests/sd/board_check.py`, copied to the card and run as `hamsh
 /sd/board_check.py`, writes, reads back and compares files of many sizes,

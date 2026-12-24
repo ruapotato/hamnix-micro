@@ -648,8 +648,10 @@ USER] [USER@]ADDRESS [COMMAND]`.
   not on a terminal and runs what it is sent as a script's lines, without
   a prompt: handbook 8.6d), `exec` (`hamsh -c COMMAND`, which prints nothing of its
   own; a command of up to 3800 bytes, whole: a longer one, or one with a
-  NUL in it, is refused in words on the error stream and the request
-  fails, so that OpenSSH ends with status 255 and no part of it runs;
+  NUL in it, is not run, no part of it: the reason goes out on the
+  error stream and the exit status is 126, the way a command that fails
+  tells its caller (the request itself is taken: OpenSSH drops a
+  channel's output when a request fails);
   until 2026-12-24 a command was cut at 299 bytes without a word and what
   was left was run), `signal` and Ctrl-C in the data (both interrupt what the session's
   shell runs: a note to each of its children), `exit-status` sent when the

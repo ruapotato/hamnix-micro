@@ -543,7 +543,7 @@ def exec_whole(con, kd, ssh_port, cpu_where, share, slow):
     `rm -r /tmp/x`), and cpu refused one of more than 200.  Now both take
     3800 bytes (what the kernel takes as the shell's arguments, less the
     other words) and refuse a longer one in words, with a status that is
-    not 0.  hamsh itself takes a line of any length but no single
+    not 0 (ssh: 126, as for a command that cannot be run).  hamsh itself takes a line of any length but no single
     statement over 1023 bytes, and says so."""
     def whole(o, n):
         ol = [l for l in o.replace("\r", "").split("\n") if l]
@@ -569,8 +569,20 @@ def exec_whole(con, kd, ssh_port, cpu_where, share, slow):
         check(all(r.endswith(":whole") for r in res),
               "ssh HOST 'COMMAND': commands of 299, 300, 480, 2100 and 3800 bytes, on one line and on many, run whole (%s)" % " ".join(res))
         rc, o, e = ssh(exec_command(3801, "lines"))
-        check(rc not in (0, None) and not ran(o) and "longer than 3800 bytes" in e,
-              "ssh HOST 'COMMAND': one of 3801 bytes is refused in words, with status %r, and no part of it runs (%r)" % (rc, e.strip()[-90:]))
+        # (told as a command that fails tells it: the reason on the error
+        # stream, then the exit status 126.  For a day the request was
+        # failed instead, with the reason sent before the failure: OpenSSH
+        # drops what it holds of the channel's output when a request
+        # fails, and printed the reason only when it had come in a read
+        # of its own: 19 times of 30 here, and not in the gate of
+        # 2026-12-24.  So: several times, and every one must say it.)
+        said = []
+        for i in range(6):
+            rc, o, e = ssh(exec_command(3801, "lines"))
+            said.append(rc == 126 and not ran(o) and "longer than 3800 bytes" in e)
+        check(all(said),
+              "ssh HOST 'COMMAND': one of 3801 bytes is refused in words, with status 126, and no part of it runs: six times of six (%s; status %r, %r)"
+              % ("".join("y" if x else "N" for x in said), rc, e.strip()[-90:]))
         rc, o, e = ssh(exec_command(1500, "oneword"))
         check(rc not in (0, None) and "command line too long" in o + e and "tail-of-it" not in o,
               "ssh HOST 'COMMAND': a single statement of over 1023 bytes: hamsh says `command line too long`, status %r, and does not go on" % rc)

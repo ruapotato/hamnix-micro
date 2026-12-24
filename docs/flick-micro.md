@@ -51,9 +51,9 @@ One page for what must not differ from app to app (checked app by app,
 | **close** the app | a swipe down from the top edge; or its card's ✕, or its card flicked up, in the open apps | F4; Del on its card | yes. The editor with unsaved changes asks Save / Discard / Cancel first, whichever way it is closed. Music and Audiobooks stop their sound; a call is not ended by closing Phone |
 | see the **notifications** / the **open apps** | a swipe from the left / right edge | F2 / F3 | yes, and from home |
 | leave an area again | the opposite swipe | Esc | notifications and open apps |
-| go **back** inside an app (a folder up, the book's page to the library, the chapter list to the book, a conversation to the list) | the round button with the chevron at the top left of the window | Esc (Audiobooks, Messages), Backspace or left (Files) | where there is a "back": Files, Audiobooks, Messages. There is no back gesture: the left edge is the notifications' everywhere |
+| go **back** inside an app (a folder up, the book's page to the library, the chapter list to the book, a conversation to the list, a contact's page to the list) | the round button with the chevron at the top left of the window | Esc (Audiobooks, Messages, Contacts), Backspace or left (Files) | where there is a "back": Files, Audiobooks, Messages, Contacts. There is no back gesture: the left edge is the notifications' everywhere |
 | scroll a list | drag; let go while moving and it runs on | up / down choose a row, the list follows | Music, Audiobooks (library, chapters), notifications, Files, the editor (by rows of text), Phone's Recent, Messages (the conversations, a conversation's bubbles) and Contacts: every list (since 2026-12-24; Phone's and Messages' moved by a flick, when the finger lifted, until then) |
-| the keyboard | its key in the status bar; a short swipe up from the bottom edge brings it, a swipe down on it hides it | typing on the CardKB hides it | the apps that take text: the terminal, the editor, Files and Messages while something is typed |
+| the keyboard | its key in the status bar; a short swipe up from the bottom edge brings it, a swipe down on it hides it | typing on the CardKB hides it | the apps that take text: the terminal, the editor, Files, Messages and Contacts while something is typed |
 
 | What is touched | Shows it | Does it |
 |--|--|--|
@@ -1098,7 +1098,8 @@ screen.)
     name, the number under it: the call, the incoming call, Recent, the
     conversations, a conversation's head. The pencil in a conversation's
     head gives its number a name (or another, or none); **Name** beside a
-    number typed on the keypad leads there (Messages has the keyboard).
+    number typed on the keypad opens the Contacts app's form with the
+    number in it (since 2026-12-24; Messages' name line until then).
   - **Lists move.** Recent (the last 32 calls, seven on the screen), the
     conversations (24, eight on the screen) and a conversation's bubbles
     move; a mark at the right edge says where what is shown is. Until
@@ -1141,8 +1142,34 @@ screen.)
   dragged past their end), `kitphone2` (ten recent calls: a row lit, 30
   pixels up under the finger, let go a row up, flung to the end, the last
   row tapped).
-- **Limits.** No list of
-  contacts of its own, no draft kept when the app is left, one waiting
+- **Contacts** (2026-12-24; emulator only), the eleventh tile (indigo,
+  Lucide's `users`), `lib/flick/contacts.ad`: the list of
+  `/home/phone/contacts` ([`phone.md`](phone.md) 6a) that the names in the
+  other two apps come from.
+
+  ![the Contacts tile](img/flick-home-contacts.png) ![the contacts](img/flick-contacts.png) ![a new contact](img/flick-contacts-new.png) ![a contact](img/flick-contacts-page.png) ![Delete asks](img/flick-contacts-delete.png)
+
+  The **list**: the contacts by name, each with its first letter in a
+  disc and its number under the name; it follows the finger (section 1a);
+  **New**. A **contact's page**: the name, the number, **Call** (the
+  number is dialled and the Phone app comes forward with the call),
+  **Message** (its conversation in Messages), **Edit**, and **Delete**,
+  which turns red and asks "Really delete": a second tap does it, a tap
+  anywhere else does not. The **form** (New, Edit, and the Phone app's
+  **Name**): a name and a number, the on-screen keyboard up; a tap on a
+  line gives it the keys, Enter goes from the name to the number and from
+  the number saves, Tab changes line, Esc and the back button leave
+  without saving. The number takes digits, `*`, `#` and a leading `+`.
+  What cannot be done is said in red under the lines ("a name, please",
+  "the contacts could not be written"). The other apps see a change at
+  once: Messages reads its names again, the Phone app at its next look.
+  Cost: 6.9 KB of flick's code, 0.6 KB of its data, the icon 0.5 KB of the
+  kernel's flash. Tested in `kitphone2`: three contacts in the file shown
+  by name; one added through the form, its name and then its number
+  changed (one line in the file, the new number), written to and called
+  from its page (the modem dials it, the call shows the name), deleted in
+  two taps; **Name** on the keypad opens the form with the number.
+- **Limits.** No draft kept when the app is left, one waiting
   call. A character outside the font is a box (it is whole in
   `/phone/sms/log` and at the other end).
 - **Cost** (2026-12-15): flick's code 141,784 bytes (115,530 before the

@@ -31,6 +31,7 @@ def main(fdir, font, shell, mlog, audio):
     K.FONT = K.load_font(font)
     txt = open(shell, errors='replace').read()
     lines = txt.split('\n')
+    modem = open(mlog, errors='replace').read().split('\n')
 
     def part(a):
         """The lines between the line `a` and the line `a`-end."""
@@ -109,12 +110,58 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(big(f, 94, '+15557654321', TXT), 'Recent: a tap on the last row after the list has moved: that call\'s number on the keypad')
 
-    # ---- fifteen cards
+    # ---- Contacts
+    f = frame('p2-home')
+    if f:
+        check(f.at(132, 342) == K.c565(0x6366f1) and cen(f, 107, 106, 410, 'Contacts', TXT), 'home: the Contacts tile, the eleventh, beside Messages')
+    f = frame('p2-contacts')
+    if f:
+        check(K.title(f, 'Contacts') and K.text_at(f, 62, 77, 'ada', TXT) and K.text_at(f, 62, 95, '+15551112222', DIM) and K.text_at(f, 62, 127, 'The office', TXT) and K.text_at(f, 62, 177, 'Zed Zulu', TXT),
+              'Contacts: the three contacts of /home/phone/contacts by name (letters of either case together), the number under each')
+        check(cen(f, 236, 72, 37, 'New', TXT) and cen(f, 20, 32, 86, 'A', PRI), 'Contacts: New, and each name\'s first letter in a disc')
+    f = frame('p2-contact-new')
+    if f:
+        check(K.text_at(f, 56, 28, 'New contact', TXT, 2) and K.text_at(f, 12, 84, 'Name', DIM) and K.text_at(f, 12, 124, 'Number', DIM) and K.kb_shown(f), 'Contacts: New: the form, a name and a number, the on-screen keyboard up')
+    p = part('p2-cfile1')
+    f = frame('p2-contact')
+    check('5550142 Bob' in p and len(p) == 4, f'Contacts: "Bob", Enter, "5550142", Enter: a line more in the file ({p[-1:]})')
+    if f:
+        check(big(f, 84, 'Bob', TXT) and cen(f, 0, 320, 118, '5550142', DIM) and cen(f, 50, 92, 248, 'Call', DIM) and cen(f, 178, 92, 248, 'Message', DIM) and cen(f, 40, 110, 324, 'Edit', TXT) and cen(f, 170, 110, 324, 'Delete', ACC),
+              'Contacts: saved: the contact\'s page: the name, the number, Call, Message, Edit, Delete')
+    p = part('p2-cfile2')
+    f = frame('p2-contact2')
+    check('5550143 Bobby' in p and len(p) == 4 and not any('5550142' in x for x in p), f'Contacts: Edit: the name longer, then the number changed: one line, the new number ({[x for x in p if "Bob" in x]})')
+    if f:
+        check(big(f, 84, 'Bobby', TXT) and cen(f, 0, 320, 118, '5550143', DIM), 'Contacts: the page shows them')
+    f = frame('p2-contact-msg')
+    if f:
+        check(K.title(f, 'Messages') and K.text_at(f, 56, 22, 'Bobby', TXT, 2) and K.text_at(f, 56, 48, '5550143', DIM), 'Contacts: Message: the conversation with that number in Messages, the name in its head')
+    f = frame('p2-contact-call')
+    if f:
+        check('dial 5550143' in modem and K.title(f, 'Phone') and big(f, 54, 'Bobby', TXT), 'Contacts: Call: the modem dials the number, the Phone app in front with the call and the name')
+    f = frame('p2-contact-del')
+    if f:
+        check(cen(f, 170, 110, 324, 'Really delete', TXT) and f.at(180, 315) == ACC, 'Contacts: Delete asks once more ("Really delete", red)')
+    p = part('p2-cfile3')
+    f = frame('p2-contacts2')
+    check(len(p) == 3 and not any('Bob' in x for x in p), f'Contacts: tapped again: the line is out of the file ({len(p)} lines)')
+    if f:
+        check(K.text_at(f, 62, 77, 'ada', TXT) and K.text_at(f, 62, 177, 'Zed Zulu', TXT) and not K.text_at(f, 62, 127, 'Bobby', TXT), 'Contacts: the list again, without it')
+    f = frame('p2-contact-name')
+    if f:
+        check(K.title(f, 'Contacts') and K.text_at(f, 56, 28, 'New contact', TXT, 2) and K.text_at(f, 76, 125, '+15557654321', TXT), 'Phone: "Name" beside a number typed on the keypad: the Contacts app\'s form with the number in it')
+    p = part('p2-cfile4')
+    f = frame('p2-contact-named')
+    check('+15557654321 Eve' in p, 'Contacts: a name typed there, Enter, Enter: the contact is in the file')
+    if f:
+        check(big(f, 84, 'Eve', TXT), 'Contacts: and on its page')
+
+    # ---- sixteen cards
     f = frame('p2-cards')
     g = frame('p2-card-app')
     if f and g:
         check(K.title(f, 'Open apps') and not K.title(g, 'Open apps') and any(K.title(g, t) for t in ['Terminal'] + [f'Terminal {i}' for i in range(2, 7)]),
-              'every app open and six terminals (fifteen cards), the row flung on and the middle card tapped at its left, where it covers its neighbour: its terminal is in front (the cards\' order was kept in room for thirteen until 2026-12-24: the tap went to another card, or closed one)')
+              'every app open and six terminals (sixteen cards since Contacts), the row flung on and the middle card tapped at its left, where it covers its neighbour: its terminal is in front (the cards\' order was kept in room for thirteen until 2026-12-24: the tap went to another card, or closed one)')
 
     # ---- flick has died
     p = part('p2-dead')

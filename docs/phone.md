@@ -579,7 +579,8 @@ section 6e has the layout and the pictures. Both are files' users: they read
   puts the number on the keypad), and while a call is up the call: the name or
   number, the time, Mute, Keys (DTMF), Speaker, and the red button. An
   **Airplane** button beside the signal (`airplane on|off`). **Name** beside
-  a typed number gives it a name (in Messages, which has the keyboard).
+  a typed number gives it a name (the Contacts app's form, the number in
+  it).
 - **A call that comes in** takes the screen from whatever is on it (the
   screen is turned on if it was off): the name or number, Answer, Decline.
   flick reads `/phone/call` five times a second, so the screen is up 0.2 s
@@ -607,6 +608,10 @@ section 6e has the layout and the pictures. Both are files' users: they read
   shown, the number under it: the call's screen, the incoming call, Recent,
   the conversations, a conversation's head, the notification of a message
   or a missed call.
+- **Contacts** (section 6a; `lib/flick/contacts.ad`, 2026-12-24): the
+  contacts file as a list by name; a contact's page with **Call**
+  (`dial N`, the Phone app in front), **Message** (its conversation in
+  Messages), **Edit** and **Delete**; **New**.
 - **Counts on the tiles**: messages not read on Messages, calls missed
   since Recent was last looked at on Phone (`unread`, `missed` of
   `/phone/status`).
@@ -633,10 +638,20 @@ section 6e has the layout and the pictures. Both are files' users: they read
 ```
 
 the number, a blank, the name (the rest of the line, UTF-8). Any editor
-changes it. In flick: the pencil in a conversation's head (Messages) asks
-for a name for that number, changes it, or with an empty line takes it
-away; **Name** beside a number typed on the Phone app's keypad leads
-there. Two numbers are the same when their digits are, or when both have
+changes it. In flick, since 2026-12-24, the **Contacts** app (the eleventh
+tile) is its list: the contacts by name (letters of either case together;
+the file's own order is not changed), the number under each, the list
+following the finger; **New** and a contact's **Edit** are a form of two
+lines, the name and the number, with the on-screen keyboard (Enter goes
+from the name to the number, and from the number saves); a contact's page
+has **Call**, **Message** and **Delete**, which asks once more. A contact
+is its number: one saved under a number that has a name already gives
+that number the new name, and a number that is changed takes its line
+with it. The app shows the first 128 lines that are contacts. Also: the
+pencil in a conversation's head (Messages) asks for a name for that
+number, changes it, or with an empty line takes it away; **Name** beside a
+number typed on the Phone app's keypad opens the form with the number in
+it. Two numbers are the same when their digits are, or when both have
 ten digits or more and their last ten are the same (`+15551234567` is
 `5551234567`). The file is read whole (2 KB, about 80 contacts; a longer
 one is read that far and not written by the apps) by whoever needs a
@@ -905,9 +920,7 @@ the message store reused before its clearing was confirmed.
   line also carries, the system's clock from the satellites, a map.
 - **flick**: conference calls and holding a call, the
   ring silenced by a key, a ring tone from a file, a softer sound for a
-  call that waits (it rings as a call does), a contacts list of its own
-  (names are given from a conversation or the keypad; the file is plain
-  text), a draft kept when Messages is left.
+  call that waits (it rings as a call does), a draft kept when Messages is left.
 - **phoned ends on a 9P message whose size field is impossible** (under 7 or over 1056 bytes: the stream cannot be found again after it), as netd does: whoever may open `/srv/phone` (its poster's user, [`users.md`](users.md)) can end it that way, and the boot shell starts it again. Messages that are only wrong inside (too short for their type, a walk of more than 16 names) are answered with an error since 2026-12-24; until then 200 names walked ended phoned with a fault.
 - **A modem that restarts is set up twice** where its SMS commands were
   refused the first time (section 4): `modem starting` shows for a second

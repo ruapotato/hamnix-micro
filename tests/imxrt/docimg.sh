@@ -3,11 +3,11 @@
 # Copyright (C) 2026 David Hamner
 # docimg.sh [BUILD]: docs/img/flick-*.png made again from the frames that
 # make test-teensy's kit system tests saved (tests/imxrt/kitsys.sh,
-# kitphone.sh, kitboot5.sh: BUILD/imxrt/<test>/frames/<tag>.png, what the emulated
+# kitphone.sh, kitphone2.sh, kitboot5.sh: BUILD/imxrt/<test>/frames/<tag>.png, what the emulated
 # ST7796 showed at that step).  The pictures of docs/flick-micro.md are
 # those frames as they are; until 2026-12-16 they were copied by hand, and
 # this is the list of which frame each one is.  Run it after `make
-# test-teensy` (or tests/imxrt/kitsys.sh, kitphone.sh and kitboot5.sh);
+# test-teensy` (or tests/imxrt/kitsys.sh, kitphone.sh, kitphone2.sh and kitboot5.sh);
 # BUILD is build.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -25,6 +25,10 @@ books-relaunch kitsys/books-relaunch
 books-resume kitsys/books-resume
 books-sleep kitsys/books-sleep
 boot-splash kitboot5/boot-splash
+contacts kitphone2/p2-contacts
+contacts-delete kitphone2/p2-contact-del
+contacts-new kitphone2/p2-contact-new
+contacts-page kitphone2/p2-contact2
 editor kitsys/editor-typed
 editor-ask kitsys/editor-ask
 editor-ctl kitsys/editor-ctl
@@ -39,6 +43,7 @@ files-menu kitsys/files-menu
 files-music kitsys/files-music-dir
 files-name kitsys/files-name
 home kitsys/home
+home-contacts kitphone2/p2-home
 keyboard kitsys/keyboard
 keyboard-123 kitsys/keyboard-123
 keyboard-hidden kitsys/keyboard-hidden

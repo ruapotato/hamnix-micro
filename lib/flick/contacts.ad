@@ -1,0 +1,481 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's Contacts app (docs/phone.md 6a, docs/flick-micro.md
+# 6e): the phone's contacts, the plain text file /home/phone/contacts
+# (lib/phone/contacts.ad: a line a contact, the number, a blank, the name),
+# as a list of its own.
+#
+#   fc_open()            the app comes to the front: the file read again
+#   fc_draw(x0, y0, focus, h)   h: the window's height above the keyboard
+#   fc_tap / fc_key / fc_kb / fc_sub
+#   fc_list(y)           the list's scroller when window row y is in its box
+#                        (flick gives it the finger: lib/flick/scroll.ad)
+#   fc_new(number)       the form for a new contact with that number (the
+#                        Phone app's "Name" beside a number typed)
+#   fc_call, fc_text     a number the user asked to call, or to write to
+#                        (flick dials it through the Phone app, or opens its
+#                        conversation in Messages, and clears it)
+#   fc_changed           1 when the file was written (flick tells Messages)
+#
+# Three views.  The list: the contacts by name (letters of either case
+# together), the number under each, "New" at the top; it follows the
+# finger.  A contact: the name, the number, Call and Message, Edit, and
+# Delete, which asks once more.  The form (a new contact, or Edit): a name
+# and a number, the on-screen keyboard up; Enter goes from the name to the
+# number and from the number saves.  A contact is its number: saving one
+# under a number that has a name already gives that number the new name.
+#
+# The file is held by lib/phone/contacts.ad (2 KB, about 80 contacts; a
+# longer one is shown as far as that and not written).  This app keeps
+# where each line begins, in the order of the names (FCN_MAX of them).
+
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn, schars, sb_ell
+from lib.flick.scroll import Scroll, sl_range, sl_bar
+from lib.phone.contacts import ct_load, ct_find, ct_put, ct_buf, ct_n, ct_full
+
+FN_BG: uint32 = 0x0a0a0f
+FN_SURF: uint32 = 0x1a1a24
+FN_PRI: uint32 = 0x4a9eff
+FN_ACC: uint32 = 0xe94560
+FN_OK: uint32 = 0x22c55e
+FN_TXT: uint32 = 0xffffff
+FN_DIM: uint32 = 0x888899
+
+FCN_MAX: uint32 = 128
+FCN_LIST_Y: int32 = 50               # the list's box in the window, and a row's height
+FCN_LIST_H: int32 = 400
+FCN_ROW_H: int32 = 50
+
+fc_view: uint32 = 0                 # 0 the list, 1 a contact, 2 the form
+fc_at: Array[128, uint16]           # where each contact's line begins in ct_buf, by name
+fc_n: uint32 = 0
+fc_sc: Scroll                       # the list's place
+fc_num: Array[24, uint8]            # the contact shown
+fc_name: Array[32, uint8]
+fc_del: uint32 = 0                  # Delete was tapped once: once more does it
+fc_enum: Array[24, uint8]           # the form: the number and the name being typed
+fc_ename: Array[32, uint8]
+fc_orig: Array[24, uint8]           # ... the number the contact had ("" a new one), and its name
+fc_oname: Array[32, uint8]
+fc_field: uint32 = 0                # ... 0 the name, 1 the number has the keys
+fc_msg: Array[48, uint8]            # what went wrong, shown in the form
+fc_call: Array[24, uint8]
+fc_text: Array[24, uint8]
+fc_changed: uint32 = 0
+fc_sum: uint32 = 0                  # _sum() of the file as it was put in order
+
+
+def _cpy(d: Ptr[uint8], s: Ptr[uint8], cap: uint32):
+    i: uint32 = 0
+    while s[i] != 0 and i + 1 < cap:
+        d[i] = s[i]
+        i = i + 1
+    d[i] = 0
+
+
+# Where the name begins in the line at a (its end when it has none).
+def _name_at(a: uint32) -> uint32:
+    while a < ct_n and ct_buf[a] != 32 and ct_buf[a] != 10:
+        a = a + 1
+    while a < ct_n and ct_buf[a] == 32:
+        a = a + 1
+    return a
+
+
+def _low(c: uint8) -> uint32:
+    if c >= 65 and c <= 90:
+        return cast[uint32](c) + 32
+    return cast[uint32](c)
+
+
+# The names of the lines at a and b: 1 when a's comes after b's.
+def _after(a: uint32, b: uint32) -> uint32:
+    i: uint32 = _name_at(a)
+    j: uint32 = _name_at(b)
+    while True:
+        ca: uint32 = 0
+        cb: uint32 = 0
+        if i < ct_n and ct_buf[i] != 10 and ct_buf[i] != 13:
+            ca = _low(ct_buf[i])
+        if j < ct_n and ct_buf[j] != 10 and ct_buf[j] != 13:
+            cb = _low(ct_buf[j])
+        if ca != cb:
+            return cast[uint32](ca > cb)
+        if ca == 0:
+            return 0
+        i = i + 1
+        j = j + 1
+
+
+# The file read again and its lines put in order.
+def _index():
+    ct_load()
+    _order()
+
+
+# What is held of the file, summed: Messages and Phone read it again and
+# write it too (a name given from a conversation), and the places kept
+# here are places in that buffer (fc_draw puts them in order again when
+# the sum is another).
+def _sum() -> uint32:
+    v: uint32 = ct_n
+    i: uint32 = 0
+    while i < ct_n:
+        v = v * 31 + cast[uint32](ct_buf[i])
+        i = i + 1
+    return v
+
+
+# The lines held put in the order of their names (a line without a number
+# or without a name is no contact).
+def _order():
+    fc_sum = _sum()
+    fc_n = 0
+    a: uint32 = 0
+    while a < ct_n and fc_n < FCN_MAX:
+        e: uint32 = a
+        while e < ct_n and ct_buf[e] != 10:
+            e = e + 1
+        nm: uint32 = _name_at(a)
+        if ct_buf[a] != 32 and nm < e and ct_buf[nm] != 13:
+            k: uint32 = fc_n
+            while k > 0 and _after(cast[uint32](fc_at[k - 1]), a) != 0:
+                fc_at[k] = fc_at[k - 1]
+                k = k - 1
+            fc_at[k] = cast[uint16](a)
+            fc_n = fc_n + 1
+        a = e + 1
+
+
+# Contact i of the list: its number and its name.
+def _get(i: uint32, num: Ptr[uint8], name: Ptr[uint8]):
+    a: uint32 = cast[uint32](fc_at[i])
+    o: uint32 = 0
+    while a < ct_n and ct_buf[a] != 32 and ct_buf[a] != 10 and o < 23:
+        num[o] = ct_buf[a]
+        o = o + 1
+        a = a + 1
+    num[o] = 0
+    a = _name_at(cast[uint32](fc_at[i]))
+    o = 0
+    while a < ct_n and ct_buf[a] != 10 and ct_buf[a] != 13 and o < 31:
+        name[o] = ct_buf[a]
+        o = o + 1
+        a = a + 1
+    if a < ct_n and (ct_buf[a] & 0xC0) == 0x80:
+        while o > 0 and (name[o - 1] & 0xC0) == 0x80:
+            o = o - 1                   # cut inside a character: it goes whole
+        if o > 0:
+            o = o - 1
+    name[o] = 0
+
+
+def fc_open():
+    _index()
+    if fc_view == 1 and ct_find(&fc_num[0], &fc_name[0], 32) == 0:
+        fc_view = 0                     # the contact shown is no longer in the file
+    fc_del = 0
+
+
+# The form: a new contact (number "" or the one given), or the one shown.
+def _form(number: Ptr[uint8], name: Ptr[uint8], orig: Ptr[uint8]):
+    _cpy(&fc_enum[0], number, 21)
+    _cpy(&fc_ename[0], name, 31)
+    _cpy(&fc_orig[0], orig, 24)
+    _cpy(&fc_oname[0], name, 32)
+    fc_field = 0
+    fc_msg[0] = 0
+    fc_view = 2
+
+
+def fc_new(number: Ptr[uint8]):
+    _index()
+    nm: Array[32, uint8]
+    if ct_find(number, &nm[0], 32) != 0:
+        _form(number, &nm[0], number)   # it has a name: that contact, to change
+    else:
+        _form(number, "", "")
+
+
+# The app takes typing (the on-screen keyboard is up): in the form.
+def fc_kb() -> uint32:
+    return cast[uint32](fc_view == 2)
+
+
+def fc_list(y: int32) -> Ptr[Scroll]:
+    if fc_view == 0 and y >= FCN_LIST_Y and y < FCN_LIST_Y + FCN_LIST_H:
+        return &fc_sc
+    return cast[Ptr[Scroll]](0)
+
+
+# The form's contact is kept: 0, or -1 with fc_msg saying why not.
+def _save() -> int32:
+    if fc_ename[0] == 0:
+        _cpy(&fc_msg[0], "a name, please", 48)
+        fc_field = 0
+        return -1
+    d: uint32 = 0
+    i: uint32 = 0
+    while fc_enum[i] != 0:
+        if fc_enum[i] >= 48 and fc_enum[i] <= 57:
+            d = d + 1
+        i = i + 1
+    if d == 0:
+        _cpy(&fc_msg[0], "a number, please", 48)
+        fc_field = 1
+        return -1
+    # the line it had goes first (the number may have been changed), then
+    # the new one is put; when that cannot be done the old one comes back
+    if fc_orig[0] != 0:
+        ct_put(&fc_orig[0], "")
+    if ct_put(&fc_enum[0], &fc_ename[0]) < 0:
+        if ct_full != 0:
+            _cpy(&fc_msg[0], "the contacts file is too long to write", 48)
+        else:
+            _cpy(&fc_msg[0], "the contacts could not be written", 48)
+        if fc_orig[0] != 0:
+            ct_put(&fc_orig[0], &fc_oname[0])
+        return -1
+    fc_changed = 1
+    _index()
+    _cpy(&fc_num[0], &fc_enum[0], 24)
+    ct_find(&fc_num[0], &fc_name[0], 32)
+    fc_view = 1
+    fc_del = 0
+    return 0
+
+
+# ---- drawing ---------------------------------------------------------------------
+# A line being typed: its box, the text (its end when it is longer than
+# the box) and, when it has the keys, the cursor.
+def _field(x: int32, y: int32, w: int32, label: Ptr[uint8], text: Ptr[uint8], on: uint32):
+    op_text(x, y + 6, label, FN_DIM)
+    bx: int32 = x + 56
+    c: uint32 = FN_SURF
+    if on != 0:
+        c = 0x24243a
+    op_rfill(bx, y, w, 26, 6, c)
+    n: uint32 = schars(text)
+    m: uint32 = cast[uint32]((w - 16) / 6)
+    s: uint32 = 0
+    if n > m:
+        # the last m characters
+        k: uint32 = n - m
+        while text[s] != 0 and k > 0:
+            s = s + 1
+            if (text[s] & 0xC0) != 0x80:
+                k = k - 1
+        n = m
+    op_text(bx + 8, y + 7, &text[s], FN_TXT)
+    if on != 0:
+        op_fill(bx + 8 + cast[int32](n) * 6, y + 5, 2, 16, FN_PRI)
+
+
+# A round button with an icon and a word under it.
+def _round(x: int32, y: int32, icon: Ptr[uint8], word: Ptr[uint8], c: uint32):
+    op_rfill(x, y, 72, 72, 36, sb_btn(x - 12, y - 6, 96, 96, c))
+    op_icon(x + 20, y + 20, icon, FN_TXT)
+    op_textc(x - 10, 92, y + 78, word, FN_DIM)
+
+
+def fc_draw(x0: int32, y0: int32, focus: uint32, h: int32):
+    t: Array[64, uint8]
+    o: Array[1, uint32]
+    num: Array[24, uint8]
+    name: Array[32, uint8]
+    if _sum() != fc_sum:
+        _order()
+    if fc_view == 0:
+        op_big(x0 + 16, y0 + 8, 2, "Contacts", FN_TXT)
+        op_rfill(x0 + 236, y0 + 8, 72, 30, 10, sb_btn(x0 + 228, y0, 92, 44, FN_PRI))
+        op_textc(x0 + 236, 72, y0 + 17, "New", FN_TXT)
+        if fc_n == 0:
+            op_icon(x0 + 144, y0 + 130, "users", 0x333344)
+            op_textc(x0, 320, y0 + 176, "No contacts yet", FN_DIM)
+            op_textc(x0, 320, y0 + 196, "New adds one", FN_DIM)
+        sl_range(&fc_sc, cast[int32](fc_n) * FCN_ROW_H, FCN_LIST_H)
+        clipped: uint32 = cast[uint32](sb_sc == 0)
+        if clipped != 0:
+            op_clip(x0, y0 + FCN_LIST_Y, 320, FCN_LIST_H)
+        i: int32 = fc_sc.pos / FCN_ROW_H
+        while i < cast[int32](fc_n):
+            ry: int32 = FCN_LIST_Y + i * FCN_ROW_H - fc_sc.pos
+            if ry >= FCN_LIST_Y + FCN_LIST_H:
+                break
+            if clipped == 0 and (ry < FCN_LIST_Y or ry + FCN_ROW_H > FCN_LIST_Y + FCN_LIST_H):
+                i = i + 1
+                continue
+            y: int32 = y0 + ry
+            _get(cast[uint32](i), &num[0], &name[0])
+            op_rfill(x0 + 12, y, 296, 44, 10, sb_btn(x0 + 12, y, 296, FCN_ROW_H, FN_SURF))
+            # the name's first letter in a disc, the name, the number under it
+            op_rfill(x0 + 20, y + 6, 32, 32, 16, 0x24324a)
+            ini: Array[5, uint8]
+            ln: uint32 = 1
+            while ln < 4 and (name[ln] & 0xC0) == 0x80:
+                ln = ln + 1
+            k: uint32 = 0
+            while k < ln:
+                ini[k] = name[k]
+                k = k + 1
+            ini[k] = 0
+            if ln == 1 and ini[0] >= 97 and ini[0] <= 122:
+                ini[0] = ini[0] - 32
+            op_textc(x0 + 20, 32, y + 16, &ini[0], FN_PRI)
+            sb_ell(&name[0], 38)
+            op_text(x0 + 62, y + 7, &name[0], FN_TXT)
+            op_text(x0 + 62, y + 25, &num[0], FN_DIM)
+            i = i + 1
+        if clipped != 0:
+            op_clip(0, 0, 320, 480)
+        sl_bar(&fc_sc, x0 + 314, y0 + FCN_LIST_Y, FCN_LIST_H)
+        return
+    op_rfill(x0 + 8, y0 + 6, 36, 30, 10, sb_btn(x0, y0, 52, 42, FN_SURF))
+    op_icon(x0 + 18, y0 + 13, "chevron-left16", FN_TXT)
+    if fc_view == 1:
+        _cpy(&name[0], &fc_name[0], 32)
+        sb_ell(&name[0], 24)
+        op_bigc(x0, 320, y0 + 64, 2, &name[0], FN_TXT)
+        op_textc(x0, 320, y0 + 98, &fc_num[0], FN_DIM)
+        _round(x0 + 60, y0 + 150, "phone", "Call", FN_OK)
+        _round(x0 + 188, y0 + 150, "message-square", "Message", FN_PRI)
+        op_rfill(x0 + 40, y0 + 290, 110, 40, 12, sb_btn(x0 + 34, y0 + 284, 122, 52, FN_SURF))
+        op_textc(x0 + 40, 110, y0 + 304, "Edit", FN_TXT)
+        if fc_del != 0:
+            op_rfill(x0 + 170, y0 + 290, 110, 40, 12, sb_btn(x0 + 164, y0 + 284, 122, 52, FN_ACC))
+            op_textc(x0 + 170, 110, y0 + 304, "Really delete", FN_TXT)
+        else:
+            op_rfill(x0 + 170, y0 + 290, 110, 40, 12, sb_btn(x0 + 164, y0 + 284, 122, 52, 0x3a1a24))
+            op_textc(x0 + 170, 110, y0 + 304, "Delete", FN_ACC)
+        return
+    if fc_orig[0] != 0:
+        op_big(x0 + 56, y0 + 8, 2, "Edit contact", FN_TXT)
+    else:
+        op_big(x0 + 56, y0 + 8, 2, "New contact", FN_TXT)
+    _field(x0 + 12, y0 + 58, 240, "Name", &fc_ename[0], cast[uint32](fc_field == 0))
+    _field(x0 + 12, y0 + 98, 240, "Number", &fc_enum[0], cast[uint32](fc_field == 1))
+    if fc_msg[0] != 0:
+        op_text(x0 + 68, y0 + 134, &fc_msg[0], FN_ACC)
+    elif fc_field == 0:
+        op_text(x0 + 68, y0 + 134, "the name, then Enter", FN_DIM)
+    else:
+        op_text(x0 + 68, y0 + 134, "the number, then Enter saves", FN_DIM)
+    sc: uint32 = FN_SURF
+    if fc_ename[0] != 0 and fc_enum[0] != 0:
+        sc = FN_PRI
+    op_rfill(x0 + 248, y0 + h - 40, 60, 30, 8, sb_btn(x0 + 240, y0 + h - 46, 80, 46, sc))
+    op_textc(x0 + 248, 60, y0 + h - 31, "Save", FN_TXT)
+
+
+# A tap at (x, y) in the window of height h: 1 when it did something.
+def fc_tap(x: int32, y: int32, h: int32) -> uint32:
+    if fc_view == 0:
+        if y < 44 and x >= 228:
+            _form("", "", "")
+            return 1
+        if y >= FCN_LIST_Y and y < FCN_LIST_Y + FCN_LIST_H and (y - FCN_LIST_Y + fc_sc.pos) / FCN_ROW_H < cast[int32](fc_n):
+            _get(cast[uint32]((y - FCN_LIST_Y + fc_sc.pos) / FCN_ROW_H), &fc_num[0], &fc_name[0])
+            fc_view = 1
+            fc_del = 0
+            return 1
+        return 0
+    if y < 42 and x < 52:
+        # back: from the form to the contact it was opened from, else the list
+        if fc_view == 2 and fc_orig[0] != 0 and ct_find(&fc_orig[0], &fc_name[0], 32) != 0:
+            _cpy(&fc_num[0], &fc_orig[0], 24)
+            fc_view = 1
+        else:
+            fc_view = 0
+        fc_del = 0
+        return 1
+    if fc_view == 1:
+        if y >= 144 and y < 250:
+            fc_del = 0
+            if x >= 48 and x < 144:
+                _cpy(&fc_call[0], &fc_num[0], 24)
+            elif x >= 176 and x < 272:
+                _cpy(&fc_text[0], &fc_num[0], 24)
+            return 1
+        if y >= 284 and y < 336:
+            if x >= 34 and x < 156:
+                fc_del = 0
+                _form(&fc_num[0], &fc_name[0], &fc_num[0])
+                return 1
+            if x >= 164 and x < 286:
+                if fc_del == 0:
+                    fc_del = 1
+                    return 1
+                fc_del = 0
+                if ct_put(&fc_num[0], "") == 0:
+                    fc_changed = 1
+                _index()
+                fc_view = 0
+                return 1
+        if fc_del != 0:
+            fc_del = 0                  # a tap anywhere else: not deleted
+            return 1
+        return 0
+    if y >= 52 and y < 90:
+        fc_field = 0
+        return 1
+    if y >= 92 and y < 130:
+        fc_field = 1
+        return 1
+    if y >= h - 46 and x >= 240:
+        _save()
+        return 1
+    return 0
+
+
+# A key: 1 when it was the app's.
+def fc_key(c: uint32) -> uint32:
+    if fc_view == 0:
+        return 0
+    if c == 27:
+        return fc_tap(20, 20, 460)      # back
+    if fc_view == 1:
+        return 0
+    fc_msg[0] = 0
+    if c == 13 or c == 10:
+        if fc_field == 0:
+            fc_field = 1
+        else:
+            _save()
+        return 1
+    if c == 9:
+        fc_field = 1 - fc_field
+        return 1
+    if fc_field == 0:
+        m: uint32 = slen(&fc_ename[0])
+        if c == 8 or c == 127:
+            while m > 0 and (fc_ename[m - 1] & 0xC0) == 0x80:
+                m = m - 1
+            if m > 0:
+                m = m - 1
+            fc_ename[m] = 0
+        elif c >= 32 and c < 127 and m < 30:
+            fc_ename[m] = cast[uint8](c)
+            fc_ename[m + 1] = 0
+        else:
+            return 0
+        return 1
+    n: uint32 = slen(&fc_enum[0])
+    if c == 8 or c == 127:
+        if n > 0:
+            fc_enum[n - 1] = 0
+    elif ((c >= 48 and c <= 57) or c == 42 or c == 35 or (c == 43 and n == 0)) and n < 20:
+        fc_enum[n] = cast[uint8](c)
+        fc_enum[n + 1] = 0
+    else:
+        return 0
+    return 1
+
+
+def fc_sub(out: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    if fc_view == 1:
+        put_s(out, &o[0], &fc_name[0])
+        return
+    put_u(out, &o[0], cast[uint64](fc_n), 1)
+    put_s(out, &o[0], " contacts")

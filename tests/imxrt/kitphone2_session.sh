@@ -86,10 +86,62 @@ touch_ tap 160 420                      # the last row, the oldest call: its num
 sh 'sleep 0.5'
 frame p2-recent-tap
 home
-# ---- every app open and six terminals: fifteen cards; the middle one tapped
+# ---- Contacts, a list of its own (docs/phone.md 6a): three contacts in the
+# file, shown by name; one added (the form, typed on the CardKB), its name
+# and then its number changed, written to from it, called from it, deleted;
+# and the Phone app's "Name" beside a typed number leads to the form
+frame p2-home
+sh 'mkdir /home/phone; f = open("/home/phone/contacts", "w") ; f.write("+15550000209 Zed Zulu\n5550100 The office\n+15551112222 ada\n") ; f.close()'
+touch_ tap 160 368                      # Contacts
+sh 'sleep 1'
+frame p2-contacts
+touch_ tap 272 43                       # New
+sh 'sleep 1'
+frame p2-contact-new
+typ 'Bob\r'
+typ '5550142\r'
+sh 'sleep 1; echo p2-cfile1; cat /home/phone/contacts; echo p2-cfile1-end'
+frame p2-contact
+touch_ tap 95 330                       # Edit: the name longer
+typ 'by\r\r'
+touch_ tap 95 330                       # Edit: the number's last digit another
+key enter
+key del
+typ '3\r'
+sh 'sleep 1; echo p2-cfile2; cat /home/phone/contacts; echo p2-cfile2-end'
+frame p2-contact2
+touch_ tap 224 206                      # Message: its conversation in Messages
+sh 'sleep 1'
+frame p2-contact-msg
+home
+touch_ tap 160 368                      # Contacts again: the contact's page
+touch_ tap 96 206                       # Call
+mlog '^dial 5550143$'
+callis dialing
+sh 'sleep 1'
+frame p2-contact-call
+touch_ tap 160 420                      # the red button
+callis idle
+home
+touch_ tap 160 368                      # Contacts
+touch_ tap 225 330                      # Delete: asks once more
+frame p2-contact-del
+touch_ tap 225 330                      # ... really
+sh 'sleep 1; echo p2-cfile3; cat /home/phone/contacts; echo p2-cfile3-end'
+frame p2-contacts2
+home
+touch_ tap 266 266                      # Phone: the number a tap on Recent left on the keypad
+touch_ tap 285 130                      # Name
+sh 'sleep 1'
+frame p2-contact-name
+typ 'Eve\r\r'
+sh 'sleep 1; echo p2-cfile4; cat /home/phone/contacts; echo p2-cfile4-end'
+frame p2-contact-named
+home
+# ---- every app open and six terminals: sixteen cards; the middle one tapped
 # at its left, over the neighbour it covers (a tap in its middle found it
 # on the base too: which card is on top is what the overrun spoilt)
-for p in "266 62" "54 164" "160 164" "266 164" "54 266" "160 266" "266 266" "54 62" "54 62" "54 62" "54 62" "54 62" "54 62"; do touch_ tap $p; sh 'sleep 0.5'; home; done
+for p in "266 62" "54 164" "160 164" "266 164" "54 266" "160 266" "54 62" "54 62" "54 62" "54 62" "54 62" "54 62"; do touch_ tap $p; sh 'sleep 0.5'; home; done
 touch_ swipe 316 240 100 240            # the open apps
 sh 'sleep 1'
 touch_ swipe 200 240 100 240 3 15       # flung on

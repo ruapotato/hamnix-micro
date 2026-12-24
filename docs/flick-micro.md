@@ -385,6 +385,11 @@ second and is fed through a VT subset (CR, LF, BS, TAB, cursor movement
 becomes `fill` (background runs) and `glyphs` (text runs) ops. Closing the
 terminal (swipe down) closes the pipes and posts `kill` to the hamsh
 process.
+**Ctrl-C** (Fn+C on the CardKB, ctrl and c on the on-screen keyboard) posts
+the note `interrupt` to the programs the terminal's shell runs (its
+children in `/proc/tasks`), as the console does for its own foreground job
+and `cpu` for a session's, and sends the byte, at which the shell clears
+its line (since 2026-12-24; emulator only, `kitphone2`).
 The shell is started with `COLUMNS=53` in its environment: its
 line editor then wraps a line that is longer than the terminal is wide
 itself, in rows of 52 characters, and repaints all its rows in place
@@ -1407,10 +1412,12 @@ to standard error with status 2, as for an option it does not have).
   the first key after the reader of `/dev/draw/event` has ended gives the
   screen and the keyboard back to the console (tested: `kill` from the
   serial shell, then Enter on the CardKB). A touch does not.
-- Ctrl-C (Fn+C) reaches hamsh in the terminal as a byte: it clears the line
-  being typed, but a program the terminal's shell runs is not interrupted
-  (notes go to the console's process group only). The terminal does not
-  scroll back.
+- Ctrl-C (Fn+C) in the terminal interrupts the programs its shell runs
+  (section 5). A loop of the shell's own language with no program running
+  is not interrupted: the shell itself would have to get the note, and at
+  its prompt, where it has no handler for it, the note would end it; from
+  outside flick cannot tell the two apart. The terminal does not scroll
+  back.
 - The gestures and the key map were tried only in the emulator: edge widths,
   distances and the touch panel's orientation on the kit (`touchctl`
   swap/flip, `portrait MADCTL`) are to be set on the real panel.

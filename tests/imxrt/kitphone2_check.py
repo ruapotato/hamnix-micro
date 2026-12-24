@@ -52,6 +52,9 @@ def main(fdir, font, shell, mlog, audio):
     def procs(p, name):
         return [ln for ln in p if ln.split()[-1:] == [name] and ' proc ' in ln]
 
+    # ---- the terminal: Ctrl-C
+    p = part('p2-intr')
+    check(p[:1] == ['t-130'], f'terminal: Ctrl-C (Fn+C) interrupts `sleep 300`, the program the terminal\'s shell runs: the shell goes on with status 130 ({p[:1]}; until 2026-12-24 the sleep ran on and the next line was not run)')
     # ---- a call under a finger
     p = part('p2-held')
     f = frame('p2-held')

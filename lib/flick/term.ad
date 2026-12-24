@@ -38,6 +38,7 @@ extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]
 extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 extern def sys_close(fd: int32) -> int32
 extern def sys_exit(code: uint64)
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read_nb(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
@@ -1038,6 +1039,97 @@ def term_type(s: Ptr[uint8], n: uint32):
             k = 0
         i = i + 1
     _keys(&b[0], k)
+
+
+# A note to what this terminal's shell runs: its child processes, the lines
+# of /proc/tasks whose parent is the shell ("TID PPID STATE PRI KIND ...",
+# KIND proc), read a piece at a time (with six terminals the file is longer
+# than any buffer here).
+def _note_children(msg: Ptr[uint8], mn: uint32):
+    if tm_pid <= 0:
+        return
+    fd: int32 = sys_open(cast[Ptr[char]]("/proc/tasks"))
+    if fd < 0:
+        return
+    f: uint32 = 0                       # the field of the line (1: the first)
+    sp: uint32 = 1                      # the last byte was a blank
+    a: uint32 = 0
+    b: uint32 = 0
+    kind: uint32 = 0
+    bad: uint32 = 0
+    while True:
+        n: int64 = sys_read(fd, &tm_rbuf[0], 256)
+        if n <= 0:
+            break
+        i: int64 = 0
+        while i < n:
+            c: uint32 = cast[uint32](tm_rbuf[i])
+            i = i + 1
+            if c == 10:
+                if bad == 0 and f >= 5 and kind == 112 and a != 0 and b == cast[uint32](tm_pid):
+                    _note(a, msg, mn)
+                f = 0
+                sp = 1
+                a = 0
+                b = 0
+                kind = 0
+                bad = 0
+            elif c == 32:
+                sp = 1
+            else:
+                if sp != 0:
+                    f = f + 1
+                    sp = 0
+                    if f == 5:
+                        kind = c
+                if f == 1 or f == 2:
+                    if c < 48 or c > 57:
+                        bad = 1         # (the heading)
+                    elif f == 1:
+                        a = a * 10 + (c - 48)
+                    else:
+                        b = b * 10 + (c - 48)
+    sys_close(fd)
+
+
+def _note(pid: uint32, msg: Ptr[uint8], mn: uint32):
+    p: Array[24, uint8]
+    s: Ptr[uint8] = "/proc/"
+    o: uint32 = 0
+    while s[o] != 0:
+        p[o] = s[o]
+        o = o + 1
+    d: Array[12, uint8]
+    k: uint32 = 0
+    while k == 0 or pid != 0:
+        d[k] = cast[uint8](48 + pid % 10)
+        pid = pid / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        p[o] = d[k]
+        o = o + 1
+    s = "/note"
+    k = 0
+    while s[k] != 0:
+        p[o] = s[k]
+        o = o + 1
+        k = k + 1
+    p[o] = 0
+    fd: int32 = sys_open_mode(&p[0], 1)
+    if fd >= 0:
+        sys_write(fd, msg, cast[uint64](mn))
+        sys_close(fd)
+
+
+# Ctrl-C typed in this terminal: the note "interrupt" to what its shell
+# runs, as the console does for its own foreground job and `cpu` for a
+# session's.  (Until 2026-12-24 the byte 3 alone went to the shell, which
+# clears its line when it next reads: a program that ran went on.)  A loop
+# of the shell's own language with no program running is not reached: the
+# shell would have to be sent the note, and at its prompt that ends it.
+def term_interrupt():
+    _note_children("interrupt", 9)
 
 
 def term_running() -> uint32:

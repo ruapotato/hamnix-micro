@@ -19,6 +19,17 @@ sh 'mkdir /phone; mount /srv/phone /phone'
 statis 'volte yes'
 bg 'flick -d 0 -o 0 &'; flickpid=$BGPID
 sh 'sleep 2'
+# ---- Ctrl-C (Fn+C) in the terminal interrupts what its shell runs
+touch_ tap 54 62                        # Terminal
+sh 'sleep 1'
+typ 'sleep 300\r'
+sh 'sleep 1'
+key fn-c
+sh 'sleep 1'
+typ 'echo t-$status > /tmp/ti\r'
+sh 'sleep 1; echo p2-intr; cat /tmp/ti; echo p2-intr-end'
+touch_ swipe 160 2 160 200 8 30         # the terminal closed
+sh 'sleep 1'
 # ---- a call comes in under a finger that is already down, where Answer
 # will be: its lift is not the call's screen's
 sh 'echo down 232 402 > /dev/model/touch; sleep 0.3'

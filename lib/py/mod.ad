@@ -946,9 +946,23 @@ def _fa(base: uint64, i: uint64, ok: Ptr[int32]) -> float64:
     return py_tofloat(v)
 
 
+def _expm1(x: float64) -> float64:
+    # exp(x) - 1 without losing a small x's digits (Kahan: the rounding of
+    # exp's result is undone by dividing by the logarithm of what it gave)
+    u: float64 = py_exp(x)
+    if u == 1.0:
+        return x
+    um: float64 = u - 1.0
+    if um == -1.0:
+        return -1.0
+    if py_isinf(u) != 0:
+        return u
+    return um * x / py_log(u)
+
+
 def _math_call(f: uint32, base: uint64, np: uint64) -> uint32:
     ok: int32 = 1
-    if f == 29:
+    if f == 28:
         # gcd(*ints)
         g: int64 = 0
         i: uint64 = 0
@@ -968,7 +982,7 @@ def _math_call(f: uint32, base: uint64, np: uint64) -> uint32:
             g = a
             i = i + 1
         return py_mkint(g)
-    if f == 30:
+    if f == 29:
         ok2: int32 = 0
         fx: int64 = py_toint(py_stk[base], &ok2)
         if ok2 == 0:
@@ -1118,7 +1132,7 @@ def _math_call(f: uint32, base: uint64, np: uint64) -> uint32:
         if py_push(py_mkfloat(x0 - ip)) == 0:
             return 0
         return py_pair(py_pop(), py_mkfloat(ip))
-    if f == 31:
+    if f == 30:
         d: float64 = x0 - x1
         if d < 0.0:
             d = 0.0 - d
@@ -1131,18 +1145,48 @@ def _math_call(f: uint32, base: uint64, np: uint64) -> uint32:
         if r1 > ref:
             ref = r1
         return py_bool(cast[int64](d <= 1.0e-9 * ref or d == 0.0))
+    if f == 31:
+        return py_mkfloat(_expm1(x0))
     if f == 32:
-        return py_mkfloat(py_exp(x0) - 1.0)
-    if f == 33:
-        return py_mkfloat(py_log(1.0 + x0))
-    if f == 34 or f == 35 or f == 36:
-        ep: float64 = py_exp(x0)
-        en: float64 = 1.0 / ep
+        # log1p: log(1 + x) corrected for what 1 + x lost (Kahan)
+        if x0 <= -1.0:
+            return py_raise_c(E_VALUE, "math domain error")
+        u1: float64 = 1.0 + x0
+        if u1 == 1.0 or py_isinf(x0) != 0:
+            return py_mkfloat(x0)
+        return py_mkfloat(py_log(u1) * (x0 / (u1 - 1.0)))
+    if f == 33 or f == 34 or f == 35:
+        # sinh, cosh, tanh from expm1, which keeps a small x's digits
+        ax: float64 = x0
+        if ax < 0.0:
+            ax = 0.0 - ax
+        hres: float64 = 0.0
         if f == 34:
-            return py_mkfloat((ep - en) / 2.0)
-        if f == 35:
-            return py_mkfloat((ep + en) / 2.0)
-        return py_mkfloat((ep - en) / (ep + en))
+            if ax > 709.0:
+                eh: float64 = py_exp(ax / 2.0)
+                hres = (eh / 2.0) * eh
+            else:
+                ec: float64 = py_exp(ax)
+                hres = (ec + 1.0 / ec) / 2.0
+            return py_mkfloat(hres)
+        if f == 33:
+            if ax > 709.0:
+                eh2: float64 = py_exp(ax / 2.0)
+                hres = (eh2 / 2.0) * eh2
+            else:
+                e1: float64 = _expm1(ax)
+                hres = (e1 + e1 / (e1 + 1.0)) / 2.0
+        else:
+            if ax > 20.0:
+                hres = 1.0
+            else:
+                e2: float64 = _expm1(2.0 * ax)
+                hres = e2 / (e2 + 2.0)
+        if x0 < 0.0:
+            hres = 0.0 - hres
+        if x0 == 0.0:
+            hres = x0
+        return py_mkfloat(hres)
     return py_raise_c(E_VALUE, "no such math function")
 
 

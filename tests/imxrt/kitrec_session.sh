@@ -25,8 +25,15 @@ sh 'until("readers 0", 1); echo kr-kill1; cat /dev/audioctl; cat /dev/model/pcm;
 sh 'rec -o /sd/r13.wav; echo kr-full $status; ls -l /sd/r13.wav; take("r13", "/sd/r13.wav"); rm /sd/r13.wav; until("readers 0", 1); echo kr-fullend; cat /dev/audioctl'
 # two readers at two rates at once, and a third refused
 sh 'rec -q -r 44100 -t 1.2 -o /sd/r5.wav &; rec -q -r 16000 -t 1.2 -o /sd/r6.wav &; until("readers 2", 1); echo kr-two; cat /dev/audioctl; rec -t 1 -o /sd/r7.wav; echo kr-third $status; wait; until("readers 0", 1); echo kr-twoend; cat /dev/audioctl; ls /sd; take("r5", "/sd/r5.wav"); take("r6", "/sd/r6.wav"); rm /sd/r5.wav /sd/r6.wav'
-# a reader that does not read: lost frames counted, nothing hangs, then it reads on
-sh 'echo kr-over0; cat /dev/model/pcm; f = open("/dev/audio", "rb") ; n = len(f.read(400)) ; until("overruns 1", 1) ; sleep 0.2; echo kr-over $n; cat /dev/audioctl; cat /dev/model/pcm; n = 0 ; for i in range(40): { n = n + len(f.read(4096)) } ; echo kr-over2 $n; cat /dev/audioctl; f.close() ; until("readers 0", 1); echo kr-over3; cat /dev/audioctl; cat /dev/model/pcm'
+# a reader that does not read: lost frames counted, nothing hangs, then it reads on.
+# While its ring is full every block of the microphone's (128 frames, 2.9 ms) is lost and counted, so
+# "it loses no more once it reads on" cannot be had from two looks at a running microphone: a block
+# that falls between the look and the first read is lost by right (until 2026-12-24 the check wanted
+# the same count before and after, and failed when one fell there: 1 run in 5 for r2, every run with
+# 20 ms put between the two).  So the microphone's clock is stopped (the model's `mic stall`) for the
+# look, the reader takes 30 of its 40 reads from the full ring (30720 frames of room, 0.7 s), and
+# only then the clock goes on: from there on nothing may be lost, however long anything takes.
+sh 'echo kr-over0; cat /dev/model/pcm; f = open("/dev/audio", "rb") ; n = len(f.read(400)) ; until("overruns 1", 1) ; sleep 0.2; mic("stall"); echo kr-over $n; cat /dev/audioctl; cat /dev/model/pcm; n = 0 ; for i in range(30): { n = n + len(f.read(4096)) } ; mic("go"); for i in range(10): { n = n + len(f.read(4096)) } ; echo kr-over2 $n; cat /dev/audioctl; f.close() ; until("readers 0", 1); echo kr-over3; cat /dev/audioctl; cat /dev/model/pcm'
 # music at 22050 Hz, and a recording begun under it: both at 44100 or more, the music goes on
 sh 'play -q "/sd/music/A long tone.wav" &; until("state playing", 1); sleep 1; echo kr-mus0; cat /dev/audioctl; rec -t 1 -o /sd/r8.wav; echo kr-mus1; cat /dev/audioctl; cat /dev/model/audio; take("r8", "/sd/r8.wav"); rm /sd/r8.wav; until("streams 0\n", 1); echo kr-mus2; cat /dev/audioctl'
 # a call's sound turned on and off under a recording (no modem here: tests/imxrt/kitcall.sh has one)

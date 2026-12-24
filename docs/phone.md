@@ -941,6 +941,7 @@ the message store reused before its clearing was confirmed.
   `AT+QGPS=2` and its SUPL and XTRA commands), the speed and course the
   line also carries, the system's clock from the satellites, a map.
 - **flick**: conference calls and holding a call.
+- **phoned ends on a 9P message whose size field is impossible** (under 7 or over 1056 bytes: the stream cannot be found again after it), as netd does: whoever may open `/srv/phone` (its poster's user, [`users.md`](users.md)) can end it that way, and the boot shell starts it again. Messages that are only wrong inside (too short for their type, a walk of more than 16 names) are answered with an error since 2026-12-24; until then 200 names walked ended phoned with a fault.
 - **A modem that restarts is set up twice** where its SMS commands were
   refused the first time (section 4): `modem starting` shows for a second
   or two more, and a call is refused in that time.

@@ -1809,6 +1809,14 @@ python3 -I tests/sd/utf8_card.py $B $MACHINE > $B/utf8-card.txt 2>&1; u8rc=$?
 cat $B/utf8-card.txt
 nu8="$(grep -c '^\[utf8card\] ok: ' $B/utf8-card.txt)"
 [ $u8rc -eq 0 ] && [ "$nu8" -ge 14 ] && ok "names in UTF-8 on the card: $nu8 checks" || bad "names in UTF-8 on the card: status $u8rc, $nu8 checks ok (14, or 15 where the PC has fsck.fat)"
+# The script that tries the card's driver on a real board (tests/sd/
+# board_check.py, run at the Teensy's prompt), on the emulator's card: it
+# ends with "board-check: ok", and with FAILED on a file that is wrong.
+echo "[test] --- 11g3. the board's card check on the emulator's card (tests/sd/board_check_card.py)"
+python3 -I tests/sd/board_check_card.py $B $MACHINE > $B/board-check.txt 2>&1; bcrc=$?
+cat $B/board-check.txt
+nbc="$(grep -c '^\[board\] ok: ' $B/board-check.txt)"
+[ $bcrc -eq 0 ] && [ "$nbc" -ge 7 ] && ok "the board's card check: $nbc checks" || bad "the board's card check: status $bcrc, $nbc checks ok (7, or 8 where the PC has fsck.fat)"
 # The clock, the time zone, dates on files, SNTP (tests/time/time_test.py):
 # /dev/time and /dev/timezone, date, ls -l, the card's times read on the PC,
 # sntp against servers of the test's own on 127.0.0.1.

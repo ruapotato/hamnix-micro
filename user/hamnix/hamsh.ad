@@ -2231,7 +2231,16 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
         #     `x * y` and `x * 2` stay multiplication.
         glob_start: int32 = 0
         if c == 42 or c == 63:
-            if _prev_tok_is_value() == 0:
+            # In a command line, glued to what is before it (`[a-c]*`,
+            # `[fg]?`, `"my file".*`), it is a letter of that word: a
+            # pattern's.  (After a `]` or a quote the token before is "a
+            # value", and the `*` was the operator: a parse error.)
+            gpv: uint8 = 32
+            if p > 0:
+                gpv = buf[p - 1]
+            if lex_words_mode != 0 and gpv != 32 and gpv != 9 and gpv != 10 and gpv != 13 and gpv != 59 and gpv != 124 and gpv != 38 and gpv != 40 and gpv != 60 and gpv != 62 and gpv != 123:
+                glob_start = 1
+            elif _prev_tok_is_value() == 0:
                 gnx: uint8 = 0
                 if p + 1 < n:
                     gnx = buf[p + 1]
@@ -2316,7 +2325,7 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                     if wl + 1 < LINE_MAX:
                         lex_word[wl] = buf[p + 1]
                         wl = wl + 1
-                    if buf[p + 1] == 42 or buf[p + 1] == 63:
+                    if buf[p + 1] == 42 or buf[p + 1] == 63 or buf[p + 1] == 91:
                         esc_glob = 1
                     p = p + 2
                 elif wc == 58 and wl > 0 and p + 1 < n and \
@@ -3054,6 +3063,25 @@ def _cmd_punct_ahead() -> int32:
     return 0
 
 
+ND_C_BARE: int32 = 0x42415245     # nd_c of an ND_STR made of a bare punctuation character
+
+
+def _argcat_bare(node: int32) -> int32:
+    # Is every part of this put-together word typed bare (a word, a plain
+    # punctuation character)?  Then it is matched against the directory as
+    # a word is: `[a-c]*`, `*.[ch]`, `f[!1]` arrive here as parts.  A part
+    # in quotes, a $value or a $( ) makes it a text, never a pattern.
+    nu: uint64 = cast[uint64](node)
+    i: uint64 = 0
+    while i < nd_kn[nu]:
+        kid: int32 = nd_kid_at(node, i)
+        kk: int32 = nd_kind[cast[uint64](kid)]
+        if kk != ND_WORD and (kk != ND_STR or nd_c[cast[uint64](kid)] != ND_C_BARE):
+            return 0
+        i = i + 1
+    return 1
+
+
 def _cmd_punct_to_node() -> int32:
     pc: Array[2, uint8]
     pc[0] = cast[uint8](_cmd_punct_ahead())
@@ -3061,6 +3089,7 @@ def _cmd_punct_to_node() -> int32:
     pk_advance()
     n: int32 = nd_new(ND_STR)
     nd_str[cast[uint64](n)] = str_intern_n(&pc[0], 1)
+    nd_c[cast[uint64](n)] = ND_C_BARE         # typed bare, not in quotes: may be part of a pattern
     return n
 
 
@@ -4825,11 +4854,31 @@ def _argv_push_value(v: int32):
     _argv_push_cstr(v_render_str_only(v))
 
 
+def _glob_class_end(p: Ptr[uint8], i: uint64) -> uint64:
+    # p[i] is '[': the index of the ']' that closes the class, 0 if this
+    # is no class (sh's rule: a ']' right after the '[', or after its '!'
+    # or '^', is a member; a '/' cannot be in one).
+    j: uint64 = i + 1
+    if p[j] == 33 or p[j] == 94:
+        j = j + 1
+    if p[j] == 93:
+        j = j + 1
+    while p[j] != 0 and p[j] != 93:
+        if p[j] == 47:
+            return 0
+        j = j + 1
+    if p[j] == 93:
+        return j
+    return 0
+
+
 def _word_has_glob(s: Ptr[uint8]) -> int32:
     i: uint64 = 0
     while s[i] != 0:
         c: uint8 = s[i]
         if c == 42 or c == 63:               # '*' '?'
+            return 1
+        if c == 91 and _glob_class_end(s, i) != 0:   # '[...]' (2026-12-24)
             return 1
         i = i + 1
     return 0
@@ -4861,6 +4910,13 @@ def _argv_build(cmdnode: int32) -> int32:
                 _argv_glob_expand(wp)
             else:
                 _argv_push_cstr(wp)
+        elif kk == ND_ARGCAT and _argcat_bare(kid) != 0:
+            gv: int32 = eval_word(kid)
+            gp: Ptr[uint8] = v_render_str_only(gv)
+            if _word_has_glob(gp) != 0:
+                _argv_glob_expand(gp)
+            else:
+                _argv_push_value(gv)
         else:
             v: int32 = eval_word(kid)
             _argv_push_value(v)
@@ -12000,9 +12056,41 @@ def _dir_listing_done(off: uint64, n: int64):
         str_cursor = off
 
 
+def _glob_class_has(pat: Ptr[uint8], i: uint64, e: uint64, c: uint8) -> int32:
+    # Is the byte c in the class pat[i] = '[' ... pat[e] = ']'?  Members
+    # are bytes and ranges of bytes (a-z, 0-9); a leading '!' or '^' turns
+    # the answer round.  A character outside ASCII is in no class, so only
+    # a negated one takes it (whole: the caller steps over its bytes).
+    j: uint64 = i + 1
+    neg: int32 = 0
+    if pat[j] == 33 or pat[j] == 94:
+        neg = 1
+        j = j + 1
+    hit: int32 = 0
+    first: int32 = 1
+    while j < e:
+        lo: uint8 = pat[j]
+        if j + 2 < e and pat[j + 1] == 45:
+            hi: uint8 = pat[j + 2]
+            if c >= lo and c <= hi:
+                hit = 1
+            j = j + 3
+        else:
+            if c == lo:
+                hit = 1
+            j = j + 1
+        first = 0
+    if c >= 128:
+        hit = 0
+    if neg != 0:
+        return cast[int32](hit == 0)
+    return hit
+
+
 def _fnmatch(pat: Ptr[uint8], name: Ptr[uint8]) -> int32:
-    # Minimal glob match: '*' (any run) and '?' (one char). No
-    # bracket classes here — generous enough for *.ad and friends.
+    # A glob match: '*' (any run), '?' (one character) and, since
+    # 2026-12-24, '[...]' (one character of a class: `*.[ch]`, `[a-c]*`,
+    # `f[!1]`; the handbook said so before the code did).
     # A character is a UTF-8 character (2026-12-17: '?' took one byte, so
     # "caf?.txt" did not find café.txt, and '*' could end inside one).
     pi: uint64 = 0
@@ -12011,6 +12099,9 @@ def _fnmatch(pat: Ptr[uint8], name: Ptr[uint8]) -> int32:
     star_n: uint64 = 0
     while name[ni] != 0:
         pc: uint8 = pat[pi]
+        ce: uint64 = 0
+        if pc == 91:
+            ce = _glob_class_end(pat, pi)
         if pc == 42:                          # '*'
             star_p = cast[int64](pi)
             star_n = ni
@@ -12020,7 +12111,12 @@ def _fnmatch(pat: Ptr[uint8], name: Ptr[uint8]) -> int32:
             ni = ni + 1
             while (name[ni] & 0xC0) == 0x80:
                 ni = ni + 1
-        elif pc == name[ni]:                  # literal match
+        elif ce != 0 and _glob_class_has(pat, pi, ce, name[ni]) != 0:
+            pi = ce + 1
+            ni = ni + 1
+            while (name[ni] & 0xC0) == 0x80:
+                ni = ni + 1
+        elif ce == 0 and pc == name[ni]:      # literal match
             pi = pi + 1
             ni = ni + 1
         elif star_p >= 0:

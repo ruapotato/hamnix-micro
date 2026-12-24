@@ -2256,6 +2256,17 @@ def _cmd_at_start() -> int32:
         # `> file`, `| x`, `;`, `! cmd`, `!!`, a backquote: the shell's
         return 1
     if k == PK_NAME:
+        # `ls ?.txt`: a `?` is no character of the language, so a name and
+        # then a word that begins with one is a command and its pattern
+        # (looking at it as a token was "SyntaxError: invalid character in
+        # the source")
+        q0: uint64 = lx_tstart
+        while q0 < lx_end and ((lx_src[q0] >= 48 and lx_src[q0] <= 57) or (lx_src[q0] >= 65 and lx_src[q0] <= 90) or (lx_src[q0] >= 97 and lx_src[q0] <= 122) or lx_src[q0] == 95 or lx_src[q0] >= 128):
+            q0 = q0 + 1
+        if q0 < lx_end and (lx_src[q0] == 32 or lx_src[q0] == 9):
+            q0 = _skip_bl(q0, lx_end)
+            if q0 < lx_end and lx_src[q0] == 63:
+                return 1
         lx_peek()
         nk: int32 = lx_peek_kind()
         no: int32 = lx_peek_op()

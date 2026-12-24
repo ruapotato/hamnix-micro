@@ -2278,7 +2278,7 @@ device has its short form):
 | a quote left open continues on the next line | `SyntaxError: unterminated string literal` | a text of several lines is a here-document |
 | `cmd \` at a line's end continues the line | not at the prompt (the backslash is dropped, the next line is a new command); in a script too | open: see the proposals of 2026-12-15 |
 | `*`, `?` | the same; a pattern that matches nothing stays as typed; names with a dot are matched; `\*` and `\?` are the characters themselves (`rm a\*` removes the file `a*`; until 2026-12-24 it removed every `a...`) | |
-| `[a-z]`, `[!x]` | not there: plain text (`ls f[12]` looks for a file of that name; the table said "the same" until 2026-12-24); `[x]*` with a pattern glued to it is a parse error | `[` opens a list; say `ls f?` or `for f in $(ls) { if f[1] in "12" { ... } }` |
+| `[a-z]`, `[!x]`, `[^x]` | the same since 2026-12-24 (`ls *.[ch]`, `[A-Z]*`, `f[1-3]`; the row said so before the code did): one character of the set, ranges of bytes, `!` or `^` first for "not"; a `]` first is a member; a character outside ASCII is in no set. A pattern that matches nothing stays as typed, so `echo [x]` is still `[x]` unless a file `x` is there; `\[` is the character. Not there: `[[:alpha:]]`, and a pattern with a part in quotes (`"my file".*` is that text) | |
 | `a#b`, `http://h/p#top` | the same since 2026-12-24: a `#` starts a comment only where a word could start (the word was cut at the `#` and the rest of the line dropped) | |
 | `{a,b}`, `{1..5}` | a parse error: `{` opens a block | `for x in ("a", "b") { }`, `range(1, 6)` |
 | `echo Hello!`, `a,b`, `x:y`, `a=b`, `[x]` | plain text (`!` since 2026-12-15) | |

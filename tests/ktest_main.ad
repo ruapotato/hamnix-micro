@@ -39,6 +39,7 @@ from board.config import P9C_MSIZE, TMPFS_MAX_FILES, VFS_DIRBUF
 from fs.hvfs import fat_mounted
 from kernel.block.blk import blkdevs, register_blockdev, blk_write_sectors, blk_quiesce, blk_unlock_fn, blk_set_capacity
 from fs.hvfs import card_quiesced
+from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane
 from kernel.sched.core import sched_set_prio
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
@@ -2533,6 +2534,27 @@ def gv_spin(ticks: uint64):
         pass
 
 
+# fs/fat.ad on the model of a 30 GB card (tests/kt_fatcard.ad): what the
+# driver costs in commands to the card, which is what the Teensy waits for
+# (2026-12-24: `cmp` of a 2 MB file with itself, 15,625 reads of 256 bytes,
+# took 61 s there: 4 ms a read).
+def test_fat_card():
+    printk0("-- 13b. FAT32 on the model of a 30 GB card: the cost in commands to the card\n")
+    r256: uint64 = fc_m_reads(1900 * 32768, 256, 256)
+    r4k: uint64 = fc_m_reads(1900 * 32768, 16, 4096)
+    printk2("   fat card: 256 reads of 256 bytes (64 KB) 59 MB into a file: %d commands; the same 64 KB as 16 reads of 4 KB: %d\n", r256, r4k)
+    check(cast[uint32](r256 != 0 and r256 <= 160), "fat card: small reads one after the other cost a command for each sector, not the file's cluster chain each (256 reads of 256 bytes: at most 160 commands)")
+    check(cast[uint32](r4k != 0 and r4k <= 48), "fat card: 16 reads of 4 KB take at most 48 commands")
+    r2f: uint64 = fc_m_reads2(64)
+    printk1("   fat card: two files read in turn, 64 reads of 256 bytes each: %d commands\n", r2f)
+    check(cast[uint32](r2f != 0 and r2f <= 180), "fat card: two files read in turn (cmp, cp) are not walked from their first clusters for each read (128 reads of 256 bytes: at most 180 commands)")
+    check(fc_read_fresh(), "fat card: a sector another wrote through the block device is read anew")
+    ap: uint64 = fc_m_appends(8)
+    printk1("   fat card: 8 writes of 4 KB at the end of a 62 MB file: %d commands\n", ap)
+    check(cast[uint32](ap != 0 and ap <= 240 and fc_sane() != 0), "fat card: a write at the end of a large file does not read its cluster chain from the card (8 writes of 4 KB, the first in a new cluster: at most 240 commands)")
+    check(fc_end(), "fat card: the RAM disk's volume is mounted again")
+
+
 def test_governor():
     printk0("-- 14b. power: the CPU clock governor\n")
     gv_hz[0] = 600000000
@@ -3559,6 +3581,7 @@ def runner(arg: uint64) -> int64:
     test_nomem()
     test_9p_pieces()
     test_fat()
+    test_fat_card()
     test_ns()
     test_devfiles()
     test_plumb()

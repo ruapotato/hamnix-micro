@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro kernel test: fs/fat.ad over the model of a large card.
+#
+# The RAM disk the other FAT tests use holds 2 MB; a card as sold holds
+# 30 GB, and what the driver costs there is counted in commands to the
+# card.  This is the model of such a card: a FAT32 volume of 62,274,304
+# sectors (29.7 GB, 32 KB clusters, two FATs of 7,600 sectors) whose
+# sectors are made when they are read (the boot sector, FSInfo, the FATs
+# of a card with its first clusters used, a root directory with one large
+# file) and kept when they are written (the first FC_OV that differ from
+# what would be made: a write of what is there already takes no room).
+# The model counts the read and the write commands, can fail from the n-th
+# write on (the card pulled, the power cut), and takes any sector from the
+# test (a damaged or hostile card).
+#
+# The checks are in tests/ktest_main.ad (test_fat_card); every function
+# here returns what one of them looks at.  fs/fat.ad has one volume: the
+# tests mount the model in place of the RAM disk's and fc_end() mounts
+# that again.
+
+from kernel.block.blk import register_blockdev, blk_write_sectors
+from kernel.printk.printk import printk0, printk1, printk2, printk3
+from kernel.rt import rt_memcpy, rt_memset
+from fs.vfs_mount import vfs_mount, vfs_umount, FS_KIND_FAT
+from fs.fat import fat_init, fat_lookup, fat_read, fat_write, fat_create, fat_delete, fat_df, fat_mkdir, fat_rmdir, fat_is_dir, fat_blockdev_slot
+
+FC_SPC: uint64 = 64
+FC_RES: uint64 = 32
+FC_FATSZ: uint64 = 7600
+FC_CLUSTERS: uint64 = 972798            # FC_FATSZ * 128 - 2: the FAT has no entry to spare
+FC_DATA: uint64 = 15232                 # FC_RES + 2 * FC_FATSZ
+FC_TOTAL: uint64 = 62274304             # FC_DATA + FC_CLUSTERS * FC_SPC
+FC_OV: uint32 = 96
+FC_EOC: uint32 = 0x0FFFFFFF
+
+fc_slot: int32 = -1
+fc_real: int32 = -1                     # the volume that was mounted before
+# what the card is like
+fc_spc: uint64 = 64                     # the boot sector's sectors per cluster
+fc_used_end: uint64 = 3                 # clusters 3 .. fc_used_end - 1 are used (one-cluster files)
+fc_hint: uint32 = 0xFFFFFFFF            # FSInfo: where to look for a free cluster
+fc_free: uint32 = 0xFFFFFFFF            # FSInfo: the free count
+fc_big0: uint64 = 0                     # BIG.BIN: its first cluster, its clusters (0: no such file)
+fc_bign: uint64 = 0
+# what the test sees
+fc_rd: uint64 = 0                       # read commands
+fc_wr: uint64 = 0                       # write commands
+fc_wild: uint64 = 0                     # writes into the reserved sectors (but FSInfo)
+fc_cut: uint64 = 0                      # the write command that fails, counted down (0: none)
+fc_off: uint32 = 0                      # the card answers nothing
+fc_ov_full: uint32 = 0
+fc_ov_lba: Array[96, uint64]            # lba + 1 (0: free)
+fc_ov: Array[49152, uint8]
+fc_tmp: Array[512, uint8]
+fc_io: Array[4096, uint8]
+fc_sec: Array[512, uint8]
+
+
+def _p32(p: Ptr[uint8], off: uint64, v: uint32):
+    p[off] = cast[uint8](v & 255)
+    p[off + 1] = cast[uint8]((v >> 8) & 255)
+    p[off + 2] = cast[uint8]((v >> 16) & 255)
+    p[off + 3] = cast[uint8]((v >> 24) & 255)
+
+
+def _g32(p: Ptr[uint8], off: uint64) -> uint32:
+    return cast[uint32](p[off]) | (cast[uint32](p[off + 1]) << 8) | (cast[uint32](p[off + 2]) << 16) | (cast[uint32](p[off + 3]) << 24)
+
+
+def _fc_entry(c: uint64) -> uint32:
+    if c == 0:
+        return 0x0FFFFFF8
+    if c == 1 or c == 2:
+        return FC_EOC
+    if fc_bign != 0 and c >= fc_big0 and c < fc_big0 + fc_bign:
+        if c == fc_big0 + fc_bign - 1:
+            return FC_EOC
+        return cast[uint32](c + 1)
+    if c < fc_used_end:
+        return FC_EOC
+    return 0
+
+
+# The sector as the card was made.
+def _fc_gen(lba: uint64, p: Ptr[uint8]):
+    rt_memset(cast[uint64](p), 0, 512)
+    if lba == 0:
+        p[0] = 0xEB
+        p[1] = 0x58
+        p[2] = 0x90
+        p[11] = 0
+        p[12] = 2
+        p[13] = cast[uint8](fc_spc)
+        p[14] = cast[uint8](FC_RES)
+        p[16] = 2
+        p[21] = 0xF8
+        _p32(p, 32, cast[uint32](FC_TOTAL))
+        _p32(p, 36, cast[uint32](FC_FATSZ))
+        _p32(p, 44, 2)
+        p[48] = 1
+        p[50] = 6
+        p[66] = 0x29
+        p[82] = 70
+        p[83] = 65
+        p[84] = 84
+        p[85] = 51
+        p[86] = 50
+        p[510] = 0x55
+        p[511] = 0xAA
+        return
+    if lba == 1:
+        _p32(p, 0, 0x41615252)
+        _p32(p, 484, 0x61417272)
+        _p32(p, 488, fc_free)
+        _p32(p, 492, fc_hint)
+        _p32(p, 508, 0xAA550000)
+        return
+    if lba >= FC_RES and lba < FC_DATA:
+        idx: uint64 = (lba - FC_RES) % FC_FATSZ
+        k: uint64 = 0
+        while k < 128:
+            _p32(p, k * 4, _fc_entry(idx * 128 + k))
+            k = k + 1
+        return
+    if lba == FC_DATA and fc_bign != 0:
+        nm: Ptr[uint8] = "BIG     BIN"
+        i: uint64 = 0
+        while i < 11:
+            p[i] = nm[i]
+            i = i + 1
+        p[11] = 0x20
+        p[20] = cast[uint8]((fc_big0 >> 16) & 255)
+        p[21] = cast[uint8]((fc_big0 >> 24) & 255)
+        p[26] = cast[uint8](fc_big0 & 255)
+        p[27] = cast[uint8]((fc_big0 >> 8) & 255)
+        _p32(p, 28, cast[uint32](fc_bign * FC_SPC * 512))
+
+
+def _fc_find(lba: uint64) -> int32:
+    i: uint32 = 0
+    while i < FC_OV:
+        if fc_ov_lba[i] == lba + 1:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+def _fc_get(lba: uint64, p: Ptr[uint8]):
+    i: int32 = _fc_find(lba)
+    if i >= 0:
+        rt_memcpy(cast[uint64](p), cast[uint64](&fc_ov[0]) + cast[uint64](i) * 512, 512)
+    else:
+        _fc_gen(lba, p)
+
+
+def _fc_same(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while i < 512:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def _fc_put(lba: uint64, p: Ptr[uint8]) -> int32:
+    i: int32 = _fc_find(lba)
+    _fc_gen(lba, &fc_tmp[0])
+    if _fc_same(p, &fc_tmp[0]) != 0:
+        if i >= 0:
+            fc_ov_lba[i] = 0
+        return 0
+    if i < 0:
+        i = _fc_find(0xFFFFFFFFFFFFFFFF)        # (lba + 1 == 0: a free place)
+    if i < 0:
+        fc_ov_full = 1
+        return -1
+    fc_ov_lba[i] = lba + 1
+    rt_memcpy(cast[uint64](&fc_ov[0]) + cast[uint64](i) * 512, cast[uint64](p), 512)
+    return 0
+
+
+def _fc_read(lba: uint64, count: uint64, buf: uint64) -> int32:
+    if fc_off != 0:
+        return -1
+    fc_rd = fc_rd + 1
+    i: uint64 = 0
+    while i < count:
+        _fc_get(lba + i, cast[Ptr[uint8]](buf + i * 512))
+        i = i + 1
+    return 0
+
+
+def _fc_write(lba: uint64, count: uint64, buf: uint64) -> int32:
+    if fc_off != 0:
+        return -1
+    if fc_cut != 0:
+        fc_cut = fc_cut - 1
+        if fc_cut == 0:
+            fc_off = 1
+            return -1
+    fc_wr = fc_wr + 1
+    i: uint64 = 0
+    while i < count:
+        if lba + i < FC_RES and lba + i != 1:
+            fc_wild = fc_wild + 1
+        if _fc_put(lba + i, cast[Ptr[uint8]](buf + i * 512)) != 0:
+            return -1
+        i = i + 1
+    return 0
+
+
+# ---- for the tests ---------------------------------------------------------
+
+# The model as a new card of this kind in the socket, and mounted.  The
+# result of fat_init.
+def fc_card(used_end: uint64, hint: uint32, free: uint32, big0: uint64, bign: uint64) -> int32:
+    if fc_slot < 0:
+        fc_real = fat_blockdev_slot
+        fc_slot = register_blockdev("big0", FC_TOTAL, _fc_read, _fc_write)
+        if fc_slot < 0:
+            return -99
+    fc_spc = FC_SPC
+    fc_used_end = used_end
+    fc_hint = hint
+    fc_free = free
+    fc_big0 = big0
+    fc_bign = bign
+    i: uint32 = 0
+    while i < FC_OV:
+        fc_ov_lba[i] = 0
+        i = i + 1
+    fc_ov_full = 0
+    fc_wild = 0
+    fc_cut = 0
+    fc_off = 0
+    return fc_mount()
+
+
+def fc_mount() -> int32:
+    fc_off = 0
+    fc_cut = 0
+    r: int32 = fat_init(fc_slot)
+    hm: int32 = vfs_mount("/mnt", FS_KIND_FAT, 5, 0)    # (fat_init's /mnt: not wanted, as in fs/hvfs.ad)
+    if hm >= 0:
+        vfs_umount(hm)
+    fc_rd = 0
+    fc_wr = 0
+    return r
+
+
+# The RAM disk's volume again.  1: mounted.
+def fc_end() -> uint32:
+    if fc_real < 0:
+        return 0
+    r: int32 = fat_init(fc_real)
+    hm: int32 = vfs_mount("/mnt", FS_KIND_FAT, 5, 0)
+    if hm >= 0:
+        vfs_umount(hm)
+    return cast[uint32](r == 0)
+
+
+def fc_cmds() -> uint64:
+    return fc_rd + fc_wr
+
+
+# One 32-bit field of a sector set by the test (a damaged card).
+def fc_poke32(lba: uint64, off: uint64, v: uint32) -> int32:
+    _fc_get(lba, &fc_sec[0])
+    _p32(&fc_sec[0], off, v)
+    return _fc_put(lba, &fc_sec[0])
+
+
+def fc_poke8(lba: uint64, off: uint64, v: uint32) -> int32:
+    _fc_get(lba, &fc_sec[0])
+    fc_sec[off] = cast[uint8](v)
+    return _fc_put(lba, &fc_sec[0])
+
+
+def fc_peek32(lba: uint64, off: uint64) -> uint32:
+    _fc_get(lba, &fc_sec[0])
+    return _g32(&fc_sec[0], off)
+
+
+# Cluster c's entry in FAT `copy` (0, 1), and its place.
+def fc_fat_lba(c: uint64, copy: uint64) -> uint64:
+    return FC_RES + copy * FC_FATSZ + c / 128
+
+
+def fc_fat(c: uint64, copy: uint64) -> uint32:
+    return fc_peek32(fc_fat_lba(c, copy), (c % 128) * 4) & 0x0FFFFFFF
+
+
+# Is the card still one a PC's fsck would call a FAT volume: nothing was
+# written into the reserved sectors, the entries of clusters 0 and 1 are
+# what they were, every FAT sector that was written is the same in both
+# FATs, and the model had room for what was written.
+def fc_sane() -> uint32:
+    if fc_wild != 0 or fc_ov_full != 0:
+        return 0
+    if fc_fat(0, 0) != 0x0FFFFFF8 or fc_fat(1, 0) != FC_EOC:
+        return 0
+    i: uint32 = 0
+    while i < FC_OV:
+        if fc_ov_lba[i] != 0:
+            lba: uint64 = fc_ov_lba[i] - 1
+            if lba >= FC_RES and lba < FC_DATA:
+                other: uint64 = lba + FC_FATSZ
+                if lba >= FC_RES + FC_FATSZ:
+                    other = lba - FC_FATSZ
+                _fc_get(lba, &fc_sec[0])
+                _fc_get(other, &fc_tmp[0])
+                if _fc_same(&fc_sec[0], &fc_tmp[0]) == 0:
+                    return 0
+        i = i + 1
+    return 1
+
+
+# BIG.BIN's first cluster and size as its directory entry has them now.
+def fc_big_first() -> uint64:
+    _fc_get(FC_DATA, &fc_sec[0])
+    return (cast[uint64](fc_sec[20]) << 16) | (cast[uint64](fc_sec[21]) << 24) | cast[uint64](fc_sec[26]) | (cast[uint64](fc_sec[27]) << 8)
+
+
+def fc_big_size() -> uint64:
+    return cast[uint64](fc_peek32(FC_DATA, 28))
+
+
+def fc_fill(seed: uint32):
+    i: uint32 = 0
+    while i < 4096:
+        fc_io[i] = cast[uint8]((i * 7 + seed) & 255)
+        i = i + 1
+
+
+# ---- what the driver costs, in commands to the card -------------------------
+
+# BIG.BIN is 2,000 clusters (62.5 MB) from cluster 3.  `n` reads of `len`
+# bytes each, one after the other from byte `pos`: the commands they took
+# (0: a read came back short).
+def fc_m_reads(pos: uint64, n: uint32, len: uint64) -> uint64:
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0
+    first: uint64 = 0
+    size: uint64 = 0
+    if fat_lookup("BIG.BIN", &first, &size) == 0 or first != 3 or size != 2000 * 32768:
+        return 0
+    c0: uint64 = fc_cmds()
+    i: uint32 = 0
+    while i < n:
+        if fat_read(first, size, pos + cast[uint64](i) * len, len, &fc_io[0]) != cast[int64](len):
+            return 0
+        i = i + 1
+    return fc_cmds() - c0
+
+
+# Two files read in turn, `n` reads of 256 bytes each, 59 MB and 30 MB into
+# them (the second "file" is BIG.BIN from its 101st cluster on: a chain is
+# a chain): the commands.
+def fc_m_reads2(n: uint32) -> uint64:
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0
+    c0: uint64 = fc_cmds()
+    i: uint32 = 0
+    while i < n:
+        if fat_read(3, 2000 * 32768, 1900 * 32768 + cast[uint64](i) * 256, 256, &fc_io[0]) != 256:
+            return 0
+        if fat_read(103, 1900 * 32768, 950 * 32768 + cast[uint64](i) * 256, 256, &fc_io[0]) != 256:
+            return 0
+        i = i + 1
+    return fc_cmds() - c0
+
+
+# What a read gives is what is on the card: a sector written through the
+# block device by another (the card's hmfs writes its file's sectors in
+# place; a PC through /dev/sd/data) is read anew.  1: so.
+def fc_read_fresh() -> uint32:
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0
+    lba: uint64 = FC_DATA + 5 * FC_SPC + 3      # cluster 7's fourth sector
+    pos: uint64 = (4 * FC_SPC + 3) * 512        # (cluster 3 is the file's first)
+    if fat_read(3, 2000 * 32768, pos, 256, &fc_io[0]) != 256 or fc_io[9] != 0:
+        return 0
+    fc_fill(2)
+    fc_io[9] = 0xA5
+    if blk_write_sectors(fc_slot, lba, 1, &fc_io[0]) != 0:
+        return 0
+    fc_io[9] = 0
+    r2: int64 = fat_read(3, 2000 * 32768, pos, 256, &fc_io[0])
+    return cast[uint32](r2 == 256 and fc_io[9] == 0xA5)
+
+
+# `n` writes of 4,096 bytes at the end of BIG.BIN: the commands they took.
+def fc_m_appends(n: uint32) -> uint64:
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0
+    fc_fill(3)
+    c0: uint64 = fc_cmds()
+    i: uint32 = 0
+    while i < n:
+        if fat_write("BIG.BIN", &fc_io[0], 2000 * 32768 + cast[uint64](i) * 4096, 4096) != 4096:
+            return 0
+        i = i + 1
+    return fc_cmds() - c0
+
+
+# BIG.BIN opened for writing anew (its 2,000 clusters freed): the commands.
+def fc_m_trunc() -> uint64:
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0
+    c0: uint64 = fc_cmds()
+    if fat_create("BIG.BIN") != 0:
+        return 0
+    return fc_cmds() - c0
+
+
+# A new file's first 4 KB on a card with `used` clusters taken and FSInfo's
+# hint `hint`: the commands (0: failed).
+def fc_m_first(used: uint64, hint: uint32) -> uint64:
+    if fc_card(used, hint, 0xFFFFFFFF, 0, 0) != 0:
+        return 0
+    fc_fill(4)
+    c0: uint64 = fc_cmds()
+    if fat_create("X.WAV") != 0 or fat_write("X.WAV", &fc_io[0], 0, 4096) != 4096:
+        return 0
+    return fc_cmds() - c0
+
+
+# df on a card whose FSInfo has no count: the commands.
+def fc_m_df() -> uint64:
+    if fc_card(3503, 3503, 0xFFFFFFFF, 0, 0) != 0:
+        return 0
+    t: uint64 = 0
+    f: uint64 = 0
+    c0: uint64 = fc_cmds()
+    if fat_df(&t, &f) == 0 or f != (FC_CLUSTERS - 3501) * 32768:
+        return 0
+    return fc_cmds() - c0

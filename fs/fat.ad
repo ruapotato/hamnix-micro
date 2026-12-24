@@ -34,7 +34,7 @@
 # ASCII letters only.
 
 from kernel.block.blk import (
-    blk_read_sectors, blk_write_sectors, blk_capacity_sectors,
+    blk_read_sectors, blk_write_sectors, blk_capacity_sectors, blk_written,
     find_blockdev, SECTOR_SIZE,
 )
 from kernel.printk.printk import (
@@ -111,18 +111,111 @@ _fat_fsinfo_dirty:    uint32 = 0
 # a global scratch is safe. SECTOR_SIZE-sized; if a future image
 # bumps cluster size we'll resize.
 # Hamnix Micro: the two sector buffers and the long-name buffers below
-# (1,936 bytes together) come from the kernel heap when a volume is looked
+# (2,448 bytes together) come from the kernel heap when a volume is looked
 # at (fat_init) and go back if it is not a FAT volume.  A board without a
 # card, or with none in the socket, does not hold them.
 fat_sector_buf: Ptr[uint8]
 fat_fat_buf:    Ptr[uint8]
 _fat_mem: uint64 = 0
 
+# What is kept between calls (2026-12-24; until then nothing was: every
+# read of a file walked its cluster chain from the file's first cluster
+# with one command to the card for each cluster, and fetched its sector
+# anew, so a read of 256 bytes 1 MB into a file cost 32 commands and the
+# Teensy took 4 ms for it).  Three things, all of them only read from:
+#  - which FAT sector fat_fat_buf holds (_fat_fb_lba; 0: none is known);
+#  - one sector of file data, in a buffer of its own (fat_rd_buf,
+#    _fat_rd_lba), for reads smaller than a sector;
+#  - where in a file's chain the last read or write was, for the FAT_PC
+#    files used last (_fat_pc_first: the file's first cluster, 0: none;
+#    cluster _fat_pc_clu is its _fat_pc_idx-th), so that the next one
+#    walks on from there: a file compared with another or copied to one.
+# The two sectors are believed while NOTHING has been written to the
+# device since they were read (the block layer's count of sectors written:
+# this driver, the card's hmfs in its file, a PC through /dev/sd/data);
+# the place in a chain while nothing but this driver's own writes has been,
+# and no chain was freed.  All are forgotten when a volume is mounted.
+# Nothing that is WRITTEN comes from here: a sector that is changed is read
+# from the card first, as before, so nothing of one card can reach another.
+fat_rd_buf: Ptr[uint8]
+_fat_fb_lba: uint64 = 0
+_fat_fb_wr: uint64 = 0
+_fat_rd_lba: uint64 = 0
+_fat_rd_wr: uint64 = 0
+FAT_PC: uint32 = 4
+_fat_pc_first: Array[4, uint64]
+_fat_pc_idx: Array[4, uint64]
+_fat_pc_clu: Array[4, uint64]
+_fat_pc_next: uint32 = 0
+_fat_pc_wr: uint64 = 0
+
+
+def _fat_pc_forget():
+    i: uint32 = 0
+    while i < FAT_PC:
+        _fat_pc_first[i] = 0
+        i = i + 1
+
+
+def _fat_forget():
+    _fat_fb_lba = 0
+    _fat_rd_lba = 0
+    _fat_pc_forget()
+
+
+# The places are of the device as it is now: forgotten if another wrote.
+def _fat_pc_live():
+    w: uint64 = blk_written(fat_blockdev_slot)
+    if _fat_pc_wr != w:
+        _fat_pc_forget()
+        _fat_pc_wr = w
+
+
+# FAT sector `lba` in fat_fat_buf.  0, or -1: it could not be read.
+def _fat_fat_load(lba: uint64) -> int32:
+    w: uint64 = blk_written(fat_blockdev_slot)
+    if _fat_fb_lba == lba and _fat_fb_wr == w:
+        return 0
+    _fat_fb_lba = 0
+    if blk_read_sectors(fat_blockdev_slot, lba, 1, &fat_fat_buf[0]) != 0:
+        return -1
+    _fat_fb_lba = lba
+    _fat_fb_wr = w
+    return 0
+
+
+# Where a walk of the chain that begins at `first` may start to reach its
+# idx-th cluster: at[0] the cluster, the result its index (0 and `first`
+# when nothing nearer is known).
+def _fat_pc_get(first: uint64, idx: uint64, at: Ptr[uint64]) -> uint64:
+    at[0] = first
+    _fat_pc_live()
+    i: uint32 = 0
+    while i < FAT_PC:
+        if _fat_pc_first[i] == first and first != 0 and _fat_pc_idx[i] <= idx:
+            at[0] = _fat_pc_clu[i]
+            return _fat_pc_idx[i]
+        i = i + 1
+    return 0
+
+
+def _fat_pc_set(first: uint64, idx: uint64, clu: uint64):
+    _fat_pc_live()
+    i: uint32 = 0
+    while i < FAT_PC and _fat_pc_first[i] != first:
+        i = i + 1
+    if i == FAT_PC:
+        i = _fat_pc_next
+        _fat_pc_next = (_fat_pc_next + 1) % FAT_PC
+    _fat_pc_first[i] = first
+    _fat_pc_idx[i] = idx
+    _fat_pc_clu[i] = clu
+
 
 def _fat_bufs() -> int32:
     if _fat_mem != 0:
         return 0
-    m: uint64 = kmalloc_c(1936, KC_FS)
+    m: uint64 = kmalloc_c(2448, KC_FS)
     if m == 0:
         return -1
     _fat_mem = m
@@ -130,6 +223,7 @@ def _fat_bufs() -> int32:
     fat_fat_buf = cast[Ptr[uint8]](m + 512)
     _lk_lfn_collect = cast[Ptr[uint8]](m + 1024)
     _lk_lfn_decoded = cast[Ptr[uint8]](m + 1664)
+    fat_rd_buf = cast[Ptr[uint8]](m + 1936)
     return 0
 
 
@@ -157,6 +251,7 @@ def fat_init(slot: int32) -> int32:
         printk0("fat: no memory for the sector buffers\n")
         return -1
     _lk_forget()
+    _fat_forget()
     rc: int32 = blk_read_sectors(slot, 0, 1, &fat_sector_buf[0])
     if rc != 0:
         printk0("fat: failed to read boot sector\n")
@@ -311,9 +406,7 @@ def _fat_lookup_cluster(cluster: uint64) -> uint32:
     entry_offset_bytes: uint64 = cluster * 4
     fat_lba: uint64 = fat_fat_start_lba + entry_offset_bytes / SECTOR_SIZE
     within: uint64 = entry_offset_bytes % SECTOR_SIZE
-    rc: int32 = blk_read_sectors(fat_blockdev_slot, fat_lba, 1,
-                                 &fat_fat_buf[0])
-    if rc != 0:
+    if _fat_fat_load(fat_lba) != 0:
         return 0
     raw: uint32 = _read_u32_le(
         cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + within))
@@ -543,7 +636,13 @@ def _lk_forget():
 
 def _fat_wsec(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
     _lk_forget()
-    return blk_write_sectors(slot, lba, count, buf)
+    w: uint64 = blk_written(slot)
+    r: int32 = blk_write_sectors(slot, lba, count, buf)
+    # (the place in a chain: this write is the driver's own, if no other
+    # came with it)
+    if _fat_pc_wr == w and blk_written(slot) == w + count:
+        _fat_pc_wr = w + count
+    return r
 
 
 def _lookup_in_dir(dir_cluster: uint64, target83: Ptr[uint8],
@@ -690,44 +789,61 @@ def fat_read(first_cluster: uint64, file_size: uint64,
     if count > remaining:
         count = remaining
     cluster_bytes: uint64 = fat_sectors_per_clu * SECTOR_SIZE
-    # Walk the FAT chain to the cluster containing `pos`.
+    # Walk the FAT chain to the cluster containing `pos`, from where the
+    # last read or write of this file was if that is before it.
     skip: uint64 = pos / cluster_bytes
-    cluster: uint64 = first_cluster
+    at: Array[1, uint64]
+    idx: uint64 = _fat_pc_get(first_cluster, skip, &at[0])
+    cluster: uint64 = at[0]
     hops: uint64 = _fat_chain_cap()
-    while skip > 0:
+    while idx < skip:
         nxt: uint32 = _fat_next_checked(cluster, &hops)
         if _is_end_of_chain(nxt) != 0:
             return 0
         cluster = cast[uint64](nxt)
-        skip = skip - 1
+        idx = idx + 1
     off_in_cluster: uint64 = pos % cluster_bytes
     written: uint64 = 0
     while written < count:
-        # We always read whole sectors; copy out only the chunk
-        # that fits the request. Walk sectors within the cluster.
         sec_in_cluster: uint64 = off_in_cluster / SECTOR_SIZE
         off_in_sector:  uint64 = off_in_cluster % SECTOR_SIZE
         lba: uint64 = _cluster_to_lba(cluster) + sec_in_cluster
-        rc: int32 = blk_read_sectors(fat_blockdev_slot, lba, 1,
-                                     &fat_sector_buf[0])
-        if rc != 0:
-            return cast[int64](written)
         chunk: uint64 = SECTOR_SIZE - off_in_sector
-        if chunk > count - written:
-            chunk = count - written
-        memcpy(cast[Ptr[uint8]](cast[uint64](buf) + written),
-               cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0])
-                                + off_in_sector),
-               chunk)
+        if off_in_sector == 0 and count - written >= SECTOR_SIZE:
+            # Whole sectors, as many as the cluster still has: one command
+            # to the card, straight into the caller's memory.
+            ns: uint64 = (count - written) / SECTOR_SIZE
+            if ns > fat_sectors_per_clu - sec_in_cluster:
+                ns = fat_sectors_per_clu - sec_in_cluster
+            if blk_read_sectors(fat_blockdev_slot, lba, ns, cast[Ptr[uint8]](cast[uint64](buf) + written)) != 0:
+                break
+            chunk = ns * SECTOR_SIZE
+        else:
+            # A part of a sector: through the sector kept for that.
+            w: uint64 = blk_written(fat_blockdev_slot)
+            if _fat_rd_lba != lba or _fat_rd_wr != w:
+                _fat_rd_lba = 0
+                if blk_read_sectors(fat_blockdev_slot, lba, 1, &fat_rd_buf[0]) != 0:
+                    break
+                _fat_rd_lba = lba
+                _fat_rd_wr = w
+            if chunk > count - written:
+                chunk = count - written
+            memcpy(cast[Ptr[uint8]](cast[uint64](buf) + written),
+                   cast[Ptr[uint8]](cast[uint64](&fat_rd_buf[0])
+                                    + off_in_sector),
+                   chunk)
         written = written + chunk
         off_in_cluster = off_in_cluster + chunk
-        if off_in_cluster >= cluster_bytes:
+        if off_in_cluster >= cluster_bytes and written < count:
             # Advance to next cluster via FAT chain.
-            nxt: uint32 = _fat_next_checked(cluster, &hops)
-            if _is_end_of_chain(nxt) != 0:
-                return cast[int64](written)
-            cluster = cast[uint64](nxt)
+            nxt2: uint32 = _fat_next_checked(cluster, &hops)
+            if _is_end_of_chain(nxt2) != 0:
+                break
+            cluster = cast[uint64](nxt2)
+            idx = idx + 1
             off_in_cluster = 0
+    _fat_pc_set(first_cluster, idx, cluster)
     return cast[int64](written)
 
 
@@ -1062,6 +1178,7 @@ def _fat_set_cluster(cluster: uint64, value: uint32) -> int32:
     rel_sector: uint64 = entry_offset_bytes / SECTOR_SIZE
     within:     uint64 = entry_offset_bytes % SECTOR_SIZE
     fat_idx: uint64 = 0
+    _fat_fb_lba = 0                     # (fat_fat_buf is read anew, changed and written)
     while fat_idx < fat_num_fats:
         fat_lba: uint64 = fat_fat_start_lba \
                         + fat_idx * fat_sectors_per_fat + rel_sector
@@ -1120,7 +1237,7 @@ def fat_df(total: Ptr[uint64], free: Ptr[uint64]) -> uint32:
         while c < clu + 2:
             s: uint64 = (c * 4) / SECTOR_SIZE
             if s != sec:
-                if blk_read_sectors(fat_blockdev_slot, fat_fat_start_lba + s, 1, &fat_fat_buf[0]) != 0:
+                if _fat_fat_load(fat_fat_start_lba + s) != 0:
                     free[0] = FAT_DF_UNKNOWN
                     return 1
                 sec = s
@@ -1173,7 +1290,7 @@ def _fat_alloc_cluster() -> uint64:
     while left > 0:
         sec: uint64 = (c * 4) / SECTOR_SIZE
         if sec != have:
-            if blk_read_sectors(fat_blockdev_slot, fat_fat_start_lba + sec, 1, &fat_fat_buf[0]) != 0:
+            if _fat_fat_load(fat_fat_start_lba + sec) != 0:
                 return 0
             have = sec
         v: uint32 = _read_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (c * 4) % SECTOR_SIZE)) & 0x0FFFFFFF
@@ -1214,6 +1331,7 @@ def _fat_free_chain(first_cluster: uint64) -> int32:
     # A bounded loop guards a corrupt self-referential chain.
     cluster: uint64 = first_cluster
     hops: uint64 = _fat_chain_cap()
+    _fat_pc_forget()                    # (no place in a chain outlives a chain freed)
     while cluster >= 2 and _is_end_of_chain(cast[uint32](cluster)) == 0:
         nxt: uint32 = _fat_next_checked(cluster, &hops)
         if _fat_set_cluster(cluster, 0) != 0:
@@ -1864,11 +1982,14 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
                             / cluster_bytes
     if needed_clusters == 0:
         needed_clusters = 1
-    # Count existing clusters and find the tail.
-    have: uint64 = 1
-    tail: uint64 = first
+    # Count existing clusters and find the tail (from where the last
+    # write or read of this file was: a file that is written piece after
+    # piece is not walked from its first cluster for each).
     if first < 2:
         return -1
+    at: Array[1, uint64]
+    have: uint64 = _fat_pc_get(first, 0xFFFFFFFFFFFFFFFF, &at[0]) + 1
+    tail: uint64 = at[0]
     hops: uint64 = _fat_chain_cap()
     while True:
         nxt: uint32 = _fat_next_checked(tail, &hops)
@@ -1876,6 +1997,7 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
             break
         tail = cast[uint64](nxt)
         have = have + 1
+    _fat_pc_set(first, have - 1, tail)
     # Extend the chain to needed_clusters.
     while have < needed_clusters:
         nc: uint64 = _fat_alloc_cluster()
@@ -1892,7 +2014,8 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
         have = have + 1
     # Walk to the cluster holding `pos` and stream the bytes out.
     skip: uint64 = pos / cluster_bytes
-    cluster: uint64 = _fat_chain_nth(first, skip)
+    idx: uint64 = _fat_pc_get(first, skip, &at[0])
+    cluster: uint64 = _fat_chain_nth(at[0], skip - idx)
     if cluster == 0:
         return -1
     off_in_cluster: uint64 = pos % cluster_bytes
@@ -1902,13 +2025,15 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
         sec_in_cluster: uint64 = off_in_cluster / SECTOR_SIZE
         off_in_sector:  uint64 = off_in_cluster % SECTOR_SIZE
         lba: uint64 = _cluster_to_lba(cluster) + sec_in_cluster
-        # RMW the sector so a partial write keeps neighbouring bytes.
-        if blk_read_sectors(fat_blockdev_slot, lba, 1,
-                            &fat_sector_buf[0]) != 0:
-            return -1
         chunk: uint64 = SECTOR_SIZE - off_in_sector
         if chunk > count - written:
             chunk = count - written
+        # RMW the sector so a partial write keeps neighbouring bytes (a
+        # whole sector is not read first).
+        if chunk != SECTOR_SIZE:
+            if blk_read_sectors(fat_blockdev_slot, lba, 1,
+                                &fat_sector_buf[0]) != 0:
+                return -1
         memcpy(cast[Ptr[uint8]](cast[uint64](&fat_sector_buf[0])
                                 + off_in_sector),
                cast[Ptr[uint8]](cast[uint64](src) + written),

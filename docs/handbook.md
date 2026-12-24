@@ -1541,7 +1541,21 @@ card was removed"), also when another card is in by then, so nothing
 meant for one card is written to another; the console says `sd: the card
 was removed` and `sd: a card was put in: /sd` ([`namespaces.md`](namespaces.md),
 "The card comes and goes"). Pull a card only when nothing is writing to
-it: FAT has no protection against a write cut in half. **The home directory lives here**
+it: FAT has no protection against a write cut in half. **What a read or a
+write costs** (2026-12-24, emulator only): the driver keeps the FAT sector
+it read last, one sector of file data for reads smaller than a sector, and
+where in their cluster chains the four files used last were read or
+written; whole sectors go to the caller's memory with one command for as
+many as the cluster still has. Until then every read walked the file's
+chain from its first cluster with one command to the card for each
+cluster, and so did every write: 256 reads of 256 bytes 59 MB into a file
+took 486,786 commands on the model of a 30 GB card
+(`tests/kt_fatcard.ad`, `make test` step 5), now 143; 8 writes of 4 KB at
+the end of that file 32,234, now 186. What is kept is only read from, and
+only while nothing has been written to the card since (by anyone: the
+block layer counts); a sector that is changed is read from the card first,
+as before. 512 bytes more of kernel heap while a volume is mounted (2,448
+in all). **The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so
 what is saved in `~` survives a restart; without a card `/home` is memory

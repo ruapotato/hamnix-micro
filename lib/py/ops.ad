@@ -986,6 +986,19 @@ def py_float_digits(x: float64, mode: int32, nd: int32, out: Ptr[uint8], decpt: 
             decpt[0] = k
             out[0] = 0
             return 0
+        if limit == 0:
+            # no digit of x is asked for, only which way it rounds: up to
+            # one unit of the last place when x is more than half of it
+            # ("%.0f" % 0.6 is 1, "%.1f" % 0.05 is 0.1; a half goes to the
+            # even side, 0).  Before, the first digit was made and then
+            # rounded by what was left after it, so both gave 0
+            _bn_add(&t[0], &r[0], &r[0])
+            if _bn_cmp(&t[0], &s[0]) > 0:
+                out[0] = 49
+                decpt[0] = k + 1
+                return 1
+            out[0] = 0
+            return 0
         if limit > 799:
             limit = 799
     while True:

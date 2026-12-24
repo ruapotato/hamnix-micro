@@ -629,7 +629,12 @@ USER] [USER@]ADDRESS [COMMAND]`.
   a prompt: handbook 8.6d), `exec` (`hamsh -c COMMAND`, which prints nothing of its
   own), `signal` and Ctrl-C in the data (both interrupt what the session's
   shell runs: a note to each of its children), `exit-status` sent when the
-  shell ends. Global requests (`hostkeys-00@openssh.com`, ...) refused
+  shell ends. A connection that ends while the shell still runs (the PC's
+  ssh killed, the link gone, the channel closed) gives the note `hangup`
+  to everything the shell started, its children and theirs, and to the
+  shell, as a closing terminal does (since 2026-12-24, emulator only;
+  until then to the shell alone, and its command ran on without a
+  parent). Global requests (`hostkeys-00@openssh.com`, ...) refused
   politely; no forwarding, no X11, no agent, one subsystem (`sftp`: section
   2b; it needs no pty), no
   rekeying (OpenSSH asks for it after gigabytes: the session would end).

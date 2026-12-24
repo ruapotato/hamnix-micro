@@ -331,6 +331,40 @@ def ssh_session(con, kd, port, slow):
           "ssh -T with commands on its input: a shell that is not on a terminal runs them as a script's lines (an indented block ended by the next line at the margin), "
           "prints no prompt and no echo, ends with exit's status, and writes no history")
 
+    # The connection ends while the session's command runs (the PC's ssh is
+    # killed): everything the session's shell started gets the note
+    # "hangup", a command's own children too.  Until 2026-12-24 only the
+    # shell did, and its command ran on without a parent, its files open.
+    def sleepers():
+        t = con.sh("ps", 120 * slow) or ""
+        return len([l for l in t.split("\n") if l.endswith(" sleep")])
+    k = subprocess.Popen(argv[:1] + ["-T"] + argv[2:] + ["sleep 600 ; hamsh -c 'sleep 601 ; true' ; true"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.monotonic() + 240 * slow
+    n1 = 0
+    while n1 < 1 and time.monotonic() < end and k.poll() is None:
+        n1 = sleepers()
+    k.kill()
+    k.wait()
+    end = time.monotonic() + 120 * slow
+    n2 = n1
+    while n2 != 0 and time.monotonic() < end:
+        n2 = sleepers()
+    k = subprocess.Popen(argv[:1] + ["-T"] + argv[2:] + ["hamsh -c 'sleep 601 ; true' ; true"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.monotonic() + 240 * slow
+    n3 = 0
+    while n3 < 1 and time.monotonic() < end and k.poll() is None:
+        n3 = sleepers()
+    k.kill()
+    k.wait()
+    end = time.monotonic() + 120 * slow
+    n4 = n3
+    while n4 != 0 and time.monotonic() < end:
+        n4 = sleepers()
+    check(n1 == 1 and n2 == 0 and n3 == 1 and n4 == 0,
+          "ssh: the PC's ssh killed while its command runs: the command, and one started by a shell the command started, end with the connection (running before: %d %d, after: %d %d)" % (n1, n3, n2, n4))
+
 
 def ssh_9p(con, kd, port, out, slow):
     """9P through the device's ssh server (docs/9p.md, "9P through ssh"):

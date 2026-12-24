@@ -1577,11 +1577,20 @@ believed until then.
 A file written piece after piece is found where its entry was at the
 piece before (a write of data moves no entry): 8 writes of 4 KB to the
 641st file of a folder took 506 commands on the model, now 226. For the
-`rec` question of 2026-12-23: a new file's first 4 KB costs 87 commands on
-a card with 112 MB used when FSInfo's hint is right and 114 when it has
-none, so the search for a free cluster was not what the recorder waited
-for; on a card with 29 GB used and a hint at its start it is 7,118, and
+`rec` question of 2026-12-23: a new file's first 4 KB costs 16 commands on
+a card with 112 MB used when FSInfo's hint is right and 43 when it has
+none (87 and 114 while a new cluster was filled with zeros), so the search
+for a free cluster was not what the recorder waited for; on a card with
+29 GB used and a hint at its start it is 7,047, and
 `df` on a card whose FSInfo has no count reads the whole FAT once (7,600).
+The whole sectors of a write go to the card with one command, from the
+caller's memory, and a cluster given to a file is not filled with zeros
+first (64 commands for a cluster of 32 KB, written over by the data right
+after; a directory's cluster still is): what a file's clusters hold past
+its size is whatever the card held, no read goes past the size, and a
+write that begins past it puts zeros between. The 8 writes of 4 KB above
+take 66 commands (106 for the 641st file of a folder), the file opened
+anew 58.
 **The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so

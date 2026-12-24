@@ -39,7 +39,7 @@ from board.config import P9C_MSIZE, TMPFS_MAX_FILES, VFS_DIRBUF
 from fs.hvfs import fat_mounted
 from kernel.block.blk import blkdevs, register_blockdev, blk_write_sectors, blk_quiesce, blk_unlock_fn, blk_set_capacity
 from fs.hvfs import card_quiesced
-from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts, fc_wild_chains, fc_boots, fc_m_appends_deep
+from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts, fc_wild_chains, fc_boots, fc_m_appends_deep, fc_gap
 from kernel.sched.core import sched_set_prio
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
@@ -2551,10 +2551,11 @@ def test_fat_card():
     check(fc_read_fresh(), "fat card: a sector another wrote through the block device is read anew")
     ap: uint64 = fc_m_appends(8)
     printk1("   fat card: 8 writes of 4 KB at the end of a 62 MB file: %d commands\n", ap)
-    check(cast[uint32](ap != 0 and ap <= 240 and fc_sane() != 0), "fat card: a write at the end of a large file does not read its cluster chain from the card (8 writes of 4 KB, the first in a new cluster: at most 240 commands)")
+    check(cast[uint32](ap != 0 and ap <= 80 and fc_sane() != 0), "fat card: a write at the end of a large file does not read its cluster chain from the card, sends its whole sectors with one command and does not fill a new cluster with zeros first (8 writes of 4 KB, the first in a new cluster: at most 80 commands)")
+    check(fc_gap(), "fat card: a write that begins past the file's end leaves zeros between, whatever the cluster held")
     tr: uint64 = fc_m_trunc2()
     printk1("   fat card: a 62 MB file opened for writing anew (2,000 clusters freed): %d commands\n", tr)
-    check(cast[uint32](tr != 0 and tr <= 200), "fat card: a large file cut off or removed costs commands by the FAT sector, not five a cluster (2,000 clusters: at most 200)")
+    check(cast[uint32](tr != 0 and tr <= 80), "fat card: a large file cut off or removed costs commands by the FAT sector, not five a cluster (2,000 clusters: at most 80)")
     tried: Array[1, uint32]
     c0: uint32 = fc_cuts(0, &tried[0])
     t0: uint32 = tried[0]
@@ -2569,7 +2570,7 @@ def test_fat_card():
     check(cast[uint32](bs == 0), "fat card: a boot sector of nonsense is refused (no sectors a cluster, no FAT, a root directory outside the volume, FAT16)")
     apd: uint64 = fc_m_appends_deep(8)
     printk1("   fat card: the same 8 writes to a file that is the 641st of its directory: %d commands\n", apd)
-    check(cast[uint32](apd != 0 and apd <= 300), "fat card: a file written piece after piece is not looked up from its directory's start for each piece (8 writes, 40 sectors of entries before its own: at most 300 commands)")
+    check(cast[uint32](apd != 0 and apd <= 130), "fat card: a file written piece after piece is not looked up from its directory's start for each piece (8 writes, 40 sectors of entries before its own: at most 130 commands)")
     f1: uint64 = fc_m_first(3503, 3503)
     f2: uint64 = fc_m_first(3503, 0xFFFFFFFF)
     f3: uint64 = fc_m_first(900003, 2)

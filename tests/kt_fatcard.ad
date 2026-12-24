@@ -43,6 +43,7 @@ fc_hint: uint32 = 0xFFFFFFFF            # FSInfo: where to look for a free clust
 fc_free: uint32 = 0xFFFFFFFF            # FSInfo: the free count
 fc_big0: uint64 = 0                     # BIG.BIN: its first cluster, its clusters (0: no such file)
 fc_bign: uint64 = 0
+fc_dirpad: uint64 = 0                   # sectors of other files' entries in the root directory before BIG.BIN's (16 each)
 # what the test sees
 fc_rd: uint64 = 0                       # read commands
 fc_wr: uint64 = 0                       # write commands
@@ -123,7 +124,25 @@ def _fc_gen(lba: uint64, p: Ptr[uint8]):
             _p32(p, k * 4, _fc_entry(idx * 128 + k))
             k = k + 1
         return
-    if lba == FC_DATA and fc_bign != 0:
+    if lba >= FC_DATA and lba < FC_DATA + fc_dirpad:
+        # sixteen empty files, F0000000.TXT and so on
+        e: uint64 = 0
+        while e < 16:
+            q: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](p) + e * 32)
+            x: uint64 = (lba - FC_DATA) * 16 + e
+            q[0] = 70
+            d: uint64 = 7
+            while d >= 1:
+                q[d] = cast[uint8](48 + x % 10)
+                x = x / 10
+                d = d - 1
+            q[8] = 84
+            q[9] = 88
+            q[10] = 84
+            q[11] = 0x20
+            e = e + 1
+        return
+    if lba == FC_DATA + fc_dirpad and fc_bign != 0:
         nm: Ptr[uint8] = "BIG     BIN"
         i: uint64 = 0
         while i < 11:
@@ -226,6 +245,7 @@ def fc_card(used_end: uint64, hint: uint32, free: uint32, big0: uint64, bign: ui
     fc_free = free
     fc_big0 = big0
     fc_bign = bign
+    fc_dirpad = 0
     i: uint32 = 0
     while i < FC_OV:
         fc_ov_lba[i] = 0
@@ -318,12 +338,12 @@ def fc_sane() -> uint32:
 
 # BIG.BIN's first cluster and size as its directory entry has them now.
 def fc_big_first() -> uint64:
-    _fc_get(FC_DATA, &fc_sec[0])
+    _fc_get(FC_DATA + fc_dirpad, &fc_sec[0])
     return (cast[uint64](fc_sec[20]) << 16) | (cast[uint64](fc_sec[21]) << 24) | cast[uint64](fc_sec[26]) | (cast[uint64](fc_sec[27]) << 8)
 
 
 def fc_big_size() -> uint64:
-    return cast[uint64](fc_peek32(FC_DATA, 28))
+    return cast[uint64](fc_peek32(FC_DATA + fc_dirpad, 28))
 
 
 def fc_fill(seed: uint32):
@@ -476,7 +496,7 @@ def fc_cuts(op: uint32, tried: Ptr[uint32]) -> uint32:
         fc_off = 0
         fc_cut = 0
         tried[0] = tried[0] + 1
-        _fc_get(FC_DATA, &fc_sec[0])
+        _fc_get(FC_DATA + fc_dirpad, &fc_sec[0])
         if fc_sec[0] == 66:             # 'B': the entry is there
             if fc_fat(fc_big_first(), 0) == 0:
                 bad = bad + 1
@@ -549,7 +569,7 @@ def fc_wild_chains() -> uint32:
     if fat_write("BIG.BIN", &fc_io[0], size, 4096) > 0 or _fc_far_ok() == 0 or fc_wild != 0:
         bad = bad | 8
     r: int32 = fat_delete("BIG.BIN")
-    _fc_get(FC_DATA, &fc_sec[0])
+    _fc_get(FC_DATA + fc_dirpad, &fc_sec[0])
     gone: uint8 = fc_sec[0]
     if _fc_far_ok() == 0 or fc_wild != 0 or r != 0 or gone != 0xE5:
         bad = bad | 16
@@ -600,3 +620,22 @@ def fc_boots() -> uint32:
             fat_delete("A.TXT")
         v = v + 1
     return bad
+
+
+# `n` writes of 4,096 bytes at the end of BIG.BIN, whose entry is the 641st
+# of its directory (40 sectors of other files' entries before it): the
+# commands they took.
+def fc_m_appends_deep(n: uint32) -> uint64:
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0
+    fc_dirpad = 40
+    fc_fill(7)
+    c0: uint64 = fc_cmds()
+    i: uint32 = 0
+    while i < n:
+        if fat_write("BIG.BIN", &fc_io[0], 2000 * 32768 + cast[uint64](i) * 4096, 4096) != 4096:
+            return 0
+        i = i + 1
+    if fc_big_size() != 2000 * 32768 + cast[uint64](n) * 4096:
+        return 0
+    return fc_cmds() - c0

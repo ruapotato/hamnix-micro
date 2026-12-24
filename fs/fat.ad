@@ -681,8 +681,8 @@ _lk_lfn_decoded: Ptr[uint8]             # 272 bytes: decoded long name (NUL-term
 # Audiobooks, mtpd: a stat or an open of each) read a sector or two each
 # rather than every sector before the name (half the folder's sectors on
 # the average: for each of a folder's n names, so n * n / 2 sectors in all).
-# LK_N directories, the oldest replaced; all forgotten when anything is
-# written to the card (an entry made, changed or dropped, data) and when
+# LK_N directories, the oldest replaced; all forgotten when anything but a
+# file's data is written to the card (an entry made or dropped) and when
 # a card is mounted, so a lookup finds what a walk from the start finds.
 LK_N: uint32 = 4
 lk_dir: Array[4, uint64]                # the directory's first cluster (0: none)
@@ -699,8 +699,16 @@ def _lk_forget():
         i = i + 1
 
 
+# (Not when the write is of a file's data, its clusters or its entry's size
+# and time, fat_write: no entry moves then, and a file written piece after
+# piece is found where it was.  2026-12-24: until then each piece's lookup
+# read the directory from its start.)
+_fat_lk_hold: uint32 = 0
+
+
 def _fat_wsec(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
-    _lk_forget()
+    if _fat_lk_hold == 0:
+        _lk_forget()
     w: uint64 = blk_written(slot)
     r: int32 = blk_write_sectors(slot, lba, count, buf)
     # (the place in a chain: this write is the driver's own, if no other
@@ -2040,8 +2048,10 @@ def _fat_chain_nth(first_cluster: uint64, n: uint64) -> uint64:
 
 def fat_write(path: Ptr[char], src: Ptr[uint8], pos: uint64,
               count: uint64) -> int64:
+    _fat_lk_hold = 1
     r: int64 = _fat_write_op(path, src, pos, count)
     _fat_fsinfo_flush()
+    _fat_lk_hold = 0
     return r
 
 

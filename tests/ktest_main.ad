@@ -39,7 +39,7 @@ from board.config import P9C_MSIZE, TMPFS_MAX_FILES, VFS_DIRBUF
 from fs.hvfs import fat_mounted
 from kernel.block.blk import blkdevs, register_blockdev, blk_write_sectors, blk_quiesce, blk_unlock_fn, blk_set_capacity
 from fs.hvfs import card_quiesced
-from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts, fc_wild_chains, fc_boots
+from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts, fc_wild_chains, fc_boots, fc_m_appends_deep
 from kernel.sched.core import sched_set_prio
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
@@ -2567,6 +2567,15 @@ def test_fat_card():
     bs: uint32 = fc_boots()
     printk1("   fat card: boot sectors that are no usable FAT32 volume: mounted all the same %d (bits)\n", cast[uint64](bs))
     check(cast[uint32](bs == 0), "fat card: a boot sector of nonsense is refused (no sectors a cluster, no FAT, a root directory outside the volume, FAT16)")
+    apd: uint64 = fc_m_appends_deep(8)
+    printk1("   fat card: the same 8 writes to a file that is the 641st of its directory: %d commands\n", apd)
+    check(cast[uint32](apd != 0 and apd <= 300), "fat card: a file written piece after piece is not looked up from its directory's start for each piece (8 writes, 40 sectors of entries before its own: at most 300 commands)")
+    f1: uint64 = fc_m_first(3503, 3503)
+    f2: uint64 = fc_m_first(3503, 0xFFFFFFFF)
+    f3: uint64 = fc_m_first(900003, 2)
+    dfc: uint64 = fc_m_df()
+    printk4("   fat card: a new file's first 4 KB, 112 MB used: FSInfo's hint right %d commands, none %d; 29 GB used and the hint at the start %d; df without FSInfo's count %d\n", f1, f2, f3, dfc)
+    check(cast[uint32](f1 != 0 and f1 <= 120 and f2 != 0 and f2 <= f1 + 30 and f3 != 0 and dfc != 0), "fat card: the first file made after a mount costs no more than 30 commands more when FSInfo has no hint (112 MB used)")
     check(fc_end(), "fat card: the RAM disk's volume is mounted again")
 
 

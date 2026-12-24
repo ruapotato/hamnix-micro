@@ -1574,6 +1574,14 @@ describes no FAT32 volume (a cluster of 0 sectors or no power of two, no
 FAT, FATs past the card, a root directory outside the volume, a FAT12 or
 FAT16 volume) is refused with the reason in `/dev/kmesg`; every field was
 believed until then.
+A file written piece after piece is found where its entry was at the
+piece before (a write of data moves no entry): 8 writes of 4 KB to the
+641st file of a folder took 506 commands on the model, now 226. For the
+`rec` question of 2026-12-23: a new file's first 4 KB costs 87 commands on
+a card with 112 MB used when FSInfo's hint is right and 114 when it has
+none, so the search for a free cluster was not what the recorder waited
+for; on a card with 29 GB used and a hint at its start it is 7,118, and
+`df` on a card whose FSInfo has no count reads the whole FAT once (7,600).
 **The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so

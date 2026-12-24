@@ -66,13 +66,15 @@ sh 'sleep 1'
 frame p2-shown-list
 home
 # ---- every app open and six terminals: fifteen cards; the middle one tapped
+# at its left, over the neighbour it covers (a tap in its middle found it
+# on the base too: which card is on top is what the overrun spoilt)
 for p in "266 62" "54 164" "160 164" "266 164" "54 266" "160 266" "266 266" "54 62" "54 62" "54 62" "54 62" "54 62" "54 62"; do touch_ tap $p; sh 'sleep 0.5'; home; done
 touch_ swipe 316 240 100 240            # the open apps
 sh 'sleep 1'
 touch_ swipe 200 240 100 240 3 15       # flung on
 sh 'sleep 1'
 frame p2-cards
-touch_ tap 160 62                       # the middle card: its app
+touch_ tap 54 62                        # the middle card, where its left neighbour lies under it: the middle card's app
 sh 'sleep 1'
 frame p2-card-app
 # ---- flick dies: a touch gives the screen back to the console, as a key does

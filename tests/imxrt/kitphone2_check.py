@@ -89,7 +89,7 @@ def main(fdir, font, shell, mlog, audio):
     g = frame('p2-card-app')
     if f and g:
         check(K.title(f, 'Open apps') and not K.title(g, 'Open apps') and any(K.title(g, t) for t in ['Terminal'] + [f'Terminal {i}' for i in range(2, 7)]),
-              'every app open and six terminals (fifteen cards), the row flung on and the middle card tapped: its terminal is in front (the cards\' order was kept in room for thirteen until 2026-12-24)')
+              'every app open and six terminals (fifteen cards), the row flung on and the middle card tapped at its left, where it covers its neighbour: its terminal is in front (the cards\' order was kept in room for thirteen until 2026-12-24: the tap went to another card, or closed one)')
 
     # ---- flick has died
     p = part('p2-dead')

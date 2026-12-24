@@ -2115,6 +2115,8 @@ def _format_spec(v: uint32) -> uint32:
         _fmt_int_spec(sb, x, t)
     elif py_isnum(v) != 0:
         _fmt_float_spec(sb, py_tofloat(v), t)
+        if _fs_group != 0:
+            _group_digits(sb, body_start)
     elif (v & 1) == 0 and py_tag(v) == PT_STR:
         if t != 0 and t != 115:
             py_sp = py_sp - 2
@@ -2189,7 +2191,7 @@ def _format_spec(v: uint32) -> uint32:
                     if _fs_type == 120 or _fs_type == 88 or _fs_type == 98 or _fs_type == 111:
                         gw2 = 4
                     g: uint64 = 0
-                    while sk + g < py_slen(rr) and py_sptr(rr)[sk + g] != _fs_group:
+                    while sk + g < py_slen(rr) and py_sptr(rr)[sk + g] != _fs_group and py_sptr(rr)[sk + g] != 46:
                         g = g + 1
                     zb: Array[104, uint8]
                     zn: uint64 = 0
@@ -2303,6 +2305,45 @@ def _utf8(cp: uint32, out: Ptr[uint8]) -> uint64:
     return 4
 
 
+
+
+def _group_digits(sb: uint64, start: uint64):
+    # "{:,.2f}" and "{:_}" of a float: the group mark between every three
+    # digits before the point, in the text just written from `start`
+    # (1234567.891 was 1234567.89: the mark was taken for an int only)
+    n: uint64 = py_sb_len(sb)
+    p: Ptr[uint8] = py_p8_(py_stk[sb - 1] + 16)
+    ds: uint64 = start
+    while ds < n and (p[ds] == 45 or p[ds] == 43 or p[ds] == 32):
+        ds = ds + 1
+    i: uint64 = ds
+    while i < n and p[i] >= 48 and p[i] <= 57:
+        i = i + 1
+    if i - ds <= 3:
+        return
+    ins: uint64 = (i - ds - 1) / 3
+    k: uint64 = 0
+    while k < ins:
+        py_sb_byte(sb, 48)
+        k = k + 1
+    if py_sb_len(sb) != n + ins:
+        return                              # (no memory: as it was)
+    p = py_p8_(py_stk[sb - 1] + 16)
+    j: uint64 = n
+    while j > i:                            # the point and what follows
+        j = j - 1
+        p[j + ins] = p[j]
+    src: uint64 = i
+    dst: uint64 = i + ins
+    cnt: uint64 = 0
+    while src > ds:
+        src = src - 1
+        dst = dst - 1
+        p[dst] = p[src]
+        cnt = cnt + 1
+        if cnt % 3 == 0 and src > ds:
+            dst = dst - 1
+            p[dst] = cast[uint8](_fs_group)
 
 
 def _fmt_float_spec(sb: uint64, x: float64, t: uint32):

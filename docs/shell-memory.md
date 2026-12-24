@@ -508,10 +508,14 @@ is what is left of the 96 KB below the program arena, from 57,488 to
   builds long strings, or a program fed input the sessions did not have,
   can need more; the margins are stated above so that they can be argued
   with.
-* The stack check (`SH_STACK_RESERVE`) is not reached by any test since a
-  recursion level became 360 bytes: the count of twelve levels comes
-  first on every board. It was reached, and refused cleanly, when a level
-  still cost 1,400 bytes.
+* The stack check (`SH_STACK_RESERVE`) went with the shell's own
+  evaluator on 2026-12-05 (the language engine's calls do not use the
+  native stack), and until 2026-12-24 nothing looked at the stack at all:
+  input nested 100 brackets deep, or lists nested 3,000 deep and compared,
+  ran off it and ended the shell. Since then the engine's parser, compiler
+  and comparisons ask the shell before going deeper (`pyport_stack_low`:
+  fewer than `SH_STACK_RESERVE` bytes left) and refuse with `SyntaxError:
+  nested too deeply` or `RecursionError` (`tests/shell/diff/hamsh.ses`).
 * A collection needs memory for its tables. The block now always holds
   that room (section 9), so a collection is never skipped for lack of it.
 * A program placed behind the shell (a background job, a service) stops

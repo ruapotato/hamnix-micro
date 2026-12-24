@@ -351,14 +351,46 @@ closed inside it is still the shell's open file afterwards.
 
 **Integers are 64-bit**: a result outside -2^63 .. 2^63-1 raises
 `OverflowError`, never wraps. MicroPython's are unbounded; that is the one
-deliberate difference.
+deliberate difference. (Since 2026-12-24 also where a float becomes an
+int, `round(1e300)`, `math.floor`, `"%d" % 1e30`, and for a `range` of
+2^63 items or more; `1e300 // 1` is `1e300`. Those wrapped.)
+
+**Floats** (since 2026-12-24): a float's text is read as the nearest
+float64, so `float(repr(x)) == x` for every x and a constant typed with
+more digits than a float holds (`3.14159265358979323846`) is the right
+one; `"%.0f" % 0.6` is `1`; `"{:,.2f}"` puts the group marks in;
+`math.sqrt` and `x ** 0.5` are the nearest float; `math.log10` of a power
+of ten is whole. `exp`, `log`, `sin`, `cos`, `tan`, `atan` and `pow` in
+general are the engine's own series, within a float or two of a C
+library's: their last digit can differ from CPython's.
+
+**Depth** (since 2026-12-24): what is nested deeper than the shell's
+native stack allows is refused, not run off the stack: `SyntaxError:
+nested too deeply` for source (about 70 brackets, or a sum of 1,000 terms,
+on the QEMU boards' 64 KB; less on the Teensy's 32 KB) and
+`RecursionError` for comparing or hashing lists and tuples nested
+thousands deep. Calls of Python functions do not use the native stack and
+are limited by memory.
+
+**Memory** (since 2026-12-24): the collector runs in time also when more
+than half of all the engine can have is live (the shell tells it the
+limit), a `MemoryError` collects before its handler runs, and an uncaught
+one prints its traceback. One allocation larger than what is free still
+fails without a collection first: after dropping something large, call
+`gc.collect()` before the next large allocation. **Ctrl-C** in
+`time.sleep()` and `input()` is `KeyboardInterrupt` (it was nothing, and
+`EOFError`).
 
 ### Compatibility
 
-`tests/pycompat`: 46 scripts written the way MicroPython programs are and
+`tests/pycompat`: 55 scripts written the way MicroPython programs are and
 410 of MicroPython's `tests/basics` (MIT, `basics/PROVENANCE`), against
-CPython's output. On the PC build (`make test` part 13): **386 of 456**
-since 2026-12-15 (383 of 455 on 2026-12-08, 350 of 451 before that: the
+CPython's output. On the PC build (`make test` part 13): **395 of 465**
+since 2026-12-24 (nine scripts added that day, one for each fault found in
+a review: the ends of 64 bits in ranges and slices, float rounding and
+float to int, float texts read exactly, `math.sqrt` and `log10`, a full
+heap, deep nesting, group marks in a float; 386 of 456 since 2026-12-15,
+383 of 455 on 2026-12-08, 350 of 451 before that: the
 scripts all pass; of the basics, 340 of 410). The shell's language before 2026-12-04 passed 1 of
 450. `tests/pycompat/ondev` runs the modules written in Python on the
 board, in the emulator (`make test`) and in the Teensy's memory

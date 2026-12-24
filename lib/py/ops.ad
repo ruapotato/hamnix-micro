@@ -2679,7 +2679,12 @@ def py_next(it: uint32) -> uint32:
         step: int64 = py_intval(py_r(o + 16))
         if (step > 0 and cur >= stop) or (step < 0 and cur <= stop):
             return 0
-        nx: uint32 = py_mkint(cur + step)
+        # the item after the last may be outside 64 bits (range(2**63 - 7,
+        # 2**63 - 1, 5)): the iterator then stands at its stop
+        nv: int64 = cur + step
+        if (step > 0 and nv < cur) or (step < 0 and nv > cur):
+            nv = stop
+        nx: uint32 = py_mkint(nv)
         if nx == 0:
             return 0
         py_w(cast[uint64](it) + 8, nx)
@@ -2753,16 +2758,24 @@ def py_char(c: uint32) -> uint32:
 
 # --- ranges -----------------------------------------------------------------------
 def _range_len(r: uint32) -> int64:
+    # in unsigned 64 bits: stop - start is up to 2^64 - 1, more than an
+    # int64 holds (range(-5, 2**63 - 1)); range() refuses a range of 2^63
+    # items or more, so the count fits
     a: int64 = py_intval(py_r(cast[uint64](r) + 8))
     b: int64 = py_intval(py_r(cast[uint64](r) + 12))
     s: int64 = py_intval(py_r(cast[uint64](r) + 16))
+    return cast[int64](py_range_count(a, b, s))
+
+
+def py_range_count(a: int64, b: int64, s: int64) -> uint64:
+    # how many items range(a, b, s) has (s != 0), up to 2^64 - 1
     if s > 0:
         if b <= a:
             return 0
-        return (b - a + s - 1) / s
+        return (cast[uint64](b) - cast[uint64](a) - 1) / cast[uint64](s) + 1
     if b >= a:
         return 0
-    return (a - b - s - 1) / (0 - s)
+    return (cast[uint64](a) - cast[uint64](b) - 1) / (0 - cast[uint64](s)) + 1
 
 
 def _range_contains(r: uint32, x: int64) -> int32:
@@ -2772,10 +2785,10 @@ def _range_contains(r: uint32, x: int64) -> int32:
     if s > 0:
         if x < a or x >= b:
             return 0
-    else:
-        if x > a or x <= b:
-            return 0
-    return cast[int32]((x - a) % s == 0)
+        return cast[int32]((cast[uint64](x) - cast[uint64](a)) % cast[uint64](s) == 0)
+    if x > a or x <= b:
+        return 0
+    return cast[int32]((cast[uint64](a) - cast[uint64](x)) % (0 - cast[uint64](s)) == 0)
 
 
 def _range_eq(a: uint32, b: uint32) -> int32:

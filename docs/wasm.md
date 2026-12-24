@@ -113,7 +113,7 @@ yet.
 
 | board | |
 |--|--|
-| QEMU Cortex-M7 (`qemu-mps2`) | in `/bin`; `make test` runs `tests/wasm/wasm_test.py` (24 checks) |
+| QEMU Cortex-M7 (`qemu-mps2`) | in `/bin`; `make test` runs `tests/wasm/wasm_test.py` (25 checks) |
 | QEMU Cortex-M4F (`qemu-m4`) | not built: wasm3's double-precision operations would need the soft-double library's `floor`, `sqrt` ... (`SOFT_DOUBLE`), which `lib/wasmrt/include/math.h` leaves to the FPU's instructions |
 | Teensy 4.1 | in `/bin`; run by hand on the real board 2026-12-23 (not in `make test-teensy`): `hello`, `fib` (fib 27 in 437 ms), the trapped recursion, `files` (what does not depend on the test card), `bounds`, and `clock` (200,000 readings, none back). Its programs are RWPI, run in place from flash with no relocation at load time (handbook 5.4), and wasm3's operation tables are C tables of function pointers, which RWPI cannot initialise; so `wasm` alone is a PIE there (`PROGS_PIE` in `boards/teensy41/board.mk`, its run-time built again as PIE in `build/teensy41/upie`): the loader goes by the file's type, copies it into a block and relocates it. The copy is its whole image, 158 KB: code, constants, data, and also the tables only the loader reads (`.rel.dyn`, `.dynamic`, `.dynsym`: some 8 KB), which a PIE carries in its one segment. With the 64 KB stack that is a 256 KiB block, in PSRAM first (`EXTMEM_wasm`, as its size alone would choose); `tests/imxrt/check_rwpi.sh` checks it is a PIE with nothing but `R_ARM_RELATIVE` to relocate |
 
@@ -144,7 +144,8 @@ pending tick, 2026-12-21); counts and lengths that wrap in 32 bits refused
 (`bounds`: a trap or `EINVAL`, never work outside the module's memory);
 results asked for at addresses that are no multiple of 4 (`bounds align`:
 the runner stored them through typed pointers, and `fd_prestat_get` with
-such an address ended it with a usage fault until 2026-12-24);
+such an address ended it with a usage fault until 2026-12-24); a sleep of
+2^64 - 1 ns lasts until Ctrl-C (it came back at once: the rounding wrapped);
 `--help`; a file that
 is not there and one that is not wasm. `make test` also checks that the
 files of `third_party/wasm3` are the ones its UPSTREAM lists.

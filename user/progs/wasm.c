@@ -310,7 +310,9 @@ m3ApiRawFunction(w_poll_oneoff)
         if (best < 0 || t < wait) { best = (int)i; wait = t; }
     }
     if (best < 0) m3ApiReturn(E_NOSYS);
-    if (wait) sys_sleep_ms((wait + 999999) / 1000000);
+    /* (rounded up without adding to it first: a wait of 2^64 - 1 ns, "for
+     * ever", wrapped to nothing and the call came back at once) */
+    if (wait) sys_sleep_ms(wait / 1000000 + (wait % 1000000 != 0));
     memset(out, 0, 32);
     memcpy(out, in + best * 48, 8);                 /* userdata */
     put32(nevents, 1);

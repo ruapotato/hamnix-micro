@@ -185,6 +185,16 @@ try:
     check(o == ["align: 0", "status 0"],
           "bounds align: results stored at addresses that are no multiple of 4 arrive whole (%r)" % o)
 
+    buf = b""
+    send(b"wasm /sd/WASM/BOUNDS.WSM forever\n")
+    until(b"\xff", 3)              # a wait of 2^64 - 1 ns does not come back by itself
+    came_back = b"forever: " in buf
+    send(b"\x03")
+    until(b"hamsh$ ", 10)
+    o = run("echo status $?")
+    check(not came_back and o == ["status 130"],
+          "bounds forever: a sleep of 2^64 - 1 ns lasts until Ctrl-C (came back: %r, %r)" % (came_back, o))
+
     o = run("wasm /sd/WASM/NOPE.WSM; echo status $?")
     check(o == ["wasm: /sd/WASM/NOPE.WSM: cannot read", "status 1"], "a file that is not there (%r)" % o)
     o = run("wasm /sd/README.TXT; echo status $?")

@@ -66,6 +66,13 @@ int main(int argc, char **argv)
         }
         r = bad;
     }
+    if (!strcmp(t, "forever")) {
+        /* one clock subscription, relative, 2^64 - 1 ns: sleeps until the
+         * program is ended */
+        static uint8_t sub[48], ev[32];
+        memset(sub + 24, 0xff, 8);
+        r = pl(sub, ev, 1, &done);
+    }
     printf("%s: %d\n", t, r);
     return 0;
 }

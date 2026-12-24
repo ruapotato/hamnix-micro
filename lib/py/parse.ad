@@ -1291,12 +1291,37 @@ def _p_deep() -> int32:
     return 0
 
 
+# An expression that begins with a bracket, a name or a literal is, most of
+# the time, that operand and nothing more (`[[1, 2], [3]]`, `f(g(x))`, a
+# dict in a dict).  Going down the fifteen levels of the grammar for it, and again
+# inside it, cost 700 bytes of native stack for every bracket: 40 could be
+# nested on the Teensy's 32 KB (and none of it was needed: no operator
+# follows).  So p_test reads such an operand at once, and when what follows
+# ends the expression (a closing bracket, a comma, a colon, the line's end)
+# that is the answer: four calls a bracket.  When an operator follows, the
+# levels are gone down as always, and the one at the bottom takes the
+# operand already read (_p_pre) instead of reading one; the levels that
+# look for a prefix (`not`, `-`, `await`, `lambda`) do not look while it
+# waits.
+_p_pre: uint32 = 0
+
+
 def p_test() -> uint32:
     if _p_deep() != 0:
         return 0
-    if _iskw(KW_LAMBDA) != 0:
+    if _p_pre == 0 and (lx_kind == PK_NAME or lx_kind == PK_NUM or lx_kind == PK_STR or lx_kind == PK_BYTES or (lx_kind == PK_OP and (lx_op == O_LSQB or lx_op == O_LPAR or lx_op == O_LBRACE))):
+        pr: uint32 = _p_atom_expr()
+        if pr == 0:
+            return 0
+        if lx_kind == PK_NEWLINE or lx_kind == PK_EOF:
+            return pr
+        if lx_kind == PK_OP and (lx_op == O_RSQB or lx_op == O_RPAR or lx_op == O_RBRACE or lx_op == O_COMMA or lx_op == O_COLON):
+            return pr
+        _p_pre = pr
+    if _p_pre == 0 and _iskw(KW_LAMBDA) != 0:
         return _p_lambda()
     e: uint32 = _p_or()
+    _p_pre = 0
     if e == 0:
         return 0
     if _iskw(KW_IF) != 0:
@@ -1360,7 +1385,7 @@ def _p_and() -> uint32:
 
 
 def _p_not() -> uint32:
-    if _iskw(KW_NOT) != 0:
+    if _p_pre == 0 and _iskw(KW_NOT) != 0:
         if _p_deep() != 0:
             return 0
         lx_next()
@@ -1504,7 +1529,7 @@ def _p_term() -> uint32:
 def _p_factor() -> uint32:
     if _p_deep() != 0:
         return 0
-    if lx_kind == PK_OP and (lx_op == O_SUB or lx_op == O_ADD or lx_op == O_TILDE):
+    if _p_pre == 0 and lx_kind == PK_OP and (lx_op == O_SUB or lx_op == O_ADD or lx_op == O_TILDE):
         op: int32 = lx_op
         line: int32 = lx_tline
         lx_next()
@@ -1518,7 +1543,7 @@ def _p_factor() -> uint32:
 
 
 def _p_power() -> uint32:
-    if _iskw(KW_AWAIT) != 0:
+    if _p_pre == 0 and _iskw(KW_AWAIT) != 0:
         # await x: yield from x (x: a coroutine, a task, anything asyncio gives)
         aline: int32 = lx_tline
         lx_next()
@@ -1539,6 +1564,10 @@ def _p_power() -> uint32:
 
 
 def _p_atom_expr() -> uint32:
+    if _p_pre != 0:
+        pre: uint32 = _p_pre            # read by p_test already, its calls and subscripts too
+        _p_pre = 0
+        return pre
     a: uint32 = _p_atom()
     while a != 0 and lx_kind == PK_OP:
         o: int32 = lx_op

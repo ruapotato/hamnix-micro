@@ -228,13 +228,13 @@ def main(fdir, font, shell, mlog, audio):
               'Messages: ten conversations: the newest eight on the screen, a bar at the right says where they are in the list')
     f = frame('kp-list2')
     if f:
-        check(K.text_at(f, 24, 77, '+15550000107', TXT) and K.text_at(f, 24, 77 + 7 * 50, 'ada', TXT) and K.text_at(f, 24, 95 + 7 * 50, 'number 12', TXT),
-              'Messages: a flick up: the list moves to its end; the conversation with a name shows the name')
+        check(K.text_at(f, 24, 77, '+15550000107', TXT) and K.text_at(f, 24, 77 + 7 * 50, 'ada', TXT) and K.text_at(f, 24, 95 + 7 * 50, 'number 12', DIM) and not any(f.at(x, 84 + 7 * 50) == ACC for x in range(270, 296)),
+              'Messages: a flick up: the list moves to its end; the conversation with a name shows the name, and no count: its twelve messages came while it was on the screen, and are read (2026-12-24)')
     un = part('kp-unread', 2)
     nun = int(un[0].split()[1]) if un and un[0].startswith('unread ') else -1
     f = frame('kp-badge')
     if f:
-        check(nun >= 20 and f.at(68, 339) == ACC and cen(f, 66, 26, 333, str(nun), TXT), 'home: the Messages tile has the count of messages not read: %d' % nun)
+        check(nun == 9 and f.at(68, 339) == ACC and cen(f, 66, 26, 333, str(nun), TXT), 'home: the Messages tile has the count of messages not read: %d (the nine of the conversations never opened; those that came into the open conversation are read)' % nun)
         check(f.at(280, 237) != ACC, 'home: the Phone tile has no count')
     f = frame('kp-ring-name')
     if f:

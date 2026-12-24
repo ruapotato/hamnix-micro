@@ -485,7 +485,10 @@ def _block_current(timeout: uint64) -> uint32:
     thr(t)[0].state = T_BLOCKED
     thr(t)[0].wake_reason = WAKE_OK
     if timeout != WAIT_FOREVER:
-        _timer_add(t, sched_ticks + timeout)
+        when: uint64 = sched_ticks + timeout
+        if when < timeout:
+            when = WAIT_FOREVER - 1     # (the sum wrapped: a time near 2^64 was "now")
+        _timer_add(t, when)
     sched_pend_switch()
     cpu_irq_restore(0)
     # PendSV is taken as soon as BASEPRI drops; the loop covers the few
@@ -1446,6 +1449,8 @@ def sched_semacquire(addr: uint32, block: uint32, ticks: uint64) -> int32:
     irq: uint32 = cpu_irq_save()
     if ticks != WAIT_FOREVER:
         deadline = sched_ticks + ticks
+        if deadline < ticks:
+            deadline = WAIT_FOREVER     # (wrapped: no deadline)
     while 1 == 1:
         v: int32 = w[0]
         if v > 0:

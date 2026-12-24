@@ -620,6 +620,17 @@ def t_attach(w: Ptr[Work]) -> int32:
     return reply(w, 105, put_qid(w, 7))
 
 
+# Is rx[o .. o + n) one path element?  A name of 9P2000 has no slash in it
+# (and no NUL): "../x" as one name would lead out of the exported directory.
+def name_ok(w: Ptr[Work], o: uint32, n: uint32) -> uint32:
+    k: uint32 = 0
+    while k < n:
+        if w[0].rx[o + k] == 47 or w[0].rx[o + k] == 0:
+            return 0
+        k = k + 1
+    return 1
+
+
 def t_walk(w: Ptr[Work], size: uint32) -> int32:
     fid: uint32 = g32(&w[0].rx[0], 7)
     newfid: uint32 = g32(&w[0].rx[0], 11)
@@ -642,6 +653,8 @@ def t_walk(w: Ptr[Work], size: uint32) -> int32:
         nl: uint32 = g16(&w[0].rx[0], o)
         if o + 2 + nl > size:
             return rerror(w, "bad walk")
+        if nl == 0 or name_ok(w, o + 2, nl) == 0:
+            return rerror(w, "walk: a name is one path element (no slash in it)")
         tl: uint32 = slen(&w[0].tmp[0])
         if nl == 2 and w[0].rx[o + 2] == 46 and w[0].rx[o + 3] == 46:
             # "..": up, but not above the exported directory
@@ -735,6 +748,8 @@ def t_create(w: Ptr[Work], size: uint32) -> int32:
     perm: uint32 = g32(&w[0].rx[0], 13 + nl)
     if f_fd[u] >= 0:
         return rerror(w, "fid is open")
+    if nl == 0 or name_ok(w, 13, nl) == 0 or (w[0].rx[13] == 46 and (nl == 1 or (nl == 2 and w[0].rx[14] == 46))):
+        return rerror(w, "create: a name is one path element (no slash in it; not . or ..)")
     copy(&w[0].tmp[0], path_of(u))
     tl: uint32 = slen(&w[0].tmp[0])
     if tl + nl + 2 > PATHMAX:

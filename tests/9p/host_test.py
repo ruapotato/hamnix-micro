@@ -218,6 +218,40 @@ def main(argv):
         body = tr.read_exact(size - 7, 10)
         s.end()
         check(t == hm9p.TVERSION + 1 and body.endswith(b"9P2000"), "a Tversion sent in two pieces the moment the banner's line ends, after a space was printed: answered 9P2000 (%r)" % body[6:])
+        # --- a directory exported: the client stays inside it.  A name in a
+        # Twalk or a Tcreate is one path element (9P2000: no slash in it);
+        # until 2026-12-24 exportfs put it into the path as it came, so one
+        # element "../outside" walked out of the exported directory, and a
+        # Tcreate of "../made" made a file beside it.
+        tr.write(b"\r")
+        time.sleep(0.3)
+        tr.write(b"mkdir /tmp/jail ; echo secret > /tmp/outside ; echo in > /tmp/jail/inside ; echo jail-made | wc\r")
+        tr.read_until(b"1 1 10", 20)
+        c = s.start("/tmp/jail")
+
+        def refused(t, body):
+            try:
+                c._rpc(t, body)
+                return ""
+            except hm9p.P9Error as ex:
+                return str(ex) or "refused"
+        w0 = refused(hm9p.TWALK, hm9p.struct.pack("<IIH", 0, 40, 1) + hm9p._s(b"inside"))
+        w1 = refused(hm9p.TWALK, hm9p.struct.pack("<IIH", 0, 41, 1) + hm9p._s(b"../outside"))
+        # (".." at the exported directory stays there, as in any root: the
+        # walk's second name is then not found, one qid comes back)
+        w2 = hm9p.struct.unpack_from("<H", c._rpc(hm9p.TWALK, hm9p.struct.pack("<IIH", 0, 42, 2) + hm9p._s(b"..") + hm9p._s(b"outside")), 0)[0]
+        w3 = refused(hm9p.TWALK, hm9p.struct.pack("<IIH", 0, 43, 1) + hm9p._s(b"inside/../../outside"))
+        check(w0 == "" and w1 and w2 == 1 and w3,
+              "exportfs /tmp/jail: a walk to a name inside works; '..' then 'outside' stays inside (%d of 2 names found); one element '../outside' or 'inside/../../outside' is refused (%r %r)" % (w2, w1, w3))
+        c._rpc(hm9p.TWALK, hm9p.struct.pack("<IIH", 0, 44, 0))
+        w4 = refused(hm9p.TCREATE, hm9p.struct.pack("<I", 44) + hm9p._s(b"../made") + hm9p.struct.pack("<IB", 0o644, 1))
+        s.end()
+        tr.write(b"cat /tmp/outside ; cat /tmp/made ; echo made-st-$status ; echo jail-seen | wc\r")
+        seen = tr.read_until(b"1 1 10", 20).decode("utf-8", "replace")
+        check(w4 != "" and "secret" in seen and "made-st-0" not in seen and "made-st-" in seen,
+              "exportfs /tmp/jail: a Tcreate of '../made' is refused and nothing is made outside the directory (%r)" % w4)
+        tr.write(b"rm /tmp/made /tmp/outside /tmp/jail/inside ; rmdir /tmp/jail\r")
+        time.sleep(0.5)
         # --- authentication (exportfs -a, lib/auth9p.ad): the keys listed in
         # /etc/ssh/authorized_keys; throwaway keys made here, in the build
         # directory, and removed afterwards (with the device's file)

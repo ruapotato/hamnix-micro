@@ -2257,6 +2257,7 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                 or glob_start != 0 or hash_glued != 0 \
                 or (c == 92 and lex_words_mode != 0 and p + 1 < n and buf[p + 1] != 10):  # ident / '/' '.' / '-opt' / '+arg' / glob / \x
             wl: uint64 = 0
+            esc_glob: int32 = 0      # the word has a \* or \?: it is a name, not a pattern
             if glue_c != 0 and plus_start == 0:
                 lex_word[wl] = glue_c
                 wl = wl + 1
@@ -2315,6 +2316,8 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                     if wl + 1 < LINE_MAX:
                         lex_word[wl] = buf[p + 1]
                         wl = wl + 1
+                    if buf[p + 1] == 42 or buf[p + 1] == 63:
+                        esc_glob = 1
                     p = p + 2
                 elif wc == 58 and wl > 0 and p + 1 < n and \
                         _is_word_char(buf[p + 1]) != 0:    # glued ':'
@@ -2358,6 +2361,12 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                 else:
                     break
             sref: uint64 = str_intern_n(&lex_word[0], wl)
+            if esc_glob != 0:
+                # `rm a\*` names the file "a*": the word goes on as a
+                # quoted text does ('a*'), which is never matched against
+                # the directory (it was: `rm a\*` removed every a...)
+                _emit_tok(TK_STR, sref, 0)
+                continue
             _emit_tok(TK_WORD, sref, 0)
             continue
         # double-quoted string (interpolating handled at eval)

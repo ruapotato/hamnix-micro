@@ -136,6 +136,11 @@ place.
   register constant is checked against NXP's MIMXRT1062.h
   (tests/imxrt/check_regs.py, which now also reads the eDMA TCD members and
   the DMAMUX request numbers from it).
+* The microphone's receiver set-up in soc/imxrt/sai.ad (sai_mic_setup) and
+  soc/imxrt1062/mic.ad: the same library's I2S values (output_i2s.cpp
+  AudioOutputI2S::config_i2s; MIT licence): MCLK 256 fs, bit clock MCLK / 4,
+  BCP FSP FSE, two 32-bit words; and that SAI1's second data input is
+  Teensy pin 6 (input_i2s_quad.cpp).  Values, no code copied (2026-12-23).
 * The IMA ADPCM decoder of user/progs/play.ad and the encoder/decoder of
   tests/imxrt/audio_gen.py: written from the IMA's published algorithm (the
   Interactive Multimedia Association's "Recommended Practices for Enhancing

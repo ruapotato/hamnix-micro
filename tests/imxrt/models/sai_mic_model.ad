@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# SAI1's receiver as an I2S microphone's master, and the microphone (RT1060
+# RM, SAI chapter; NXP's I2S_Type), for soc/imxrt1062/mic.ad: the receive
+# registers as written, a 32-word FIFO per data channel, and frames made by
+# the receiver's own clock (mmi_tick).  Each frame the microphone
+# (mmi_word_fn: a signed 24-bit sample) drives the left slot's word, its
+# sample in the top 24 bits, and leaves the right one alone (0: the pad's
+# pull-down); the words that RMR does not mask go into the FIFO of each
+# channel RCR3 enables: the microphone is on data channel 1 (the Teensy's
+# pin 6), and any other hears 0.  A full FIFO loses the word and sets FEF.
+# While RE, FRDE and the source in the eDMA model are on, the FIFO asks as
+# long as it holds more than RFW words (mmi_req_fn: DMAMUX source 19).
+#
+# mmi_cfg_ok(): the receiver set up as an I2S microphone needs (the
+# datasheets' timing: word select changes on the bit clock's falling edge,
+# the sample is taken on its rising edge from the second one on, 64 clocks a
+# frame): master (BCD, FSD), asynchronous, MCLK 1 / 4, BCP 1, FSP 1, FSE 1,
+# two 32-bit words, MSB first.  Frames made while it is not give a wrong
+# word (0x5A5A5A00) and are counted.  mmi_fs(): the rate the clock
+# registers make, by the manual's formulas.
+
+mmi_csr: uint32 = 0
+mmi_cr: Array[6, uint32]             # RCR1..RCR5 at [1]..[5]
+mmi_mr: uint32 = 0
+mmi_f: Array[128, uint32]            # 4 channels x 32
+mmi_h: Array[4, uint32]
+mmi_n: Array[4, uint32]
+mmi_frames: uint64 = 0
+mmi_full: uint64 = 0
+mmi_underflow: uint64 = 0
+mmi_unserved: uint64 = 0
+mmi_badcfg: uint64 = 0
+mmi_word_fn: Fn[int32]
+mmi_word_set: uint32 = 0
+mmi_req_fn: Fn[int32, uint32]
+mmi_req_set: uint32 = 0
+mmi_stall: uint32 = 0                # a test: the clock stands (no frame is made)
+
+
+def _empty():
+    i: uint32 = 0
+    while i < 4:
+        mmi_h[i] = 0
+        mmi_n[i] = 0
+        i = i + 1
+
+
+def mmi_reset():
+    mmi_csr = 0
+    i: uint32 = 0
+    while i < 6:
+        mmi_cr[i] = 0
+        i = i + 1
+    mmi_mr = 0
+    _empty()
+    mmi_frames = 0
+    mmi_full = 0
+    mmi_underflow = 0
+    mmi_unserved = 0
+    mmi_badcfg = 0
+    mmi_stall = 0
+
+
+# FRF: an enabled channel's FIFO holds more than RFW words.
+def _asks() -> uint32:
+    i: uint32 = 0
+    while i < 4:
+        if ((mmi_cr[3] >> (16 + i)) & 1) != 0 and mmi_n[i] > (mmi_cr[1] & 0x1F):
+            return 1
+        i = i + 1
+    return 0
+
+
+def mmi_rd(off: uint64) -> uint32:
+    if off == 0x88:
+        return mmi_csr | (_asks() << 16)
+    if off >= 0x8C and off <= 0x9C:
+        return mmi_cr[(off - 0x88) >> 2]
+    if off >= 0xA0 and off < 0xB0:      # RDR[0..3]
+        c: uint32 = cast[uint32](off - 0xA0) >> 2
+        if mmi_n[c] == 0:
+            mmi_underflow = mmi_underflow + 1
+            return 0
+        v: uint32 = mmi_f[c * 32 + mmi_h[c]]
+        mmi_h[c] = (mmi_h[c] + 1) % 32
+        mmi_n[c] = mmi_n[c] - 1
+        return v
+    if off == 0xE0:
+        return mmi_mr
+    return 0
+
+
+def mmi_wr(off: uint64, v: uint32):
+    if off == 0x88:
+        if (v & 0x3000000) != 0:        # SR or FR: the FIFOs empty
+            _empty()
+        keep: uint32 = (mmi_csr & 0xC0000) & (0xFFFFFFFF ^ (v & 0xC0000))
+        mmi_csr = (v & 0xF0000F03) | keep
+        _serve()
+    elif off >= 0x8C and off <= 0x9C:
+        mmi_cr[(off - 0x88) >> 2] = v
+    elif off == 0xE0:
+        mmi_mr = v
+
+
+def _serve():
+    k: uint32 = 0
+    while (mmi_csr & 0x80000001) == 0x80000001 and _asks() != 0 and k < 40:
+        if mmi_req_set == 0 or mmi_req_fn(19) == 0:
+            mmi_unserved = mmi_unserved + 1
+            return
+        k = k + 1
+
+
+def mmi_cfg_ok() -> uint32:
+    if mmi_cr[2] != 0x07000001:         # SYNC 0, BCP, MSEL 1, BCD, DIV 1
+        return 0
+    if (mmi_cr[4] & 0x1F1F1B) != 0x11F1B:       # FRSZ 1, SYWD 31, MF, FSE, FSP, FSD
+        return 0
+    if (mmi_cr[5] & 0x1F1F1F00) != 0x1F1F1F00:  # WNW, W0W, FBT 31
+        return 0
+    return 1
+
+
+def _word(w: uint32, sample: int32):
+    if ((mmi_mr >> w) & 1) != 0:
+        return
+    i: uint32 = 0
+    while i < 4:
+        if ((mmi_cr[3] >> (16 + i)) & 1) != 0:
+            v: uint32 = 0
+            if i == 1 and w == 0:
+                v = cast[uint32](sample) << 8
+            if mmi_n[i] >= 32:
+                mmi_full = mmi_full + 1
+                mmi_csr = mmi_csr | 0x40000     # FEF
+            else:
+                mmi_f[i * 32 + (mmi_h[i] + mmi_n[i]) % 32] = v
+                mmi_n[i] = mmi_n[i] + 1
+        i = i + 1
+    _serve()
+
+
+# The receiver's clock ran for `frames` frames.
+def mmi_tick(frames: uint32):
+    k: uint32 = 0
+    while k < frames and (mmi_csr & 0x90000000) == 0x90000000 and mmi_stall == 0:    # RE, BCE (an interrupt may switch it off)
+        s: int32 = 0
+        if mmi_word_set != 0:
+            s = mmi_word_fn()
+        if mmi_cfg_ok() == 0:
+            s = 0x5A5A5A
+            mmi_badcfg = mmi_badcfg + 1
+        mmi_frames = mmi_frames + 1
+        _word(0, s)
+        _word(1, 0)
+        k = k + 1
+
+
+# The microphone's rate from the clock registers (Hz; 0: no clock): PLL4 as
+# in sai_model.ad's msa_fs; SAI1's root / (PRED + 1) / (PODF + 1) when
+# CSCMR1.SAI1_CLK_SEL is 2, its gate (CCGR5 CG9) on and GPR1 gives it as
+# MCLK 1; / ((DIV + 1) x 2) / 64.
+def mmi_fs(pll: uint32, num: uint32, denom: uint32, misc2: uint32, cscmr1: uint32, cs1cdr: uint32, ccgr5: uint32, gpr1: uint32) -> uint32:
+    if (pll & 0x11000) != 0 or (pll & 0x80002000) != 0x80002000 or denom == 0 or ((pll >> 19) & 3) != 2 or (misc2 & 0x808000) != 0:
+        return 0
+    if ((cscmr1 >> 10) & 3) != 2 or ((ccgr5 >> 18) & 3) != 3 or (gpr1 & 7) != 0:
+        return 0
+    f: uint64 = 24000000 * (cast[uint64](pll & 0x7F) * cast[uint64](denom) + cast[uint64](num))
+    d: uint64 = cast[uint64](((cs1cdr >> 6) & 7) + 1) * cast[uint64]((cs1cdr & 0x3F) + 1) * cast[uint64](((mmi_cr[2] & 0xFF) + 1) * 2) * 64 * cast[uint64](denom)
+    if f % d != 0:
+        return 0                        # (not exact: never here)
+    return cast[uint32](f / d)

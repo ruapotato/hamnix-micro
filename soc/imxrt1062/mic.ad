@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- an I2S MEMS microphone on the RT1062's SAI1 (docs/audio.md
+# A.12): the receiver as the clocks' master, 24-bit samples in the left one
+# of two 32-bit slots, by eDMA.
+#
+#   microphone --> SAI1 RDR[1] --eDMA channel 3 (DMAMUX source SAI1 RX), 32
+#   bits a request--> mic_buf, 2 x MIC_BLOCK words --interrupt at each
+#   half--> cap_in (drivers/audio/capture.ad)
+#
+# The clocks come from PLL4, as the output's do (soc/imxrt1062/mqs.ad,
+# pll4_get), through the same dividers: MCLK = 256 x fs, the bit clock 64 x
+# fs, so microphone and output run at one rate and never drift apart.  The
+# microphones this is for want a bit clock of 2.048 to 4.096 MHz, fs 32 to
+# 64 kHz: below MIC_RATE_MIN mic_start refuses (audio.ad keeps the output at
+# 44.1 kHz or more while the microphone runs).
+#
+# Data channel 1, not 0: channel 0's pin on the Teensy (8) is the panel's
+# reset.  mic_buf is in DTCM (never cached, reachable by the eDMA).  Nothing
+# here runs, and no pin is touched, before the first mic_start.  UNTESTED ON
+# HARDWARE, no microphone is wired: it runs against
+# tests/imxrt/models/sai_mic_model.ad and edma_model.ad.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt.sai import sai_mic_setup, sai_mic_enable, sai_mic_overflowed, sai_rx_stop, I2S_RDR
+from soc.imxrt.edma import edma_ring32_in, edma_start, edma_stop, edma_daddr, edma_ack
+from soc.imxrt1062.soc import CCM_BASE, IOMUXC_GPR_BASE, CCM_CSCMR1, ccm_gate_on, ccm_gate_off
+from soc.imxrt1062.lpm import IOMUXC_GPR_GPR1
+from soc.imxrt1062.mqs import pll4_get, pll4_put, PLL4_MIC, mp_n1, mp_n2, CCM_CS1CDR, DMA0_BASE, DMAMUX_BASE, CCM_GATE_DMA
+from drivers.audio.capture import cap_in, cap_hw_error
+
+SAI1_BASE: uint64 = 0x40384000
+DMA3_DMA19_IRQ: uint32 = 3
+DMA_SRC_SAI1_RX: uint32 = 19         # kDmaRequestMuxSai1Rx
+CCM_GATE_SAI1: uint32 = 0x0512       # kCLOCK_Sai1
+CCM_CSCMR1_SAI1_CLK_SEL: uint32 = 0xC00
+CCM_CSCMR1_SAI1_CLK_SEL_SHIFT: uint32 = 10
+CCM_CS1CDR_SAI1_CLK_PODF: uint32 = 0x3F
+CCM_CS1CDR_SAI1_CLK_PRED: uint32 = 0x1C0
+CCM_CS1CDR_SAI1_CLK_PRED_SHIFT: uint32 = 6
+IOMUXC_GPR_GPR1_SAI1_MCLK1_SEL: uint32 = 0x7
+MIC_CH: uint32 = 3                   # unchecked: policy, eDMA channel 3 (IRQ 3); 0 is the output's, 1 and 2 the call's
+MIC_DATA: uint32 = 1                 # unchecked: SAI1's receive data channel 1 (RDR[1]): the pad GPIO_B0_10, Teensy pin 6
+MIC_BLOCK: uint32 = 128              # unchecked: policy, samples a DMA half (2.9 ms at 44.1 kHz)
+MIC_RATE_MIN: uint32 = 32000         # unchecked: the microphones' least bit clock, 2.048 MHz / 64
+
+mic_buf: Array[256, uint32]          # 2 x MIC_BLOCK
+mic_on: uint32 = 0
+mic_irqs: uint64 = 0
+mic_pins_fn: Fn[int32]
+mic_pins_set: uint32 = 0
+
+
+# The board's pins (put in their functions at the first start).
+def mic_init(pins: Fn[int32]):
+    mic_pins_fn = pins
+    mic_pins_set = 1
+
+
+# Start at fs, or at the output's rate when that runs (one PLL4).  The rate
+# it runs at, or -22 (the rate) / -5 (PLL4 does not lock).  Thread context.
+def mic_start(fs: uint32) -> int32:
+    if mic_on != 0 or fs < MIC_RATE_MIN:
+        return -22
+    r: int32 = pll4_get(PLL4_MIC, fs)
+    if r < 0:
+        return r
+    if cast[uint32](r) < MIC_RATE_MIN:
+        pll4_put(PLL4_MIC)
+        return -22
+    if mic_pins_set != 0:
+        mic_pins_fn()
+    ccm_gate_on(CCM_GATE_DMA)
+    ccm_gate_off(CCM_GATE_SAI1)
+    v: uint32 = reg_rd(CCM_BASE + CCM_CSCMR1) & (0xFFFFFFFF ^ CCM_CSCMR1_SAI1_CLK_SEL)
+    reg_wr(CCM_BASE + CCM_CSCMR1, v | (2 << CCM_CSCMR1_SAI1_CLK_SEL_SHIFT))     # PLL4
+    c: uint32 = reg_rd(CCM_BASE + CCM_CS1CDR) & (0xFFFFFFFF ^ (CCM_CS1CDR_SAI1_CLK_PRED | CCM_CS1CDR_SAI1_CLK_PODF))
+    reg_wr(CCM_BASE + CCM_CS1CDR, c | ((mp_n1 - 1) << CCM_CS1CDR_SAI1_CLK_PRED_SHIFT) | (mp_n2 - 1))
+    reg_wr(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR1, reg_rd(IOMUXC_GPR_BASE + IOMUXC_GPR_GPR1) & (0xFFFFFFFF ^ IOMUXC_GPR_GPR1_SAI1_MCLK1_SEL))    # MCLK 1 is SAI1's own root
+    ccm_gate_on(CCM_GATE_SAI1)
+    sai_mic_setup(SAI1_BASE, MIC_DATA)
+    edma_ring32_in(DMA0_BASE, DMAMUX_BASE, MIC_CH, DMA_SRC_SAI1_RX, SAI1_BASE + I2S_RDR + cast[uint64](MIC_DATA) * 4, cast[uint64](&mic_buf[0]), 2 * MIC_BLOCK * 4)
+    mic_on = 1
+    edma_start(DMA0_BASE, MIC_CH)
+    sai_mic_enable(SAI1_BASE)
+    return r
+
+
+# Any context (a reader's close holds the file layer's lock): it waits at
+# most for the frame under way, 23 us.
+def mic_stop() -> int32:
+    irq: uint32 = cpu_irq_save()
+    if mic_on != 0:
+        mic_on = 0
+        sai_rx_stop(SAI1_BASE)
+        edma_stop(DMA0_BASE, DMAMUX_BASE, MIC_CH)
+        ccm_gate_off(CCM_GATE_SAI1)
+        pll4_put(PLL4_MIC)
+    cpu_irq_restore(irq)
+    return 0
+
+
+# eDMA channel 3 (IRQ 3): a half of mic_buf has been filled.
+def dma3_irq_handler():
+    irq: uint32 = cpu_irq_save()
+    mic_irqs = mic_irqs + 1
+    d: uint32 = edma_daddr(DMA0_BASE, MIC_CH)
+    if edma_ack(DMA0_BASE, MIC_CH) != 0:
+        cap_hw_error()
+    if mic_on != 0:
+        if sai_mic_overflowed(SAI1_BASE) != 0:
+            cap_hw_error()
+        # the channel writes the other half now
+        half: Ptr[uint32] = &mic_buf[0]
+        if cast[uint64](d) < cast[uint64](&mic_buf[0]) + cast[uint64](MIC_BLOCK) * 4:
+            half = &mic_buf[MIC_BLOCK]
+        cap_in(half, MIC_BLOCK)
+    cpu_irq_restore(irq)

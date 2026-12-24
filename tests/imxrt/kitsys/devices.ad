@@ -71,6 +71,9 @@
 #                      test that waits by the sound's clock; firstempty:
 #                      when (system ms) a tick of the bit clock first found
 #                      the FIFO empty and where the sink was ("-": never)
+#   /dev/model/out     write: the bytes go to the third UART's file as they
+#                      are (a recording, for the PC to read); not while
+#                      `capture` is on
 #   /dev/model/pcm     the call's sound: the modem's PCM side, a microphone
 #                      and the output's meter (tests/imxrt/kitsys/pcmkit.ad)
 #   /dev/model/battery PERCENT MILLIVOLTS charging|discharging|full ("-"
@@ -118,7 +121,11 @@ from tests.imxrt.models.sai_model import msa_tick, msa_fs, msa_mqs_ok, msa_out_f
 from tests.imxrt.models.edma_model import mdm_irq_fn, mdm_irq_set, mdm_irqs
 from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_irq, LE_RTS, LE_CTS, LE_DTR, LE_RI, LE_RESET, LE_POWER
 from drivers.battery import battery_start, BAT_UNKNOWN, BAT_NONE, BAT_CHARGING, BAT_DISCHARGING, BAT_FULL
-from tests.imxrt.kitsys.pcmkit import kpc_start, kpc_out, kpc_mic_tick, kpc_clock_set, kpc_sound_set, kpc_tick, kpc_tick_end
+from tests.imxrt.kitsys.pcmkit import kpc_start, kpc_out, kpc_mic_tick, kpc_clock_set, kpc_sound_set, kpc_sound, kpc_tick, kpc_tick_end, kpc_mic_clock
+from soc.imxrt1062.mic import mic_init, mic_start, mic_stop, mic_on
+from boards.teensy41.mic import t41_mic_pins
+from drivers.audio.capture import cap_init, cap_call_start, cap_call_stop
+from drivers.audio.call import call_mic
 from tests.imxrt.models.lpuart_model import mu_rx_inject, mu_irq, mu_tx_take, mu_kick_fn, mu_kick_set, mu_rx_lost
 
 panel_up: uint32 = 0
@@ -712,12 +719,14 @@ def _nvic_on(irq: uint32):
 
 # The eDMA model's channel interrupt: pend IRQ 14 (dma0_irq_handler) for
 # channel 0, 22 and 23 for channels 1 and 2 (the call's sound:
-# tests/imxrt/kitsys/pcmkit.ad).
+# tests/imxrt/kitsys/pcmkit.ad), 24 for channel 3 (the microphone).
 def _dma_irq(ch: uint32) -> int32:
     if ch == 1:
         mmio_write32(0xE000E200, cast[uint32](1) << 22)
     elif ch == 2:
         mmio_write32(0xE000E200, cast[uint32](1) << 23)
+    elif ch == 3:
+        mmio_write32(0xE000E200, cast[uint32](1) << 24)
     else:
         mmio_write32(0xE000E200, cast[uint32](1) << 14)
     return 0
@@ -737,6 +746,16 @@ def _au_out(v: uint32) -> int32:
     return 0
 
 
+def _out_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    k: uint64 = 0
+    while k < n:
+        while (mmio_read32(0x40006004) & 1) != 0:
+            k = k
+        mmio_write32(0x40006000, cast[uint32](buf[k]))
+        k = k + 1
+    return cast[int64](n)
+
+
 def _au_fs(rem: Ptr[uint64]) -> uint32:
     return msa_fs(reg_rd(0x400D8070), reg_rd(0x400D8080), reg_rd(0x400D8090), reg_rd(0x400D8170), reg_rd(0x400FC01C), reg_rd(0x400FC028), rem)
 
@@ -750,10 +769,12 @@ def model_timer_handler():
     n: uint32 = cast[uint32](kau_acc / cast[uint64](KAU_TICK_HZ))
     kau_acc = kau_acc % cast[uint64](KAU_TICK_HZ)
     e0: uint64 = msa_empty
-    kpc_tick()                          # the modem's PCM clock: this tick too (pcmkit.ad, One clock)
+    if kpc_sound != 0:
+        kpc_tick()                      # the modem's PCM clock: this tick too (pcmkit.ad, One clock)
     msa_tick(n)
-    kpc_mic_tick(n)                     # a call's microphone (pcmkit.ad) runs on the same clock
-    kpc_tick_end()
+    kpc_mic_tick()                      # the microphone (pcmkit.ad): the same clock
+    if kpc_sound != 0:
+        kpc_tick_end()
     if msa_empty != e0 and kau_e_at == 0:
         ph: uint64 = 0
         if mqs_on != 0:
@@ -768,11 +789,33 @@ def _k_start(rate: uint32) -> int32:
         rem: Array[1, uint64]
         kau_fs = _au_fs(&rem[0])
         kau_acc = 0
-        mmio_write32(0x40000000, 0)
-        mmio_write32(0x40000008, KAU_TIMER_HZ / KAU_TICK_HZ - 1)
-        mmio_write32(0x40000004, KAU_TIMER_HZ / KAU_TICK_HZ - 1)
-        mmio_write32(0x40000000, 9)     # ENABLE, IRQ enable
+        _tick_on()
         kpc_sound_set(1)
+    return r
+
+
+# The sound's one tick, for the output and the microphone: on with the first
+# of them (a second one finds it running), off with the last.
+def _tick_on():
+    if (mmio_read32(0x40000000) & 1) != 0:
+        return
+    mmio_write32(0x40000008, KAU_TIMER_HZ / KAU_TICK_HZ - 1)
+    mmio_write32(0x40000004, KAU_TIMER_HZ / KAU_TICK_HZ - 1)
+    mmio_write32(0x40000000, 9)         # ENABLE, IRQ enable
+
+
+def _k_mic_start(rate: uint32) -> int32:
+    r: int32 = mic_start(rate)
+    if r > 0:
+        kpc_mic_clock()
+        _tick_on()
+    return r
+
+
+def _k_mic_stop() -> int32:
+    r: int32 = mic_stop()
+    if kpc_sound == 0:
+        mmio_write32(0x40000000, 0)
     return r
 
 
@@ -781,7 +824,8 @@ def _k_start(rate: uint32) -> int32:
 # moved and every stop by a thread took mqs_stop's whole 0.5 s bound.)
 def _k_stop() -> int32:
     r: int32 = mqs_stop()
-    mmio_write32(0x40000000, 0)
+    if mic_on == 0:
+        mmio_write32(0x40000000, 0)
     kpc_sound_set(0)
     return r
 
@@ -937,6 +981,13 @@ def _audio_start():
     mmio_write32(0x40006008, 1)
     mqs_init(cast[uint64](&kau_dmabuf[0]), audio_fill)
     audio_init(cast[uint64](&kau_ring[0]), KAU_FRAMES, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX, _k_start, _k_stop)
+    # the microphone: the Teensy's driver and pins (boards/teensy41/mic.ad)
+    # on the SAI1 model
+    mic_init(t41_mic_pins)
+    cap_init(_k_mic_start, _k_mic_stop)
+    call_mic(cap_call_start, cap_call_stop)
+    _nvic_on(24)
+    devtree_add("model/out", 0, cast[uint64](&_out_wr), 0)
     _nvic_on(14)
     _nvic_on(8)
     devtree_add("model/audio", cast[uint64](&_audio_rd), cast[uint64](&_audio_wr), 0)

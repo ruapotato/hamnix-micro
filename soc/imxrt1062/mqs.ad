@@ -120,6 +120,12 @@ mp_num: uint32 = 0
 mp_denom: uint32 = 0
 mp_pll: uint64 = 0
 
+# who runs from PLL4 (pll4_get)
+PLL4_OUT: uint32 = 1                 # unchecked: policy, a bit of pll4_users: the output
+PLL4_MIC: uint32 = 2                 # unchecked: policy, ... the microphone
+pll4_users: uint32 = 0
+pll4_fs: uint32 = 0                  # the rate it is set for; 0: not running
+
 mqs_buf: Ptr[uint32]                 # 2 x MQS_BLOCK frames, L in the low 16 bits
 mqs_fill_fn: Fn[int32, Ptr[uint32], uint32]
 mqs_on: uint32 = 0
@@ -191,12 +197,31 @@ def mqs_rate_now() -> uint32:
     return cast[uint32]((f / (d * den) + 128) / 256)
 
 
-# PLL4 and the SAI3 clock root for fs.  0, -22 (rate), -5 (no lock).
-def _clock_set(fs: uint32) -> int32:
-    if mqs_clock_plan(fs) != 0:
+# PLL4 is shared: the output (SAI3, below) and the microphone (SAI1,
+# soc/imxrt1062/mic.ad) both divide it down, with the same two dividers, so
+# both run at the one rate it is set for.  A user takes it for a rate and
+# gets the rate it runs at: another user's, when one has it already (its
+# dividers cannot change under that one), else the rate asked for.  The
+# last user to give it back powers it down.  mp_* are the dividers' plan
+# for the rate returned.  -22 (rate), -5 (no lock).  Thread context, one
+# caller at a time (drivers/audio/audio.ad's au_slock); pll4_put from
+# anywhere.
+def pll4_get(user: uint32, fs: uint32) -> int32:
+    irq: uint32 = cpu_irq_save()
+    held: uint32 = 0
+    if (pll4_users & (0xFFFFFFFF ^ user)) != 0:
+        held = pll4_fs
+    if held == 0 and mqs_clock_plan(fs) != 0:
+        cpu_irq_restore(irq)
         return -22
+    pll4_users = pll4_users | user
+    if held != 0:
+        cpu_irq_restore(irq)
+        mqs_clock_plan(held)
+        return cast[int32](held)
+    pll4_fs = 0
+    cpu_irq_restore(irq)
     a: uint64 = CCM_ANALOG_BASE
-    ccm_gate_off(CCM_GATE_SAI3)
     # bypassed (on the crystal) while the dividers change, then powered,
     # locked, and the bypass taken away (PJRC's order)
     reg_wr(a + CCM_ANALOG_PLL_AUDIO, CCM_ANALOG_PLL_AUDIO_BYPASS | CCM_ANALOG_PLL_AUDIO_ENABLE | CCM_ANALOG_PLL_AUDIO_POWERDOWN | (2 << CCM_ANALOG_PLL_AUDIO_POST_DIV_SELECT_SHIFT) | (mp_div & CCM_ANALOG_PLL_AUDIO_DIV_SELECT))
@@ -208,15 +233,36 @@ def _clock_set(fs: uint32) -> int32:
         n = n + 1
         if n > PLL4_LOCK_SPINS:
             mqs_lock_fails = mqs_lock_fails + 1
+            pll4_put(user)
             return -5
     reg_wr(a + CCM_ANALOG_MISC2, reg_rd(a + CCM_ANALOG_MISC2) & (0xFFFFFFFF ^ (CCM_ANALOG_MISC2_AUDIO_DIV_LSB | CCM_ANALOG_MISC2_AUDIO_DIV_MSB)))
     reg_wr(a + CCM_ANALOG_PLL_AUDIO_CLR, CCM_ANALOG_PLL_AUDIO_BYPASS)
+    pll4_fs = fs
+    return cast[int32](fs)
+
+
+def pll4_put(user: uint32):
+    irq: uint32 = cpu_irq_save()
+    pll4_users = pll4_users & (0xFFFFFFFF ^ user)
+    if pll4_users == 0:
+        pll4_fs = 0
+        reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_AUDIO_SET, CCM_ANALOG_PLL_AUDIO_POWERDOWN)
+    cpu_irq_restore(irq)
+
+
+# PLL4 and the SAI3 clock root for fs.  The rate it is set for (fs, or the
+# microphone's), -22 (rate), -5 (no lock).
+def _clock_set(fs: uint32) -> int32:
+    ccm_gate_off(CCM_GATE_SAI3)
+    r: int32 = pll4_get(PLL4_OUT, fs)
+    if r < 0:
+        return r
     v: uint32 = reg_rd(CCM_BASE + CCM_CSCMR1) & (0xFFFFFFFF ^ CCM_CSCMR1_SAI3_CLK_SEL)
     reg_wr(CCM_BASE + CCM_CSCMR1, v | (2 << CCM_CSCMR1_SAI3_CLK_SEL_SHIFT))
     c: uint32 = reg_rd(CCM_BASE + CCM_CS1CDR) & (0xFFFFFFFF ^ (CCM_CS1CDR_SAI3_CLK_PRED | CCM_CS1CDR_SAI3_CLK_PODF))
     reg_wr(CCM_BASE + CCM_CS1CDR, c | ((mp_n1 - 1) << CCM_CS1CDR_SAI3_CLK_PRED_SHIFT) | ((mp_n2 - 1) << CCM_CS1CDR_SAI3_CLK_PODF_SHIFT))
     ccm_gate_on(CCM_GATE_SAI3)
-    return 0
+    return r
 
 
 # `buf`: 2 x MQS_BLOCK x 4 bytes the eDMA can read (the board's choice of
@@ -229,8 +275,11 @@ def mqs_init(buf: uint64, fill: Fn[int32, Ptr[uint32], uint32]):
 
 
 # Start at sample rate fs: the clocks, MQS, the SAI, the DMA (from a
-# silent buffer).  Returns the rate the registers give, or -22 / -5.
+# silent buffer).  Returns the rate the registers give, or -22 / -5: the
+# microphone's rate, whatever fs is, while that runs (pll4_get).
 def mqs_start(fs: uint32) -> int32:
+    if (pll4_users & PLL4_MIC) != 0 and pll4_fs != 0:
+        fs = pll4_fs
     if mqs_on != 0 and fs == mqs_fs:
         # still on, at this rate: ramping down, or about to (the output
         # stopped for the idle time and has a sound again before the ramp
@@ -258,8 +307,9 @@ def mqs_start(fs: uint32) -> int32:
     if mqs_on != 0:
         mqs_stop()
     rc: int32 = _clock_set(fs)
-    if rc != 0:
+    if rc < 0:
         return rc
+    fs = cast[uint32](rc)
     ccm_gate_on(CCM_GATE_MQS)
     ccm_gate_on(CCM_GATE_DMA)
     g: uint64 = IOMUXC_GPR_BASE
@@ -356,7 +406,7 @@ def _off():
     g: uint64 = IOMUXC_GPR_BASE
     reg_wr(g + IOMUXC_GPR_GPR2, reg_rd(g + IOMUXC_GPR_GPR2) & (0xFFFFFFFF ^ IOMUXC_GPR_GPR2_MQS_EN))
     ccm_gate_off(CCM_GATE_SAI3)
-    reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_AUDIO_SET, CCM_ANALOG_PLL_AUDIO_POWERDOWN)
+    pll4_put(PLL4_OUT)                  # (off, unless the microphone runs from it)
     mqs_rate = 0
 
 

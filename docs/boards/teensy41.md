@@ -50,10 +50,10 @@ translator, three lines towards the Teensy and one away.
 | 4 | GPIO_EMC_06 | TX_BCLK | in | 45 PCM_CLK | 2048 kHz, the card's |
 | 3 | GPIO_EMC_05 | TX_SYNC | in | 51 PCM_SYNC | 8 kHz, a pulse one clock long |
 | 5 | GPIO_EMC_08 | RX_DATA0 | in | 47 PCM_DOUT | what the other side says |
-| 2 | GPIO_EMC_04 | TX_DATA0 | out | 49 PCM_DIN | the microphone (silence on v1) |
+| 2 | GPIO_EMC_04 | TX_DATA0 | out | 49 PCM_DIN | the microphone (1b; silence without one) |
 | GND | | | | any GND | common with the translator and the card |
 
-- **Free on the kit**: not the panel's (8, 9, 26, 27, 38, 39, backlight 7),
+- **Free on the kit**: not the microphone's (6, 20, 21: 1b), the panel's (8, 9, 26, 27, 38, 39, backlight 7),
   the touch's and CardKB's I2C (18, 19), the card's socket, MQS (10, 12),
   the console (0, 1), LPUART5 and the modem's lines (30, 31, 34-37, 40,
   41) or the LED (13). Pin 33 (SAI2's MCLK) is not used: the card makes
@@ -72,6 +72,77 @@ translator, three lines towards the Teensy and one away.
   out every pin, or wires on the socket ([`../phone.md`](../phone.md) 13 C).
 - The first day with the card, step by step: [`../phone.md`](../phone.md)
   section 13 C.
+
+## 1b. The microphone (2026-12-23, not bought or wired yet)
+
+An I2S MEMS microphone on the Teensy's SAI1 receiver
+(`soc/imxrt1062/mic.ad`, the pins in `boards/teensy41/mic.ad`; checked
+against NXP's `fsl_iomuxc.h` and PJRC's pin table by
+`tests/imxrt/check_pins.py`). What it does: [`../audio.md`](../audio.md)
+A.12. Three signals and power, 3.3 V, no parts between:
+
+| Teensy pin | Pad | SAI1 | Direction | PUI board's pad | Adafruit 3421's pin |
+|--|--|--|--|--|--|
+| 21 | GPIO_AD_B1_11 | RX_BCLK | out | SCK | BCLK |
+| 20 | GPIO_AD_B1_10 | RX_SYNC | out | WS | LRCL |
+| 6 | GPIO_B0_10 | RX_DATA1 | in, 100 k down | DATA | DOUT |
+| 3.3V | | | | VDD | 3V |
+| GND | | | | GND, **L/R** and **CONFIG** | GND and **SEL** |
+
+- **L/R (SEL) to GND** puts it in the left slot, the one the driver takes:
+  at 3.3 V it records silence (`signal none`), and left open anything. **CONFIG to
+  GND** on the PUI board ("Pull to ground. The state of this pin is used
+  at power-up").
+- **3.3 V only**, never 5 V. Wires as short as the case allows (10 cm or
+  less: the bit clock is 2.8 MHz), GND beside SCK. If the board has no
+  capacitor at VDD, 0.1 uF from VDD to GND there. The 100 k pull-down the
+  datasheets ask for on DATA is the Teensy pin's own.
+- **The hole is on the back** (bottom port) of both boards: that side
+  faces out, not covered or glued over, and away from the loudspeaker.
+- **Why pin 6.** SAI1's usual input, pin 8 (PJRC's IN1), is the panel's
+  reset, and its other pad, pin 38, the panel's chip select. The RT1062's
+  SAI1 has four receive channels; channel 1 is on pin 6 (the pad's name in
+  `fsl_iomuxc.h` is `SAI1_TX_DATA03`: one pin, transmit channel 3 or
+  receive channel 1; its input's daisy chain is
+  `SAI1_RX_DATA1_SELECT_INPUT`, and PJRC's Audio library receives there,
+  `input_i2s_quad.cpp`). Channel 3 on pin 32 would do as well.
+- **Free**: 6, 20 and 21 are not the panel's (7, 8, 9, 26, 27, 38, 39), the
+  touch's and CardKB's (18, 19), the card's, MQS's (10, 12), the console's
+  (0, 1), the modem's (30, 31, 34-37, 40, 41), its PCM's (2-5), PSRAM's or
+  the LED's (13). Still free after it: 14-17, 22-25, 28, 29, 32, 33.
+- Pins 20 and 21 stay as they are until the first recording or call; then
+  they are clock outputs, also with no microphone wired.
+
+**Which microphone.** Seen on 2026-12-23; nothing bought:
+
+| | Part | Price | Stock that day | |
+|--|--|--|--|--|
+| **buy** | **PUI Audio DMM-4026-B-I2S-EB-R**, a 18 x 20 mm board with seven solder pads (2.5 mm apart, 0.9 mm holes) | $3.75 | [DigiKey](https://www.digikey.com/en/products/detail/pui-audio-inc/DMM-4026-B-I2S-EB-R/12315316): 241, status Active | 64 dB(A), 1.5 to 3.6 V, bit clock 2.048 to 4.096 MHz |
+| or | Adafruit 3421 (SPH0645LM4H), 16.7 x 12.7 mm, holes for a pin header | $6.95 | [Adafruit](https://www.adafruit.com/product/3421): in stock; [DigiKey](https://www.digikey.com/en/products/detail/adafruit-industries-llc/3421/6691114): 2,897, Active | 65 dB(A), the same clocks. The board is sold, but its **chip is obsolete** at DigiKey: these are the last |
+
+  Not the ICS-43434 (Adafruit 6049, $8.95, in stock): Adafruit's page says
+  the chip is discontinued. The driver works with any of the three.
+
+- **I2S, not PDM or analogue.** A PDM microphone (Adafruit 3492, $4.95)
+  needs only two wires, but its 1-bit stream must be filtered down in
+  software (as PJRC's `AudioInputPDM` does), more work for the processor
+  and more code than this whole driver, for the same sound. An analogue
+  one (an electret with a MAX9814) needs the ADC, a timer to pace it at
+  PLL4's rate, and a quiet supply beside a modem that sends in bursts. I2S gives
+  finished 24-bit samples over three wires.
+- **What only the hardware can tell**: both boards' microphones change
+  their data just after the bit clock's rising edge and the SAI samples on
+  that edge, so it takes the bit before the change: a full clock of setup,
+  and a hold time that is only the wires' and the chip's delay (7 ns or
+  more by the SPH0645's datasheet, not given in PUI's; what the RT1062's
+  input needs was not looked up). If recordings are loud noise instead of sound, look
+  there first. Then: the gain that suits a voice, the hiss, how much of
+  the loudspeaker it hears.
+
+First sound, at the shell: `rec -t 3 -o /sd/x.wav` while speaking: it ends
+with `peak N of 32767`, some thousands for a voice; `play /sd/x.wav`.
+`the microphone gives no signal`: L/R not at GND, DATA not on pin 6, or no
+3.3 V. [`../phone.md`](../phone.md) 13 C has it before a call.
 
 ## 2. Console wiring
 

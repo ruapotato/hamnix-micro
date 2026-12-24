@@ -74,6 +74,7 @@
         weak_handler dma0_irq_handler, 16
         weak_handler dma1_irq_handler, 16
         weak_handler dma2_irq_handler, 16
+        weak_handler dma3_irq_handler, 16
         weak_handler model_pcm_timer_handler, 16
         weak_handler model_timer_handler, 16
         weak_handler model_uart1_handler, 16

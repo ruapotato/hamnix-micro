@@ -1,0 +1,564 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- sound in: a microphone, for whoever reads /dev/audio and
+# for a phone call (docs/audio.md A.12).
+#
+# The board gives a source (cap_init: start(rate) -> the rate it runs at,
+# or a negative errno; stop()), which calls cap_in with blocks of raw
+# samples from its DMA interrupt: 32-bit words, a signed 24-bit sample in
+# the top bits, one channel (an I2S MEMS microphone's).  Each sample has the
+# microphone's DC offset taken off (a one-pole high-pass, 7 Hz at 44.1 kHz)
+# and the gain put on (`gain N` in /dev/audioctl), and is cut to 16 bits;
+# then it goes
+#
+#   to the call    drivers/audio/call.ad's call_up_in, while a call is on
+#   to each reader of /dev/audio: resampled to its rate, into its own ring
+#                  (0.7 s at 44.1 kHz), which cap_read empties.  A reader that
+#                  falls behind loses frames, counted (`overruns`): the
+#                  interrupt never waits, and what is in the ring stays
+#                  whole
+#
+# The source runs while there is a reader or a call and stops with the
+# last: at the close of its file, which the end of its process, killed or
+# not, brings.  A reader without an open file (the shell's redirections:
+# audio.ad's _key) is found ended by the interrupt.
+#
+# A microphone that is not there, or is wired wrong, gives one value for
+# ever: silence, at its rate, and nothing waits longer for it.  cap_dead
+# counts the samples in a row that did not change (a real one's last bits
+# never stand still) and /dev/audioctl says `signal none`.
+#
+# Board-independent; the Teensy's source is soc/imxrt1062/mic.ad.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from kernel.sched.core import WaitQueue, wq_init, wq_wait, wq_wake_all, thread_killed, current_thread, thread_by_tid, Thread, T_ZOMBIE, sched_now
+from mm.slab import palloc_in, pfree
+from mm.parena import PA_EXT
+from drivers.audio.call import call_up_in, call_nums
+from fs.devtree import dt_fail, DtOut, dt_c, dt_s
+
+CAP_NS: uint32 = 2                   # readers at once (= the dimension of cap_s)
+CAP_RING: uint32 = 32768             # samples in a reader's ring (a power of two; less when memory is short)
+CAP_RING_MIN: uint32 = 4096
+CAP_BLOCK: uint32 = 128              # samples taken at a time (= the dimension of cap_pcm)
+CAP_READ: uint32 = 1024              # a read of this many frames or fewer comes back full
+CAP_SETTLE_MS: uint32 = 50           # dropped after a start: a microphone's wake-up (20 to 50 ms)
+CAP_DC: uint32 = 10                  # the offset follows with a time constant of 2^10 samples (23 ms)
+CAP_DC_FAST: uint32 = 6              # ... 2^6 in the first half of the wake-up, 2^8 in the second
+CAP_QUIET_MS: uint64 = 1000          # a read gives up when no sample at all came for so long
+
+CS_USED: uint32 = 1
+CS_CLOSED: uint32 = 2                # its ring is to be given back
+CS_BUSY: uint32 = 4                  # a read is in it
+
+
+class CapStream:
+    key: uint64                      # as audio.ad's AuStream.key
+    flags: uint32
+    id: uint32
+    pid: uint32
+    rate: uint32
+    ring: Ptr[int16]
+    mask: uint32                     # samples in the ring - 1
+    head: uint32                     # free-running: the next sample to read
+    tail: uint32                     # ... to write
+    sub: uint32                      # bytes of the frame at head already read
+    want: uint32                     # a read waits for so many samples (0: none does)
+    # the resampler: 32.32 microphone samples a frame, and what is left of the
+    # frame being made; acc its sum so far (down) or prev the last sample (up)
+    step: uint64
+    pos: uint64
+    acc: int64
+    inv: int64
+    prev: int32
+    dropping: uint32                 # frames are being lost now (one overrun)
+    overruns: uint64
+    lost: uint64
+    got: uint64                      # frames put in its ring
+
+
+cap_s: Array[2, CapStream]
+cap_start_fn: Fn[int32, uint32]
+cap_stop_fn: Fn[int32]
+cap_set: uint32 = 0                  # the board has a microphone's interface
+cap_wq: WaitQueue
+cap_on: uint32 = 0                   # the source runs
+cap_rate: uint32 = 0                 # ... at this rate
+cap_call: uint32 = 0                 # a call takes the sound
+cap_next_id: uint32 = 1
+cap_vol: uint32 = 40                 # the gain, 0..100
+cap_gain: int32 = 41943              # cap_vol^2 / 10000 x 64, Q12 (40: x 10.2, +20 dB)
+cap_dc: int32 = 0                    # the offset, x 64
+cap_settle: uint32 = 0               # samples still to drop
+cap_settle0: uint32 = 0              # ... of so many
+cap_last: int32 = 0
+cap_dead: uint32 = 0                 # samples in a row equal to the one before
+cap_peak: int32 = 0                  # the loudest since /dev/audioctl was last read
+cap_blocks: uint32 = 0
+cap_taken: uint64 = 0                # samples since boot
+cap_overruns: uint64 = 0
+cap_errors: uint64 = 0
+cap_starts: uint64 = 0
+cap_pcm: Array[128, int16]
+
+
+def cap_init(start: Fn[int32, uint32], stop: Fn[int32]):
+    cap_start_fn = start
+    cap_stop_fn = stop
+    wq_init(&cap_wq)
+    cap_set = 1
+
+
+def cap_hw_error():
+    cap_errors = cap_errors + 1
+
+
+# The gain, a square law as the volumes': 100 is x 64 (+36 dB), 50 x 16,
+# 12 and 13 about x 1.  A microphone's full scale is 120 dB of sound: speech
+# at arm's length is 50 to 60 dB below it.
+def cap_set_gain(v: uint32):
+    if v > 100:
+        v = 100
+    cap_vol = v
+    cap_gain = cast[int32](v * v * 16384 / 625)
+
+
+# ---- the interrupt side ---------------------------------------------------------
+@noinline
+def _put(i: uint32, v: int32):
+    t: uint32 = cap_s[i].tail
+    if t - cap_s[i].head > cap_s[i].mask:
+        if cap_s[i].dropping == 0:
+            cap_s[i].dropping = 1
+            cap_s[i].overruns = cap_s[i].overruns + 1
+            cap_overruns = cap_overruns + 1
+        cap_s[i].lost = cap_s[i].lost + 1
+        return
+    cap_s[i].dropping = 0
+    cap_s[i].ring[t & cap_s[i].mask] = cast[int16](v)
+    cap_s[i].tail = t + 1
+    cap_s[i].got = cap_s[i].got + 1
+
+
+# n samples into reader i's ring at its rate.  Down: each frame is the mean
+# of the microphone's samples over its time (the fractions at both ends
+# weighed), a low-pass of sorts, so that what is above the new rate's half
+# is turned down, not only folded.  Up: linear interpolation, as the
+# mixer's.
+def _feed(i: uint32, p: Ptr[int16], n: uint32):
+    k: uint32 = 0
+    one: uint64 = 0x100000000
+    step: uint64 = cap_s[i].step
+    pos: uint64 = cap_s[i].pos
+    if step == 0:
+        return                          # (its rate is not worked out yet: the source is starting)
+    if step == one:
+        while k < n:
+            _put(i, cast[int32](p[k]))
+            k = k + 1
+        return
+    if step > one:
+        acc: int64 = cap_s[i].acc
+        inv: int64 = cap_s[i].inv
+        while k < n:
+            x: int64 = cast[int64](p[k])
+            k = k + 1
+            if pos > one:
+                acc = acc + x * 65536
+                pos = pos - one
+            else:
+                w: int64 = cast[int64](pos >> 16)       # the part of x that is still this frame's
+                acc = acc + x * w
+                _put(i, cast[int32]((acc * inv) >> 32))
+                acc = x * (65536 - w)
+                pos = pos + step - one
+        cap_s[i].acc = acc
+    else:
+        prev: int32 = cap_s[i].prev
+        while k < n:
+            cur: int32 = cast[int32](p[k])
+            k = k + 1
+            while pos < one:
+                f: int32 = cast[int32](pos >> 17)
+                _put(i, prev + (((cur - prev) * f) >> 15))
+                pos = pos + step
+            pos = pos - one
+            prev = cur
+        cap_s[i].prev = prev
+    cap_s[i].pos = pos
+
+
+# n raw words from the source (CAP_BLOCK or fewer).
+def cap_in(src: Ptr[uint32], n: uint32):
+    if cap_on == 0 or n > CAP_BLOCK:
+        return
+    cap_taken = cap_taken + cast[uint64](n)
+    dc: int32 = cap_dc
+    g: int64 = cast[int64](cap_gain)
+    sh: uint32 = CAP_DC
+    if cap_settle != 0:
+        sh = CAP_DC_FAST
+        if cap_settle < cap_settle0 / 2:
+            sh = CAP_DC_FAST + 2
+    last: int32 = cap_last
+    dead: uint32 = cap_dead
+    pk: int32 = cap_peak
+    k: uint32 = 0
+    while k < n:
+        x: int32 = cast[int32](src[k]) >> 8
+        if x == last:
+            dead = dead + 1
+        else:
+            dead = 0
+            last = x
+        e: int32 = x * 64 - dc
+        dc = dc + (e >> sh)
+        v: int32 = 0
+        y: int64 = (cast[int64](e >> 6) * g) >> 20      # Q12, and 24 bits to 16
+        if y > 32767:
+            v = 32767
+        elif y < -32768:
+            v = -32768
+        else:
+            v = cast[int32](y)
+        cap_pcm[k] = cast[int16](v)
+        if v < 0:
+            v = 0 - v
+        if v > pk:
+            pk = v
+        k = k + 1
+    if dead > 0x40000000:
+        dead = 0x40000000
+    cap_dc = dc
+    cap_last = last
+    cap_dead = dead
+    if cap_settle != 0:
+        if cap_settle > n:
+            cap_settle = cap_settle - n
+        else:
+            cap_settle = 0
+        return
+    cap_peak = pk
+    if cap_call != 0:
+        call_up_in(&cap_pcm[0], n)
+    wake: uint32 = 0
+    cap_blocks = cap_blocks + 1
+    i: uint32 = 0
+    while i < CAP_NS:
+        if (cap_s[i].flags & (CS_USED | CS_CLOSED)) == CS_USED:
+            _feed(i, &cap_pcm[0], n)
+            if cap_s[i].want != 0 and cap_s[i].tail - cap_s[i].head >= cap_s[i].want:
+                cap_s[i].want = 0
+                wake = 1
+            if (cap_blocks & 63) == 0 and (cap_s[i].key & 1) != 0 and _gone(cap_s[i].pid) != 0:
+                cap_s[i].flags = cap_s[i].flags | CS_CLOSED
+        i = i + 1
+    if wake != 0:
+        wq_wake_all(&cap_wq)
+    if (cap_blocks & 63) == 0:
+        cap_release()
+
+
+def _gone(pid: uint32) -> uint32:
+    t: Ptr[Thread] = thread_by_tid(pid)
+    if t == cast[Ptr[Thread]](0):
+        return 1
+    return cast[uint32](t[0].state == T_ZOMBIE)
+
+
+# ---- starting and stopping the source ----------------------------------------------
+def cap_readers() -> uint32:
+    n: uint32 = 0
+    i: uint32 = 0
+    while i < CAP_NS:
+        if (cap_s[i].flags & (CS_USED | CS_CLOSED)) == CS_USED:
+            n = n + 1
+        i = i + 1
+    return n
+
+
+# Stop the source when nobody takes its sound.  Any context.
+def cap_release():
+    irq: uint32 = cpu_irq_save()
+    if cap_on != 0 and cap_call == 0 and cap_readers() == 0:
+        cap_on = 0
+        cap_stop_fn()
+    cpu_irq_restore(irq)
+
+
+def _step_set(i: uint32):
+    if cap_rate == 0 or cap_s[i].rate == 0:
+        return
+    cap_s[i].step = (cast[uint64](cap_rate) << 32) / cast[uint64](cap_s[i].rate)
+    cap_s[i].pos = 0
+    if cap_s[i].step > 0x100000000:
+        cap_s[i].pos = cap_s[i].step
+    cap_s[i].inv = cast[int64](0x1000000000000 / cap_s[i].step)
+    cap_s[i].acc = 0
+    cap_s[i].prev = 0
+
+
+# Start it at `rate` (it may say another: the output's, when that runs).
+# The rate, or a negative errno.  With audio.ad's au_slock held: one caller
+# at a time.
+def cap_source_start(rate: uint32) -> int32:
+    if cap_set == 0:
+        return -19
+    if cap_on != 0:
+        return cast[int32](cap_rate)
+    cap_dc = 0
+    cap_last = 0
+    cap_dead = 0
+    cap_settle0 = rate * CAP_SETTLE_MS / 1000
+    cap_settle = cap_settle0
+    cap_on = 1                          # (before its first block)
+    r: int32 = cap_start_fn(rate)
+    if r <= 0:
+        cap_on = 0
+        cap_errors = cap_errors + 1
+        if r == 0:
+            return -5
+        return r
+    irq: uint32 = cpu_irq_save()
+    cap_rate = cast[uint32](r)
+    i: uint32 = 0
+    while i < CAP_NS:
+        _step_set(i)
+        i = i + 1
+    cpu_irq_restore(irq)
+    cap_starts = cap_starts + 1
+    cap_release()                       # (its user may have gone meanwhile)
+    return r
+
+
+# The call's microphone (call.ad's call_mic).
+def cap_call_start(rate: uint32) -> int32:
+    cap_call = 1
+    r: int32 = cap_source_start(rate)
+    if r < 0:
+        cap_call = 0
+    return r
+
+
+def cap_call_stop() -> int32:
+    cap_call = 0
+    cap_release()
+    return 0
+
+
+# ---- the readers --------------------------------------------------------------------
+# Give back the rings of readers that have ended.  Thread context, any lock
+# or none (it does not sleep).
+def cap_reap():
+    i: uint32 = 0
+    while i < CAP_NS:
+        irq: uint32 = cpu_irq_save()
+        ring: uint64 = 0
+        if (cap_s[i].flags & (CS_USED | CS_CLOSED | CS_BUSY)) == (CS_USED | CS_CLOSED):
+            ring = cast[uint64](cap_s[i].ring)
+            cap_s[i].flags = 0
+            cap_s[i].key = 0
+        cpu_irq_restore(irq)
+        if ring != 0:
+            pfree(ring)
+        i = i + 1
+
+
+def cap_find(key: uint64) -> int32:
+    i: uint32 = 0
+    while i < CAP_NS:
+        if (cap_s[i].flags & (CS_USED | CS_CLOSED)) == CS_USED and cap_s[i].key == key:
+            return cast[int32](i)
+        i = i + 1
+    return -1
+
+
+# The open file `key` was closed.
+def cap_close(key: uint64):
+    s: int32 = cap_find(key)
+    if s < 0:
+        return
+    irq: uint32 = cpu_irq_save()
+    cap_s[cast[uint32](s)].flags = cap_s[cast[uint32](s)].flags | CS_CLOSED
+    cap_s[cast[uint32](s)].key = 0
+    cpu_irq_restore(irq)
+    cap_release()
+    cap_reap()
+
+
+# A reader for `key` at `rate`: its slot, or a negative errno.  With
+# audio.ad's au_tlock held.  Nothing is taken until the source runs.
+def cap_open(key: uint64, pid: uint32, rate: uint32) -> int32:
+    if cap_set == 0:
+        return cast[int32](dt_fail(-19, "audio: no microphone on this board"))
+    cap_reap()
+    i: uint32 = 0
+    while i < CAP_NS and cap_s[i].flags != 0:
+        i = i + 1
+    if i == CAP_NS:
+        return cast[int32](dt_fail(-16, "audio: two programs record already"))
+    n: uint32 = CAP_RING
+    ring: uint64 = 0
+    while ring == 0 and n >= CAP_RING_MIN:
+        ring = palloc_in(cast[uint64](n) * 2, 32, PA_EXT)
+        if ring == 0:
+            n = n / 2
+    if ring == 0:
+        return cast[int32](dt_fail(-12, "audio: no memory to record into"))
+    cap_s[i].key = key
+    cap_s[i].id = cap_next_id
+    cap_next_id = cap_next_id + 1
+    cap_s[i].pid = pid
+    cap_s[i].rate = rate
+    cap_s[i].ring = cast[Ptr[int16]](ring)
+    cap_s[i].mask = n - 1
+    cap_s[i].head = 0
+    cap_s[i].tail = 0
+    cap_s[i].sub = 0
+    cap_s[i].want = 0
+    cap_s[i].dropping = 0
+    cap_s[i].overruns = 0
+    cap_s[i].lost = 0
+    cap_s[i].got = 0
+    _step_set(i)
+    irq: uint32 = cpu_irq_save()
+    cap_s[i].flags = CS_USED
+    cpu_irq_restore(irq)
+    return cast[int32](i)
+
+
+# `rate N` by process pid: its readers' frames have that rate from the next
+# read on (what is in the ring has the old one: dropped).  How many it has.
+def cap_retune(pid: uint32, rate: uint32) -> uint32:
+    n: uint32 = 0
+    i: uint32 = 0
+    while i < CAP_NS:
+        if (cap_s[i].flags & (CS_USED | CS_CLOSED)) == CS_USED and cap_s[i].pid == pid:
+            n = n + 1
+            irq: uint32 = cpu_irq_save()
+            if cap_s[i].rate != rate:
+                cap_s[i].rate = rate
+                cap_s[i].head = cap_s[i].tail
+                cap_s[i].sub = 0
+                _step_set(i)
+            cpu_irq_restore(irq)
+        i = i + 1
+    return n
+
+
+# Up to n bytes of reader i into buf: 16-bit stereo, the one microphone in
+# both channels.  A read of up to CAP_READ frames waits until it can be
+# filled; a longer one comes back with that many or more.  The bytes, or
+# -4 (interrupted, with nothing read), -5 (the source gives nothing).
+def cap_read(i: uint32, buf: Ptr[uint8], n: uint64) -> int64:
+    if n == 0:
+        return 0
+    irq: uint32 = cpu_irq_save()
+    while (cap_s[i].flags & CS_BUSY) != 0:  # (a dup or a fork reads: one at a time)
+        wq_wait(&cap_wq, 100)
+        if thread_killed() != 0:
+            cpu_irq_restore(irq)
+            return -4
+    cap_s[i].flags = cap_s[i].flags | CS_BUSY
+    want: uint32 = CAP_READ
+    if (n + cast[uint64](cap_s[i].sub) + 3) / 4 < cast[uint64](want):
+        want = cast[uint32]((n + cast[uint64](cap_s[i].sub) + 3) / 4)
+    r: int64 = 0
+    seen: uint64 = cap_taken
+    since: uint64 = sched_now()
+    while cap_s[i].tail - cap_s[i].head < want:
+        cap_s[i].want = want
+        wq_wait(&cap_wq, 100)
+        if thread_killed() != 0:
+            r = -4
+            break
+        if cap_taken != seen:
+            seen = cap_taken
+            since = sched_now()
+        elif sched_now() - since >= CAP_QUIET_MS:
+            r = dt_fail(-5, "audio: the microphone's interface gives no samples")
+            break
+    cap_s[i].want = 0
+    cpu_irq_restore(irq)
+    have: uint32 = cap_s[i].tail - cap_s[i].head
+    done: uint64 = 0
+    if r == 0:
+        ring: Ptr[int16] = cap_s[i].ring
+        mask: uint32 = cap_s[i].mask
+        h: uint32 = cap_s[i].head
+        sub: uint32 = cap_s[i].sub
+        while done < n and have > 0:
+            v: uint32 = cast[uint32](cast[int32](ring[h & mask])) & 0xFFFF
+            if sub == 0 and n - done >= 4:
+                buf[done] = cast[uint8](v & 255)
+                buf[done + 1] = cast[uint8](v >> 8)
+                buf[done + 2] = cast[uint8](v & 255)
+                buf[done + 3] = cast[uint8](v >> 8)
+                done = done + 4
+            else:
+                # a read that is not whole frames: byte by byte
+                buf[done] = cast[uint8]((v >> (8 * (sub & 1))) & 255)
+                done = done + 1
+                sub = sub + 1
+                if sub < 4:
+                    continue
+                sub = 0
+            h = h + 1
+            have = have - 1
+        cap_s[i].sub = sub
+        cap_s[i].head = h
+        r = cast[int64](done)
+    irq = cpu_irq_save()
+    cap_s[i].flags = cap_s[i].flags & (0xFFFFFFFF - CS_BUSY)
+    cpu_irq_restore(irq)
+    wq_wake_all(&cap_wq)
+    return r
+
+
+# ---- /dev/audioctl's part -------------------------------------------------------------
+# "in recording rate 44100 gain 40 peak 812 signal yes readers 1 overruns 0
+# errors 0 starts 1", then a line per reader: "reader 3 pid 12 rate
+# 16000 queued 100 overruns 0 lost 0 read 32000".  in: off, recording, or
+# none on a board without a microphone's interface; signal: none when the
+# last quarter of a second was one unchanging value ("-": not running).
+def cap_text(o: Ptr[DtOut]):
+    if cap_set == 0:
+        dt_s(o, "in none\n")
+        return
+    v: Array[6, int64]
+    if cap_on != 0:
+        dt_s(o, "in recording")
+    else:
+        dt_s(o, "in off")
+    v[0] = cast[int64](cap_rate)
+    v[1] = cast[int64](cap_vol)
+    v[2] = cast[int64](cap_peak)
+    cap_peak = 0                        # (since the last read)
+    call_nums(o, " rate  gain  peak ", &v[0])
+    sig: Ptr[uint8] = " signal yes"
+    if cap_on == 0:
+        sig = " signal -"
+    elif cap_dead >= cap_rate / 4:
+        sig = " signal none"
+    dt_s(o, sig)
+    v[0] = cast[int64](cap_readers())
+    v[1] = cast[int64](cap_overruns)
+    v[2] = cast[int64](cap_errors)
+    v[3] = cast[int64](cap_starts)
+    call_nums(o, " readers  overruns  errors  starts ", &v[0])
+    dt_c(o, 10)
+    i: uint32 = 0
+    while i < CAP_NS:
+        if (cap_s[i].flags & (CS_USED | CS_CLOSED)) == CS_USED:
+            q: uint32 = cap_s[i].tail - cap_s[i].head
+            v[0] = cast[int64](cap_s[i].id)
+            v[1] = cast[int64](cap_s[i].pid)
+            v[2] = cast[int64](cap_s[i].rate)
+            v[3] = cast[int64](q)
+            v[4] = cast[int64](cap_s[i].overruns)
+            v[5] = cast[int64](cap_s[i].lost)
+            call_nums(o, "reader  pid  rate  queued  overruns  lost ", &v[0])
+            v[0] = cast[int64](cap_s[i].got - cast[uint64](q))
+            call_nums(o, " read ", &v[0])
+            dt_c(o, 10)
+        i = i + 1

@@ -214,3 +214,43 @@ def sai_pcm_errors(base: uint64) -> uint32:
         reg_wr(base + I2S_RCSR, keep | (r & (I2S_TCSR_FEF | I2S_TCSR_SEF)))
         e = e + 1
     return e
+
+
+# ---- the receiver as an I2S microphone's master ----------------------------------
+# docs/audio.md A.12.  An I2S MEMS microphone is a slave: the receiver makes
+# its bit clock (RX_BCLK) and word select (RX_SYNC), 64 bit clocks a frame
+# (its two 32-bit slots, left then right), and takes the left one.  The
+# format is the I2S one, as PJRC's Audio library sets it (AudioOutputI2S::
+# config_i2s; MIT licence, register values): word select changes on the
+# clock's falling edge and data is sampled on its rising edge (BCP 1), word
+# select low for the left slot (FSP 1) and a bit clock ahead of the slot's
+# first bit (FSE 1).  The bit clock is MCLK / 4 (DIV 1) from MCLK 1, the
+# SAI's clock root: 256 x fs / 4.  UNTESTED ON HARDWARE: against
+# tests/imxrt/models/sai_mic_model.ad.
+I2S_TCR4_FSP: uint32 = 0x2           # frame sync active low
+SAI_MIC_RIGHT: uint32 = 0x2          # unchecked: RMR bit 1: word 1 (the right slot) masked, not put in the FIFO
+
+
+# Not enabled (sai_mic_enable).  ch: the data channel (RDR[ch]) the
+# microphone's data line is on.
+def sai_mic_setup(base: uint64, ch: uint32):
+    sai_rx_stop(base)
+    reg_wr(base + I2S_RMR, SAI_MIC_RIGHT)
+    reg_wr(base + I2S_RCR1, 0)                            # a DMA request for every word
+    reg_wr(base + I2S_RCR2, I2S_TCR2_BCD | I2S_TCR2_BCP | (1 << I2S_TCR2_MSEL_SHIFT) | 1)   # master, asynchronous, MCLK 1, DIV 1
+    reg_wr(base + I2S_RCR3, SAI_RCR3_RCE0 << ch)
+    reg_wr(base + I2S_RCR4, (1 << I2S_TCR4_FRSZ_SHIFT) | (31 << I2S_TCR4_SYWD_SHIFT) | I2S_TCR4_MF | I2S_TCR4_FSE | I2S_TCR4_FSP | I2S_TCR4_FSD)
+    reg_wr(base + I2S_RCR5, (31 << I2S_TCR5_WNW_SHIFT) | (31 << I2S_TCR5_W0W_SHIFT) | (31 << I2S_TCR5_FBT_SHIFT))
+
+
+def sai_mic_enable(base: uint64):
+    reg_wr(base + I2S_RCSR, I2S_RCSR_RE | I2S_TCSR_BCE | I2S_TCSR_FRDE)
+
+
+# 1 when the receive FIFO ran over since the last call (the flag is cleared).
+def sai_mic_overflowed(base: uint64) -> uint32:
+    r: uint32 = reg_rd(base + I2S_RCSR)
+    if (r & I2S_TCSR_FEF) == 0:
+        return 0
+    reg_wr(base + I2S_RCSR, (r & (I2S_RCSR_RE | I2S_TCSR_BCE | I2S_TCSR_FRDE)) | I2S_TCSR_FEF)
+    return 1

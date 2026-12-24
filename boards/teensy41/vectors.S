@@ -213,7 +213,8 @@ hmicro_vectors:
         .word   dma0_irq_handler        /* IRQ 0: eDMA channel 0 = audio (MQS) */
         .word   dma1_irq_handler        /* IRQ 1: eDMA channel 1 = a call's sound from the modem (soc/imxrt1062/pcm.ad) */
         .word   dma2_irq_handler        /* IRQ 2: eDMA channel 2 = a call's sound to the modem */
-        .rept   21                      /* IRQ 3..23                      */
+        .word   dma3_irq_handler        /* IRQ 3: eDMA channel 3 = the microphone (soc/imxrt1062/mic.ad) */
+        .rept   20                      /* IRQ 4..23                      */
         .word   irq_default_handler
         .endr
         .word   eia2_irq_handler        /* IRQ 24: LPUART5 = the modem's line, /dev/eia2 (boards/teensy41/modem.ad) */

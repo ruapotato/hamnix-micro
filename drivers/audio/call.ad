@@ -15,11 +15,11 @@
 #          interpolated from 8 kHz to the output's rate, at the call's
 #          volume, summed with whatever plays (the chime, a ring), which
 #          is turned down while the call lasts (call duck)
-#   up     a microphone (none on the v1 tablet: the board gives one with
-#          call_mic_set when it has one; A.12) --> call_up_in, a block at
-#          the output's rate --> a low-pass (47 taps, -3.5 dB at 3 kHz,
-#          -16 dB at 4 kHz, -60 dB from 5 kHz at 44.1 kHz in) and linear
-#          interpolation down to 8 kHz --> the up ring --> the modem.
+#   up     the microphone (drivers/audio/capture.ad, when the board has one:
+#          call_mic; A.12) --> call_up_in, a block at the output's rate -->
+#          a low-pass (47 taps, -3.5 dB at 3 kHz, -16 dB at 4 kHz, -60 dB
+#          from 5 kHz at 44.1 kHz in) and linear interpolation down to 8
+#          kHz --> the up ring --> the modem.
 #          Without a microphone, or muted, silence goes up.
 #
 # Two clocks: the modem's frames come at the network's time, the output and
@@ -108,7 +108,7 @@ call_errors: uint64 = 0              # the PCM driver's own (call_hw_error)
 call_pcm_start: Fn[int32]
 call_pcm_stop: Fn[int32]
 call_pcm_set: uint32 = 0
-call_mic_start: Fn[int32, uint32]    # (rate): it then calls call_up_in with blocks at that rate
+call_mic_start: Fn[int32, uint32]    # (rate): it then calls call_up_in with blocks at that rate, or at the one it returns (> 0)
 call_mic_stop: Fn[int32]
 call_mic_set: uint32 = 0
 
@@ -407,8 +407,14 @@ def call_output_rate(hw: uint32):
     call_hn = 0
     call_upos = cast[uint64](CALL_TAPS) << 32
     cpu_irq_restore(irq)
-    if call_mic_start(hw) < 0:
+    r: int32 = call_mic_start(hw)
+    if r < 0:
         call_mic_rate = 0
+    elif r > 0 and cast[uint32](r) != hw:
+        irq = cpu_irq_save()
+        call_mic_rate = cast[uint32](r)
+        call_ustep = 0
+        cpu_irq_restore(irq)
 
 
 # `call on` / `call off`.  0, or -5 when the board has no PCM interface.
@@ -465,7 +471,7 @@ def _ms(frames: int64) -> uint64:
 # The words of `names` with v's numbers after each word that ends in a
 # space (a negative one is written so: the ppm), as audio.ad's _nums.
 @noinline
-def _nums(o: Ptr[DtOut], names: Ptr[uint8], v: Ptr[int64]):
+def call_nums(o: Ptr[DtOut], names: Ptr[uint8], v: Ptr[int64]):
     i: uint32 = 0
     k: uint32 = 0
     while names[i] != 0:
@@ -500,7 +506,7 @@ def call_text(o: Ptr[DtOut]):
     v: Array[16, int64]
     v[0] = cast[int64](call_vol)
     v[1] = cast[int64](call_duck)
-    _nums(o, " rate 8000 vol  duck ", &v[0])
+    call_nums(o, " rate 8000 vol  duck ", &v[0])
     _onoff(o, " mute ", call_mute)
     dt_s(o, " mic ")
     if call_mic_rate != 0:
@@ -527,7 +533,7 @@ def call_text(o: Ptr[DtOut]):
     v[15] = cast[int64](call_pk_up)
     call_pk_dn = 0                      # (since the last read)
     call_pk_up = 0
-    _nums(o, " down  played  up  fill   ms   ppm   dry   over   errors  peak  ", &v[0])
+    call_nums(o, " down  played  up  fill   ms   ppm   dry   over   errors  peak  ", &v[0])
     dt_s(o, " sync ")
     if call_opt_early != 0:
         dt_s(o, "early")

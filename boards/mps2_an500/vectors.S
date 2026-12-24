@@ -76,7 +76,9 @@ hmicro_vectors:
                                            DMA channel 1 interrupt here (a
                                            call's sound from the modem)    */
         .word   dma2_irq_handler        /* IRQ 23 (weak): channel 2 (to it) */
-        .rept   8                       /* external interrupts 24..31     */
+        .word   dma3_irq_handler        /* IRQ 24 (weak): channel 3 (the
+                                           microphone)                     */
+        .rept   7                       /* external interrupts 25..31     */
         .word   irq_default_handler
         .endr
         .size hmicro_vectors, . - hmicro_vectors

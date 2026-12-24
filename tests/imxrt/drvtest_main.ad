@@ -43,6 +43,11 @@ from soc.imxrt1062.soc import clk_compute, clk_pfd, clk_regs, clk_freq, clk_uart
 from soc.imxrt1062.pcm import pcm_init, pcm_start, pcm_stop, dma1_irq_handler, dma2_irq_handler, pcm_rx_irqs, pcm_tx_irqs, pcm_dma_errors
 from drivers.audio.call import call_opt_early, call_opt_rise, call_init, call_mic, call_set, call_tick, call_mix, call_up_in, call_set_vol, call_on, call_mute, call_dt, call_dh, call_ut, call_uh, call_dppm, call_uppm, call_dint, call_uint, call_dry_dn, call_dry_up, call_over_dn, call_over_up, call_frames_dn, call_frames_up, call_errors, call_output_rate, call_mic_rate
 from tests.imxrt.models.sai_pcm_model import msp_reset, msp_frame, msp_cfg_ok, msp_tcsr, msp_rcsr, msp_tx_empty, msp_rx_full, msp_badcfg, msp_unserved, msp_tx_frames, msp_rx_frames, msp_rx_underflow, msp_tx_overflow
+from soc.imxrt1062.mic import mic_init, mic_start, mic_stop, mic_on, mic_irqs, dma3_irq_handler, MIC_BLOCK
+from soc.imxrt1062.mqs import pll4_users, pll4_fs
+from boards.teensy41.mic import t41_mic_pins
+from drivers.audio.capture import cap_init, cap_s, cap_call_start, cap_call_stop, cap_source_start, cap_release, cap_retune, cap_on, cap_rate, cap_set_gain, cap_dead, cap_errors, cap_taken, cap_peak, CS_USED
+from tests.imxrt.models.sai_mic_model import mmi_reset, mmi_tick, mmi_cfg_ok, mmi_fs, mmi_csr, mmi_cr, mmi_mr, mmi_word_fn, mmi_word_set, mmi_full, mmi_underflow, mmi_unserved, mmi_badcfg, mmi_frames
 from drivers.tty.lpuart_eia import lpuart_eia_add, lpuart_eia_mem, lpuart_eia_up, lpuart_eia_irq, lpuart_eia_take, lpuart_eia_put, lpuart_eia_flow, lpuart_eia_baud, le_overruns, le_dropped, le_errors, le_peak, le_throttled, le_rx_n, le_tx_n, le_rx_bytes, le_tx_bytes, le_irqs, LE_RXRING, LE_RTS, LE_CTS, LE_DTR, LE_RESET, LE_POWER
 
 LPUART6_T: uint64 = 0x40198000
@@ -905,6 +910,8 @@ def _pc_irq(ch: uint32) -> int32:
         dma1_irq_handler()
     elif ch == 2:
         dma2_irq_handler()
+    elif ch == 3:
+        dma3_irq_handler()
     else:
         dma0_irq_handler()
     return 0
@@ -1167,6 +1174,249 @@ def test_pcm():
     info("pcm: DMA interrupts, transmit", pcm_tx_irqs)
 
 
+# ---- the microphone: SAI1, the eDMA, drivers/audio/capture.ad -------------------------
+# The model's microphone gives a tone on a DC offset; the driver's interrupt
+# is taken at once.  A reader's ring is a static one here (the arena's, and
+# /dev/audio itself, are tested in the kit's system: tests/imxrt/kitrec.sh).
+mt_ring: Array[32768, int16]
+mt_mode: uint32 = 0                  # 0 the tone, 1 a value for ever, 2 a square wave of full scale
+mt_c: float64 = 0.0
+mt_y1: float64 = 0.0
+mt_y2: float64 = 0.0
+mt_off: int32 = 0
+mt_n: uint32 = 0
+MT_AMP: int32 = 250000               # x 10.24 / 256 (gain 40): 10000 of 16 bits
+# what a reader got: sign changes, peak, largest step, sum
+mt_x: uint32 = 0
+mt_pk: int32 = 0
+mt_jump: int32 = 0
+mt_least: int32 = 0                  # the smallest, of either sign
+mt_sum: int64 = 0
+
+
+def _mt_word() -> int32:
+    mt_n = mt_n + 1
+    if mt_mode == 1:
+        return mt_off
+    if mt_mode == 2:
+        if ((mt_n / 32) & 1) != 0:
+            return 8388607
+        return -8388608
+    y: float64 = mt_c * mt_y1 - mt_y2
+    mt_y2 = mt_y1
+    mt_y1 = y
+    return cast[int32](y) + mt_off
+
+
+# amplitude MT_AMP at the frequency with 2 cos(w) = c, sin(w) = sn
+def _mt_tone(c: float64, sn: float64):
+    mt_mode = 0
+    mt_c = c
+    mt_y2 = 0.0
+    mt_y1 = cast[float64](MT_AMP) * sn
+
+
+def _mt_fs() -> uint32:
+    return mmi_fs(reg_rd(0x400D8070), reg_rd(0x400D8080), reg_rd(0x400D8090), reg_rd(0x400D8170), reg_rd(0x400FC01C), reg_rd(0x400FC028), reg_rd(0x400FC07C), reg_rd(0x400AC004))
+
+
+def _mt_open(rate: uint32, samples: uint32):
+    cap_s[0].flags = 0
+    cap_s[0].key = 2
+    cap_s[0].pid = 1
+    cap_s[0].rate = 0
+    cap_s[0].ring = &mt_ring[0]
+    cap_s[0].mask = samples - 1
+    cap_s[0].head = 0
+    cap_s[0].tail = 0
+    cap_s[0].overruns = 0
+    cap_s[0].lost = 0
+    cap_s[0].got = 0
+    cap_s[0].dropping = 0
+    cap_s[0].flags = CS_USED
+    cap_retune(1, rate)
+
+
+def _mt_close():
+    cap_s[0].flags = 0
+    cap_release()
+
+
+def _mt_look(from_: uint32, n: uint32):
+    mt_x = 0
+    mt_pk = 0
+    mt_jump = 0
+    mt_least = 99999
+    mt_sum = 0
+    prev: int32 = cast[int32](mt_ring[from_ & cap_s[0].mask])
+    k: uint32 = 0
+    while k < n:
+        v: int32 = cast[int32](mt_ring[(from_ + k) & cap_s[0].mask])
+        if _pc_sgn(v) != _pc_sgn(prev):
+            mt_x = mt_x + 1
+        a: int32 = v - prev
+        if a < 0:
+            a = 0 - a
+        if a > mt_jump:
+            mt_jump = a
+        a = v
+        if a < 0:
+            a = 0 - a
+        if a > mt_pk:
+            mt_pk = a
+        if a < mt_least:
+            mt_least = a
+        mt_sum = mt_sum + cast[int64](v)
+        prev = v
+        k = k + 1
+
+
+# n frames, the reader keeping up (its ring still holds what it has read).
+def _mt_run(n: uint32):
+    while n >= 128:
+        mmi_tick(128)
+        cap_s[0].head = cap_s[0].tail
+        n = n - 128
+
+
+# 0.75 s of the 1000 Hz tone (the source at 44100) for a reader at `rate`,
+# the last half second looked at: the frames right to one, 1000 Hz, the
+# level within 2 % (lo: the least peak), no step a tone has not (nothing
+# lost or doubled between the DMA's halves), no offset left.
+def _mt_rate(rate: uint32, lo: int32) -> uint32:
+    _mt_tone(1.9797349455598832, 0.14199431795762676)
+    _mt_open(rate, 32768)
+    if cap_source_start(44100) != 44100:
+        return 0
+    mmi_tick(2304)                      # (the wake-up: 2205, whole blocks)
+    q: uint32 = cap_s[0].tail
+    _mt_run(33024)                      # 258 blocks
+    n: uint32 = cap_s[0].tail
+    want: uint32 = cast[uint32](cast[uint64](33024) * cast[uint64](rate) / 44100)
+    half: uint32 = rate / 2
+    _mt_look(n - half, half)
+    info("mic: a reader's rate", cast[uint64](rate))
+    info("mic: ... its frames of 33024 at 44100", cast[uint64](n))
+    info("mic: ... the tone's sign changes in half a second (1000)", cast[uint64](mt_x))
+    info("mic: ... its peak", cast[uint64](cast[uint32](mt_pk)))
+    info("mic: ... the largest step", cast[uint64](cast[uint32](mt_jump)))
+    step: int32 = cast[int32](68000000 / rate)      # 2 pi 1000 / rate x 10000, and a little
+    mean: int64 = mt_sum / cast[int64](half)
+    ok: uint32 = cast[uint32](q == 0 and n >= want - 1 and n <= want + 1 and mt_x >= 999 and mt_x <= 1001 and mt_pk >= lo and mt_pk <= 10200 and mt_jump <= step and mean >= -20 and mean <= 20)
+    _mt_close()
+    return ok & cast[uint32](cap_on == 0 and mic_on == 0)
+
+
+def test_mic():
+    msa_reset()
+    mdm_reset()
+    mmi_reset()
+    mmi_word_fn = _mt_word
+    mmi_word_set = 1
+    check(cast[uint32](cap_source_start(44100) == -19 and m_iomuxc[0x128 / 4] == 0 and m_iomuxc[0x164 / 4] == 0), "mic: a board without a microphone refuses (-19); pins 6, 20, 21 untouched before the first use")
+    mic_init(t41_mic_pins)
+    cap_init(mic_start, mic_stop)
+    check(cast[uint32](mic_start(31999) == -22 and mic_on == 0 and pll4_users == 0), "mic: a rate below 32 kHz (a bit clock under the microphones' 2.048 MHz) refused")
+    # alone
+    r: int32 = mic_start(44100)
+    check(cast[uint32](r == 44100 and _mt_fs() == 44100 and mmi_cfg_ok() == 1 and mmi_cr[3] == 0x20000 and mmi_mr == 2 and (mmi_csr & 0x90000001) == 0x90000001), "mic: SAI1's receiver as an I2S microphone's master at 44100 Hz by the model's own reading of the clocks (64 bit clocks a frame, BCP FSP FSE, two 32-bit words), data channel 1, the right slot masked; RE BCE FRDE on")
+    check(cast[uint32](mdm_erq == 8 and mdm_chcfg[3] == (0x80000000 | 19) and (m_ccm[0x7C / 4] & 0xC00C0) == 0xC00C0), "mic: eDMA channel 3 on, DMAMUX source 19 (SAI1 RX); SAI1's and the DMA's gates on")
+    check(cast[uint32](m_iomuxc[0x128 / 4] == 3 and m_iomuxc[0x124 / 4] == 3 and m_iomuxc[0x164 / 4] == 3 and m_iomuxc[0x590 / 4] == 1 and m_iomuxc[0x5A4 / 4] == 1 and m_iomuxc[0x598 / 4] == 1 and m_iomuxc[0x354 / 4] == 0x13000), "mic: pins 21, 20 and 6 are SAI1's RX_BCLK, RX_SYNC and RX_DATA1 (ALT3, their daisy chains), the data pin pulled down")
+    mic_stop()
+    check(cast[uint32]((mmi_csr & 0x80000000) == 0 and mdm_erq == 0 and (m_ccm[0x7C / 4] & 0xC0000) == 0 and (m_analog[0x70 / 4] & 0x1000) != 0 and pll4_users == 0), "mic: stopped: the receiver, its DMA channel, its gate and PLL4 off")
+    # one PLL4 with the output, at every rate both can have, started in either order
+    rem: Array[1, uint64]
+    bad: uint32 = 0
+    fs: uint32 = 32000
+    while fs <= 48000:
+        if mqs_start(fs) != cast[int32](fs) or mic_start(48000) != cast[int32](fs) or _mt_fs() != fs or au_fs_model(&rem[0]) != fs or rem[0] != 0:
+            bad = bad + 1
+        mqs_stop()
+        if _mt_fs() != fs:              # the output's stop leaves the microphone its clock
+            bad = bad + 1
+        if mqs_start(22050) != cast[int32](fs) or au_fs_model(&rem[0]) != fs or _mt_fs() != fs:
+            bad = bad + 1
+        mic_stop()
+        if au_fs_model(&rem[0]) != fs:  # ... and the other way
+            bad = bad + 1
+        mqs_stop()
+        if (m_analog[0x70 / 4] & 0x1000) == 0 or pll4_users != 0:
+            bad = bad + 1
+        fs = fs + 25
+    check(cast[uint32](bad == 0), "mic: output and microphone from one PLL4 at 641 rates from 32000 to 48000 Hz: both exactly at the first one's rate, neither's stop takes the other's clock, the last one's powers PLL4 down")
+    r = mqs_start(22050)
+    r2: int32 = mic_start(44100)
+    check(cast[uint32](r == 22050 and r2 == -22 and pll4_users == 1 and au_fs_model(&rem[0]) == 22050), "mic: with the output at 22050 Hz the microphone refuses and leaves it alone (drivers/audio/audio.ad starts the output again at 44.1 kHz first)")
+    mqs_stop()
+    # what a reader gets
+    mt_off = 300000
+    cap_set_gain(40)
+    check(_mt_rate(44100, 9800), "mic: a 1000 Hz tone of 250000 in 24 bits on an offset of 300000: a reader at 44100 gets it at 1000 Hz and 10000 (gain 40: x 10.24), without the offset and without the microphone's first 50 ms")
+    check(_mt_rate(48000, 9800), "mic: a reader at 48000: the same (interpolated)")
+    check(_mt_rate(16000, 9700), "mic: a reader at 16000: the same (averaged down)")
+    check(_mt_rate(8000, 9300), "mic: a reader at 8000: the same, within 7 % (the averaging takes 2.6 % there)")
+    # aliasing: 6 kHz into a reader at 8 kHz folds to 2 kHz, turned down
+    _mt_tone(1.3126556142070365, 0.7544758509208144)
+    _mt_open(8000, 32768)
+    cap_source_start(44100)
+    mmi_tick(22016)
+    _mt_look(1000, 2000)
+    info("mic: a 6 kHz tone of 10000 folded into a reader at 8 kHz: its peak", cast[uint64](cast[uint32](mt_pk)))
+    check(cast[uint32](mt_pk <= 3600), "mic: ... a 6 kHz tone, which 8 kHz cannot hold, is turned down 9 dB (its fold)")
+    _mt_close()
+    # full scale is cut, not wrapped
+    mt_mode = 2
+    _mt_open(44100, 32768)
+    cap_source_start(44100)
+    mmi_tick(22016)
+    _mt_look(8000, 4096)
+    check(cast[uint32](mt_pk == 32768 and mt_least == 32767 and mt_x == 128), "mic: a full-scale square wave is cut to 16 bits, its signs kept")
+    _mt_close()
+    # no microphone: the line stands at 0, or at 1
+    mt_mode = 1
+    mt_off = 0
+    _mt_open(44100, 32768)
+    cap_source_start(44100)
+    _mt_run(22016)
+    _mt_look(0, 16384)
+    z: uint32 = cast[uint32](mt_pk == 0 and cap_dead >= 11025 and cap_s[0].tail > 19000)
+    mt_off = -1
+    mmi_tick(256)
+    z = z & cast[uint32](cap_dead < 11025)
+    _mt_run(22016)
+    _mt_look(cap_s[0].tail - 16384, 16384)
+    check(z & cast[uint32](mt_pk == 0 and cap_dead >= 11025), "mic: nothing wired (0 for ever, then all ones): silence at its rate, seen as no signal")
+    _mt_close()
+    # the half the DMA has just filled, not the one it fills now
+    mt_off = 0
+    _mt_open(44100, 32768)
+    cap_source_start(44100)
+    _mt_run(4096)
+    q0: uint32 = cap_s[0].tail
+    mmi_tick(100)
+    mt_off = 500000                     # its last 28 samples
+    mmi_tick(28)
+    _mt_look(q0, 128)
+    check(cast[uint32](cap_s[0].tail == q0 + 128 and mt_ring[q0 + 99] == 0 and mt_ring[q0 + 100] > 19000), "mic: a block is handed on when its last sample is in, the samples in their places")
+    _mt_close()
+    # a reader that falls behind
+    _mt_tone(1.9797349455598832, 0.14199431795762676)
+    _mt_open(44100, 4096)
+    cap_source_start(44100)
+    mmi_tick(2304 + 4096 + 1024)
+    ov: uint32 = cast[uint32](cap_s[0].overruns == 1 and cap_s[0].lost == 1024 and cap_s[0].tail == 4096)
+    _mt_look(0, 4096)
+    ov = ov & cast[uint32](mt_jump <= 1542)
+    cap_s[0].head = 2048
+    mmi_tick(1024)
+    ov = ov & cast[uint32](cap_s[0].overruns == 1 and cap_s[0].lost == 1024 and cap_s[0].tail == 5120)
+    mmi_tick(2048)
+    check(ov & cast[uint32](cap_s[0].overruns == 2 and cap_s[0].lost == 2048), "mic: a reader's full ring: the frames that find no room are lost and counted (1024 of an overrun, then 1024 of another), what is in it stays whole")
+    _mt_close()
+    check(cast[uint32](mmi_full == 0 and mmi_underflow == 0 and mmi_unserved == 0 and mmi_badcfg == 0 and cap_errors == 0 and mic_irqs == cap_taken / 128 and mdm_unrouted == 0 and mdm_unsupported == 0), "mic: the FIFO never full, every DMA request served, an interrupt per 128 samples, no error")
+    info("mic: samples taken", cap_taken)
+
+
 def main() -> int32:
     kputs("\nHamnix Micro i.MX RT driver test (register models, QEMU mps2-an500)\n")
     test_lpuart()
@@ -1177,6 +1427,7 @@ def main() -> int32:
     test_lpspi()
     test_mqs()
     test_pcm()
+    test_mic()
     test_trng()
     test_snvs()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")

@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro board: Teensy 4.1, an I2S MEMS microphone on SAI1
+# (soc/imxrt1062/mic.ad, drivers/audio/capture.ad; docs/audio.md A.12, the
+# wiring table in docs/boards/teensy41.md 1b).
+#
+# UNTESTED ON HARDWARE: no microphone is wired yet.
+#
+#   pin 21  BCLK1  SAI1_RX_BCLK  -> the microphone's bit clock (SCK, BCLK), 64 x the rate
+#   pin 20  LRCLK1 SAI1_RX_SYNC  -> its word select (WS, LRCL)
+#   pin 6   IN1B   SAI1_RX_DATA1 <- its data (DATA, SD, DOUT)
+#   3.3 V, GND; its L/R (SEL) to GND: the left slot
+#
+# SAI1's first data input, pin 8 (IN1), is the panel's reset.  Pin 6 is its
+# second: the pad's name in NXP's fsl_iomuxc.h is SAI1_TX_DATA03, one pin
+# of the RT1062's that is transmit channel 3 or receive channel 1; its
+# input's daisy chain (0x401F8598) is SAI1_RX_DATA1_SELECT_INPUT, and
+# PJRC's Audio library receives there (input_i2s_quad.cpp).  Pins 6, 20 and
+# 21 are free on the kit and the modem's wiring.  Untouched until the first
+# recording or call.
+
+from soc.imxrt.iomuxc import iomuxc_pin
+from soc.imxrt1062.soc import nvic_enable
+from soc.imxrt1062.mic import mic_init, mic_start, mic_stop, DMA3_DMA19_IRQ
+from drivers.audio.capture import cap_init, cap_call_start, cap_call_stop
+from drivers.audio.call import call_mic
+
+T41_MIC: uint32 = 1                 # 0: no microphone (/dev/audio cannot be read, a call sends silence)
+PAD_MIC_OUT: uint32 = 0x000B0       # pad: DSE=6 SPEED=2 (as the MQS pins)
+PAD_MIC_IN: uint32 = 0x13000        # pad: HYS PKE PUE PUS=0; 100k down: the line in the slot the microphone leaves alone, and silence without one
+
+
+def t41_mic_pins() -> int32:
+    iomuxc_pin(0x401F8128, 0x3, 0x401F8590, 0x1, 0x401F8318, PAD_MIC_OUT, 0)   # IOMUXC_GPIO_AD_B1_11_SAI1_RX_BCLK, Teensy pin 21
+    iomuxc_pin(0x401F8124, 0x3, 0x401F85A4, 0x1, 0x401F8314, PAD_MIC_OUT, 0)   # IOMUXC_GPIO_AD_B1_10_SAI1_RX_SYNC, Teensy pin 20
+    iomuxc_pin(0x401F8164, 0x3, 0x401F8598, 0x1, 0x401F8354, PAD_MIC_IN, 0)    # IOMUXC_GPIO_B0_10_SAI1_TX_DATA03, Teensy pin 6
+    return 0
+
+
+# After audio_init.
+def t41_mic_add():
+    if T41_MIC == 0:
+        return
+    mic_init(t41_mic_pins)
+    cap_init(mic_start, mic_stop)
+    call_mic(cap_call_start, cap_call_stop)
+    nvic_enable(DMA3_DMA19_IRQ, 0x80)

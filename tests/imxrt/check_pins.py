@@ -6,7 +6,7 @@
     python3 -I tests/imxrt/check_pins.py NXP_DIR [PJRC_CORE_PINS_H]
 
   * every iomuxc_pin(...) call in boards/teensy41/board.ad, devices.ad,
-    panel.ad and modem.ad names an
+    panel.ad, modem.ad and mic.ad names an
     fsl_iomuxc.h macro in its comment, and its five numbers are that macro's;
   * the pad of that macro is the pad PJRC's Teensy 4.1 pin table gives for
     the Teensy pin named in the comment (tests/imxrt/teensy41_pins.txt; with
@@ -56,7 +56,7 @@ def main(argv):
     else:
         print('[pins] note: PJRC core_pins.h not given; the committed pin table is used as it is')
     # every file of the port that muxes pins: the board, its devices, PSRAM
-    board = ''.join(open(os.path.join(ROOT, f)).read() for f in ('boards/teensy41/board.ad', 'boards/teensy41/devices.ad', 'boards/teensy41/panel.ad', 'boards/teensy41/modem.ad', 'soc/imxrt1062/psram.ad'))
+    board = ''.join(open(os.path.join(ROOT, f)).read() for f in ('boards/teensy41/board.ad', 'boards/teensy41/devices.ad', 'boards/teensy41/panel.ad', 'boards/teensy41/modem.ad', 'boards/teensy41/mic.ad', 'soc/imxrt1062/psram.ad'))
     # pad constants
     masks = dict((k[len('IOMUXC_SW_PAD_CTL_PAD_'):-len('_MASK')], v) for k, v in h.macros.items()
                  if k.startswith('IOMUXC_SW_PAD_CTL_PAD_') and k.endswith('_MASK'))

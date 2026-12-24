@@ -242,7 +242,9 @@ def main(argv):
     d1, d2 = hdr.irqs['DMA1_DMA17_IRQn'], hdr.irqs['DMA2_DMA18_IRQn']
     check(vec[16 + d1] == syms['dma1_irq_handler'] | 1 and vec[16 + d2] == syms['dma2_irq_handler'] | 1 and syms['dma1_irq_handler'] != syms['irq_default_handler'],
           'IRQ %d and %d (DMA1_DMA17_IRQn, DMA2_DMA18_IRQn) are the call\'s PCM DMA handlers (soc/imxrt1062/pcm.ad)' % (d1, d2))
-    others = set(vec[16 + i] for i in range(nvec - 16) if i not in (irq, girq, dma, uirq, mirq, d1, d2))
+    d3 = hdr.irqs['DMA3_DMA19_IRQn']
+    check(vec[16 + d3] == syms['dma3_irq_handler'] | 1 and syms['dma3_irq_handler'] != syms['irq_default_handler'], 'IRQ %d (DMA3_DMA19_IRQn) is the microphone\'s DMA handler (soc/imxrt1062/mic.ad)' % d3)
+    others = set(vec[16 + i] for i in range(nvec - 16) if i not in (irq, girq, dma, uirq, mirq, d1, d2, d3))
     check(others == {syms['irq_default_handler'] | 1}, 'every other interrupt goes to irq_default_handler (reported as unexpected)')
 
     # ---- HEX file

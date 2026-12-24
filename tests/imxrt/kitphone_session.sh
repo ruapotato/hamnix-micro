@@ -178,14 +178,21 @@ mlog '^sent +15551112222 the quick brown fox'
 modem 'sms +15551112222 caf\u00e9 d\u00e9j\u00e0 vu \U0001F600 ok'
 sh 'sleep 5'
 frame kp-utf8
-# ---- a conversation longer than the screen: a flick down shows older messages
+# ---- a conversation longer than the screen follows the finger (2026-12-24;
+# until then a flick moved it three messages when the finger lifted): 30
+# pixels down with the finger still on it, let go at rest 66 pixels down
+# (three messages older), then flung: it runs on to the oldest message
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do modem "sms +15551112222 number $i"; sleep 0.4; done
 sh 'sleep 8; echo kp-count; grep -c . /phone/sms/log'
 frame kp-many
-touch_ swipe 160 100 160 220 6 20
-sh 'sleep 1'
+sh 'echo down 160 100 > /dev/model/touch; sleep 0.2; echo move 160 118 > /dev/model/touch; sleep 0.2; echo move 160 130 > /dev/model/touch; sleep 0.4'
+frame kp-drag
+sh 'echo move 160 166 > /dev/model/touch; sleep 0.4; echo up > /dev/model/touch; sleep 0.5'
 frame kp-older
-# ---- more conversations than the screen has rows: a flick up moves the list
+touch_ swipe 160 100 160 220 6 20
+sh 'sleep 1.5'
+frame kp-flung
+# ---- more conversations than the screen has rows: the list follows the finger to its end
 touch_ tap 26 41
 for i in 1 2 3 4 5 6 7 8 9; do modem "sms +1555000010$i hello $i"; sleep 0.4; done
 sh 'sleep 8'

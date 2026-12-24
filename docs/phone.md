@@ -575,8 +575,8 @@ section 6e has the layout and the pictures. Both are files' users: they read
 `/phone/ctl`, `/phone/sms/send` and `/phone/sms/ctl`.
 
 - **Phone**: a keypad (a number is typed and dialled), the recent calls
-  (the last 32, seven on the screen, a flick moves them; a tap puts the
-  number on the keypad), and while a call is up the call: the name or
+  (the last 32, seven on the screen, the list follows the finger; a tap
+  puts the number on the keypad), and while a call is up the call: the name or
   number, the time, Mute, Keys (DTMF), Speaker, and the red button. An
   **Airplane** button beside the signal (`airplane on|off`). **Name** beside
   a typed number gives it a name (in Messages, which has the keyboard).
@@ -596,9 +596,10 @@ section 6e has the layout and the pictures. Both are files' users: they read
   `Call  Ada  0:42  - tap to return`; a tap on it brings the call's screen
   back.
 - **Messages**: the conversations, the newest first, with their unread
-  counts, eight on the screen and a flick for the rest (from
-  `/phone/sms/threads`); a conversation as bubbles, a flick down for
-  older ones (their places from `/phone/sms/thread`); the text being
+  counts, eight on the screen, the list following the finger (from
+  `/phone/sms/threads`); a conversation as bubbles that follow the
+  finger, older ones read as they come into view (their places from
+  `/phone/sms/thread`); the text being
   written on up to three rows, with what it takes beside it (`152/160  1
   SMS`, `170/306  2 SMS`: the device's own plan of the message, section
   5), 459 characters at most; New, for a number typed.
@@ -902,8 +903,7 @@ the message store reused before its clearing was confirmed.
   the application note at hand does not have; assisted start (the note's
   `AT+QGPS=2` and its SUPL and XTRA commands), the speed and course the
   line also carries, the system's clock from the satellites, a map.
-- **flick**: lists that follow the finger while it moves (they move when
-  it lifts: a flick, not a drag), conference calls and holding a call, the
+- **flick**: conference calls and holding a call, the
   ring silenced by a key, a ring tone from a file, a softer sound for a
   call that waits (it rings as a call does), a contacts list of its own
   (names are given from a conversation or the keypad; the file is plain

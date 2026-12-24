@@ -6,21 +6,25 @@
 #   fm_open()            the app comes to the front
 #   fm_changed()         a message came or went: read again at the next draw
 #   fm_draw(x0, y0, focus, h)   h: the window's height above the keyboard
-#   fm_tap / fm_key / fm_kb / fm_sub / fm_scroll(dy)
+#   fm_tap / fm_key / fm_kb / fm_sub
+#   fm_list(y, h)        the scroller of the list at window row y (flick
+#                        gives it the finger: lib/flick/scroll.ad), or nothing
 #   fm_call              a number the user asked to call (flick dials it
 #                        through the Phone app and clears it)
 #   fm_name(number)      the name line for a number (asked from the Phone app)
 #
 # Two views.  The conversations: /phone/sms/threads, phoned's list of them
 # (the newest first, each with its last message's beginning and its count of
-# unread ones), eight rows on the screen, a flick moves them; "New" begins a
-# message to a number typed.  A conversation: phoned gives the places of its
-# messages in the log (a number written to /phone/sms/thread, the places
-# read back), and the FM_MSG that are on the screen are read from
-# /phone/sms/log at those places: a log of a thousand messages is not read
-# through here.  Bubbles (theirs left, ours right; one that waits to be
-# sent dimmed, one that was not sent red), the newest at the bottom; a
-# flick down shows older ones.  Under them the text being written, up to
+# unread ones), eight rows on the screen, the list follows the finger; "New"
+# begins a message to a number typed.  A conversation: phoned gives the
+# places of its messages in the log (a number written to /phone/sms/thread,
+# the places read back), and the ones on the screen (FM_MSG at most, as
+# many as fill it and FM_POOL holds) are read from /phone/sms/log at those
+# places: a log of a thousand messages is not read through here.  Bubbles
+# (theirs left, ours right; one that waits to be sent dimmed, one that was
+# not sent red), the newest at the bottom; they follow the finger by the
+# pixel, older ones read as they come into view (_norm), and run on after a
+# fling.  Under them the text being written, up to
 # three rows of it, with what it takes ("152/160  1 SMS") beside Send.
 # Opening a conversation marks its messages read.  Enter sends.
 #
@@ -32,7 +36,8 @@
 # and the punctuation of messages; anything else (an emoji) is a hollow box,
 # one cell wide.  Rows are counted in characters, not bytes.
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, slen, sb_sc
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn
+from lib.flick.scroll import Scroll, sl_range, sl_bar
 from lib.phone.client import ph_mount, ph_write, ph_err
 from lib.phone.contacts import ct_load, ct_find, ct_put
 from lib.phone.pdu import pdu_plan, pl_ucs2, pl_units
@@ -53,8 +58,13 @@ FM_DIM: uint32 = 0x888899
 
 FM_CONV: uint32 = 24                # conversations kept (phoned gives no more)
 FM_ROWS: uint32 = 8                 # ... of them on the screen
-FM_MSG: uint32 = 8                  # messages of a conversation read at a time
+FM_MSG: uint32 = 24                 # messages of a conversation held at a time (the lowest on the screen first)
+FM_POOL: uint32 = 4800              # ... their texts, one after the other: eight of the longest
+FM_TALL: int32 = 700                # ... and no more than fill the screen and the one bubble pushed below it
 FM_MTEXT: uint32 = 600              # a message's text kept for its bubble: 13 rows of 46 characters, as UTF-8
+FM_LIST_Y: int32 = 50               # the conversations' box in the window, and a row's height
+FM_LIST_H: int32 = 400
+FM_ROW_H: int32 = 50
 FM_COLS: uint32 = 46
 FM_MROWS: uint32 = 13
 FM_OFF: uint32 = 128
@@ -69,7 +79,7 @@ fm_ctext: Array[1248, uint8]        # 24 x 52
 fm_cflag: Array[24, uint8]
 fm_cunread: Array[24, uint16]
 fm_nc: uint32 = 0
-fm_cscroll: uint32 = 0
+fm_csc: Scroll                      # the conversations' place (lib/flick/scroll.ad: it follows the finger, and is flung)
 fm_peer: Array[24, uint8]           # the conversation open
 fm_pname: Array[24, uint8]
 fm_newto: uint32 = 0                # ... its number is being typed (a new message)
@@ -77,10 +87,22 @@ fm_naming: uint32 = 0               # ... its name is being typed
 fm_nm: Array[32, uint8]
 fm_off: Array[128, uint32]          # where its messages are in the log, the oldest first
 fm_noff: uint32 = 0
-fm_mscroll: uint32 = 0              # messages back from the newest
-fm_mflag: Array[8, uint8]           # the ones read: 0 the newest shown
-fm_mtext: Array[4800, uint8]        # 8 x 600
+fm_mscroll: uint32 = 0              # messages back from the newest: the lowest one held
+fm_mpx: int32 = 0                   # ... and how many pixels of it are below the bubbles' box (less than its height)
+fm_mflag: Array[24, uint8]          # the ones held: 0 the lowest
+fm_mat: Array[24, uint16]           # where each one's text begins in fm_mtext
+fm_mh: Array[24, uint16]            # its bubble's height with the gap under it
+fm_mtext: Array[4800, uint8]
 fm_mn: uint32 = 0
+# The finger on a conversation: a Scroll with no ends (its place is put in
+# the middle of a range of a million pixels whenever it is at rest), whose
+# movement since the last look is taken off fm_mpx (_msc_step).  The ends
+# are the conversation's own: the newest message at the bottom, the oldest
+# at the top (_norm, _fit).
+fm_msc: Scroll
+fm_vlast: int32 = 0
+fm_mbot: int32 = 0                  # the bubbles' box ends here (window row; set when drawn)
+fm_mcan: uint32 = 0                 # there is more than the box shows (set when drawn)
 fm_text: Array[464, uint8]          # the text being written
 fm_ntext: uint32 = 0
 fm_note: Array[64, uint8]           # what went wrong, shown above the line
@@ -249,13 +271,12 @@ def _scan_list():
         return
     ct_load()
     fm_up = _lines("/phone/sms/threads", 1)
-    if fm_cscroll + FM_ROWS > fm_nc:
-        fm_cscroll = 0
 
 
-# The open conversation: where its messages are, and the FM_MSG that end
-# fm_mscroll back from the newest, read from the log.
+# The open conversation: where its messages are, and the ones on the
+# screen read from the log.
 def _scan_thread():
+    old: uint32 = fm_noff
     fm_noff = 0
     fm_mn = 0
     fm_up = 0
@@ -264,12 +285,25 @@ def _scan_thread():
     if ph_write("/phone/sms/thread", &fm_peer[0], slen(&fm_peer[0])) < 0:
         return
     fm_up = _lines("/phone/sms/thread", 0)
+    if (fm_mscroll != 0 or fm_mpx != 0) and old != 0 and fm_noff > old:
+        fm_mscroll = fm_mscroll + (fm_noff - old)   # scrolled back: what is shown stays where it is when more arrive
     if fm_mscroll >= fm_noff:
         fm_mscroll = 0
+        fm_mpx = 0
+    _load_msgs()
+
+
+# The messages from fm_mscroll back (older), read from the log at their
+# places: FM_MSG of them at most, as many as FM_POOL holds whole, and no
+# more than FM_TALL pixels of bubbles.
+def _load_msgs():
+    fm_mn = 0
     fd: int32 = sys_open_mode("/phone/sms/log", 0)
     if fd < 0:
         return
-    while fm_mn < FM_MSG and fm_mscroll + fm_mn < fm_noff:
+    used: uint32 = 0
+    tall: int32 = 0
+    while fm_mn < FM_MSG and fm_mscroll + fm_mn < fm_noff and used + FM_MTEXT <= FM_POOL and tall < FM_TALL:
         at: uint32 = fm_off[fm_noff - 1 - fm_mscroll - fm_mn]
         sys_lseek(fd, cast[int64](at), 0)
         g: int64 = sys_read(fd, &fm_row[0], 720)
@@ -287,9 +321,105 @@ def _scan_thread():
         if fm_row[p] == 32:
             p = p + 1
         fm_mflag[fm_mn] = fm_row[7]
-        _show(&fm_mtext[fm_mn * FM_MTEXT], &fm_row[p], FM_MTEXT)
+        fm_mat[fm_mn] = cast[uint16](used)
+        _show(&fm_mtext[used], &fm_row[p], FM_MTEXT)
+        mr: uint32 = (_cps(&fm_mtext[used]) + FM_COLS - 1) / FM_COLS
+        if mr == 0:
+            mr = 1
+        fm_mh[fm_mn] = cast[uint16](mr * 14 + 8)
+        tall = tall + cast[int32](mr * 14 + 8)
+        used = used + slen(&fm_mtext[used]) + 1
         fm_mn = fm_mn + 1
     sys_close(fd)
+
+
+# fm_mpx back between 0 and the lowest bubble's height: bubbles that are
+# wholly below the box are let go and older ones read above (as many at
+# once as the ones held say), newer ones read below when the lowest has
+# come up into the box; at the newest message the conversation stops.
+def _norm():
+    n: uint32 = 0
+    while n < 8:
+        n = n + 1
+        if fm_mn == 0:
+            fm_mpx = 0
+            return
+        if fm_mpx < 0:
+            if fm_mscroll == 0:
+                fm_mpx = 0
+                fm_msc.vel = 0
+                return
+            st: uint32 = 3              # (no more than are held whole whatever their length: FM_TALL)
+            if st > fm_mscroll:
+                st = fm_mscroll
+            fm_mscroll = fm_mscroll - st
+            _load_msgs()
+            k: uint32 = 0
+            while k < st and k < fm_mn:
+                fm_mpx = fm_mpx + cast[int32](fm_mh[k])
+                k = k + 1
+            continue
+        j: uint32 = 0
+        d: int32 = 0
+        while j + 1 < fm_mn and d + cast[int32](fm_mh[j]) <= fm_mpx:
+            d = d + cast[int32](fm_mh[j])
+            j = j + 1
+        if j == 0:
+            return
+        fm_mpx = fm_mpx - d
+        fm_mscroll = fm_mscroll + j
+        _load_msgs()
+
+
+# What the finger (or the fling) moved the conversation by since the last look.
+def _msc_step():
+    d: int32 = fm_msc.pos - fm_vlast
+    fm_vlast = fm_msc.pos
+    if d == 0:
+        return
+    fm_mpx = fm_mpx - d
+    _norm()
+
+
+# The oldest message does not come down from the top of the box (`room`
+# pixels) when there is more than the box holds.
+def _fit(room: int32):
+    n: uint32 = 0
+    while n < 3:
+        n = n + 1
+        fm_mcan = 1
+        if fm_mscroll + fm_mn < fm_noff:
+            return                      # older ones above the ones held
+        tot: int32 = 0
+        k: uint32 = 0
+        while k < fm_mn:
+            tot = tot + cast[int32](fm_mh[k])
+            k = k + 1
+        if tot - fm_mpx >= room:
+            return
+        if fm_mscroll == 0 and fm_mpx == 0:
+            fm_mcan = 0                 # all of it is on the screen
+            return
+        fm_mpx = tot - room
+        fm_msc.vel = 0
+        _norm()
+
+
+# The scroller of the list at window row y (the window h high above the
+# keyboard): the conversations, or the open conversation's bubbles when
+# there are more than the box shows; else nothing.
+def fm_list(y: int32, h: int32) -> Ptr[Scroll]:
+    if fm_view == 0:
+        if fm_up != 0 and y >= FM_LIST_Y and y < FM_LIST_Y + FM_LIST_H:
+            return &fm_csc
+        return cast[Ptr[Scroll]](0)
+    if fm_newto != 0 or fm_naming != 0 or fm_mcan == 0 or y < 42 or y >= fm_mbot:
+        return cast[Ptr[Scroll]](0)
+    if fm_msc.vel == 0 and fm_msc.down == 0:
+        fm_msc.max = 1048576
+        fm_msc.pos = 524288
+        fm_vlast = fm_msc.pos
+    return &fm_msc
 
 
 def fm_changed():
@@ -328,6 +458,8 @@ def _enter(number: Ptr[uint8]):
     fm_text[0] = 0
     fm_note[0] = 0
     fm_mscroll = 0
+    fm_mpx = 0
+    fm_msc.vel = 0
     fm_stale = 1
     # its messages are read now
     t: Array[40, uint8]
@@ -360,7 +492,9 @@ def _send():
         return
     fm_ntext = 0
     fm_text[0] = 0
-    fm_mscroll = 0
+    fm_mscroll = 0                      # what was sent shows: the conversation's end
+    fm_mpx = 0
+    fm_msc.vel = 0
     fm_stale = 1
 
 
@@ -372,44 +506,6 @@ def _fresh():
         _scan_thread()
     elif fm_view == 0:
         _scan_list()
-
-
-# A vertical flick of dy pixels: the conversations, or the messages, move.
-def fm_scroll(dy: int32) -> uint32:
-    if fm_view == 0:
-        if fm_nc <= FM_ROWS:
-            return 0
-        n: int32 = (0 - dy) / 50
-        if n == 0:
-            n = 1
-            if dy > 0:
-                n = -1
-        s: int32 = cast[int32](fm_cscroll) + n
-        if s < 0:
-            s = 0
-        if s > cast[int32](fm_nc - FM_ROWS):
-            s = cast[int32](fm_nc - FM_ROWS)
-        if cast[uint32](s) == fm_cscroll:
-            return 0
-        fm_cscroll = cast[uint32](s)
-        return 1
-    if fm_newto != 0 or fm_naming != 0 or fm_noff == 0:
-        return 0
-    # a flick down (dy > 0) shows older messages: three at a time
-    m: int32 = cast[int32](fm_mscroll)
-    if dy > 0:
-        m = m + 3
-    else:
-        m = m - 3
-    if m > cast[int32](fm_noff) - 1:
-        m = cast[int32](fm_noff) - 1
-    if m < 0:
-        m = 0
-    if cast[uint32](m) == fm_mscroll:
-        return 0
-    fm_mscroll = cast[uint32](m)
-    fm_stale = 1
-    return 1
 
 
 # What the text being written takes, as "152/160  1 SMS".
@@ -467,18 +563,30 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
     o: Array[1, uint32]
     if fm_view == 0:
         op_big(x0 + 16, y0 + 8, 2, "Messages", FM_TXT)
-        op_rfill(x0 + 236, y0 + 8, 72, 30, 10, FM_PRI)
+        op_rfill(x0 + 236, y0 + 8, 72, 30, 10, sb_btn(x0 + 228, y0, 92, 44, FM_PRI))
         op_textc(x0 + 236, 72, y0 + 17, "New", FM_TXT)
         if fm_up == 0:
             op_textc(x0, 320, y0 + 120, "phoned is not running", FM_ACC)
             return
         if fm_nc == 0:
             op_textc(x0, 320, y0 + 120, "No messages yet", FM_DIM)
-        i: uint32 = 0
-        while i < FM_ROWS and fm_cscroll + i < fm_nc:
-            c: uint32 = fm_cscroll + i
-            y: int32 = y0 + 50 + cast[int32](i) * 50
-            op_rfill(x0 + 12, y, 296, 44, 10, FM_SURF)
+        # the rows at their place less the scroll, clipped to the list's
+        # box (in a card's preview: the whole rows that fit, no clip)
+        sl_range(&fm_csc, cast[int32](fm_nc) * FM_ROW_H, FM_LIST_H)
+        clipped: uint32 = cast[uint32](sb_sc == 0)
+        if clipped != 0:
+            op_clip(x0, y0 + FM_LIST_Y, 320, FM_LIST_H)
+        i: int32 = fm_csc.pos / FM_ROW_H
+        while i < cast[int32](fm_nc):
+            ry: int32 = FM_LIST_Y + i * FM_ROW_H - fm_csc.pos
+            if ry >= FM_LIST_Y + FM_LIST_H:
+                break
+            if clipped == 0 and (ry < FM_LIST_Y or ry + FM_ROW_H > FM_LIST_Y + FM_LIST_H):
+                i = i + 1
+                continue
+            c: uint32 = cast[uint32](i)
+            y: int32 = y0 + ry
+            op_rfill(x0 + 12, y, 296, 44, 10, sb_btn(x0 + 12, y, 296, FM_ROW_H, FM_SURF))
             if fm_cname[c * 24] != 0:
                 op_text(x0 + 24, y + 7, &fm_cname[c * 24], FM_TXT)
             else:
@@ -495,13 +603,12 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
             s0: Ptr[uint8] = &fm_ctext[c * 52]
             op_textn(x0 + 24, y + 25, s0, _cpo(s0, 44), col)
             i = i + 1
-        if fm_nc > FM_ROWS:
-            th: int32 = 400 * cast[int32](FM_ROWS) / cast[int32](fm_nc)
-            ty: int32 = 400 * cast[int32](fm_cscroll) / cast[int32](fm_nc)
-            op_rfill(x0 + 312, y0 + 50 + ty, 4, th, 2, FM_DIM)
+        if clipped != 0:
+            op_clip(0, 0, 320, 480)
+        sl_bar(&fm_csc, x0 + 314, y0 + FM_LIST_Y, FM_LIST_H)
         return
     # a conversation
-    op_rfill(x0 + 8, y0 + 6, 36, 30, 10, FM_SURF)
+    op_rfill(x0 + 8, y0 + 6, 36, 30, 10, sb_btn(x0, y0, 52, 42, FM_SURF))
     op_icon(x0 + 18, y0 + 13, "chevron-left16", FM_TXT)
     if fm_newto != 0:
         op_text(x0 + 56, y0 + 6, "To:", FM_DIM)
@@ -525,9 +632,9 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
             op_text(x0 + 56, y0 + 28, &fm_peer[0], FM_DIM)
         else:
             op_big(x0 + 56, y0 + 8, 2, &fm_peer[0], FM_TXT)
-        op_rfill(x0 + 232, y0 + 6, 36, 30, 10, FM_SURF)
+        op_rfill(x0 + 232, y0 + 6, 36, 30, 10, sb_btn(x0 + 226, y0, 42, 42, FM_SURF))
         op_icon(x0 + 242, y0 + 13, "pencil16", FM_TXT)
-        op_rfill(x0 + 276, y0 + 6, 36, 30, 10, FM_SURF)
+        op_rfill(x0 + 276, y0 + 6, 36, 30, 10, sb_btn(x0 + 268, y0, 52, 42, FM_SURF))
         op_icon(x0 + 286, y0 + 13, "phone16", FM_OK)
     # the text being written, at the bottom: its last rows (three at most),
     # what it takes, and Send
@@ -561,24 +668,37 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
     sc: uint32 = FM_SURF
     if n != 0 and fm_newto == 0 and fm_naming == 0:
         sc = FM_PRI
-    op_rfill(x0 + 258, by + bh - 28, 54, 28, 8, sc)
+    op_rfill(x0 + 258, by + bh - 28, 54, 28, 8, sb_btn(x0 + 252, y0 + h - 40, 68, 40, sc))
     op_textc(x0 + 258, 54, by + bh - 20, "Send", FM_TXT)
     if fm_note[0] != 0:
         op_textc(x0, 250, mtop - 16, &fm_note[0], FM_ACC)
         mtop = mtop - 18
-    # the messages, the newest lowest, as many as fit above the line
+    # the messages, the newest lowest, in their box between the head and
+    # the line: where the finger has put them (fm_mpx), clipped to the box
+    # (in a card's preview: the whole bubbles that fit, no clip)
+    top: int32 = y0 + 42
+    fm_mbot = mtop - y0
+    if fm_newto != 0 or fm_naming != 0:
+        return
+    _msc_step()
+    _fit(mtop - 6 - top)
+    clipped2: uint32 = cast[uint32](sb_sc == 0)
+    if clipped2 != 0:
+        op_clip(x0, top, 320, mtop - top)
     k: uint32 = 0
-    y2: int32 = mtop - 6
-    while k < fm_mn and fm_newto == 0 and fm_naming == 0:
-        s: Ptr[uint8] = &fm_mtext[k * FM_MTEXT]
-        l: uint32 = _cps(s)
-        mr: uint32 = (l + FM_COLS - 1) / FM_COLS
-        if mr == 0:
-            mr = 1
-        mh: int32 = cast[int32](mr) * 14 + 8
-        if y2 - mh < y0 + 42:
-            break
+    nvis: uint32 = 0
+    y2: int32 = mtop - 6 + fm_mpx
+    while k < fm_mn:
+        s: Ptr[uint8] = &fm_mtext[cast[uint32](fm_mat[k])]
+        mh: int32 = cast[int32](fm_mh[k])
         y2 = y2 - mh
+        if y2 + mh - 4 <= top:
+            break
+        if y2 >= mtop or (clipped2 == 0 and (y2 < top or y2 + mh - 4 > mtop)):
+            k = k + 1
+            continue
+        l: uint32 = _cps(s)
+        mr: uint32 = cast[uint32]((mh - 8) / 14)
         w: int32 = cast[int32](l) * 6 + 16
         if mr > 1:
             w = cast[int32](FM_COLS) * 6 + 16
@@ -599,19 +719,31 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
         op_rfill(bx, y2, w, mh - 4, 8, bc)
         q2: uint32 = 0
         while q2 < mr:
-            a2: uint32 = _cpo(s, q2 * FM_COLS)
-            b2: uint32 = _cpo(s, (q2 + 1) * FM_COLS)
-            op_textn(bx + 8, y2 + 3 + cast[int32](q2) * 14, &s[a2], b2 - a2, tc)
+            ty: int32 = y2 + 3 + cast[int32](q2) * 14
+            if ty + 13 > top and ty < mtop:
+                a2: uint32 = _cpo(s, q2 * FM_COLS)
+                b2: uint32 = _cpo(s, (q2 + 1) * FM_COLS)
+                op_textn(bx + 8, ty, &s[a2], b2 - a2, tc)
             q2 = q2 + 1
+        nvis = nvis + 1
         k = k + 1
-    if fm_newto == 0 and fm_naming == 0:
-        if fm_noff == 0:
-            op_textc(x0, 320, y0 + 60, "No messages with this number yet", FM_DIM)
-        elif fm_mscroll != 0:
-            o[0] = 0
-            put_u(&t[0], &o[0], cast[uint64](fm_mscroll), 1)
-            put_s(&t[0], &o[0], " newer below")
-            op_textc(x0, 320, y0 + 40, &t[0], FM_DIM)
+    if clipped2 != 0:
+        op_clip(0, 0, 320, 480)
+    if fm_noff == 0:
+        op_textc(x0, 320, y0 + 60, "No messages with this number yet", FM_DIM)
+    # the mark at the right edge: where the bubbles shown are in the
+    # conversation, by their count (always one op)
+    if fm_mcan != 0 and nvis != 0 and fm_noff > nvis and sb_sc == 0:
+        tr: int32 = mtop - 6 - top
+        th: int32 = tr * cast[int32](nvis) / cast[int32](fm_noff)
+        if th < 20:
+            th = 20
+        above: int32 = cast[int32](fm_noff) - cast[int32](fm_mscroll) - cast[int32](nvis)
+        if above < 0:
+            above = 0
+        op_rfilla(x0 + 314, top + (tr - th) * above / cast[int32](fm_noff - nvis), 4, th, 2, 0xffffff, 90)
+    else:
+        op_rfilla(0, 0, 0, 0, 0, 0, 0)
 
 
 # A tap at (x, y) in the window of height h: 1 when it did something.
@@ -629,8 +761,8 @@ def fm_tap(x: int32, y: int32, h: int32) -> uint32:
             fm_mn = 0
             fm_noff = 0
             return 1
-        if y >= 50 and y < 50 + cast[int32](FM_ROWS) * 50 and fm_cscroll + cast[uint32]((y - 50) / 50) < fm_nc:
-            _enter(&fm_cnum[(fm_cscroll + cast[uint32]((y - 50) / 50)) * 24])
+        if y >= FM_LIST_Y and y < FM_LIST_Y + FM_LIST_H and (y - FM_LIST_Y + fm_csc.pos) / FM_ROW_H < cast[int32](fm_nc):
+            _enter(&fm_cnum[cast[uint32]((y - FM_LIST_Y + fm_csc.pos) / FM_ROW_H) * 24])
             return 1
         return 0
     if y < 42 and x < 52:

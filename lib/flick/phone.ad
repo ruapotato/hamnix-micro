@@ -19,7 +19,9 @@
 #   fp_draw / fp_tap / fp_key / fp_sub      the app's window (320 x 460)
 #   fp_ring_draw / fp_ring_tap / fp_ring_key   the incoming call's screen
 #   fp_dial(number)      dial from elsewhere (Messages)
-#   fp_scroll(dy)        a vertical flick in the window: the recent calls move
+#   fp_list(y)           the recent calls' scroller when window row y is in
+#                        their box: flick gives it the finger and the list
+#                        follows it (lib/flick/scroll.ad)
 #   fp_bar(out)          a call is up and the app is not in front: the
 #                        status bar's words ("Call Ada 0:42"); a tap on the
 #                        bar opens the app (flick.ad)
@@ -39,7 +41,8 @@
 # the red button.  Mute and Speaker write to /phone/ctl; where the sound
 # goes is the audio path's business (docs/phone.md, "Call audio").
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, slen
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn
+from lib.flick.scroll import Scroll, sl_range, sl_bar
 from lib.phone.client import ph_mount, ph_write, ph_read, ph_val, ph_err
 from lib.phone.contacts import ct_load, ct_find
 
@@ -101,7 +104,10 @@ fp_lname: Array[768, uint8]         # 32 x 24: the contact's name ("" none)
 fp_lsecs: Array[32, uint32]
 fp_ln: uint32 = 0
 fp_ltot: uint32 = 0                 # lines of the log read: entry i (0 the newest) is _lat(i)
-fp_lscroll: uint32 = 0              # the first row shown
+FP_LIST_Y: int32 = 72               # the recent calls' box in the window, and a row's height
+FP_LIST_H: int32 = 364
+FP_ROW_H: int32 = 52
+fp_sc: Scroll                       # the recent calls' place (lib/flick/scroll.ad: it follows the finger, and is flung)
 
 
 def _eq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
@@ -333,8 +339,6 @@ def fp_readlog():
     if fp_ln > FP_LOG:
         fp_ln = FP_LOG
     fp_ltot = tot
-    if fp_lscroll + FP_ROWS > fp_ln:
-        fp_lscroll = 0
     ct_load()
     q: uint32 = 0
     while q < fp_ln:
@@ -353,25 +357,12 @@ def _seen():
         fp_missed = 0
 
 
-# A vertical flick of dy pixels in the window: 1 when the list moved.
-def fp_scroll(dy: int32) -> uint32:
-    if fp_view == 0 or fp_incall() != 0 or fp_ln <= FP_ROWS:
-        return 0
-    n: int32 = (0 - dy) / 52
-    if n == 0:
-        if dy < 0:
-            n = 1
-        else:
-            n = -1
-    s: int32 = cast[int32](fp_lscroll) + n
-    if s < 0:
-        s = 0
-    if s > cast[int32](fp_ln - FP_ROWS):
-        s = cast[int32](fp_ln - FP_ROWS)
-    if cast[uint32](s) == fp_lscroll:
-        return 0
-    fp_lscroll = cast[uint32](s)
-    return 1
+# The recent calls' scroller when window row y is in their box (flick gives
+# it the finger), else nothing.
+def fp_list(y: int32) -> Ptr[Scroll]:
+    if fp_view != 0 and fp_incall() == 0 and y >= FP_LIST_Y and y < FP_LIST_Y + FP_LIST_H:
+        return &fp_sc
+    return cast[Ptr[Scroll]](0)
 
 
 # The status bar's words while a call is up behind another app.
@@ -431,7 +422,7 @@ def _pad_draw(x0: int32, y0: int32, top: int32):
     lab[1] = 0
     while k < 12:
         _pad(k, &b[0], top)
-        op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], 12, FP_SURF)
+        op_rfill(x0 + b[0], y0 + b[1], b[2], b[3], 12, sb_btn(x0 + b[0] - 4, y0 + b[1] - 4, b[2] + 8, b[3] + 8, FP_SURF))
         lab[0] = _pad_keys()[k]
         op_bigc(x0 + b[0], b[2], y0 + b[1] + 12, 2, &lab[0], FP_TXT)
         k = k + 1
@@ -465,7 +456,7 @@ def _round(x: int32, y: int32, icon: Ptr[uint8], word: Ptr[uint8], on: uint32):
     c: uint32 = FP_SURF
     if on != 0:
         c = FP_PRI
-    op_rfill(x, y, 72, 72, 36, c)
+    op_rfill(x, y, 72, 72, 36, sb_btn(x - 12, y - 6, 96, 96, c))
     op_icon(x + 20, y + 20, icon, FP_TXT)
     op_textc(x - 10, 92, y + 78, word, FP_DIM)
 
@@ -499,9 +490,9 @@ def _call_draw(x0: int32, y0: int32):
         _round(x0 + 124, y0 + 160, "keyboard", "Keys", 0)
         _round(x0 + 220, y0 + 160, "volume-2", "Speaker", fp_spk)
     if fp_keys != 0:
-        op_rfill(x0 + 20, y0 + 372, 88, 56, 14, FP_SURF)
+        op_rfill(x0 + 20, y0 + 372, 88, 56, 14, sb_btn(x0, y0 + 366, 110, 68, FP_SURF))
         op_textc(x0 + 20, 88, y0 + 394, "Hide keys", FP_TXT)
-    op_rfill(x0 + 116, y0 + 372, 88, 56, 28, FP_ACC)
+    op_rfill(x0 + 116, y0 + 372, 88, 56, 28, sb_btn(x0 + 110, y0 + 366, 100, 68, FP_ACC))
     op_icon(x0 + 144, y0 + 384, "phone-off", FP_TXT)
     if fp_keys == 0:
         op_textc(x0, 320, y0 + 436, "The call goes on when this app is closed", FP_DIM)
@@ -515,7 +506,7 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
     ac: uint32 = FP_SURF
     if fp_air != 0:
         ac = FP_ACC
-    op_rfill(x0 + 176, y0 + 4, 84, 20, 8, ac)
+    op_rfill(x0 + 176, y0 + 4, 84, 20, 8, sb_btn(x0 + 170, y0, 96, 26, ac))
     op_textc(x0 + 176, 84, y0 + 8, "Airplane", FP_TXT)
     if fp_up == 0:
         op_text(x0 + 16, y0 + 8, "phoned is not running", FP_ACC)
@@ -547,9 +538,9 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
     if fp_view != 0:
         ca = FP_SURF
         cb = FP_PRI
-    op_rfill(x0 + 12, y0 + 30, 144, 30, 10, ca)
+    op_rfill(x0 + 12, y0 + 30, 144, 30, 10, sb_btn(x0, y0 + 26, 160, 38, ca))
     op_textc(x0 + 12, 144, y0 + 39, "Keypad", FP_TXT)
-    op_rfill(x0 + 164, y0 + 30, 144, 30, 10, cb)
+    op_rfill(x0 + 164, y0 + 30, 144, 30, 10, sb_btn(x0 + 160, y0 + 26, 160, 38, cb))
     op_textc(x0 + 164, 144, y0 + 39, "Recent", FP_TXT)
     if fp_missed != 0 and fp_view == 0:
         mt: Array[8, uint8]
@@ -561,27 +552,39 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
     if fp_view == 0:
         if fp_ndig != 0:
             op_bigc(x0, 320, y0 + 74, 2, &fp_dig[0], FP_TXT)
-            op_rfill(x0 + 262, y0 + 100, 46, 20, 8, FP_SURF)
+            op_rfill(x0 + 262, y0 + 100, 46, 20, 8, sb_btn(x0 + 256, y0 + 96, 64, 28, FP_SURF))
             op_textc(x0 + 262, 46, y0 + 104, "Name", FP_TXT)
         elif fp_msg[0] == 0:
             op_textc(x0, 320, y0 + 82, "Enter a number", FP_DIM)
         if fp_msg[0] != 0:
             op_textc(x0, 320, y0 + 104, &fp_msg[0], FP_ACC)
         _pad_draw(x0, y0, 128)
-        op_rfill(x0 + 20, y0 + 372, 88, 56, 14, FP_SURF)
+        op_rfill(x0 + 20, y0 + 372, 88, 56, 14, sb_btn(x0, y0 + 366, 110, 68, FP_SURF))
         op_bigc(x0 + 20, 88, y0 + 387, 2, "+", FP_TXT)
-        op_rfill(x0 + 116, y0 + 372, 88, 56, 28, FP_OK)
+        op_rfill(x0 + 116, y0 + 372, 88, 56, 28, sb_btn(x0 + 110, y0 + 366, 100, 68, FP_OK))
         op_icon(x0 + 144, y0 + 384, "phone", FP_TXT)
-        op_rfill(x0 + 212, y0 + 372, 88, 56, 14, FP_SURF)
+        op_rfill(x0 + 212, y0 + 372, 88, 56, 14, sb_btn(x0 + 210, y0 + 366, 110, 68, FP_SURF))
         op_icon(x0 + 248, y0 + 392, "delete16", FP_TXT)
         return
     if fp_ln == 0:
         op_textc(x0, 320, y0 + 120, "No calls yet", FP_DIM)
-    i: uint32 = 0
-    while i < FP_ROWS and fp_lscroll + i < fp_ln:
-        k: uint32 = _lat(fp_lscroll + i)
-        y: int32 = y0 + 72 + cast[int32](i) * 52
-        op_rfill(x0 + 12, y, 296, 46, 10, FP_SURF)
+    # the rows at their place less the scroll, clipped to the list's box
+    # (in a card's preview: the whole rows that fit, no clip)
+    sl_range(&fp_sc, cast[int32](fp_ln) * FP_ROW_H, FP_LIST_H)
+    clipped: uint32 = cast[uint32](sb_sc == 0)
+    if clipped != 0:
+        op_clip(x0, y0 + FP_LIST_Y, 320, FP_LIST_H)
+    i: int32 = fp_sc.pos / FP_ROW_H
+    while i < cast[int32](fp_ln):
+        ry: int32 = FP_LIST_Y + i * FP_ROW_H - fp_sc.pos
+        if ry >= FP_LIST_Y + FP_LIST_H:
+            break
+        if clipped == 0 and (ry < FP_LIST_Y or ry + FP_ROW_H > FP_LIST_Y + FP_LIST_H):
+            i = i + 1
+            continue
+        k: uint32 = _lat(cast[uint32](i))
+        y: int32 = y0 + ry
+        op_rfill(x0 + 12, y, 296, 46, 10, sb_btn(x0 + 12, y, 296, FP_ROW_H, FP_SURF))
         kd: uint8 = fp_lkind[k]
         w: Ptr[uint8] = "Outgoing"
         col: uint32 = FP_PRI
@@ -616,11 +619,9 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
             put_u(&t2[0], &o2[0], cast[uint64](fp_lsecs[k] % 60), 2)
         op_text(x0 + 52, y + 26, &t2[0], col)
         i = i + 1
-    if fp_ln > FP_ROWS:
-        # where the rows shown are in the list
-        th: int32 = 364 * cast[int32](FP_ROWS) / cast[int32](fp_ln)
-        ty: int32 = 364 * cast[int32](fp_lscroll) / cast[int32](fp_ln)
-        op_rfill(x0 + 312, y0 + 72 + ty, 4, th, 2, FP_DIM)
+    if clipped != 0:
+        op_clip(0, 0, 320, 480)
+    sl_bar(&fp_sc, x0 + 314, y0 + FP_LIST_Y, FP_LIST_H)
 
 
 def _digit(c: uint8):
@@ -694,7 +695,8 @@ def fp_tap(x: int32, y: int32) -> uint32:
         if fp_view != 0:
             fp_refresh()
             fp_readlog()
-            fp_lscroll = 0
+            fp_sc.pos = 0
+            fp_sc.vel = 0
             _seen()
         return 1
     if fp_view == 0:
@@ -717,8 +719,8 @@ def fp_tap(x: int32, y: int32) -> uint32:
                 fp_msg[0] = 0
             return 1
         return 0
-    if y >= 72 and y < 72 + cast[int32](FP_ROWS) * 52 and fp_lscroll + cast[uint32]((y - 72) / 52) < fp_ln:
-        i: uint32 = _lat(fp_lscroll + cast[uint32]((y - 72) / 52))
+    if y >= FP_LIST_Y and y < FP_LIST_Y + FP_LIST_H and (y - FP_LIST_Y + fp_sc.pos) / FP_ROW_H < cast[int32](fp_ln):
+        i: uint32 = _lat(cast[uint32]((y - FP_LIST_Y + fp_sc.pos) / FP_ROW_H))
         if fp_lnum[i * 24] != 45:
             _cpy(&fp_dig[0], &fp_lnum[i * 24], 21)
             fp_ndig = slen(&fp_dig[0])

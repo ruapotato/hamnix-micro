@@ -65,6 +65,27 @@ touch_ tap 26 41                        # back to the conversations
 sh 'sleep 1'
 frame p2-shown-list
 home
+# ---- the recent calls follow the finger (docs/flick-micro.md 1a): nine
+# more calls missed; the list 30 pixels up with the finger on it, let go at
+# rest a row up, flung to its end, the last row tapped
+for i in 1 2 3 4 5 6 7 8 9; do modem ring +1555000020$i; callis ringing; modem remote hangup; callis idle; done
+touch_ tap 266 266                      # Phone
+touch_ tap 236 65                       # Recent
+sh 'sleep 1'
+frame p2-recent
+sh 'echo down 160 300 > /dev/model/touch; sleep 0.3'
+frame p2-recent-press
+sh 'echo move 160 280 > /dev/model/touch; sleep 0.2; echo move 160 270 > /dev/model/touch; sleep 0.4'
+frame p2-recent-drag
+sh 'echo move 160 248 > /dev/model/touch; sleep 0.4; echo up > /dev/model/touch; sleep 0.5'
+frame p2-recent-moved
+touch_ swipe 160 380 160 200 6 20
+sh 'sleep 1.5'
+frame p2-recent-end
+touch_ tap 160 420                      # the last row, the oldest call: its number on the keypad
+sh 'sleep 0.5'
+frame p2-recent-tap
+home
 # ---- every app open and six terminals: fifteen cards; the middle one tapped
 # at its left, over the neighbour it covers (a tap in its middle found it
 # on the base too: which card is on top is what the overrun spoilt)

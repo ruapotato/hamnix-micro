@@ -36,7 +36,7 @@ The panel is used in **portrait**, 320 x 480. An edge swipe starts within
 | tap a card | open apps | switch to that app (its ✕: close it) | Enter |
 | drag a card up | open apps | the card follows the finger, smaller and darker the further it goes; past 80 px its frame turns red and "let go to close" shows below it. Let go there: it flies off the top (two frames), the app closes and the cards beside it move into the gap (two frames); let go short of 80 px: it springs back (David, 2026-12-12: "there should be some amount of animation so you can tell that it's going to be closed"). Its ✕ and Del close it with the same flight | Del |
 | tap a notification | notifications | dismiss it; "Clear all" dismisses all | Del, Enter |
-| drag up or down, or fling | a list longer than its place: Music's files, the Audiobooks' library and chapters, the notifications, Files' entries, the editor's text | the list follows the finger by the pixel and, let go while moving, runs on and slows down (section 1a) | up, down |
+| drag up or down, or fling | a list longer than its place: Music's files, the Audiobooks' library and chapters, the notifications, Files' entries, the editor's text, Phone's recent calls, Messages' conversations and a conversation's bubbles | the list follows the finger by the pixel and, let go while moving, runs on and slows down (section 1a) | up, down |
 | tap the keyboard key in the status bar | the terminal | show or hide the on-screen keyboard (section 6) | (typing on the CardKB hides it) |
 | (none) | anywhere | F10 gives the screen back to the console and ends flick | F10 |
 
@@ -52,7 +52,7 @@ One page for what must not differ from app to app (checked app by app,
 | see the **notifications** / the **open apps** | a swipe from the left / right edge | F2 / F3 | yes, and from home |
 | leave an area again | the opposite swipe | Esc | notifications and open apps |
 | go **back** inside an app (a folder up, the book's page to the library, the chapter list to the book, a conversation to the list) | the round button with the chevron at the top left of the window | Esc (Audiobooks, Messages), Backspace or left (Files) | where there is a "back": Files, Audiobooks, Messages. There is no back gesture: the left edge is the notifications' everywhere |
-| scroll a list | drag; let go while moving and it runs on | up / down choose a row, the list follows | Music, Audiobooks (library, chapters), notifications, Files, the editor (by rows of text). Phone's Recent and Messages: a flick up or down moves the list when the finger lifts |
+| scroll a list | drag; let go while moving and it runs on | up / down choose a row, the list follows | Music, Audiobooks (library, chapters), notifications, Files, the editor (by rows of text), Phone's Recent, Messages (the conversations, a conversation's bubbles) and Contacts: every list (since 2026-12-24; Phone's and Messages' moved by a flick, when the finger lifted, until then) |
 | the keyboard | its key in the status bar; a short swipe up from the bottom edge brings it, a swipe down on it hides it | typing on the CardKB hides it | the apps that take text: the terminal, the editor, Files and Messages while something is typed |
 
 | What is touched | Shows it | Does it |
@@ -64,9 +64,11 @@ One page for what must not differ from app to app (checked app by app,
 The lists share one piece of code (`lib/flick/scroll.ad`; Files and the
 editor have the same numbers in their own touch handling, which also does
 their long press), the pressed look another (`sb_pressed`, `sb_btn` in
-`lib/flick/sb.ad`). Phone and Messages have lists of their own that move
-by a flick, when the finger lifts (section 6e), and do not use the pressed
-look yet. Tested in `kitpolish` (section 6f).
+`lib/flick/sb.ad`). Phone's recent calls and Messages' conversations use
+both since 2026-12-24, and their buttons and keys the pressed look; a
+conversation's bubbles follow the finger through the same code, with ends
+of their own (section 6e). Tested in `kitpolish` (section 6f), `kitphone`
+and `kitphone2`.
 
 **Swiping through the cards.** The first 14 pixels of a touch in the open
 apps decide what it is (the tap distance): sideways, the cards follow the
@@ -1097,11 +1099,12 @@ screen.)
     conversations, a conversation's head. The pencil in a conversation's
     head gives its number a name (or another, or none); **Name** beside a
     number typed on the keypad leads there (Messages has the keyboard).
-  - **Lists move.** A vertical flick moves Recent (the last 32 calls,
-    seven on the screen), the conversations (24, eight on the screen) and
-    a conversation (three messages older or newer; "3 newer below" says
-    where it is). The list moves when the finger lifts; a thin bar at the
-    right says where the rows shown are.
+  - **Lists move.** Recent (the last 32 calls, seven on the screen), the
+    conversations (24, eight on the screen) and a conversation's bubbles
+    move; a mark at the right edge says where what is shown is. Until
+    2026-12-24 by a flick, when the finger lifted (a row for every 50
+    pixels, three messages in a conversation); since then they follow the
+    finger, below.
   - **Counts on the tiles**: messages not read, calls missed since Recent
     was last looked at; the Recent tab has the missed count too.
   - **A call behind another screen**: the whole status bar is green,
@@ -1117,7 +1120,28 @@ screen.)
   - **UTF-8**: accents (Latin-1), dashes, curly quotes, the euro sign are
     drawn; an emoji or any character the font has not is a hollow box, one
     cell wide. A bubble shows up to thirteen rows of 46 characters.
-- **Limits.** Lists move by a flick, not under the finger. No list of
+- **Lists follow the finger** (2026-12-24; emulator only). Recent and the
+  conversations are lists as Music's is (`lib/flick/scroll.ad`, section
+  1a): by the pixel once the finger has moved 14 pixels, flung when let go
+  while moving, stopped by a finger put on them, a row lit while it is
+  pressed. A conversation's bubbles follow the finger the same way; what
+  is different is where they come from. Messages holds the bubbles that
+  are on the screen (24 at most, as many as fill it: 4.8 KB of text, as
+  the eight it held before; until then a conversation showed its last
+  eight messages even where twenty short ones fit) and how far the lowest
+  of them is pushed below the box; as the finger moves them, those that
+  have left the box at the bottom are let go and older ones are read from
+  the log at their places, three newer ones at a time the other way. Its
+  ends: the newest message at the bottom, the oldest at the top of the
+  box. A message that arrives while older ones are shown leaves them where
+  they are; one that is sent shows the conversation's end. The keys and
+  buttons of Phone and Messages are lit while pressed. Tested: `kitphone`
+  (a conversation 30 pixels down with the finger still on it, let go at
+  rest 66 pixels down, flung to the oldest message; the conversations
+  dragged past their end), `kitphone2` (ten recent calls: a row lit, 30
+  pixels up under the finger, let go a row up, flung to the end, the last
+  row tapped).
+- **Limits.** No list of
   contacts of its own, no draft kept when the app is left, one waiting
   call. A character outside the font is a box (it is whole in
   `/phone/sms/log` and at the other end).

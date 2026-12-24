@@ -84,6 +84,31 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(not any(f.at(x, 84) == ACC for x in range(270, 296)), 'back in the conversations: no unread count on its row')
 
+    # ---- the recent calls follow the finger
+    def big(f, y, t, fg, sc=2):
+        return K.text_at(f, K.textc_x(0, 320, t, sc), y, t, fg, sc)
+
+    f = frame('p2-recent')
+    if f:
+        check(K.text_at(f, 52, 100, '+15550000209', TXT) and K.text_at(f, 52, 100 + 6 * 52, '+15550000203', TXT) and f.at(315, 100) != BG,
+              'Recent: ten calls, the newest seven on the screen, the mark at the right edge at the top')
+    f = frame('p2-recent-press')
+    if f:
+        check(f.at(20, 310) == K.c565(0x47474f) and f.at(20, 258) == SURF, 'Recent: the row under the finger is lit while it is pressed (the pressed look, as in Music\'s list)')
+    f = frame('p2-recent-drag')
+    if f:
+        check(K.text_at(f, 52, 122, '+15550000208', TXT) and not K.text_at(f, 52, 100, '+15550000209', TXT) and f.at(20, 280) == SURF,
+              'Recent: the list follows the finger: 30 pixels up with the finger still on it, the rows 30 pixels higher, the first cut at the box\'s edge, the pressed look gone')
+    f = frame('p2-recent-moved')
+    if f:
+        check(K.text_at(f, 52, 100, '+15550000208', TXT), 'Recent: let go at rest a row (52 pixels) up: it stays there')
+    f = frame('p2-recent-end')
+    if f:
+        check(K.text_at(f, 52, 412, '+15557654321', TXT) and K.text_at(f, 52, 100, '+15550000206', TXT), 'Recent: flung up: it runs on to the list\'s end, the oldest call in the last row')
+    f = frame('p2-recent-tap')
+    if f:
+        check(big(f, 94, '+15557654321', TXT), 'Recent: a tap on the last row after the list has moved: that call\'s number on the keypad')
+
     # ---- fifteen cards
     f = frame('p2-cards')
     g = frame('p2-card-app')

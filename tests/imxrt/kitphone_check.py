@@ -219,17 +219,26 @@ def main(fdir, font, shell, mlog, audio):
     f = frame('kp-many')
     if f:
         check(K.text_at(f, 16, 223, 'number 12', TXT) and K.text_at(f, 16, 201, 'number 11', TXT), 'Messages: twelve more messages: the newest at the bottom (%s lines in the log)' % (nlog[:1] or ['?'])[0])
+    f = frame('kp-drag')
+    if f:
+        check(K.text_at(f, 16, 209, 'number 10', TXT) and K.text_at(f, 16, 187, 'number 9', TXT) and not K.text_at(f, 16, 223, 'number 12', TXT),
+              'Messages: the conversation follows the finger: 30 pixels down with the finger still on it, every bubble 30 pixels lower ("number 10" from row 179 to 209), the lowest cut at the box\'s edge')
     f = frame('kp-older')
     if f:
-        check(K.text_at(f, 16, 223, 'number 9', TXT) and cen(f, 0, 320, 60, '3 newer below', DIM), 'Messages: a flick down: three messages older ("3 newer below"); they are read from the log by their places')
+        check(K.text_at(f, 16, 223, 'number 9', TXT) and K.text_at(f, 16, 201, 'number 8', TXT) and any(f.at(315, y) != BG for y in range(62, 242)),
+              'Messages: let go at rest 66 pixels down: it stays there, three messages older at the bottom (read from the log by their places); a mark at the right edge says where they are in the conversation')
+    f = frame('kp-flung')
+    if f:
+        check(K.text_at(f, 16, 65, 'Hello from the network', TXT) and not K.text_at(f, 16, 223, 'number 9', TXT),
+              'Messages: flung down: it runs on and stops with the oldest message at the top of the box')
     f = frame('kp-list')
     if f:
-        check(K.text_at(f, 24, 77, '+15550000109', TXT) and K.text_at(f, 24, 95, 'hello 9', TXT) and K.text_at(f, 24, 77 + 7 * 50, '+15550000102', TXT) and f.at(313, 80) == DIM,
+        check(K.text_at(f, 24, 77, '+15550000109', TXT) and K.text_at(f, 24, 95, 'hello 9', TXT) and K.text_at(f, 24, 77 + 7 * 50, '+15550000102', TXT) and f.at(315, 80) != BG,
               'Messages: ten conversations: the newest eight on the screen, a bar at the right says where they are in the list')
     f = frame('kp-list2')
     if f:
         check(K.text_at(f, 24, 77, '+15550000107', TXT) and K.text_at(f, 24, 77 + 7 * 50, 'ada', TXT) and K.text_at(f, 24, 95 + 7 * 50, 'number 12', DIM) and not any(f.at(x, 84 + 7 * 50) == ACC for x in range(270, 296)),
-              'Messages: a flick up: the list moves to its end; the conversation with a name shows the name, and no count: its twelve messages came while it was on the screen, and are read (2026-12-24)')
+              'Messages: the list dragged up, further than it is long: it stops at its end; the conversation with a name shows the name, and no count: its twelve messages came while it was on the screen, and are read (2026-12-24)')
     un = part('kp-unread', 2)
     nun = int(un[0].split()[1]) if un and un[0].startswith('unread ') else -1
     f = frame('kp-badge')

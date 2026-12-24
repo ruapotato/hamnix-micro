@@ -15,8 +15,12 @@ sh 'echo vol 100 > /dev/audioctl; play /sd/r1.wav &; until("state playing", 1); 
 # another rate, both channels; a quarter of the level (the gain is a square law)
 sh 'echo gain 20 > /dev/audioctl; rec -2 -r 16000 -t 1.5 -o /sd/r2.wav; echo kr-r2 $status; echo gain 40 > /dev/audioctl; take("r2", "/sd/r2.wav"); rm /sd/r2.wav'
 sh 'echo gain 101 > /dev/audioctl; echo kr-gain; rec -t 0 -o /sd/x.wav; rec -r 7000 -o /sd/x.wav; ls /sd; echo kr-args'
-# Ctrl-C (typed once the microphone runs; then the file is as it says)
-m=$((m+1)); say $'rec -o /sd/r3.wav\r'; sleep 3; say $'\x03'; sleep 0.5; say "echo mark-$m-done"$'\r'; wait_for "mark-$m-done" 2 || bad "no prompt after Ctrl-C in rec"
+# Ctrl-C (typed once the microphone runs; then the file is as it says).
+# "Once it runs" is the guest's to say, not three seconds of the PC's: with the emulator stopped 120 ms
+# in every 180 (KITSYS_LATENESS=60:120) rec had recorded 0.14 s by then, 0.02 s with 30:200, and the
+# check wants a tone to look at.  A second shell waits for the recorder, lets it record 1.5 s of the
+# guest's time and says so (kr-r3-go: the typed line has $x in its place); then the key.
+m=$((m+1)); say $'hamsh -c \'x = "go" ; for i in range(1500): { if "readers 1" in open("/dev/audioctl").read(): { break } ; sleep 0.02 } ; sleep 1.5 ; echo kr-r3-$x\' &\r'; say $'rec -o /sd/r3.wav\r'; wait_for "kr-r3-go" || bad "the recorder was never seen running"; say $'\x03'; sleep 0.5; say "echo mark-$m-done"$'\r'; wait_for "mark-$m-done" 2 || bad "no prompt after Ctrl-C in rec"
 sh 'echo kr-r3; until("readers 0", 1); cat /dev/audioctl; take("r3", "/sd/r3.wav"); rm /sd/r3.wav'
 # a recorder killed: the microphone off at once, its ring given back; what it wrote plays
 sh 'rec -q -o /sd/r4.wav &; until("readers 1", 1); sleep 1; echo kr-kill0; grep Ext /proc/meminfo; cat /dev/audioctl; for l in ps.lines { w = l.split() ; if len(w) == 10 and w[9] == "rec" { p = w[0] ; echo kill > /proc/$p/ctl } }'

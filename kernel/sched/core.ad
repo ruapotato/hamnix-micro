@@ -876,6 +876,31 @@ def sched_note_pid(pid: uint32, msg: Ptr[uint8], n: uint64, code: uint32) -> int
     return rc
 
 
+# The note "interrupt" for process `pid`, but only when it has a note
+# handler: a Ctrl-C from a program that is not the console (flick's
+# terminal for the shell it runs, /proc/<pid>/ctl `interrupt`), which
+# cannot know whether the shell is in its language, with its handler in
+# place, or at its prompt, where the note would end it.  0, -3 (no such
+# process), -1 (it has no handler: nothing was done).
+def sched_interrupt_pid(pid: uint32) -> int32:
+    irq: uint32 = cpu_irq_save()
+    rc: int32 = -3
+    tgt: Ptr[Thread] = cast[Ptr[Thread]](0)
+    i: uint32 = 0
+    while i < THREAD_MAX:
+        t: Ptr[Thread] = &threads[i]
+        if t[0].pid == pid and (t[0].flags & TF_PROC) != 0 and t[0].state != T_UNUSED and t[0].state != T_ZOMBIE:
+            if tgt == cast[Ptr[Thread]](0) or t[0].tid == pid:
+                tgt = t
+        i = i + 1
+    if tgt != cast[Ptr[Thread]](0):
+        rc = -1
+        if tgt[0].note_handler != 0:
+            rc = _post_note_proc(pid, "interrupt", 9, cast[uint32](KILL_EXIT_CODE))
+    cpu_irq_restore(irq)
+    return rc
+
+
 # Put the handler's exception frame, and the note's text, on the process's
 # stack below `ureg`, the saved context.  `exc` is the EXC_RETURN that
 # context resumes with (bit 4 clear: it has a floating-point context, and

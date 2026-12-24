@@ -2778,7 +2778,9 @@ msg)` called in user mode on its own stack and ends it with `noted`
 whatever it asked for, 137). **Ctrl-C** at the console is the note
 `interrupt` to the foreground group. A system call that was waiting when
 a note arrived returns `-EINTR`. `/proc/<pid>/ctl` takes `kill`, `stop`,
-`start` and `hang` (section 5.6a).
+`start` and `hang` (section 5.6a), and `interrupt`: the note `interrupt`
+only for a process that has a note handler (the write fails otherwise and
+nothing is done; flick's terminal uses it for its shell, 2026-12-24).
 
 The mechanism reuses the context switch: a preempted thread's registers
 are already saved on its stack in a fixed layout, so for a process in its

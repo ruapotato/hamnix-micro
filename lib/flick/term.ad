@@ -862,7 +862,7 @@ RFFDG: int32 = 0x004
 RFNAMEG: int32 = 0x008
 
 tm_argv: Array[2, uint64]
-tm_envp: Array[2, uint64]
+tm_envp: Array[3, uint64]
 tm_cols_env: Array[12, uint8]       # "COLUMNS=53": the shell's line editor wraps a long line itself at this width
 
 
@@ -928,7 +928,13 @@ def term_start() -> int32:
     tm_cols_env[ci + 1] = cast[uint8](48 + TERM_COLS % 10)
     tm_cols_env[ci + 2] = 0
     tm_envp[0] = cast[uint64](&tm_cols_env[0])
-    tm_envp[1] = 0
+    # HAMSH_BG=1: this shell is not the console's.  It hands the console's
+    # foreground group to nobody (without it, it took the group whenever
+    # its language ran or it started a program, and Ctrl-C typed at the
+    # serial console ended the terminal's job; until 2026-12-24) and keeps
+    # what it runs in its own group.
+    tm_envp[1] = cast[uint64]("HAMSH_BG=1")
+    tm_envp[2] = 0
     pid: int32 = sys_rfork(RFPROC | RFFDG | RFNAMEG)
     if pid < 0:
         term_stop()
@@ -1093,6 +1099,11 @@ def _note_children(msg: Ptr[uint8], mn: uint32):
 
 
 def _note(pid: uint32, msg: Ptr[uint8], mn: uint32):
+    _procw(pid, "/note", msg, mn)
+
+
+# msg written to /proc/<pid><file>.
+def _procw(pid: uint32, file: Ptr[uint8], msg: Ptr[uint8], mn: uint32):
     p: Array[24, uint8]
     s: Ptr[uint8] = "/proc/"
     o: uint32 = 0
@@ -1109,7 +1120,7 @@ def _note(pid: uint32, msg: Ptr[uint8], mn: uint32):
         k = k - 1
         p[o] = d[k]
         o = o + 1
-    s = "/note"
+    s = file
     k = 0
     while s[k] != 0:
         p[o] = s[k]
@@ -1125,11 +1136,16 @@ def _note(pid: uint32, msg: Ptr[uint8], mn: uint32):
 # Ctrl-C typed in this terminal: the note "interrupt" to what its shell
 # runs, as the console does for its own foreground job and `cpu` for a
 # session's.  (Until 2026-12-24 the byte 3 alone went to the shell, which
-# clears its line when it next reads: a program that ran went on.)  A loop
-# of the shell's own language with no program running is not reached: the
-# shell would have to be sent the note, and at its prompt that ends it.
+# clears its line when it next reads: a program that ran went on.)  And to
+# the shell itself when it has a handler for it, that is while its language
+# runs (a loop typed at the prompt, a script): `interrupt` written to its
+# /proc/PID/ctl, which does nothing to a shell at its prompt, where the
+# note would end it.  The console does the same through the foreground
+# group, which the shell is in only while its language runs.
 def term_interrupt():
     _note_children("interrupt", 9)
+    if tm_pid > 0:
+        _procw(cast[uint32](tm_pid), "/ctl", "interrupt", 9)
 
 
 def term_running() -> uint32:

@@ -46,7 +46,11 @@
 #   /proc/<pid>/ctl     write-only: "kill" (as the note), "stop" (the
 #                       process does not run until) "start"; "hang": its
 #                       next exec stops it before the new program's first
-#                       instruction (a tracer then "start"s it)
+#                       instruction (a tracer then "start"s it);
+#                       "interrupt": the note interrupt, only when the
+#                       process has a note handler (else the write fails
+#                       and nothing is done: flick's terminal for its
+#                       shell, which at its prompt has none)
 #   /proc/<pid>/syscall read: a line for every system call the process
 #                       finishes from now on, as strace prints them; waits
 #                       for the next; ends with the process (kernel/ktrace.ad)
@@ -59,7 +63,7 @@
 from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from fs.dirsink import DirSink, ds_lines, ds_num
 from kernel.mpu import PieceSet, MPU_PIECES
-from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_stop_pid, sched_hang_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
+from kernel.sched.core import Thread, threads, current_thread, sched_now, sched_kill_pid, sched_note_pid, sched_interrupt_pid, sched_stop_pid, sched_hang_pid, PF_PARKED, thread_kstack_used, proc_ustack_used, sched_switches, handler_stack_used, handler_stack_size, boot_stack_used, reap_kstack_max, proc_ustack_max, proc_ustack_max_name, KSTACK_DEFAULT, STACK_GUARD, THREAD_MAX, T_UNUSED, T_READY, T_RUNNING, T_BLOCKED, T_ZOMBIE, TF_PROC, TF_USER, TF_THREAD
 from mm.slab import km_data_avail, kheap, uheap, km_reserve, km_data_refused, xheap, xheap_on, ext_ram_bytes, kc_fast, kc_ext, kc_live, kc_peak, kc_name, kc_policy, KC_N, KP_BULK, KP_ANY, km_water, km_ext_ctx, km_ext_bad, km_spill, km_bulk_fast, km_xreserve
 from mm.page_alloc import pa_pages_live, PAGE_SIZE
 from mm.heap import Heap, heap_total, heap_free_bytes, heap_largest_free, heap_free_blocks
@@ -1036,6 +1040,8 @@ def proc_ctl(pid: uint32, msg: Ptr[uint8], n: uint64) -> int32:
         return sched_stop_pid(pid, 0)
     if _has(msg, n, "hang") != 0:
         return sched_hang_pid(pid)
+    if _has(msg, n, "interrupt") != 0:
+        return sched_interrupt_pid(pid)
     return -22
 
 

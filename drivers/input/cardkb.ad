@@ -202,5 +202,10 @@ def cardkb_start() -> int32:
     if ck_on != 0:
         return 0
     ck_on = 1
-    thread_create("cardkb", cast[uint64](&_ck_main), 0, 5, 1024, 0)
+    # Above the programs (priority 3, programs 4), as the touch panel's
+    # polling thread is: at 5, below them, it was not run while a program
+    # computed, and no key was read: Ctrl-C could not reach a loop in the
+    # shell of flick's terminal, nor F1 take the user home (found in the
+    # kit emulator, 2026-12-24).  A poll is one I2C read every 20 ms.
+    thread_create("cardkb", cast[uint64](&_ck_main), 0, 3, 1024, 0)
     return 0

@@ -2278,6 +2278,7 @@ device has its short form):
 | a quote left open continues on the next line | `SyntaxError: unterminated string literal` | a text of several lines is a here-document |
 | `cmd \` at a line's end continues the line | not at the prompt (the backslash is dropped, the next line is a new command); in a script too | open: see the proposals of 2026-12-15 |
 | `*`, `?`, `[a-z]` | the same; a pattern that matches nothing stays as typed; names with a dot are matched | |
+| `a#b`, `http://h/p#top` | the same since 2026-12-24: a `#` starts a comment only where a word could start (the word was cut at the `#` and the rest of the line dropped) | |
 | `{a,b}`, `{1..5}` | a parse error: `{` opens a block | `for x in ("a", "b") { }`, `range(1, 6)` |
 | `echo Hello!`, `a,b`, `x:y`, `a=b`, `[x]` | plain text (`!` since 2026-12-15) | |
 | `echo Note:` | quote it: `echo "Note:"` | a line that ends in a colon opens a block |

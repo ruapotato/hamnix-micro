@@ -1866,7 +1866,17 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
             p = p + 1
             continue
         # comment to end of line
-        if c == 35:                          # '#'
+        # (in a command line a '#' glued to what is before it is a letter of
+        # that word, as in sh: `echo "q"#z`, `echo $x#1`; the bare-word scan
+        # below takes it)
+        hash_glued: int32 = 0
+        if c == 35 and lex_words_mode != 0 and p > 0:
+            hp: uint8 = buf[p - 1]
+            # (not after a `$`: sh's `$#` has no meaning here and reads as it
+            # always did, a `$` and a comment)
+            if hp != 32 and hp != 9 and hp != 10 and hp != 13 and hp != 59 and hp != 124 and hp != 38 and hp != 40 and hp != 123 and hp != 36:
+                hash_glued = 1
+        if c == 35 and hash_glued == 0:      # '#'
             _lex_saw_sep = 1
             while p < n and buf[p] != 10:
                 p = p + 1
@@ -2051,7 +2061,7 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                 # (`tr 0-9 a-j`), never numbers (`-2` keeps its own path:
                 # the parser makes the word of `-` and the digits)
                 wl2: uint64 = 0
-                while p < n and _is_word_char(buf[p]) != 0:
+                while p < n and (_is_word_char(buf[p]) != 0 or buf[p] == 35):
                     if wl2 + 1 < LINE_MAX:
                         lex_word[wl2] = buf[p]
                         wl2 = wl2 + 1
@@ -2244,7 +2254,7 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                             glob_start = 0         # `x * y`, `x * 2`, `x * (…)`
         if _is_ident_start(c) != 0 or c == 47 or c == 46 \
                 or opt_start != 0 or plus_start != 0 or glue_c != 0 \
-                or glob_start != 0 \
+                or glob_start != 0 or hash_glued != 0 \
                 or (c == 92 and lex_words_mode != 0 and p + 1 < n and buf[p + 1] != 10):  # ident / '/' '.' / '-opt' / '+arg' / glob / \x
             wl: uint64 = 0
             if glue_c != 0 and plus_start == 0:
@@ -2289,7 +2299,11 @@ def lex_line(buf: Ptr[uint8], n: uint64) -> int32:
                         lex_word[wl] = wc
                         wl = wl + 1
                     p = p + 1
-                elif _is_word_char(wc) != 0:
+                elif _is_word_char(wc) != 0 or (wc == 35 and lex_words_mode != 0):
+                    # (a '#' inside a command's word is a letter of it, as
+                    # in sh: `hget http://host/page#top`, `echo a#b`.  It
+                    # starts a comment only where a word could start; the
+                    # word was cut there and the rest of the line dropped)
                     if wl + 1 < LINE_MAX:
                         lex_word[wl] = wc
                         wl = wl + 1

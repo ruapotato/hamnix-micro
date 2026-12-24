@@ -2292,7 +2292,7 @@ device has its short form):
 | `a && b`, `a \|\| b`, `a ; b`, `a &`, `a \| b` | the same | |
 | `! cmd` | `not cmd` in a condition | |
 | `: > f`, `> f` | `echo -n > f` (emptied or made), `touch f` (made, kept if it is there) | `:` is no command, and a redirection needs one |
-| `cmd 2>&1`, `> f`, `>> f`, `< f`, `2> f`, `<< EOF` | the same | `&> f`, `<<<`, `>&2` and other descriptors are not there (`cmd > f 2>&1`) |
+| `cmd 2>&1`, `> f`, `>> f`, `< f`, `2> f`, `<< EOF` | the same; `> f 2>&1` sends both to the file and `2>&1 > f` the errors to where the output went before, as in sh (since 2026-12-24: the order did not count, both went to the file) | `&> f`, `<<<`, `>&2` and other descriptors are not there |
 | `cd -`, `~`, `pushd`, `alias`, `history`, `jobs`, `fg`, `bg`, `wait`, `kill %1`, `source f`, `. f` | the same | |
 | `!!`, `!$`, `^a^b` | not there: Up, Ctrl-R | |
 | `type cmd`, `command -v cmd` | `which cmd`; `type cmd` too since 2026-12-15 | |

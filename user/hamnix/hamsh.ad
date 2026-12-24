@@ -3169,7 +3169,7 @@ def parse_simple_command() -> int32:
     # node (> / >>), nd_b = stdin target node (<), nd_c flags. We keep
     # it simple — at most one of each.
     n: int32 = nd_new(ND_CMD)
-    nd_c[cast[uint64](n)] = 0      # bit0: append, bit1: 2>&1, bit2: bg
+    nd_c[cast[uint64](n)] = 0      # bit0: append, bit1: 2>&1, bit2: bg, bit3: the 2>&1 stood before the > (sh applies them left to right)
     got: int32 = 0
     while True:
         if _cmd_word_ahead() != 0:
@@ -3220,11 +3220,15 @@ def parse_simple_command() -> int32:
             pk_advance()
             tgt: int32 = _redir_target()
             nd_a[cast[uint64](n)] = tgt
+            if (nd_c[cast[uint64](n)] & 2) != 0:
+                nd_c[cast[uint64](n)] = nd_c[cast[uint64](n)] | 8      # `2>&1 > f`: sh's order
             continue
         if pk_is_op(OP_DGT) != 0:
             pk_advance()
             tgt: int32 = _redir_target()
             nd_a[cast[uint64](n)] = tgt
+            if (nd_c[cast[uint64](n)] & 2) != 0:
+                nd_c[cast[uint64](n)] = nd_c[cast[uint64](n)] | 8
             nd_c[cast[uint64](n)] = nd_c[cast[uint64](n)] | 1
             continue
         if pk_is_op(OP_LT) != 0:
@@ -3242,6 +3246,10 @@ def parse_simple_command() -> int32:
         if pk_is_op(OP_DUP21) != 0:
             pk_advance()
             nd_c[cast[uint64](n)] = nd_c[cast[uint64](n)] | 2
+            if nd_a[cast[uint64](n)] != 0:
+                # `> f 2>&1` (also after an earlier `2>&1 > g`): the
+                # last one counts, and it is after the file
+                nd_c[cast[uint64](n)] = nd_c[cast[uint64](n)] & ~8
             continue
         if pk_is_op(OP_REDIR2) != 0:
             pk_advance()
@@ -7877,6 +7885,12 @@ def _wire_redirects(cmdnode: int32, pid: int32):
     # Apply a command's redirects (§7) as binds at the SPAWNED child's
     # /fd/N names. Runs after spawn_resolved, before sys_waitpid.
     nu: uint64 = cast[uint64](cmdnode)
+    # `2>&1 > file`: redirections are applied left to right, as in sh.
+    # /fd/2 becomes what /fd/1 is NOW (the terminal, a pipe), and only
+    # then does /fd/1 go to the file.  (Until 2026-12-24 the order typed
+    # did not count and both streams went to the file.)
+    if (nd_c[nu] & 10) == 10:
+        sys_fdbind(pid, 2, DEVFD_DUP, 1)
     # `> file` / `>> file` — bind a file channel at the child's /fd/1.
     # nd_c bit 0 distinguishes the two: 0 = OPENCHAN_TRUNC (truncate;
     # tmpfs/ext4 create-or-zero), 1 = OPENCHAN_APPEND (open-at-EOF,
@@ -7914,7 +7928,7 @@ def _wire_redirects(cmdnode: int32, pid: int32):
         if fslot >= 0:
             sys_fdbind(pid, 2, _redir_kind(fslot, DEVFD_FILE), fslot)
     # `2>&1` — dup-as-bind: whatever Chan is at /fd/1 also at /fd/2.
-    if (nd_c[nu] & 2) != 0:
+    if (nd_c[nu] & 10) == 2:
         sys_fdbind(pid, 2, DEVFD_DUP, 1)
 
 
@@ -8109,6 +8123,11 @@ def _wire_redirects_self(cmdnode: int32, ctx: Ptr[int32]) -> int32:
             sys_dup2(rfd, 0)
             sys_close(rfd)
             ctx[RCTX_SAVED_STDIN] = saved0
+    # `2>&1 > file`, sh's order: fd 2 to what fd 1 is now, before the file
+    if (nd_c[nu] & 10) == 10:
+        saved2e: int32 = sys_dup(2)
+        ctx[RCTX_SAVED_STDERR] = saved2e
+        sys_dup2(1, 2)
     # `> file` / `>> file` — bit 0 of nd_c distinguishes append.
     if nd_a[nu] != 0:
         append_flag: int32 = 0
@@ -8144,7 +8163,7 @@ def _wire_redirects_self(cmdnode: int32, ctx: Ptr[int32]) -> int32:
     # 2>&1` routes BOTH streams to /tmp/x exactly like a real shell.
     # Save the prior fd 2 ONLY if it hasn't already been saved by `2>`
     # above (you wouldn't normally write both, but defend cleanly).
-    if (nd_c[nu] & 2) != 0:
+    if (nd_c[nu] & 10) == 2:
         if ctx[RCTX_SAVED_STDERR] < 0:
             saved2b: int32 = sys_dup(2)
             ctx[RCTX_SAVED_STDERR] = saved2b

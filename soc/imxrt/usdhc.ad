@@ -104,7 +104,14 @@ USDHC_E_BUSY: int32 = -4            # unchecked: result code; a line stayed busy
 USDHC_E_DATA: int32 = -5            # unchecked: result code; data timeout/CRC/end bit
 
 USDHC_CMD_TIMEOUT_US: uint32 = 100000     # unchecked: driver policy
-USDHC_DATA_TIMEOUT_US: uint32 = 500000    # unchecked: driver policy (SD write busy may be 250 ms)
+# How long a data phase or a busy card is waited for.  10 s (2026-12-24; it
+# was 0.5 s, "SD write busy may be 250 ms": that is the specification's
+# figure for one block; a real card in the middle of its own housekeeping
+# kept the Teensy waiting for over a second, the wait ended, and the data
+# half was reset under a card that was still receiving).  The controller's
+# own data timeout (DTOCV 14: 2^27 clocks, 5.4 s at 25 MHz) ends a wait for
+# a card that is not there before this does.
+USDHC_DATA_TIMEOUT_US: uint32 = 10000000  # unchecked: driver policy
 
 usdhc_sdclk_hz: uint32 = 0          # SD clock actually set by the last usdhc_set_clock
 
@@ -362,4 +369,19 @@ def usdhc_write_data(base: uint64, buf: Ptr[uint8], blocks: uint32) -> int32:
             k = k + 1
         done = done + n
         reg_wr(base + USDHC_INT_STATUS, USDHC_INT_STATUS_BWR)
-    return _usdhc_wait_tc(base)
+    # All of it was sent.  The transfer is complete when the card has let
+    # go of DATA0; a card that is still busy after the wait has the data
+    # all the same (USDHC_E_BUSY: the caller waits for the card, it does
+    # not send the data again).
+    waited2: uint32 = 0
+    while (reg_rd(base + USDHC_INT_STATUS) & USDHC_INT_STATUS_TC) == 0:
+        e2: int32 = _usdhc_data_err(base)
+        if e2 != 0:
+            return e2
+        if waited2 >= USDHC_DATA_TIMEOUT_US:
+            usdhc_reset_lines(base, USDHC_SYS_CTRL_RSTD)
+            return USDHC_E_BUSY
+        delay_us(1)
+        waited2 = waited2 + 1
+    reg_wr(base + USDHC_INT_STATUS, USDHC_INT_STATUS_TC | USDHC_INT_STATUS_BRR | USDHC_INT_STATUS_BWR)
+    return USDHC_OK

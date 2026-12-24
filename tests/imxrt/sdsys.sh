@@ -23,7 +23,7 @@ T41_TAG=sdsys
 T41_SWAPS="soc/imxrt/reg.ad=tests/imxrt/models/reg.ad soc/imxrt/delay.ad=tests/imxrt/models/delay.ad"
 T41_OBJS=""
 T41_BOARD_EXTRA=tests/imxrt/sdsys_patch.py
-PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh sleep cmp mkhmfs"
+PROGS="halt echo cat ls cp rm mkdir wc head grep ps hamsh sleep cmp mkhmfs mv rmdir"
 . tests/imxrt/t41image.sh
 t41_image || exit 1
 python3 -I tests/imxrt/sdsys_test.py $B $T

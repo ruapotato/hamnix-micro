@@ -53,6 +53,15 @@
 #                                     DAT0 stays low until CMD12
 #               MUC_DEAD: a card that answers nothing and holds DAT0 low for
 #               ever.
+#   housekeeping (muc_rand_us, 2026-12-24: a real card did what the model
+#               never had) every busy time is muc_prog_us plus a random
+#               time: mostly a few milliseconds, one in ten up to a tenth
+#               of muc_rand_us, one in a hundred up to all of it (3 s in
+#               the tests: a card busy with its own housekeeping).  In a
+#               write of several blocks the card may hold DAT0 low the same
+#               way after any block: the controller shows no room for data
+#               (BWEN) meanwhile, and data written to the port then is
+#               counted (muc_data_busy) and lost.
 # Counters a test reads: muc_cmds, muc_cmd_busy (commands other than CMD12
 # and CMD13 sent while DAT0 was low: a host should wait), muc_writes,
 # muh_inita, muh_other (accesses to registers the model does not have).
@@ -145,6 +154,11 @@ muc_busy_until: uint64 = 0              # prg: DAT0 low until then ...
 muc_busy_clk: uint32 = 0                # ... or for this many clocks (MUC_Q_BUSY_CLOCKED)
 muc_holds: uint32 = 0                   # rcv left mid-block: DAT0 low until CMD12 (MUC_Q_RCV_HOLDS)
 muc_prog_us: uint64 = 2000
+muc_rand_us: uint64 = 0                 # housekeeping: the most a busy time is longer by
+muc_rnd: uint32 = 0x2F6E2B1
+muc_blk_until: uint64 = 0               # rcv: DAT0 low until then, between two blocks
+muc_data_busy: uint32 = 0               # words written to the data port while the card was busy
+muc_busy_max: uint64 = 0                # the longest busy time given (us)
 muc_quirks: uint32 = 0
 muc_ocr_polls: uint32 = 0               # ACMD41s answered "not ready" so far
 muc_cmds: uint32 = 0
@@ -172,13 +186,34 @@ def muc_power():
     muc_ocr_polls = 0
 
 
+# The housekeeping's time for one busy: 0 without muc_rand_us.
+def _muc_extra() -> uint64:
+    if muc_rand_us == 0:
+        return 0
+    muc_rnd = muc_rnd ^ (muc_rnd << 13)
+    muc_rnd = muc_rnd ^ (muc_rnd >> 17)
+    muc_rnd = muc_rnd ^ (muc_rnd << 5)
+    r: uint64 = cast[uint64](muc_rnd >> 8)
+    k: uint64 = cast[uint64](muc_rnd & 0xFF) % 100
+    top: uint64 = 5000
+    if k == 0:
+        top = muc_rand_us
+    elif k < 10:
+        top = muc_rand_us / 10
+    e: uint64 = r % (top + 1)
+    if e > muc_busy_max:
+        muc_busy_max = e
+    return e
+
+
 def _muc_busy_start():
     muc_state = MUC_PRG
+    muc_blk_until = 0
     if (muc_quirks & MUC_Q_BUSY_CLOCKED) != 0:
         muc_busy_clk = cast[uint32](muc_prog_us / 20)
         muc_busy_until = 0
     else:
-        muc_busy_until = muh_us + muc_prog_us
+        muc_busy_until = muh_us + muc_prog_us + _muc_extra()
 
 
 # The card as a reset of the processor left it: in rcv (a multi-block write
@@ -220,6 +255,8 @@ def muc_busy() -> uint32:
         muc_state = MUC_TRAN
         return 0
     if muc_state == MUC_RCV and muc_holds != 0:
+        return 1
+    if muc_state == MUC_RCV and muh_us < muc_blk_until:
         return 1
     return 0
 
@@ -414,6 +451,9 @@ def _muh_port_wr(v: uint32):
     if muh_dir != 2 or muc_state != MUC_RCV:
         muh_other = muh_other + 1
         return
+    if muh_us < muc_blk_until:
+        muc_data_busy = muc_data_busy + 1   # (the card is busy between two blocks: no room)
+        return
     o: uint32 = muh_w * 4
     muh_buf[o] = cast[uint8](v)
     muh_buf[o + 1] = cast[uint8](v >> 8)
@@ -437,6 +477,8 @@ def _muh_port_wr(v: uint32):
             else:
                 muh_int = muh_int | MUH_INT_TC      # more may follow: rcv until CMD12
             muh_dir = 0
+        elif muc_rand_us != 0:
+            muc_blk_until = muh_us + _muc_extra()   # busy with this block before the next
 
 
 def _muh_send(xfr: uint32):
@@ -510,7 +552,7 @@ def muh_rd(off: uint64) -> uint32:
             v = v | 2
         if muh_dir == 1:
             v = v | 0x800
-        if muh_dir == 2:
+        if muh_dir == 2 and muh_us >= muc_blk_until:
             v = v | 0x400
         return v
     if off == MUH_INT_STATUS:

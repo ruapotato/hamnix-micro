@@ -29,6 +29,11 @@ what the last reset left the card doing.
      shell runs, /sd says there is no card, and asking again does not say it
      again; `halt` still ends
   5  an empty socket: one line, as before
+  6  a card that does its own housekeeping (busy for up to 3 s after a
+     write and between the blocks of one, deaf meanwhile; 2026-12-24: the
+     real card did, and was taken for pulled): tests/sd/board_check.py is
+     run on it; it must end "board-check: ok", the card never "removed",
+     no command but CMD12 and CMD13 and no data sent while it was busy
 
 Exit status 0 if every check passed."""
 import os
@@ -197,6 +202,22 @@ def main():
     check(len(none) == 1 and "error 10 at CMD41" in none[0] and o[-1:] == ["up"], "boot: one line (no usable card, error 10 at CMD41), not said again when /sd is asked for (%r)" % none)
     d = r.halt()
     check(d.get("status0"), "halt")
+
+    print("[sdsys] --- run 6: a card that is busy when it chooses, up to 3 s; the board's card check on it", flush=True)
+    c6 = card_image("card6.img")
+    subprocess.run(["mcopy", "-i", c6, os.path.join(HERE, "..", "sd", "board_check.py"), "::board_check.py"], check=True)
+    r = Run(c6, 5)
+    o = r.sh("hamsh /sd/board_check.py ; echo st-$status", 1800)
+    bl = [l for l in o.split("\n") if l.startswith("board-check: ")]
+    for l in bl:
+        print("[sdsys]   " + l, flush=True)
+    k = kmesg(r)
+    check(bool(bl) and bl[-1] == "board-check: ok" and "st-0" in o, "hamsh /sd/board_check.py on that card ends \"board-check: ok\" (%r)" % (bl[-1:] or o[-200:]))
+    check(not any("removed" in l or "DATA0" in l for l in k), "the card was never taken for pulled or stuck (%r)" % [l for l in k if "removed" in l or "DATA0" in l])
+    d = r.halt()
+    check(idle(d) and d.get("status0") and d.get("cmd_busy") == 0 and d.get("data_busy") == 0 and d.get("other") == 0,
+          "halt: the card idle; no command but CMD12 and CMD13 and no data was sent while it was busy (%r)" % (d,))
+    check(d.get("busy_max_ms", 0) >= 1000, "... and it was busy for %d ms at its longest (%d blocks written)" % (d.get("busy_max_ms", 0), d.get("writes", 0)))
     return 1 if fails else 0
 
 

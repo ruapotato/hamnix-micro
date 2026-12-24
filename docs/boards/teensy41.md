@@ -582,9 +582,29 @@ next boot's first commands then meet a card that is not idle.
   once; the boot goes on without `/sd`, and while the card does that,
   looking for it again (every second while `/sd` is used) costs a
   millisecond, not a second. `grep sd: /dev/kmesg` shows all of it.
-* **Every wait is bounded**, as before this change (each is a count of
-  microseconds: 100 ms for a command or a line, 500 ms for a data block
-  or a busy, a second for ACMD41 and now for DATA0). None runs with
+* **A busy card is not a pulled card** (2026-12-24; emulator only, written
+  after the real card was lost to it). A card answers CMD13 while it
+  programs, and a real one that has been written a lot is busy with its
+  own housekeeping for a second and more when it chooses. The driver gave
+  a busy card half a second, called the write failed, sent it a CMD12 it
+  had no use for, gave it half a second more and took it for pulled; the
+  file system went, and every look for the card after that found DATA0
+  low. Now a card that answers CMD13, or holds DATA0 low, is there. After
+  every write, and after a read or write that failed, it is waited for
+  until it is back in the transfer state: 30 s at most, asking every
+  100 us and after 100 ms every millisecond; nothing but CMD13 is sent
+  meanwhile (and CMD12 once, to a card found in a transfer that broke
+  off). A data phase and a busy are given 10 s (the controller's own
+  data timeout is 5.4 s at 25 MHz). A write whose data was sent and whose
+  card is still busy is not sent again; one that failed otherwise is
+  tried once more when the card has settled. A write to a card that is
+  still busy after all that fails with an I/O error, and the card and
+  its file system stay. `halt` waits 3 s for the card's lock, as before:
+  a card that is busy for longer is reset in its write and recovered at
+  the next boot (above).
+* **Every wait is bounded** (each is a count of microseconds: 100 ms for
+  a command or a line, 10 s for a data block or a busy, 30 s for a card
+  to be ready again, a second for ACMD41 and for DATA0 at the boot). None runs with
   interrupts masked: the card code is a thread's, and the USB controller
   is served by its interrupt meanwhile.
 * **The card is looked at after the boot's first part**, by the init

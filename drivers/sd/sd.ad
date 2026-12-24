@@ -16,7 +16,7 @@
 # (kernel/block/blk.ad), so `register_blockdev("sd0", sd_capacity(), ...)`
 # is all the FAT code needs.
 
-from soc.imxrt.usdhc import usdhc_init, usdhc_cmd, usdhc_rsp, usdhc_read_data, usdhc_write_data, usdhc_set_clock, usdhc_bus_width4, usdhc_dat0, usdhc_clocks80, USDHC_RSP_NONE, USDHC_RSP_R1, USDHC_RSP_R1B, USDHC_RSP_R2, USDHC_RSP_R3, USDHC_DATA_READ, USDHC_DATA_WRITE, USDHC_DATA_MULTI, USDHC_E_TIMEOUT
+from soc.imxrt.usdhc import USDHC_E_BUSY, usdhc_init, usdhc_cmd, usdhc_rsp, usdhc_read_data, usdhc_write_data, usdhc_set_clock, usdhc_bus_width4, usdhc_dat0, usdhc_clocks80, USDHC_RSP_NONE, USDHC_RSP_R1, USDHC_RSP_R1B, USDHC_RSP_R2, USDHC_RSP_R3, USDHC_DATA_READ, USDHC_DATA_WRITE, USDHC_DATA_MULTI, USDHC_E_TIMEOUT
 from soc.imxrt.delay import delay_us
 
 SD_R1_ERRORS: uint32 = 0xFDF98008    # unchecked: SD spec card status error bits (31-26, 24-19, 16, 15, 3)
@@ -32,6 +32,8 @@ SD_E_UNUSABLE: int32 = -11           # unchecked: result code
 SD_E_CMD: int32 = -12                # unchecked: result code
 SD_E_STUCK: int32 = -13              # unchecked: result code; the card holds DATA0 low and does not let go
 SD_BUSY_MS: uint32 = 1000            # unchecked: driver policy -- how long sd_init waits for a card left busy (the specification's longest write busy: 250 ms, 500 ms for SDXC)
+SD_READY_MS: uint32 = 30000          # unchecked: driver policy -- how long a card that is busy after a write is waited for (below)
+SD_E_BUSY: int32 = -14               # unchecked: result code; the card answers, and is still busy after SD_READY_MS
 
 sd_base: uint64 = 0
 sd_root_hz: uint32 = 0
@@ -255,12 +257,56 @@ def sd_init(base: uint64, root_hz: uint32) -> int32:
     if e != 0:
         return _sd_fail(0, e)
     sd_ready = 1
+    sd_unsettled = 0
     sd_suspect = 1                      # (the first sd_alive asks the card)
     return 0
 
 
 def sd_capacity() -> uint64:
     return sd_sectors
+
+
+# ---- a card that is busy is not a card that is gone (2026-12-24) ---------------
+# A card holds DATA0 low while it programs what it was sent, and it answers
+# SEND_STATUS (CMD13) all the while: state "prg", not ready for data.  The
+# specification's 250 ms is for one block; a real card that has been
+# written a lot does its own housekeeping when it chooses and is then busy
+# for a second and more (David's 30 GB card, 2026-12-24).  Until then the
+# driver gave a busy card half a second, called the write failed, sent it a
+# STOP_TRANSMISSION it had no use for, gave it half a second more and then
+# took it for pulled: the file system was gone, and every sd_init after it
+# found DATA0 low.  Now:
+#  - the card's own answer is the test for its presence.  A card that
+#    answers CMD13 is there, whatever state it is in (sd_alive), and so is
+#    one that holds DATA0 low (the line is pulled up: only a card pulls it
+#    down; some hear nothing at all while they are busy).  Only a card
+#    that does not answer, twice, with DATA0 high is gone;
+#  - after every write, and after a read or write that failed, the card is
+#    waited for until it is back in the transfer state and ready
+#    (_sd_wait_ready): up to SD_READY_MS, asking every 100 us at first and
+#    every millisecond after 100 ms.  A card found in a transfer (data,
+#    rcv: a data phase that broke off) is sent CMD12 first, once; one that
+#    programs is only waited for;
+#  - no command but CMD13 (and that CMD12) is sent while it is busy: a read
+#    or write that failed leaves the card unsettled (sd_unsettled), and the
+#    next one waits for it before its own command;
+#  - a read or write that failed is tried once more when the card has
+#    settled (a stall that outlasted the controller's data timeout).
+sd_unsettled: uint32 = 0             # a read or write failed: the card's state is not known
+sd_waits: uint32 = 0                 # times a card was waited for longer than 100 ms
+sd_wait_max_ms: uint32 = 0           # the longest of them
+sd_retries: uint32 = 0               # reads and writes done at the second try
+
+
+# CMD13, whatever the status says: 0 and the status in st[0] when the card
+# answered.
+def _sd_status(st: Ptr[uint32]) -> int32:
+    e: int32 = usdhc_cmd(sd_base, 13, sd_rca << 16, USDHC_RSP_R1, 0)
+    if e != 0:
+        return e
+    st[0] = usdhc_rsp(sd_base, 0)
+    sd_last_status = st[0]
+    return 0
 
 
 # Is the card sd_init identified still in the socket?  The Teensy 4.1's
@@ -271,7 +317,8 @@ def sd_capacity() -> uint64:
 # card is asked again only 250 ms after it last answered (nobody changes a
 # card faster), or at once after a read or write failed.  When it does not
 # answer the card is given up (sd_ready 0: reads and writes fail without a
-# command) until sd_init finds one.
+# command) until sd_init finds one.  A card that answers is there, busy or
+# not.
 sd_alive_at: uint64 = 0
 sd_suspect: uint32 = 0
 SD_ALIVE_MS: uint64 = 250
@@ -282,19 +329,13 @@ def sd_alive(now_ms: uint64) -> uint32:
         return 0
     if sd_suspect == 0 and now_ms - sd_alive_at < SD_ALIVE_MS:
         return 1
+    st: Array[1, uint32]
     ok: uint32 = 0
     tries: uint32 = 0
     while tries < 2 and ok == 0:
         # twice: a command may fail on a card that is there (a CRC error)
-        if _sd_cmd_r1(13, sd_rca << 16, USDHC_RSP_R1, 0) == 0:
-            if ((sd_last_status >> 9) & 0xF) == 4:      # the transfer state
-                ok = 1
-            else:
-                # the card is there, in the middle of a transfer that
-                # failed: stop it and let it come back to the transfer state
-                _sd_cmd_r1(12, 0, USDHC_RSP_R1B, 0)
-                if _sd_wait_ready() == 0:
-                    ok = 1
+        if _sd_status(&st[0]) == 0 or usdhc_dat0(sd_base) == 0:
+            ok = 1
         tries = tries + 1
     if ok == 0:
         sd_ready = 0
@@ -312,26 +353,69 @@ def _sd_addr(lba: uint64) -> uint32:
 
 # Wait until the card is back in the transfer state and ready for data.
 def _sd_wait_ready() -> int32:
-    tries: uint32 = 0
-    while tries < 5000:
-        e: int32 = _sd_cmd_r1(13, sd_rca << 16, USDHC_RSP_R1, 0)   # SEND_STATUS
+    st: Array[1, uint32]
+    us: uint64 = 0
+    stops: uint32 = 0
+    silent: uint32 = 0
+    while True:
+        e: int32 = _sd_status(&st[0])
         if e != 0:
-            return e
-        state: uint32 = (sd_last_status >> 9) & 0xF
-        if (sd_last_status & SD_R1_READY) != 0 and state == 4:
-            return 0
-        delay_us(100)
-        tries = tries + 1
-    return _sd_fail(13, SD_E_UNUSABLE)
+            if usdhc_dat0(sd_base) == 0:
+                silent = 0                  # (busy, and deaf meanwhile)
+            else:
+                silent = silent + 1
+                if silent >= 2:
+                    return _sd_fail(13, e)  # it does not answer and holds nothing: not there
+        else:
+            silent = 0
+            state: uint32 = (st[0] >> 9) & 0xF
+            if (st[0] & SD_R1_READY) != 0 and state == 4:
+                if us >= 100000:
+                    sd_waits = sd_waits + 1
+                    if cast[uint32](us / 1000) > sd_wait_max_ms:
+                        sd_wait_max_ms = cast[uint32](us / 1000)
+                return 0
+            if (state == 5 or state == 6) and stops < 2:
+                # in a transfer that broke off: out of it (from rcv through prg: busy)
+                usdhc_cmd(sd_base, 12, 0, USDHC_RSP_R1B, 0)
+                stops = stops + 1
+        if us >= cast[uint64](SD_READY_MS) * 1000:
+            return _sd_fail(13, SD_E_BUSY)
+        step: uint32 = 100
+        if us >= 100000:
+            step = 1000
+        delay_us(step)
+        us = us + cast[uint64](step)
+    return 0
+
+
+# The card before a read or write: settled, or waited for.
+def _sd_settle() -> int32:
+    if sd_unsettled == 0:
+        return 0
+    if _sd_wait_ready() != 0:
+        return -1
+    sd_unsettled = 0
+    return 0
 
 
 # Block layer entry points: (lba, count, buffer address) -> 0 or -1.
 def sd_read(lba: uint64, count: uint64, buf: uint64) -> int32:
     if sd_ready == 0 or count == 0 or lba + count > sd_sectors:
         return -1
+    if _sd_settle() != 0:
+        sd_suspect = 1
+        return -1
     r: int32 = _sd_read(lba, count, buf)
     if r != 0:
+        sd_unsettled = 1
         sd_suspect = 1
+        if _sd_settle() == 0:
+            r = _sd_read(lba, count, buf)       # once more, the card settled
+            if r == 0:
+                sd_retries = sd_retries + 1
+            else:
+                sd_unsettled = 1
     return r
 
 
@@ -363,9 +447,21 @@ def _sd_read(lba: uint64, count: uint64, buf: uint64) -> int32:
 def sd_write(lba: uint64, count: uint64, buf: uint64) -> int32:
     if sd_ready == 0 or count == 0 or lba + count > sd_sectors:
         return -1
+    if _sd_settle() != 0:
+        sd_suspect = 1
+        return -1
     r: int32 = _sd_write(lba, count, buf)
     if r != 0:
+        sd_unsettled = 1
         sd_suspect = 1
+        if r == -2:
+            return -1                           # (not sent again: the card has it, or is gone)
+        if _sd_settle() == 0:
+            r = _sd_write(lba, count, buf)      # once more, the card settled
+            if r == 0:
+                sd_retries = sd_retries + 1
+            else:
+                sd_unsettled = 1
     return r
 
 
@@ -379,7 +475,8 @@ def _sd_write(lba: uint64, count: uint64, buf: uint64) -> int32:
         if n == 1:
             if _sd_cmd_r1(24, _sd_addr(lba + done), USDHC_RSP_R1 | USDHC_DATA_WRITE, 1) != 0:
                 return -1
-            if usdhc_write_data(sd_base, p, 1) != 0:
+            wd: int32 = usdhc_write_data(sd_base, p, 1)
+            if wd != 0 and wd != USDHC_E_BUSY:  # (busy: it has the block; waited for below)
                 sd_last_cmd = 24
                 return -1
         else:
@@ -387,10 +484,10 @@ def _sd_write(lba: uint64, count: uint64, buf: uint64) -> int32:
                 return -1
             rc: int32 = usdhc_write_data(sd_base, p, cast[uint32](n))
             stop: int32 = _sd_cmd_r1(12, 0, USDHC_RSP_R1B, 0)
-            if rc != 0 or stop != 0:
+            if rc != 0 or (stop != 0 and stop != USDHC_E_BUSY):
                 sd_last_cmd = 25
                 return -1
         if _sd_wait_ready() != 0:
-            return -1
+            return -2                           # still busy after SD_READY_MS, or gone
         done = done + n
     return 0

@@ -1135,7 +1135,10 @@ screen.)
   the log at their places, three newer ones at a time the other way. Its
   ends: the newest message at the bottom, the oldest at the top of the
   box. A message that arrives while older ones are shown leaves them where
-  they are; one that is sent shows the conversation's end. The keys and
+  they are; one that is sent shows the conversation's end. A conversation
+  drawn in a card of the open apps keeps its place (the card's window is
+  taller, and fitted to it a conversation scrolled back went to its newest
+  message: found and fixed the same day, `kitphone`). The keys and
   buttons of Phone and Messages are lit while pressed. Tested: `kitphone`
   (a conversation 30 pixels down with the finger still on it, let go at
   rest 66 pixels down, flung to the oldest message; the conversations
@@ -1234,7 +1237,7 @@ screen.)
   signs: 1.6 KB of the kernel's flash. No kernel heap; one more open file
   while phoned runs (`/phone/call`). On 2026-12-24, with the lists that
   follow the finger, Contacts, drafts, the ring and Settings (and the
-  review's six fixes): 182,712 bytes of code (163,026 before), 69,600 of
+  review's six fixes): 182,836 bytes of code (163,026 before), 69,600 of
   data and tables (66,176).
 
 Tested in `kitphone` (`tests/imxrt/kitphone.sh`, 126 checks in

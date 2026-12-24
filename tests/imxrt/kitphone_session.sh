@@ -189,6 +189,11 @@ sh 'echo down 160 100 > /dev/model/touch; sleep 0.2; echo move 160 118 > /dev/mo
 frame kp-drag
 sh 'echo move 160 166 > /dev/model/touch; sleep 0.4; echo up > /dev/model/touch; sleep 0.5'
 frame kp-older
+touch_ swipe 318 240 120 240 8 20       # the open apps and back: the conversation stays where it was
+sh 'sleep 1'
+touch_ tap 160 240                      # its card
+sh 'sleep 1'
+frame kp-older-back
 touch_ swipe 160 100 160 220 6 20
 sh 'sleep 1.5'
 frame kp-flung

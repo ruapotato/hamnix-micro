@@ -227,6 +227,10 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(K.text_at(f, 16, 223, 'number 9', TXT) and K.text_at(f, 16, 201, 'number 8', TXT) and any(f.at(315, y) != BG for y in range(62, 242)),
               'Messages: let go at rest 66 pixels down: it stays there, three messages older at the bottom (read from the log by their places); a mark at the right edge says where they are in the conversation')
+    f = frame('kp-older-back')
+    if f:
+        check(K.title(f, 'Messages') and K.text_at(f, 16, 223, 'number 9', TXT) and K.text_at(f, 16, 201, 'number 8', TXT),
+              'Messages: the open apps and back to the card: the conversation is where it was left, three messages older (drawn in its card, whose box is taller, it went back to its newest message until this was fixed the same day)')
     f = frame('kp-flung')
     if f:
         check(K.text_at(f, 16, 65, 'Hello from the network', TXT) and not K.text_at(f, 16, 223, 'number 9', TXT),

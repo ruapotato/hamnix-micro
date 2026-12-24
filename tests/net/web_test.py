@@ -423,6 +423,12 @@ def main():
               "... and a file the owner then makes private (chmod 600) is no longer copied out by none (before: status %r; after: %r)" % (rc8, rc12))
     o = sh("ps | grep -c -e sftpd -e httpd -e ' ssh$' ; cat /dev/user")
     check(o == ["0", "hmicro"], "afterwards no sftpd, httpd or ssh session is left running (%r)" % o)
+    # 9P by hand on netd's connection (p9test -x: messages the kernel's client never sends), as phone_test.py
+    # does to phoned: netd's request code was the same.  Last: the connection is the one every mount of
+    # /srv/net shares, and p9test's closing Tversion drops their fids (/net is of no use afterwards).
+    o = sh("p9test -x net ipifc ; ps | grep ' netd$' | grep -c ' proc '")
+    check("p9x walk: Rerror bad 9P message" in o and "p9x write: Rerror bad 9P message" in o and "p9x after: Rversion" in o and o[-1] == "1",
+          "9P written by hand to /srv/net: a Twalk of 200 names and a Twrite of 22 bytes are answered with an error, and netd still answers (%r)" % o[-4:])
     r.end()
     print("[web] %d failed" % fails)
     return 1 if fails else 0

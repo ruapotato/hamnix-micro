@@ -1836,7 +1836,7 @@ echo "[test] --- 11j. hget, httpd, scp and sftp (tests/net/web_test.py)"
 python3 -I tests/net/web_test.py $B $MACHINE > $B/web-test.txt 2>&1; wbrc=$?
 cat $B/web-test.txt
 nwb="$(grep -c '^\[web\] ok: ' $B/web-test.txt)"
-wwb=25; [ -e $B/user/ssh ] && command -v scp >/dev/null && command -v sftp >/dev/null && command -v ssh-keygen >/dev/null && wwb=34
+wwb=26; [ -e $B/user/ssh ] && command -v scp >/dev/null && command -v sftp >/dev/null && command -v ssh-keygen >/dev/null && wwb=35
 [ $wbrc -eq 0 ] && [ "$nwb" = $wwb ] && ok "hget, httpd, scp and sftp: $nwb checks" || bad "hget, httpd, scp and sftp: status $wbrc, $nwb of $wwb checks ok"
 # TLS 1.3 (tests/net/tls_test.py; docs/net.md 2c): hget https:// against
 # OpenSSL's s_server on this PC with certificates of the test's own, every

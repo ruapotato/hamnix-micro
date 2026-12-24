@@ -2561,9 +2561,51 @@ def conf_line(s: Ptr[uint8]) -> uint32:
     return 0
 
 
+# The least a message of type ty is long (its fixed fields), 7 for the
+# types that have none here.
+def p9_least(ty: uint32) -> uint32:
+    if ty == 100:
+        return 13                           # Tversion: msize, a string
+    if ty == 108:
+        return 9                            # Tflush: oldtag
+    if ty == 110:
+        return 17                           # Twalk: fid, newfid, nwname
+    if ty == 112:
+        return 12                           # Topen: fid, mode
+    if ty == 116 or ty == 118:
+        return 23                           # Tread, Twrite: fid, offset, count
+    if ty == 104 or ty == 120 or ty == 122 or ty == 124 or ty == 126:
+        return 11                           # a fid
+    return 7
+
+
+# A Twalk's names: 16 at most (9P's limit: the answer's qids have their
+# room in p9out), each whole within the message.  1 when it is so.
+def p9_walk_ok(m: Ptr[uint8], sz: uint32) -> uint32:
+    nw: uint32 = l16(&m[15])
+    if nw > 16:
+        return 0
+    o: uint32 = 17
+    k: uint32 = 0
+    while k < nw:
+        if o + 2 > sz:
+            return 0
+        o = o + 2 + l16(&m[o])
+        if o > sz:
+            return 0
+        k = k + 1
+    return 1
+
+
 def p9_req(m: Ptr[uint8], sz: uint32):
     ty: uint32 = cast[uint32](m[4])
     tag: uint32 = l16(&m[5])
+    # a message shorter than its type's fields, or a walk of more names than
+    # 9P has, is refused (until 2026-12-24 both were believed, as in phoned:
+    # 200 names walked wrote 2.6 KB past p9out)
+    if sz < p9_least(ty) or (ty == 110 and p9_walk_ok(m, sz) == 0):
+        r_err(tag, "bad 9P message")
+        return
     if ty == 100:                           # Tversion
         ms: uint32 = l32(&m[7])
         if ms < msize:

@@ -801,7 +801,9 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
     rel: uint32 = 0
     relsz: uint32 = 0
     if dyn != 0:
-        if dyn + dynsz > hi or (dyn & 3) != 0:
+        # (compared without adding: dyn + dynsz wraps around 32 bits, and a
+        # section "at 0xFFFFFF00, 0x118 bytes" was read from below the image)
+        if dyn > hi or dynsz > hi - dyn or (dyn & 3) != 0:
             pfree(base)
             return _fail(ENOEXEC, "exec: dynamic section outside the image")
         d: uint32 = 0
@@ -820,7 +822,7 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
             d = d + 8
     nrel: uint32 = 0
     if relsz != 0:
-        if rel + relsz > hi or (rel & 3) != 0:
+        if rel > hi or relsz > hi - rel or (rel & 3) != 0:
             pfree(base)
             return _fail(ENOEXEC, "exec: relocation table outside the image")
         r: uint32 = 0
@@ -830,7 +832,7 @@ def _load_fd(fd: int32, hdr: Ptr[uint8], ph: Ptr[uint8], img: Ptr[Image]) -> int
             if (info & 0xFF) != R_ARM_RELATIVE:
                 pfree(base)
                 return _fail(ENOEXEC, "exec: unsupported relocation type (only R_ARM_RELATIVE)")
-            if off + 4 > hi:
+            if hi < 4 or off > hi - 4:
                 pfree(base)
                 return _fail(ENOEXEC, "exec: relocation outside the image")
             w: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](load + off))

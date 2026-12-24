@@ -43,7 +43,8 @@ from kernel.sched.core import sched_set_prio
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
 from fs.ns import ns_win, ns_stat, ns_render, ns_line_in, ns_tab_copies, ns_tabs_live, NS_TAB_MAX, MREPL, MBEFORE, MAFTER, MCREATE, MRDONLY
-from kernel.sched.core import current_thread
+from kernel.sched.core import current_thread, thread_errstr
+from board.board import BOARD_TAG
 from drivers.i2c.sht4x_model import sht4x_model_attach, sht4x_model_plug
 from drivers.i2c.sht4xfs import sht4xfs_init
 from drivers.gpio.gpio_model import gpio_model_attach, gm_sets
@@ -1515,6 +1516,79 @@ def w_lockfault(arg: uint64) -> int64:
     return cast[int64](p[0])            # arg is 0: faults with the lock held
 
 
+# A hostile program file for the loader's bounds checks: a PIE of 320 bytes
+# with this board's note, one load segment of 64 bytes at 0 and a dynamic
+# section in it (at 8) that names a relocation table of one entry.  Nothing in it
+# is wrong except what the caller asks for: where the dynamic section is
+# (dyn, dynsz), where the table is (rel, relsz), what the entry relocates.
+def evil_w32(b: Ptr[uint8], off: uint32, v: uint32):
+    b[off] = cast[uint8](v)
+    b[off + 1] = cast[uint8](v >> 8)
+    b[off + 2] = cast[uint8](v >> 16)
+    b[off + 3] = cast[uint8](v >> 24)
+
+
+def evil_elf(dyn: uint32, dynsz: uint32, rel: uint32, relsz: uint32, off: uint32, want: Ptr[uint8]) -> uint32:
+    b: Array[320, uint8]
+    i: uint32 = 0
+    while i < 320:
+        b[i] = 0
+        i = i + 1
+    evil_w32(&b[0], 0, 0x464C457F)
+    b[4] = 1
+    b[5] = 1
+    b[6] = 1
+    b[16] = 3                           # ET_DYN
+    b[18] = 40                          # EM_ARM
+    evil_w32(&b[0], 24, 1)              # entry
+    evil_w32(&b[0], 28, 52)             # the program headers
+    b[42] = 32
+    b[44] = 3
+    evil_w32(&b[0], 52, 4)              # PT_NOTE: 40 bytes at 160
+    evil_w32(&b[0], 56, 160)
+    evil_w32(&b[0], 68, 40)
+    evil_w32(&b[0], 72, 40)
+    evil_w32(&b[0], 84, 1)              # PT_LOAD: 64 bytes at 256, address 0
+    evil_w32(&b[0], 88, 256)
+    evil_w32(&b[0], 100, 64)
+    evil_w32(&b[0], 104, 64)
+    evil_w32(&b[0], 116, 2)             # PT_DYNAMIC
+    evil_w32(&b[0], 124, dyn)
+    evil_w32(&b[0], 136, dynsz)
+    evil_w32(&b[0], 160, 8)             # the note: "HMicro", type 2, flags 0, the board
+    evil_w32(&b[0], 164, 20)
+    evil_w32(&b[0], 168, 2)
+    evil_w32(&b[0], 172, 0x63694D48)
+    evil_w32(&b[0], 176, 0x00006F72)
+    i = 0
+    while i < 16 and BOARD_TAG[i] != 0:
+        b[184 + i] = BOARD_TAG[i]
+        i = i + 1
+    evil_w32(&b[0], 264, 17)            # the dynamic section, at 8: DT_REL
+    evil_w32(&b[0], 268, rel)
+    evil_w32(&b[0], 272, 18)            # DT_RELSZ
+    evil_w32(&b[0], 276, relsz)
+    evil_w32(&b[0], 288, off)           # the table, at 32: {off, R_ARM_RELATIVE}
+    evil_w32(&b[0], 292, 23)
+    fd: int32 = vfs_open("/tmp/evil", OWRITE | OTRUNC | OCREATE)
+    vfs_write(fd, &b[0], 320)
+    vfs_close(fd)
+    pargv[0] = cast[uint64]("/tmp/evil")
+    pid: int32 = proc_spawn("/tmp/evil", 1, &pargv[0], 3)
+    if pid > 0:
+        proc_waitpid(pid, 0)            # (it was loaded: whatever it does, it ends)
+    es: Ptr[uint8] = thread_errstr(current_thread())
+    same: uint32 = 1
+    i = 0
+    while want[i] != 0 or es[i] != 0:
+        if want[i] != es[i]:
+            same = 0
+            break
+        i = i + 1
+    vfs_unlink("/tmp/evil")
+    return cast[uint32](pid == -8 and same != 0)
+
+
 def test_proc():
     printk0("-- 11. processes: programs loaded from /bin into their own memory\n")
     hx: Array[12, uint8]
@@ -1577,6 +1651,12 @@ def test_proc():
     vfs_close(fd)
     check(cast[uint32](run_prog("/tmp/junk", nul, nul, nul) == -8 and parena_live() == plive0), "proc: a file that is not a program is ENOEXEC, nothing left allocated")
     vfs_unlink("/tmp/junk")
+    # a program file whose sizes wrap around 32 bits (a hostile card, a file
+    # none made in /tmp): each is refused by the check it is meant for
+    check(evil_elf(0xFFFFFF00, 0x118, 32, 8, 40, "exec: dynamic section outside the image"), "proc: a dynamic section whose address and size wrap to a small sum is refused (it was read from below the image)")
+    check(evil_elf(8, 24, 0xFFFFFF00, 0x108, 40, "exec: relocation table outside the image"), "proc: a relocation table whose address and size wrap is refused (the table was read from below the image)")
+    check(evil_elf(8, 24, 32, 8, 0xFFFFFFFC, "exec: relocation outside the image"), "proc: a relocation at offset 0xFFFFFFFC is refused (the word below the image was relocated)")
+    check(cast[uint32](parena_live() == plive0), "proc: ... and none of the three left a block allocated")
 
     # two instances of one program at once: different blocks, own data
     pargv[0] = cast[uint64]("/bin/ptest")

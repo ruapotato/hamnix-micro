@@ -1183,6 +1183,17 @@ screen.)
   file has it; the row says "Draft: see you"; the conversation has it
   again; sent: the modem has it and the file is gone; "later" left there,
   flick killed and started again: the conversation has "later".
+- **The ring silenced** (2026-12-24; emulator only). On the screen of a
+  call that comes in, a touch beside the two buttons, or any key but
+  Enter and Esc, silences its ring: no more notes, "Silenced" where the
+  screen said "tap here, or a key, to silence it", and the call rings on:
+  Answer and Decline as before, the caller hears nothing of it. A call
+  that waits beside a call is silenced the same way. The next call rings
+  again. (`lib/flick/ring.ad`, which has the ring's timing since.) Tested
+  in `kitphone2`, in what the sound output sent: both notes while it
+  rings; a tap at the middle of the screen, then 4.5 s without one (two
+  bursts would have come) while `/phone/call` still says ringing; Tab on
+  the CardKB silences the next call, Esc then declines it.
 - **Limits.** One waiting
   call. A character outside the font is a box (it is whole in
   `/phone/sms/log` and at the other end).

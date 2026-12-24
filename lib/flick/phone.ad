@@ -45,6 +45,7 @@ from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_te
 from lib.flick.scroll import Scroll, sl_range, sl_bar
 from lib.phone.client import ph_mount, ph_write, ph_read, ph_val, ph_err
 from lib.phone.contacts import ct_load, ct_find
+from lib.flick.ring import rg_quiet
 
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -811,6 +812,12 @@ def fp_ring_draw():
         op_textc(170, 124, 422, "End + answer", FP_DIM)
     else:
         op_textc(180, 104, 422, "Answer", FP_DIM)
+    # its sound: a touch beside the buttons, or a key, silences it
+    if rg_quiet != 0:
+        op_rfill(118, 290, 84, 24, 12, FP_SURF)
+        op_textc(118, 84, 296, "Silenced", FP_TXT)
+    else:
+        op_textc(0, 320, 296, "tap here, or a key, to silence it", FP_DIM)
 
 
 # 1: answered (flick opens the Phone app), 2: declined, 0: not a button.
@@ -837,7 +844,7 @@ def fp_ring_tap(x: int32, y: int32) -> uint32:
     return 0
 
 
-# Enter answers, Esc declines.
+# Enter answers, Esc declines (any other key: 0, flick silences the ring).
 def fp_ring_key(c: uint32) -> uint32:
     if c == 13 or c == 10:
         return fp_ring_tap(200, 380)

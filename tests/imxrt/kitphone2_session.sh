@@ -27,6 +27,9 @@ ktype() {
         else touch_ tap $((64 + (s - 19) * 32)) 417; fi
     done
 }
+# the sound captured since `capture on`, as a part: the model's counters
+# (its rate, the frames captured so far) for kitphone2_check.py
+seg() { sh "echo capture off > /dev/model/audio; echo seg-$1; cat /dev/model/audio; echo seg-$1-end"; }
 
 sh 'mkdir /phone; mount /srv/phone /phone'
 statis 'volte yes'
@@ -176,6 +179,30 @@ sh 'sleep 2; echo p2-dfile2; cat /home/phone/drafts; echo p2-dfile2-end'
 ktype 'later'
 home
 sh 'sleep 0.5; echo p2-dfile3; cat /home/phone/drafts; echo p2-dfile3-end'
+# ---- the ring is silenced by a touch beside the buttons, or by a key,
+# without declining: its notes in what the sound output sent, then none
+# while the call rings on
+sh 'echo capture on > /dev/model/audio'
+modem ring +15550007001
+callis ringing
+sh 'sleep 2.5'
+seg ring-notes
+frame p2-ring
+touch_ tap 160 240                      # beside the buttons
+sh 'sleep 1; echo capture on > /dev/model/audio; sleep 4.5'
+seg ring-hushed
+callis ringing
+frame p2-silenced
+touch_ tap 88 402                       # Decline
+callis idle
+modem ring +15550007002
+callis ringing
+sh 'sleep 1'                            # (flick reads /phone/call five times a second: its screen is up)
+key tab                                 # a key that is neither Enter nor Esc
+frame p2-silenced-key
+callis ringing
+key esc                                 # Esc declines, as before
+callis idle
 # ---- every app open and six terminals: sixteen cards; the middle one tapped
 # at its left, over the neighbour it covers (a tap in its middle found it
 # on the base too: which card is on top is what the overrun spoilt)

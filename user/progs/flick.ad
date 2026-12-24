@@ -40,7 +40,8 @@ from lib.flick.osk import osk_init, osk_reset, osk_hit, osk_press, osk_draw, osk
 from lib.flick.music import mu_scan, mu_refresh, mu_draw, mu_tap, mu_key, mu_sub, mu_stop, mu_toggle, mu_next, mu_active, mu_playing, mu_title, mu_note, mu_note_new, mu_yield, mu_open, mu_list
 from lib.flick.books import bk_scan, bk_refresh, bk_draw, bk_tap, bk_key, bk_sub, bk_stop, bk_toggle, bk_skip, bk_active, bk_playing, bk_title, bk_chtitle, bk_note, bk_note_new, bk_yield, bk_minute, bk_list
 from lib.flick.scroll import Scroll, sl_range, sl_show, sl_down, sl_move, sl_up, sl_cancel, sl_busy, sl_tick, sl_bar
-from lib.flick.media import md_src, md_yield_music, md_yield_books, md_hooks, md_chime, md_ring, MD_BOOKS
+from lib.flick.media import md_src, md_yield_music, md_yield_books, md_hooks, md_chime, MD_BOOKS
+from lib.flick.ring import rg_tick, rg_hush, rg_quiet, RG_NONE, RG_RING
 from lib.flick.phone import fp_poll, fp_ringing, fp_incall, fp_open, fp_refresh, fp_draw, fp_tap, fp_key, fp_sub, fp_ring_draw, fp_ring_tap, fp_ring_key, fp_dial, fp_list, fp_bar, fp_missed, fp_unread, fp_save, fp_up, fp_reg, fp_bars, fp_batt
 from lib.flick.msgs import fm_open, fm_changed, fm_draw, fm_tap, fm_key, fm_kb, fm_sub, fm_call, fm_waiting, fm_list, fm_to, fm_leave
 from lib.flick.contacts import fc_open, fc_draw, fc_tap, fc_key, fc_kb, fc_sub, fc_list, fc_new, fc_call, fc_text, fc_changed
@@ -249,7 +250,6 @@ st_sig: int32 = -1                  # bars 0..4; 5: no service; -1: phoned does 
 st_age: uint32 = 5                  # seconds since they were read
 ST_EVERY: uint32 = 5
 ring_was: uint32 = 0                # a call was coming in at the last turn of the loop
-ring_at: uint64 = 0                 # the ring's next burst of sound (ms)
 frames: uint64 = 0
 evbuf: Array[512, uint8]
 line: Array[64, uint8]
@@ -2050,7 +2050,7 @@ def term_or_calc_key(c: uint32):
 # A whole key: c a byte, or 256 + the final byte of ESC [ X / ESC O X.
 def key(c: uint32, seq: Ptr[uint8], n: uint32):
     if fp_ringing() != 0:
-        # a call comes in: Enter answers, Esc declines, nothing else is taken
+        # a call comes in: Enter answers, Esc declines, any other key silences its ring
         ring_done(fp_ring_key(c))
         return
     # the shell's own keys, everywhere
@@ -2337,9 +2337,14 @@ def plumb_poll():
         k = k + 1
 
 
-# The incoming call's screen was tapped (or a key): 1 answered, 2 declined.
+# The incoming call's screen was tapped (or a key): 1 answered, 2 declined;
+# 0, a touch beside the buttons or any other key: the ring is silenced, the
+# call rings on without its sound (David's list, docs/phone.md 10).
 def ring_done(r: uint32):
     if r == 0:
+        if rg_quiet == 0:
+            rg_hush()
+            dirty = 1
         return
     dirty = 1
     if r == 1:
@@ -2383,7 +2388,6 @@ def phone_poll():
     if rg != ring_was:
         ring_was = rg
         dirty = 1
-        ring_at = 0
         if rg != 0 and sc != SC_ON:
             screen(SC_ON)
             sc_swallow = 0
@@ -2399,9 +2403,9 @@ def phone_poll():
             sc_swallow = 1
     if rg != 0:
         sc_last = now_ms()              # the screen stays on while it rings
-        if sc_last >= ring_at:
-            ring_at = sc_last + 2000
-            md_ring()
+        rg_tick(sc_last, RG_RING)       # ... and it rings (lib/flick/ring.ad)
+    else:
+        rg_tick(0, RG_NONE)
 
 
 # The finger that is down is taken from whatever had it (a call's screen

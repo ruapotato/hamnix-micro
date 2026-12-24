@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- how a call that comes in sounds in flick (docs/phone.md 6,
+# docs/flick-micro.md 6e).  flick calls rg_tick every turn of its loop with
+# what is on the screen: no call's screen (RG_NONE), a call that rings
+# (RG_RING).
+#
+#   rg_tick(ms, kind)   the sound of the call's screen that is up: the
+#                       ring, a burst of notes every two seconds
+#                       (lib/flick/media.ad, md_ring: mixed over what plays)
+#   rg_hush()           this call's sound stops and stays off, the call
+#                       rings on: a key, or a touch beside the buttons, on
+#                       the call's screen.  rg_quiet says so (the screen
+#                       shows it); the next call rings again.
+
+from lib.flick.media import md_ring
+
+RG_NONE: uint32 = 0
+RG_RING: uint32 = 1
+
+rg_kind: uint32 = 0                 # what rg_tick was last told
+rg_quiet: uint32 = 0                # this call's sound was silenced
+rg_at: uint64 = 0                   # the next burst of sound (ms)
+
+
+def rg_tick(ms: uint64, kind: uint32):
+    if kind != rg_kind:
+        # a call's screen came or went: a new call is not silenced
+        rg_kind = kind
+        rg_quiet = 0
+        rg_at = 0
+    if kind == RG_NONE or rg_quiet != 0:
+        return
+    if ms >= rg_at:
+        rg_at = ms + 2000
+        md_ring()
+
+
+def rg_hush():
+    rg_quiet = 1

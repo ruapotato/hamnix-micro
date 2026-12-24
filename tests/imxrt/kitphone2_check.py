@@ -8,10 +8,12 @@ impatient user drives it (docs/flick-micro.md 6e and 9).  Positions are
 the apps' layouts (lib/flick/phone.ad, lib/flick/msgs.ad)."""
 import os
 import re
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kitsys_check as K  # noqa: E402
+import audio_check as A  # noqa: E402
 
 OK = K.c565(0x22c55e)
 TXT, DIM, PRI, ACC, SURF, BG = K.TXT, K.DIM, K.PRI, K.ACC, K.SURF, K.BG
@@ -176,6 +178,40 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(K.title(f, 'Messages') and K.text_at(f, 16, 256, 'later', TXT), 'flick killed and started again: the conversation has the draft "later" (from the file)')
 
+    # ---- the ring silenced
+    try:
+        raw = open(audio, 'rb').read()
+    except OSError:
+        raw = b''
+    xs = [struct.unpack_from('<h', raw, i)[0] for i in range(0, len(raw) - 3, 4)]
+    segs = {}
+    prev = 0
+    for m in re.finditer(r'seg-(\S+)\s*\n\s*fs (\d+) .* captured (\d+)', txt):
+        segs[m.group(1)] = (int(m.group(2)), xs[prev:int(m.group(3))])
+        prev = int(m.group(3))
+
+    def amps(name, hz, ms=35):
+        """The amplitude of the hz component in each window of ms of part `name`."""
+        fs, x = segs.get(name, (16000, []))
+        fs = fs or 16000                # (0: the output was off, nothing was captured)
+        w = fs * ms // 1000
+        return [A.tone(x[i:i + w], fs, hz) for i in range(0, max(0, len(x) - w), w)]
+
+    hi, lo = amps('ring-notes', 1175), amps('ring-notes', 880)
+    ring_amp = max(hi + [0])
+    check(len([a for a in hi if a > 3000]) >= 2 and len([a for a in lo if a > 3000]) >= 2,
+          'the ring: its two notes in what the sound output sent (1175 Hz in %d windows, 880 Hz in %d, amplitude up to %.0f)' % (len([a for a in hi if a > 3000]), len([a for a in lo if a > 3000]), ring_amp))
+    f = frame('p2-ring')
+    if f:
+        check(cen(f, 0, 320, 160, 'Incoming call', DIM) and cen(f, 0, 320, 296, 'tap here, or a key, to silence it', DIM), 'the call\'s screen says how its ring is silenced')
+    qh, ql = amps('ring-hushed', 1175), amps('ring-hushed', 880)
+    f = frame('p2-silenced')
+    check('ring-hushed' in segs and ring_amp > 0 and max(qh + ql + [0]) < ring_amp / 4, 'a touch beside the buttons: no note of the ring in the next 4.5 s (%d frames went out, the output ramping down to off: the most at the notes\' pitches in a window %.0f, a note is %.0f; two bursts would have come)' % (len(segs.get('ring-hushed', (0, []))[1]), max(qh + ql + [0]), ring_amp))
+    if f:
+        check(cen(f, 0, 320, 160, 'Incoming call', DIM) and cen(f, 118, 84, 296, 'Silenced', TXT) and f.at(232, 356) == OK, '... the call rings on: its screen stays, with "Silenced" (/phone/call still said ringing: the session waited for it)')
+    f = frame('p2-silenced-key')
+    if f:
+        check(cen(f, 118, 84, 296, 'Silenced', TXT), 'a key that is neither Enter nor Esc (Tab) silences the next call\'s ring; Esc then declines it')
     # ---- sixteen cards
     f = frame('p2-cards')
     g = frame('p2-card-app')

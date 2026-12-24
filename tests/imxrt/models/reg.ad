@@ -16,6 +16,7 @@
 # access anywhere else is counted as
 # unmodelled (a test fails on it) and reads 0; it never reaches the bus.
 
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from tests.imxrt.models.lpuart_model import mu_rd, mu_wr
 from tests.imxrt.models.lpi2c_model import mi_rd, mi_wr
 from tests.imxrt.models.lpspi_model import ms_rd, ms_wr
@@ -117,6 +118,33 @@ def _dma_wr(addr: uint64, v: uint32, bytes: uint32) -> int32:
     return 0
 
 
+# A register of the sound's models: SAI3, SAI2 and SAI1, the eDMA and its
+# request multiplexer (1; the models wired to each other at the first use).
+#
+# These models are stepped by an interrupt, the clock of whoever uses them
+# (the kit system's TIMER0: tests/imxrt/kitsys/devices.ad), and a write to
+# one of their registers runs them too: TE written to the SAI's TCSR makes
+# its FIFO ask the eDMA model for words at once.  The driver writes from a
+# thread, where that clock interrupts.  It did, in the eDMA model's request,
+# between its reading the channel's source address and its storing the new
+# one: the tick sent a tick's frames (the first with the FIFO still empty:
+# FEF), the interrupted request then stored its old address over the
+# tick's, and the count, read after, had the tick's requests in it.  From
+# there the channel wrapped 48 bytes early: every round of the buffer began
+# with the 48 bytes before it and one half's refill went to the wrong half.
+# Seen once, in a gate on a loaded PC, as kitphone2's ring tone garbled
+# (2026-12-24); with the request made 1 ms long, at every start of an
+# output that had switched itself off.  The peripherals themselves have no
+# such moment: a register write is one bus cycle.  So every access to these
+# models' registers is made with interrupts held off, as the clock's own
+# handler runs.
+def _sound_reg(addr: uint64) -> uint32:
+    if (addr >= M_SAI3 and addr < M_SAI3 + 0x100) or (addr >= M_SAI2 and addr < M_SAI2 + 0x100) or (addr >= M_SAI1 and addr < M_SAI1 + 0x100) or (addr >= M_DMA0 and addr < M_DMA0 + 0x1400):
+        _audio_wire()
+        return 1
+    return cast[uint32](addr >= M_DMAMUX and addr < M_DMAMUX + 0x80)
+
+
 def _audio_wire():
     if m_audio_wired != 0:
         return
@@ -184,20 +212,22 @@ def reg_rd(addr: uint64) -> uint32:
         return gm_rd(addr - M_GPT1)
     if cm_in_extra(addr) != 0:
         return cm_extra_rd(addr)
-    if addr >= M_SAI3 and addr < M_SAI3 + 0x100:
-        _audio_wire()
-        return msa_rd(addr - M_SAI3)
-    if addr >= M_SAI2 and addr < M_SAI2 + 0x100:
-        _audio_wire()
-        return msp_rd(addr - M_SAI2)
-    if addr >= M_SAI1 and addr < M_SAI1 + 0x100:
-        _audio_wire()
-        return mmi_rd(addr - M_SAI1)
-    if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
-        _audio_wire()
-        return mdm_rd(addr - M_DMA0)
-    if addr >= M_DMAMUX and addr < M_DMAMUX + 0x80:
-        return mmx_rd(addr - M_DMAMUX)
+    if _sound_reg(addr) != 0:
+        # (the sound's models: one at a time with the clock that steps them)
+        irq: uint32 = cpu_irq_save()
+        rv: uint32 = 0
+        if addr >= M_SAI3 and addr < M_SAI3 + 0x100:
+            rv = msa_rd(addr - M_SAI3)
+        elif addr >= M_SAI2 and addr < M_SAI2 + 0x100:
+            rv = msp_rd(addr - M_SAI2)
+        elif addr >= M_SAI1 and addr < M_SAI1 + 0x100:
+            rv = mmi_rd(addr - M_SAI1)
+        elif addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
+            rv = mdm_rd(addr - M_DMA0)
+        else:
+            rv = mmx_rd(addr - M_DMAMUX)
+        cpu_irq_restore(irq)
+        return rv
     if addr >= M_TRNG and addr < M_TRNG + 0x100:
         return tm_rd(addr - M_TRNG)
     if addr >= M_SNVS and addr < M_SNVS + 0xC00:
@@ -262,24 +292,19 @@ def reg_wr(addr: uint64, v: uint32):
     if cm_in_extra(addr) != 0:
         cm_extra_wr(addr, v, &m_ccm[0], &m_analog[0])
         return
-    if addr >= M_SAI3 and addr < M_SAI3 + 0x100:
-        _audio_wire()
-        msa_wr(addr - M_SAI3, v)
-        return
-    if addr >= M_SAI2 and addr < M_SAI2 + 0x100:
-        _audio_wire()
-        msp_wr(addr - M_SAI2, v)
-        return
-    if addr >= M_SAI1 and addr < M_SAI1 + 0x100:
-        _audio_wire()
-        mmi_wr(addr - M_SAI1, v)
-        return
-    if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
-        _audio_wire()
-        mdm_wr(addr - M_DMA0, v)
-        return
-    if addr >= M_DMAMUX and addr < M_DMAMUX + 0x80:
-        mmx_wr(addr - M_DMAMUX, v)
+    if _sound_reg(addr) != 0:
+        irq: uint32 = cpu_irq_save()
+        if addr >= M_SAI3 and addr < M_SAI3 + 0x100:
+            msa_wr(addr - M_SAI3, v)
+        elif addr >= M_SAI2 and addr < M_SAI2 + 0x100:
+            msp_wr(addr - M_SAI2, v)
+        elif addr >= M_SAI1 and addr < M_SAI1 + 0x100:
+            mmi_wr(addr - M_SAI1, v)
+        elif addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
+            mdm_wr(addr - M_DMA0, v)
+        else:
+            mmx_wr(addr - M_DMAMUX, v)
+        cpu_irq_restore(irq)
         return
     if addr >= M_TRNG and addr < M_TRNG + 0x100:
         tm_wr(addr - M_TRNG, v)
@@ -315,7 +340,10 @@ def reg_rd16(addr: uint64) -> uint32:
     if addr >= M_PWM1 and addr < M_PWM1 + 0x200:
         return pm_rd16(addr - M_PWM1)
     if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
-        return mdm_rd16(addr - M_DMA0)
+        irq: uint32 = cpu_irq_save()
+        rv: uint32 = mdm_rd16(addr - M_DMA0)
+        cpu_irq_restore(irq)
+        return rv
     return reg_rd(addr) & 0xFFFF
 
 
@@ -326,7 +354,9 @@ def reg_wr16(addr: uint64, v: uint32):
         return
     if addr >= M_DMA0 and addr < M_DMA0 + 0x1400:
         m_writes = m_writes + 1
+        irq: uint32 = cpu_irq_save()
         mdm_wr16(addr - M_DMA0, v)
+        cpu_irq_restore(irq)
         return
     reg_wr(addr, v & 0xFFFF)
 

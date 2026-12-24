@@ -219,6 +219,15 @@ def main(fdir, font, shell, mlog, audio):
         segs[m.group(1)] = (int(m.group(2)), xs[prev:int(m.group(3))])
         prev = int(m.group(3))
 
+    # the sound's models saw nothing they should not (as tests/imxrt/
+    # audio_check.py asks of kitsys): a FIFO that ran empty or a DMA error
+    # in any part means the output was not what the driver meant, whatever
+    # the checks below make of it
+    errs = [(m.group(1), m.group(2)) for m in re.finditer(r'seg-(\S+)\s*\n\s*fs \d+ rem \d+ te \d mqs \d frames \d+ (empty \d+ unserved \d+ overflow \d+ badcfg \d+) ', txt)]
+    errd = [m.group(1) for m in re.finditer(r'seg-\S+\s*\n\s*fs .* (fifoerr \d+ dmaerr \d+) ', txt)]
+    check(len(errs) >= 4 and len(errd) == len(errs) and all(e == 'empty 0 unserved 0 overflow 0 badcfg 0' for _, e in errs) and all(e == 'fifoerr 0 dmaerr 0' for e in errd),
+          'the sound models in all %d captured parts: no FIFO ran empty, no request unserved, no overflow, no FIFO or DMA error (%s)' % (len(errs), ', '.join(sorted(set(e for _, e in errs) | set(errd)))[:120]))
+
     def amps(name, hz, ms=35):
         """The amplitude of the hz component in each window of ms of part `name`."""
         fs, x = segs.get(name, (16000, []))

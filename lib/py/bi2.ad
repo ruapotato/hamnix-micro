@@ -31,7 +31,7 @@ from lib.py.ops import (
     py_str, py_name, py_sb_begin, py_sb_addc, py_sb_addstr, py_sb_addspan, py_sb_byte,
     py_sb_room, py_sb_end, py_sb_drop, py_sb_int, py_sb_str, py_sb_repr, py_sb_len,
     py_raise_type, py_pair, py_char, py_contains, py_tofloat, py_isnum, py_ulen, py_uoff,
-    py_str_ascii, py_float_digits, py_isnan, py_isinf, py_fmod, py_range_len, py_range_item,
+    py_str_ascii, py_float_digits, py_isnan, py_isinf, py_fmod, py_range_len, py_range_item, py_float_int,
     py_set_subset, py_p8_, py_sb_float_repr, py_fdig,
     N_INIT, N_STR, N_REPR, N_FORMAT, N_INT, N_FLOAT, N_INDEX, N_NEXT,
     IT_SEQ, IT_RANGE, IT_DICT, IT_DVAL, IT_DITEM, IT_CALL, IT_ENUM, IT_ZIP, IT_MAP,
@@ -2696,7 +2696,10 @@ def py_str_percent(fmt: uint32, args: uint32) -> uint32:
         elif conv == 100 or conv == 105 or conv == 117:
             if py_isint(v) == 0:
                 if py_isfloat(v) != 0:
-                    v = py_mkint(cast[int64](py_floatval(v)))
+                    v = py_float_int(py_floatval(v))
+                    if v == 0:
+                        py_sp = sb - 3
+                        return 0
                 elif (v & 1) == 0 and py_tag(v) == PT_INST and py_lookup(py_type(v), py_name(N_INT)) != 0:
                     iv0: uint32 = py_call1(py_lookup(py_type(v), py_name(N_INT)), v)
                     if iv0 == 0:

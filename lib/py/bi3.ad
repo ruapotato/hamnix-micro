@@ -28,7 +28,7 @@ from lib.py.ops import (
     py_exc_is, py_lookup, py_getattr, py_getattr_opt, py_bind, py_truthy, py_len, py_binop,
     py_eq_v, py_order, py_getitem, py_setitem, py_iter, py_next, py_iter_new, py_repr,
     py_str, py_name, py_pair, py_contains, py_tofloat, py_isnum, py_ulen, py_str_ascii,
-    py_isnan, py_isinf, py_range_len, py_range_item, py_range_count, py_set_subset, py_sb_begin, py_sb_addc,
+    py_isnan, py_isinf, py_range_len, py_range_item, py_range_count, py_float_int, py_set_subset, py_sb_begin, py_sb_addc,
     py_sb_end, py_raise_type, py_float_digits, py_id, py_sb_addstr, py_sb_int, py_sb_byte,
     py_root_notimpl, N_ARGS,
     N_INIT, N_INT, N_FLOAT, N_INDEX, N_STR, N_REPR, N_HASH, N_EQ, N_CLASS,
@@ -386,13 +386,7 @@ def _int_new(base: uint64, n: uint64, kwn: uint32) -> uint32:
             return py_mkint(py_intval(v))
         if py_isfloat(v) != 0:
             f: float64 = py_floatval(v)
-            if py_isnan(f) != 0:
-                return py_raise_c(E_VALUE, "cannot convert float NaN to integer")
-            if py_isinf(f) != 0:
-                return py_raise_c(E_OVERFLOW, "cannot convert float infinity to integer")
-            if f >= 9.2233720368547758e18 or f < -9.2233720368547758e18:
-                return py_raise_c(E_OVERFLOW, "integer overflow (hamsh integers are 64-bit)")
-            return py_mkint(cast[int64](f))
+            return py_float_int(f)
         if (v & 1) == 0 and py_tag(v) == PT_INST:
             fi: uint32 = py_lookup(py_type(v), py_name(N_INT))
             if fi == 0:
@@ -1700,11 +1694,14 @@ def py_float_method(k: uint32, base: uint64, n: uint64, kwn: uint32) -> uint32:
         while x != _ffloor(x) and den < 4611686018427387904:
             x = x * 2.0
             den = den * 2
-        return py_pair(py_mkint(cast[int64](x)), py_mkint(den))
+        num: uint32 = py_float_int(x)
+        if num == 0:
+            return 0
+        return py_pair(num, py_mkint(den))
     if k == 2 or k == 4:
         return _a(base, 0)
     if k == 3:
-        return py_mkint(cast[int64](f))
+        return py_float_int(f)
     return py_raise_c(E_NOTIMPL, "float method not implemented")
 
 

@@ -1081,12 +1081,28 @@ def py_float_digits(x: float64, mode: int32, nd: int32, out: Ptr[uint8], decpt: 
 
 
 def _fl_floor(x: float64) -> float64:
+    # from 2^52 up every float64 is an integer (and beyond 2^63 the cast
+    # below has no answer: 1e300 // 1 was -9.2e18)
+    if x >= 4503599627370496.0 or x <= -4503599627370496.0 or x != x:
+        return x
     if x >= 0.0:
         return cast[float64](cast[int64](x))
     t: float64 = cast[float64](cast[int64](x))
     if t != x:
         return t - 1.0
     return t
+
+
+def py_float_int(f: float64) -> uint32:
+    # the int of a float that is already a whole number (or to be cut
+    # towards zero): an error, never a wrapped value, outside 64 bits
+    if f != f:
+        return py_raise_c(E_VALUE, "cannot convert float NaN to integer")
+    if f >= 9.2233720368547758e18 or f < -9.2233720368547758e18:
+        if py_isinf(f) != 0:
+            return py_raise_c(E_OVERFLOW, "cannot convert float infinity to integer")
+        return _overflow()
+    return py_mkint(cast[int64](f))
 
 
 def py_isnan(x: float64) -> int32:

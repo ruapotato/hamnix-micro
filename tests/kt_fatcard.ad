@@ -23,7 +23,7 @@ from kernel.block.blk import register_blockdev, blk_write_sectors
 from kernel.printk.printk import printk0, printk1, printk2, printk3
 from kernel.rt import rt_memcpy, rt_memset
 from fs.vfs_mount import vfs_mount, vfs_umount, FS_KIND_FAT
-from fs.fat import fat_init, fat_lookup, fat_read, fat_write, fat_create, fat_delete, fat_df, fat_mkdir, fat_rmdir, fat_is_dir, fat_blockdev_slot
+from fs.fat import fat_df_count, fat_init, fat_lookup, fat_read, fat_write, fat_create, fat_delete, fat_df, fat_mkdir, fat_rmdir, fat_is_dir, fat_blockdev_slot
 
 FC_SPC: uint64 = 64
 FC_RES: uint64 = 32
@@ -710,3 +710,39 @@ def fc_full() -> uint32:
     if fat_write("BIG.BIN", &fc_io[0], size, 4096) != 4096 or fc_fat(last, 0) != FC_EOC or fc_fat(2002, 0) != cast[uint32](last):
         bad = bad | 32
     return bad
+
+
+# df on a card whose FSInfo has no count, counted in pieces of 16 FAT
+# sectors, while files are made and removed between the pieces: the most
+# commands one piece took (0: the count came out wrong, or in fewer than
+# 400 pieces); pieces[0]: how many.
+def fc_df_pieces(pieces: Ptr[uint32]) -> uint64:
+    pieces[0] = 0
+    if fc_card(3503, 3503, 0xFFFFFFFF, 0, 0) != 0:
+        return 0
+    most: uint64 = 0
+    fc_fill(10)
+    while True:
+        c0: uint64 = fc_cmds()
+        done: uint32 = fat_df_count(16)
+        if fc_cmds() - c0 > most:
+            most = fc_cmds() - c0
+        if done != 0:
+            break
+        pieces[0] = pieces[0] + 1
+        # between the pieces: a file made behind the count's place, one
+        # removed, one made and left
+        if pieces[0] == 10:
+            if fat_create("A.TXT") != 0 or fat_write("A.TXT", &fc_io[0], 0, 4096) != 4096:
+                return 0
+        if pieces[0] == 20:
+            if fat_create("B.TXT") != 0 or fat_delete("A.TXT") != 0:
+                return 0
+    t: uint64 = 0
+    f: uint64 = 0
+    c1: uint64 = fc_cmds()
+    if fat_df(&t, &f) == 0 or fc_cmds() != c1:
+        return 0
+    if f != (FC_CLUSTERS - 3501 - 1) * 32768 or pieces[0] < 400:
+        return 0
+    return most

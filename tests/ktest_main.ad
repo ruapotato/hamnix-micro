@@ -37,9 +37,10 @@ from fs.p9c import p9c_connect, p9c_get, p9c_put, p9c_walk, p9c_open, p9c_read, 
 from mm.heap import heap_free_bytes
 from board.config import P9C_MSIZE, TMPFS_MAX_FILES, VFS_DIRBUF
 from fs.hvfs import fat_mounted
+from fs.fat import fat_free_count
 from kernel.block.blk import blkdevs, register_blockdev, blk_write_sectors, blk_quiesce, blk_unlock_fn, blk_set_capacity
 from fs.hvfs import card_quiesced
-from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts, fc_wild_chains, fc_boots, fc_m_appends_deep, fc_gap, fc_full
+from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts, fc_wild_chains, fc_boots, fc_m_appends_deep, fc_gap, fc_full, fc_df_pieces
 from kernel.sched.core import sched_set_prio
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
@@ -2456,6 +2457,22 @@ def test_fat():
     n3: int64 = vfs_read(hfd, &fat_io[0], 100, 0)
     vfs_close(hfd)
     check(cast[uint32](hfd >= 0 and n == 5 and w7 == 4 and n2 == 0 and sk2 == 0 and n3 == 0 and fat_is("/sd/PY/held.txt", "new\n") == 1 and vfs_unlink("/sd/PY/held.txt") == 0 and vfs_unlink("/sd/PY/other.txt") == 0 and vfs_open_count() == open0), "fat: a file opened for writing anew under a reader: the write goes through, the reader is at the end of the file (no bytes of the next file made)")
+    # /proc/mounts on a card whose free count is not known: counted (in
+    # pieces, the file system's lock let go between them) and the same
+    dm0: int32 = vfs_open("/proc/mounts", OREAD)
+    n = vfs_read(dm0, &fat_io[0], 2000, 0)
+    vfs_close(dm0)
+    fat_free_count = 0xFFFFFFFF
+    dm1: int32 = vfs_open("/proc/mounts", OREAD)
+    n2 = vfs_read(dm1, &fat_io[2048], 2000, 0)
+    vfs_close(dm1)
+    same: uint32 = cast[uint32](n > 20 and n == n2)
+    k: int64 = 0
+    while k < n and same != 0:
+        if fat_io[k] != fat_io[2048 + k]:
+            same = 0
+        k = k + 1
+    check(cast[uint32](dm0 >= 0 and dm1 >= 0 and same != 0 and fat_free_count != 0xFFFFFFFF), "fat: /proc/mounts after the card's free count was forgotten: counted again, the same line")
     # the card exported (/dev/sd/data, what the USB drive function's usbdisk
     # opens; docs/usb.md): the device stops using its file system meanwhile
     held: int32 = vfs_open("/sd/README.TXT", OREAD)
@@ -2603,6 +2620,10 @@ def test_fat_card():
     fu: uint32 = fc_full()
     printk1("   fat card: a write that needs two clusters where one is free: went wrong %d (bits)\n", cast[uint64](fu))
     check(cast[uint32](fu == 0), "fat card: a write the card has no room for takes nothing and leaves no cluster in the file's chain past its size; one that fits is taken")
+    dpn: Array[1, uint32]
+    dpm: uint64 = fc_df_pieces(&dpn[0])
+    printk2("   fat card: the free count of a card whose FSInfo has none, in %d pieces: at most %d commands a piece\n", cast[uint64](dpn[0]), dpm)
+    check(cast[uint32](dpm != 0 and dpm <= 16), "fat card: the free clusters are counted in pieces of 16 FAT sectors (the lock is let go between them), and files made and removed between the pieces are counted right")
     check(fc_end(), "fat card: the RAM disk's volume is mounted again")
 
 

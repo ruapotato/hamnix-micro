@@ -384,6 +384,7 @@ def _fat_fsinfo_is(p: Ptr[uint8]) -> uint32:
 def _fat_fsinfo_read(sec: uint64):
     fat_fsinfo_lba = 0
     fat_free_count = 0xFFFFFFFF
+    fat_cnt_at = 0
     fat_next_free = 2
     _fat_fsinfo_dirty = 0
     if sec == 0 or sec == 0xFFFF or sec >= fat_reserved_sectors:
@@ -1270,10 +1271,14 @@ def _fat_set_cluster(cluster: uint64, value: uint32) -> int32:
             if was == 0 and now != 0:
                 if fat_free_count != 0xFFFFFFFF and fat_free_count != 0:
                     fat_free_count = fat_free_count - 1
+                elif fat_free_count == 0xFFFFFFFF and cluster < fat_cnt_at and fat_cnt_n != 0:
+                    fat_cnt_n = fat_cnt_n - 1   # (a count under way has passed it)
                 _fat_fsinfo_dirty = 1
             elif was != 0 and now == 0:
                 if fat_free_count != 0xFFFFFFFF:
                     fat_free_count = fat_free_count + 1
+                elif cluster < fat_cnt_at:
+                    fat_cnt_n = fat_cnt_n + 1
                 _fat_fsinfo_dirty = 1
         # Keep the reserved top nibble, replace the 28-bit cluster val.
         merged: uint32 = (old & 0xF0000000) | (value & 0x0FFFFFFF)
@@ -1297,6 +1302,51 @@ FAT_EOC_WRITE: uint32 = 0x0FFFFFFF              # end-of-chain we stamp
 FAT_DF_UNKNOWN: uint64 = 0xFFFFFFFFFFFFFFFF
 
 
+# The count in pieces (2026-12-24; until then in one go, with the file
+# system's lock held for all of it: 7,600 commands to a 30 GB card, a
+# second or more in which nothing else reached the card).  fat_df_count
+# reads at most `sectors` sectors of the FAT and goes on where the call
+# before it stopped; 1 when the count is known (or cannot be: no volume,
+# a FAT sector that does not read), 0 when there is more to count.  The
+# caller lets go of its lock between two calls (fs/hvfs.ad, for
+# /proc/mounts), and what is done to the card meanwhile is counted right:
+# a cluster taken or freed below the place the count has reached moves the
+# count so far (_fat_set_cluster, _fat_free_chain), one above it is seen
+# when the count gets there.
+FAT_DF_PIECE: uint64 = 16
+fat_cnt_at: uint64 = 0                  # the next cluster to count (0: no count under way)
+fat_cnt_n: uint64 = 0                   # free clusters below it
+
+
+def fat_df_count(sectors: uint64) -> uint32:
+    if fat_blockdev_slot < 0 or fat_sectors_per_clu == 0 or fat_free_count != 0xFFFFFFFF:
+        return 1
+    if fat_cnt_at < 2:
+        fat_cnt_at = 2
+        fat_cnt_n = 0
+    c: uint64 = fat_cnt_at
+    sec: uint64 = FAT_DF_UNKNOWN
+    left: uint64 = sectors
+    while c < fat_clu_end:
+        s: uint64 = (c * 4) / SECTOR_SIZE
+        if s != sec:
+            if left == 0:
+                fat_cnt_at = c
+                return 0
+            left = left - 1
+            if _fat_fat_load(fat_fat_start_lba + s) != 0:
+                fat_cnt_at = 0
+                return 1
+            sec = s
+        if (_read_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (c * 4) % SECTOR_SIZE)) & 0x0FFFFFFF) == 0:
+            fat_cnt_n = fat_cnt_n + 1
+        c = c + 1
+    fat_free_count = cast[uint32](fat_cnt_n)
+    fat_cnt_at = 0
+    _fat_fsinfo_dirty = 1               # (FSInfo gets it with the next thing written)
+    return 1
+
+
 def fat_df(total: Ptr[uint64], free: Ptr[uint64]) -> uint32:
     total[0] = 0
     free[0] = 0
@@ -1305,21 +1355,13 @@ def fat_df(total: Ptr[uint64], free: Ptr[uint64]) -> uint32:
     clu: uint64 = _fat_total_clusters()
     cb: uint64 = fat_sectors_per_clu * SECTOR_SIZE
     total[0] = clu * cb
+    # (a caller that did not count in pieces: the rest of it here)
+    pieces: uint64 = 0
+    while fat_df_count(FAT_DF_PIECE) == 0:
+        pieces = pieces + 1
     if fat_free_count == 0xFFFFFFFF:
-        n: uint64 = 0
-        c: uint64 = 2
-        sec: uint64 = FAT_DF_UNKNOWN
-        while c < clu + 2:
-            s: uint64 = (c * 4) / SECTOR_SIZE
-            if s != sec:
-                if _fat_fat_load(fat_fat_start_lba + s) != 0:
-                    free[0] = FAT_DF_UNKNOWN
-                    return 1
-                sec = s
-            if (_read_u32_le(cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (c * 4) % SECTOR_SIZE)) & 0x0FFFFFFF) == 0:
-                n = n + 1
-            c = c + 1
-        fat_free_count = cast[uint32](n)
+        free[0] = FAT_DF_UNKNOWN
+        return 1
     free[0] = cast[uint64](fat_free_count) * cb
     return 1
 
@@ -1430,6 +1472,8 @@ def _fat_free_chain(first_cluster: uint64) -> int32:
                 _write_u32_le(p, old & 0xF0000000)
                 if fat_free_count != 0xFFFFFFFF:
                     fat_free_count = fat_free_count + 1
+                elif cluster < fat_cnt_at:
+                    fat_cnt_n = fat_cnt_n + 1
                 _fat_fsinfo_dirty = 1
                 cluster = cast[uint64](old & 0x0FFFFFFF)
         fat_idx: uint64 = 0

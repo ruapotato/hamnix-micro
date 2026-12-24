@@ -482,3 +482,75 @@ def fc_cuts(op: uint32, tried: Ptr[uint32]) -> uint32:
                 bad = bad + 1
         n = n + 1
     return 9998
+
+
+# ---- a damaged or hostile card ----------------------------------------------
+
+FC_FAR: uint32 = 0x0ABCDE00             # a cluster number far past the volume's last
+FC_FAR_LBA: uint64 = 1407452            # FC_RES + FC_FAR / 128: where its "FAT entry" would be, in the data
+
+
+def _fc_far_mark():
+    fc_poke32(FC_FAR_LBA, 0, 0x11111111)
+    fc_poke32(FC_FAR_LBA + FC_FATSZ, 0, 0x11111111)
+
+
+def _fc_far_ok() -> uint32:
+    return cast[uint32](fc_peek32(FC_FAR_LBA, 0) == 0x11111111 and fc_peek32(FC_FAR_LBA + FC_FATSZ, 0) == 0x11111111)
+
+
+def _fc_link(c: uint64, v: uint32):
+    fc_poke32(fc_fat_lba(c, 0), (c % 128) * 4, v)
+    fc_poke32(fc_fat_lba(c, 1), (c % 128) * 4, v)
+
+
+# Cluster chains and directory entries that lead out of the volume.  A bit
+# for each thing that went wrong (0: nothing):
+#   1  a chain with a free cluster's mark (0) in it: a write at the file's
+#      end was taken, or wrote outside the file's clusters
+#   2  ... a read ran on past the break
+#   4  a chain that leads to a cluster number past the volume: removing the
+#      file wrote where that cluster's FAT entry would be (file data)
+#   8  a directory entry whose first cluster is past the volume: a write to
+#      the file was taken or wrote there
+#  16  ... removing it wrote there, or did not remove the entry
+def fc_wild_chains() -> uint32:
+    bad: uint32 = 0
+    size: uint64 = 2000 * 32768
+    fc_fill(5)
+    # a 0 in the chain
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0x100
+    _fc_link(10, 0)
+    if fat_write("BIG.BIN", &fc_io[0], size, 4096) > 0 or fc_sane() == 0 or fc_big_size() != size:
+        bad = bad | 1
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0x100
+    _fc_link(10, 0)
+    if fat_read(3, size, 8 * 32768 - 256, 512, &fc_io[0]) != 256:
+        bad = bad | 2
+    # a link past the volume
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0x100
+    _fc_link(10, FC_FAR)
+    _fc_far_mark()
+    fat_delete("BIG.BIN")
+    if _fc_far_ok() == 0 or fc_wild != 0:
+        bad = bad | 4
+    # a first cluster past the volume
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0x100
+    _fc_far_mark()
+    fc_poke8(FC_DATA, 26, FC_FAR & 255)
+    fc_poke8(FC_DATA, 27, (FC_FAR >> 8) & 255)
+    fc_poke8(FC_DATA, 20, (FC_FAR >> 16) & 255)
+    fc_poke8(FC_DATA, 21, (FC_FAR >> 24) & 255)
+    fc_fill(6)
+    if fat_write("BIG.BIN", &fc_io[0], size, 4096) > 0 or _fc_far_ok() == 0 or fc_wild != 0:
+        bad = bad | 8
+    r: int32 = fat_delete("BIG.BIN")
+    _fc_get(FC_DATA, &fc_sec[0])
+    gone: uint8 = fc_sec[0]
+    if _fc_far_ok() == 0 or fc_wild != 0 or r != 0 or gone != 0xE5:
+        bad = bad | 16
+    return bad

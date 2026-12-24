@@ -1564,7 +1564,12 @@ freed). The directory entry is changed before the old clusters are freed,
 so a power cut in between leaves clusters that belong to no file (a PC's
 fsck gives them back), not an entry on clusters the next file would be
 given too (the other way round until then: 600 of the 668 moments of a
-file opened anew on the model).
+file opened anew on the model). **A damaged card:** a cluster number from
+the card that is no cluster of the volume (a 0 in a chain, a number past
+the end, in a directory entry or the FAT) ends the chain for a read and is
+never written at; a file with such a chain is not written to (`fat: the
+file's cluster chain is broken`), and can be removed. Until then a write
+to such a file could land in the FAT's own sectors.
 **The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so

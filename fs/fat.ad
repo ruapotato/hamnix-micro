@@ -325,6 +325,12 @@ def fat_init(slot: int32) -> int32:
     fat_data_start_lba   = fat_fat_start_lba \
                          + fat_num_fats * fat_sectors_per_fat
 
+    fat_clu_end = 0
+    if fat_sectors_per_clu != 0:
+        fat_clu_end = _fat_total_clusters() + 2
+        if fat_clu_end > fat_sectors_per_fat * (SECTOR_SIZE / 4):
+            fat_clu_end = fat_sectors_per_fat * (SECTOR_SIZE / 4)
+
     _fat_fsinfo_read(cast[uint64](_read_u16_le(cast[Ptr[uint8]](cast[uint64](p) + 48))))
 
     # Bind this volume at /mnt in the VFS mount table so vfs_open/listdir/
@@ -387,11 +393,36 @@ def _fat_fsinfo_flush():
     _fat_wsec(fat_blockdev_slot, fat_fsinfo_lba, 1, &fat_sector_buf[0])
 
 
+# Cluster numbers come from the card (a directory entry's first cluster,
+# a FAT entry) and a damaged or hostile card has any number there.  One
+# that is no cluster of the volume (0, 1, past the last, past the FAT) is
+# never turned into a place on the card (2026-12-24; until then a write to
+# a file whose chain had a 0 in it went into the last sectors of the second
+# FAT, and removing a file whose chain led past the volume changed file
+# data where that cluster's FAT entry would be):
+#  - _cluster_to_lba gives a sector no device has, so the read or write of
+#    it fails in the block layer;
+#  - _fat_set_cluster refuses;
+#  - _fat_next_checked ends the chain there (and says so in _fat_bad_link:
+#    a write refuses a file whose chain is broken).
+fat_clu_end: uint64 = 0                 # one past the volume's last cluster number (fat_init)
+_fat_bad_link: uint32 = 0
+FAT_NO_LBA: uint64 = 0xFFFFFFFFFFFF0000
+
+
+def _fat_clu_ok(cluster: uint64) -> uint32:
+    if cluster >= 2 and cluster < fat_clu_end:
+        return 1
+    return 0
+
+
 def _cluster_to_lba(cluster: uint64) -> uint64:
     # Linux's fat_clus_to_blknr() at minimum scope: cluster N starts
     # at data_start_lba + (N - 2) * sectors_per_cluster. The "-2"
     # is because cluster numbering skips entries 0 and 1 in the FAT
     # (used for media descriptor and EOC reserved).
+    if _fat_clu_ok(cluster) == 0:
+        return FAT_NO_LBA
     return fat_data_start_lba + (cluster - 2) * fat_sectors_per_clu
 
 
@@ -440,7 +471,15 @@ def _fat_next_checked(cluster: uint64, hops: Ptr[uint64]) -> uint32:
         printk0("fat: cluster chain too long (cyclic/corrupt?) — abort\n")
         return FAT_EOC_WRITE
     hops[0] = hops[0] - 1
-    return _fat_lookup_cluster(cluster)
+    if _fat_clu_ok(cluster) == 0:
+        _fat_bad_link = 1
+        return FAT_EOC_WRITE
+    v: uint32 = _fat_lookup_cluster(cluster)
+    if _is_end_of_chain(v) == 0 and _fat_clu_ok(cast[uint64](v)) == 0:
+        # (also a FAT sector that could not be read: 0)
+        _fat_bad_link = 1
+        return FAT_EOC_WRITE
+    return v
 
 
 # --- 8.3 name normalisation --------------------------------------
@@ -1174,6 +1213,8 @@ def _fat_set_cluster(cluster: uint64, value: uint32) -> int32:
     # u32 are reserved and preserved as-is (Linux does the same). The
     # entry's sector is read-modify-written so neighbouring entries in
     # the same sector survive. Returns 0 on success, -1 on I/O error.
+    if _fat_clu_ok(cluster) == 0:
+        return -1
     entry_offset_bytes: uint64 = cluster * 4
     rel_sector: uint64 = entry_offset_bytes / SECTOR_SIZE
     within:     uint64 = entry_offset_bytes % SECTOR_SIZE
@@ -1338,7 +1379,7 @@ def _fat_free_chain(first_cluster: uint64) -> int32:
     # and at one that is free already (a chain that comes back on itself).
     cluster: uint64 = first_cluster
     _fat_pc_forget()                    # (no place in a chain outlives a chain freed)
-    while cluster >= 2 and _is_end_of_chain(cast[uint32](cluster)) == 0:
+    while _fat_clu_ok(cluster) != 0:
         rel: uint64 = (cluster * 4) / SECTOR_SIZE
         if rel >= fat_sectors_per_fat:
             return 0
@@ -1346,7 +1387,7 @@ def _fat_free_chain(first_cluster: uint64) -> int32:
         if blk_read_sectors(fat_blockdev_slot, fat_fat_start_lba + rel, 1, &fat_fat_buf[0]) != 0:
             return -1
         more: uint32 = 1
-        while more != 0 and cluster >= 2 and _is_end_of_chain(cast[uint32](cluster)) == 0 and (cluster * 4) / SECTOR_SIZE == rel:
+        while more != 0 and _fat_clu_ok(cluster) != 0 and (cluster * 4) / SECTOR_SIZE == rel:
             p: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&fat_fat_buf[0]) + (cluster * 4) % SECTOR_SIZE)
             old: uint32 = _read_u32_le(p)
             if (old & 0x0FFFFFFF) == 0:
@@ -2014,8 +2055,9 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
     # Count existing clusters and find the tail (from where the last
     # write or read of this file was: a file that is written piece after
     # piece is not walked from its first cluster for each).
-    if first < 2:
+    if _fat_clu_ok(first) == 0:
         return -1
+    _fat_bad_link = 0
     at: Array[1, uint64]
     have: uint64 = _fat_pc_get(first, 0xFFFFFFFFFFFFFFFF, &at[0]) + 1
     tail: uint64 = at[0]
@@ -2026,6 +2068,9 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
             break
         tail = cast[uint64](nxt)
         have = have + 1
+    if _fat_bad_link != 0:
+        printk0("fat: the file's cluster chain is broken: not written (a PC's fsck repairs it)\n")
+        return -1
     _fat_pc_set(first, have - 1, tail)
     # Extend the chain to needed_clusters.
     while have < needed_clusters:

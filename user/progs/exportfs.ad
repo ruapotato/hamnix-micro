@@ -535,7 +535,7 @@ def auth_io(w: Ptr[Work], a: uint32, size: uint32) -> int32:
         p32(w, 7, n)
         return reply(w, 117, 11 + n)
     count2: uint32 = g32(&w[0].rx[0], 19)
-    if 23 + count2 > size:
+    if size < 23 or count2 > size - 23:        # (not 23 + count2 > size: that sum wraps for a count near 2^32)
         return rerror(w, "bad write")
     m: Array[280, uint8]
     ml: uint32 = a9_message(&m[0], 280, &a_nonce[a * 65], &a_user[a * 32], &a_aname[a * 64])
@@ -921,7 +921,7 @@ def t_write(w: Ptr[Work], size: uint32) -> int32:
         return rerror(w, "fid is not open for writing")
     off: uint64 = cast[uint64](g32(&w[0].rx[0], 11)) | (cast[uint64](g32(&w[0].rx[0], 15)) << 32)
     count: uint32 = g32(&w[0].rx[0], 19)
-    if 23 + count > size:
+    if size < 23 or count > size - 23:
         return rerror(w, "bad write")
     fd: int32 = f_fd[u]
     f_busy[u] = f_busy[u] + 1

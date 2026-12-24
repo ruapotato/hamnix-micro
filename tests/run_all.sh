@@ -1555,7 +1555,7 @@ echo "[test] === 9. 9P from the host: the device's own tree exported over its co
 python3 -I tests/9p/host_test.py --cmd "setpriv --pdeathsig TERM $QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello --halt > $B/9p-host.txt 2>&1; hrc=$?
 cat $B/9p-host.txt
 nh="$(grep -c '^\[9p-host\] ok: ' $B/9p-host.txt)"
-[ $hrc -eq 0 ] && [ "$nh" = 32 ] && ok "9p: host client against exportfs on the console: $nh checks (authentication with an ed25519 key among them)" || bad "9p: host client: status $hrc, $nh of 32 checks ok"
+[ $hrc -eq 0 ] && [ "$nh" = 34 ] && ok "9p: host client against exportfs on the console: $nh checks (authentication with an ed25519 key among them)" || bad "9p: host client: status $hrc, $nh of 34 checks ok"
 echo "[test] --- 9a. the device's files on the PC in one line: hm9p.py finds the port; hm9p.py mount DIR (FUSE, no root); whose namespace (tests/9p/pcmount_test.py)"
 python3 -I tests/9p/pcmount_test.py "setpriv --pdeathsig TERM $QEMU $QFLAGS $SDCARD -kernel $B/hmicro.elf" $B/user/hello $B/pcmount > $B/pcmount.txt 2>&1; prc=$?
 cat $B/pcmount.txt

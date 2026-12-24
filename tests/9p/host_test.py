@@ -245,6 +245,18 @@ def main(argv):
               "exportfs /tmp/jail: a walk to a name inside works; '..' then 'outside' stays inside (%d of 2 names found); one element '../outside' or 'inside/../../outside' is refused (%r %r)" % (w2, w1, w3))
         c._rpc(hm9p.TWALK, hm9p.struct.pack("<IIH", 0, 44, 0))
         w4 = refused(hm9p.TCREATE, hm9p.struct.pack("<I", 44) + hm9p._s(b"../made") + hm9p.struct.pack("<IB", 0o644, 1))
+        # --- a Twrite whose count says more than the message holds: 23 +
+        # count was added in 32 bits, so a count near 2^32 passed the check
+        # and exportfs wrote from beyond its request buffer (on an auth fid:
+        # looked for a signature there).  Refused now, the server lives on.
+        c._rpc(hm9p.TWALK, hm9p.struct.pack("<IIH", 0, 45, 1) + hm9p._s(b"inside"))
+        c._rpc(hm9p.TOPEN, hm9p.struct.pack("<IB", 45, 1))
+        w5 = refused(hm9p.TWRITE, hm9p.struct.pack("<IQI", 45, 0, 0xFFFFFFF0))
+        w6 = refused(hm9p.TWRITE, hm9p.struct.pack("<IQI", 45, 0, 0xFFFFFFE9) + b"x")
+        c._rpc(hm9p.TCLUNK, hm9p.struct.pack("<I", 45))
+        alive = c.read("/inside")
+        check(w5 == "bad write" and w6 == "bad write" and alive == b"in\n",
+              "exportfs: a Twrite with a count of 0xFFFFFFF0 (more than the message holds) is refused, the file is as it was (%r %r %r)" % (w5, w6, alive))
         s.end()
         tr.write(b"cat /tmp/outside ; cat /tmp/made ; echo made-st-$status ; echo jail-seen | wc\r")
         seen = tr.read_until(b"1 1 10", 20).decode("utf-8", "replace")
@@ -282,6 +294,33 @@ def main(argv):
             check("not in /etc/ssh/authorized_keys" in r1, "exportfs -a: a key that is not in authorized_keys is refused (%s)" % r1)
             r2 = attempt(os.path.join(kd, "good"))
             check(r2.startswith("ok Hamnix Micro"), "exportfs -a: the challenge signed with a listed ed25519 key (ssh-keygen -Y sign): attached, /proc/version read")
+            # the same count on an auth fid, before any key was shown: the
+            # signature was then parsed with that length, far beyond the
+            # request (exportfs ended with a fault: anybody could end a
+            # server that others use)
+            tr.write(b"exportfs -a /dev/console /\r")
+            tr.read_until(hm9p.BANNER, 20)
+            tr.read_until(b"\n", 20)
+            s.active = True
+            rc_ = hm9p.Client.__new__(hm9p.Client)
+            rc_.tr, rc_.calls = tr, 0
+            rc_._rpc(hm9p.TVERSION, hm9p.struct.pack("<I", 8192) + hm9p._s(b"9P2000"), tag=0xFFFF)
+            rc_._rpc(hm9p.TAUTH, hm9p.struct.pack("<I", 77) + hm9p._s(b"pc") + hm9p._s(b""), timeout=60.0)
+            try:
+                rc_._rpc(hm9p.TWRITE, hm9p.struct.pack("<IQI", 77, 0, 0xFFFFFFF0) + b"SSHSIG" + hm9p.struct.pack(">II", 1, 0x7FFFFF00), timeout=20.0)
+                r3 = "accepted"
+            except hm9p.P9Error as e:
+                r3 = str(e)
+            try:
+                rc_._rpc(hm9p.TVERSION, hm9p.struct.pack("<I", 8192) + hm9p._s(b"9P2000"), tag=0xFFFF)
+                r4 = "alive"
+                s.end()
+            except hm9p.P9Error as e:
+                r4 = str(e)
+                s.active = False
+            check(r3 == "bad write" and r4 == "alive", "exportfs -a: a signature written with a count of 0xFFFFFFF0 is refused and the server goes on (%r, %r)" % (r3, r4))
+            tr.write(b"\r")
+            time.sleep(0.3)
             tr.write(b"rm /etc/ssh/authorized_keys ; echo keys-out | wc\r")
             tr.read_until(b"1 1 9", 20)
         finally:

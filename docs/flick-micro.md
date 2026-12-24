@@ -393,7 +393,20 @@ ran when its terminal was closed ran on with no parent and no window).
 the note `interrupt` to the programs the terminal's shell runs (its
 children in `/proc/tasks`), as the console does for its own foreground job
 and `cpu` for a session's, and sends the byte, at which the shell clears
-its line (since 2026-12-24; emulator only, `kitphone2`).
+its line (since 2026-12-24; emulator only, `kitphone2`). The shell itself
+gets the note when it has a handler for it, that is while its own language
+runs (a loop typed at the prompt, a script): flick writes `interrupt` to
+its `/proc/PID/ctl`, a word that does nothing to a process without a note
+handler, as the shell at its prompt is; the loop ends with
+KeyboardInterrupt, as at the console. For the key to arrive at all the
+CardKB's polling thread runs above the programs now (priority 3, as the
+touch panel's; it had 5, below them, and while a program computed no key
+was read: the loop could not be stopped from the keyboard, nor F1 take
+the user home). The shell is started with
+`HAMSH_BG=1`: it is not the console's shell and leaves the console's
+foreground group alone (until 2026-12-24 it took the group whenever it ran
+something, and Ctrl-C typed at the serial console ended the terminal's
+job).
 The shell is started with `COLUMNS=53` in its environment: its
 line editor then wraps a line that is longer than the terminal is wide
 itself, in rows of 52 characters, and repaints all its rows in place
@@ -1237,7 +1250,7 @@ screen.)
   signs: 1.6 KB of the kernel's flash. No kernel heap; one more open file
   while phoned runs (`/phone/call`). On 2026-12-24, with the lists that
   follow the finger, Contacts, drafts, the ring and Settings (and the
-  review's six fixes): 182,836 bytes of code (163,026 before), 69,600 of
+  review's six fixes): 183,550 bytes of code (163,026 before), 69,632 of
   data and tables (66,176).
 
 Tested in `kitphone` (`tests/imxrt/kitphone.sh`, 126 checks in
@@ -1273,6 +1286,27 @@ have met:
   read: it stayed unread, on the Messages tile and in the list, until the
   conversation was left and opened again. A conversation in a card of the
   open apps, or behind a dark screen, does not count as looked at.
+- **Fast double taps** (the second round of the same day). The green
+  button tapped twice dialled and hung up: the call's screen comes at
+  once, with the red button where the green one was. Taps in a dialled
+  call's first 0.7 s are not taken. Contacts' Delete tapped twice deleted
+  without the question being read: the second tap counts half a second
+  after the first at the earliest. A tile tapped twice opens its app once
+  (the second tap lands in the app); that was sound.
+- **Five sounds ended within a second** would have left a play process
+  unreaped (`md_kill` kept four and wrote the fifth over the fourth):
+  mended from the source; eight quick taps on a ring tone's row did not
+  bring it about in the emulator, before or after.
+- **Driven and found sound** (the same round): a call that comes in over
+  the editor with unsaved text (declined, the caller giving up, answered
+  and ended: the text and its unsaved mark are there each time); with the
+  on-screen keyboard up (the call's screen has no keyboard over its
+  buttons, and keyboard and text are back after it); while Music plays
+  (flick does not pause it: the ring is mixed over it, the mixer turns it
+  down to about a tenth while the call is up, and it is back at its level
+  when the call has ended: measured in what the sound output sent); with
+  the screen dimmed and with it off (it lights, and the first touch on the
+  call's screen counts).
 - **Fifteen open apps.** With every app and six terminals open (fifteen
   cards) the cards' drawing order was written into room for thirteen: a
   tap on a card then did not open it.
@@ -1568,12 +1602,13 @@ to standard error with status 2, as for an option it does not have).
   only: the touch driver's thread asks `/dev/draw` after a poll that saw a
   finger go down). Nothing starts flick again unless it runs as a service
   (runlevel 5).
-- Ctrl-C (Fn+C) in the terminal interrupts the programs its shell runs
-  (section 5). A loop of the shell's own language with no program running
-  is not interrupted: the shell itself would have to get the note, and at
-  its prompt, where it has no handler for it, the note would end it; from
-  outside flick cannot tell the two apart. The terminal does not scroll
-  back.
+- Ctrl-C (Fn+C) in the terminal interrupts the programs its shell runs and
+  a loop of the shell's own language (section 5). `time.sleep()` and
+  `input()` in such a loop raise KeyboardInterrupt only with the shell's
+  own fix for that (another branch of the same day's review); without it
+  the sleep returns early and the loop ends at its next turn, and
+  `input()` raises EOFError. The terminal does
+  not scroll back.
 - The gestures and the key map were tried only in the emulator: edge widths,
   distances and the touch panel's orientation on the kit (`touchctl`
   swap/flip, `portrait MADCTL`) are to be set on the real panel.

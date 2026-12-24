@@ -48,7 +48,7 @@
 # and the punctuation of messages; anything else (an emoji) is a hollow box,
 # one cell wide.  Rows are counted in characters, not bytes.
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn, sb_ell
 from lib.flick.scroll import Scroll, sl_range, sl_bar
 from lib.phone.client import ph_mount, ph_write, ph_err
 from lib.phone.contacts import ct_load, ct_find, ct_put
@@ -787,11 +787,17 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
         put_s(&t[0], &o[0], ", then Enter")
         op_text(x0 + 56, y0 + 28, &t[0], FM_DIM)
     else:
+        # (14 large characters fit before the pencil: a longer name, or a
+        # number of 15 digits or more, ran under the two buttons)
+        _cpy(&t[0], &fm_peer[0], 24)
         if fm_pname[0] != 0:
-            op_big(x0 + 56, y0 + 2, 2, &fm_pname[0], FM_TXT)
+            _cpy(&t[0], &fm_pname[0], 24)
+        sb_ell(&t[0], 14)
+        if fm_pname[0] != 0:
+            op_big(x0 + 56, y0 + 2, 2, &t[0], FM_TXT)
             op_text(x0 + 56, y0 + 28, &fm_peer[0], FM_DIM)
         else:
-            op_big(x0 + 56, y0 + 8, 2, &fm_peer[0], FM_TXT)
+            op_big(x0 + 56, y0 + 8, 2, &t[0], FM_TXT)
         op_rfill(x0 + 232, y0 + 6, 36, 30, 10, sb_btn(x0 + 226, y0, 42, 42, FM_SURF))
         op_icon(x0 + 242, y0 + 13, "pencil16", FM_TXT)
         op_rfill(x0 + 276, y0 + 6, 36, 30, 10, sb_btn(x0 + 268, y0, 52, 42, FM_SURF))

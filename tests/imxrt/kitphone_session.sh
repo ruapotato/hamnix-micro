@@ -100,6 +100,10 @@ mlog '^hangup$'
 callis idle
 sh 'sleep 1'
 frame kp-ended
+touch_ tap 292 65                       # the settings: no /sd/ringtones on this card
+sh 'sleep 1'
+frame kp-tone-empty
+touch_ tap 26 41                        # back
 touch_ tap 236 65                       # Recent
 sh 'sleep 1'
 frame kp-recent

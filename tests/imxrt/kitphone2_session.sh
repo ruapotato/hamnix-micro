@@ -9,7 +9,13 @@
 modem() { echo "$*" > $B/modem.ctl; }
 mlog() { local i=0; while ! grep -q -- "$1" $B/modem.log 2>/dev/null; do i=$((i+1)); [ $i -gt 300 ] && { bad "the modem never logged /$1/"; return 1; }; sleep 0.1; done; }
 kp_q=0
-callis() { local i=0; while :; do kp_q=$((kp_q+1)); sh "echo cs-$1-$kp_q; cat /phone/call"; sed 's/\r//g' $B/shell.out | awk -v m="cs-$1-$kp_q" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^state $1\$" && return 0; i=$((i+1)); [ $i -gt 60 ] && { bad "/phone/call never said $1"; return 1; }; sleep 0.3; done; }
+callis() { local i=0; while :; do kp_q=$((kp_q+1)); sh "echo cs-$1-$kp_q; cat /phone/call"; sed 's/\r//g' $B/shell.out | awk -v m="cs-$1-$kp_q" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^state $1\$" && { settle_ $1; return 0; }; i=$((i+1)); [ $i -gt 60 ] && { bad "/phone/call never said $1"; return 1; }; sleep 0.3; done; }
+# (flick reads /phone/call five times a second: when phoned says a call is
+# over, the call's screen can be up for 0.2 s more, and a tap sent at once
+# is that screen's: it silenced a ring that had ended, and the tap after it
+# landed on the home screen: seen under KITSYS_LATENESS, the Clock opened
+# where Phone's Recent was meant)
+settle_() { [ "$1" = idle ] && sh 'sleep 0.6'; return 0; }
 statis() { local i=0; while :; do kp_q=$((kp_q+1)); sh "echo ss-$kp_q; cat /phone/status"; sed 's/\r//g' $B/shell.out | awk -v m="ss-$kp_q" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^$1\$" && return 0; i=$((i+1)); [ $i -gt 120 ] && { bad "/phone/status never said $1"; return 1; }; sleep 0.3; done; }
 njobs() { grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | wc -l; }
 bg() { local c0 i=0; c0=$(njobs); sh "$1"; while [ "$(njobs)" -le "$c0" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; BGPID=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2); }
@@ -45,6 +51,21 @@ key fn-c
 sh 'sleep 1'
 typ 'echo t-$status > /tmp/ti\r'
 sh 'sleep 1; echo p2-intr; cat /tmp/ti; echo p2-intr-end'
+# ... and a loop of the shell's own language, with no program running
+typ 'while True: { x = 1 }\r'
+sh 'sleep 1; echo p2-looping; ps; echo p2-looping-end'
+key fn-c
+sh 'sleep 1'
+typ 'echo l-ok > /tmp/tl\r'
+sh 'sleep 1; echo p2-loop; cat /tmp/tl; echo p2-loop-end'
+# ---- Ctrl-C at the serial console does not reach what flick's terminal runs
+typ 'sleep 303\r'
+sh 'sleep 1'
+say $'\x03'; sleep 0.5
+sh 'sleep 0.5; echo p2-fg; ps; echo p2-fg-end'
+key fn-c
+sh 'sleep 1'
+# ---- a terminal closed over a running program ends the program too
 typ 'sleep 301\r'
 sh 'sleep 1; echo p2-running; ps; echo p2-running-end'
 touch_ swipe 160 2 160 200 8 30         # the terminal closed
@@ -66,6 +87,15 @@ frame p2-gone
 touch_ tap 160 62                       # the next touch counts: System
 sh 'sleep 1'
 frame p2-next
+home
+# ---- fast double taps: a tile twice within a tenth of a second opens its
+# app once (the second tap lands in the app)
+sh 'echo tap 266 62 > /dev/model/touch; sleep 0.05; echo tap 266 62 > /dev/model/touch; sleep 1; echo p2-dbl-tile; ps; echo p2-dbl-tile-end'
+frame p2-dbl-tile
+home
+sh 'echo tap 54 62 > /dev/model/touch; sleep 0.05; echo tap 54 62 > /dev/model/touch; sleep 1.5; echo p2-dbl-term; ps; echo p2-dbl-term-end'
+frame p2-dbl-term
+touch_ swipe 160 2 160 200 8 30         # that terminal closed
 home
 # ---- a message arrives while its conversation is on the screen: it is read
 modem 'sms +15551112222 Hello one'
@@ -101,12 +131,25 @@ frame p2-recent-end
 touch_ tap 160 420                      # the last row, the oldest call: its number on the keypad
 sh 'sleep 0.5'
 frame p2-recent-tap
+# ---- the green button tapped twice fast: the call is dialled, and the second
+# tap, which lands where the call's red button has appeared, does not end it
+sh 'echo tap 160 420 > /dev/model/touch; sleep 0.1; echo tap 160 420 > /dev/model/touch; sleep 1.5; echo p2-dbl-call; cat /phone/call; echo p2-dbl-call-end'
+frame p2-dbl-call
+sh 'sleep 1'
+touch_ tap 160 420                      # the red button, in its own time: it ends
+callis idle
+touch_ tap 236 65                       # Recent: that call first; its number on the keypad again
+touch_ tap 160 115
 home
 # ---- Contacts, a list of its own (docs/phone.md 6a): three contacts in the
 # file, shown by name; one added (the form, typed on the CardKB), its name
 # and then its number changed, written to from it, called from it, deleted;
 # and the Phone app's "Name" beside a typed number leads to the form
 frame p2-home
+touch_ tap 160 368                      # Contacts, before there is a contacts file
+sh 'sleep 1'
+frame p2-contacts-empty
+home
 sh 'mkdir /home/phone; f = open("/home/phone/contacts", "w") ; f.write("+15550000209 Zed Zulu\n5550100 The office\n+15551112222 ada\n") ; f.close()'
 touch_ tap 160 368                      # Contacts
 sh 'sleep 1'
@@ -140,8 +183,8 @@ touch_ tap 160 420                      # the red button
 callis idle
 home
 touch_ tap 160 368                      # Contacts
-touch_ tap 225 330                      # Delete: asks once more
-frame p2-contact-del
+sh 'echo tap 225 330 > /dev/model/touch; sleep 0.1; echo tap 225 330 > /dev/model/touch; sleep 1; echo p2-cfile-dbl; cat /home/phone/contacts; echo p2-cfile-dbl-end'
+frame p2-contact-del                    # Delete tapped twice fast: it asks, and has not deleted
 touch_ tap 225 330                      # ... really
 sh 'sleep 1; echo p2-cfile3; cat /home/phone/contacts; echo p2-cfile3-end'
 frame p2-contacts2
@@ -212,6 +255,12 @@ frame p2-tone
 touch_ tap 160 135                      # "Beep 500.wav"
 sh 'sleep 1.5; echo p2-tonefile; cat /home/phone/ringtone; echo p2-tonefile-end'
 frame p2-tone2
+# eight taps on "Marker.wav" within a second: each ends the play of the one
+# before; none of them is left behind unreaped
+sh 'for i in range(8): { f = open("/dev/model/touch", "w") ; f.write("tap 160 179") ; f.close() ; sleep 0.03 }'
+sh 'sleep 3.5; echo p2-zomb; ps; echo p2-zomb-end'
+touch_ tap 160 135                      # "Beep 500.wav" again
+sh 'sleep 1.5'
 touch_ tap 26 41                        # back: the keypad
 home
 sh 'echo capture on > /dev/model/audio'
@@ -237,6 +286,76 @@ sh 'echo hangup > /phone/ctl'
 callis idle
 sh 'sleep 1'
 home
+# ---- a call that comes in over the editor with unsaved text: the text is
+# there after the call is declined, after the caller gives up, and after it
+# was answered and ended
+touch_ tap 160 266                      # Editor
+sh 'sleep 1'
+typ 'unsaved words'
+frame p2-ed
+modem ring +15550008001
+callis ringing
+sh 'sleep 1'
+frame p2-ed-ring
+touch_ tap 88 402                       # Decline
+callis idle
+sh 'sleep 1'
+frame p2-ed-declined
+modem ring +15550008002
+callis ringing
+sh 'sleep 1'
+modem remote hangup
+callis idle
+sh 'sleep 1'
+frame p2-ed-gone
+modem ring +15550008003
+callis ringing
+sh 'sleep 1'
+touch_ tap 232 402                      # Answer
+callis active
+sh 'sleep 1'
+frame p2-ed-answered
+modem remote hangup
+callis idle
+home
+touch_ tap 160 266                      # the Editor again
+sh 'sleep 1'
+frame p2-ed-back
+home
+# ---- ... with the on-screen keyboard up (Messages, a text in its line)
+touch_ tap 54 368                       # Messages
+touch_ tap 26 41                        # the conversations
+touch_ tap 160 92                       # the conversation: the keyboard comes up
+sh 'sleep 1'
+frame p2-kb
+modem ring +15550008004
+callis ringing
+sh 'sleep 1'
+frame p2-kb-ring
+touch_ tap 88 402                       # Decline
+callis idle
+sh 'sleep 1'
+frame p2-kb-after
+home
+# ---- ... while Music plays: the ring is mixed over it, the music is turned
+# down while the call is up and comes back when it ends
+sh 'plumb -p music "/sd/music/Ab tone.wav"; sleep 1.5; echo capture on > /dev/model/audio; sleep 1'
+modem ring +15550008005
+callis ringing
+sh 'sleep 1.5'
+touch_ tap 232 402                      # Answer
+callis active
+sh 'sleep 2'
+modem remote hangup
+callis idle
+sh 'sleep 2; echo p2-music; cat /dev/audioctl; echo p2-music-end'
+seg music-call
+home
+touch_ tap 160 164                      # Music
+sh 'sleep 0.5'
+frame p2-music
+touch_ swipe 160 2 160 200 8 30         # closed: it stops
+sh 'sleep 1'
 # ---- Settings (docs/flick-micro.md 6g): the brightness slider follows the
 # finger (the backlight with it), the USB port's tiles on a board without
 # the port, the ring tone chosen there too
@@ -269,7 +388,7 @@ frame p2-card-app
 sh "kill $flickpid"
 sh 'sleep 1; echo p2-dead; cat /dev/draw/ctl; echo p2-dead-end'
 touch_ tap 160 240
-sh 'sleep 1; echo p2-orphan; cat /dev/draw/ctl; echo p2-orphan-end'
+sh 'sleep 1; echo p2-orphan; cat /dev/draw/ctl; ps; echo p2-orphan-end'
 frame p2-orphan
 # ---- flick started again: the draft left in the conversation is there
 bg 'flick -d 0 -o 0 &'
@@ -279,4 +398,24 @@ sh 'sleep 1'
 touch_ tap 160 92                       # the conversation
 sh 'sleep 1'
 frame p2-draft-restart
+# ---- a call that comes in while the screen is dimmed, and while it is off:
+# flick with 2 s to dim and 5 s to off; the call lights the screen, and the
+# first touch on its screen counts
+sh "kill $BGPID"
+sh 'sleep 1'
+touch_ tap 160 240
+sh 'flick -d 2 -o 5 &; sleep 3.5; echo p2-dim; cat /dev/draw/ctl; echo p2-dim-end'
+modem ring +15550008006
+callis ringing
+sh 'sleep 0.5; echo p2-dim-ring; cat /dev/draw/ctl; echo p2-dim-ring-end'
+frame p2-dim-ring
+touch_ tap 88 402                       # Decline
+callis idle
+sh 'sleep 6.5; echo p2-off; cat /dev/draw/ctl; echo p2-off-end'
+modem ring +15550008007
+callis ringing
+sh 'sleep 1.5; echo p2-off-ring; cat /dev/draw/ctl; echo p2-off-ring-end'
+frame p2-off-ring
+touch_ tap 88 402                       # Decline: not swallowed, the call had lit the screen
+callis idle
 sh 'echo p2-end'

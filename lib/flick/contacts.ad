@@ -29,7 +29,7 @@
 # longer one is shown as far as that and not written).  This app keeps
 # where each line begins, in the order of the names (FCN_MAX of them).
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn, schars, sb_ell
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn, schars, sb_ell, sb_now
 from lib.flick.scroll import Scroll, sl_range, sl_bar
 from lib.phone.contacts import ct_load, ct_find, ct_put, ct_buf, ct_n, ct_full
 
@@ -52,7 +52,8 @@ fc_n: uint32 = 0
 fc_sc: Scroll                       # the list's place
 fc_num: Array[24, uint8]            # the contact shown
 fc_name: Array[32, uint8]
-fc_del: uint32 = 0                  # Delete was tapped once: once more does it
+fc_del: uint32 = 0                  # Delete was tapped once: once more does it,
+fc_del_at: uint64 = 0               # ... half a second later at the earliest (not the second tap of a double tap)
 fc_enum: Array[24, uint8]           # the form: the number and the name being typed
 fc_ename: Array[32, uint8]
 fc_orig: Array[24, uint8]           # ... the number the contact had ("" a new one), and its name
@@ -404,6 +405,9 @@ def fc_tap(x: int32, y: int32, h: int32) -> uint32:
             if x >= 164 and x < 286:
                 if fc_del == 0:
                     fc_del = 1
+                    fc_del_at = sb_now
+                    return 1
+                if sb_now - fc_del_at < 500:
                     return 1
                 fc_del = 0
                 if ct_put(&fc_num[0], "") == 0:

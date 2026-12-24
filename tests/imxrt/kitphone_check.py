@@ -116,6 +116,10 @@ def main(fdir, font, shell, mlog, audio):
     f = frame('kp-ended')
     if f:
         check(cen(f, 0, 320, 102, 'Enter a number', DIM) and f.at(160, 400) == OK, 'Phone: the call over: the keypad again')
+    f = frame('kp-tone-empty')
+    if f:
+        check(K.text_at(f, 56, 28, 'Ring tone', TXT, 2) and K.text_at(f, 48, 85, 'The built-in notes', TXT) and f.at(30, 91) == PRI and cen(f, 0, 320, 142, 'sound files put in /sd/ringtones', DIM),
+              'Phone: the settings on a card without /sd/ringtones: the built-in notes, chosen, and where sound files go')
     f = frame('kp-recent')
     if f:
         check(f.at(172, 56) == PRI and K.text_at(f, 52, 100, '5550129', TXT) and K.text_at(f, 52, 118, 'Outgoing  0:', PRI), 'Phone: Recent: the call, Outgoing, with its time (from /phone/log)')

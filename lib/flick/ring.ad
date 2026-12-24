@@ -56,6 +56,7 @@ RG_FILES: uint32 = 8                # sound files of /sd/ringtones shown
 rg_names: Array[384, uint8]         # 8 x 48
 rg_nn: uint32 = 0
 rg_buf: Array[256, uint8]
+rg_err: uint32 = 0                  # the choice could not be written (no card): it holds until flick ends, or the next call
 
 
 def _stop():
@@ -140,12 +141,14 @@ def _set(path: Ptr[uint8]):
         rg_tone[k] = path[k]
         k = k + 1
     rg_tone[k] = 0
+    rg_err = 0
     sys_mkdir("/home/phone")
     sys_remove("/home/phone/ringtone")
     if k == 0:
         return
     fd: int32 = sys_open_write("/home/phone/ringtone")
     if fd < 0:
+        rg_err = 1
         return
     rg_tone[k] = 10
     sys_write(fd, &rg_tone[0], cast[uint64](k + 1))

@@ -41,11 +41,11 @@
 # the red button.  Mute and Speaker write to /phone/ctl; where the sound
 # goes is the audio path's business (docs/phone.md, "Call audio").
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, op_clip, put_u, put_s, slen, sb_sc, sb_btn, sb_now, sb_ell
 from lib.flick.scroll import Scroll, sl_range, sl_bar
 from lib.phone.client import ph_mount, ph_write, ph_read, ph_val, ph_err
 from lib.phone.contacts import ct_load, ct_find
-from lib.flick.ring import rg_quiet, rg_tone, rg_nn, rg_load, rg_scan, rg_name, rg_is, rg_choose
+from lib.flick.ring import rg_quiet, rg_tone, rg_nn, rg_err, rg_load, rg_scan, rg_name, rg_is, rg_choose
 
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -96,6 +96,12 @@ fp_air: uint32 = 0                  # airplane mode
 fp_missed: uint32 = 0
 fp_save: Array[24, uint8]
 fp_unread: uint32 = 0               # messages not read (the Messages tile's badge)
+# A call dialled here shows its screen at once, with the red button where
+# the green one was and Mute where Contacts' Call is: taps in its first
+# FP_SETTLE ms are the tail of a double tap and are not taken (until
+# 2026-12-24 the green button tapped twice dialled and hung up).
+FP_SETTLE: uint64 = 700
+fp_dial_at: uint64 = 0
 # recent calls, the newest first: the last FP_LOG of the log, FP_ROWS on the screen
 FP_LOG: uint32 = 32
 FP_ROWS: uint32 = 7
@@ -397,6 +403,7 @@ def fp_open():
 
 
 def fp_dial(number: Ptr[uint8]) -> int32:
+    fp_dial_at = sb_now
     return _ctl("dial ", number)
 
 
@@ -510,6 +517,7 @@ def _call_draw(x0: int32, y0: int32):
 # in the Settings app (lib/flick/settings.ad).
 def fp_tone_rows(x0: int32, y: int32, most: uint32):
     i: uint32 = 0
+    nm: Array[48, uint8]
     while i <= rg_nn and i < most:
         on: uint32 = 0
         w: Ptr[uint8] = "The built-in notes"
@@ -517,7 +525,9 @@ def fp_tone_rows(x0: int32, y: int32, most: uint32):
             on = cast[uint32](rg_tone[0] == 0)
         else:
             on = rg_is(i - 1)
-            w = rg_name(i - 1)
+            _cpy(&nm[0], rg_name(i - 1), 48)
+            sb_ell(&nm[0], 40)          # (a name is up to 47 characters; 40 fit the row)
+            w = &nm[0]
         op_rfill(x0 + 12, y, 296, 38, 10, sb_btn(x0 + 12, y, 296, 44, FP_SURF))
         c: uint32 = 0x333344
         if on != 0:
@@ -540,7 +550,10 @@ def _tone_draw(x0: int32, y0: int32):
     op_big(x0 + 56, y0 + 8, 2, "Ring tone", FP_TXT)
     fp_tone_rows(x0, y0 + 52, 9)
     hy: int32 = y0 + 60 + cast[int32](rg_nn + 1) * 44
-    op_textc(x0, 320, hy, "a tap chooses it and plays it once", FP_DIM)
+    if rg_err != 0:
+        op_textc(x0, 320, hy, "the choice could not be kept (no card?)", FP_ACC)
+    else:
+        op_textc(x0, 320, hy, "a tap chooses it and plays it once", FP_DIM)
     if rg_nn == 0:
         op_textc(x0, 320, hy + 18, "sound files put in /sd/ringtones", FP_DIM)
         op_textc(x0, 320, hy + 36, "(WAV, MP3) are listed here", FP_DIM)
@@ -608,8 +621,8 @@ def fp_draw(x0: int32, y0: int32, focus: uint32):
     if fp_view == 0:
         if fp_ndig != 0:
             op_bigc(x0, 320, y0 + 74, 2, &fp_dig[0], FP_TXT)
-            op_rfill(x0 + 262, y0 + 100, 46, 20, 8, sb_btn(x0 + 256, y0 + 96, 64, 28, FP_SURF))
-            op_textc(x0 + 262, 46, y0 + 104, "Name", FP_TXT)
+            op_rfill(x0 + 254, y0 + 96, 56, 26, 8, sb_btn(x0 + 248, y0 + 90, 72, 36, FP_SURF))
+            op_textc(x0 + 254, 56, y0 + 103, "Name", FP_TXT)
         elif fp_msg[0] == 0:
             op_textc(x0, 320, y0 + 82, "Enter a number", FP_DIM)
         if fp_msg[0] != 0:
@@ -696,6 +709,7 @@ def _call_go():
         ct_load()
         ct_find(&fp_num[0], &fp_name[0], 24)
         fp_state = FP_DIALING       # (shown at once; the next read says how it goes)
+        fp_dial_at = sb_now
         fp_secs = 0
         fp_ndig = 0
         fp_dig[0] = 0
@@ -712,6 +726,8 @@ def _dtmf(c: uint8):
 def fp_tap(x: int32, y: int32) -> uint32:
     k: int32 = 0
     if fp_incall() != 0:
+        if sb_now - fp_dial_at < FP_SETTLE:
+            return 0
         if y >= 366 and y < 434 and x >= 110 and x < 210:
             _ctl("hangup", "")
             return 1
@@ -770,7 +786,7 @@ def fp_tap(x: int32, y: int32) -> uint32:
             _seen()
         return 1
     if fp_view == 0:
-        if fp_ndig != 0 and y >= 96 and y < 124 and x >= 256:
+        if fp_ndig != 0 and y >= 90 and y < 126 and x >= 248:
             _cpy(&fp_save[0], &fp_dig[0], 24)   # a name for this number: Messages has the keyboard
             return 1
         k = _pad_hit(x, y, 128)

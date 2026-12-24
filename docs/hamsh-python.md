@@ -360,9 +360,22 @@ float64, so `float(repr(x)) == x` for every x and a constant typed with
 more digits than a float holds (`3.14159265358979323846`) is the right
 one; `"%.0f" % 0.6` is `1`; `"{:,.2f}"` puts the group marks in;
 `math.sqrt` and `x ** 0.5` are the nearest float; `math.log10` of a power
-of ten is whole. `exp`, `log`, `sin`, `cos`, `tan`, `atan` and `pow` in
-general are the engine's own series, within a float or two of a C
-library's: their last digit can differ from CPython's.
+of ten is whole.
+
+**The math library** (since 2026-12-24): `exp`, `log`, `sin`, `cos`, `tan`,
+`atan`, `atan2` and `pow` (also `**` on floats) are FreeBSD's msun, Sun's
+fdlibm, written again in Adder (`lib/py/fdlibm.ad`; where it came from and
+how it was checked: [`PROVENANCE.md`](PROVENANCE.md)). Their answers are
+that library's bit for bit, an error below one unit in the last place.
+CPython's are the PC's C library's, which is right to the last bit more
+often: the two differ in the last digit for about 10 in 100 arguments of
+`exp` and `pow`, 3 in 100 of `sin`, `cos` and `tan`, fewer for `log` and
+`atan` (measured). So `math.exp(1)` is `2.7182818284590455`, one unit
+above `math.e`. `asin` and `acos` are made from `atan2` and `sqrt`, the
+hyperbolic functions and `expm1` from `exp`: a unit or two. Where CPython
+raises `OverflowError` or `ValueError` for a result outside the floats
+(`math.exp(1000)`, `2.0 ** 2000`, `math.sin(inf)`), hamsh gives `inf` or
+`nan`, as MicroPython does.
 
 **Depth** (since 2026-12-24): what is nested deeper than the shell's
 native stack allows is refused, not run off the stack: `SyntaxError:
@@ -375,21 +388,32 @@ are limited by memory.
 **Memory** (since 2026-12-24): the collector runs in time also when more
 than half of all the engine can have is live (the shell tells it the
 limit), a `MemoryError` collects before its handler runs, and an uncaught
-one prints its traceback. One allocation larger than what is free still
-fails without a collection first: after dropping something large, call
-`gc.collect()` before the next large allocation. **Ctrl-C** in
+one prints its traceback. An allocation that finds no memory while the
+heap holds garbage is tried once more after a collection when the
+instruction is one that had changed nothing yet: an operator or a
+subscript on built-in values (`a + b`, `s * n`, `l[a:b]`), building a
+list, tuple, dict or string, and `bytearray(n)`, `bytes(x)`, `list(x)` and
+the other built-in types called with plain values. Not: method calls
+(`"".join(parts)`, `f.read()`), anything with an instance, an iterator or
+a generator; for those, `gc.collect()` after dropping something large. A
+list made shorter (`del l[a:]`, `pop`, `clear`) lets go of what it
+dropped; `buf += data` and `l *= n` change the object itself. On the QEMU
+boards the engine can have 7 MB, not the 8 its limit says: its segment
+needs one MPU region, and of the 8 MB window the program arena has 7. **Ctrl-C** in
 `time.sleep()` and `input()` is `KeyboardInterrupt` (it was nothing, and
 `EOFError`).
 
 ### Compatibility
 
-`tests/pycompat`: 55 scripts written the way MicroPython programs are and
+`tests/pycompat`: 61 scripts written the way MicroPython programs are and
 410 of MicroPython's `tests/basics` (MIT, `basics/PROVENANCE`), against
-CPython's output. On the PC build (`make test` part 13): **395 of 465**
-since 2026-12-24 (nine scripts added that day, one for each fault found in
-a review: the ends of 64 bits in ranges and slices, float rounding and
-float to int, float texts read exactly, `math.sqrt` and `log10`, a full
-heap, deep nesting, group marks in a float; 386 of 456 since 2026-12-15,
+CPython's output. On the PC build (`make test` part 13): **401 of 471**
+since 2026-12-24 (fifteen scripts added that day, one for each fault found
+in two rounds of review: the ends of 64 bits in ranges and slices, float
+rounding and float to int, float texts read exactly, `math.sqrt` and
+`log10`, a full heap, deep nesting, group marks in a float, in-place
+operators, lists made shorter, `bytearray(n)`, an allocation done again,
+the math library, the math module's table; 386 of 456 since 2026-12-15,
 383 of 455 on 2026-12-08, 350 of 451 before that: the
 scripts all pass; of the basics, 340 of 410). The shell's language before 2026-12-04 passed 1 of
 450. `tests/pycompat/ondev` runs the modules written in Python on the

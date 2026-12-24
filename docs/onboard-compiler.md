@@ -80,6 +80,16 @@ prog.ad:69: error: this function uses a construct adderc cannot compile yet: mai
 A function that nothing reaches from the entry point is not compiled at all,
 so a module may hold such functions.
 
+**What is refused as a mistake** (since 2026-12-24, on the PC and on the
+device alike; Adder's `LANGUAGE.md`, "Names and declarations"): a name that
+is no local, parameter, global or function (`prog.ad:12: error: undefined
+name 'total' ...`; it was "a construct adderc cannot compile yet (SSA
+reason 4)", at the function's line), an import of a module that does not
+exist, a name declared again in one function with another type, and a
+string literal stored in a variable that is not a pointer. These need the
+Adder compiler of its branch `review-r4-frontend`; with the compiler
+before it they compile as they did.
+
 **float64 on the Cortex-M4F** (qemu-m4, whose FPU has single precision
 only; adderc built for that board passes `--fp32` itself): every float64
 operation is a call to adderc's software float64 (`adder/adderc/adderc_softfp.ad`:

@@ -495,6 +495,24 @@ def known_hosts_checks(con, kd, out, share, slow):
         con.sh("cat /tmp/kh.save > /etc/ssh/known_hosts ; rm /tmp/kh.save", 60 * slow)
 
 
+def ssh_bulk(con, kd, port, build, slow):
+    """A quarter of a megabyte from the device through its ssh server (the
+    program /bin/ssh three times over): the same bytes, and, on the wire
+    (qemu_main), in segments worth sending."""
+    if shutil.which("ssh") is None:
+        return
+    want = open(os.path.join(build, "user", "ssh"), "rb").read() * 3
+    argv = ["ssh", "-T", "-p", str(port), "-i", os.path.join(kd, "pc"), "-F", "/dev/null",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=120", "hamnix@127.0.0.1", "cat /bin/ssh /bin/ssh /bin/ssh"]
+    try:
+        q = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=600 * slow)
+        o, rc = q.stdout, q.returncode
+    except subprocess.TimeoutExpired:
+        o, rc = b"", None
+    check(rc == 0 and o == want, "ssh: %d bytes from the device (`cat /bin/ssh /bin/ssh /bin/ssh`) arrive unchanged (status %r, %d bytes)" % (len(want), rc, len(o)))
+
+
 def authorized_keys_big(con, kd, port, slow):
     """A key far down /etc/ssh/authorized_keys logs in over ssh: the file is
     read by lines to its end (lib/auth9p.ad's reader, for ssh, 9P and cpu).
@@ -1242,6 +1260,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             ssh_session(con, kd, ssh_port, slow)
             ssh_9p(con, kd, ssh_port, out, slow)
             authorized_keys_big(con, kd, ssh_port, slow)
+            ssh_bulk(con, kd, ssh_port, build, slow)
         known_hosts_checks(con, kd, out, share, slow)
         rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, "echo device-proved-itself", devices=os.path.join(out, "devices"))
         check(rc == 0 and "device-proved-itself" in o, "cpu --devices: the device proves itself with its key (fauth, Tauth to the PC's server)")
@@ -1407,6 +1426,31 @@ def wire_numbers(cap):
     return syns, dns
 
 
+def wire_bulk(cap):
+    """(data segments, bytes) of each TCP call on which the device's ssh
+    server sent more than 100000 bytes."""
+    c = {}
+    if len(cap) < 24:
+        return []
+    e = "<" if cap[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    o = 24
+    while o + 16 <= len(cap):
+        sec, usec, incl, orig = struct.unpack_from(e + "IIII", cap, o)
+        f = cap[o + 16:o + 16 + incl]
+        o += 16 + incl
+        if len(f) < 54 or f[12:14] != b"\x08\x00" or f[23] != 6 or f[26:30] != bytes([192, 168, 7, 2]):
+            continue
+        ihl = (f[14] & 15) * 4
+        t = 14 + ihl
+        n = struct.unpack_from(">H", f, 16)[0] - ihl - (f[t + 12] >> 4) * 4
+        sp, = struct.unpack_from(">H", f, t)
+        if n > 0 and sp == 22:
+            d = c.setdefault(f[t:t + 4] + f[30:34], [0, 0])
+            d[0] += 1
+            d[1] += n
+    return [(d[0], d[1]) for d in c.values() if d[1] > 100000]
+
+
 def wire_checks(cap):
     """Numbers an outsider must not be able to guess (RFC 6528, 6056, 5452):
     a TCP conversation's first sequence number, a DNS question's id and the
@@ -1426,6 +1470,15 @@ def wire_checks(cap):
             hit += 1
     check(len(syns) >= 12 and hit == 0,
           "the wire: of %d first sequence numbers of the device's (its calls and its answers to calls), %d can be worked out from the one before, the IP ids and the time between" % (len(syns), hit))
+    # what the device sent in bulk went in segments worth sending: until
+    # 2026-12-24 netd took a program's bytes into a full send buffer a few
+    # dozen at a time, as each ACK made room, and sent each lot alone
+    bulk = wire_bulk(cap)
+    if bulk or b"SSH-2.0-HamnixMicro" in cap:
+        small = [x for x in bulk if x[1] // x[0] < 500]
+        check(len(bulk) >= 1 and not small,
+              "the wire: the quarter megabyte the ssh server sent went in segments of 500 bytes or more on average (%s)"
+              % ", ".join("%d bytes in %d segments" % (b, n) for (n, b) in bulk))
     # the first question of each name
     first = {}
     for d in dns:

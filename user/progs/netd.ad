@@ -1446,6 +1446,17 @@ def rx_poll() -> uint32:
 
 # ---------------------------------------------------------------- streams
 
+# What a program wrote is taken into a conversation's send buffer only when
+# the buffer has room for a piece worth a segment: TX_PIECE bytes, or the
+# whole of a shorter frame.  Until 2026-12-24 it was taken as soon as there
+# was any room, and sent at once: with the buffer full, each ACK made room
+# for a few dozen bytes, those were read and sent as a segment of their
+# own, whose ACK made room for as few again.  A file went out in segments
+# of 15 to 50 bytes for as long as the program kept writing (2 MB by scp
+# from the device: 77,000 frames where 1,500 would do).
+TX_PIECE: uint32 = NET_TXBUF / 4
+
+
 # What the program wrote: frames 'd' (data), 'k' (credit), 'h' (done
 # sending).  Only as much data is read as can be taken now.
 def stream_in(c: Ptr[Conn]) -> uint32:
@@ -1505,9 +1516,15 @@ def stream_in(c: Ptr[Conn]) -> uint32:
                 c[0].fleft = c[0].fleft - cast[uint32](r3)
             else:
                 room: uint32 = NET_TXBUF - c[0].txlen
-                if room == 0:
-                    return got
                 m2: uint32 = c[0].fleft
+                # a frame is taken whole, a long one in pieces of TX_PIECE
+                # at least: not in whatever few bytes the last ACK made
+                # room for (see TX_PIECE)
+                need: uint32 = m2
+                if need > TX_PIECE:
+                    need = TX_PIECE
+                if room < need:
+                    return got
                 if m2 > room:
                     m2 = room
                 r4: int64 = sys_read_nb(c[0].sfd, &cbuf_tx(cidx(c))[c[0].txlen], cast[uint64](m2))
@@ -1548,10 +1565,16 @@ def stream_in(c: Ptr[Conn]) -> uint32:
 # A raw stream: what the program wrote goes into the send buffer as far as
 # it has room; the end of the stream is the program done (FIN).
 def raw_in(c: Ptr[Conn]) -> uint32:
+    return raw_take(c, TX_PIECE)
+
+
+# ... when the send buffer has room for `piece` bytes (TX_PIECE; 1 at the
+# stream's end, where what is left must go into whatever room there is).
+def raw_take(c: Ptr[Conn], piece: uint32) -> uint32:
     if c[0].proto != P_TCP:
         return 0
     room: uint32 = NET_TXBUF - c[0].txlen
-    if room == 0:
+    if room < piece:
         return 0
     if c[0].state != S_EST and c[0].state != S_CLOSEW:
         if c[0].state != S_SYNSENT and c[0].state != S_SYNRCVD and c[0].state != S_LISTEN:
@@ -1713,7 +1736,7 @@ def raw_out(c: Ptr[Conn]) -> uint32:
         if c[0].sealed != 0 and c[0].rxlen > 0:
             n_sealbad = n_sealbad + 1       # a record cut short: counted with the refused ones
             c[0].rxlen = 0
-        raw_in(c)
+        raw_take(c, 1)
         if c[0].sfd >= 0:
             stream_close(c)
             stream_gone(c)

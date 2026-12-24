@@ -128,7 +128,11 @@ netd never waits on one: it writes no more than the credit the reader has
 given back (the pipe's 1024 bytes to start with; `lib/net/dial.ad` returns
 credit for every 512 bytes it reads). Reading what a program writes is
 limited the other way, by room in the TCP send buffer, which is how a
-program that writes too fast is held: its write waits.
+program that writes too fast is held: its write waits. What it wrote is
+taken when the buffer has room for a quarter of its size, or for the whole
+of a shorter frame, never for less (since 2026-12-24: until then every ACK
+made room for a few dozen bytes, which were taken and sent as a segment of
+their own, and a file left the device in segments of 15 to 50 bytes).
 
 **Raw streams** (2026-12-04): `connect A!P NAME raw` (and `announce`,
 `stream`), or a listener line `listen tcp PORT raw CMD`: the pipe pair

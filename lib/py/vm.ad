@@ -1005,6 +1005,8 @@ def _run() -> uint32:
     while True:
         # (re)load the frame's state; a pending exception first
         if py_exc_pending != 0:
+            if py_nomem != 0 and _rt_again() != 0:
+                continue
             if _run_exc() != 0:
                 return 0
             continue
@@ -1642,11 +1644,99 @@ def _run_exc() -> int32:
     return 0
 
 
+# --- an allocation that failed: collect, and do the instruction again, once ---
+# The collector moves objects, so it cannot run inside the allocator: the
+# code around an allocation holds offsets.  What it can do is run when the
+# instruction that failed has given up (MemoryError is pending, nothing else
+# has been done about it yet) and then start that instruction again.  That
+# is right only for an instruction that has changed nothing before its
+# allocation failed, so only these are done again:
+#   a binary or in-place operator and a subscript on built-in values
+#   (`a + b`, `s * n`, `l[a:b]`), the BUILD instructions, and a call of a
+#   built-in type with plain values (`bytearray(n)`, `list(t)`, `bytes(b)`).
+# A value that is an instance, an iterator or a generator rules it out (its
+# code may have run, or its items be used up), and so does everything else:
+# those raise MemoryError as before.  Until 2026-12-24 nothing was done
+# again: after `del big`, the next large allocation failed although the
+# heap was full of garbage (the collector's turn had not come, no
+# allocation having been made since).
+_rt_fp: int64 = -1          # the slow instruction being run: its frame,
+_rt_sp: uint64 = 0          # ... the stack's height when it began,
+_rt_ip: uint64 = 0          # ... its place
+_rt_op: uint32 = 0
+_rt_done_fp: int64 = -1     # the instruction that was done again last (not twice in a row)
+_rt_done_ip: uint64 = 0
+py_alloc_retries: uint64 = 0
+
+
+def _rt_plain(v: uint32) -> int32:
+    # a value whose use by a built-in runs no code of the program and uses nothing up
+    if (v & 1) != 0:
+        return 1
+    if v == 0:
+        return 0
+    t: uint32 = py_tag(v)
+    if t == PT_NONE or t == PT_BOOL or t == PT_INT or t == PT_FLOAT or t == PT_STR or t == PT_BYTES or t == PT_BARR or t == PT_RANGE or t == PT_SLICE:
+        return 1
+    if t == PT_LIST or t == PT_TUPLE or t == PT_DICT or t == PT_SET or t == PT_FSET:
+        return 2
+    return 0
+
+
+def _rt_again() -> int32:
+    # MemoryError is pending.  1: collected, the instruction is set up to run again.
+    if py_nomem == 0 or py_gc_at >= PY_GC_NEVER or _rt_fp < 0 or py_fp != _rt_fp or py_sp > _rt_sp:
+        return 0
+    if _rt_done_fp == _rt_fp and _rt_done_ip == _rt_ip:
+        return 0
+    fb: uint64 = cast[uint64](py_fp)
+    op: uint32 = _rt_op
+    sp: uint64 = _rt_sp
+    ok: int32 = 0
+    if op == OP_BINARY or op == OP_INPLACE or op == OP_LOAD_SUBSCR:
+        if sp >= 2 and _rt_plain(py_stk[sp - 1]) != 0 and _rt_plain(py_stk[sp - 2]) != 0:
+            ok = 1
+    elif op == OP_BUILD_TUPLE or op == OP_BUILD_LIST or op == OP_BUILD_MAP or op == OP_BUILD_STRING:
+        ok = 1
+    elif op == OP_CALL:
+        bc: uint64 = cast[uint64](py_stk[fb + F_CODE]) + C_BC
+        n: uint64 = cast[uint64](cast[Ptr[uint8]](cast[uint64](py_mem) + bc)[_rt_ip + 1])
+        if sp >= n + 1:
+            f: uint32 = py_stk[sp - n - 1]
+            if (f & 1) == 0 and f != 0 and py_tag(f) == PT_CLASS:
+                nt: uint32 = py_cls_native(f)
+                if nt == PT_BYTES or nt == PT_BARR or nt == PT_LIST or nt == PT_TUPLE or nt == PT_DICT or nt == PT_SET or nt == PT_FSET or nt == PT_STR:
+                    ok = 1
+                    i: uint64 = 0
+                    while i < n:
+                        pl: int32 = _rt_plain(py_stk[sp - n + i])
+                        if pl == 0 or (pl == 2 and nt == PT_STR):
+                            ok = 0              # (str() of a container runs its items' __repr__)
+                        i = i + 1
+    if ok == 0:
+        return 0
+    py_exc_clear()
+    py_sp = sp                              # the operands are on the stack again (nothing has been put over them)
+    py_stk[fb + F_IP] = _si(cast[int64](_rt_ip))
+    _rt_done_fp = _rt_fp
+    _rt_done_ip = _rt_ip
+    py_gc()
+    py_gc_at = py_gc_next()
+    py_alloc_retries = py_alloc_retries + 1
+    return 1
+
+
 def _run_slow(op: uint32, fb: uint64, ip: uint64) -> int32:
     # The instructions the dispatch loop leaves to the globals (_run).  The
     # frame's F_IP is ip, the instruction's own offset; on the way out it
     # holds where the current frame (py_fp, which may be another one now)
     # goes on.  -1: a native frame returned, its value in _native_rv.
+    if _rt_done_fp >= 0 and (_rt_done_ip != ip or _rt_done_fp != cast[int64](fb)):
+        _rt_done_fp = -1                    # another instruction: the one done again may be done again later
+    _rt_fp = cast[int64](fb)
+    _rt_sp = py_sp
+    _rt_ip = ip
+    _rt_op = op
     code: uint32 = py_stk[fb + F_CODE]
     bc: uint64 = cast[uint64](code) + C_BC
     lb: uint64 = fb + FH

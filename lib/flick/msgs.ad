@@ -12,6 +12,8 @@
 #   fm_call              a number the user asked to call (flick dials it
 #                        through the Phone app and clears it)
 #   fm_name(number)      the name line for a number
+#   fm_leave()           the app is no longer in front: the text being
+#                        written is kept as a draft
 #   fm_to(number)        the conversation with a number, open (asked from the
 #                        Contacts app)
 #
@@ -29,6 +31,14 @@
 # fling.  Under them the text being written, up to
 # three rows of it, with what it takes ("152/160  1 SMS") beside Send.
 # Opening a conversation marks its messages read.  Enter sends.
+#
+# A text that was being written when its conversation was left (back to
+# the list, another conversation, another app, the app closed) is kept as
+# a draft: /home/phone/drafts, a line a number, "NUMBER TEXT", written when
+# the conversation is left and taken out when the text is sent or rubbed
+# out.  The conversation has it again when it is opened, also after flick
+# was started again; its row in the list says "Draft:".  The file holds
+# FM_DCAP bytes: when a new draft does not fit, the oldest go.
 #
 # A number that is a contact shows its name (lib/phone/contacts.ad); the
 # header's name button gives the number a name, changes it, or with an
@@ -48,6 +58,10 @@ extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_lseek(fd: int32, off: int64, whence: int32) -> int64
 extern def sys_close(fd: int32) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_mkdir(path: Ptr[uint8]) -> int32
+extern def sys_remove(path: Ptr[uint8]) -> int32
 
 FM_BG: uint32 = 0x0a0a0f
 FM_SURF: uint32 = 0x1a1a24
@@ -109,6 +123,11 @@ fm_text: Array[464, uint8]          # the text being written
 fm_ntext: uint32 = 0
 fm_note: Array[64, uint8]           # what went wrong, shown above the line
 fm_call: Array[24, uint8]
+FM_DCAP: uint32 = 1024              # the drafts file, held while it is read or written
+fm_dbuf: Array[1028, uint8]
+fm_dn: uint32 = 0
+fm_dirty: uint32 = 0                # the text was changed since it was kept (or read)
+fm_cdraft: Array[24, uint8]         # conversation c of the list has a draft
 fm_row: Array[724, uint8]
 fm_buf: Array[512, uint8]
 
@@ -199,6 +218,124 @@ def _show(d: Ptr[uint8], s: Ptr[uint8], cap: uint32):
     d[o] = 0
 
 
+# ---- drafts -------------------------------------------------------------------
+# The drafts file read: whole lines, FM_DCAP bytes at most.
+def _dload():
+    fm_dn = 0
+    fd: int32 = sys_open_mode("/home/phone/drafts", 0)
+    if fd < 0:
+        return
+    while fm_dn < FM_DCAP:
+        r: int64 = sys_read(fd, &fm_dbuf[fm_dn], cast[uint64](FM_DCAP - fm_dn))
+        if r <= 0:
+            break
+        fm_dn = fm_dn + cast[uint32](r)
+    sys_close(fd)
+    while fm_dn > 0 and fm_dbuf[fm_dn - 1] != 10:
+        fm_dn = fm_dn - 1
+
+
+# Where the line of `number` begins in fm_dbuf, or -1.
+def _dline(number: Ptr[uint8]) -> int32:
+    i: uint32 = 0
+    while i < fm_dn:
+        k: uint32 = 0
+        while number[k] != 0 and i + k < fm_dn and fm_dbuf[i + k] == number[k]:
+            k = k + 1
+        if number[k] == 0 and k != 0 and i + k < fm_dn and fm_dbuf[i + k] == 32:
+            return cast[int32](i)
+        while i < fm_dn and fm_dbuf[i] != 10:
+            i = i + 1
+        i = i + 1
+    return -1
+
+
+# The draft for `number` (fm_dbuf as it was last read) into out: its length.
+def _dtext(number: Ptr[uint8], out: Ptr[uint8], cap: uint32) -> uint32:
+    out[0] = 0
+    l: int32 = _dline(number)
+    if l < 0:
+        return 0
+    i: uint32 = cast[uint32](l) + slen(number) + 1
+    o: uint32 = 0
+    while i < fm_dn and fm_dbuf[i] != 10 and o + 1 < cap:
+        out[o] = fm_dbuf[i]
+        o = o + 1
+        i = i + 1
+    while o > 0 and i < fm_dn and (fm_dbuf[i] & 0xC0) == 0x80 and (out[o - 1] & 0xC0) == 0x80:
+        o = o - 1                       # cut inside a character: it goes whole
+    out[o] = 0
+    return o
+
+
+# The line at a of fm_dbuf out of it.
+def _dcut(a: uint32):
+    b: uint32 = a
+    while b < fm_dn and fm_dbuf[b] != 10:
+        b = b + 1
+    if b < fm_dn:
+        b = b + 1
+    while b < fm_dn:
+        fm_dbuf[a] = fm_dbuf[b]
+        a = a + 1
+        b = b + 1
+    fm_dn = a
+
+
+# The draft for `number` is `text` now (an empty one: none).  The file is
+# written only when that changes it.
+def _dput(number: Ptr[uint8], text: Ptr[uint8]):
+    if number[0] == 0:
+        return
+    _dload()
+    l: int32 = _dline(number)
+    if l < 0 and text[0] == 0:
+        return
+    if l >= 0:
+        _dcut(cast[uint32](l))
+    if text[0] != 0:
+        need: uint32 = slen(number) + slen(text) + 2
+        while fm_dn != 0 and fm_dn + need > FM_DCAP:
+            _dcut(0)                    # no room: the oldest draft goes
+        if need <= FM_DCAP:
+            i: uint32 = 0
+            while number[i] != 0:
+                fm_dbuf[fm_dn] = number[i]
+                fm_dn = fm_dn + 1
+                i = i + 1
+            fm_dbuf[fm_dn] = 32
+            fm_dn = fm_dn + 1
+            i = 0
+            while text[i] != 0:
+                fm_dbuf[fm_dn] = text[i]
+                fm_dn = fm_dn + 1
+                i = i + 1
+            fm_dbuf[fm_dn] = 10
+            fm_dn = fm_dn + 1
+    sys_mkdir("/home/phone")
+    sys_remove("/home/phone/drafts")
+    if fm_dn == 0:
+        return
+    fd: int32 = sys_open_write("/home/phone/drafts")
+    if fd < 0:
+        return
+    sys_write(fd, &fm_dbuf[0], cast[uint64](fm_dn))
+    sys_close(fd)
+
+
+# The text being written in the open conversation is kept (when it was
+# changed since it was last kept or read).
+def _keep():
+    if fm_view != 1 or fm_newto != 0 or fm_dirty == 0:
+        return
+    fm_dirty = 0
+    _dput(&fm_peer[0], &fm_text[0])
+
+
+def fm_leave():
+    _keep()
+
+
 # One line of /phone/sms/threads (in fm_row): "NUMBER UNREAD ID FLAG TIME TEXT".
 def _tline():
     r: Ptr[uint8] = &fm_row[0]
@@ -273,6 +410,11 @@ def _scan_list():
         return
     ct_load()
     fm_up = _lines("/phone/sms/threads", 1)
+    _dload()
+    c: uint32 = 0
+    while c < fm_nc:
+        fm_cdraft[c] = cast[uint8](_dline(&fm_cnum[c * 24]) >= 0)
+        c = c + 1
 
 
 # The open conversation: where its messages are, and the ones on the
@@ -450,14 +592,18 @@ def fm_kb() -> uint32:
 
 
 def _enter(number: Ptr[uint8]):
-    _cpy(&fm_peer[0], number, 24)
+    nb: Array[24, uint8]
+    _cpy(&nb[0], number, 24)            # (number may be fm_peer itself)
+    _keep()                             # the conversation that was open: its text
+    _cpy(&fm_peer[0], &nb[0], 24)
     ct_load()
     ct_find(&fm_peer[0], &fm_pname[0], 24)
     fm_view = 1
     fm_newto = 0
     fm_naming = 0
-    fm_ntext = 0
-    fm_text[0] = 0
+    _dload()
+    fm_ntext = _dtext(&fm_peer[0], &fm_text[0], FM_TEXT)    # the draft it was left with, or nothing
+    fm_dirty = 0
     fm_note[0] = 0
     fm_mscroll = 0
     fm_mpx = 0
@@ -468,7 +614,7 @@ def _enter(number: Ptr[uint8]):
     o: Array[1, uint32]
     o[0] = 0
     put_s(&t[0], &o[0], "seen ")
-    put_s(&t[0], &o[0], number)
+    put_s(&t[0], &o[0], &fm_peer[0])
     ph_write("/phone/sms/ctl", &t[0], o[0])
 
 
@@ -499,6 +645,8 @@ def _send():
         return
     fm_ntext = 0
     fm_text[0] = 0
+    fm_dirty = 0
+    _dput(&fm_peer[0], "")              # its draft, if it was one, is sent
     fm_mscroll = 0                      # what was sent shows: the conversation's end
     fm_mpx = 0
     fm_msc.vel = 0
@@ -607,8 +755,13 @@ def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
                 op_textc(x0 + 270, 26, y + 8, &t[0], FM_TXT)
             elif fm_cflag[c] == 102:
                 op_text(x0 + 240, y + 7, "not sent", FM_ACC)
-            s0: Ptr[uint8] = &fm_ctext[c * 52]
-            op_textn(x0 + 24, y + 25, s0, _cpo(s0, 44), col)
+            if fm_cdraft[c] != 0 and _dtext(&fm_cnum[c * 24], &fm_row[0], 160) != 0:
+                # a text was left unsent in it: that, not the last message
+                op_text(x0 + 24, y + 25, "Draft:", FM_PRI)
+                op_textn(x0 + 66, y + 25, &fm_row[0], _cpo(&fm_row[0], 37), FM_DIM)
+            else:
+                s0: Ptr[uint8] = &fm_ctext[c * 52]
+                op_textn(x0 + 24, y + 25, s0, _cpo(s0, 44), col)
             i = i + 1
         if clipped != 0:
             op_clip(0, 0, 320, 480)
@@ -773,6 +926,7 @@ def fm_tap(x: int32, y: int32, h: int32) -> uint32:
             return 1
         return 0
     if y < 42 and x < 52:
+        _keep()
         fm_view = 0
         fm_naming = 0
         fm_stale = 1
@@ -814,6 +968,7 @@ def fm_key(c: uint32) -> uint32:
         if fm_naming != 0:
             fm_naming = 0
             return 1
+        _keep()
         fm_view = 0
         fm_stale = 1
         return 1
@@ -854,12 +1009,14 @@ def fm_key(c: uint32) -> uint32:
         if fm_ntext > 0:
             fm_ntext = fm_ntext - 1
         fm_text[fm_ntext] = 0
+        fm_dirty = 1
         return 1
     if c >= 32 and c < 127 and fm_ntext < FM_TEXT - 1:
         fm_text[fm_ntext] = cast[uint8](c)
         fm_ntext = fm_ntext + 1
         fm_text[fm_ntext] = 0
         fm_note[0] = 0
+        fm_dirty = 1
         return 1
     return 0
 

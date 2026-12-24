@@ -14,6 +14,19 @@ statis() { local i=0; while :; do kp_q=$((kp_q+1)); sh "echo ss-$kp_q; cat /phon
 njobs() { grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | wc -l; }
 bg() { local c0 i=0; c0=$(njobs); sh "$1"; while [ "$(njobs)" -le "$c0" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; BGPID=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2); }
 home() { touch_ swipe 160 478 160 60 8 30; }
+# the on-screen keyboard's letters and blanks (its rows at y 341 379 417, the space bar at 455)
+L0='qwertyuiopasdfghjklzxcvbnm'
+ktype() {
+    local t="$1" i c pre s
+    for ((i = 0; i < ${#t}; i++)); do
+        c="${t:i:1}"
+        if [ "$c" = ' ' ]; then touch_ tap 134 455; continue; fi
+        pre="${L0%%"$c"*}"; s=${#pre}
+        if [ $s -lt 10 ]; then touch_ tap $((s * 32 + 16)) 341
+        elif [ $s -lt 19 ]; then touch_ tap $((32 + (s - 10) * 32)) 379
+        else touch_ tap $((64 + (s - 19) * 32)) 417; fi
+    done
+}
 
 sh 'mkdir /phone; mount /srv/phone /phone'
 statis 'volte yes'
@@ -138,6 +151,31 @@ typ 'Eve\r\r'
 sh 'sleep 1; echo p2-cfile4; cat /home/phone/contacts; echo p2-cfile4-end'
 frame p2-contact-named
 home
+# ---- a draft is kept when Messages is left (docs/phone.md 6): "see you"
+# typed in a conversation, the app left: the file has it, the list says
+# "Draft:", the conversation has it again; sent, it is out of the file.
+# Then "later" is left there: flick is killed below and started again
+touch_ tap 54 368                       # Messages: the conversation Contacts opened
+touch_ tap 26 41                        # back: the conversations
+touch_ tap 160 92                       # the one with messages (ada)
+sh 'sleep 1'
+ktype 'see you'
+frame p2-draft
+home
+sh 'sleep 0.5; echo p2-dfile1; cat /home/phone/drafts; echo p2-dfile1-end'
+touch_ tap 54 368                       # Messages again
+touch_ tap 26 41                        # back
+sh 'sleep 1'
+frame p2-draft-list
+touch_ tap 160 92
+sh 'sleep 1'
+frame p2-draft-back
+touch_ tap 285 262                      # Send
+mlog '^sent +15551112222 see you$'
+sh 'sleep 2; echo p2-dfile2; cat /home/phone/drafts; echo p2-dfile2-end'
+ktype 'later'
+home
+sh 'sleep 0.5; echo p2-dfile3; cat /home/phone/drafts; echo p2-dfile3-end'
 # ---- every app open and six terminals: sixteen cards; the middle one tapped
 # at its left, over the neighbour it covers (a tap in its middle found it
 # on the base too: which card is on top is what the overrun spoilt)
@@ -156,4 +194,12 @@ sh 'sleep 1; echo p2-dead; cat /dev/draw/ctl; echo p2-dead-end'
 touch_ tap 160 240
 sh 'sleep 1; echo p2-orphan; cat /dev/draw/ctl; echo p2-orphan-end'
 frame p2-orphan
+# ---- flick started again: the draft left in the conversation is there
+bg 'flick -d 0 -o 0 &'
+sh 'sleep 2'
+touch_ tap 54 368                       # Messages
+sh 'sleep 1'
+touch_ tap 160 92                       # the conversation
+sh 'sleep 1'
+frame p2-draft-restart
 sh 'echo p2-end'

@@ -1169,7 +1169,21 @@ screen.)
   changed (one line in the file, the new number), written to and called
   from its page (the modem dials it, the call shows the name), deleted in
   two taps; **Name** on the keypad opens the form with the number.
-- **Limits.** No draft kept when the app is left, one waiting
+- **Drafts** (2026-12-24; emulator only). A text left unsent in a
+  conversation (back to the list, another conversation, another app, the
+  app closed, flick ended with F10) is kept: `/home/phone/drafts`, a line
+  `NUMBER TEXT` a conversation, written when the conversation is left and
+  only when the text changed. The conversation has it in its line again
+  when it is opened, also after flick was started again or the power was
+  cut; its row in the list says "Draft:" and the text in place of the
+  last message. Sent or rubbed out, the line goes (and the file with its
+  last line). The file holds 1 KB; when a draft does not fit, the oldest
+  go. Until then the text stayed only while its conversation stayed open
+  in flick's memory. Tested in `kitphone2`: "see you" typed, home: the
+  file has it; the row says "Draft: see you"; the conversation has it
+  again; sent: the modem has it and the file is gone; "later" left there,
+  flick killed and started again: the conversation has "later".
+- **Limits.** One waiting
   call. A character outside the font is a box (it is whole in
   `/phone/sms/log` and at the other end).
 - **Cost** (2026-12-15): flick's code 141,784 bytes (115,530 before the

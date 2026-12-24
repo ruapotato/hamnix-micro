@@ -42,7 +42,7 @@ from lib.flick.books import bk_scan, bk_refresh, bk_draw, bk_tap, bk_key, bk_sub
 from lib.flick.scroll import Scroll, sl_range, sl_show, sl_down, sl_move, sl_up, sl_cancel, sl_busy, sl_tick, sl_bar
 from lib.flick.media import md_src, md_yield_music, md_yield_books, md_hooks, md_chime, md_ring, MD_BOOKS
 from lib.flick.phone import fp_poll, fp_ringing, fp_incall, fp_open, fp_refresh, fp_draw, fp_tap, fp_key, fp_sub, fp_ring_draw, fp_ring_tap, fp_ring_key, fp_dial, fp_list, fp_bar, fp_missed, fp_unread, fp_save, fp_up, fp_reg, fp_bars, fp_batt
-from lib.flick.msgs import fm_open, fm_changed, fm_draw, fm_tap, fm_key, fm_kb, fm_sub, fm_call, fm_waiting, fm_list, fm_to
+from lib.flick.msgs import fm_open, fm_changed, fm_draw, fm_tap, fm_key, fm_kb, fm_sub, fm_call, fm_waiting, fm_list, fm_to, fm_leave
 from lib.flick.contacts import fc_open, fc_draw, fc_tap, fc_key, fc_kb, fc_sub, fc_list, fc_new, fc_call, fc_text, fc_changed
 from lib.flick.files import fx_goto, fx_open, fx_refresh, fx_close, fx_draw, fx_touch, fx_tick, fx_busy, fx_cancel, fx_lp, fx_key, fx_kb, fx_sub, fx_act, fx_target, FX_EDIT, FX_PLAY, FX_RUN
 from lib.flick.edit import ed_open, ed_new, ed_close, ed_draw, ed_touch, ed_tick, ed_busy, ed_cancel, ed_lp, ed_key, ed_sub, ed_may_close, ed_want_close, ed_on, ed_msg
@@ -2815,6 +2815,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if scr == SCR_APP and run_n > 0:
             fr = run_app[0]
         if fr != last_front:
+            if last_front == A_MSGS:
+                fm_leave()              # the text being written there is kept as a draft
             last_front = fr
             if fr == A_FILES:
                 fx_refresh()            # what changed meanwhile shows
@@ -2830,6 +2832,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             term_use(ts)
             term_stop()
         ts = ts + 1
+    fm_leave()
     bk_stop()                           # the book's place saved, no play left behind
     mu_stop()
     screen(SC_ON)

@@ -603,7 +603,14 @@ section 6e has the layout and the pictures. Both are files' users: they read
   `/phone/sms/thread`); the text being
   written on up to three rows, with what it takes beside it (`152/160  1
   SMS`, `170/306  2 SMS`: the device's own plan of the message, section
-  5), 459 characters at most; New, for a number typed.
+  5), 459 characters at most; New, for a number typed. A text that is
+  left unsent (back to the list, another conversation, another app, the
+  app closed) is a **draft**: a line `NUMBER TEXT` of
+  `/home/phone/drafts`, flick's own file (phoned does not read it), which
+  the conversation has again when it is opened, also after flick was
+  started again; its row in the list says "Draft:". Sending the text, or
+  rubbing it out, takes the line out. The file holds 1 KB: when a new
+  draft does not fit, the oldest go.
 - **Names** (section 6a): wherever a number is a contact, its name is
   shown, the number under it: the call's screen, the incoming call, Recent,
   the conversations, a conversation's head, the notification of a message
@@ -920,7 +927,7 @@ the message store reused before its clearing was confirmed.
   line also carries, the system's clock from the satellites, a map.
 - **flick**: conference calls and holding a call, the
   ring silenced by a key, a ring tone from a file, a softer sound for a
-  call that waits (it rings as a call does), a draft kept when Messages is left.
+  call that waits (it rings as a call does).
 - **phoned ends on a 9P message whose size field is impossible** (under 7 or over 1056 bytes: the stream cannot be found again after it), as netd does: whoever may open `/srv/phone` (its poster's user, [`users.md`](users.md)) can end it that way, and the boot shell starts it again. Messages that are only wrong inside (too short for their type, a walk of more than 16 names) are answered with an error since 2026-12-24; until then 200 names walked ended phoned with a fault.
 - **A modem that restarts is set up twice** where its SMS commands were
   refused the first time (section 4): `modem starting` shows for a second

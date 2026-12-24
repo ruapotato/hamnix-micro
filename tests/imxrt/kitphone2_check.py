@@ -156,6 +156,26 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(big(f, 84, 'Eve', TXT), 'Contacts: and on its page')
 
+    # ---- a draft
+    f = frame('p2-draft')
+    if f:
+        check(K.text_at(f, 16, 256, 'see you', TXT), 'Messages: "see you" typed in a conversation')
+    p = part('p2-dfile1')
+    check(p == ['+15551112222 see you'], f'Messages left (home) with the text unsent: /home/phone/drafts has it ({p})')
+    f = frame('p2-draft-list')
+    if f:
+        check(K.text_at(f, 24, 95, 'Draft:', PRI) and K.text_at(f, 66, 95, 'see you', DIM), 'Messages: the conversation\'s row says "Draft: see you"')
+    f = frame('p2-draft-back')
+    if f:
+        check(K.text_at(f, 16, 256, 'see you', TXT) and f.at(262, 252) == PRI, 'Messages: the conversation opened again: the text is in its line, Send lit')
+    p = part('p2-dfile2')
+    check('sent +15551112222 see you' in modem and not any('see you' in x for x in p), f'Messages: sent: the modem has it, and it is out of the drafts ({p[:1]})')
+    p = part('p2-dfile3')
+    check(p == ['+15551112222 later'], f'Messages left with "later" in the line: kept ({p})')
+    f = frame('p2-draft-restart')
+    if f:
+        check(K.title(f, 'Messages') and K.text_at(f, 16, 256, 'later', TXT), 'flick killed and started again: the conversation has the draft "later" (from the file)')
+
     # ---- sixteen cards
     f = frame('p2-cards')
     g = frame('p2-card-app')

@@ -67,7 +67,7 @@ def main(shell, outbin, where):
         if m:
             raw[m.group(1)] = data[at:at + int(m.group(2))]
             at += int(m.group(2))
-    check(at == len(data) and len(raw) == 10, f'{len(raw)} recordings read back from the card, {at} bytes, all of them out of the emulator ({len(data)})')
+    check(at == len(data) and len(raw) == 11, f'{len(raw)} recordings read back from the card, {at} bytes, all of them out of the emulator ({len(data)})')
     for name, d in raw.items():
         path = os.path.join(where, name + '.wav')
         open(path, 'wb').write(d)
@@ -221,6 +221,15 @@ def main(shell, outbin, where):
     st = lines.index('kr-stall 1') if 'kr-stall 1' in lines else 0
     check(st > 0 and any("rec: audio: the microphone's interface gives no samples" == l for l in lines[:st]) and 'r11.wav' not in part('kr-stall 1') and dev('kr-stall 1').get('state') == 'off' and 'kr-after 0' in lines,
           'the interface\'s clock standing still: rec gives up after a second with the reason, no file; the next recording works')
+
+    w = wavs['r15']
+    ok, how = w.tone(1000, 10000)
+    s0, s1, cm = dev('kr-slow0'), dev('kr-slow 0'), words('kr-slow 0', 'slow')
+    i0 = lines.index('kr-slow0') if 'kr-slow0' in lines else 0
+    i1 = lines.index('kr-slow 0') if 'kr-slow 0' in lines else 0
+    said = [l for l in lines[i0:i1] if 'frames lost' in l]
+    check(i1 > i0 and cm.get('left') == '0' and int(cm.get('waited', 0)) == 1600 and int(s1.get('overruns', 0)) == int(s0.get('overruns', -9)) + 1 and w.n == 44100 and ok and not said and s1.get('state') == 'off',
+          f'the card busy for {cm.get("waited")} ms while rec makes its file (the microphone\'s ring overran once meanwhile): the recording begins after it, whole ({w.n} frames: {how}), and rec says nothing of frames lost ({said})')
 
     for r, top in (('44100', 7), ('16000', 7)):
         ins = int(model('kr-bench-' + r).get('bench', 0))

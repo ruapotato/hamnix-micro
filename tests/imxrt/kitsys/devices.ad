@@ -113,6 +113,7 @@ from drivers.input.ft6336 import ft6336_start
 from tests.imxrt.models.st7796_model import sm_madctl_fn, sm_madctl_set, sm_reset, sm_px, sm_pixels, sm_errors, sm_overrun, sm_madctl, SM_W, SM_H, sm_asleep, sm_shown, sm_orphans, sm_unselected
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
 from soc.imxrt.reg import reg_rd
+from kernel.block.blk import blkdevs, find_blockdev
 from drivers.rtc.snvsdev import snvs_start
 from tests.imxrt.models.snvs_model import msn_reset, msn_clock_fn, msn_clock_set
 from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_turns, mqs_phase, mqs_on, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
@@ -1252,6 +1253,65 @@ def _rtc_clock() -> uint64:
     return sched_now()
 
 
+# ---- the card, slow on purpose: /dev/model/card ------------------------------
+# "slow N MS": each of the next N write commands to the card takes MS
+# milliseconds more (the thread sleeps, as a driver waits for a card that
+# is busy; the RAM disk itself takes no time).  Reading the file: how many
+# are left, and how long the card kept its writers waiting in all.
+mc_on: uint32 = 0
+mc_slot: int32 = -1
+mc_write: Fn[int32, uint64, uint64, uint64]
+mc_n: uint32 = 0
+mc_ms: uint32 = 0
+mc_waited: uint64 = 0
+
+
+def _mc_wr(lba: uint64, count: uint64, buf: uint64) -> int32:
+    if mc_n != 0:
+        mc_n = mc_n - 1
+        thread_sleep(cast[uint64](mc_ms))
+        mc_waited = mc_waited + cast[uint64](mc_ms)
+    return mc_write(lba, count, buf)
+
+
+def _card_model_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    s: DtIn
+    dt_in(&s, buf, n)
+    if dt_end(&s) != 0:
+        return cast[int64](n)
+    ok: Array[2, uint32]
+    if dt_word(&s, "slow") == 0:
+        return dt_fail(-22, "card model: slow N MS")
+    cn: uint64 = dt_num(&s, 0, &ok[0])
+    cm: uint64 = dt_num(&s, 0, &ok[1])
+    if ok[0] == 0 or ok[1] == 0:
+        return dt_fail(-22, "card model: slow N MS")
+    if mc_on == 0:
+        mc_slot = find_blockdev("ram0")
+        if mc_slot < 0:
+            return dt_fail(-19, "card model: no card")
+        mc_write = blkdevs[mc_slot].write
+        blkdevs[mc_slot].write = _mc_wr
+        mc_on = 1
+    mc_ms = cast[uint32](cm)
+    mc_n = cast[uint32](cn)
+    return cast[int64](n)
+
+
+def _card_model_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
+    t: Array[80, uint8]
+    o: DtOut
+    o.p = &t[0]
+    o.n = 0
+    o.cap = 80
+    dt_s(&o, "slow left ")
+    dt_u(&o, cast[uint64](mc_n))
+    dt_s(&o, " waited ")
+    dt_u(&o, mc_waited)
+    dt_c(&o, 10)
+    return devtree_text(&t[0], o.n, buf, n, pos)
+
+
 def board_devices_start() -> int32:
     msn_reset(cast[Ptr[uint32]](0), cast[Ptr[uint32]](cast[uint64](&__rtc_model_bat)))
     msn_clock_fn = _rtc_clock
@@ -1265,4 +1325,5 @@ def board_devices_start() -> int32:
     devtree_add("model/touch", cast[uint64](&_touch_rd), cast[uint64](&_touch_wr), 0)
     devtree_add("model/cardkb", 0, cast[uint64](&_cardkb_wr), 0)
     devtree_add("model/battery", 0, cast[uint64](&_mb_wr), 0)
+    devtree_add("model/card", cast[uint64](&_card_model_rd), cast[uint64](&_card_model_wr), 0)
     return 0

@@ -535,7 +535,14 @@ signal wires: [`boards/teensy41.md`](boards/teensy41.md) 1b.
   card is full; a `rec` that was killed leaves a header that says "to the
   end of the file", and `play` plays what is there. At the end it says how
   long and how loud (`peak N of 32767`), how many frames were lost if any,
-  and `the microphone gives no signal` if it heard nothing at all.
+  and `the microphone gives no signal` if it heard nothing at all. The
+  microphone runs from rec's first read, before the file is made (no
+  microphone, no file); when making the file kept the card busy for longer
+  than the ring holds (an old recording of that name is freed first), the
+  recording begins after it: what waited in the ring is dropped and the
+  frames lost until then are not the recording's (2026-12-24, emulator
+  only; until then such a recording said "frames lost" and had a jump
+  0.7 s in).
 - **An open that reads is a capture stream**, as one that writes is a
   playing one: `cat /dev/audio > x.raw` records, signed 16-bit
   little-endian stereo (the one microphone in both channels), at the
@@ -604,7 +611,7 @@ signal wires: [`boards/teensy41.md`](boards/teensy41.md) 1b.
   rates from 32 to 48 kHz, started and stopped in either order; a tone on a
   large offset at four reader's rates, to the frame; a fold; clipping;
   nothing wired; a full ring. `tests/imxrt/kitrec.sh` (`make test-teensy`,
-  27 checks): the kit's system with `rec`, `cat` and the shell, the files
+  28 checks): the kit's system with `rec`, `cat` and the shell, the files
   read back out of the emulator and opened with Python's `wave`: length to
   the frame, 1000 Hz, its level, no step a sine has not; Ctrl-C; a killed
   recorder; a full card; two recorders and a third; a reader that stops;

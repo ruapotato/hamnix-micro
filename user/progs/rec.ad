@@ -134,7 +134,11 @@ def num(i: uint32, n: uint32) -> uint64:
 
 
 # What /dev/audioctl says of this recording: the frames lost, and (in
-# bit 63) that the microphone gives no signal.
+# bit 63) that the microphone gives no signal; in `queued` the frames that
+# wait in its ring.
+queued: uint64 = 0
+
+
 def look() -> uint64:
     fd: int32 = sys_open("/dev/audioctl")
     if fd < 0:
@@ -149,6 +153,7 @@ def look() -> uint64:
     v: uint64 = 0
     mine: uint32 = 0
     i: uint32 = 0
+    queued = 0
     while i < n:
         a: uint32 = at(i, n, "signal none")
         if a != 0:
@@ -162,6 +167,9 @@ def look() -> uint64:
         a = at(i, n, " lost ")
         if a != 0 and mine != 0:
             v = v | num(a, n)
+        a = at(i, n, " queued ")
+        if a != 0 and mine != 0:
+            queued = num(a, n)
         i = i + 1
     return v
 
@@ -254,6 +262,30 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return 1
     header(rate, ch, 0x7FFFFFFF - 36)
     bad: uint32 = cast[uint32](sys_write(of, &hdr[0], 44) != 44)
+    # The microphone has run since the first samples, and making the file
+    # may have kept the card busy for longer than its ring holds (an old
+    # recording of that name is freed first; a card takes its time now and
+    # then): if frames were lost meanwhile, the recording begins here, not
+    # with a ring of sound from before the hole: what waits is dropped, and
+    # only frames lost from now on are the recording's (2026-12-24; until
+    # then the first `rec` over a long recording said "frames lost" and
+    # had a jump 0.7 s in).
+    lost0: uint64 = look() & 0x7FFFFFFFFFFFFFFF
+    if lost0 != 0 and n > 0:
+        drop: uint64 = queued * 4
+        while drop > 0 and n > 0 and stop == 0:
+            want = 4096
+            if drop < want:
+                want = drop
+            n = sys_read(fd, &inb[0], want)
+            if n > 0:
+                drop = drop - cast[uint64](n)
+        lost0 = look() & 0x7FFFFFFFFFFFFFFF
+        if n > 0:
+            want = 4096
+            if left * 4 < want:
+                want = left * 4
+            n = sys_read(fd, &inb[0], want)
     frames: uint64 = 0
     written: uint64 = 0                 # bytes of samples in the file
     on: uint32 = 0
@@ -306,7 +338,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if n < 0 and stop == 0:
         perror("rec")
         bad = 1
-    lost: uint64 = st & 0x7FFFFFFFFFFFFFFF
+    lost: uint64 = (st & 0x7FFFFFFFFFFFFFFF) - lost0
     if lost != 0:
         ls("rec: ")
         lu(lost)

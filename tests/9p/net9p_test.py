@@ -286,6 +286,33 @@ def ssh_session(con, kd, port, slow):
     quiet = shown().count("Hamnix shell") == nb and "[hamsh:" not in shown()
     typ(b"exit 6\recho \"sshback-$status-$SHLVL-\"\r")
     ok3 = until(r"^sshback-6-1-$", 120 * slow)
+    # Ctrl-C in the session while many processes run: the server finds the
+    # shell's children in /proc/tasks.  Until 2026-12-24 it read the file's
+    # first 1023 bytes (15 lines): a command listed further down, as here
+    # behind nine jobs of the console's shell, was not interrupted.
+    def sleep_pids():
+        t = con.sh("ps", 120 * slow) or ""
+        return [l.split()[0] for l in t.split("\n") if l.endswith(" sleep")]
+    for i in range(9):
+        con.sh("sleep 700 &", 60 * slow)
+    typ(b"sleep 650\r")
+    end = time.monotonic() + 120 * slow
+    running = []
+    while len(running) < 10 and time.monotonic() < end:
+        running = sleep_pids()
+    typ(b"\x03")
+    time.sleep(0.5)
+    typ(b"echo \"ssh-int-$SHLVL-\"\r")
+    okint = until(r"^ssh-int-1-$", 60 * slow)
+    for i in range(3):
+        left = sleep_pids()
+        if not left:
+            break
+        for pid in left:
+            con.sh("kill " + pid, 60 * slow)
+    until(r"^ssh-int-1-$", 120 * slow)
+    check(len(running) == 10 and okint and not left,
+          "ssh: Ctrl-C interrupts the session's command although %d processes are listed before it in /proc/tasks (the shell goes on to the next line)" % (len(running) - 1))
     # the session's shell is a login shell (handbook 8.6a, 2026-12-11): no
     # banner, and Ctrl-D on an empty line ends it, and the session, with
     # the last command's status

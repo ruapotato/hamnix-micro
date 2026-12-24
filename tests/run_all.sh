@@ -1995,7 +1995,7 @@ nw="$(grep -c '^\[wasm\] ok: ' $B/wasm-test.txt)"
 if grep -q '^\[wasm\] skipped: ' $B/wasm-test.txt; then
     ok "wasm: $(grep '^\[wasm\] skipped: ' $B/wasm-test.txt | sed 's/^\[wasm\] //')"
 else
-    [ $wrc -eq 0 ] && [ "$nw" = 23 ] && ok "wasm: WebAssembly programs: $nw checks" || bad "wasm: WebAssembly programs: status $wrc, $nw of 23 checks ok"
+    [ $wrc -eq 0 ] && [ "$nw" = 24 ] && ok "wasm: WebAssembly programs: $nw checks" || bad "wasm: WebAssembly programs: status $wrc, $nw of 23 checks ok"
 fi
 # PLC: inputs latched per cycle (docs/plc.md): lib/plcrt's scan never sees an
 # input change under it (tests/plc/latch_test.c, 48 checks of its own), and

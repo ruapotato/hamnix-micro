@@ -15,7 +15,8 @@ put on a copy of the card and run at the shell:
           mkdir/rename/unlink/rmdir, random bytes, a /proc file
   clock   CLOCK_MONOTONIC read 200000 times never goes back (the board's
           fraction of a tick read across the tick's wrap did)
-  bounds  counts and lengths that wrap in 32 bits are refused
+  bounds  counts and lengths that wrap in 32 bits are refused; results
+          stored at odd addresses arrive
 
 and `wasm --help`, a file that is not there and a file that is not wasm.
 
@@ -179,6 +180,10 @@ try:
     for t in ("path", "iov"):
         o = run("wasm /sd/WASM/BOUNDS.WSM %s; echo status $?" % t)
         check(o == ["%s: 28" % t, "status 0"], "bounds %s: a length that wraps is EINVAL (%r)" % (t, o))
+
+    o = run("wasm /sd/WASM/BOUNDS.WSM align; echo status $?")
+    check(o == ["align: 0", "status 0"],
+          "bounds align: results stored at addresses that are no multiple of 4 arrive whole (%r)" % o)
 
     o = run("wasm /sd/WASM/NOPE.WSM; echo status $?")
     check(o == ["wasm: /sd/WASM/NOPE.WSM: cannot read", "status 1"], "a file that is not there (%r)" % o)

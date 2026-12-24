@@ -147,6 +147,14 @@ static char *host_path(void *mem, uint32_t dirfd, const char *p, uint32_t len)
     return s;
 }
 
+/* A value into the module's memory: at any address.  WebAssembly has no
+ * alignment rule for a pointer, and a store through a uint32_t * or a
+ * uint64_t * may be compiled to an instruction that faults on an address
+ * that is not a multiple of 4 (STRD: fd_prestat_get with such a pointer
+ * ended the runner with a usage fault, not an answer).                   */
+static void put32(void *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put64(void *p, uint64_t v) { memcpy(p, &v, 8); }
+
 #define CHECK(p, n) m3ApiCheckMem(p, n)
 /* n records of size bytes, n the program's: the product in 64 bits (in 32
  * it wraps, and a table far outside the memory would pass)               */
@@ -161,8 +169,8 @@ m3ApiRawFunction(w_args_sizes_get)
     CHECK(argc, 4); CHECK(size, 4);
     uint32_t n = 0;
     for (int i = 0; i < wargc; i++) n += strlen(wargv[i]) + 1;
-    *argc = wargc;
-    *size = n;
+    put32(argc, (uint32_t)wargc);
+    put32(size, n);
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -175,7 +183,7 @@ m3ApiRawFunction(w_args_get)
     for (int i = 0; i < wargc; i++) {
         size_t n = strlen(wargv[i]) + 1;
         CHECK(buf, n);
-        argv[i] = (uint32_t)(buf - (char *)_mem);
+        put32(argv + i, (uint32_t)(buf - (char *)_mem));
         memcpy(buf, wargv[i], n);
         buf += n;
     }
@@ -188,8 +196,8 @@ m3ApiRawFunction(w_environ_sizes_get)
     m3ApiGetArgMem(uint32_t *, count)
     m3ApiGetArgMem(uint32_t *, size)
     CHECK(count, 4); CHECK(size, 4);
-    *count = 0;
-    *size = 0;
+    put32(count, 0);
+    put32(size, 0);
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -224,7 +232,7 @@ m3ApiRawFunction(w_clock_time_get)
     (void)precision;
     CHECK(time, 8);
     if (id > 3) m3ApiReturn(E_INVAL);
-    *time = hmicro_ticks_us() * 1000u;
+    put64(time, hmicro_ticks_us() * 1000u);
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -235,7 +243,7 @@ m3ApiRawFunction(w_clock_res_get)
     m3ApiGetArgMem(uint64_t *, res)
     (void)id;
     CHECK(res, 8);
-    *res = 1000;
+    put64(res, 1000);
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -305,7 +313,7 @@ m3ApiRawFunction(w_poll_oneoff)
     if (wait) sys_sleep_ms((wait + 999999) / 1000000);
     memset(out, 0, 32);
     memcpy(out, in + best * 48, 8);                 /* userdata */
-    *nevents = 1;
+    put32(nevents, 1);
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -326,7 +334,7 @@ static uint32_t rw_iov(int write, int host, void *mem, const uint8_t *iov, uint3
         total += (uint32_t)r;
         if ((uint32_t)r < len) break;
     }
-    *done = total;
+    put32(done, total);
     return E_SUCCESS;
 }
 
@@ -370,7 +378,7 @@ m3ApiRawFunction(w_fd_seek)
     if (whence > 2) m3ApiReturn(E_INVAL);      /* WASI's SET, CUR, END are 0, 1, 2 as here */
     int64_t r = sys_lseek(h, off, whence);
     if (r < 0) m3ApiReturn(E_SPIPE);
-    *pos = (uint64_t)r;
+    put64(pos, (uint64_t)r);
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -384,7 +392,7 @@ m3ApiRawFunction(w_fd_tell)
     if (h < 0) m3ApiReturn(E_BADF);
     int64_t r = sys_lseek(h, 0, 1);
     if (r < 0) m3ApiReturn(E_SPIPE);
-    *pos = (uint64_t)r;
+    put64(pos, (uint64_t)r);
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -492,8 +500,8 @@ m3ApiRawFunction(w_fd_prestat_get)
     m3ApiGetArgMem(uint32_t *, out)
     CHECK(out, 8);
     if (fd != FD_ROOT) m3ApiReturn(E_BADF);
-    out[0] = 0;              /* a directory */
-    out[1] = 1;              /* the length of its name, "/" */
+    put32(out, 0);           /* a directory */
+    put32(out + 1, 1);       /* the length of its name, "/" */
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -558,7 +566,7 @@ m3ApiRawFunction(w_path_open)
         m3ApiReturn(E_NOMEM);
     }
     fds[w].dir = dir;
-    *out = (uint32_t)w;
+    put32(out, (uint32_t)w);
     m3ApiReturn(E_SUCCESS);
 }
 
@@ -613,7 +621,7 @@ m3ApiRawFunction(w_fd_readdir)
         idx++;
         p = nl + 1;
     }
-    *used = at;
+    put32(used, at);
     m3ApiReturn(E_SUCCESS);
 }
 

@@ -265,7 +265,25 @@ def w_flag2(arg: uint64) -> int64:
     return 0
 
 
+# A check of a wait's length in ticks reads the clock and then waits: two
+# steps.  A wait of n ticks ends on the tick numbered now + n, so when a
+# tick falls between the two steps the measure is n + 1, and rightly.
+# Where in a tick's 31,250 instructions a test stands is a matter of how
+# many instructions the tests before it took: the three sleepers below
+# began 1,400 timer counts before a tick's end at 99ead4b, and after
+# 1,750 instructions more in thread creation and system calls (2026-12-24)
+# the third of them read the clock, the tick came, and it slept: "10, 21
+# and 30 ticks", in every run of that image, whatever the PC did.  So every
+# such check begins at a tick's edge: a wait of one tick returns in the
+# first instructions of a tick, and the clock is read and the wait begun
+# long before the next.  The measures stay exact: a wake that comes a tick
+# late is still n + 1.
+def tick_edge():
+    thread_sleep(1)
+
+
 def w_sleeper(arg: uint64) -> int64:
+    tick_edge()
     t0: uint64 = sched_now()
     thread_sleep(arg * 10)
     th_wake[arg] = sched_now() - t0
@@ -615,6 +633,7 @@ def test_pools():
 def test_threads():
     printk0("-- 3. threads, sleep, time slices, priorities\n")
     check(cast[uint32](join(spawn("exit", cast[uint64](&w_exit), 20, 3, 0)) == 41), "thread: create, run, exit code through join")
+    tick_edge()
     t0: uint64 = sched_now()
     thread_sleep(50)
     d: uint64 = sched_now() - t0
@@ -1027,6 +1046,7 @@ def test_sync():
     prod: uint32 = spawn("producer", cast[uint64](&w_producer), 0, 4, 0)
     join(prod)
     check(cast[uint32](join(cons) == 50 and sy_sem.count == 0), "semaphore: 50 posts, 50 waits, count back to zero")
+    tick_edge()
     t0 = sched_now()
     r_sem: int32 = sem_wait_timeout(&sy_sem, 20)
     check(cast[uint32](r_sem == SYNC_TIMEOUT and sched_now() - t0 == 20), "semaphore: a timed wait on an empty semaphore gives up after 20 ticks")
@@ -1065,6 +1085,7 @@ def test_sync():
     join(w1)
     join(w2)
     check(cast[uint32](one == 1 and sy_woken == 2), "condition: signal wakes exactly one waiter at a time")
+    tick_edge()
     mutex_lock(&sy_m)
     t0 = sched_now()
     r_cv: int32 = cond_wait_timeout(&sy_cv, &sy_m, 15)
@@ -1077,6 +1098,7 @@ def test_sync():
     rrx: int64 = join(rx)
     check(cast[uint32](rtx == 0 and rrx == 0 and sy_seq_ok == 1 and sy_sum == 59900), "message queue: 200 messages through 4 slots, in order, none lost")
     msg: Array[2, uint32]
+    tick_edge()
     t0 = sched_now()
     r_mq: int32 = mq_recv(&sy_q, cast[uint64](&msg[0]), 12)
     check(cast[uint32](r_mq == SYNC_TIMEOUT and sched_now() - t0 == 12), "message queue: receive on an empty queue times out after 12 ticks")
@@ -2742,6 +2764,7 @@ def test_power():
     check(cast[uint32](r == 2 and t_near(t1 - t0, 1500, 1) != 0 and t_near(cnt, hz * 3 / 2, hz / 500) != 0), "power: suspend with a timer wake lasts its time; the clock is moved by it")
     check(cast[uint32](pw_suspend_wakes - w0 <= 4), "power: ... with the processor woken only as often as a 24-bit SysTick needs to keep the time")
     check(cast[uint32](power_suspend(0, 0) == -22 and power_suspend(0, WAKE_TIMER) == -22 and power_suspend(10, 64) == -22), "power: a suspend that nothing could end is refused")
+    tick_edge()
     ta = sched_now()
     thread_sleep(5)
     check(cast[uint32](sched_now() - ta == 5), "power: the periodic tick runs again after a suspend")

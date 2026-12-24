@@ -17,12 +17,13 @@
 #     thrtest note       a note handler; a note while a thread waits: 45
 #     thrtest exec       exec while another thread runs is refused: 46
 #     thrtest view       /proc/self/threads and /proc/tasks show the threads: 0
+#     thrtest vfstack    rfork by a thread with almost no stack left: refused, not a fault (50)
 #     thrtest argrace    a thread writes over an argument's NUL while another spawns with it: 0
 #     thrtest vfbrk      a child of rfork and a brk by another thread of its parent: 139
 #     thrtest pfree      memory given back while another thread uses it: refused (0)
 
 from lib.clihelp import help_if
-from lib.thread import QLock, qlock, qunlock, canqlock, thr_new, thr_join, thr_exit, thr_self, semacquire, semrelease, tsemacquire, threadint
+from lib.thread import QLock, qlock, qunlock, canqlock, thr_new, thr_start, thr_join, thr_exit, thr_self, semacquire, semrelease, tsemacquire, threadint
 
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
@@ -584,6 +585,51 @@ def m_argrace() -> int32:
     return 0
 
 
+# vfstack: a thread forks (rfork) with less and less of its stack left: the
+# stack is given 8 bytes shorter each time, and the thread's function uses
+# the same amount of it.  rfork puts the child's first context below the
+# caller's frame; where that would leave the thread's stack it must refuse
+# (-ENOMEM), before the sizes at which the thread itself runs off its
+# stack.  Exit status: 50 when a refusal was seen, 51 when never; the
+# process ending with 139 is the kernel writing into the thread's guard.
+vs_area: Array[2048, uint8]
+
+
+def t_vfs(arg: uint64) -> int64:
+    pad: Array[400, uint8]
+    q: Ptr[volatile uint8] = cast[Ptr[volatile uint8]](cast[uint64](&pad[0]))
+    i: uint64 = 0
+    while i < 400:
+        q[i] = 1
+        i = i + 1
+    r: int32 = sys_rfork(0x00D)
+    if r == 0:
+        sys_exit(0)
+    if r > 0:
+        sys_waitpid(r)
+        return cast[int64](q[399])
+    if r == -12:
+        return 2
+    return 3
+
+
+def m_vfstack() -> int32:
+    sys_close(2)                        # (the kernel tells a process whose rfork finds no memory: not wanted in a test's output)
+    base: uint64 = (cast[uint64](&vs_area[0]) + 255) & 0xFFFFFFFFFFFFFF00
+    sz: uint64 = 1400
+    while sz >= 768:
+        tid: int32 = thr_start(t_vfs, 0, base, sz)
+        code: int64 = 0
+        thr_join(tid, &code)
+        if code == 2:
+            puts("thr vfstack: rfork refused on a stack of ")
+            putn(sz)
+            puts(" bytes\n")
+            return 50
+        sz = sz - 8
+    return 51
+
+
 def m_lastexit() -> int32:
     thr_new(t_sleep42, 0, 1024)
     thr_exit(9)                         # the first thread ends; the process goes on
@@ -823,6 +869,7 @@ def full() -> int32:
     check(cast[uint32](run_mode("vfbrk") == 139), "a child of rfork loses the end of the block when another thread of its parent gives it back (brk): a system call refuses an address there, touching it is a fault")
     check(cast[uint32](run_mode("pfree") == 0), "memory is not given back while a thread still uses it (a buffer or a semaphore of a waiting system call, a stack; a piece, the second segment, the end of the block): -EBUSY")
     check(cast[uint32](run_mode("argrace") == 0), "spawn with an argument whose NUL another thread keeps writing over: the string is taken as it was checked, never read again past its end")
+    check(cast[uint32](run_mode("vfstack") == 50), "rfork by a thread with almost no stack left is refused (no room on the stack): the child's context is not written into the thread's guard")
     # 6. a note that ends a process with threads, from outside
     pid: int32 = spawn_mode("block")
     sys_sleep_ms(30)
@@ -858,6 +905,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return m_view()
     if seq(m, "seg") != 0:
         return m_seg()
+    if seq(m, "vfstack") != 0:
+        return m_vfstack()
     if seq(m, "argrace") != 0:
         return m_argrace()
     if seq(m, "vfbrk") != 0:

@@ -1443,7 +1443,7 @@ expect "9p serial: mounted again (a new Tversion on the same line)" $S '^PC-DEEP
 expect "9p serial: with nobody at the other end the mount fails after its 5 s, it does not hang" $S '^mount: .*(server has gone|9P)'
 # threads in a process, 9P with many requests at once
 nt="$(grep -c '^thr ok: ' $S)"
-[ "$nt" = 19 ] && grep -q '^thr: all checks passed$' $S && ok "threads: thrtest: all $nt checks (three threads and a qlock, a qlock handed over, a bounded buffer on semaphores, tsemacquire's timeout, threadint, shared descriptors and directory, the last thread's exit code, exit(7), a fault and a guard hit ending the process, a note with a handler and one without, exec refused, /proc/N/threads, a brk under a child of rfork, memory in use not given back, an argument's NUL written over during spawn)" || bad "threads: $nt of 19 checks of thrtest passed"
+[ "$nt" = 20 ] && grep -q '^thr: all checks passed$' $S && ok "threads: thrtest: all $nt checks (three threads and a qlock, a qlock handed over, a bounded buffer on semaphores, tsemacquire's timeout, threadint, shared descriptors and directory, the last thread's exit code, exit(7), a fault and a guard hit ending the process, a note with a handler and one without, exec refused, /proc/N/threads, a brk under a child of rfork, memory in use not given back, an argument's NUL written over during spawn, rfork with no room on a thread's stack)" || bad "threads: $nt of 20 checks of thrtest passed"
 grep '^thr FAIL' $S
 expect "threads: a thread shares the process's second segment and grows it" $S '^thr seg: a thread shares the second segment and grows it$'
 grep '^thr bench' $S | sed 's/^/[test] info: /'

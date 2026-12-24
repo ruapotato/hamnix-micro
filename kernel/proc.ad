@@ -1465,8 +1465,13 @@ def proc_rfork(flags: uint32) -> int32:
         fp = 1
     # The child's saved context goes right below the parent's frame:
     # r4-r11, then d8-d15 if there is an FP context.
+    # (below the frame, but not below the caller's stack: a thread's own,
+    # whose bottom is its guard or another thread's memory.  Until
+    # 2026-12-24 the block's bottom was asked for every caller, and a thread
+    # that forked with less room than this ended by a fault in the kernel,
+    # the child's slot and the stack copy left behind.)
     csp: uint32 = frame - 32 - fp * 64
-    if csp < p[0].mem_lo + 64 or frame >= p[0].mem_hi:
+    if csp < p[0].ulo + 64 or frame >= p[0].mem_hi:
         return _fail(ENOMEM, "rfork: no room on the stack")
     # The parent's stack, from the frame to the top of the stack area, is
     # saved here and put back when the parent resumes.

@@ -37,4 +37,18 @@ touch_ tap 160 62                       # the next touch counts: System
 sh 'sleep 1'
 frame p2-next
 home
+# ---- a message arrives while its conversation is on the screen: it is read
+modem 'sms +15551112222 Hello one'
+sh 'sleep 4'
+touch_ tap 54 368                       # Messages
+sh 'sleep 1'
+touch_ tap 160 92                       # the conversation
+sh 'sleep 1.5'
+modem 'sms +15551112222 Hello two'
+sh 'sleep 5; echo p2-shown; grep unread /phone/status; cat /phone/sms/log; echo p2-shown-end'
+frame p2-shown
+touch_ tap 26 41                        # back to the conversations
+sh 'sleep 1'
+frame p2-shown-list
+home
 sh 'echo p2-end'

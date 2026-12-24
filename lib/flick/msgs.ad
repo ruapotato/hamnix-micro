@@ -32,7 +32,7 @@
 # and the punctuation of messages; anything else (an emoji) is a hollow box,
 # one cell wide.  Rows are counted in characters, not bytes.
 
-from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, slen
+from lib.flick.sb import op_fill, op_rfill, op_rfilla, op_stroke, op_text, op_textc, op_textn, op_big, op_bigc, op_icon, put_u, put_s, slen, sb_sc
 from lib.phone.client import ph_mount, ph_write, ph_err
 from lib.phone.contacts import ct_load, ct_find, ct_put
 from lib.phone.pdu import pdu_plan, pl_ucs2, pl_units
@@ -436,8 +436,33 @@ def _count(t: Ptr[uint8]):
     put_s(t, &o[0], " SMS")
 
 
+# The conversation is on the screen (not in a card of the open apps): a
+# message of it that is unread has now been read.  (Until 2026-12-24 only
+# opening a conversation marked its messages: one that arrived while the
+# conversation was being looked at stayed unread, on the Messages tile and
+# in the list, until the conversation was left and opened again.)
+def _seen_shown():
+    u: uint32 = 0
+    k: uint32 = 0
+    while k < fm_mn:
+        if fm_mflag[k] == 117:
+            fm_mflag[k] = 114
+            u = 1
+        k = k + 1
+    if u == 0:
+        return
+    t: Array[40, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(&t[0], &o[0], "seen ")
+    put_s(&t[0], &o[0], &fm_peer[0])
+    ph_write("/phone/sms/ctl", &t[0], o[0])
+
+
 def fm_draw(x0: int32, y0: int32, focus: uint32, h: int32):
     _fresh()
+    if fm_view == 1 and fm_newto == 0 and sb_sc == 0:
+        _seen_shown()
     t: Array[64, uint8]
     o: Array[1, uint32]
     if fm_view == 0:

@@ -64,6 +64,18 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(K.title(f, 'System'), 'the next touch counts: System opens')
 
+    # ---- a message in the conversation that is shown
+    p = part('p2-shown')
+    f = frame('p2-shown')
+    log = [x for x in p if re.match(r'^\d{6} ', x)]
+    check('unread 0' in p and len(log) == 2 and all(x[7] == 'r' for x in log),
+          f'a message arrives while its conversation is on the screen: it is read (unread 0, both flagged r: {[x[:8] for x in log]}, {[x for x in p if x.startswith("unread")]}; it stayed unread until 2026-12-24)')
+    if f:
+        check(K.text_at(f, 16, 209 + 0, 'Hello two', TXT) or any(K.text_at(f, 16, y, 'Hello two', TXT) for y in range(60, 300)), 'the conversation shows the new message')
+    f = frame('p2-shown-list')
+    if f:
+        check(not any(f.at(x, 84) == ACC for x in range(270, 296)), 'back in the conversations: no unread count on its row')
+
     check('p2-end' in lines, 'the session ran to its end')
     print(f'{checks} checks, {fails} failed')
     return fails

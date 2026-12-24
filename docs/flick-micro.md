@@ -1151,6 +1151,10 @@ have met:
   finger that is down when the call's screen comes or goes is neither
   screen's: what it was doing is let go (a list, a pressed key, a card
   being lifted, an edge swipe) and it does nothing until it has lifted.
+- **A message that arrives while its conversation is on the screen** is
+  read: it stayed unread, on the Messages tile and in the list, until the
+  conversation was left and opened again. A conversation in a card of the
+  open apps, or behind a dark screen, does not count as looked at.
 
 
 ## 6f. The polish pass of 2026-12-15

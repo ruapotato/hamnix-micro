@@ -601,6 +601,24 @@ def _fat_read_open(cluster: uint64) -> uint32:
     return 0
 
 
+# The file whose first cluster was `cluster` was cut off (opened for writing
+# anew: its clusters are free now and the next file made is given them).
+# The descriptors that have it open for reading are at the end of an empty
+# file from here on: their reads give nothing, never another file's bytes
+# (2026-12-24: they read on in the freed clusters).  What is written to the
+# file afterwards they do not see: a reader has the size its file had, as
+# before.  fs_lock held.
+def _fat_readers_cut(cluster: uint64):
+    if cluster < 2:
+        return
+    i: uint32 = 0
+    while i < VFS_NR_OPEN:
+        if ofiles[i].refs != 0 and ofiles[i].kind == OF_FAT and ofiles[i].slot == fat_gen and ofiles[i].aux0 == cluster:
+            ofiles[i].aux0 = 0
+            ofiles[i].aux1 = 0
+        i = i + 1
+
+
 def _fat_cardfs_busy() -> int32:
     return _err(EBUSY, "hamnix.fs is mounted at /n/card (echo hmfs unmount > /dev/sd/ctl)")
 
@@ -636,6 +654,8 @@ def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
         if fc != 0:
             return _err(EINVAL, "FAT: cannot create the file (is the directory there, is the volume full?)")
         size = 0
+        if found != 0:
+            _fat_readers_cut(cluster)
     ln: uint32 = _slen(rel)
     pcopy: uint64 = kmalloc_c(cast[uint64](ln) + 1, KC_SMALL)
     if pcopy == 0:

@@ -379,11 +379,14 @@ raises `OverflowError` or `ValueError` for a result outside the floats
 
 **Depth** (since 2026-12-24): what is nested deeper than the shell's
 native stack allows is refused, not run off the stack: `SyntaxError:
-nested too deeply` for source (about 70 brackets, or a sum of 1,000 terms,
-on the QEMU boards' 64 KB; less on the Teensy's 32 KB) and
-`RecursionError` for comparing or hashing lists and tuples nested
-thousands deep. Calls of Python functions do not use the native stack and
-are limited by memory.
+nested too deeply` for source and `RecursionError` for comparing or
+hashing lists and tuples nested thousands deep. How deep source may be
+follows the stack that is left, not a count: 150 brackets, braces or
+nested calls work on the Teensy's 32 KB (measured in its memory in the
+emulator) and on the QEMU boards' 64 KB, 200 are refused (CPython's own
+limit is 200 parentheses); a sum may have 400 terms. `json.loads` reads
+deeper documents (it is written in the language). Calls of Python
+functions do not use the native stack and are limited by memory.
 
 **Memory** (since 2026-12-24): the collector runs in time also when more
 than half of all the engine can have is live (the shell tells it the

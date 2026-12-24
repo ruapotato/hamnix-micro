@@ -1204,7 +1204,8 @@ screen.)
   then rings with the file: `/bin/play` plays it, again and again with a
   second between, mixed over Music or a book as the notes are, ended when
   the call is answered, declined, silenced or gone. No such file, or one
-  `play` gives up on at once: the notes, for that call.
+  `play` gives up on at once: the notes, for that call. The Settings app
+  (section 6g) has the same choice.
 
   ![the Phone app's settings](img/flick-phone-tone.png) ![the ring, and how it is silenced](img/flick-phone-ring-hint.png) ![silenced](img/flick-phone-silenced.png)
 
@@ -1232,10 +1233,9 @@ screen.)
   file (2 KB), the text being written. The glyphs for Latin-1 and the
   signs: 1.6 KB of the kernel's flash. No kernel heap; one more open file
   while phoned runs (`/phone/call`). On 2026-12-24, with the lists that
-  follow the finger, Contacts, drafts and the ring (and the review's six
-  fixes): 178,846 bytes of code (163,026 before), 68,912 of data and
-  tables (66,176); flick's block in the kit emulator is 81,920 bytes as
-  before.
+  follow the finger, Contacts, drafts, the ring and Settings (and the
+  review's six fixes): 182,712 bytes of code (163,026 before), 69,600 of
+  data and tables (66,176).
 
 Tested in `kitphone` (`tests/imxrt/kitphone.sh`, 126 checks in
 `kitphone_check.py`; the list of 2026-12-15 in [`phone.md`](phone.md) 9): the two tiles; the keypad, a number typed and
@@ -1376,6 +1376,42 @@ were built on 2026-12-16 (David's word): the editor's toolbar of 40 pixels
 with buttons of 38 x 32 (section 6d), and the bar's signal mark and
 battery (section 2). Not tried, for want of a way
 in the emulator: the card pulled out while Files or Music is open.
+
+## 6g. Settings
+
+Status (2026-12-24): emulator-tested (`kitphone2`), never on the board. The
+twelfth tile (slate, Lucide's `settings`), `lib/flick/settings.ad`: one
+page, three things.
+
+![Settings](img/flick-settings.png) ![the slider under the finger](img/flick-settings-drag.png)
+
+- **Brightness.** A slider that follows the finger: the backlight while
+  the screen is on, 10 to 100 per cent, written to `/dev/draw/ctl`
+  (`backlight N`) as the finger moves, so the screen itself shows the
+  setting. A finger that goes down on the slider's band is the app's
+  until it lifts (as Files' and the editor's is); the track ends 40 pixels
+  from each side, clear of the edge swipes. Left and right on a keyboard
+  move it by ten. The dimmed level and the times (section 8a) are not
+  settings yet, and the level is not kept over a restart: flick starts at
+  what `/dev/draw` has.
+- **USB port.** The three tiles [`usb.md`](usb.md) planned: **Files to
+  PC** (`mtp`), **USB network** (`net`), **USB disk** (`drive`), lit while
+  the port offers the function (`usbmode_has`), a tap turning it on or off
+  (`usbmode_toggle`: `usb set ...` underneath; the port leaves the bus for
+  about a second and flick waits for it). On a board without a USB device
+  port the tiles are dim and the page says "this board has no USB device
+  port": that is the only state the kit emulator has, so **a tap that
+  changes the port has never run** (section 9).
+- **Ring tone.** The Phone app's choice (section 6e): the built-in notes
+  and the first three sound files of `/sd/ringtones`, the one chosen
+  marked; a tap chooses and plays it once.
+
+Cost: 3.9 KB of flick's code, 0.7 KB of its data. Tested in `kitphone2`:
+the page; the slider dragged from the right end to the middle with the
+finger still on it (`/dev/draw/ctl` says backlight 55, the knob under the
+finger, "55 %") and swiped back (100); the ring tone set back to the notes
+there (the file is gone, the mark moves); the USB tiles dim and a tap on
+one changing nothing.
 
 ## 7. Testing in the emulator
 
@@ -1538,10 +1574,9 @@ to standard error with status 2, as for an option it does not have).
 - The gestures and the key map were tried only in the emulator: edge widths,
   distances and the touch panel's orientation on the kit (`touchctl`
   swap/flip, `portrait MADCTL`) are to be set on the real panel.
-- A settings tile for the USB port: `lib/usbmode.ad` is the hook
-  ([`usb.md`](usb.md), section 1): `usbmode_has("mtp")` lights a toggle,
-  `usbmode_toggle("mtp")` turns the function on or off (`usb set ...`
-  underneath; the port leaves the bus for about a second). Flick has no
-  settings app to put it in yet; "Files to PC" (mtp), "USB network" (net)
-  and "USB disk" (drive) are the three tiles it is made for. The Teensy
-  needs its USB controller driver first.
+- The settings tiles for the USB port are in the Settings app since
+  2026-12-24 (section 6g), over `lib/usbmode.ad` as planned
+  ([`usb.md`](usb.md), section 1). They were only ever drawn on a board
+  without a USB device port (the kit emulator's): a tap that turns a
+  function on or off (`usb set ...`, the port off the bus for about a
+  second, flick waiting for it) has not run anywhere.

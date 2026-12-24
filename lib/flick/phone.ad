@@ -504,15 +504,13 @@ def _call_draw(x0: int32, y0: int32):
         op_textc(x0, 320, y0 + 436, "The call goes on when this app is closed", FP_DIM)
 
 
-# The settings: the ring tone, the built-in notes or a sound file of
-# /sd/ringtones (lib/flick/ring.ad); the one chosen has the blue mark.
-def _tone_draw(x0: int32, y0: int32):
-    op_rfill(x0 + 8, y0 + 6, 36, 30, 10, sb_btn(x0, y0, 52, 42, FP_SURF))
-    op_icon(x0 + 18, y0 + 13, "chevron-left16", FP_TXT)
-    op_big(x0 + 56, y0 + 8, 2, "Ring tone", FP_TXT)
+# The ring tone's choices as rows from window row y on, `most` of them at
+# the most: the built-in notes, then the sound files of /sd/ringtones
+# (lib/flick/ring.ad: rg_scan); the one chosen has the blue mark.  Here and
+# in the Settings app (lib/flick/settings.ad).
+def fp_tone_rows(x0: int32, y: int32, most: uint32):
     i: uint32 = 0
-    while i <= rg_nn:
-        y: int32 = y0 + 52 + cast[int32](i) * 44
+    while i <= rg_nn and i < most:
         on: uint32 = 0
         w: Ptr[uint8] = "The built-in notes"
         if i == 0:
@@ -526,7 +524,21 @@ def _tone_draw(x0: int32, y0: int32):
             c = FP_PRI
         op_rfill(x0 + 24, y + 13, 12, 12, 6, c)
         op_text(x0 + 48, y + 13, w, FP_TXT)
+        y = y + 44
         i = i + 1
+
+
+# Row `row` of them tapped: it is the ring tone, and is played once.
+def fp_tone_tap(row: uint32):
+    rg_choose(cast[int32](row) - 1)
+
+
+# The settings: the ring tone.
+def _tone_draw(x0: int32, y0: int32):
+    op_rfill(x0 + 8, y0 + 6, 36, 30, 10, sb_btn(x0, y0, 52, 42, FP_SURF))
+    op_icon(x0 + 18, y0 + 13, "chevron-left16", FP_TXT)
+    op_big(x0 + 56, y0 + 8, 2, "Ring tone", FP_TXT)
+    fp_tone_rows(x0, y0 + 52, 9)
     hy: int32 = y0 + 60 + cast[int32](rg_nn + 1) * 44
     op_textc(x0, 320, hy, "a tap chooses it and plays it once", FP_DIM)
     if rg_nn == 0:
@@ -740,7 +752,7 @@ def fp_tap(x: int32, y: int32) -> uint32:
             fp_view = 0
             return 1
         if y >= 52 and y < 52 + cast[int32](rg_nn + 1) * 44:
-            rg_choose((y - 52) / 44 - 1)
+            fp_tone_tap(cast[uint32]((y - 52) / 44))
             return 1
         return 0
     if y >= 26 and y < 64:

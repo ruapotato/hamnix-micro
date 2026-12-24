@@ -238,12 +238,35 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(cen(f, 0, 320, 160, 'Call waiting', DIM), '... on the "Call waiting" screen')
 
-    # ---- sixteen cards
+    # ---- Settings
+    f = frame('p2-settings')
+    off = K.c565(0x333344)
+    if f:
+        check(K.title(f, 'Settings') and K.text_at(f, 16, 28, 'Settings', TXT, 2) and K.text_at(f, 16, 70, 'Brightness', DIM) and K.text_at(f, 274, 70, '100 %', TXT) and f.at(280, 104) == TXT and f.at(160, 104) == PRI,
+              'Settings (the twelfth tile): the brightness, 100 %, the slider\'s knob at the right end of its track')
+        check(cen(f, 12, 92, 178, 'Files to PC', K.c565(0x555566)) and cen(f, 114, 92, 178, 'USB network', K.c565(0x555566)) and cen(f, 216, 92, 178, 'USB disk', K.c565(0x555566)) and cen(f, 0, 320, 234, 'this board has no USB device port', DIM),
+              'Settings: the USB port\'s three tiles, dim: the kit emulator\'s board has no USB device port, and the page says so')
+        check(K.text_at(f, 16, 262, 'Ring tone', DIM) and K.text_at(f, 48, 295, 'The built-in notes', TXT) and f.at(30, 301) == off and K.text_at(f, 48, 339, 'Beep 500.wav', TXT) and f.at(30, 345) == PRI,
+              'Settings: the ring tone: the choices of the Phone app\'s settings, the file chosen there marked')
+    p = part('p2-bl')
+    f = frame('p2-settings-drag')
+    check(any(x.endswith(' backlight 55') for x in p), f'Settings: the slider dragged from the right end to the middle, the finger still on it: /dev/draw/ctl says backlight 55 ({[x.split()[-2:] for x in p if "backlight" in x]})')
+    if f:
+        check(K.text_at(f, 280, 70, '55 %', TXT) and f.at(160, 104) == PRI and f.at(270, 104) == SURF and f.at(100, 104) == PRI, 'Settings: the knob is under the finger (blue while it is held), the track filled up to it, "55 %"')
+    p = part('p2-set-tone')
+    f = frame('p2-settings2')
+    check(not any('ringtones' in x for x in p), f'Settings: "The built-in notes" tapped: /home/phone/ringtone is gone ({p[:1]})')
+    if f:
+        check(f.at(30, 301) == PRI and f.at(30, 345) == off and f.at(160, 104) == TXT and cen(f, 0, 320, 234, 'this board has no USB device port', DIM), 'Settings: the mark is on the notes; the knob let go is white; a tap on a USB tile changes nothing here')
+    p = part('p2-bl2')
+    check(any(x.endswith(' backlight 100') for x in p), 'Settings: the slider swiped back to the right end: backlight 100')
+
+    # ---- seventeen cards
     f = frame('p2-cards')
     g = frame('p2-card-app')
     if f and g:
         check(K.title(f, 'Open apps') and not K.title(g, 'Open apps') and any(K.title(g, t) for t in ['Terminal'] + [f'Terminal {i}' for i in range(2, 7)]),
-              'every app open and six terminals (sixteen cards since Contacts), the row flung on and the middle card tapped at its left, where it covers its neighbour: its terminal is in front (the cards\' order was kept in room for thirteen until 2026-12-24: the tap went to another card, or closed one)')
+              'every app open and six terminals (seventeen cards since Contacts and Settings), the row flung on and the middle card tapped at its left, where it covers its neighbour: its terminal is in front (the cards\' order was kept in room for thirteen until 2026-12-24: the tap went to another card, or closed one)')
 
     # ---- flick has died
     p = part('p2-dead')

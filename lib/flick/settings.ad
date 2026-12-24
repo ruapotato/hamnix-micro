@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- flick's Settings app (docs/flick-micro.md 6g): one page.
+#
+#   Brightness   a slider that follows the finger: the backlight while the
+#                screen is on, 10 to 100 per cent (`backlight N` written to
+#                /dev/draw/ctl by flick: sg_bl, sg_bl_new)
+#   USB port     three tiles for what the port offers a PC (lib/usbmode.ad,
+#                docs/usb.md): "Files to PC" (mtp), "USB network" (net),
+#                "USB disk" (drive), lit while the function is on; a tap
+#                turns it on or off (`usb set ...` underneath: the port
+#                leaves the bus for about a second, and flick waits for
+#                it).  On a board without a USB device port they are dim
+#                and the page says so.
+#   Ring tone    the Phone app's choice (lib/flick/ring.ad): the built-in
+#                notes and the first sound files of /sd/ringtones
+#
+#   sg_open()    the app comes to the front: what is set now is read
+#   sg_draw / sg_tap / sg_key / sg_sub
+#   sg_wants(x, y), sg_touch(x, y, b), sg_cancel()   the slider: a finger
+#                that goes down on it is given to the app whole (flick's
+#                g_app), down, moves and lift
+
+from lib.flick.sb import op_fill, op_rfill, op_text, op_textc, op_big, put_u, put_s, slen, sb_btn, sb_sc
+from lib.flick.apps import read_file
+from lib.flick.phone import fp_tone_rows, fp_tone_tap
+from lib.flick.ring import rg_load, rg_scan, rg_nn
+from lib.usbmode import usbmode_get, usbmode_toggle
+
+SG_SURF: uint32 = 0x1a1a24
+SG_PRI: uint32 = 0x4a9eff
+SG_ACC: uint32 = 0xe94560
+SG_TXT: uint32 = 0xffffff
+SG_DIM: uint32 = 0x888899
+SG_SL_X: int32 = 40                 # the slider's track in the window: its ends and the knob there are
+SG_SL_W: int32 = 240                # clear of the 24 pixels at each side that are the edge swipes'
+SG_SL_Y: int32 = 84
+SG_USB_Y: int32 = 142               # the three tiles
+SG_TONE_Y: int32 = 262              # the ring tone's rows
+SG_TONES: uint32 = 4                # ... of them here (all of them: the Phone app's settings)
+
+sg_bl: uint32 = 100                 # the backlight while the screen is on, per cent
+sg_bl_new: uint32 = 0               # ... was changed: flick writes it and clears this
+sg_drag: uint32 = 0                 # a finger is on the slider
+sg_port: uint32 = 0                 # the board has a USB device port
+sg_usb: Array[64, uint8]            # what it offers now
+sg_msg: Array[48, uint8]
+sg_buf: Array[256, uint8]
+
+
+def sg_open():
+    # "... screen on backlight 100" in /dev/draw/ctl
+    n: uint32 = read_file("/dev/draw/ctl", &sg_buf[0], 256)
+    k: Ptr[uint8] = "backlight "
+    i: uint32 = 0
+    while i + 10 < n:
+        j: uint32 = 0
+        while j < 10 and sg_buf[i + j] == k[j]:
+            j = j + 1
+        if j == 10:
+            v: uint32 = 0
+            i = i + 10
+            while sg_buf[i] >= 48 and sg_buf[i] <= 57:
+                v = v * 10 + cast[uint32](sg_buf[i] - 48)
+                i = i + 1
+            if v >= 10 and v <= 100:
+                sg_bl = v
+            break
+        i = i + 1
+    sg_port = cast[uint32](usbmode_get(&sg_usb[0], 64) != 0)
+    rg_load()
+    rg_scan()
+    sg_msg[0] = 0
+    sg_drag = 0
+
+
+# The slider at window column x.
+def _slide(x: int32):
+    v: int32 = 10 + (x - SG_SL_X) * 90 / SG_SL_W
+    if v < 10:
+        v = 10
+    if v > 100:
+        v = 100
+    if cast[uint32](v) != sg_bl:
+        sg_bl = cast[uint32](v)
+        sg_bl_new = 1
+
+
+# A finger that goes down at (x, y) of the window is the slider's.
+def sg_wants(x: int32, y: int32) -> uint32:
+    return cast[uint32](y >= SG_SL_Y - 20 and y < SG_SL_Y + 24)
+
+
+# The slider's finger: down or moved (b != 0), or lifted.  1: draw again.
+def sg_touch(x: int32, y: int32, b: uint32) -> uint32:
+    if b != 0:
+        sg_drag = 1
+        _slide(x)
+    else:
+        sg_drag = 0
+    return 1
+
+
+def sg_cancel():
+    sg_drag = 0
+
+
+# Function `w` is among what the port offers (sg_usb, read when the app
+# comes to the front and after every change: not a read of /dev/usb/ctl
+# for every tile at every draw).
+def _has(w: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while sg_usb[i] != 0:
+        k: uint32 = 0
+        while w[k] != 0 and sg_usb[i + k] == w[k]:
+            k = k + 1
+        if w[k] == 0 and (sg_usb[i + k] == 32 or sg_usb[i + k] == 0) and (i == 0 or sg_usb[i - 1] == 32):
+            return 1
+        i = i + 1
+    return 0
+
+
+def _usb_name(i: uint32) -> Ptr[uint8]:
+    if i == 0:
+        return "mtp"
+    if i == 1:
+        return "net"
+    return "drive"
+
+
+def sg_draw(x0: int32, y0: int32, focus: uint32):
+    t: Array[48, uint8]
+    o: Array[1, uint32]
+    op_big(x0 + 16, y0 + 8, 2, "Settings", SG_TXT)
+    # brightness
+    op_text(x0 + 16, y0 + 50, "Brightness", SG_DIM)
+    o[0] = 0
+    put_u(&t[0], &o[0], cast[uint64](sg_bl), 1)
+    put_s(&t[0], &o[0], " %")
+    op_text(x0 + 304 - cast[int32](slen(&t[0])) * 6, y0 + 50, &t[0], SG_TXT)
+    kx: int32 = SG_SL_X + (cast[int32](sg_bl) - 10) * SG_SL_W / 90
+    op_rfill(x0 + SG_SL_X, y0 + SG_SL_Y - 4, SG_SL_W, 8, 4, SG_SURF)
+    if kx > SG_SL_X + 8:
+        op_rfill(x0 + SG_SL_X, y0 + SG_SL_Y - 4, kx - SG_SL_X, 8, 4, SG_PRI)
+    kc: uint32 = SG_TXT
+    if sg_drag != 0 and sb_sc == 0:
+        kc = SG_PRI                     # the knob under the finger
+    op_rfill(x0 + kx - 11, y0 + SG_SL_Y - 11, 22, 22, 11, kc)
+    # the USB port
+    op_text(x0 + 16, y0 + 122, "USB port", SG_DIM)
+    i: uint32 = 0
+    while i < 3:
+        x: int32 = x0 + 12 + cast[int32](i) * 102
+        w: Ptr[uint8] = "Files to PC"
+        if i == 1:
+            w = "USB network"
+        elif i == 2:
+            w = "USB disk"
+        on: uint32 = 0
+        if sg_port != 0:
+            on = _has(_usb_name(i))
+        c: uint32 = SG_SURF
+        tc: uint32 = SG_TXT
+        if sg_port == 0:
+            c = 0x14141c
+            tc = 0x555566
+        elif on != 0:
+            c = SG_PRI
+        op_rfill(x, y0 + SG_USB_Y, 92, 64, 12, sb_btn(x - 5, y0 + SG_USB_Y, 102, 64, c))
+        op_textc(x, 92, y0 + SG_USB_Y + 16, w, tc)
+        if sg_port == 0:
+            op_textc(x, 92, y0 + SG_USB_Y + 36, "-", tc)
+        elif on != 0:
+            op_textc(x, 92, y0 + SG_USB_Y + 36, "on", tc)
+        else:
+            op_textc(x, 92, y0 + SG_USB_Y + 36, "off", SG_DIM)
+        i = i + 1
+    if sg_msg[0] != 0:
+        op_textc(x0, 320, y0 + 214, &sg_msg[0], SG_ACC)
+    elif sg_port == 0:
+        op_textc(x0, 320, y0 + 214, "this board has no USB device port", SG_DIM)
+    else:
+        op_textc(x0, 320, y0 + 214, "the port leaves the bus for a second", SG_DIM)
+    # the ring tone
+    op_text(x0 + 16, y0 + 242, "Ring tone", SG_DIM)
+    fp_tone_rows(x0, y0 + SG_TONE_Y, SG_TONES)
+    if rg_nn + 1 > SG_TONES:
+        op_textc(x0, 320, y0 + SG_TONE_Y + cast[int32](SG_TONES) * 44 + 4, "more in the Phone app's settings", SG_DIM)
+
+
+# A tap at (x, y) in the window: 1 when it did something.
+def sg_tap(x: int32, y: int32) -> uint32:
+    if y >= SG_USB_Y and y < SG_USB_Y + 64 and x >= 7 and x < 313:
+        sg_msg[0] = 0
+        if sg_port == 0:
+            return 1
+        # `usb set ...` runs to its end here: about a second
+        if usbmode_toggle(_usb_name(cast[uint32]((x - 7) / 102))) != 0:
+            o: Array[1, uint32]
+            o[0] = 0
+            put_s(&sg_msg[0], &o[0], "the port could not be set")
+        sg_port = cast[uint32](usbmode_get(&sg_usb[0], 64) != 0)
+        return 1
+    if y >= SG_TONE_Y:
+        r: uint32 = cast[uint32]((y - SG_TONE_Y) / 44)
+        if r < SG_TONES and r <= rg_nn:
+            fp_tone_tap(r)
+            return 1
+    return 0
+
+
+# A key: left and right move the brightness by ten.  1 when it was the app's.
+def sg_key(c: uint32) -> uint32:
+    if c == 256 + 67 or c == 256 + 68:
+        v: int32 = cast[int32](sg_bl)
+        if c == 256 + 67:
+            v = v + 10
+        else:
+            v = v - 10
+        if v < 10:
+            v = 10
+        if v > 100:
+            v = 100
+        if cast[uint32](v) != sg_bl:
+            sg_bl = cast[uint32](v)
+            sg_bl_new = 1
+        return 1
+    return 0
+
+
+def sg_sub(out: Ptr[uint8]):
+    o: Array[1, uint32]
+    o[0] = 0
+    put_s(out, &o[0], "brightness ")
+    put_u(out, &o[0], cast[uint64](sg_bl), 1)
+    put_s(out, &o[0], " %")

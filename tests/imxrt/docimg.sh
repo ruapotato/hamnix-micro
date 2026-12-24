@@ -77,6 +77,8 @@ phone-ring-name kitphone/kp-ring-name
 phone-silenced kitphone2/p2-silenced
 phone-tone kitphone2/p2-tone2
 phone-waiting kitphone/kp-waiting
+settings kitphone2/p2-settings
+settings-drag kitphone2/p2-settings-drag
 system kitsys/system
 terminal-echo kitsys/terminal-echo
 "

@@ -598,7 +598,8 @@ section 6e has the layout and the pictures. Both are files' users: they read
   notes; a file that is not there, or that `play` gives up on at once:
   the notes, for that call. The Phone app's settings (the key beside its
   two tabs) list the built-in notes and the sound files of
-  `/sd/ringtones` (the first eight); a tap chooses one and plays it once.
+  `/sd/ringtones` (the first eight); a tap chooses one and plays it once
+  (the Settings app has the same list).
 - **A second call while one is up** takes the screen the same way: "Call
   waiting", the caller, whom the call is with, **Decline** and **End +
   answer** (the call that is up is ended and the other taken: this side
@@ -967,7 +968,7 @@ clock and the modem's lines in it:
 | `phone`, `sms` | 3.1 KB, 3.7 KB | while they run |
 | flick: Phone, Messages, the ring | 26.3 KB (its code 115,530 -> 141,784 bytes; 16.7 KB of it on 2026-12-14) | 15.1 KB of its data (24 conversations, eight messages of 600 bytes, 32 calls, the contacts file, the text being written; 4.0 KB on 2026-12-14); one more open file (`/phone/call`) |
 | six icons | 2.9 KB in the kernel's flash | |
-| flick on 2026-12-24: the lists that follow the finger, Contacts, drafts, the ring (silenced, from a file, the waiting call's notes), six fixes | 15.8 KB (its code 163,026 -> 178,846 bytes: the fixes and the lists 3.6, Contacts 6.9, drafts and the silenced ring 2.1, the ring tone and its settings 3.0, the waiting call's notes 0.4) | 2.7 KB of its data (66,176 -> 68,912 bytes: the drafts file 1.0 KB, the ring tone's names and path 0.7, Contacts' places and form 0.6, the lists 0.3); while a call rings with a file, a `play` process |
+| flick on 2026-12-24: the lists that follow the finger, Contacts, drafts, the ring (silenced, from a file, the waiting call's notes), Settings, six fixes | 19.7 KB (its code 163,026 -> 182,712 bytes: the fixes and the lists 3.6, Contacts 6.9, drafts and the silenced ring 2.1, the ring tone and its settings 3.0, the waiting call's notes 0.4, the Settings app 3.9) | 3.4 KB of its data (66,176 -> 69,600 bytes: the drafts file 1.0 KB, the ring tone's names and path 0.7, Contacts' places and form 0.6, Settings 0.7, the lists 0.3); while a call rings with a file, a `play` process |
 | two icons more (`users`, `settings` at 16 pixels) | 0.6 KB in the kernel's flash | |
 
 The image grew by 69 KB on 2026-12-14 (2,224,116 -> 2,293,188 bytes of

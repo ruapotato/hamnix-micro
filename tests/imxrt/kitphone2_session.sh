@@ -237,7 +237,23 @@ sh 'echo hangup > /phone/ctl'
 callis idle
 sh 'sleep 1'
 home
-# ---- every app open and six terminals: sixteen cards; the middle one tapped
+# ---- Settings (docs/flick-micro.md 6g): the brightness slider follows the
+# finger (the backlight with it), the USB port's tiles on a board without
+# the port, the ring tone chosen there too
+touch_ tap 266 368                      # Settings
+sh 'sleep 1'
+frame p2-settings
+sh 'echo down 280 104 > /dev/model/touch; sleep 0.3; echo move 220 104 > /dev/model/touch; sleep 0.3; echo move 160 104 > /dev/model/touch; sleep 0.4; echo p2-bl; cat /dev/draw/ctl; echo p2-bl-end'
+frame p2-settings-drag
+sh 'echo up > /dev/model/touch; sleep 0.3'
+touch_ tap 160 301                      # the ring tone: the built-in notes again
+sh 'sleep 1; echo p2-set-tone; cat /home/phone/ringtone; echo p2-set-tone-end'
+touch_ tap 58 194                       # "Files to PC": this board has no USB device port
+frame p2-settings2
+touch_ swipe 160 104 280 104 4 20       # the slider flicked back to the right
+sh 'sleep 0.5; echo p2-bl2; cat /dev/draw/ctl; echo p2-bl2-end'
+home
+# ---- every app open and six terminals: seventeen cards; the middle one tapped
 # at its left, over the neighbour it covers (a tap in its middle found it
 # on the base too: which card is on top is what the overrun spoilt)
 for p in "266 62" "54 164" "160 164" "266 164" "54 266" "160 266" "54 62" "54 62" "54 62" "54 62" "54 62" "54 62"; do touch_ tap $p; sh 'sleep 0.5'; home; done

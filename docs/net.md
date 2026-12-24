@@ -647,7 +647,11 @@ USER] [USER@]ADDRESS [COMMAND]`.
   terminal runs it; without a `pty-req` before it, `ssh -T`, the shell is
   not on a terminal and runs what it is sent as a script's lines, without
   a prompt: handbook 8.6d), `exec` (`hamsh -c COMMAND`, which prints nothing of its
-  own), `signal` and Ctrl-C in the data (both interrupt what the session's
+  own; a command of up to 3800 bytes, whole: a longer one, or one with a
+  NUL in it, is refused in words on the error stream and the request
+  fails, so that OpenSSH ends with status 255 and no part of it runs;
+  until 2026-12-24 a command was cut at 299 bytes without a word and what
+  was left was run), `signal` and Ctrl-C in the data (both interrupt what the session's
   shell runs: a note to each of its children), `exit-status` sent when the
   shell ends. The channel's window is 2 MB in packets of up to 4096 bytes
   (2048 and 1024 until 2026-12-24: the peer waited for a window adjust

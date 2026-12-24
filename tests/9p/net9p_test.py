@@ -513,6 +513,76 @@ def ssh_bulk(con, kd, port, build, slow):
     check(rc == 0 and o == want, "ssh: %d bytes from the device (`cat /bin/ssh /bin/ssh /bin/ssh`) arrive unchanged (status %r, %d bytes)" % (len(want), rc, len(o)))
 
 
+def exec_command(n, kind):
+    """A command of exactly n bytes that prints start-of-it first and
+    tail-of-it-N last: statements on one line (words), lines of a script
+    (lines), or one statement that is nearly all of it (oneword)."""
+    tail = "echo tail-of-it-%04d" % n
+    if kind == "words":
+        c = "echo start-of-it ; " + "true ; " * 800
+        c = c[:n - len(tail) - 4]
+        c = c[:c.rindex(";") + 1]
+        c += " " * (n - len(tail) - len(c)) + tail
+    elif kind == "lines":
+        c = "echo start-of-it\n" + "x = 1\n" * 900
+        c = c[:n - len(tail) - 4]
+        c = c[:c.rindex("\n") + 1]
+        c += "#" * (n - len(tail) - 1 - len(c)) + "\n" + tail
+    else:
+        a, b = "echo start-of-it ; echo ", " | wc -c ; " + tail
+        c = a + "A" * (n - len(a) - len(b)) + b
+    assert len(c) == n
+    return c
+
+
+def exec_whole(con, kd, ssh_port, cpu_where, share, slow):
+    """A command given to `ssh HOST 'COMMAND'` or `hmcpu -c` runs whole or
+    not at all.  Until 2026-12-24 the ssh server cut it at 299 bytes
+    without a word and ran what was left (seen on the Teensy: a third line
+    cut in the middle of a word; a cut `rm -r /tmp/x/build-old` could be
+    `rm -r /tmp/x`), and cpu refused one of more than 200.  Now both take
+    3800 bytes (what the kernel takes as the shell's arguments, less the
+    other words) and refuse a longer one in words, with a status that is
+    not 0.  hamsh itself takes a line of any length but no single
+    statement over 1023 bytes, and says so."""
+    def whole(o, n):
+        ol = [l for l in o.replace("\r", "").split("\n") if l]
+        return "start-of-it" in ol and ("tail-of-it-%04d" % n) in ol
+
+    def ran(o):
+        return "start-of-it" in o or "tail-of-it" in o
+    if ssh_port is not None and shutil.which("ssh") is not None:
+        argv = ["ssh", "-T", "-p", str(ssh_port), "-i", os.path.join(kd, "pc"), "-F", "/dev/null",
+                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
+                "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=120", "hamnix@127.0.0.1"]
+
+        def ssh(c):
+            try:
+                q = subprocess.run(argv + [c], stdin=subprocess.DEVNULL, capture_output=True, timeout=300 * slow)
+                return q.returncode, q.stdout.decode("latin-1"), q.stderr.decode("latin-1")
+            except subprocess.TimeoutExpired:
+                return None, "", "timeout"
+        res = []
+        for n, kind in ((299, "words"), (300, "words"), (480, "lines"), (2100, "lines"), (3800, "words"), (3800, "lines")):
+            rc, o, e = ssh(exec_command(n, kind))
+            res.append("%d:%s" % (n, "whole" if rc == 0 and whole(o, n) else "NOT (status %r, %r)" % (rc, o[-40:])))
+        check(all(r.endswith(":whole") for r in res),
+              "ssh HOST 'COMMAND': commands of 299, 300, 480, 2100 and 3800 bytes, on one line and on many, run whole (%s)" % " ".join(res))
+        rc, o, e = ssh(exec_command(3801, "lines"))
+        check(rc not in (0, None) and not ran(o) and "longer than 3800 bytes" in e,
+              "ssh HOST 'COMMAND': one of 3801 bytes is refused in words, with status %r, and no part of it runs (%r)" % (rc, e.strip()[-90:]))
+        rc, o, e = ssh(exec_command(1500, "oneword"))
+        check(rc not in (0, None) and "command line too long" in o + e and "tail-of-it" not in o,
+              "ssh HOST 'COMMAND': a single statement of over 1023 bytes: hamsh says `command line too long`, status %r, and does not go on" % rc)
+    res = []
+    for n, kind in ((200, "words"), (201, "words"), (480, "lines"), (3800, "lines")):
+        rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, exec_command(n, kind), timeout=300 * slow)
+        res.append("%d:%s" % (n, "whole" if rc == 0 and whole(o, n) else "NOT (status %r, %r)" % (rc, (o + e)[-60:])))
+    rc, o, e, dt = hmcpu(cpu_where, kd, "pc", share, exec_command(3801, "lines"), timeout=300 * slow)
+    check(all(r.endswith(":whole") for r in res) and rc not in (0, None) and not ran(o) and "longer than 3800 bytes" in e,
+          "cpu -c: commands of 200, 201, 480 and 3800 bytes run whole (%s); one of 3801 is refused in words, status %r" % (" ".join(res), rc))
+
+
 def authorized_keys_big(con, kd, port, slow):
     """A key far down /etc/ssh/authorized_keys logs in over ssh: the file is
     read by lines to its end (lib/auth9p.ad's reader, for ssh, 9P and cpu).
@@ -1310,6 +1380,7 @@ def run_checks(con, cpu_where, echo_where, out, build, slow=1.0, ssh_port=None):
             check(ok, "exportfs -r as a raw listener: the device's tree over TCP (encrypted: the default), and an attach of the sub-tree /proc (aname)")
             sealed_checks(con, kd, out, share, echo_where, cpu_where, slow)
             users_checks(con, kd, out, share, echo_where, cpu_where, ssh_port, slow)
+        exec_whole(con, kd, ssh_port, cpu_where, share, slow)
         liar_checks(con, share, slow)
         cpu_session_end(con, kd, cpu_where, share, slow)
         if echo_where:

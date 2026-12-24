@@ -26,7 +26,7 @@
 #        D -> P  "OK\n", or "ERR reason\n" and the end
 #      The words differ from 9P's ("hamnix-9p auth v1") so that a signature
 #      made for one cannot be used for the other; the check is the same
-#      code (lib/auth9p.ad).  COMMAND is empty for an interactive shell.
+#      code (lib/auth9p.ad).  COMMAND is empty for an interactive shell, 3800 bytes at most (longer: ERR).
 #   2. from then on the connection is 9P with the PC as the server: the
 #      device mounts it at /mnt/term in a namespace of this session's own
 #      (Tversion, Tauth if the PC wants the device to prove itself, with
@@ -69,7 +69,9 @@ extern def sys_dup2(oldfd: int32, newfd: int32) -> int32
 
 shpid: int32 = 0
 sealed: uint32 = 0                  # the call is encrypted: the words are v2
-cmd: Array[204, uint8]
+CMD_MAX: uint32 = 3800              # the longest command (as the ssh server's exec: what the kernel takes as hamsh's arguments)
+cmd: Array[3804, uint8]
+smsg: Array[4000, uint8]            # the signed message: its words, the nonce, the command, the exchange hash
 argv2: Array[4, uint64]
 envp2: Array[2, uint64]
 
@@ -153,16 +155,15 @@ def auth() -> int32:
     if get(&lb[0], 2, until) < 0:
         return -1
     cn: uint32 = (cast[uint32](lb[0]) << 8) | cast[uint32](lb[1])
-    if cn > 200:
-        refuse("the command is too long")
+    if cn > CMD_MAX:
+        refuse("the command is longer than 3800 bytes: not run, no part of it")
         return -1
     if get(&cmd[0], cn, until) < 0:
         return -1
     cmd[cn] = 0
-    m: Array[380, uint8]
-    ml: uint32 = a9_message_of(&m[0], 380, mw, &hx[0], "cpu", &cmd[0])
+    ml: uint32 = a9_message_of(&smsg[0], 4000, mw, &hx[0], "cpu", &cmd[0])
     why: Ptr[uint8] = "auth: refused"
-    if ml == 0 or a9_verify(&sig[0], sl, &m[0], ml, &why) != 0:
+    if ml == 0 or a9_verify(&sig[0], sl, &smsg[0], ml, &why) != 0:
         refuse(why)
         return -1
     put("OK\n")

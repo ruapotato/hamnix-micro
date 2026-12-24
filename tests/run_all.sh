@@ -1602,9 +1602,9 @@ nn="$(grep -c '^\[net9p\] ok: ' $B/net9p.txt)"
 # (an image with /bin/ssh, the Cortex-M7 board's: an ssh session, 6 checks,
 # and 9P through ssh, tools/hm9p.py --ssh, 6 checks, when this PC has ssh;
 # a key that logs in as the user none over 9P and cpu, 9 checks, over ssh 3 more)
-wn=69; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=92
+wn=70; [ -e $B/user/ssh ] && command -v ssh >/dev/null && wn=96
 # (... and the device's ssh client against this PC's sshd, run without root: 3 more)
-[ $wn = 92 ] && { command -v sshd >/dev/null || [ -x /usr/sbin/sshd ]; } && command -v ssh-keygen >/dev/null && wn=95
+[ $wn = 96 ] && { command -v sshd >/dev/null || [ -x /usr/sbin/sshd ]; } && command -v ssh-keygen >/dev/null && wn=99
 [ $nrc -eq 0 ] && [ "$nn" = $wn ] && ok "net9p: network mounts and cpu over TCP: $nn checks" || bad "net9p: network mounts and cpu over TCP: status $nrc, $nn of $wn checks ok"
 fi
 if want 10; then

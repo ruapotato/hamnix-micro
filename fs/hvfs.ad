@@ -619,6 +619,10 @@ def _fat_readers_cut(cluster: uint64):
         i = i + 1
 
 
+def _fat_damaged() -> int32:
+    return _err(EIO, "FAT: the file is damaged: it ends before its size (/dev/kmesg)")
+
+
 def _fat_cardfs_busy() -> int32:
     return _err(EBUSY, "hamnix.fs is mounted at /n/card (echo hmfs unmount > /dev/sd/ctl)")
 
@@ -2582,6 +2586,9 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
                 mutex_unlock(&fs_lock)
                 return cast[int64](_err(EIO, "the card was removed"))
             cfr: int64 = fat_read(of[0].aux0, of[0].aux1, of[0].pos, n, buf)
+            if cfr < 0:
+                mutex_unlock(&fs_lock)
+                return cast[int64](_fat_damaged())
             if cfr > 0:
                 of[0].pos = of[0].pos + cast[uint64](cfr)
             mutex_unlock(&fs_lock)
@@ -3197,6 +3204,9 @@ def vfs_read(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
             mutex_unlock(&fs_lock)
             return cast[int64](_err(EIO, "the card was removed"))
         fr: int64 = fat_read(f[0].aux0, f[0].aux1, f[0].pos, n, buf)
+        if fr < 0:
+            mutex_unlock(&fs_lock)
+            return cast[int64](_fat_damaged())
         if fr > 0:
             got = cast[uint64](fr)
     elif f[0].kind == OF_FATW:

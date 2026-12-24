@@ -1601,7 +1601,14 @@ nothing and leaves the file as it was (clusters it had taken before it
 found the card full stayed in the file's chain until then). `df` on a card
 whose FSInfo sector has no free count counts the FAT in pieces of 16
 sectors and lets go of the file system's lock between them (one count of
-7,600 commands with the lock held until then). **Trying it on a board:**
+7,600 commands with the lock held until then). **A file whose cluster chain ends before its size** (a fragment a PC's
+fsck left in `LOST.DIR`, a write cut on another system): what is there
+reads, to the same byte whatever the size of the reads, and the read after
+it fails with an I/O error ("the file is damaged: it ends before its
+size"); `/dev/kmesg` has a line with the file's first cluster, once. Until
+then such a file ended early with nothing said, at a place that depended
+on how it was read.
+**Trying it on a board:**
 `tests/sd/board_check.py`, copied to the card and run as `hamsh
 /sd/board_check.py`, writes, reads back and compares files of many sizes,
 appends, rewrites, moves, a deep folder and 240 small files in

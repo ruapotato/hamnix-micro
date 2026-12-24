@@ -38,7 +38,7 @@ from kernel.block.blk import (
     find_blockdev, SECTOR_SIZE,
 )
 from kernel.printk.printk import (
-    printk0, printk1, printk2,
+    printk0, printk1, printk2, printk3,
     printk_set_level, PRINTK_LEVEL_EMERG,
 )
 from fs.vfs_mount import vfs_mount_fat
@@ -252,6 +252,7 @@ def fat_init(slot: int32) -> int32:
         return -1
     _lk_forget()
     _fat_forget()
+    _fat_short_said = 0
     rc: int32 = blk_read_sectors(slot, 0, 1, &fat_sector_buf[0])
     if rc != 0:
         printk0("fat: failed to read boot sector\n")
@@ -852,11 +853,30 @@ def fat_extents(name: Ptr[char], lba: Ptr[uint64], cnt: Ptr[uint64], max: uint32
 
 # --- file read (FAT chain walk) -----------------------------------
 
+# A file that cannot be read to its size: the line for /dev/kmesg, once for
+# a file (the last one said is remembered), and the error.
+_fat_short_said: uint64 = 0
+
+
+def _fat_short(first: uint64, size: uint64, at: uint64) -> int64:
+    if _fat_short_said != first:
+        _fat_short_said = first
+        printk3("fat: the file at cluster %d cannot be read past byte %d of the %d its entry says: its cluster chain ends or a sector does not read (a PC's fsck repairs the card)\n", first, at, size)
+    return -5
+
+
 def fat_read(first_cluster: uint64, file_size: uint64,
              pos: uint64, count: uint64, buf: Ptr[uint8]) -> int64:
     # Stream up to `count` bytes from a file (described by its
     # first cluster + total size) starting at offset `pos`. Returns
     # bytes copied; 0 = EOF.
+    # A file whose cluster chain ends before its size says (a damaged
+    # card: an fsck fragment, a cut during a write on another system), or
+    # whose sectors do not read: the bytes that are there are given, as
+    # many whatever the size of the reads, and the read after them is an
+    # error, -5, not an end of file (2026-12-24; until then such a file
+    # just ended early, at a place that depended on how it was read, and
+    # nothing said so).  /dev/kmesg has a line for the file, once.
     if pos >= file_size:
         return 0
     remaining: uint64 = file_size - pos
@@ -873,11 +893,12 @@ def fat_read(first_cluster: uint64, file_size: uint64,
     while idx < skip:
         nxt: uint32 = _fat_next_checked(cluster, &hops)
         if _is_end_of_chain(nxt) != 0:
-            return 0
+            return _fat_short(first_cluster, file_size, (idx + 1) * cluster_bytes)
         cluster = cast[uint64](nxt)
         idx = idx + 1
     off_in_cluster: uint64 = pos % cluster_bytes
     written: uint64 = 0
+    broke: uint32 = 0
     while written < count:
         sec_in_cluster: uint64 = off_in_cluster / SECTOR_SIZE
         off_in_sector:  uint64 = off_in_cluster % SECTOR_SIZE
@@ -890,7 +911,12 @@ def fat_read(first_cluster: uint64, file_size: uint64,
             if ns > fat_sectors_per_clu - sec_in_cluster:
                 ns = fat_sectors_per_clu - sec_in_cluster
             if blk_read_sectors(fat_blockdev_slot, lba, ns, cast[Ptr[uint8]](cast[uint64](buf) + written)) != 0:
-                break
+                # (one of them does not read: a sector at a time, so that
+                # what is before it is given)
+                ns = 1
+                if blk_read_sectors(fat_blockdev_slot, lba, 1, cast[Ptr[uint8]](cast[uint64](buf) + written)) != 0:
+                    broke = 1
+                    break
             chunk = ns * SECTOR_SIZE
         else:
             # A part of a sector: through the sector kept for that.
@@ -898,6 +924,7 @@ def fat_read(first_cluster: uint64, file_size: uint64,
             if _fat_rd_lba != lba or _fat_rd_wr != w:
                 _fat_rd_lba = 0
                 if blk_read_sectors(fat_blockdev_slot, lba, 1, &fat_rd_buf[0]) != 0:
+                    broke = 1
                     break
                 _fat_rd_lba = lba
                 _fat_rd_wr = w
@@ -913,11 +940,16 @@ def fat_read(first_cluster: uint64, file_size: uint64,
             # Advance to next cluster via FAT chain.
             nxt2: uint32 = _fat_next_checked(cluster, &hops)
             if _is_end_of_chain(nxt2) != 0:
+                broke = 1
                 break
             cluster = cast[uint64](nxt2)
             idx = idx + 1
             off_in_cluster = 0
     _fat_pc_set(first_cluster, idx, cluster)
+    if broke != 0:
+        e: int64 = _fat_short(first_cluster, file_size, pos + written)
+        if written == 0:
+            return e
     return cast[int64](written)
 
 

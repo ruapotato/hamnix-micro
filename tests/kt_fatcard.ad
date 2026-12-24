@@ -746,3 +746,27 @@ def fc_df_pieces(pieces: Ptr[uint32]) -> uint64:
     if f != (FC_CLUSTERS - 3501 - 1) * 32768 or pieces[0] < 400:
         return 0
     return most
+
+
+# ---- a file whose chain ends before its size ----------------------------------
+
+# BIG.BIN's entry says 65 MB; its chain ends after 8 clusters (262,144
+# bytes), as an fsck fragment's may.  Read from the start in pieces of
+# `len` until a read gives nothing: the bytes read, or 0 when the last
+# read was not an error (an end of file where none is).
+def fc_short(len: uint64, link: uint32) -> uint64:
+    if fc_card(2003, 2003, 0xFFFFFFFF, 3, 2000) != 0:
+        return 0
+    _fc_link(10, link)
+    got: uint64 = 0
+    while True:
+        n: int64 = fat_read(3, 2000 * 32768, got, len, &fc_io[0])
+        if n == 0:
+            return 0
+        if n < 0:
+            break
+        got = got + cast[uint64](n)
+    # ... and a read far past the break is an error too
+    if fat_read(3, 2000 * 32768, 1048576, 512, &fc_io[0]) >= 0:
+        return 0
+    return got

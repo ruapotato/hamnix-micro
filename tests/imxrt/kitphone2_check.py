@@ -84,6 +84,13 @@ def main(fdir, font, shell, mlog, audio):
     if f:
         check(not any(f.at(x, 84) == ACC for x in range(270, 296)), 'back in the conversations: no unread count on its row')
 
+    # ---- fifteen cards
+    f = frame('p2-cards')
+    g = frame('p2-card-app')
+    if f and g:
+        check(K.title(f, 'Open apps') and not K.title(g, 'Open apps') and any(K.title(g, t) for t in ['Terminal'] + [f'Terminal {i}' for i in range(2, 7)]),
+              'every app open and six terminals (fifteen cards), the row flung on and the middle card tapped: its terminal is in front (the cards\' order was kept in room for thirteen until 2026-12-24)')
+
     check('p2-end' in lines, 'the session ran to its end')
     print(f'{checks} checks, {fails} failed')
     return fails

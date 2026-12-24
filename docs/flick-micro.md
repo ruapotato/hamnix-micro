@@ -1162,6 +1162,9 @@ have met:
   read: it stayed unread, on the Messages tile and in the list, until the
   conversation was left and opened again. A conversation in a card of the
   open apps, or behind a dark screen, does not count as looked at.
+- **Fifteen open apps.** With every app and six terminals open (fifteen
+  cards) the cards' drawing order was written into room for thirteen: a
+  tap on a card then did not open it.
 
 
 ## 6f. The polish pass of 2026-12-15

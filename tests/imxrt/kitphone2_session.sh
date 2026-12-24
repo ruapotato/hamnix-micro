@@ -75,4 +75,10 @@ frame p2-cards
 touch_ tap 160 62                       # the middle card: its app
 sh 'sleep 1'
 frame p2-card-app
+# ---- flick dies: a touch gives the screen back to the console, as a key does
+sh "kill $flickpid"
+sh 'sleep 1; echo p2-dead; cat /dev/draw/ctl; echo p2-dead-end'
+touch_ tap 160 240
+sh 'sleep 1; echo p2-orphan; cat /dev/draw/ctl; echo p2-orphan-end'
+frame p2-orphan
 sh 'echo p2-end'

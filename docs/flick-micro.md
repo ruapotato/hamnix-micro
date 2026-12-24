@@ -1413,10 +1413,14 @@ to standard error with status 2, as for an option it does not have).
 
 - Outside apps (the rio trick over `/srv/flick`, section 4): not written;
   the apps live in flick's process.
-- If flick dies, the panel keeps its last picture until a key is pressed:
-  the first key after the reader of `/dev/draw/event` has ended gives the
-  screen and the keyboard back to the console (tested: `kill` from the
-  serial shell, then Enter on the CardKB). A touch does not.
+- If flick dies, the panel keeps its last picture until a key is pressed or
+  the glass is touched: the first key or touch after the reader of
+  `/dev/draw/event` has ended gives the screen and the keyboard back to the
+  console (tested: `kill` from the serial shell, then Enter on the CardKB
+  in `kitsys`, a tap in `kitphone2`; a touch since 2026-12-24, emulator
+  only: the touch driver's thread asks `/dev/draw` after a poll that saw a
+  finger go down). Nothing starts flick again unless it runs as a service
+  (runlevel 5).
 - Ctrl-C (Fn+C) in the terminal interrupts the programs its shell runs
   (section 5). A loop of the shell's own language with no program running
   is not interrupted: the shell itself would have to get the note, and at

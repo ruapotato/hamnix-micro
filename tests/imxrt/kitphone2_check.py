@@ -91,6 +91,13 @@ def main(fdir, font, shell, mlog, audio):
         check(K.title(f, 'Open apps') and not K.title(g, 'Open apps') and any(K.title(g, t) for t in ['Terminal'] + [f'Terminal {i}' for i in range(2, 7)]),
               'every app open and six terminals (fifteen cards), the row flung on and the middle card tapped: its terminal is in front (the cards\' order was kept in room for thirteen until 2026-12-24)')
 
+    # ---- flick has died
+    p = part('p2-dead')
+    q = part('p2-orphan')
+    f = frame('p2-orphan', (480, 320))
+    check(any(' console 0 ' in x for x in p) and any(' console 1 ' in x for x in q) and f is not None,
+          'flick killed: its last picture stays; a touch gives the screen back to the console (landscape), as a key does (a touch did nothing until 2026-12-24)')
+
     check('p2-end' in lines, 'the session ran to its end')
     print(f'{checks} checks, {fails} failed')
     return fails

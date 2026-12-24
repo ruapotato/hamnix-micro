@@ -98,7 +98,7 @@ from fs.devtree import devtree_add, devtree_text, dt_fail, DtOut, dt_c, dt_s, dt
 from kernel.sync import mutex_lock, mutex_unlock
 from drivers.display.st7796 import st7796_window, st7796_pixels, st7796_apply, st7796_sleep, st7796_wake, st_w, st_h, st_lock, st_madctl, st_asleep
 from drivers.display.ccon import ccon_hold, ccon_panel_wait
-from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft6336_idle, ft_wq, ft_swap
+from drivers.input.ft6336 import ft6336_take, ft6336_set_screen, ft6336_idle, ft6336_on_press, ft_wq, ft_swap
 
 extern "C" def hmicro_font6x13(c: uint32) -> Ptr[uint8]
 extern "C" def hmicro_font6x13u(c: uint32) -> Ptr[uint8]
@@ -1224,6 +1224,20 @@ def draw_keyin(c: uint32) -> uint32:
     return 1
 
 
+# A finger went down (the touch driver's thread, after its poll): as a key
+# does, a touch on a scene whose reader has ended gives the screen back to
+# the console.  (Until 2026-12-24 only a key did: on a device without a
+# keyboard the last picture of a gesture shell that had died stayed, and
+# nothing on the glass changed it.)
+def _touch_orphan() -> int32:
+    if dr_on != 0 and dr_reader != 0:
+        t: Ptr[Thread] = thread_by_tid(dr_reader)
+        if t == cast[Ptr[Thread]](0) or t[0].state == T_ZOMBIE:
+            dr_reader = 0
+            draw_console(1)
+    return 0
+
+
 # Touch events of the touch driver into the queue.
 def _pull_touch():
     x: Array[1, uint32]
@@ -1502,4 +1516,5 @@ def draw_start() -> int32:
     devtree_add("draw/ctl", cast[uint64](&_ctl_rd), cast[uint64](&_ctl_wr), 0)
     devtree_add("draw/scene", cast[uint64](&_scene_rd), cast[uint64](&_scene_wr), 0)
     devtree_add("draw/event", cast[uint64](&_event_rd), cast[uint64](&_event_wr), 0)
+    ft6336_on_press(_touch_orphan)
     return 0

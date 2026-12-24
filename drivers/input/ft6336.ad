@@ -115,6 +115,11 @@ ft_et: Array[16, uint32]            # ms (sched_now) of the poll that saw it
 ft_head: uint32 = 0                 # next to read
 ft_n: uint32 = 0
 ft_wq: WaitQueue
+# Called by the polling thread after a poll that saw a finger go down
+# (drivers/display/draw.ad: a touch on a scene whose program has ended).
+ft_press_hook: Fn[int32]
+ft_press_hook_set: uint32 = 0
+ft_pressed: uint32 = 0              # a press was queued and the hook not yet called
 
 
 def ft6336_set_screen(w: uint32, h: uint32):
@@ -180,6 +185,8 @@ def _queue(x: uint32, y: uint32, kind: uint32):
     if kind != 3:
         b = 4                           # bit 2: the finger is down
     ft_eb[i] = cast[uint8](kind | b)
+    if kind == 1:
+        ft_pressed = 1
     ft_n = ft_n + 1
     ft_events = ft_events + 1
     cpu_irq_restore(irq)
@@ -407,11 +414,21 @@ def _ft_main(arg: uint64) -> int64:
                 ft_pmode = ft_idle
                 ft_pmode_writes = ft_pmode_writes + 1
         ft6336_poll()
+        if ft_pressed != 0:
+            ft_pressed = 0
+            if ft_press_hook_set != 0:
+                h: Fn[int32] = ft_press_hook
+                h()
         if ft_idle != 0:
             thread_sleep(FT_IDLE_POLL_MS)
         else:
             thread_sleep(FT_POLL_MS)
     return 0
+
+
+def ft6336_on_press(f: Fn[int32]):
+    ft_press_hook = f
+    ft_press_hook_set = 1
 
 
 # The files, and the thread that polls.  The chip need not be there: it is

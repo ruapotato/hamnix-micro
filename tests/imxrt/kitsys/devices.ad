@@ -114,6 +114,8 @@ from tests.imxrt.models.st7796_model import sm_madctl_fn, sm_madctl_set, sm_rese
 from tests.imxrt.models.ft6336_model import ftm_reset, ftm_touch, ftm_lift, ftm_start, ftm_write, ftm_read, ftm_answers, ftm_down
 from soc.imxrt.reg import reg_rd
 from kernel.block.blk import blkdevs, find_blockdev
+from tests.imxrt.models.sai_mic_model import mmi_frames, mmi_csr
+from tests.imxrt.kitsys.pcmkit import kpc_mfs
 from drivers.rtc.snvsdev import snvs_start
 from tests.imxrt.models.snvs_model import msn_reset, msn_clock_fn, msn_clock_set
 from soc.imxrt1062.mqs import mqs_init, mqs_start, mqs_stop, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_turns, mqs_phase, mqs_on, MQS_BLOCK, MQS_RATE_MIN, MQS_RATE_MAX
@@ -1258,6 +1260,18 @@ def _rtc_clock() -> uint64:
 # milliseconds more (the thread sleeps, as a driver waits for a card that
 # is busy; the RAM disk itself takes no time).  Reading the file: how many
 # are left, and how long the card kept its writers waiting in all.
+#
+# The milliseconds are the SOUND's while the microphone runs: the write
+# waits until the microphone's model has made MS milliseconds of frames
+# (mmi_frames, at its rate kpc_mfs).  What these stalls are for is a
+# recorder's ring, which fills by that clock; the scheduler's clock is
+# another emulated timer, and when the PC does not run the emulator for a
+# while each timer loses ticks of its own (KITSYS_LATENESS, a loaded PC).
+# Until 2026-12-24 the stall was thread_sleep(MS): with the emulator held
+# back, 8,000 ms of the scheduler's were fewer than the 5.9 s of frames the
+# ring holds, the ring did not overrun, and the check that waits for the
+# overrun failed (two runs of three with KITSYS_LATENESS=40:30).  With no
+# microphone running the stall is the scheduler's milliseconds, as before.
 mc_on: uint32 = 0
 mc_slot: int32 = -1
 mc_write: Fn[int32, uint64, uint64, uint64]
@@ -1269,7 +1283,16 @@ mc_waited: uint64 = 0
 def _mc_wr(lba: uint64, count: uint64, buf: uint64) -> int32:
     if mc_n != 0:
         mc_n = mc_n - 1
-        thread_sleep(cast[uint64](mc_ms))
+        if (mmi_csr >> 31) != 0 and kpc_mfs != 0:
+            want: uint64 = mmi_frames + cast[uint64](mc_ms) * cast[uint64](kpc_mfs) / 1000
+            turns: uint64 = 0
+            # (a bound for a microphone that stops meanwhile or stands
+            # still: 100 times the scheduler's milliseconds)
+            while mmi_frames < want and (mmi_csr >> 31) != 0 and turns < cast[uint64](mc_ms) * 20:
+                thread_sleep(5)
+                turns = turns + 1
+        else:
+            thread_sleep(cast[uint64](mc_ms))
         mc_waited = mc_waited + cast[uint64](mc_ms)
     return mc_write(lba, count, buf)
 

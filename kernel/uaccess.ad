@@ -52,15 +52,31 @@ def uok(addr: uint64, len: uint64, write: uint32) -> uint32:
 # A NUL-terminated string of at most `max` bytes, readable by the caller:
 # 1; 0 when an address of it is not the caller's; 2 when it is longer.
 def ustrn(addr: uint64, max: uint64) -> uint32:
-    if thr(sched_current)[0].svc_ctrl == 0:
-        return 1
+    n: uint64 = 0
+    return ustrn_len(addr, max, &n)
+
+
+# The same, and where it found the NUL: len[0] is the string's length when
+# the answer is 1.  The caller that copies the string copies that many
+# bytes and ends the copy itself: another thread of the process can write
+# over the NUL between this check and the copy (kernel/proc.ad _args_vec
+# walked the string a second time until 2026-12-24, past its end then and
+# out of the caller's memory).
+def ustrn_len(addr: uint64, max: uint64, len: Ptr[uint64]) -> uint32:
+    priv: uint32 = cast[uint32](thr(sched_current)[0].svc_ctrl == 0)
     i: uint64 = 0
     while i <= max:
-        if uok(addr + i, 1, 0) == 0:
+        if priv == 0 and uok(addr + i, 1, 0) == 0:
             return 0
         if cast[Ptr[uint8]](addr + i)[0] == 0:
+            len[0] = i
             return 1
         i = i + 1
+    if priv != 0:
+        len[0] = i                      # (privileged code's own string: as long as it is)
+        while cast[Ptr[uint8]](addr + len[0])[0] != 0:
+            len[0] = len[0] + 1
+        return 1
     return 2
 
 

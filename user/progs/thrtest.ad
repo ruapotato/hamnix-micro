@@ -17,6 +17,7 @@
 #     thrtest note       a note handler; a note while a thread waits: 45
 #     thrtest exec       exec while another thread runs is refused: 46
 #     thrtest view       /proc/self/threads and /proc/tasks show the threads: 0
+#     thrtest argrace    a thread writes over an argument's NUL while another spawns with it: 0
 #     thrtest vfbrk      a child of rfork and a brk by another thread of its parent: 139
 #     thrtest pfree      memory given back while another thread uses it: refused (0)
 
@@ -512,6 +513,77 @@ def m_pfree() -> int32:
     return pf_bad
 
 
+# argrace: spawn's argument is a string of 4095 bytes that ends with the
+# last byte of the block (grown by a step for it); another thread writes
+# 'x' and NUL over that last byte, over and over.  Every spawn (of a name
+# that is not there) must find the string as it is at the check: whole
+# (ENOENT, -2) or without an end inside the caller's memory (EFAULT, -14).
+# Anything else is the kernel reading the string again after the check,
+# past the block's end.  3 seconds of it.  Exit status: 0, or 60.
+ar_stop: volatile uint32 = 0
+ar_last: volatile uint64 = 0
+ar_n: volatile uint32 = 0
+
+
+def t_flip(arg: uint64) -> int64:
+    while ar_last == 0:
+        sys_sleep_ms(1)
+    p: Ptr[volatile uint8] = cast[Ptr[volatile uint8]](ar_last)
+    while ar_stop == 0:
+        p[0] = 120
+        ar_n = 0
+        while ar_n < 50:                # (each state for a while: an emulator takes
+            ar_n = ar_n + 1             # interrupts between blocks of code only)
+        p[0] = 0
+        ar_n = 0
+        while ar_n < 50:
+            ar_n = ar_n + 1
+    return 0
+
+
+def m_argrace() -> int32:
+    tid: int32 = thr_new(t_flip, 0, 1024)
+    e0: int64 = hmicro_syscall(521, 0, 0, 0, 0, 0, 0)
+    e1: int64 = hmicro_syscall(521, cast[uint64](e0) + 4096, 1, 0, 0, 0, 0)
+    if tid <= 0 or e1 < e0 + 4096:
+        puts("thr argrace: the block cannot grow by 4096 bytes here\n")
+        sys_exit(61)
+    s: Ptr[volatile uint8] = cast[Ptr[volatile uint8]](cast[uint64](e1) - 4096)
+    i: uint64 = 0
+    while i < 4095:
+        s[i] = 97
+        i = i + 1
+    s[4095] = 0
+    argvb[0] = cast[uint64](e1) - 4096
+    argvb[1] = 0
+    whole: uint64 = 0
+    noend: uint64 = 0
+    other: uint64 = 0
+    base: int32 = sys_spawn("/nonexistent/argrace", &argvb[0])
+    ar_last = cast[uint64](e1) - 1
+    t0: uint64 = ms_now()
+    while ms_now() - t0 < 3000:
+        r: int32 = sys_spawn("/nonexistent/argrace", &argvb[0])
+        if r == -2:
+            whole = whole + 1
+        elif r == -14:
+            noend = noend + 1
+        else:
+            other = other + 1
+    ar_stop = 1
+    thr_join(tid, cast[Ptr[int64]](0))
+    puts("thr argrace: ")
+    putn(whole)
+    puts(" spawns saw the string whole, ")
+    putn(noend)
+    puts(" without its end, ")
+    putn(other)
+    puts(" something else\n")
+    if base != -2 or other != 0 or whole + noend == 0:
+        return 60
+    return 0
+
+
 def m_lastexit() -> int32:
     thr_new(t_sleep42, 0, 1024)
     thr_exit(9)                         # the first thread ends; the process goes on
@@ -750,6 +822,7 @@ def full() -> int32:
     check(cast[uint32](run_mode("view") == 0), "/proc/self/threads and /proc/tasks show a process's threads")
     check(cast[uint32](run_mode("vfbrk") == 139), "a child of rfork loses the end of the block when another thread of its parent gives it back (brk): a system call refuses an address there, touching it is a fault")
     check(cast[uint32](run_mode("pfree") == 0), "memory is not given back while a thread still uses it (a buffer or a semaphore of a waiting system call, a stack; a piece, the second segment, the end of the block): -EBUSY")
+    check(cast[uint32](run_mode("argrace") == 0), "spawn with an argument whose NUL another thread keeps writing over: the string is taken as it was checked, never read again past its end")
     # 6. a note that ends a process with threads, from outside
     pid: int32 = spawn_mode("block")
     sys_sleep_ms(30)
@@ -785,6 +858,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         return m_view()
     if seq(m, "seg") != 0:
         return m_seg()
+    if seq(m, "argrace") != 0:
+        return m_argrace()
     if seq(m, "vfbrk") != 0:
         return m_vfbrk()
     if seq(m, "pfree") != 0:

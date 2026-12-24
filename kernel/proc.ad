@@ -60,7 +60,7 @@ from mm.parena import PA_FAST, PA_EXT, PA_FAST_ONLY, parena_is_ext, parena_alloc
 from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom_addr, vfs_ns_split, vfs_ns_prepare, vfs_ns_adopt, vfs_ns_discard, OREAD, ENOMEM, EFAULT, EINVAL, ENOSYS
 from kernel.ustat import ustat_brk
 from kernel.pipe import EAGAIN
-from kernel.uaccess import uok, ustr, ustrn
+from kernel.uaccess import uok, ustr, ustrn_len
 from kernel.user import user_may_proc
 
 E2BIG: int32 = -7
@@ -1157,13 +1157,19 @@ def _args_vec(a: Ptr[Args], vec: uint64) -> int32:
             return cast[int32](n)
         # an argument may be longer than a path (a text message, a line
         # of a script): the limit is the buffer's, and then it is E2BIG
-        us: uint32 = ustrn(p, cast[uint64](PROC_ARG_MAX))
+        ln: uint64 = 0
+        us: uint32 = ustrn_len(p, cast[uint64](PROC_ARG_MAX), &ln)
         if us == 0:
             return EFAULT
         if us == 2:
             return E2BIG
-        if _args_add(a, cast[Ptr[uint8]](p)) != 0:
+        # the bytes that were checked, and no more: the string is not
+        # walked again (its NUL may be gone by now)
+        if a[0].len + cast[uint32](ln) + 1 > PROC_ARG_MAX:
             return E2BIG
+        rt_memcpy(a[0].buf + cast[uint64](a[0].len), p, ln)
+        cast[Ptr[uint8]](a[0].buf + cast[uint64](a[0].len) + ln)[0] = 0
+        a[0].len = a[0].len + cast[uint32](ln) + 1
         n = n + 1
     return E2BIG
 

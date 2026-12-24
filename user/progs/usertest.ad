@@ -24,6 +24,8 @@ extern def hmicro_syscall(nr: uint64, a0: uint64, a1: uint64, a2: uint64, a3: ui
 extern def sys_suspend(ms: uint64, sources: uint32) -> int32
 extern def sys_svc_ctl(verb: int32, name: Ptr[uint8], cap: uint64) -> int64
 extern def sys_setpgid(pid: int32, pgid: int32) -> int32
+extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
+extern def sys_waitpid_jc(pid: int32, status: Ptr[int64]) -> int64
 extern def sys_fdbind(pid: int32, fdnum: int32, kind: int32, arg: int32) -> int32
 extern def sys_fdslot_kind(pid: int32, fdnum: int32) -> int32
 extern def sys_openchan(path: Ptr[uint8], mode: int32) -> int32
@@ -137,6 +139,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
 
     # the host owner's process
     check(cast[uint32](sys_setpgid(pid, 1) < 0), "setpgid of the host owner's process: refused")
+    # (waiting collects: the owner's shell would find its job gone, "no such child")
+    st: int64 = 0
+    check(cast[uint32](sys_waitpid_nb_raw(pid, 1) == -1 and sys_waitpid_jc(pid, &st) == -1), "waitpid and waitpid_jc of the host owner's process: refused (not \"still running\", which is the promise to collect it)")
     check(cast[uint32](sys_open_mode(procpath(pids, "note"), 1) < 0 and denied() != 0), "/proc/PID/note opened for writing: permission denied")
     check(cast[uint32](sys_open_mode(procpath(pids, "ctl"), 1) < 0 and denied() != 0), "/proc/PID/ctl opened for writing: permission denied")
     check(cast[uint32](sys_open(procpath(pids, "mem")) < 0 and denied() != 0), "/proc/PID/mem opened: permission denied")

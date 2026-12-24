@@ -100,6 +100,9 @@ Beside the file checks (`kernel/syscall.ad`):
 * `halt`, `suspend`, the service supervisor (`svc`, `init N`,
   `/proc/svc/ctl`): the host owner only.
 * `setpgid` on another process: the same user, or the host owner.
+* `waitpid`, `waitpid_jc` (collecting a process and its exit code): the
+  same user, or the host owner. (Until 2026-12-24 `none` could collect
+  the owner's processes: the owner's shell then found its job gone.)
 * `tcsetpgrp` (whose group Ctrl-C at the console goes to): changes
   nothing unless the host owner calls it.
 * A byte written to the console past the descriptors (`putc`): dropped

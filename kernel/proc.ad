@@ -61,6 +61,7 @@ from fs.hvfs import vfs_open, vfs_close, vfs_read, vfs_lseek, vfs_fstat, vfs_rom
 from kernel.ustat import ustat_brk
 from kernel.pipe import EAGAIN
 from kernel.uaccess import uok, ustr, ustrn
+from kernel.user import user_may_proc
 
 E2BIG: int32 = -7
 ENOEXEC: int32 = -8
@@ -1397,6 +1398,16 @@ def _is_proc(pid: int32) -> uint32:
     return 1
 
 
+# Collecting a process takes it away from whoever started it (its exit code
+# is given once): the user none does not collect the host owner's
+# (docs/users.md).  0, or -1 with the reason as the error string.
+def _wait_may(pid: int32) -> int32:
+    t: Ptr[Thread] = thread_by_tid(cast[uint32](pid))
+    if t != cast[Ptr[Thread]](0) and user_may_proc(t) == 0:
+        return _fail(-1, "wait: a process of another user")
+    return 0
+
+
 # waitpid(pid, flags): the exit code of process `pid` once it has ended, and
 # the process is gone.  flags bit 0 (WNOHANG): -EAGAIN instead of waiting.
 # -ECHILD when there is no such process (or it is detached, or the caller).
@@ -1405,6 +1416,8 @@ def proc_waitpid(pid: int32, flags: uint32) -> int64:
     if _is_proc(pid) == 0:
         set_current_errstr("wait: no such child")
         return cast[int64](ECHILD)
+    if _wait_may(pid) != 0:
+        return -1
     # PF_WAITING tells Ctrl-C whose children the foreground job is
     # (sched_kill_waited)
     me: Ptr[Thread] = current_thread()
@@ -1431,6 +1444,8 @@ def proc_waitpid_jc(pid: int32, status: Ptr[int64]) -> int64:
     if _is_proc(pid) == 0:
         set_current_errstr("waitjc: no such child")
         return cast[int64](ECHILD)
+    if _wait_may(pid) != 0:
+        return -1
     rc: int32 = thread_wait(cast[uint32](pid), 1, &code)
     if rc == -11:
         return 0

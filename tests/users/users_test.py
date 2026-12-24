@@ -209,8 +209,8 @@ def main():
     o = sh("usertest %s /tmp/own644 t9" % opid, 180)
     ok_lines = [l for l in o if l.startswith("user ok: ")]
     took = re.search(r"by number at /fd/9: (\d+) took a write, (\d+) a read", "\n".join(o))
-    check("user: all checks passed" in o and len(ok_lines) >= 14 and not [l for l in o if "FAIL" in l],
-          "usertest as none: %d system-call checks pass (halt, suspend, the supervisor, setpgid, /proc/PID/*, /etc, chmod, srv_open, "
+    check("user: all checks passed" in o and len(ok_lines) >= 15 and not [l for l in o if "FAIL" in l],
+          "usertest as none: %d system-call checks pass (halt, suspend, the supervisor, setpgid, waitpid, /proc/PID/*, /etc, chmod, srv_open, "
           "a file opened for reading and written through /fd/9) (%r)" % (len(ok_lines), [l for l in o if "FAIL" in l][:3]))
     # every device number bound at /fd/9: what took a write or a read must
     # be the files ls -l shows as everybody's (plus the console's two names

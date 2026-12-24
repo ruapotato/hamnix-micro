@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+"""kitphone2_check.py FRAMES_DIR FONT_H SHELL_TXT MODEM_LOG AUDIO_BIN
+
+The checks of tests/imxrt/kitphone2.sh: flick as a phone, driven as an
+impatient user drives it (docs/flick-micro.md 6e and 9).  Positions are
+the apps' layouts (lib/flick/phone.ad, lib/flick/msgs.ad)."""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitsys_check as K  # noqa: E402
+
+OK = K.c565(0x22c55e)
+TXT, DIM, PRI, ACC, SURF, BG = K.TXT, K.DIM, K.PRI, K.ACC, K.SURF, K.BG
+fails = 0
+checks = 0
+
+
+def check(cond, msg):
+    global fails, checks
+    checks += 1
+    print(('ok: ' if cond else 'FAIL: ') + msg)
+    if not cond:
+        fails += 1
+
+
+def main(fdir, font, shell, mlog, audio):
+    K.FONT = K.load_font(font)
+    txt = open(shell, errors='replace').read()
+    lines = txt.split('\n')
+
+    def part(a):
+        """The lines between the line `a` and the line `a`-end."""
+        if a not in lines or a + '-end' not in lines:
+            return []
+        return lines[lines.index(a) + 1:lines.index(a + '-end')]
+
+    def frame(name, size=(320, 480)):
+        try:
+            f = K.Frame(f'{fdir}/{name}.rgb565')
+        except OSError:
+            f = None
+        check(f is not None and (f.w, f.h) == size, f'frame {name}: taken')
+        return f if f is not None and (f.w, f.h) == size else None
+
+    def cen(f, x, w, y, s, fg):
+        return K.text_at(f, K.textc_x(x, w, s), y, s, fg)
+
+    def procs(p, name):
+        return [ln for ln in p if ln.split()[-1:] == [name] and ' proc ' in ln]
+
+    # ---- a call under a finger
+    p = part('p2-held')
+    f = frame('p2-held')
+    check('state ringing' in p and f is not None and cen(f, 0, 320, 160, 'Incoming call', DIM),
+          f'a call comes in while a finger is down where Answer appears: the lift does not answer it ({[x for x in p if x.startswith("state")]}; it did until 2026-12-24)')
+    f = frame('p2-gone')
+    if f:
+        check(K.title(f, 'Home'), 'the caller gives up while a finger is down on the call\'s screen; the finger moves and lifts: nothing under that screen is pressed (the home screen stays; the Calculator opened until 2026-12-24)')
+    f = frame('p2-next')
+    if f:
+        check(K.title(f, 'System'), 'the next touch counts: System opens')
+
+    check('p2-end' in lines, 'the session ran to its end')
+    print(f'{checks} checks, {fails} failed')
+    return fails
+
+
+if __name__ == '__main__':
+    sys.exit(1 if main(*sys.argv[1:6]) else 0)

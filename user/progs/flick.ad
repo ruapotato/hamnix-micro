@@ -230,7 +230,8 @@ sc: uint32 = 2
 sc_dim_ms: uint64 = 30000
 sc_off_ms: uint64 = 60000
 sc_last: uint64 = 0                 # the last input (ms)
-sc_swallow: uint32 = 0              # 1: the touch that woke the screen is still down
+sc_swallow: uint32 = 0              # 1: the touch that woke the screen is still down (or the one a call's screen came or went under)
+fg_raw: uint32 = 0                  # a finger is on the glass (the last touch event), whoever has it
 last_sec: uint64 = 0
 md_sec: uint64 = 0                  # the sound apps' last refresh (s)
 st_time: Array[16, uint8]
@@ -2371,16 +2372,48 @@ def phone_poll():
         ring_was = rg
         dirty = 1
         ring_at = 0
-        if rg != 0:
-            g_down = 0                  # a finger that was down is not the ring screen's
-            if sc != SC_ON:
-                screen(SC_ON)
-                sc_swallow = 0
+        if rg != 0 and sc != SC_ON:
+            screen(SC_ON)
+            sc_swallow = 0
+        # A finger that is down when the call's screen comes or goes is
+        # neither screen's: what it was doing is let go (touch_drop), and it
+        # does nothing until it has lifted.  (Until 2026-12-24 only g_down
+        # was cleared: a finger that was down in an app when the call came
+        # and lifted where Answer or Decline had appeared under it answered
+        # or declined the call; one that was down on the call's screen when
+        # the caller gave up, and moved, pressed what was under that screen.)
+        touch_drop()
+        if fg_raw != 0:
+            sc_swallow = 1
     if rg != 0:
         sc_last = now_ms()              # the screen stays on while it rings
         if sc_last >= ring_at:
             ring_at = sc_last + 2000
             md_ring()
+
+
+# The finger that is down is taken from whatever had it (a call's screen
+# comes or goes): a list let go where it is, a pressed key or button let
+# go, a card put back, the cards at the nearest one, an edge swipe forgotten.
+def touch_drop():
+    if g_app != 0:
+        app_cancel(g_app - 1)
+        g_app = 0
+    list_stop()
+    osk_set_down(-1)
+    sw_lift = -1
+    sw_dy = 0
+    if sw_drag != 0:
+        sw_drag = 0
+        if run_n > 0:
+            sw_pos = (sw_pos + SW_SP / 2) / SW_SP * SW_SP
+            if sw_pos < 0:
+                sw_pos = 0
+            if sw_pos > cast[int32](run_n - 1) * SW_SP:
+                sw_pos = cast[int32](run_n - 1) * SW_SP
+    g_down = 0
+    g_edge = 0
+    dirty = 1
 
 
 def app_after():
@@ -2467,6 +2500,7 @@ def events(n: uint32):
                 while i[0] < n and evbuf[i[0]] >= 48 and evbuf[i[0]] <= 57:
                     tm = tm * 10 + cast[uint32](evbuf[i[0]] - 48)
                     i[0] = i[0] + 1
+            fg_raw = cast[uint32](b != 0)
             if sc_swallow != 0:
                 if b == 0:
                     sc_swallow = 0      # the waking touch lifted: what follows counts
@@ -2537,6 +2571,7 @@ def screen_input(n: uint32) -> uint32:
                 if evbuf[j] == 116 and ev_button(j, k) == 0:
                     sc_swallow = 0
                 j = k + 1
+        fg_raw = sc_swallow
         dirty = 1
         return 0
     if sc == SC_DIM:

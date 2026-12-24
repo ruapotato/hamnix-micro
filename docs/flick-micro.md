@@ -384,7 +384,8 @@ second and is fed through a VT subset (CR, LF, BS, TAB, cursor movement
 `ESC [ A B C D H`, erase `J K`, colours `m`) into a 53 x 35 cell grid, which
 becomes `fill` (background runs) and `glyphs` (text runs) ops. Closing the
 terminal (swipe down) closes the pipes and posts `kill` to the hamsh
-process. The shell is started with `COLUMNS=53` in its environment: its
+process.
+The shell is started with `COLUMNS=53` in its environment: its
 line editor then wraps a line that is longer than the terminal is wide
 itself, in rows of 52 characters, and repaints all its rows in place
 (2026-12-11; until then a line that had reached the right edge was painted
@@ -1137,6 +1138,19 @@ right, the log's flag.
 
 Not done: contacts, scrolling, a second call while one is up, a ring from
 a file, the ring silenced by a key, characters outside ASCII on the panel.
+
+**The review of 2026-12-24** (`tests/imxrt/kitphone2.sh`, the same system
+driven as an impatient user drives it; emulator only). What a user would
+have met:
+
+- **A call that comes in under a finger.** A finger that was down in an
+  app or at home when the call's screen came, and lifted where Answer or
+  Decline had appeared under it, answered or declined the call. And a
+  finger that was down on the call's screen when the caller gave up, and
+  then moved, pressed what was under that screen (a tile, a key). Now a
+  finger that is down when the call's screen comes or goes is neither
+  screen's: what it was doing is let go (a list, a pressed key, a card
+  being lifted, an edge swipe) and it does nothing until it has lifted.
 
 
 ## 6f. The polish pass of 2026-12-15

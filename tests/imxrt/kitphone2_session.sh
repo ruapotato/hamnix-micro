@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# The session of tests/imxrt/kitphone2.sh (sourced by tests/imxrt/kitsys.sh:
+# sh, frame, touch_, key, typ, bad come from it): flick and phoned on the
+# Teensy's image, the emulated modem on its fourth UART, driven as an
+# impatient user would.  tests/imxrt/kitphone2_check.py looks at the frames
+# and the transcript.  Where things are on the screen: the head of
+# tests/imxrt/kitphone_session.sh.
+modem() { echo "$*" > $B/modem.ctl; }
+mlog() { local i=0; while ! grep -q -- "$1" $B/modem.log 2>/dev/null; do i=$((i+1)); [ $i -gt 300 ] && { bad "the modem never logged /$1/"; return 1; }; sleep 0.1; done; }
+kp_q=0
+callis() { local i=0; while :; do kp_q=$((kp_q+1)); sh "echo cs-$1-$kp_q; cat /phone/call"; sed 's/\r//g' $B/shell.out | awk -v m="cs-$1-$kp_q" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^state $1\$" && return 0; i=$((i+1)); [ $i -gt 60 ] && { bad "/phone/call never said $1"; return 1; }; sleep 0.3; done; }
+statis() { local i=0; while :; do kp_q=$((kp_q+1)); sh "echo ss-$kp_q; cat /phone/status"; sed 's/\r//g' $B/shell.out | awk -v m="ss-$kp_q" '$0 == m { on = 1; next } on && /^mark-/ { exit } on' | grep -q "^$1\$" && return 0; i=$((i+1)); [ $i -gt 120 ] && { bad "/phone/status never said $1"; return 1; }; sleep 0.3; done; }
+njobs() { grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | wc -l; }
+bg() { local c0 i=0; c0=$(njobs); sh "$1"; while [ "$(njobs)" -le "$c0" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; BGPID=$(grep -ao '\[[0-9]*\] [0-9]*' $B/shell.out | tail -1 | cut -d' ' -f2); }
+home() { touch_ swipe 160 478 160 60 8 30; }
+
+sh 'mkdir /phone; mount /srv/phone /phone'
+statis 'volte yes'
+bg 'flick -d 0 -o 0 &'; flickpid=$BGPID
+sh 'sleep 2'
+# ---- a call comes in under a finger that is already down, where Answer
+# will be: its lift is not the call's screen's
+sh 'echo down 232 402 > /dev/model/touch; sleep 0.3'
+modem ring +15557654321
+callis ringing
+sh 'sleep 0.5; echo up > /dev/model/touch; sleep 1; echo p2-held; cat /phone/call; echo p2-held-end'
+frame p2-held
+# ... and the caller gives up while a finger is down on the call's screen
+# (over the Calculator's tile): the finger moves and lifts, and presses nothing
+sh 'echo down 54 164 > /dev/model/touch; sleep 0.3'
+modem remote hangup
+callis idle
+sh 'sleep 1; echo move 56 168 > /dev/model/touch; sleep 0.2; echo up > /dev/model/touch; sleep 0.5'
+frame p2-gone
+touch_ tap 160 62                       # the next touch counts: System
+sh 'sleep 1'
+frame p2-next
+home
+sh 'echo p2-end'

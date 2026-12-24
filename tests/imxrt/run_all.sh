@@ -41,6 +41,11 @@
 #      UART; flick's Phone and Messages driven by touch: a call dialled, a
 #      call that comes in over another app, a message read and one written
 #                                                             (kitphone.sh)
+#  9f2. flick as a phone driven as an impatient user drives it: Ctrl-C in
+#      its terminal, a terminal closed over a running program, a call that
+#      comes in under a finger, a message that arrives in the conversation
+#      on the screen, every app open at once, a touch after flick has died
+#                                                             (kitphone2.sh)
 #  9j. a call's sound: that system with phoned and the emulated EG25-G
 #      on /dev/eia2 and on the SAI2 model of its PCM pins: AT+QDAI set,
 #      the sound each way at its rate and level with the clocks apart,
@@ -177,6 +182,7 @@ step t41adderc bash tests/adderc/run.sh t41
 step kitsys bash tests/imxrt/kitsys.sh
 step kitboot5 bash tests/imxrt/kitboot5.sh
 step kitphone bash tests/imxrt/kitphone.sh
+step kitphone2 bash tests/imxrt/kitphone2.sh
 step kitcall bash tests/imxrt/kitcall.sh
 step kitrec bash tests/imxrt/kitrec.sh
 step kitnomic bash tests/imxrt/kitnomic.sh

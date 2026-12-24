@@ -67,6 +67,7 @@ from kernel.prof import prof_ctl, PROF_OUT
 from mm.slab import kfree, kmalloc_c, KC_SMALL, KC_TEXT, KC_TRACE, KC_DIR
 from drivers.tty.console import console_read, console_write, console_owner_gone
 from fs.vfs_mount import vfs_mount, vfs_umount, vfs_fs_kind, vfs_fs_rel, FS_KIND_TMPFS, FS_KIND_DEVFS, FS_KIND_CPIO, FS_KIND_PROCFS, FS_KIND_FAT
+from kernel.block.blk import blk_text_fn, blk_text_set
 from fs.fat import fat_init, fat_lookup, fat_read, fat_listdir, fat_is_dir, fat_create, fat_write, fat_delete, fat_mkdir, fat_rmdir, fat_stat, fat_df_count, FAT_DF_PIECE, fat_sync
 from kernel.block.blk import blk_init, blk_read_sectors, blk_write_sectors, blk_capacity_sectors
 from fs.dirsink import DirSink, ds_count, ds_num, ds_len, ds_lines
@@ -218,6 +219,8 @@ FAT_PROBE_MS: uint64 = 1000             # an empty socket is looked at again no 
 fat_err_seen: uint32 = 0
 fat_home_wanted: uint32 = 0             # the boot asked for /home on the card (vfs_card_home)
 fat_home_bound: uint32 = 0              # ... and /home is bound to #f/home
+fat_busy: uint32 = 0                    # the card is there and hung (the board's answer 2 in _fat_check)
+fat_busy_at: uint64 = 0
 
 
 def _pc(p: Ptr[uint8]) -> Ptr[char]:
@@ -514,8 +517,24 @@ def _fat_check():
         return
     now: uint64 = sched_now()
     if fat_media != 0:
-        if board_storage_ok(now) != 0:
+        # (the board may ask the card: one command, with the card's lock,
+        # as every other command to it)
+        _blk_lock()
+        ok: uint32 = board_storage_ok(now)
+        _blk_unlock()
+        if ok != 0:
+            # 2: the card is there and does not finish what it was given
+            # (drivers/sd/sd.ad: hung).  Its files answer with I/O errors,
+            # at once, until it does; nothing is dropped, nothing waits.
+            if ok == 2 and fat_busy == 0:
+                fat_busy = 1
+                fat_busy_at = now
+                printk0("sd: the card is busy and does not finish (it was waited for): /sd and /n/card answer with I/O errors until it does (cat /dev/sd/ctl)\n")
+            elif ok != 2 and fat_busy != 0:
+                fat_busy = 0
+                printk1("sd: the card answers again, after %d s\n", (now - fat_busy_at) / 1000)
             return
+        fat_busy = 0
         fat_media = 0
         fat_probed = 0
         _card_drop()
@@ -623,6 +642,19 @@ def _fat_damaged() -> int32:
     return _err(EIO, "FAT: the file is damaged: it ends before its size (/dev/kmesg)")
 
 
+def _fat_busy_err() -> int32:
+    return _err(EIO, "the card is busy and does not answer (cat /dev/sd/ctl)")
+
+
+# A read of the card that failed: fr is fat_read's answer.
+def _fat_rd_err(fr: int64) -> int32:
+    if fr == -5:
+        return _fat_damaged()
+    if fat_busy != 0:
+        return _fat_busy_err()
+    return _err(EIO, "FAT: the card does not give the file's sectors (I/O error)")
+
+
 def _fat_cardfs_busy() -> int32:
     return _err(EBUSY, "hamnix.fs is mounted at /n/card (echo hmfs unmount > /dev/sd/ctl)")
 
@@ -631,6 +663,8 @@ def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
     _fat_check()
     if fat_mounted == 0:
         return _fat_none()
+    if fat_busy != 0:
+        return _fat_busy_err()
     if wants_write != 0 and _fat_is_cardfs(rel) != 0:
         return _fat_cardfs_busy()
     if _fat_is_dir(rel) != 0:
@@ -983,16 +1017,20 @@ def _sd_wr(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
 
 
 def _sd_ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
-    t: Array[480, uint8]
+    t: Array[800, uint8]
     o: DtOut
     o.p = &t[0]
     o.n = 0
-    o.cap = 480
+    o.cap = 800
     dt_s(&o, "sectors ")
     dt_u(&o, blk_capacity_sectors(fat_slot))
     dt_s(&o, "\nstate ")
     if fat_exported != 0:
         dt_s(&o, "exported (the file system is not used here)\n")
+    elif fat_busy != 0:
+        dt_s(&o, "busy since ")
+        dt_u(&o, (sched_now() - fat_busy_at) / 1000)
+        dt_s(&o, " s (the card does not finish what it was given: its files answer with I/O errors until it does)\n")
     elif fat_mounted != 0:
         dt_s(&o, "mounted at /sd\n")
     elif fat_media == 0:
@@ -1004,6 +1042,9 @@ def _sd_ctl_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
         dt_s(&o, nv_card_why)
         dt_c(&o, 10)
     nv_status(&o, nv_card_vol(), "hmfs /sd/hamnix.fs, mounted at /n/card: ", &card_chk, card_chk_rc, "hmfs check: ")
+    # the driver's notes on its card (nothing is sent to it for them)
+    if blk_text_set != 0 and o.n < o.cap:
+        o.n = o.n + cast[uint64](blk_text_fn(cast[uint64](&t[0]) + o.n, cast[uint32](o.cap - o.n)))
     return devtree_text(&t[0], o.n, buf, n, pos)
 
 
@@ -2596,8 +2637,9 @@ def _fdn_read(fdn: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64
                 return cast[int64](_err(EIO, "the card was removed"))
             cfr: int64 = fat_read(of[0].aux0, of[0].aux1, of[0].pos, n, buf)
             if cfr < 0:
+                _fat_check()
                 mutex_unlock(&fs_lock)
-                return cast[int64](_fat_damaged())
+                return cast[int64](_fat_rd_err(cfr))
             if cfr > 0:
                 of[0].pos = of[0].pos + cast[uint64](cfr)
             mutex_unlock(&fs_lock)
@@ -3214,8 +3256,9 @@ def vfs_read(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int64:
             return cast[int64](_err(EIO, "the card was removed"))
         fr: int64 = fat_read(f[0].aux0, f[0].aux1, f[0].pos, n, buf)
         if fr < 0:
+            _fat_check()
             mutex_unlock(&fs_lock)
-            return cast[int64](_fat_damaged())
+            return cast[int64](_fat_rd_err(fr))
         if fr > 0:
             got = cast[uint64](fr)
     elif f[0].kind == OF_FATW:
@@ -3344,8 +3387,12 @@ def vfs_write_nb(fd: int32, buf: Ptr[uint8], n: uint64, nonblock: uint32) -> int
             f[0].pos = f[0].pos + cast[uint64](fw)
             if f[0].pos > f[0].aux1:
                 f[0].aux1 = f[0].pos
+        if fw <= 0 and n != 0:
+            _fat_check()                    # (is it the card?)
         mutex_unlock(&fs_lock)
         if fw <= 0 and n != 0:
+            if fat_busy != 0:
+                return cast[int64](_fat_busy_err())
             return cast[int64](_err(ENOSPC, "FAT: write failed (volume full?)"))
         return fw
     if f[0].kind != OF_FILE or (f[0].mode & 3) == OREAD:

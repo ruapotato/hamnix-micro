@@ -909,7 +909,7 @@ _fat_short_said: uint64 = 0
 def _fat_short(first: uint64, size: uint64, at: uint64) -> int64:
     if _fat_short_said != first:
         _fat_short_said = first
-        printk3("fat: the file at cluster %d cannot be read past byte %d of the %d its entry says: its cluster chain ends or a sector does not read (a PC's fsck repairs the card)\n", first, at, size)
+        printk3("fat: the file at cluster %d cannot be read past byte %d of the %d its entry says: its cluster chain ends there (a PC's fsck repairs the card)\n", first, at, size)
     return -5
 
 
@@ -924,7 +924,9 @@ def fat_read(first_cluster: uint64, file_size: uint64,
     # many whatever the size of the reads, and the read after them is an
     # error, -5, not an end of file (2026-12-24; until then such a file
     # just ended early, at a place that depended on how it was read, and
-    # nothing said so).  /dev/kmesg has a line for the file, once.
+    # nothing said so).  /dev/kmesg has a line for the file, once.  A
+    # sector the card does not give (a card that is busy or pulled) is -1,
+    # with no line: that is the card's trouble, not the file's.
     if pos >= file_size:
         return 0
     remaining: uint64 = file_size - pos
@@ -963,7 +965,7 @@ def fat_read(first_cluster: uint64, file_size: uint64,
                 # what is before it is given)
                 ns = 1
                 if blk_read_sectors(fat_blockdev_slot, lba, 1, cast[Ptr[uint8]](cast[uint64](buf) + written)) != 0:
-                    broke = 1
+                    broke = 2
                     break
             chunk = ns * SECTOR_SIZE
         else:
@@ -972,7 +974,7 @@ def fat_read(first_cluster: uint64, file_size: uint64,
             if _fat_rd_lba != lba or _fat_rd_wr != w:
                 _fat_rd_lba = 0
                 if blk_read_sectors(fat_blockdev_slot, lba, 1, &fat_rd_buf[0]) != 0:
-                    broke = 1
+                    broke = 2
                     break
                 _fat_rd_lba = lba
                 _fat_rd_wr = w
@@ -994,7 +996,9 @@ def fat_read(first_cluster: uint64, file_size: uint64,
             idx = idx + 1
             off_in_cluster = 0
     _fat_pc_set(first_cluster, idx, cluster)
-    if broke != 0:
+    if broke == 2 and written == 0:
+        return -1
+    if broke == 1:
         e: int64 = _fat_short(first_cluster, file_size, pos + written)
         if written == 0:
             return e

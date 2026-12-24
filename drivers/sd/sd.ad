@@ -32,7 +32,7 @@ SD_E_UNUSABLE: int32 = -11           # unchecked: result code
 SD_E_CMD: int32 = -12                # unchecked: result code
 SD_E_STUCK: int32 = -13              # unchecked: result code; the card holds DATA0 low and does not let go
 SD_BUSY_MS: uint32 = 1000            # unchecked: driver policy -- how long sd_init waits for a card left busy (the specification's longest write busy: 250 ms, 500 ms for SDXC)
-SD_READY_MS: uint32 = 30000          # unchecked: driver policy -- how long a card that is busy after a write is waited for (below)
+SD_READY_MS: uint32 = 8000           # unchecked: driver policy -- how long a card that is busy after a write is waited for (below); past it the card is hung
 SD_E_BUSY: int32 = -14               # unchecked: result code; the card answers, and is still busy after SD_READY_MS
 
 sd_base: uint64 = 0
@@ -258,6 +258,7 @@ def sd_init(base: uint64, root_hz: uint32) -> int32:
         return _sd_fail(0, e)
     sd_ready = 1
     sd_unsettled = 0
+    sd_hung = 0
     sd_suspect = 1                      # (the first sd_alive asks the card)
     return 0
 
@@ -292,7 +293,26 @@ def sd_capacity() -> uint64:
 #    next one waits for it before its own command;
 #  - a read or write that failed is tried once more when the card has
 #    settled (a stall that outlasted the controller's data timeout).
+#
+# A card that never finishes (the same day: the real card held DATA0 low
+# for good after one write, and with the waits above the system waited
+# with it, its file system's lock held).  The wait is 8 s (SD_READY_MS),
+# once.  When it runs out the card is HUNG (sd_hung): reads and writes
+# fail at once, with no command and no wait; sd_alive answers 2 ("there,
+# and of no use now") and, no more often than once a second and only when
+# asked, sends the probe: CMD13.  A card that then is in the transfer
+# state is back.  One that says it is in a transfer (data, rcv), and one
+# that says nothing and holds DATA0 low, is sent CMD12: a card that waits
+# for data it will never get lets go at that, and a card that programs
+# ignores it.  A card that says nothing and holds nothing is gone.
+# sd_text has what the card last said, for /dev/sd/ctl.
 sd_unsettled: uint32 = 0             # a read or write failed: the card's state is not known
+sd_hung: uint32 = 0                  # the card stayed busy for SD_READY_MS: nothing but the probe is sent
+sd_hangs: uint32 = 0                 # times that happened
+sd_probe_at: uint64 = 0
+sd_probes: uint32 = 0
+sd_state: uint32 = 0xFF              # what CMD13 last said: the state (bits 12:9), 0xFE no answer, 0xFF never asked
+sd_state_dat0: uint32 = 1            # ... and DATA0's level then
 sd_waits: uint32 = 0                 # times a card was waited for longer than 100 ms
 sd_wait_max_ms: uint32 = 0           # the longest of them
 sd_retries: uint32 = 0               # reads and writes done at the second try
@@ -302,10 +322,38 @@ sd_retries: uint32 = 0               # reads and writes done at the second try
 # answered.
 def _sd_status(st: Ptr[uint32]) -> int32:
     e: int32 = usdhc_cmd(sd_base, 13, sd_rca << 16, USDHC_RSP_R1, 0)
+    sd_state_dat0 = usdhc_dat0(sd_base)
     if e != 0:
+        sd_state = 0xFE
         return e
     st[0] = usdhc_rsp(sd_base, 0)
     sd_last_status = st[0]
+    sd_state = (st[0] >> 9) & 0xF
+    return 0
+
+
+# The probe of a hung card (sd_alive).  1: it is back; 2: still of no use;
+# 0: gone.
+def _sd_probe() -> uint32:
+    st: Array[1, uint32]
+    sd_probes = sd_probes + 1
+    if _sd_status(&st[0]) == 0:
+        state: uint32 = (st[0] >> 9) & 0xF
+        if (st[0] & SD_R1_READY) != 0 and state == 4:
+            sd_hung = 0
+            sd_unsettled = 0
+            sd_suspect = 0
+            return 1
+        if state == 5 or state == 6:
+            usdhc_cmd(sd_base, 12, 0, USDHC_RSP_R1, 0)      # in a transfer: out of it
+        return 2
+    if usdhc_dat0(sd_base) == 0:
+        usdhc_cmd(sd_base, 12, 0, USDHC_RSP_R1, 0)          # deaf and holding DATA0: the one command a card in a transfer hears
+        return 2
+    if _sd_status(&st[0]) == 0:
+        return 2
+    sd_ready = 0                                            # no answer, twice, and nothing held: pulled
+    sd_hung = 0
     return 0
 
 
@@ -327,6 +375,13 @@ SD_ALIVE_MS: uint64 = 250
 def sd_alive(now_ms: uint64) -> uint32:
     if sd_ready == 0:
         return 0
+    if sd_hung != 0:
+        if sd_probe_at != 0 and now_ms - sd_probe_at < 1000:
+            return 2
+        sd_probe_at = now_ms
+        if sd_probe_at == 0:
+            sd_probe_at = 1
+        return _sd_probe()
     if sd_suspect == 0 and now_ms - sd_alive_at < SD_ALIVE_MS:
         return 1
     st: Array[1, uint32]
@@ -377,9 +432,12 @@ def _sd_wait_ready() -> int32:
                 return 0
             if (state == 5 or state == 6) and stops < 2:
                 # in a transfer that broke off: out of it (from rcv through prg: busy)
-                usdhc_cmd(sd_base, 12, 0, USDHC_RSP_R1B, 0)
+                usdhc_cmd(sd_base, 12, 0, USDHC_RSP_R1, 0)
                 stops = stops + 1
         if us >= cast[uint64](SD_READY_MS) * 1000:
+            sd_hung = 1                     # (it is there, and does not finish)
+            sd_hangs = sd_hangs + 1
+            sd_probe_at = 0
             return _sd_fail(13, SD_E_BUSY)
         step: uint32 = 100
         if us >= 100000:
@@ -401,7 +459,7 @@ def _sd_settle() -> int32:
 
 # Block layer entry points: (lba, count, buffer address) -> 0 or -1.
 def sd_read(lba: uint64, count: uint64, buf: uint64) -> int32:
-    if sd_ready == 0 or count == 0 or lba + count > sd_sectors:
+    if sd_ready == 0 or sd_hung != 0 or count == 0 or lba + count > sd_sectors:
         return -1
     if _sd_settle() != 0:
         sd_suspect = 1
@@ -445,7 +503,7 @@ def _sd_read(lba: uint64, count: uint64, buf: uint64) -> int32:
 
 
 def sd_write(lba: uint64, count: uint64, buf: uint64) -> int32:
-    if sd_ready == 0 or count == 0 or lba + count > sd_sectors:
+    if sd_ready == 0 or sd_hung != 0 or count == 0 or lba + count > sd_sectors:
         return -1
     if _sd_settle() != 0:
         sd_suspect = 1
@@ -494,3 +552,92 @@ def _sd_write(lba: uint64, count: uint64, buf: uint64) -> int32:
             return -2                           # still busy after SD_READY_MS, or gone
         done = done + n
     return 0
+
+
+# ---- what the card last said, for /dev/sd/ctl (kernel/block/blk.ad blk_text_fn) --
+# Text into buf (cap bytes); the bytes.  Nothing is sent to the card: these
+# are the driver's notes, and DATA0's level as the controller shows it.
+def _sd_tput(b: Ptr[uint8], o: uint32, cap: uint32, t: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while t[i] != 0 and o < cap:
+        b[o] = t[i]
+        o = o + 1
+        i = i + 1
+    return o
+
+
+def _sd_tnum(b: Ptr[uint8], o: uint32, cap: uint32, v: uint64, hex: uint32) -> uint32:
+    d: Array[24, uint8]
+    k: uint32 = 0
+    base: uint64 = 10
+    if hex != 0:
+        base = 16
+    while k == 0 or v != 0:
+        c: uint64 = v % base
+        if c < 10:
+            d[k] = cast[uint8](48 + c)
+        else:
+            d[k] = cast[uint8](87 + c)
+        v = v / base
+        k = k + 1
+    while k > 0 and o < cap:
+        k = k - 1
+        b[o] = d[k]
+        o = o + 1
+    return o
+
+
+def sd_text(bufa: uint64, cap: uint32) -> uint32:
+    b: Ptr[uint8] = cast[Ptr[uint8]](bufa)
+    o: uint32 = 0
+    if sd_base == 0:
+        return 0
+    o = _sd_tput(b, o, cap, "card ")
+    if sd_ready == 0:
+        o = _sd_tput(b, o, cap, "none identified")
+    elif sd_hung != 0:
+        o = _sd_tput(b, o, cap, "hung (busy past the wait; probed when /sd is used)")
+    elif sd_unsettled != 0:
+        o = _sd_tput(b, o, cap, "unsettled (the last read or write failed)")
+    else:
+        o = _sd_tput(b, o, cap, "ready")
+    o = _sd_tput(b, o, cap, "\ncard CMD13 last said: ")
+    if sd_state == 0xFF:
+        o = _sd_tput(b, o, cap, "never asked")
+    elif sd_state == 0xFE:
+        o = _sd_tput(b, o, cap, "no answer")
+    else:
+        names: Ptr[uint8] = "idle  ready ident stby  tran  data  rcv   prg   dis   "
+        if sd_state < 9:
+            i: uint32 = 0
+            while i < 5 and names[sd_state * 6 + i] != 32 and o < cap:
+                b[o] = names[sd_state * 6 + i]
+                o = o + 1
+                i = i + 1
+        o = _sd_tput(b, o, cap, " (state ")
+        o = _sd_tnum(b, o, cap, cast[uint64](sd_state), 0)
+        o = _sd_tput(b, o, cap, ", status 0x")
+        o = _sd_tnum(b, o, cap, cast[uint64](sd_last_status), 1)
+        o = _sd_tput(b, o, cap, ")")
+    o = _sd_tput(b, o, cap, ", DATA0 then ")
+    o = _sd_tnum(b, o, cap, cast[uint64](sd_state_dat0), 0)
+    o = _sd_tput(b, o, cap, " now ")
+    o = _sd_tnum(b, o, cap, cast[uint64](usdhc_dat0(sd_base)), 0)
+    o = _sd_tput(b, o, cap, "\ncard last failure: CMD")
+    o = _sd_tnum(b, o, cap, cast[uint64](sd_last_cmd), 0)
+    o = _sd_tput(b, o, cap, " error -")
+    o = _sd_tnum(b, o, cap, cast[uint64](cast[int64](0) - cast[int64](sd_last_error)), 0)
+    o = _sd_tput(b, o, cap, "\ncard waits over 100 ms ")
+    o = _sd_tnum(b, o, cap, cast[uint64](sd_waits), 0)
+    o = _sd_tput(b, o, cap, " longest ms ")
+    o = _sd_tnum(b, o, cap, cast[uint64](sd_wait_max_ms), 0)
+    o = _sd_tput(b, o, cap, " retries ")
+    o = _sd_tnum(b, o, cap, cast[uint64](sd_retries), 0)
+    o = _sd_tput(b, o, cap, " hung ")
+    o = _sd_tnum(b, o, cap, cast[uint64](sd_hangs), 0)
+    o = _sd_tput(b, o, cap, " probes ")
+    o = _sd_tnum(b, o, cap, cast[uint64](sd_probes), 0)
+    o = _sd_tput(b, o, cap, " recoveries at boot ")
+    o = _sd_tnum(b, o, cap, cast[uint64](sd_recoveries), 0)
+    o = _sd_tput(b, o, cap, "\n")
+    return o

@@ -19,6 +19,8 @@ the harness loads, says what the last reset left the card doing:
   5  a card just powered that does its own housekeeping: busy for up to
      3 s more after a write and between the blocks of one (mostly some
      milliseconds), and deaf to everything but CMD12 and CMD13 meanwhile
+  6  a card just powered that hangs: the busy after its 400th block
+     written from the boot on lasts an hour, deaf meanwhile
 Bits 8 and up, if not 0: the milliseconds the card is busy after a write
 (2 otherwise).
 At the system's own reset (board_halt) the model says, in a line that
@@ -43,8 +45,9 @@ assert old in q
 q = q.replace(old, '''from kernel.print import kputs, kput_u64, kquiet
 from kernel.block.blk import register_blockdev, blk_set_capacity
 from drivers.sd.sd import sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_last_cmd, sd_last_error, sd_hc, sd_left_busy_ms, sd_left_stop, sd_recoveries, SD_E_NOCARD, SD_E_STUCK
-from drivers.sd.sd import sd_waits, sd_wait_max_ms, sd_retries
-from tests.imxrt.models.usdhc_model import muc_rand_us, muc_data_busy, muc_busy_max, muc_attach, muc_power, muc_leave, muc_busy, muc_state, muc_quirks, muc_prog_us, muc_present, muc_writes, muc_cmds, muc_cmd_busy, muc_cmd12, muc_cmd0, muh_dir, muh_tc_wait, muh_r1b, muh_other, MUC_RCV, MUC_PRG, MUC_Q_BUSY_DEAF, MUC_Q_DATA_DEAF, MUC_DEAD
+from drivers.sd.sd import sd_waits, sd_wait_max_ms, sd_retries, sd_text, sd_hangs, sd_probes
+from kernel.block.blk import blk_text_fn, blk_text_set
+from tests.imxrt.models.usdhc_model import muc_hang_at, muc_hang_us, muc_rand_us, muc_data_busy, muc_busy_max, muc_attach, muc_power, muc_leave, muc_busy, muc_state, muc_quirks, muc_prog_us, muc_present, muc_writes, muc_cmds, muc_cmd_busy, muc_cmd12, muc_cmd0, muh_dir, muh_tc_wait, muh_r1b, muh_other, MUC_RCV, MUC_PRG, MUC_Q_BUSY_DEAF, MUC_Q_DATA_DEAF, MUC_DEAD
 ''', 1)
 m = re.search(r'^t41_sd_slot: int32 = -1\n.*?(?=^def _sd_say_card)', t, re.S | re.M)
 assert m
@@ -78,6 +81,12 @@ usdhc_root_hz: uint32 = 0
     elif left == 5:
         muc_quirks = MUC_Q_BUSY_DEAF | MUC_Q_DATA_DEAF
         muc_rand_us = 3000000
+    elif left == 6:
+        muc_quirks = MUC_Q_BUSY_DEAF | MUC_Q_DATA_DEAF
+        muc_hang_at = 400
+        muc_hang_us = 3600000000
+    blk_text_fn = sd_text
+    blk_text_set = 1
     if (word >> 8) != 0:
         muc_prog_us = cast[uint64](word >> 8) * 1000
     t41_sd_slot = register_blockdev("sd0", 0, sd_read, sd_write)
@@ -110,6 +119,10 @@ usdhc_root_hz: uint32 = 0
     kput_u64(cast[uint64](sd_wait_max_ms))
     kputs(" retries ")
     kput_u64(cast[uint64](sd_retries))
+    kputs(" hangs ")
+    kput_u64(cast[uint64](sd_hangs))
+    kputs(" probes ")
+    kput_u64(cast[uint64](sd_probes))
     kputs(" recoveries ")
     kput_u64(cast[uint64](sd_recoveries))
     kputs("\\n")

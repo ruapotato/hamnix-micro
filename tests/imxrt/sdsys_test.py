@@ -34,6 +34,12 @@ what the last reset left the card doing.
      real card did, and was taken for pulled): tests/sd/board_check.py is
      run on it; it must end "board-check: ok", the card never "removed",
      no command but CMD12 and CMD13 and no data sent while it was busy
+  7  a card that hangs (busy for ever after its 400th block; 2026-12-24:
+     the real card did, and the console hung with it): the write that
+     meets it fails after one wait, everything after it fails at once,
+     the shell and what is not on the card go on, /dev/sd/ctl says "busy
+     since" and what the card last said, the card is not "removed", and
+     `halt` ends the system
 
 Exit status 0 if every check passed."""
 import os
@@ -218,6 +224,27 @@ def main():
     check(idle(d) and d.get("status0") and d.get("cmd_busy") == 0 and d.get("data_busy") == 0 and d.get("other") == 0,
           "halt: the card idle; no command but CMD12 and CMD13 and no data was sent while it was busy (%r)" % (d,))
     check(d.get("busy_max_ms", 0) >= 1000, "... and it was busy for %d ms at its longest (%d blocks written)" % (d.get("busy_max_ms", 0), d.get("writes", 0)))
+
+    print("[sdsys] --- run 7: a card that hangs for ever at its 400th block", flush=True)
+    r = Run(card_image("card7.img"), 6)
+    r.sh("echo 'for i in range(300): { cp /bin/hamsh /sd/x ; rm /sd/x }' > /tmp/w")
+    o = out(r.sh("hamsh /tmp/w > /tmp/log ; echo st-$status ; tail -c 300 /tmp/log", 600))
+    check(any(l.startswith("st-") for l in o), "a program that writes the card until it hangs comes back to the prompt (%r)" % o[-3:])
+    o = out(r.sh("echo alive ; ls /bin | wc -l ; echo hi > /tmp/t ; cat /tmp/t ; ls /sd ; echo ls-$status ; echo x > /sd/y ; echo wr-$status ; cat /sd/note.txt ; echo rd-$status"))
+    check("alive" in o and "hi" in o and "wr-1" in o and "rd-1" in o and any("the card is busy and does not answer" in l for l in o),
+          "the shell goes on: /bin and /tmp work; /sd answers at once with \"the card is busy and does not answer\" (%r)" % o[-6:])
+    o = out(r.sh("cat /dev/sd/ctl ; sleep 2.5 ; ls /sd/note.txt ; cat /dev/sd/ctl"))
+    busy = [l for l in o if l.startswith("state busy since ")]
+    said = [l for l in o if l.startswith("card CMD13 last said:")]
+    check(len(busy) == 2 and int(busy[1].split()[3]) >= int(busy[0].split()[3]) + 2 and any(l.startswith("card hung") for l in o) and len(said) == 2 and "DATA0 then 0 now 0" in said[1]
+          and any(l.startswith("card waits over 100 ms") and " hung 1 " in l for l in o),
+          "/dev/sd/ctl: \"state busy since N s\", the seconds going on; the card hung, what CMD13 last said and DATA0, the counters (%r)" % (busy + said))
+    k = kmesg(r)
+    line = [l for l in k if "the card is busy and does not finish" in l]
+    check(len(line) == 1 and not any("removed" in l for l in k), "one line in /dev/kmesg about it; the card was not taken for pulled (%r)" % k[-3:])
+    d = r.halt()
+    check(d.get("status0") and d.get("hangs") == 1 and d.get("cmd_busy") == 0 and 1 <= d.get("probes", 0) <= 40,
+          "halt ends the system; one hang, %d probes, no command but CMD12 and CMD13 sent to the busy card (%r)" % (d.get("probes", 0), d))
     return 1 if fails else 0
 
 

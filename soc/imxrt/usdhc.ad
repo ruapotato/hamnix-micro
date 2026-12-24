@@ -113,6 +113,11 @@ USDHC_CMD_TIMEOUT_US: uint32 = 100000     # unchecked: driver policy
 # own data timeout (DTOCV 14: 2^27 clocks, 5.4 s at 25 MHz) ends a wait for
 # a card that is not there before this does.
 USDHC_DATA_TIMEOUT_US: uint32 = 10000000  # unchecked: driver policy
+# ... and how long the busy AFTER a write's data, or after a command with a
+# busy response, is waited for here: a second.  Past it the caller has
+# USDHC_E_BUSY and asks the card itself (drivers/sd/sd.ad, CMD13), which
+# also tells a card that programs from one that waits for data.
+USDHC_BUSY_US: uint32 = 1000000           # unchecked: driver policy
 
 usdhc_sdclk_hz: uint32 = 0          # SD clock actually set by the last usdhc_set_clock
 
@@ -288,7 +293,7 @@ def usdhc_cmd(base: uint64, idx: uint32, arg: uint32, flags: uint32, blocks: uin
             ps: uint32 = reg_rd(base + USDHC_PRES_STATE)
             if (ps & USDHC_PRES_STATE_DAT0) != 0 and (ps & USDHC_PRES_STATE_CDIHB) == 0:
                 break
-            if waited >= USDHC_DATA_TIMEOUT_US:
+            if waited >= USDHC_BUSY_US:
                 usdhc_reset_lines(base, USDHC_SYS_CTRL_RSTD)
                 return USDHC_E_BUSY
             delay_us(1)
@@ -389,7 +394,7 @@ def usdhc_write_data(base: uint64, buf: Ptr[uint8], blocks: uint32) -> int32:
         e2: int32 = _usdhc_data_err(base)
         if e2 != 0:
             return e2
-        if waited2 >= USDHC_DATA_TIMEOUT_US:
+        if waited2 >= USDHC_BUSY_US:
             usdhc_reset_lines(base, USDHC_SYS_CTRL_RSTD)
             return USDHC_E_BUSY
         delay_us(1)

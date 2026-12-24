@@ -22,7 +22,7 @@ from kernel.print import kputs, kputc, kput_u64
 from soc.imxrt.reg import reg_rd, reg_wr, m_unmodelled
 from soc.imxrt.delay import model_time_us, delay_us
 from soc.imxrt.usdhc import usdhc_cmd, USDHC_RSP_R1, USDHC_DATA_READ, USDHC_DATA_WRITE, USDHC_DATA_MULTI, USDHC_DATA_BUFF_ACC_PORT
-from drivers.sd.sd import sd_ready, sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_hc, sd_last_cmd, sd_last_error, sd_left_busy_ms, sd_left_stop, sd_stuck, sd_recoveries, SD_E_STUCK, SD_E_NOCARD, SD_BUSY_MS
+from drivers.sd.sd import sd_hung, sd_ready, sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_hc, sd_last_cmd, sd_last_error, sd_left_busy_ms, sd_left_stop, sd_stuck, sd_recoveries, SD_E_STUCK, SD_E_NOCARD, SD_BUSY_MS
 from tests.imxrt.models.usdhc_model import muc_rand_us, muc_data_busy, muc_busy_max, muc_attach, muc_power, muc_leave, muc_busy, muh_chip_reset, muc_state, muc_quirks, muc_prog_us, muc_cmds, muc_cmd_busy, muc_writes, muc_cmd12, muc_cmd0, muh_inita, muh_other, muh_stale, muh_resets, muc_present, MUC_TRAN, MUC_RCV, MUC_PRG, MUC_DATA, MUC_Q_BUSY_DEAF, MUC_Q_DATA_DEAF, MUC_Q_BUSY_CLOCKED, MUC_Q_RCV_HOLDS, MUC_DEAD
 
 USDHC1_T: uint64 = 0x402C0000
@@ -331,28 +331,52 @@ def test_patient():
     info("... times the card was taken for gone", cast[uint64](gone))
     check(cast[uint32](bad == 0 and gone == 0 and sd_ready == 1 and muc_busy_max > 1000000), "a card busy for up to 3 s after writes and between the blocks of one: 150 writes of 1, 5 and 8 blocks all done and read back; the card never taken for pulled")
     check(cast[uint32](muc_cmd_busy == c0 and muc_data_busy == 0), "... no command but CMD12 and CMD13, and no data, was sent while it was busy")
-    # busy for 20 s after one write: waited for.  For a minute: the write
-    # fails, the card is still there, and it works when it is done
+    # busy for 5 s after one write: waited for.  A card that hangs (busy for
+    # two minutes): the write gives up after the one wait, and from then
+    # on nothing waits: reads and writes fail at once, with no command;
+    # asked whether it is there the answer is "there, of no use" (2), with
+    # a probe a second at most; when the card is done it is back, without
+    # being identified again
     muc_rand_us = 0
-    muc_prog_us = 20000000
+    muc_prog_us = 5000000
     fill(300, 1, 0x77)
     w1: int32 = sd_write(300, 1, cast[uint64](&buf[0]))
-    muc_prog_us = 60000000
+    muc_prog_us = 120000000
     fill(301, 1, 0x78)
     t1: uint64 = model_time_us
     w2: int32 = sd_write(301, 1, cast[uint64](&buf[0]))
     ms2: uint64 = (model_time_us - t1) / 1000
-    a2: uint32 = sd_alive(999000)
-    rd2: int32 = sd_read(300, 1, cast[uint64](&buf[0]))
-    if holds(300, 1, 0x77) == 0:
-        rd2 = -1
-    still: uint32 = sd_ready
     muc_prog_us = 2000
-    delay_us(30000000)
-    delay_us(30000000)
-    info("a card busy for a minute after a write: the write came back after, ms", ms2)
-    check(cast[uint32](w1 == 0 and w2 != 0 and ms2 >= 30000 and ms2 < 60000 and a2 == 1 and rd2 == 0 and still == 1 and muc_cmd_busy == c0), "busy for 20 s: waited for.  Busy for a minute: the write gives up after the wait (not at once, not for ever), the card is not taken for pulled, the read after it waits for the card and is done; nothing but CMD13 was sent while it was busy")
-    check(cast[uint32](works(10) != 0 and sd_read(301, 1, cast[uint64](&buf[0])) == 0 and holds(301, 1, 0x78) != 0), "... and when it is done it reads and writes, without being identified again; the block it was busy with is on it")
+    info("a card that hangs after a write: the write came back after, ms", ms2)
+    check(cast[uint32](w1 == 0 and w2 != 0 and ms2 >= 8000 and ms2 < 12000 and sd_hung == 1 and sd_ready == 1 and muc_cmd_busy == c0), "busy for 5 s: waited for.  A card that hangs: the write gives up after one wait of 8 to 12 s, and the card is hung, not gone")
+    t2: uint64 = model_time_us
+    n2: uint32 = muc_cmds
+    rd2: int32 = sd_read(300, 1, cast[uint64](&buf[0]))
+    w3: int32 = sd_write(302, 1, cast[uint64](&buf[0]))
+    a1: uint32 = sd_alive(5000)
+    n3: uint32 = muc_cmds
+    a2: uint32 = sd_alive(5500)
+    a3: uint32 = sd_alive(5900)
+    n4: uint32 = muc_cmds
+    a4: uint32 = sd_alive(6100)
+    ms3: uint64 = (model_time_us - t2) / 1000
+    info("... a read, a write and four questions after it took, ms", ms3)
+    info("... commands sent for them", cast[uint64](muc_cmds - n2))
+    check(cast[uint32](rd2 != 0 and w3 != 0 and a1 == 2 and a2 == 2 and a3 == 2 and a4 == 2 and n4 == n3 and muc_cmds - n2 <= 6 and ms3 < 500 and muc_cmd_busy == c0), "... then reads and writes fail at once with no command; asked, it is there and of no use (2); the card is probed at most once a second (CMD13, and CMD12 only to a card that does not answer)")
+    delay_us(60000000)
+    delay_us(60000000)
+    a5: uint32 = sd_alive(200000)
+    check(cast[uint32](a5 == 1 and sd_hung == 0 and works(10) != 0 and sd_read(301, 1, cast[uint64](&buf[0])) == 0 and holds(301, 1, 0x78) != 0), "... and when it is done the next probe finds it: it reads and writes, without being identified again; the block it hung on is on it")
+    # a hung card that is pulled: gone at the next probe
+    muc_prog_us = 120000000
+    w4: int32 = sd_write(303, 1, cast[uint64](&buf[0]))
+    muc_prog_us = 2000
+    muc_present = 0
+    a6: uint32 = sd_alive(300000)
+    muc_present = 1
+    check(cast[uint32](w4 != 0 and a6 == 0 and sd_ready == 0), "a hung card pulled: no answer and DATA0 not held: gone")
+    muc_power()
+    r = boot()
     muc_quirks = 0
 
 

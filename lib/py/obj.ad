@@ -289,6 +289,11 @@ def py_alloc(tag: uint32, body: uint64) -> uint32:
     # A new object of `body` bytes after the header, zeroed.  0 (and
     # MemoryError pending) when there is no memory.
     total: uint64 = (body + 8 + 7) & 0xFFFFFFFFFFFFFFF8
+    # the header counts an object's size in 22 bits of 8 bytes: one of 32 MB
+    # or more would be written as a smaller one and the heap could no
+    # longer be walked (no board's heap is that large; the PC build's is)
+    if total >= 0x2000000:
+        return py_raise_nomem()
     if py_hp + total > py_hcap:
         if _py_grow_heap(py_hp + total) == 0:
             return py_raise_nomem()

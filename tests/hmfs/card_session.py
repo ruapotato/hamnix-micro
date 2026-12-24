@@ -200,6 +200,9 @@ def main():
     r.sh("cat /n/card/note ; echo more >> /n/card/note")
     o = r.sh("cat /n/card/note ; rm '/n/card/%s' ; ls /n/card" % LONG)
     check("remember this\nmore" in o.replace("\r", "") and LONG not in out(o)[-3:], "everything is there; >> appends; rm (%r)" % out(o)[-3:])
+    o = r.sh("rm /sd/hamnix.fs ; echo st-$status ; echo x > /sd/HAMNIX.FS ; echo st2-$status ; cat /n/card/note ; ls -l /sd")
+    check("st-1" in o and "st2-1" in o and "mounted at /n/card" in o and "remember this" in o and any("1048576" in l and l.lower().endswith("hamnix.fs") for l in out(o)),
+          "/sd/hamnix.fs cannot be removed or written over through /sd while it is mounted at /n/card (%r)" % out(o)[:4])
     o = r.sh("echo hmfs unmount > /dev/sd/ctl ; ls /n/card ; echo hmfs mount > /dev/sd/ctl ; cat /n/card/note")
     check("remember this" in o, "hmfs unmount, then hmfs mount through /dev/sd/ctl")
     check(r.end(card2), "halt; the card saved")

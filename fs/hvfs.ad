@@ -565,10 +565,36 @@ def _fat_file_live(f: Ptr[OpenFile]) -> uint32:
     return 1
 
 
+# Is `rel` the file the card's hmfs lives in, while that is mounted at
+# /n/card?  Its sectors were found once and are written in place
+# (_card_attach): the file must not be removed, cut off or written through
+# /sd meanwhile (2026-12-24; until then `rm /sd/hamnix.fs`, also from a PC
+# through MTP, freed its clusters, the next files made on the card were
+# given them, and the next commit into /n/card wrote over those files).
+def _fat_is_cardfs(rel: Ptr[uint8]) -> uint32:
+    if nv_card_mounted() == 0:
+        return 0
+    i: uint32 = 0
+    while CARD_FILE[i] != 0:
+        c: uint8 = rel[i]
+        if c >= 65 and c <= 90:
+            c = c + 32
+        if c != CARD_FILE[i]:
+            return 0
+        i = i + 1
+    return cast[uint32](rel[i] == 0)
+
+
+def _fat_cardfs_busy() -> int32:
+    return _err(EBUSY, "hamnix.fs is mounted at /n/card (echo hmfs unmount > /dev/sd/ctl)")
+
+
 def _fat_open(rel: Ptr[uint8], mode: uint32, wants_write: uint32) -> int32:
     _fat_check()
     if fat_mounted == 0:
         return _fat_none()
+    if wants_write != 0 and _fat_is_cardfs(rel) != 0:
+        return _fat_cardfs_busy()
     if _fat_is_dir(rel) != 0:
         return _err(EISDIR, "is a directory")
     cluster: uint64 = 0
@@ -3435,6 +3461,8 @@ def vfs_unlink(path: Ptr[uint8]) -> int32:
             rc = _fat_none()
         elif frel[0] == 0:
             rc = _err(EBUSY, "cannot remove the card's root directory")
+        elif _fat_is_cardfs(frel) != 0:
+            rc = _fat_cardfs_busy()
         elif _fat_is_dir(frel) != 0:
             # a directory on the card (2026-12-12): an empty one goes
             rd: int32 = fat_rmdir(_pc(frel))

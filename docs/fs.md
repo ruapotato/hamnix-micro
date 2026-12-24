@@ -342,7 +342,12 @@ FAT and the file's directory entry are never written for it**, so a power
 cut during a write into `/n/card` cannot touch the FAT either. (Do not
 change `hamnix.fs` from a PC while it is in the device; a PC that
 defragments or rewrites the card moves it, which is fine while the card is
-out.)
+out.) While it is mounted at `/n/card` the device itself refuses
+to remove `/sd/hamnix.fs` or to open it for writing through `/sd`
+(2026-12-24: "hamnix.fs is mounted at /n/card"; `echo hmfs unmount >
+/dev/sd/ctl` first): until then `rm /sd/hamnix.fs`, or a PC deleting the
+file through MTP, freed its clusters while the mounted hmfs went on
+writing them, into whatever files were made on the card next.
 
 At boot, and whenever a card is put in, `/sd/hamnix.fs` is mounted if it
 holds an hmfs (`sd: /sd/hamnix.fs is an hmfs: mounted at /n/card, N KB

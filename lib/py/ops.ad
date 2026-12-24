@@ -2015,6 +2015,20 @@ def py_inplace(op: int32, a: uint32, b: uint32) -> uint32:
             if py_dict_update(a, b) == 0:
                 return 0
             return a
+        if (t == PT_LIST and op == O_MUL) or (t == PT_BARR and (op == O_ADD or op == O_MUL)):
+            # `l *= n`, `buf += data`, `buf *= n` change the object itself,
+            # as `l += x` does: every other name of it sees the change.
+            # (They made a new object, so `buf += data` in a function left
+            # the caller's bytearray as it was.)  The result is made as
+            # for `*` and `+`, and the object takes its storage.
+            r2: uint32 = py_binop(op, a, b)
+            if r2 == 0:
+                return 0
+            if (r2 & 1) == 0 and py_tag(r2) == t:
+                py_w(cast[uint64](a) + 8, py_r(cast[uint64](r2) + 8))
+                py_w(cast[uint64](a) + 12, py_r(cast[uint64](r2) + 12))
+                return a
+            return r2
     return py_binop(op, a, b)
 
 

@@ -39,7 +39,7 @@ from board.config import P9C_MSIZE, TMPFS_MAX_FILES, VFS_DIRBUF
 from fs.hvfs import fat_mounted
 from kernel.block.blk import blkdevs, register_blockdev, blk_write_sectors, blk_quiesce, blk_unlock_fn, blk_set_capacity
 from fs.hvfs import card_quiesced
-from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2
+from tests.kt_fatcard import fc_m_reads, fc_m_reads2, fc_read_fresh, fc_m_appends, fc_m_trunc, fc_m_first, fc_m_df, fc_end, fc_sane, fc_m_trunc2, fc_cuts
 from kernel.sched.core import sched_set_prio
 from fs.hvfs import fs_lock
 from fs.hvfs import vfs_bind, vfs_unmount, vfs_nslabel, vfs_ns_split, vfs_stat, vfs_chdir
@@ -2555,6 +2555,12 @@ def test_fat_card():
     tr: uint64 = fc_m_trunc2()
     printk1("   fat card: a 62 MB file opened for writing anew (2,000 clusters freed): %d commands\n", tr)
     check(cast[uint32](tr != 0 and tr <= 200), "fat card: a large file cut off or removed costs commands by the FAT sector, not five a cluster (2,000 clusters: at most 200)")
+    tried: Array[1, uint32]
+    c0: uint32 = fc_cuts(0, &tried[0])
+    t0: uint32 = tried[0]
+    c1: uint32 = fc_cuts(1, &tried[0])
+    printk4("   fat card: the power cut in each write of a file opened anew: %d cuts, %d left its entry on free clusters; of a file removed: %d cuts, %d\n", cast[uint64](t0), cast[uint64](c0), cast[uint64](tried[0]), cast[uint64](c1))
+    check(cast[uint32](c0 == 0 and c1 == 0 and t0 >= 4 and tried[0] >= 3), "fat card: a power cut while a file is cut off or removed never leaves a directory entry on clusters the FAT calls free")
     check(fc_end(), "fat card: the RAM disk's volume is mounted again")
 
 

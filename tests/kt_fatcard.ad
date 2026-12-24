@@ -451,3 +451,34 @@ def fc_m_trunc2() -> uint64:
     if fc_big_size() != 0 or fc_fat(fc_big_first(), 0) != FC_EOC:
         return 0
     return n
+
+
+# The power cut in each write command of one operation on BIG.BIN (300
+# clusters): op 0 opens it for writing anew, op 1 removes it.  After each
+# cut the card is looked at as the next boot finds it: a directory entry
+# that is still there must not name a cluster the FAT calls free (the next
+# file made would get the cluster, and two files would share it).  The
+# number of cuts that left one; tried[0]: the cuts made.
+def fc_cuts(op: uint32, tried: Ptr[uint32]) -> uint32:
+    bad: uint32 = 0
+    n: uint64 = 1
+    tried[0] = 0
+    while n < 5000:
+        if fc_card(303, 303, 0xFFFFFFFF, 3, 300) != 0:
+            return 9999
+        fc_cut = n
+        if op == 0:
+            fat_create("BIG.BIN")
+        else:
+            fat_delete("BIG.BIN")
+        if fc_off == 0:
+            return bad                  # the operation took fewer writes: all were cut
+        fc_off = 0
+        fc_cut = 0
+        tried[0] = tried[0] + 1
+        _fc_get(FC_DATA, &fc_sec[0])
+        if fc_sec[0] == 66:             # 'B': the entry is there
+            if fc_fat(fc_big_first(), 0) == 0:
+                bad = bad + 1
+        n = n + 1
+    return 9998

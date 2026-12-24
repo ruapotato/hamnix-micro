@@ -1560,7 +1560,11 @@ A file cut off or removed is freed a FAT sector at a time (three commands
 for 128 clusters that lie together; five a cluster until then: 10,074
 commands for a 62 MB file on the model, now 122, and on the Teensy `rec`
 lost the first 0.7 s of a recording while the file it wrote over was
-freed).
+freed). The directory entry is changed before the old clusters are freed,
+so a power cut in between leaves clusters that belong to no file (a PC's
+fsck gives them back), not an entry on clusters the next file would be
+given too (the other way round until then: 600 of the 668 moments of a
+file opened anew on the model).
 **The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so

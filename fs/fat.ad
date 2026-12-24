@@ -1810,11 +1810,15 @@ def _fat_create_op(path: Ptr[char]) -> int32:
         if _fat_zero_cluster(new_cluster) != 0:
             _fat_set_cluster(new_cluster, 0)
             return -1
-        if ex_clu >= 2:
-            _fat_free_chain(ex_clu)
+        # The entry first, then the old chain freed (2026-12-24; the other
+        # way round until then): a power cut between the two leaves
+        # clusters that belong to no file, which a PC's fsck gives back,
+        # not an entry on clusters the next file made would be given too.
         if _fat_write_dir_entry(ex_lba, ex_off, &_fd_name83[0], 0x20, new_cluster, 0) != 0:
             _fat_set_cluster(new_cluster, 0)
             return -1
+        if ex_clu >= 2:
+            _fat_free_chain(ex_clu)
         return 0
     if _fat_leaf_needs_lfn(&leaf[0]) != 0:
         if _fat_long_name_ok(&leaf[0]) == 0:
@@ -2091,10 +2095,11 @@ def _fat_write_op(path: Ptr[char], src: Ptr[uint8], pos: uint64,
 
 
 def _fat_drop_entry(d_lba: uint64, d_off: uint64, first: uint64) -> int32:
-    # The entry _fat_find_leaf found last goes: its cluster chain is freed,
-    # its long-name slots and its 8.3 entry are marked deleted (0xE5).
-    if first >= 2:
-        _fat_free_chain(first)
+    # The entry _fat_find_leaf found last goes: its long-name slots and
+    # its 8.3 entry are marked deleted (0xE5), then its cluster chain is
+    # freed (2026-12-24: the chain went first until then, and a power cut
+    # after it left an entry on free clusters; now it leaves clusters that
+    # belong to no file).
     # The long-name slots go with the entry (left behind they would be
     # bound to whatever entry a later create puts after them)
     li: uint64 = 0
@@ -2110,8 +2115,11 @@ def _fat_drop_entry(d_lba: uint64, d_off: uint64, first: uint64) -> int32:
                         &fat_sector_buf[0]) != 0:
         return -1
     fat_sector_buf[d_off] = 0xE5
-    return _fat_wsec(fat_blockdev_slot, d_lba, 1,
-                             &fat_sector_buf[0])
+    if _fat_wsec(fat_blockdev_slot, d_lba, 1, &fat_sector_buf[0]) != 0:
+        return -1
+    if first >= 2:
+        return _fat_free_chain(first)
+    return 0
 
 
 def fat_delete(path: Ptr[char]) -> int32:

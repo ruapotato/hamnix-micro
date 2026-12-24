@@ -123,10 +123,11 @@ name it after the address (`connect 192.168.7.1!22 nd12.1`); netd takes the
 end and removes the name. The bytes then travel on that pipe pair as
 frames: a type byte, a 2-byte length, the payload. netd to program: `d`
 data, `h` the peer is done (FIN), `x` an error (its text); program to netd:
-`d` data, `k` credit (2 bytes), `h` done sending. A pipe holds 1 KiB, and
+`d` data, `k` credit (2 bytes), `h` done sending. A pipe holds 4 KiB, and
 netd never waits on one: it writes no more than the credit the reader has
-given back (the pipe's 1024 bytes to start with; `lib/net/dial.ad` returns
-credit for every 512 bytes it reads). Reading what a program writes is
+given back (the pipe's 4096 bytes to start with; `lib/net/dial.ad` returns
+credit for every 2048 bytes it reads; a quarter of that until 2026-12-24,
+from when a pipe held 1 KiB: one frame, then a wait). Reading what a program writes is
 limited the other way, by room in the TCP send buffer, which is how a
 program that writes too fast is held: its write waits. What it wrote is
 taken when the buffer has room for a quarter of its size, or for the whole
@@ -648,7 +649,10 @@ USER] [USER@]ADDRESS [COMMAND]`.
   a prompt: handbook 8.6d), `exec` (`hamsh -c COMMAND`, which prints nothing of its
   own), `signal` and Ctrl-C in the data (both interrupt what the session's
   shell runs: a note to each of its children), `exit-status` sent when the
-  shell ends. A connection that ends while the shell still runs (the PC's
+  shell ends. The channel's window is 2 MB in packets of up to 4096 bytes
+  (2048 and 1024 until 2026-12-24: the peer waited for a window adjust
+  after every kilobyte), the shell's output goes in packets of up to 4000.
+  A connection that ends while the shell still runs (the PC's
   ssh killed, the link gone, the channel closed) gives the note `hangup`
   to everything the shell started, its children and theirs, and to the
   shell, as a closing terminal does (since 2026-12-24, emulator only;

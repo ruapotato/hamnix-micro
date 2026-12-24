@@ -92,8 +92,17 @@ M_CH_REQUEST: uint32 = 98
 M_CH_SUCCESS: uint32 = 99
 M_CH_FAILURE: uint32 = 100
 
-LWIN: uint32 = 2048             # the window we give the peer
-LPKT: uint32 = 1024             # the largest data packet we take
+# The channel's window and packet size.  What arrives is used as it comes
+# (written to the shell's pipe, which holds the sender back through TCP
+# when it is full), so the window costs no memory: 2 MB, OpenSSH's own,
+# adjusted every megabyte.  A packet is as large as the receive buffer
+# takes (OpenSSH offers 32 KB; rb is 4400 bytes).  Until 2026-12-24 the
+# window was 2048 bytes in packets of 1024, adjusted every 1024: the peer
+# never had more than 2 KB on its way and waited for a message back after
+# every kilobyte (114 to 290 KB/s on the Teensy's USB link, 2026-12-24).
+LWIN: uint32 = 0x200000         # the window we give the peer
+LPKT: uint32 = 4096             # the largest data packet we take
+OPKT: uint32 = 4000             # the most of the shell's output in one packet of ours
 RBMAX: uint32 = 4400
 
 nc: NetConn
@@ -101,7 +110,8 @@ server: uint32 = 0
 rb: Array[4400, uint8]
 rbn: uint32 = 0
 rneed: uint32 = 0
-ob: Array[1300, uint8]
+ob: Array[4400, uint8]
+pb: Array[4000, uint8]          # pump_shell's piece of the shell's output (OPKT)
 on_: uint32 = 0                 # payload bytes in ob (from ob[5])
 kin: Array[64, uint8]
 kout: Array[64, uint8]
@@ -870,14 +880,14 @@ def pump_shell() -> uint32:
     m: uint32 = rwin
     if m > rmax:
         m = rmax
-    if m > 1000:
-        m = 1000
+    if m > OPKT:
+        m = OPKT
     if pty != 0:
         m = m / 2                           # room for CR before LF
     if m == 0:
         return 0
-    b: Array[1000, uint8]
-    r: int64 = sys_read_nb(shout, &b[0], cast[uint64](m))
+    b: Ptr[uint8] = &pb[0]
+    r: int64 = sys_read_nb(shout, b, cast[uint64](m))
     if r == 0:
         return 0
     if r < 0:

@@ -325,11 +325,37 @@ def fat_init(slot: int32) -> int32:
     fat_data_start_lba   = fat_fat_start_lba \
                          + fat_num_fats * fat_sectors_per_fat
 
+    # Is this a FAT32 volume the driver can use?  (2026-12-24: until then
+    # every field was believed: a boot sector with 0 sectors a cluster, no
+    # FAT, a root directory outside the volume, or a FAT16 volume's, was
+    # mounted and written to.)  A cluster is a power of two of sectors;
+    # there are reserved sectors, one or two FATs of some size, data after
+    # them on the device, and the root directory in it; FAT12 and FAT16
+    # say their FAT's size at 22 and their root directory's at 17, FAT32
+    # has 0 there.
+    spc: uint64 = fat_sectors_per_clu
+    why: Ptr[uint8] = cast[Ptr[uint8]](0)
     fat_clu_end = 0
-    if fat_sectors_per_clu != 0:
+    if _read_u16_le(cast[Ptr[uint8]](cast[uint64](p) + 22)) != 0 or _read_u16_le(cast[Ptr[uint8]](cast[uint64](p) + 17)) != 0:
+        why = "a FAT12 or FAT16 volume; format it FAT32"
+    elif spc == 0 or spc > 128 or (spc & (spc - 1)) != 0:
+        why = "its sectors per cluster are no power of two up to 128"
+    elif fat_reserved_sectors == 0 or fat_num_fats == 0 or fat_num_fats > 2 or fat_sectors_per_fat == 0:
+        why = "no reserved sectors, or no FAT, or more than two"
+    elif fat_data_start_lba >= blk_capacity_sectors(slot):
+        why = "its FATs do not fit on the device"
+    else:
         fat_clu_end = _fat_total_clusters() + 2
         if fat_clu_end > fat_sectors_per_fat * (SECTOR_SIZE / 4):
             fat_clu_end = fat_sectors_per_fat * (SECTOR_SIZE / 4)
+        if _fat_clu_ok(fat_root_cluster) == 0:
+            why = "its root directory is not in the volume"
+    if cast[uint64](why) != 0:
+        printk1("fat: the boot sector describes no FAT32 volume this system can use: %s\n", cast[uint64](why))
+        fat_blockdev_slot = -1
+        fat_clu_end = 0
+        _fat_bufs_free()
+        return -1
 
     _fat_fsinfo_read(cast[uint64](_read_u16_le(cast[Ptr[uint8]](cast[uint64](p) + 48))))
 

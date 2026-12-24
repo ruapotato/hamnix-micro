@@ -554,3 +554,49 @@ def fc_wild_chains() -> uint32:
     if _fc_far_ok() == 0 or fc_wild != 0 or r != 0 or gone != 0xE5:
         bad = bad | 16
     return bad
+
+
+# Boot sectors that are no FAT32 volume this driver can use: a bit for each
+# one that was mounted all the same.
+#   1 0 sectors a cluster     2 3 sectors a cluster (no power of two)
+#   4 no FAT                  8 a FAT of 0 sectors
+#  16 the root directory at cluster 0      32 ... past the volume
+#  64 no reserved sectors (the FAT would begin in the boot sector)
+# 128 FAT16's sectors-per-FAT field set (a FAT12 or FAT16 volume)
+# 256 FATs larger than the card           512 a volume that ends before its data begins
+def fc_boots() -> uint32:
+    bad: uint32 = 0
+    v: uint32 = 0
+    while v < 10:
+        if fc_card(3, 3, 0xFFFFFFFF, 0, 0) != 0:
+            return 0x8000
+        if v == 0:
+            fc_poke8(0, 13, 0)
+        elif v == 1:
+            fc_poke8(0, 13, 3)
+        elif v == 2:
+            fc_poke8(0, 16, 0)
+        elif v == 3:
+            fc_poke32(0, 36, 0)
+        elif v == 4:
+            fc_poke32(0, 44, 0)
+        elif v == 5:
+            fc_poke32(0, 44, FC_FAR)
+        elif v == 6:
+            fc_poke8(0, 14, 0)
+        elif v == 7:
+            fc_poke8(0, 22, 0x20)
+        elif v == 8:
+            fc_poke32(0, 36, 0x7FFFFFFF)
+        else:
+            fc_poke32(0, 32, 1000)
+        if fc_mount() == 0:
+            bad = bad | (1 << v)
+            # ... and used: a walk that must come back
+            t: uint64 = 0
+            f: uint64 = 0
+            fat_df(&t, &f)
+            fat_create("A.TXT")
+            fat_delete("A.TXT")
+        v = v + 1
+    return bad

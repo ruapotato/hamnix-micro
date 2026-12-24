@@ -1569,7 +1569,11 @@ the card that is no cluster of the volume (a 0 in a chain, a number past
 the end, in a directory entry or the FAT) ends the chain for a read and is
 never written at; a file with such a chain is not written to (`fat: the
 file's cluster chain is broken`), and can be removed. Until then a write
-to such a file could land in the FAT's own sectors.
+to such a file could land in the FAT's own sectors. A boot sector that
+describes no FAT32 volume (a cluster of 0 sectors or no power of two, no
+FAT, FATs past the card, a root directory outside the volume, a FAT12 or
+FAT16 volume) is refused with the reason in `/dev/kmesg`; every field was
+believed until then.
 **The home directory lives here**
 on a board without a flash file system (the Teensy 4.1): at boot the
 kernel makes `/sd/home` if the card has none and binds it over `/home`, so

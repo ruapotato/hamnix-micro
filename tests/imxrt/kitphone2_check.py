@@ -228,6 +228,16 @@ def main(fdir, font, shell, mlog, audio):
     runs = len(re.findall('1+', ''.join('1' if a > 2000 else '0' for a in b5)))
     check(fs == 22050 and runs >= 2 and max(amps('ring-file', 1175) + [0]) < ring_amp / 8,
           'a call rings with the file: the output at the file\'s %d Hz, its 500 Hz tone %d times in 4 s (played again after a second of silence; amplitude up to %.0f), none of the built-in notes' % (fs, runs, max(b5 + [0])))
+    # ---- a call that waits
+    w4 = amps('wait-soft', 440, 50)
+    wait_amp = max(w4 + [0])
+    f = frame('p2-waiting')
+    n4 = len([a for a in w4 if a > 100])
+    check(n4 >= 2 and ring_amp > 0 and wait_amp < 0.45 * ring_amp and max(amps('wait-soft', 1175, 50) + [0]) < wait_amp / 4,
+          'a call that waits beside a call: soft 440 Hz notes in what the sound output sent (in %d windows of 50 ms, amplitude up to %.0f, the ring\'s was %.0f: the call\'s sound is on and the mixer turns down what else plays), and no note of the ring' % (n4, wait_amp, ring_amp))
+    if f:
+        check(cen(f, 0, 320, 160, 'Call waiting', DIM), '... on the "Call waiting" screen')
+
     # ---- sixteen cards
     f = frame('p2-cards')
     g = frame('p2-card-app')

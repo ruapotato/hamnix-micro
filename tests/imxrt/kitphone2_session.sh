@@ -221,6 +221,22 @@ sh 'sleep 4'
 seg ring-file
 touch_ tap 88 402                       # Decline
 callis idle
+# ---- a call that waits beside a call: a softer sound than the ring
+sh 'echo dial 5550199 > /phone/ctl'
+callis dialing
+modem remote answer
+callis active
+sh 'sleep 1; echo capture on > /dev/model/audio'
+modem ring +15550007004
+sh 'sleep 5.5'
+seg wait-soft
+frame p2-waiting
+touch_ tap 88 402                       # Decline: the one that waits
+mlog '^chld 0$'
+sh 'echo hangup > /phone/ctl'
+callis idle
+sh 'sleep 1'
+home
 # ---- every app open and six terminals: sixteen cards; the middle one tapped
 # at its left, over the neighbour it covers (a tap in its middle found it
 # on the base too: which card is on top is what the overrun spoilt)

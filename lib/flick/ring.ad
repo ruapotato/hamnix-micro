@@ -3,13 +3,15 @@
 # Hamnix Micro -- how a call that comes in sounds in flick (docs/phone.md 6,
 # docs/flick-micro.md 6e).  flick calls rg_tick every turn of its loop with
 # what is on the screen: no call's screen (RG_NONE), a call that rings
-# (RG_RING).
+# (RG_RING), or one that waits beside the call that is up (RG_WAIT).
 #
 #   rg_tick(ms, kind)   the sound of the call's screen that is up: the
 #                       ring, a burst of notes every two seconds
 #                       (lib/flick/media.ad, md_ring: mixed over what
 #                       plays), or the ring tone's file played again and
-#                       again, a second between
+#                       again, a second between; for a call that waits
+#                       two soft notes every four seconds (md_wait),
+#                       whatever the ring tone is
 #   rg_hush()           this call's sound stops and stays off, the call
 #                       rings on: a key, or a touch beside the buttons, on
 #                       the call's screen.  rg_quiet says so (the screen
@@ -28,7 +30,7 @@
 #   rg_choose(i)        file i (-1: the notes) is the ring tone from now on,
 #                       and is played once, to hear it
 
-from lib.flick.media import md_ring, md_play, md_kill
+from lib.flick.media import md_ring, md_wait, md_play, md_kill
 
 extern def sys_open(path: Ptr[char]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -42,6 +44,7 @@ extern def sys_waitpid_nb_raw(pid: int32, flags: int64) -> int64
 
 RG_NONE: uint32 = 0
 RG_RING: uint32 = 1
+RG_WAIT: uint32 = 2
 
 rg_kind: uint32 = 0                 # what rg_tick was last told
 rg_quiet: uint32 = 0                # this call's sound was silenced
@@ -81,6 +84,12 @@ def rg_tick(ms: uint64, kind: uint32):
             rg_pid = -1                 # (the settings' one play of a tone has ended)
         return
     if rg_quiet != 0:
+        return
+    if kind == RG_WAIT:
+        # softer and rarer than the ring: the user is on a call
+        if ms >= rg_at:
+            rg_at = ms + 4000
+            md_wait()
         return
     if rg_tone[0] != 0:
         if rg_pid > 0:

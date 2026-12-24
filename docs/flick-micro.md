@@ -1214,6 +1214,14 @@ screen.)
   settings list the notes and the card's two files; "Beep 500.wav"
   chosen: the file names it; a call: the output runs at the file's 22050
   Hz and its 500 Hz tone comes twice in 4 s, none of the notes.
+- **A softer sound for a call that waits** (2026-12-24; emulator only).
+  A second call beside the call rang as a call does, into the ear of
+  whoever was on the call. Now: two notes of 440 Hz, 100 ms each and 100
+  ms apart, at less than a third of the ring's level (2500 of 32768
+  against 9000), every four seconds (`md_wait` in `lib/flick/media.ad`);
+  never the ring tone's file. Tested in `kitphone2`: with a call up and a
+  second one waiting, the 440 Hz notes are in what the sound output sent,
+  at under 45 % of the ring's measured amplitude, and no note of the ring.
 - **Limits.** One waiting
   call. A character outside the font is a box (it is whole in
   `/phone/sms/log` and at the other end).
@@ -1223,7 +1231,11 @@ screen.)
   conversations (24), eight messages of 600 bytes, 32 calls, the contacts
   file (2 KB), the text being written. The glyphs for Latin-1 and the
   signs: 1.6 KB of the kernel's flash. No kernel heap; one more open file
-  while phoned runs (`/phone/call`).
+  while phoned runs (`/phone/call`). On 2026-12-24, with the lists that
+  follow the finger, Contacts, drafts and the ring (and the review's six
+  fixes): 178,846 bytes of code (163,026 before), 68,912 of data and
+  tables (66,176); flick's block in the kit emulator is 81,920 bytes as
+  before.
 
 Tested in `kitphone` (`tests/imxrt/kitphone.sh`, 126 checks in
 `kitphone_check.py`; the list of 2026-12-15 in [`phone.md`](phone.md) 9): the two tiles; the keypad, a number typed and

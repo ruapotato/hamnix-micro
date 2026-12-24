@@ -44,8 +44,9 @@
 #  9f2. flick as a phone driven as an impatient user drives it: Ctrl-C in
 #      its terminal, a terminal closed over a running program, a call that
 #      comes in under a finger, a message that arrives in the conversation
-#      on the screen, every app open at once, a touch after flick has died
-#                                                             (kitphone2.sh)
+#      on the screen, every app open at once, a touch after flick has died;
+#      lists under the finger, Contacts, a draft, the ring silenced, a ring
+#      tone from a file, a waiting call's notes                (kitphone2.sh)
 #  9j. a call's sound: that system with phoned and the emulated EG25-G
 #      on /dev/eia2 and on the SAI2 model of its PCM pins: AT+QDAI set,
 #      the sound each way at its rate and level with the clocks apart,

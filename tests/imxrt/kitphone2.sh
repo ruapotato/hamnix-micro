@@ -8,9 +8,8 @@
 # (tests/imxrt/kitphone2_session.sh): Ctrl-C in flick's terminal and a
 # terminal closed over a running program, a call that comes in under a
 # finger, a message that arrives in the conversation on the screen, every
-# app open at once, a touch after flick has died; and what Phone and Messages
-# learnt that day (lists that follow the finger, Contacts, drafts, the ring
-# silenced, a ring tone from a file).
+# app open at once, a touch after flick has died; and what Phone and
+# Messages learnt that day (lists that follow the finger).
 # tests/imxrt/kitphone2_check.py looks at the frames and the transcript.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."

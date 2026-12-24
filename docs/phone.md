@@ -602,7 +602,9 @@ section 6e has the layout and the pictures. Both are files' users: they read
 - **A second call while one is up** takes the screen the same way: "Call
   waiting", the caller, whom the call is with, **Decline** and **End +
   answer** (the call that is up is ended and the other taken: this side
-  holds none).
+  holds none). It does not ring: two soft notes (440 Hz, 100 ms each, at
+  less than a third of the ring's level) every four seconds, whatever the
+  ring tone is; silenced as the ring is.
 - **A call behind another screen.** Closing the Phone app, or going home,
   does not end a call, and the call's own screen says so. While a call is
   up and anything else is in front, the **whole status bar is green**:
@@ -937,9 +939,7 @@ the message store reused before its clearing was confirmed.
   the application note at hand does not have; assisted start (the note's
   `AT+QGPS=2` and its SUPL and XTRA commands), the speed and course the
   line also carries, the system's clock from the satellites, a map.
-- **flick**: conference calls and holding a call, a softer sound for a
-  call that waits (it rings as a call does).
-- **phoned ends on a 9P message whose size field is impossible** (under 7 or over 1056 bytes: the stream cannot be found again after it), as netd does: whoever may open `/srv/phone` (its poster's user, [`users.md`](users.md)) can end it that way, and the boot shell starts it again. Messages that are only wrong inside (too short for their type, a walk of more than 16 names) are answered with an error since 2026-12-24; until then 200 names walked ended phoned with a fault.
+- **flick**: conference calls and holding a call.
 - **A modem that restarts is set up twice** where its SMS commands were
   refused the first time (section 4): `modem starting` shows for a second
   or two more, and a call is refused in that time.
@@ -967,6 +967,8 @@ clock and the modem's lines in it:
 | `phone`, `sms` | 3.1 KB, 3.7 KB | while they run |
 | flick: Phone, Messages, the ring | 26.3 KB (its code 115,530 -> 141,784 bytes; 16.7 KB of it on 2026-12-14) | 15.1 KB of its data (24 conversations, eight messages of 600 bytes, 32 calls, the contacts file, the text being written; 4.0 KB on 2026-12-14); one more open file (`/phone/call`) |
 | six icons | 2.9 KB in the kernel's flash | |
+| flick on 2026-12-24: the lists that follow the finger, Contacts, drafts, the ring (silenced, from a file, the waiting call's notes), six fixes | 15.8 KB (its code 163,026 -> 178,846 bytes: the fixes and the lists 3.6, Contacts 6.9, drafts and the silenced ring 2.1, the ring tone and its settings 3.0, the waiting call's notes 0.4) | 2.7 KB of its data (66,176 -> 68,912 bytes: the drafts file 1.0 KB, the ring tone's names and path 0.7, Contacts' places and form 0.6, the lists 0.3); while a call rings with a file, a `play` process |
+| two icons more (`users`, `settings` at 16 pixels) | 0.6 KB in the kernel's flash | |
 
 The image grew by 69 KB on 2026-12-14 (2,224,116 -> 2,293,188 bytes of
 the 8 MB) and is 2,331,700 bytes on 2026-12-15 (39 KB more: the line's

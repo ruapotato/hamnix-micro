@@ -21,6 +21,7 @@
 #   md_probe(path)      the length (and tags) of an MP3 or WAV file: md_pr
 #   md_chime()          a notification's sound, mixed over what plays
 #   md_ring()           a burst of the ring of a call that comes in
+#   md_wait()           the softer sound of a call that waits beside a call
 
 from lib.flick.sb import put_u, put_s, slen
 from lib.mp3.probe import Mp3Probe, mp3_probe
@@ -238,6 +239,47 @@ def md_ring():
                 n = n + 1
             sys_write(fd, cast[Ptr[uint8]](&md_cbuf[0]), cast[uint64](k) * 4)
         note = note + 1
+    sys_close(fd)
+
+
+# A call that waits beside the call that is up: two short low notes, 440
+# Hz, 100 ms each and 100 ms apart, at two thirds of the ring's level (6000
+# of 32768; the ring's notes are 9000), at 16 kHz (4800 frames: they fit a
+# stream's ring); flick writes them every four seconds while the call
+# waits: a sixth of the ring's sound in a given time, and lower.  With the
+# call's sound on, the mixer turns them down with everything else that
+# plays (`call duck`, docs/audio.md A.13), as it did the ring.
+def md_wait():
+    md_ctl("rate 16000 mix")
+    fd: int32 = sys_open_mode("/dev/audio", 1)
+    if fd < 0:
+        return
+    w: float32 = 6.2831853 * 440.0 / 16000.0
+    c2: float32 = 2.0 * (1.0 - w * w / 2.0 + w * w * w * w / 24.0)
+    part: uint32 = 0
+    while part < 3:
+        s1: float32 = 0.0
+        s0: float32 = w - w * w * w / 6.0 + w * w * w * w * w / 120.0     # sin(w)
+        env: float32 = 0.0
+        n: uint32 = 0
+        while n < 1600:
+            k: uint32 = 0
+            while k < 256 and n < 1600:
+                if n < 80:
+                    env = env + 6000.0 / 80.0   # 5 ms up
+                elif n >= 1520:
+                    env = env - 6000.0 / 80.0   # 5 ms down to nothing
+                v: int32 = cast[int32](s1 * env)
+                if part == 1:
+                    v = 0                       # the 100 ms between the two
+                md_cbuf[k] = (cast[uint32](v) & 0xFFFF) | (cast[uint32](v) << 16)
+                s2: float32 = c2 * s0 - s1
+                s1 = s0
+                s0 = s2
+                k = k + 1
+                n = n + 1
+            sys_write(fd, cast[Ptr[uint8]](&md_cbuf[0]), cast[uint64](k) * 4)
+        part = part + 1
     sys_close(fd)
 
 

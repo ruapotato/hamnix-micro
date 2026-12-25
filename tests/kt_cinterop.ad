@@ -9,7 +9,7 @@
 #     talking to an emulated sensor on the software I2C bus; its platform layer
 #     is Adder code that the C driver calls.
 
-from kernel.sched.core import sched_now
+from kernel.sched.core import sched_now, thread_sleep
 from drivers.i2c.bus import i2c_attach, i2c_detach, i2c_transfers
 from drivers.i2c.sht4x_model import fk_cmd, fk_t, fk_rh, fk_serial, fk_bad_crc, fk_resets, fk_writes, fk_reads, fk_crc, fk_write, fk_read
 from drivers.i2c.sensirion_hal import hal_sleep_usec_total, hal_calls
@@ -125,6 +125,10 @@ def ci_sht_measure() -> uint32:
     fk_t = 0x6666                   # 25.0 C by the data sheet
     fk_rh = 0x8000                  # 56.5 %RH
     us0: uint64 = hal_sleep_usec_total
+    # from a tick's edge (tests/ktest_main.ad tick_edge): the driver writes
+    # its command to the sensor before it sleeps its 10 ms, and a tick that
+    # fell between the clock's reading and that sleep made the 10 below 11
+    thread_sleep(1)
     t0: uint64 = sched_now()
     rc: int32 = cast[int32](sht4x_measure_high_precision(&ci_t[0], &ci_rh[0]))
     ci_dt = sched_now() - t0

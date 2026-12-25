@@ -75,6 +75,9 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import modemdata    # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import smspdu  # noqa: E402
 
 # What differs by vendor.  Everything here is to be confirmed against the
@@ -214,6 +217,13 @@ class Modem:
         self.sms_ready = True           # (it has been up for a while: only a restart makes the SMS commands wait)
         self.buf = bytearray()
         self.entry = None               # (kind, arg) while a +CMGS body is typed
+        # mobile data (modemdata.py; docs/phone.md 10a): the multiplexer once AT+CMUX was taken
+        self.mux = None
+        self.mux_next = False
+        self.cmux_refuse = False
+        self.ppp_auth = "chap"
+        self.ppp_cred = None
+        self.net = modemdata.Net(lambda p: None, self.log)
 
     # ---- settings a restart loses
     def reset_settings(self):
@@ -263,7 +273,9 @@ class Modem:
     def raw(self, data):
         if not self.powered or self.hung or self.booting:
             return
-        if self.fragment:
+        if self.mux is not None:
+            self.mux.at_out(data)       # in a frame of channel 1
+        elif self.fragment:
             for i in range(len(data)):
                 self.send_raw(data[i:i + 1])
         else:
@@ -319,6 +331,12 @@ class Modem:
         if self.asleep():
             self.log("asleep: %d bytes not taken" % len(data))
             return
+        if self.mux is not None:
+            self.mux.feed(data)         # frames: channel 1's bytes come back to feed_at
+            return
+        self.feed_at(data)
+
+    def feed_at(self, data):
         for b in data:
             if self.entry is not None:
                 if self.echo:
@@ -411,6 +429,13 @@ class Modem:
                 final = r
                 break
         self.answer(lines, final)
+        if self.mux_next:
+            # the OK to AT+CMUX went out as it is; from here on the line carries frames
+            self.mux_next = False
+            if final == "OK":
+                self.mux = modemdata.Mux(self)
+                self.mux.poll()
+                self.log("cmux on")
 
     def basic(self, c, lines):
         n = int(c[1:]) if c[1:].isdigit() else 0
@@ -470,7 +495,12 @@ class Modem:
             return None
         if name in ("+CPMS", "+CNMI", "+CMGL", "+CMGR", "+CMGD", "+CMGS") and not self.sms_ready:
             return self.err(cms=314)    # the SIM's messages are not ready yet (until SMS DONE): a guess at what the module says
-        if name == "+CMEE":
+        if name == "+CMUX":
+            # TS 27.007 5.7: mode 0 (basic) only, as the EC21 says of itself (docs/phone.md 10a)
+            if op != "=" or self.cmux_refuse or self.mux is not None or (a and a[0].strip() != "0"):
+                return self.err(cme=3)
+            self.mux_next = True
+        elif name == "+CMEE":
             if op == "=":
                 self.cmee = num(0)
             else:
@@ -1068,6 +1098,9 @@ class Modem:
         self.calls = []
         self.entry = None
         self.buf = bytearray()
+        if self.mux is not None:
+            self.mux.leave()            # a restart ends the multiplexer: the line is plain again
+        self.mux = None
         self.reset_settings()
         self.powered = True
         self.full_said = False
@@ -1300,6 +1333,24 @@ class Modem:
             self.ims = int(rest)
         elif c == "qdai":
             self.qdai_locked = rest.strip() == "lock"
+        elif c == "ppp":
+            a = rest.split()
+            if a[:1] == ["auth"]:
+                self.ppp_auth = a[1]
+            elif a[:1] == ["user"]:
+                self.ppp_cred = (a[1].encode(), a[2].encode()) if len(a) > 2 else None
+            elif self.mux is not None:
+                self.mux.command(["ppp"] + a)
+        elif c == "cmux":
+            self.cmux_refuse = rest.strip() == "refuse"
+        elif c == "net":
+            # net name NAME A.B.C.D: a DNS answer; net tcp A.B.C.D PORT HOSTPORT: a TCP
+            # address carried to 127.0.0.1:HOSTPORT of this PC
+            a = rest.split()
+            if a[0] == "name":
+                self.net.names[a[1].lower()] = a[2]
+            elif a[0] == "tcp":
+                self.net.tcp[(socket.inet_aton(a[1]), int(a[2]))] = ("127.0.0.1", int(a[3]))
         elif c == "profile":
             self.profile_name = rest.strip()
             self.p = PROFILES[self.profile_name]

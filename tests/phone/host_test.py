@@ -972,6 +972,44 @@ def fuzz(path, n):
           "each of %d messages out was sent once or said to have failed, no call left, the status the modem's (%d timeouts recovered from)" % (n, tot_h, tot_in, tot_out, tot_to))
 
 
+def mux(path):
+    """lib/phone/cmux.ad (TS 27.010's basic option; docs/phone.md 10a) against
+    the frames the emulated modem makes and takes (tests/phone/modemdata.py),
+    written apart from it."""
+    import modemdata as md
+    e = Eng(path)
+
+    def frames(data):
+        out = e.cmd("mux " + data.hex())
+        fs = [tuple(l.split(" ")[1:]) for l in out if l.startswith("f ")]
+        tail = [l for l in out if l.startswith("mux ")][0].split()
+        return fs, int(tail[1]), int(tail[2])
+    want, wire = [], b""
+    for dlci, cr, ctl, info in ((0, 1, 0x73, b""), (1, 0, 0xEF, b"\r\nOK\r\n"), (2, 0, 0xEF, bytes(range(127))), (2, 0, 0xEF, bytes((i * 7) & 255 for i in range(128))),
+                                (2, 0, 0xEF, bytes((i * 13) & 255 for i in range(256))), (0, 1, 0x1F, b""), (1, 0, 0xEF, b"\xf9\xf9\xf9")):
+        wire += md.frame(dlci, cr, ctl, info)
+        want.append((str(dlci), str(cr), str(ctl & 0xEF), str((ctl >> 4) & 1), str(len(info)), info.hex()))
+    got, bad, skipped = frames(wire)
+    check(got == want and bad == 0, "multiplexer: seven of the modem's frames on end (UA, DM, UIH of 0, 5, 127, 128 and 256 bytes, flags as data) are taken as they are (%d of %d)" % (len([1 for a, b in zip(got, want) if a == b]), len(want)))
+    e.cmd("muxreset")
+    got = []
+    for i in range(0, len(wire), 7):
+        got += frames(wire[i:i + 7])[0]
+    check(got == want, "multiplexer: the same bytes seven at a time: the same frames")
+    e.cmd("muxreset")
+    f = bytearray(md.frame(1, 0, 0xEF, b"hello"))
+    f[-2] ^= 1
+    got, bad, skipped = frames(bytes(f) + md.frame(1, 0, 0xEF, b"next"))
+    check(got == [("1", "0", "239", "0", "4", b"next".hex())] and bad == 1, "multiplexer: a frame with a wrong FCS is dropped and counted, the one behind it taken")
+    e.cmd("muxreset")
+    got, bad, skipped = frames(b"\r\nRDY\r\n\r\n+CFUN: 1\r\n")
+    check(got == [] and skipped == 19, "multiplexer: text where frames should be (a modem that restarted) is counted, byte by byte (%d)" % skipped)
+    mine = [e.cmd("muxf %d %d %d %s" % (d, c, k, i.hex()))[0].split()[1] for d, c, k, i in ((0, 1, 0x3F, b""), (1, 1, 0xEF, b"AT\r"), (2, 1, 0xEF, bytes(200)), (2, 1, 0x53, b""))]
+    theirs = [md.frame(0, 1, 0x3F).hex(), md.frame(1, 1, 0xEF, b"AT\r").hex(), md.frame(2, 1, 0xEF, bytes(200)).hex(), md.frame(2, 1, 0x53).hex()]
+    check(mine == theirs and mine[0] == "f9033f011cf9", "multiplexer: the frames this side makes (SABM of channel 0: f9 03 3f 01 1c f9; UIH of 3 and of 200 bytes; DISC) are the modem's own byte for byte")
+    e.close() if hasattr(e, "close") else None
+
+
 def main():
     path = sys.argv[1]
     n = 150
@@ -982,6 +1020,8 @@ def main():
         codec(path)
     if only in ("", "scen"):
         scenarios(path)
+    if only in ("", "mux"):
+        mux(path)
     for prof in ("generic", "simcom", "quectel"):
         core(path, prof)
     for prof in ("generic", "quectel"):

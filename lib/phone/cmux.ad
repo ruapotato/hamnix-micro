@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- the multiplexer of 3GPP TS 27.010 (GSM 07.10), basic
+# option: several channels on the modem's one serial line, so that AT
+# commands and a data connection run side by side (docs/phone.md 10a).
+#
+# No input or output of its own, as lib/phone/at.ad: bytes in, frames
+# out; phoned (user/progs/phoned.ad) owns the line and decides what the
+# channels are.  A frame:
+#
+#   F9  address  control  length  information ...  FCS  F9
+#
+#   address   DLCI << 2 | C/R << 1 | 1      (this side opened the
+#             multiplexer: its commands have C/R 1, its answers 0)
+#   control   SABM 2F, UA 63, DM 0F, DISC 43, UIH EF; | 10 with the P/F bit
+#   length    n << 1 | 1, or two bytes (n << 1, n >> 7) from 128 bytes on
+#   FCS       FF - CRC-8 (x^8 + x^2 + x + 1, reflected) of address,
+#             control and length (UIH: not of the information)
+#
+# Channel 0 is the multiplexer's own: its UIH frames carry commands
+# (type, length, value), of which this side sends MSC (a channel's V.24
+# lines: "ready") and CLD (close down), and answers what the modem sends.
+#
+# Names here start with cx_: an Adder program is one name space.
+
+CX_FLAG: uint8 = 0xF9
+CX_SABM: uint32 = 0x2F
+CX_UA: uint32 = 0x63
+CX_DM: uint32 = 0x0F
+CX_DISC: uint32 = 0x43
+CX_UIH: uint32 = 0xEF
+CX_PF: uint32 = 0x10
+CX_N1: uint32 = 127                 # the most information in a frame this side sends (the modem's default)
+CX_RMAX: uint32 = 256               # ... and takes (127 was asked of the modem)
+
+# the frame that cx_rx finished last
+cx_dlci: uint32 = 0
+cx_ctl: uint32 = 0                  # its control byte without the P/F bit
+cx_pf: uint32 = 0
+cx_cr: uint32 = 0
+cx_len: uint32 = 0
+cx_info: Array[256, uint8]
+cx_bad: uint32 = 0                  # frames dropped (a wrong FCS, too long, no closing flag)
+cx_skipped: uint32 = 0              # bytes between frames that were no flags, since the last good frame
+                                    # (text: a modem that restarted speaks plainly again)
+
+_st: uint32 = 0                     # 0 looking for a flag, 1 address, 2 control, 3 length, 4 length's second byte, 5 information, 6 FCS, 7 closing flag
+_adr: uint8 = 0
+_ctl: uint8 = 0
+_l1: uint8 = 0
+_l2: uint8 = 0
+_two: uint32 = 0
+_n: uint32 = 0
+_got: uint32 = 0
+
+
+def cx_reset():
+    _st = 0
+    cx_bad = 0
+    cx_skipped = 0
+
+
+def _crc(c: uint32, b: uint8) -> uint32:
+    c = c ^ cast[uint32](b)
+    k: uint32 = 0
+    while k < 8:
+        if (c & 1) != 0:
+            c = (c >> 1) ^ 0xE0
+        else:
+            c = c >> 1
+        k = k + 1
+    return c
+
+
+# The FCS of a frame's address, control and length bytes.
+def cx_fcs(adr: uint8, ctl: uint8, l1: uint8, l2: uint8, two: uint32) -> uint8:
+    c: uint32 = _crc(0xFF, adr)
+    c = _crc(c, ctl)
+    c = _crc(c, l1)
+    if two != 0:
+        c = _crc(c, l2)
+    return cast[uint8](0xFF - c)
+
+
+# Bytes of the line: taken until a frame is whole.  Returns how many were
+# taken; done[0] is 1 when cx_dlci, cx_ctl, cx_pf, cx_cr, cx_len and
+# cx_info hold a frame (call again with the rest).
+def cx_rx(buf: Ptr[uint8], n: uint32, done: Ptr[uint32]) -> uint32:
+    done[0] = 0
+    i: uint32 = 0
+    while i < n:
+        b: uint8 = buf[i]
+        i = i + 1
+        if _st == 0:
+            if b == CX_FLAG:
+                _st = 1
+            else:
+                cx_skipped = cx_skipped + 1
+        elif _st == 1:
+            if b != CX_FLAG:                # (flags between frames: any number)
+                _adr = b
+                _st = 2
+        elif _st == 2:
+            _ctl = b
+            _st = 3
+        elif _st == 3:
+            _l1 = b
+            _l2 = 0
+            _two = 0
+            _n = cast[uint32](b) >> 1
+            _got = 0
+            if (b & 1) == 0:
+                _two = 1
+                _st = 4
+            elif _n == 0:
+                _st = 6
+            else:
+                _st = 5
+        elif _st == 4:
+            _l2 = b
+            _n = _n | (cast[uint32](b) << 7)
+            if _n > CX_RMAX:
+                cx_bad = cx_bad + 1
+                _st = 0
+            elif _n == 0:
+                _st = 6
+            else:
+                _st = 5
+        elif _st == 5:
+            cx_info[_got] = b
+            _got = _got + 1
+            if _got == _n:
+                _st = 6
+        elif _st == 6:
+            if b == cx_fcs(_adr, _ctl, _l1, _l2, _two):
+                _st = 7
+            else:
+                cx_bad = cx_bad + 1
+                _st = 0
+                if b == CX_FLAG:
+                    _st = 1
+        else:
+            _st = 1                         # (the closing flag may be the next frame's opening one)
+            if b != CX_FLAG:
+                cx_bad = cx_bad + 1
+                _st = 0
+                continue
+            cx_dlci = cast[uint32](_adr) >> 2
+            cx_cr = (cast[uint32](_adr) >> 1) & 1
+            cx_ctl = cast[uint32](_ctl) & 0xEF
+            cx_pf = (cast[uint32](_ctl) >> 4) & 1
+            cx_len = _n
+            cx_skipped = 0
+            done[0] = 1
+            return i
+    return i
+
+
+# A frame into out (n + 8 bytes at most): its length.  cr: the C/R bit
+# (commands of this side 1, its answers 0; UIH data: 1).
+def cx_frame(out: Ptr[uint8], dlci: uint32, cr: uint32, ctl: uint32, info: Ptr[uint8], n: uint32) -> uint32:
+    out[0] = CX_FLAG
+    out[1] = cast[uint8]((dlci << 2) | (cr << 1) | 1)
+    out[2] = cast[uint8](ctl)
+    o: uint32 = 4
+    two: uint32 = 0
+    if n < 128:
+        out[3] = cast[uint8]((n << 1) | 1)
+    else:
+        out[3] = cast[uint8]((n << 1) & 0xFE)
+        out[4] = cast[uint8](n >> 7)
+        o = 5
+        two = 1
+    k: uint32 = 0
+    while k < n:
+        out[o + k] = info[k]
+        k = k + 1
+    o = o + n
+    out[o] = cx_fcs(out[1], out[2], out[3], out[4], two)
+    out[o + 1] = CX_FLAG
+    return o + 2
+
+
+# A command of channel 0 (type: MSC 0x38, CLD 0x30, ...; cmd 1: a command,
+# 0: the answer to the modem's) with its value, as a UIH frame's
+# information, into out: the frame's length.
+def cx_control(out: Ptr[uint8], type: uint32, cmd: uint32, val: Ptr[uint8], n: uint32) -> uint32:
+    t: Array[12, uint8]
+    t[0] = cast[uint8]((type << 2) | (cmd << 1) | 1)
+    t[1] = cast[uint8]((n << 1) | 1)
+    k: uint32 = 0
+    while k < n and k < 8:
+        t[2 + k] = val[k]
+        k = k + 1
+    return cx_frame(out, 0, 1, CX_UIH, &t[0], 2 + k)

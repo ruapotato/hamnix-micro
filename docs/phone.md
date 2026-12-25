@@ -912,26 +912,7 @@ the message store reused before its clearing was confirmed.
   emulators (section 7), the microphone's driver too (audio.md A.12: one
   to buy and wire, [`boards/teensy41.md`](boards/teensy41.md) 1b); echo
   cancellation and the headset's route are not.
-- **Mobile data** (the plan, not built). The network stack is netd's
-  ([`net.md`](net.md)), on `/net/ether0`. Two ways to give it the modem:
-  1. **USB.** Both modules are USB devices with a network function (RNDIS,
-     ECM or QMI, chosen by a vendor command). The Teensy's second USB port
-     as a host, a CDC-ECM class driver, and the interface appears as
-     **`/net/ether1`**; netd gets a second interface (today it has one: its
-     tables are per conversation, its ARP and DHCP client per interface
-     would be new: it is a DHCP *server* on the tablet's own USB link) and a
-     default route. The AT commands then move to the modem's USB serial
-     function, and phoned's `-d` names that.
-  2. **PPP on a second serial channel.** `ATD*99#` on the UART, LCP and
-     IPCP in a small `pppd` that serves the link as `/net/ether1` (frames
-     without the Ethernet header: netd's interface code would learn a
-     point-to-point kind). One UART cannot carry AT commands and PPP at
-     once without the multiplexer of TS 27.010 (`AT+CMUX`), which would sit
-     in phoned between the line and the engine: the engine takes bytes
-     and gives bytes, so it does not notice.
-  USB is the better end (speed, and the modem's audio over USB becomes
-  possible); PPP needs no host stack. phoned's part either way is small:
-  `data on|off` in `/phone/ctl`, the APN, and the state in `/phone/status`.
+- **Mobile data**: section 10a (the transport decided and the first build, 2026-12-25, emulator only).
 - **GNSS: built 2026-12-24, emulator only** (`gps on|off` in `/phone/ctl`,
   `/phone/gps`, `phone gps`: sections 2 and 8; `AT+QGPSLOC=2`, whose
   degrees need no arithmetic here, where the design said `=0`). Left: the
@@ -955,6 +936,65 @@ the message store reused before its clearing was confirmed.
   the conversations and for a conversation (section 5a: a third of a
   second for 1000 in the emulator). Past that the answer is a second file
   of places written beside the log, not more reading.
+
+## 10a. Mobile data (2026-12-25: emulator only, all of it; the card is not here)
+
+The aim: with the EG25-G fitted, the tablet has an IP connection over the
+cellular network through netd, so that `ping`, `hget`, `ssh` and `sntp`
+work without the USB cable.
+
+### The transport, and why
+
+Two ways were open (section 10 had them as a plan):
+
+| | PPP on the UART, under TS 27.010's multiplexer | The card's USB (ECM, RNDIS or QMI) on the Teensy's host port |
+|--|--|--|
+| wiring | none new: the UART of section 3a | the card's USB pair to the Teensy's five host pads, and its VBUS |
+| software that does not exist yet | the multiplexer in phoned, PPP, a second interface in netd | a USB **host** stack (the tree has the device side only: `soc/imxrt1062/usbdc.ad`), a hub-less enumeration, a CDC class driver, then the same second interface in netd; the AT commands move to the card's USB serial function |
+| speed | the UART's: see below | the network's (the card is Cat 4: 150 Mbit/s down) |
+| can be tested before the card is here | yes, all of it: the modem model speaks both | not the host controller |
+
+**Built: PPP under the multiplexer.** It needs no wiring, phoned already
+owns the line, and calls, messages and the satellite receiver keep their
+AT channel while data flows. USB stays the way to speed, later.
+
+**What the UART gives.** The card's main UART goes to **230400 bit/s**
+(EG25-G Mini PCIe hardware design V1.0, table 2 and section 3.7: 9600 to
+230400, 115200 by default; the module itself would do more, the card's
+level shifter does not: `AT+IPR` in the AT manual lists up to 4 Mbit/s for
+the module). 8N1 is ten bits a byte:
+
+| line speed | bytes/s on the wire | after the multiplexer (6 bytes a frame of up to 127) and PPP (8 bytes a packet, 1 % of escapes) | 2 MB takes |
+|--|--|--|--|
+| 115200 (the default; what the multiplexer's set-up names) | 11,520 | about 10.8 KB/s (87 kbit/s) | 3 min 10 s |
+| 230400 (the card's most) | 23,040 | about 21.7 KB/s (173 kbit/s) | 1 min 35 s |
+
+That is a modem of the nineties on an LTE radio, and it is enough for what
+was asked: a ping, the clock by SNTP, ssh, a web page or a file of some
+hundreds of kilobytes. It is **not** enough for a system image or for
+audio over the network; that is USB's job. The line must run with RTS/CTS
+(`flow on`, pins 36 and 37) at these rates: a packet arrives in 45 ms and
+the driver's receive ring holds 2048 bytes.
+
+**Is the multiplexer there?** The hardware design marks CMUX "under
+development" (2019). Quectel's AT manual V2.0 says only that `AT+IPR`
+cannot change the rate "in multiplex mode"; an EC21 answers `AT+CMUX=?`
+with `+CMUX: (0),(0-2),(1-7),(1-32768),(1-255),(0-100),(2-255),(1-255),(1-7)`
+(Quectel's forum, "Documentation for CMUX mode": basic mode only), and
+Zephyr's cellular modem driver runs the EG25-G with
+`AT+CMUX=0,0,5,127,10,3,30,10,2`, AT commands on channel 1 and
+`ATD*99***1#` on channel 2. That is what phoned sends. **The real card has
+to confirm it** (section 13); if it refuses, the fallback is PPP alone on
+the UART with the AT channel taken back by DTR for a call (PPP application
+note V1.0, 4.1: `AT&D1`, the ring line says that something waits), which
+is not built.
+
+**PPP** by Quectel's PPP application note V1.0 (EC2x, EG9x, EM05): the APN
+set with `AT+CGDCONT=1,"IP","APN"`, `ATD*99#`, `CONNECT`, then LCP, PAP or
+CHAP (0xc023, 0xc223) and IPCP "on the basis of standard Point-to-Point
+Protocol"; ended with an LCP Terminate-Request. T-Mobile's APN
+(`fast.t-mobile.com`) wants no name or password; the module asks for one
+all the same, and takes any.
 
 ## 11. What it costs
 

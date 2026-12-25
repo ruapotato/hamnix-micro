@@ -189,3 +189,24 @@ def ccg_set(on: uint32) -> uint32:
 # CCGR `k` (0..7) as it reads now.
 def ccg_word(k: uint32) -> uint32:
     return reg_rd(CCM_BASE + CCM_CCGR0 + cast[uint64](k) * 4)
+
+
+# The eight CCGR words in hex, a blank between, into out (cap bytes, 72
+# are enough).
+def ccg_text(out: Ptr[uint8], cap: uint32):
+    d: Ptr[uint8] = "0123456789abcdef"
+    o: uint32 = 0
+    k: uint32 = 0
+    while k < 8 and o + 9 < cap:
+        w: uint32 = ccg_word(k)
+        s: uint32 = 0
+        while s < 8:
+            out[o] = d[(w >> (28 - 4 * s)) & 15]
+            o = o + 1
+            s = s + 1
+        out[o] = 32
+        o = o + 1
+        k = k + 1
+    if o == 0:
+        o = 1
+    out[o - 1] = 0

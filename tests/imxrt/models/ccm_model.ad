@@ -31,6 +31,25 @@
 #   7  CBCDR, CBCMR or CACRR written while a handshake is in progress
 #   8  CLPCR.LPM set non-zero with IRQ 41 masked in the GPC or GPR1.GINT
 #      clear (ERR050143's workaround not followed)
+# The system PLL (PLL2: PLL_SYS at +0x30 with its SET/CLR/TOG aliases, its
+# PFDs in PFD_528 at +0x100), for soc/imxrt1062/lpidle.ad.  LOCK clears
+# when it is powered down and sets CM_LOCK2_READS reads of PLL_SYS after it
+# is powered up (cm_never_lock2 = 1: never).  Its users here: the core
+# when PRE_PERIPH_CLK is selected and comes from PLL2 or a PFD of it, and
+# the modules whose clock gates are on: LPSPI3, LPSPI4 and FlexSPI2 (the
+# main output), uSDHC1 (PFD0).
+#   9  PLL2 bypassed or powered down while the core or a module's open
+#      gate uses it (a clock changed under a running module)
+#  10  PLL2 powered down without the bypass
+#  11  the bypass taken off while PLL2 is not locked
+#  12  a PFD's gate opened while PLL2 is not locked, or PLL2 powered up
+#      with a PFD's gate open (RM: the PFDs "must be clock un-gated only
+#      after lock is achieved")
+#  13  uSDHC1's gate opened on a PFD0 that was not cycled 1 -> 0 after
+#      PLL2's lock (RM: required after a power-up), with PLL2 locked
+#  14  a module's gate opened while PLL2 is powered down without bypass
+# cm_pll2_downs counts the power-downs; cm_bypass_users the times a main-
+# output user's gate was opened on the bypassed PLL (allowed: 24 MHz).
 
 CM_CCM: uint64 = 0x400FC000
 CM_ANALOG: uint64 = 0x400D8000
@@ -55,6 +74,12 @@ cm_max_ahb: uint32 = 0              # the highest AHB and IPG seen
 cm_max_ipg: uint32 = 0
 cm_core_changes: uint32 = 0         # writes that changed the core clock
 cm_lpm_sets: uint32 = 0             # CLPCR LPM written non-zero
+CM_LOCK2_READS: uint32 = 7
+cm_never_lock2: uint32 = 0
+cm_lock2_left: uint32 = 0
+cm_pfd_stale: uint32 = 0            # PFDs (bits 0..3) not cycled since PLL2's last power-up
+cm_pll2_downs: uint32 = 0
+cm_bypass_users: uint32 = 0
 
 
 def cm_reset(ccm: Ptr[uint32], analog: Ptr[uint32], gpr: Ptr[uint32]):
@@ -78,6 +103,11 @@ def cm_reset(ccm: Ptr[uint32], analog: Ptr[uint32], gpr: Ptr[uint32]):
     cm_max_ipg = 0
     cm_core_changes = 0
     cm_lpm_sets = 0
+    cm_never_lock2 = 0
+    cm_lock2_left = 0
+    cm_pfd_stale = 0
+    cm_pll2_downs = 0
+    cm_bypass_users = 0
 
 
 def _viol(code: uint32):
@@ -161,9 +191,73 @@ def _check(ccm: Ptr[uint32], analog: Ptr[uint32]):
         _viol(2)
 
 
+# The open gates of PLL2's users: bit 0 LPSPI3 (CCGR1 CG2), 1 LPSPI4 (CG3),
+# 2 FlexSPI2 (CCGR7 CG1), 3 uSDHC1 (CCGR6 CG1).
+def _pll2_gates(ccm: Ptr[uint32]) -> uint32:
+    m: uint32 = 0
+    if ((ccm[0x6C >> 2] >> 4) & 3) != 0:
+        m = m | 1
+    if ((ccm[0x6C >> 2] >> 6) & 3) != 0:
+        m = m | 2
+    if ((ccm[0x84 >> 2] >> 2) & 3) != 0:
+        m = m | 4
+    if ((ccm[0x80 >> 2] >> 2) & 3) != 0:
+        m = m | 8
+    return m
+
+
+def _core_on_pll2(ccm: Ptr[uint32]) -> uint32:
+    if (ccm[0x14 >> 2] & 0x2000000) == 0 and ((ccm[0x18 >> 2] >> 18) & 3) != 3:
+        return 1
+    return 0
+
+
+# PLL_SYS or PFD_528 was written (directly or through an alias): `opll`,
+# `opfd` what they were.
+def cm_pll2(opll: uint32, opfd: uint32, ccm: Ptr[uint32], analog: Ptr[uint32]):
+    pll: uint32 = analog[0x30 >> 2]
+    pfd: uint32 = analog[0x100 >> 2]
+    users: uint32 = _pll2_gates(ccm) | (_core_on_pll2(ccm) << 4)
+    ch: uint32 = pll ^ opll
+    if (ch & 0x10000) != 0 and (pll & 0x10000) != 0 and users != 0:
+        _viol(9)
+    if (ch & 0x1000) != 0 and (pll & 0x1000) != 0:
+        cm_pll2_downs = cm_pll2_downs + 1
+        if users != 0:
+            _viol(9)
+        if (pll & 0x10000) == 0:
+            _viol(10)
+        analog[0x30 >> 2] = pll & 0x7FFFFFFF
+    if (ch & 0x1000) != 0 and (pll & 0x1000) == 0:
+        analog[0x30 >> 2] = pll & 0x7FFFFFFF
+        cm_lock2_left = CM_LOCK2_READS
+        cm_pfd_stale = 0xF
+        if (pfd & 0x80808080) != 0x80808080:
+            _viol(12)
+    pll = analog[0x30 >> 2]
+    if (ch & 0x10000) != 0 and (pll & 0x10000) == 0 and (pll & 0x80000000) == 0:
+        _viol(11)
+    k: uint32 = 0
+    while k < 4:
+        g: uint32 = cast[uint32](0x80) << (8 * k)
+        if (opfd & g) != 0 and (pfd & g) == 0:
+            if (pll & 0x80000000) == 0 or (pll & 0x1000) != 0:
+                _viol(12)
+            else:
+                cm_pfd_stale = cm_pfd_stale & (0xF ^ (cast[uint32](1) << k))
+        k = k + 1
+
+
 # A read in a live model's range (p: reg.ad's cell): the moving bits.
 def cm_read(addr: uint64, p: Ptr[uint32]) -> uint32:
     v: uint32 = p[0]
+    if addr == CM_ANALOG + 0x30:
+        if (v & 0x80000000) == 0 and (v & 0x1000) == 0 and cm_never_lock2 == 0:
+            if cm_lock2_left > 0:
+                cm_lock2_left = cm_lock2_left - 1
+            if cm_lock2_left == 0:
+                p[0] = v | 0x80000000
+        return p[0]
     if addr == CM_CCM + 0x48:
         if cm_busy_left > 0:
             cm_busy_left = cm_busy_left - 1
@@ -255,6 +349,21 @@ def cm_write(addr: uint64, v: uint32, p: Ptr[uint32], ccm: Ptr[uint32], analog: 
     if addr == CM_CCM + 0x10 and ((v ^ old) & 7) != 0:
         cm_busy = cm_busy | 0x10000
         cm_busy_left = CM_BUSY_READS
+    if addr == CM_CCM + 0x6C or addr == CM_CCM + 0x80 or addr == CM_CCM + 0x84:
+        # a clock gate of one of PLL2's users opened
+        was: uint32 = _pll2_gates(ccm)
+        p[0] = v
+        opened: uint32 = _pll2_gates(ccm) & (0xF ^ was)
+        p[0] = old
+        ps: uint32 = analog[0x30 >> 2]
+        if opened != 0:
+            if (ps & 0x1000) != 0 and (ps & 0x10000) == 0:
+                _viol(14)
+            elif (ps & 0x10000) != 0:
+                if (opened & 7) != 0:
+                    cm_bypass_users = cm_bypass_users + 1
+            elif (opened & 8) != 0 and (cm_pfd_stale & 1) != 0:
+                _viol(13)
     if addr == CM_CCM + 0x54 and (v & 3) != 0:
         cm_lpm_sets = cm_lpm_sets + 1
         if (cm_gpc[2] & (cast[uint32](1) << 9)) != 0 or (gpr[1] & 0x1000) == 0:

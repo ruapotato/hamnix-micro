@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- i.MX RT1062: the system PLL (PLL2, 528 MHz) switched off
+# for the idle thread's long sleeps, and back before anything else runs
+# (`lpidle 1` in /dev/power/ctl; off at boot).
+#
+# UNTESTED ON HARDWARE.  The register sequence is tested against a model of
+# the PLL, its PFDs and the clock gates that checks the order of every
+# write (tests/imxrt/models/ccm_model.ad, tests/imxrt/pwrtest_main.ad).
+#
+# Why.  With the core at its slowest level (24 MHz from the oscillator, the
+# ARM PLL off: clock.ad) the PLLs that still run are the largest part of
+# what an idle RT1062 draws: 7.66 mA on VDD_HIGH_IN with the system PLL
+# alone, 0.31 mA with none (IMXRT1060CEC table 13, "system idle" against
+# "low power idle").  Two are left on this board: PLL3 (USB1, 480 MHz),
+# which the USB port needs and whose PFD0 clocks the flash the code runs
+# from, and PLL2, which nothing needs while the system sleeps: the panel's
+# and the card's SPI (LPSPI3, LPSPI4), the card (uSDHC1, from its PFD0) and
+# the PSRAM (FlexSPI2) are driven by threads, and no thread runs.  This
+# file takes PLL2 away for such a sleep.  PLL3 stays: taking it too means
+# moving the flash's clock (code in RAM, FlexSPI's root switched, as NXP's
+# power_mode_switch example does for its "low power idle") and losing USB,
+# and is not done here (docs/power.md).
+#
+# When: the sleep is LPI_MIN_TICKS or longer, the core is on the
+# oscillator (level 3; with sound playing the governor's floor keeps it
+# above, so never then), the flash's clock is not PLL2's, PLL2 is locked and
+# in use as the boot left it, the card and both SPIs are between commands
+# and the PSRAM's controller is idle.  Any other state: an ordinary sleep,
+# counted by its reason (lpi_ref).
+#
+# Going (interrupts masked, the tick's compare already aimed):
+#   1. FlexSPI2 into module stop (MCR0.MDIS) once idle: the reference
+#      manual wants that before its clock changes
+#   2. the clock gates of FlexSPI2, uSDHC1, LPSPI3 and LPSPI4 off (kept)
+#   3. PLL2's PFDs gated (kept which were open)
+#   4. PLL2 bypassed, then powered down (never down without the bypass)
+# Coming back (the first thing after the WFI, interrupts still masked):
+#   5. power up; wait for LOCK (under 11250 cycles of the 24 MHz
+#      reference, 0.47 ms: IMXRT1060CEC table 16; timed here, lpi_lock_us)
+#   6. bypass off, only then
+#   7. the PFDs' gates open again: the reference manual requires each
+#      PFDx_CLKGATE to go 1 -> 0 after the lock when the PLL was powered up
+#   8. the four clock gates as they were
+#   9. FlexSPI2 out of module stop, software reset (as NXP's
+#      SwitchSystemClocks does for a FlexSPI whose clock changed), wait
+#
+# The wait in 5 is with interrupts masked: nothing may run that could
+# touch the PSRAM, and every thread may.  A UART has four bytes of FIFO,
+# 0.35 ms at 115200 baud, less than the worst lock: the board gives a
+# function (lpi_poll) that this wait calls again and again, to take the
+# modem's bytes meanwhile; the console's receiver is not polled (its
+# handler is the line discipline: not for here), so a paste that begins in
+# such a sleep could lose a byte if the lock really took its 0.47 ms.
+# lpi_lock_us_max says what it took.
+#
+# If PLL2 does not lock (tried twice): it is left bypassed, so everything
+# on its main output runs from 24 MHz (the PSRAM and the SPIs, slowly; the
+# card not at all: its PFD is dead and its commands time out), the gates
+# are given back, the switch is turned off and the failure counted
+# (lpi_lock_fails): a system that still talks.
+
+from kernel.print import kputs
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt.lpspi import LPSPI_SR, LPSPI_SR_MBF
+from soc.imxrt.usdhc import USDHC_PRES_STATE, USDHC_PRES_STATE_CIHB, USDHC_PRES_STATE_CDIHB
+from soc.imxrt1062.soc import CCM_BASE, CCM_ANALOG_BASE, CCM_CCGR0, CCM_CBCDR, CCM_CBCDR_PERIPH_CLK_SEL, CCM_CSCMR1, CCM_CSCMR1_FLEXSPI_CLK_SEL, CCM_CSCMR1_FLEXSPI_CLK_SEL_SHIFT, CCM_ANALOG_PLL_SYS, CCM_ANALOG_PLL_SYS_POWERDOWN, CCM_ANALOG_PLL_SYS_BYPASS, CCM_ANALOG_PLL_SYS_LOCK, CCM_ANALOG_PFD_528, CCM_ANALOG_PFD_528_SET, CCM_ANALOG_PFD_528_CLR, CCM_ANALOG_PFD_528_PFD0_CLKGATE, CCM_GATE_LPSPI3, CCM_GATE_LPSPI4, CCM_GATE_USDHC1, LPSPI3_BASE, LPSPI4_BASE, USDHC1_BASE
+from soc.imxrt1062.psram import FLEXSPI2_BASE, FLEXSPI_MCR0, FLEXSPI_MCR0_MDIS, FLEXSPI_MCR0_SWRESET, FLEXSPI_STS0, FLEXSPI_STS0_SEQIDLE, FLEXSPI_STS0_ARBIDLE, CCM_GATE_FLEXSPI2
+from soc.imxrt1062.clock import clk_level
+from soc.imxrt1062.gpt import gpt_now
+
+CCM_ANALOG_PLL_SYS_SET: uint64 = 0x34
+CCM_ANALOG_PLL_SYS_CLR: uint64 = 0x38
+CCM_ANALOG_PFD_528_PFD1_CLKGATE: uint32 = 0x8000
+CCM_ANALOG_PFD_528_PFD2_CLKGATE: uint32 = 0x800000
+CCM_ANALOG_PFD_528_PFD3_CLKGATE: uint32 = 0x80000000
+LPI_MIN_TICKS: uint32 = 50          # unchecked: policy -- shorter sleeps are not worth a lock (0.47 ms at most, and the entry)
+LPI_LOCK_US: uint32 = 2000          # unchecked: policy -- a lock is waited for this long (four times the data sheet's most), twice
+LPI_IDLE_SPINS: uint32 = 20000      # unchecked: policy -- reads of a controller's state before giving up on "idle"
+LPI_LEVEL_OSC: uint32 = 3           # unchecked: clock.ad's level 3, the core on the oscillator
+
+lpi_on: uint32 = 0                  # the switch (`lpidle 0|1`)
+lpi_in: uint32 = 0                  # PLL2 is off now (between lpi_enter and lpi_exit)
+lpi_was: uint32 = 0                 # the sleep that just ended had PLL2 off (until lpi_slept)
+lpi_entries: uint64 = 0
+lpi_ms: uint64 = 0                  # tick periods slept with PLL2 off
+lpi_ref: Array[9, uint32]           # sleeps that were ordinary, by reason: 2 too short, 3 the core not on the oscillator,
+                                    # 4 the flash's clock from PLL2, 5 PLL2 not locked and in use, 6 the card busy,
+                                    # 7 an SPI busy, 8 the PSRAM's controller not idle
+lpi_lock_us: uint32 = 0             # how long the last lock took (GPT1's microseconds)
+lpi_lock_us_max: uint32 = 0
+lpi_lock_fails: uint32 = 0          # PLL2 did not lock again (the switch then turns itself off)
+lpi_gates: Array[4, uint8]          # the four clock gates as they were
+lpi_pfd: uint32 = 0                 # the PFD gates that were open
+lpi_fs2: uint32 = 0                 # FlexSPI2 was put into module stop here
+lpi_poll: Fn[int32]                 # the board's: called while the lock is waited for (the modem's bytes)
+lpi_poll_set: uint32 = 0
+
+
+def lpi_init(poll: Fn[int32]):
+    lpi_poll = poll
+    lpi_poll_set = 1
+
+
+def _gate(g: uint32) -> uint32:
+    return (reg_rd(CCM_BASE + CCM_CCGR0 + cast[uint64](g >> 8) * 4) >> (g & 0xFF)) & 3
+
+
+def _gate_set(g: uint32, v: uint32):
+    a: uint64 = CCM_BASE + CCM_CCGR0 + cast[uint64](g >> 8) * 4
+    sh: uint32 = g & 0xFF
+    reg_wr(a, (reg_rd(a) & (0xFFFFFFFF ^ (cast[uint32](3) << sh))) | (v << sh))
+
+
+def _user(k: uint32) -> uint32:
+    if k == 0:
+        return CCM_GATE_FLEXSPI2
+    if k == 1:
+        return CCM_GATE_USDHC1
+    if k == 2:
+        return CCM_GATE_LPSPI3
+    return CCM_GATE_LPSPI4
+
+
+# Why this sleep cannot have PLL2 off: 0 when it can.
+def _why_not(ticks: uint32) -> uint32:
+    if ticks < LPI_MIN_TICKS:
+        return 2
+    if clk_level != LPI_LEVEL_OSC or (reg_rd(CCM_BASE + CCM_CBCDR) & CCM_CBCDR_PERIPH_CLK_SEL) == 0:
+        return 3
+    fs: uint32 = (reg_rd(CCM_BASE + CCM_CSCMR1) & CCM_CSCMR1_FLEXSPI_CLK_SEL) >> CCM_CSCMR1_FLEXSPI_CLK_SEL_SHIFT
+    if fs != 1 and fs != 3:
+        return 4                        # (0: semc_clk_root_pre, which may be PLL2's; 2: PLL2 PFD2)
+    ps: uint32 = reg_rd(CCM_ANALOG_BASE + CCM_ANALOG_PLL_SYS)
+    if (ps & (CCM_ANALOG_PLL_SYS_LOCK | CCM_ANALOG_PLL_SYS_POWERDOWN | CCM_ANALOG_PLL_SYS_BYPASS)) != CCM_ANALOG_PLL_SYS_LOCK:
+        return 5
+    if _gate(CCM_GATE_USDHC1) != 0 and (reg_rd(USDHC1_BASE + USDHC_PRES_STATE) & (USDHC_PRES_STATE_CIHB | USDHC_PRES_STATE_CDIHB)) != 0:
+        return 6
+    if _gate(CCM_GATE_LPSPI3) != 0 and (reg_rd(LPSPI3_BASE + LPSPI_SR) & LPSPI_SR_MBF) != 0:
+        return 7
+    if _gate(CCM_GATE_LPSPI4) != 0 and (reg_rd(LPSPI4_BASE + LPSPI_SR) & LPSPI_SR_MBF) != 0:
+        return 7
+    if _gate(CCM_GATE_FLEXSPI2) != 0:
+        idle: uint32 = FLEXSPI_STS0_SEQIDLE | FLEXSPI_STS0_ARBIDLE
+        if (reg_rd(FLEXSPI2_BASE + FLEXSPI_MCR0) & FLEXSPI_MCR0_MDIS) == 0 and (reg_rd(FLEXSPI2_BASE + FLEXSPI_STS0) & idle) != idle:
+            return 8
+    return 0
+
+
+# Before the WFI of a sleep of `ticks` tick periods, interrupts masked: PLL2
+# off if it may be.  1 when it is.
+def lpi_enter(ticks: uint32) -> uint32:
+    if lpi_on == 0 or lpi_in != 0:
+        return 0
+    why: uint32 = _why_not(ticks)
+    if why != 0:
+        lpi_ref[why] = lpi_ref[why] + 1
+        return 0
+    lpi_fs2 = 0
+    if _gate(CCM_GATE_FLEXSPI2) != 0 and (reg_rd(FLEXSPI2_BASE + FLEXSPI_MCR0) & FLEXSPI_MCR0_MDIS) == 0:
+        reg_wr(FLEXSPI2_BASE + FLEXSPI_MCR0, reg_rd(FLEXSPI2_BASE + FLEXSPI_MCR0) | FLEXSPI_MCR0_MDIS)
+        lpi_fs2 = 1                     # (a controller nobody set up, no PSRAM, is in module stop already: left there)
+    k: uint32 = 0
+    while k < 4:
+        lpi_gates[k] = cast[uint8](_gate(_user(k)))
+        if lpi_gates[k] != 0:
+            _gate_set(_user(k), 0)
+        k = k + 1
+    all: uint32 = CCM_ANALOG_PFD_528_PFD0_CLKGATE | CCM_ANALOG_PFD_528_PFD1_CLKGATE | CCM_ANALOG_PFD_528_PFD2_CLKGATE | CCM_ANALOG_PFD_528_PFD3_CLKGATE
+    lpi_pfd = (reg_rd(CCM_ANALOG_BASE + CCM_ANALOG_PFD_528) ^ all) & all
+    reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PFD_528_SET, all)
+    reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_SYS_SET, CCM_ANALOG_PLL_SYS_BYPASS)
+    reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_SYS_SET, CCM_ANALOG_PLL_SYS_POWERDOWN)
+    lpi_in = 1
+    lpi_entries = lpi_entries + 1
+    return 1
+
+
+# Power up and wait for LOCK: 1 when it came.
+def _lock() -> uint32:
+    reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_SYS_CLR, CCM_ANALOG_PLL_SYS_POWERDOWN)
+    t0: uint32 = gpt_now()
+    while (reg_rd(CCM_ANALOG_BASE + CCM_ANALOG_PLL_SYS) & CCM_ANALOG_PLL_SYS_LOCK) == 0:
+        if gpt_now() - t0 >= LPI_LOCK_US:
+            return 0
+        if lpi_poll_set != 0:
+            lpi_poll()
+    lpi_lock_us = gpt_now() - t0
+    if lpi_lock_us > lpi_lock_us_max:
+        lpi_lock_us_max = lpi_lock_us
+    return 1
+
+
+# After the WFI, interrupts still masked, before anything else: PLL2 back.
+def lpi_exit():
+    if lpi_in == 0:
+        return
+    lpi_in = 0
+    lpi_was = 1
+    ok: uint32 = _lock()
+    if ok == 0:
+        reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_SYS_SET, CCM_ANALOG_PLL_SYS_POWERDOWN)
+        ok = _lock()
+    if ok != 0:
+        reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PLL_SYS_CLR, CCM_ANALOG_PLL_SYS_BYPASS)
+        reg_wr(CCM_ANALOG_BASE + CCM_ANALOG_PFD_528_CLR, lpi_pfd)
+    else:
+        lpi_lock_fails = lpi_lock_fails + 1
+        lpi_on = 0
+    k: uint32 = 0
+    while k < 4:
+        if lpi_gates[k] != 0:
+            _gate_set(_user(k), cast[uint32](lpi_gates[k]))
+        k = k + 1
+    if lpi_fs2 != 0:
+        m: uint64 = FLEXSPI2_BASE + FLEXSPI_MCR0
+        reg_wr(m, reg_rd(m) & (0xFFFFFFFF ^ FLEXSPI_MCR0_MDIS))
+        reg_wr(m, reg_rd(m) | FLEXSPI_MCR0_SWRESET)
+        n: uint32 = 0
+        while (reg_rd(m) & FLEXSPI_MCR0_SWRESET) != 0 and n < LPI_IDLE_SPINS:
+            n = n + 1
+    if ok == 0:
+        kputs("lpidle: PLL2 did not lock again: left bypassed (24 MHz), the card's clock is gone; lpidle is off\n")
+
+
+# The long sleep that just ended lasted `ticks` tick periods.
+def lpi_slept(ticks: uint32):
+    if lpi_was != 0:
+        lpi_ms = lpi_ms + cast[uint64](ticks)
+    lpi_was = 0
+
+
+# The sleeps that stayed ordinary, by reason, as one line into out (cap
+# bytes, 112 are enough): "short N core N flash N pll N card N spi N psram N".
+def lpi_refused_text(out: Ptr[uint8], cap: uint32):
+    names: Ptr[uint8] = "short core flash pll card spi psram "
+    o: uint32 = 0
+    i: uint32 = 0
+    k: uint32 = 2
+    while names[i] != 0 and o + 14 < cap:
+        out[o] = names[i]
+        o = o + 1
+        if names[i] == 32:
+            v: uint32 = lpi_ref[k]
+            dg: Array[12, uint8]
+            n: uint32 = 0
+            while n == 0 or v != 0:
+                dg[n] = cast[uint8](48 + v % 10)
+                v = v / 10
+                n = n + 1
+            while n > 0:
+                n = n - 1
+                out[o] = dg[n]
+                o = o + 1
+            out[o] = 32
+            o = o + 1
+            k = k + 1
+        i = i + 1
+    if o == 0:
+        o = 1
+    out[o - 1] = 0

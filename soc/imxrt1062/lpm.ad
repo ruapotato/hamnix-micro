@@ -173,3 +173,23 @@ def lpm_plls() -> uint32:
     if (reg_rd(a + CCM_ANALOG_PLL_USB2) & CCM_ANALOG_PLL_USB2_POWER) != 0:
         m = m | 64
     return m
+
+
+# ... as words into out (cap bytes, 40 are enough): "sys usb1", "-" for none.
+def lpm_plls_text(out: Ptr[uint8], cap: uint32):
+    m: uint32 = lpm_plls()
+    names: Ptr[uint8] = "arm sys usb1 audio video enet usb2 "
+    o: uint32 = 0
+    i: uint32 = 0
+    bit: uint32 = 0
+    while names[i] != 0:
+        if (m & (cast[uint32](1) << bit)) != 0 and o + 2 < cap:
+            out[o] = names[i]
+            o = o + 1
+        if names[i] == 32:
+            bit = bit + 1
+        i = i + 1
+    if o == 0:
+        out[0] = 45
+        o = 2
+    out[o - 1] = 0                      # (over the last name's blank)

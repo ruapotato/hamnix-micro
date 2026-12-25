@@ -23,7 +23,7 @@ from tests.imxrt.models.lpspi_model import ms_rd, ms_wr
 from tests.imxrt.models.gpio_model import mg_rd, mg_wr, mg1_rd, mg1_wr
 from tests.imxrt.models.st7796_model import sm_cs_mux
 from tests.imxrt.models.flexspi_model import mf_rd, mf_wr
-from tests.imxrt.models.ccm_model import cm_live, cm_read, cm_write, cm_in_extra, cm_extra_rd, cm_extra_wr
+from tests.imxrt.models.ccm_model import cm_live, cm_read, cm_write, cm_in_extra, cm_extra_rd, cm_extra_wr, cm_pll2
 from tests.imxrt.models.gpt_model import gm_rd, gm_wr, gm_nvic_pend
 from tests.imxrt.models.flexpwm_model import pm_rd16, pm_wr16
 from tests.imxrt.models.sai_model import msa_rd, msa_wr, msa_req_fn, msa_req_set
@@ -321,7 +321,12 @@ def reg_wr(addr: uint64, v: uint32):
     if mc_in(addr) != 0:
         mc_wr(addr, v)
         return
+    opll: uint32 = m_analog[0x30 >> 2]
+    opfd: uint32 = m_analog[0x100 >> 2]
+    pll2: uint32 = cast[uint32](cm_live != 0 and ((addr >= M_ANALOG + 0x30 and addr < M_ANALOG + 0x40) or (addr >= M_ANALOG + 0x100 and addr < M_ANALOG + 0x110)))
     if _analog_alias(addr, v) != 0:
+        if pll2 != 0:
+            cm_pll2(opll, opfd, &m_ccm[0], &m_analog[0])
         return
     p: Ptr[uint32] = _mem(addr)
     if cast[uint64](p) != 0:
@@ -329,6 +334,8 @@ def reg_wr(addr: uint64, v: uint32):
             cm_write(addr, v, p, &m_ccm[0], &m_analog[0], &m_gpr[0])
             return
         p[0] = v
+        if pll2 != 0:
+            cm_pll2(opll, opfd, &m_ccm[0], &m_analog[0])
         return
     m_unmodelled = m_unmodelled + 1
     m_unmodelled_addr = addr

@@ -12,7 +12,7 @@ write. Every current below is an ESTIMATE from data sheets, and says so.
 | Target | What runs | Checked how |
 |--|--|--|
 | Feather nRF52840 | REG1's DC/DC converter on; the 32 MHz crystal held only while USB has a supply; System ON sleep with the RTC tick (tickless idle, since 0.7); the CardKB poll backs off when no keyboard answers; `/dev/power/ctl` | **real board** (2026-12-02, section "Feather nRF52840"): DC/DC readback 1 and the system stable on it and on the LDO, 10.9 processor wake-ups a second at the shell (54 before), the crystal policy, every peripheral's ENABLE read back; Renode for the rest |
-| Teensy 4.1 | the core clock in four levels (600, 396, 132, 24 MHz) chosen by the kernel's governor; GPT1 as the tick and the microsecond clock; tickless idle and WAIT mode in idle; the panel's controller to sleep, the backlight on PWM, the touch panel in monitor mode; Flick dims and turns the screen off | **emulator only** (the parts have not arrived): register models that check the order of every write (`tests/imxrt/pwrtest.sh`, 41 checks), the kit test (14 checks on the screen's power), the whole kit system in QEMU (Flick's timeouts, 13 checks) |
+| Teensy 4.1 | the core clock in four levels (600, 396, 132, 24 MHz) chosen by the kernel's governor; GPT1 as the tick and the microsecond clock; tickless idle and WAIT mode in idle; by hand (2026-12-25, off at boot): the unused peripherals' clocks gated (`gate 1`), PLL2 off in long sleeps (`lpidle 1`); the panel's controller to sleep, the backlight on PWM, the touch panel in monitor mode; Flick dims and turns the screen off | **emulator only** (the parts have not arrived): register models that check the order of every write (`tests/imxrt/pwrtest.sh`, 41 checks), the kit test (14 checks on the screen's power), the whole kit system in QEMU (Flick's timeouts, 13 checks) |
 | every board | the governor (`kernel/power.ad`) and `/dev/power/ctl` | QEMU kernel test (13 checks with a recorded four-level table) |
 
 The scheduler's side of this is in [`handbook.md`](handbook.md),
@@ -155,6 +155,7 @@ Written words:
 | `cpu MHZ` | pinned to the slowest level of at least MHZ; refused if there is none |
 | `cpu floor MHZ` | the governor never goes below MHZ (0: no floor); also `power_cpu_floor(hz)` for drivers |
 | `wait 0`, `wait 1` | Teensy: WAIT mode in the idle thread's long sleeps off, or on (default) |
+| `lpidle 0`, `lpidle 1` | Teensy: the system PLL (PLL2) left on (default), or switched off for the idle thread's long sleeps and back before anything else runs ("PLL2 off in long sleeps" below). Never run on the board |
 | `gate 0`, `gate 1` | Teensy: the clocks of the 56 peripherals this system never uses, as they were (default), or off (`soc/imxrt1062/ccgate.ad`: the unused UARTs, SPIs and I2Cs, CAN, the ADCs and comparators, the timers, FlexIO, the camera and LCD blocks, Ethernet, SPDIF, the second card slot); `gate:` and `ccgr:` (the eight CCGR words) in the read. Never run on the board: a `gate 1` that stops the console is undone by a power cycle |
 | `measure` | Teensy: each clock level's core clock counted again (`measured_hz_*`; 40 ms with interrupts off) |
 | `loader` | Teensy: restart into PJRC's bootloader for `teensy_loader_cli` (BKPT #251; [`boards/teensy41-first-boot.md`](boards/teensy41-first-boot.md)); QEMU: the same breakpoint, which ends in the fault report |
@@ -307,6 +308,74 @@ Errata (IMXRT1060CE, rev 1.3 / B rev 1.1):
 figure for WAIT exit (AN12245 only calls the deeper modes' exit "longer").
 With the PLLs left running it is the CCM's clock restart; it has to be
 measured (a pin toggled in the GPT handler against the compare's time).
+
+## Teensy 4.1: PLL2 off in long sleeps (`lpidle 1`; 2026-12-25, register model only)
+
+`soc/imxrt1062/lpidle.ad`. At its slowest level the core runs from the 24
+MHz oscillator with the ARM PLL off, but two PLLs still run: PLL3 (USB1),
+which the USB port needs and whose PFD0 clocks the flash the code runs
+from (102.8 MHz on David's board), and **PLL2** (the system PLL, 528 MHz),
+which only the panel's and the card's SPI, the card (uSDHC1, PFD0) and the
+PSRAM (FlexSPI2) use: all driven by threads. The PLLs are the largest part
+of an idle RT1062's current (IMXRT1060CEC table 13: 7.66 mA on VDD_HIGH_IN
+with the system PLL alone, 0.31 mA with none and the regulators in their
+weak mode), so with `lpidle 1` a sleep of 50 ticks or more at the 24 MHz
+level goes like this, interrupts masked throughout:
+
+1. FlexSPI2 into module stop; the clock gates of FlexSPI2, uSDHC1, LPSPI3
+   and LPSPI4 off; PLL2's four PFDs gated; PLL2 bypassed, then powered
+   down;
+2. WAIT, as always;
+3. PLL2 powered up, **LOCK waited for** (under 0.47 ms by the data sheet,
+   table 16; timed: `lpidle_lock_us`), the bypass taken off, the PFDs'
+   gates opened (the reference manual requires each to go 1 -> 0 after the
+   lock), the four clock gates as they were, FlexSPI2 out of module stop
+   and reset (NXP's order for a FlexSPI whose clock changed:
+   `SwitchSystemClocks` in its `power_mode_switch` example). Then the tick
+   is read and the system goes on.
+
+It is refused, and the sleep is an ordinary one, when the sleep is short,
+the core is not on the oscillator (sound playing keeps it at 132 MHz: so
+never then), the flash is clocked from PLL2, PLL2 is not in its normal
+state, the card or an SPI is in the middle of a command or the PSRAM's
+controller is not idle: `lpidle_refused` counts each. USB is not touched:
+its PLL stays, and its controller answers as before.
+
+While the lock is waited for nothing else can run (every thread may touch
+the PSRAM), and 0.47 ms is more than the 0.35 ms a UART's four-byte FIFO
+holds at 115200 baud. The modem's UART is therefore polled in that wait
+(its interrupt handler, called by hand: it only moves bytes to its ring).
+The console's UART is not (its handler is the line discipline): text
+pasted into a console that begins in such a sleep can lose a byte **if the
+lock really takes more than 0.35 ms**; `lpidle_lock_us_max` says what it
+took on the board. That, and nothing in the emulators, decides whether
+this may be on by default.
+
+If PLL2 does not lock again (tried twice): it stays bypassed, everything
+on its main output runs from 24 MHz (the PSRAM and the SPIs, slowly), the
+card's clock is gone (its commands time out), `lpidle` turns itself off,
+`lpidle_lock_fails` counts, and the console says so.
+
+What it saves is not known: the data sheet does not split VDD_HIGH_IN
+between the PLLs, and PLL3 stays on. **The step after it was not built**:
+PLL3 off as well, which is where the data sheet's "low power idle" (1.1
+mA + 0.3 mA) is. It needs the flash's clock moved to the oscillator
+(FLEXSPI_CLK_SEL 0 with SEMC's root on PERIPH_CLK, the switch made by code
+in RAM with FlexSPI in module stop, as NXP's example does), the PSRAM's
+clock moved too (FlexSPI2 has no oscillator source: it would run from the
+bypassed PLL2), and USB given up for the time: with the cable in, which
+is how this board is developed, it can never be entered, so it cannot be
+tried where it would be watched. A wrong step there stops the flash under
+the running code.
+
+Tests: `tests/imxrt/pwrtest.sh` (62 checks): the model of PLL2, its PFDs
+and its users' gates (`tests/imxrt/models/ccm_model.ad`) checks the order
+of every write (no clock changed under an open gate, bypass before
+power-down, bypass off only after LOCK, the PFDs opened after it, the
+gates last); the refusals; a FlexSPI2 nobody set up; a PLL that never
+locks. Four wrong orders put into the driver on purpose were each caught
+(power-down before bypass, bypass off before the lock, PFDs not gated,
+gates left open: 4 to 6 checks failed each).
 
 ## Teensy 4.1: the screen
 

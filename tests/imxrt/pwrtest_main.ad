@@ -34,9 +34,12 @@ from tests.imxrt.models.flexpwm_model import pm_reset, pm_reload, pm_b_live, pm_
 from soc.imxrt1062.soc import clk_read, clk_freq, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI, F_PLL1
 from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_last_err, clk_timeouts, clk_level, clk_switches, clk_lv_hz, clk_lv_mv
 from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_last, gpt_late, GPT1_BASE, GPT1_IRQ
-from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits, lpm_slept, lpm_wait_ms, lpm_wfi_ms, lpm_plls
+from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits, lpm_slept, lpm_wait_ms, lpm_wfi_ms, lpm_plls, lpm_plls_text
 from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
-from soc.imxrt1062.ccgate import ccg_set, ccg_on, ccg_word, CCG_N
+from soc.imxrt1062.ccgate import ccg_set, ccg_on, ccg_word, ccg_text, CCG_N
+from soc.imxrt1062.lpidle import lpi_init, lpi_enter, lpi_exit, lpi_slept, lpi_on, lpi_in, lpi_entries, lpi_ms, lpi_ref, lpi_refused_text, lpi_lock_us, lpi_lock_us_max, lpi_lock_fails
+from tests.imxrt.models.ccm_model import cm_never_lock2, cm_pll2_downs, cm_bypass_users, cm_pfd_stale
+from tests.imxrt.models.flexspi_model import mf_regs
 
 failures: uint32 = 0
 roots: Array[6, uint32]
@@ -298,6 +301,16 @@ def test_gpt():
     info("ticks counted across the wrap", total)
 
 
+txt: Array[112, uint8]
+
+
+def seq_eq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    return cast[uint32](a[i] == b[i])
+
+
 # ---- WAIT mode -------------------------------------------------------------
 def test_lpm():
     rom_state(3)
@@ -331,6 +344,13 @@ def test_lpm():
     m_analog[0xE0 >> 2] = 0x1000
     m_analog[0x70 >> 2] = 0x2000
     check(cast[uint32](pa == (2 | 4 | 32) and lpm_plls() == (2 | 4 | 8)), "lpm: the powered PLLs read from their registers: system, USB1 and Ethernet; then system, USB1 and audio")
+    lpm_plls_text(&txt[0], 112)
+    t1: uint32 = seq_eq(&txt[0], "sys usb1 audio")
+    m_analog[0x30 >> 2] = 0x1000
+    m_analog[0x10 >> 2] = 0
+    m_analog[0x70 >> 2] = 0x1000
+    lpm_plls_text(&txt[0], 112)
+    check(t1 & seq_eq(&txt[0], "-"), "lpm: ... as /dev/power/ctl's words: \"sys usb1 audio\"; \"-\" with none")
     # the oracle: LPM set with 41 masked
     reg_wr(0x400FC054, 1)
     check(cast[uint32](cm_viol == 1 and cm_first == 8), "oracle: the model catches CLPCR set to WAIT without the erratum's unmask")
@@ -387,6 +407,131 @@ def test_gates():
     mid: uint32 = m_ccm[(0x68 + 4) >> 2]
     ccg_set(0)
     check(cast[uint32](((mid >> 12) & 3) == 0 and ((mid >> 8) & 3) == 0 and m_ccm[(0x68 + 4) >> 2] == before), "gate: a field that was 1, and one that was off already, are given back as they were")
+    k = 0
+    while k < 8:
+        m_ccm[(0x68 + k * 4) >> 2] = 0x01234567 + k * 0x11111111
+        k = k + 1
+    ccg_text(&txt[0], 112)
+    check(seq_eq(&txt[0], "01234567 12345678 23456789 3456789a 456789ab 56789abc 6789abcd 789abcde"), "gate: the eight CCGR words as /dev/power/ctl's line")
+
+
+# ---- PLL2 off for a long sleep (soc/imxrt1062/lpidle.ad) -------------------------
+lp_polls: uint32 = 0
+
+
+def _lp_poll() -> int32:
+    lp_polls = lp_polls + 1
+    gm_run(20)                          # the lock takes time: 20 us a look here
+    return 0
+
+
+# The core at 24 MHz on the oscillator, PLL2 locked and feeding the panel's
+# and the card's SPI, the card and the PSRAM (their gates on), FlexSPI2 set
+# up and idle.
+def _lp_state():
+    rom_state(3)
+    cm_live = 1
+    clk_levels_init()
+    clk_perclk_osc()
+    gm_reset()
+    gpt_tick_init(GPT1_BASE, 1000)
+    clk_set_level(3)
+    m_ccm[0x6C >> 2] = m_ccm[0x6C >> 2] | (3 << 4) | (3 << 6)
+    m_ccm[0x84 >> 2] = m_ccm[0x84 >> 2] | (3 << 2)
+    mf_regs[0] = 0xFFFF8010             # MCR0: set up, not in module stop
+    mf_regs[0xE0 >> 2] = 3              # STS0: SEQIDLE, ARBIDLE
+    cm_viol = 0
+    cm_first = 0
+
+
+def _lp_same(pll: uint32, pfd: uint32, g1: uint32, g6: uint32, g7: uint32) -> uint32:
+    return cast[uint32](m_analog[0x30 >> 2] == pll and m_analog[0x100 >> 2] == pfd and m_ccm[0x6C >> 2] == g1 and m_ccm[0x80 >> 2] == g6 and m_ccm[0x84 >> 2] == g7)
+
+
+def test_lpidle():
+    lpi_init(_lp_poll)
+    _lp_state()
+    pll: uint32 = m_analog[0x30 >> 2]
+    pfd: uint32 = m_analog[0x100 >> 2]
+    g1: uint32 = m_ccm[0x6C >> 2]
+    g6: uint32 = m_ccm[0x80 >> 2]
+    g7: uint32 = m_ccm[0x84 >> 2]
+    check(cast[uint32](lpi_enter(1000) == 0 and lpi_in == 0) & _lp_same(pll, pfd, g1, g6, g7), "lpidle: off at boot: a long sleep leaves PLL2, its PFDs and every gate alone")
+    lpi_on = 1
+    r1: uint32 = lpi_enter(49)
+    clk_set_level(2)
+    r2: uint32 = lpi_enter(1000)        # the core on PLL2 (132 MHz)
+    clk_set_level(3)
+    mf_regs[0xE0 >> 2] = 1              # the PSRAM's controller in the middle of something
+    r3: uint32 = lpi_enter(1000)
+    mf_regs[0xE0 >> 2] = 3
+    m_ccm[0x1C >> 2] = (m_ccm[0x1C >> 2] & (0xFFFFFFFF ^ (3 << 29))) | (2 << 29)     # the flash on PLL2 PFD2
+    r4: uint32 = lpi_enter(1000)
+    m_ccm[0x1C >> 2] = m_ccm[0x1C >> 2] | (3 << 29)
+    check(cast[uint32](r1 == 0 and r2 == 0 and r3 == 0 and r4 == 0 and lpi_ref[2] == 1 and lpi_ref[3] == 1 and lpi_ref[8] == 1 and lpi_ref[4] == 1 and lpi_entries == 0 and cm_viol == 0) & _lp_same(pll, pfd, g1, g6, g7),
+          "lpidle: refused, each counted by its reason, nothing touched: a sleep under 50 ms, the core on PLL2, the PSRAM's controller busy, the flash clocked from PLL2")
+    # the sleep
+    e: uint32 = lpi_enter(1000)
+    a: uint32 = m_analog[0x30 >> 2]
+    check(cast[uint32](e == 1 and lpi_in == 1 and (a & 0x11000) == 0x11000 and (a & 0x80000000) == 0 and (m_analog[0x100 >> 2] & 0x80808080) == 0x80808080 and cm_pll2_downs == 1),
+          "lpidle: a sleep of 1000 ticks at 24 MHz: PLL2 bypassed and powered down, its four PFDs gated")
+    check(cast[uint32](((m_ccm[0x6C >> 2] >> 4) & 15) == 0 and ((m_ccm[0x84 >> 2] >> 2) & 3) == 0 and ((m_ccm[0x80 >> 2] >> 2) & 3) == 0 and (mf_regs[0] & 2) != 0 and (m_ccm[0x80 >> 2] | (3 << 2)) == g6 and ((m_ccm[0x80 >> 2] >> 10) & 3) == 3),
+          "lpidle: ... the clock gates of LPSPI3, LPSPI4, uSDHC1 and FlexSPI2 off, FlexSPI2 in module stop first; the flash's gate and the rest untouched")
+    check(cast[uint32](cm_viol == 0), "lpidle: ... in the model's order: no clock changed under an open gate, bypass before power-down")
+    info("lpidle: the model's first ordering error going down (0: none)", cast[uint64](cm_first))
+    lp_polls = 0
+    lpi_exit()
+    lpi_slept(1000)
+    check(cast[uint32](lpi_in == 0 and (mf_regs[0] & 3) == 0 and lpi_ms == 1000 and lpi_entries == 1 and lp_polls >= 1 and lpi_lock_us >= 20 and lpi_lock_us == lpi_lock_us_max and lpi_lock_fails == 0) & _lp_same(pll, pfd, g1, g6, g7),
+          "lpidle: back: PLL2 locked and in use, the PFDs and the four gates as they were, FlexSPI2 out of module stop and reset; the board's poll called while the lock was waited for, the lock timed")
+    info("lpidle: the lock's time in the model, us", cast[uint64](lpi_lock_us))
+    check(cast[uint32](cm_viol == 0 and cm_pfd_stale == 0 and cm_bypass_users == 0), "lpidle: ... in the model's order: bypass off only after LOCK, every PFD's gate cycled 1 -> 0 after it, the modules' gates opened last, on the locked PLL")
+    info("lpidle: the model's first ordering error coming back (0: none)", cast[uint64](cm_first))
+    # a controller nobody set up (no PSRAM): left in module stop
+    mf_regs[0] = 0xFFFF8012
+    lpi_enter(1000)
+    lpi_exit()
+    check(cast[uint32]((mf_regs[0] & 2) != 0 and cm_viol == 0) & _lp_same(pll, pfd, g1, g6, g7), "lpidle: a FlexSPI2 that was in module stop already (no PSRAM) is left there")
+    mf_regs[0] = 0xFFFF8010
+    # a gate that was off stays off
+    m_ccm[0x6C >> 2] = m_ccm[0x6C >> 2] & (0xFFFFFFFF ^ (3 << 4))
+    lpi_enter(1000)
+    lpi_exit()
+    check(cast[uint32](((m_ccm[0x6C >> 2] >> 4) & 3) == 0 and ((m_ccm[0x6C >> 2] >> 6) & 3) == 3 and cm_viol == 0), "lpidle: a gate that was off before (LPSPI3) is off after")
+    m_ccm[0x6C >> 2] = g1
+    # PLL2 never locks again
+    cm_never_lock2 = 1
+    lpi_enter(1000)
+    lpi_exit()
+    a = m_analog[0x30 >> 2]
+    check(cast[uint32](lpi_lock_fails == 1 and lpi_on == 0 and (a & 0x10000) != 0 and (a & 0x80000000) == 0 and m_ccm[0x6C >> 2] == g1 and m_ccm[0x80 >> 2] == g6 and m_ccm[0x84 >> 2] == g7 and (mf_regs[0] & 2) == 0 and cm_viol == 0 and cm_bypass_users >= 1 and lpi_enter(1000) == 0),
+          "lpidle: PLL2 does not lock again (tried twice, 2 ms each): left bypassed at 24 MHz, the gates given back, the switch off, the failure counted; no ordering error")
+    cm_never_lock2 = 0
+    lpi_refused_text(&txt[0], 112)
+    check(seq_eq(&txt[0], "short 1 core 1 flash 1 pll 0 card 0 spi 0 psram 1"), "lpidle: the refusals as /dev/power/ctl's line")
+    # the oracle
+    _lp_state()
+    reg_wr(0x400D8034, 0x10000)
+    v9: uint32 = cm_first
+    _lp_state()
+    m_ccm[0x6C >> 2] = m_ccm[0x6C >> 2] & (0xFFFFFFFF ^ (15 << 4))
+    m_ccm[0x84 >> 2] = 0
+    m_ccm[0x80 >> 2] = m_ccm[0x80 >> 2] & (0xFFFFFFFF ^ (3 << 2))
+    reg_wr(0x400D8034, 0x1000)          # powered down, not bypassed
+    v10: uint32 = cm_first
+    cm_viol = 0
+    cm_first = 0
+    reg_wr(0x400D8034, 0x10000)
+    reg_wr(0x400D8104, 0x80808080)
+    reg_wr(0x400D8038, 0x1000)          # up
+    reg_wr(0x400D8038, 0x10000)         # bypass off at once: not locked
+    v11: uint32 = cm_first
+    cm_viol = 0
+    cm_first = 0
+    reg_wr(0x400D8108, 0x80)            # PFD0 opened before the lock
+    v12: uint32 = cm_first
+    check(cast[uint32](v9 == 9 and v10 == 10 and v11 == 11 and v12 == 12), "oracle: the model catches a bypass under an open gate (9), a power-down without bypass (10), the bypass taken off before LOCK (11), a PFD opened before LOCK (12)")
+    cm_live = 0
 
 
 # ---- the backlight's PWM ---------------------------------------------------
@@ -424,6 +569,7 @@ def main() -> int32:
     test_gpt()
     test_lpm()
     test_gates()
+    test_lpidle()
     test_pwm()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:

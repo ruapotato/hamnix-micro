@@ -1996,6 +1996,16 @@ python3 -I tests/phone/biglog_test.py $B $MACHINE > $B/phone-biglog.txt 2>&1; pb
 cat $B/phone-biglog.txt
 npb="$(grep -c '^\[biglog\] ok: ' $B/phone-biglog.txt)"
 [ $pbrc -eq 0 ] && [ "$npb" = 10 ] && ok "phone: a log of 1000 messages, and the power cut while messages arrive: $npb checks" || bad "phone: the big log and the power cuts: status $pbrc, $npb of 10 checks ok"
+# mobile data (docs/phone.md 10a): the emulated EG25-G with its multiplexer,
+# a PPP server and a small internet behind it (tests/phone/modemdata.py);
+# phoned, pppd and netd's packet interface, in a machine with no Ethernet.
+# The M7 board's run only (it is four minutes, and nothing of it is the board's).
+if [ "$MACHINE" = mps2-an500 ]; then
+python3 -I tests/phone/data_test.py $B $MACHINE > $B/phone-data.txt 2>&1; pdrc=$?
+cat $B/phone-data.txt
+npd="$(grep -c '^\[data\] ok: ' $B/phone-data.txt)"
+[ $pdrc -eq 0 ] && [ "$npd" = 14 ] && ok "phone: mobile data: $npd checks" || bad "phone: mobile data: status $pdrc, $npd of 14 checks ok"
+fi
 fi
 # wasm, the WebAssembly runner (docs/wasm.md): WASI programs compiled on the
 # PC (tools/wasm-sdk.sh) run from the card (tests/wasm/wasm_test.py).

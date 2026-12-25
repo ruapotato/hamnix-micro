@@ -1,0 +1,746 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- pppd: the Point-to-Point Protocol on the phone's data
+# connection, for netd's packet interface (docs/phone.md 10a, docs/net.md
+# 4a).  phoned starts it when the modem has said CONNECT; nobody types it.
+#
+#     pppd [-u NAME -p PASSWORD]
+#
+#   /phone/data   the connection's bytes (phoned: channel 2 of the modem's
+#                 multiplexer): PPP in HDLC-like framing (RFC 1662)
+#   /net/pkt      netd's packet interface: a read is a packet to send, a
+#                 write one that arrived; "pkt ADDR PEER DNS DNS" written
+#                 to /net/ipifc brings it up (netd is started, `netd -p`,
+#                 when it does not run)
+#   /phone/ctl    "dataup ADDR dns DNS DNS" when the link is up
+#
+# What it speaks (RFC 1661, 1332, 1334, 1877, 1994): LCP with a receive
+# unit of 1024 bytes (a packet is one message of netd's file server), no
+# characters to escape, a magic number, both header compressions taken
+# from the other side (what this side sends is never compressed); PAP or
+# CHAP with MD5 when the other side asks for one (the name and password of
+# the options, "hmicro" and nothing without: the EG25-G takes anything);
+# IPCP asking for an address and two DNS servers; then IP.  No
+# compression of TCP headers, no IPv6.  It ends when /phone/data ends
+# (`data off`, the network's NO CARRIER), when the other side terminates
+# the link, or when nothing is agreed within 30 s; phoned then dials
+# again if data is still on.
+#
+# Three threads, as netd and phoned have their reader: this one reads the
+# connection, one reads netd's packets, one is the clock of the requests
+# that are sent again.  A lock is around every frame that goes out.
+
+from lib.clihelp import help_if
+from lib.thread import QLock, qlock, qunlock, thr_start
+from lib.phone.client import ph_mount
+from lib.net.dial import net_mount
+
+extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_sleep_ms(ms: uint64) -> int32
+extern def sys_get_jiffies() -> uint64
+extern def sys_getpid() -> int32
+extern def sys_exit(code: uint64)
+extern def sys_rfork(flags: int32) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
+
+MRU: uint32 = 1024
+P_LCP: uint32 = 0xC021
+P_PAP: uint32 = 0xC023
+P_CHAP: uint32 = 0xC223
+P_IPCP: uint32 = 0x8021
+P_IP: uint32 = 0x0021
+
+dfd: int32 = -1                     # /phone/data
+pfd: int32 = -1                     # /net/pkt
+wl: QLock                           # one frame on the connection at a time
+rxb: Array[1024, uint8]             # bytes of the connection as they were read
+fr: Array[1600, uint8]              # the frame being put together
+frn: uint32 = 0
+fr_esc: uint32 = 0
+fr_over: uint32 = 0
+txf: Array[1100, uint8]             # a frame before its escapes
+txe: Array[2240, uint8]             # ... and with them
+pk: Array[1100, uint8]              # a packet of netd's to send
+st2: Array[2304, uint8]             # the two threads' stacks
+st3: Array[2304, uint8]
+name: Array[64, uint8]
+pw: Array[64, uint8]
+magic: uint32 = 0
+tx_accm: uint32 = 0xFFFFFFFF        # the control characters the other side wants escaped
+ident: uint32 = 0
+lcp_opts: uint32 = 0x1F             # options still asked for: MRU 1, ACCM 2, magic 4, PFC 8, ACFC 16
+lcp_ours: uint32 = 0                # our request was acknowledged
+lcp_theirs: uint32 = 0              # ... and theirs by us
+auth: uint32 = 0                    # what they asked for: 0 nothing, P_PAP, P_CHAP
+auth_ok: uint32 = 0
+ip_opts: uint32 = 7                 # address 1, DNS 2, second DNS 4
+ip_ours: uint32 = 0
+ip_theirs: uint32 = 0
+my_ip: Array[4, uint8]
+peer_ip: Array[4, uint8]
+dns1: Array[4, uint8]
+dns2: Array[4, uint8]
+up: uint32 = 0
+sent_at: uint64 = 0                 # when the request of the phase now was sent last (ticks of 10 ms)
+tries: uint32 = 0
+t0: uint64 = 0
+n_in: uint32 = 0
+n_out: uint32 = 0
+
+
+def slen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def say(s: Ptr[uint8]):
+    sys_write(2, s, cast[uint64](slen(s)))
+
+
+def cpy(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def die(why: Ptr[uint8]):
+    say("pppd: ")
+    say(why)
+    say("\n")
+    sys_exit(1)
+
+
+# ---- MD5 (RFC 1321), for CHAP ----------------------------------------------------
+
+
+def l32(p: Ptr[uint8]) -> uint32:
+    return cast[uint32](p[0]) | (cast[uint32](p[1]) << 8) | (cast[uint32](p[2]) << 16) | (cast[uint32](p[3]) << 24)
+
+
+def md5_block(h: Ptr[uint32], p: Ptr[uint8]):
+    md5k: Ptr[uint8] = "\x78\xa4\x6a\xd7\x56\xb7\xc7\xe8\xdb\x70\x20\x24\xee\xce\xbd\xc1\xaf\x0f\x7c\xf5\x2a\xc6\x87\x47\x13\x46\x30\xa8\x01\x95\x46\xfd\xd8\x98\x80\x69\xaf\xf7\x44\x8b\xb1\x5b\xff\xff\xbe\xd7\x5c\x89\x22\x11\x90\x6b\x93\x71\x98\xfd\x8e\x43\x79\xa6\x21\x08\xb4\x49\x62\x25\x1e\xf6\x40\xb3\x40\xc0\x51\x5a\x5e\x26\xaa\xc7\xb6\xe9\x5d\x10\x2f\xd6\x53\x14\x44\x02\x81\xe6\xa1\xd8\xc8\xfb\xd3\xe7\xe6\xcd\xe1\x21\xd6\x07\x37\xc3\x87\x0d\xd5\xf4\xed\x14\x5a\x45\x05\xe9\xe3\xa9\xf8\xa3\xef\xfc\xd9\x02\x6f\x67\x8a\x4c\x2a\x8d\x42\x39\xfa\xff\x81\xf6\x71\x87\x22\x61\x9d\x6d\x0c\x38\xe5\xfd\x44\xea\xbe\xa4\xa9\xcf\xde\x4b\x60\x4b\xbb\xf6\x70\xbc\xbf\xbe\xc6\x7e\x9b\x28\xfa\x27\xa1\xea\x85\x30\xef\xd4\x05\x1d\x88\x04\x39\xd0\xd4\xd9\xe5\x99\xdb\xe6\xf8\x7c\xa2\x1f\x65\x56\xac\xc4\x44\x22\x29\xf4\x97\xff\x2a\x43\xa7\x23\x94\xab\x39\xa0\x93\xfc\xc3\x59\x5b\x65\x92\xcc\x0c\x8f\x7d\xf4\xef\xff\xd1\x5d\x84\x85\x4f\x7e\xa8\x6f\xe0\xe6\x2c\xfe\x14\x43\x01\xa3\xa1\x11\x08\x4e\x82\x7e\x53\xf7\x35\xf2\x3a\xbd\xbb\xd2\xd7\x2a\x91\xd3\x86\xeb"
+    md5s: Ptr[uint8] = "\x07\x0c\x11\x16\x05\x09\x0e\x14\x04\x0b\x10\x17\x06\x0a\x0f\x15"
+    a: uint32 = h[0]
+    b: uint32 = h[1]
+    c: uint32 = h[2]
+    d: uint32 = h[3]
+    i: uint32 = 0
+    while i < 64:
+        f: uint32 = 0
+        g: uint32 = 0
+        if i < 16:
+            f = (b & c) | ((~b) & d)
+            g = i
+        elif i < 32:
+            f = (d & b) | ((~d) & c)
+            g = (5 * i + 1) & 15
+        elif i < 48:
+            f = b ^ c ^ d
+            g = (3 * i + 5) & 15
+        else:
+            f = c ^ (b | (~d))
+            g = (7 * i) & 15
+        x: uint32 = cast[uint32](a + f + l32(&md5k[4 * i]) + l32(&p[4 * g]))
+        r: uint32 = cast[uint32](md5s[(i >> 4) * 4 + (i & 3)])
+        a = d
+        d = c
+        c = b
+        b = cast[uint32](b + ((x << r) | (x >> (32 - r))))
+        i = i + 1
+    h[0] = cast[uint32](h[0] + a)
+    h[1] = cast[uint32](h[1] + b)
+    h[2] = cast[uint32](h[2] + c)
+    h[3] = cast[uint32](h[3] + d)
+
+
+# The MD5 of m[0..n) (n up to 183 bytes) into out[16].
+def md5(out: Ptr[uint8], m: Ptr[uint8], n: uint32):
+    h: Array[4, uint32]
+    t: Array[192, uint8]
+    h[0] = 0x67452301
+    h[1] = 0xEFCDAB89
+    h[2] = 0x98BADCFE
+    h[3] = 0x10325476
+    i: uint32 = 0
+    while i < 192:
+        t[i] = 0
+        i = i + 1
+    cpy(&t[0], m, n)
+    t[n] = 0x80
+    tot: uint32 = 64
+    while tot < n + 9:
+        tot = tot + 64
+    t[tot - 8] = cast[uint8]((n * 8) & 255)
+    t[tot - 7] = cast[uint8]((n * 8) >> 8)
+    i = 0
+    while i < tot:
+        md5_block(&h[0], &t[i])
+        i = i + 64
+    i = 0
+    while i < 4:
+        out[4 * i] = cast[uint8](h[i] & 255)
+        out[4 * i + 1] = cast[uint8]((h[i] >> 8) & 255)
+        out[4 * i + 2] = cast[uint8]((h[i] >> 16) & 255)
+        out[4 * i + 3] = cast[uint8]((h[i] >> 24) & 255)
+        i = i + 1
+
+
+# ---- frames (RFC 1662) ---------------------------------------------------------------
+def fcs16(c: uint32, b: uint8) -> uint32:
+    c = c ^ cast[uint32](b)
+    k: uint32 = 0
+    while k < 8:
+        if (c & 1) != 0:
+            c = (c >> 1) ^ 0x8408
+        else:
+            c = c >> 1
+        k = k + 1
+    return c
+
+
+# The frame of protocol proto with txf[4..4+n) as its information goes
+# out.  The lock is held by the caller.
+def send(proto: uint32, n: uint32):
+    txf[0] = 0xFF
+    txf[1] = 0x03
+    txf[2] = cast[uint8](proto >> 8)
+    txf[3] = cast[uint8](proto & 255)
+    c: uint32 = 0xFFFF
+    i: uint32 = 0
+    while i < n + 4:
+        c = fcs16(c, txf[i])
+        i = i + 1
+    c = c ^ 0xFFFF
+    txf[n + 4] = cast[uint8](c & 255)
+    txf[n + 5] = cast[uint8](c >> 8)
+    accm: uint32 = tx_accm
+    if proto == P_LCP:
+        accm = 0xFFFFFFFF                   # (LCP's own frames: every control character)
+    o: uint32 = 1
+    txe[0] = 0x7E
+    i = 0
+    while i < n + 6:
+        b: uint8 = txf[i]
+        if b == 0x7E or b == 0x7D or (b < 32 and ((accm >> cast[uint32](b)) & 1) != 0):
+            txe[o] = 0x7D
+            txe[o + 1] = b ^ 0x20
+            o = o + 2
+        else:
+            txe[o] = b
+            o = o + 1
+        i = i + 1
+    txe[o] = 0x7E
+    if sys_write(dfd, &txe[0], cast[uint64](o + 1)) < 0:
+        sys_exit(0)                         # the connection is gone
+
+
+# A packet of a control protocol: code, id, and the m bytes at txf[8..).
+def ctl(proto: uint32, code: uint32, id: uint32, m: uint32):
+    txf[4] = cast[uint8](code)
+    txf[5] = cast[uint8](id)
+    txf[6] = cast[uint8]((m + 4) >> 8)
+    txf[7] = cast[uint8]((m + 4) & 255)
+    send(proto, m + 4)
+
+
+def opt(o: uint32, t: uint32, v: Ptr[uint8], n: uint32) -> uint32:
+    txf[o] = cast[uint8](t)
+    txf[o + 1] = cast[uint8](n + 2)
+    cpy(&txf[o + 2], v, n)
+    return o + 2 + n
+
+
+def be32(v: uint32, p: Ptr[uint8]):
+    p[0] = cast[uint8](v >> 24)
+    p[1] = cast[uint8]((v >> 16) & 255)
+    p[2] = cast[uint8]((v >> 8) & 255)
+    p[3] = cast[uint8](v & 255)
+
+
+# ---- the requests of this side (sent again by the clock) -----------------------------
+def lcp_request():
+    v: Array[4, uint8]
+    o: uint32 = 8
+    if (lcp_opts & 1) != 0:
+        v[0] = cast[uint8](MRU >> 8)
+        v[1] = cast[uint8](MRU & 255)
+        o = opt(o, 1, &v[0], 2)
+    if (lcp_opts & 2) != 0:
+        be32(0, &v[0])
+        o = opt(o, 2, &v[0], 4)
+    if (lcp_opts & 4) != 0:
+        be32(magic, &v[0])
+        o = opt(o, 5, &v[0], 4)
+    if (lcp_opts & 8) != 0:
+        o = opt(o, 7, &v[0], 0)
+    if (lcp_opts & 16) != 0:
+        o = opt(o, 8, &v[0], 0)
+    ident = (ident + 1) & 255
+    ctl(P_LCP, 1, ident, o - 8)
+
+
+def pap_request():
+    nl: uint32 = slen(&name[0])
+    pl: uint32 = slen(&pw[0])
+    txf[8] = cast[uint8](nl)
+    cpy(&txf[9], &name[0], nl)
+    txf[9 + nl] = cast[uint8](pl)
+    cpy(&txf[10 + nl], &pw[0], pl)
+    ident = (ident + 1) & 255
+    ctl(P_PAP, 1, ident, 2 + nl + pl)
+
+
+def ipcp_request():
+    o: uint32 = 8
+    if (ip_opts & 1) != 0:
+        o = opt(o, 3, &my_ip[0], 4)
+    if (ip_opts & 2) != 0:
+        o = opt(o, 129, &dns1[0], 4)
+    if (ip_opts & 4) != 0:
+        o = opt(o, 131, &dns2[0], 4)
+    ident = (ident + 1) & 255
+    ctl(P_IPCP, 1, ident, o - 8)
+
+
+# What the phase now asks, sent (again).
+def ask():
+    sent_at = sys_get_jiffies()
+    tries = tries + 1
+    if lcp_ours == 0:
+        lcp_request()
+    elif lcp_theirs == 0:
+        return                              # (their request is waited for)
+    elif auth_ok == 0:
+        if auth == P_PAP:
+            pap_request()
+    elif ip_ours == 0:
+        ipcp_request()
+
+
+def phase():
+    # a step forward: the next request at once
+    tries = 0
+    ask()
+
+
+# ---- text ---------------------------------------------------------------------------
+tb: Array[120, uint8]
+tbn: uint32 = 0
+
+
+def t_s(s: Ptr[uint8]):
+    i: uint32 = 0
+    while s[i] != 0 and tbn < 118:
+        tb[tbn] = s[i]
+        tbn = tbn + 1
+        i = i + 1
+
+
+def t_ip(a: Ptr[uint8]):
+    k: uint32 = 0
+    while k < 4:
+        v: uint32 = cast[uint32](a[k])
+        if v >= 100:
+            tb[tbn] = cast[uint8](48 + v / 100)
+            tbn = tbn + 1
+        if v >= 10:
+            tb[tbn] = cast[uint8](48 + (v / 10) % 10)
+            tbn = tbn + 1
+        tb[tbn] = cast[uint8](48 + v % 10)
+        tbn = tbn + 1
+        if k < 3:
+            tb[tbn] = 46
+            tbn = tbn + 1
+        k = k + 1
+
+
+def wfile(path: Ptr[uint8]) -> int32:
+    fd: int32 = sys_open_mode(path, 1)
+    if fd < 0:
+        return -1
+    r: int64 = sys_write(fd, &tb[0], cast[uint64](tbn))
+    sys_close(fd)
+    if r < 0:
+        return -1
+    return 0
+
+
+# netd's packets to the link (a thread of its own).
+def pkt_thread(arg: uint64) -> int64:
+    while True:
+        r: int64 = sys_read(pfd, &pk[0], 1100)
+        if r <= 0:
+            sys_exit(0)                     # netd is gone
+        if r > cast[int64](MRU):
+            continue
+        qlock(&wl)
+        cpy(&txf[4], &pk[0], cast[uint32](r))
+        send(P_IP, cast[uint32](r))
+        n_out = n_out + 1
+        qunlock(&wl)
+    return 0
+
+
+# The link is up: netd's interface, phoned's status, the packets' thread.
+def link_up():
+    up = 1
+    tbn = 0
+    t_s("pkt ")
+    t_ip(&my_ip[0])
+    t_s(" ")
+    t_ip(&peer_ip[0])
+    t_s(" ")
+    t_ip(&dns1[0])
+    t_s(" ")
+    t_ip(&dns2[0])
+    if wfile("/net/ipifc") < 0:
+        die("netd did not take the interface (pkt ... written to /net/ipifc)")
+    tbn = 0
+    t_s("dataup ")
+    t_ip(&my_ip[0])
+    t_s(" dns ")
+    t_ip(&dns1[0])
+    t_s(" ")
+    t_ip(&dns2[0])
+    wfile("/phone/ctl")
+    s: uint64 = (cast[uint64](&st2[0]) + 255) & 0xFFFFFFFFFFFFFF00
+    if thr_start(pkt_thread, 0, s, 2048) < 0:
+        die("cannot start the thread that reads netd's packets")
+
+
+# ---- what arrives --------------------------------------------------------------------
+# A request's options at p[0..n): each looked at by `take` (0 taken, 1 to
+# be refused as a value: p is changed to what is wanted, 2 unknown); the
+# answer (Ack, Nak or Reject, with the options it is about) goes out.
+def answer(proto: uint32, id: uint32, p: Ptr[uint8], n: uint32) -> uint32:
+    worst: uint32 = 0
+    pass_: uint32 = 0
+    o: uint32 = 0
+    while pass_ < 2:
+        o = 0
+        m: uint32 = 8
+        while o + 2 <= n and p[o + 1] >= 2 and o + cast[uint32](p[o + 1]) <= n:
+            l: uint32 = cast[uint32](p[o + 1])
+            v: uint32 = 0
+            if proto == P_LCP:
+                v = lcp_take(&p[o], pass_)
+            else:
+                v = ipcp_take(&p[o], pass_)
+            if pass_ == 0:
+                if v > worst:
+                    worst = v
+            elif v == worst and m + l < 1000:
+                cpy(&txf[m], &p[o], l)
+                m = m + l
+            o = o + l
+        if pass_ == 1:
+            code: uint32 = 2
+            if worst == 1:
+                code = 3
+            elif worst == 2:
+                code = 4
+            ctl(proto, code, id, m - 8)
+        pass_ = pass_ + 1
+    return worst
+
+
+# One option of their LCP request.  pass 1: the settings are taken.
+def lcp_take(p: Ptr[uint8], final: uint32) -> uint32:
+    t: uint32 = cast[uint32](p[0])
+    if t == 1 or t == 5 or t == 7 or t == 8:
+        return 0
+    if t == 2 and p[1] == 6:
+        if final != 0:
+            tx_accm = (cast[uint32](p[2]) << 24) | (cast[uint32](p[3]) << 16) | (cast[uint32](p[4]) << 8) | cast[uint32](p[5])
+        return 0
+    if t == 3:
+        if p[1] == 4 and p[2] == 0xC0 and p[3] == 0x23:
+            if final != 0:
+                auth = P_PAP
+            return 0
+        if p[1] == 5 and p[2] == 0xC2 and p[3] == 0x23 and p[4] == 5:
+            if final != 0:
+                auth = P_CHAP
+            return 0
+        # another way to prove who we are: PAP is offered instead
+        p[1] = 4
+        p[2] = 0xC0
+        p[3] = 0x23
+        return 1
+    return 2
+
+
+def ipcp_take(p: Ptr[uint8], final: uint32) -> uint32:
+    if p[0] == 3 and p[1] == 6:
+        if final != 0:
+            cpy(&peer_ip[0], &p[2], 4)
+        return 0
+    return 2
+
+
+def lcp(p: Ptr[uint8], n: uint32):
+    code: uint32 = cast[uint32](p[0])
+    id: uint32 = cast[uint32](p[1])
+    ln: uint32 = (cast[uint32](p[2]) << 8) | cast[uint32](p[3])
+    if ln > n or ln < 4:
+        return
+    if code == 1:
+        auth = 0
+        if answer(P_LCP, id, &p[4], ln - 4) == 0:
+            lcp_theirs = 1
+            if lcp_ours != 0:
+                phase()
+    elif code == 2:
+        if id == ident and lcp_ours == 0:
+            lcp_ours = 1
+            if lcp_theirs != 0:
+                phase()
+    elif code == 3 or code == 4:
+        # an option they will not have: asked for no more
+        o: uint32 = 4
+        while o + 2 <= ln and p[o + 1] >= 2:
+            t: uint32 = cast[uint32](p[o])
+            if t == 1:
+                lcp_opts = lcp_opts & 0x1E
+            elif t == 2:
+                lcp_opts = lcp_opts & 0x1D
+            elif t == 5:
+                lcp_opts = lcp_opts & 0x1B
+            elif t == 7:
+                lcp_opts = lcp_opts & 0x17
+            elif t == 8:
+                lcp_opts = lcp_opts & 0x0F
+            o = o + cast[uint32](p[o + 1])
+        lcp_request()
+    elif code == 5:
+        ctl(P_LCP, 6, id, 0)
+        say("pppd: the other side ended the link\n")
+        qunlock(&wl)
+        sys_sleep_ms(50)
+        sys_exit(0)
+    elif code == 9 and ln >= 8:
+        be32(magic, &txf[8])
+        cpy(&txf[12], &p[8], ln - 8)
+        ctl(P_LCP, 10, id, ln - 4)
+
+
+def pap(p: Ptr[uint8], n: uint32):
+    if p[0] == 2:
+        auth_ok = 1
+        phase()
+    elif p[0] == 3:
+        die("the network refused the name and password (PAP): apnuser and apnpass in /etc/phone.conf")
+
+
+def chap(p: Ptr[uint8], n: uint32):
+    code: uint32 = cast[uint32](p[0])
+    id: uint32 = cast[uint32](p[1])
+    if code == 1 and n >= 5:
+        vs: uint32 = cast[uint32](p[4])
+        pl: uint32 = slen(&pw[0])
+        if 5 + vs > n or 1 + pl + vs > 180:
+            return
+        m: Array[184, uint8]
+        m[0] = cast[uint8](id)
+        cpy(&m[1], &pw[0], pl)
+        cpy(&m[1 + pl], &p[5], vs)
+        txf[8] = 16
+        md5(&txf[9], &m[0], 1 + pl + vs)
+        nl: uint32 = slen(&name[0])
+        cpy(&txf[25], &name[0], nl)
+        ctl(P_CHAP, 2, id, 17 + nl)
+    elif code == 3:
+        if auth_ok == 0:
+            auth_ok = 1
+            phase()
+    elif code == 4:
+        die("the network refused the name and password (CHAP): apnuser and apnpass in /etc/phone.conf")
+
+
+def ipcp(p: Ptr[uint8], n: uint32):
+    code: uint32 = cast[uint32](p[0])
+    id: uint32 = cast[uint32](p[1])
+    ln: uint32 = (cast[uint32](p[2]) << 8) | cast[uint32](p[3])
+    if ln > n or ln < 4:
+        return
+    if code == 1:
+        if answer(P_IPCP, id, &p[4], ln - 4) == 0:
+            ip_theirs = 1
+    elif code == 2:
+        if id == ident:
+            ip_ours = 1
+    elif code == 3 or code == 4:
+        o: uint32 = 4
+        while o + 2 <= ln and p[o + 1] >= 2:
+            t: uint32 = cast[uint32](p[o])
+            bit: uint32 = 0
+            d: Ptr[uint8] = &my_ip[0]
+            if t == 3:
+                bit = 1
+            elif t == 129:
+                bit = 2
+                d = &dns1[0]
+            elif t == 131:
+                bit = 4
+                d = &dns2[0]
+            if bit != 0:
+                if code == 4:
+                    ip_opts = ip_opts & (7 ^ bit)
+                elif p[o + 1] == 6:
+                    cpy(d, &p[o + 2], 4)    # the value they give
+            o = o + cast[uint32](p[o + 1])
+        if (ip_opts & 1) == 0:
+            die("the network gives no address (IPCP)")
+        ipcp_request()
+    if ip_ours != 0 and ip_theirs != 0 and up == 0:
+        link_up()
+
+
+# A whole frame, its FCS good: fr[0..n) without the FCS.
+def frame(n: uint32):
+    o: uint32 = 0
+    if n >= 2 and fr[0] == 0xFF and fr[1] == 0x03:
+        o = 2
+    if o + 1 > n:
+        return
+    proto: uint32 = cast[uint32](fr[o])
+    o = o + 1
+    if (proto & 1) == 0:
+        if o + 1 > n:
+            return
+        proto = (proto << 8) | cast[uint32](fr[o])
+        o = o + 1
+    p: Ptr[uint8] = &fr[o]
+    m: uint32 = n - o
+    if proto == P_IP:
+        if up != 0 and m >= 20 and m <= MRU:
+            n_in = n_in + 1
+            sys_write(pfd, p, cast[uint64](m))
+        return
+    if m < 4:
+        return
+    qlock(&wl)
+    if proto == P_LCP:
+        lcp(p, m)
+    elif proto == P_PAP and lcp_ours != 0 and lcp_theirs != 0:
+        pap(p, m)
+    elif proto == P_CHAP and lcp_ours != 0 and lcp_theirs != 0:
+        chap(p, m)
+    elif proto == P_IPCP and lcp_ours != 0 and lcp_theirs != 0 and (auth == 0 or auth_ok != 0):
+        if auth == 0 and auth_ok == 0:
+            auth_ok = 1                     # (nothing was asked of us)
+        ipcp(p, m)
+    elif lcp_ours != 0 and lcp_theirs != 0 and m < 900:
+        # a protocol this side does not speak (IPv6, compression): Protocol-Reject
+        k: uint32 = m
+        while k > 0:
+            k = k - 1
+            txf[10 + k] = p[k]
+        txf[8] = cast[uint8](proto >> 8)
+        txf[9] = cast[uint8](proto & 255)
+        ident = (ident + 1) & 255
+        ctl(P_LCP, 8, ident, m + 2)
+    qunlock(&wl)
+
+
+# The clock: a request without an answer goes out again every 3 s, ten
+# times; nothing agreed in 30 s is the end.
+def clock_thread(arg: uint64) -> int64:
+    while True:
+        sys_sleep_ms(500)
+        if up != 0:
+            continue
+        now: uint64 = sys_get_jiffies()
+        if now - t0 > 3000:
+            die("nothing agreed with the network in 30 s")
+        qlock(&wl)
+        if lcp_ours != 0 and lcp_theirs != 0 and auth_ok == 0 and auth == 0 and ip_ours == 0 and tries == 0:
+            auth_ok = 1                     # no authentication was asked for: on to IPCP
+        if now - sent_at >= 300:
+            ask()
+        qunlock(&wl)
+    return 0
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    help_if(argc, argv, "usage: pppd [-u NAME -p PASSWORD]   (PPP on the phone's data connection; phoned starts it: data on, in /phone/ctl)\n", 1)
+    cpy(&name[0], "hmicro", 7)
+    i: int32 = 1
+    while i + 1 < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        v: Ptr[uint8] = cast[Ptr[uint8]](argv[i + 1])
+        if a[0] == 45 and a[1] == 117 and slen(v) < 63:
+            cpy(&name[0], v, slen(v) + 1)
+        elif a[0] == 45 and a[1] == 112 and slen(v) < 63:
+            cpy(&pw[0], v, slen(v) + 1)
+        i = i + 2
+    if ph_mount() < 0:
+        die("phoned is not running (no /srv/phone)")
+    dfd = sys_open_mode("/phone/data", 2)
+    if dfd < 0:
+        die("no data connection: /phone/data cannot be opened (data on, in /phone/ctl, starts this program)")
+    if net_mount() < 0:
+        # no netd (the USB cable's network is not there): one for the packet interface alone
+        na: Array[3, uint64]
+        na[0] = cast[uint64]("netd")
+        na[1] = cast[uint64]("-p")
+        na[2] = 0
+        if sys_rfork(0x101) == 0:           # (RFPROC | RFNOWAIT: nobody waits for it)
+            ne: Array[1, uint64]
+            ne[0] = 0
+            sys_close(dfd)
+            sys_execve_env("/bin/netd", &na[0], &ne[0])
+            sys_exit(127)
+        k: uint32 = 0
+        while k < 50 and net_mount() < 0:
+            sys_sleep_ms(100)
+            k = k + 1
+    pfd = sys_open_mode("/net/pkt", 2)
+    if pfd < 0:
+        die("netd's packet interface (/net/pkt) cannot be opened: no netd, or another pppd has it")
+    t0 = sys_get_jiffies()
+    magic = cast[uint32](t0 * 2654435761) ^ (cast[uint32](sys_getpid()) << 16)
+    s: uint64 = (cast[uint64](&st3[0]) + 255) & 0xFFFFFFFFFFFFFF00
+    if thr_start(clock_thread, 0, s, 2048) < 0:
+        die("cannot start its clock thread")
+    qlock(&wl)
+    ask()
+    qunlock(&wl)
+    c: uint32 = 0xFFFF
+    while True:
+        r: int64 = sys_read(dfd, &rxb[0], 1024)
+        if r <= 0:
+            say("pppd: the data connection has ended\n")
+            return 0
+        j: uint32 = 0
+        while j < cast[uint32](r):
+            b: uint8 = rxb[j]
+            j = j + 1
+            if b == 0x7E:
+                # the frame's end: its last two bytes are the FCS (0xF0B8 is what a good one leaves)
+                if fr_over == 0 and frn >= 4 and c == 0xF0B8:
+                    frame(frn - 2)
+                frn = 0
+                fr_esc = 0
+                fr_over = 0
+                c = 0xFFFF
+                continue
+            if b == 0x7D:
+                fr_esc = 1
+                continue
+            if fr_esc != 0:
+                b = b ^ 0x20
+                fr_esc = 0
+            if frn < 1600:
+                fr[frn] = b
+                frn = frn + 1
+                c = fcs16(c, b)
+            else:
+                fr_over = 1
+    return 0

@@ -997,6 +997,103 @@ Protocol"; ended with an LCP Terminate-Request. T-Mobile's APN
 (`fast.t-mobile.com`) wants no name or password; the module asks for one
 all the same, and takes any.
 
+### What is built
+
+```
+hamsh$ echo 'apn fast.t-mobile.com' >> /etc/phone.conf     # once; then phoned again
+hamsh$ phone data on                                       # or `data on` in /etc/phone.conf
+hamsh$ phone status | grep data
+data up 10.20.30.40 dns 10.64.0.53 10.64.0.54
+hamsh$ ping example.org ; hget http://example.org/ ; sntp pool.ntp.org ; ssh pc
+hamsh$ phone data off
+```
+
+```
+ modem ==UART, frames of TS 27.010==> phoned --+-- channel 1: AT commands, as before (lib/phone/at.ad)
+                                               +-- channel 2: ATD*99***1#, then the file /phone/data
+ /phone/data <--> pppd (LCP, PAP or CHAP, IPCP) <--> /net/pkt: netd's packet interface (net.md 4a)
+```
+
+| Piece | File | |
+|--|--|--|
+| the multiplexer | `lib/phone/cmux.ad` | TS 27.010's basic option: frames in and out, nothing else; no table for its FCS (it covers three bytes of a frame) |
+| the data connection | `user/progs/phoned.ad` (`data_*`, `mux_*`) | below |
+| PPP | `user/progs/pppd.ad` | its own program, started by phoned at `CONNECT`, gone with the connection |
+| the interface | `user/progs/netd.ad` (`/net/pkt`; [`net.md`](net.md) 4a) | a link of IP packets served by a program, the way Plan 9's `pkt` medium is |
+
+**Off until asked.** Nothing of it runs, and the line is plain, until
+`data on` is written to `/phone/ctl` (`phone data on`) or stands in
+`/etc/phone.conf`. Without an `apn NAME` line there it is refused in
+words. Then phoned
+
+1. sends `AT+CMUX=0,0,5,127,10,3,30,10,2` through the AT engine and, at
+   its `OK`, opens channels 0, 1 and 2 (SABM, UA; a second each, three
+   tries), says each channel's lines are ready (MSC), and from there on
+   wraps what the engine sends in frames of channel 1 and gives it what
+   arrives there: the engine does not notice. A modem that answers
+   `ERROR` leaves everything as it was, and `/phone/status` says
+   `data failed: the modem refused AT+CMUX (the multiplexer)`;
+2. on channel 2: `AT+CGDCONT=1,"IP","APN"`, `ATD*99***1#`; at `CONNECT`
+   the channel's bytes are the file **`/phone/data`** (one opener; a read
+   waits for bytes, a write sends them; 1 KB waits for the reader) and
+   **pppd** is started (`-u NAME -p PASSWORD` from the `apnuser` and
+   `apnpass` lines, if any);
+3. pppd agrees the link (a receive unit of 1024 bytes: a packet is one
+   message of netd's file server; no escapes beyond the frame's own; PAP,
+   or CHAP with MD5, when the network asks; an address and two DNS
+   servers from IPCP), starts `netd -p` if no netd runs (no USB network:
+   the case this is for), brings netd's packet interface up, and tells
+   phoned: **`data up ADDRESS dns A B`** in `/phone/status`, the event
+   `data up ...`.
+
+`data off` closes channel 2, which hangs the connection up; pppd reads
+the end of `/phone/data` and goes, and netd's interface with it. The
+multiplexer stays (channel 2 is opened again at the next `data on`); a
+modem that restarts ends it (the engine loses the modem: the line is
+plain again), and a phoned that starts sends the multiplexer's close-down
+frame to a modem that does not answer within 3 s, in case an earlier
+phoned left it in frames. The network's `NO CARRIER`, pppd dying, an
+attempt that fails: dialed again after 5 or 10 s while data is on, after
+a minute from the third failure in a row. `/phone/status`'s `data` line:
+`off`, `waiting`, `dialing`, `connected` (PPP is being agreed), `up ...`,
+`failed: WHY`. The modem is not put to sleep (`sleep on`) while the line
+carries frames.
+
+**Tested** by `tests/phone/data_test.py` (QEMU's M7 board with **no
+Ethernet**, the emulated EG25-G whose model got the multiplexer, a PPP
+server and a small internet: `tests/phone/modemdata.py`): off until
+asked; the whole set-up; a ping; a name by the network's DNS server and
+a page of 21 KB fetched with hget, the same bytes; sntp; a call taken, a
+message in and one out while data is up; off, on again, the network
+ending it; PAP with a name and password, and wrong ones; a modem that
+refuses `AT+CMUX`.
+
+### What only the real card can show
+
+- that `AT+CMUX=0,0,5,127,10,3,30,10,2` is taken on its main UART, and what
+  it does with channel 2 closed (DISC) in data state: the model hangs up,
+  as a dropped DTR would;
+- whether unsolicited lines (`RING`, `+CMTI`) come on channel 1 with the
+  port of `AT+QURCCFG` as it is set today (`uart1`), or need another word;
+- that it honours a receive unit of 1024 (it must not send larger frames;
+  TCP is safe either way: this side offers a segment size of 984);
+- the authentication it asks for (the model asks CHAP, as Qualcomm's
+  modems do), and that T-Mobile's APN needs no name;
+- 230400 bit/s (`baud 230400` and `AT+IPR`), with `flow on`: nothing here
+  changes the modem's speed yet, the line runs at phoned's `baud`;
+- its sleep (`AT+QSCLK`) with the multiplexer on;
+- on the kit's emulator the wire's 0xFF is the escape of the modem's
+  control lines (`modem.py --lines`), so PPP's bytes cannot cross it:
+  the data test runs on the QEMU board's plain UART only.
+
+### What is left
+
+IPv6; `AT+IPR` and the speed; the PPP-without-multiplexer fallback;
+flick (a switch, the bar's mark); netd keeps running after `data off`
+(192 KB on the M7 board) when pppd had to start it; a firewall of any
+kind (a listener of netd answers on the cellular address too, where the
+carrier lets a call in); the USB transport.
+
 ## 11. What it costs
 
 Measured 2026-12-14 on the Teensy 4.1's build (programs run in place from

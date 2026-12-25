@@ -18,7 +18,7 @@
 
 from kernel.start import hmicro_start
 from kernel.fault import hmicro_fault
-from kernel.print import kputs, kputc, kput_u64, kput_hex32
+from kernel.print import kputs, kputc, kput_u64, kput_hex32, kmesg_read
 from soc.imxrt.reg import reg_rd, m_iomuxc, m_ccm, m_analog, m_gpr, m_unmodelled, m_unmodelled_addr
 from soc.imxrt1062.snvs import snvs_gates, snvs_read, snvs_set, snvs_timeouts
 from tests.imxrt.models.snvs_model import msn_reset, msn_wr, msn_lpcr, msn_ms, msn_bad, msn_sets, msn_tear, msn_lag, msn_ungated
@@ -851,6 +851,24 @@ def _tr_fresh(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
     return 1
 
 
+# Is `text` in the kernel's message ring?
+def _km_has(text: Ptr[uint8]) -> uint32:
+    kb: Array[4096, uint8]
+    n: uint64 = kmesg_read(&kb[0], 4096, 0)
+    tl: uint64 = 0
+    while text[tl] != 0:
+        tl = tl + 1
+    i: uint64 = 0
+    while i + tl <= n:
+        j: uint64 = 0
+        while j < tl and kb[i + j] == text[j]:
+            j = j + 1
+        if j == tl:
+            return 1
+        i = i + 1
+    return 0
+
+
 def test_trng():
     m_ccm[0x80 >> 2] = 0
     tm_reset(&m_ccm[0x80 >> 2])
@@ -858,6 +876,7 @@ def test_trng():
     check(cast[uint32]((m_ccm[0x80 >> 2] & 0x3000) == 0x3000 and tm_rstdef == 1 and (tm_mctl & 0x10003) == 2 and tm_gens == 1), "trng: init opens CCGR6 CG6, resets the TRNG to its defaults in program mode, then runs it with SAMP_MODE 2")
     b: Array[128, uint8]
     r: int64 = trng_rd(0, &b[0], 100, 0)
+    check(cast[uint32](_km_has("random: the TRNG works") == 1 and _km_has("random: the TRNG gave nothing") == 0), "trng: the first read that is served whole says so in /dev/kmesg")
     check(cast[uint32](r == 100 and tm_words == 32 and tm_gens == 3 and trng_k == 36) & _tr_seq(&b[0], 100, 0), "trng: 100 bytes are 25 ENT words in order, ENT0..ENT15 of one 512 bits then of the next (taken whole: 28 of its bytes stay in hand)")
     r = trng_rd(0, &b[0], 5, 0)
     check(cast[uint32](r == 5 and tm_words == 32 and trng_k == 41) & _tr_seq(&b[0], 4, 25), "trng: the next read goes on from ENT9 of that block; a word is not handed out twice")
@@ -898,6 +917,7 @@ def test_trng():
     tm_stuck = 1000
     r = trng_rd(0, &b[0], 64, 0)
     check(cast[uint32](r == -5 and trng_stuck == st0 + 2 + TRNG_STUCK_MAX and tm_gens < 40), "trng: a generator that goes on like that: the read gives up with -5 after four such blocks, it does not hand out the constant or wait for ever")
+    check(_km_has("random: the TRNG gave nothing: MCTL 0x00000002, errors 00000001, unchanging blocks 00000006: keys"), "trng: ... and /dev/kmesg says that the TRNG gave nothing, with its control register and the counts, and what that means for keys")
     tm_stuck = 0
     tm_dead = 1
     trng_init()

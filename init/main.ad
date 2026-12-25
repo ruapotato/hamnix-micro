@@ -10,7 +10,8 @@
 
 from kernel.init import kernel_init
 from kernel.sched.core import thread_create, sched_start, thread_sleep, sched_now
-from kernel.print import kputs
+from kernel.print import kputs, kmesg_write
+from fs.devtree import devtree_find
 from kernel.boottime import boot_mark
 from board.board import board_name, board_cpu_name, board_late_init
 from board.config import INIT_STACK
@@ -128,6 +129,13 @@ def main() -> int32:
     board_late_init()
     boot_mark("kernel: board's late set-up done")
     board_devices_start()               # the board's device files (docs/devices.md)
+    if devtree_find("/random") < 0:
+        # (docs/net.md 7: said here, once, and not left for a key's owner to find out)
+        nr: Ptr[uint8] = "random: this board has no hardware generator (no /dev/random): keys, sequence numbers and nonces come from the clock, the process id and a seed file. For tests only, not for a network\n"
+        nl: uint64 = 0
+        while nr[nl] != 0:
+            nl = nl + 1
+        kmesg_write(nr, nl)
     boot_mark("kernel: device files")
     flashfs_start()                     # /dev/flash; /n/flash if the device holds a file system (docs/flash.md)
     boot_mark("kernel: flash")

@@ -726,6 +726,33 @@ public values (unique, not secret). `ssh -K` warns when neither
 `/dev/random` nor the ADC gave anything. The host key is made from this at
 the first login.
 
+**Who draws from it.** Everything that needs a number nobody else may
+guess takes it from `lib/crypto/rand.ad`, seeded as above when the program
+starts: ssh (the host key, each session's key exchange, padding), netd (a
+TCP conversation's first sequence number, the port a call leaves from, a
+DNS question's id), TLS (the key share and the client random), the
+authenticated 9P of `cpu` and `exportfs -a`. A program seeds once and
+re-keys its stream after every use; it does not go back to `/dev/random`
+later (netd runs for days on its first 64 bytes: 512 bits).
+
+**What each board has.**
+
+| board | `/dev/random` | what a program's pool holds |
+|--|--|--|
+| Teensy 4.1 | the RT1062's TRNG: 512 bits a generation, von Neumann corrected, the chip's statistical checks on (a failed check, `ERR`, restarts it). The driver takes a generation whole with interrupts masked (two readers never share words), refuses one whose sixteen words are equal or the last one's again, and gives up after four such: the read is then short, or -5 | 64 TRNG bytes, the clock, the process id, the seed file on the flash |
+| QEMU boards (`qemu-mps2`, `qemu-m4`, `qemu-m33`), the kit emulator | **none** | **the clock, the process id and the seed file only: guessable.** Keys made in an emulator are for tests; nothing made there should guard anything |
+
+A board without the file says so once at boot, in `/dev/kmesg` (not on
+the console): `random: this board has no hardware generator ...`. On the
+Teensy the driver says which it is the first time it is read, and again
+whenever that changes: `random: the TRNG works: 512 bits taken, checked`
+or `random: the TRNG gave nothing: MCTL 0x..., errors ..., unchanging
+blocks ...` (then the programs that started since have the clock and the
+seed file only, as on an emulator: restart them once it works). To look:
+`head -c 64 /dev/random | od` twice (two different lines of bytes, no run
+of zeros), then `grep random: /dev/kmesg`. **The TRNG driver has only run
+against a register model so far** (`tests/imxrt/models/trng_model.ad`).
+
 ## 8. Memory and flash (Feather)
 
 | program | flash | RAM while it runs |

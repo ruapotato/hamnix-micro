@@ -549,6 +549,7 @@ if wait_for "hamsh\$ " && wait_for "ed-readline-first"; then
     # the kernel's message ring: the boot banner, the fault just reported, a
     # line a program writes (tr: not the console's own copy of the text)
     sh "grep 'Hamnix Micro 0' /dev/kmesg | tr a-z A-Z"
+    sh "grep 'random: ' /dev/kmesg | tr a-z A-Z"
     sh "grep 'ptest. ended: unpriv' /dev/kmesg | tr a-z A-Z"
     sh 'echo kmesg-test-line > /dev/kmesg'
     sh 'grep kmesg-test /dev/kmesg | tr a-z A-Z'
@@ -1212,6 +1213,7 @@ expect "... and the file is not emptied" $S '^IN-DIR$'
 expect "shell: a faulting program is ended with a report" $S "process [0-9]+ 'ptest' ended: unprivileged access violation at 0x20000000"
 expect "shell: ... and the shell carries on, status 139" $S '^after the fault 139$'
 expect "/dev/kmesg: the boot banner is in the kernel's message ring" $S '^HAMNIX MICRO 0\.[0-9]+ \(MILESTONE'
+expect "/dev/kmesg: a board without a hardware random generator says at boot what its keys are made from" $S '^RANDOM: THIS BOARD HAS NO HARDWARE GENERATOR \(NO /DEV/RANDOM\): KEYS, SEQUENCE NUMBERS AND NONCES COME FROM THE CLOCK, THE PROCESS ID AND A SEED FILE\. FOR TESTS ONLY, NOT FOR A NETWORK$'
 expect "/dev/kmesg: ... and the fault's report" $S "^\*\*\* HAMNIX MICRO: PROCESS [0-9]+ 'PTEST' ENDED: UNPRIVILEGED ACCESS VIOLATION AT 0X20000000"
 expect "/dev/kmesg: a line written to it" $S '^KMESG-TEST-LINE$'
 expect "trace: from the first instruction: the exec that started the command" $S '^[0-9]+ exec\(\.\.\., 0x[0-9a-f]+, 0x[0-9a-f]+\) = 0$'

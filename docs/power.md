@@ -377,6 +377,55 @@ locks. Four wrong orders put into the driver on purpose were each caught
 (power-down before bypass, bypass off before the lock, PFDs not gated,
 gates left open: 4 to 6 checks failed each).
 
+## Teensy 4.1: a suspend with the screen off (the design; not built)
+
+What `suspend` would be on this board, in the order it could be built.
+Figures are the data sheet's (IMXRT1060CEC table 13), for the chip alone.
+
+| Step | State | Chip, by the data sheet | Wakes it | Needs |
+|--|--|--|--|--|
+| today | WAIT at 24 MHz, PLL2 and PLL3 on | "system idle" is 4.04 + 7.66 mA with one PLL; this has two | any interrupt | |
+| `lpidle 1` (built, off) | ... PLL2 off in long sleeps | less of the 7.66 mA; how much is not in the data sheet | any interrupt | the board's word on the lock's time |
+| A | **low-power idle**: PLL3 off too, the flash on the oscillator, the regulators weak | 1.11 + 0.31 mA | any interrupt (WAIT) | below |
+| B | **suspend**: STOP mode, the oscillator off, RAM kept | 0.19 + 0.03 mA ("suspend (DSM)": that row has the core power-gated and 64 KB kept; with all RAM kept and no power gating it is more, and not in the table) | only what the GPC sees without a clock | below |
+
+**A, low-power idle.** Entered when the screen is off and has been for a
+while, no sound, the card and the panel idle, and **no USB cable** (PLL3
+is the USB PHY's: with the cable in, the level is not entered; a cable
+plugged in must end it, which needs the VBUS detect interrupt). In RAM,
+interrupts masked: FlexSPI (the flash) into module stop, its gate off,
+SEMC's root to PERIPH_CLK and FLEXSPI_CLK_SEL to 0 with divider 1 (24
+MHz: the W25Q64 reads at any clock below its 133), gate on, out of module
+stop, software reset; then PLL3's PFDs gated, PLL3 bypassed and powered
+down; PLL2 as `lpidle` does; the PSRAM's FlexSPI2 either stopped for the
+whole stay (then nothing that lives in the PSRAM may run: flick, the
+shell's block, the kernel's external heap: so the stay ends at the first
+thread that is not the idle thread) or run from the bypassed PLL2 at 4.8
+MHz. Leaving is the reverse, PLL3's lock (under 16 us) and PLL2's first.
+What must be known first, on the board: that the flash reads at 24 MHz
+with the boot header's sampling setting (`lpidle`'s way of finding out
+does not apply: a failure here stops the code); the regulators' weak mode
+and the RC oscillator are NXP's last 30 %: after everything else.
+
+**B, suspend (`board_suspend`).** A's state, then STOP instead of WAIT.
+The wake sources are the kernel's `WAKE_*` bits, each an interrupt the
+GPC lets through with every clock off:
+
+| Source | On this board | State |
+|--|--|--|
+| `WAKE_RING` (4): a call, a message | pin 31, GPIO3's interrupt (IRQ 85) | the interrupt exists (2026-12-24); a line already low when the suspend begins must end it at once (what the QEMU boards' suspend taught: "The modem wakes it"); afterwards phoned asks the call list and lists the store once, since the UART's first bytes are lost while the oscillator starts |
+| `WAKE_TIMER` (2) | the SNVS clock's alarm (32 kHz, runs through STOP); GPT1 does not | `soc/imxrt1062/snvs.ad` reads and sets the clock; the alarm is not written |
+| `WAKE_CONSOLE` (1) | the console's RX pin as a GPIO edge for the time of the suspend (its first byte only wakes); the USB console: not with the cable in | not written |
+| a touch | the FT6336U's INT pin on a GPIO, the chip in monitor mode (0.22 mA) | not wired on the kit |
+| a key | the CardKB has no interrupt line: a power key on a GPIO | no such key |
+
+Kept and restored: all RAM stays (no power gating: ERR006223 does not
+apply), so nothing of the kernel is saved; the clocks come back as in A;
+the tick is restarted and the kernel's clock moved by the SNVS time that
+passed (`sched_ticks_skipped`, as the QEMU boards do); sound must be off
+(`audio_busy()`), the card and the panel idle, the modem left as it is
+(its own sleep is `AT+QSCLK=1`, phoned's).
+
 ## Teensy 4.1: the screen
 
 * **Panel**: `/dev/draw/ctl` `blank`: the backlight off, then the ST7796's

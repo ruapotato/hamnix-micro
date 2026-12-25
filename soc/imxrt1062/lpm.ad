@@ -49,7 +49,16 @@
 # for an interrupt to arrive in the middle of.
 
 from soc.imxrt.reg import reg_rd, reg_wr
-from soc.imxrt1062.soc import CCM_BASE, IOMUXC_GPR_BASE
+from soc.imxrt1062.soc import CCM_BASE, IOMUXC_GPR_BASE, CCM_ANALOG_BASE, CCM_ANALOG_PLL_ARM, CCM_ANALOG_PLL_ARM_POWERDOWN, CCM_ANALOG_PLL_SYS, CCM_ANALOG_PLL_SYS_POWERDOWN, CCM_ANALOG_PLL_USB1, CCM_ANALOG_PLL_USB1_POWER
+
+from soc.imxrt1062.mqs import CCM_ANALOG_PLL_AUDIO, CCM_ANALOG_PLL_AUDIO_POWERDOWN
+
+CCM_ANALOG_PLL_USB2: uint64 = 0x20
+CCM_ANALOG_PLL_VIDEO: uint64 = 0xA0
+CCM_ANALOG_PLL_ENET: uint64 = 0xE0
+CCM_ANALOG_PLL_USB2_POWER: uint32 = 0x1000
+CCM_ANALOG_PLL_VIDEO_POWERDOWN: uint32 = 0x1000
+CCM_ANALOG_PLL_ENET_POWERDOWN: uint32 = 0x1000
 
 GPC_BASE: uint64 = 0x400F4000
 GPC_IMR: uint64 = 0x8               # IMR1 (IRQ 32..63); IMR2..4 follow, 4 bytes apart
@@ -68,6 +77,11 @@ CCM_CLPCR_MASK_L2CC_IDLE: uint32 = 0x8000000
 lpm_ready: uint32 = 0
 lpm_waits: uint64 = 0               # WAIT entries
 lpm_armed: uint32 = 0               # 1 between lpm_wait_arm and lpm_run
+lpm_was: uint32 = 0                 # the sleep that just ended was in WAIT (until lpm_slept)
+# where the idle thread's long sleeps went, in tick periods (ms): what a
+# board without a current meter can look at (/dev/power/ctl)
+lpm_wait_ms: uint64 = 0             # ... in WAIT mode
+lpm_wfi_ms: uint64 = 0              # ... in a plain WFI, the chip in RUN mode (`wait 0`)
 
 
 def _gpc_mask(irq: uint32, masked: uint32):
@@ -122,3 +136,40 @@ def lpm_run():
         return
     reg_wr(CCM_BASE + CCM_CLPCR, reg_rd(CCM_BASE + CCM_CLPCR) & (0xFFFFFFFF ^ (CCM_CLPCR_LPM | CCM_CLPCR_ARM_CLK_DIS_ON_LPM)))
     lpm_armed = 0
+    lpm_was = 1
+
+
+# The long sleep that just ended lasted `ticks` tick periods (the board,
+# once its tick has said so).
+def lpm_slept(ticks: uint32):
+    if lpm_was != 0:
+        lpm_wait_ms = lpm_wait_ms + cast[uint64](ticks)
+    else:
+        lpm_wfi_ms = lpm_wfi_ms + cast[uint64](ticks)
+    lpm_was = 0
+
+
+# Which PLLs are powered, by their registers: bit 0 the ARM PLL (PLL1), 1
+# the system PLL (PLL2, 528 MHz), 2 USB1 (PLL3, 480 MHz), 3 the audio PLL
+# (PLL4), 4 the video PLL (PLL5), 5 the Ethernet PLL (PLL6), 6 USB2 (PLL7).
+# The PLLs are on VDD_HIGH_IN: the data sheet's 7.66 mA of "system idle"
+# with the system PLL alone against 0.31 mA with none (IMXRT1060CEC table
+# 13), so which ones run is the first thing to know about the idle current.
+def lpm_plls() -> uint32:
+    a: uint64 = CCM_ANALOG_BASE
+    m: uint32 = 0
+    if (reg_rd(a + CCM_ANALOG_PLL_ARM) & CCM_ANALOG_PLL_ARM_POWERDOWN) == 0:
+        m = m | 1
+    if (reg_rd(a + CCM_ANALOG_PLL_SYS) & CCM_ANALOG_PLL_SYS_POWERDOWN) == 0:
+        m = m | 2
+    if (reg_rd(a + CCM_ANALOG_PLL_USB1) & CCM_ANALOG_PLL_USB1_POWER) != 0:
+        m = m | 4
+    if (reg_rd(a + CCM_ANALOG_PLL_AUDIO) & CCM_ANALOG_PLL_AUDIO_POWERDOWN) == 0:
+        m = m | 8
+    if (reg_rd(a + CCM_ANALOG_PLL_VIDEO) & CCM_ANALOG_PLL_VIDEO_POWERDOWN) == 0:
+        m = m | 16
+    if (reg_rd(a + CCM_ANALOG_PLL_ENET) & CCM_ANALOG_PLL_ENET_POWERDOWN) == 0:
+        m = m | 32
+    if (reg_rd(a + CCM_ANALOG_PLL_USB2) & CCM_ANALOG_PLL_USB2_POWER) != 0:
+        m = m | 64
+    return m

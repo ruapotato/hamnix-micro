@@ -282,8 +282,12 @@ one is unmasked but the erratum's IRQ 41, so whatever would end a plain
 WFI ends WAIT (an audio driver waiting for its SAI or DMA interrupt needs
 nothing of its own). The modem's ring line is IRQ 85 (GPIO3, pins 16 to
 31): unmasked like the rest ("The modem wakes it" above).
-`/dev/power/ctl` counts `wait_entries`; `wait 0` turns it off for
-comparison.
+`/dev/power/ctl` counts `wait_entries`, and since 2026-12-25 where the
+idle thread's long sleeps went: `wait_ms` (tick periods slept in WAIT) and
+`wfi_ms` (in a plain WFI, with `wait 0`); `plls_on` names the PLLs whose
+registers say they are powered (`sys usb1` is what an idle Teensy should
+show; `arm` beside them while the core is above 132 MHz; `audio` while
+sound plays). `wait 0` turns WAIT off for comparison.
 
 Errata (IMXRT1060CE, rev 1.3 / B rev 1.1):
 

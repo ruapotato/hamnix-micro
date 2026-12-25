@@ -34,7 +34,7 @@ from tests.imxrt.models.flexpwm_model import pm_reset, pm_reload, pm_b_live, pm_
 from soc.imxrt1062.soc import clk_read, clk_freq, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI, F_PLL1
 from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_last_err, clk_timeouts, clk_level, clk_switches, clk_lv_hz, clk_lv_mv
 from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_last, gpt_late, GPT1_BASE, GPT1_IRQ
-from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits
+from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits, lpm_slept, lpm_wait_ms, lpm_wfi_ms, lpm_plls
 from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
 
 failures: uint32 = 0
@@ -314,6 +314,22 @@ def test_lpm():
     check(cast[uint32]((cm_gpc[2] & (1 << 9)) != 0), "lpm: IRQ 41 masked again in the GPC right after")
     lpm_run()
     check(cast[uint32]((m_ccm[0x54 >> 2] & 0x23) == 0), "lpm: after the wake CLPCR is back in RUN, ARM_CLK_DIS_ON_LPM clear")
+    # where the long sleeps went: 250 ticks of that WAIT, then 40 of a sleep without it
+    lpm_slept(250)
+    lpm_slept(40)
+    check(cast[uint32](lpm_wait_ms == 250 and lpm_wfi_ms == 40), "lpm: the sleep's ticks are counted to WAIT (250) when it was armed, else to the plain WFI (40)")
+    # which PLLs run, by their registers alone
+    m_analog[0x00 >> 2] = 0x1000                        # ARM: powered down
+    m_analog[0x30 >> 2] = 0x80002001                    # system: on
+    m_analog[0x10 >> 2] = 0x80003040                    # USB1: POWER set
+    m_analog[0x20 >> 2] = 0                             # USB2: POWER clear
+    m_analog[0x70 >> 2] = 0x1000                        # audio: down
+    m_analog[0xA0 >> 2] = 0x1000                        # video: down
+    m_analog[0xE0 >> 2] = 0x80002003                    # Ethernet: on (the reset's leftover on some boards)
+    pa: uint32 = lpm_plls()
+    m_analog[0xE0 >> 2] = 0x1000
+    m_analog[0x70 >> 2] = 0x2000
+    check(cast[uint32](pa == (2 | 4 | 32) and lpm_plls() == (2 | 4 | 8)), "lpm: the powered PLLs read from their registers: system, USB1 and Ethernet; then system, USB1 and audio")
     # the oracle: LPM set with 41 masked
     reg_wr(0x400FC054, 1)
     check(cast[uint32](cm_viol == 1 and cm_first == 8), "oracle: the model catches CLPCR set to WAIT without the erratum's unmask")

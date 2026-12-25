@@ -39,7 +39,7 @@ from soc.imxrt.reg import reg_rd16
 from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
 from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_level, clk_lv_hz, clk_switches, clk_timeouts, clk_last_err, CLK_NLEV
 from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_late, gpt_last, GPT1_BASE, GPT1_IRQ
-from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits
+from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits, lpm_slept, lpm_wait_ms, lpm_wfi_ms, lpm_plls
 from drivers.display.st7796 import st_asleep, st_ready
 from drivers.input.ft6336 import ft_pmode, ft_present
 from soc.imxrt.iomuxc import iomuxc_pin
@@ -370,7 +370,9 @@ def board_tick_frac_us() -> uint32:
 
 def board_tick_resume() -> uint32:
     lpm_run()
-    return gpt_tick_resume()
+    n: uint32 = gpt_tick_resume()
+    lpm_slept(n)
+    return n
 
 
 # IRQ 100: the kernel's tick, for as many tick periods as have passed.
@@ -629,6 +631,27 @@ def board_power_text(buf: Ptr[uint8], cap: uint64, util: uint64) -> uint64:
         i = i + 1
     _pl(b, "wait_mode:", cast[uint64](T41_WAIT))
     _pl(b, "wait_entries:", lpm_waits)
+    _pl(b, "wait_ms:", lpm_wait_ms)
+    _pl(b, "wfi_ms:", lpm_wfi_ms)
+    # the PLLs that are powered, by their registers (soc/imxrt1062/lpm.ad)
+    pn: Array[48, uint8]
+    po: uint32 = 0
+    pm: uint32 = lpm_plls()
+    names: Ptr[uint8] = "arm sys usb1 audio video enet usb2 "
+    ni: uint32 = 0
+    bit: uint32 = 0
+    while names[ni] != 0:
+        if (pm & (cast[uint32](1) << bit)) != 0 and po < 46:
+            pn[po] = names[ni]
+            po = po + 1
+        if names[ni] == 32:
+            bit = bit + 1
+        ni = ni + 1
+    if po == 0:
+        pn[0] = 45
+        po = 1
+    pn[po] = 0
+    _ps(b, "plls_on:", &pn[0])
     _pl(b, "gpt_late:", cast[uint64](gpt_late))
     _pl(b, "backlight_permille:", cast[uint64](t41_bl))
     _pl(b, "panel_asleep:", cast[uint64](st_asleep))

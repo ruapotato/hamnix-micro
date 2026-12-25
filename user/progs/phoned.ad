@@ -54,6 +54,7 @@ from lib.thread import thr_start, semacquire, semrelease
 from lib.phone.at import at_init, at_rx, at_step, at_tx, at_txn, at_err, at_dial, at_answer, at_hangup, at_power, at_mute, at_speaker, at_dtmf, at_ussd, at_pin, at_sms_send, at_sms_busy, at_sms_done, at_status, at_call, at_call_state, at_call_number, at_poll_ms, at_concat_ms, at_vendor_audio, at_sms_first, at_sms_incomplete, at_send_err, at_ussd_text, at_unknown, at_resyncs, at_timeouts, ce_kind, ce_number, ce_secs, ce_began, AT_EV_STATUS, AT_EV_CALL, AT_EV_CALLEND, AT_EV_SMS_PART, AT_EV_SMS_END, AT_EV_SENT, AT_EV_SENDFAIL, AT_EV_USSD, at_decline, at_call_waiting, at_airplane, at_volume, at_restart, at_ims, at_profile, at_raw, at_raw_out, at_raw_n, at_time, at_want_time, at_sleep, at_urcport, at_vendor, at_idle, at_modem, AT_M_ABSENT, AT_M_READY, AT_EV_TIME, AT_EV_RAW, AT_EV_DOWN, AT_EV_GPS, at_gps, at_gps_on, at_gps_ask, at_gps_line
 from lib.phone.pdu import pd_number, pd_text, pd_textn, pd_time, pdu_plan
 from lib.phone.contacts import ct_load, ct_find
+from lib.phone.cmux import cx_reset, cx_rx, cx_frame, cx_control, cx_dlci, cx_ctl, cx_len, cx_info, cx_bad, cx_skipped, CX_SABM, CX_UA, CX_DM, CX_DISC, CX_UIH, CX_PF, CX_N1
 
 extern def sys_open(path: Ptr[uint8]) -> int32
 extern def sys_open_mode(path: Ptr[uint8], mode: int32) -> int32
@@ -72,6 +73,8 @@ extern def sys_socketpair(domain: int32, type: int32, protocol: int32, sv: Ptr[i
 extern def sys_srv_post(name: Ptr[uint8], srvfd: int32) -> int32
 extern def sys_remove(path: Ptr[uint8]) -> int32
 extern def sys_exit(code: uint64)
+extern def sys_rfork(flags: int32) -> int32
+extern def sys_execve_env(path: Ptr[uint8], argv: Ptr[uint64], envp: Ptr[uint64]) -> int32
 extern def sys_errstr(buf: Ptr[uint8], nbuf: uint64) -> int32
 
 # the files
@@ -89,6 +92,7 @@ Q_AT: uint32 = 11                   # (in the root, after sms)
 Q_THREADS: uint32 = 12              # (in sms, after send)
 Q_THREAD: uint32 = 13
 Q_GPS: uint32 = 14                  # (in the root, after at)
+Q_DATA: uint32 = 15                 # (in the root, after gps: the data connection's bytes)
 GPS_FRESH: uint64 = 5000            # ms an answer of the modem's serves the reads
 
 SMS_MAX: uint32 = 700               # a message written to send: its text, bytes of UTF-8
@@ -1082,6 +1086,8 @@ def rd_thread(arg: uint64) -> int64:
 # What the engine has to say, until it has nothing more to do.
 def engine():
     while True:
+        if mx_state >= MX_OPEN0 and mx_state < MX_UP:
+            return                          # the multiplexer's channels are being opened: no AT command now
         e: uint32 = at_step(now)
         if at_txn != 0:
             if dtr_off != 0:
@@ -1090,7 +1096,7 @@ def engine():
                 line_cmd("dtr on")
                 dtr_off = 0
                 sys_sleep_ms(cast[uint64](cf_wake))
-            sys_write(mfd, &at_tx[0], cast[uint64](at_txn))
+            line_out(&at_tx[0], at_txn)
             at_txn = 0
             last_tx = now
         if e == 0:
@@ -1107,7 +1113,10 @@ def engine():
         elif e == AT_EV_TIME:
             clock_set()
         elif e == AT_EV_RAW:
-            event("at", "", "")
+            if mx_state == MX_ASK:
+                mux_answer()                # (the answer to AT+CMUX, which data_step asked)
+            else:
+                event("at", "", "")
         elif e == AT_EV_GPS:
             gps_set(&at_gps_line[0])
         elif e == AT_EV_DOWN:
@@ -1196,6 +1205,436 @@ def gps_read(fi: uint32, tag: uint32, off: uint32, cnt: uint32):
     gp_cnt[k] = cnt
 
 
+# ---- mobile data (docs/phone.md 10a) ---------------------------------------------------
+# `data on`: the line is given TS 27.010's multiplexer (lib/phone/cmux.ad):
+# channel 1 carries the AT commands as before, channel 2 is dialed
+# (AT+CGDCONT with the APN of the settings file, ATD*99***1#) and after
+# CONNECT its bytes are the file /phone/data, which pppd reads and writes
+# (PPP: user/progs/pppd.ad; phoned starts it).  `data off` closes channel 2,
+# which hangs the connection up.  Off until asked.
+MX_OFF: uint32 = 0                  # the line is plain
+MX_ASK: uint32 = 1                  # AT+CMUX is with the engine
+MX_OPEN0: uint32 = 2                # SABM sent for channel 0, 1, 2
+MX_OPEN1: uint32 = 3
+MX_OPEN2: uint32 = 4
+MX_UP: uint32 = 5
+DT_OFF: uint32 = 0
+DT_APN: uint32 = 1                  # AT+CGDCONT sent on channel 2
+DT_DIAL: uint32 = 2                 # ATD*99***1# sent
+DT_CONN: uint32 = 3                 # CONNECT: the channel is PPP's
+mx_state: uint32 = 0
+mx_t: uint64 = 0                    # the answer to what was sent last is waited for until then
+mx_tries: uint32 = 0
+mx_resyncs: uint32 = 0              # at_resyncs when the multiplexer came up: the engine losing the modem ends it
+mx_ch2: uint32 = 0                  # channel 2 is open
+dt_want: uint32 = 0                 # data on
+dt_state: uint32 = 0
+dt_t: uint64 = 0
+dt_retry: uint64 = 0                # no new attempt before then
+dt_fails: uint32 = 0
+dt_up: Array[80, uint8]             # what pppd said of the link ("10.20.30.40 dns 10.64.0.53"), "" before
+dt_why: Array[64, uint8]            # why the last attempt failed
+apn: Array[64, uint8]
+apn_user: Array[32, uint8]
+apn_pass: Array[32, uint8]
+DQ: uint32 = 1024                   # bytes of the connection that wait for /phone/data's reader (45 ms of a line at 230400)
+dq: Array[1024, uint8]
+dq_r: uint32 = 0
+dq_n: uint32 = 0
+dq_lost: uint32 = 0
+dq_eof: uint32 = 0
+dq_fi: int32 = -1                   # the fid that has /phone/data open
+dq_pend: uint32 = 0                 # its read waits
+dq_tag: uint32 = 0
+dq_cnt: uint32 = 0
+ch2: Array[96, uint8]               # a line of channel 2 in command state
+ch2n: uint32 = 0
+nc_i: uint32 = 0                    # how much of "\r\nNO CARRIER\r\n" has just come by on the connection
+mxf: Array[560, uint8]              # frames on their way out (four at a time)
+pp_argv: Array[6, uint64]
+pp_env: Array[1, uint64]
+
+
+def chan_out(dlci: uint32, p: Ptr[uint8], n: uint32):
+    o: uint32 = 0
+    m: uint32 = 0
+    while o < n:
+        k: uint32 = n - o
+        if k > CX_N1:
+            k = CX_N1
+        if m + k + 8 > 560:
+            sys_write(mfd, &mxf[0], cast[uint64](m))
+            m = 0
+        m = m + cx_frame(&mxf[m], dlci, 1, CX_UIH, &p[o], k)
+        o = o + k
+    if m != 0:
+        sys_write(mfd, &mxf[0], cast[uint64](m))
+    last_tx = now
+
+
+# What the engine sends: as it is, or in frames of channel 1.
+def line_out(p: Ptr[uint8], n: uint32):
+    if mx_state == MX_UP:
+        chan_out(1, p, n)
+    else:
+        sys_write(mfd, p, cast[uint64](n))
+
+
+def mux_sabm(dlci: uint32):
+    f: Array[8, uint8]
+    n: uint32 = cx_frame(&f[0], dlci, 1, CX_SABM | CX_PF, &f[0], 0)
+    sys_write(mfd, &f[0], cast[uint64](n))
+    mx_t = now + 1000
+
+
+# A channel's lines as a terminal has them when it is ready (MSC: DTR, RTS, data valid).
+def mux_msc(dlci: uint32):
+    f: Array[24, uint8]
+    v: Array[2, uint8]
+    v[0] = cast[uint8]((dlci << 2) | 3)
+    v[1] = 0x8D
+    n: uint32 = cx_control(&f[0], 0x38, 1, &v[0], 2)
+    sys_write(mfd, &f[0], cast[uint64](n))
+
+
+def data_said(what: Ptr[uint8], why: Ptr[uint8]):
+    event("data", what, why)
+    event("status", "", "")
+
+
+# The attempt failed: again in 10 s, in a minute after three in a row.
+def data_fail(why: Ptr[uint8]):
+    cpy(&dt_why[0], why, slen(why) + 1)
+    dt_state = DT_OFF
+    dt_fails = dt_fails + 1
+    dt_retry = now + 10000
+    if dt_fails >= 3:
+        dt_retry = now + 60000
+    data_said("failed", why)
+
+
+# The reader of /phone/data gets what waits for it, or the end.
+def dq_serve():
+    if dq_pend == 0:
+        return
+    if dq_n == 0 and dq_eof == 0 and dt_state == DT_CONN:
+        return
+    n: uint32 = dq_n
+    if n > dq_cnt:
+        n = dq_cnt
+    k: uint32 = 0
+    while k < n:
+        p9out[11 + k] = dq[(dq_r + k) % DQ]
+        k = k + 1
+    dq_r = (dq_r + n) % DQ
+    dq_n = dq_n - n
+    dq_pend = 0
+    s32(&p9out[7], n)
+    r_send(117, dq_tag, n + 4)
+
+
+# The connection is over (the network's NO CARRIER, the modem gone, data
+# off): pppd reads the end, and channel 2 is a command channel again.
+def data_end(why: Ptr[uint8]):
+    was: uint32 = dt_state
+    dt_state = DT_OFF
+    dq_eof = 1
+    dt_up[0] = 0
+    dq_serve()
+    dt_retry = now + 5000
+    if was == DT_CONN:
+        data_said("down", why)
+
+
+# The multiplexer is gone with the modem (it restarted): the line is plain.
+def mux_drop(why: Ptr[uint8]):
+    mx_state = MX_OFF
+    mx_ch2 = 0
+    if dt_state != DT_OFF:
+        data_end(why)
+
+
+def has(s: Ptr[uint8], n: uint32, w: Ptr[uint8]) -> uint32:
+    wl: uint32 = slen(w)
+    i: uint32 = 0
+    while i + wl <= n:
+        k: uint32 = 0
+        while k < wl and s[i + k] == w[k]:
+            k = k + 1
+        if k == wl:
+            return 1
+        i = i + 1
+    return 0
+
+
+# AT+CMUX's answer has come (the engine's event).
+def mux_answer():
+    if has(&at_raw_out[0], at_raw_n, "OK") == 0:
+        mx_state = MX_OFF
+        data_fail("the modem refused AT+CMUX (the multiplexer)")
+        return
+    sys_sleep_ms(100)                       # (the module's switch to frames)
+    cx_reset()
+    mx_state = MX_OPEN0
+    mx_tries = 0
+    mux_sabm(0)
+
+
+def data_connected():
+    dt_state = DT_CONN
+    dt_fails = 0
+    dq_r = 0
+    dq_n = 0
+    dq_eof = 0
+    nc_i = 0
+    dt_t = now + 30000                      # pppd has that long to open /phone/data
+    k: uint32 = 0
+    pp_argv[0] = cast[uint64]("pppd")
+    k = 1
+    if apn_user[0] != 0:
+        pp_argv[1] = cast[uint64]("-u")
+        pp_argv[2] = cast[uint64](&apn_user[0])
+        pp_argv[3] = cast[uint64]("-p")
+        pp_argv[4] = cast[uint64](&apn_pass[0])
+        k = 5
+    pp_argv[k] = 0
+    data_said("connected", "")
+    # pppd, not waited for (RFPROC | RFNOWAIT, as netd starts a listener's command)
+    pid: int32 = sys_rfork(0x101)
+    if pid == 0:
+        fd: int32 = 3
+        while fd < 16:
+            sys_close(fd)
+            fd = fd + 1
+        pp_env[0] = 0
+        sys_execve_env("/bin/pppd", &pp_argv[0], &pp_env[0])
+        sys_exit(127)
+    if pid < 0:
+        say("phoned: cannot start /bin/pppd: the data connection has nobody to speak PPP\n")
+
+
+# Bytes of channel 2: a line of the dialing, or the connection's.
+def data_in(p: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    if dt_state == DT_CONN:
+        nc: Ptr[uint8] = "\r\nNO CARRIER\r\n"
+        while i < n:
+            b: uint8 = p[i]
+            i = i + 1
+            if dq_n < DQ:
+                dq[(dq_r + dq_n) % DQ] = b
+                dq_n = dq_n + 1
+            else:
+                dq_lost = dq_lost + 1
+            if b == nc[nc_i]:
+                nc_i = nc_i + 1
+                if nc[nc_i] == 0:
+                    data_end("the network ended it (NO CARRIER)")
+                    return
+            elif b == 13:
+                nc_i = 1
+            else:
+                nc_i = 0
+        dq_serve()
+        return
+    while i < n:
+        c: uint8 = p[i]
+        i = i + 1
+        if c != 10:
+            if c != 13 and ch2n < 95:
+                ch2[ch2n] = c
+                ch2n = ch2n + 1
+            continue
+        ch2[ch2n] = 0
+        ln: uint32 = ch2n
+        ch2n = 0
+        if ln == 0:
+            continue
+        if dt_state == DT_APN and has(&ch2[0], ln, "OK") != 0:
+            chan_out(2, "ATD*99***1#\r", 12)
+            dt_state = DT_DIAL
+            dt_t = now + 30000
+        elif dt_state == DT_DIAL and has(&ch2[0], ln, "CONNECT") != 0:
+            data_connected()
+            if i < n:
+                data_in(&p[i], n - i)       # (PPP begins behind it)
+            return
+        elif (dt_state == DT_APN or dt_state == DT_DIAL) and (has(&ch2[0], ln, "ERROR") != 0 or has(&ch2[0], ln, "NO CARRIER") != 0 or has(&ch2[0], ln, "BUSY") != 0):
+            if dt_state == DT_APN:
+                data_fail("the modem refused the APN (AT+CGDCONT)")
+            else:
+                data_fail("the network refused the connection (NO CARRIER)")
+
+
+# A frame has come (cx_dlci, cx_ctl, cx_info).
+def mux_frame():
+    f: Array[24, uint8]
+    if cx_ctl == CX_UA:
+        if mx_state == MX_OPEN0 and cx_dlci == 0:
+            mx_state = MX_OPEN1
+            mx_tries = 0
+            mux_sabm(1)
+        elif mx_state == MX_OPEN1 and cx_dlci == 1:
+            mx_state = MX_OPEN2
+            mx_tries = 0
+            mux_sabm(2)
+        elif mx_state == MX_OPEN2 and cx_dlci == 2:
+            mx_state = MX_UP
+            mx_ch2 = 1
+            mx_resyncs = at_resyncs
+            mux_msc(1)
+            mux_msc(2)
+    elif cx_ctl == CX_DM:
+        if mx_state >= MX_OPEN0 and mx_state < MX_UP:
+            mx_state = MX_OFF
+            data_fail("the modem refused a channel of the multiplexer")
+    elif cx_ctl == CX_UIH:
+        if cx_dlci == 1 and mx_state == MX_UP:
+            off: uint32 = 0
+            while off < cx_len:
+                off = off + at_rx(&cx_info[off], cx_len - off)
+                engine()
+        elif cx_dlci == 2:
+            data_in(&cx_info[0], cx_len)
+        elif cx_dlci == 0 and cx_len >= 2 and (cx_info[0] & 2) != 0:
+            # a command of the modem's on channel 0 (its lines, a test): answered with the same
+            cx_info[0] = cx_info[0] & 0xFD
+            n: uint32 = cx_frame(&mxf[0], 0, 1, CX_UIH, &cx_info[0], cx_len)
+            sys_write(mfd, &mxf[0], cast[uint64](n))
+    elif cx_ctl == CX_SABM or cx_ctl == CX_DISC:
+        n2: uint32 = cx_frame(&f[0], cx_dlci, 0, CX_UA | CX_PF, &f[0], 0)
+        sys_write(mfd, &f[0], cast[uint64](n2))
+        if cx_ctl == CX_DISC and cx_dlci == 0:
+            mux_drop("the modem closed the multiplexer")
+
+
+# `data off`, or pppd gone: channel 2 is closed, which hangs up.
+def data_hang(why: Ptr[uint8]):
+    f: Array[8, uint8]
+    if mx_state == MX_UP and mx_ch2 != 0:
+        n: uint32 = cx_frame(&f[0], 2, 1, CX_DISC | CX_PF, &f[0], 0)
+        sys_write(mfd, &f[0], cast[uint64](n))
+        mx_ch2 = 0
+    data_end(why)
+
+
+# A modem that does not answer may still be in the multiplexer a phoned
+# before this one started (it was killed, the tablet restarted and the
+# modem did not): the multiplexer's close-down command (CLD on channel 0),
+# which a modem on a plain line takes for noise.  At the start, and every
+# 10 s while the modem is silent, from 3 s of silence on.
+mx_cld_at: uint64 = 0
+
+
+def mux_close_down():
+    f: Array[24, uint8]
+    n: uint32 = cx_control(&f[0], 0x30, 1, &f[0], 0)
+    sys_write(mfd, &f[0], cast[uint64](n))
+    sys_write(mfd, "\r", 1)                 # (and an end for whatever a plain line made of it)
+    mx_cld_at = now + 10000
+
+
+# Each turn of the main loop.
+def data_step():
+    if mx_state == MX_OFF and at_modem() <= 1:      # (AT_M_ABSENT, AT_M_SYNC: no answer)
+        if mx_cld_at == 0:
+            mx_cld_at = now + 3000          # (a modem that is there answers its first AT well within that)
+        elif now >= mx_cld_at:
+            mux_close_down()
+    elif mx_state == MX_OFF:
+        mx_cld_at = 0
+    if mx_state == MX_ASK:
+        if now > mx_t:
+            mx_state = MX_OFF
+            data_fail("no answer to AT+CMUX")
+        return
+    if mx_state >= MX_OPEN0 and mx_state < MX_UP:
+        if now > mx_t:
+            mx_tries = mx_tries + 1
+            if mx_tries >= 3:
+                # no answer in frames: the line is taken for plain again (the engine finds the modem)
+                mx_state = MX_OFF
+                data_fail("the multiplexer did not start (no answer to its SABM)")
+            else:
+                mux_sabm(mx_state - MX_OPEN0)
+        return
+    if mx_state == MX_UP and at_resyncs != mx_resyncs:
+        mux_drop("the modem restarted")
+        return
+    if dt_want == 0:
+        if dt_state != DT_OFF:
+            data_hang("data off")
+        return
+    if dt_state == DT_APN or dt_state == DT_DIAL:
+        if now > dt_t:
+            data_fail("the modem did not answer on the data channel")
+        return
+    if dt_state == DT_CONN:
+        if dq_fi < 0 and now > dt_t:
+            data_hang("pppd did not take the connection")
+        return
+    if now < dt_retry or at_modem() != AT_M_READY:
+        return
+    if mx_state == MX_OFF:
+        if at_raw("AT+CMUX=0,0,5,127,10,3,30,10,2") == 0:
+            mx_state = MX_ASK
+            mx_t = now + 15000
+        else:
+            dt_retry = now + 1000           # (the engine is busy with another raw command)
+        return
+    if mx_ch2 == 0:
+        mx_state = MX_OPEN2                 # channel 2 was closed by the last `data off`: opened again
+        mx_tries = 0
+        mux_sabm(2)
+        return
+    # dial: the APN, then the call
+    t: Array[120, uint8]
+    o: Array[1, uint32]
+    o[0] = 0
+    put(&t[0], &o[0], 118, "AT+CGDCONT=1,\"IP\",\"")
+    put(&t[0], &o[0], 118, &apn[0])
+    put(&t[0], &o[0], 118, "\"\r")
+    ch2n = 0
+    chan_out(2, &t[0], o[0])
+    dt_state = DT_APN
+    dt_t = now + 5000
+
+
+def data_ctl(a: Ptr[uint8]) -> int32:
+    if word(a, "on") != 0:
+        if apn[0] == 0:
+            return fail("no APN: a line `apn NAME` in /etc/phone.conf (T-Mobile: apn fast.t-mobile.com)")
+        dt_want = 1
+        dt_retry = 0
+        dt_fails = 0
+        event("status", "", "")
+        return 0
+    if word(a, "off") != 0:
+        dt_want = 0
+        event("status", "", "")
+        return 0
+    return fail("data on|off")
+
+
+def data_status(b: Ptr[uint8], o: Ptr[uint32], cap: uint32):
+    put(b, o, cap, "data ")
+    if dt_up[0] != 0 and dt_state == DT_CONN:
+        put(b, o, cap, "up ")
+        put(b, o, cap, &dt_up[0])
+    elif dt_state == DT_CONN:
+        put(b, o, cap, "connected")
+    elif dt_want == 0:
+        put(b, o, cap, "off")
+    elif dt_state == DT_APN or dt_state == DT_DIAL:
+        put(b, o, cap, "dialing")
+    elif dt_why[0] != 0 and dt_fails != 0:
+        put(b, o, cap, "failed: ")
+        put(b, o, cap, &dt_why[0])
+    else:
+        put(b, o, cap, "waiting")
+    put(b, o, cap, "\n")
+
+
 def modem_poll() -> uint32:
     if semacquire(&rd_full, 0) != 1:
         return 0
@@ -1204,8 +1643,22 @@ def modem_poll() -> uint32:
         sys_exit(1)
     off: uint32 = 0
     while off < rd_len:
-        off = off + at_rx(&rd_buf[off], rd_len - off)
-        engine()
+        if mx_state >= MX_OPEN0:
+            # frames (docs/phone.md 10a): a channel's bytes go where it leads
+            fd1: Array[1, uint32]
+            off = off + cx_rx(&rd_buf[off], rd_len - off, &fd1[0])
+            if fd1[0] != 0:
+                mux_frame()
+            elif mx_state == MX_UP and cx_skipped >= 12:
+                # text where frames should be: the modem has restarted and
+                # speaks plainly (its RDY and what follows).  The line is
+                # plain again, and the engine is told what it missed
+                mux_drop("the modem restarted")
+                at_rx("\r\nRDY\r\n", 7)
+                engine()
+        else:
+            off = off + at_rx(&rd_buf[off], rd_len - off)
+            engine()
     semrelease(&rd_free, 1)
     return 1
 
@@ -1234,6 +1687,8 @@ def fname(q: uint32) -> Ptr[uint8]:
         return "at"
     if q == Q_GPS:
         return "gps"
+    if q == Q_DATA:
+        return "data"
     if q == Q_THREADS:
         return "threads"
     if q == Q_THREAD:
@@ -1267,6 +1722,12 @@ def ffree(i: int32):
     if snapfid == i:
         snapfid = -1
     fid_use[i] = 0
+    if i == dq_fi:
+        # pppd let go of /phone/data: the connection has nobody; hung up, and dialed again if data is on
+        dq_fi = -1
+        dq_pend = 0
+        if dt_state == DT_CONN:
+            data_hang("pppd ended")
     k: uint32 = 0
     while k < NPEND:
         if pend_use[k] != 0 and pend_fi[k] == cast[uint32](i):
@@ -1321,6 +1782,8 @@ def putstat(p: Ptr[uint8], q: uint32) -> uint32:
         m = 0x8000016D                      # dr-xr-xr-x
     elif q == Q_CTL or q == Q_AT or q == Q_THREAD:
         m = 0x1B6                           # rw-rw-rw-
+    elif q == Q_DATA:
+        m = 0x180                           # rw-------
     elif q == Q_SEND or q == Q_SCTL:
         m = 0x92                            # -w--w--w-
     elif q == Q_LOG:
@@ -1354,6 +1817,8 @@ def walk1(w: uint32, nm: Ptr[uint8]) -> uint32:
             return Q_AT
         if same(nm, "gps") != 0:
             return Q_GPS
+        if same(nm, "data") != 0:
+            return Q_DATA
     elif w == Q_SMS:
         q2: uint32 = Q_SCTL
         while q2 <= Q_SEND:
@@ -1379,13 +1844,14 @@ def ftext(q: uint32):
         put(&tb[0], &o[0], 640, "\nmissed ")
         putu(&tb[0], &o[0], 640, cast[uint64](missed), 1)
         put(&tb[0], &o[0], 640, "\n")
+        data_status(&tb[0], &o[0], 760)
         tbn = o[0]
     elif q == Q_CALL:
         tbn = at_call(&tb[0], 600, now)
     elif q == Q_CTL:
         o2: Array[1, uint32]
         o2[0] = 0
-        put(&tb[0], &o2[0], 600, "dial N | answer | hangup | decline | seen | mute on|off | speaker on|off | volume 0..5 | dtmf KEYS | ussd CODE | pin CODE | airplane on|off | power on|off | restart | volte on|off|auto | profile NAME|auto | gps on|off\n")
+        put(&tb[0], &o2[0], 600, "dial N | answer | hangup | decline | seen | mute on|off | speaker on|off | volume 0..5 | dtmf KEYS | ussd CODE | pin CODE | airplane on|off | power on|off | restart | volte on|off|auto | profile NAME|auto | gps on|off | data on|off\n")
         tbn = o2[0]
     elif q == Q_AT:
         tbn = at_raw_n
@@ -1454,6 +1920,15 @@ def ctl_write(s: Ptr[uint8]) -> int32:
         return r
     if word(s, "airplane") != 0:
         return at_airplane(on)
+    if word(s, "data") != 0:
+        return data_ctl(a)
+    if word(s, "dataup") != 0:
+        # pppd: the link is up (its address, the DNS servers)
+        if dt_state != DT_CONN or slen(a) > 78:
+            return fail("no data connection")
+        cpy(&dt_up[0], a, slen(a) + 1)
+        data_said("up", a)
+        return 0
     if word(s, "restart") != 0:
         return at_restart()
     if word(s, "gps") != 0:
@@ -1722,7 +2197,16 @@ def p9_req(m: Ptr[uint8], sz: uint32):
         if isdir(q) != 0 and mode != 0:
             r_err(tag, "is a directory")
             return
-        if mode != 0 and q != Q_CTL and q != Q_SEND and q != Q_SCTL and q != Q_AT and q != Q_THREAD:
+        if q == Q_DATA:
+            # the data connection's bytes: one opener, while it is connected
+            if dt_state != DT_CONN:
+                r_err(tag, "no data connection (data on, in /phone/ctl)")
+                return
+            if dq_fi >= 0:
+                r_err(tag, "the data connection is in use")
+                return
+            dq_fi = fi
+        elif mode != 0 and q != Q_CTL and q != Q_SEND and q != Q_SCTL and q != Q_AT and q != Q_THREAD:
             r_err(tag, "permission denied")
             return
         if (mode == 0 or mode == 2) and (q == Q_SEND or q == Q_SCTL):
@@ -1753,6 +2237,15 @@ def p9_req(m: Ptr[uint8], sz: uint32):
             return
         if q == Q_GPS:
             gps_read(cast[uint32](fi), tag, off, cnt)
+            return
+        if q == Q_DATA:
+            if fi != dq_fi or dq_pend != 0:
+                r_err(tag, "the data connection is not this file's")
+                return
+            dq_pend = 1
+            dq_tag = tag
+            dq_cnt = cnt
+            dq_serve()
             return
         if q == Q_LOG or q == Q_SLOG:
             if cnt > 512:
@@ -1797,6 +2290,7 @@ def p9_req(m: Ptr[uint8], sz: uint32):
                         dq = dq + 1
                     tbn = tbn + putstat(&tb[tbn], Q_AT)
                     tbn = tbn + putstat(&tb[tbn], Q_GPS)
+                    tbn = tbn + putstat(&tb[tbn], Q_DATA)
                 else:
                     dq2: uint32 = Q_SCTL
                     while dq2 <= Q_SEND:
@@ -1832,6 +2326,14 @@ def p9_req(m: Ptr[uint8], sz: uint32):
         d: Ptr[uint8] = &m[23]
         d[cnt2] = 0                         # (p9in has room for it)
         r: int32 = -1
+        if q == Q_DATA:
+            if fi != dq_fi or dt_state != DT_CONN:
+                r_err(tag, "no data connection")
+                return
+            chan_out(2, d, cnt2)
+            s32(&p9out[7], cnt2)
+            r_send(119, tag, 4)
+            return
         if q == Q_SEND:
             r = send_write(d, cnt2)
         else:
@@ -1966,6 +2468,14 @@ def conf_load(path: Ptr[uint8]) -> int32:
                 at_vendor = 0               # auto: as ATI says
         elif word(k, "baud") != 0:
             cf_baud = cast[uint32](num(v, &j[0]))
+        elif word(k, "apn") != 0 and slen(v) < 63:
+            cpy(&apn[0], v, slen(v) + 1)
+        elif word(k, "apnuser") != 0 and slen(v) < 31:
+            cpy(&apn_user[0], v, slen(v) + 1)
+        elif word(k, "apnpass") != 0 and slen(v) < 31:
+            cpy(&apn_pass[0], v, slen(v) + 1)
+        elif word(k, "data") != 0:
+            dt_want = onoff(v)              # (off unless this line says on)
         elif word(k, "flow") != 0:
             cf_flow = onoff(v)
         elif word(k, "sleep") != 0:
@@ -2088,6 +2598,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         busy = busy | p9_poll()
         engine()
         out_next()
+        data_step()
         # readers of event that wait
         k: uint32 = 0
         while k < NPEND:
@@ -2118,7 +2629,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 if first != 0:
                     say("phoned: the modem does not answer: its reset line is pulsed (again every 30 s to 10 minutes while it is silent)\n")
                 at_power(1)
-        if at_sleep != 0 and dtr_off == 0 and now - last_tx >= 5000 and at_idle(now) >= 5000:
+        if at_sleep != 0 and dtr_off == 0 and mx_state == MX_OFF and now - last_tx >= 5000 and at_idle(now) >= 5000:
             if line_cmd("dtr off") == 0:
                 dtr_off = 1
         if busy == 0:

@@ -44,7 +44,7 @@ PROFILE = os.environ.get("PHONE_TEST_PROFILE") or ("generic" if len(sys.argv) < 
 Q = PROFILE == "quectel"
 # /phone/status with nothing going on
 STATUS = ["modem ready", "model Quectel, EG25" if Q else "model Emulated Modem, HM-AT1", "sim ready", "reg home", "operator T-Mobile", "signal 4 -73 dBm", "volte yes" if Q else "volte unknown",
-          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1", "gps off"] if Q else []) + ["unread 0", "missed 0"]
+          "battery 87 3950 mV", "airplane off", "store ok"] + (["profile Commercial-TMO_VoLTE", "pcm 3,0,0,4,0,0,1,1 next 1,0,0,4,0,0,1,1", "gps off"] if Q else []) + ["unread 0", "missed 0", "data off"]
 fails = 0
 
 
@@ -127,7 +127,7 @@ def main():
     check(o[-len(STATUS):] == STATUS, "phoned started, /srv/phone mounted at /phone: /phone/status is %r" % o[-len(STATUS):])
     o = sh("ls -l /phone /phone/sms")
     # (ls sorts the names since 2026-12-15)
-    want = ["/phone:", "-rw-rw-rw- phone 0\tat", "-r--r--r-- phone 0\tcall", "-rw-rw-rw- phone 0\tctl", "-r--r--r-- phone 0\tevent", "-r--r--r-- phone 0\tgps", "-r--r--r-- phone 0\tlog",
+    want = ["/phone:", "-rw-rw-rw- phone 0\tat", "-r--r--r-- phone 0\tcall", "-rw-rw-rw- phone 0\tctl", "-rw------- phone 0\tdata", "-r--r--r-- phone 0\tevent", "-r--r--r-- phone 0\tgps", "-r--r--r-- phone 0\tlog",
             "dr-xr-xr-x phone 0\tsms", "-r--r--r-- phone 0\tstatus", "/phone/sms:", "--w--w--w- phone 0\tctl", "-r--r--r-- phone 0\tlog", "--w--w--w- phone 0\tsend", "-rw-rw-rw- phone 0\tthread", "-r--r--r-- phone 0\tthreads"]
     check(o == want, "ls -l /phone /phone/sms: ctl, status, call, event, gps, log, at, sms/ctl, sms/log, sms/send, sms/threads, sms/thread (%r)" % o)
     o = sh("phone ; cat /phone/call ; cat /phone/ctl")

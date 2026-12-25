@@ -77,6 +77,7 @@ files mounts it (`mount /srv/phone /phone`, after `mkdir /phone`); `phone`,
 | `/phone/status` | the modem and the network, a `key value` line each (below) | |
 | `/phone/call` | the call now (below) | |
 | `/phone/gps` | where the tablet is, by the modem's satellite receiver (`gps on` in `ctl`; section 8): one line, `fix LAT LON ALT HDOP TIME` (degrees with five decimals, south and west negative; metres above the sea; the horizontal dilution of precision; seconds since 1970 UTC, 0 unknown), `nofix`, or `off`. The modem is asked when the file is read from its start, and the read waits for its answer; a read within 5 s of an answer gets that answer; nothing is asked while the receiver is off | |
+| `/phone/data` | the data connection's bytes, while it is connected (section 10a): pppd's | the same; one opener |
 | `/phone/event` | **waits** until something happens, then gives one line (below); a reader gets what happened since it opened the file, eight events back at most | |
 | `/phone/log` | the calls made, taken and missed, a line each, oldest first: `TIME KIND NUMBER SECONDS` | |
 | `/phone/sms/log` | every message, a line each, oldest first: `ID FLAG TIME NUMBER TEXT` | |

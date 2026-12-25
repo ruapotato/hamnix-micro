@@ -39,6 +39,7 @@ from soc.imxrt.reg import reg_rd16
 from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
 from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, clk_scaling_ok, clk_dcdc_mv, clk_level, clk_lv_hz, clk_switches, clk_timeouts, clk_last_err, CLK_NLEV
 from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_late, gpt_last, GPT1_BASE, GPT1_IRQ
+from soc.imxrt1062.ccgate import ccg_set, ccg_on, ccg_word
 from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits, lpm_slept, lpm_wait_ms, lpm_wfi_ms, lpm_plls
 from drivers.display.st7796 import st_asleep, st_ready
 from drivers.input.ft6336 import ft_pmode, ft_present
@@ -652,6 +653,25 @@ def board_power_text(buf: Ptr[uint8], cap: uint64, util: uint64) -> uint64:
         po = 1
     pn[po] = 0
     _ps(b, "plls_on:", &pn[0])
+    # the clock gates: `gate 1` done or not, and the eight CCGR words as
+    # they read (two bits a module: 3 on, 0 off)
+    _pl(b, "gate:", cast[uint64](ccg_on))
+    hx: Array[80, uint8]
+    ho: uint32 = 0
+    hk: uint32 = 0
+    hd: Ptr[uint8] = "0123456789abcdef"
+    while hk < 8:
+        cw: uint32 = ccg_word(hk)
+        hs: uint32 = 0
+        while hs < 8:
+            hx[ho] = hd[(cw >> (28 - 4 * hs)) & 15]
+            ho = ho + 1
+            hs = hs + 1
+        hx[ho] = 32
+        ho = ho + 1
+        hk = hk + 1
+    hx[ho - 1] = 0
+    _ps(b, "ccgr:", &hx[0])
     _pl(b, "gpt_late:", cast[uint64](gpt_late))
     _pl(b, "backlight_permille:", cast[uint64](t41_bl))
     _pl(b, "panel_asleep:", cast[uint64](st_asleep))
@@ -772,18 +792,35 @@ def board_power_ctl(msg: Ptr[uint8], n: uint64) -> int32:
         k = k + 1
     if m[k] == 0 and (k == n or msg[k] == 10 or msg[k] == 32):
         return _measure_levels()
-    w: Ptr[uint8] = "wait "
+    v: uint32 = _word01(msg, n, "wait ")
+    if v < 2:
+        T41_WAIT = v
+        return 0
+    if v == 3:
+        return -22
+    # the clocks of the peripherals nobody uses, off (soc/imxrt1062/ccgate.ad)
+    v = _word01(msg, n, "gate ")
+    if v < 2:
+        ccg_set(v)
+        return 0
+    if v == 3:
+        return -22
+    return -2
+
+
+# "WORD 0" or "WORD 1" (w ends in a blank): 0 or 1; 2 when msg is another
+# word's; 3 when the value is neither.
+def _word01(msg: Ptr[uint8], n: uint64, w: Ptr[uint8]) -> uint32:
     i: uint64 = 0
     while w[i] != 0:
         if i >= n or msg[i] != w[i]:
-            return -2
+            return 2
         i = i + 1
     while i < n and msg[i] == 32:
         i = i + 1
     if i >= n or (msg[i] != 48 and msg[i] != 49):
-        return -22
-    T41_WAIT = cast[uint32](msg[i] - 48)
-    return 0
+        return 3
+    return cast[uint32](msg[i] - 48)
 
 
 # Before the scheduler: the core to each level in turn, measured against

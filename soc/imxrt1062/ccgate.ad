@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Hamnix Micro -- i.MX RT1062: the clock gates of the peripherals this
+# system never uses, switched off (`gate 1` in /dev/power/ctl) and given
+# back as they were (`gate 0`).
+#
+# UNTESTED ON HARDWARE.  The boot ROM and the reset leave every CCGR field
+# at 3 ("clock on in run and wait"): each peripheral's clock runs whether
+# anything uses it or not.  A gate at 0 stops that module's clock; its
+# registers must then not be touched (a bus fault).  So the list below has
+# only peripherals no driver of this system has: no bus (AIPS, SIM, IPMUX),
+# no memory (OCRAM, FlexRAM, ROM, FlexSPI), no pad or analog block (IOMUXC,
+# ANADIG, DCDC, SNVS, OCOTP), no watchdog, no security block (DCP, BEE,
+# CSU), no trace, no GPIO, nothing a driver here gates for itself (the
+# SAIs, MQS, the DMA), and none of what the Teensy's system uses: LPUART5
+# and 6, LPI2C1, LPSPI3 and 4, GPT1, uSDHC1, USB, PWM1, the TRNG.
+#
+# How much it saves is not known: NXP gives no figure per module (the data
+# sheet's low-power rows have "peripheral clock gated" as a condition,
+# IMXRT1060CEC table 13).  Off at boot: a wrong entry here would stop
+# something that only the board can show, so it is turned on by hand, and
+# `gate 0` puts every field back to what it was.
+#
+# Each name is NXP's clock_ip_name_t (fsl_clock.h: CCGR number << 8 | the
+# field's shift), compared with the header by tests/imxrt/check_regs.py.
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
+from soc.imxrt.reg import reg_rd, reg_wr
+from soc.imxrt1062.soc import CCM_BASE, CCM_CCGR0
+
+CCM_GATE_LPUART1: uint32 = 0x0518     # kCLOCK_Lpuart1
+CCM_GATE_LPUART2: uint32 = 0x001C     # kCLOCK_Lpuart2
+CCM_GATE_LPUART3: uint32 = 0x000C     # kCLOCK_Lpuart3
+CCM_GATE_LPUART4: uint32 = 0x0118     # kCLOCK_Lpuart4
+CCM_GATE_LPUART7: uint32 = 0x051A     # kCLOCK_Lpuart7
+CCM_GATE_LPUART8: uint32 = 0x060E     # kCLOCK_Lpuart8
+CCM_GATE_LPSPI1: uint32 = 0x0100      # kCLOCK_Lpspi1
+CCM_GATE_LPSPI2: uint32 = 0x0102      # kCLOCK_Lpspi2
+CCM_GATE_LPI2C2: uint32 = 0x0208      # kCLOCK_Lpi2c2
+CCM_GATE_LPI2C3: uint32 = 0x020A      # kCLOCK_Lpi2c3
+CCM_GATE_LPI2C4: uint32 = 0x0618      # kCLOCK_Lpi2c4
+CCM_GATE_CAN1: uint32 = 0x000E        # kCLOCK_Can1
+CCM_GATE_CAN1S: uint32 = 0x0010       # kCLOCK_Can1S
+CCM_GATE_CAN2: uint32 = 0x0012        # kCLOCK_Can2
+CCM_GATE_CAN2S: uint32 = 0x0014       # kCLOCK_Can2S
+CCM_GATE_CAN3: uint32 = 0x0706        # kCLOCK_Can3
+CCM_GATE_CAN3S: uint32 = 0x0708       # kCLOCK_Can3S
+CCM_GATE_GPT2: uint32 = 0x0018        # kCLOCK_Gpt2
+CCM_GATE_GPT2S: uint32 = 0x001A       # kCLOCK_Gpt2S
+CCM_GATE_PIT: uint32 = 0x010C         # kCLOCK_Pit
+CCM_GATE_ADC1: uint32 = 0x0110        # kCLOCK_Adc1
+CCM_GATE_ADC2: uint32 = 0x0108        # kCLOCK_Adc2
+CCM_GATE_ACMP1: uint32 = 0x0314       # kCLOCK_Acmp1
+CCM_GATE_ACMP2: uint32 = 0x0316       # kCLOCK_Acmp2
+CCM_GATE_ACMP3: uint32 = 0x0318       # kCLOCK_Acmp3
+CCM_GATE_ACMP4: uint32 = 0x031A       # kCLOCK_Acmp4
+CCM_GATE_AOI1: uint32 = 0x0308        # kCLOCK_Aoi1
+CCM_GATE_AOI2: uint32 = 0x010E        # kCLOCK_Aoi2
+CCM_GATE_XBAR1: uint32 = 0x0216       # kCLOCK_Xbar1
+CCM_GATE_XBAR2: uint32 = 0x0218       # kCLOCK_Xbar2
+CCM_GATE_XBAR3: uint32 = 0x020E       # kCLOCK_Xbar3
+CCM_GATE_ENC1: uint32 = 0x0418        # kCLOCK_Enc1
+CCM_GATE_ENC2: uint32 = 0x041A        # kCLOCK_Enc2
+CCM_GATE_ENC3: uint32 = 0x041C        # kCLOCK_Enc3
+CCM_GATE_ENC4: uint32 = 0x041E        # kCLOCK_Enc4
+CCM_GATE_PWM2: uint32 = 0x0412        # kCLOCK_Pwm2
+CCM_GATE_PWM3: uint32 = 0x0414        # kCLOCK_Pwm3
+CCM_GATE_PWM4: uint32 = 0x0416        # kCLOCK_Pwm4
+CCM_GATE_TIMER1: uint32 = 0x061A      # kCLOCK_Timer1
+CCM_GATE_TIMER2: uint32 = 0x061C      # kCLOCK_Timer2
+CCM_GATE_TIMER3: uint32 = 0x061E      # kCLOCK_Timer3
+CCM_GATE_TIMER4: uint32 = 0x0610      # kCLOCK_Timer4
+CCM_GATE_FLEXIO1: uint32 = 0x0502     # kCLOCK_Flexio1
+CCM_GATE_FLEXIO2: uint32 = 0x0300     # kCLOCK_Flexio2
+CCM_GATE_FLEXIO3: uint32 = 0x070C     # kCLOCK_Flexio3
+CCM_GATE_KPP: uint32 = 0x0508         # kCLOCK_Kpp
+CCM_GATE_TSC: uint32 = 0x040A         # kCLOCK_Tsc
+CCM_GATE_CSI: uint32 = 0x0202         # kCLOCK_Csi
+CCM_GATE_LCD: uint32 = 0x021C         # kCLOCK_Lcd
+CCM_GATE_LCDPIXEL: uint32 = 0x030A    # kCLOCK_LcdPixel
+CCM_GATE_PXP: uint32 = 0x021E         # kCLOCK_Pxp
+CCM_GATE_ENET: uint32 = 0x010A        # kCLOCK_Enet
+CCM_GATE_ENET2: uint32 = 0x0700       # kCLOCK_Enet2
+CCM_GATE_SPDIF: uint32 = 0x050E       # kCLOCK_Spdif
+CCM_GATE_USDHC2: uint32 = 0x0604      # kCLOCK_Usdhc2
+CCM_GATE_EWM0: uint32 = 0x030E        # kCLOCK_Ewm0
+
+CCG_N: uint32 = 56                    # unchecked: the entries of ccg_list
+ccg_list: Array[56, uint16]
+ccg_saved: Array[56, uint8]           # each field as it was before `gate 1`
+ccg_on: uint32 = 0                  # the list is gated now
+ccg_ready: uint32 = 0
+
+
+def _ccg_init():
+    if ccg_ready != 0:
+        return
+    ccg_ready = 1
+    ccg_list[0] = cast[uint16](CCM_GATE_LPUART1)
+    ccg_list[1] = cast[uint16](CCM_GATE_LPUART2)
+    ccg_list[2] = cast[uint16](CCM_GATE_LPUART3)
+    ccg_list[3] = cast[uint16](CCM_GATE_LPUART4)
+    ccg_list[4] = cast[uint16](CCM_GATE_LPUART7)
+    ccg_list[5] = cast[uint16](CCM_GATE_LPUART8)
+    ccg_list[6] = cast[uint16](CCM_GATE_LPSPI1)
+    ccg_list[7] = cast[uint16](CCM_GATE_LPSPI2)
+    ccg_list[8] = cast[uint16](CCM_GATE_LPI2C2)
+    ccg_list[9] = cast[uint16](CCM_GATE_LPI2C3)
+    ccg_list[10] = cast[uint16](CCM_GATE_LPI2C4)
+    ccg_list[11] = cast[uint16](CCM_GATE_CAN1)
+    ccg_list[12] = cast[uint16](CCM_GATE_CAN1S)
+    ccg_list[13] = cast[uint16](CCM_GATE_CAN2)
+    ccg_list[14] = cast[uint16](CCM_GATE_CAN2S)
+    ccg_list[15] = cast[uint16](CCM_GATE_CAN3)
+    ccg_list[16] = cast[uint16](CCM_GATE_CAN3S)
+    ccg_list[17] = cast[uint16](CCM_GATE_GPT2)
+    ccg_list[18] = cast[uint16](CCM_GATE_GPT2S)
+    ccg_list[19] = cast[uint16](CCM_GATE_PIT)
+    ccg_list[20] = cast[uint16](CCM_GATE_ADC1)
+    ccg_list[21] = cast[uint16](CCM_GATE_ADC2)
+    ccg_list[22] = cast[uint16](CCM_GATE_ACMP1)
+    ccg_list[23] = cast[uint16](CCM_GATE_ACMP2)
+    ccg_list[24] = cast[uint16](CCM_GATE_ACMP3)
+    ccg_list[25] = cast[uint16](CCM_GATE_ACMP4)
+    ccg_list[26] = cast[uint16](CCM_GATE_AOI1)
+    ccg_list[27] = cast[uint16](CCM_GATE_AOI2)
+    ccg_list[28] = cast[uint16](CCM_GATE_XBAR1)
+    ccg_list[29] = cast[uint16](CCM_GATE_XBAR2)
+    ccg_list[30] = cast[uint16](CCM_GATE_XBAR3)
+    ccg_list[31] = cast[uint16](CCM_GATE_ENC1)
+    ccg_list[32] = cast[uint16](CCM_GATE_ENC2)
+    ccg_list[33] = cast[uint16](CCM_GATE_ENC3)
+    ccg_list[34] = cast[uint16](CCM_GATE_ENC4)
+    ccg_list[35] = cast[uint16](CCM_GATE_PWM2)
+    ccg_list[36] = cast[uint16](CCM_GATE_PWM3)
+    ccg_list[37] = cast[uint16](CCM_GATE_PWM4)
+    ccg_list[38] = cast[uint16](CCM_GATE_TIMER1)
+    ccg_list[39] = cast[uint16](CCM_GATE_TIMER2)
+    ccg_list[40] = cast[uint16](CCM_GATE_TIMER3)
+    ccg_list[41] = cast[uint16](CCM_GATE_TIMER4)
+    ccg_list[42] = cast[uint16](CCM_GATE_FLEXIO1)
+    ccg_list[43] = cast[uint16](CCM_GATE_FLEXIO2)
+    ccg_list[44] = cast[uint16](CCM_GATE_FLEXIO3)
+    ccg_list[45] = cast[uint16](CCM_GATE_KPP)
+    ccg_list[46] = cast[uint16](CCM_GATE_TSC)
+    ccg_list[47] = cast[uint16](CCM_GATE_CSI)
+    ccg_list[48] = cast[uint16](CCM_GATE_LCD)
+    ccg_list[49] = cast[uint16](CCM_GATE_LCDPIXEL)
+    ccg_list[50] = cast[uint16](CCM_GATE_PXP)
+    ccg_list[51] = cast[uint16](CCM_GATE_ENET)
+    ccg_list[52] = cast[uint16](CCM_GATE_ENET2)
+    ccg_list[53] = cast[uint16](CCM_GATE_SPDIF)
+    ccg_list[54] = cast[uint16](CCM_GATE_USDHC2)
+    ccg_list[55] = cast[uint16](CCM_GATE_EWM0)
+
+
+# `gate 1`: every clock of the list off (its field 0), what it was kept;
+# `gate 0`: each field as it was.  Returns the number of fields that
+# changed.  A second `gate 1` changes nothing (and keeps what was saved).
+def ccg_set(on: uint32) -> uint32:
+    _ccg_init()
+    if (on != 0) == (ccg_on != 0):
+        return 0
+    n: uint32 = 0
+    i: uint32 = 0
+    irq: uint32 = cpu_irq_save()
+    while i < CCG_N:
+        g: uint32 = cast[uint32](ccg_list[i])
+        a: uint64 = CCM_BASE + CCM_CCGR0 + cast[uint64](g >> 8) * 4
+        sh: uint32 = g & 0xFF
+        v: uint32 = reg_rd(a)
+        f: uint32 = (v >> sh) & 3
+        if on != 0:
+            ccg_saved[i] = cast[uint8](f)
+            if f != 0:
+                reg_wr(a, v & (0xFFFFFFFF ^ (cast[uint32](3) << sh)))
+                n = n + 1
+        else:
+            w: uint32 = cast[uint32](ccg_saved[i])
+            if f != w:
+                reg_wr(a, (v & (0xFFFFFFFF ^ (cast[uint32](3) << sh))) | (w << sh))
+                n = n + 1
+        i = i + 1
+    ccg_on = cast[uint32](on != 0)
+    cpu_irq_restore(irq)
+    return n
+
+
+# CCGR `k` (0..7) as it reads now.
+def ccg_word(k: uint32) -> uint32:
+    return reg_rd(CCM_BASE + CCM_CCGR0 + cast[uint64](k) * 4)

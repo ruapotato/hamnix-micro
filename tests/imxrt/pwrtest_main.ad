@@ -36,6 +36,7 @@ from soc.imxrt1062.clock import clk_levels_init, clk_set_level, clk_perclk_osc, 
 from soc.imxrt1062.gpt import gpt_tick_init, gpt_tick_ack, gpt_tick_stop_for, gpt_tick_resume, gpt_now, gpt_last, gpt_late, GPT1_BASE, GPT1_IRQ
 from soc.imxrt1062.lpm import lpm_init, lpm_wait_arm, lpm_run, lpm_waits, lpm_slept, lpm_wait_ms, lpm_wfi_ms, lpm_plls
 from soc.imxrt.flexpwm import pwm_b_init, pwm_b_duty, PWM1_BASE
+from soc.imxrt1062.ccgate import ccg_set, ccg_on, ccg_word, CCG_N
 
 failures: uint32 = 0
 roots: Array[6, uint32]
@@ -336,6 +337,58 @@ def test_lpm():
     cm_live = 0
 
 
+# ---- the clock gates of what nobody uses -------------------------------------
+# What this system's drivers use, as NXP's CCGR number and field (the
+# modules of soc/ and boards/teensy41 that turn a gate on, and the ones
+# nothing may ever switch off): each must read 3 after `gate 1`.
+def _g(reg: uint32, cg: uint32) -> uint32:
+    return (m_ccm[(0x68 + reg * 4) >> 2] >> (cg * 2)) & 3
+
+
+def test_gates():
+    k: uint32 = 0
+    while k < 8:
+        m_ccm[(0x68 + k * 4) >> 2] = 0xFFFFFFFF         # as the reset leaves them: everything on
+        k = k + 1
+    n1: uint32 = ccg_set(1)
+    used: uint32 = 1
+    # LPUART5 3.1, LPUART6 3.3, LPI2C1 2.3, LPSPI3 1.2, LPSPI4 1.3, GPT1 1.10/1.11, uSDHC1 6.1, USB 6.0,
+    # PWM1 4.8, TRNG 6.6, DMA 5.3, SAI1..3 5.9..5.11, MQS 0.2, SNVS 5.14/5.15, OCOTP 2.6, DCDC 6.3
+    used = used & cast[uint32](_g(3, 1) == 3 and _g(3, 3) == 3 and _g(2, 3) == 3 and _g(1, 2) == 3 and _g(1, 3) == 3 and _g(1, 10) == 3 and _g(1, 11) == 3 and _g(6, 1) == 3 and _g(6, 0) == 3)
+    used = used & cast[uint32](_g(4, 8) == 3 and _g(6, 6) == 3 and _g(5, 3) == 3 and _g(5, 9) == 3 and _g(5, 10) == 3 and _g(5, 11) == 3 and _g(0, 2) == 3 and _g(5, 14) == 3 and _g(5, 15) == 3 and _g(2, 6) == 3 and _g(6, 3) == 3)
+    # the flash and the PSRAM 6.5, 7.1, the GPIOs 0.15 1.13 2.13 3.6 1.15, IOMUXC 4.1 4.2 2.2 3.15, the buses, memories and watchdogs
+    used = used & cast[uint32](_g(6, 5) == 3 and _g(7, 1) == 3 and _g(0, 15) == 3 and _g(1, 13) == 3 and _g(2, 13) == 3 and _g(3, 6) == 3 and _g(1, 15) == 3 and _g(4, 1) == 3 and _g(4, 2) == 3 and _g(2, 2) == 3 and _g(3, 15) == 3)
+    used = used & cast[uint32](_g(0, 0) == 3 and _g(0, 1) == 3 and _g(5, 6) == 3 and _g(6, 9) == 3 and _g(7, 5) == 3 and _g(0, 4) == 3 and _g(4, 4) == 3 and _g(4, 6) == 3 and _g(5, 8) == 3 and _g(6, 10) == 3 and _g(5, 0) == 3 and _g(3, 9) == 3 and _g(3, 14) == 3 and _g(3, 8) == 3 and _g(5, 5) == 3 and _g(5, 2) == 3 and _g(6, 11) == 3 and _g(0, 11) == 3)
+    off: uint32 = 0
+    k = 0
+    while k < 8:
+        c: uint32 = 0
+        while c < 16:
+            if _g(k, c) == 0:
+                off = off + 1
+            c = c + 1
+        k = k + 1
+    check(used & cast[uint32](n1 == CCG_N and off == CCG_N and ccg_on == 1), "gate 1: the 56 clocks of peripherals nobody uses are off, and nothing else: the modem's and the console's UARTs, I2C, the panel's and the card's clocks, the tick, USB, the flash, the PSRAM, the buses, the memories and the watchdogs read 3 as before")
+    info("gate: module clocks off", cast[uint64](off))
+    n2: uint32 = ccg_set(1)
+    m_ccm[0x68 >> 2] = m_ccm[0x68 >> 2]
+    n3: uint32 = ccg_set(0)
+    ok: uint32 = cast[uint32](n2 == 0 and n3 == CCG_N and ccg_on == 0)
+    k = 0
+    while k < 8:
+        if ccg_word(k) != 0xFFFFFFFF:
+            ok = 0
+        k = k + 1
+    check(ok, "gate 1 again changes nothing; gate 0: every CCGR word as it was")
+    # fields that were not 3 before (a gate at 1, one already off) come back as they were
+    m_ccm[(0x68 + 4) >> 2] = 0xFFFFFFFF ^ (2 << 12) ^ (3 << 8)      # PIT (1.6) at 1, ADC2 (1.4) at 0
+    before: uint32 = m_ccm[(0x68 + 4) >> 2]
+    ccg_set(1)
+    mid: uint32 = m_ccm[(0x68 + 4) >> 2]
+    ccg_set(0)
+    check(cast[uint32](((mid >> 12) & 3) == 0 and ((mid >> 8) & 3) == 0 and m_ccm[(0x68 + 4) >> 2] == before), "gate: a field that was 1, and one that was off already, are given back as they were")
+
+
 # ---- the backlight's PWM ---------------------------------------------------
 def test_pwm():
     pm_reset()
@@ -370,6 +423,7 @@ def main() -> int32:
     test_clocks()
     test_gpt()
     test_lpm()
+    test_gates()
     test_pwm()
     check(cast[uint32](m_unmodelled == 0), "every register access was to a modelled block")
     if m_unmodelled != 0:

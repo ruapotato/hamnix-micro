@@ -155,6 +155,7 @@ Written words:
 | `cpu MHZ` | pinned to the slowest level of at least MHZ; refused if there is none |
 | `cpu floor MHZ` | the governor never goes below MHZ (0: no floor); also `power_cpu_floor(hz)` for drivers |
 | `wait 0`, `wait 1` | Teensy: WAIT mode in the idle thread's long sleeps off, or on (default) |
+| `gate 0`, `gate 1` | Teensy: the clocks of the 56 peripherals this system never uses, as they were (default), or off (`soc/imxrt1062/ccgate.ad`: the unused UARTs, SPIs and I2Cs, CAN, the ADCs and comparators, the timers, FlexIO, the camera and LCD blocks, Ethernet, SPDIF, the second card slot); `gate:` and `ccgr:` (the eight CCGR words) in the read. Never run on the board: a `gate 1` that stops the console is undone by a power cycle |
 | `measure` | Teensy: each clock level's core clock counted again (`measured_hz_*`; 40 ms with interrupts off) |
 | `loader` | Teensy: restart into PJRC's bootloader for `teensy_loader_cli` (BKPT #251; [`boards/teensy41-first-boot.md`](boards/teensy41-first-boot.md)); QEMU: the same breakpoint, which ends in the fault report |
 | `dcdc 0`, `dcdc 1` | Feather: REG1 on its LDO, or its DC/DC converter (default) |

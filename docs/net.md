@@ -602,6 +602,36 @@ between them (6 of 8); a further call is refused until one ends. The rest
 is the machine's own programs': callers that say nothing cannot keep the
 owner from dialing out or asking a name (since 2026-12-24).
 
+## 4a. The packet interface: /net/pkt (2026-12-25, emulator only)
+
+A second way into the network beside the Ethernet of the USB cable: a
+link that carries IP packets and nothing else, served by a program, as
+Plan 9's `pkt` medium is. Its one user today is **pppd**, the phone's
+mobile data ([`phone.md`](phone.md) 10a).
+
+```
+fd = open("/net/pkt", ORDWR)                    one program at a time
+echo 'pkt 10.20.30.40 10.64.64.64 10.64.0.53 10.64.0.54' > /net/ipifc
+                                                up: this end, the other end, DNS servers (optional)
+read(fd)    a packet netd wants sent (the read waits for one)
+write(fd)   a packet that arrived
+echo 'pkt off' > /net/ipifc                     down; closing the file does the same
+```
+
+While it is up it is the **default route**: what is not for the
+Ethernet's own network (192.168.7.0/24) leaves through it, from its
+address, and the names nobody else resolves are asked of its DNS server
+(a `dns=` line of `/etc/ndb` still wins). A packet is 1024 bytes at most
+(one message of this file server); TCP offers a segment size of 984 on
+that route. Two packets wait for the program's next read (`NET_PKTQ`), a
+third is dropped and counted (`/net/ipifc`: `pkt ADDR peer ADDR mtu 1024
+in N out N dropped N`). When the interface goes down its TCP
+conversations end. `netd -p` runs without `/net/ether0`, for a tablet
+whose USB port offers no network: pppd starts it so when no netd runs.
+What arrives is worked on where it lies in the 9P request (the frame
+buffer is a pointer now), so the interface costs the queue and 1.6 KB of
+code and no second frame buffer.
+
 ## 5. The tools
 
 * `ping [-c COUNT] [-s SIZE] [-i MS] ADDRESS`: times in the system's 10 ms

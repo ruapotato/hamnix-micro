@@ -27,7 +27,7 @@ from kernel.print import kputs, kputc, kput_u64
 from kernel.rt import rt_memcpy, rt_memset
 from mm.slab import mm_init, kheap
 from drivers.flash.flash import fl_size, fl_n_erase
-from drivers.flash.flash_ram import flash_ram_attach, fr_cut, fr_power_on, fr_ops, fr_lost, fr_erases, fr_off
+from drivers.flash.flash_ram import flash_ram_attach, fr_cut, fr_power_on, fr_ops, fr_lost, fr_erases, fr_off, fr_weak
 from fs.hmfs import HmVol, HmStat, HmCheck, hm_vol_nor, hm_vol_blk, hm_format, hm_mount, hm_unmount, hm_probe, hm_reset, hm_open, hm_close, hm_read, hm_write, hm_size, hm_commit, hm_sync, hm_stat, hm_list, hm_mkdir, hm_unlink, hm_rename, hm_chmod, hm_fsck, hm_used, hm_avail, hm_crc32, hm_n_walk, HM_WR, HM_CREATE, HM_TRUNC, HT_FILE, HT_DIR
 
 MODEL_BASE: uint64 = 0x20100000     # 1 MB of kernel RAM (boards/mps2_*/link.ld): the flash model
@@ -1084,6 +1084,86 @@ def test_wear():
     check(cast[uint32](fr_lost == 0), "no program ever asked for a 1 where a 0 was")
 
 
+# ============================================================ worn cells
+# A flash cell that does not take its program, the chip saying it did
+# (drivers/flash/flash_ram.ad fr_weak).  A block or a commit record that
+# did not arrive must not be believed: the write fails and the last commit
+# stays, or it succeeded and reads back.  Never a write that was taken and
+# a file that is not what was written.
+#
+# One rewrite of `path` (seed 1 -> 2) with a weak cell at each of `n`
+# places among the bytes the rewrite programs: the places where, after the
+# next mount, the file was not what the write's result said, or fsck
+# found something, or the write after it left neither its own state nor
+# the one before.  held[0]: the writes refused.
+def worn_rewrite(path: Ptr[uint8], len: uint32, chunk: uint32, n: uint32, held: Ptr[uint32]) -> uint32:
+    bad: uint32 = 0
+    held[0] = 0
+    fresh_nor(SMALL)
+    if hm_format(V, 12, 0) != 0 or put_file("other", 9, 700, 700) != 0 or put_file(path, 1, len, chunk) != 0:
+        return 999
+    hm_unmount(V)
+    mem_save(&save_a[0])
+    if remount() != 0 or put_file(path, 2, len, chunk) != 0:
+        return 998
+    hm_unmount(V)
+    mem_save(&save_b[0])
+    total: uint32 = 0
+    i: uint32 = 0
+    while i < SAVE:
+        if save_a[i] == 0xFF and save_b[i] != 0xFF:
+            total = total + 1
+        i = i + 1
+    k: uint32 = 0
+    while k < n:
+        want: uint32 = (total * (2 * k + 1)) / (2 * n)
+        at: uint32 = 0
+        seen: uint32 = 0
+        i = 0
+        while i < SAVE:
+            if save_a[i] == 0xFF and save_b[i] != 0xFF:
+                if seen == want:
+                    at = i
+                    break
+                seen = seen + 1
+            i = i + 1
+        mem_load(&save_a[0])
+        remount()
+        m: uint32 = (0xFF ^ cast[uint32](save_b[at])) & 0xFF
+        fr_weak(at, m & (0 - m))
+        rc: int32 = put_file(path, 2, len, chunk)
+        st: uint32 = 2
+        if rc != 0:
+            st = 1
+            held[0] = held[0] + 1
+        ok: uint32 = 0
+        quiet = 1
+        if remount() == 0 and is_file(path, st, len) != 0 and is_file("other", 9, 700) != 0 and fsck_ok() != 0:
+            if put_file(path, 3, len, chunk) == 0:
+                st = 3
+            if remount() == 0 and is_file(path, st, len) != 0 and is_file("other", 9, 700) != 0:
+                ok = 1
+        quiet = 0
+        fr_weak(0xFFFFFFFF, 0)
+        if ok == 0:
+            bad = bad + 1
+        k = k + 1
+    return bad
+
+
+def test_worn():
+    kputs("-- worn cells on the flash model: a program that does not take\n")
+    h1: Array[1, uint32]
+    h2: Array[1, uint32]
+    b1: uint32 = worn_rewrite("k", 600, 600, 24, &h1[0])
+    b2: uint32 = worn_rewrite("big", 9000, 1000, 32, &h2[0])
+    info("  worn: a small file rewritten with a weak cell at 24 places: wrong at", cast[uint64](b1))
+    info("  worn: ... writes refused, the last commit kept", cast[uint64](h1[0]))
+    info("  worn: a 9,000-byte file rewritten with a weak cell at 32 places: wrong at", cast[uint64](b2))
+    info("  worn: ... writes refused, the last commit kept", cast[uint64](h2[0]))
+    check(cast[uint32](b1 == 0 and b2 == 0 and h1[0] + h2[0] > 0), "worn: a flash cell that does not take its program never costs a file or a wrong one: the write fails and the last commit stays, or it is taken and reads back")
+
+
 def main() -> int32:
     kputs("\nHamnix Micro hmfs test\n")
     mm_init()
@@ -1102,6 +1182,7 @@ def main() -> int32:
     test_trees()
     test_damage()
     test_wear()
+    test_worn()
     if failures == 0:
         kputs("RESULT: PASS (all checks passed)\n")
     else:

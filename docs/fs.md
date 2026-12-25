@@ -242,6 +242,18 @@ stop at any byte, as in flash.md section 3. After a cut at any moment:
    bytes nobody wrote. Each operation in section 4 is one commit.
 3. **Every block that is read is checked** against the CRC in its
    pointer: data that changed after it was written is an I/O error.
+4. **On flash, what is programmed is read back** (2026-12-25, emulator
+   only). A chip reports a program done whether or not every cell took
+   it, and a worn cell does not. Until then a block that had not arrived
+   was recorded as checked and committed, and a commit record that had
+   not arrived was taken for written (in the test, with a weak cell at 56
+   places of two rewrites, the file was wrong or gone at all 56). A
+   program that does not read back is a failed write: the operation
+   returns an I/O error, nothing more is written until the next mount,
+   and that mount has the last commit. A card's blocks are not read back
+   when they are written (a card checks what it stores); they are checked
+   when they are first read, as every block, and are no longer recorded
+   as checked before that.
 
 What is outside the model, as for norfs: flash cells left marginal by an
 interrupted program or erase; a card whose own controller loses or garbles

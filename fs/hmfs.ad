@@ -118,6 +118,7 @@ class HmVol:
     opnew: uint32                   # blocks taken by the operation under way
     n_commit: uint32
     n_erase: uint32
+    n_worn: uint32                  # programs that did not read back (flash)
     n_alloc: uint32
     n_walk: uint32
     why: Ptr[uint8]                 # why the last mount or format refused
@@ -305,6 +306,31 @@ def _wr(v: Ptr[HmVol], a: uint64, buf: Ptr[uint8], n: uint32) -> int32:
         if a + cast[uint64](n) > cast[uint64](v[0].nsize):
             return HM_EIO
         r = flash_prog(v[0].nbase + cast[uint32](a), buf, n)
+        if r >= 0:
+            # What was programmed is read back (2026-12-25).  A chip says
+            # "done" whether or not every cell took it, and a worn cell
+            # does not; hmfs programs only erased bytes, so the chip must
+            # hold what it was given.  Until now nothing looked: a block
+            # that had not arrived was recorded as checked (_put) and
+            # committed, and a commit record that had not arrived was
+            # taken for written.  A mismatch is a failed write: nothing
+            # more is written until the next mount, and that mount has
+            # the last commit.
+            back: Array[64, uint8]
+            done: uint32 = 0
+            while done < n and r >= 0:
+                c: uint32 = n - done
+                if c > 64:
+                    c = 64
+                if flash_read(v[0].nbase + cast[uint32](a) + done, &back[0], c) < 0:
+                    r = -1
+                i: uint32 = 0
+                while i < c and r >= 0:
+                    if back[i] != buf[done + i]:
+                        r = -1
+                        v[0].n_worn = v[0].n_worn + 1
+                    i = i + 1
+                done = done + c
     else:
         lba: uint32 = cast[uint32](a >> 9)
         cnt: uint32 = n >> 9
@@ -522,7 +548,13 @@ def _put(v: Ptr[HmVol], src: Ptr[uint8], p: Ptr[uint8]) -> int32:
     crc: uint32 = hm_crc32(src, v[0].B)
     _p32(p, 0, b)
     _p32(p, 4, crc)
-    _vc_add(v, b, crc)
+    # Known to hold what its pointer says: on flash, where _wr read it
+    # back.  A card's block is not read back (eight commands for a block
+    # of 4 KB, and a card checks what it stores itself): it is checked
+    # when it is first read, as any block, and is not called checked here
+    # (it was, until 2026-12-25).
+    if v[0].kind == HM_NOR:
+        _vc_add(v, b, crc)
     return 0
 
 

@@ -984,6 +984,11 @@ def test_sync():
     fu: int64 = join(spawn("foreign", cast[uint64](&w_foreign_unlock), 0, 1, 0))
     check(cast[uint32](fu == cast[int64](SYNC_EPERM) and mutex_unlock(&sy_m) == SYNC_OK), "mutex: only the owner can unlock")
     sy_got = 0
+    # (the holder's 40 ticks begin when this thread's 5 do, in the same
+    # tick: the 35 below is the difference.  Between this thread's sleep and
+    # the holder's lie the switch, the holder's start and its lock, 1,500
+    # instructions: a tick that fell there made it 36)
+    tick_edge()
     h: uint32 = spawn("holder", cast[uint64](&w_holder), 0, 3, 0)
     thread_sleep(5)
     t0: uint64 = sched_now()

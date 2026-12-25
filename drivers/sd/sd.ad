@@ -18,6 +18,7 @@
 
 from soc.imxrt.usdhc import USDHC_E_BUSY, usdhc_init, usdhc_cmd, usdhc_rsp, usdhc_read_data, usdhc_write_data, usdhc_set_clock, usdhc_bus_width4, usdhc_dat0, usdhc_clocks80, USDHC_RSP_NONE, USDHC_RSP_R1, USDHC_RSP_R1B, USDHC_RSP_R2, USDHC_RSP_R3, USDHC_DATA_READ, USDHC_DATA_WRITE, USDHC_DATA_MULTI, USDHC_E_TIMEOUT
 from soc.imxrt.delay import delay_us
+from kernel.block.blk import blk_wait, blk_wait_set
 
 SD_R1_ERRORS: uint32 = 0xFDF98008    # unchecked: SD spec card status error bits (31-26, 24-19, 16, 15, 3)
 SD_R1_READY: uint32 = 0x100          # unchecked: SD spec READY_FOR_DATA
@@ -33,6 +34,8 @@ SD_E_CMD: int32 = -12                # unchecked: result code
 SD_E_STUCK: int32 = -13              # unchecked: result code; the card holds DATA0 low and does not let go
 SD_BUSY_MS: uint32 = 1000            # unchecked: driver policy -- how long sd_init waits for a card left busy (the specification's longest write busy: 250 ms, 500 ms for SDXC)
 SD_READY_MS: uint32 = 8000           # unchecked: driver policy -- how long a card that is busy after a write is waited for (below); past it the card is hung
+SD_READY_LONG_MS: uint32 = 60000     # unchecked: driver policy -- ... when the wait is one that holds nothing (kernel/block/blk.ad blk_wait)
+SD_E_INTR: int32 = -15               # unchecked: result code; the thread that waited for the card was interrupted
 SD_E_BUSY: int32 = -14               # unchecked: result code; the card answers, and is still busy after SD_READY_MS
 
 sd_base: uint64 = 0
@@ -412,6 +415,7 @@ def _sd_wait_ready() -> int32:
     us: uint64 = 0
     stops: uint32 = 0
     silent: uint32 = 0
+    hooked: uint32 = 0                  # blk_wait was called: it is told when the wait ends
     while True:
         e: int32 = _sd_status(&st[0])
         if e != 0:
@@ -420,6 +424,8 @@ def _sd_wait_ready() -> int32:
             else:
                 silent = silent + 1
                 if silent >= 2:
+                    if hooked != 0:
+                        blk_wait(0)
                     return _sd_fail(13, e)  # it does not answer and holds nothing: not there
         else:
             silent = 0
@@ -429,21 +435,40 @@ def _sd_wait_ready() -> int32:
                     sd_waits = sd_waits + 1
                     if cast[uint32](us / 1000) > sd_wait_max_ms:
                         sd_wait_max_ms = cast[uint32](us / 1000)
+                if hooked != 0:
+                    blk_wait(0)
                 return 0
             if (state == 5 or state == 6) and stops < 2:
                 # in a transfer that broke off: out of it (from rcv through prg: busy)
                 usdhc_cmd(sd_base, 12, 0, USDHC_RSP_R1, 0)
                 stops = stops + 1
-        if us >= cast[uint64](SD_READY_MS) * 1000:
+        limit: uint64 = cast[uint64](SD_READY_MS) * 1000
+        if blk_wait_set != 0:
+            limit = cast[uint64](SD_READY_LONG_MS) * 1000
+        if us >= limit:
             sd_hung = 1                     # (it is there, and does not finish)
             sd_hangs = sd_hangs + 1
             sd_probe_at = 0
+            if hooked != 0:
+                blk_wait(0)
             return _sd_fail(13, SD_E_BUSY)
-        step: uint32 = 100
-        if us >= 100000:
-            step = 1000
-        delay_us(step)
-        us = us + cast[uint64](step)
+        if us < 100000:
+            # the first tenth of a second: what a card needs for a block,
+            # waited for here and now
+            delay_us(100)
+            us = us + 100
+        elif blk_wait_set != 0:
+            # longer: the card's own housekeeping.  The wait lets go of
+            # every lock between two questions (kernel/block/blk.ad
+            # blk_wait), and ends when the thread is interrupted
+            hooked = 1
+            if blk_wait(5) != 0:
+                blk_wait(0)
+                return _sd_fail(13, SD_E_INTR)
+            us = us + 5000
+        else:
+            delay_us(1000)
+            us = us + 1000
     return 0
 
 
@@ -641,3 +666,19 @@ def sd_text(bufa: uint64, cap: uint32) -> uint32:
     o = _sd_tnum(b, o, cap, cast[uint64](sd_recoveries), 0)
     o = _sd_tput(b, o, cap, "\n")
     return o
+
+
+# Is the card still at something?  One question to it (CMD13), no wait: 1
+# while it is not in the transfer state and ready (programming, in a
+# transfer); 0 when it is, when there is no card, and for a card that is
+# hung.  For `halt`
+# (kernel/block/blk.ad blk_busy_fn).
+def sd_busy() -> uint32:
+    if sd_ready == 0 or sd_hung != 0:
+        return 0                        # (a hung card was waited for already: it is of no use, and not waited for again)
+    st: Array[1, uint32]
+    if _sd_status(&st[0]) != 0:
+        return cast[uint32](usdhc_dat0(sd_base) == 0)
+    if (st[0] & SD_R1_READY) != 0 and ((st[0] >> 9) & 0xF) == 4:
+        return 0
+    return 1

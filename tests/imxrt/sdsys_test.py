@@ -40,12 +40,19 @@ what the last reset left the card doing.
      the shell and what is not on the card go on, /dev/sd/ctl says "busy
      since" and what the card last said, the card is not "removed", and
      `halt` ends the system
+  8  a slow card (3 s of busy after every write; 2026-12-25: the real
+     card took 15 to 30 s for each, and the system waited with it, the
+     file system's lock held): while a program writes it the shell, /bin
+     and /tmp go on; another program that wants the card waits behind it
+     and Ctrl-C ends that wait; Ctrl-C ends the writer; `halt` in the
+     middle of it waits for the card, and the reset finds it idle
 
 Exit status 0 if every check passed."""
 import os
 import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
@@ -116,6 +123,7 @@ class Run:
         w = m.group(1).split() if m else []
         d = dict(zip(w[0::2], (int(x) for x in w[1::2])))
         d["status0"] = "[hmicro] exit status 0" in o
+        d["text"] = o
         d["running"] = "Running" in o
         return d
 
@@ -140,8 +148,51 @@ def kmesg(r):
     return out(r.sh("grep -e sd: -e boot: /dev/kmesg"))
 
 
+def run8():
+    """a slow card: 3 s of busy after every write"""
+    print("[sdsys] --- run 8: a slow card (3 s busy after every write): the system while a program writes it", flush=True)
+    r = Run(card_image("card8.img"), 7)
+    # (the shell's history is in its home, which is on the card: every
+    # line typed would wait for the card too; this test's shell keeps it
+    # in memory)
+    r.sh("export HOME=/tmp ; cd /tmp", 120)
+    # a writer in the background: 12 small files, each some writes of 3 s
+    r.sh("echo 'for i in range(12): { echo line > /sd/w$i }' > /tmp/w")
+    o = out(r.sh("hamsh /tmp/w & ; echo alive ; ls /bin | wc -l ; echo hi > /tmp/t ; cat /tmp/t ; ps | wc -l ; jobs", 120))
+    check("alive" in o and "hi" in o and any("Running" in l for l in o),
+          "while a program waits for the slow card, the shell, /bin, /tmp and ps go on: all answered, and the writer is still at it (%r)" % o[-4:])
+    # another user of the card waits behind it, and Ctrl-C reaches it
+    r.tr.write(b"cat /sd/note.txt ; echo cat-$status\r")
+    time.sleep(1.5)
+    r.tr.write(b"\x03")
+    o2 = r.tr.read_until(b"\ncat-", 60).decode("latin-1") + r.tr.read_until(b"\n", 10).decode("latin-1")
+    o = out(r.sh("jobs", 60))
+    m2 = re.search(r"\ncat-(\d+)", o2.replace("\r", ""))
+    check("a note on the card" not in o2 and m2 is not None and m2.group(1) != "0" and any("Running" in l for l in o),
+          "another program that wants the card waits behind the writer; Ctrl-C ends its wait (%r), the writer still at it" % [l for l in o2.replace("\r", "").split("\n") if l][-2:])
+    # Ctrl-C reaches a writer that waits for the card
+    r.tr.write(b"hamsh /tmp/w ; echo fg-$status\r")
+    time.sleep(1.5)
+    r.tr.write(b"\x03")
+    o3 = r.tr.read_until(b"\nfg-", 120).decode("latin-1") + r.tr.read_until(b"\n", 10).decode("latin-1")
+    m3 = re.search(r"\nfg-(\d+)", o3.replace("\r", ""))
+    check(m3 is not None and m3.group(1) != "0", "Ctrl-C ends a program in the foreground that writes the slow card (%r)" % [l for l in o3.replace("\r", "").split("\n") if l][-2:])
+    o = out(r.sh("cat /dev/sd/ctl", 60))
+    k = kmesg(r)
+    check(not any("removed" in l or "does not finish" in l for l in k) and any(l.startswith("card ") for l in o), "the card was neither taken for pulled nor called hung; /dev/sd/ctl answers (%r)" % [l for l in o if l.startswith("card ")][:1])
+    # halt while the writer is in a write: the reset waits for the card
+    d = r.halt()
+    line = "halt: the card is still writing" in d.get("text", "")
+    check(d.get("status0") and d.get("state") == 4 and d.get("busy") == 0 and d.get("data") == 0,
+          "halt while the card programs: the reset finds it idle (state 4, not busy)%s (%r)" % (", after the line \"the card is still writing\"" if line else "", {k2: d.get(k2) for k2 in ("state", "busy", "data", "writes", "cmd_busy")}))
+    check(d.get("cmd_busy") == 0 and d.get("data_busy") == 0, "no command but CMD12 and CMD13 and no data was sent to the card while it was busy, by anyone")
+
+
 def main():
     os.makedirs(W, exist_ok=True)
+    if os.environ.get("SDSYS_RUNS") == "8":
+        run8()
+        return 1 if fails else 0
 
     print("[sdsys] --- run 1: a card just powered; `halt` while a program writes it", flush=True)
     r = Run(card_image("card1.img"), 0)
@@ -245,6 +296,7 @@ def main():
     d = r.halt()
     check(d.get("status0") and d.get("hangs") == 1 and d.get("cmd_busy") == 0 and 1 <= d.get("probes", 0) <= 40,
           "halt ends the system; one hang, %d probes, no command but CMD12 and CMD13 sent to the busy card (%r)" % (d.get("probes", 0), d))
+    run8()
     return 1 if fails else 0
 
 

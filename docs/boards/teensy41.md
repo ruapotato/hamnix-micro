@@ -592,14 +592,15 @@ next boot's first commands then meet a card that is not idle.
   pulled. Now:
   - a card that answers CMD13, or holds DATA0 low, is there;
   - after every write, and after a read or write that failed, it is waited
-    for until it is back in the transfer state: **8 s**, once, asking
+    for until it is back in the transfer state: 60 s (8 s until
+    2026-12-25, with the locks held; see the next point), asking
     every 100 us and after 100 ms every millisecond; nothing but CMD13 is
     sent meanwhile (and CMD12 to a card found in a transfer that broke
     off). A write whose data was sent and whose card is still busy is not
     sent again; one that failed otherwise is tried once more;
   - CMD12 goes out as an abort command (it does not wait for the data
     line it is meant to free);
-  - when the 8 s run out the card is **hung**: every read and write fails
+  - when the wait runs out the card is **hung**: every read and write fails
     at once, with no command and no wait, so the shell and everything
     that is not on the card go on. `/sd` and `/n/card` answer "the card is
     busy and does not answer"; `/dev/kmesg` has one line. While `/sd` is
@@ -608,9 +609,31 @@ next boot's first commands then meet a card that is not idle.
     is in the transfer state again it is back, with its file system as it
     was (`sd: the card answers again, after N s`); when it answers
     nothing and holds nothing it was pulled.
-  The 8 s are spent with the file system's lock held, by a thread that
-  cannot be interrupted meanwhile: once per hang. `halt` waits 3 s for the
-  card's lock, as before.
+* **A slow card keeps nobody but those who need it** (2026-12-25;
+  emulator only; the real card had begun to take 15 to 30 s for every
+  small write). Past the first tenth of a second the driver waits for a
+  busy card with nothing held: between two questions to the card (CMD13,
+  every 5 ms) it lets go of the card's lock and of the file system's and
+  sleeps (`kernel/block/blk.ad` `blk_wait`, `fs/hvfs.ad` `_card_pause`).
+  The shell, `/bin`, `/tmp`, the network and everything else that is not
+  on the card go on meanwhile. Whoever else wants the card waits the same
+  way, with nothing held, behind the one whose write the card is busy
+  with, each in its turn; nothing but that one's CMD13 reaches a card
+  that programs. Ctrl-C (or a kill) ends any of these waits: a writer's
+  write fails with an I/O error and the card is waited for by whoever
+  needs it next; a waiter's request fails with "interrupted (the card was
+  busy)". The wait is 60 s before the card is called hung (it was 8 s,
+  with the file system's lock held for all of them).
+  Still with the locks held: the first 100 ms of every busy. A shell
+  whose home is on the card writes its history line there at every
+  command, and waits for the card like any other writer.
+* **`halt` waits for a card that is still writing** (2026-12-25): no new
+  command to the card begins once `halt` (or the loader's reset) has
+  started, the write under way is let finish, and the card is asked until
+  it is done, 60 s at most (`halt: the card is still writing: waited for
+  (60 s at most)`, then `halt: the card is done, after N ms`). Until then
+  the card's lock was waited for 3 s and the reset went on, into a write
+  that a slow card had not finished.
 * **`/dev/sd/ctl`** never sends the card anything. Its `state` line says
   `busy since N s` for a hung card, and the driver adds its notes: `card
   ready | unsettled | hung`, `card CMD13 last said: prg (state 7, status
@@ -619,7 +642,7 @@ next boot's first commands then meet a card that is not idle.
   -E`, and `card waits over 100 ms N longest ms M retries R hung H probes
   P recoveries at boot B`.
 * **Every wait is bounded** (each is a count of microseconds: 100 ms for
-  a command or a line, 10 s for a data block, a second for a busy, 8 s for a
+  a command or a line, 10 s for a data block, 100 ms for a busy with the locks held, 60 s (asleep) for a
   card to be ready again, a second for ACMD41 and for DATA0 at the boot). None runs with
   interrupts masked: the card code is a thread's, and the USB controller
   is served by its interrupt meanwhile.

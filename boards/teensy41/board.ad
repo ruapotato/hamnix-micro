@@ -31,7 +31,7 @@
 from kernel.cpu import mmio_read32, mmio_write32, cpu_isb, cpu_irq_save, cpu_irq_restore, cpu_irq_disable, cpu_bkpt_loader
 from kernel.print import kputs, kput_u64, kput_hex32, kquiet
 from kernel.boottime import boot_mark
-from kernel.block.blk import register_blockdev, blk_set_capacity, blk_quiesce, blk_text_fn, blk_text_set
+from kernel.block.blk import register_blockdev, blk_set_capacity, blk_quiesce, blk_text_fn, blk_text_set, blk_busy_fn, blk_busy_set
 from kernel.sched.core import thread_create, thread_sleep, sched_tick_n
 from soc.imxrt.reg import reg_rd, reg_wr
 from soc.imxrt.delay import delay_us, delay_use_ref, delay_ref_set, DWT_CYCCNT
@@ -55,7 +55,7 @@ from soc.imxrt.gpio import gpio_output, gpio_set, gpio_clear, gpio_toggle
 from soc.imxrt.lpi2c import lpi2c_init
 from soc.imxrt.lpspi import lpspi_init
 from soc.imxrt1062.soc import LPUART6_BASE, LPUART6_IRQ, GPIO2_BASE, USDHC1_BASE, LPI2C1_BASE, LPSPI4_BASE, IOMUXC_GPR_BASE, IOMUXC_GPR_GPR14, IOMUXC_GPR_GPR16, IOMUXC_GPR_GPR17, CCM_GATE_LPUART6, CCM_GATE_GPIO2, CCM_GATE_USDHC1, CCM_GATE_LPI2C1, CCM_GATE_LPSPI4, CCM_GATE_IOMUXC, CCM_GATE_IOMUXC_GPR, ccm_gate_on, nvic_enable, imxrt1062_system_init, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, clk_read, clk_freq, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI, icache_invalidate, measure_core_hz, SYST_CALIB, dcache_enable, dcache_clean_range, dcache_on, dcache_line
-from drivers.sd.sd import sd_text, sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_last_cmd, sd_last_error, sd_hc, sd_left_busy_ms, sd_left_stop, SD_E_NOCARD, SD_E_STUCK
+from drivers.sd.sd import sd_busy, sd_text, sd_init, sd_read, sd_write, sd_capacity, sd_alive, sd_last_cmd, sd_last_error, sd_hc, sd_left_busy_ms, sd_left_stop, SD_E_NOCARD, SD_E_STUCK
 from drivers.display.ccon import ccon_putc
 from soc.imxrt1062.psram import psram_init, psram_test, psram_chips, psram_mb, psram_id, psram_bytes, psram_timeouts, PSRAM_BASE
 from mm.slab import kmem_add_ext
@@ -1016,6 +1016,8 @@ def board_storage_init() -> int32:
     t41_sd_slot = register_blockdev("sd0", 0, sd_read, sd_write)
     blk_text_fn = sd_text                # (the card's lines of /dev/sd/ctl)
     blk_text_set = 1
+    blk_busy_fn = sd_busy                # (`halt` asks whether the card is done)
+    blk_busy_set = 1
     return t41_sd_slot
 
 

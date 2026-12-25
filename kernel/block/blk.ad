@@ -98,9 +98,35 @@ def _blk_ok(slot: int32, lba: uint64, count: uint64) -> uint32:
 # Reads and writes that failed, on any device: the file system above asks
 # the board whether the card is still there when this has moved.
 blk_io_errors: uint32 = 0
-blk_lock_fn: Fn[int32]
+blk_lock_fn: Fn[int32]                  # 0: had; not 0: the caller was interrupted while it waited
 blk_unlock_fn: Fn[int32]
 blk_lock_set: uint32 = 0
+
+# A card that is busy for long (2026-12-25).  A card programs what it was
+# sent for as long as it likes, a worn one for half a minute, and nothing
+# may be said to it meanwhile but "are you done".  Its driver, in the
+# middle of a read or write, asks and then calls blk_wait(ms) between two
+# questions; blk_wait(0) says the wait is over.  With blk_wait_fn set
+# (fs/hvfs.ad) the caller lets go of the device's lock and of the file
+# system's for those milliseconds and sleeps, so that everything that does
+# not need the card goes on, and comes back with both; whoever else wants
+# the device meanwhile waits the same way in blk_lock_fn, with no lock
+# held.  A result that is not 0 says the waiting thread was interrupted
+# (killed, Ctrl-C): the driver gives the wait up.  Without the function
+# (images with no scheduler) the driver delays by itself.
+blk_wait_fn: Fn[int32, uint32]
+blk_wait_set: uint32 = 0
+
+# Is the card still at something (1), as far as one question to it tells?
+# The board sets it; `halt` asks before the processor is reset.
+blk_busy_fn: Fn[uint32]
+blk_busy_set: uint32 = 0
+
+
+def blk_wait(ms: uint32) -> int32:
+    if blk_wait_set == 0:
+        return 0
+    return blk_wait_fn(ms)
 
 
 # Before the processor is reset by the system itself (`halt`, the loader):
@@ -124,9 +150,10 @@ def blk_quiesce():
         blk_quiesce_fn()
 
 
-def _blk_enter():
+def _blk_enter() -> int32:
     if blk_lock_set != 0:
-        blk_lock_fn()
+        return blk_lock_fn()
+    return 0
 
 
 def _blk_leave():
@@ -137,7 +164,8 @@ def _blk_leave():
 def blk_read_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
     if _blk_ok(slot, lba, count) == 0:
         return -1
-    _blk_enter()
+    if _blk_enter() != 0:
+        return -1
     blkdevs[slot].rd_sectors = blkdevs[slot].rd_sectors + count
     r: int32 = blkdevs[slot].read(lba, count, cast[uint64](buf))
     _blk_leave()
@@ -149,7 +177,8 @@ def blk_read_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -
 def blk_write_sectors(slot: int32, lba: uint64, count: uint64, buf: Ptr[uint8]) -> int32:
     if _blk_ok(slot, lba, count) == 0:
         return -1
-    _blk_enter()
+    if _blk_enter() != 0:
+        return -1
     blkdevs[slot].wr_sectors = blkdevs[slot].wr_sectors + count
     r: int32 = blkdevs[slot].write(lba, count, cast[uint64](buf))
     _blk_leave()

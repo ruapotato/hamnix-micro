@@ -79,6 +79,30 @@ muh_us: uint64 = 0
 def muh_advance(us: uint32):
     muh_us = muh_us + cast[uint64](us)
 
+
+# A second clock for the model's time (2026-12-25): a system whose card
+# driver waits for a busy card asleep, not in delay_us, sets this to its
+# own clock in microseconds.  Whenever a register is touched the model's
+# time is brought up to what that clock has moved since the last look,
+# where delay_us has not moved it as far already (a wait in delay_us runs
+# ahead of the system's clock; a sleep leaves delay_us standing).
+muh_clock_fn: Fn[uint64]
+muh_clock_set: uint32 = 0
+muh_clock_last: uint64 = 0
+muh_clock_seen: uint64 = 0              # muh_us at the last look
+
+
+def _muh_clock():
+    if muh_clock_set == 0:
+        return
+    now: uint64 = muh_clock_fn()
+    if muh_clock_last != 0 and now > muh_clock_last:
+        by_delay: uint64 = muh_us - muh_clock_seen
+        if now - muh_clock_last > by_delay:
+            muh_us = muh_us + (now - muh_clock_last) - by_delay
+    muh_clock_last = now
+    muh_clock_seen = muh_us
+
 MUH_BLK_ATT: uint64 = 0x04
 MUH_CMD_ARG: uint64 = 0x08
 MUH_CMD_XFR_TYP: uint64 = 0x0C
@@ -542,6 +566,7 @@ def muh_chip_reset():
 
 
 def _muh_time():
+    _muh_clock()
     if muh_cto != 0 and muh_us >= muh_cto_at:
         muh_cto = 0
         muh_int = muh_int | MUH_INT_CTOE

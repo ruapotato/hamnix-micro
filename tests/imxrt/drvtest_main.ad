@@ -37,7 +37,7 @@ from soc.imxrt1062.mqs import mqs_clock_plan, mqs_init, mqs_start, mqs_stop, mqs
 from tests.imxrt.models.sai_model import msa_reset, msa_tick, msa_mqs_ok, msa_fs, msa_out_fn, msa_out_set, msa_empty, msa_frames, msa_tcsr, msa_unserved, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_reset, mdm_irq_fn, mdm_irq_set, mdm_irqs, mdm_unrouted, mdm_unsupported, mdm_erq, mdm_chcfg
 from soc.imxrt1062.trng import trng_init, trng_rd, trng_k, trng_errors
-from tests.imxrt.models.trng_model import tm_reset, tm_mctl, tm_gens, tm_words, tm_rstdef, tm_bad, tm_ungated, tm_fail, tm_dead
+from tests.imxrt.models.trng_model import tm_reset, tm_mctl, tm_gens, tm_words, tm_rstdef, tm_bad, tm_ungated, tm_fail, tm_dead, tm_after_fn, tm_after_at, tm_after_ran, tm_stuck, tm_repeat
 from soc.imxrt1062.soc import clk_compute, clk_pfd, clk_regs, clk_freq, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, ccm_gate_on, ccm_gate_off, CCM_GATE_LPUART6, CCM_GATE_USDHC1, CLK_CACRR, CLK_CBCDR, CLK_CBCMR, CLK_CSCMR1, CLK_CSCDR1, CLK_CSCDR2, CLK_PLL_ARM, CLK_PLL_SYS, CLK_PLL_SYS_NUM, CLK_PLL_SYS_DENOM, CLK_PLL_USB1, CLK_PFD_480, CLK_PFD_528, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI
 
 from soc.imxrt1062.pcm import pcm_init, pcm_start, pcm_stop, dma1_irq_handler, dma2_irq_handler, pcm_rx_irqs, pcm_tx_irqs, pcm_dma_errors
@@ -819,6 +819,38 @@ def _tr_seq(b: Ptr[uint8], n: uint32, first: uint32) -> uint32:
     return 1
 
 
+# The second reader of the two-readers checks, and what it got.
+tr_b2: Array[64, uint8]
+tr_r2: int64 = 0
+
+
+def _tr_other(arg: uint64) -> int64:
+    tr_r2 = trng_rd(0, &tr_b2[0], 64, 0)
+    return 0
+
+
+# Two reads of 64 bytes: is every word of both one of the model's (never
+# 0), and none there twice?  (The model's words are all different.)
+def _tr_fresh(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    w: Array[32, uint32]
+    i: uint32 = 0
+    while i < 16:
+        w[i] = cast[Ptr[uint32]](cast[uint64](a))[i]
+        w[16 + i] = cast[Ptr[uint32]](cast[uint64](b))[i]
+        i = i + 1
+    i = 0
+    while i < 32:
+        if w[i] == 0:
+            return 0
+        j: uint32 = i + 1
+        while j < 32:
+            if w[j] == w[i]:
+                return 0
+            j = j + 1
+        i = i + 1
+    return 1
+
+
 def test_trng():
     m_ccm[0x80 >> 2] = 0
     tm_reset(&m_ccm[0x80 >> 2])
@@ -826,15 +858,32 @@ def test_trng():
     check(cast[uint32]((m_ccm[0x80 >> 2] & 0x3000) == 0x3000 and tm_rstdef == 1 and (tm_mctl & 0x10003) == 2 and tm_gens == 1), "trng: init opens CCGR6 CG6, resets the TRNG to its defaults in program mode, then runs it with SAMP_MODE 2")
     b: Array[128, uint8]
     r: int64 = trng_rd(0, &b[0], 100, 0)
-    check(cast[uint32](r == 100 and tm_words == 25 and tm_gens == 2 and trng_k == 9) & _tr_seq(&b[0], 100, 0), "trng: 100 bytes are 25 ENT words in order, ENT0..ENT15 then a new 512 bits")
+    check(cast[uint32](r == 100 and tm_words == 32 and tm_gens == 3 and trng_k == 36) & _tr_seq(&b[0], 100, 0), "trng: 100 bytes are 25 ENT words in order, ENT0..ENT15 of one 512 bits then of the next (taken whole: 28 of its bytes stay in hand)")
     r = trng_rd(0, &b[0], 5, 0)
-    check(cast[uint32](r == 5 and tm_words == 27 and trng_k == 11) & _tr_seq(&b[0], 4, 25), "trng: the next read goes on from ENT9 of that block; a word is not handed out twice")
+    check(cast[uint32](r == 5 and tm_words == 32 and trng_k == 41) & _tr_seq(&b[0], 4, 25), "trng: the next read goes on from ENT9 of that block; a word is not handed out twice")
     r = trng_rd(0, &b[0], 64, 0)
-    check(cast[uint32](r == 64 and tm_gens == 3 and tm_bad == 0 and tm_ungated == 0), "trng: across a block boundary; ENT never read without ENT_VAL, nothing touched with the clock gated")
+    check(cast[uint32](r == 64 and tm_gens == 4 and tm_bad == 0 and tm_ungated == 0), "trng: across a block boundary; ENT never read without ENT_VAL, nothing touched with the clock gated")
     e0: uint32 = trng_errors
     tm_fail = 1
     r = trng_rd(0, &b[0], 64, 0)
     check(cast[uint32](r == 64 and trng_errors == e0 + 1 and tm_rstdef == 2 and (tm_mctl & 0x1000) == 0 and tm_bad == 0), "trng: a failed statistical check (ERR): cleared, the TRNG restarted through program mode, the read still complete")
+    # two readers at once: the second runs where the scheduler could put
+    # it, right after one of the first's register reads (the model calls it)
+    trng_init()
+    tm_bad = 0
+    tm_after_fn = _tr_other
+    tm_after_at = 6                     # the first reader has just seen ENT_VAL (the model sets it at the sixth read of MCTL)
+    r = trng_rd(0, &b[0], 64, 0)
+    check(cast[uint32](r == 64 and tr_r2 == 64 and tm_after_ran == 1 and tm_bad == 0) & _tr_fresh(&b[0], &tr_b2[0]), "trng: a second reader that runs right after the first has seen ENT_VAL: both get 64 bytes of the generator, no register is read without ENT_VAL (the first got 64 zero bytes), no word goes to both")
+    trng_init()
+    tm_bad = 0
+    tm_after_at = 6 + 5                 # ... after the first's read of ENT4
+    tr_r2 = 0
+    r = trng_rd(0, &b[0], 64, 0)
+    if tm_after_at != 0:
+        tm_after_at = 0                 # (the first read its words with interrupts masked: the second runs when that is over)
+        _tr_other(0)
+    check(cast[uint32](r == 64 and tr_r2 == 64 and tm_bad == 0) & _tr_fresh(&b[0], &tr_b2[0]), "trng: a second reader that is due in the middle of the first's block (right after its read of ENT4): no word goes to both (ENT4 did)")
     tm_dead = 1
     trng_init()
     r = trng_rd(0, &b[0], 16, 0)

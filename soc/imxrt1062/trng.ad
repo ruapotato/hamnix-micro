@@ -8,12 +8,24 @@
 # corrected bits into the entropy register, raw ones into the statistical
 # checks: the reset value), as PJRC's Teensy core does.  The TRNG then
 # gathers 512 bits; ENT_VAL says they are ready in ENT0..ENT15, and reading
-# ENT15 starts the next 512.  trng_rd hands out those words byte by byte,
-# from where the last read stopped.  ERR (a failed statistical check) puts
-# the TRNG back through program mode and the wait goes on.  A wait that
-# runs out ends the read short; nothing at all is -5.
+# ENT15 starts the next 512.  trng_rd takes the sixteen words into the
+# kernel in one piece and hands them out byte by byte, from where the last
+# read stopped.  ERR (a failed statistical check) puts the TRNG back
+# through program mode and the wait goes on.  A wait that runs out ends
+# the read short; nothing at all is -5.
+#
+# Several readers at once (/dev/random is read without the file system's
+# lock, and by any user): the words are taken from the TRNG, and bytes are
+# taken from the words in hand, with interrupts masked, so a reader that is
+# preempted finds the state another left, whole.  (Until 2026-12-24
+# nothing was masked: a reader preempted after it had seen ENT_VAL, by one
+# that then read the sixteen words, went on to read the ENT registers of a
+# generation that had not ended, which read as 0: 64 zero bytes as its
+# random numbers; one preempted between a word's read and the count of it
+# shared that word with the other.)  Only the wait itself runs unmasked.
 # UNTESTED ON HARDWARE: tests/imxrt/models/trng_model.ad only.
 
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
 from soc.imxrt.reg import reg_rd, reg_wr
 from soc.imxrt1062.soc import ccm_gate_on
 
@@ -29,14 +41,15 @@ TRNG_RUN: uint32 = 0x2              # unchecked: SAMP_MODE 2, the reset value (R
 CCM_GATE_TRNG: uint32 = 0x060C      # kCLOCK_Trng
 TRNG_SPINS: uint32 = 0x1000000      # unchecked: this driver's bound on the wait for 512 bits (tens of ms at the reset settings)
 
-trng_k: uint32 = 16                 # the next ENT word to hand out; 16: wait for ENT_VAL
+trng_blk: Array[16, uint32]         # the 512 bits in hand
+trng_k: uint32 = 64                 # bytes of them handed out; 64: none in hand
 trng_errors: uint32 = 0
 
 
 def _restart():
     reg_wr(TRNG_BASE + TRNG_MCTL, TRNG_MCTL_PRGM | TRNG_MCTL_RST_DEF | TRNG_MCTL_ERR)
     reg_wr(TRNG_BASE + TRNG_MCTL, TRNG_RUN)
-    trng_k = 16
+    trng_k = 64
 
 
 def trng_init():
@@ -44,30 +57,44 @@ def trng_init():
     _restart()
 
 
+# The generation that has ended, into trng_blk.  Interrupts masked.  1, or
+# 0: none has ended yet.
+def _fill() -> uint32:
+    s: uint32 = reg_rd(TRNG_BASE + TRNG_MCTL)
+    if (s & TRNG_MCTL_ERR) != 0:
+        trng_errors = trng_errors + 1
+        _restart()
+        return 0
+    if (s & TRNG_MCTL_ENT_VAL) == 0:
+        return 0
+    j: uint32 = 0
+    while j < 16:
+        trng_blk[j] = reg_rd(TRNG_BASE + TRNG_ENT + cast[uint64](j) * 4)
+        j = j + 1
+    trng_k = 0
+    return 1
+
+
 def trng_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     m: uint32 = cast[uint32](n)         # a read is never 4 GB
     i: uint32 = 0
     w: uint32 = 0
-    v: uint32 = 0
+    src: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&trng_blk[0]))
     while i < m:
-        if (i & 3) == 0:
-            if trng_k >= 16:
-                s: uint32 = reg_rd(TRNG_BASE + TRNG_MCTL)
-                if (s & TRNG_MCTL_ERR) != 0:
-                    trng_errors = trng_errors + 1
-                    _restart()
-                    s = 0
-                if (s & TRNG_MCTL_ENT_VAL) == 0:
-                    w = w + 1
-                    if w >= TRNG_SPINS:
-                        break
-                    continue
-                trng_k = 0
-            v = reg_rd(TRNG_BASE + TRNG_ENT + cast[uint64](trng_k) * 4)
-            trng_k = trng_k + 1
-        buf[i] = cast[uint8](v)
-        v = v >> 8
-        i = i + 1
+        # the wait, unmasked (trng_k is looked at again below)
+        if trng_k >= 64 and (reg_rd(TRNG_BASE + TRNG_MCTL) & (TRNG_MCTL_ENT_VAL | TRNG_MCTL_ERR)) == 0:
+            w = w + 1
+            if w >= TRNG_SPINS:
+                break
+            continue
+        irq: uint32 = cpu_irq_save()
+        if trng_k < 64 or _fill() != 0:
+            while i < m and trng_k < 64:
+                buf[i] = src[trng_k]
+                src[trng_k] = 0         # (handed out: not kept)
+                trng_k = trng_k + 1
+                i = i + 1
+        cpu_irq_restore(irq)
     if i == 0 and m != 0:
         return -5
     return cast[int64](i)

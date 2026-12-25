@@ -10,11 +10,23 @@
 #          ENT_VAL (bit 10, read-only) is set tm_delay reads of MCTL after
 #          a generation starts; ERR (bit 12) instead when tm_fail asks for
 #          it, cleared by writing 1 to it.
-#   ENT0..ENT15 (0x40..0x7C): the 512 bits, words of a counter
-#          (tm_next); a read without ENT_VAL is counted in tm_bad and is 0;
-#          reading ENT15 clears ENT_VAL and starts the next generation.
+#   ENT0..ENT15 (0x40..0x7C): the 512 bits of the generation that ended:
+#          sixteen words of a counter (tm_next), each to be read as often
+#          as one likes until ENT15 is read, which clears ENT_VAL and
+#          starts the next generation; a read without ENT_VAL is counted
+#          in tm_bad and is 0.  tm_stuck: that many generations give
+#          sixteen equal words; tm_repeat: that many give the words of the
+#          generation before (a generator that has stopped changing).
+#   tm_after_fn, tm_after_at: "another thread runs here": after the
+#          tm_after_at-th register read from now the function is called,
+#          as a thread that preempts the reader right after that load
+#          would run; only where the reader has interrupts enabled (a read
+#          made with them masked cannot be preempted: the call waits for
+#          the next read that can).
 # The clock gate (CCGR6 CG6) must be on for any access, or tm_ungated
 # counts it.  tm_dead: the TRNG never finishes (a board without one).
+
+from kernel.cpu import cpu_irq_save, cpu_irq_restore
 
 tm_mctl: uint32 = 0x10000           # reset: program mode
 tm_left: uint32 = 0                 # MCTL reads until the current generation ends
@@ -29,6 +41,12 @@ tm_rstdef: uint32 = 0
 tm_bad: uint32 = 0
 tm_ungated: uint32 = 0
 tm_gate: Ptr[uint32]                # the CCGR6 word of the CCM model
+tm_blk: Array[16, uint32]           # the generation that ended last
+tm_stuck: uint32 = 0
+tm_repeat: uint32 = 0
+tm_after_fn: Fn[int64, uint64]
+tm_after_at: uint32 = 0             # 0: nothing armed
+tm_after_ran: uint32 = 0
 
 
 def tm_reset(ccgr6: Ptr[uint32]):
@@ -45,6 +63,10 @@ def tm_reset(ccgr6: Ptr[uint32]):
     tm_bad = 0
     tm_ungated = 0
     tm_gate = ccgr6
+    tm_stuck = 0
+    tm_repeat = 0
+    tm_after_at = 0
+    tm_after_ran = 0
 
 
 def _gated():
@@ -61,7 +83,38 @@ def _start():
     tm_gens = tm_gens + 1
 
 
+# The generation has ended well: its sixteen words.
+def _words():
+    i: uint32 = 0
+    if tm_repeat > 0:
+        tm_repeat = tm_repeat - 1
+        return
+    while i < 16:
+        if tm_stuck > 0:
+            tm_blk[i] = 0
+        else:
+            tm_blk[i] = tm_next
+            tm_next = tm_next + 0x04040404
+        i = i + 1
+    if tm_stuck > 0:
+        tm_stuck = tm_stuck - 1
+
+
 def tm_rd(off: uint64) -> uint32:
+    v: uint32 = _tm_rd(off)
+    if tm_after_at != 0:
+        irq: uint32 = cpu_irq_save()
+        cpu_irq_restore(irq)
+        if tm_after_at > 1:
+            tm_after_at = tm_after_at - 1
+        elif irq == 0:
+            tm_after_at = 0
+            tm_after_ran = tm_after_ran + 1
+            tm_after_fn(0)
+    return v
+
+
+def _tm_rd(off: uint64) -> uint32:
     _gated()
     if off == 0:
         if tm_running != 0 and tm_dead == 0:
@@ -74,13 +127,13 @@ def tm_rd(off: uint64) -> uint32:
                     tm_mctl = tm_mctl | 0x1000
                 else:
                     tm_mctl = tm_mctl | 0x400
+                    _words()
         return tm_mctl
     if off >= 0x40 and off < 0x80:
         if (tm_mctl & 0x400) == 0:
             tm_bad = tm_bad + 1
             return 0
-        v: uint32 = tm_next
-        tm_next = tm_next + 0x04040404
+        v: uint32 = tm_blk[(off - 0x40) >> 2]
         tm_words = tm_words + 1
         if off == 0x7C:
             _start()

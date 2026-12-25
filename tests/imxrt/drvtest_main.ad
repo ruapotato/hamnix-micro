@@ -36,7 +36,7 @@ from soc.imxrt.usdhc import usdhc_clock_fields, usdhc_sdclk_hz
 from soc.imxrt1062.mqs import mqs_clock_plan, mqs_init, mqs_start, mqs_stop, mqs_ramp_down, mqs_rate_now, mqs_irqs, mqs_fifo_errors, mqs_dma_errors, mqs_on, mqs_rn, dma0_irq_handler, mp_n1, mp_n2, mp_pll, mp_div, mp_num, mp_denom, MQS_BLOCK
 from tests.imxrt.models.sai_model import msa_reset, msa_tick, msa_mqs_ok, msa_fs, msa_out_fn, msa_out_set, msa_empty, msa_frames, msa_tcsr, msa_unserved, msa_badcfg
 from tests.imxrt.models.edma_model import mdm_reset, mdm_irq_fn, mdm_irq_set, mdm_irqs, mdm_unrouted, mdm_unsupported, mdm_erq, mdm_chcfg
-from soc.imxrt1062.trng import trng_init, trng_rd, trng_k, trng_errors
+from soc.imxrt1062.trng import trng_init, trng_rd, trng_k, trng_errors, trng_stuck, TRNG_STUCK_MAX
 from tests.imxrt.models.trng_model import tm_reset, tm_mctl, tm_gens, tm_words, tm_rstdef, tm_bad, tm_ungated, tm_fail, tm_dead, tm_after_fn, tm_after_at, tm_after_ran, tm_stuck, tm_repeat
 from soc.imxrt1062.soc import clk_compute, clk_pfd, clk_regs, clk_freq, clk_uart_root_osc, clk_usdhc1_root, clk_lpi2c_root_osc, clk_lpspi_root_pll2, ccm_gate_on, ccm_gate_off, CCM_GATE_LPUART6, CCM_GATE_USDHC1, CLK_CACRR, CLK_CBCDR, CLK_CBCMR, CLK_CSCMR1, CLK_CSCDR1, CLK_CSCDR2, CLK_PLL_ARM, CLK_PLL_SYS, CLK_PLL_SYS_NUM, CLK_PLL_SYS_DENOM, CLK_PLL_USB1, CLK_PFD_480, CLK_PFD_528, F_PLL1, F_PLL2, F_PLL3, F_CORE, F_IPG, F_PERCLK, F_UART, F_LPI2C, F_LPSPI, F_USDHC1, F_FLEXSPI
 
@@ -884,6 +884,21 @@ def test_trng():
         tm_after_at = 0                 # (the first read its words with interrupts masked: the second runs when that is over)
         _tr_other(0)
     check(cast[uint32](r == 64 and tr_r2 == 64 and tm_bad == 0) & _tr_fresh(&b[0], &tr_b2[0]), "trng: a second reader that is due in the middle of the first's block (right after its read of ENT4): no word goes to both (ENT4 did)")
+    # a generator whose output has stopped changing (or a driver that reads
+    # the wrong registers): nothing the statistical checks in the chip see
+    trng_init()
+    r = trng_rd(0, &b[0], 64, 0)
+    st0: uint32 = trng_stuck
+    tm_stuck = 1
+    r = trng_rd(0, &tr_b2[0], 64, 0)
+    check(cast[uint32](r == 64 and trng_stuck == st0 + 1) & _tr_fresh(&b[0], &tr_b2[0]), "trng: 512 bits that are sixteen equal words are not handed out: counted, the next 512 taken")
+    tm_repeat = 1
+    r = trng_rd(0, &b[0], 64, 0)
+    check(cast[uint32](r == 64 and trng_stuck == st0 + 2) & _tr_fresh(&b[0], &tr_b2[0]), "trng: nor are the same 512 bits a second time")
+    tm_stuck = 1000
+    r = trng_rd(0, &b[0], 64, 0)
+    check(cast[uint32](r == -5 and trng_stuck == st0 + 2 + TRNG_STUCK_MAX and tm_gens < 40), "trng: a generator that goes on like that: the read gives up with -5 after four such blocks, it does not hand out the constant or wait for ever")
+    tm_stuck = 0
     tm_dead = 1
     trng_init()
     r = trng_rd(0, &b[0], 16, 0)

@@ -12,7 +12,9 @@
 # kernel in one piece and hands them out byte by byte, from where the last
 # read stopped.  ERR (a failed statistical check) puts the TRNG back
 # through program mode and the wait goes on.  A wait that runs out ends
-# the read short; nothing at all is -5.
+# the read short; nothing at all is -5.  So does a generator whose 512 bits
+# are sixteen equal words or the last 512 again (_fill), four times in one
+# read.
 #
 # Several readers at once (/dev/random is read without the file system's
 # lock, and by any user): the words are taken from the TRNG, and bytes are
@@ -44,6 +46,11 @@ TRNG_SPINS: uint32 = 0x1000000      # unchecked: this driver's bound on the wait
 trng_blk: Array[16, uint32]         # the 512 bits in hand
 trng_k: uint32 = 64                 # bytes of them handed out; 64: none in hand
 trng_errors: uint32 = 0
+trng_stuck: uint32 = 0               # generations refused because their words were all equal, or the last one's again
+TRNG_STUCK_MAX: uint32 = 4          # this many in one read: the read gives up
+trng_good: uint32 = 0               # generations taken
+trng_f1: uint32 = 0                 # two sums over the last generation taken (its words are not kept)
+trng_f2: uint32 = 0
 
 
 def _restart():
@@ -67,9 +74,33 @@ def _fill() -> uint32:
         return 0
     if (s & TRNG_MCTL_ENT_VAL) == 0:
         return 0
+    t: Array[16, uint32]
+    same: uint32 = 1
+    f1: uint32 = 0
+    f2: uint32 = 0
     j: uint32 = 0
     while j < 16:
-        trng_blk[j] = reg_rd(TRNG_BASE + TRNG_ENT + cast[uint64](j) * 4)
+        t[j] = reg_rd(TRNG_BASE + TRNG_ENT + cast[uint64](j) * 4)
+        if t[j] != t[0]:
+            same = 0
+        f1 = ((f1 << 5) | (f1 >> 27)) ^ t[j]
+        f2 = f2 * 0x01000193 + t[j]
+        j = j + 1
+    # What the chip's own checks cannot see from inside: the same word in
+    # all sixteen registers, or the same sixteen as last time (a generator
+    # that has stopped; registers that are not the entropy registers).  512
+    # random bits are neither, ever.  The ENT15 read above has started the
+    # next generation.
+    if same != 0 or (trng_good != 0 and f1 == trng_f1 and f2 == trng_f2):
+        trng_stuck = trng_stuck + 1
+        return 0
+    trng_f1 = f1
+    trng_f2 = f2
+    trng_good = trng_good + 1
+    j = 0
+    while j < 16:
+        trng_blk[j] = t[j]
+        t[j] = 0
         j = j + 1
     trng_k = 0
     return 1
@@ -79,6 +110,7 @@ def trng_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
     m: uint32 = cast[uint32](n)         # a read is never 4 GB
     i: uint32 = 0
     w: uint32 = 0
+    st0: uint32 = trng_stuck
     src: Ptr[uint8] = cast[Ptr[uint8]](cast[uint64](&trng_blk[0]))
     while i < m:
         # the wait, unmasked (trng_k is looked at again below)
@@ -95,6 +127,8 @@ def trng_rd(arg: uint64, buf: Ptr[uint8], n: uint64, pos: uint64) -> int64:
                 trng_k = trng_k + 1
                 i = i + 1
         cpu_irq_restore(irq)
+        if trng_stuck - st0 >= TRNG_STUCK_MAX:
+            break
     if i == 0 and m != 0:
         return -5
     return cast[int64](i)

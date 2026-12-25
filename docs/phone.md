@@ -1050,7 +1050,7 @@ words. Then phoned
 the end of `/phone/data` and goes, and netd's interface with it. The
 multiplexer stays (channel 2 is opened again at the next `data on`); a
 modem that restarts ends it (the engine loses the modem: the line is
-plain again), and a phoned that starts sends the multiplexer's close-down
+plain again), and a phoned that starts sends the multiplexer's close-down, once,
 frame to a modem that does not answer within 3 s, in case an earlier
 phoned left it in frames. The network's `NO CARRIER`, pppd dying, an
 attempt that fails: dialed again after 5 or 10 s while data is on, after

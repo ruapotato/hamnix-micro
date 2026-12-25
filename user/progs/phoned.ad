@@ -1233,7 +1233,7 @@ dt_t: uint64 = 0
 dt_retry: uint64 = 0                # no new attempt before then
 dt_fails: uint32 = 0
 dt_up: Array[80, uint8]             # what pppd said of the link ("10.20.30.40 dns 10.64.0.53"), "" before
-dt_why: Array[64, uint8]            # why the last attempt failed
+dt_why: Array[56, uint8]            # why the last attempt failed
 apn: Array[64, uint8]
 apn_user: Array[32, uint8]
 apn_pass: Array[32, uint8]
@@ -1247,10 +1247,10 @@ dq_fi: int32 = -1                   # the fid that has /phone/data open
 dq_pend: uint32 = 0                 # its read waits
 dq_tag: uint32 = 0
 dq_cnt: uint32 = 0
-ch2: Array[96, uint8]               # a line of channel 2 in command state
+ch2: Array[48, uint8]               # a line of channel 2 in command state
 ch2n: uint32 = 0
 nc_i: uint32 = 0                    # how much of "\r\nNO CARRIER\r\n" has just come by on the connection
-mxf: Array[560, uint8]              # frames on their way out (four at a time)
+mxf: Array[280, uint8]              # frames on their way out (two at a time)
 pp_argv: Array[6, uint64]
 pp_env: Array[1, uint64]
 
@@ -1262,7 +1262,7 @@ def chan_out(dlci: uint32, p: Ptr[uint8], n: uint32):
         k: uint32 = n - o
         if k > CX_N1:
             k = CX_N1
-        if m + k + 8 > 560:
+        if m + k + 8 > 280:
             sys_write(mfd, &mxf[0], cast[uint64](m))
             m = 0
         m = m + cx_frame(&mxf[m], dlci, 1, CX_UIH, &p[o], k)
@@ -1350,6 +1350,8 @@ def data_end(why: Ptr[uint8]):
 def mux_drop(why: Ptr[uint8]):
     mx_state = MX_OFF
     mx_ch2 = 0
+    mx_cld = 1
+    mx_cld_at = 0
     if dt_state != DT_OFF:
         data_end(why)
 
@@ -1441,7 +1443,7 @@ def data_in(p: Ptr[uint8], n: uint32):
         c: uint8 = p[i]
         i = i + 1
         if c != 10:
-            if c != 13 and ch2n < 95:
+            if c != 13 and ch2n < 47:
                 ch2[ch2n] = c
                 ch2n = ch2n + 1
             continue
@@ -1521,9 +1523,12 @@ def data_hang(why: Ptr[uint8]):
 # A modem that does not answer may still be in the multiplexer a phoned
 # before this one started (it was killed, the tablet restarted and the
 # modem did not): the multiplexer's close-down command (CLD on channel 0),
-# which a modem on a plain line takes for noise.  At the start, and every
-# 10 s while the modem is silent, from 3 s of silence on.
+# which a modem on a plain line takes for noise.  Once: when this phoned has
+# started, or has lost a modem that was in frames, and the modem has said
+# nothing for 3 s.  (Not again and again: a modem that is only starting, or
+# switched off, is left alone.)
 mx_cld_at: uint64 = 0
+mx_cld: uint32 = 1                  # the close-down is still owed
 
 
 def mux_close_down():
@@ -1531,18 +1536,20 @@ def mux_close_down():
     n: uint32 = cx_control(&f[0], 0x30, 1, &f[0], 0)
     sys_write(mfd, &f[0], cast[uint64](n))
     sys_write(mfd, "\r", 1)                 # (and an end for whatever a plain line made of it)
-    mx_cld_at = now + 10000
+    mx_cld = 0
 
 
 # Each turn of the main loop.
 def data_step():
-    if mx_state == MX_OFF and at_modem() <= 1:      # (AT_M_ABSENT, AT_M_SYNC: no answer)
-        if mx_cld_at == 0:
+    if mx_cld != 0 and mx_state == MX_OFF:
+        if at_modem() > 1:                  # (not AT_M_ABSENT or AT_M_SYNC: it answers, or is off)
+            if at_modem() == AT_M_READY:
+                mx_cld = 0
+            mx_cld_at = 0
+        elif mx_cld_at == 0:
             mx_cld_at = now + 3000          # (a modem that is there answers its first AT well within that)
         elif now >= mx_cld_at:
             mux_close_down()
-    elif mx_state == MX_OFF:
-        mx_cld_at = 0
     if mx_state == MX_ASK:
         if now > mx_t:
             mx_state = MX_OFF

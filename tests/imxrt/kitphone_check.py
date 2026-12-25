@@ -306,7 +306,7 @@ def main(fdir, font, shell, mlog, audio):
     r2 = re.search(r' rings (\d+)$', rg[5] if len(rg) > 5 else '')
     check(bool(m) and m.group(10) == '0' and bool(r1) and r1.group(1) == '1' and ' ri on ' in rg[1] and bool(r2) and r2.group(1) == '2' and ' ri off ' in rg[4],
           'the ring line: `rings 0` after the session so far (its interrupt asks for nothing while nobody rings); the line on: `ri on`, `rings 1`; off and on and off again: `ri off`, `rings 2` (%r)' % [x for x in (rg[2:3] + rg[5:6])])
-    rs = part('kp-reset', 18)
+    rs = part('kp-reset', 19)
     check('line reset' in modem and modem.count('restart') >= 1 and 'modem ready' in rs and any(re.match(r'^rts on dtr (on|off) reset off power on cts on ri off resets 1 ', l) for l in rs),
           '"reset" written to /dev/eia2ctl: the reset line pulsed once, the modem restarted, phoned set it up again (modem ready)')
     fl = part('kp-flow', 14)
@@ -321,10 +321,10 @@ def main(fdir, font, shell, mlog, audio):
           '/phone/status of the emulated EG25-G: ready, home, volte yes, its carrier profile and digital audio interface')
     check('qsclk 1' in modem and 'line dtr 0' in modem and 'line dtr 1' in modem and not any(l.startswith('asleep') for l in modem),
           'sleep on (phone.conf): AT+QSCLK=1 in the set-up; DTR was taken away %d times and given back before every word to the modem: it never lost a byte asleep' % modem.count('line dtr 0'))
-    hg = part('kp-hang', 16)
+    hg = part('kp-hang', 17)       # (/phone/status: 16 lines since its `data` line, docs/phone.md 10a; then the model's)
     check(modem.count('line reset') >= 2 and 'modem ready' in hg and any(' resets 2 ' in l for l in hg), 'the modem stops answering (hang): phoned pulses its reset line, it restarts and is set up again')
-    of = part('kp-off', 16)
-    on = part('kp-on', 16)
+    of = part('kp-off', 17)
+    on = part('kp-on', 17)
     check('poweroff' in modem and 'line power 0' in modem and modem.index('poweroff') < modem.index('line power 0') and 'modem off' in of and any('power off' in l for l in of),
           'phone power off: AT+QPOWD=1, POWERED DOWN, then the supply is switched off; modem off')
     check('line power 1' in modem and 'modem ready' in on and 'reg home' in on and any('power on' in l for l in on), 'phone power on: the supply on, a reset pulse: found, set up, home')
